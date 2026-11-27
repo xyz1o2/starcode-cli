@@ -201,7 +201,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "loop",
         alt_names: &[],
-        description: "Run /loop <prompt> every 10 minutes, or manage named scheduled tasks",
+        description: "Schedule /loop [interval] [prompt]; fixed local fallback without interval (/loop --help)",
         category: "Automation",
         sub_commands: &[
             SlashCommand {
@@ -2341,9 +2341,24 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "goal",
         alt_names: &[],
-        description: "Set or view the current goal (/goal --help)",
+        description: "Set, view or clear the project-persistent compatibility goal (/goal --help)",
         category: "Automation",
-        sub_commands: &[],
+        sub_commands: &[
+            SlashCommand {
+                name: "view",
+                alt_names: &[],
+                description: "View only the explicitly set current goal (local alias)",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "clear",
+                alt_names: &["stop", "off", "reset", "none", "cancel"],
+                description: "Clear only the current goal; keep other persistent goals",
+                category: "Automation",
+                sub_commands: &[],
+            },
+        ],
     },
     SlashCommand {
         name: "autonomy",
@@ -2845,6 +2860,8 @@ pub fn command_argument_hint(input: &str) -> Option<String> {
         "resume" | "chat resume" => Some("[session]".to_string()),
         "chat save" | "chat share" => Some("[name]".to_string()),
         "chat delete" => Some("<session>".to_string()),
+        "goal" => Some("[<condition>|view|clear]".to_string()),
+        "loop" => Some("[<interval>] [<prompt...>]".to_string()),
         "loop add" => Some("<name> <minutes> <prompt...>".to_string()),
         "loop remove" | "loop pause" | "loop resume" => Some("<name>".to_string()),
         "models" => Some("[list|use|<name>|help]".to_string()),
@@ -3217,6 +3234,23 @@ mod tests {
     fn loop_completion_explains_arguments_and_actions() {
         crate::core::i18n::reset_for_tests();
 
+        assert!(command_argument_hint("/loop")
+            .unwrap()
+            .contains("[<interval>] [<prompt...>]"));
+        assert!(command_argument_hint("/goal")
+            .unwrap()
+            .contains("[<condition>|view|clear]"));
+        for (input, expected) in [
+            ("/goal", vec![]),
+            ("/goal view", vec!["view"]),
+            ("/goal stop", vec!["clear"]),
+            ("/goal clear all", vec!["clear", "all"]),
+            ("/loop", vec![]),
+            ("/loop 5m check", vec!["5m", "check"]),
+        ] {
+            let parsed = parse_command(input).unwrap();
+            assert_eq!(parsed_command_args(&parsed), expected, "{input}");
+        }
         let hints = get_command_hints("/loop ");
         assert_eq!(
             hints,

@@ -278,7 +278,8 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
     let mut all_lines: Vec<Line<'static>> = Vec::new();
     for idx in 0..history_len {
         let entry = &state.chat_history[idx];
-        let is_streaming = entry.is_streaming == Some(true);
+        let represented = agent_tool_is_represented(state, entry);
+        let is_streaming = entry.is_streaming == Some(true) && !represented;
         let reasoning_len = entry
             .reasoning_content
             .as_ref()
@@ -551,7 +552,44 @@ fn render_teammate_view(state: &ChatState, area_width: u16) -> Option<Vec<Line<'
 /// 规则：新工具调用前固定垫一行；同一调用的确认与结果紧随其后。
 /// 其他消息除首条外垫一行，Agent 任务条目之间保持连续。
 pub fn leading_blank_rows(state: &ChatState, entry_idx: usize) -> usize {
-    entry_leading_blank_rows(&state.chat_history, entry_idx)
+    if agent_tool_is_represented(state, &state.chat_history[entry_idx]) {
+        return 0;
+    }
+    let Some(previous) = state.chat_history[..entry_idx]
+        .iter()
+        .rfind(|entry| !agent_tool_is_represented(state, entry))
+    else {
+        return 0;
+    };
+    let current = &state.chat_history[entry_idx];
+    entry_pair_blank_rows(current, previous)
+}
+
+/// 只有具有真实任务身份和实际进度条目的 Agent 调用才被摘要替代。
+/// 完整转录仍保留原始结果；授权拒绝、启动失败等未生成任务的调用始终可见。
+fn agent_tool_is_represented(state: &ChatState, entry: &crate::types::ChatEntry) -> bool {
+    if state.is_transcript_mode
+        || !matches!(
+            entry.entry_type,
+            ChatEntryType::ToolCall | ChatEntryType::ToolResult
+        )
+    {
+        return false;
+    }
+    let Some(task_id) = entry.agent_task_id.as_ref() else {
+        return false;
+    };
+    state.active_agent_tasks.get(task_id).is_some_and(|info| {
+        state.chat_history.get(info.entry_idx).is_some_and(|task| {
+            (task.entry_type == ChatEntryType::AgentTask
+                && task.agent_task_id.as_ref() == Some(task_id))
+                || (task.entry_type == ChatEntryType::AgentGroup
+                    && task
+                        .agent_task_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(task_id)))
+        })
+    })
 }
 
 /// 主聊天、分组工具与队友转录共用同一套间距，不依赖各工具的输出长度或折叠提示。
@@ -565,6 +603,10 @@ fn entry_leading_blank_rows(entries: &[crate::types::ChatEntry], entry_idx: usiz
     let Some(prev) = entries.get(prev_idx) else {
         return 0;
     };
+    entry_pair_blank_rows(entry, prev)
+}
+
+fn entry_pair_blank_rows(entry: &crate::types::ChatEntry, prev: &crate::types::ChatEntry) -> usize {
     // 调用头是新块的起点，确认回执与结果则附属于前面的工具块。
     let is_tool_sequence = matches!(
         entry.entry_type,
@@ -625,6 +667,9 @@ pub(crate) fn render_entry_lines(
     area_width: u16,
 ) -> Vec<Line<'static>> {
     let entry = &state.chat_history[entry_idx];
+    if agent_tool_is_represented(state, entry) {
+        return Vec::new();
+    }
     let mut entry_lines: Vec<Line<'static>> = Vec::new();
 
     let prev_is_tool = entry_idx

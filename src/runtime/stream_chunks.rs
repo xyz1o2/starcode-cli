@@ -189,6 +189,7 @@ pub async fn handle_stream_chunk(
                 let _ = tx
                     .send(StreamMessage::AgentTaskUpdate {
                         message_id,
+                        originating_tool_call_id: chunk.tool_call.map(|call| call.id),
                         task_id,
                         agent_type,
                         description,

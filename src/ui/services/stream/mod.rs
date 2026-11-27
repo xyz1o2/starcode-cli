@@ -1617,6 +1617,7 @@ pub async fn handle_stream_update(
         }
         StreamMessage::AgentTaskUpdate {
             message_id: _,
+            originating_tool_call_id,
             task_id,
             agent_type,
             description,
@@ -1631,6 +1632,9 @@ pub async fn handle_stream_update(
             task_description,
             new_sub_entries,
         } => {
+            if let Some(call_id) = originating_tool_call_id {
+                agent_task::bind_agent_tool_call(state, &call_id, &task_id);
+            }
             handle_agent_task_update(
                 state,
                 AgentTaskUpdateArgs {

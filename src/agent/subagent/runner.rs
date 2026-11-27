@@ -32,6 +32,20 @@ fn subagent_final_text(messages: &[crate::types::StarMessage]) -> Option<String>
     })
 }
 
+/// 错误仍是错误，但已交回的最终正文不能随着错误分支被丢弃。
+fn subagent_execution_error(error: &str, messages: &[crate::types::StarMessage]) -> SubAgentError {
+    let final_text = messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .and_then(|index| subagent_final_text(&messages[index + 1..]));
+    let mut message = format!("SubAgent execution error: {error}");
+    if let Some(text) = final_text {
+        message.push_str("\n\nPartial result (execution did not complete successfully):\n");
+        message.push_str(&text);
+    }
+    SubAgentError::new(SubAgentErrorKind::ExecutionFailed, message)
+}
+
 /// 把 fork 或 `/subtask` 的父会话装进刚创建的子代理。
 ///
 /// 单独抽出来是为了让“结构化上下文 + pending 本地输出”这条 fork 语义
@@ -701,10 +715,7 @@ impl StarAgentRunner {
         execution?;
 
         if let Some(error) = stream_error {
-            return Err(SubAgentError::new(
-                SubAgentErrorKind::ExecutionFailed,
-                format!("SubAgent execution error: {error}"),
-            ));
+            return Err(subagent_execution_error(&error, &session_messages));
         }
 
         // 流式模型的正文通常只走 direct TextDelta；Branch A 的 Message
@@ -1207,6 +1218,120 @@ mod tests {
             models,
             ["original-parent", "refreshed-parent", "explicit-child"]
         );
+    }
+
+    #[tokio::test]
+    async fn turn_budget_reserves_tool_free_summary_and_returns_partial_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let length = String::from_utf8_lossy(&bytes[..end])
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        if bytes.len() >= end + 4 + length {
+                            requests.push(
+                                serde_json::from_slice::<serde_json::Value>(
+                                    &bytes[end + 4..end + 4 + length],
+                                )
+                                .unwrap(),
+                            );
+                            break;
+                        }
+                    }
+                }
+                let delta = if index == 0 {
+                    serde_json::json!({"tool_calls":[{"index":0,"id":"budget-read","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"missing-budget-test.rs\"}"}}]})
+                } else {
+                    serde_json::json!({"content":"Collected findings in auth.rs; verification unfinished."})
+                };
+                let frame = serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta}]});
+                let body = format!("data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        struct StopServer(tokio::task::AbortHandle);
+        impl Drop for StopServer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _guard = StopServer(server.abort_handle());
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let mut config = Config::new(crate::core::config::ConfigParameters {
+                target_dir: directory.path().to_owned(),
+                core_tools: Some(vec!["Read".into()]),
+                mcp_enabled: Some(false),
+                enable_agents: Some(false),
+                ..Default::default()
+            });
+            config.initialize().await.unwrap();
+            let config = Arc::new(config);
+            let client = StarClient::new(
+                "local-key",
+                Some("local-model".into()),
+                Some(endpoint),
+                Some(true),
+                Some("local-test".into()),
+            );
+            let runner = StarAgentRunner::new(client, config.clone());
+            let error = runner
+                .run_with_control(
+                    SubAgentRequest::new("inspect existing evidence")
+                        .with_identity("agent-budget-summary")
+                        .with_max_rounds(2)
+                        .with_subagent_type(crate::core::agents::SubagentType::Explorer),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, SubAgentErrorKind::ExecutionFailed);
+            assert!(error.message.contains("Max turns reached"), "{error}");
+            assert!(error.message.contains("Partial result"), "{error}");
+            assert!(
+                error.message.contains("Collected findings in auth.rs"),
+                "{error}"
+            );
+            let session =
+                super::super::session::AgentSession::load(config.storage(), "agent-budget-summary")
+                    .await
+                    .unwrap();
+            assert_eq!(
+                session.messages.last().unwrap().content.as_deref(),
+                Some("Collected findings in auth.rs; verification unfinished.")
+            );
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0]["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()));
+            assert!(requests[1]
+                .get("tools")
+                .is_none_or(|tools| tools.as_array().is_none_or(Vec::is_empty)));
+            assert!(requests[1]
+                .to_string()
+                .contains("final turn within your existing turn budget"));
+        })
+        .await
+        .expect("turn-budget HTTP regression timed out");
     }
 
     #[tokio::test]
@@ -1894,6 +2019,44 @@ mod tests {
                 SubAgentErrorKind::RecursionLimitExceeded
             ));
         }
+    }
+
+    #[test]
+    fn execution_error_retains_only_current_final_text_and_stays_failed() {
+        use crate::types::StarMessage;
+        let mut history = vec![
+            StarMessage::user("parent question"),
+            StarMessage::assistant("parent answer must not leak"),
+            StarMessage::user("current investigation"),
+        ];
+        let error = subagent_execution_error("Max turns reached", &history);
+        assert_eq!(error.kind, SubAgentErrorKind::ExecutionFailed);
+        assert!(!error.message.contains("parent answer"));
+        let mut progress =
+            StarMessage::assistant_with_tool_calls(vec![crate::types::StarToolCall {
+                id: "read".into(),
+                call_type: "function".into(),
+                function: crate::types::StarToolCallFunction {
+                    name: "Read".into(),
+                    arguments: "{}".into(),
+                },
+            }]);
+        progress.content = Some("intermediate progress must not leak".into());
+        history.push(progress);
+        assert!(!subagent_execution_error("limit", &history)
+            .message
+            .contains("intermediate"));
+        history.push(StarMessage::assistant(
+            "auth.rs contains the handler; tests unfinished",
+        ));
+        let error = subagent_execution_error("Max turns reached", &history);
+        assert_eq!(error.kind, SubAgentErrorKind::ExecutionFailed);
+        assert!(error.message.contains("Partial result"));
+        assert!(error
+            .message
+            .contains("auth.rs contains the handler; tests unfinished"));
+        assert!(!error.message.contains("parent answer"));
+        assert!(!error.message.contains("intermediate"));
     }
 
     #[test]

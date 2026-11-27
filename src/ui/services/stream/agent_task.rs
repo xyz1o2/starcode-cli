@@ -2,6 +2,32 @@
 //!
 use super::*;
 
+/// 根据真实调用 ID 关联派生任务；保留原始工具记录供完整转录查看。
+pub(super) fn bind_agent_tool_call(state: &mut ChatState, call_id: &str, task_id: &str) {
+    if call_id.is_empty() || task_id.is_empty() {
+        return;
+    }
+    for (idx, entry) in state.chat_history.iter_mut().enumerate() {
+        if matches!(
+            entry.entry_type,
+            ChatEntryType::ToolCall | ChatEntryType::ToolResult
+        ) && entry
+            .tool_call
+            .as_ref()
+            .is_some_and(|call| call.id == call_id && call.function.name == "Agent")
+        {
+            entry.agent_task_id = Some(task_id.to_string());
+            state.rendered_cache.remove(&idx);
+            state.virtual_list.mark_dirty(idx);
+            state.streaming_height_floor.remove(&idx);
+            state.last_rendered_stream_key.remove(&idx);
+            // 相邻条目的前导空行依赖前一条可见记录，隐藏调用时一并失效。
+            state.rendered_cache.remove(&(idx + 1));
+            state.virtual_list.mark_dirty(idx + 1);
+        }
+    }
+}
+
 /// 处理 Agent 任务更新：创建或更新 chat_history 中的 AgentTask / AgentGroup 条目
 ///
 /// 条目归属只在该 task 的**第一条**更新时决定，之后一直复用
@@ -273,6 +299,17 @@ pub(super) fn attach_agent_task_entry(state: &mut ChatState, args: &AgentTaskUpd
             e.entry_type,
             ChatEntryType::AgentTask | ChatEntryType::AgentGroup
         ) && now.signed_duration_since(e.timestamp).num_milliseconds() < AGENT_GROUP_WINDOW_MS
+            && e.agent_type
+                .as_deref()
+                .map(|kind| kind == "BashTask")
+                .or_else(|| {
+                    e.agent_task_ids
+                        .as_ref()?
+                        .first()
+                        .and_then(|id| state.active_agent_tasks.get(id))
+                        .map(|info| info.agent_type == "BashTask")
+                })
+                == Some(args.agent_type == "BashTask")
     });
 
     let Some(idx) = recent else {

@@ -16,8 +16,11 @@ use std::path::PathBuf;
 #[derive(Debug, PartialEq, Eq)]
 enum GoalCommand {
     Help,
+    View,
+    Clear,
     List { include_done: bool },
     Create(String),
+    Add(String),
     Complete(String),
     Remove(String),
     Progress(String, u8),
@@ -27,14 +30,16 @@ impl GoalCommand {
     fn parse(args: &[String]) -> Result<Self, String> {
         use crate::core::i18n;
         let Some(first) = args.first() else {
-            return Ok(Self::List {
-                include_done: false,
-            });
+            return Ok(Self::View);
         };
         let sub = first.to_lowercase();
         let valid_id = || args.get(1).is_some_and(|id| !id.trim().is_empty());
         match sub.as_str() {
             "help" | "--help" | "-h" if args.len() == 1 => Ok(Self::Help),
+            "view" if args.len() == 1 => Ok(Self::View),
+            "clear" | "stop" | "off" | "reset" | "none" | "cancel" if args.len() == 1 => {
+                Ok(Self::Clear)
+            }
             "list" | "all" if args.len() == 1 => Ok(Self::List {
                 include_done: sub == "all",
             }),
@@ -55,7 +60,9 @@ impl GoalCommand {
                 Ok(Self::Progress(args[1].clone(), progress))
             }
             "help" | "--help" | "-h" | "list" | "all" | "done" | "complete" | "rm" | "delete"
-            | "progress" => Err(i18n::t1("cmd.goal.help")),
+            | "progress" | "view" | "clear" | "stop" | "off" | "reset" | "none" | "cancel" => {
+                Err(i18n::t1("cmd.goal.help"))
+            }
             _ => {
                 let title_args = if matches!(sub.as_str(), "add" | "--") {
                     &args[1..]
@@ -67,6 +74,10 @@ impl GoalCommand {
                 let title = title_args.join(" ").trim().to_string();
                 if title.is_empty() {
                     Err(i18n::t1("cmd.goal.help"))
+                } else if title.chars().count() > 4_000 {
+                    Err(i18n::t1("cmd.goal.condition_limit"))
+                } else if sub == "add" {
+                    Ok(Self::Add(title))
                 } else {
                     Ok(Self::Create(title))
                 }
@@ -76,9 +87,29 @@ impl GoalCommand {
 }
 
 /// `/goal` — 查看或修改项目目标，只有持久化成功才显示成功消息。
-pub async fn goal(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
-    let out = goal_output(&args, goal_manager).unwrap_or_else(|error| error);
-    push_msg(&mut ctx, out);
+pub async fn goal(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+    goal_with_manager(ctx, args, goal_manager).await
+}
+
+/// 管理器可注入，确保命令测试不读取或修改用户项目的真实目标。
+async fn goal_with_manager(
+    mut ctx: CommandContext<'_>,
+    args: Vec<String>,
+    load: impl FnOnce() -> Result<crate::core::goal_tracking::GoalManager, String>,
+) -> CommandResult {
+    let directive = match GoalCommand::parse(&args) {
+        Ok(GoalCommand::Create(condition)) => Some(condition),
+        _ => None,
+    };
+    match goal_output(&args, load) {
+        Ok(out) => {
+            push_msg(&mut ctx, out);
+            if let Some(condition) = directive {
+                crate::commands::parity::core::ask_agent(&mut ctx, condition).await?;
+            }
+        }
+        Err(error) => push_msg(&mut ctx, error),
+    }
     Ok(())
 }
 
@@ -96,10 +127,27 @@ fn goal_output(
     let mut mgr = load()?;
     match command {
         GoalCommand::Help => unreachable!(),
+        GoalCommand::View => Ok(match mgr.current_goal() {
+            Some(goal) => i18n::t1("cmd.goal.current_view")
+                .replace("{title}", &goal.title)
+                .replace("{id}", &short_id(&goal.id))
+                .replace("{progress}", &goal.progress.to_string()),
+            None => i18n::t1("cmd.goal.no_current"),
+        }),
+        GoalCommand::Clear => Ok(match mgr.clear_current_goal()? {
+            Some(title) => i18n::t1("cmd.goal.current_cleared").replace("{title}", &title),
+            None => i18n::t1("cmd.goal.no_current"),
+        }),
         GoalCommand::List { include_done } => Ok(render_goals(&mgr, include_done)),
         GoalCommand::Create(title) => {
-            let id = mgr.create_goal(&title, None, GoalPriority::Medium)?;
+            let id = mgr.set_current_goal(&title)?;
             Ok(i18n::t1("cmd.goal.created")
+                .replace("{title}", &title)
+                .replace("{id}", &short_id(&id)))
+        }
+        GoalCommand::Add(title) => {
+            let id = mgr.create_goal(&title, None, GoalPriority::Medium)?;
+            Ok(i18n::t1("cmd.goal.added")
                 .replace("{title}", &title)
                 .replace("{id}", &short_id(&id)))
         }
@@ -129,19 +177,14 @@ mod goal_tests {
 
     #[test]
     fn parser_handles_help_reserved_title_and_strict_arguments() {
-        assert_eq!(
-            GoalCommand::parse(&[]).unwrap(),
-            GoalCommand::List {
-                include_done: false
-            }
-        );
+        assert_eq!(GoalCommand::parse(&[]).unwrap(), GoalCommand::View);
         assert_eq!(
             GoalCommand::parse(&["--help".into()]).unwrap(),
             GoalCommand::Help
         );
         assert_eq!(
             GoalCommand::parse(&["add".into(), "progress".into()]).unwrap(),
-            GoalCommand::Create("progress".into())
+            GoalCommand::Add("progress".into())
         );
         assert_eq!(
             GoalCommand::parse(&["--".into(), "done".into(), "my".into(), "goal".into()]).unwrap(),
@@ -165,6 +208,120 @@ mod goal_tests {
             "invalid input must not load storage"
         ))
         .is_err());
+    }
+
+    #[test]
+    fn view_and_clear_are_reserved_and_never_create_goals() {
+        assert_eq!(
+            GoalCommand::parse(&["view".into()]).unwrap(),
+            GoalCommand::View
+        );
+        for alias in ["clear", "stop", "off", "reset", "none", "cancel"] {
+            assert_eq!(
+                GoalCommand::parse(&[alias.into()]).unwrap(),
+                GoalCommand::Clear
+            );
+            assert!(
+                goal_output(&[alias.into(), "extra".into()], || panic!("invalid input")).is_err()
+            );
+        }
+        for args in [vec!["view", "extra"], vec!["--unknown"], vec!["add"]] {
+            assert!(goal_output(
+                &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                || panic!("invalid input")
+            )
+            .is_err());
+        }
+        assert!(goal_output(&["x".repeat(4_001)], || panic!("oversized condition")).is_err());
+        assert!(GoalCommand::parse(&["好".repeat(4_000)]).is_ok());
+    }
+
+    #[test]
+    fn clear_without_current_preserves_legacy_goals_and_storage() {
+        use crate::core::goal_tracking::{GoalManager, GoalPriority, GoalStatus};
+        crate::core::i18n::reset_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.json");
+        let mut mgr = GoalManager::new(Some(path.to_str().unwrap()));
+        let id = mgr
+            .create_goal("legacy goal", None, GoalPriority::Medium)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for arg in ["view", "clear"] {
+            let out = goal_output(&[arg.into()], || {
+                let mut mgr = GoalManager::new(Some(path.to_str().unwrap()));
+                mgr.load()?;
+                Ok(mgr)
+            })
+            .unwrap();
+            assert!(out.contains("No goal set"), "{out}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        mgr.load().unwrap();
+        assert_eq!(mgr.get_all_goals().len(), 1);
+        assert_eq!(mgr.get_goal(&id).unwrap().status, GoalStatus::InProgress);
+    }
+
+    #[tokio::test]
+    async fn setting_current_starts_a_turn_only_after_successful_persistence() {
+        use crate::core::goal_tracking::GoalManager;
+        use crate::ui::state::ChatState;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.json");
+        let mut state = ChatState::test_fixture();
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel(4);
+        for args in [
+            vec!["Ship safely"],
+            vec!["view"],
+            vec!["clear"],
+            vec!["add", "legacy"],
+        ] {
+            goal_with_manager(
+                CommandContext {
+                    state: &mut state,
+                    agent_tx: &agent_tx,
+                },
+                args.iter().map(|s| (*s).to_owned()).collect(),
+                || {
+                    let mut mgr = GoalManager::new(Some(path.to_str().unwrap()));
+                    mgr.load()?;
+                    Ok(mgr)
+                },
+            )
+            .await
+            .unwrap();
+            if args == vec!["Ship safely"] {
+                assert!(path.exists());
+                assert!(
+                    matches!(agent_rx.try_recv(), Ok(AgentRequest::SendMessage { message, .. }) if message == "Ship safely")
+                );
+            } else {
+                assert!(agent_rx.try_recv().is_err());
+            }
+        }
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+        goal_with_manager(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            vec!["Must not dispatch".into()],
+            || {
+                Ok(GoalManager::new(Some(
+                    blocker.join("goals.json").to_str().unwrap(),
+                )))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(agent_rx.try_recv().is_err());
+        assert!(state
+            .chat_history
+            .last()
+            .unwrap()
+            .content
+            .contains("Failed to create directory"));
     }
 
     #[test]

@@ -132,6 +132,9 @@ impl ApprovedCommand {
 }
 
 pub trait ToolInvocation: Send + Sync {
+    /// 绑定真实工具调用身份，供派生任务的 UI 去重使用，不来自模型参数。
+    fn set_originating_tool_call(&mut self, _call: &crate::types::StarToolCall) {}
+
     /// 准备与审批不计入执行 watchdog；默认工具无需准备。
     fn preflight<'a>(
         &'a mut self,

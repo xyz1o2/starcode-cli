@@ -24,5 +24,10 @@ logs/
 .image/
 .claude/
 *.snap
-*.snap
+# 任务面板与代理摘要的可读性回归基线需要随代码交付。
+!tests/snapshots/ui/agent_group_mixed_header.snap
+!tests/snapshots/ui/task_panel_readable_mixed.snap
+!tests/snapshots/ui/task_panel_readable_narrow.snap
+!tests/snapshots/ui/task_panel_readable_goals_only.snap
+!tests/snapshots/ui/task_panel_readable_tasks_only.snap
 skills-lock.json

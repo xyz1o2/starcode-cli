@@ -426,6 +426,13 @@ pub enum LoopStrategy {
     BreakAndReport,
 }
 
+/// 循环预算的停止原因；正常轮次耗尽不能误报为连续失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopBudgetStop {
+    MaxTurns,
+    ConsecutiveFailures,
+}
+
 impl LoopState {
     pub fn new(max_turns: usize) -> Self {
         Self {
@@ -448,9 +455,25 @@ impl LoopState {
         self.budget.reset_turn();
     }
 
-    /// Check if we should continue
+    /// 明确区分失败预算与正常轮次预算，同时触达时优先保留失败原因。
+    pub(crate) fn budget_stop(&self) -> Option<LoopBudgetStop> {
+        if self.consecutive_failures >= self.max_consecutive_failures {
+            Some(LoopBudgetStop::ConsecutiveFailures)
+        } else if self.turn >= self.max_turns {
+            Some(LoopBudgetStop::MaxTurns)
+        } else {
+            None
+        }
+    }
+
+    /// 当前轮已经计入预算，最后一个可用轮次留给子代理交回已有成果。
+    pub(crate) fn is_final_turn(&self) -> bool {
+        self.max_turns > 0 && self.turn == self.max_turns
+    }
+
+    /// 检查是否还有可运行预算。
     pub fn should_continue(&self) -> bool {
-        self.turn < self.max_turns && self.consecutive_failures < self.max_consecutive_failures
+        self.budget_stop().is_none()
     }
 
     /// Record a success
@@ -1025,6 +1048,34 @@ fn analyze_test_failure(error_msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_stop_distinguishes_turn_limit_from_failures() {
+        for limit in [1, 24, 28] {
+            let mut state = LoopState::new(limit);
+            for _ in 0..limit {
+                assert!(state.should_continue());
+                state.next_turn();
+            }
+            assert!(state.is_final_turn());
+            assert!(!state.should_continue());
+            assert_eq!(state.budget_stop(), Some(LoopBudgetStop::MaxTurns));
+            assert_eq!(state.consecutive_failures, 0);
+            state.consecutive_failures = state.max_consecutive_failures;
+            assert_eq!(
+                state.budget_stop(),
+                Some(LoopBudgetStop::ConsecutiveFailures)
+            );
+        }
+        let mut state = LoopState::new(24);
+        state.consecutive_failures = state.max_consecutive_failures;
+        assert!(!state.is_final_turn());
+        assert_eq!(
+            state.budget_stop(),
+            Some(LoopBudgetStop::ConsecutiveFailures)
+        );
+        assert!(!LoopState::new(0).is_final_turn());
+    }
 
     /// `HTTP error: 404 Not Found` 曾被判成 NotFound，于是建议模型"用 glob/search 找到
     /// 正确的文件路径" —— 对 URL 抓取毫无意义，还正好把它推回搜索循环。

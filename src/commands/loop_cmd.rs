@@ -6,6 +6,12 @@ use clap::{FromArgMatches, Subcommand};
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub enum LoopCommand {
+    /// 官方简写入口；未指定间隔时明确提示本地固定节奏的兼容差异。
+    #[command(skip)]
+    ScheduledPrompt {
+        every_minutes: Option<u64>,
+        prompt: Vec<String>,
+    },
     /// 创建定时提示词任务。
     #[command(arg_required_else_help = true)]
     Add {
@@ -35,17 +41,21 @@ const DEFAULT_INTERVAL_MINUTES: u64 = 10;
 /// 管理入口保留严格解析；其余文本直接创建任务，避免把自然语言误当子命令。
 fn parse_command(args: Vec<String>) -> Result<Option<LoopCommand>, String> {
     let Some(first) = args.first() else {
-        return Ok(Some(LoopCommand::List));
+        return parse_prompt(Vec::new(), true).map(Some);
     };
     if first == "--" {
-        return parse_prompt(args.into_iter().skip(1).collect()).map(Some);
+        let prompt: Vec<_> = args.into_iter().skip(1).collect();
+        if prompt.join(" ").trim().is_empty() {
+            return Err(i18n::t1("cmd.loop.empty_prompt"));
+        }
+        return parse_prompt(prompt, false).map(Some);
     }
     if !matches!(
         first.as_str(),
         "add" | "list" | "pause" | "resume" | "remove" | "help"
     ) && !first.starts_with('-')
     {
-        return parse_prompt(args).map(Some);
+        return parse_prompt(args, true).map(Some);
     }
     let command = LoopCommand::augment_subcommands(clap::Command::new("loop"));
     match command.try_get_matches_from(std::iter::once("loop".to_string()).chain(args)) {
@@ -57,16 +67,100 @@ fn parse_command(args: Vec<String>) -> Result<Option<LoopCommand>, String> {
     }
 }
 
-/// 简写复用显式 add 的持久化与反馈路径，名称不依赖提示词内容。
-fn parse_prompt(prompt: Vec<String>) -> Result<LoopCommand, String> {
-    if prompt.join(" ").trim().is_empty() {
-        return Err(i18n::t1("cmd.loop.empty_prompt"));
+/// 先识别前置紧凑间隔，再识别末尾 every 表达式；`--` 保留字面提示词。
+fn parse_prompt(mut prompt: Vec<String>, parse_schedule: bool) -> Result<LoopCommand, String> {
+    let mut every_minutes = None;
+    if parse_schedule {
+        if prompt
+            .first()
+            .is_some_and(|first| is_compact_interval(first))
+        {
+            every_minutes = Some(parse_interval(&prompt[0], None)?);
+            prompt.remove(0);
+        } else if let Some(index) = prompt
+            .iter()
+            .rposition(|word| word.eq_ignore_ascii_case("every"))
+        {
+            let suffix = &prompt[index + 1..];
+            let is_interval = match suffix {
+                [value] => is_compact_interval(value),
+                [number, unit] => {
+                    is_interval_unit(unit)
+                        && number.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+')
+                }
+                _ => false,
+            };
+            if is_interval {
+                every_minutes = Some(parse_interval(
+                    &suffix[0],
+                    suffix.get(1).map(String::as_str),
+                )?);
+                prompt.truncate(index);
+            }
+        }
     }
-    Ok(LoopCommand::Add {
-        name: format!("loop-{}", uuid::Uuid::new_v4().simple()),
-        every_minutes: DEFAULT_INTERVAL_MINUTES,
+    if prompt.join(" ").trim().is_empty() {
+        prompt = vec![i18n::t1("cmd.loop.default_prompt")];
+    }
+    Ok(LoopCommand::ScheduledPrompt {
+        every_minutes,
         prompt,
     })
+}
+
+/// 只把完整时间单位识别为调度，普通年份或数量仍属于提示词。
+fn is_interval_unit(unit: &str) -> bool {
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "s" | "second"
+            | "seconds"
+            | "m"
+            | "minute"
+            | "minutes"
+            | "h"
+            | "hour"
+            | "hours"
+            | "d"
+            | "day"
+            | "days"
+    )
+}
+
+fn is_compact_interval(value: &str) -> bool {
+    let numeric_len = value
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+'))
+        .count();
+    numeric_len > 0 && is_interval_unit(&value[numeric_len..])
+}
+
+/// 秒向上取整到分钟，并在进入存储前检查正数与乘法溢出。
+fn parse_interval(value: &str, unit: Option<&str>) -> Result<u64, String> {
+    let invalid = || i18n::t1("cmd.loop.invalid_interval");
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, compact_unit) = value.split_at(digits);
+    if number.is_empty() || (unit.is_some() && !compact_unit.is_empty()) {
+        return Err(invalid());
+    }
+    let unit = unit.unwrap_or(compact_unit).to_ascii_lowercase();
+    let multiplier = match unit.as_str() {
+        "s" | "second" | "seconds" => 1,
+        "m" | "minute" | "minutes" => 60,
+        "h" | "hour" | "hours" => 3_600,
+        "d" | "day" | "days" => 86_400,
+        _ => return Err(invalid()),
+    };
+    let seconds = number
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .and_then(|n| n.checked_mul(multiplier))
+        .ok_or_else(invalid)?;
+    let minutes = seconds / 60 + u64::from(seconds % 60 != 0);
+    if minutes > i64::MAX as u64 / 60 {
+        return Err(invalid());
+    }
+    Ok(minutes)
 }
 
 pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
@@ -98,7 +192,22 @@ pub(crate) async fn execute_loop_command_in(
     cmd: LoopCommand,
     cwd: &std::path::Path,
 ) -> CommandResult {
+    let (cmd, used_fallback) = match cmd {
+        LoopCommand::ScheduledPrompt {
+            every_minutes,
+            prompt,
+        } => (
+            LoopCommand::Add {
+                name: format!("loop-{}", uuid::Uuid::new_v4().simple()),
+                every_minutes: every_minutes.unwrap_or(DEFAULT_INTERVAL_MINUTES),
+                prompt,
+            },
+            every_minutes.is_none(),
+        ),
+        command => (command, false),
+    };
     match cmd {
+        LoopCommand::ScheduledPrompt { .. } => unreachable!(),
         LoopCommand::Add {
             name,
             every_minutes,
@@ -110,11 +219,15 @@ pub(crate) async fn execute_loop_command_in(
                 .map_err(|e| i18n::t1("cmd.loop.add_failed").replace("{error}", &e))?;
 
             crate::runtime::background::allow_loop_task(ctx.state, cwd, &task.name);
-            let msg = i18n::t1("cmd.loop.created")
+            let mut msg = i18n::t1("cmd.loop.created")
                 .replace("{minutes}", &task.interval_minutes.to_string())
                 .replace("{next}", &format_ts(task.next_run_at))
                 .replace("{name}", &task.name)
                 .replace("{prompt}", &task.prompt);
+            if used_fallback {
+                msg.push_str("\n\n");
+                msg.push_str(&i18n::t1("cmd.loop.fixed_fallback"));
+            }
 
             ctx.state
                 .chat_history
@@ -347,8 +460,14 @@ mod tests {
     }
 
     #[test]
-    fn parser_defaults_to_list_and_accepts_help_without_a_task() {
-        assert_eq!(parse(&[]).unwrap(), Some(LoopCommand::List));
+    fn parser_defaults_to_maintenance_and_accepts_help_without_a_task() {
+        assert_eq!(
+            parse(&[]).unwrap(),
+            Some(LoopCommand::ScheduledPrompt {
+                every_minutes: None,
+                prompt: vec![i18n::t1("cmd.loop.default_prompt")],
+            })
+        );
         assert_eq!(parse(&["--help"]).unwrap(), None);
         assert_eq!(parse(&["add", "--help"]).unwrap(), None);
         assert_eq!(
@@ -397,6 +516,7 @@ mod tests {
         assert!(tasks[0].name.starts_with("loop-"));
         assert!(out.contains(&tasks[0].name), "{out}");
         assert!(out.contains("every 10 minutes"), "{out}");
+        assert!(out.contains("FIXED 10-minute local fallback"), "{out}");
         assert!(tasks[0].next_run_at >= tasks[0].created_at + 600);
 
         run_in(dir.path(), parse(&["分析项目"]).unwrap().unwrap())
@@ -418,17 +538,116 @@ mod tests {
             (vec!["--", "--help"], "--help"),
         ] {
             let command = parse(&args).unwrap().unwrap();
-            let LoopCommand::Add {
+            let LoopCommand::ScheduledPrompt {
                 every_minutes,
                 prompt,
-                ..
             } = command
             else {
                 panic!("expected a task for {args:?}");
             };
-            assert_eq!(every_minutes, DEFAULT_INTERVAL_MINUTES);
+            assert_eq!(every_minutes, None);
             assert_eq!(prompt.join(" "), expected);
         }
+    }
+
+    #[test]
+    fn shorthand_accepts_documented_intervals_and_default_maintenance() {
+        for (args, minutes, expected) in [
+            (vec!["5m", "check", "build"], 5, "check build"),
+            (vec!["30s", "check"], 1, "check"),
+            (vec!["61s", "check"], 2, "check"),
+            (vec!["2h", "check"], 120, "check"),
+            (vec!["1d", "check"], 1440, "check"),
+            (vec!["check", "every", "2", "hours"], 120, "check"),
+            (vec!["check", "every", "7m"], 7, "check"),
+            (vec!["check", "every", "90m"], 90, "check"),
+        ] {
+            assert_eq!(
+                parse(&args).unwrap(),
+                Some(LoopCommand::ScheduledPrompt {
+                    every_minutes: Some(minutes),
+                    prompt: expected.split_whitespace().map(str::to_owned).collect(),
+                }),
+                "{args:?}"
+            );
+        }
+        for args in [vec!["5m"], vec!["every", "5m"]] {
+            assert_eq!(
+                parse(&args).unwrap(),
+                Some(LoopCommand::ScheduledPrompt {
+                    every_minutes: Some(5),
+                    prompt: vec![i18n::t1("cmd.loop.default_prompt")],
+                })
+            );
+        }
+        assert_eq!(
+            parse(&["--", "5m", "check", "every", "2h"]).unwrap(),
+            Some(LoopCommand::ScheduledPrompt {
+                every_minutes: None,
+                prompt: vec!["5m".into(), "check".into(), "every".into(), "2h".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_intervals_are_rejected_instead_of_creating_prompts() {
+        for args in [
+            vec!["0m", "check"],
+            vec!["-1m", "check"],
+            vec!["1.5h", "check"],
+            vec!["18446744073709551615d", "check"],
+            vec!["check", "every", "0", "minutes"],
+            vec!["check", "every", "-1m"],
+            vec!["check", "every", "18446744073709551615", "hours"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn natural_language_numbers_and_prefix_precedence_preserve_prompt() {
+        for args in [
+            vec!["2026", "audit"],
+            vec!["review", "every", "3", "PRs"],
+            vec!["2w", "check"],
+            vec!["5", "check"],
+            vec!["check", "every"],
+        ] {
+            assert_eq!(
+                parse(&args).unwrap(),
+                Some(LoopCommand::ScheduledPrompt {
+                    every_minutes: None,
+                    prompt: args.iter().map(|s| (*s).to_owned()).collect(),
+                })
+            );
+        }
+        assert_eq!(
+            parse(&["5m", "check", "every", "2", "hours"]).unwrap(),
+            Some(LoopCommand::ScheduledPrompt {
+                every_minutes: Some(5),
+                prompt: vec!["check".into(), "every".into(), "2".into(), "hours".into()],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_interval_is_persisted_without_self_paced_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_in(
+            dir.path(),
+            parse(&["check", "every", "2", "hours"]).unwrap().unwrap(),
+        )
+        .await
+        .unwrap();
+        let tasks = crate::core::loops::list_tasks(dir.path()).await.unwrap();
+        assert_eq!(tasks[0].interval_minutes, 120);
+        assert_eq!(tasks[0].prompt, "check");
+        assert!(!out.contains("Compatibility notice"), "{out}");
+        let out = run_in(dir.path(), parse(&[]).unwrap().unwrap())
+            .await
+            .unwrap();
+        assert!(out.contains("Compatibility notice"), "{out}");
+        assert!(out.contains("dynamic self-paced"), "{out}");
     }
 
     #[test]

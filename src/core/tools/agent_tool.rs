@@ -190,6 +190,7 @@ impl BaseDeclarativeTool for AgentTool {
             async_runner: self.async_runner.clone(),
             parent_context: Arc::new(Vec::new()),
             parent_thinking_effort: None,
+            originating_tool_call: None,
         }))
     }
 }
@@ -200,6 +201,7 @@ pub struct AgentToolInvocation {
     async_runner: Option<Arc<AsyncSubagentRunner>>,
     parent_context: Arc<Vec<crate::types::StarMessage>>,
     parent_thinking_effort: Option<crate::types::ThinkingEffort>,
+    originating_tool_call: Option<crate::types::StarToolCall>,
 }
 
 impl AgentToolInvocation {
@@ -217,6 +219,10 @@ impl AgentToolInvocation {
 }
 
 impl ToolInvocation for AgentToolInvocation {
+    fn set_originating_tool_call(&mut self, call: &crate::types::StarToolCall) {
+        self.originating_tool_call = Some(call.clone());
+    }
+
     fn set_agent_parent_client(&mut self, client: &crate::llm::client::StarClient) {
         self.runner = Arc::new(self.runner.with_parent_client(client));
         self.async_runner = self
@@ -283,12 +289,14 @@ impl ToolInvocation for AgentToolInvocation {
                     let name = input.name.clone();
 
                     // 建条目：让 UI 立即出现 "Initializing…" 的 AgentTask
-                    emit_to_ui(StreamingChunk::agent_task_update(
+                    let mut started = StreamingChunk::agent_task_update(
                         AgentTaskUpdatePayload::new(&agent_id, &type_label)
                             .with_description(&description)
                             .with_status(AgentTaskStatus::Running)
                             .with_name(name.clone()),
-                    ));
+                    );
+                    started.tool_call = self.originating_tool_call.clone();
+                    emit_to_ui(started);
 
                     // 进度回调：每条子消息都刷新统计 + 最近工具摘要
                     let sink: SubAgentProgressSink = {
@@ -566,6 +574,7 @@ mod tests {
             async_runner: None,
             parent_context: Arc::new(Vec::new()),
             parent_thinking_effort: None,
+            originating_tool_call: None,
         };
         invocation.set_agent_parent_thinking_effort(crate::types::ThinkingEffort::High);
         invocation.inherit_parent_effort(&mut input);
@@ -612,6 +621,7 @@ mod tests {
             async_runner: None,
             parent_context: Arc::new(Vec::new()),
             parent_thinking_effort: None,
+            originating_tool_call: None,
         };
         let mut assistant = crate::types::StarMessage::assistant("x".repeat(1200));
         assistant.tool_calls = Some(vec![crate::types::StarToolCall {

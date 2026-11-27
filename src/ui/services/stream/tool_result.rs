@@ -150,6 +150,15 @@ pub(super) fn handle_tool_result_message(
         }
     }
 
+    // 同步完成/失败也带真实 agent_id，不能只对后台启动结果去重。
+    let linked_agent_id = (tool_call.function.name == "Agent")
+        .then(|| tool_result.data.as_ref()?.get("agent_id")?.as_str())
+        .flatten()
+        .filter(|id| !id.is_empty());
+    if let Some(task_id) = linked_agent_id {
+        agent_task::bind_agent_tool_call(state, &tool_call.id, task_id);
+    }
+
     let search_end_idx = state.chat_history.len();
     let mut found: Option<usize> = None;
     for i in (start_idx..search_end_idx).rev() {
@@ -251,6 +260,9 @@ pub(super) fn handle_tool_result_message(
             .with_soft_error_on_failure(&tool_result);
         entry.tool_elapsed_ms = elapsed_ms;
         state.chat_history.push(entry);
+    }
+    if let Some(task_id) = linked_agent_id {
+        agent_task::bind_agent_tool_call(state, &tool_call.id, task_id);
     }
     // 状态更新：Done 或 Error
     let tool_pretty = format_tool_name_for_status(&tool_call.function.name);

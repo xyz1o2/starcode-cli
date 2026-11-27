@@ -303,6 +303,8 @@ pub enum StreamMessage {
     /// Agent 任务生命周期更新（启动/进度/完成）
     AgentTaskUpdate {
         message_id: u64,
+        /// 派生任务的真实工具调用身份；旧生产者可以不提供。
+        originating_tool_call_id: Option<String>,
         task_id: String,
         agent_type: String,
         description: String,

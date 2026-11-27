@@ -3000,6 +3000,7 @@ mod tests {
             &mut state,
             crate::runtime::messages::StreamMessage::AgentTaskUpdate {
                 message_id: 1,
+                originating_tool_call_id: None,
                 task_id: "bg-task".into(),
                 agent_type: "Explore".into(),
                 description: "inspect".into(),

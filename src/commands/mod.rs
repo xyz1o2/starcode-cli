@@ -198,6 +198,7 @@ pub async fn handle_command(
         // /init 的帮助、预览、离线参数及补充要求由 topic module 统一校验。
         "init" => init::run(ctx, args).await,
         "plan" => plan::run(ctx, args).await,
+        // 保留原始参数：无参是维护提示词，不能在路由层注入 list。
         "loop" => loop_cmd::run(ctx, args).await,
         "goal-loop" => goal_loop_wrapper(ctx, args).await,
         "agents" => {
@@ -358,6 +359,7 @@ pub async fn handle_command(
         "advisor" => parity::advisor(ctx, args).await,
         "autonomy" => parity::autonomy(ctx, args).await,
         "coordinator" => parity::coordinator(ctx, args).await,
+        // current/view/clear 与持久列表扩展由 goal topic 严格区分。
         "goal" => parity::goal(ctx, args).await,
         "insights" => parity::insights(ctx, args).await,
         "heapdump" => parity::heapdump(ctx, args).await,

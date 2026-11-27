@@ -67,13 +67,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     // Task panel above input (like openclaude's TaskListV2 above PromptInput)
     let task_panel_visible = state.task_panel.is_visible;
     let task_panel_h = if task_panel_visible {
-        let task_count = state.task_panel.flatten_tasks().len();
-        // goal 进度条也在面板里：高度把 goal 段一起数进去，cap 随 goal 行数上浮
-        // ——否则任务多时 8 行 cap 先到，goal 段会被挤出可视面积。
-        let goal_count = state.task_panel.active_goals.len();
-        (task_count as u16 + goal_count as u16 + 3)
-            .min(8 + goal_count as u16)
-            .max(3)
+        state.task_panel.preferred_height()
     } else {
         0u16
     };
@@ -85,6 +79,19 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
 
     // 对话内搜索横条（Ctrl+F）：贴在聊天区正上方，恒 1 行。
     let search_bar_h = crate::ui::components::chat_search::search_bar_height(state);
+
+    // 面板与输入区共用真实视口预算；短终端至少给聊天留三行。
+    // 不分配不足三行的残框，避免布局预留了高度却没有任何可绘制内容。
+    let task_panel_limit = viewport.height.saturating_sub(
+        search_bar_h
+            .saturating_add(token_warning_h)
+            .saturating_add(spinner_h)
+            .saturating_add(queued_panel_h)
+            .saturating_add(footer_h)
+            .saturating_add(3),
+    );
+    let task_panel_h = task_panel_h.min(task_panel_limit);
+    let task_panel_h = if task_panel_h >= 3 { task_panel_h } else { 0 };
 
     // Todo 面板与后台代理选择器并存时，Todo 优先；短终端先裁代理行，避免挤掉输入区。
     let fixed_h = search_bar_h

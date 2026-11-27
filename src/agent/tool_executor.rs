@@ -1600,6 +1600,7 @@ impl ToolExecutor {
             let requires_invocation_confirmation = tool.requires_invocation_confirmation();
             match tool.create_invocation(args.clone()) {
                 Ok(mut invocation) => {
+                    invocation.set_originating_tool_call(tool_call);
                     invocation.set_agent_parent_identity(self.config.agent_identity.clone());
                     if matches!(name, "Agent" | "Skill" | "WorkflowTool") {
                         self.attach_agent_parent_context(invocation.as_mut());

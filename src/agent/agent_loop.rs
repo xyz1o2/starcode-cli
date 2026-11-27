@@ -1,6 +1,6 @@
 use crate::agent::agent_core::Agent;
 use crate::agent::agent_llm::LlmResult;
-use crate::agent::loop_engineering::{LoopState, RecoveryManager};
+use crate::agent::loop_engineering::{LoopBudgetStop, LoopState, RecoveryManager};
 use crate::agent::messaging::AgentEvent;
 use crate::agent::nudges;
 use crate::agent::tool_routing::{
@@ -522,26 +522,64 @@ impl Agent {
         }
 
         // Max turns reached or loop stopped
-        let stop_reason = if !loop_state.should_continue() {
-            StopReason::LoopStateStopped
-        } else {
-            StopReason::MaxTurns
+        let stop_reason = match loop_state.budget_stop() {
+            Some(LoopBudgetStop::ConsecutiveFailures) => StopReason::ConsecutiveFailures,
+            _ => StopReason::MaxTurns,
         };
         crate::utils::logging::append_debug_log_line(&format!(
             "[AGENT] Loop exited: {} (turn={}, consecutive_failures={})",
             stop_reason, current_turn, loop_state.consecutive_failures,
         ));
-        if !loop_state.should_continue() {
-            Err((
-                messages.clone(),
-                AgentEvent::Error(format!("Loop stopped: {}", loop_state.format_status())),
-            ))
-        } else {
-            Err((
-                messages.clone(),
-                AgentEvent::Error("Max turns reached".to_string()),
-            ))
-        }
+        Err((
+            messages.clone(),
+            AgentEvent::Error(format!("{stop_reason}: {}", loop_state.format_status())),
+        ))
+    }
+
+    /// 保存可靠的末轮正文，但始终保留限额错误；意外工具调用绝不执行或伪造结果。
+    fn finish_budget_summary(
+        &mut self,
+        messages: &mut Vec<StarMessage>,
+        result: LlmResult,
+    ) -> TurnResult {
+        let detail = match result {
+            LlmResult::Success {
+                content,
+                tool_calls,
+                usage,
+                content_streamed,
+                reasoning_streamed,
+                was_truncated,
+                ..
+            } => {
+                self.last_content_streamed = content_streamed;
+                self.last_reasoning_streamed = reasoning_streamed;
+                self.emit_event(AgentEvent::StatsUpdate { token_usage: usage });
+                if !tool_calls.is_empty() {
+                    "final summary requested unavailable tools"
+                } else if content.trim().is_empty() {
+                    "final summary returned no text"
+                } else {
+                    messages.push(StarMessage::new("assistant", Some(content.clone())));
+                    if !content_streamed {
+                        self.emit_event(AgentEvent::Message(content));
+                    }
+                    if was_truncated {
+                        "partial final summary retained (output truncated)"
+                    } else {
+                        "partial final summary retained"
+                    }
+                }
+            }
+            LlmResult::Error(AgentEvent::Done) => return TurnResult::Error(AgentEvent::Done),
+            LlmResult::Error(event) => {
+                return TurnResult::Error(AgentEvent::Error(format!(
+                    "Max turns reached; final summary failed: {event:?}"
+                )));
+            }
+            LlmResult::Retry => "final summary could not complete within the turn budget",
+        };
+        TurnResult::Error(AgentEvent::Error(format!("Max turns reached; {detail}")))
     }
 
     // 处理预取逻辑
@@ -1010,8 +1048,20 @@ impl Agent {
             return TurnResult::Error(AgentEvent::Error(reason));
         }
 
-        let turn_tool_selection =
-            select_tools_for_turn_for_client(&self.client, all_tools, user_input, current_turn);
+        // 只在子代理的既有预算内预留末轮；主会话的完成语义保持不变。
+        // 单轮调用没有可留给后续总结的轮次，保留原有执行与限额语义。
+        let final_summary_turn =
+            self.config.subagent_type.is_some() && current_turn > 1 && loop_state.is_final_turn();
+        let turn_tool_selection = if final_summary_turn {
+            ToolSelection {
+                tools: Vec::new(),
+                selected_names: HashSet::new(),
+                rationale: "Reserved final summary turn".to_string(),
+                total_tools: all_tools.len(),
+            }
+        } else {
+            select_tools_for_turn_for_client(&self.client, all_tools, user_input, current_turn)
+        };
 
         if !turn_tool_selection.tools.is_empty()
             && crate::core::config::models::is_deepseek_reasoner_model(
@@ -1023,16 +1073,18 @@ impl Agent {
         }
 
         let turn_active_tools = turn_tool_selection.selected_names.clone();
-        self.settle_pending_verification(
-            user_input,
-            messages,
-            &turn_active_tools,
-            current_turn,
-            verification_required,
-            skip_verification,
-            loop_state,
-        )
-        .await;
+        if !final_summary_turn {
+            self.settle_pending_verification(
+                user_input,
+                messages,
+                &turn_active_tools,
+                current_turn,
+                verification_required,
+                skip_verification,
+                loop_state,
+            )
+            .await;
+        }
         if self
             .abort_token
             .as_ref()
@@ -1058,6 +1110,11 @@ impl Agent {
         // The repair and normalize steps are applied to ensure consistency,
         // but we keep the original messages untouched for cache prefix stability.
         let mut request_messages = messages.clone();
+        if final_summary_turn {
+            request_messages.push(StarMessage::system(
+                "This is the final turn within your existing turn budget. No tools or further turns are available. Return a concise handoff using only evidence already collected: findings, relevant file paths, uncertainties, and unfinished work. Do not request tools or claim unfinished work is complete. The run will remain marked as turn-limit exceeded.".to_string(),
+            ));
+        }
         // build_tool_selection_system_message 目前返回空串；空 system 消息会白占一条
         // 消息槽并干扰前缀缓存，因此只在非空时追加。
         let tool_selection_note =
@@ -1119,6 +1176,11 @@ impl Agent {
                 LlmResult::Retry => "Retry".to_string(),
             }
         ));
+
+        // 总结轮不能进入自动工具、nudge 或 token 续写路径，也不能伪装正常完成。
+        if final_summary_turn {
+            return self.finish_budget_summary(messages, llm_result);
+        }
 
         match llm_result {
             LlmResult::Success {
@@ -1300,6 +1362,86 @@ impl std::fmt::Display for StopReason {
 mod tests {
     use super::*;
     use crate::types::{StarToolCall, StarToolCallFunction};
+
+    async fn budget_summary_test_agent() -> (Agent, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = crate::core::config::Config::new(crate::core::config::ConfigParameters {
+            target_dir: directory.path().to_owned(),
+            core_tools: Some(Vec::new()),
+            mcp_enabled: Some(false),
+            enable_agents: Some(false),
+            ..Default::default()
+        });
+        config.initialize().await.unwrap();
+        let client = crate::llm::client::StarClient::new("", None, None, None, None);
+        (Agent::new(client, Arc::new(config)), directory)
+    }
+
+    #[tokio::test]
+    async fn budget_summary_retains_text_without_success_or_continuation() {
+        let (mut agent, _directory) = budget_summary_test_agent().await;
+        for truncated in [false, true] {
+            let mut messages = vec![StarMessage::user("inspect")];
+            let result = agent.finish_budget_summary(
+                &mut messages,
+                LlmResult::Success {
+                    content: "Findings in auth.rs; further checks unfinished".into(),
+                    reasoning: "private reasoning".into(),
+                    tool_calls: vec![],
+                    usage: None,
+                    content_streamed: true,
+                    reasoning_streamed: true,
+                    was_truncated: truncated,
+                },
+            );
+            assert!(
+                matches!(result, TurnResult::Error(AgentEvent::Error(ref error)) if error.contains("Max turns reached"))
+            );
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[1].role, "assistant");
+            assert_eq!(
+                messages[1].content.as_deref(),
+                Some("Findings in auth.rs; further checks unfinished")
+            );
+            assert!(messages[1].tool_calls.as_ref().is_none_or(Vec::is_empty));
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_summary_rejects_tool_calls_empty_text_and_retry() {
+        let (mut agent, _directory) = budget_summary_test_agent().await;
+        let call = assistant_call("must-not-execute", "Write")
+            .tool_calls
+            .unwrap();
+        for (content, tool_calls) in [("", vec![]), ("progress only", call)] {
+            let mut messages = vec![StarMessage::user("inspect")];
+            let result = agent.finish_budget_summary(
+                &mut messages,
+                LlmResult::Success {
+                    content: content.into(),
+                    reasoning: String::new(),
+                    tool_calls,
+                    usage: None,
+                    content_streamed: false,
+                    reasoning_streamed: false,
+                    was_truncated: false,
+                },
+            );
+            assert!(matches!(result, TurnResult::Error(_)));
+            assert_eq!(messages.len(), 1);
+        }
+        for result in [
+            LlmResult::Retry,
+            LlmResult::Error(AgentEvent::Error("provider failed".into())),
+        ] {
+            let mut messages = vec![StarMessage::user("inspect")];
+            assert!(matches!(
+                agent.finish_budget_summary(&mut messages, result),
+                TurnResult::Error(_)
+            ));
+            assert_eq!(messages.len(), 1);
+        }
+    }
 
     /// 唤醒重试四象限（cab 对标 CC：stuck teammate 被 SendMessage 即唤醒重试）。
     #[tokio::test]

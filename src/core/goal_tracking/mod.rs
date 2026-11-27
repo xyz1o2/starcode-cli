@@ -83,6 +83,9 @@ pub struct Milestone {
     pub completed_at: Option<i64>,
 }
 
+/// 仅标识由 `/goal <condition>` 显式设置的当前目标；旧持久目标不自动认领。
+const CURRENT_GOAL_TAG: &str = "starcode:current-goal";
+
 /// 目标管理器
 pub struct GoalManager {
     /// 目标存储
@@ -160,6 +163,58 @@ impl GoalManager {
             let id = goal.id.clone();
             goals.insert(id.clone(), goal);
             Ok(id)
+        })
+    }
+
+    /// 当前目标只读取显式标记；不把旧项目目标推断成当前目标。
+    pub fn current_goal(&self) -> Option<&Goal> {
+        self.goals.values().find(|goal| {
+            goal.status == GoalStatus::InProgress
+                && goal.tags.iter().any(|tag| tag == CURRENT_GOAL_TAG)
+        })
+    }
+
+    /// 设置当前目标与替换旧当前目标在同一事务内提交；其他持久目标保持不变。
+    pub fn set_current_goal(&mut self, condition: &str) -> Result<String, String> {
+        let condition = condition.trim();
+        if condition.is_empty() || condition.chars().count() > 4_000 {
+            return Err(crate::core::i18n::t1("cmd.goal.condition_limit"));
+        }
+        let mut goal = Self::new_goal(condition, None, GoalPriority::Medium);
+        goal.tags.push(CURRENT_GOAL_TAG.to_string());
+        self.commit(|goals| {
+            for previous in goals.values_mut() {
+                if previous.tags.iter().any(|tag| tag == CURRENT_GOAL_TAG) {
+                    previous.tags.retain(|tag| tag != CURRENT_GOAL_TAG);
+                    if previous.status == GoalStatus::InProgress {
+                        previous.status = GoalStatus::Cancelled;
+                        previous.updated_at = goal.created_at;
+                    }
+                }
+            }
+            let id = goal.id.clone();
+            goals.insert(id.clone(), goal);
+            Ok(id)
+        })
+    }
+
+    /// 清除当前目标仅取消显式标记的活跃目标，不删除旧目标或历史记录。
+    pub fn clear_current_goal(&mut self) -> Result<Option<String>, String> {
+        let Some(current) = self.current_goal() else {
+            return Ok(None);
+        };
+        let title = current.title.clone();
+        self.commit(|goals| {
+            for goal in goals.values_mut() {
+                if goal.status == GoalStatus::InProgress
+                    && goal.tags.iter().any(|tag| tag == CURRENT_GOAL_TAG)
+                {
+                    goal.status = GoalStatus::Cancelled;
+                    goal.tags.retain(|tag| tag != CURRENT_GOAL_TAG);
+                    goal.updated_at = chrono::Utc::now().timestamp();
+                }
+            }
+            Ok(Some(title))
         })
     }
 
@@ -321,6 +376,76 @@ mod tests {
 
     fn manager(dir: &std::path::Path) -> GoalManager {
         GoalManager::new(Some(dir.join("goals.json").to_str().unwrap()))
+    }
+
+    #[test]
+    fn replacing_and_clearing_current_preserves_unmarked_goals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = manager(dir.path());
+        let legacy = mgr.create_goal("Legacy", None, GoalPriority::High).unwrap();
+        assert!(mgr.current_goal().is_none());
+        assert_eq!(mgr.clear_current_goal().unwrap(), None);
+        let first = mgr.set_current_goal("First").unwrap();
+        let second = mgr.set_current_goal("Second").unwrap();
+        assert_eq!(
+            mgr.get_goal(&legacy).unwrap().status,
+            GoalStatus::InProgress
+        );
+        assert_eq!(mgr.get_goal(&first).unwrap().status, GoalStatus::Cancelled);
+        assert_eq!(mgr.current_goal().unwrap().id, second);
+        let mut reloaded = manager(dir.path());
+        reloaded.load().unwrap();
+        assert_eq!(reloaded.current_goal().unwrap().id, second);
+        assert_eq!(
+            reloaded.clear_current_goal().unwrap().as_deref(),
+            Some("Second")
+        );
+        assert!(reloaded.current_goal().is_none());
+        assert_eq!(
+            reloaded.get_goal(&legacy).unwrap().status,
+            GoalStatus::InProgress
+        );
+        assert_eq!(reloaded.get_all_goals().len(), 3);
+        assert_eq!(reloaded.clear_current_goal().unwrap(), None);
+    }
+
+    #[test]
+    fn reopening_history_does_not_restore_replaced_or_cleared_current_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = manager(dir.path());
+        let first = mgr.set_current_goal("First").unwrap();
+        mgr.update_progress(&first, 100).unwrap();
+        let second = mgr.set_current_goal("Second").unwrap();
+        mgr.update_progress(&first, 50).unwrap();
+        assert_eq!(mgr.current_goal().unwrap().id, second);
+        mgr.clear_current_goal().unwrap();
+        mgr.update_status(&second, GoalStatus::InProgress).unwrap();
+        assert!(mgr.current_goal().is_none());
+        let mut reloaded = manager(dir.path());
+        reloaded.load().unwrap();
+        assert!(reloaded.current_goal().is_none());
+        assert_eq!(reloaded.get_active_goals().len(), 2);
+    }
+
+    #[test]
+    fn failed_current_goal_transactions_preserve_memory_and_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = manager(dir.path());
+        mgr.set_current_goal("First").unwrap();
+        let before = serde_json::to_value(&mgr.goals).unwrap();
+        let stored = std::fs::read(dir.path().join("goals.json")).unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+        mgr.persistence = GoalPersistence::new(Some(blocker.join("goals.json").to_str().unwrap()));
+        assert!(mgr.set_current_goal("Second").is_err());
+        assert_eq!(serde_json::to_value(&mgr.goals).unwrap(), before);
+        assert!(mgr.clear_current_goal().is_err());
+        assert_eq!(serde_json::to_value(&mgr.goals).unwrap(), before);
+        assert_eq!(
+            std::fs::read(dir.path().join("goals.json")).unwrap(),
+            stored
+        );
+        assert!(mgr.set_current_goal(&"x".repeat(4_001)).is_err());
     }
 
     #[test]

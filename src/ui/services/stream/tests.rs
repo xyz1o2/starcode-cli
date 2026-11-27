@@ -1241,6 +1241,135 @@ fn stale_acknowledgement_cannot_commit_a_fast_transition() {
 }
 
 #[test]
+fn sync_agent_results_use_real_identity_and_keep_original_transcript() {
+    for success in [true, false] {
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        let call = agent_tool_call();
+        state
+            .chat_history
+            .push(ChatEntry::tool_call("Agent", call.clone()).with_streaming(true));
+        let mut other = call.clone();
+        other.id = "another-call-with-same-description".into();
+        state
+            .chat_history
+            .push(ChatEntry::tool_call("Agent", other));
+        state.streaming_height_floor.insert(0, 12);
+        handle_agent_task_update(
+            &mut state,
+            AgentTaskUpdateArgs {
+                task_id: "worker-1".into(),
+                agent_type: "Explore".into(),
+                description: "scan".into(),
+                status: if success {
+                    crate::types::AgentTaskStatus::Completed
+                } else {
+                    crate::types::AgentTaskStatus::Failed
+                },
+                tool_use_count: 2,
+                tokens: 400,
+                is_async: false,
+                is_resolved: true,
+                is_error: !success,
+                last_tool_info: Some("short reason".into()),
+                name: None,
+                task_description: None,
+                new_sub_entries: Vec::new(),
+            },
+        );
+        agent_task::bind_agent_tool_call(&mut state, &call.id, "worker-1");
+        assert!(crate::ui::components::chat_history::render_entry_lines(&state, 0, 80).is_empty());
+        assert!(!state.streaming_height_floor.contains_key(&0));
+        assert_eq!(state.chat_history[1].agent_task_id, None);
+        handle_tool_result_message(
+            &mut state,
+            1,
+            call.clone(),
+            ToolResult {
+                success,
+                output: Some("FULL_ORIGINAL_RESULT".into()),
+                error: (!success).then(|| "FULL_ORIGINAL_ERROR".into()),
+                data: Some(
+                    serde_json::json!({"agent_id":"worker-1", "status": if success {"sync_completed"} else {"failed"}}),
+                ),
+                llm_content: None,
+            },
+        );
+        for (idx, entry) in state.chat_history.iter().enumerate() {
+            if matches!(
+                entry.entry_type,
+                ChatEntryType::ToolCall | ChatEntryType::ToolResult
+            ) && entry.tool_call.as_ref().is_some_and(|c| c.id == call.id)
+            {
+                assert_eq!(entry.agent_task_id.as_deref(), Some("worker-1"));
+                assert!(
+                    crate::ui::components::chat_history::render_entry_lines(&state, idx, 80)
+                        .is_empty()
+                );
+            }
+        }
+        let _ = crate::ui::components::chat_history::render_chat_lines(&mut state, 80);
+        assert_eq!(state.last_item_heights[0], 0);
+        state.is_transcript_mode = true;
+        state.clear_cache();
+        let text: String = crate::ui::components::chat_history::render_chat_lines(&mut state, 80)
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("FULL_ORIGINAL"), "{text}");
+    }
+}
+
+#[test]
+fn agent_without_task_record_remains_visible_and_shell_groups_stay_separate() {
+    let mut state = ChatState::test_fixture();
+    state.chat_history.clear();
+    state
+        .chat_history
+        .push(ChatEntry::tool_call("Agent", agent_tool_call()));
+    agent_task::bind_agent_tool_call(&mut state, "agent-call", "missing-task");
+    assert!(!crate::ui::components::chat_history::render_entry_lines(&state, 0, 80).is_empty());
+    for (id, kind) in [
+        ("agent-a", "Explore"),
+        ("bash-a", "BashTask"),
+        ("agent-b", "Explore"),
+        ("bash-b", "BashTask"),
+    ] {
+        handle_agent_task_update(
+            &mut state,
+            AgentTaskUpdateArgs {
+                task_id: id.into(),
+                agent_type: kind.into(),
+                description: "same title".into(),
+                status: crate::types::AgentTaskStatus::Running,
+                tool_use_count: 0,
+                tokens: 0,
+                is_async: true,
+                is_resolved: false,
+                is_error: false,
+                last_tool_info: None,
+                name: None,
+                task_description: None,
+                new_sub_entries: Vec::new(),
+            },
+        );
+    }
+    assert_eq!(
+        state.active_agent_tasks["agent-a"].entry_idx,
+        state.active_agent_tasks["agent-b"].entry_idx
+    );
+    assert_eq!(
+        state.active_agent_tasks["bash-a"].entry_idx,
+        state.active_agent_tasks["bash-b"].entry_idx
+    );
+    assert_ne!(
+        state.active_agent_tasks["agent-a"].entry_idx,
+        state.active_agent_tasks["bash-a"].entry_idx
+    );
+}
+
+#[test]
 fn async_launch_result_does_not_reset_progress_or_resurrect_finished_agent() {
     for status in [
         crate::types::AgentTaskStatus::Running,

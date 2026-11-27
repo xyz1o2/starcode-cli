@@ -83,12 +83,21 @@ pub fn render_agent_task_entry(
     }
 
     // ── 3. 尾部提示 ──
-    if !is_transcript && !is_async {
+    if !is_transcript && (!is_async || is_resolved) {
         // 与工具块的展开提示共用 `common::expand_hint`（样式一处，措辞各自给）。
         // 子代理块用的是 Ctrl+O，与工具块的 Tab 不是同一个按键。
-        blocks.push(vec![crate::ui::components::common::expand_hint(
-            "      (ctrl+o to expand)",
-        )]);
+        blocks.push(
+            crate::ui::utils::render::wrap_spans_to_width(
+                vec![Span::styled(
+                    crate::core::i18n::t1("agent.group.expand"),
+                    theme.subtle_style(),
+                )],
+                usize::from(area_width).max(1),
+            )
+            .into_iter()
+            .map(Line::from)
+            .collect(),
+        );
     }
 
     blocks
@@ -208,9 +217,9 @@ fn render_done_line(state: &ChatState, entry: &ChatEntry, area_width: u16) -> Ve
 
     let (icon, color, label) = match status {
         // 用户拒绝授权（对标 renderToolUseRejectedMessage）
-        AgentTaskStatus::Rejected => ("✗", theme.error, crate::core::i18n::t1("agent.rejected")),
-        AgentTaskStatus::Failed => ("✗", theme.error, crate::core::i18n::t1("agent.failed")),
-        AgentTaskStatus::Killed => ("⊘", theme.inactive, crate::core::i18n::t1("agent.killed")),
+        AgentTaskStatus::Rejected => ("●", theme.error, crate::core::i18n::t1("agent.rejected")),
+        AgentTaskStatus::Failed => ("●", theme.error, crate::core::i18n::t1("agent.failed")),
+        AgentTaskStatus::Killed => ("●", theme.inactive, crate::core::i18n::t1("agent.killed")),
         // 后台 agent 已交回控制权，不算"完成"
         AgentTaskStatus::Background => (
             "●",
@@ -218,9 +227,9 @@ fn render_done_line(state: &ChatState, entry: &ChatEntry, area_width: u16) -> Ve
             crate::core::i18n::t1("agent.background"),
         ),
         _ if entry.agent_is_error.unwrap_or(false) => {
-            ("✗", theme.error, crate::core::i18n::t1("agent.failed"))
+            ("●", theme.error, crate::core::i18n::t1("agent.failed"))
         }
-        _ => ("✓", theme.success, crate::core::i18n::t1("agent.done")),
+        _ => ("●", theme.success, crate::core::i18n::t1("agent.done")),
     };
 
     let mut spans = vec![
@@ -269,7 +278,11 @@ fn render_done_line(state: &ChatState, entry: &ChatEntry, area_width: u16) -> Ve
             .filter(|s| !s.is_empty())
         {
             let width = area_width.saturating_sub(6).max(1) as usize;
-            for line in crate::ui::utils::text::wrap_detail(reason, width) {
+            let summary = crate::ui::utils::text::truncate_display(
+                &reason.split_whitespace().collect::<Vec<_>>().join(" "),
+                width * 2,
+            );
+            for line in crate::ui::utils::text::wrap_detail(&summary, width) {
                 lines.push(Line::from(Span::styled(
                     format!("      {}", line),
                     Style::default().fg(color),
