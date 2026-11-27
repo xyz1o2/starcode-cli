@@ -288,19 +288,23 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
         let content_len = entry.content.len();
         // 第三项是打字机已揭示的字符数：内容不再增长、但还在逐字铺开时，
         // 前两项不变，少了它这一帧就会被判成“没变化”，屏幕停在中途。
-        let typewriter_shown = state.typewriter.shown(idx).unwrap_or(0);
-        let current_key = (reasoning_len, content_len, typewriter_shown);
-
-        let stale = if is_streaming {
-            state.virtual_list.item_height(idx) == 0
-                || state
-                    .last_rendered_stream_key
-                    .get(&idx)
-                    .map(|k| *k != current_key)
-                    .unwrap_or(true)
-        } else {
-            state.virtual_list.is_dirty(idx) || !state.rendered_cache.contains_key(&idx)
-        };
+        let reveal_progress = state.typewriter.shown(idx);
+        let current_key = (reasoning_len, content_len, reveal_progress.unwrap_or(0));
+        // Done 只结束上游流，打字机可能还在落针；前缀不能提前变成静态缓存。
+        // 揭示进度回收时也要重画一次，才能安全退回完成态缓存。
+        let has_live_text = is_streaming || (!represented && reveal_progress.is_some());
+        let stale = state.virtual_list.is_dirty(idx)
+            || !state.rendered_cache.contains_key(&idx)
+            || if has_live_text {
+                state.virtual_list.item_height(idx) == 0
+                    || state
+                        .last_rendered_stream_key
+                        .get(&idx)
+                        .map(|k| *k != current_key)
+                        .unwrap_or(true)
+            } else {
+                state.last_rendered_stream_key.contains_key(&idx)
+            };
 
         if stale {
             let mut lines = render_entry_lines(state, idx, area_width);
@@ -337,22 +341,15 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
                 state.last_item_heights.push(0);
             }
             state.last_item_heights[idx] = h;
-            if !is_streaming {
-                state.rendered_cache.insert(idx, (h, lines.clone()));
-                state.last_rendered_stream_key.remove(&idx);
-                // 脏标记必须在这里清掉。此前 `clear_dirty` 全仓零调用：任何被标脏
-                // 过的条目会永久命中 stale 分支，每帧重新解析一次 markdown ——
-                // 滚动时这一条就足以把帧时间拖到两位数毫秒，长会话里表现为卡顿。
-                state.virtual_list.clear_dirty(idx);
-                all_lines.extend(lines);
-            } else {
-                state.rendered_cache.remove(&idx);
+            if has_live_text {
                 state.last_rendered_stream_key.insert(idx, current_key);
-                all_lines.extend(lines.clone()); // streaming: use the freshly rendered lines
-                                                 // 拖选松开时 get_selected_text() 依赖 rendered_cache 取文本。
-                                                 // 流式渲染每帧都会刷新，这里必须同步保留一份，否则左键选择永远取不到内容。
-                state.rendered_cache.insert(idx, (h, lines));
+            } else {
+                state.last_rendered_stream_key.remove(&idx);
             }
+            // 流式、落针和完成态共享同一份可选取文本及高度；无变化时仍复用缓存。
+            state.rendered_cache.insert(idx, (h, lines.clone()));
+            state.virtual_list.clear_dirty(idx);
+            all_lines.extend(lines);
         } else {
             // Not stale: reuse cached lines for both branches.
             //
@@ -782,6 +779,135 @@ pub(crate) fn render_entry_lines(
     }
 
     entry_lines
+}
+
+#[cfg(test)]
+mod typewriter_cache_tests {
+    use super::*;
+    use crate::runtime::messages::{StreamMessage, StreamStartKind};
+    use crate::ui::services::stream::handle_stream_update;
+
+    async fn finishing_answer(width: u16) -> ChatState {
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        state.typewriter.enabled = true;
+        state.typewriter.cps = 1.0;
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        for update in [
+            StreamMessage::Start {
+                message_id: 42,
+                kind: StreamStartKind::UserTurn {
+                    model: "test".into(),
+                },
+            },
+            StreamMessage::TextDelta {
+                message_id: 42,
+                content: "完整的中文回答与 **Markdown** 混排。\n\n8. Snapshot tests: `src/ui/test_support`\n\nTAIL_MARKER".into(),
+            },
+        ] {
+            handle_stream_update(&mut state, update, &tx).await.unwrap();
+        }
+        assert_eq!(state.chat_history.len(), 1);
+        // 首次宽度初始化会清空打字机；先固定宽度，只测试流结束后的缓存生命周期。
+        state.last_terminal_width = width;
+        assert!(state.typewriter.advance(&state.chat_history));
+        render_chat_lines(&mut state, width);
+        handle_stream_update(&mut state, StreamMessage::Done { message_id: 42 }, &tx)
+            .await
+            .unwrap();
+        assert_eq!(state.chat_history[0].is_streaming, Some(false));
+        assert!(state.typewriter.has_pending_reveal(&state.chat_history));
+        // 收到 Done 后先画一次，复现完成态缓存保存了正文前缀的时序。
+        render_chat_lines(&mut state, width);
+        state
+    }
+
+    #[tokio::test]
+    async fn done_keeps_revealing_text_through_the_real_document_cache() {
+        for width in [18, 44, 96] {
+            let mut state = finishing_answer(width).await;
+            let total = state.chat_history[0].content.chars().count();
+            for _ in 0..total {
+                assert!(state.typewriter.advance(&state.chat_history));
+                let expected = render_entry_lines(&state, 0, width);
+                let actual = render_chat_lines(&mut state, width);
+                assert_eq!(*actual, expected, "width={width}");
+                assert_eq!(state.last_item_heights[0] as usize, actual.len());
+                assert_eq!(state.virtual_list.item_height(0) as usize, actual.len());
+                if !state.typewriter.has_pending_reveal(&state.chat_history) {
+                    break;
+                }
+            }
+            assert!(!state.typewriter.has_pending_reveal(&state.chat_history));
+            let lines = render_chat_lines(&mut state, width);
+            let area = Rect::new(0, 0, width, lines.len() as u16);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            crate::ui::utils::render::write_lines_to_buffer(&mut buffer, area, &lines, 0);
+            let painted: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(painted.contains("TAIL_MARKER"), "width={width}");
+            let reused = render_chat_lines(&mut state, width);
+            assert!(std::rc::Rc::ptr_eq(&lines, &reused));
+            // 追平后的下一次 tick 回收进度，缓存仍须保留全文，并恢复稳定复用。
+            state.typewriter.advance(&state.chat_history);
+            assert_eq!(state.typewriter.shown(0), None);
+            let retired = render_chat_lines(&mut state, width);
+            assert_eq!(*retired, *lines);
+            assert!(!state.last_rendered_stream_key.contains_key(&0));
+            let reused = render_chat_lines(&mut state, width);
+            assert!(std::rc::Rc::ptr_eq(&retired, &reused));
+        }
+    }
+
+    #[tokio::test]
+    async fn retiring_typewriter_progress_refreshes_the_finished_prefix_cache() {
+        let mut state = finishing_answer(44).await;
+        state.typewriter.reset();
+        let expected = render_entry_lines(&state, 0, 44);
+        let actual = render_chat_lines(&mut state, 44);
+        assert_eq!(*actual, expected);
+        assert!(!state.last_rendered_stream_key.contains_key(&0));
+    }
+
+    #[test]
+    fn streaming_progress_refreshes_but_unchanged_frames_reuse_the_document() {
+        let mut state = ChatState::test_fixture();
+        state.chat_history =
+            vec![
+                crate::types::ChatEntry::assistant("Streaming answer with a tail still arriving")
+                    .with_streaming(true),
+            ];
+        state.last_terminal_width = 44;
+        state.typewriter.enabled = true;
+        state.typewriter.cps = 1.0;
+        state.typewriter.advance(&state.chat_history);
+        let first = render_chat_lines(&mut state, 44);
+        let unchanged = render_chat_lines(&mut state, 44);
+        assert!(std::rc::Rc::ptr_eq(&first, &unchanged));
+        state.typewriter.advance(&state.chat_history);
+        let advanced = render_chat_lines(&mut state, 44);
+        assert_ne!(*first, *advanced);
+        assert_eq!(*advanced, render_entry_lines(&state, 0, 44));
+        assert!(state.streaming_height_floor.contains_key(&0));
+        assert!(!state.virtual_list.is_dirty(0));
+    }
+
+    #[test]
+    fn finished_answers_without_pending_progress_keep_a_static_cache() {
+        for enabled in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.chat_history = vec![crate::types::ChatEntry::assistant(
+                "A complete answer without a pending reveal",
+            )
+            .with_streaming(false)];
+            state.typewriter.enabled = enabled;
+            let first = render_chat_lines(&mut state, 44);
+            assert_eq!(*first, render_entry_lines(&state, 0, 44));
+            assert!(!state.last_rendered_stream_key.contains_key(&0));
+            assert!(!state.streaming_height_floor.contains_key(&0));
+            let unchanged = render_chat_lines(&mut state, 44);
+            assert!(std::rc::Rc::ptr_eq(&first, &unchanged));
+        }
+    }
 }
 
 #[cfg(test)]
