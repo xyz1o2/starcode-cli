@@ -1219,6 +1219,7 @@ impl ToolInvocation for ShellToolInvocation {
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
 
+            let started_at = Instant::now();
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(e) => {
@@ -1299,6 +1300,7 @@ impl ToolInvocation for ShellToolInvocation {
                     rx.clone(),
                     String::new(),
                     String::new(),
+                    started_at,
                 );
                 let msg = format!(
                     "Command running in background (task id: {}). Full output will be written to {}. Poll progress with BashTaskOutput (task_id: '{}') and stop it with KillShell.",
@@ -1323,7 +1325,6 @@ impl ToolInvocation for ShellToolInvocation {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or_else(|| config.shell_tool_inactivity_timeout());
-            let started_at = Instant::now();
             let mut last_output_at = Instant::now();
             let mut output_channel_closed = false;
             let mut status: Option<std::process::ExitStatus> = None;
@@ -1393,6 +1394,7 @@ impl ToolInvocation for ShellToolInvocation {
                                 rx.clone(),
                                 stdout_output.clone(),
                                 stderr_output.clone(),
+                                started_at,
                             );
                             let msg = format!(
                                 "Command timed out after {}s and was moved to the background instead of being killed.\nTask id: {}\nFull output file: {}\nIt keeps running and will report back when done; poll with BashTaskOutput (task_id: '{}'), stop it with KillShell.",

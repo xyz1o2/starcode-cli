@@ -1630,6 +1630,7 @@ pub async fn handle_stream_update(
             last_tool_info,
             name,
             task_description,
+            duration_ms,
             new_sub_entries,
         } => {
             if let Some(call_id) = originating_tool_call_id {
@@ -1650,6 +1651,7 @@ pub async fn handle_stream_update(
                     last_tool_info,
                     name,
                     task_description,
+                    duration_ms,
                     new_sub_entries,
                 },
             );
@@ -1695,6 +1697,7 @@ pub(crate) struct AgentTaskUpdateArgs {
     pub last_tool_info: Option<String>,
     pub name: Option<String>,
     pub task_description: Option<String>,
+    pub duration_ms: Option<u64>,
     pub new_sub_entries: Vec<crate::types::ChatEntry>,
 }
 

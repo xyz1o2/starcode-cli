@@ -2,6 +2,9 @@ pub mod early_input;
 pub mod logic;
 pub mod runtime;
 
+#[cfg(test)]
+mod tests;
+
 use crate::ui::state::ChatState;
 use ratatui::prelude::Rect;
 use ratatui::style::{Color, Style};
@@ -44,11 +47,12 @@ pub struct RenderOutput {
 fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect) -> RenderOutput {
     use ratatui::layout::{Constraint, Direction, Layout};
 
+    let confirmation_h = u16::from(state.show_clear_confirmation || state.show_paste_confirmation);
     let input_height = crate::ui::components::chat_input::calc_input_height(state, viewport.width)
-        .min(viewport.height.saturating_sub(4).max(3));
+        .min(viewport.height.saturating_sub(4 + confirmation_h).max(3));
     let status_lines =
         crate::ui::components::status_line::build_status_lines(state, viewport.width);
-    let footer_h = input_height + status_lines.len() as u16;
+    let footer_h = confirmation_h + input_height + status_lines.len() as u16;
 
     // Spinner between chat and footer — always reserve space to avoid layout jump
     // The spinner provides feedback that work is happening
@@ -104,6 +108,13 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     let bg_panel_h =
         crate::ui::components::bg_agent_selector::selector_height_with_limit(state, bg_panel_limit);
 
+    // 先保留确认提示、输入框和状态栏，再让辅助面板共享剩余空间。
+    // 所有约束放在同一层时，满队列会在矮终端里把输入区一起压缩。
+    let page_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(footer_h)])
+        .split(viewport);
+    let footer_area = page_chunks[1];
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -114,9 +125,8 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             Constraint::Length(task_panel_h),
             Constraint::Length(bg_panel_h),
             Constraint::Length(queued_panel_h),
-            Constraint::Length(footer_h),
         ])
-        .split(viewport);
+        .split(page_chunks[0]);
     let search_bar_area = chunks[0];
     let chat_area = chunks[1];
     let token_warning_area = chunks[2];
@@ -124,7 +134,6 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     let task_area = chunks[4];
     let bg_panel_area = chunks[5];
     let queued_panel_area = chunks[6];
-    let footer_area = chunks[7];
 
     // 右侧永远留 1 列给滚动条。
     //
@@ -279,15 +288,17 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     let footer_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(confirmation_h),
             Constraint::Length(input_height),
             Constraint::Length(status_lines.len() as u16),
         ])
         .split(footer_area);
-    let input_area = footer_chunks[0];
+    let confirmation_area = footer_chunks[0];
+    let input_area = footer_chunks[1];
     crate::ui::components::chat_input::render_input(f, state, input_area);
     f.render_widget(
         ratatui::widgets::Paragraph::new(status_lines),
-        footer_chunks[1],
+        footer_chunks[2],
     );
 
     // 滚动到底部浮动指示器 — 当用户向上滚动且有新内容时显示
@@ -327,15 +338,10 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
                 ratatui::style::Style::default().fg(ratatui::style::Color::White),
             ),
         ]);
-        let confirm_area = ratatui::layout::Rect {
-            x: input_area.x,
-            y: input_area.y.saturating_sub(1),
-            width: input_area.width,
-            height: 1,
-        };
-        if confirm_area.y >= chat_area.y {
-            f.render_widget(ratatui::widgets::Paragraph::new(confirm_text), confirm_area);
-        }
+        f.render_widget(
+            ratatui::widgets::Paragraph::new(confirm_text),
+            confirmation_area,
+        );
     }
 
     // 大段粘贴确认 — 内联显示在输入框上方
@@ -355,18 +361,10 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
                 ratatui::style::Style::default().fg(ratatui::style::Color::White),
             ),
         ]);
-        let paste_confirm_area = ratatui::layout::Rect {
-            x: input_area.x,
-            y: input_area.y.saturating_sub(1),
-            width: input_area.width,
-            height: 1,
-        };
-        if paste_confirm_area.y >= chat_area.y {
-            f.render_widget(
-                ratatui::widgets::Paragraph::new(paste_confirm_text),
-                paste_confirm_area,
-            );
-        }
+        f.render_widget(
+            ratatui::widgets::Paragraph::new(paste_confirm_text),
+            confirmation_area,
+        );
     }
 
     RenderOutput {

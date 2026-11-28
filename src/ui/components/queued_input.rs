@@ -139,7 +139,7 @@ mod tests {
     use super::*;
 
     fn state_with(queued: &[&str]) -> ChatState {
-        let mut state = ChatState::new();
+        let mut state = ChatState::test_fixture();
         for msg in queued {
             state
                 .pending_user_messages

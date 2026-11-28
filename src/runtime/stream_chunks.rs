@@ -196,6 +196,7 @@ pub async fn handle_stream_chunk(
                         status,
                         tool_use_count: chunk.agent_tool_use_count.unwrap_or(0),
                         tokens: chunk.agent_tokens.unwrap_or(0),
+                        duration_ms: chunk.agent_duration_ms,
                         is_async: chunk.agent_is_async.unwrap_or(false),
                         is_resolved: chunk.agent_is_resolved.unwrap_or(false),
                         is_error: chunk.agent_is_error.unwrap_or(false),

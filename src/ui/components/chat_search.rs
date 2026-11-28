@@ -90,7 +90,8 @@ pub fn highlight_current_match(
     let Some(row) = match_row.checked_sub(scroll) else {
         return;
     };
-    let Some(line) = lines.get(row) else {
+    // 命中行号属于完整文档；视口相对行号只用于定位屏幕坐标。
+    let Some(line) = lines.get(match_row) else {
         return;
     };
     if row >= area.height as usize {
@@ -98,11 +99,14 @@ pub fn highlight_current_match(
     }
 
     let target_y = area.y + row as u16;
-    let theme = crate::ui::themes::theme::Theme::default_dark();
+    // 跟随当前主题：高亮是「反色」语义（选中背景 + 主题背景色文字）。
+    // 以前这里写死 default_dark + Indexed(58)，浅色主题下前景是黑字、
+    // 背景是暗蓝灰，对比度掉到几乎读不出来。
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     let styled: Vec<Span<'static>> = line
         .spans
         .iter()
-        .map(|s| s.style.bg(Color::Indexed(58)).fg(theme.background))
+        .map(|s| s.style.bg(theme.selection_bg).fg(theme.background))
         .zip(line.spans.iter().map(|s| s.content.clone()))
         .map(|(style, content)| Span::styled(content, style))
         .collect();
@@ -114,4 +118,61 @@ pub fn highlight_current_match(
             ..area
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+
+    fn render_match(scroll: usize, match_row: usize) -> Buffer {
+        let lines: Vec<Line<'static>> = (0..6)
+            .map(|row| Line::from(format!("document row {row}")))
+            .collect();
+        let area = Rect::new(2, 1, 18, 2);
+        let mut terminal = Terminal::new(TestBackend::new(24, 4)).unwrap();
+        terminal
+            .draw(|f| {
+                crate::ui::utils::render::write_lines_to_buffer(
+                    f.buffer_mut(),
+                    area,
+                    &lines,
+                    scroll,
+                );
+                highlight_current_match(f, &lines, area, scroll, match_row);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row_text(buffer: &Buffer, y: u16) -> String {
+        (2..20).map(|x| buffer[(x, y)].symbol()).collect()
+    }
+
+    #[test]
+    fn scrolled_search_highlight_keeps_the_matched_document_row() {
+        let buffer = render_match(3, 4);
+        assert_eq!(row_text(&buffer, 1).trim_end(), "document row 3");
+        assert_eq!(row_text(&buffer, 2).trim_end(), "document row 4");
+        assert_eq!(buffer[(2, 2)].bg, Color::Indexed(58));
+        assert_eq!(buffer[(2, 1)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn first_visible_search_match_uses_the_absolute_document_row() {
+        let buffer = render_match(3, 3);
+        assert_eq!(row_text(&buffer, 1).trim_end(), "document row 3");
+        assert_eq!(buffer[(2, 1)].bg, Color::Indexed(58));
+    }
+
+    #[test]
+    fn search_matches_outside_the_viewport_do_not_change_visible_rows() {
+        for match_row in [1, 5, 99] {
+            let buffer = render_match(3, match_row);
+            assert_eq!(row_text(&buffer, 1).trim_end(), "document row 3");
+            assert_eq!(row_text(&buffer, 2).trim_end(), "document row 4");
+            assert_eq!(buffer[(2, 1)].bg, Color::Reset);
+            assert_eq!(buffer[(2, 2)].bg, Color::Reset);
+        }
+    }
 }

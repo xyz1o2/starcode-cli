@@ -50,16 +50,23 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, args: AgentTaskUpd
     if prior.is_some_and(|info| info.finished_at.is_some()) && !incoming_terminal {
         return;
     }
-    let started_at = prior
-        .map(|i| i.started_at)
-        .unwrap_or_else(std::time::Instant::now);
+    let now = std::time::Instant::now();
+    let observed_start = prior.map(|i| i.started_at).unwrap_or(now);
     // 首次进入**终态**时冻结耗时，之后不再随渲染增长。
     // `Background` 不算终态 —— 它只表示 Agent 工具交回了控制权，任务还在后台跑；
     // 早先按 `is_resolved` 判断会在启动那一刻就把 finished_at 钉住，
     // 于是后台代理的耗时永远显示 0s。
     let finished_at = prior
         .and_then(|i| i.finished_at)
-        .or_else(|| incoming_terminal.then(std::time::Instant::now));
+        .or_else(|| incoming_terminal.then_some(now));
+    // 将权威耗时锚定到冻结的完成时刻，复用原有计时接口；不能从通知到达时重新计时。
+    // 仅收到终态且没有耗时时，起止时刻相同，表示未知而不是伪造 0ms。
+    let started_at = finished_at
+        .and_then(|end| {
+            args.duration_ms
+                .and_then(|ms| end.checked_sub(std::time::Duration::from_millis(ms)))
+        })
+        .unwrap_or(observed_start);
     let mut sub_entries = prior.map(|i| i.sub_entries.clone()).unwrap_or_default();
     merge_sub_entries(&mut sub_entries, &args.new_sub_entries);
     // 进度 chunk 未携带这些字段时沿用旧值，避免状态行闪回 "Initializing…"

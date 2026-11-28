@@ -319,6 +319,8 @@ pub enum StreamMessage {
         name: Option<String>,
         /// 后台运行时替代 "Done" 的描述
         task_description: Option<String>,
+        /// 后端报告的终态耗时。
+        duration_ms: Option<u64>,
         /// 新增的子消息（追加到现有列表）
         new_sub_entries: Vec<ChatEntry>,
     },

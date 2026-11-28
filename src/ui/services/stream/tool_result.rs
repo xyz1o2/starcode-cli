@@ -117,6 +117,7 @@ pub(super) fn handle_tool_result_message(
                                 status: crate::types::AgentTaskStatus::Background,
                                 tool_use_count: 0,
                                 tokens: 0,
+                                duration_ms: None,
                                 is_async: true,
                                 is_resolved: true,
                                 is_error: false,

@@ -169,6 +169,7 @@ pub fn attach_running(
     rx: SharedRx,
     initial_stdout: String,
     initial_stderr: String,
+    started_at: Instant,
 ) -> Arc<BashTaskHandle> {
     let task_id = next_task_id();
     let output_path = config
@@ -188,7 +189,7 @@ pub fn attach_running(
         exit_code: Arc::new(AtomicI32::new(0)),
         stop_requested: Arc::new(AtomicBool::new(false)),
         tail: Arc::new(StdMutex::new(String::new())),
-        started_at: Instant::now(),
+        started_at,
     });
     handle.append_output(&initial_stdout);
     handle.append_output(&initial_stderr);
@@ -218,6 +219,7 @@ pub fn attach_new(
     rx: SharedRx,
     initial_stdout: String,
     initial_stderr: String,
+    started_at: Instant,
 ) -> Arc<BashTaskHandle> {
     attach_running(
         config,
@@ -228,6 +230,7 @@ pub fn attach_new(
         rx,
         initial_stdout,
         initial_stderr,
+        started_at,
     )
 }
 
@@ -330,39 +333,35 @@ fn spawn_watcher(
             } else {
                 NotificationStatus::Failed
             };
-            let summary_cmd = handle
-                .command
-                .split_whitespace()
-                .take(5)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let notification = TaskNotification {
-                task_id: handle.id.clone(),
-                tool_use_id: None,
-                status,
-                summary: format!("bash [{}]: {}", handle.status_label(), summary_cmd),
-                result: format!(
-                    "Command: {}\nExit code: {}\n--- output tail ---\n{}",
-                    handle.command,
-                    handle.exit_code().unwrap_or(-1),
-                    if handle.output_tail().is_empty() {
-                        "(no output)".to_string()
-                    } else {
-                        handle.output_tail()
-                    }
-                ),
-                usage: crate::agent::subagent::notification::NotificationUsage {
-                    total_tokens: 0,
-                    tool_uses: 0,
-                    duration_ms: handle.started_at.elapsed().as_millis() as u64,
-                },
-                entries: Vec::new(),
-                agent_type: Some("BashTask".to_string()),
-                name: None,
-            };
+            let notification = completion_notification(&handle, status);
             queue.lock().await.enqueue(notification);
         }
     });
+}
+
+/// 构造终态通知；标题只描述命令，状态与耗时交给结构化字段表达。
+fn completion_notification(handle: &BashTaskHandle, status: NotificationStatus) -> TaskNotification {
+    let tail = handle.output_tail();
+    TaskNotification {
+        task_id: handle.id.clone(),
+        tool_use_id: None,
+        status,
+        summary: handle.command.split_whitespace().collect::<Vec<_>>().join(" "),
+        result: format!(
+            "Command: {}\nExit code: {}\n--- output tail ---\n{}",
+            handle.command,
+            handle.exit_code().unwrap_or(-1),
+            if tail.is_empty() { "(no output)" } else { &tail }
+        ),
+        usage: crate::agent::subagent::notification::NotificationUsage {
+            total_tokens: 0,
+            tool_uses: 0,
+            duration_ms: handle.started_at.elapsed().as_millis() as u64,
+        },
+        entries: Vec::new(),
+        agent_type: Some("BashTask".to_string()),
+        name: None,
+    }
 }
 
 // ── BashTaskOutput 工具（CC 的 TaskOutput；仓库里 TaskOutput 已被任务系统占用，改名避开）──

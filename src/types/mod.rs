@@ -851,6 +851,9 @@ pub struct StreamingChunk {
     pub agent_task_description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_new_sub_entries: Option<Vec<ChatEntry>>,
+    /// 后端报告的终态耗时；旧生产者可以不提供。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_duration_ms: Option<u64>,
     // ============================================
 }
 
@@ -977,6 +980,7 @@ impl StreamingChunk {
             agent_status: Some(payload.status),
             agent_tool_use_count: Some(payload.tool_use_count),
             agent_tokens: Some(payload.tokens),
+            agent_duration_ms: payload.duration_ms,
             agent_is_async: Some(payload.is_async),
             agent_is_resolved: Some(payload.is_resolved),
             agent_is_error: Some(payload.is_error),
@@ -1015,6 +1019,8 @@ pub struct AgentTaskUpdatePayload {
     pub name: Option<String>,
     /// 后台运行时替代 "Done" 的描述
     pub task_description: Option<String>,
+    /// 后端报告的终态耗时；缺省时使用 UI 观察到的运行区间。
+    pub duration_ms: Option<u64>,
     /// 本次新增的子条目（增量）
     pub new_sub_entries: Vec<ChatEntry>,
 }
@@ -1050,6 +1056,11 @@ impl AgentTaskUpdatePayload {
     pub fn with_stats(mut self, tool_use_count: u32, tokens: u32) -> Self {
         self.tool_use_count = tool_use_count;
         self.tokens = tokens;
+        self
+    }
+
+    pub fn with_duration_ms(mut self, duration_ms: u64) -> Self {
+        self.duration_ms = Some(duration_ms);
         self
     }
 

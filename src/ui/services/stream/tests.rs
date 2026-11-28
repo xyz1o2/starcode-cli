@@ -1258,6 +1258,7 @@ fn sync_agent_results_use_real_identity_and_keep_original_transcript() {
         handle_agent_task_update(
             &mut state,
             AgentTaskUpdateArgs {
+        duration_ms: None,
                 task_id: "worker-1".into(),
                 agent_type: "Explore".into(),
                 description: "scan".into(),
@@ -1339,6 +1340,7 @@ fn agent_without_task_record_remains_visible_and_shell_groups_stay_separate() {
         handle_agent_task_update(
             &mut state,
             AgentTaskUpdateArgs {
+        duration_ms: None,
                 task_id: id.into(),
                 agent_type: kind.into(),
                 description: "same title".into(),
@@ -1383,6 +1385,7 @@ fn async_launch_result_does_not_reset_progress_or_resurrect_finished_agent() {
         handle_agent_task_update(
             &mut state,
             AgentTaskUpdateArgs {
+        duration_ms: None,
                 task_id: "worker-1".to_string(),
                 agent_type: "Explore".to_string(),
                 description: "scan".to_string(),
@@ -1480,6 +1483,7 @@ fn async_agent_launch_remaps_indices_before_follow_up_updates() {
     handle_agent_task_update(
         &mut state,
         AgentTaskUpdateArgs {
+        duration_ms: None,
             task_id: "worker-1".to_string(),
             agent_type: "Explore".to_string(),
             description: "scan".to_string(),
@@ -1516,6 +1520,7 @@ fn tool_result_insert_before_agent_keeps_progress_on_its_own_card() {
     handle_agent_task_update(
         &mut state,
         AgentTaskUpdateArgs {
+        duration_ms: None,
             task_id: "worker-1".into(),
             agent_type: "Explore".into(),
             description: "scan".into(),
@@ -1549,6 +1554,7 @@ fn tool_result_insert_before_agent_keeps_progress_on_its_own_card() {
     handle_agent_task_update(
         &mut state,
         AgentTaskUpdateArgs {
+        duration_ms: None,
             task_id: "worker-1".into(),
             agent_type: "Explore".into(),
             description: "scan".into(),
@@ -1592,6 +1598,7 @@ fn teammate_tool_results_stay_paired_by_call_id_across_updates() {
         llm_content: None,
     };
     let update = |new_sub_entries| AgentTaskUpdateArgs {
+        duration_ms: None,
         task_id: "paired-agent".into(),
         agent_type: "Explore".into(),
         description: "inspect files".into(),
@@ -1678,6 +1685,7 @@ fn teammate_result_arriving_before_call_is_repaired_without_losing_text() {
         },
     };
     let update = |new_sub_entries| AgentTaskUpdateArgs {
+        duration_ms: None,
         task_id: "late-agent".into(),
         agent_type: "Explore".into(),
         description: "search".into(),
@@ -1722,6 +1730,7 @@ fn completed_background_agent_returns_to_main_and_keeps_history() {
     let mut state = ChatState::test_fixture();
     let task_id = "explorer-1";
     let update = |status, new_sub_entries| AgentTaskUpdateArgs {
+        duration_ms: None,
         task_id: task_id.to_string(),
         agent_type: "Explore".to_string(),
         description: "Inspect UI".to_string(),
@@ -1778,6 +1787,7 @@ fn failed_background_agent_shows_reason_after_detail_is_closed() {
     let mut state = ChatState::test_fixture();
     let task_id = "failed-explorer";
     let update = |status, reason: Option<&str>| AgentTaskUpdateArgs {
+        duration_ms: None,
         task_id: task_id.to_string(),
         agent_type: "Explore".to_string(),
         description: "Inspect UI".to_string(),
@@ -1834,6 +1844,7 @@ fn failed_background_agent_shows_reason_after_detail_is_closed() {
 fn terminal_agent_does_not_hide_other_running_agents() {
     let mut state = ChatState::test_fixture();
     let update = |task_id: &str, status| AgentTaskUpdateArgs {
+        duration_ms: None,
         task_id: task_id.to_string(),
         agent_type: "Explore".to_string(),
         description: task_id.to_string(),
@@ -1878,6 +1889,7 @@ fn terminal_agent_does_not_hide_other_running_agents() {
 fn late_background_launch_result_cannot_resurrect_completed_agent() {
     let mut state = ChatState::test_fixture();
     let update = |status| AgentTaskUpdateArgs {
+        duration_ms: None,
         task_id: "fast-agent".to_string(),
         agent_type: "Explore".to_string(),
         description: "Quick scan".to_string(),

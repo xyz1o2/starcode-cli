@@ -62,12 +62,33 @@ pub fn render_agent_group(
         let is_last = i == agent_stats.len() - 1;
         let lines = render_agent_progress_lines(state, stat, is_last, area_width);
         blocks.extend(lines);
+        if state.is_transcript_mode {
+            if let Some(info) = state.active_agent_tasks.get(&stat.task_id) {
+                if stat.agent_type == "BashTask" {
+                    blocks.extend(super::agent_task_render::render_bash_results(
+                        state,
+                        &info.sub_entries,
+                        area_width,
+                    ));
+                }
+            }
+        }
     }
 
-    if !state.is_transcript_mode {
+    let bash_only = agent_stats.iter().all(|stat| stat.agent_type == "BashTask");
+    let has_results = task_ids.iter().any(|id| {
+        state.active_agent_tasks.get(id).is_some_and(|info| {
+            super::agent_task_render::has_expandable_entries(&info.sub_entries)
+        })
+    });
+    if !state.is_transcript_mode && (!bash_only || has_results) {
         blocks.push(wrap_group_spans(
             vec![Span::styled(
-                crate::core::i18n::t1("agent.group.expand"),
+                if bash_only {
+                    crate::core::i18n::t1("agent.bash.expand")
+                } else {
+                    crate::core::i18n::t1("agent.group.expand")
+                },
                 state.theme_manager.current().subtle_style(),
             )],
             area_width,
@@ -386,6 +407,7 @@ fn render_agent_progress_lines(
 
 /// Agent 统计信息（从 AgentTaskInfo 提取）
 struct AgentStat {
+    task_id: String,
     agent_type: String,
     description: Option<String>,
     name: Option<String>,
@@ -400,6 +422,7 @@ struct AgentStat {
 impl AgentStat {
     fn from_info(info: &crate::ui::state::AgentTaskInfo, _area_width: u16) -> Self {
         Self {
+            task_id: info.task_id.clone(),
             agent_type: info.agent_type.clone(),
             description: Some(info.description.clone()),
             name: info.name.clone(),
@@ -430,8 +453,14 @@ fn with_elapsed(label: &str, stat: &AgentStat) -> String {
     if let Some(tokens) = stat.tokens.filter(|t| *t > 0) {
         parts.push(format_tokens(tokens));
     }
-    parts.push(format_duration(stat.elapsed));
-    format!("{} ({})", label, parts.join(" · "))
+    if !stat.elapsed.is_zero() {
+        parts.push(format_duration(stat.elapsed));
+    }
+    if parts.is_empty() {
+        label.to_string()
+    } else {
+        format!("{} ({})", label, parts.join(" · "))
+    }
 }
 
 /// 耗时文案：`820ms` / `8.4s` / `2m5s`

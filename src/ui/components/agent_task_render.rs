@@ -39,9 +39,17 @@ pub fn render_agent_task_entry(
     let is_resolved = entry.agent_is_resolved.unwrap_or(false);
     let is_async = entry.agent_is_async.unwrap_or(false);
 
+    let is_bash = entry.agent_type.as_deref() == Some("BashTask");
     if is_transcript {
-        // Verbose/Transcript 模式：显示全部子消息
-        let sub_lines = render_sub_entries_verbose(state, sub_entries, area_width);
+        // 展开后仍保留终态摘要，空结果也不会使状态行消失。
+        if is_resolved {
+            blocks.push(render_done_line(state, entry, area_width));
+        }
+        let sub_lines = if is_bash {
+            render_bash_results(state, sub_entries, area_width)
+        } else {
+            render_sub_entries_verbose(state, sub_entries, area_width)
+        };
         if !sub_lines.is_empty() {
             blocks.extend(sub_lines);
         }
@@ -83,13 +91,20 @@ pub fn render_agent_task_entry(
     }
 
     // ── 3. 尾部提示 ──
-    if !is_transcript && (!is_async || is_resolved) {
+    if !is_transcript
+        && (!is_async || is_resolved)
+        && has_expandable_entries(sub_entries)
+    {
         // 与工具块的展开提示共用 `common::expand_hint`（样式一处，措辞各自给）。
         // 子代理块用的是 Ctrl+O，与工具块的 Tab 不是同一个按键。
         blocks.push(
             crate::ui::utils::render::wrap_spans_to_width(
                 vec![Span::styled(
-                    crate::core::i18n::t1("agent.group.expand"),
+                    if is_bash {
+                        crate::core::i18n::t1("agent.bash.expand")
+                    } else {
+                        crate::core::i18n::t1("agent.group.expand")
+                    },
                     theme.subtle_style(),
                 )],
                 usize::from(area_width).max(1),
@@ -259,7 +274,10 @@ fn render_done_line(state: &ChatState, entry: &ChatEntry, area_width: u16) -> Ve
         .as_ref()
         .and_then(|id| state.active_agent_tasks.get(id))
     {
-        stats.push(super::agent_group_render::format_duration(info.elapsed()));
+        let elapsed = info.elapsed();
+        if !elapsed.is_zero() {
+            stats.push(super::agent_group_render::format_duration(elapsed));
+        }
     }
     if !stats.is_empty() {
         spans.push(Span::styled(" (", Style::default().fg(theme.inactive)));

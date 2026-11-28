@@ -88,6 +88,43 @@ impl TaskNotification {
         }
     }
 
+    /// 构造 UI 更新，保留终态耗时，并把后台命令结果接入可展开的子条目。
+    pub fn ui_payload(&self) -> crate::types::AgentTaskUpdatePayload {
+        use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload, ChatEntry};
+
+        let status = match self.status {
+            NotificationStatus::Completed => AgentTaskStatus::Completed,
+            NotificationStatus::Failed => AgentTaskStatus::Failed,
+            NotificationStatus::Killed => AgentTaskStatus::Killed,
+        };
+        let agent_type = self.agent_type.as_deref().unwrap_or("Agent");
+        let is_bash = agent_type == "BashTask";
+        let mut entries = self.entries.clone();
+        // 命令结果是原始终端文本，不冒充 assistant Markdown 或一次新的工具调用。
+        if is_bash && !self.result.trim().is_empty() {
+            entries.push(ChatEntry::system_message(&self.result));
+        }
+        let last_tool_info = if is_bash {
+            None
+        } else {
+            Some(match self.status {
+                NotificationStatus::Completed => "✓ Done".to_string(),
+                NotificationStatus::Failed => "✗ Failed".to_string(),
+                NotificationStatus::Killed => "⏹ Killed".to_string(),
+            })
+        };
+        AgentTaskUpdatePayload::new(&self.task_id, agent_type)
+            .with_description(&self.summary)
+            .with_status(status)
+            .with_stats(self.usage.tool_uses as u32, self.usage.total_tokens as u32)
+            .with_duration_ms(self.usage.duration_ms)
+            .with_async(true)
+            .with_last_tool_info(last_tool_info)
+            .with_name(self.name.clone())
+            .with_task_description(Some(self.summary.clone()))
+            .with_sub_entries(entries)
+    }
+
     fn status_str(&self) -> &str {
         match self.status {
             NotificationStatus::Completed => "completed",

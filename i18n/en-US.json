@@ -344,6 +344,7 @@
   "agent.group.tasks_stopped": "{total} background tasks stopped",
   "agent.initializing": "Initializing…",
   "agent.group.expand": "(ctrl+o for full results)",
+  "agent.bash.expand": "(ctrl+o to view command results)",
 
   "cmd.mcp.list.empty": "No MCP servers configured.",
   "cmd.mcp.list.header": "Configured MCP Servers:\n",

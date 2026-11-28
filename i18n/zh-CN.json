@@ -344,6 +344,7 @@
   "agent.group.tasks_stopped": "{total} 个后台任务均已停止",
   "agent.initializing": "正在初始化…",
   "agent.group.expand": "(ctrl+o 查看完整结果)",
+  "agent.bash.expand": "(ctrl+o 查看命令结果)",
 
   "cmd.mcp.list.empty": "未配置 MCP 服务器。",
   "cmd.mcp.list.header": "已配置的 MCP 服务器：\n",
