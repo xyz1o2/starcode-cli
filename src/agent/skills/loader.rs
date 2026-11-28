@@ -533,37 +533,77 @@ impl SkillLoader {
         body
     }
 
-    /// 按 frontmatter 的 `arguments` 声明做参数替换。
-    ///
-    /// CC 的约定：`arguments: [issue, branch]` 时 `$issue` 是第 1 个位置参数、
-    /// `$branch` 是第 2 个；`$ARGUMENTS` 是全部参数的原始串。
-    /// 位置参数从 skill 工具的 `args` 里按顺序取。
-    ///
-    /// 声明了参数但调用方没给值 → 占位符**原样留着**（比替换成空串好：
-    /// 模型看得见「这里缺一个参数」，而不是拿到一段缺了信息的指令）。
+    /// 目录技能使用零基位置参数：`$0` / `$ARGUMENTS[0]`、具名参数和 `$ARGUMENTS`。
+    /// 单次扫描原模板，参数值不会再次被当作占位符解释；不改变 custom agent 的旧替换接口。
+    /// 没有占位符时附加参数，避免普通技能正文吞掉用户传入的任务。
     pub fn substitute_skill_arguments(
         body: &str,
         declarations: &[SkillArgument],
         positional: &[String],
     ) -> String {
-        if declarations.is_empty() {
-            return body.to_string();
-        }
-
-        let mut named: HashMap<String, String> = HashMap::new();
-        for (idx, decl) in declarations.iter().enumerate() {
-            if let Some(value) = positional.get(idx) {
-                named.insert(decl.name.clone(), value.clone());
+        let all = positional.join(" ");
+        let mut result = String::with_capacity(body.len() + all.len());
+        let mut rest = body;
+        let mut substituted = false;
+        while let Some(start) = rest.find('$') {
+            result.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let indexed = after.strip_prefix("ARGUMENTS[").and_then(|tail| {
+                let end = tail.find(']')?;
+                let digits = &tail[..end];
+                (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                    .then_some((digits, "ARGUMENTS[".len() + end + 1))
+            });
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            let shorthand = (digits > 0
+                && !after[digits..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+            .then_some((&after[..digits], digits));
+            if let Some((digits, consumed)) = indexed.or(shorthand) {
+                if let Some(value) = digits.parse::<usize>().ok().and_then(|i| positional.get(i)) {
+                    result.push_str(value);
+                }
+                rest = &after[consumed..];
+                substituted = true;
+                continue;
             }
+            if let Some(tail) = after.strip_prefix("ARGUMENTS") {
+                result.push_str(&all);
+                rest = tail;
+                substituted = true;
+                continue;
+            }
+            let named = declarations
+                .iter()
+                .enumerate()
+                .find_map(|(index, declaration)| {
+                    let name = &declaration.name;
+                    if name.is_empty() || name.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let braced = format!("{{{name}}}");
+                    if after.starts_with(&braced) {
+                        return Some((index, braced.len()));
+                    }
+                    let tail = after.strip_prefix(name)?;
+                    (!tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '['))
+                        .then_some((index, name.len()))
+                });
+            if let Some((index, consumed)) = named {
+                if let Some(value) = positional.get(index) {
+                    result.push_str(value);
+                }
+                rest = &after[consumed..];
+                substituted = true;
+                continue;
+            }
+            result.push('$');
+            rest = after;
         }
-
-        let mut result = Self::substitute_parameters(body, positional, &named);
-
-        // `$ARGUMENTS` = 全部位置参数的原始串（CC 的约定）。
-        if result.contains("$ARGUMENTS") {
-            result = result.replace("$ARGUMENTS", &positional.join(" "));
+        result.push_str(rest);
+        if !substituted && !all.is_empty() {
+            result.push_str("\n\nARGUMENTS: ");
+            result.push_str(&all);
         }
-
         result
     }
 }
@@ -1278,7 +1318,7 @@ mod tests {
         assert_eq!(meta.license, None);
     }
 
-    /// 参数替换：`$name` / `$1` / `$ARGUMENTS`。
+    /// 参数替换：具名参数、零基索引和全部参数。
     #[test]
     fn arguments_are_substituted_by_position() {
         let declarations = vec![
@@ -1296,7 +1336,7 @@ mod tests {
             },
         ];
 
-        let body = "fix $issue on $branch ($1 / $2) all=[$ARGUMENTS]";
+        let body = "fix $issue on $branch ($0 / $1) indexed=[$ARGUMENTS[1]] all=[$ARGUMENTS]";
         let out = SkillLoader::substitute_skill_arguments(
             body,
             &declarations,
@@ -1304,15 +1344,13 @@ mod tests {
         );
         assert!(out.contains("fix 42 on main"), "{out}");
         assert!(out.contains("(42 / main)"), "{out}");
+        assert!(out.contains("indexed=[main]"), "{out}");
         assert!(out.contains("all=[42 main]"), "{out}");
     }
 
-    /// 声明了参数但没给值 → 占位符原样留着。
-    ///
-    /// 替换成空串会让模型拿到一段缺了信息的指令还以为参数就是空的；
-    /// 留着 `$issue` 它就知道缺了一个。
+    /// 与参考规则一致：缺失位置对应空串，未知 shell 变量保持原样。
     #[test]
-    fn a_missing_argument_leaves_the_placeholder() {
+    fn a_missing_argument_is_empty() {
         let declarations = vec![SkillArgument {
             name: "issue".to_string(),
             description: String::new(),
@@ -1320,14 +1358,34 @@ mod tests {
             default: None,
         }];
         let out = SkillLoader::substitute_skill_arguments("fix $issue now", &declarations, &[]);
-        assert!(out.contains("$issue"), "缺参数时占位符必须留着：{out}");
+        assert_eq!(out, "fix  now");
     }
 
-    /// 没有 `arguments` 声明 → 正文原样（不做任何替换）。
     #[test]
-    fn no_declarations_means_no_substitution() {
-        let out = SkillLoader::substitute_skill_arguments("keep $1 as is", &[], &["x".to_string()]);
-        assert_eq!(out, "keep $1 as is");
+    fn undeclared_indexed_arguments_are_zero_based_and_values_are_not_reparsed() {
+        let args = vec![
+            "$1 中文".to_string(),
+            "".to_string(),
+            r"C:\work\path".to_string(),
+        ];
+        let out = SkillLoader::substitute_skill_arguments(
+            "$0|$1|$ARGUMENTS[2]|$99|$0suffix|$PATH",
+            &[],
+            &args,
+        );
+        assert_eq!(out, "$1 中文||C:\\work\\path||$0suffix|$PATH");
+        assert_eq!(
+            SkillLoader::substitute_skill_arguments("task", &[], &args),
+            "task\n\nARGUMENTS: $1 中文  C:\\work\\path"
+        );
+        assert_eq!(
+            SkillLoader::substitute_skill_arguments("$ARGUMENTS", &[], &args),
+            "$1 中文  C:\\work\\path"
+        );
+        assert_eq!(
+            SkillLoader::substitute_skill_arguments("task", &[], &[]),
+            "task"
+        );
     }
 
     /// `shell: 0` → `!cmd` 块**不执行**，原样留在正文里。

@@ -145,6 +145,7 @@ pub async fn process_message(
             bus_rx: context.bus_rx,
             message_id,
             user_message: message,
+            input_intent: input.intent,
             images: &input.images,
             current_model_snapshot: &current_model_snapshot,
             project_root: context.project_root,

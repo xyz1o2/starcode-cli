@@ -475,25 +475,7 @@ impl Agent {
             // 定义级 hooks 是额外约束，不替换项目/用户级 hooks。先跑
             // 全局安全 hook，再跑代理定义内的局部 hook；任一 blocking
             // hook 拒绝都阻止本次工具调用。
-            let pre_hook_result = match hooks::run_pre_tool_hooks_at(
-                self.config.agent_working_dir(),
-                user_input,
-                tool_call,
-            )
-            .await
-            {
-                Err(error) => Err(error),
-                Ok(()) if self.config.subagent_hooks.is_empty() => Ok(()),
-                Ok(()) => {
-                    hooks::run_defined_pre_tool_hooks(
-                        self.config.agent_working_dir(),
-                        &self.config.subagent_hooks,
-                        user_input,
-                        tool_call,
-                    )
-                    .await
-                }
-            };
+            let pre_hook_result = self.run_tool_pre_hooks(user_input, tool_call).await;
             match pre_hook_result {
                 Ok(()) => {
                     // StarLens：首个 Grep 前轻推一次"先回想系统认知"（默认关，不拦截 grep）。
@@ -715,22 +697,118 @@ impl Agent {
         }
     }
 
-    /// 只消费成功 Skill 的内部元数据，保持子代理与父会话的档位相互独立。
-    fn adopt_skill_effort(&mut self, tool_call: &StarToolCall, result: &ToolResult) {
-        if !result.success || tool_call.function.name != "Skill" {
-            return;
+    /// 模型和可信用户入口共享全局及定义级安全 hook，不能因调用来源而绕过。
+    pub(super) async fn run_tool_pre_hooks(
+        &self,
+        user_input: &str,
+        tool_call: &StarToolCall,
+    ) -> Result<(), String> {
+        hooks::run_pre_tool_hooks_at(self.config.agent_working_dir(), user_input, tool_call)
+            .await?;
+        hooks::run_defined_pre_tool_hooks(
+            self.config.agent_working_dir(),
+            &self.config.subagent_hooks,
+            user_input,
+            tool_call,
+        )
+        .await
+    }
+
+    /// 用户技能仍走工具 hook 生命周期；前置拒绝不能进入权限门禁或模板预执行。
+    pub(super) async fn execute_user_skill_with_hooks(
+        &mut self,
+        user_input: &str,
+        tool_call: &StarToolCall,
+    ) -> ToolResult {
+        if let Err(reason) = self.run_tool_pre_hooks(user_input, tool_call).await {
+            let result = ToolResult {
+                success: false,
+                output: None,
+                error: Some(reason),
+                data: None,
+                llm_content: None,
+            };
+            reflection::maybe_write_reflection_memory(
+                self.config.agent_working_dir(),
+                user_input,
+                tool_call,
+                &result,
+            )
+            .await;
+            return result;
         }
-        let Some(effort) = result
+        let result = self
+            .tool_executor
+            .execute_user_skill(tool_call, self.abort_token.clone())
+            .await;
+        self.run_tool_post_hooks(user_input, tool_call, &result)
+            .await;
+        result
+    }
+
+    /// 只读取成功 Skill 的内部元数据，不改动长寿命会话的基线档位。
+    pub(super) fn skill_effort(
+        tool_call: &StarToolCall,
+        result: &ToolResult,
+    ) -> Option<crate::types::ThinkingEffort> {
+        if !result.success || tool_call.function.name != "Skill" {
+            return None;
+        }
+        result
             .data
             .as_ref()
             .and_then(|data| data.get("turn_thinking_effort"))
             .and_then(serde_json::Value::as_str)
             .and_then(crate::types::ThinkingEffort::parse_skill_effort)
-        else {
-            return;
-        };
-        self.thinking_effort = effort.clone();
-        self.tool_executor.set_agent_parent_thinking_effort(effort);
+    }
+
+    /// 只在一次性工具循环实例内采纳覆盖，保持子代理与父会话的档位相互独立。
+    fn adopt_skill_effort(&mut self, tool_call: &StarToolCall, result: &ToolResult) {
+        if let Some(effort) = Self::skill_effort(tool_call, result) {
+            self.thinking_effort = effort.clone();
+            self.tool_executor.set_agent_parent_thinking_effort(effort);
+        }
+    }
+
+    /// 两种调用来源共享完成、失败审计与反思，不对前置 hook 已阻止的工具补发完成。
+    async fn run_tool_post_hooks(
+        &self,
+        user_input: &str,
+        tool_call: &StarToolCall,
+        result: &ToolResult,
+    ) {
+        hooks::run_post_tool_hooks_at(
+            self.config.agent_working_dir(),
+            user_input,
+            tool_call,
+            result,
+        )
+        .await;
+        if !self.config.subagent_hooks.is_empty() {
+            hooks::run_defined_post_tool_hooks(
+                self.config.agent_working_dir(),
+                &self.config.subagent_hooks,
+                user_input,
+                tool_call,
+                result,
+            )
+            .await;
+        }
+        if !result.success {
+            let reason = result
+                .error
+                .clone()
+                .or_else(|| result.output.clone())
+                .unwrap_or_else(|| "tool failed".to_string());
+            hooks::run_post_tool_failure_hooks(tool_call, &reason).await;
+        }
+        reflection::maybe_write_reflection_memory(
+            self.config.agent_working_dir(),
+            user_input,
+            tool_call,
+            result,
+        )
+        .await;
     }
 
     /// 消费一次工具执行结果，保证串行 barrier 与批处理的后处理完全一致。
@@ -757,41 +835,8 @@ impl Agent {
             *successful_edit_happened = true;
             self.verify_successful_edit(messages, tool_call);
         }
-        hooks::run_post_tool_hooks_at(
-            self.config.agent_working_dir(),
-            user_input,
-            tool_call,
-            &result,
-        )
-        .await;
-        if !self.config.subagent_hooks.is_empty() {
-            hooks::run_defined_post_tool_hooks(
-                self.config.agent_working_dir(),
-                &self.config.subagent_hooks,
-                user_input,
-                tool_call,
-                &result,
-            )
+        self.run_tool_post_hooks(user_input, tool_call, &result)
             .await;
-        }
-        // 失败单独走一个事件 —— 外部 harness 常要按"工具失败了"做不同处理
-        // （重试、告警、换策略），而 `PostToolUse` 的 `tool_success=false`
-        // 太笼统。
-        if !result.success {
-            let reason = result
-                .error
-                .clone()
-                .or_else(|| result.output.clone())
-                .unwrap_or_else(|| "tool failed".to_string());
-            hooks::run_post_tool_failure_hooks(tool_call, &reason).await;
-        }
-        reflection::maybe_write_reflection_memory(
-            self.config.agent_working_dir(),
-            user_input,
-            tool_call,
-            &result,
-        )
-        .await;
         if let Some(instruction) =
             record_tool_outcome(loop_state, &tool_call.function.name, &result)
         {

@@ -275,7 +275,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | 项 | 现状 | 位置 |
 |---|---|---|
 | 配置根写死 | **已修**：`global_star_dir()` 认 `STAR_CONFIG_DIR`（对标 `CLAUDE_CONFIG_DIR`；绝对/相对均可，空白视为未设，只影响全局层，项目 `.star` 仍由上溯发现） | ✅ `core/config/storage.rs:31` |
-| 全局层无 `.claude/` 回落 | 指令层已支持 `~/.claude/CLAUDE.md`；但 skills/agents/commands/等仍只读 `~/.star/*` | ❌ 部分 |
+| 全局层无 `.claude/` 回落 | 指令层支持 `~/.claude/CLAUDE.md`；技能目录已兼容 `.claude/skills` 和 `~/.claude/skills`（详见下文）。agents/commands 等仍未在本次扩展 | 部分：`core/config/storage.rs`、`agent/skills/catalog.rs` |
 | 无 `CLAUDE.local.md` | **已修** | ✅ `utils/project_context.rs` |
 | 无 `.claude/CLAUDE.md` | **已修**（`agent/system_prompt_merge.rs` 的旧实现无调用者，未基于它扩展） | ✅ 同上 |
 | 无 `@import` 展开 | **已修（2026-11-10）**：`expand_imports`（`utils/project_context.rs`）—— 相对路径相对所在文件解析、`~/` 到 home、围栏内不展开、深度上限 5、环检测、目标缺失保留原行；合并路径（`load_merged_project_context`）已接线 | ✅ `utils/project_context.rs` |
@@ -302,13 +302,24 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | workflows 路径打架 | `core/tools/workflow.rs:54` 读 `.star/workflows`；`core/workflow/mod.rs:129` 和 `commands/compat.rs:580` 读 `.claude/workflows` | ✅ |
 | settings 热重载 | `SettingsManager` 是 300 秒 TTL 缓存，非文件监听 | ✅ `core/config/settings_manager.rs:337` |
 | 无 `~/.claude.json` 等价层 | — | ❌ |
-| skills / commands / agents 目录 | 全走 `.star/` + `~/.star/`，无 `.claude/` 回落 | ✅ `storage.rs:49-70,133-141` |
+| skills / commands / agents 目录 | skills 共用 Star + Claude 兼容 catalog；commands / agents 不因此获得 Claude 目录兼容 | `storage.rs::skill_roots`、`agent/skills/catalog.rs` |
 
 **死代码确认**：`agent/system_prompt_merge.rs:120-166` 的 `load_claudemd_files` 会读 `.claude/CLAUDE.md`、`.claude/commands/*.md`、`~/.claude/CLAUDE.md`，但 `SystemPromptMerger` 全仓只有 `agent/mod.rs:46` 的 mod 声明，无任何构造或调用点。**看着能用，实际不走。** 修 `.claude/` 记忆兼容时不要基于它扩展，直接在 `project_context.rs` 上改。
 
 **workflows 确认**：`WorkflowManager`（`core/workflow/mod.rs:113`）除自身定义外无引用；`WorkflowTool` 在 `core/config/runtime_bootstrap/agent_runtime.rs:236` 注册，是活的。已删除的 `parity-orphaned.md` 曾把 Workflow 整体列为桩实现，**结论过宽**。
 
 ---
+
+### 技能目录兼容与调用边界
+
+- `Storage::skill_roots()` 的优先级为：Star 项目 → Star 用户 → Star 扩展 → Claude 项目 → Claude 用户。Claude 用户根遵守非空的 `CLAUDE_CONFIG_DIR`，默认 `~/.claude/skills`。
+- 共享 catalog 识别直接子目录的 `<id>/SKILL.md` 和根目录的 `<id>.skill.md`。调用 ID 来自文件系统名称，不是 frontmatter 的显示名。同 ID 首个定义生效；disabled 定义遮蔽低优先级同名技能。
+- slash 补全、`/skills list/show/reload`、Skill 工具查找共用 catalog。内置命令和别名优先于目录技能，目录技能优先于同名插件 shell 命令；原生 `/loop` 不会被技能覆盖。
+- `user-invocable` 与 `disable-model-invocation` 分别控制用户和模型入口。用户 slash 分派只发送调用 ID 和 JSON 参数数组，在真实 agent 回合中经 `ToolExecutor` 门禁、shell 预审批后展开正文；模型 JSON 不能伪造用户来源。失败、拒绝或中断不继续请求 provider。
+- 用户技能与模型工具共用项目/用户级及定义级 `PreToolUse` / `PostToolUse` 生命周期；blocking 前置 hook 拒绝后不执行模板或应用技能授权，也不补发完成 hook。技能 `effort` 仅覆盖当前工具循环，不改会话基线，提前丢弃输入流也不泄漏到下一条消息。
+- 目录技能参数使用零基 `$0` / `$ARGUMENTS[0]`，`$ARGUMENTS` 表示全部参数。无需声明 `arguments`；缺失位置为空，参数值不二次展开。custom agent 的旧参数接口不变。
+- `/skills reload` 重扫磁盘并报告 ID 增删；slash 候选通过事件循环异步刷新，执行时也重读定义。但 Skill 工具的模型广告和 schema 名称列表仍在工具构造时缓存，不应宣称 reload 已刷新当前会话的模型广告。
+- 这不是完整 Claude 技能兼容：ancestor/managed roots、插件 prompt namespace、完整 YAML 语义不在此兼容范围内。`skill_sandbox` 只是内容标记，不代表实现了操作系统级 sandbox。
 
 ## 3. 差距矩阵与优先级
 

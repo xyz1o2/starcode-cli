@@ -843,12 +843,49 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     Ok(())
 }
 
+/// 参数采用 JSON 数组传给回合内技能分派，不再次按空白或 shell 规则拆分。
+fn encode_user_skill_request(name: &str, args: &[String]) -> Result<String, serde_json::Error> {
+    Ok(format!("/{} {}", name, serde_json::to_string(args)?))
+}
+
+/// 仅转交可信的用户调用请求；正文展开、Plan 和权限规则仍由 agent 执行路径负责。
+async fn dispatch_user_skill(
+    skill: &crate::agent::skills::loader::SkillDefinition,
+    args: &[String],
+    ctx: CommandContext<'_>,
+) -> CommandResult {
+    if !skill.metadata.user_may_invoke() {
+        return Err(
+            crate::core::i18n::t1("cmd.skills.not_user_invocable").replace("{name}", &skill.name)
+        );
+    }
+    let text = encode_user_skill_request(&skill.name, args).map_err(|error| error.to_string())?;
+    let message_id = ctx.state.next_message_id;
+    ctx.agent_tx
+        .send(crate::runtime::messages::AgentRequest::SendUserInput {
+            message_id,
+            input: crate::types::UserInput::command_eligible(text),
+        })
+        .await
+        .map_err(|_| crate::core::i18n::t1("cmd.skills.send_failed"))?;
+    ctx.state.next_message_id += 1;
+    Ok(())
+}
+
 async fn plugin_command_fallback(
     name: &str,
     args: Vec<String>,
     ctx: CommandContext<'_>,
 ) -> CommandResult {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    // 同名目录技能优先于插件 shell，即便用户不可调用也不能落到插件执行。
+    if let Some(skill) = crate::agent::skills::catalog::discover_skills(&cwd)
+        .await
+        .into_iter()
+        .find(|skill| skill.name == name)
+    {
+        return dispatch_user_skill(&skill, &args, ctx).await;
+    }
     let result = crate::core::plugins::execute_plugin_command(&cwd, name, &args).await?;
 
     let Some(result) = result else {
@@ -1154,6 +1191,129 @@ mod dispatch_tests {
     use super::*;
     use crate::runtime::messages::AgentRequest;
     use tokio::sync::mpsc;
+
+    fn directory_skill(user_invocable: bool) -> crate::agent::skills::loader::SkillDefinition {
+        crate::agent::skills::loader::SkillDefinition {
+            name: "fixture-directory-id".into(),
+            description: "Fixture skill".into(),
+            location: "fixture/SKILL.md".into(),
+            body: "SECRET BODY: must not be expanded by slash routing".into(),
+            disabled: false,
+            version: None,
+            metadata: crate::agent::skills::loader::SkillMetadata {
+                name: "Display name, not the invocation ID".into(),
+                user_invocable,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn user_skill_encoding_preserves_upstream_argument_boundaries() {
+        let args =
+            system::split_command_args(r#"--path "a  b" '' "" C:\work\file.rs don't 'two words'"#);
+        assert_eq!(
+            args,
+            [
+                "--path",
+                "a  b",
+                "",
+                "",
+                r"C:\work\file.rs",
+                "don't",
+                "two words"
+            ]
+        );
+        let encoded = encode_user_skill_request("fixture-directory-id", &args).unwrap();
+        let (name, payload) = encoded.split_once(' ').unwrap();
+        assert_eq!(name, "/fixture-directory-id");
+        assert_eq!(serde_json::from_str::<Vec<String>>(payload).unwrap(), args);
+        assert_eq!(
+            encode_user_skill_request("fixture", &[]).unwrap(),
+            "/fixture []"
+        );
+        let escaped = vec!["\"quoted\" 'single' \\ $()\n中文".to_string()];
+        let encoded = encode_user_skill_request("fixture", &escaped).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(encoded.split_once(' ').unwrap().1).unwrap(),
+            escaped
+        );
+    }
+
+    #[tokio::test]
+    async fn user_skill_dispatch_sends_only_command_eligible_id_and_json_args() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.approval_mode = crate::types::ApprovalMode::Plan;
+        let message_id = state.next_message_id;
+        let (agent_tx, mut agent_rx) = mpsc::channel(1);
+        let args = vec!["a  b".to_string(), String::new(), "quote'\\\"".to_string()];
+        dispatch_user_skill(
+            &directory_skill(true),
+            &args,
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+        match agent_rx.try_recv().unwrap() {
+            AgentRequest::SendUserInput {
+                message_id: id,
+                input,
+            } => {
+                assert_eq!(id, message_id);
+                assert_eq!(input.intent, crate::types::InputIntent::CommandEligible);
+                assert!(input.images.is_empty());
+                let (name, payload) = input.text.split_once(' ').unwrap();
+                assert_eq!(name, "/fixture-directory-id");
+                assert_eq!(serde_json::from_str::<Vec<String>>(payload).unwrap(), args);
+                assert!(!input.text.contains("SECRET BODY"));
+            }
+            other => panic!("expected SendUserInput, got {other:?}"),
+        }
+        assert_eq!(state.next_message_id, message_id + 1);
+        assert_eq!(state.approval_mode, crate::types::ApprovalMode::Plan);
+    }
+
+    #[tokio::test]
+    async fn non_user_invocable_skill_is_rejected_without_sending_a_request() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let message_id = state.next_message_id;
+        let (agent_tx, mut agent_rx) = mpsc::channel(1);
+        let error = dispatch_user_skill(
+            &directory_skill(false),
+            &[],
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("fixture-directory-id"));
+        assert!(agent_rx.try_recv().is_err());
+        assert_eq!(state.next_message_id, message_id);
+    }
+
+    #[tokio::test]
+    async fn closed_agent_channel_does_not_consume_a_skill_message_id() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let message_id = state.next_message_id;
+        let (agent_tx, agent_rx) = mpsc::channel(1);
+        drop(agent_rx);
+        assert!(dispatch_user_skill(
+            &directory_skill(true),
+            &[],
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(state.next_message_id, message_id);
+    }
 
     #[tokio::test]
     async fn compact_forwards_focus_instructions_to_the_agent() {

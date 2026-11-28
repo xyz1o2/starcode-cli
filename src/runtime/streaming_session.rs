@@ -65,6 +65,7 @@ mod tests {
                 bus_rx: &mut bus_rx,
                 message_id: 7,
                 user_message: "test",
+                input_intent: crate::types::InputIntent::Literal,
                 images: &[],
                 current_model_snapshot: "test",
                 project_root: None,
@@ -196,6 +197,7 @@ pub struct StreamingSessionContext<'a> {
     pub bus_rx: &'a mut Option<broadcast::Receiver<Message>>,
     pub message_id: u64,
     pub user_message: &'a str,
+    pub input_intent: crate::types::InputIntent,
     pub images: &'a [crate::types::ImageAttachment],
     pub current_model_snapshot: &'a str,
     pub project_root: Option<&'a Path>,
@@ -254,7 +256,7 @@ pub async fn run_streaming_session(
             .process_user_input_stream(crate::types::UserInput {
                 text: context.user_message.to_string(),
                 images: context.images.to_vec(),
-                intent: crate::types::InputIntent::Literal,
+                intent: context.input_intent,
             })
             .await
         {

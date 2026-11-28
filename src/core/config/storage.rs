@@ -226,31 +226,41 @@ impl Storage {
         self.star_dir().join("extensions")
     }
 
-    /// **所有** skill 根目录（按查找优先级排列）。
-    ///
-    /// # 为什么是三个来源
-    ///
-    /// | 来源 | 位置 | 谁放进去 |
-    /// |---|---|---|
-    /// | 项目 | `.star/skills/` | 用户手写、`/import` 导入 |
-    /// | 全局 | `~/.starcode/skills/` | 用户手写、`/import --user` 导入 |
-    /// | 扩展 | `.star/extensions/skills/` | `/extension` marketplace 安装 |
-    ///
-    /// 扩展这一层以前**没人扫** —— marketplace 装好的 skill 落在
-    /// `.star/extensions/skills/<name>/SKILL.md`，而 agent 只看
-    /// `.star/skills/` 与 `~/.starcode/skills/`，于是「装完的 skill 永远
-    /// 不会被模型调用」。
-    ///
-    /// 这与 Claude Code 的分层一致（<https://code.claude.com/docs/en/skills>）：
-    /// 用户 skill（`~/.claude/skills/`）、项目 skill（`.claude/skills/`）、
-    /// 插件 skill（`<plugin>/skills/`）是**三处独立的扫描源**，插件 skill
-    /// 不会被塞进用户目录。
+    /// 所有技能根目录，按优先级排列：原有 Star 项目、用户、扩展层
+    /// 优先于兼容的 Claude 项目、用户层；同一调用 ID 由首个定义决定。
     pub fn skill_roots(&self) -> Vec<PathBuf> {
+        self.skill_roots_with_users(Self::user_skills_dir(), Self::user_claude_skills_dir())
+    }
+
+    /// 注入用户目录，使根目录顺序可脱离环境变量和真实 home 验证。
+    fn skill_roots_with_users(&self, user_star: PathBuf, user_claude: PathBuf) -> Vec<PathBuf> {
         vec![
             self.project_skills_dir(),
-            Self::user_skills_dir(),
+            user_star,
             self.extensions_skills_dir(),
+            self.project_claude_skills_dir(),
+            user_claude,
         ]
+    }
+
+    /// 项目兼容技能目录，与项目状态根保持一致。
+    pub fn project_claude_skills_dir(&self) -> PathBuf {
+        self.target_dir.join(".claude").join("skills")
+    }
+
+    /// 用户兼容技能目录；非空的 `CLAUDE_CONFIG_DIR` 覆盖 `~/.claude`。
+    pub fn user_claude_skills_dir() -> PathBuf {
+        let config_dir = env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|value| !value.is_empty() && !value.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from);
+        let root = match config_dir {
+            Some(configured) if configured.is_absolute() => configured,
+            Some(configured) => env::current_dir()
+                .map(|cwd| cwd.join(&configured))
+                .unwrap_or(configured),
+            None => home_dir().unwrap_or_else(env::temp_dir).join(".claude"),
+        };
+        root.join("skills")
     }
 
     /// marketplace 安装的 skill 根（`<project>/.star/extensions/skills/`）。
@@ -297,6 +307,26 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_roots_keep_star_priority_before_claude_compatibility() {
+        let fixture = tempfile::tempdir().expect("fixture directory");
+        let project = fixture.path().join("project");
+        let user_star = fixture.path().join("user-star").join("skills");
+        let user_claude = fixture.path().join("user-claude").join("skills");
+        let storage = Storage::for_worktree(project.clone());
+
+        assert_eq!(
+            storage.skill_roots_with_users(user_star.clone(), user_claude.clone()),
+            vec![
+                project.join(".star/skills"),
+                user_star,
+                project.join(".star/extensions/skills"),
+                project.join(".claude/skills"),
+                user_claude,
+            ]
+        );
+    }
 
     /// 回归：项目状态目录不能是全局的 `~/.star`。
     ///

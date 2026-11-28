@@ -560,10 +560,37 @@ impl ToolExecutor {
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
     ) -> ToolResult {
+        self.execute_with_origin(tool_call, update_output, abort_signal, false)
+            .await
+    }
+
+    /// 仅本地用户技能入口可设置来源；门禁和预审批仍走普通执行链。
+    pub(crate) async fn execute_user_skill(
+        &self,
+        tool_call: &StarToolCall,
+        abort_signal: Option<tokio_util::sync::CancellationToken>,
+    ) -> ToolResult {
+        if tool_call.function.name != "Skill" {
+            return Self::error_result(
+                crate::core::i18n::t1("tool.skill.invalid_user_entry").into(),
+            );
+        }
+        self.execute_with_origin(tool_call, None, abort_signal, true)
+            .await
+    }
+
+    async fn execute_with_origin(
+        &self,
+        tool_call: &StarToolCall,
+        update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        abort_signal: Option<tokio_util::sync::CancellationToken>,
+        user_invoked: bool,
+    ) -> ToolResult {
         let guarded = std::panic::AssertUnwindSafe(self.execute_inner(
             tool_call,
             update_output,
             abort_signal,
+            user_invoked,
         ));
 
         match futures::FutureExt::catch_unwind(guarded).await {
@@ -1404,6 +1431,7 @@ impl ToolExecutor {
         tool_call: &StarToolCall,
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
+        user_invoked: bool,
     ) -> ToolResult {
         let original_tool_name = tool_call.function.name.as_str();
         let resolved_tool_name = Self::canonical_tool_name(original_tool_name);
@@ -1601,6 +1629,7 @@ impl ToolExecutor {
             match tool.create_invocation(args.clone()) {
                 Ok(mut invocation) => {
                     invocation.set_originating_tool_call(tool_call);
+                    invocation.set_user_invoked(user_invoked);
                     invocation.set_agent_parent_identity(self.config.agent_identity.clone());
                     if matches!(name, "Agent" | "Skill" | "WorkflowTool") {
                         self.attach_agent_parent_context(invocation.as_mut());

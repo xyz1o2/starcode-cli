@@ -121,19 +121,26 @@ impl PluginCommandCatalog {
         let generation = self.generation;
         let sender = self.sender.clone();
         self.task = Some(runtime.spawn(async move {
-            let candidates = match tokio::time::timeout(
-                REFRESH_TIMEOUT,
-                crate::core::plugins::discover_plugin_commands(&root),
-            )
+            let candidates = match tokio::time::timeout(REFRESH_TIMEOUT, async {
+                let (plugins, skills) = tokio::join!(
+                    crate::core::plugins::discover_plugin_commands(&root),
+                    crate::agent::skills::catalog::discover_skills(&root),
+                );
+                merge_candidates(
+                    skills,
+                    plugins
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|command| PluginCommandCandidate {
+                            name: command.name,
+                            description: command.description,
+                        })
+                        .collect(),
+                )
+            })
             .await
             {
-                Ok(Ok(commands)) => commands
-                    .into_iter()
-                    .map(|command| PluginCommandCandidate {
-                        name: command.name,
-                        description: command.description,
-                    })
-                    .collect(),
+                Ok(candidates) => candidates,
                 _ => Vec::new(),
             };
             let _ = sender.send(Completion {
@@ -145,7 +152,35 @@ impl PluginCommandCatalog {
     }
 }
 
-/// 由事件循环调用；不会等待插件发现，也不在渲染函数里推进刷新状态。
+/// 内置命令及别名优先，目录技能其次，插件 shell 最后；隐藏技能也保留同名占位。
+fn merge_candidates(
+    skills: Vec<crate::agent::skills::loader::SkillDefinition>,
+    plugins: Vec<PluginCommandCandidate>,
+) -> Vec<PluginCommandCandidate> {
+    let mut seen: std::collections::HashSet<String> = crate::commands::system::ALL_COMMANDS
+        .iter()
+        .flat_map(|command| std::iter::once(command.name).chain(command.alt_names.iter().copied()))
+        .map(str::to_owned)
+        .collect();
+    let mut candidates = Vec::new();
+    for skill in skills {
+        if seen.insert(skill.name.clone()) && skill.metadata.user_may_invoke() {
+            candidates.push(PluginCommandCandidate {
+                name: skill.name,
+                description: skill.description,
+            });
+        }
+    }
+    for plugin in plugins {
+        if seen.insert(plugin.name.clone()) {
+            candidates.push(plugin);
+        }
+    }
+    candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    candidates
+}
+
+/// 由事件循环调用；不会等待插件或技能发现，也不在渲染函数里推进刷新状态。
 pub(crate) fn poll(state: &mut ChatState) -> bool {
     let command_palette =
         state.is_palette_open() && matches!(state.palette_mode, PaletteMode::Command);
@@ -225,6 +260,64 @@ mod tests {
             name: name.into(),
             description: "Fixture command".into(),
         }
+    }
+
+    fn skill(name: &str, user_invocable: bool) -> crate::agent::skills::loader::SkillDefinition {
+        crate::agent::skills::loader::SkillDefinition {
+            name: name.into(),
+            description: "Directory skill description".into(),
+            location: format!("fixture/{name}/SKILL.md"),
+            body: "Unused skill body".into(),
+            disabled: false,
+            version: None,
+            metadata: crate::agent::skills::loader::SkillMetadata {
+                name: "Unrelated display title".into(),
+                user_invocable,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn directory_candidates_use_ids_and_preserve_native_skill_plugin_precedence() {
+        let candidates = merge_candidates(
+            vec![
+                skill("help", true),
+                skill("?", true),
+                skill("fixture-shared", true),
+                skill("fixture-shared", true),
+                skill("fixture-hidden", false),
+                skill("fixture-user-only", true),
+            ],
+            vec![
+                candidate("help"),
+                candidate("?"),
+                candidate("fixture-shared"),
+                candidate("fixture-hidden"),
+                candidate("fixture-shell"),
+                candidate("fixture-shell"),
+            ],
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.name.as_str())
+                .collect::<Vec<_>>(),
+            ["fixture-shared", "fixture-shell", "fixture-user-only"]
+        );
+        assert_eq!(candidates[0].description, "Directory skill description");
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("/fixture-");
+        crate::ui::services::suggestions::on_input_changed(&mut state);
+        apply_candidates(&mut state, candidates);
+        assert!(state
+            .command_hints
+            .iter()
+            .any(|hint| hint.starts_with("/fixture-shared - ")));
+        assert!(!state
+            .command_hints
+            .iter()
+            .any(|hint| hint.contains("fixture-hidden")));
     }
 
     #[test]
@@ -546,7 +639,12 @@ mod tests {
         state.set_input_text("/");
         crate::ui::services::suggestions::on_input_changed(&mut state);
         rescan(&mut state).await;
-        assert!(state.plugin_commands.candidates().is_empty());
+        // 注册表损坏只移除插件候选，不应把共享目录中的用户技能当成插件错误清掉。
+        assert!(!state
+            .plugin_commands
+            .candidates()
+            .iter()
+            .any(|candidate| candidate.name == "fixture-check"));
         assert!(state
             .command_hints
             .iter()
