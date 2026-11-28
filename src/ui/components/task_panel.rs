@@ -94,7 +94,7 @@ impl TaskPanel {
     /// 项目级 goal 文件。与 `commands::parity::goal_manager` 的存储同源
     /// （`.star/goals.json`，`Vec<Goal>`）——命令写一笔，面板读一份。
     pub fn goals_file_for_workspace(workspace: &std::path::Path) -> PathBuf {
-        workspace.join(".star").join("goals.json")
+        crate::core::goal_tracking::persistence::project_goals_path(workspace)
     }
 
     /// 只留 InProgress 的目标：`/goal done` 或 progress≥100 之后 goal 自动从
@@ -1547,6 +1547,37 @@ mod tests {
     }
 
     // ── D. goal 进度段 ─────────────────────────────────────────────
+
+    #[test]
+    fn goals_in_subdirectories_share_the_command_persistence_path() {
+        use crate::core::goal_tracking::persistence::project_goals_path;
+        use crate::core::goal_tracking::{GoalManager, GoalPriority};
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("src/nested");
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        let path = project_goals_path(&child);
+        assert_eq!(TaskPanel::goals_file_for_workspace(&child), path);
+        assert_eq!(TaskPanel::goals_file_for_workspace(dir.path()), path);
+        assert!(!dir.path().join(".star").exists());
+
+        let mut mgr = GoalManager::new(Some(path.to_str().unwrap()));
+        let id = mgr
+            .create_goal("Shared goal", None, GoalPriority::Medium)
+            .unwrap();
+        let mut panel = empty_panel();
+        (panel.active_goals, panel.last_goals_mtime) =
+            TaskPanel::load_active_goals_from(&TaskPanel::goals_file_for_workspace(&child));
+        assert_eq!(panel.active_goals.len(), 1);
+        assert_eq!(panel.active_goals[0].id, id);
+        assert!(panel.last_goals_mtime.is_some());
+        assert!(!child.join(".star").exists());
+
+        mgr.clear_all_goals().unwrap();
+        let (goals, _) =
+            TaskPanel::load_active_goals_from(&TaskPanel::goals_file_for_workspace(&child));
+        assert!(goals.is_empty());
+    }
 
     #[test]
     fn load_active_goals_keeps_inprogress_only_newest_first() {

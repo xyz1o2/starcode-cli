@@ -81,6 +81,16 @@ pub struct CodebaseSearchParams {
     pub path: Option<String>,
     #[serde(default)]
     pub budget_profile: Option<String>,
+    #[serde(default = "default_codebase_search_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default)]
+    pub max_symbols: Option<usize>,
+}
+
+fn default_codebase_search_mode() -> String {
+    "lexical".to_string()
 }
 
 pub struct CodebaseSearchInvocation {
@@ -625,13 +635,32 @@ impl ToolInvocation for CodebaseSearchInvocation {
         let query = self.params.query.clone();
         let path = self.params.path.clone();
         let budget_profile = self.params.budget_profile.clone();
+        let mode = self.params.mode.clone();
+        let depth = self.params.depth.unwrap_or(2).clamp(1, 4);
+        let max_symbols = self.params.max_symbols.unwrap_or(3).clamp(1, 5);
         let cache = self.tool.search_cache.clone();
 
         Box::pin(async move {
             let root_path = resolve_codebase_search_root(&self.tool.config, path.as_deref());
 
-            let results =
-                run_codebase_search(root_path, query, budget_profile, update_output, cache).await;
+            let results = if mode.eq_ignore_ascii_case("structure") {
+                let limits = ExploreLimits {
+                    max_symbols,
+                    depth,
+                    max_source_lines: ExploreLimits::default().max_source_lines,
+                };
+                match tokio::task::spawn_blocking(move || {
+                    explore_symbol(&root_path, &query, limits)
+                })
+                .await
+                {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(error)) => format!("Structure search failed: {error}"),
+                    Err(error) => format!("Structure search worker failed: {error}"),
+                }
+            } else {
+                run_codebase_search(root_path, query, budget_profile, update_output, cache).await
+            };
 
             Ok(CoreToolResult {
                 llm_content: Some(results.clone()),
@@ -661,7 +690,7 @@ impl BaseDeclarativeTool for CodebaseSearchTool {
         // （槽 `ranked-cross-file-locate`）。
         // 注意长度受 `compact_tool_definition` 的 160 字符上限约束，
         // `core::prompts::tests::ace_tool_descriptions_fit_compact_limit` 会盯着。
-        "Ranked cross-file search — top relevant regions with match signals, not every raw match. The index is LEXICAL: the query must be code-side terms (identifiers, type names, technical nouns, path fragments) — never the user's sentence verbatim. Use when you know roughly the code's words; for exact strings use Grep."
+        "Search code in lexical mode by default, or use structure mode for callers/callees and impact of a known symbol. Structure mode returns source and call relationships; exact text matches belong to Grep."
     }
 
     fn kind(&self) -> Kind {
@@ -672,9 +701,26 @@ impl BaseDeclarativeTool for CodebaseSearchTool {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["lexical", "structure"],
+                    "description": "Search mode. Defaults to lexical. Use structure for callers, callees, and impact of a known symbol."
+                },
                 "query": {
                     "type": "string",
-                    "description": "Code-side keywords whose terms appear in the code (e.g. 'retry backoff', 'parse config toml'). Do not pass the user's sentence — the index holds identifiers, paths and English comments, so a Chinese or question-shaped phrasing matches nothing. If the request is in another language, translate it yourself into the words the code would use. Keywords, not a full question: a sentence dilutes the ranking."
+                    "description": "In lexical mode, code-side keywords whose terms appear in code. In structure mode, a known function, method, or type symbol name."
+                },
+                "depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4,
+                    "description": "Structure mode call-chain depth (default: 2)."
+                },
+                "max_symbols": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "description": "Structure mode maximum matching symbols to expand (default: 3)."
                 },
                 "path": {
                     "type": "string",
@@ -2003,7 +2049,7 @@ impl Default for ExploreLimits {
 
 /// 复合查询（explore）：命中符号 + **逐字源码** + 直接调用关系 + 影响面，一次返回。
 ///
-/// 对标 codegraph 的 `explore`：agent 平时要 `CodeGraph` → `Read` → 再查调用链，
+/// 对标 codegraph 的 `explore`：结构模式将源码与调用链查询合并到 `CodebaseSearch`，
 /// 三次往返；这里合并成一次，源码按符号的行区间精确截取。输出目标"够用且不
 /// 淹没上下文"——源码默认最多 80 行/符号、最多 3 个符号。
 pub fn explore_symbol(

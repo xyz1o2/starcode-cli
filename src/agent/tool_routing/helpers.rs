@@ -260,7 +260,6 @@ pub(crate) const CORE_TOOL_NAMES: &[&str] = &[
     "Bash",
     "CodebaseSearch",
     "ProjectMap",
-    "CodeGraph",
     // 符号地图：模型需要真实标识符名才能喂词法引擎 —— 请求是中文（或任何
     // 与代码语言不一致的语言）时，它是"翻译字典"。不常驻的话模型看不见它，
     // 中文请求就又落回"拿用户原话去搜"。

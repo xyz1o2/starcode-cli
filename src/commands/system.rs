@@ -2354,9 +2354,15 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
             SlashCommand {
                 name: "clear",
                 alt_names: &["stop", "off", "reset", "none", "cancel"],
-                description: "Clear only the current goal; keep other persistent goals",
+                description: "Clear only the current goal; use clear all to cancel all unfinished goals",
                 category: "Automation",
-                sub_commands: &[],
+                sub_commands: &[SlashCommand {
+                    name: "all",
+                    alt_names: &[],
+                    description: "Cancel all unfinished goals without deleting completed or cancelled history",
+                    category: "Automation",
+                    sub_commands: &[],
+                }],
             },
         ],
     },
@@ -2516,9 +2522,13 @@ pub fn parse_command(input: &str) -> Option<ParsedCommand> {
 
         // 如果主名称没匹配，尝试别名
         if matched.is_none() {
-            matched = current_commands
-                .iter()
-                .find(|cmd| cmd.alt_names.contains(part));
+            matched = current_commands.iter().find(|cmd| {
+                // goal 清除别名仅接受无参数形式，避免 stop all 被规范化为批量取消。
+                let goal_clear_with_args = path.first().is_some_and(|name| name == "goal")
+                    && cmd.name == "clear"
+                    && idx + 1 < parts.len();
+                cmd.alt_names.contains(part) && !goal_clear_with_args
+            });
         }
 
         if let Some(cmd) = matched {
@@ -2860,7 +2870,7 @@ pub fn command_argument_hint(input: &str) -> Option<String> {
         "resume" | "chat resume" => Some("[session]".to_string()),
         "chat save" | "chat share" => Some("[name]".to_string()),
         "chat delete" => Some("<session>".to_string()),
-        "goal" => Some("[<condition>|view|clear]".to_string()),
+        "goal" => Some("[<condition>|view|clear [all]]".to_string()),
         "loop" => Some("[<interval>] [<prompt...>]".to_string()),
         "loop add" => Some("<name> <minutes> <prompt...>".to_string()),
         "loop remove" | "loop pause" | "loop resume" => Some("<name>".to_string()),
@@ -3239,12 +3249,17 @@ mod tests {
             .contains("[<interval>] [<prompt...>]"));
         assert!(command_argument_hint("/goal")
             .unwrap()
-            .contains("[<condition>|view|clear]"));
+            .contains("[<condition>|view|clear [all]]"));
         for (input, expected) in [
             ("/goal", vec![]),
             ("/goal view", vec!["view"]),
             ("/goal stop", vec!["clear"]),
             ("/goal clear all", vec!["clear", "all"]),
+            ("/goal stop all", vec!["stop", "all"]),
+            ("/goal off all", vec!["off", "all"]),
+            ("/goal reset all", vec!["reset", "all"]),
+            ("/goal none all", vec!["none", "all"]),
+            ("/goal cancel all", vec!["cancel", "all"]),
             ("/loop", vec![]),
             ("/loop 5m check", vec!["5m", "check"]),
         ] {

@@ -3,12 +3,11 @@ use crate::agent::agent_loop::TurnResult;
 use crate::agent::loop_engineering::{LoopState, LoopStrategy, StructuredError, ToolCallBudget};
 use crate::agent::nudges;
 use crate::agent::tool_routing::{
-    build_analyzer_skill_tool_call, build_editor_skill_tool_call, build_explore_tool_call,
-    build_json_fallback_prompt, build_navigator_skill_tool_call, build_project_map_tool_call,
-    build_repo_map_tool_call, build_tool_loop_signature, build_validation_tool_call,
-    detect_tool_loop, has_action_intent, is_edit_tool_name, is_read_only_tool_name,
-    json_fallback_extract_tool_call, resolved_read_only_turn_limit, select_best_auto_trigger,
-    AutoTriggerKind,
+    build_analyzer_skill_tool_call, build_editor_skill_tool_call, build_json_fallback_prompt,
+    build_navigator_skill_tool_call, build_project_map_tool_call, build_repo_map_tool_call,
+    build_tool_loop_signature, build_validation_tool_call, detect_tool_loop, has_action_intent,
+    is_edit_tool_name, is_read_only_tool_name, json_fallback_extract_tool_call,
+    resolved_read_only_turn_limit, select_best_auto_trigger, AutoTriggerKind,
 };
 use crate::agent::{hooks, reflection, tool_helpers};
 use crate::core::i18n;
@@ -41,6 +40,7 @@ impl Agent {
     pub(crate) async fn process_llm_response(
         &mut self,
         user_input: &str,
+        routing_input: &str,
         messages: &mut Vec<StarMessage>,
         content: String,
         reasoning: String,
@@ -286,6 +286,7 @@ impl Agent {
             let trigger_result = self
                 .handle_auto_triggers(
                     user_input,
+                    routing_input,
                     messages,
                     content_trimmed,
                     all_active_tools,
@@ -360,18 +361,18 @@ impl Agent {
             // 短输入豁免（<30 字符不 nudge）曾按**长度**一刀切，但中文任务往往
             // 就五六个字（"修复登录 bug"）—— `has_action_intent` 补上中文动词后
             // 判据改成"有没有行动词"，长度只决定**没有**行动词时的兜底。
-            if matches!(trigger_result, TurnResult::Done) && user_input.chars().count() > 5 {
-                let input_len = user_input.chars().count();
+            if matches!(trigger_result, TurnResult::Done) && routing_input.chars().count() > 5 {
+                let input_len = routing_input.chars().count();
                 let looks_like_task = if input_len > 50 {
                     // Long input: nudge if it has any action intent
-                    has_action_intent(user_input)
-                } else if has_action_intent(user_input) {
+                    has_action_intent(routing_input)
+                } else if has_action_intent(routing_input) {
                     // Short/medium input with action keywords: still a task.
                     // （中文任务短，长度不能当"是提问"的证据。）
                     true
                 } else {
                     // Short input without any action keyword: likely a question.
-                    input_len > 30 && has_action_intent(user_input)
+                    input_len > 30 && has_action_intent(routing_input)
                 };
 
                 if looks_like_task {
@@ -1089,6 +1090,7 @@ impl Agent {
     pub(crate) async fn handle_auto_triggers(
         &mut self,
         user_input: &str,
+        routing_input: &str,
         messages: &mut Vec<StarMessage>,
         current_content: &str,
         all_active_tools: &HashSet<String>,
@@ -1122,7 +1124,7 @@ impl Agent {
         let best = select_best_auto_trigger(
             false,
             skip_verification,
-            user_input,
+            routing_input,
             current_content,
             all_active_tools,
             *codebase_search_attempted,
@@ -1144,19 +1146,6 @@ impl Agent {
         ));
 
         match selected.kind {
-            AutoTriggerKind::Explore => {
-                let tool_call = build_explore_tool_call(user_input, current_turn);
-                self.run_auto_trigger_tool(
-                    user_input,
-                    messages,
-                    tool_call,
-                    verification_required,
-                    skip_verification,
-                    loop_state,
-                    None,
-                )
-                .await
-            }
             AutoTriggerKind::CodebaseSearch => {
                 // 闸门**不**在这里置位——它在工具真给出可用结果之后才置。
                 // 冷启动首查几乎必然是 Warming（后台建索引与首轮 LLM 请求并发），
@@ -1174,7 +1163,7 @@ impl Agent {
                 // 「这个功能不存在」。
                 let Some(query) = crate::agent::tool_routing::build_auto_search_query_in(
                     &self.client,
-                    user_input,
+                    routing_input,
                     Some(self.config.target_dir().as_path()),
                 )
                 .await
@@ -2093,6 +2082,7 @@ mod tests {
             let result = agent
                 .run_agentic_loop(
                     "Return the requested change.",
+                    "Return the requested change.",
                     &mut messages,
                     &tools,
                     &names,
@@ -2345,6 +2335,7 @@ mod tests {
             )];
             let result = agent
                 .run_agentic_loop(
+                    "Use the http-effort skill and return its result.",
                     "Use the http-effort skill and return its result.",
                     &mut messages,
                     &tools,

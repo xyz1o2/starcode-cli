@@ -18,6 +18,7 @@ enum GoalCommand {
     Help,
     View,
     Clear,
+    ClearAll,
     List { include_done: bool },
     Create(String),
     Add(String),
@@ -37,6 +38,7 @@ impl GoalCommand {
         match sub.as_str() {
             "help" | "--help" | "-h" if args.len() == 1 => Ok(Self::Help),
             "view" if args.len() == 1 => Ok(Self::View),
+            "clear" if args.len() == 2 && args[1] == "all" => Ok(Self::ClearAll),
             "clear" | "stop" | "off" | "reset" | "none" | "cancel" if args.len() == 1 => {
                 Ok(Self::Clear)
             }
@@ -138,6 +140,8 @@ fn goal_output(
             Some(title) => i18n::t1("cmd.goal.current_cleared").replace("{title}", &title),
             None => i18n::t1("cmd.goal.no_current"),
         }),
+        GoalCommand::ClearAll => Ok(i18n::t1("cmd.goal.all_cleared")
+            .replace("{count}", &mgr.clear_all_goals()?.to_string())),
         GoalCommand::List { include_done } => Ok(render_goals(&mgr, include_done)),
         GoalCommand::Create(title) => {
             let id = mgr.set_current_goal(&title)?;
@@ -237,6 +241,93 @@ mod goal_tests {
     }
 
     #[test]
+    fn clear_all_requires_exact_arguments_without_expanding_clear_aliases() {
+        assert_eq!(
+            GoalCommand::parse(&["clear".into(), "all".into()]).unwrap(),
+            GoalCommand::ClearAll
+        );
+        for args in [
+            vec!["clear", "all", "extra"],
+            vec!["clear", "All"],
+            vec!["clear", " all"],
+            vec!["clear", "all "],
+            vec!["stop", "all"],
+            vec!["off", "all"],
+            vec!["reset", "all"],
+            vec!["none", "all"],
+            vec!["cancel", "all"],
+        ] {
+            assert!(goal_output(
+                &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                || panic!("invalid input must not load storage")
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn clear_all_cancels_legacy_and_current_goals_but_preserves_history() {
+        use crate::core::goal_tracking::{GoalManager, GoalPriority, GoalStatus};
+        crate::core::i18n::reset_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.json");
+        let load = || {
+            let mut mgr = GoalManager::new(Some(path.to_str().unwrap()));
+            mgr.load()?;
+            Ok(mgr)
+        };
+        let mut mgr = load().unwrap();
+        let legacy = mgr
+            .create_goal("legacy", None, GoalPriority::Medium)
+            .unwrap();
+        let paused = mgr
+            .create_goal("paused", None, GoalPriority::Medium)
+            .unwrap();
+        mgr.update_status(&paused, GoalStatus::Paused).unwrap();
+        let done = mgr.create_goal("done", None, GoalPriority::Medium).unwrap();
+        mgr.update_status(&done, GoalStatus::Completed).unwrap();
+        let cancelled = mgr
+            .create_goal("cancelled", None, GoalPriority::Medium)
+            .unwrap();
+        mgr.update_status(&cancelled, GoalStatus::Cancelled)
+            .unwrap();
+        let done_before = serde_json::to_value(mgr.get_goal(&done).unwrap()).unwrap();
+        let cancelled_before = serde_json::to_value(mgr.get_goal(&cancelled).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for arg in ["view", "clear"] {
+            goal_output(&[arg.into()], load).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        goal_output(&["xxx".into()], load).unwrap();
+        let current = load().unwrap().current_goal().unwrap().id.clone();
+        let out = goal_output(&["clear".into(), "all".into()], load).unwrap();
+        assert_eq!(
+            out,
+            crate::core::i18n::t1("cmd.goal.all_cleared").replace("{count}", "3")
+        );
+        let mgr = load().unwrap();
+        assert!(mgr.current_goal().is_none());
+        assert_eq!(mgr.get_all_goals().len(), 5);
+        for id in [legacy, paused, current] {
+            assert_eq!(mgr.get_goal(&id).unwrap().status, GoalStatus::Cancelled);
+        }
+        assert_eq!(
+            serde_json::to_value(mgr.get_goal(&done).unwrap()).unwrap(),
+            done_before
+        );
+        assert_eq!(
+            serde_json::to_value(mgr.get_goal(&cancelled).unwrap()).unwrap(),
+            cancelled_before
+        );
+        let stored = std::fs::read(&path).unwrap();
+        assert_eq!(
+            goal_output(&["clear".into(), "all".into()], load).unwrap(),
+            crate::core::i18n::t1("cmd.goal.all_cleared").replace("{count}", "0")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), stored);
+    }
+
+    #[test]
     fn clear_without_current_preserves_legacy_goals_and_storage() {
         use crate::core::goal_tracking::{GoalManager, GoalPriority, GoalStatus};
         crate::core::i18n::reset_for_tests();
@@ -275,6 +366,7 @@ mod goal_tests {
             vec!["view"],
             vec!["clear"],
             vec!["add", "legacy"],
+            vec!["clear", "all"],
         ] {
             goal_with_manager(
                 CommandContext {

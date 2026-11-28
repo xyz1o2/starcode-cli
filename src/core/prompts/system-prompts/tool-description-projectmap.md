@@ -5,7 +5,7 @@ routing: project-overview
 -->
 Generate a **flat inventory** of the project's structure: file counts by language, notable files, and the top-level directory layout.
 
-This is a statistical overview, **not** a dependency or call-graph analysis. It does not trace imports, module relationships, or entry points — for caller/callee structure use `CodeGraph`, and for ranked cross-file locate use `CodebaseSearch`.
+This is a statistical overview, **not** a dependency or call-graph analysis. It does not trace imports, module relationships, or entry points — for caller/callee structure use `CodebaseSearch` with `mode: "structure"` and a known symbol as `query`; for ranked cross-file locate use its default lexical mode.
 
 **Output sections**:
 - Summary — scanned file count, depth, and limits reached
@@ -22,4 +22,4 @@ This is a statistical overview, **not** a dependency or call-graph analysis. It 
 - `max_files`: scan cap; raise it for large repos
 
 **Use for**: onboarding to an unfamiliar codebase, confirming a project's shape before diving in.
-**NOT for**: finding a specific file (`Glob`), reading content (`Read`), understanding how modules depend on each other (`CodeGraph`), or ranked cross-file locate (`CodebaseSearch`).
+**NOT for**: finding a specific file (`Glob`), reading content (`Read`), tracing a known symbol's callers/callees (`CodebaseSearch`, `mode: "structure"`), or ranked cross-file locate (`CodebaseSearch`, `mode: "lexical"`).

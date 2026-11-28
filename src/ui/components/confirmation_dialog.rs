@@ -301,9 +301,12 @@ pub fn build_confirmation_card_block(
         } else {
             outcome.clone()
         };
+        // 这些工具的标题已经由调用行表达；裁决后只保留授权范围，不再复述待审批标题。
         let summary = if allowed
-            && (confirmation.tool_name.eq_ignore_ascii_case("Bash")
-                || confirmation.tool_name.eq_ignore_ascii_case("MultiEdit"))
+            && matches!(
+                confirmation.tool_name.as_str(),
+                "Bash" | "MultiEdit" | "Skill"
+            )
             && matches!(confirmation.details, ConfirmationDetails::Generic { .. })
         {
             label
@@ -1364,6 +1367,53 @@ mod tests {
             let expected = outcome.replace("Allowed (once)", &i18n::t1("ui.confirm.outcome.once"));
             assert!(text.contains(&expected), "{text}");
         }
+    }
+
+    /// 保存授权后不能仍然显示待审批标题；拒绝和保存失败的原因必须保留。
+    #[test]
+    fn skill_permission_receipt_does_not_repeat_pending_title() {
+        let _state = crate::ui::state::ChatState::test_fixture();
+        let mut confirmation = conf(
+            ConfirmationType::Generic,
+            ConfirmationDetails::Generic {
+                title: "Permission required: Skill".into(),
+                prompt: "Load ui-ux-pro-max".into(),
+            },
+        );
+        confirmation.tool_name = "Skill".into();
+        for outcome in [
+            i18n::t1("ui.confirm.outcome.persisted"),
+            i18n::t1("ui.confirm.outcome.session"),
+            i18n::t1("ui.confirm.outcome.persist_failed").replace("{error}", "read-only"),
+        ] {
+            confirmation.outcome = Some(outcome.clone());
+            let lines = build_confirmation_card_block(
+                &confirmation,
+                80,
+                1,
+                false,
+                false,
+                false,
+                "",
+                &test_theme(),
+            );
+            let text = crate::ui::utils::text::line_plain_text(&lines[0]);
+            assert!(text.contains(&outcome), "{text}");
+            assert!(!text.contains("Permission required"), "{text}");
+            assert!(!text.contains('✓'), "{text}");
+        }
+        confirmation.outcome = Some("Rejected: user feedback".into());
+        let lines = build_confirmation_card_block(
+            &confirmation,
+            80,
+            1,
+            false,
+            false,
+            false,
+            "",
+            &test_theme(),
+        );
+        assert!(crate::ui::utils::text::line_plain_text(&lines[0]).contains("user feedback"));
     }
 
     /// Bash 卡片的风险来自 `estimate_bash_risk`，这里锚定两端：

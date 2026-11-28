@@ -494,16 +494,17 @@ impl ToolInvocation for SkillInvocation {
                         rendered_body,
                     );
 
+                    // 展示正文与模型协议分离；标记只用于目录技能，不能把 fork 结果误报为加载成功。
+                    let mut data = serde_json::json!({"loaded_skill": skill.name});
+                    if let Some(effort) = effort {
+                        data["turn_thinking_effort"] = serde_json::json!(effort);
+                    }
                     Ok(CoreToolResult {
                         llm_content: Some(output.clone()),
-                        return_display: Some(output.clone()),
+                        return_display: Some(rendered_body),
                         output,
                         error: None,
-                        data: effort.map(|effort| {
-                            serde_json::json!({
-                                "turn_thinking_effort": effort,
-                            })
-                        }),
+                        data: Some(data),
                     })
                 } else {
                     let output = i18n::t1("tool.skill.no_agent").replace("{name}", &skill_name);
@@ -623,6 +624,12 @@ mod tests {
         assert!(result
             .output
             .contains(&format!("<skill_sandbox name=\"{FIXTURE_ID}\"")));
+        assert_eq!(result.llm_content.as_deref(), Some(result.output.as_str()));
+        assert_eq!(
+            result.return_display.as_deref(),
+            Some("user-only body trusted argument")
+        );
+        assert_eq!(result.data.as_ref().unwrap()["loaded_skill"], FIXTURE_ID);
         assert!(approval.commands.lock().expect("commands").is_empty());
     }
 

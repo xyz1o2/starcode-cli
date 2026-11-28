@@ -48,7 +48,6 @@ fn tool_description_key_map() -> &'static std::collections::HashMap<&'static str
         m.insert("LS", "ls");
         m.insert("CodebaseSearch", "codebase_search");
         m.insert("ProjectMap", "projectmap");
-        m.insert("CodeGraph", "code_graph");
         m.insert("RepoMap", "repomap");
         m.insert("ToolSearch", "toolsearch");
         m.insert("GetDiagnostics", "getdiagnostics");
@@ -153,7 +152,7 @@ pub fn tool_description_filename(tool_name: &str) -> Option<String> {
     tool_description_key(tool_name).map(|key| format!("tool-description-{}.md", key))
 }
 
-/// 该工具在 frontmatter 里**主张的职责槽**（`routing:` 字段）。
+/// 该工具在 frontmatter 里**主张的职责槽**（`routing:` 字段，多个槽用逗号分隔）。
 ///
 /// 这是"这个活儿归谁"的**声明端**。权威名单在
 /// [`crate::core::prompts::routing_matrix::ROUTING_MATRIX`]；这里的取值必须与之一致，
@@ -195,8 +194,14 @@ pub fn declared_routing_claims() -> Vec<(String, String, Vec<String>)> {
                 .map(|(k, _)| (*k).to_string())
                 .collect();
             tools.sort();
-            Some((filename, routing, tools))
+            Some(
+                routing
+                    .split(',')
+                    .map(|id| (filename.clone(), id.trim().to_string(), tools.clone()))
+                    .collect::<Vec<_>>(),
+            )
         })
+        .flatten()
         .collect()
 }
 
@@ -284,6 +289,39 @@ mod tests {
     fn tool_body_todos_use_managetasks_file() {
         let body = resolve_tool_body("TodoWrite").expect("TodoWrite 映射到 managetasks");
         assert!(!body.is_empty());
+    }
+
+    #[test]
+    fn codebase_search_claims_lexical_and_structure_routes() {
+        let claims: Vec<String> = declared_routing_claims()
+            .into_iter()
+            .filter(|(file, _, _)| file == "tool-description-codebase_search.md")
+            .map(|(_, routing, tools)| {
+                assert_eq!(tools, vec!["CodebaseSearch".to_string()]);
+                routing
+            })
+            .collect();
+        assert_eq!(claims, vec!["ranked-cross-file-locate", "call-structure"]);
+    }
+
+    #[test]
+    fn code_graph_has_no_prompt_mapping_or_embedded_description() {
+        assert!(tool_description_filename("CodeGraph").is_none());
+        assert!(resolve_tool_description("CodeGraph").is_none());
+        assert!(resolve_tool_body("CodeGraph").is_none());
+        assert!(super::super::SystemPrompts::get("tool-description-code_graph.md").is_none());
+    }
+
+    #[test]
+    fn search_navigation_guides_use_codebase_search_for_structure() {
+        for tool in ["CodebaseSearch", "ProjectMap", "RepoMap"] {
+            let body = resolve_tool_body(tool).expect("导航工具必须有使用说明");
+            assert!(body.contains("structure"), "{tool} 必须说明结构查询模式");
+            assert!(
+                !body.contains("CodeGraph"),
+                "{tool} 不应再指示调用独立结构工具"
+            );
+        }
     }
 
     #[test]

@@ -165,11 +165,6 @@ fn register_agent_execution_tools(
     use crate::core::tools::codebase_search::CodebaseSearchTool;
     tool_registry.register_tool(Arc::new(CodebaseSearchTool::new(config.clone())));
     tool_registry.register_tool(Arc::new(
-        crate::core::tools::code_graph_tool::CodeGraphTool::with_base_dir(
-            config.agent_working_dir().to_path_buf(),
-        ),
-    ));
-    tool_registry.register_tool(Arc::new(
         crate::core::tools::repo_map_tool::RepoMapTool::with_base_dir(
             config.agent_working_dir().to_path_buf(),
         ),

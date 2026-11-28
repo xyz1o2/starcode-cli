@@ -218,6 +218,30 @@ impl GoalManager {
         })
     }
 
+    /// 批量取消所有非终态目标；保留完成和取消历史，并在落盘成功后更新内存。
+    pub fn clear_all_goals(&mut self) -> Result<usize, String> {
+        if self
+            .goals
+            .values()
+            .all(|goal| matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled))
+        {
+            return Ok(0);
+        }
+        self.commit(|goals| {
+            let now = chrono::Utc::now().timestamp();
+            let mut count = 0;
+            for goal in goals.values_mut() {
+                if !matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+                    goal.status = GoalStatus::Cancelled;
+                    goal.tags.retain(|tag| tag != CURRENT_GOAL_TAG);
+                    goal.updated_at = now;
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+    }
+
     /// 创建子目标
     pub fn create_sub_goal(
         &mut self,
@@ -425,6 +449,80 @@ mod tests {
         reloaded.load().unwrap();
         assert!(reloaded.current_goal().is_none());
         assert_eq!(reloaded.get_active_goals().len(), 2);
+    }
+
+    #[test]
+    fn clearing_all_nonterminal_goals_preserves_history_and_current_marker_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = manager(dir.path());
+        let current = mgr.set_current_goal("Current").unwrap();
+        let legacy = mgr.create_goal("Legacy", None, GoalPriority::High).unwrap();
+        let paused = mgr.create_goal("Paused", None, GoalPriority::Low).unwrap();
+        mgr.update_status(&paused, GoalStatus::Paused).unwrap();
+        let completed = mgr
+            .create_goal("Completed", None, GoalPriority::Medium)
+            .unwrap();
+        mgr.update_status(&completed, GoalStatus::Completed)
+            .unwrap();
+        let cancelled = mgr
+            .create_goal("Cancelled", None, GoalPriority::Medium)
+            .unwrap();
+        mgr.update_status(&cancelled, GoalStatus::Cancelled)
+            .unwrap();
+        let completed_before = serde_json::to_value(mgr.get_goal(&completed).unwrap()).unwrap();
+        let cancelled_before = serde_json::to_value(mgr.get_goal(&cancelled).unwrap()).unwrap();
+
+        assert_eq!(mgr.clear_all_goals().unwrap(), 3);
+        let mut reloaded = manager(dir.path());
+        reloaded.load().unwrap();
+        assert_eq!(reloaded.get_all_goals().len(), 5);
+        assert!(reloaded.current_goal().is_none());
+        for id in [&current, &legacy, &paused] {
+            let goal = reloaded.get_goal(id).unwrap();
+            assert_eq!(goal.status, GoalStatus::Cancelled);
+            assert!(!goal.tags.iter().any(|tag| tag == CURRENT_GOAL_TAG));
+        }
+        assert_eq!(
+            serde_json::to_value(reloaded.get_goal(&completed).unwrap()).unwrap(),
+            completed_before
+        );
+        assert_eq!(
+            serde_json::to_value(reloaded.get_goal(&cancelled).unwrap()).unwrap(),
+            cancelled_before
+        );
+        let stored = std::fs::read(dir.path().join("goals.json")).unwrap();
+        assert_eq!(reloaded.clear_all_goals().unwrap(), 0);
+        assert_eq!(
+            std::fs::read(dir.path().join("goals.json")).unwrap(),
+            stored
+        );
+        reloaded
+            .update_status(&current, GoalStatus::InProgress)
+            .unwrap();
+        assert!(reloaded.current_goal().is_none());
+    }
+
+    #[test]
+    fn failed_clear_all_transaction_preserves_memory_and_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = manager(dir.path());
+        mgr.set_current_goal("Current").unwrap();
+        let paused = mgr
+            .create_goal("Paused", None, GoalPriority::Medium)
+            .unwrap();
+        mgr.update_status(&paused, GoalStatus::Paused).unwrap();
+        let before = serde_json::to_value(&mgr.goals).unwrap();
+        let stored = std::fs::read(dir.path().join("goals.json")).unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+        mgr.persistence = GoalPersistence::new(Some(blocker.join("goals.json").to_str().unwrap()));
+
+        assert!(mgr.clear_all_goals().is_err());
+        assert_eq!(serde_json::to_value(&mgr.goals).unwrap(), before);
+        assert_eq!(
+            std::fs::read(dir.path().join("goals.json")).unwrap(),
+            stored
+        );
     }
 
     #[test]

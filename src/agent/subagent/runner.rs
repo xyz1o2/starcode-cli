@@ -94,7 +94,6 @@ pub const EXPLORER_READONLY_TOOLS: &[&str] = &[
     "LS",
     "ReadManyFiles",
     "CodebaseSearch",
-    "CodeGraph",
     "RepoMap",
     "NotebookRead",
     "TodoWrite",
@@ -2149,7 +2148,7 @@ mod tests {
                 tool
             );
         }
-        for tool in ["Read", "Grep", "Glob", "LS", "CodeGraph", "RepoMap"] {
+        for tool in ["Read", "Grep", "Glob", "LS", "CodebaseSearch", "RepoMap"] {
             assert!(
                 EXPLORER_READONLY_TOOLS.contains(&tool),
                 "{} 是 Explore 的核心检索工具，必须在名单里",

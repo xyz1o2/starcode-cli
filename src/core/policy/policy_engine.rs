@@ -16,7 +16,7 @@ pub struct FunctionCall {
     ///
     /// 为什么需要它：`is_safe_query_tool` 是一份**硬编码名单**，新加的只读
     /// 工具如果忘了加进去，就会每次调用都弹权限确认。
-    /// 现场：`RepoMap` / `CodeGraph` / `ProjectMap` 都实现了
+    /// 现场：`RepoMap` / `CodebaseSearch` / `ProjectMap` 都实现了
     /// `is_read_only() == true`，但都不在名单里 —— 于是
     /// 「读一下项目符号图」这种纯读操作也要用户点确认
     /// （截图里的 `✓ Permission required: RepoMap`）。
@@ -359,7 +359,7 @@ impl PolicyEngine {
         use crate::core::auto_mode::service::AutoVerdict;
         // 工具自己声明「只读」→ 放行。
         //
-        // 工具的实现者最清楚它读不读（`RepoMap` / `CodeGraph` / `ProjectMap`
+        // 工具的实现者最清楚它读不读（`RepoMap` / `CodebaseSearch` / `ProjectMap`
         // 都实现了 `is_read_only() == true`）。硬编码名单 `is_safe_query_tool`
         // 是兜底 —— 新加只读工具时忘了加进名单，那份纯读操作就会每次都弹
         // 权限确认（现场：`✓ Permission required: RepoMap`）。

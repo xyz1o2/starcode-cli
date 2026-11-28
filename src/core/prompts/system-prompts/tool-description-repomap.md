@@ -13,7 +13,7 @@ Search is lexical — it matches the words the code actually uses. When the requ
 
 **NOT for**:
 - Exact string / regex matches → `Grep`; ranked regions for a known query → `CodebaseSearch`
-- Caller/callee structure for one symbol → `CodeGraph`; reading a known file → `Read`
+- Caller/callee structure for one symbol → `CodebaseSearch` with `mode: "structure"` and that symbol as `query`; reading a known file → `Read`
 
 **Params**: `focus` (optional word from the request), `path` (root, default cwd), `max_entries` (default 60)
 

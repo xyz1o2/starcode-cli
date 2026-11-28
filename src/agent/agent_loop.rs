@@ -193,6 +193,7 @@ impl Agent {
     pub(crate) async fn run_agentic_loop(
         &mut self,
         user_input: &str,
+        routing_input: &str,
         messages: &mut Vec<StarMessage>,
         all_tools: &[crate::types::StarTool],
         all_active_tools: &HashSet<String>,
@@ -211,7 +212,7 @@ impl Agent {
         let mut editor_skill_attempted = false;
         let mut project_map_attempted = false;
         let skip_verification =
-            crate::agent::policies::automation::should_skip_verification(user_input);
+            crate::agent::policies::automation::should_skip_verification(routing_input);
         let mut verification_required = crate::agent::tool_helpers::VerificationState::default();
         let tool_loop_repeat_threshold = resolved_tool_loop_repeat_threshold();
         let mut tool_signature_history: VecDeque<String> = VecDeque::new();
@@ -236,7 +237,7 @@ impl Agent {
 
         // Handle prefetch logic
         self.handle_prefetch(
-            user_input,
+            routing_input,
             messages,
             all_active_tools,
             history_len,
@@ -403,6 +404,7 @@ impl Agent {
             let turn_result = self
                 .execute_turn(
                     user_input,
+                    routing_input,
                     messages,
                     all_tools,
                     all_active_tools,
@@ -1006,6 +1008,7 @@ impl Agent {
     pub(crate) async fn execute_turn(
         &mut self,
         user_input: &str,
+        routing_input: &str,
         messages: &mut Vec<StarMessage>,
         all_tools: &[crate::types::StarTool],
         all_active_tools: &HashSet<String>,
@@ -1060,7 +1063,7 @@ impl Agent {
                 total_tools: all_tools.len(),
             }
         } else {
-            select_tools_for_turn_for_client(&self.client, all_tools, user_input, current_turn)
+            select_tools_for_turn_for_client(&self.client, all_tools, routing_input, current_turn)
         };
 
         if !turn_tool_selection.tools.is_empty()
@@ -1243,6 +1246,7 @@ impl Agent {
                 let result = self
                     .process_llm_response(
                         user_input,
+                        routing_input,
                         messages,
                         content,
                         reasoning,

@@ -1,6 +1,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::core::i18n;
 use crate::types::{ChatEntryType, EntryStatus};
 use crate::ui::state::ChatState;
 use crate::ui::themes::theme::Theme;
@@ -497,6 +498,8 @@ fn build_tool_argument_display(
     let mut extra_info: Vec<String> = Vec::new();
 
     let mut summary = match name {
+        // 技能正文和参数不是调用标题；保留调用 ID，避免内部数组摘要抢占整行。
+        "Skill" => get_str(&["skill"]).unwrap_or_default(),
         "EnterPlanMode" => {
             let reason = get_str(&["reason"]).unwrap_or_else(|| "No reason provided".to_string());
             extra_info.push(reason);
@@ -616,11 +619,6 @@ fn build_tool_argument_display(
             }
             summary
         }
-        // CodeGraph（explore 形态）仍是"按符号查"：直显符号名，
-        // 不显示 `symbol=` 键名。depth / max_symbols 是内部预算，不占摘要。
-        "CodeGraph" => get_str(&["symbol"])
-            .map(|symbol| truncate_chars_with_ellipsis(&symbol, 40))
-            .unwrap_or_default(),
         // MCP：`mcp__<server>__<tool>`，参数结构由外部 server 决定。
         // 参数的风格千奇百怪，但"这行在调什么"的答案几乎总是同一类键
         // （query/url/path/tool_name），识别得出来就直显值 + 内容摘要进
@@ -853,6 +851,33 @@ fn render_rich_tool_content(
         // 非 diff 工具：根据工具类型决定折叠态显示方式
         let display_output = tr.display_output();
         let text = display_output.as_ref();
+
+        // 仅目录技能带加载标记。fork、custom agent 以及失败结果仍走原有结果路径。
+        if tr.success
+            && crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
+                == "Skill"
+            && tr
+                .data
+                .as_ref()
+                .and_then(|data| data.get("loaded_skill"))
+                .and_then(|name| name.as_str())
+                .is_some()
+        {
+            lines.push(Line::from(i18n::t1("ui.tool.skill_loaded")));
+            if expanded {
+                let body = crate::ui::utils::text::sanitize_for_tui(text);
+                lines.extend(crate::ui::utils::render::build_assistant_body_block(
+                    &body,
+                    false,
+                    tool_inner_width.max(1),
+                ));
+            } else if !text.trim().is_empty() {
+                lines.push(crate::ui::components::common::expand_hint(&i18n::t1(
+                    "ui.tool.skill_expand",
+                )));
+            }
+            return lines;
+        }
 
         // ===== 查看类工具：折叠态只显示摘要行 =====
         if !expanded && !text.trim().is_empty() && tr.success {
@@ -1567,6 +1592,126 @@ mod tests {
         }
     }
 
+    fn skill_display_fixture() -> ChatState {
+        use crate::types::{
+            ChatEntry, ChatEntryType, ConfirmationDetails, ConfirmationType, ToolConfirmation,
+        };
+        let mut state = ChatState::test_fixture();
+        // 只拍本次工具交互，避免欢迎页与本机工作目录占据快照。
+        state.chat_history.clear();
+        let call = call_for(
+            "Skill",
+            r#"{"skill":"ui-ux-pro-max","args":["design a page"]}"#,
+        );
+        state
+            .chat_history
+            .push(ChatEntry::tool_call("", call.clone()));
+        let mut approval = ChatEntry::new(ChatEntryType::ToolConfirmation, String::new());
+        approval.tool_call = Some(call.clone());
+        approval.confirmation = Some(ToolConfirmation {
+            tool_name: "Skill".into(),
+            operation_type: ConfirmationType::Generic,
+            details: ConfirmationDetails::Generic {
+                title: "Permission required: Skill".into(),
+                prompt: "Load skill".into(),
+            },
+            is_dangerous: false,
+            outcome: Some(i18n::t1("ui.confirm.outcome.persisted")),
+            reason: None,
+            presentation: Default::default(),
+        });
+        state.chat_history.push(approval);
+        state.chat_history.push(ChatEntry::tool_result("", call, crate::types::ToolResult {
+            success: true,
+            output: Some("# Design guidance\n\nUse **clear hierarchy**.\n\n- Check contrast\n- Keep focus visible".into()),
+            error: None,
+            data: Some(serde_json::json!({"loaded_skill": "ui-ux-pro-max"})),
+            llm_content: Some("<skill_sandbox name=\"ui-ux-pro-max\" source=\"/private/SKILL.md\">complete model content</skill_sandbox>".into()),
+        }));
+        state
+    }
+
+    #[test]
+    fn snapshot_skill_loaded_collapsed() {
+        let mut state = skill_display_fixture();
+        let lines = super::super::chat_history::render_chat_lines(&mut state, 64);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Skill(ui-ux-pro-max)"), "{text}");
+        assert!(text.contains(&i18n::t1("ui.tool.skill_loaded")), "{text}");
+        for hidden in [
+            "args=",
+            "Permission required",
+            "skill_sandbox",
+            "/private",
+            "Design guidance",
+        ] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        assert_lines_render!("skill_loaded_collapsed", 64, 7, &lines);
+    }
+
+    #[test]
+    fn snapshot_skill_loaded_expanded() {
+        let mut state = skill_display_fixture();
+        state.expanded_tool_call_ids.insert("t1".into());
+        let lines = super::super::chat_history::render_chat_lines(&mut state, 44);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Design guidance"), "{text}");
+        assert!(text.contains("clear hierarchy"), "{text}");
+        assert!(text.contains("Keep focus visible"), "{text}");
+        assert!(!text.contains("**"), "{text}");
+        assert!(!text.contains("skill_sandbox"), "{text}");
+        let theme = state.theme_manager.current();
+        let background = if theme.tool_bg == Color::Reset {
+            theme.user_message_bg
+        } else {
+            theme.tool_bg
+        };
+        assert_ne!(background, Color::Reset);
+        assert!(lines.iter().any(|line| line
+            .spans
+            .iter()
+            .any(|span| span.style.bg == Some(background))));
+        assert_lines_render!("skill_loaded_expanded", 44, 16, &lines);
+    }
+
+    #[test]
+    fn skill_results_without_loading_metadata_keep_actual_output() {
+        let _state = ChatState::test_fixture();
+        for success in [true, false] {
+            let mut entry = tool_result_entry("Skill", "actual fork or error result", None);
+            entry.tool_result.as_mut().unwrap().success = success;
+            // 即使存在标记，执行失败仍然必须展示错误，不能伪装成加载成功。
+            if !success {
+                entry.tool_result.as_mut().unwrap().data =
+                    Some(serde_json::json!({"loaded_skill":"fixture"}));
+            }
+            let lines = render_rich_tool_content(
+                &entry,
+                entry.tool_call.as_ref().unwrap(),
+                40,
+                false,
+                false,
+                &theme(),
+            );
+            let text = lines
+                .iter()
+                .map(crate::ui::utils::text::line_plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("actual fork or error result"), "{text}");
+            assert!(!text.contains(&i18n::t1("ui.tool.skill_loaded")), "{text}");
+        }
+    }
+
     /// WebFetch/WebSearch/Task/MCP 的调用行此前全部落进通用 JSON 倾倒，
     /// 结果块也没有专属摘要 —— 这些工具"干了什么"在屏幕上不可读。
     #[test]
@@ -1809,30 +1954,6 @@ mod tests {
         assert!(
             retry.contains("retry"),
             "补跑必须标出来，否则与首查长得一模一样：{retry:?}"
-        );
-    }
-
-    /// CodeGraph 摘要直显符号名（`CodeGraph(auth_handler)`），不显示键名；
-    /// depth / max_symbols 是查询预算，不进摘要。
-    #[test]
-    fn code_graph_shows_the_symbol_without_key_names() {
-        let call = |args: &str| crate::types::StarToolCall {
-            id: "c1".to_string(),
-            call_type: "function".to_string(),
-            function: crate::types::StarToolCallFunction {
-                name: "CodeGraph".to_string(),
-                arguments: args.to_string(),
-            },
-        };
-
-        let (summary, extra) =
-            build_tool_argument_display(&call(r#"{"symbol":"auth_handler","depth":3}"#), false);
-
-        assert_eq!(summary, "auth_handler", "摘要应直显符号名：{summary:?}");
-        assert!(!summary.contains("symbol="), "不该显示键名：{summary:?}");
-        assert!(
-            extra.iter().all(|line| !line.contains("depth")),
-            "depth 不该占用摘要：{extra:?}"
         );
     }
 

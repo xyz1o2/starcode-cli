@@ -41,7 +41,6 @@ pub enum ToolName {
     GetDiagnostics,
     CodebaseSearch,
     ProjectMap,
-    CodeGraph,
     /// 仓库符号地图（按调用图中心性排序的真实标识符清单）。
     RepoMap,
     NextEdit,
@@ -143,7 +142,6 @@ impl ToolName {
             ToolName::GetDiagnostics => "GetDiagnostics",
             ToolName::CodebaseSearch => "CodebaseSearch",
             ToolName::ProjectMap => "ProjectMap",
-            ToolName::CodeGraph => "CodeGraph",
             ToolName::RepoMap => "RepoMap",
             ToolName::NextEdit => "NextEdit",
 
@@ -237,7 +235,6 @@ impl ToolName {
             "GetDiagnostics" => Some(ToolName::GetDiagnostics),
             "CodebaseSearch" => Some(ToolName::CodebaseSearch),
             "ProjectMap" => Some(ToolName::ProjectMap),
-            "CodeGraph" => Some(ToolName::CodeGraph),
             "RepoMap" => Some(ToolName::RepoMap),
             "NextEdit" => Some(ToolName::NextEdit),
             "GitInsight" => Some(ToolName::GitInsight),
@@ -320,7 +317,6 @@ impl ToolName {
             ToolName::GetDiagnostics,
             ToolName::CodebaseSearch,
             ToolName::ProjectMap,
-            ToolName::CodeGraph,
             ToolName::RepoMap,
             ToolName::NextEdit,
             // Git/GitHub
@@ -388,7 +384,6 @@ impl ToolName {
                 | ToolName::LS
                 | ToolName::CodebaseSearch
                 | ToolName::ProjectMap
-                | ToolName::CodeGraph
                 | ToolName::RepoMap
                 | ToolName::GetDiagnostics
                 | ToolName::LSP
@@ -457,7 +452,6 @@ impl ToolName {
             | ToolName::LSP
             | ToolName::CodebaseSearch
             | ToolName::ProjectMap
-            | ToolName::CodeGraph
             | ToolName::RepoMap
             | ToolName::NextEdit
             | ToolName::ToolSearch
@@ -652,7 +646,7 @@ mod alias_tests {
         assert!(is_read_only_tool_name("Grep"));
         assert!(is_read_only_tool_name("CodebaseSearch"));
         assert!(is_read_only_tool_name("ProjectMap"));
-        assert!(is_read_only_tool_name("CodeGraph"));
+        assert!(!is_read_only_tool_name("CodeGraph"));
         assert!(is_read_only_tool_name("GetDiagnostics"));
         assert!(is_read_only_tool_name("LS"));
         // 编辑工具不是只读

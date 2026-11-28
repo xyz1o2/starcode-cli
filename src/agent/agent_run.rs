@@ -180,6 +180,8 @@ impl Agent {
     > {
         self.turn_context_handed_back = false;
         let mut user_input = input.text;
+        // Skill 正文保留在模型消息里，但自动路由只能看用户原始请求。
+        let routing_input = user_input.clone();
         let input_intent = input.intent;
         let images = input.images;
         Box::pin(async_stream::try_stream! {
@@ -264,7 +266,7 @@ impl Agent {
             };
             let request_complexity = crate::agent::router::Router::classify_with_semantic_upgrade(
                 &self.client,
-                &user_input,
+                &routing_input,
                 history_len,
             ).await;
             // 分类已经结束，后续上下文加载不能继续沿用分析阶段。
@@ -326,7 +328,7 @@ impl Agent {
                 "default"
             };
             let initial_tool_selection =
-                crate::agent::tool_routing::select_tools_for_turn_for_client(&self.client, &all_tools, &user_input, 1);
+                crate::agent::tool_routing::select_tools_for_turn_for_client(&self.client, &all_tools, &routing_input, 1);
             yield AgentEvent::Trace {
                 event: "routing_context_resolved".to_string(),
                 payload: serde_json::json!({
@@ -382,7 +384,7 @@ impl Agent {
 
             let plan_future = crate::agent::tool_routing::maybe_generate_auto_plan(
                 &self.client,
-                &user_input,
+                &routing_input,
                 &ctx.request_complexity,
                 history_len,
                 is_thinking_model,
@@ -562,14 +564,10 @@ impl Agent {
                 message.images.extend(images);
             }
 
-            // 把本轮上下文写进共享状态，供 auto 档位的 LLM 分类器读取。
-            //
-            // 分类器要判断"这次工具调用是不是用户要的"，就必须看见用户这句话 ——
-            // 同一个 `rm -rf target`，用户明说"清理构建产物"与"你自己看着办"是两件
-            // 完全不同的事。这里写的是**合并后的当轮消息**（含 plan 提醒等附加上下文），
-            // 因为那才是模型真正看到的意图。
+            // 自动权限分类只看历史对话与用户原始请求；不能把 Skill 正文、检索上下文
+            // 或系统提醒误当成用户意图，否则会改变 auto 档位对工具调用的授权判断。
             if let Some(gs) = self.runtime_global_state() {
-                let transcript = build_auto_mode_transcript(&messages, &user_input);
+                let transcript = build_auto_mode_transcript(&self.session_messages, &routing_input);
                 gs.set_auto_mode_transcript(Some(transcript)).await;
             }
 
@@ -606,6 +604,7 @@ impl Agent {
                 tokio::sync::oneshot::channel::<(Result<Vec<StarMessage>, (Vec<StarMessage>, AgentEvent)>, Vec<StarMessage>)>();
 
             let user_input_clone = user_input.clone();
+            let routing_input_clone = routing_input.clone();
             let all_tools_clone = all_tools.clone();
             let all_active_tools_clone = all_active_tools.clone();
             let shortlist_profile_clone = shortlist_profile.to_string();
@@ -619,6 +618,7 @@ impl Agent {
                 }
                 let result = agent_for_loop.run_agentic_loop(
                     &user_input_clone,
+                    &routing_input_clone,
                     &mut messages_clone,
                     &all_tools_clone,
                     &all_active_tools_clone,

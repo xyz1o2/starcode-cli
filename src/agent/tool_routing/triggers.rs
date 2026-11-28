@@ -29,8 +29,6 @@ pub(crate) enum AutoTriggerKind {
     ProjectMap = 0,
     /// 真实符号名地图（中文/自然语言需求的代码词典）。
     RepoMap = 6,
-    /// 已知符号的源码 + callers/callees + 影响面。
-    Explore = 7,
 }
 
 /// 触发器评估结果。
@@ -183,20 +181,6 @@ pub(crate) fn select_best_auto_trigger_with_flags(
                 detail: describe_rank_locate_route(user_input),
             });
         }
-    }
-
-    // 结构调查：已知函数/模块，想看调用链与影响面。这个槽不能依赖模型
-    // 自己先想起 CodeGraph；当用户明确问 callers/impact 时由框架直接投放。
-    if looks_like_structure_question(user_input)
-        && !codebase_search_attempted
-        && active_tools.contains("CodeGraph")
-    {
-        candidates.push(TriggerEval {
-            kind: AutoTriggerKind::Explore,
-            score: 84,
-            reason: "structural_explore_request",
-            detail: "callers_callees_impact_question".to_string(),
-        });
     }
 
     // JSON回退 — 检测到行动意图但模型没返回工具调用
@@ -466,7 +450,7 @@ fn score_rank_locate_route(user_input: &str) -> Option<u32> {
     if names_another_tool(&lower) {
         return None;
     }
-    // 精确标识符形状（`::`、路径、glob、正则、snake_case）→ Grep / Glob / CodeGraph。
+    // 精确标识符形状（`::`、路径、glob、正则、snake_case）→ Grep / Glob。
     if has_exact_identifier_shape(raw) {
         return None;
     }
@@ -588,7 +572,7 @@ fn describe_rank_locate_route(user_input: &str) -> String {
         return format!("veto: named another tool => [{lower}]");
     }
     if has_exact_identifier_shape(user_input) {
-        return format!("veto: exact-token shape (Grep/Glob/CodeGraph owns this) => [{lower}]");
+        return format!("veto: exact-token shape (Grep/Glob owns this) => [{lower}]");
     }
     // 概念词现在是**扣分**而不是否决，所以不能报成 "veto:" ——
     // 那会让排障时以为「被判死了」，而实际上它只是被压低了分数。
@@ -877,27 +861,6 @@ fn looks_like_overview_question(user_input: &str) -> bool {
         "上手",
     ];
     MARKERS.iter().any(|m| lower.contains(m))
-}
-
-fn looks_like_structure_question(user_input: &str) -> bool {
-    let lower = user_input.to_lowercase();
-    [
-        "who calls",
-        "callers",
-        "callees",
-        "impact",
-        "blast radius",
-        "what calls",
-        "调用者",
-        "谁调用",
-        "调用链",
-        "影响面",
-        "影响范围",
-        "怎么走",
-        "会影响什么",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
 }
 
 /// 检查是否应该触发导航技能
@@ -1220,7 +1183,7 @@ mod tests {
         assert_eq!(normalize_for_markers("the where is x"), "where is x");
     }
 
-    /// 精确 token 的**反向**样本：Grep / Glob / CodeGraph 才是对的那个工具。
+    /// 精确 token 的**反向**样本：Grep / Glob 才是对的那个工具。
     ///
     /// 这一条是本次修复的核心守卫：以前谓词根本不读提问内容，打开开关就对
     /// 这些问题也盲打一发。

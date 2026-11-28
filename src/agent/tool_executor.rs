@@ -1000,7 +1000,7 @@ impl ToolExecutor {
                         name: tool_name.to_string(),
                         args: Some(args.clone()),
                         // 工具自己声明的只读性质 —— 策略引擎看不到工具注册表，
-                        // 只能由这里告知（`RepoMap` / `CodeGraph` 这类纯读工具
+                        // 只能由这里告知（`RepoMap` / `CodebaseSearch` 这类纯读工具
                         // 靠它免确认，不必进硬编码名单）。
                         read_only: Some(tool.is_read_only()),
                     },

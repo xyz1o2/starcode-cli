@@ -64,7 +64,7 @@ pub fn db_path(root: &Path) -> PathBuf {
 
 /// 将工具传入的子目录归一到项目仓库根。
 ///
-/// CodeGraph/RepoMap 经常从 `repo/agent` 这种子目录发起查询；如果直接把
+/// 结构查询与 RepoMap 经常从 `repo/agent` 这种子目录发起；如果直接把
 /// 参数当 root，就会生成 `repo/agent/.star/context/callgraph.db`，同一个项目
 /// 每个子目录各有一份图。向上找到 `.git` 后统一使用仓库根，和 Storage 的
 /// monorepo 语义保持一致；非 Git 目录则保留传入目录。
@@ -155,7 +155,7 @@ pub fn get_call_graph(root: &Path) -> Result<CallGraph, Box<dyn Error + Send + S
 /// 让某个项目根的缓存 token 失效：下一次 [`get_call_graph`] 会重新走 sync。
 ///
 /// watcher 观察到真实文件变更（或 agent 自己写完文件）时调用。**只清 token，
-/// 不做任何 I/O** —— 同步推迟到真正的查询，避免没人用 CodeGraph 时白跑。
+/// 不做任何 I/O** —— 同步推迟到真正的查询，避免没有结构查询时白跑。
 ///
 /// 只对"真实路径变更"调用，不要对 `\0refresh-all` 哨兵调用：哨兵可能由
 /// 周期性 refiller 插入，清 token 会让每次查询都重新同步，等于禁用缓存。
@@ -1355,7 +1355,7 @@ mod tests {
 
     /// 设计文档 §7 / §12.4：watcher 打脏 → token 失效 → 下一次查询重新同步。
     ///
-    /// 这是"改完文件立刻问 CodeGraph"的回归防线：没有这一步，进程内会一直
+    /// 这是"改完文件立刻做结构查询"的回归防线：没有这一步，进程内会一直
     /// 读编辑前的旧图（`index.json` 可能根本没重新盖章）。
     #[test]
     fn invalidating_the_token_makes_the_next_query_resync() {
