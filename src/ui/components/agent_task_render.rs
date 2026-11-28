@@ -91,10 +91,7 @@ pub fn render_agent_task_entry(
     }
 
     // ── 3. 尾部提示 ──
-    if !is_transcript
-        && (!is_async || is_resolved)
-        && has_expandable_entries(sub_entries)
-    {
+    if !is_transcript && (!is_async || is_resolved) && has_expandable_entries(sub_entries) {
         // 与工具块的展开提示共用 `common::expand_hint`（样式一处，措辞各自给）。
         // 子代理块用的是 Ctrl+O，与工具块的 Tab 不是同一个按键。
         blocks.push(
@@ -115,6 +112,60 @@ pub fn render_agent_task_entry(
         );
     }
 
+    blocks
+}
+
+/// 判断是否存在可展开的实际内容，避免空卡承诺有结果。
+pub(super) fn has_expandable_entries(entries: &[ChatEntry]) -> bool {
+    entries.iter().any(|entry| {
+        !entry.content.trim().is_empty() || entry.tool_call.is_some() || entry.tool_result.is_some()
+    })
+}
+
+/// 原样展示已传入的命令结果尾部；只过滤终端控制字符，不解析 Markdown 或 XML。
+pub(super) fn render_bash_results(
+    state: &ChatState,
+    entries: &[ChatEntry],
+    area_width: u16,
+) -> Vec<Vec<Line<'static>>> {
+    use crate::ui::utils::render::{strip_ansi_codes, wrap_char_ranges};
+
+    if area_width == 0 {
+        return Vec::new();
+    }
+    let prefix = if area_width >= 8 { "    " } else { "" };
+    let width = usize::from(area_width).saturating_sub(prefix.len()).max(1);
+    let style = state.theme_manager.current().subtle_style();
+    let mut blocks = Vec::new();
+    for entry in entries {
+        let clean = strip_ansi_codes(&entry.content)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\t', "    ");
+        let clean: String = clean
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .collect();
+        if clean.trim().is_empty() {
+            continue;
+        }
+        // 按源行分别折行，保留空行以及结果尾部，不再套用普通子消息的行数上限。
+        for source_line in clean.split('\n') {
+            let chars: Vec<char> = source_line.chars().collect();
+            let ranges = if chars.is_empty() {
+                vec![(0, 0)]
+            } else {
+                wrap_char_ranges(&chars, width, width)
+            };
+            for (start, end) in ranges {
+                let text: String = chars[start..end].iter().collect();
+                blocks.push(vec![Line::from(Span::styled(
+                    format!("{prefix}{text}"),
+                    style,
+                ))]);
+            }
+        }
+    }
     blocks
 }
 
@@ -591,6 +642,40 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_results_keep_raw_markup_blank_lines_and_long_tail_at_narrow_widths() {
+        let state = ChatState::test_fixture();
+        let raw = format!(
+            "\u{1b}[31mRED\u{1b}[0m\r\n\t<thinking>literal</thinking>\n\n{}\nTAIL-END\u{7}",
+            "中文-output-".repeat(2048)
+        );
+        let entries = vec![ChatEntry::system_message(&raw)];
+        assert!(render_bash_results(&state, &entries, 0).is_empty());
+        for width in [1, 2, 3, 7, 8, 12, 40, 120] {
+            let blocks = render_bash_results(&state, &entries, width);
+            let mut joined = String::new();
+            let prefix = if width >= 8 { "    " } else { "" };
+            let mut blank_lines = 0;
+            for line in blocks.iter().flatten() {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let body = text.strip_prefix(prefix).unwrap();
+                if body.is_empty() {
+                    blank_lines += 1;
+                }
+                joined.push_str(body);
+                // 一列容不下一个双宽字符，但仍须保留字符且不可死循环。
+                let actual = crate::ui::utils::render::line_spans_display_width(&line.spans);
+                assert!(actual <= usize::from(width).max(2), "width={width}: {text}");
+            }
+            assert!(joined.contains("<thinking>literal</thinking>"));
+            assert!(joined.ends_with("TAIL-END"));
+            assert_eq!(joined.matches("中文-output-").count(), 2048);
+            assert!(blank_lines >= 1);
+            assert!(!joined.contains('\u{1b}'));
+            assert!(!joined.contains('\u{7}'));
+        }
+    }
 
     /// 回归：中文描述 + 任意窄宽度都不能 panic（原字节切片实现必崩）
     #[test]

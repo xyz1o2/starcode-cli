@@ -340,18 +340,29 @@ fn spawn_watcher(
 }
 
 /// 构造终态通知；标题只描述命令，状态与耗时交给结构化字段表达。
-fn completion_notification(handle: &BashTaskHandle, status: NotificationStatus) -> TaskNotification {
+fn completion_notification(
+    handle: &BashTaskHandle,
+    status: NotificationStatus,
+) -> TaskNotification {
     let tail = handle.output_tail();
     TaskNotification {
         task_id: handle.id.clone(),
         tool_use_id: None,
         status,
-        summary: handle.command.split_whitespace().collect::<Vec<_>>().join(" "),
+        summary: handle
+            .command
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
         result: format!(
             "Command: {}\nExit code: {}\n--- output tail ---\n{}",
             handle.command,
             handle.exit_code().unwrap_or(-1),
-            if tail.is_empty() { "(no output)" } else { &tail }
+            if tail.is_empty() {
+                "(no output)"
+            } else {
+                &tail
+            }
         ),
         usage: crate::agent::subagent::notification::NotificationUsage {
             total_tokens: 0,
@@ -694,6 +705,44 @@ impl BaseDeclarativeTool for KillShellTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_completion_notification_keeps_spawn_time_exit_code_and_output_tail() {
+        for (status, state, code, tail) in [
+            (NotificationStatus::Completed, STATE_COMPLETED, 0, "success"),
+            (NotificationStatus::Failed, STATE_FAILED, 7, "error details"),
+            (NotificationStatus::Killed, STATE_STOPPED, -1, ""),
+        ] {
+            // 纯内存句柄：不启动进程，也不创建或读取输出文件。
+            let handle = BashTaskHandle {
+                id: "bash-fixture".into(),
+                command: "cargo test --lib -- --test-threads=1".into(),
+                description: None,
+                output_path: PathBuf::new(),
+                cwd: PathBuf::new(),
+                child: Arc::new(AsyncMutex::new(None)),
+                state: Arc::new(AtomicU8::new(state)),
+                exit_code: Arc::new(AtomicI32::new(code)),
+                stop_requested: Arc::new(AtomicBool::new(false)),
+                tail: Arc::new(StdMutex::new(tail.into())),
+                started_at: Instant::now() - Duration::from_secs(65),
+            };
+            let notification = completion_notification(&handle, status.clone());
+            assert_eq!(notification.status, status);
+            assert_eq!(notification.summary, handle.command);
+            assert!(!notification.summary.contains("[completed]"));
+            assert!(notification.result.contains(&format!("Exit code: {code}")));
+            assert!(notification.result.contains(if tail.is_empty() {
+                "(no output)"
+            } else {
+                tail
+            }));
+            assert!(notification.usage.duration_ms >= 65_000);
+            let payload = notification.ui_payload();
+            assert_eq!(payload.duration_ms, Some(notification.usage.duration_ms));
+            assert_eq!(payload.new_sub_entries[0].content, notification.result);
+        }
+    }
 
     #[test]
     fn task_output_reports_not_found_for_unknown_task() {

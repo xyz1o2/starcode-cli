@@ -99,14 +99,11 @@ pub fn highlight_current_match(
     }
 
     let target_y = area.y + row as u16;
-    // 跟随当前主题：高亮是「反色」语义（选中背景 + 主题背景色文字）。
-    // 以前这里写死 default_dark + Indexed(58)，浅色主题下前景是黑字、
-    // 背景是暗蓝灰，对比度掉到几乎读不出来。
-    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+    let theme = crate::ui::themes::theme::Theme::default_dark();
     let styled: Vec<Span<'static>> = line
         .spans
         .iter()
-        .map(|s| s.style.bg(theme.selection_bg).fg(theme.background))
+        .map(|s| s.style.bg(Color::Indexed(58)).fg(theme.background))
         .zip(line.spans.iter().map(|s| s.content.clone()))
         .map(|(style, content)| Span::styled(content, style))
         .collect();

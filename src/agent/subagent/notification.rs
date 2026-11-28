@@ -266,6 +266,28 @@ mod tests {
     }
 
     #[test]
+    fn ui_payload_only_adds_nonempty_bash_results_and_preserves_agent_entries() {
+        use crate::types::{ChatEntry, ChatEntryType};
+        let mut notification = completed("task-fixture");
+        notification.entries = vec![ChatEntry::assistant("existing transcript")];
+        let agent = notification.ui_payload();
+        assert_eq!(agent.new_sub_entries.len(), 1);
+        assert_eq!(agent.new_sub_entries[0].content, "existing transcript");
+        assert!(agent.last_tool_info.is_some());
+        notification.agent_type = Some("BashTask".into());
+        let bash = notification.ui_payload();
+        assert_eq!(bash.new_sub_entries.len(), 2);
+        assert_eq!(
+            bash.new_sub_entries[1].entry_type,
+            ChatEntryType::SystemMessage
+        );
+        assert_eq!(bash.new_sub_entries[1].content, notification.result);
+        assert!(bash.last_tool_info.is_none());
+        notification.result = " \n\t".into();
+        assert_eq!(notification.ui_payload().new_sub_entries.len(), 1);
+    }
+
+    #[test]
     fn mark_spawned_then_enqueue_clears_inflight() {
         let mut q = NotificationQueue::new();
         q.mark_spawned("agent-a");

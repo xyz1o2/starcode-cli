@@ -1,5 +1,169 @@
 //! handle_stream_update 的测试。
 
+fn bash_card_text(state: &ChatState, entry_idx: usize) -> String {
+    let entry = &state.chat_history[entry_idx];
+    let blocks = if entry.entry_type == ChatEntryType::AgentGroup {
+        crate::ui::components::agent_group_render::render_agent_group(state, entry, 120)
+    } else {
+        crate::ui::components::agent_task_render::render_agent_task_entry(
+            state, entry, 120, entry_idx,
+        )
+    };
+    blocks
+        .into_iter()
+        .flatten()
+        .map(|line| {
+            line.spans
+                .into_iter()
+                .map(|span| span.content.into_owned())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn bash_notifications_render_real_duration_and_results_in_standalone_and_group_cards() {
+    use crate::agent::subagent::notification::{
+        NotificationStatus, NotificationUsage, TaskNotification,
+    };
+    use crate::types::{AgentTaskStatus, StreamingChunk};
+
+    let mut state = ChatState::test_fixture();
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    let (stream_tx, mut stream_rx) = mpsc::channel(4);
+    for (id, status, expected_status, label, exit_code, output) in [
+        (
+            "bash-ok",
+            NotificationStatus::Completed,
+            AgentTaskStatus::Completed,
+            crate::core::i18n::t1("agent.done"),
+            0,
+            "SUCCESS-END",
+        ),
+        (
+            "bash-fail",
+            NotificationStatus::Failed,
+            AgentTaskStatus::Failed,
+            crate::core::i18n::t1("agent.failed"),
+            7,
+            "FAILURE-END",
+        ),
+        (
+            "bash-stop",
+            NotificationStatus::Killed,
+            AgentTaskStatus::Killed,
+            crate::core::i18n::t1("agent.killed"),
+            -1,
+            "STOP-END",
+        ),
+    ] {
+        let notification = TaskNotification {
+            task_id: id.into(),
+            tool_use_id: None,
+            status,
+            summary: "cargo test".into(),
+            result: format!(
+                "Command: cargo test\nExit code: {exit_code}\n--- output tail ---\n{output}"
+            ),
+            usage: NotificationUsage {
+                total_tokens: 0,
+                tool_uses: 0,
+                duration_ms: 4321,
+            },
+            entries: Vec::new(),
+            agent_type: Some("BashTask".into()),
+            name: None,
+        };
+        let payload = notification.ui_payload();
+        assert!(payload.last_tool_info.is_none());
+        assert_eq!(payload.new_sub_entries.len(), 1);
+        let chunk = StreamingChunk::agent_task_update(payload);
+        // 同时覆盖可选字段的序列化与真实 runtime 转发路径。
+        let chunk = serde_json::from_value(serde_json::to_value(chunk).unwrap()).unwrap();
+        crate::runtime::stream_chunks::handle_stream_chunk(&stream_tx, 42, chunk).await;
+        handle_stream_update(&mut state, stream_rx.recv().await.unwrap(), &agent_tx)
+            .await
+            .unwrap();
+        let info = &state.active_agent_tasks[id];
+        assert_eq!(info.status, expected_status);
+        assert_eq!(info.elapsed(), std::time::Duration::from_millis(4321));
+        let entry_idx = info.entry_idx;
+        let frozen_start = info.started_at;
+        let frozen_end = info.finished_at;
+        let collapsed = bash_card_text(&state, entry_idx);
+        assert!(collapsed.contains("4.3s"), "{collapsed}");
+        assert!(
+            collapsed.contains(&crate::core::i18n::t1("agent.bash.expand")),
+            "{collapsed}"
+        );
+        assert!(!collapsed.contains("bash [completed]"));
+        assert!(!collapsed.contains("0ms"));
+        assert!(!collapsed.contains(output));
+
+        state.is_transcript_mode = true;
+        let expanded = bash_card_text(&state, entry_idx);
+        assert!(expanded.contains(&label), "{expanded}");
+        assert!(
+            expanded.contains(&format!("Exit code: {exit_code}")),
+            "{expanded}"
+        );
+        assert!(expanded.contains(output), "{expanded}");
+        assert!(expanded.contains("4.3s"), "{expanded}");
+        assert_eq!(state.active_agent_tasks[id].started_at, frozen_start);
+        assert_eq!(state.active_agent_tasks[id].finished_at, frozen_end);
+        state.is_transcript_mode = false;
+    }
+    let idx = state.active_agent_tasks["bash-ok"].entry_idx;
+    assert_eq!(
+        state.chat_history[idx].entry_type,
+        ChatEntryType::AgentGroup
+    );
+    state.is_transcript_mode = true;
+    let expanded = bash_card_text(&state, idx);
+    for output in ["SUCCESS-END", "FAILURE-END", "STOP-END"] {
+        assert!(expanded.contains(output), "{expanded}");
+    }
+}
+
+#[tokio::test]
+async fn bash_terminal_without_duration_or_results_does_not_invent_zero_ms_or_expand_hint() {
+    use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload, StreamingChunk};
+    let mut state = ChatState::test_fixture();
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    let (stream_tx, mut stream_rx) = mpsc::channel(4);
+    for id in ["bash-empty-a", "bash-empty-b"] {
+        let chunk = StreamingChunk::agent_task_update(
+            AgentTaskUpdatePayload::new(id, "BashTask")
+                .with_description("cargo test")
+                .with_status(AgentTaskStatus::Completed)
+                .with_async(true),
+        );
+        // 旧生产者省略新增字段时仍能解码。
+        let json = serde_json::to_value(chunk).unwrap();
+        assert!(json.get("agent_duration_ms").is_none());
+        let chunk = serde_json::from_value(json).unwrap();
+        crate::runtime::stream_chunks::handle_stream_chunk(&stream_tx, 42, chunk).await;
+        handle_stream_update(&mut state, stream_rx.recv().await.unwrap(), &agent_tx)
+            .await
+            .unwrap();
+        let info = &state.active_agent_tasks[id];
+        assert!(info.elapsed().is_zero());
+        let idx = info.entry_idx;
+        let collapsed = bash_card_text(&state, idx);
+        assert!(!collapsed.contains("0ms"), "{collapsed}");
+        assert!(!collapsed.contains("()"), "{collapsed}");
+        assert!(!collapsed.contains("ctrl+o"), "{collapsed}");
+        state.is_transcript_mode = true;
+        let expanded = bash_card_text(&state, idx);
+        assert!(
+            expanded.contains(&crate::core::i18n::t1("agent.done")),
+            "{expanded}"
+        );
+        state.is_transcript_mode = false;
+    }
+}
+
 #[tokio::test]
 async fn retry_status_survives_request_phases_and_clears_on_usable_output() {
     let (tx, _rx) = mpsc::channel(4);
@@ -1258,7 +1422,7 @@ fn sync_agent_results_use_real_identity_and_keep_original_transcript() {
         handle_agent_task_update(
             &mut state,
             AgentTaskUpdateArgs {
-        duration_ms: None,
+                duration_ms: None,
                 task_id: "worker-1".into(),
                 agent_type: "Explore".into(),
                 description: "scan".into(),
@@ -1340,7 +1504,7 @@ fn agent_without_task_record_remains_visible_and_shell_groups_stay_separate() {
         handle_agent_task_update(
             &mut state,
             AgentTaskUpdateArgs {
-        duration_ms: None,
+                duration_ms: None,
                 task_id: id.into(),
                 agent_type: kind.into(),
                 description: "same title".into(),
@@ -1385,7 +1549,7 @@ fn async_launch_result_does_not_reset_progress_or_resurrect_finished_agent() {
         handle_agent_task_update(
             &mut state,
             AgentTaskUpdateArgs {
-        duration_ms: None,
+                duration_ms: None,
                 task_id: "worker-1".to_string(),
                 agent_type: "Explore".to_string(),
                 description: "scan".to_string(),
@@ -1483,7 +1647,7 @@ fn async_agent_launch_remaps_indices_before_follow_up_updates() {
     handle_agent_task_update(
         &mut state,
         AgentTaskUpdateArgs {
-        duration_ms: None,
+            duration_ms: None,
             task_id: "worker-1".to_string(),
             agent_type: "Explore".to_string(),
             description: "scan".to_string(),
@@ -1520,7 +1684,7 @@ fn tool_result_insert_before_agent_keeps_progress_on_its_own_card() {
     handle_agent_task_update(
         &mut state,
         AgentTaskUpdateArgs {
-        duration_ms: None,
+            duration_ms: None,
             task_id: "worker-1".into(),
             agent_type: "Explore".into(),
             description: "scan".into(),
@@ -1554,7 +1718,7 @@ fn tool_result_insert_before_agent_keeps_progress_on_its_own_card() {
     handle_agent_task_update(
         &mut state,
         AgentTaskUpdateArgs {
-        duration_ms: None,
+            duration_ms: None,
             task_id: "worker-1".into(),
             agent_type: "Explore".into(),
             description: "scan".into(),

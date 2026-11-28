@@ -77,9 +77,10 @@ pub fn render_agent_group(
 
     let bash_only = agent_stats.iter().all(|stat| stat.agent_type == "BashTask");
     let has_results = task_ids.iter().any(|id| {
-        state.active_agent_tasks.get(id).is_some_and(|info| {
-            super::agent_task_render::has_expandable_entries(&info.sub_entries)
-        })
+        state
+            .active_agent_tasks
+            .get(id)
+            .is_some_and(|info| super::agent_task_render::has_expandable_entries(&info.sub_entries))
     });
     if !state.is_transcript_mode && (!bash_only || has_results) {
         blocks.push(wrap_group_spans(
