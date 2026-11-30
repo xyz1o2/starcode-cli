@@ -138,6 +138,11 @@ pub trait ToolInvocation: Send + Sync {
     /// 由执行器注入本地用户调用来源；不得从模型工具参数恢复。
     fn set_user_invoked(&mut self, _user_invoked: bool) {}
 
+    /// 具备独立有效执行预算的编排器可替代外层 watchdog；普通工具始终使用默认值。
+    fn manages_execution_budget(&self) -> bool {
+        false
+    }
+
     /// 准备与审批不计入执行 watchdog；默认工具无需准备。
     fn preflight<'a>(
         &'a mut self,

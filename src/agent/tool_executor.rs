@@ -369,6 +369,9 @@ pub struct ToolExecutor {
     /// executor，跨轮不复用（不同轮的上下文可能给出更好的译法）。
     query_rewrite_cache: RwLock<std::collections::HashMap<String, String>>,
     message_bus: Option<Arc<MessageBus>>,
+    confirmation_budget:
+        Option<Arc<crate::core::confirmation_bus::confirmation_budget::ConfirmationBudget>>,
+    read_only_tool_cache_enabled: bool,
     cached_tool_definitions: RwLock<Option<(u64, Vec<StarTool>)>>,
     permission_manager: Arc<SessionPermissionManager>,
     agent_parent_context: RwLock<Arc<Vec<crate::types::StarMessage>>>,
@@ -402,12 +405,27 @@ impl ToolExecutor {
             tool_registry,
             config,
             message_bus,
+            confirmation_budget: None,
+            read_only_tool_cache_enabled: true,
             cached_tool_definitions: RwLock::new(None),
             permission_manager,
             query_rewrite_cache: RwLock::new(std::collections::HashMap::new()),
             agent_parent_context: RwLock::new(Arc::new(Vec::new())),
             agent_parent_thinking_effort: RwLock::new(crate::types::ThinkingEffort::default()),
         }
+    }
+
+    /// 动态编排观察确认等待；不改变调用者身份、审批或普通工具 watchdog。
+    pub(crate) fn set_confirmation_budget(
+        &mut self,
+        budget: Arc<crate::core::confirmation_bus::confirmation_budget::ConfirmationBudget>,
+    ) {
+        self.confirmation_budget = Some(budget);
+    }
+
+    /// 动态普通工具不得命中或写入跨执行调用缓存。
+    pub(crate) fn disable_read_only_tool_cache(&mut self) {
+        self.read_only_tool_cache_enabled = false;
     }
 
     /// 每个执行器只存自己的历史快照；当前仍未完成的工具批次不进入 fork。
@@ -682,6 +700,7 @@ impl ToolExecutor {
     /// 真正的原因 —— 没人点同意 —— 被彻底吞掉。
     async fn with_watchdog<F>(
         tool_name: &str,
+        managed_budget: bool,
         exec: F,
     ) -> Result<crate::core::tools::tools::ToolResult, Box<dyn std::error::Error>>
     where
@@ -689,6 +708,9 @@ impl ToolExecutor {
             Output = Result<crate::core::tools::tools::ToolResult, Box<dyn std::error::Error>>,
         >,
     {
+        if managed_budget {
+            return exec.await;
+        }
         let limit = tool_watchdog();
         match tokio::time::timeout(limit, exec).await {
             Ok(result) => result,
@@ -876,7 +898,14 @@ impl ToolExecutor {
         };
 
         let on_confirm = details.on_confirm.clone();
-        let response = match bus.await_tool_decision(request, abort_signal).await {
+        let response = match bus
+            .await_tool_decision_with_budget(
+                request,
+                abort_signal,
+                self.confirmation_budget.as_ref(),
+            )
+            .await
+        {
             Ok(response) => response,
             Err(e) => return Gate::Closed(e.to_string()),
         };
@@ -1260,7 +1289,14 @@ impl ToolExecutor {
         };
 
         // 唯一的等待点。没有超时：用户没回答就一直等，用户中断就立刻收手。
-        let response = match bus.await_tool_decision(request, abort_signal).await {
+        let response = match bus
+            .await_tool_decision_with_budget(
+                request,
+                abort_signal,
+                self.confirmation_budget.as_ref(),
+            )
+            .await
+        {
             Ok(response) => response,
             Err(e) => return Gate::Closed(e.to_string()),
         };
@@ -1509,7 +1545,7 @@ impl ToolExecutor {
         // --- Cache Logic: Read ---
         let is_readonly = self.is_tool_read_only(name);
         let global_state = self.tool_registry.get_config().runtime_global_state();
-        let cache_key = if is_readonly {
+        let cache_key = if is_readonly && self.read_only_tool_cache_enabled {
             let root = self.config.agent_working_dir();
             let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
             Some(serde_json::json!([root, name, args]).to_string())
@@ -1671,6 +1707,7 @@ impl ToolExecutor {
                         // it bounds a hung tool, not the time a human spends deciding.
                         let first_result = match Self::with_watchdog(
                             name,
+                            invocation.manages_execution_budget(),
                             invocation.execute(abort_signal.as_ref(), update_output.clone()),
                         )
                         .await
@@ -1782,6 +1819,7 @@ impl ToolExecutor {
                                             {
                                                 match Self::with_watchdog(
                                                     name,
+                                                    retry_invocation.manages_execution_budget(),
                                                     retry_invocation.execute(
                                                         abort_signal.as_ref(),
                                                         update_output,
@@ -1843,33 +1881,35 @@ impl ToolExecutor {
 
         // --- Cache Logic: Write/Invalidate ---
         if let Some(state) = &global_state {
-            if let Some(key) = cache_key {
-                // Is read-only, save result if successful
-                if result.success {
-                    let mut cache = state.tool_cache.write().await;
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis();
-                    cache.insert(
-                        key,
-                        CachedToolResult {
-                            result: result.clone(),
-                            timestamp: now,
-                        },
-                    );
-                    // Evict oldest entries if over limit
-                    if cache.len() > Self::MAX_CACHE_ENTRIES {
-                        let to_remove: usize = cache.len() - Self::MAX_CACHE_ENTRIES;
-                        let mut entries: Vec<_> = cache.iter().collect();
-                        entries.sort_by_key(|(_, v)| v.timestamp);
-                        let keys_to_remove: Vec<String> = entries
-                            .into_iter()
-                            .take(to_remove)
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for k in &keys_to_remove {
-                            cache.remove(k);
+            if is_readonly {
+                if let Some(key) = cache_key {
+                    // Is read-only, save result if successful
+                    if result.success {
+                        let mut cache = state.tool_cache.write().await;
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis();
+                        cache.insert(
+                            key,
+                            CachedToolResult {
+                                result: result.clone(),
+                                timestamp: now,
+                            },
+                        );
+                        // Evict oldest entries if over limit
+                        if cache.len() > Self::MAX_CACHE_ENTRIES {
+                            let to_remove: usize = cache.len() - Self::MAX_CACHE_ENTRIES;
+                            let mut entries: Vec<_> = cache.iter().collect();
+                            entries.sort_by_key(|(_, v)| v.timestamp);
+                            let keys_to_remove: Vec<String> = entries
+                                .into_iter()
+                                .take(to_remove)
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for k in &keys_to_remove {
+                                cache.remove(k);
+                            }
                         }
                     }
                 }

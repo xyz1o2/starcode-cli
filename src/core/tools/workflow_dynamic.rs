@@ -1,25 +1,64 @@
-//! 动态工作流：Node 执行控制流，Rust 派发受权限门保护的 Agent 调用。
+//! 动态工作流：Node 执行控制流，Rust 经真实 ToolExecutor 调度工具。
 //!
-//! 每次运行拥有独立目录，成功调用原子写入 journal；恢复创建新运行并复用匹配的
-//! 调用结果，不修改来源运行。进程、取消和并发上限由宿主控制，脚本不持有 API key。
+//! 每次运行拥有私有产物目录；仅 Agent 成功结果允许恢复重放，普通工具只记执行意图。
+//! 宿主负责取消、排空、并发及排除确认等待的执行预算；中间结果不进入父会话。
+
+#[path = "workflow_bridge.rs"]
+mod bridge;
 
 use super::{WorkflowInvocation, WorkflowProcessGroup};
+use crate::core::confirmation_bus::confirmation_budget::ConfirmationBudget;
+use crate::core::i18n;
 use crate::core::tools::tools::{ToolError, ToolResult};
+use bridge::{Backend, Call, Catalog, ToolSpec};
 use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
-const MAX_AGENT_CALLS: usize = 64;
+const MAX_CALLS: usize = 64;
 const RUNTIME: &str = include_str!("workflow_runtime.cjs");
-type Backend = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
+struct Bridge {
+    backend: Backend,
+    catalog: Catalog,
+    budget: Arc<ConfirmationBudget>,
+}
+
+impl From<Backend> for Bridge {
+    fn from(backend: Backend) -> Self {
+        Self {
+            backend,
+            catalog: Catalog::new(),
+            budget: Arc::new(ConfirmationBudget::default()),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct ToolStep {
+    name: String,
+    key: String,
+    read_only: bool,
+    state: String,
+}
+
+struct CompletedCall {
+    id: Value,
+    label: String,
+    key: String,
+    agent: bool,
+    result: Result<Value, String>,
+}
 
 #[derive(Default, Deserialize, Serialize)]
 struct Journal {
     version: u32,
     context: String,
     calls: BTreeMap<String, CachedCall>,
+    #[serde(default)]
+    tool_steps: BTreeMap<String, ToolStep>,
     status: String,
     #[serde(default)]
     error: Option<String>,
@@ -38,9 +77,7 @@ fn digest(value: &Value) -> String {
 async fn save_journal(root: &Path, journal: &Journal) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(journal).map_err(|e| e.to_string())?;
     let tmp = root.join(format!("journal-{}.tmp", uuid::Uuid::new_v4()));
-    tokio::fs::write(&tmp, bytes)
-        .await
-        .map_err(|e| e.to_string())?;
+    bridge::private_file(&tmp, &bytes).await?;
     tokio::fs::rename(&tmp, root.join("journal.json"))
         .await
         .map_err(|e| format!("Failed to publish workflow journal: {e}"))
@@ -127,45 +164,104 @@ pub(super) async fn execute(
         .ok_or("Dynamic workflows require the calling agent client")?;
     let parent_effort = invocation.parent_effort.clone();
     let parent_identity = invocation.parent_identity.clone();
-    let mut local_config = (*config).clone();
-    local_config.agent_identity = invocation.parent_identity.clone();
-    local_config.recursion_depth = local_config.recursion_depth.saturating_add(1);
-    let parent_context = invocation.parent_context.clone().unwrap_or_default();
-    let executor = Arc::new(crate::agent::tool_executor::ToolExecutor::new(
-        client.clone(),
+    let registry = config
+        .runtime_tool_registry()
+        .ok_or_else(|| i18n::t1("workflow.dynamic.registry_missing"))?;
+    let bus = config
+        .runtime_message_bus()
+        .ok_or_else(|| i18n::t1("workflow.dynamic.bus_missing"))?;
+    // 固定本次运行的实例映射，避免排队时插件替换导致 schema/只读声明与执行体不一致。
+    let registry = Arc::new(registry.fork_for_agent(config.clone()));
+    let allowed = |name: &str| {
         config
-            .runtime_tool_registry()
-            .ok_or("Workflow Agent registry unavailable")?,
-        config.runtime_message_bus(),
-        Arc::new(local_config),
-    ));
-    executor.set_agent_parent_context(&parent_context);
-    executor.set_agent_parent_client(&client);
-    if let Some(effort) = invocation.parent_effort.clone() {
-        executor.set_agent_parent_thinking_effort(effort);
-    }
+            .core_tools()
+            .is_none_or(|tools| tools.iter().any(|t| t.eq_ignore_ascii_case(name)))
+            && !config
+                .exclude_tools()
+                .is_some_and(|tools| tools.iter().any(|t| t.eq_ignore_ascii_case(name)))
+    };
+    let catalog: Catalog = registry
+        .get_all_tool_entries()
+        .into_iter()
+        .filter(|(name, _, _)| allowed(name))
+        .map(|(name, _, parameters)| {
+            let read_only = registry
+                .get_tool(&name)
+                .is_some_and(|tool| tool.is_read_only());
+            (
+                name,
+                ToolSpec {
+                    parameters,
+                    read_only,
+                },
+            )
+        })
+        .collect();
+    let agent_allowed = allowed("Agent") && registry.get_tool("Agent").is_some();
+    let budget = Arc::new(ConfirmationBudget::default());
+    let parent_context = invocation.parent_context.clone().unwrap_or_default();
+    let make_executor = |agent: bool| {
+        let mut local_config = (*config).clone();
+        local_config.agent_identity = parent_identity.clone();
+        if agent {
+            // 仅旧 agent() 路径保留历史递归边界，普通 tool() 不凭空增加深度。
+            local_config.recursion_depth = local_config.recursion_depth.saturating_add(1);
+        }
+        let mut executor = crate::agent::tool_executor::ToolExecutor::new(
+            client.clone(),
+            registry.clone(),
+            Some(bus.clone()),
+            Arc::new(local_config),
+        );
+        if !agent {
+            executor.disable_read_only_tool_cache();
+        }
+        executor.set_confirmation_budget(budget.clone());
+        executor.set_agent_parent_context(&parent_context);
+        executor.set_agent_parent_client(&client);
+        if let Some(effort) = invocation.parent_effort.clone() {
+            executor.set_agent_parent_thinking_effort(effort);
+        }
+        Arc::new(executor)
+    };
+    let executor = make_executor(false);
+    let agent_executor = make_executor(true);
     let cancel = signal.unwrap_or_default().child_token();
     let backend_cancel = cancel.clone();
-    let backend: Backend = Arc::new(move |arguments| {
-        let executor = executor.clone();
+    let backend: Backend = Arc::new(move |request| {
+        let executor = if request.agent {
+            agent_executor.clone()
+        } else {
+            executor.clone()
+        };
         let cancel = backend_cancel.clone();
         Box::pin(async move {
+            if request.agent && !agent_allowed {
+                return Err(i18n::t1("workflow.dynamic.restricted_tool").replace("{tool}", "Agent"));
+            }
+            if cancel.is_cancelled() {
+                return Err(i18n::t1("workflow.dynamic.cancelled"));
+            }
             let call = crate::types::StarToolCall {
-                id: format!("workflow-agent-{}", uuid::Uuid::new_v4()),
+                id: format!("workflow-call-{}", uuid::Uuid::new_v4()),
                 call_type: "function".into(),
                 function: crate::types::StarToolCallFunction {
-                    name: "Agent".into(),
-                    arguments: arguments.to_string(),
+                    name: request.name,
+                    arguments: request.arguments.to_string(),
                 },
             };
             let result = executor.execute(&call, None, Some(cancel)).await;
-            if result.success {
-                Ok(result.llm_content.or(result.output).unwrap_or_default())
-            } else {
-                Err(result
+            if !result.success {
+                return Err(result
                     .error
                     .or(result.output)
-                    .unwrap_or_else(|| "Workflow agent failed".into()))
+                    .unwrap_or_else(|| i18n::t1("workflow.dynamic.call_failed")));
+            }
+            let output = result.llm_content.or(result.output).unwrap_or_default();
+            if request.agent {
+                Ok(Value::String(output))
+            } else {
+                Ok(json!({"output":output,"data":result.data}))
             }
         })
     });
@@ -183,6 +279,9 @@ pub(super) async fn execute(
     let context = digest(
         &json!({"project": config.target_dir(), "model": client.model,
         "provider": client.provider_id, "endpoint": client.base_url, "effort": parent_effort,
+        "identity": parent_identity, "depth": config.recursion_depth,
+        "tools": registry.get_function_declarations().iter().map(|d| (&d.name, &d.parameters)).collect::<Vec<_>>(),
+        "core_tools": config.core_tools(), "exclude_tools": config.exclude_tools(),
         "script": crate::core::utils::paths::sha256_hex(source.as_bytes()), "args": params.args}),
     );
     run(
@@ -195,7 +294,11 @@ pub(super) async fn execute(
         params.max_concurrency.unwrap_or(4),
         params.timeout_secs.unwrap_or(300),
         cancel,
-        backend,
+        Bridge {
+            backend,
+            catalog,
+            budget,
+        },
         update,
     )
     .await
@@ -212,7 +315,7 @@ async fn run(
     concurrency: usize,
     timeout_secs: u64,
     cancel: tokio_util::sync::CancellationToken,
-    backend: Backend,
+    bridge: Bridge,
     update: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Result<ToolResult, String> {
     if !(1..=16).contains(&concurrency) || !(1..=1800).contains(&timeout_secs) {
@@ -225,7 +328,7 @@ async fn run(
         return Err("Workflow cancelled before launch".into());
     }
     let mut journal = Journal {
-        version: 1,
+        version: 2,
         context: context.clone(),
         status: "running".into(),
         ..Default::default()
@@ -237,8 +340,12 @@ async fn run(
             .map_err(|e| format!("Cannot read workflow journal: {e}"))?;
         let previous: Journal =
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid workflow journal: {e}"))?;
-        if previous.version != 1 {
+        if !matches!(previous.version, 1 | 2) {
             return Err("Unsupported workflow journal version".into());
+        }
+        // 即使脚本或输入已经改变，也不能借 context 不匹配绕过潜在副作用的保护。
+        if previous.tool_steps.values().any(|step| !step.read_only) {
+            return Err(i18n::t1("workflow.dynamic.resume_side_effect"));
         }
         if previous.context == context {
             journal.calls = previous.calls;
@@ -249,12 +356,15 @@ async fn run(
     tokio::fs::create_dir_all(&root)
         .await
         .map_err(|e| e.to_string())?;
-    tokio::fs::write(root.join("script.js"), &script)
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::fs::write(root.join("args.json"), args.to_string())
-        .await
-        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    bridge::private_file(&root.join("script.js"), script.as_bytes()).await?;
+    bridge::private_file(&root.join("args.json"), args.to_string().as_bytes()).await?;
     save_journal(&root, &journal).await?;
     if let Some(update) = &update {
         update(format!("Workflow run: {run_id}"));
@@ -267,13 +377,23 @@ async fn run(
         concurrency,
         timeout_secs,
         &cancel,
-        backend,
+        bridge,
         &root,
         &mut journal,
         update,
     )
     .await;
-    // 失败时也保留已落盘的成功调用，后续恢复不会再执行它们。
+    let result = match result {
+        Ok(value) => bridge::bounded_value(&root, "result", value, bridge::MAX_RESULT_BYTES).await,
+        Err(error) => Err(error),
+    };
+    let result = match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(bridge::bounded_error(&root, error)
+            .await
+            .unwrap_or_else(|_| i18n::t1("workflow.dynamic.artifact_failed"))),
+    };
+    // 失败时也保留已落盘的成功 Agent 调用；普通工具始终不缓存输出。
     journal.status = if result.is_ok() {
         "completed"
     } else if journal.status == "cancelled" {
@@ -306,6 +426,117 @@ async fn run(
     }
 }
 
+struct QueuedCall {
+    id: Value,
+    label: String,
+    key: String,
+    request: Call,
+    schema: Option<Value>,
+    shared: bool,
+}
+
+async fn record_completed(
+    root: &Path,
+    journal: &mut Journal,
+    call: &CompletedCall,
+) -> Result<(), String> {
+    if call.agent {
+        if let Ok(value) = &call.result {
+            journal.calls.insert(
+                call.label.clone(),
+                CachedCall {
+                    key: call.key.clone(),
+                    value: value.clone(),
+                },
+            );
+        }
+    } else if let Some(step) = journal.tool_steps.get_mut(&call.label) {
+        step.state = if call.result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        }
+        .into();
+    }
+    save_journal(root, journal).await
+}
+
+async fn dispatch(
+    queued: QueuedCall,
+    backend: Backend,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    scheduling: Arc<tokio::sync::RwLock<()>>,
+    cancel: tokio_util::sync::CancellationToken,
+    root: std::path::PathBuf,
+) -> CompletedCall {
+    let QueuedCall {
+        id,
+        label,
+        key,
+        request,
+        schema,
+        shared,
+    } = queued;
+    let agent = request.agent;
+    let result = async {
+        // Agent 不是只读工具：共享侧仅保留 Agent 间既有并发，并与普通写调用互斥。
+        let _read = if shared {
+            Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(i18n::t1("workflow.dynamic.cancelled")),
+                lock = scheduling.clone().read_owned() => lock,
+            })
+        } else {
+            None
+        };
+        let _write = if !shared {
+            Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(i18n::t1("workflow.dynamic.cancelled")),
+                lock = scheduling.write_owned() => lock,
+            })
+        } else {
+            None
+        };
+        let _permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(i18n::t1("workflow.dynamic.cancelled")),
+            permit = semaphore.acquire_owned() => permit.map_err(|e| e.to_string())?,
+        };
+        if cancel.is_cancelled() {
+            return Err(i18n::t1("workflow.dynamic.cancelled"));
+        }
+        // 已进入真实执行器后只传递取消，不通过 drop future 跳过其收尾。
+        let value = backend(request).await?;
+        if cancel.is_cancelled() {
+            return Err(i18n::t1("workflow.dynamic.cancelled"));
+        }
+        let value = if agent {
+            let text = value
+                .as_str()
+                .ok_or_else(|| i18n::t1("workflow.dynamic.invalid_agent_result"))?;
+            parse_agent_output(text.to_owned(), schema.as_ref())?
+        } else {
+            value
+        };
+        bridge::bounded_value(&root, "intermediate", value, bridge::MAX_INTERMEDIATE_BYTES).await
+    }
+    .await;
+    let result = match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(bridge::bounded_error(&root, error)
+            .await
+            .unwrap_or_else(|_| i18n::t1("workflow.dynamic.artifact_failed"))),
+    };
+    CompletedCall {
+        id,
+        label,
+        key,
+        agent,
+        result,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     cwd: &Path,
@@ -314,11 +545,25 @@ async fn drive(
     concurrency: usize,
     timeout_secs: u64,
     cancel: &tokio_util::sync::CancellationToken,
-    backend: Backend,
+    bridge: Bridge,
     root: &Path,
     journal: &mut Journal,
     update: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Result<Value, String> {
+    let initial = json!({"script":script,"args":args,
+        "unawaited_error":i18n::t1("workflow.dynamic.unfinished")});
+    let mut initial = serde_json::to_vec(&initial).map_err(|error| error.to_string())?;
+    initial.push(b'\n');
+    if initial.len() > bridge::MAX_PROTOCOL_BYTES {
+        let path = root.join(format!(
+            "protocol-input-overflow-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        bridge::private_file(&path, &initial).await?;
+        return Err(i18n::t1("workflow.dynamic.protocol_limit")
+            .replace("{bytes}", &initial.len().to_string())
+            .replace("{path}", &path.to_string_lossy()));
+    }
     let mut command = tokio::process::Command::new("node");
     command
         .args(["--eval", RUNTIME])
@@ -334,108 +579,176 @@ async fn drive(
     let mut child = command
         .spawn()
         .map_err(|e| format!("Dynamic workflows require Node.js on PATH: {e}"))?;
-    let mut group = WorkflowProcessGroup {
+    let mut group = Some(WorkflowProcessGroup {
         #[cfg(unix)]
         id: child.id().ok_or("Workflow child PID missing")?,
         armed: true,
-    };
+    });
     let mut stdin = child.stdin.take().ok_or("Workflow stdin missing")?;
     let stdout = child.stdout.take().ok_or("Workflow stdout missing")?;
     let mut stderr = child.stderr.take().ok_or("Workflow stderr missing")?;
     let stderr_task = tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes).await;
-        bytes
+        // stderr 不参与协议或模型输出，持续排空而不无界积累。
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
     });
-    stdin
-        .write_all(format!("{}\n", json!({"script":script,"args":args})).as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut lines = BufReader::new(stdout).lines();
+    let reader_root = root.to_owned();
+    let (messages_tx, mut messages) = tokio::sync::mpsc::channel(1);
+    let stdout_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let message = bridge::read_message(&mut reader, &reader_root).await;
+            let terminal = !matches!(&message, Ok(Some(_)));
+            if messages_tx.send(message).await.is_err() || terminal {
+                break;
+            }
+        }
+    });
     let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-    let mut calls = FuturesUnordered::<
-        BoxFuture<'static, (Value, String, String, Result<Value, String>)>,
-    >::new();
+    let scheduling = Arc::new(tokio::sync::RwLock::new(()));
+    let mut calls = FuturesUnordered::<BoxFuture<'static, CompletedCall>>::new();
     let mut labels = std::collections::HashSet::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    let execution = async {
+    let mut ids = std::collections::HashSet::new();
+    let budget = bridge
+        .budget
+        .exhausted_after(std::time::Duration::from_secs(timeout_secs));
+    tokio::pin!(budget);
+    let mut execution = async {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(i18n::t1("workflow.dynamic.cancelled")),
+            _ = &mut budget => return Err(i18n::t1("workflow.dynamic.timeout")),
+            result = stdin.write_all(&initial) => result.map_err(|e| e.to_string())?,
+        };
         loop {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err("Workflow cancelled".into()),
-                _ = tokio::time::sleep_until(deadline) => return Err("Workflow timed out".into()),
+                _ = cancel.cancelled() => return Err(i18n::t1("workflow.dynamic.cancelled")),
+                _ = &mut budget => return Err(i18n::t1("workflow.dynamic.timeout")),
                 completed = calls.next(), if !calls.is_empty() => {
-                    let (id, label, key, result) = completed.ok_or("Workflow call disappeared")?;
-                    if let Ok(value) = &result {
-                        journal.calls.insert(label, CachedCall { key, value: value.clone() });
-                        save_journal(root, journal).await?;
-                    }
-                    let response = match result { Ok(value) => json!({"id":id,"value":value}), Err(error) => json!({"id":id,"error":error}) };
-                    stdin.write_all(format!("{response}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+                    let completed = completed.ok_or_else(|| i18n::t1("workflow.dynamic.missing_call"))?;
+                    record_completed(root, journal, &completed).await?;
+                    let response = match completed.result {
+                        Ok(value) => json!({"id":completed.id,"value":value}),
+                        Err(error) => json!({"id":completed.id,"error":error}),
+                    };
+                    let bytes = format!("{response}\n");
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(i18n::t1("workflow.dynamic.cancelled")),
+                        _ = &mut budget => return Err(i18n::t1("workflow.dynamic.timeout")),
+                        result = stdin.write_all(bytes.as_bytes()) => result.map_err(|e| e.to_string())?,
+                    };
                 }
-                line = lines.next_line() => {
-                    let line = line.map_err(|e| e.to_string())?.ok_or("Workflow process ended without a result")?;
-                    if line.len() > 4 * 1024 * 1024 { return Err("Workflow message exceeds 4 MiB".into()); }
-                    let message: Value = serde_json::from_str(&line).map_err(|e| format!("Invalid workflow message: {e}"))?;
+                message = messages.recv() => {
+                    let message = message.ok_or_else(|| i18n::t1("workflow.dynamic.no_result"))??
+                        .ok_or_else(|| i18n::t1("workflow.dynamic.no_result"))?;
                     match message["type"].as_str() {
-                        Some("agent") => {
-                            let (label, key, arguments, schema) = agent_arguments(&message)?;
-                            if !labels.insert(label.clone()) || labels.len() > MAX_AGENT_CALLS { return Err("Duplicate agent label or workflow exceeds 64 calls".into()); }
-                            let id = message["id"].clone();
-                            if let Some(cached) = journal.calls.get(&label).filter(|entry| entry.key == key) {
-                                stdin.write_all(format!("{}\n", json!({"id":id,"value":cached.value})).as_bytes()).await.map_err(|e| e.to_string())?;
+                        Some(kind @ ("agent" | "tool")) => {
+                            let agent = kind == "agent";
+                            let (name, label, key, arguments, schema, shared) = if agent {
+                                let (label, key, arguments, schema) = agent_arguments(&message)?;
+                                ("Agent".to_owned(), label, key, arguments, schema, true)
                             } else {
-                                let backend = backend.clone(); let semaphore = semaphore.clone(); let cancellation = cancel.clone();
-                                calls.push(Box::pin(async move {
-                                    let result = async {
-                                        let _permit = tokio::select! { _ = cancellation.cancelled() => return Err("Workflow cancelled".into()), permit = semaphore.acquire_owned() => permit.map_err(|e| e.to_string())? };
-                                        if cancellation.is_cancelled() { return Err("Workflow cancelled".into()); }
-                                        parse_agent_output(backend(arguments).await?, schema.as_ref())
-                                    }.await;
-                                    (id, label, key, result)
-                                }));
+                                let tool = bridge::tool_arguments(&message, &bridge.catalog)?;
+                                let key = digest(&json!({"name":tool.name,"params":tool.arguments,
+                                    "label":tool.label,"context":journal.context}));
+                                (tool.name, tool.label, key, tool.arguments, None, tool.read_only)
+                            };
+                            let id = message["id"].as_u64()
+                                .filter(|id| *id <= 9_007_199_254_740_991)
+                                .ok_or_else(|| i18n::t1("workflow.dynamic.invalid_id"))?;
+                            if !ids.insert(id) || !labels.insert(label.clone()) || labels.len() > MAX_CALLS {
+                                return Err(i18n::t1("workflow.dynamic.duplicate_call"));
                             }
+                            if let Some(cached) = journal.calls.get(&label).filter(|c| agent && c.key == key) {
+                                let value = bridge::bounded_value(root, "intermediate", cached.value.clone(), bridge::MAX_INTERMEDIATE_BYTES).await?;
+                                let bytes = format!("{}\n", json!({"id":id,"value":value}));
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(i18n::t1("workflow.dynamic.cancelled")),
+                                    _ = &mut budget => return Err(i18n::t1("workflow.dynamic.timeout")),
+                                    result = stdin.write_all(bytes.as_bytes()) => result.map_err(|e| e.to_string())?,
+                                };
+                                continue;
+                            }
+                            if !agent {
+                                // 派发前持久化意图；排队或崩溃的未知状态同样保守阻止副作用恢复。
+                                journal.tool_steps.insert(label.clone(), ToolStep {
+                                    name: name.clone(), key: key.clone(), read_only: shared, state: "pending".into(),
+                                });
+                                save_journal(root, journal).await?;
+                            }
+                            let queued = QueuedCall { id: json!(id), label, key,
+                                request: Call { name, arguments, agent }, schema, shared };
+                            calls.push(Box::pin(dispatch(queued, bridge.backend.clone(), semaphore.clone(),
+                                scheduling.clone(), cancel.clone(), root.to_owned())));
                         }
                         Some("phase") | Some("log") => { if let Some(update) = &update { update(message.to_string()); } }
                         Some("result") => {
-                            if !calls.is_empty() { return Err("Workflow returned with unfinished agents".into()); }
+                            if !calls.is_empty() { return Err(i18n::t1("workflow.dynamic.unfinished")); }
                             return Ok(message["value"].clone());
                         }
-                        Some("error") => return Err(message["error"].as_str().unwrap_or("Workflow script failed").into()),
-                        _ => return Err("Unsupported workflow message".into()),
+                        Some("error") => return Err(message["error"].as_str()
+                            .map(str::to_owned).unwrap_or_else(|| i18n::t1("workflow.dynamic.script_failed"))),
+                        _ => return Err(i18n::t1("workflow.dynamic.unsupported_message")),
                     }
                 }
             }
         }
     }.await;
     if execution.is_err() {
-        // 先记录取消来源；失败清理也要停下游，但不能把脚本或权限错误记成用户取消。
+        // 先记录取消来源；内部失败清理不能伪装成用户取消。
         if cancel.is_cancelled() {
             journal.status = "cancelled".into();
         }
         cancel.cancel();
+        drop(group.take());
+        let _ = child.start_kill();
     }
-    // 取消下游后排空，确保 Agent 的实际循环已交接，不留下脱离工作流的写操作。
-    while let Some((_id, label, key, result)) = calls.next().await {
-        if let Ok(value) = result {
-            journal.calls.insert(label, CachedCall { key, value });
-            save_journal(root, journal).await?;
+    // 不丢弃已派发 future；即使 journal 写入失败也排空全部调用。
+    while let Some(completed) = calls.next().await {
+        if let Err(error) = record_completed(root, journal, &completed).await {
+            if execution.is_ok() {
+                execution = Err(error);
+            }
         }
     }
     drop(stdin);
-    if execution.is_err() {
-        drop(group);
-        let _ = child.kill().await;
-    } else {
-        let status = child.wait().await.map_err(|e| e.to_string())?;
-        group.armed = false;
-        if !status.success() {
-            return Err(format!("Workflow process exited with {status}"));
+    if execution.is_ok() {
+        let exited = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                journal.status = "cancelled".into();
+                Err(i18n::t1("workflow.dynamic.cancelled"))
+            },
+            _ = &mut budget => Err(i18n::t1("workflow.dynamic.timeout")),
+            status = child.wait() => status.map_err(|e| e.to_string()).and_then(|status| {
+                if status.success() { Ok(()) }
+                else { Err(i18n::t1("workflow.dynamic.exit_status").replace("{status}", &status.to_string())) }
+            }),
+        };
+        if let Err(error) = exited {
+            execution = Err(error);
         }
     }
+    if execution.is_err() {
+        cancel.cancel();
+        drop(group.take());
+        let _ = child.kill().await;
+    }
+    // 成功也清除同进程组的遗留子进程；根 Node 已退出，不再需要保留组。
+    drop(group.take());
+    let _ = child.wait().await;
+    stdout_task.abort();
+    stderr_task.abort();
+    let _ = stdout_task.await;
     let _ = stderr_task.await;
     execution
 }
+
+#[cfg(test)]
+#[path = "workflow_tool_tests.rs"]
+mod tool_tests;
 
 #[cfg(test)]
 mod tests {
@@ -823,7 +1136,7 @@ return await agent("invalid-schema-task", { label: "invalid", max_rounds: 2,
                 1,
                 3,
                 cancel,
-                backend,
+                backend.into(),
                 None,
             ),
         )
@@ -844,11 +1157,11 @@ return await agent("invalid-schema-task", { label: "invalid", max_rounds: 2,
     }
 
     fn local_backend(calls: Arc<AtomicUsize>) -> Backend {
-        Arc::new(move |arguments| {
+        Arc::new(move |request| {
             let calls = calls.clone();
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(arguments["prompt"].as_str().unwrap_or_default().to_owned())
+                Ok(request.arguments["prompt"].clone())
             })
         })
     }
@@ -869,7 +1182,7 @@ return await agent("invalid-schema-task", { label: "invalid", max_rounds: 2,
             2,
             10,
             tokio_util::sync::CancellationToken::new(),
-            backend,
+            backend.into(),
             None,
         )
         .await

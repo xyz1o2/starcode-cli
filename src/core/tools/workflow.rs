@@ -160,6 +160,23 @@ pub struct WorkflowInvocation {
 }
 
 impl ToolInvocation for WorkflowInvocation {
+    fn set_agent_parent_config(&mut self, config: &crate::core::config::Config) {
+        self.config = Arc::new(config.clone());
+    }
+
+    fn manages_execution_budget(&self) -> bool {
+        self.params.script.is_some()
+            || self.params.workflow.as_ref().is_some_and(|name| {
+                validate_workflow_name(name).is_ok()
+                    && self
+                        .config
+                        .storage()
+                        .project_workflows_dir()
+                        .join(format!("{name}.js"))
+                        .is_file()
+            })
+    }
+
     fn set_agent_parent_context(&mut self, messages: Arc<Vec<crate::types::StarMessage>>) {
         self.parent_context = Some(messages);
     }

@@ -1,0 +1,11 @@
+─── 44x4 ───
+  0│╭Tasks 2 · 0 done · 1 active · 1 open──────╮│
+  1││  ● Running focused tests                 ││
+  2││  ▫ Write report                          ││
+  3│╰──────────────────────────────────────────╯│
+
+─── styles ───
+  0│0 fg:darkgray,bg:black · 1-36 bold,fg:cyan,bg:black · 37-43 fg:darkgray,bg:black│
+  1│0 fg:darkgray,bg:black · 1-2 fg:white,bg:black · 3-4 fg:cyan,bg:black · 5-25 bold,fg:cyan,bg:black · 26-42 fg:white,bg:black · 43 fg:darkgray,bg:black│
+  2│0 fg:darkgray,bg:black · 1-42 fg:white,bg:black · 43 fg:darkgray,bg:black│
+  3│0-43 fg:darkgray,bg:black│

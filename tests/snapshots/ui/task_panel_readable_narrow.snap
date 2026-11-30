@@ -1,0 +1,19 @@
+─── 26x8 ───
+  0│╭Goals 3─────────────────╮│
+  1││  0% Review launch plan ││
+  2││ 40% 修复底部面板可读性 ││
+  3││ 95% Ship release       ││
+  4││Tasks 2─────────────────││
+  5││  ● Running focused test││
+  6││  ▫ Write report        ││
+  7│╰────────────────────────╯│
+
+─── styles ───
+  0│0 fg:darkgray,bg:black · 1-7 bold,fg:cyan,bg:black · 8-25 fg:darkgray,bg:black│
+  1│0 fg:darkgray,bg:black · 1-5 fg:cyan,bg:black · 6-24 fg:white,bg:black · 25 fg:darkgray,bg:black│
+  2│0 fg:darkgray,bg:black · 1-5 fg:cyan,bg:black · 6-24 fg:white,bg:black · 25 fg:darkgray,bg:black│
+  3│0 fg:darkgray,bg:black · 1-5 fg:cyan,bg:black · 6-24 fg:white,bg:black · 25 fg:darkgray,bg:black│
+  4│0 fg:darkgray,bg:black · 1-7 bold,fg:cyan,bg:black · 8-25 fg:darkgray,bg:black│
+  5│0 fg:darkgray,bg:black · 1-2 fg:white,bg:black · 3-4 fg:cyan,bg:black · 5-24 bold,fg:cyan,bg:black · 25 fg:darkgray,bg:black│
+  6│0 fg:darkgray,bg:black · 1-24 fg:white,bg:black · 25 fg:darkgray,bg:black│
+  7│0-25 fg:darkgray,bg:black│

@@ -393,6 +393,7 @@ impl MessageBus {
         &self,
         request: Message,
         abort: Option<&tokio_util::sync::CancellationToken>,
+        budget: Option<&Arc<super::confirmation_budget::ConfirmationBudget>>,
     ) -> Result<TResponse, DecisionWaitError> {
         let correlation_id = Uuid::new_v4().to_string();
         let mut rx = self.subscribe();
@@ -417,6 +418,8 @@ impl MessageBus {
             return Err(DecisionWaitError::NotPublished);
         }
 
+        // 策略复核与发布完成后才暂停；guard 随等待 future 销毁，取消也不会漏恢复。
+        let _confirmation_wait = budget.map(|budget| budget.waiting());
         let wait = async {
             loop {
                 match rx.recv().await {
@@ -460,7 +463,18 @@ impl MessageBus {
         request: ToolConfirmationRequest,
         abort: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<ToolConfirmationResponse, DecisionWaitError> {
-        self.await_tool_decision_inner::<ToolConfirmationResponse>(request.into(), abort)
+        self.await_tool_decision_inner::<ToolConfirmationResponse>(request.into(), abort, None)
+            .await
+    }
+
+    /// 编排专用计时观察，不改变确认结果或权限策略。
+    pub(crate) async fn await_tool_decision_with_budget(
+        &self,
+        request: ToolConfirmationRequest,
+        abort: Option<&tokio_util::sync::CancellationToken>,
+        budget: Option<&Arc<super::confirmation_budget::ConfirmationBudget>>,
+    ) -> Result<ToolConfirmationResponse, DecisionWaitError> {
+        self.await_tool_decision_inner::<ToolConfirmationResponse>(request.into(), abort, budget)
             .await
     }
 }
