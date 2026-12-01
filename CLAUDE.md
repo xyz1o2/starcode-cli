@@ -4,7 +4,7 @@
 
 ## 项目概览
 
-StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，兼容 OpenAI-style 与 Anthropic-style provider。一个 crate：`src/lib.rs` + `src/main.rs`。代码刻意对标 Claude Code；需要匹配终端行为时，可参考 gitignored 的 `study_or_copy_projects/` 副本，但架构基线以 `docs/claude-code-alignment.md` 为准，不要用已过时的 `docs/parity-*.md` 做架构决策。
+StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，兼容 OpenAI-style 与 Anthropic-style provider。一个 crate：`src/lib.rs` + `src/main.rs`。代码刻意对标 Claude Code；需要匹配终端行为时，可参考 gitignored 的 `study_or_copy_projects/` 副本，但架构基线以 `docs/claude-code-alignment.md` 为准；早期 `docs/parity-*.md` 已删除，作废原因与处置见该文档第 6 节。
 
 `docs/` 只放活文档；结案报告、事故记录、一次性计划放 `docs/archive/`，移动时使用 `git mv` 保留历史。
 
@@ -15,9 +15,9 @@ cargo check --all-targets
 cargo build --release
 cargo run
 
-cargo test --lib
-cargo test --lib <module-or-test-name>
-cargo test --lib -- --nocapture
+cargo test --lib -- --test-threads=1
+cargo test --lib <module-or-test-name> -- --test-threads=1
+cargo test --lib -- --nocapture --test-threads=1
 
 cargo check --workspace --all-targets --locked
 cargo fmt --all -- --check
@@ -26,7 +26,7 @@ cargo test --workspace --lib -- --test-threads=1
 cargo test --workspace --doc
 ```
 
-提交前至少运行与改动相关的检查；声称全绿前重新运行对应 gate，不要依赖本文件中的历史结果。lib 测试必须使用 `--test-threads=1`：`utils::checkpoint_manager` 会修改进程级 `STAR_FILE_HISTORY_DIR_OVERRIDE`，并行执行会互相删除状态。CI 的阻塞检查是 locked check、fmt、测试和 build；clippy 当前未启用 `-D warnings`。
+提交前至少运行与改动相关的检查；声称全绿前重新运行对应 gate，不要依赖本文件中的历史结果。lib 测试必须使用 `--test-threads=1`：`utils::checkpoint_manager` 会修改进程级 `STAR_FILE_HISTORY_DIR_OVERRIDE`，并行执行会互相删除状态。CI 的阻塞检查是 locked check、fmt、测试和 build；clippy 为非阻塞 advisory，仓库仍有大量存量警告，不要启用 `-D warnings`，除非先完成全量清理。
 
 新测试优先放在被测 `src/` 文件的 `#[cfg(test)] mod tests` 中。Cargo 只把 `tests/` 顶层文件作为 integration target；不要把测试放进未声明的子目录。
 
@@ -84,7 +84,7 @@ assert_lines_render!("name_lines", 52, 5, &lines);
 
 - 必须用 `ChatState::test_fixture()`，不要用会读取本机 history/env 的 `ChatState::new()`。
 - 本项目 snapshot 同时编码字符、颜色和 modifier；颜色变化也应产生 diff。
-- 新 baseline 第一次故意失败并打印结果；确认内容后再运行一次。故意更新使用 `UPDATE_SNAPSHOTS=1 cargo test --lib`。
+- 新 baseline 第一次故意失败并打印结果；确认内容后再运行一次。故意更新使用 `UPDATE_SNAPSHOTS=1 cargo test --lib -- --test-threads=1`。
 - 一个测试只创建一个 snapshot；依赖墙钟的 uptime、spinner 等不要做 snapshot，直接断言状态。
 
 ## 输入、steering 与 slash command

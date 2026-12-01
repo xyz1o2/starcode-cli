@@ -269,14 +269,13 @@ starcode mcp remove filesystem
 ```bash
 cargo check --all-targets      # fastest correctness gate — use while iterating
 cargo build --release          # → target/release/starcode-cli
-cargo test --lib -- --test-threads=1   # 2149 unit tests live inside src/ (2026-11-13)
+cargo test --workspace --lib -- --test-threads=1   # unit tests live inside src/; gates in CLAUDE.md
 ```
 
-`cargo fmt --all -- --check` is a **blocking** CI gate and is currently green.
-`cargo clippy` still carries ~590 warnings on pre-existing code (591 on the lib
-target, 436 on the bin target, 0 errors, measured 2026-11-13 — most are duplicates),
-so it runs in CI without `-D warnings` — keep your own changes warning-free rather
-than assuming a green run.
+`cargo fmt --all -- --check` is a **blocking** CI gate; see CLAUDE.md for the
+authoritative gate list. `cargo clippy --workspace --all-targets` is advisory only:
+the repository has a large pre-existing warning backlog, so CI does not use
+`-D warnings`. Keep your own changes warning-free rather than assuming a green run.
 
 Building needs `cmake`, `pkg-config`, and a C compiler on Linux, because `rustls`
 defaults to `aws-lc-rs`, which compiles C and assembly:

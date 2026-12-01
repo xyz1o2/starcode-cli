@@ -3,9 +3,9 @@ name: Release
 # 发布流程：打 tag → 自动校验/测试 → 8 个平台并行打包 → 汇总校验和并创建 Release。
 # 完整说明见 docs/build-release.md。
 #
-# 注意：lint（fmt/clippy）故意不在这里做门禁。本仓库当前有大量历史 lint 债务
-# （见 CLAUDE.md "Gate state"），把 lint 设为门禁会让任何 tag 都发不出版。
-# lint 债务在 ci.yml 里以非阻断方式跟踪。
+# 注意：lint（fmt/clippy）故意不在这里做门禁。仓库仍有大量历史 lint 警告
+# （见 CLAUDE.md "常用命令与验证"），把 lint 设为门禁会让任何 tag 都发不出版。
+# lint 状态在 ci.yml 里以非阻断方式跟踪。
 
 on:
   push:
