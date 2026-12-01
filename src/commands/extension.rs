@@ -1,18 +1,10 @@
-/// Extension command — manage extensions (skills, plugins, MCP servers).
-///
-/// # Commands
-///
-/// - `/extension list` — List installed extensions
-/// - `/extension market` — Open marketplace
-/// - `/extension install <name>` — Install an extension
-/// - `/extension uninstall <name>` — Uninstall an extension
-/// - `/extension enable <name>` — Enable an extension
-/// - `/extension disable <name>` — Disable an extension
-/// - `/extension search <query>` — Search marketplace
-/// - `/extension info <name>` — Show extension details
+/// 扩展命令管理市场索引和已登记扩展；类型筛选只读取登记表，不代表市场分类。
+/// 命令在调用方的异步任务中执行，文件操作由市场和登记表管理对象负责，错误向上传递。
+/// 实际 MCP 配置的动态列表由 `/mcp list` 提供。
 use crate::core::extensions::marketplace::Marketplace;
 use crate::core::extensions::registry::ExtensionRegistryManager;
 use crate::core::extensions::types::*;
+use crate::core::i18n;
 use std::path::Path;
 
 pub async fn execute_extension_command(args: &[&str]) -> Result<String, String> {
@@ -85,37 +77,25 @@ pub(crate) async fn execute_extension_command_with(
 }
 
 fn extension_help() -> String {
-    r#"Extension Management Commands:
-
-  /extension list                List all installed extensions
-  /extension market              Browse the marketplace
-  /extension install <name>      Install an extension
-  /extension uninstall <name>    Uninstall an extension
-  /extension enable <name>       Enable an extension
-  /extension disable <name>      Disable an extension
-  /extension search <query>      Search marketplace
-  /extension info <name>         Show extension details
-
-  /extension skills              List installed skills
-  /extension plugins             List installed plugins
-  /extension mcp                 List installed MCP servers
-
-Aliases: /ext, /extension
-"#
-    .to_string()
+    format!(
+        "{}\n{}",
+        i18n::t1("cmd.extension.help"),
+        i18n::t1("cmd.extension.registry_hint")
+    )
 }
 
 fn cmd_list(registry: &ExtensionRegistryManager) -> Result<String, String> {
     let entries = registry.list_all();
 
     if entries.is_empty() {
-        return Ok(
-            "No extensions installed. Use '/extension market' to browse available extensions."
-                .to_string(),
-        );
+        return Ok(format!(
+            "{}\n\n{}",
+            i18n::t1("cmd.extension.registry_empty"),
+            i18n::t1("cmd.extension.registry_hint")
+        ));
     }
 
-    let mut output = String::from("Installed Extensions:\n\n");
+    let mut output = i18n::t1("cmd.extension.registry_title");
 
     for entry in &entries {
         let status = if entry.enabled { "✓" } else { "✗" };
@@ -126,6 +106,8 @@ fn cmd_list(registry: &ExtensionRegistryManager) -> Result<String, String> {
     }
 
     output.push_str(&format!("\nTotal: {} extensions", entries.len()));
+    output.push_str("\n\n");
+    output.push_str(&i18n::t1("cmd.extension.registry_hint"));
     Ok(output)
 }
 
@@ -142,11 +124,11 @@ fn cmd_list_by_type(
 
     let entries = registry.list_by_type(&ext_type);
 
-    if entries.is_empty() {
-        return Ok(format!("No {} extensions installed.", type_name));
-    }
-
-    let mut output = format!("Installed {}s:\n\n", type_name);
+    let mut output = if entries.is_empty() {
+        i18n::t1("cmd.extension.type_empty").replace("{type}", type_name)
+    } else {
+        i18n::t1("cmd.extension.type_title").replace("{type}", type_name)
+    };
 
     for entry in &entries {
         let status = if entry.enabled { "✓" } else { "✗" };
@@ -156,28 +138,39 @@ fn cmd_list_by_type(
         ));
     }
 
+    output.push_str("\n\n");
+    output.push_str(&i18n::t1("cmd.extension.registry_hint"));
     Ok(output)
 }
 
 fn cmd_market(marketplace: &Marketplace) -> Result<String, String> {
-    let featured = marketplace.list_featured();
+    // 只读一次索引；没有精选项时展示真实索引内容，不能把非空市场画成空白。
+    let entries = marketplace.list_all();
+    let has_featured = entries.iter().any(|entry| entry.featured);
+    let mut output = i18n::t1("cmd.extension.market_title");
 
-    let mut output = String::from("🏪 Extension Marketplace\n\n");
-    output.push_str("Featured Extensions:\n\n");
+    if entries.is_empty() {
+        output.push_str(&i18n::t1("cmd.extension.market_empty"));
+    } else {
+        output.push_str(&if has_featured {
+            i18n::t1("cmd.extension.market_featured")
+        } else {
+            i18n::t1("cmd.extension.market_available")
+        });
 
-    for entry in &featured {
-        output.push_str(&format!(
-            "  {:<20} {:<8} v{} - {}\n",
-            entry.name, entry.extension_type, entry.version, entry.description
-        ));
+        for entry in entries
+            .iter()
+            .filter(|entry| !has_featured || entry.featured)
+        {
+            output.push_str(&format!(
+                "  {:<20} {:<8} v{} - {}\n",
+                entry.name, entry.extension_type, entry.version, entry.description
+            ));
+        }
     }
 
-    output.push_str("\nBrowse by category:\n");
-    output.push_str("  /extension skills     — Browse skills\n");
-    output.push_str("  /extension plugins    — Browse plugins\n");
-    output.push_str("  /extension mcp        — Browse MCP servers\n");
-    output.push_str("\nInstall: /extension install <name>");
-
+    output.push_str(&i18n::t1("cmd.extension.market_hint"));
+    output.push_str(&i18n::t1("cmd.extension.registry_hint"));
     Ok(output)
 }
 
@@ -255,6 +248,7 @@ struct Sandbox {
 #[cfg(test)]
 impl Sandbox {
     fn new() -> Self {
+        i18n::reset_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let extensions = dir.path().join("extensions");
         let market = dir.path().join("marketplace");
@@ -278,12 +272,80 @@ impl Sandbox {
 mod tests {
     use super::*;
 
+    fn entry(name: &str, extension_type: ExtensionType, featured: bool) -> MarketplaceEntry {
+        MarketplaceEntry {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            description: "Search expert fixture".to_string(),
+            author: "fixture".to_string(),
+            extension_type,
+            source: "unused-in-display-tests".to_string(),
+            tags: vec!["fixture".to_string()],
+            downloads: 0,
+            stars: 0,
+            featured,
+        }
+    }
+
+    fn cache_entries(sb: &Sandbox, entries: Vec<MarketplaceEntry>) {
+        sb.marketplace
+            .save_index(&MarketplaceIndex {
+                version: 1,
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+                entries,
+            })
+            .unwrap();
+    }
+
+    /// 只在临时目录创建本地仓库；配置随命令传入，不修改用户配置或访问网络。
+    fn cache_local_skill(sb: &Sandbox) {
+        let repo = sb.root().join("source-repo");
+        let hooks = sb.root().join("empty-hooks");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(repo.join("SKILL.md"), "# Search fixture\n\nLocal skill.\n").unwrap();
+        for args in [
+            vec!["init", "--template="],
+            vec!["add", "SKILL.md"],
+            vec!["commit", "--no-gpg-sign", "-m", "Add fixture skill"],
+        ] {
+            let output = std::process::Command::new("git")
+                .arg("-c")
+                .arg("user.name=Extension Fixture")
+                .arg("-c")
+                .arg("user.email=fixture@example.invalid")
+                .arg("-c")
+                .arg(format!("core.hooksPath={}", hooks.display()))
+                .arg("-c")
+                .arg("commit.gpgSign=false")
+                .arg("-c")
+                .arg("tag.gpgSign=false")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let mut skill = entry("search", ExtensionType::Skill, true);
+        skill.source = repo.to_str().unwrap().to_string();
+        cache_entries(sb, vec![skill]);
+    }
+
     #[tokio::test]
     async fn no_arguments_prints_the_help() {
         let sb = Sandbox::new();
         let out = sb.run(&[]).await.unwrap();
         assert!(out.contains("/extension install <name>"), "{out}");
-        assert!(out.contains("Aliases: /ext, /extension"), "{out}");
+        assert!(out.contains(&i18n::t1("cmd.extension.help")), "{out}");
+        assert!(
+            out.contains(&i18n::t1("cmd.extension.registry_hint")),
+            "{out}"
+        );
+        assert!(out.contains("/mcp list"), "{out}");
     }
 
     #[tokio::test]
@@ -328,27 +390,120 @@ mod tests {
     #[tokio::test]
     async fn search_joins_multi_word_queries_and_reports_counts() {
         let sb = Sandbox::new();
+        cache_entries(
+            &sb,
+            vec![entry("query-fixture", ExtensionType::Skill, false)],
+        );
         let out = sb.run(&["search", "search", "expert"]).await.unwrap();
         assert!(out.contains("Search results for 'search expert'"), "{out}");
-        assert!(out.contains("Found "), "{out}");
+        assert!(out.contains("query-fixture"), "{out}");
+        assert!(out.contains("Found 1 extensions"), "{out}");
     }
 
     #[tokio::test]
     async fn market_lists_featured_entries_and_the_browse_hints() {
         let sb = Sandbox::new();
+        cache_entries(
+            &sb,
+            vec![
+                entry("featured-fixture", ExtensionType::Skill, true),
+                entry("ordinary-fixture", ExtensionType::Plugin, false),
+            ],
+        );
         let out = sb.run(&["market"]).await.unwrap();
-        assert!(out.starts_with("🏪 Extension Marketplace"), "{out}");
-        assert!(out.contains("Featured Extensions:"), "{out}");
-        // 内置技能里的搜索专家必须以自己的真名出现（`search`，不是工具名 `Grep`）
-        assert!(out.contains("search"), "{out}");
+        assert!(
+            out.starts_with(&i18n::t1("cmd.extension.market_title")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&i18n::t1("cmd.extension.market_featured")),
+            "{out}"
+        );
+        assert!(out.contains("featured-fixture"), "{out}");
+        assert!(!out.contains("ordinary-fixture"), "{out}");
+        assert!(out.contains("/extension search <query>"), "{out}");
         assert!(out.contains("/extension install <name>"), "{out}");
+        assert!(
+            out.contains(&i18n::t1("cmd.extension.registry_hint")),
+            "{out}"
+        );
+        assert!(out.contains("/mcp list"), "{out}");
+    }
+
+    /// 缺少索引和显式空索引都必须有清晰空状态，不得回退到伪造的默认项目。
+    #[tokio::test]
+    async fn missing_or_empty_market_index_reports_an_empty_state() {
+        let sb = Sandbox::new();
+        for cached in [false, true] {
+            if cached {
+                cache_entries(&sb, Vec::new());
+            }
+            let out = sb.run(&["market"]).await.unwrap();
+            assert!(
+                out.contains(&i18n::t1("cmd.extension.market_empty")),
+                "{out}"
+            );
+            assert!(
+                !out.contains(&i18n::t1("cmd.extension.market_featured")),
+                "{out}"
+            );
+            assert!(
+                !out.contains(&i18n::t1("cmd.extension.market_available")),
+                "{out}"
+            );
+            assert!(out.contains("/mcp list"), "{out}");
+            assert!(sb.marketplace.list_all().is_empty());
+            assert!(sb.registry.list_all().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn market_without_featured_entries_shows_real_index_entries() {
+        let sb = Sandbox::new();
+        cache_entries(
+            &sb,
+            vec![
+                entry("ordinary-skill", ExtensionType::Skill, false),
+                entry("ordinary-plugin", ExtensionType::Plugin, false),
+                entry("ordinary-mcp", ExtensionType::Mcp, false),
+            ],
+        );
+        let out = sb.run(&["market"]).await.unwrap();
+        assert!(
+            out.contains(&i18n::t1("cmd.extension.market_available")),
+            "{out}"
+        );
+        assert!(
+            !out.contains(&i18n::t1("cmd.extension.market_empty")),
+            "{out}"
+        );
+        assert!(
+            !out.contains(&i18n::t1("cmd.extension.market_featured")),
+            "{out}"
+        );
+        for name in ["ordinary-skill", "ordinary-plugin", "ordinary-mcp"] {
+            assert!(out.contains(name), "{out}");
+        }
+        // 市场索引中的项目不应被当成已登记扩展或实际 MCP 配置。
+        for (command, kind) in [("skills", "skill"), ("plugins", "plugin"), ("mcp", "mcp")] {
+            let listed = sb.run(&[command]).await.unwrap();
+            assert!(
+                listed.contains(&i18n::t1("cmd.extension.type_empty").replace("{type}", kind)),
+                "{listed}"
+            );
+            assert!(!listed.contains("ordinary-"), "{listed}");
+            assert!(listed.contains("/mcp list"), "{listed}");
+        }
     }
 
     #[tokio::test]
     async fn an_empty_registry_says_how_to_browse() {
         let sb = Sandbox::new();
         let out = sb.run(&["list"]).await.unwrap();
-        assert!(out.contains("No extensions installed"), "{out}");
+        assert!(
+            out.contains(&i18n::t1("cmd.extension.registry_empty")),
+            "{out}"
+        );
         assert!(out.contains("/extension market"), "{out}");
     }
 
@@ -357,6 +512,7 @@ mod tests {
     #[tokio::test]
     async fn install_list_info_disable_uninstall_round_trip() {
         let sb = Sandbox::new();
+        cache_local_skill(&sb);
 
         let installed = sb.run(&["install", "search"]).await.unwrap();
         assert!(installed.contains("installed successfully"), "{installed}");
@@ -375,7 +531,10 @@ mod tests {
         assert!(listed.contains("Total: 1 extensions"), "{listed}");
 
         let skills = sb.run(&["skills"]).await.unwrap();
-        assert!(skills.contains("Installed skills:"), "{skills}");
+        assert!(
+            skills.contains(&i18n::t1("cmd.extension.type_title").replace("{type}", "skill")),
+            "{skills}"
+        );
         assert!(skills.contains("search"), "{skills}");
 
         let info = sb.run(&["info", "search"]).await.unwrap();
@@ -400,7 +559,9 @@ mod tests {
             .run(&["list"])
             .await
             .unwrap()
-            .contains("No extensions installed"));
+            .contains(&i18n::t1("cmd.extension.registry_empty")));
+        assert!(!sb.root().join("extensions/skills/search").exists());
+        assert!(sb.root().join("source-repo/SKILL.md").exists());
     }
 
     #[tokio::test]
@@ -433,15 +594,37 @@ mod tests {
     #[tokio::test]
     async fn type_filters_only_show_their_own_kind() {
         let sb = Sandbox::new();
-        sb.run(&["install", "search"]).await.unwrap();
+        let entries = vec![
+            entry("skill-fixture", ExtensionType::Skill, false),
+            entry("plugin-fixture", ExtensionType::Plugin, false),
+            entry("mcp-fixture", ExtensionType::Mcp, false),
+        ];
+        cache_entries(&sb, entries.clone());
+        // 只登记 fixture，不安装 MCP 或调用外部包管理器。
+        for entry in entries {
+            sb.registry
+                .register(
+                    &entry.name,
+                    entry.extension_type,
+                    &entry.source,
+                    &entry.version,
+                )
+                .unwrap();
+        }
 
-        let plugins = sb.run(&["plugins"]).await.unwrap();
-        assert!(
-            plugins.contains("No plugin extensions installed"),
-            "{plugins}"
-        );
-
-        let mcp = sb.run(&["mcp"]).await.unwrap();
-        assert!(mcp.contains("No mcp extensions installed"), "{mcp}");
+        for (command, own_name) in [
+            ("skills", "skill-fixture"),
+            ("plugins", "plugin-fixture"),
+            ("mcp", "mcp-fixture"),
+        ] {
+            let out = sb.run(&[command]).await.unwrap();
+            for name in ["skill-fixture", "plugin-fixture", "mcp-fixture"] {
+                assert_eq!(out.contains(name), name == own_name, "{command}: {out}");
+            }
+            assert!(
+                out.contains(&i18n::t1("cmd.extension.registry_hint")),
+                "{out}"
+            );
+        }
     }
 }

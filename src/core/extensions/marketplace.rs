@@ -1,17 +1,10 @@
-/// Extension marketplace — browse and install extensions from a registry.
+/// 扩展市场：只从外部提供的本地索引浏览、搜索和安装扩展，不捆绑默认清单。
+/// 同步读取无效或缺失索引时返回空目录；异步安装通过 Git 或 MCP 配置写入完成，
+/// 失败以 Result 返回。用户已配置的 MCP 由独立配置发现链路管理，不是市场项目。
 ///
-/// # Marketplace Flow
+/// # 索引格式
 ///
-/// 1. User opens marketplace (via `/extension market` or Ctrl+P palette)
-/// 2. Fetch index from remote or use cached version
-/// 3. User browses/searches extensions
-/// 4. User selects an extension to install
-/// 5. Download and extract to `~/.star/extensions/<type>/<name>/`
-/// 6. Register in `~/.star/extensions/registry.json`
-///
-/// # Index Format
-///
-/// The marketplace index is a JSON file that lists all available extensions:
+/// 市场索引使用 JSON 描述可安装的外部扩展：
 ///
 /// ```json
 /// {
@@ -34,33 +27,6 @@
 use super::registry::ExtensionRegistryManager;
 use super::types::*;
 use std::path::{Path, PathBuf};
-
-/// Default marketplace index URL
-/// Points to the official Claude Code plugins marketplace (anthropics/claude-plugins-official).
-/// Contains 160+ plugins from Anthropic, AWS, Google, Microsoft, Shopify, and more.
-/// Format: Claude Code `.claude-plugin/marketplace.json` — may need adaptation for StarCode's index format.
-const DEFAULT_INDEX_URL: &str =
-    "https://raw.githubusercontent.com/anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json";
-
-/// Built-in skills that ship with the extension system
-const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
-    ("analyzer", "Code analysis expert", "skills/analyzer"),
-    ("editor", "Batch editing expert", "skills/editor"),
-    // 名字必须和 `search_skill.md` 的 frontmatter `name: search` 一致，
-    // 否则装出来的目录、注册表条目和技能本体是三套名字。
-    ("search", "Search expert", "skills/search"),
-    (
-        "navigator",
-        "Recursive context navigator",
-        "skills/navigator",
-    ),
-    (
-        "auto_fix",
-        "Auto-fix with test-driven approach",
-        "skills/auto_fix",
-    ),
-    ("verify", "Build/test/lint verification", "skills/verify"),
-];
 
 pub struct Marketplace {
     registry: ExtensionRegistryManager,
@@ -87,88 +53,27 @@ impl Marketplace {
         }
     }
 
-    /// Load the marketplace index (from cache or generate default)
+    /// 读取外部缓存索引；无有效索引时返回空目录，不产生网络或磁盘写入。
     pub fn load_index(&self) -> MarketplaceIndex {
         // Try to load from cache
         if self.index_path.exists() {
             if let Ok(content) = std::fs::read_to_string(&self.index_path) {
-                if let Ok(index) = serde_json::from_str::<MarketplaceIndex>(&content) {
+                if let Ok(mut index) = serde_json::from_str::<MarketplaceIndex>(&content) {
+                    // 旧缓存仍可能包含已退役的内置模板；只过滤展示，不改写缓存或已安装文件。
+                    index.entries.retain(|entry| {
+                        entry.extension_type != ExtensionType::Skill
+                            || !entry.source.starts_with("builtin:")
+                    });
                     return index;
                 }
             }
         }
 
-        // Generate default index with built-in skills
-        self.generate_default_index()
-    }
-
-    /// Generate a default marketplace index with built-in skills
-    fn generate_default_index(&self) -> MarketplaceIndex {
-        let mut entries = Vec::new();
-
-        for (name, desc, _path) in BUILTIN_SKILLS {
-            entries.push(MarketplaceEntry {
-                name: name.to_string(),
-                version: "1.0.0".to_string(),
-                description: desc.to_string(),
-                author: "starcode".to_string(),
-                extension_type: ExtensionType::Skill,
-                source: format!("builtin:{}", name),
-                tags: vec!["builtin".to_string(), "skill".to_string()],
-                downloads: 0,
-                stars: 0,
-                featured: true,
-            });
-        }
-
-        // Add some common MCP servers
-        let common_mcp = vec![
-            (
-                "filesystem",
-                "Filesystem operations MCP server",
-                "@modelcontextprotocol/server-filesystem",
-            ),
-            (
-                "github",
-                "GitHub API MCP server",
-                "@modelcontextprotocol/server-github",
-            ),
-            (
-                "memory",
-                "In-memory knowledge graph",
-                "@modelcontextprotocol/server-memory",
-            ),
-            (
-                "brave-search",
-                "Brave Search MCP server",
-                "@anthropic/brave-search-mcp",
-            ),
-            (
-                "puppeteer",
-                "Browser automation MCP server",
-                "@anthropic/puppeteer-mcp",
-            ),
-        ];
-
-        for (name, desc, pkg) in common_mcp {
-            entries.push(MarketplaceEntry {
-                name: name.to_string(),
-                version: "latest".to_string(),
-                description: desc.to_string(),
-                author: "anthropic".to_string(),
-                extension_type: ExtensionType::Mcp,
-                source: format!("npm:{}", pkg),
-                tags: vec!["mcp".to_string(), "server".to_string()],
-                downloads: 0,
-                stars: 0,
-                featured: false,
-            });
-        }
-
+        // 市场只展示外部索引，不把推荐清单或用户配置伪造成可安装项目。
         MarketplaceIndex {
             version: 1,
             updated_at: chrono::Utc::now().to_rfc3339(),
-            entries,
+            entries: Vec::new(),
         }
     }
 
@@ -239,17 +144,14 @@ impl Marketplace {
             .ok_or_else(|| format!("Extension '{}' not found in marketplace", name))?;
 
         match entry.extension_type {
-            ExtensionType::Skill => self.install_builtin_skill(entry).await,
+            ExtensionType::Skill => self.install_skill(entry).await,
             ExtensionType::Plugin => self.install_plugin(entry).await,
             ExtensionType::Mcp => self.install_mcp(entry).await,
         }
     }
 
-    /// Install a built-in skill
-    async fn install_builtin_skill(
-        &self,
-        entry: &MarketplaceEntry,
-    ) -> Result<InstallResult, String> {
+    /// 从 Git 仓库安装外部技能，保留已安装技能的幂等行为。
+    async fn install_skill(&self, entry: &MarketplaceEntry) -> Result<InstallResult, String> {
         let skills_dir = self
             .registry
             .extensions_dir()
@@ -266,51 +168,6 @@ impl Marketplace {
             });
         }
 
-        // For built-in skills, copy from the embedded resources
-        if entry.source.starts_with("builtin:") {
-            let skill_content = self.get_builtin_skill_content(&entry.name)?;
-            std::fs::create_dir_all(&skills_dir)
-                .map_err(|e| format!("Failed to create skill directory: {}", e))?;
-
-            // Write SKILL.md
-            std::fs::write(skills_dir.join("SKILL.md"), &skill_content)
-                .map_err(|e| format!("Failed to write SKILL.md: {}", e))?;
-
-            // Write manifest
-            let manifest = ExtensionManifest {
-                name: entry.name.clone(),
-                version: entry.version.clone(),
-                description: entry.description.clone(),
-                author: entry.author.clone(),
-                extension_type: ExtensionType::Skill,
-                source: entry.source.clone(),
-                installed_at: chrono::Utc::now().timestamp(),
-                enabled: true,
-                tags: entry.tags.clone(),
-                dependencies: Vec::new(),
-            };
-            let manifest_json = serde_json::to_string_pretty(&manifest)
-                .map_err(|e| format!("Failed to serialize manifest: {}", e))?;
-            std::fs::write(skills_dir.join("manifest.json"), manifest_json)
-                .map_err(|e| format!("Failed to write manifest: {}", e))?;
-
-            // Register
-            self.registry.register(
-                &entry.name,
-                ExtensionType::Skill,
-                &entry.source,
-                &entry.version,
-            )?;
-
-            return Ok(InstallResult {
-                name: entry.name.clone(),
-                extension_type: ExtensionType::Skill,
-                success: true,
-                message: format!("Skill '{}' installed successfully", entry.name),
-            });
-        }
-
-        // For git-based skills, clone the repository
         self.install_from_git(entry, &skills_dir).await
     }
 
@@ -530,41 +387,183 @@ impl Marketplace {
 
         Ok(())
     }
+}
 
-    /// Get built-in skill content
-    fn get_builtin_skill_content(&self, name: &str) -> Result<String, String> {
-        let skills: std::collections::HashMap<&str, &str> = vec![
-            (
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marketplace_fixture() -> (tempfile::TempDir, Marketplace) {
+        let root = tempfile::tempdir().unwrap();
+        let marketplace = Marketplace::with_roots(
+            &root.path().join("extensions"),
+            &root.path().join("marketplace"),
+        );
+        (root, marketplace)
+    }
+
+    fn entry(name: &str, extension_type: ExtensionType, source: &str) -> MarketplaceEntry {
+        MarketplaceEntry {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            description: "Test extension".to_string(),
+            author: "test".to_string(),
+            extension_type,
+            source: source.to_string(),
+            tags: vec!["test".to_string()],
+            downloads: 12,
+            stars: 3,
+            featured: true,
+        }
+    }
+
+    #[test]
+    fn missing_index_has_no_default_entries_or_filesystem_side_effects() {
+        let (root, marketplace) = marketplace_fixture();
+        let index = marketplace.load_index();
+
+        assert_eq!(index.version, 1);
+        assert!(index.entries.is_empty());
+        assert!(marketplace.list_all().is_empty());
+        assert!(marketplace.list_featured().is_empty());
+        assert!(marketplace.search("server").is_empty());
+        for kind in [
+            ExtensionType::Skill,
+            ExtensionType::Plugin,
+            ExtensionType::Mcp,
+        ] {
+            assert!(marketplace.list_by_type(&kind).is_empty());
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cached_index_filters_only_builtin_skills_without_rewriting_cache() {
+        let (_root, marketplace) = marketplace_fixture();
+        let expected_entries = vec![
+            entry(
                 "analyzer",
-                include_str!("../../agent/skills/resources/analyzer_skill.md"),
+                ExtensionType::Skill,
+                "https://example.com/skills.git",
             ),
-            (
-                "editor",
-                include_str!("../../agent/skills/resources/editor_skill.md"),
+            entry(
+                "external-plugin",
+                ExtensionType::Plugin,
+                "https://example.invalid/plugin.git",
             ),
-            (
-                "search",
-                include_str!("../../agent/skills/resources/search_skill.md"),
-            ),
-            (
-                "navigator",
-                include_str!("../../agent/skills/resources/navigator_skill.md"),
-            ),
-            (
-                "auto_fix",
-                include_str!("../../agent/skills/resources/auto_fix_skill.md"),
-            ),
-            (
-                "verify",
-                include_str!("../../agent/skills/resources/verify_skill.md"),
-            ),
+            entry("external-mcp", ExtensionType::Mcp, "npm:fixture-server"),
+            entry("builtin-plugin", ExtensionType::Plugin, "builtin:plugin"),
+            entry("builtin-mcp", ExtensionType::Mcp, "builtin:mcp"),
+        ];
+        let mut entries: Vec<_> = [
+            "analyzer",
+            "editor",
+            "search",
+            "navigator",
+            "auto_fix",
+            "verify",
         ]
         .into_iter()
+        .map(|name| entry(name, ExtensionType::Skill, &format!("builtin:{name}")))
         .collect();
+        entries.extend(expected_entries.clone());
+        marketplace
+            .save_index(&MarketplaceIndex {
+                version: 7,
+                updated_at: "cached timestamp".to_string(),
+                entries,
+            })
+            .unwrap();
+        let cached_bytes = std::fs::read(&marketplace.index_path).unwrap();
 
-        skills
-            .get(name)
-            .map(|s| s.to_string())
-            .ok_or_else(|| format!("Unknown built-in skill: {}", name))
+        let index = marketplace.load_index();
+
+        assert_eq!(index.version, 7);
+        assert_eq!(index.updated_at, "cached timestamp");
+        assert_eq!(
+            serde_json::to_value(&index.entries).unwrap(),
+            serde_json::to_value(&expected_entries).unwrap()
+        );
+        assert_eq!(marketplace.list_all().len(), expected_entries.len());
+        assert_eq!(marketplace.list_featured().len(), expected_entries.len());
+        assert_eq!(marketplace.search("analyzer").len(), 1);
+        assert_eq!(marketplace.list_by_type(&ExtensionType::Skill).len(), 1);
+        assert_eq!(
+            std::fs::read(&marketplace.index_path).unwrap(),
+            cached_bytes
+        );
+    }
+
+    #[test]
+    fn invalid_cache_falls_back_to_empty_index_without_rewriting_cache() {
+        let (_root, marketplace) = marketplace_fixture();
+        std::fs::create_dir_all(marketplace.index_path.parent().unwrap()).unwrap();
+        for content in ["", "{", "null"] {
+            std::fs::write(&marketplace.index_path, content).unwrap();
+            let index = marketplace.load_index();
+            assert_eq!(index.version, 1);
+            assert!(index.entries.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(&marketplace.index_path).unwrap(),
+                content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_builtin_install_preserves_existing_skill_and_registry() {
+        let (_root, marketplace) = marketplace_fixture();
+        let skill_dir = marketplace
+            .registry
+            .extension_dir("analyzer", &ExtensionType::Skill);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_content = "---\nname: analyzer\n---\nUser-modified skill content\n";
+        std::fs::write(skill_dir.join("SKILL.md"), skill_content).unwrap();
+        marketplace
+            .registry
+            .register(
+                "analyzer",
+                ExtensionType::Skill,
+                "builtin:analyzer",
+                "1.0.0",
+            )
+            .unwrap();
+        marketplace
+            .save_index(&MarketplaceIndex {
+                version: 1,
+                updated_at: "cached timestamp".to_string(),
+                entries: vec![entry("analyzer", ExtensionType::Skill, "builtin:analyzer")],
+            })
+            .unwrap();
+        let registry_before = serde_json::to_value(marketplace.registry.load()).unwrap();
+
+        let error = marketplace.install("analyzer").await.unwrap_err();
+
+        assert_eq!(error, "Extension 'analyzer' not found in marketplace");
+        assert!(marketplace.list_all().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+            skill_content
+        );
+        assert_eq!(
+            serde_json::to_value(marketplace.registry.load()).unwrap(),
+            registry_before
+        );
+    }
+
+    #[tokio::test]
+    async fn git_install_rejects_retired_builtin_sources_without_writing_files() {
+        let (root, marketplace) = marketplace_fixture();
+        let entry = entry("analyzer", ExtensionType::Skill, "builtin:analyzer");
+        let target = root.path().join("clone-target");
+
+        let error = marketplace
+            .install_from_git(&entry, &target)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error, "Cannot install built-in from git");
+        assert!(!target.exists());
+        assert!(marketplace.registry.list_all().is_empty());
     }
 }

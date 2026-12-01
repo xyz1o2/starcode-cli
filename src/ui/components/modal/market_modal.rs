@@ -61,7 +61,15 @@ pub fn render_market_modal(
         ]));
     }
 
-    render_body(f, body, lines);
+    // 空状态包含配置发现说明，窄终端需要换行，不能沿用列表行的截断绘制。
+    if tab != MarketTab::Sources && state.market_entries.is_empty() && body.area() > 0 {
+        f.render_widget(
+            ratatui::widgets::Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+            body,
+        );
+    } else {
+        render_body(f, body, lines);
+    }
 
     let hints: &[(&str, &str)] = match tab {
         MarketTab::Browse => &[
@@ -154,8 +162,26 @@ fn entry_rows(
     }
 
     if state.market_entries.is_empty() {
+        let message = match state.top_modal() {
+            Some(Modal::Market {
+                tab: MarketTab::Browse,
+            }) if state.market_query.trim().is_empty() => {
+                crate::core::i18n::t1("extension.market.empty")
+            }
+            Some(Modal::Market {
+                tab: MarketTab::Browse,
+            }) => crate::core::i18n::t1("extension.market.no_matches"),
+            _ => crate::core::i18n::t1("extension.market.installed_empty"),
+        };
         lines.push(Line::from(Span::styled(
-            "  (empty)",
+            format!("  {}", message),
+            crate::ui::themes::theme::muted_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                crate::core::i18n::t1("extension.market.configured_mcp_hint")
+            ),
             crate::ui::themes::theme::muted_style(),
         )));
         return lines;
@@ -267,5 +293,79 @@ fn sources_lines(state: &ChatState) -> Vec<Line<'static>> {
             "  Install from Browse tab; registry lives under the same directory.",
             Style::default().fg(Color::Gray),
         )),
+        Line::from(Span::styled(
+            format!(
+                "  {}",
+                crate::core::i18n::t1("extension.market.configured_mcp_hint")
+            ),
+            crate::ui::themes::theme::muted_style(),
+        )),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rendered_rows(tab: MarketTab, query: &str) -> String {
+        let mut state = ChatState::test_fixture();
+        state.modal_stack.push(Modal::Market { tab });
+        state.market_query = query.to_string();
+        state.market_entries.clear();
+        state.market_loading = false;
+        entry_rows(&state, 20, std::collections::HashSet::new(), |_| None)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn empty_market_explains_index_and_points_to_dynamic_mcp_list() {
+        let rows = rendered_rows(MarketTab::Browse, "");
+        assert!(rows.contains(&crate::core::i18n::t1("extension.market.empty")));
+        assert!(rows.contains("/mcp list"));
+        assert!(!rows.contains("  (empty)"));
+    }
+
+    #[test]
+    fn narrow_empty_modal_keeps_the_dynamic_mcp_command_visible() {
+        let mut state = ChatState::test_fixture();
+        state.modal_stack.push(Modal::Market {
+            tab: MarketTab::Browse,
+        });
+        state.market_entries.clear();
+        state.market_loading = false;
+        let backend = ratatui::backend::TestBackend::new(60, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_market_modal(frame, frame.area(), &state))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..20)
+            .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("/mcp list"), "{rendered}");
+    }
+
+    #[test]
+    fn unmatched_query_is_not_reported_as_missing_index() {
+        let rows = rendered_rows(MarketTab::Browse, "missing-fixture");
+        assert!(rows.contains(&crate::core::i18n::t1("extension.market.no_matches")));
+        assert!(!rows.contains(&crate::core::i18n::t1("extension.market.empty")));
+    }
+
+    #[test]
+    fn empty_installed_tab_does_not_claim_no_mcp_is_configured() {
+        let rows = rendered_rows(MarketTab::Installed, "");
+        assert!(rows.contains(&crate::core::i18n::t1("extension.market.installed_empty")));
+        assert!(rows.contains("/mcp list"));
+        assert!(!rows.contains(&crate::core::i18n::t1("extension.market.empty")));
+    }
 }
