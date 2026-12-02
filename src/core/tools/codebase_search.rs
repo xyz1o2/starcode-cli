@@ -1615,8 +1615,9 @@ fn append_bounded_snippet(
     let mut shown_lines = 0usize;
     let mut shown_chars = 0usize;
     let mut truncated = false;
+    let mut lines = content.lines();
 
-    for line in content.lines() {
+    while let Some(line) = lines.next() {
         if shown_lines >= max_lines || shown_chars >= max_chars {
             truncated = true;
             break;
@@ -1639,9 +1640,6 @@ fn append_bounded_snippet(
         shown_lines += 1;
     }
 
-    if !truncated && shown_lines < content.lines().count() {
-        truncated = true;
-    }
     if truncated {
         output.push_str(&format!(
             "[snippet limited to {shown_lines} lines / {shown_chars} characters]\n"

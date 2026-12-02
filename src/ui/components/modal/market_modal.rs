@@ -124,10 +124,6 @@ fn type_label(t: &ExtensionType) -> &'static str {
     }
 }
 
-fn truncate_str(s: &str, max: usize) -> String {
-    crate::ui::utils::text::truncate_display(s, max)
-}
-
 fn entry_rows(
     state: &ChatState,
     body_h: u16,
@@ -208,7 +204,10 @@ fn entry_rows(
         }
 
         spans.push(Span::styled(
-            format!(" {:<20}", truncate_str(&entry.name, 20)),
+            format!(
+                " {:<20}",
+                crate::ui::utils::text::truncate_display(&entry.name, 20)
+            ),
             style,
         ));
         spans.push(Span::styled(
@@ -220,11 +219,17 @@ fn entry_rows(
             },
         ));
         spans.push(Span::styled(
-            format!(" v{:<6}", truncate_str(&entry.version, 6)),
+            format!(
+                " v{:<6}",
+                crate::ui::utils::text::truncate_display(&entry.version, 6)
+            ),
             crate::ui::themes::theme::muted_style(),
         ));
         spans.push(Span::styled(
-            format!(" {}", truncate_str(&entry.description, 40)),
+            format!(
+                " {}",
+                crate::ui::utils::text::truncate_display(&entry.description, 40)
+            ),
             if selected {
                 style
             } else {

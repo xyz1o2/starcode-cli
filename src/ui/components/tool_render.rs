@@ -2444,12 +2444,12 @@ mod tests {
     /// LS 的摘要读末行 "Total: N items"，不能把表头和分割线算成条目。
     #[test]
     fn ls_summary_reads_the_total_items_line() {
-        let output = "📁 Directory Listing: /tmp\n\
+        let output = "Directory Listing: /tmp\n\
                       --------------------------------------------------\n\
                       Type  | Size       | Modified            | Name\n\
                      ------+------------+---------------------+------\n\
-                      📄 | 12         | 2026-01-01 00:00:00  | a.txt\n\
-                      📂 | -          | 2026-01-01 00:00:00  | sub\n\
+                      dir   | -          | 2026-01-01 00:00:00 | sub\n\
+                      file  | 12 B       | 2026-01-01 00:00:00 | a.txt\n\
                       --------------------------------------------------\n\
                       Total: 2 items";
         assert_eq!(parse_ls_total_items(output), Some(2));
@@ -2460,11 +2460,11 @@ mod tests {
     #[test]
     fn ls_summary_of_an_empty_directory_is_empty() {
         assert_eq!(
-            parse_ls_total_items("📁 Directory '/tmp/empty' is empty (or all files filtered out)"),
+            parse_ls_total_items("Directory '/tmp/empty' is empty (or all files filtered out)"),
             None
         );
         assert!(is_empty_directory_notice(
-            "📁 Directory '/tmp/empty' is empty (or all files filtered out)"
+            "Directory '/tmp/empty' is empty (or all files filtered out)"
         ));
     }
 }

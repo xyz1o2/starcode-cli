@@ -252,7 +252,7 @@ impl ListDirTool {
 
         if entries.is_empty() {
             let msg = format!(
-                "📁 Directory '{}' is empty (or all files filtered out)",
+                "Directory '{}' is empty (or all files filtered out)",
                 display_dir
             );
             return Ok(CoreToolResult {
@@ -373,13 +373,13 @@ impl ListDirTool {
         truncated: bool,
     ) -> String {
         let mut output = String::new();
-        output.push_str(&format!("📁 Directory Listing: {}\n", root_dir));
+        output.push_str(&format!("Directory Listing: {}\n", root_dir));
         output.push_str("--------------------------------------------------\n");
         output.push_str("Type  | Size       | Modified            | Name\n");
         output.push_str("------+------------+---------------------+------\n");
 
         for entry in entries {
-            let type_icon = if entry.is_dir { "📂" } else { "📄" };
+            let entry_type = if entry.is_dir { "dir" } else { "file" };
             let size_str = entry
                 .size
                 .map(|s| format_file_size(s))
@@ -399,8 +399,8 @@ impl ListDirTool {
             };
 
             output.push_str(&format!(
-                "{} | {:<10} | {:<19} | {}\n",
-                type_icon, size_str, mod_str, display_name
+                "{:<5} | {:<10} | {:<19} | {}\n",
+                entry_type, size_str, mod_str, display_name
             ));
         }
 
@@ -421,6 +421,70 @@ impl ListDirTool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn listing_uses_plain_text_for_model_and_display() {
+        let root = tempfile::tempdir().expect("create temporary root");
+        std::fs::create_dir(root.path().join("sub")).expect("create subdirectory");
+        std::fs::write(root.path().join("a.txt"), b"hello").expect("write file");
+        let tool = ListDirTool::with_base_dir(root.path().to_path_buf());
+
+        let result = tool
+            .list(root.path(), None, None, None, None)
+            .await
+            .expect("list directory");
+
+        assert!(result.error.is_none());
+        assert!(result
+            .output
+            .starts_with(&format!("Directory Listing: {}\n", root.path().display())));
+        assert!(result.output.ends_with("Total: 2 items"));
+        assert!(result.output.is_ascii());
+        let rows: Vec<Vec<&str>> = result
+            .output
+            .lines()
+            .filter(|line| line.starts_with("dir ") || line.starts_with("file "))
+            .map(|line| line.split('|').map(str::trim).collect())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], "dir");
+        assert_eq!(rows[0][1], "-");
+        assert_eq!(rows[0][3], "sub");
+        assert_eq!(rows[1][0], "file");
+        assert_eq!(rows[1][1], "5 B");
+        assert_eq!(rows[1][3], "a.txt");
+        assert_eq!(result.llm_content.as_deref(), Some(result.output.as_str()));
+        assert_eq!(
+            result.return_display.as_deref(),
+            Some(result.output.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_directory_uses_plain_text_for_model_and_display() {
+        let root = tempfile::tempdir().expect("create temporary root");
+        let tool = ListDirTool::with_base_dir(root.path().to_path_buf());
+
+        let result = tool
+            .list(root.path(), None, None, None, None)
+            .await
+            .expect("list empty directory");
+
+        assert!(result.error.is_none());
+        assert_eq!(
+            result.output,
+            format!(
+                "Directory '{}' is empty (or all files filtered out)",
+                root.path().display()
+            )
+        );
+        assert!(result.output.is_ascii());
+        assert_eq!(result.llm_content.as_deref(), Some(result.output.as_str()));
+        assert_eq!(
+            result.return_display.as_deref(),
+            Some(result.output.as_str())
+        );
+    }
 
     #[tokio::test]
     async fn relative_directory_uses_the_bound_base_dir() {
