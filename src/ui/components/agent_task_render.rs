@@ -30,20 +30,20 @@ pub fn render_agent_task_entry(
     let is_transcript = state.is_transcript_mode;
     let theme = state.theme_manager.current();
 
+    let is_bash = entry.agent_type.as_deref() == Some("BashTask");
+
     // ── 1. 头部汇总行 ──
-    let header = render_agent_header(entry, area_width, theme);
+    let header = render_agent_header(entry, area_width, theme, is_bash);
     blocks.push(header);
 
     // ── 2. 子消息列表 ──
     let sub_entries = entry.agent_sub_entries.as_deref().unwrap_or(&[]);
     let is_resolved = entry.agent_is_resolved.unwrap_or(false);
     let is_async = entry.agent_is_async.unwrap_or(false);
-
-    let is_bash = entry.agent_type.as_deref() == Some("BashTask");
     if is_transcript {
         // 展开后仍保留终态摘要，空结果也不会使状态行消失。
         if is_resolved {
-            blocks.push(render_done_line(state, entry, area_width));
+            blocks.push(render_done_line(state, entry, area_width, is_bash));
         }
         let sub_lines = if is_bash {
             render_bash_results(state, sub_entries, area_width)
@@ -55,7 +55,7 @@ pub fn render_agent_task_entry(
         }
     } else if is_resolved {
         // 已完成：精简一行 "Done"（含耗时）
-        blocks.push(render_done_line(state, entry, area_width));
+        blocks.push(render_done_line(state, entry, area_width, is_bash));
     } else if sub_entries.is_empty() {
         // 初始化中
         blocks.push(vec![Line::from(Span::styled(
@@ -75,7 +75,7 @@ pub fn render_agent_task_entry(
             .saturating_sub(MAX_PROGRESS_MESSAGES_TO_SHOW);
 
         for item in &activities[start..] {
-            blocks.push(render_activity_line(state, item, area_width));
+            blocks.push(render_activity_line(state, item, area_width, is_bash));
         }
 
         if hidden_count > 0 {
@@ -173,7 +173,12 @@ pub(super) fn render_bash_results(
 ///
 /// 对标 Claude Code 的 AgentProgressLine 第一行格式:
 /// `├─ AgentType (description) · N tool uses · Nk tokens`
-fn render_agent_header(entry: &ChatEntry, area_width: u16, theme: &Theme) -> Vec<Line<'static>> {
+fn render_agent_header(
+    entry: &ChatEntry,
+    area_width: u16,
+    theme: &Theme,
+    flat: bool,
+) -> Vec<Line<'static>> {
     let agent_type = entry.agent_type.as_deref().unwrap_or("agent");
     let description = entry.agent_description.as_deref().unwrap_or("");
     let status = entry
@@ -187,8 +192,9 @@ fn render_agent_header(entry: &ChatEntry, area_width: u16, theme: &Theme) -> Vec
 
     let mut spans = Vec::new();
 
-    // 树形字符（单 Agent 用 ├─）
-    spans.push(Span::styled("├─ ", Style::default().fg(theme.inactive)));
+    // BashTask 没有父节点，树形字符会像从左边缘凭空长出的树枝；压平成缩进。
+    let prefix = if flat { "  " } else { "├─ " };
+    spans.push(Span::styled(prefix, Style::default().fg(theme.inactive)));
 
     // Agent 类型（粗体，带颜色）
     let type_color = match status {
@@ -218,7 +224,7 @@ fn render_agent_header(entry: &ChatEntry, area_width: u16, theme: &Theme) -> Vec
     } else {
         String::new()
     };
-    let fixed_width = crate::ui::utils::render::display_width("├─ ")
+    let fixed_width = crate::ui::utils::render::display_width(prefix)
         + crate::ui::utils::render::display_width(display_name)
         + crate::ui::utils::render::display_width(&stats);
 
@@ -272,7 +278,12 @@ fn render_agent_header(entry: &ChatEntry, area_width: u16, theme: &Theme) -> Vec
 ///
 /// 对标 Claude Code 的 Done 格式:
 /// `│  ⎿  Done (N tool uses · Nk tokens · Xs)`
-fn render_done_line(state: &ChatState, entry: &ChatEntry, area_width: u16) -> Vec<Line<'static>> {
+fn render_done_line(
+    state: &ChatState,
+    entry: &ChatEntry,
+    area_width: u16,
+    flat: bool,
+) -> Vec<Line<'static>> {
     let theme = state.theme_manager.current();
     let tool_count = entry.agent_tool_use_count.unwrap_or(0);
     let tokens = entry.agent_tokens.unwrap_or(0);
@@ -299,11 +310,17 @@ fn render_done_line(state: &ChatState, entry: &ChatEntry, area_width: u16) -> Ve
     };
 
     let mut spans = vec![
-        // 树形前缀
-        Span::styled("│  ", Style::default().fg(theme.inactive)),
+        // 树形前缀；BashTask 压平成缩进，并去掉 ⎿ 后重复的 ●
+        Span::styled(
+            if flat { "  " } else { "│  " },
+            Style::default().fg(theme.inactive),
+        ),
         Span::styled("⎿  ", Style::default().fg(theme.inactive)),
         // 状态图标和标签
-        Span::styled(format!("{} ", icon), Style::default().fg(color)),
+        Span::styled(
+            if flat { String::new() } else { format!("{} ", icon) },
+            Style::default().fg(color),
+        ),
         Span::styled(label.to_string(), Style::default().fg(color)),
     ];
 
@@ -429,9 +446,10 @@ fn render_activity_line(
     state: &ChatState,
     item: &SubActivity,
     area_width: u16,
+    flat: bool,
 ) -> Vec<Line<'static>> {
     let theme = state.theme_manager.current();
-    let prefix = "│  ⎿  ";
+    let prefix = if flat { "  ⎿  " } else { "│  ⎿  " };
     let mut prefix_width = 0usize;
     let mut visible_prefix = String::new();
     for ch in prefix.chars() {
@@ -708,13 +726,13 @@ mod tests {
             repeats: 3,
         };
         for width in 1..=24 {
-            let lines = render_activity_line(&state, &item, width);
+            let lines = render_activity_line(&state, &item, width, true);
             assert_eq!(lines.len(), 1);
             let actual = crate::ui::utils::render::line_spans_display_width(&lines[0].spans);
             assert!(actual <= width as usize, "width={width}, actual={actual}");
         }
 
-        let normal = render_activity_line(&state, &item, 80);
+        let normal = render_activity_line(&state, &item, 80, true);
         let normal_text: String = normal[0]
             .spans
             .iter()

@@ -1132,18 +1132,35 @@ fn render_table(
                 }
 
                 // Header-body separator
-        if is_header && rows.len() > 1 {
-            let mut sep_spans = Vec::new();
-            sep_spans.push(Span::styled("├", border_style));
-            for (ci, w) in adjusted_widths.iter().enumerate() {
-                sep_spans.push(Span::styled("─".repeat(w + 2), border_style));
-                if ci < col_count - 1 {
-                    sep_spans.push(Span::styled("┼", border_style));
+                if is_header && rows.len() > 1 {
+                    let mut sep_spans = Vec::new();
+                    sep_spans.push(Span::styled("├", border_style));
+                    for (ci, w) in adjusted_widths.iter().enumerate() {
+                        sep_spans.push(Span::styled("─".repeat(w + 2), border_style));
+                        if ci < col_count - 1 {
+                            sep_spans.push(Span::styled("┼", border_style));
+                        }
+                    }
+                    sep_spans.push(Span::styled("┤", border_style));
+                    lines.push(Line::from(sep_spans));
                 }
-            }
-            sep_spans.push(Span::styled("┤", border_style));
-            lines.push(Line::from(sep_spans));
-        }
+
+                // Data row separator — every data row (except the last) gets a
+                // horizontal line, so multi-row tables read as distinct cells
+                // instead of one continuous column of text. Multi-line cells
+                // share one separator after their final physical line.
+                if !is_header && row_idx + 1 < rows.len() {
+                    let mut sep_spans = Vec::new();
+                    sep_spans.push(Span::styled("├", border_style));
+                    for (ci, w) in adjusted_widths.iter().enumerate() {
+                        sep_spans.push(Span::styled("─".repeat(w + 2), border_style));
+                        if ci < col_count - 1 {
+                            sep_spans.push(Span::styled("┼", border_style));
+                        }
+                    }
+                    sep_spans.push(Span::styled("┤", border_style));
+                    lines.push(Line::from(sep_spans));
+                }
     }
 
     // Bottom border

@@ -429,6 +429,33 @@ impl ToolInvocation for MultiEditToolInvocation {
                 .await;
             }
 
+            // ── 写后 diff：让结果块能逐文件显示改了什么 ──
+            // 和 Edit 一样把 `data.diff` 交给 UI：折叠态显示增删统计，展开看
+            // unified diff。比较必须在写入后读盘，且两边都归一成 LF，否则
+            // CRLF 文件的每一行都会被算成「删掉再新增」。
+            let mut diffs: Vec<String> = Vec::new();
+            for path in &modified_files {
+                let Some(original) = backup_map.get(path) else {
+                    continue;
+                };
+                let Ok(written) =
+                    crate::core::utils::file_utils::read_file_with_encoding_async(path).await
+                else {
+                    continue;
+                };
+                let relative = path
+                    .strip_prefix(config.agent_working_dir())
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
+                diffs.push(crate::core::tools::edit::build_edit_diff(
+                    &relative,
+                    &crate::core::tools::edit::normalize_line_endings(original),
+                    &written,
+                ));
+            }
+            let diff_output = diffs.join("");
+
             let file_names: Vec<String> = modified_files
                 .iter()
                 .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
@@ -445,7 +472,10 @@ impl ToolInvocation for MultiEditToolInvocation {
                 return_display: Some(msg.clone()),
                 output: msg,
                 error: None,
-                data: Some(json!({ "modified_files": file_names })),
+                data: Some(json!({
+                    "modified_files": file_names,
+                    "diff": diff_output,
+                })),
             })
         })
     }
@@ -662,6 +692,18 @@ mod tests {
         assert!(
             output.contains("a.rs") || output.contains("1 file"),
             "结果里应当说明改了什么：{output:?}"
+        );
+
+        let diff = result
+            .data
+            .as_ref()
+            .and_then(|d| d.get("diff"))
+            .and_then(|d| d.as_str())
+            .expect("成功结果必须带逐文件 diff，否则 UI 只能显示文件名");
+        assert!(
+            diff.contains("@@ -1 +1 @@") && diff.contains("-fn a() {}")
+                && diff.contains("+fn a() { todo!() }"),
+            "diff 必须说明这个文件具体改了什么：{diff:?}"
         );
     }
 
