@@ -118,11 +118,11 @@ impl SessionManager {
             }
         }
 
-        // TODO: 实现命令处理逻辑
+        // bridge 未接线：命令处理暂为空操作
     }
 
     /// 处理查询
     pub fn handle_query(&self, connection_id: &str, message: &super::message::BridgeMessage) {
-        // TODO: 实现查询处理逻辑
+        // bridge 未接线：查询处理暂为空操作
     }
 }

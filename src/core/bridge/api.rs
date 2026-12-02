@@ -22,16 +22,18 @@ impl BridgeApi {
     ) -> Result<serde_json::Value, ApiError> {
         let message = BridgeMessage::command(method, params);
 
-        // TODO: 发送命令并等待响应
-        Ok(serde_json::Value::Null)
+        Err(ApiError::InternalError(
+            "bridge command execution is not wired".to_string(),
+        ))
     }
 
     /// 查询状态
     pub async fn query_status(&self, method: &str) -> Result<serde_json::Value, ApiError> {
         let message = BridgeMessage::query(method);
 
-        // TODO: 发送查询并等待响应
-        Ok(serde_json::Value::Null)
+        Err(ApiError::InternalError(
+            "bridge query execution is not wired".to_string(),
+        ))
     }
 
     /// 获取连接列表

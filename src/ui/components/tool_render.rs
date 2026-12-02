@@ -63,7 +63,7 @@ pub(crate) const MAX_CONFIRMATION_CARD_WRAP_WIDTH: usize = 96;
 
 /// 工具结果预览最大行数（类似 codex 的 TOOL_CALL_MAX_LINES=5，这里更宽松一些）
 /// 折叠态下所有工具输出统一截断到此行数
-pub(crate) const TOOL_RESULT_PREVIEW_LINES: usize = 8;
+pub(crate) const TOOL_RESULT_PREVIEW_LINES: usize = 12;
 
 pub(crate) fn confirmation_card_wrap_width(area_width: u16) -> usize {
     (area_width as usize)

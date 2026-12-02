@@ -129,9 +129,7 @@ impl WebSocketTransport {
 
     /// 重连
     pub async fn reconnect(&mut self) -> Result<(), TransportError> {
-        // TODO: 实现重连逻辑
-        self.connected = true;
-        Ok(())
+        Err(TransportError::NotConnected)
     }
 }
 

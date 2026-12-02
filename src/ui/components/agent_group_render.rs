@@ -58,9 +58,18 @@ pub fn render_agent_group(
     blocks.push(header);
 
     // ── 2. 每个 Agent 两行进度 ──
+    let bash_only = agent_stats.iter().all(|stat| stat.agent_type == "BashTask");
     for (i, stat) in agent_stats.iter().enumerate() {
         let is_last = i == agent_stats.len() - 1;
-        let lines = render_agent_progress_lines(state, stat, is_last, area_width);
+        let mut lines = render_agent_progress_lines(state, stat, is_last, area_width);
+        // BashTask 的工具结果行已经给出终态，再画 ├─/│ ⎿ 树形层级就像从左边缘
+        // 凭空长出树枝。压平成统一缩进，并去掉 ⎿ 后重复的 ●。
+        if bash_only {
+            lines = lines
+                .into_iter()
+                .map(|group| group.into_iter().map(simplify_bash_progress_line).collect())
+                .collect();
+        }
         blocks.extend(lines);
         if state.is_transcript_mode {
             if let Some(info) = state.active_agent_tasks.get(&stat.task_id) {
@@ -75,7 +84,6 @@ pub fn render_agent_group(
         }
     }
 
-    let bash_only = agent_stats.iter().all(|stat| stat.agent_type == "BashTask");
     let has_results = task_ids.iter().any(|id| {
         state
             .active_agent_tasks
@@ -96,6 +104,33 @@ pub fn render_agent_group(
         ));
     }
     blocks
+}
+
+/// 把 BashTask 进度行的树形前缀压平，避免与工具结果前缀叠出两层层级。
+fn simplify_bash_progress_line(line: Line<'static>) -> Line<'static> {
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .into_iter()
+        .map(|span| {
+            let mut content = span.content.to_string();
+            // 四种前缀互斥，只替换一次，避免先改写再匹配时正文的空格被二次吃掉
+            if let Some(rest) = content
+                .strip_prefix("├─ ")
+                .or_else(|| content.strip_prefix("└─ "))
+                .or_else(|| content.strip_prefix("│  "))
+                .or_else(|| content.strip_prefix("   "))
+            {
+                content = format!("  {rest}");
+            }
+            // `│  ⎿  ● Done` / `   ⎿  ● Done` → `  ⎿  Done`
+            content = content.replace("⎿  ● ", "⎿  ");
+            if let Some(rest) = content.strip_prefix("● ") {
+                content = rest.to_string();
+            }
+            Span::styled(content, span.style)
+        })
+        .collect();
+    Line::from(spans)
 }
 
 /// 渲染组头部汇总行

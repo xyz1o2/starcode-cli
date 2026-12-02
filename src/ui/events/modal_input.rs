@@ -36,6 +36,13 @@ pub async fn handle_modal_key(
         return Ok(false);
     };
 
+    // QuickOpen 把 Enter/Tab/BackTab 都当作"接受选中文件"；但 BackTab 同时是
+    // 全局 TogglePlanMode 绑定。若在全局放行之前不先处理，QuickOpen 里按
+    // Shift+Tab 会切去 Plan 模式而不插入路径（见 quick_open_acceptance...）。
+    if top == Modal::QuickOpen && key.code == crossterm::event::KeyCode::BackTab {
+        return handle_quick_open(state, key, agent_tx).await;
+    }
+
     // 输入框叠在别的模态之上打开时未必在栈顶（见 `exit_input_modal` 用 retain
     // 而不是 pop 的原因）。以前这个判断读的是一个平行的 `show_input_modal` flag，
     // 现在它就是栈本身 —— 两个真相源不同步时的「面板看得见、却什么都按不动」

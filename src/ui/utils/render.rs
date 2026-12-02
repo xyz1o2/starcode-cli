@@ -161,16 +161,23 @@ pub fn write_lines_to_buffer(
                 if w == 0 {
                     continue;
                 }
+                let w = w as u16;
+                // 宽字符必须完整落在区域内：只写入一半会让终端把下一格内容吞进字形，
+                // 右边界出现乱码或把下一行顶掉。放不下就整字丢弃，其余部分已经
+                // 在生成端折行；这里是最后一道边界兜底。
+                if cx.saturating_add(w) > right {
+                    break;
+                }
                 if let Some(cell) = buf.cell_mut((cx, row)) {
                     cell.set_char(ch).set_style(span.style);
                 }
                 // Clear the cell that wide chars extend into
-                if w > 1 && cx + 1 < right {
+                if w > 1 && cx.saturating_add(1) < right {
                     if let Some(cell) = buf.cell_mut((cx + 1, row)) {
                         cell.set_char(' ').set_style(span.style);
                     }
                 }
-                cx = cx.saturating_add(w as u16);
+                cx = cx.saturating_add(w);
             }
         }
     }
@@ -185,6 +192,11 @@ pub fn truncate_to_display_width(s: &str, max_width: usize) -> String {
     let width = display_width(s);
     if width <= max_width {
         return s.to_string();
+    }
+    // 极窄区域放不下三个 ASCII 点；单字符省略号仍然只占 1 列。
+    // 旧实现返回 "..."，在 1/2 列的输入框、状态栏里反而比限制更宽。
+    if max_width < 3 {
+        return "…".to_string();
     }
     let suffix = "...";
     let suffix_w = 3; // "..." is always 3 ASCII chars = 3 cells
@@ -546,14 +558,27 @@ pub fn build_assistant_body_block(
 /// 保留原文空白：行首缩进（代码块）与词间连续空格都不会被折叠，
 /// 只有折行断点处的空格被丢弃（与终端/浏览器的折行行为一致）。
 pub fn wrap_text_to_width(text: &str, wrap_width: usize) -> Vec<String> {
-    if wrap_width <= 2 {
-        return text.lines().map(|l| l.to_string()).collect();
+    if wrap_width == 0 {
+        return vec![String::new()];
     }
-    let chars: Vec<char> = text.chars().take(MAX_WRAP_SOURCE_CHARS).collect();
+    let width = wrap_width.max(1);
+    // 1 列容不下 CJK/emoji 等宽字符：用 1 列的省略号占位。直接切片会产出
+    // 显示宽度 2 的行，在极窄终端越界；替换后再交给通用折行器。
+    let chars: Vec<char> = text
+        .chars()
+        .take(MAX_WRAP_SOURCE_CHARS)
+        .map(|c| {
+            if width < 2 && char_display_width(c) > width {
+                '…'
+            } else {
+                c
+            }
+        })
+        .collect();
     if chars.is_empty() {
         return vec![String::new()];
     }
-    let mut out: Vec<String> = wrap_char_ranges(&chars, wrap_width, wrap_width)
+    let mut out: Vec<String> = wrap_char_ranges(&chars, width, width)
         .into_iter()
         .map(|(s, e)| chars[s..e].iter().collect())
         .collect();
@@ -568,7 +593,7 @@ pub fn wrap_text_to_width(text: &str, wrap_width: usize) -> Vec<String> {
 /// 单行折行前允许保留的最大源字符数（防 OOM）。此前是 5000 且**静默**截尾 ——
 /// 正文渲染路径（markdown 段落、代码块）都从这里过，正常回答里贴一段长 JSON /
 /// 长 URL 就会在 5000 字符处无声少一截。上限放宽到 20 万，超限必须有可见提示。
-const MAX_WRAP_SOURCE_CHARS: usize = 200_000;
+pub(crate) const MAX_WRAP_SOURCE_CHARS: usize = 200_000;
 
 /// 折行核心：按显示宽度对字符流做贪心断行，返回每行在 `chars` 中的区间 `[start, end)`。
 ///
@@ -1591,6 +1616,40 @@ pub fn apply_alignment(lines: &mut Vec<Line<'static>>, align: Alignment) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_lines_to_buffer_never_writes_half_a_wide_char() {
+        use ratatui::layout::Rect;
+        let area = Rect::new(0, 0, 2, 1);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        write_lines_to_buffer(&mut buf, area, &[Line::from("A中")], 0);
+        assert_eq!(buf[(0, 0)].symbol(), "A");
+        assert_eq!(buf[(1, 0)].symbol(), " ", "宽字符放不下时应整字丢弃");
+    }
+
+    #[test]
+    fn truncate_to_display_width_never_exceeds_tiny_width() {
+        for width in [1usize, 2] {
+            let result = truncate_to_display_width("abcdef", width);
+            assert!(
+                display_width(&result) <= width,
+                "宽度 {width} 下溢出: {result:?}"
+            );
+        }
+        assert_eq!(truncate_to_display_width("abcdef", 1), "…");
+    }
+
+    #[test]
+    fn wrap_text_to_width_handles_tiny_width() {
+        for width in [1usize, 2] {
+            for line in wrap_text_to_width("abc 中文", width) {
+                assert!(
+                    display_width(&line) <= width,
+                    "宽度 {width} 下溢出: {line:?}"
+                );
+            }
+        }
+    }
 
     /// 用户消息必须带主题底色板，且铺满整行 —— 只给文字部分上底色时，
     /// 长行短行的色块参差不齐，"底色板"就名不副实。

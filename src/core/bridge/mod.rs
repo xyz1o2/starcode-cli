@@ -276,8 +276,7 @@ impl BridgeManager {
                 session_mgr.handle_query(connection_id, &message);
             }
             MessageType::Ping => {
-                // 心跳响应
-                // TODO: 发送Pong响应
+                // 心跳响应：bridge 未接线，暂不回复 Pong
             }
             _ => {}
         }
@@ -340,14 +339,12 @@ impl BridgeManager {
         connection_id: &str,
         message: BridgeMessage,
     ) -> Result<(), BridgeError> {
-        // TODO: 实现WebSocket消息发送
-        Ok(())
+        Err(BridgeError::NotEnabled)
     }
 
     /// 广播消息
     pub async fn broadcast_message(&self, message: BridgeMessage) -> Result<(), BridgeError> {
-        // TODO: 实现消息广播
-        Ok(())
+        Err(BridgeError::NotEnabled)
     }
 
     /// 获取配置

@@ -1,6 +1,6 @@
 <!--
 name: 'Tool Description: CodebaseSearch'
-description: Search code with lexical ranking (default), or use mode=structure with a known symbol as query for source, callers/callees and impact. Use Grep for exact content matches.
+description: Ranked lexical code search (default), or mode=structure for a known symbol's source, callers/callees and impact. Use Grep for exact content matches.
 routing: ranked-cross-file-locate, call-structure
 -->
 Two modes for investigating code:

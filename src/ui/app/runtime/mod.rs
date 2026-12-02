@@ -889,6 +889,11 @@ fn init_terminal() -> Result<
 
     // Stage 3: Enter alternate screen, enable bracketed paste and mouse capture
     execute!(stdout(), EnterAlternateScreen)?;
+    // 保存原始标题到终端标题栈，设置为 "StarCode"；cleanup_terminal() 里弹栈恢复。
+    // xterm 系标题栈序列（Windows Terminal / iTerm2 / Alacritty / 多数 Linux 终端均支持）；
+    // 不支持的终端会静默忽略这两条转义序列，不影响其余初始化。
+    let _ = stdout().write_all(b"\x1b[22;0t");
+    let _ = crossterm::execute!(stdout(), crossterm::terminal::SetTitle("StarCode"));
     let _ = crossterm::execute!(stdout(), crossterm::event::EnableBracketedPaste);
     // 默认启用鼠标捕获：滚轮以真实鼠标事件到达，直接滚动聊天区，
     // 不再经终端转成 Up/Down 箭头键污染输入历史。
@@ -994,6 +999,10 @@ fn restore_startup_input(
 pub(crate) fn cleanup_terminal() {
     use std::io::Write;
     // Best-effort: ignore individual errors since we're cleaning up
+    // 从标题栈弹出，恢复 init_terminal() 进入前保存的原始标题。
+    // 本函数可能被多次调用（见上方文档注释）；多弹一次标题栈在主流终端上是
+    // 无害的 no-op（栈空时忽略），不会抛错也不会显示错误标题。
+    let _ = std::io::stdout().write_all(b"\x1b[23;0t");
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     let _ = std::io::stdout().write_all(b"\x1b[?25h"); // show cursor

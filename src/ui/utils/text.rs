@@ -528,7 +528,8 @@ mod tests {
         let cjk = "研究 src/hooks 目录下的组件实现";
         for width in 0..=40 {
             let out = truncate_display(cjk, width);
-            let kept = out.trim_end_matches("...");
+            // 极窄宽度下用 1 列的 `…`，宽一点则是 `...`；两种省略号都要剥掉。
+            let kept = out.trim_end_matches("...").trim_end_matches('…');
             assert!(cjk.starts_with(kept), "宽度 {width}：{out}");
         }
     }

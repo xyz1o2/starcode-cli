@@ -1,4 +1,6 @@
-use crate::ui::utils::render::{char_display_width, display_width, line_spans_display_width};
+use crate::ui::utils::render::{
+    char_display_width, display_width, line_spans_display_width, MAX_WRAP_SOURCE_CHARS,
+};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -129,6 +131,16 @@ pub(crate) fn strip_thinking_tags_inline(content: &str) -> String {
     remaining
 }
 
+/// 内容里是否出现任意一种思考标签（含未闭合的开标签）。
+///
+/// 完成态会剥掉所有 `THINKING_TAGS`，流式路径也必须认全，否则 `<think>`
+/// 等变体会先原样显示在屏幕上，流结束的瞬间才消失。
+fn contains_thinking_tag(content: &str) -> bool {
+    THINKING_TAGS
+        .iter()
+        .any(|(open, close)| content.contains(open) || content.contains(close))
+}
+
 /// Render a single thinking block with dimmed styling and vertical bar prefix.
 fn render_thinking_lines(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
@@ -188,21 +200,47 @@ pub fn highlight_code_line(line: &str, language: &str) -> Line<'static> {
 /// 一行 CJK 正文轻松超过 40 列，于是围栏只框住左边一小截，正文从框子右侧
 /// 溢出去 —— 看起来像框画歪了（见 code_fence_hugs_widest_content_line）。
 fn code_fence_width(content_w: usize, language: &str, wrap_width: Option<usize>) -> usize {
-    let want = content_w.max(code_fence_head(language).0 + 1);
+    let corner_w = display_width("  ┌");
+    // 语言标签比正文宽时也必须放得下：上边框要在 `  ┌ ` 后完整写出标签，
+    // 再留至少一根 dash。旧实现只看正文宽度，导致 `typescript` 被压成空的
+    // `  ┌─`（见 labeled_code_fence_keeps_label_and_one_dash）。
+    let label_w = display_width(language);
+    let min_for_label = if label_w == 0 {
+        corner_w + 1
+    } else {
+        corner_w + 2 + label_w + 1
+    };
+    let want = content_w.max(min_for_label);
     match wrap_width {
         Some(w) => want.min(w),
         None => want,
     }
 }
 
-/// 上边框的引导部分：`(显示宽度, 文本)`。有语言时是 `  ┌ rust `，否则 `  ┌`。
-fn code_fence_head(language: &str) -> (usize, String) {
-    let head = if language.is_empty() {
-        "  ┌".to_string()
-    } else {
-        format!("  ┌ {} ", language)
-    };
-    (display_width(&head), head)
+/// 上边框的引导部分：`(显示宽度, 文本)`。默认 `  ┌ rust `；窄终端下按
+/// `total` 截断语言标签，连 `  ┌` 都放不下时整段留空，避免右边界截断。
+fn code_fence_head(language: &str, total: usize) -> (usize, String) {
+    const CORNER: &str = "  ┌";
+    let corner_w = display_width(CORNER);
+    if total < corner_w {
+        return (0, String::new());
+    }
+    if language.is_empty() {
+        return (corner_w, CORNER.to_string());
+    }
+    // `CORNER + 空格 + 语言 + 空格` 至少占 corner_w + 2 列；再留 1 列 dash。
+    let budget = total.saturating_sub(corner_w + 3);
+    if budget == 0 {
+        return (corner_w, CORNER.to_string());
+    }
+    let label = truncate_to_width(language, budget);
+    if label.is_empty() {
+        return (corner_w, CORNER.to_string());
+    }
+    (
+        corner_w + 2 + display_width(&label),
+        format!("{CORNER} {label} "),
+    )
 }
 
 /// 代码块上边框：`  ┌ rust ─────` / `  ┌────────`。
@@ -212,8 +250,8 @@ fn code_fence_head(language: &str) -> (usize, String) {
 /// 左上角凭空多出一个缺口）。
 fn code_fence_top(language: &str, total: usize) -> Line<'static> {
     let border = Style::default().fg(Color::DarkGray);
-    let (head_w, head) = code_fence_head(language);
-    let head_style = if language.is_empty() {
+    let (head_w, head) = code_fence_head(language, total);
+    let head_style = if language.is_empty() || head_w == display_width("  ┌") {
         border
     } else {
         Style::default()
@@ -230,6 +268,9 @@ fn code_fence_top(language: &str, total: usize) -> Line<'static> {
 fn code_fence_bottom(total: usize) -> Line<'static> {
     let border = Style::default().fg(Color::DarkGray);
     const HEAD: &str = "  └";
+    if total < display_width(HEAD) {
+        return Line::from("");
+    }
     Line::from(vec![
         Span::styled(HEAD, border),
         Span::styled(
@@ -240,8 +281,6 @@ fn code_fence_bottom(total: usize) -> Line<'static> {
 }
 
 /// 单行源码的 OOM 护栏，与 `wrap_text_to_width` 同口径。
-const MAX_CODE_LINE_CHARS: usize = 5000;
-
 /// 代码块正文的一行 → 渲染行（可能因折行变成多行）。
 ///
 /// 左侧统一缩进 2 列（GUTTER），与 `  ┌` / `  └` 边框对齐（此前正文顶到第 0 列，
@@ -266,52 +305,76 @@ fn code_block_lines(
     wrap_width: Option<usize>,
 ) -> Vec<Line<'static>> {
     const GUTTER: &str = "  ";
-    let mut out = Vec::new();
+    /// 扣掉 GUTTER 与源行缩进后，正文区至少要有这么宽，才值得保留缩进对齐。
+    const MIN_BODY_W: usize = 4;
+
     if line_str.trim().is_empty() {
-        out.push(Line::from(""));
-        return out;
+        return vec![Line::from("")];
     }
 
-    // 前导缩进：折行预算里要给它留位，续行还要原样补回来
-    let chars: Vec<char> = line_str.chars().take(MAX_CODE_LINE_CHARS).collect();
-    let indent: String = chars
+    // 单行源码的 OOM 护栏。超限不再静默截尾，而是在末尾追加可见提示。
+    let total_chars = line_str.chars().count();
+    let chars: Vec<char> = line_str.chars().take(MAX_WRAP_SOURCE_CHARS).collect();
+    let indent_len = chars
         .iter()
         .take_while(|c| **c == ' ' || **c == '\t')
-        .collect();
+        .count();
+    let indent: String = chars[..indent_len].iter().collect();
     let indent_w = display_width(&indent);
+    // 正文不含前导缩进：缩进只通过前缀保留，折行器不会再把它算一遍
+    let body = &chars[indent_len..];
 
-    let pieces: Vec<String> = match wrap_width {
+    let mut out: Vec<Line<'static>> = match wrap_width {
+        // 极窄终端（1~3 列）放不下 GUTTER：无缩进硬折，不做语法高亮
+        Some(w) if w < 4 => {
+            let w = w.max(1);
+            crate::ui::utils::render::wrap_char_ranges(&chars, w, w)
+                .into_iter()
+                .map(|(s, e)| Line::from(chars[s..e].iter().collect::<String>()))
+                .collect()
+        }
         Some(max_w) => {
-            // 正文区宽度 = 总宽 - GUTTER；再减掉缩进，缩进本身占的那几列
-            // 对首行和续行都要预留给它
             let body_w = max_w.saturating_sub(GUTTER.len()).saturating_sub(indent_w);
-            if body_w <= 2 {
-                // 缩进本身就把一行占满了（或终端窄得没法折）：原样输出，
-                // 总比把缩进单独折成一行、内容甩到右边强
-                vec![chars.iter().collect()]
-            } else {
+            if indent_len == 0 || body_w >= MIN_BODY_W {
                 // 首行与续行同宽：两者的前缀都是 GUTTER + 源行缩进
-                crate::ui::utils::render::wrap_char_ranges(&chars, body_w, body_w)
+                let prefix = format!("{GUTTER}{indent}");
+                let width = body_w.max(1);
+                crate::ui::utils::render::wrap_char_ranges(body, width, width)
                     .into_iter()
-                    .map(|(s, e)| chars[s..e].iter().collect())
+                    .map(|(s, e)| code_body_line(&prefix, &body[s..e], language))
+                    .collect()
+            } else {
+                // 源行缩进深到正文区放不下：放弃缩进对齐，正文按整宽折行，
+                // 保证内容完整可见。旧实现整行原样输出，超出右边界的部分会被裁掉。
+                let width = max_w.saturating_sub(GUTTER.len()).max(1);
+                crate::ui::utils::render::wrap_char_ranges(body, width, width)
+                    .into_iter()
+                    .map(|(s, e)| code_body_line(GUTTER, &body[s..e], language))
                     .collect()
             }
         }
-        None => vec![chars.iter().collect()],
+        None => vec![code_body_line(&format!("{GUTTER}{indent}"), body, language)],
     };
 
-    for (i, piece) in pieces.into_iter().enumerate() {
-        let highlighted = highlight_code_line(&piece, language);
-        let prefix = if i == 0 {
-            GUTTER.to_string()
-        } else {
-            format!("{}{}", GUTTER, indent)
-        };
-        let mut line_spans: Vec<Span<'static>> = vec![Span::raw(prefix)];
-        line_spans.extend(highlighted.spans.iter().cloned());
-        out.push(Line::from(line_spans));
+    if total_chars > chars.len() {
+        out.push(Line::from(Span::styled(
+            format!(
+                "{GUTTER}… [本行过长，省略了后面 {} 字符]",
+                total_chars - chars.len()
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
     }
     out
+}
+
+/// 代码块正文的一条折行：前缀（GUTTER + 源行缩进）原样保留，正文做语法高亮。
+fn code_body_line(prefix: &str, piece: &[char], language: &str) -> Line<'static> {
+    let text: String = piece.iter().collect();
+    let highlighted = highlight_code_line(&text, language);
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(prefix.to_string())];
+    spans.extend(highlighted.spans.iter().cloned());
+    Line::from(spans)
 }
 
 /// 思考块内的围栏代码段 → 完整渲染（顶框 + 高亮正文 + 底框）。
@@ -768,7 +831,8 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
             Event::Rule => {
                 flush_line!();
                 // 铺满可用宽度，而不是固定 60 列（窄终端会溢出、宽终端又太短）
-                let rule = "─".repeat(wrap_width.unwrap_or(60).clamp(3, 200));
+                let rule_w = wrap_width.unwrap_or(60).min(200);
+                let rule = "─".repeat(rule_w);
                 lines.push(Line::from(Span::styled(
                     rule,
                     Style::default().fg(Color::DarkGray),
@@ -890,6 +954,38 @@ fn max_index(widths: &[usize]) -> usize {
     best
 }
 
+/// 去掉工具输出里常见的 ANSI 转义序列和控制字符，避免它们被算进列宽。
+/// 终端把转义序列解释为颜色指令（零可见宽度），若参与 display_width 计算，
+/// 列宽会虚高、padding 变少，实际渲染时右边框就会冲出可用宽度。
+fn sanitize_table_cell(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.as_bytes().contains(&0x1b) && !s.chars().any(|c| c.is_control()) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // CSI/OSC: ESC '[' 或 ESC ']' 后跟参数，以 '@'..='~' 结束
+            if matches!(chars.peek(), Some('[') | Some(']')) {
+                chars.next();
+                while let Some(&ch) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // 换行/制表由上层处理，其余控制字符直接丢弃
+        if c.is_control() && c != '\n' && c != '\t' {
+            continue;
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Render a collected table into lines with box-drawing borders.
 /// Handles terminal width constraints by truncating cells if needed.
 fn render_table(
@@ -905,6 +1001,32 @@ fn render_table(
     let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
     if col_count == 0 {
         return;
+    }
+
+    // 工具结果（Bash/Grep 等）常带 ANSI 颜色码；先清理再算列宽，否则边框会错位。
+    let cleaned: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| sanitize_table_cell(cell).into_owned())
+                .collect()
+        })
+        .collect();
+    let rows = cleaned.as_slice();
+
+    // 连表格边框都放不下时，画框只会把内容挤到 0 宽再被右边界切断。
+    // 降级为朴素的 `a | b` 行并按可用宽度折行，至少保证表格文字不丢。
+    if let Some(max_w) = max_width {
+        let chrome = (col_count + 1) + col_count * 2;
+        if max_w < chrome {
+            for row in rows {
+                let compact = row.join(" | ");
+                for line in crate::ui::utils::render::wrap_text_to_width(&compact, max_w) {
+                    lines.push(Line::from(line));
+                }
+            }
+            return;
+        }
     }
 
     let mut col_widths = vec![0usize; col_count];
@@ -958,45 +1080,58 @@ fn render_table(
             lines.push(Line::from(border_spans));
         }
 
-        // Row content — 按 col_count 补齐缺失单元格，保证每行右边界完整对齐
-        // 每列渲染为 " 内容(w) "（恰占 w+2 列）+ "│"，与边框 ─(w+2)+┬ 逐列严格对齐，
-        // 行尾不再多出一列空格
-        spans.push(Span::styled("│", border_style));
+        // Row content — 单元格按列宽折行，右边框严格对齐
+        // WRAP_MARKER
+        let mut cell_lines: Vec<Vec<String>> = Vec::with_capacity(col_count);
         for ci in 0..col_count {
             let cell = row.get(ci).map(|s| s.as_str()).unwrap_or("");
             let target_width = adjusted_widths.get(ci).copied().unwrap_or(3);
-
-            // Truncate cell if it's too wide（truncate_to_width 自带省略号预算，
-            // 这里不能再 -1：target_width 为 0/1 时会算出比目标更宽的结果）
-            let display_cell = if display_width(cell) > target_width {
-                truncate_to_width(cell, target_width)
+            let wrapped = crate::ui::utils::render::wrap_text_to_width(cell, target_width)
+                .into_iter()
+                .map(|line| truncate_to_width(&line, target_width))
+                .collect::<Vec<_>>();
+            cell_lines.push(if wrapped.is_empty() {
+                vec![String::new()]
             } else {
-                cell.to_string()
-            };
-            let cell_w = display_width(display_cell.as_str());
-
-            let pad = target_width.saturating_sub(cell_w);
-            let alignment = col_alignments.get(ci).unwrap_or(&Alignment::Left);
-            let padded = match alignment {
-                Alignment::Left => format!("{}{}", display_cell, " ".repeat(pad)),
-                Alignment::Center => {
-                    let left_pad = pad / 2;
-                    let right_pad = pad - left_pad;
-                    format!(
-                        "{}{}{}",
-                        " ".repeat(left_pad),
-                        display_cell,
-                        " ".repeat(right_pad)
-                    )
-                }
-                Alignment::Right => format!("{}{}", " ".repeat(pad), display_cell),
-            };
-            spans.push(Span::styled(format!(" {} ", padded), cell_style));
-            spans.push(Span::styled("│", border_style));
+                wrapped
+            });
         }
-        lines.push(Line::from(spans));
+        let row_height = cell_lines.iter().map(Vec::len).max().unwrap_or(1);
 
-        // Header-body separator
+        for line_idx in 0..row_height {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            spans.push(Span::styled("│", border_style));
+            for ci in 0..col_count {
+                let target_width = adjusted_widths.get(ci).copied().unwrap_or(3);
+                    let display_cell = cell_lines[ci]
+                        .get(line_idx)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let cell_w = display_width(display_cell);
+
+                    let pad = target_width.saturating_sub(cell_w);
+                    let alignment = col_alignments.get(ci).unwrap_or(&Alignment::Left);
+                    let padded = match alignment {
+                        Alignment::Left => format!("{}{}", display_cell, " ".repeat(pad)),
+                        Alignment::Center => {
+                            let left_pad = pad / 2;
+                            let right_pad = pad - left_pad;
+                            format!(
+                                "{}{}{}",
+                                " ".repeat(left_pad),
+                                display_cell,
+                                " ".repeat(right_pad)
+                            )
+                        }
+                        Alignment::Right => format!("{}{}", " ".repeat(pad), display_cell),
+                    };
+                    spans.push(Span::styled(format!(" {} ", padded), cell_style));
+                    spans.push(Span::styled("│", border_style));
+                    }
+                    lines.push(Line::from(spans));
+                }
+
+                // Header-body separator
         if is_header && rows.len() > 1 {
             let mut sep_spans = Vec::new();
             sep_spans.push(Span::styled("├", border_style));
@@ -1080,12 +1215,51 @@ pub fn render_content_blocks(
     lines
 }
 
+/// 围栏标记解析结果。CommonMark: 最多 3 个前导空格，` 或 ~ 至少 3 个连续字符。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FenceMarker {
+    ch: u8,
+    len: usize,
+}
+
+/// 解析一行是否为 markdown 围栏标记（开启或关闭）。
+fn parse_fence_marker(line: &str) -> Option<FenceMarker> {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let first = *rest.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    // 反引号围栏的 info string 不能含反引号
+    if first == b'`' && rest[len..].contains('`') {
+        return None;
+    }
+    Some(FenceMarker { ch: first, len })
+}
+
+/// 判断一行是否为给定开启围栏的合法关闭行：同字符、长度不短、尾部只有空白。
+fn is_closing_fence(line: &str, open: &FenceMarker) -> bool {
+    match parse_fence_marker(line) {
+        Some(m) => {
+            m.ch == open.ch && m.len >= open.len && line.trim_start()[m.len..].trim().is_empty()
+        }
+        None => false,
+    }
+}
+
 /// Find the byte offset of the last paragraph boundary in the content.
 /// A paragraph boundary is a double newline (`\n\n`) OUTSIDE a fenced code block.
 /// Returns 0 if no safe boundary is found (entire content is unstable).
 fn last_paragraph_boundary(content: &str) -> usize {
     let mut candidates: Vec<usize> = Vec::new();
-    let mut in_fence = false;
+    let mut open_fence: Option<FenceMarker> = None;
 
     // 逐行扫描，跟踪代码围栏状态；围栏内的空行是代码内容，不能作为切分点，
     // 否则 stable 部分会包含未闭合围栏，流式期间反复重排导致页面跳动
@@ -1094,10 +1268,17 @@ fn last_paragraph_boundary(content: &str) -> usize {
     for i in 0..=bytes.len() {
         if i == bytes.len() || bytes[i] == b'\n' {
             let line = &content[line_start..i];
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                in_fence = !in_fence;
-            } else if !in_fence && line.trim().is_empty() && line_start > 0 && i < bytes.len() {
+            if let Some(marker) = parse_fence_marker(line) {
+                match &open_fence {
+                    Some(open) if is_closing_fence(line, open) => open_fence = None,
+                    None => open_fence = Some(marker),
+                    _ => {}
+                }
+            } else if open_fence.is_none()
+                && line.trim().is_empty()
+                && line_start > 0
+                && i < bytes.len()
+            {
                 // 边界取换行符之后；i == len 是文件末尾虚拟行，不是有效边界
                 candidates.push(i + 1);
             }
@@ -1105,11 +1286,9 @@ fn last_paragraph_boundary(content: &str) -> usize {
         }
     }
 
-    // 从后往前取第一个"安全"边界：边界之后的下一个非空行不能是列表项，
-    // 否则会把列表从中间切开（unstable 段重新编号、间距翻倍）
+    // 从后往前取第一个"安全"边界
     for &boundary in candidates.iter().rev() {
-        let rest = content[boundary..].trim_start();
-        if !starts_list_item(rest) {
+        if is_safe_boundary_start(&content[boundary..]) {
             return boundary;
         }
     }
@@ -1139,14 +1318,42 @@ fn starts_list_item(s: &str) -> bool {
     false
 }
 
-/// 判断文本开头是否是 markdown 表格行
-///
-/// 表格被切成两半同样会坏掉：后半没了表头，会被当成普通段落渲染。
+/// 判断边界之后的下一个非空行是否会破坏 markdown 结构。
+/// 列表和表格的中间都不能切：列表会重新编号，表格后半会失去表头。
+fn is_safe_boundary_start(s: &str) -> bool {
+    !starts_list_item(s) && !starts_table_row(s)
+}
+
+/// 判断文本开头是否是 markdown 表格行。
+/// GFM 表格允许带前导 `|`，也允许无前导 `|`（`A | B` + `--- | ---`）。
 fn starts_table_row(s: &str) -> bool {
-    s.lines()
-        .next()
-        .map(|l| l.trim_start().starts_with('|'))
-        .unwrap_or(false)
+    let lines: Vec<&str> = s.lines().take(2).collect();
+    let first = lines.first().map(|l| l.trim_start()).unwrap_or("");
+    if first.starts_with('|') {
+        return true;
+    }
+    // 无前导管道时，若下一行是分隔行且当前行含管道，则视为表格
+    lines.get(1).map(|l| is_table_delimiter(l)).unwrap_or(false) && first.contains('|')
+}
+
+/// 判断一行是否为 GFM 表格分隔行（如 `--- | ---` / `:---: | ---:`）。
+fn is_table_delimiter(line: &str) -> bool {
+    let s = line.trim();
+    if !s.contains('-') {
+        return false;
+    }
+    let core = s.strip_prefix('|').unwrap_or(s);
+    let core = core.strip_suffix('|').unwrap_or(core);
+    let cells: Vec<&str> = core.split('|').collect();
+    if cells.is_empty() {
+        return false;
+    }
+    cells.iter().all(|c| {
+        let c = c.trim();
+        let c = c.strip_prefix(':').unwrap_or(c);
+        let c = c.strip_suffix(':').unwrap_or(c);
+        !c.is_empty() && c.bytes().all(|b| b == b'-')
+    })
 }
 
 /// 把一段正在流式输出的 markdown 切成两半，返回 `(前半, 后半)`。
@@ -1163,50 +1370,58 @@ fn starts_table_row(s: &str) -> bool {
 /// - 正文此刻在代码块**里面**：切在那个代码块的**开头**之前 —— 代码块整体
 ///   留在后半，前半是干净的正文，代码块不会被劈开。
 /// - 找不到任何安全边界：前半是全部内容，后半为空（后续输出另起一条）。
+/// - 代码块从偏移 0 开始：前半为空，代码块整体留在后半（与上面同口径）。
 ///
 /// 切点永远是 UTF-8 字符边界（按行取，不会切进多字节字符中间）。
 pub fn split_markdown_at_safe_boundary(content: &str) -> (String, String) {
     let bytes = content.as_bytes();
     let mut line_start = 0usize;
-    let mut in_fence = false;
-    // 当前代码块围栏所在行的起始偏移
-    let mut fence_start: Option<usize> = None;
+    let mut open_fence: Option<FenceMarker> = None;
+    let mut fence_start: usize = 0;
     // 段落边界（空行之后的字节偏移）
     let mut boundaries: Vec<usize> = Vec::new();
 
     for i in 0..=bytes.len() {
         if i == bytes.len() || bytes[i] == b'\n' {
             let line = &content[line_start..i];
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                if in_fence {
-                    in_fence = false;
-                    fence_start = None;
-                } else {
-                    in_fence = true;
-                    fence_start = Some(line_start);
+            if let Some(marker) = parse_fence_marker(line) {
+                match &open_fence {
+                    Some(open) if is_closing_fence(line, open) => open_fence = None,
+                    None => {
+                        open_fence = Some(marker);
+                        fence_start = line_start;
+                    }
+                    _ => {}
                 }
-            } else if !in_fence && line.trim().is_empty() && line_start > 0 && i < bytes.len() {
+            } else if open_fence.is_none()
+                && line.trim().is_empty()
+                && line_start > 0
+                && i < bytes.len()
+            {
                 boundaries.push(i + 1);
             }
             line_start = i + 1;
         }
     }
 
-    let split_at = if in_fence {
+    let split_at = if open_fence.is_some() {
         // 正在代码块中间：切在代码块开头之前，代码块整体留在后半
-        fence_start.unwrap_or(0)
+        fence_start
     } else {
         boundaries
             .iter()
             .rev()
-            .find(|&&b| !starts_list_item(&content[b..]) && !starts_table_row(&content[b..]))
+            .find(|&&b| is_safe_boundary_start(&content[b..]))
             .copied()
             .unwrap_or(content.len())
     };
 
-    if split_at == 0 || split_at >= content.len() {
+    if split_at >= content.len() {
         return (content.to_string(), String::new());
+    }
+    if split_at == 0 {
+        // 代码块从偏移 0 开始（或没有可切边界）：前半为空，整体留在后半
+        return (String::new(), content.to_string());
     }
 
     (
@@ -1234,7 +1449,7 @@ pub fn render_markdown_incremental(
     // 闭合瞬间也不会整行消失（旧实现 completion 路径剥、流式路径不剥 → 跳行）。
     // 无标签时零拷贝走原引用，避免流式每个 token 都做一次全量字符串分配。
     let stripped;
-    let content: &str = if content.contains("<thinking>") {
+    let content: &str = if contains_thinking_tag(content) {
         stripped = strip_thinking_tags_inline(content);
         &stripped
     } else {
@@ -1273,6 +1488,24 @@ mod boundary_tests {
     use super::*;
 
     #[test]
+    fn tiny_terminal_markdown_blocks_stay_within_width() {
+        let md =
+            "```rust\nfn main() { let x = 1; }\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n---";
+        for width in [1usize, 2, 3, 4, 8] {
+            for line in render_markdown(md, Some(width)) {
+                assert!(
+                    crate::ui::utils::render::line_spans_display_width(&line.spans) <= width,
+                    "宽度 {width} 下 Markdown 行溢出: {:?}",
+                    line.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn debug_table_streaming() {
         // 模拟流式：表格前有完整段落，表格正在输出
         let content = "前面段落\n\n| A | B |\n|---|---|\n| 1 | 2 |";
@@ -1292,8 +1525,93 @@ mod boundary_tests {
     }
 
     #[test]
+    fn mixed_length_tables_never_exceed_width() {
+        // 长短文本混排：每一行（含右边框）的显示宽度必须严格等于 max_width
+        let content = "| 名称 | 说明 |\n|---|---|\n| A | 短 |\n| 一个非常非常非常非常非常非常非常非常非常非常长的名称 | 这是一段很长很长很长很长很长很长很长很长很长的说明文字用来撑爆列宽 |\n";
+        for w in [8usize, 12, 20, 40, 60] {
+            for l in render_markdown(content, Some(w)) {
+                let dw = crate::ui::utils::render::line_spans_display_width(&l.spans);
+                assert!(dw <= w, "宽度 {} 下行溢出 {} 列", w, dw);
+            }
+        }
+        let content2 = "| Name | Note |\n|---|---|\n| A | short |\n| extremely-long-identifier-name-that-keeps-going-and-going | a very very very very very very very very long sentence here |\n";
+        for w in [8usize, 12, 20, 40, 60] {
+            for l in render_markdown(content2, Some(w)) {
+                let dw = crate::ui::utils::render::line_spans_display_width(&l.spans);
+                assert!(dw <= w, "宽度 {} 下 ASCII 行溢出 {} 列", w, dw);
+            }
+        }
+    }
+
+    #[test]
+    fn ansi_escape_codes_do_not_break_table_borders() {
+        // 工具输出常带 ANSI 颜色码：它们应被清理，不参与列宽计算，
+        // 否则 padding 变少、右边框会冲出可用宽度
+        let content = "| Name | Value |\n|---|---|\n| \x1b[31mRED\x1b[0m | ok |\n| \x1b[32mGREEN\x1b[0m | long value here |\n";
+        let lines = render_markdown(content, Some(40));
+        let widths: Vec<usize> = lines
+            .iter()
+            .map(|l| crate::ui::utils::render::line_spans_display_width(&l.spans))
+            .collect();
+        assert!(
+            widths.iter().all(|&dw| dw <= 40),
+            "ANSI 单元格导致行溢出: {:?}",
+            widths
+        );
+        // 清理后不应残留转义字符
+        for l in &lines {
+            for span in &l.spans {
+                assert!(
+                    !span.content.contains('\x1b'),
+                    "单元格残留 ANSI 转义码: {:?}",
+                    span.content
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn table_cells_wrap_instead_of_overflowing() {
+        let content = "| Name | Note |\n|---|---|\n| A | short |\n| extremely-long-identifier-name-that-keeps-going | a very very very very very very very very long sentence here |\n";
+        let lines = render_markdown(content, Some(40));
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.to_string())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rendered.iter().any(|line| line.contains('┌')),
+            "表格边框应存在: {:?}",
+            rendered
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("extremely-long")),
+            "长单元格折行后应保留首段: {:?}",
+            rendered
+        );
+        assert!(
+            rendered.iter().any(|line| line.contains("going")),
+            "长单元格折行后应保留尾段: {:?}",
+            rendered
+        );
+        for line in &lines {
+            let dw = crate::ui::utils::render::line_spans_display_width(&line.spans);
+            assert!(dw <= 40, "折行表格溢出: {} > 40", dw);
+        }
+    }
+
+    #[test]
     fn debug_table_render() {
-        let content = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |";
+        let content = "| A | B |
+|---|---|
+| 1 | 2 |
+| 3 | 4 |";
         let lines = render_markdown(content, Some(80));
         for l in &lines {
             let s: String = l.spans.iter().map(|s| s.content.to_string()).collect();
@@ -1349,6 +1667,27 @@ mod boundary_tests {
         let (stable, unstable) = render_markdown_incremental(content, Some(80));
         assert!(!stable.is_empty());
         let _ = unstable;
+    }
+
+    #[test]
+    fn incremental_strips_every_thinking_tag_variant() {
+        // 完成态会剥掉 THINKING_TAGS 里的每一种标签；流式路径也必须如此。
+        // 旧实现只判断 `<thinking>`，于是 `<think>` / `<plan>` / `<思考>`
+        // 在流式中原样漏到界面上，收到 `</think>` 的那一帧又突然消失。
+        for &(open, close) in THINKING_TAGS {
+            let content = format!("开头{open}内部{close}结尾");
+            let (stable, unstable) = render_markdown_incremental(&content, Some(80));
+            let body: String = stable
+                .iter()
+                .chain(unstable.iter())
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect();
+            assert!(!body.contains(open), "流式残留开标签 {open}: {body:?}");
+            assert!(!body.contains(close), "流式残留闭标签 {close}: {body:?}");
+            assert!(body.contains("开头"), "前缀丢失: {body:?}");
+            assert!(body.contains("内部"), "标签内容丢失: {body:?}");
+            assert!(body.contains("结尾"), "后缀丢失: {body:?}");
+        }
     }
 }
 
@@ -1505,6 +1844,57 @@ mod safe_split_tests {
         assert_eq!(head, content, "表格前面没有可切的边界就不切");
         assert_eq!(tail, "");
     }
+
+    /// GFM 允许无前导 `|` 的表格（`A | B` + `--- | ---`），同样不能被切开。
+    #[test]
+    fn a_table_without_leading_pipe_is_not_cut() {
+        let content = "说明\n\nA | B\n--- | ---\n1 | 2\n";
+        let (head, tail) = split_markdown_at_safe_boundary(content);
+
+        assert_eq!(head, content, "无前导管道的表格也不能被切开");
+        assert_eq!(tail, "");
+    }
+
+    /// 代码块从偏移 0 开始时，整体应留在后半（前半为空），不能反过来。
+    #[test]
+    fn a_code_block_at_offset_zero_stays_entirely_in_tail() {
+        let content = "```rust\nfn main() {}\n\n// 注释里的空行不是边界\n";
+        let (head, tail) = split_markdown_at_safe_boundary(content);
+
+        assert_eq!(head, "", "未闭合代码块从开头开始，前半必须为空");
+        assert_eq!(tail, content, "代码块整体留在后半");
+    }
+
+    /// 混合围栏不能互相关闭：` ``` ` 不能被 `~~~` 错误关闭。
+    #[test]
+    fn a_tilde_fence_does_not_close_a_backtick_fence() {
+        let content = "说明\n\n```rust\nfn a() {}\n~~~\n\n后面";
+        let (head, tail) = split_markdown_at_safe_boundary(content);
+
+        assert_eq!(head, "说明\n\n", "`~~~` 不是关闭行，围栏仍开着");
+        assert!(tail.starts_with("```rust"), "代码块整体留在后半");
+    }
+
+    /// 缩进 4 空格的内容不是围栏（CommonMark 最多允许 3 个前导空格）。
+    #[test]
+    fn four_space_indented_content_is_not_a_fence() {
+        let content = "说明\n\n    ```\n    这不是围栏\n\n后面";
+        let (head, tail) = split_markdown_at_safe_boundary(content);
+
+        // 缩进 4 空格的 ``` 不是围栏，空行是安全边界，可以切在它之后
+        assert!(head.ends_with("\n\n"), "应切在最后一个有效空行之后");
+        assert_eq!(tail, "后面");
+    }
+
+    /// 关闭围栏长度必须不短于开启围栏，否则不算关闭。
+    #[test]
+    fn a_shorter_fence_does_not_close_the_block() {
+        let content = "说明\n\n````rust\nfn a() {}\n```\n\n后面";
+        let (head, tail) = split_markdown_at_safe_boundary(content);
+
+        assert_eq!(head, "说明\n\n", "3 个反引号不能关闭 4 个反引号的围栏");
+        assert!(tail.starts_with("````rust"), "代码块整体留在后半");
+    }
 }
 
 #[cfg(test)]
@@ -1566,6 +1956,28 @@ mod code_block_tests {
             lines.iter().any(|l| l.contains("return 1;")),
             "深缩进行必须完整出现: {:?}",
             lines
+        );
+    }
+
+    /// 折行首行与续行必须用同一个宽度预算：旧实现把源行缩进喂给折行器后，
+    /// 又只在续行前补 `GUTTER + indent`，首行少了 `indent_w` 列，出现锯齿。
+    #[test]
+    fn code_block_wrap_first_line_uses_full_width() {
+        let long = "x".repeat(120);
+        let md = format!("```\n    {long}\n```\n");
+        let lines = rendered(&md, 40);
+        let wrapped: Vec<&String> = lines.iter().filter(|l| l.contains('x')).collect();
+        assert!(wrapped.len() >= 2, "长行必须折行: {:?}", lines);
+        assert_eq!(
+            display_width(wrapped[0]),
+            40,
+            "首行没有用满可用宽度: {:?}",
+            wrapped[0]
+        );
+        assert!(
+            wrapped.iter().all(|l| l.starts_with("      ")),
+            "所有折行片段都要保留源行缩进: {:?}",
+            wrapped
         );
     }
 }
@@ -1904,5 +2316,100 @@ mod inline_layout_tests {
             "折行后的引用缺少竖线前缀: {:?}",
             quoted
         );
+    }
+}
+
+#[cfg(test)]
+mod safe_boundary_tests {
+    use super::*;
+
+    /// 切分后两部分拼接必须还原原文，且切点落在空行边界或围栏起始行。
+    fn assert_roundtrip(content: &str) {
+        let (stable, unstable) = split_markdown_at_safe_boundary(content);
+        assert_eq!(
+            format!("{}{}", stable, unstable),
+            content,
+            "切分后无法还原原文"
+        );
+    }
+
+    #[test]
+    fn mixed_fence_markers_do_not_close_each_other() {
+        // 回归：旧逻辑用 starts_with("```") || starts_with("~~~") 无脑翻转围栏状态，
+        // ~~~ 会错误关闭 ``` 开启的代码块，导致块内空行被当安全边界切开代码块
+        let content = "正文段落。\n\n```rust\nfn main() {}\n\n~~~\nlet x = 1;\n";
+        assert_roundtrip(content);
+        let (stable, unstable) = split_markdown_at_safe_boundary(content);
+        assert!(
+            !stable.contains("```") && !stable.contains("~~~"),
+            "代码块被切进前半部分: {:?}",
+            stable
+        );
+        assert!(unstable.contains("```"), "代码块应完整留在后半: {:?}", unstable);
+    }
+
+    #[test]
+    fn short_fence_is_not_a_marker() {
+        // 回归：两个反引号不构成围栏，不应翻转状态
+        let content = "段落一。\n\n``not a fence\n\n段落二。\n";
+        assert_roundtrip(content);
+        let (stable, _) = split_markdown_at_safe_boundary(content);
+        assert!(
+            stable.contains("``not a fence"),
+            "短围栏行不应触发代码块切分: {:?}",
+            stable
+        );
+    }
+
+    #[test]
+    fn deeply_indented_fence_is_not_a_marker() {
+        // 回归：缩进 4 空格以上是代码内容，不是围栏；trim_start 误判会翻转状态
+        let content = "段落一。\n\n    ```\n    indent code\n    ```\n\n段落二。\n";
+        assert_roundtrip(content);
+        let (stable, _) = split_markdown_at_safe_boundary(content);
+        assert!(
+            stable.contains("    ```"),
+            "缩进代码不应被当作围栏切开: {:?}",
+            stable
+        );
+    }
+
+    #[test]
+    fn fence_at_offset_zero_goes_entirely_to_unstable() {
+        // 回归：未闭合围栏从偏移 0 开始时，旧逻辑返回 (全部, 空)，
+        // 把代码块留在前半、违反"代码块整体留在后半"的契约
+        let content = "```rust\nfn main() {}\n\nmore code\n";
+        let (stable, unstable) = split_markdown_at_safe_boundary(content);
+        assert!(stable.is_empty(), "代码块从 0 开始时前半应为空: {:?}", stable);
+        assert_eq!(unstable, content, "代码块应整体留在后半");
+        assert_roundtrip(content);
+    }
+
+    #[test]
+    fn table_without_leading_pipe_is_not_cut() {
+        // 回归：GFM 允许无前导管道的表格，旧逻辑只认 '|' 开头，可能把表格切成两半
+        let content = "前文。\n\nA | B\n--- | ---\n1 | 2\n";
+        assert_roundtrip(content);
+        let (stable, unstable) = split_markdown_at_safe_boundary(content);
+        assert!(
+            stable.contains("A | B") && stable.contains("--- | ---") && stable.contains("1 | 2"),
+            "表格应完整保留，不被切开: stable={:?} unstable={:?}",
+            stable,
+            unstable
+        );
+    }
+
+    #[test]
+    fn shorter_closing_fence_does_not_close() {
+        // 回归：关闭围栏长度必须 >= 开启围栏，'``' 不能关闭 '```'
+        let content = "正文。\n\n````\ncode\n``\nstill code\n";
+        assert_roundtrip(content);
+        let (stable, unstable) = split_markdown_at_safe_boundary(content);
+        assert!(
+            !stable.contains("````"),
+            "短围栏不应关闭长围栏，代码块应整体留在后半: {:?}",
+            stable
+        );
+        assert!(unstable.contains("````"), "代码块应完整留在后半");
     }
 }
