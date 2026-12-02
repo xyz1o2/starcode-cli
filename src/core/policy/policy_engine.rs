@@ -251,8 +251,20 @@ impl PolicyEngine {
         &mut self.permission_rule_engine
     }
 
+    /// 权限记忆的统一身份键。MCP server 名在配置/调用两侧可能出现冒号与
+    /// 下划线差异，UI 选择「本会话允许/总是允许」时保存的名字也不保证大小写
+    /// 稳定；执行仍用原始 `tool_call.name`，这里只做授权比较用的规范化。
+    fn canonical_tool_identity(name: &str) -> String {
+        let normalized = name.trim().to_ascii_lowercase();
+        match normalized.strip_prefix("mcp__") {
+            Some(rest) => format!("mcp__{}", rest.replace(':', "_")),
+            None => normalized,
+        }
+    }
+
     pub fn allow_tool_for_session(&mut self, tool_name: String) {
-        self.session_allowances.insert(tool_name);
+        self.session_allowances
+            .insert(Self::canonical_tool_identity(&tool_name));
     }
 
     /// 应用一个代理身份的本轮工具策略（`allowed-tools` / `disallowed-tools`）。
@@ -672,7 +684,9 @@ impl PolicyEngine {
             };
         }
 
-        if self.session_allowances.contains(&tool_call.name)
+        if self
+            .session_allowances
+            .contains(&Self::canonical_tool_identity(&tool_call.name))
             || self.is_turn_granted_for(policy_identity, &tool_call.name)
             || permission != crate::core::permissions::PermissionHit::None
         {
@@ -810,17 +824,24 @@ impl PolicyEngine {
         }
 
         if let Some(tool_name) = &rule.tool_name {
-            if tool_name.ends_with("__*") {
-                let prefix = &tool_name[..tool_name.len() - 3];
+            let canonical_tool = Self::canonical_tool_identity(&tool_call.name);
+            let canonical_rule = Self::canonical_tool_identity(tool_name);
+            if canonical_rule.ends_with("__*") {
+                let prefix = &canonical_rule[..canonical_rule.len() - 3];
                 if let Some(server) = server_name {
-                    if server != prefix {
+                    let canonical_server = Self::canonical_tool_identity(server);
+                    let server_prefix = prefix
+                        .strip_prefix("mcp__")
+                        .unwrap_or(prefix)
+                        .trim_end_matches("__");
+                    if canonical_server != server_prefix {
                         return false;
                     }
                 }
-                if !tool_call.name.starts_with(&format!("{}__", prefix)) {
+                if !canonical_tool.starts_with(prefix) {
                     return false;
                 }
-            } else if tool_call.name != *tool_name {
+            } else if canonical_tool != canonical_rule {
                 return false;
             }
         }

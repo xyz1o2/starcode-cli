@@ -214,7 +214,11 @@ pub fn render_chat_lines(
     // 后台代理详情视图不缓存：它的行数少，且内容来自 `active_agent_tasks`
     // （带每秒变化的耗时），放进按 `chat_history` 尺寸分配的缓存里只会互相污染。
     if state.viewing_agent_task_id.is_some() {
-        return std::rc::Rc::new(build_document(state, area_width));
+        let mut lines = build_document(state, area_width);
+        if let Some(range) = crate::ui::selection::SelectionRange::resolve(&state.text_selection) {
+            crate::ui::selection::apply_highlight(&mut lines, &range, 0);
+        }
+        return std::rc::Rc::new(lines);
     }
 
     let key = DocumentKey::of(state, area_width);
@@ -404,7 +408,10 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
 /// `viewing_agent_task_id` 命中 `active_agent_tasks` 时返回「标题行 + 该任务的 sub_entries」，
 /// 否则返回 `None` 让调用方退回主会话。子条目复用 `tool_render` / `message_render` 的
 /// 同一套 block 构造器，不另写渲染逻辑。
-fn render_teammate_view(state: &ChatState, area_width: u16) -> Option<Vec<Line<'static>>> {
+pub(crate) fn render_teammate_view(
+    state: &ChatState,
+    area_width: u16,
+) -> Option<Vec<Line<'static>>> {
     let task_id = state.viewing_agent_task_id.as_deref()?;
     let info = state.active_agent_tasks.get(task_id)?;
     let theme = state.theme_manager.current();

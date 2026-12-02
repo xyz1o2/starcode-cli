@@ -1027,6 +1027,28 @@ fn pad_line_to_width(content_span: Span<'static>, target_width: usize) -> Line<'
     Line::from(vec![content_span, Span::styled(pad, span_style)])
 }
 
+/// hunk 头（`@@ -961,11 +961,36 @@`）里的行号区间是给 patch 工具看的定位信息：
+/// diff 块左侧栏已经给出每一行的行号，区间只是重复；只有 git 风格的尾部
+/// 章节/函数名（`@@ ... @@ fn main() {`）对人有信息量。
+pub fn hunk_header_context(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("@@")?;
+    let end = rest.find("@@")?;
+    let context = rest[end + 2..].trim();
+    if context.is_empty() {
+        None
+    } else {
+        Some(context)
+    }
+}
+
+/// 面向用户的 hunk 头：保留章节名，去掉行号区间。
+pub fn format_hunk_header(line: &str) -> String {
+    match hunk_header_context(line) {
+        Some(context) => format!("@@ {} @@", context),
+        None => "@@".to_string(),
+    }
+}
+
 pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
@@ -1141,7 +1163,7 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
                 line_type: 1,
                 old_line: None,
                 new_line: None,
-                content: line.to_string(),
+                content: format_hunk_header(line),
             });
             continue;
         }
@@ -1227,9 +1249,9 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
     let mut last_line_num: Option<usize> = None;
     let _max_context_lines_without_gap = 5;
 
-    // 文件头（type 0，如 `diff --git` / `---` / `+++`）不显示，但 **hunk 头要留**
-    // （type 1）：`@@ -12,7 +12,9 @@` 是唯一告诉用户"改动落在第几行"的东西，
-    // 之前它和文件头一起被过滤掉了。
+    // 文件头（type 0，如 `diff --git` / `---` / `+++`）不显示；hunk 头要留
+    // （type 1），但只保留章节名 —— 左侧栏已有行号，`@@ -12,7 +12,9 @@` 的
+    // 区间数字是给 patch 工具看的重复信息。
     let displayable_lines: Vec<&DiffLine> = parsed_lines
         .iter()
         .filter(|l| l.line_type == 1 || l.line_type == 2 || l.line_type == 3 || l.line_type == 4)
@@ -1740,8 +1762,8 @@ mod tests {
     }
 
     #[test]
-    fn diff_block_keeps_hunk_headers_so_the_location_is_visible() {
-        // 回归：`@@` 头此前和文件头一起被过滤，用户只看到颜色块，不知道改在哪一段
+    fn diff_block_keeps_hunk_section_but_drops_line_ranges() {
+        // 行号区间是给 patch 工具看的，左侧栏已有行号；章节名才对人有信息量。
         let diff = "diff --git a/src/main.rs b/src/main.rs\n\
 --- a/src/main.rs\n\
 +++ b/src/main.rs\n\
@@ -1757,8 +1779,12 @@ mod tests {
             .collect();
 
         assert!(
-            rendered.iter().any(|l| l.contains("@@ -12,3 +12,4 @@")),
-            "hunk 头必须出现在 diff 块里，实际渲染: {rendered:#?}"
+            rendered.iter().any(|l| l.contains("@@ fn main() { @@")),
+            "章节名要保留，实际渲染: {rendered:#?}"
+        );
+        assert!(
+            !rendered.iter().any(|l| l.contains("@@ -12,3 +12,4 @@")),
+            "行号区间不该出现，实际渲染: {rendered:#?}"
         );
         assert!(
             !rendered
@@ -1779,7 +1805,7 @@ mod tests {
         }
     }
 
-    /// 有 `@@` 头就不再补 `═` 间隔线 —— 同一个跳跃只该有一个指示器。
+    /// 无章节名的 hunk 头退化为 `@@` 分隔标记 —— 仍然只渲染头部，不补 `═`。
     #[test]
     fn hunk_headers_replace_the_gap_separator() {
         let diff = "@@ -1,2 +1,2 @@\n a\n-b\n+B\n\

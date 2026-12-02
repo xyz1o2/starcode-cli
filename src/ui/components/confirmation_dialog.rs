@@ -130,7 +130,35 @@ fn diff_line_counts(diff: &str, old_lines: usize, new_lines: usize) -> (usize, u
     (added, removed)
 }
 
+/// unified diff 的元信息行：文件头、模式说明、纯行号 hunk 头。
+///
+/// 这些行对"要不要放行"这个决定没有帮助，卡片标题已经写了文件路径，
+/// 行号区间只会把有限的预览高度吃掉。带章节名的 hunk 头不在此列。
+fn is_diff_metadata(line: &str) -> bool {
+    const METADATA_PREFIXES: [&str; 10] = [
+        "diff --git ",
+        "index ",
+        "new file mode",
+        "deleted file mode",
+        "old mode ",
+        "new mode ",
+        "similarity index",
+        "rename from ",
+        "rename to ",
+        "Binary files ",
+    ];
+    if METADATA_PREFIXES.iter().any(|p| line.starts_with(p)) {
+        return true;
+    }
+    line.starts_with("@@") && crate::ui::utils::render::hunk_header_context(line).is_none()
+}
+
 /// 编辑类确认卡的 diff 预览（`+` 绿 / `-` 红 / `@@` 亮），超出上限折叠成一行计数。
+///
+/// **只留改动本身。** unified diff 的 `@@ -961,11 +961,36 @@` 与 `--- a/x.rs` /
+/// `+++ b/x.rs` 是给 patch 工具看的定位信息；审批是"看一眼就决定"的动作，
+/// 行号区间既不改变决定、又占掉预览行数，因此一律不显示。hunk 头若带章节名
+/// （`@@ fn main @@`）则保留成 `@@ fn main @@`，那部分对人有信息量。
 fn render_edit_diff_preview(diff: &str, wrap_width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let diff = diff.trim();
     if diff.is_empty() {
@@ -142,14 +170,34 @@ fn render_edit_diff_preview(diff: &str, wrap_width: usize, theme: &Theme) -> Vec
         Style::default().fg(theme.inactive),
     ))];
 
-    let all: Vec<&str> = diff.lines().collect();
-    let shown = all.len().min(EDIT_DIFF_PREVIEW_LINES);
-    for raw in &all[..shown] {
+    let raw_lines: Vec<&str> = diff.lines().collect();
+    // similar 生成的 diff 固定以 "--- path" + "+++ path" 两行开头，去掉它们。
+    let body_start = usize::from(
+        raw_lines.first().is_some_and(|l| l.starts_with("--- "))
+            && raw_lines.get(1).is_some_and(|l| l.starts_with("+++ ")),
+    ) * 2;
+
+    let mut display: Vec<String> = Vec::with_capacity(raw_lines.len());
+    for raw in &raw_lines[body_start..] {
+        if is_diff_metadata(raw) {
+            continue;
+        }
+        if raw.starts_with("@@") {
+            if let Some(context) = crate::ui::utils::render::hunk_header_context(raw) {
+                display.push(format!("@@ {} @@", context));
+            }
+            continue;
+        }
+        display.push((*raw).to_string());
+    }
+
+    let shown = display.len().min(EDIT_DIFF_PREVIEW_LINES);
+    for raw in &display[..shown] {
         let color = if raw.starts_with('+') && !raw.starts_with("+++") {
             theme.diff_added
         } else if raw.starts_with('-') && !raw.starts_with("---") {
             theme.diff_removed
-        } else if raw.starts_with("@@") || raw.starts_with("diff --git") {
+        } else if raw.starts_with("@@") {
             theme.info
         } else {
             theme.inactive
@@ -162,9 +210,9 @@ fn render_edit_diff_preview(diff: &str, wrap_width: usize, theme: &Theme) -> Vec
             Style::default().fg(color),
         )));
     }
-    if all.len() > shown {
+    if display.len() > shown {
         lines.push(Line::from(Span::styled(
-            format!("  … +{} more diff lines", all.len() - shown),
+            format!("  … +{} more diff lines", display.len() - shown),
             Style::default().fg(theme.subtle),
         )));
     }
@@ -251,9 +299,27 @@ pub fn build_confirmation_card_block(
     use crate::types::{ConfirmationDetails, ConfirmationType};
     let palette = ConfirmPalette::of(theme);
 
-    // 单次放行不再额外回执；保留裁决状态，且不吞掉附有反馈或保存失败的结果。
+    // 放行不再额外回执；保留裁决状态，且不吞掉附有反馈或保存失败的结果。
+    //
+    // 授权范围（一次 / 本会话 / 永久）是用户刚亲手选的，裁决后再单独占一行
+    // 复述一遍只是噪音。按**整条文案相等**来判，不按前缀：带反馈后缀
+    // （`… · user feedback`）、保存失败（`persist_failed`）、提交中
+    // （`persisting`）都必须继续显示 —— 它们携带的是用户还不知道的信息。
+    //
+    // 旧会话（`.star/sessions/*.json`）里存的是英文硬编码文案，恢复时原样
+    // 读回，所以两种写法都要认；只认词典 key 的话，老会话的回执会重新冒出来。
     if let Some(outcome) = &confirmation.outcome {
-        if outcome == "Allowed (once)" || outcome == &i18n::t1("ui.confirm.outcome.once") {
+        if [
+            "Allowed (once)",
+            "Allowed (session)",
+            "Allowed (always)",
+            i18n::t1("ui.confirm.outcome.once").as_str(),
+            i18n::t1("ui.confirm.outcome.session").as_str(),
+            i18n::t1("ui.confirm.outcome.always").as_str(),
+            i18n::t1("ui.confirm.outcome.persisted").as_str(),
+        ]
+        .contains(&outcome.as_str())
+        {
             return Vec::new();
         }
         let (color, icon) = outcome_style(outcome, &palette);
@@ -312,12 +378,18 @@ pub fn build_confirmation_card_block(
             outcome.clone()
         };
         // 这些工具的标题已经由调用行表达；裁决后只保留授权范围，不再复述待审批标题。
+        let generic_permission_title = match &confirmation.details {
+            ConfirmationDetails::Generic { title, .. } => title
+                .strip_prefix("Permission required:")
+                .is_some_and(|name| name.trim() == confirmation.tool_name),
+            _ => false,
+        };
         let summary = if allowed
-            && matches!(
-                confirmation.tool_name.as_str(),
-                "Bash" | "MultiEdit" | "Skill"
-            )
-            && matches!(confirmation.details, ConfirmationDetails::Generic { .. })
+            && (generic_permission_title
+                || (matches!(
+                    confirmation.tool_name.as_str(),
+                    "Bash" | "MultiEdit" | "Skill"
+                ) && matches!(confirmation.details, ConfirmationDetails::Generic { .. })))
         {
             label
         } else {
@@ -1328,9 +1400,43 @@ mod tests {
         }
     }
 
-    /// 只隐藏无附加信息的单次放行，不能吞掉授权范围、拒绝或持久化失败。
+    /// 放行不占行：授权范围是用户刚选的，不必再复述一遍。
+    ///
+    /// 新旧两种文案写法都要认 —— 旧会话恢复时读回的是英文硬编码。
     #[test]
-    fn once_receipt_is_hidden_but_meaningful_outcomes_remain() {
+    fn approval_receipts_are_hidden_in_both_the_old_and_new_wording() {
+        let mut confirmation = conf(
+            ConfirmationType::Generic,
+            ConfirmationDetails::Generic {
+                title: "Permission required: MultiEdit".into(),
+                prompt: "Update src/main.rs".into(),
+            },
+        );
+        confirmation.tool_name = "MultiEdit".into();
+        let theme = test_theme();
+        let render = |confirmation: &ToolConfirmation| {
+            build_confirmation_card_block(confirmation, 80, 1, false, false, false, "", &theme)
+        };
+        // 裁决前照常是一张完整的卡。
+        assert!(!render(&confirmation).is_empty());
+        for outcome in [
+            "Allowed (once)",
+            "Allowed (session)",
+            "Allowed (always)",
+            i18n::t1("ui.confirm.outcome.once").as_str(),
+            i18n::t1("ui.confirm.outcome.session").as_str(),
+            i18n::t1("ui.confirm.outcome.always").as_str(),
+            i18n::t1("ui.confirm.outcome.persisted").as_str(),
+        ] {
+            confirmation.outcome = Some(outcome.to_string());
+            assert!(render(&confirmation).is_empty(), "{outcome}");
+        }
+    }
+
+    /// 回执可以隐藏，但不能吞掉用户还不知道的信息：拒绝、取消、排队、
+    /// 保存失败、提交中，以及任何带反馈的结果。
+    #[test]
+    fn meaningful_outcomes_survive_the_hidden_receipt() {
         let mut confirmation = conf(
             ConfirmationType::Generic,
             ConfirmationDetails::Generic {
@@ -1342,28 +1448,14 @@ mod tests {
         let render = |confirmation: &ToolConfirmation| {
             build_confirmation_card_block(confirmation, 80, 1, false, false, false, "", &theme)
         };
-        let pending_text = render(&confirmation)
-            .iter()
-            .map(crate::ui::utils::text::line_plain_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(pending_text.contains(&i18n::t1("ui.confirm.option.once")));
         for outcome in [
-            "Allowed (once)".to_string(),
-            i18n::t1("ui.confirm.outcome.once"),
-        ] {
-            confirmation.outcome = Some(outcome);
-            assert!(render(&confirmation).is_empty());
-        }
-        for outcome in [
-            i18n::t1("ui.confirm.outcome.session"),
-            i18n::t1("ui.confirm.outcome.always"),
             i18n::t1("ui.confirm.outcome.persisting"),
-            i18n::t1("ui.confirm.outcome.persisted"),
             i18n::t1("ui.confirm.outcome.persist_failed").replace("{error}", "disk is read-only"),
-            "Rejected".into(),
-            "Cancelled".into(),
-            "Allowed (once) · user feedback".into(),
+            "Rejected".to_string(),
+            "Rejected: user feedback".to_string(),
+            "Cancelled".to_string(),
+            "Allowed (once) · user feedback".to_string(),
+            format!("{} · user feedback", i18n::t1("ui.confirm.outcome.session")),
         ] {
             confirmation.outcome = Some(outcome.clone());
             let lines = render(&confirmation);
@@ -1374,7 +1466,8 @@ mod tests {
         }
     }
 
-    /// 保存授权后不能仍然显示待审批标题；拒绝和保存失败的原因必须保留。
+    /// 放行回执整行不显示，自然不会再复述待审批标题；保存失败与拒绝
+    /// 的原因必须保留，且不带绿色勾号（勾号会被读成"执行成功"）。
     #[test]
     fn skill_permission_receipt_does_not_repeat_pending_title() {
         let _state = crate::ui::state::ChatState::test_fixture();
@@ -1386,14 +1479,9 @@ mod tests {
             },
         );
         confirmation.tool_name = "Skill".into();
-        for outcome in [
-            i18n::t1("ui.confirm.outcome.persisted"),
-            i18n::t1("ui.confirm.outcome.session"),
-            i18n::t1("ui.confirm.outcome.persist_failed").replace("{error}", "read-only"),
-        ] {
-            confirmation.outcome = Some(outcome.clone());
-            let lines = build_confirmation_card_block(
-                &confirmation,
+        let render = |confirmation: &ToolConfirmation| {
+            build_confirmation_card_block(
+                confirmation,
                 80,
                 1,
                 false,
@@ -1401,16 +1489,66 @@ mod tests {
                 false,
                 "",
                 &test_theme(),
-            );
-            let text = crate::ui::utils::text::line_plain_text(&lines[0]);
-            assert!(text.contains(&outcome), "{text}");
-            assert!(!text.contains("Permission required"), "{text}");
-            assert!(!text.contains('✓'), "{text}");
+            )
+        };
+        for outcome in [
+            i18n::t1("ui.confirm.outcome.persisted"),
+            i18n::t1("ui.confirm.outcome.session"),
+        ] {
+            confirmation.outcome = Some(outcome.clone());
+            assert!(render(&confirmation).is_empty(), "{outcome}");
         }
+        confirmation.outcome =
+            Some(i18n::t1("ui.confirm.outcome.persist_failed").replace("{error}", "read-only"));
+        let text = crate::ui::utils::text::line_plain_text(&render(&confirmation)[0]);
+        assert!(text.contains("read-only"), "{text}");
+        assert!(!text.contains("Permission required"), "{text}");
+        assert!(!text.contains('✓'), "{text}");
+
+        // 拒绝：保留原因与用户反馈。拒绝时标题不去重 —— 它说明拒的是哪一张卡。
         confirmation.outcome = Some("Rejected: user feedback".into());
+        let text = crate::ui::utils::text::line_plain_text(&render(&confirmation)[0]);
+        assert!(text.contains("user feedback"), "{text}");
+        assert!(text.contains("Permission required: Skill"), "{text}");
+        assert!(!text.contains('✓'), "{text}");
+    }
+
+    /// MCP 授权回执同样不占行，更不会把待审批标题拼在结果后面。
+    #[test]
+    fn mcp_permission_receipt_does_not_repeat_pending_title() {
+        let mut confirmation = conf(
+            ConfirmationType::Generic,
+            ConfirmationDetails::Generic {
+                title: "Permission required: mcp__magpie__anysearch__search".into(),
+                prompt: "Search the web".into(),
+            },
+        );
+        confirmation.tool_name = "mcp__magpie__anysearch__search".into();
+
+        for outcome in [
+            i18n::t1("ui.confirm.outcome.persisted"),
+            i18n::t1("ui.confirm.outcome.session"),
+        ] {
+            confirmation.outcome = Some(outcome.clone());
+            let lines = build_confirmation_card_block(
+                &confirmation,
+                100,
+                1,
+                false,
+                false,
+                false,
+                "",
+                &test_theme(),
+            );
+            assert!(lines.is_empty(), "{outcome}");
+        }
+
+        // 保存失败仍要说出来：用户以为自己选了"永久允许"，实际没存上。
+        confirmation.outcome =
+            Some(i18n::t1("ui.confirm.outcome.persist_failed").replace("{error}", "disk full"));
         let lines = build_confirmation_card_block(
             &confirmation,
-            80,
+            100,
             1,
             false,
             false,
@@ -1418,7 +1556,9 @@ mod tests {
             "",
             &test_theme(),
         );
-        assert!(crate::ui::utils::text::line_plain_text(&lines[0]).contains("user feedback"));
+        let text = crate::ui::utils::text::line_plain_text(&lines[0]);
+        assert!(text.contains("disk full"), "{text}");
+        assert!(!text.contains("Permission required"), "{text}");
     }
 
     /// Bash 卡片的风险来自 `estimate_bash_risk`，这里锚定两端：
@@ -1715,6 +1855,35 @@ mod tests {
             assert_eq!(risk_line.spans[0].style.fg, Some(theme.error));
             assert!(!label.contains(['✓', '○', '△', '▲', '⚠']));
         }
+    }
+
+    /// diff 预览只留改动本身：行号区间与文件头是给 patch 工具看的，
+    /// 不该出现在给人做审批决定的卡片上；带章节名的 hunk 头要保留。
+    #[test]
+    fn diff_preview_hides_patch_metadata_but_keeps_section_names() {
+        let theme = test_theme();
+        let diff =
+            "--- src/main.rs\n+++ src/main.rs\n@@ -961,11 +961,36 @@\n context\n-old\n+new\n";
+        let lines = render_edit_diff_preview(diff, 80, &theme);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("@@ -961,11 +961,36 @@"), "{text}");
+        assert!(!text.contains("--- src/main.rs"), "{text}");
+        assert!(!text.contains("+++ src/main.rs"), "{text}");
+        assert!(text.contains("-old"), "{text}");
+        assert!(text.contains("+new"), "{text}");
+
+        let with_section =
+            render_edit_diff_preview("@@ -1,3 +1,3 @@ fn main()\n-old\n+new\n", 80, &theme);
+        let section_text = with_section
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(section_text.contains("@@ fn main() @@"), "{section_text}");
     }
 
     /// 测试用主题 —— `ThemeManager::new()` 是纯构造（13 套硬编码预设），无需固定。

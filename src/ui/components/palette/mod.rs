@@ -250,6 +250,26 @@ pub fn palette_display_items(
     }
     pinned_top.sort_by_key(|item| palette_pin_rank(item, mode));
 
+    // 模型页：当前正在用的模型置顶 —— 排在刷新入口之后、其它分组之前。
+    //
+    // 用户打开模型面板第一眼要回答的是"我现在在用哪个"，而不是在一屏
+    // provider 分组里翻找那个名字。
+    if matches!(mode, PaletteMode::Model) {
+        if let Some(pos) = rest
+            .iter()
+            .position(|item| palette_item_is_current_model(item, &state.current_model))
+        {
+            let mut current = rest.remove(pos);
+            // 置顶项顶格显示，不带分组标题。
+            //
+            // 它**不能**消费掉后面那个分组的标题：渲染器靠"分类是否变化"决定
+            // 画不画标题，置顶项若还带着 "OpenAI"，真正的 OpenAI 分组就会
+            // 不再画标题，而 "OpenAI" 这个字却留在 Anthropic 的模型上。
+            current.category = None;
+            pinned_top.push(current);
+        }
+    }
+
     let mut ordered = pinned_top;
     // 分不分组：**只有**渲染器也会画标题时才重排。
     //
@@ -279,6 +299,20 @@ pub fn palette_display_items(
         }
         ordered.extend(loose);
     } else {
+        // 搜索时是平铺的：没有分组标题，provider 信息不能跟着消失。
+        //
+        // 分组视图里 provider 写在**分组标题**上（条目描述里已省掉，避免同一个
+        // 词念两遍）；平铺时没有标题，就把 provider 补回描述 —— 否则搜索结果
+        // 里只剩一串模型名，用户无从判断哪个属于哪家 provider。
+        if matches!(mode, PaletteMode::Model) {
+            for item in rest.iter_mut() {
+                if item.description.is_empty() {
+                    if let Some(category) = &item.category {
+                        item.description = category.clone();
+                    }
+                }
+            }
+        }
         ordered.extend(rest);
     }
 
@@ -319,6 +353,18 @@ fn palette_pin_rank(item: &PaletteItem, mode: &PaletteMode) -> u8 {
         (PaletteAction::Back, _) => 3,
         _ => 2,
     }
+}
+
+/// 这个条目是不是"当前正在用的模型"。
+///
+/// 模型页用它做两件事：把当前模型置顶、给它单独的强调色。两处必须用
+/// **同一个**判据 —— 否则会出现"排在最上面却没颜色"或者"有颜色却不在
+/// 最上面"这种自相矛盾的面板。
+fn palette_item_is_current_model(item: &PaletteItem, current_model: &str) -> bool {
+    matches!(
+        &item.action,
+        PaletteAction::SetModel { model, .. } if model.as_str() == current_model
+    )
 }
 
 /// 面板标题。
@@ -582,6 +628,9 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     let foreground_color = theme.foreground;
     let subtle_color = theme.subtle;
     let selection_bg = theme.selection_bg;
+    // 当前模型的强调色。同样的理由拷出来：`theme` 借用着 `state`，而渲染
+    // 循环里还要读 `state.current_model`。
+    let success_color = theme.success;
 
     // 70% 太宽：行内 label + description 拉得过开，视觉上压住整个会话区。
     // 收到 58% 后两侧留白足够，最长的描述行（删除 provider 的那句）在 120 列
@@ -639,6 +688,8 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     // `handle_palette` 用的是同一个 vec，所以高亮画在第 `selected_palette_index`
     // 项上、按 Enter 触发的也是第 `selected_palette_index` 项。
     let display_items = palette_display_items(&state.palette_mode, state, query);
+    // 当前模型 id 拷出来：`theme` 借用着 `state`，渲染循环里不能再读 state。
+    let current_model = state.current_model.clone();
 
     let mut list_items: Vec<ListItem> = Vec::new();
     // 列表区的可用列数 —— 决定一行里还塞不塞得下描述。
@@ -706,7 +757,16 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
 
             // 标签不加粗：层级靠缩进和颜色，不靠字重。此前每一行都是 BOLD，
             // 12 行全粗等于 12 行都没粗，反而没有重点。
-            let label_style = Style::default().fg(foreground_color);
+            //
+            // 例外是**当前正在用的模型**：它用 success 色标出来，用户一眼
+            // 知道在用哪个。焦点行另有底色，两者叠在一起也不会互相吃掉。
+            let label_style = if palette_item_is_current_model(item, &current_model) {
+                Style::default()
+                    .fg(success_color)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(foreground_color)
+            };
 
             let mut spans = Vec::new();
             if indented {
@@ -901,10 +961,35 @@ mod tests {
             "刷新入口不该被提升成一级分组标题"
         );
 
-        // 关键断言：下标 0 在渲染时是刷新入口，Enter 也必须是它；模型从下标 1 起。
+        // 关键断言：下标 0 在渲染时是刷新入口，Enter 也必须是它。
+        assert_eq!(
+            display.first().map(|i| i.id.as_str()),
+            Some("refresh_models"),
+            "渲染序里刷新入口必须在第一项，实际：{:?}",
+            display.first().map(|i| i.label.clone())
+        );
         assert!(
-            display[1..].iter().all(|i| i.category.is_some()),
-            "刷新入口之后应当全是分组模型"
+            display.first().map(|i| i.category.is_none()) == Some(true),
+            "刷新入口不该被提升成一级分组标题"
+        );
+
+        // 当前正在用的模型紧跟刷新入口置顶：用户打开面板第一眼要看到
+        // "我现在在用哪个"，而不是在一屏 provider 分组里翻那个名字。
+        assert_eq!(
+            display.get(1).map(|i| i.label.as_str()),
+            Some("opencode-zen/longcat-2.5-preview-free"),
+            "当前模型应当紧跟刷新入口置顶，实际：{:?}",
+            display.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+        assert!(
+            display.get(1).map(|i| i.category.is_none()) == Some(true),
+            "置顶的当前模型被提出了分组 —— 否则它的分组标题会标到别的组的模型上"
+        );
+
+        // 其余才是分组模型。
+        assert!(
+            display[2..].iter().all(|i| i.category.is_some()),
+            "刷新入口与置顶的当前模型之后应当全是分组模型"
         );
         let raw_models: Vec<&str> = raw
             .iter()
@@ -917,7 +1002,12 @@ mod tests {
             .map(|i| i.label.as_str())
             .collect();
         assert_eq!(
-            raw_models, display_models,
+            display_models,
+            raw_models
+                .iter()
+                .copied()
+                .filter(|label| *label != "opencode-zen/longcat-2.5-preview-free")
+                .collect::<Vec<_>>(),
             "分组模型之间的相对顺序不能被重排改变"
         );
     }

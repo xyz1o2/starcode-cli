@@ -1812,6 +1812,14 @@ async fn handle_done_message(
     }
     settle_response_cost(state, message_id, assistant_idx);
     finish_terminal_stream(state, message_id, cancelling_graceful);
+    // 回合已终结，仍挂着的那张确认卡不会再有人回答。用户真要批准时，
+    // `submit_permission_choice` 早已清掉等待态；此刻还为真只说明门禁被
+    // 回合收尾（压缩、checkpoint、后台任务等路径的 `Done`）带走了。
+    // 不清的话按键全被确认上下文吞掉、排队输入也永远不出队 —— 与错误
+    // 路径（`handle_error_message`）里同一个坑。
+    if !cancelling_graceful {
+        state.clear_pending_confirmation();
+    }
     if !cancelling_graceful {
         state.current_status_line = Some("✓ Done".to_string());
     }

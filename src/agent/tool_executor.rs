@@ -2562,12 +2562,62 @@ impl ToolExecutor {
             .max(1) // 至少1个并发
     }
 
+    /// 工具批次执行策略：`sequence` 按模型给出的顺序逐个执行；其他值保持
+    /// 现有的只读分组并行 / 写工具串行行为。
+    fn is_sequence_execution() -> bool {
+        matches!(
+            std::env::var("STAR_TOOL_EXECUTION_MODE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "sequence" | "serial" | "sequential"
+        )
+    }
+
+    /// 串行模式下前一条失败后是否中止后续工具；默认中止，便于依赖顺序和
+    /// 确定性回放。设为 `continue` 则失败后继续执行剩余工具。
+    fn sequence_abort_on_failure() -> bool {
+        std::env::var("STAR_SEQUENCE_ON_FAILURE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+            != "continue"
+    }
+
     pub async fn execute_batch(
         &self,
         tool_calls: Vec<StarToolCall>,
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
     ) -> Vec<ToolResult> {
+        if Self::is_sequence_execution() {
+            let abort_on_failure = Self::sequence_abort_on_failure();
+            let mut results = Vec::with_capacity(tool_calls.len());
+            let mut aborted = false;
+            for call in tool_calls {
+                if aborted {
+                    results.push(crate::types::ToolResult {
+                        success: false,
+                        output: None,
+                        error: Some("skipped: earlier tool failed in sequence mode".to_string()),
+                        data: None,
+                        llm_content: None,
+                    });
+                    continue;
+                }
+                let result = self
+                    .execute(&call, update_output.clone(), abort_signal.clone())
+                    .await;
+                if abort_on_failure && !result.success {
+                    aborted = true;
+                }
+                results.push(result);
+            }
+            return results;
+        }
+
         let mut tool_calls_with_index: Vec<(usize, StarToolCall)> =
             tool_calls.into_iter().enumerate().collect();
         let mut groups: Vec<Vec<(usize, StarToolCall)>> = Vec::new();

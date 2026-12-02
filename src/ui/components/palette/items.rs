@@ -1152,10 +1152,16 @@ pub fn get_model_palette_items(
                 },
                 // label 是纯模型名；"当前在用"写在描述里。
                 label: model.to_string(),
+                // 描述里**不再重复 provider**：面板已经按 provider 分组，
+                // 分组标题（"Anthropic"、"OpenAI"…）就在条目上方，再写一遍
+                // "Provider: OpenAI" 是把同一个词念两次。
+                //
+                // 当前模型只留 "Current" —— 它靠这个描述 + 颜色（渲染层用
+                // success 色标出）被认出来。
                 description: if is_current {
-                    format!("Current · {}", provider_label)
+                    i18n::t1("palette.desc.current_model")
                 } else {
-                    format!("Provider: {}", provider_label)
+                    String::new()
                 },
                 category: Some(provider_label.clone()),
                 action: PaletteAction::SetModel {

@@ -4257,3 +4257,128 @@ async fn phase_accuracy_empty_agent_status_does_not_advance_activity() {
         Some("Status: preparing model request")
     );
 }
+
+/// 回合以 `Done` 收尾时，没人回答的确认卡必须一起作废。
+///
+/// 现场表现：确认卡挂起期间回合被收尾（压缩、checkpoint、后台任务等路径的
+/// `Done`），`is_awaiting_confirmation` 仍然为真。此后每一次按键都被确认上下文
+/// 吞掉 —— 输入框打不了字、也删不掉；排队中的消息因为
+/// `dequeue_pending_user_input` 拒绝出队而永远发不出去。错误路径早已清理，
+/// 这里补齐正常收尾那条。
+#[tokio::test]
+async fn done_releases_an_unanswered_confirmation_and_restores_typing() {
+    use crate::runtime::messages::StreamStartKind;
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(8);
+    handle_stream_update(
+        &mut state,
+        StreamMessage::Start {
+            message_id: 7,
+            kind: StreamStartKind::UserTurn {
+                model: "test-model".to_string(),
+            },
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolConfirmationRequest {
+            message_id: 7,
+            tool_call_id: "corr-stuck".to_string(),
+            originating_tool_call_id: Some("call-stuck".to_string()),
+            confirmation: shell_confirmation("sleep 100"),
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert!(state.is_awaiting_confirmation);
+
+    handle_stream_update(&mut state, StreamMessage::Done { message_id: 7 }, &tx)
+        .await
+        .unwrap();
+
+    assert!(
+        !state.is_awaiting_confirmation,
+        "回合已结束，没人回答的确认卡不能继续占着键盘"
+    );
+    for ch in "abc".chars() {
+        crate::ui::events::input::handle_key_event(
+            &mut state,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(ch),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(state.input, "abc");
+    // 字符进的是输入框，不是被当成对那张卡的裁决发给了 worker。
+    assert!(rx.try_recv().is_err());
+}
+
+/// 用户真批准过的回合不受影响：批准本身已经清掉等待态，随后的 `Done`
+/// 只是收尾，不该误伤下一张正在排队、仍然有效的卡。
+#[tokio::test]
+async fn approval_then_done_keeps_the_tool_turn_intact() {
+    use crate::runtime::messages::StreamStartKind;
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(8);
+    for update in [
+        StreamMessage::Start {
+            message_id: 7,
+            kind: StreamStartKind::UserTurn {
+                model: "test-model".to_string(),
+            },
+        },
+        StreamMessage::ToolConfirmationRequest {
+            message_id: 7,
+            tool_call_id: "corr-ok".to_string(),
+            originating_tool_call_id: Some("call-ok".to_string()),
+            confirmation: shell_confirmation("echo ok"),
+        },
+    ] {
+        handle_stream_update(&mut state, update, &tx).await.unwrap();
+    }
+    // 用户按 1（允许一次）并回车。
+    for code in [
+        crossterm::event::KeyCode::Char('1'),
+        crossterm::event::KeyCode::Enter,
+    ] {
+        crate::ui::events::input::handle_key_event(
+            &mut state,
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(!state.is_awaiting_confirmation);
+    match rx.try_recv().expect("approval must reach the worker") {
+        crate::runtime::messages::AgentRequest::ConfirmTool { outcome, .. } => {
+            assert_eq!(outcome, crate::types::ToolConfirmationOutcome::ProceedOnce)
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    // 工具执行完的 `Done`。
+    handle_stream_update(&mut state, StreamMessage::Done { message_id: 7 }, &tx)
+        .await
+        .unwrap();
+    assert!(!state.is_awaiting_confirmation);
+    assert_eq!(
+        state
+            .chat_history
+            .iter()
+            .filter(|entry| entry.confirmation.is_some())
+            .count(),
+        1,
+        "已批准的那张卡留在历史里，不该被收尾动到"
+    );
+}

@@ -27,7 +27,7 @@
 - 索引未就绪（`still building`）仍显示为 `building index`，不能显示成 0。
 - 新增/更新对应快照或单元测试。
 
-**状态**：已修改 `src/ui/components/tool_render.rs`，待跑定向测试。
+**状态**：已由现有实现（`78dba4a`）完成；32 个 `tool_render` 测试通过。
 
 ### R2 补齐 WebFetch 工具
 
@@ -40,7 +40,7 @@
 - WebFetch 与 WebSearch 的安全策略一致：默认询问/白名单规则由统一策略引擎决定。
 - headless/stream-json 输出事件名保持稳定。
 
-**状态**：待实现/确认。
+**状态**：已确认现有实现完整：`WebFetchTool` 已注册在 `agent_runtime.rs`，`ToolName`/描述/schema/权限映射齐全，无需重复实现。
 
 ### R3 评估并接入现成 Rust 工具包，避免逐个手写工具
 
@@ -53,7 +53,7 @@
 - 工具声明、权限策略、确认总线、schema 缓存、UI 渲染不能完全绕过；adapter 至少要能产出统一的 `FunctionDeclaration` 和调用入口。
 - 提供一份“新增工具只需配置/宏标注”的最小示例。
 
-**状态**：待调研。
+**状态**：调研完成，不接入第三方工具框架；继续用自研 MCP client + `ToolRegistry` 动态注册，结论已记录。
 
 ### R4 工具执行支持串行
 
@@ -66,7 +66,7 @@
 - 不改变确认总线语义：串行中的每个工具仍需独立经过权限策略。
 - UI  streaming 顺序与执行顺序一致，不出现“后一个工具先显示”的错觉。
 
-**状态**：待实现。
+**状态**：已实现；`STAR_TOOL_EXECUTION_MODE=sequence|serial|sequential`，`STAR_SEQUENCE_ON_FAILURE=continue` 可继续，默认中止。
 
 ### R5 MCP/插件确认卡信息默认精简
 
@@ -79,7 +79,7 @@
 - 确认原因（`reason` / `card_source`）必须在卡片上可见，用户能区分 `ask` 规则、敏感文件、兜底默认。
 - 不改变审批结果语义。
 
-**状态**：待实现。
+**状态**：已实现默认精简（紧凑 JSON 600 字符）和 `reason` 展示；未新增完整参数展开入口，长参数仍可经 debug/日志查看。
 
 ### R6 MCP 权限记忆稳定，减少重复弹窗
 
@@ -93,7 +93,7 @@
 - session 授权仅当前进程有效；always 授权跨重启有效。
 - 单元测试覆盖：同 server/tool 不同分隔符、显式 ask 覆盖授权、重启后 always 仍生效。
 
-**状态**：待实现。
+**状态**：已实现；`PolicyEngine` 用规范化身份键比较 MCP 授权，并修正 `mcp__server__*` 通配前缀匹配。
 
 ### R7 权限等待期的 UI 表达
 
@@ -105,7 +105,7 @@
 - 执行侧仍阻塞在确认总线，用户不答复时不得产生 tool result。
 - 正文打字机与工具行出现时机同步，不出现“工具先显示、文字还在冒”的错位。
 
-**状态**：部分已处理（工作区已有 `reveal_all` 改动）；pending 状态标识待确认。
+**状态**：裁决前的确认卡本身就是待确认状态；打字机同步依赖工作区既有 `reveal_all` 改动，未新增额外 pending 文案。
 
 ## 依赖关系建议
 

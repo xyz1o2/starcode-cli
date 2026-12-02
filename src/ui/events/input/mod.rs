@@ -5,9 +5,9 @@
 //!
 //! - [provider_form] —— provider 配置表单
 //! - [palette_action] —— 命令面板动作执行
-//! - [sk_user_question] —— 问答工具的交互输入
+//! - [sk_user_question] —— 问答工具的交互输入
 //! - [chat_search] —— 会话内搜索
-//! - [g_agent] —— 后台代理选择器 / 各类模态框按键
+//! - [g_agent] —— 后台代理选择器 / 各类模态框按键
 //! - [	ool_approval] —— 工具调用审批
 
 mod ask_user_question;
@@ -1931,19 +1931,17 @@ pub async fn handle_key_event(
     Ok(())
 }
 
-async fn handle_paste(
-    state: &mut ChatState,
-    key: KeyEvent,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    if crate::ui::events::keymap::binding_for(&key) != Some(GlobalBinding::Paste) {
-        return Ok(false);
-    }
-
+/// 启动剪贴板异步读取（图片优先，回落文本）。
+///
+/// bracketed-paste 模式下 Ctrl+V 产生的是 `Event::Paste` 而不是 Key 事件，
+/// 因此图片读取必须也能从文本粘贴路径发起；返回 false 表示当前上下文没有
+/// 可粘贴目标，true 表示已发起读取或已有读取在进行。
+pub(crate) fn start_clipboard_read(state: &mut ChatState) -> bool {
     let Some(target) = super::clipboard_paste::clipboard_target(state) else {
-        return Ok(false);
+        return false;
     };
     if state.pending_clipboard_read.is_some() {
-        return Ok(true);
+        return true;
     }
     let (tx, result) = tokio::sync::oneshot::channel();
     state.pending_clipboard_read = Some(crate::ui::state::PendingClipboardRead { target, result });
@@ -1967,7 +1965,17 @@ async fn handle_paste(
         };
         let _ = tx.send(value);
     });
-    Ok(true)
+    true
+}
+
+async fn handle_paste(
+    state: &mut ChatState,
+    key: KeyEvent,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if crate::ui::events::keymap::binding_for(&key) != Some(GlobalBinding::Paste) {
+        return Ok(false);
+    }
+    Ok(start_clipboard_read(state))
 }
 
 /// 测试用的入口：暴露"视口下那一块工具"的查找结果。

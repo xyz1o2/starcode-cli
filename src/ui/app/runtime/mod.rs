@@ -446,10 +446,18 @@ pub async fn run_ui_loop(
                             crate::ui::events::clipboard_paste::clipboard_target(state),
                             Some(crate::ui::state::ClipboardTarget::Prompt { .. })
                         ) {
-                            // Bracketed paste already carries the text content —
-                            // skip image clipboard check (which can hang on WSL2/SSH).
-                            // Image paste is handled by the Ctrl+V path instead.
-                            if let Some(file_paths) = detect_file_paths(&pasted_text) {
+                            // Bracketed paste 模式下 Ctrl+V 发出的是 Event::Paste，
+                            // 不会到达 handle_paste 的 Key 分支。剪贴板只有图片时
+                            // 这个事件携带空文本，必须在这里补发图片读取，否则
+                            // 图片永远进不来。
+                            //
+                            // 有文本时保持原样直接插入：读图片在 WSL2/SSH 上可能
+                            // 挂起，文本粘贴不该为此付代价。
+                            if pasted_text.trim().is_empty()
+                                && crate::ui::events::input::start_clipboard_read(state)
+                            {
+                                // 图片读取已异步发起，结果由 poll_clipboard_read 处理。
+                            } else if let Some(file_paths) = detect_file_paths(&pasted_text) {
                                 insert_file_paste_block(state, file_paths);
                             } else {
                                 insert_paste_block(state, pasted_text);
