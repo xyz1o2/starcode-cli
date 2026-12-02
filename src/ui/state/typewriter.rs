@@ -116,6 +116,14 @@ impl TypewriterState {
         }
     }
 
+    /// 立刻把某条消息全文露出（例如它后面马上要显示工具调用时）。
+    ///
+    /// 只删掉这一条的进度即可：`preview()` 查不到进度会直接返回全文，
+    /// `advance()` 也不会再为它补帧。其他条目的落针进度不受影响。
+    pub fn reveal_all(&mut self, idx: usize) {
+        self.shown.remove(&idx);
+    }
+
     /// 在 `pos` 处插入条目后，把进度索引整体后移。
     ///
     /// 工具结果插在工具调用后面（`handle_tool_result_message` 走的就是这条路），
@@ -344,6 +352,20 @@ mod tests {
             advanced <= MAX_CHARS_PER_FRAME,
             "单帧步长必须有上限（否则又是一次'一块一块'）：{advanced}"
         );
+    }
+
+    #[test]
+    fn reveal_all_drops_progress_for_one_entry() {
+        let mut state = state_with_streaming("abcdef");
+        let idx = state.chat_history.len() - 1;
+        let mut tw = TypewriterState::new();
+        tw.cps = 10.0;
+        tw.advance(&state.chat_history);
+        assert!(tw.shown(idx).is_some());
+
+        tw.reveal_all(idx);
+        assert_eq!(tw.shown(idx), None);
+        assert_eq!(tw.preview(idx, "abcdef"), Cow::Borrowed("abcdef"));
     }
 
     #[test]

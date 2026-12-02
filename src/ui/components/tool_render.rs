@@ -988,8 +988,20 @@ fn render_rich_tool_content(
                 // 输出头部是索引元数据（query/root/统计），直接预览前 8 行
                 // 会让用户看到一堆统计而看不到任何代码命中。
                 "CodebaseSearch" => {
-                    // "File: <path>" 行即一个命中
-                    let hits = text.lines().filter(|l| l.starts_with("File: ")).count();
+                    // 折叠摘要必须和正文里的命中数一致。正文预览可能被截断在
+                    // 头部之后，只数 "File: " 行会把有结果的查询渲染成 0；
+                    // 先读 "Ranked results for ... — N file(s):" 里的权威计数，
+                    // 取不到再退回数行。
+                    let hits = text
+                        .lines()
+                        .find_map(|line| {
+                            let tail = line.strip_prefix("Ranked results for ")?;
+                            let tail = tail.split_once("— ")?.1;
+                            tail.split_whitespace().next()?.parse::<usize>().ok()
+                        })
+                        .unwrap_or_else(|| {
+                            text.lines().filter(|l| l.starts_with("File: ")).count()
+                        });
                     // 索引未就绪时输出是"still building"——渲染成 `0 ranked results`
                     // 会让人以为是"搜了但没有"，实际是"还没建好"。这两件事必须
                     // 在界面上就分得开（现场：连续两个 0，看不出哪里不对）。
@@ -1863,6 +1875,45 @@ mod tests {
         assert!(body.contains("src/auth.rs"), "top file missing: {body:?}");
         // 元数据头不应出现在折叠态（新格式已不再生成，老会话里的旧缓存行也要挡住）
         assert!(!body.contains("RRF fusion"), "metadata leaked: {body:?}");
+    }
+
+    /// 回归：正文预览可能被截断在头部之后，折叠摘要仍要从头部读命中数，
+    /// 不能因为看不到 `File:` 行就显示 0。
+    #[test]
+    fn codebase_search_collapsed_reads_count_from_header_when_body_is_truncated() {
+        let output = "Ranked results for 'auth flow' — 3 file(s):\n\n";
+        let entry = crate::types::ChatEntry::tool_result(
+            "",
+            crate::types::StarToolCall {
+                id: "c1".to_string(),
+                call_type: "function".to_string(),
+                function: crate::types::StarToolCallFunction {
+                    name: "CodebaseSearch".to_string(),
+                    arguments: r#"{"query":"auth flow"}"#.to_string(),
+                },
+            },
+            crate::types::ToolResult {
+                success: true,
+                output: Some(output.to_string()),
+                error: None,
+                data: None,
+                llm_content: None,
+            },
+        );
+
+        let lines = render_rich_tool_content(
+            &entry,
+            entry.tool_call.as_ref().unwrap(),
+            80,
+            false,
+            false,
+            &theme(),
+        );
+        let body: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref().to_string()))
+            .collect();
+        assert!(body.contains("3 ranked results"), "got: {body:?}");
     }
 
     /// 索引未就绪时不能渲染成 `0 ranked results`。

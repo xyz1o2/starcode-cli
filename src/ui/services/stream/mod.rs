@@ -1042,6 +1042,10 @@ pub async fn handle_stream_update(
                 false
             };
             finalize_entry_streaming(state, assistant_idx);
+            // 工具行会立刻出现在正文下方；如果此时正文还在打字机“落针”，
+            // 屏幕上就是“工具先显示、文字还在慢慢冒”的双行错位。
+            // 工具要出现时把上一段正文整段露出，保证两者同步出现。
+            state.typewriter.reveal_all(assistant_idx);
 
             // 2. Append tool calls with individual transition messages
             // This creates: thinking → explain1 → tool1 → explain2 → tool2 → ...
