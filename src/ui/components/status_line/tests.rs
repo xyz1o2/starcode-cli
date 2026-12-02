@@ -275,7 +275,7 @@ fn cache_telemetry_shows_raw_counts_and_a_cross_provider_hit_rate() {
     };
     assert_eq!(
         format_cache_telemetry(Some(&read_only)).as_deref(),
-        Some("Cache read 12.3k")
+        Some("Cache last response: read 12.3k")
     );
 
     let write_only = crate::types::StarUsage {
@@ -285,7 +285,7 @@ fn cache_telemetry_shows_raw_counts_and_a_cross_provider_hit_rate() {
     };
     assert_eq!(
         format_cache_telemetry(Some(&write_only)).as_deref(),
-        Some("Cache write 100")
+        Some("Cache last response: write 100")
     );
     assert!(format_cache_telemetry(None).is_none());
     assert!(format_cache_telemetry(Some(&crate::types::StarUsage::default())).is_none());
@@ -306,7 +306,7 @@ fn cache_hit_rate_uses_input_side_denominator_for_openai_semantics() {
     assert!((rate - 90.0).abs() < 0.1, "got {rate}");
     assert_eq!(
         format_cache_telemetry(Some(&usage)).as_deref(),
-        Some("Cache read 9.0k · 90%")
+        Some("Cache last response: read 9.0k · 90%")
     );
 }
 

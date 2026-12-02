@@ -8,7 +8,7 @@ pub fn render_separator(width: usize, color: Color) -> Line<'static> {
 
 /// 渲染带标题的分隔线
 pub fn render_titled_separator(title: &str, width: usize, color: Color) -> Line<'static> {
-    let title_len = title.len();
+    let title_len = crate::ui::utils::render::display_width(title);
     let separator_len = width.saturating_sub(title_len + 4); // 两边各2个空格
 
     Line::from(vec![

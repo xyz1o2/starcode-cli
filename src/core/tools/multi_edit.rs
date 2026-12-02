@@ -701,7 +701,8 @@ mod tests {
             .and_then(|d| d.as_str())
             .expect("成功结果必须带逐文件 diff，否则 UI 只能显示文件名");
         assert!(
-            diff.contains("@@ -1 +1 @@") && diff.contains("-fn a() {}")
+            diff.contains("@@ -1 +1 @@")
+                && diff.contains("-fn a() {}")
                 && diff.contains("+fn a() { todo!() }"),
             "diff 必须说明这个文件具体改了什么：{diff:?}"
         );

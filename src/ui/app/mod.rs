@@ -233,16 +233,13 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
 
     // Render token warning (context window usage)
     if !token_warning_lines.is_empty() {
-        f.render_widget(
-            ratatui::widgets::Paragraph::new(token_warning_lines),
-            token_warning_area,
-        );
+        crate::ui::components::common::render_lines(f, token_warning_area, token_warning_lines);
     }
 
     // Render spinner between chat and footer (always render to prevent layout jumps)
     let spinner_line =
         crate::ui::components::status_line::processing_spinner_line(state, spinner_area.width);
-    f.render_widget(ratatui::widgets::Paragraph::new(spinner_line), spinner_area);
+    crate::ui::components::common::render_lines(f, spinner_area, spinner_line);
 
     // Render task panel above input (like openclaude's TaskListV2 above PromptInput)
     if task_panel_visible {
@@ -268,10 +265,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             bg_panel_area.width,
             bg_panel_area.height,
         );
-        f.render_widget(
-            ratatui::widgets::Paragraph::new(selector_lines),
-            bg_panel_area,
-        );
+        crate::ui::components::common::render_lines(f, bg_panel_area, selector_lines);
     }
 
     if queued_panel_h > 0 {
@@ -279,10 +273,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             state,
             queued_panel_area.width,
         );
-        f.render_widget(
-            ratatui::widgets::Paragraph::new(queued_lines),
-            queued_panel_area,
-        );
+        crate::ui::components::common::render_lines(f, queued_panel_area, queued_lines);
     }
 
     let footer_chunks = Layout::default()
@@ -296,10 +287,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     let confirmation_area = footer_chunks[0];
     let input_area = footer_chunks[1];
     crate::ui::components::chat_input::render_input(f, state, input_area);
-    f.render_widget(
-        ratatui::widgets::Paragraph::new(status_lines),
-        footer_chunks[2],
-    );
+    crate::ui::components::common::render_lines(f, footer_chunks[2], status_lines);
 
     // 滚动到底部浮动指示器 — 当用户向上滚动且有新内容时显示
     if state.show_scroll_to_bottom && !state.auto_follow {
@@ -319,10 +307,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             height: 1,
         };
         if indicator_y >= chat_area.y && indicator_x >= chat_area.x {
-            f.render_widget(
-                ratatui::widgets::Paragraph::new(indicator_text),
-                indicator_area,
-            );
+            crate::ui::components::common::render_lines(f, indicator_area, indicator_text);
         }
     }
 

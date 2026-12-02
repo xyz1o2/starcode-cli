@@ -155,7 +155,10 @@ fn render_edit_diff_preview(diff: &str, wrap_width: usize, theme: &Theme) -> Vec
             theme.inactive
         };
         lines.push(Line::from(Span::styled(
-            format!("  {}", truncate_str(raw, wrap_width.saturating_sub(4))),
+            format!(
+                "  {}",
+                crate::ui::utils::text::truncate_display(raw, wrap_width.saturating_sub(4))
+            ),
             Style::default().fg(color),
         )));
     }
@@ -263,11 +266,15 @@ pub fn build_confirmation_card_block(
                 if cmd.is_empty() {
                     confirmation.tool_name.clone()
                 } else {
-                    format!("$ {}", truncate_str(cmd, 80))
+                    format!("$ {}", crate::ui::utils::text::truncate_display(cmd, 80))
                 }
             }
             ConfirmationDetails::NetworkRequest { url, method } => {
-                format!("{} {}", method, truncate_str(url, 60))
+                format!(
+                    "{} {}",
+                    method,
+                    crate::ui::utils::text::truncate_display(url, 60)
+                )
             }
             ConfirmationDetails::Generic { title, .. } => {
                 if title.is_empty() {
@@ -280,7 +287,10 @@ pub fn build_confirmation_card_block(
                 let first = questions.first();
                 let header = first.and_then(|q| q.header.clone());
                 header.clone().unwrap_or_else(|| {
-                    truncate_str(first.map(|q| q.question.as_str()).unwrap_or(""), 40)
+                    crate::ui::utils::text::truncate_display(
+                        first.map(|q| q.question.as_str()).unwrap_or(""),
+                        40,
+                    )
                 })
             }
         };
@@ -420,7 +430,10 @@ pub fn build_confirmation_card_block(
                             lines.push(Line::from(Span::styled(
                                 format!(
                                     "  {}",
-                                    truncate_str(diff_line, wrap_width.saturating_sub(4) as usize)
+                                    crate::ui::utils::text::truncate_display(
+                                        diff_line,
+                                        wrap_width.saturating_sub(4) as usize
+                                    )
                                 ),
                                 Style::default().fg(color),
                             )));
@@ -953,14 +966,6 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
         }
     }
     result
-}
-
-/// 截断到指定显示宽度。
-///
-/// 以前是字节切片 `&s[..n]` —— 切点落在多字节字符中间直接 panic（中文路径、
-/// 中文错误信息都会踩到）。现在统一走显示宽度口径。
-fn truncate_str(s: &str, max_len: usize) -> String {
-    crate::ui::utils::text::truncate_display(s, max_len)
 }
 
 fn format_display_path(path: &str) -> String {

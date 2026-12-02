@@ -6,10 +6,26 @@ pub mod progress;
 pub mod spinner;
 pub mod tooltip;
 
+pub use divider::{render_separator, render_titled_separator};
+
 use ratatui::{
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
+    widgets::Paragraph,
+    Frame,
 };
+
+/// 渲染一组行到指定区域。
+///
+/// ratatui 0.30 起纯文本块统一用 `Paragraph` 渲染；集中在这里，避免每个组件
+/// 重复构造并 move 掉 widget。聊天正文仍走 `write_lines_to_buffer` 直接写 buffer。
+pub fn render_lines<'a, T>(frame: &mut Frame<'_>, area: Rect, content: T)
+where
+    T: Into<ratatui::text::Text<'a>>,
+{
+    frame.render_widget(Paragraph::new(content), area);
+}
 
 /// 折叠态的展开提示行。
 ///
@@ -66,31 +82,6 @@ pub fn render_action_buttons(
 
     lines.push(Line::from(spans));
     lines
-}
-
-/// 渲染分隔线
-pub fn render_separator(width: usize, color: Color) -> Line<'static> {
-    Line::from(Span::styled("─".repeat(width), Style::default().fg(color)))
-}
-
-/// 渲染带标题的分隔线
-pub fn render_titled_separator(title: &str, width: usize, color: Color) -> Line<'static> {
-    let title_len = title.len();
-    let separator_len = width.saturating_sub(title_len + 4); // 两边各2个空格
-
-    Line::from(vec![
-        Span::styled("─".repeat(separator_len / 2), Style::default().fg(color)),
-        Span::styled("  ", Style::default()),
-        Span::styled(
-            title.to_string(),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  ", Style::default()),
-        Span::styled(
-            "─".repeat(separator_len - separator_len / 2),
-            Style::default().fg(color),
-        ),
-    ])
 }
 
 /// 渲染状态图标
@@ -162,11 +153,7 @@ pub fn render_timestamp(timestamp: &chrono::DateTime<chrono::Utc>) -> Span<'stat
 
 /// 渲染截断文本
 pub fn render_truncated_text(text: &str, max_len: usize) -> String {
-    if text.len() <= max_len {
-        text.to_string()
-    } else {
-        format!("{}...", &text[..max_len.saturating_sub(3)])
-    }
+    crate::ui::utils::text::truncate_display(text, max_len)
 }
 
 /// 渲染换行文本

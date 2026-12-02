@@ -49,7 +49,7 @@ fn render_collapsed_summary(
 
     // 获取摘要文本
     let summary_text = summary
-        .map(|s| truncate_str(s, MAX_SUMMARY_LENGTH))
+        .map(|s| crate::ui::utils::text::truncate_display(s, MAX_SUMMARY_LENGTH))
         .unwrap_or_else(|| {
             // 自动生成摘要
             if let Some(entries) = entries {
@@ -184,7 +184,10 @@ fn render_tool_call_sub_entry(
         ]));
 
         // 参数预览
-        let args_preview = truncate_str(&tc.function.arguments, width.saturating_sub(4));
+        let args_preview = crate::ui::utils::text::truncate_display(
+            &tc.function.arguments,
+            width.saturating_sub(4),
+        );
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default()),
             Span::styled(args_preview, crate::ui::themes::theme::muted_style()),
@@ -213,7 +216,8 @@ fn render_tool_result_sub_entry(
     };
 
     // 结果内容预览
-    let content_preview = truncate_str(&entry.content, width.saturating_sub(4));
+    let content_preview =
+        crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     lines.push(Line::from(vec![
         Span::styled(icon, Style::default().fg(color)),
         Span::styled(" ", Style::default()),
@@ -232,7 +236,8 @@ fn render_assistant_sub_entry(
     let mut lines = Vec::new();
 
     // 助手消息预览
-    let content_preview = truncate_str(&entry.content, width.saturating_sub(4));
+    let content_preview =
+        crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("✦ ", Style::default().fg(Color::Blue)),
@@ -248,7 +253,8 @@ fn render_user_sub_entry(state: &ChatState, entry: &ChatEntry, width: usize) -> 
     let mut lines = Vec::new();
 
     // 用户消息预览
-    let content_preview = truncate_str(&entry.content, width.saturating_sub(4));
+    let content_preview =
+        crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("❯ ", Style::default().fg(Color::Blue)),
@@ -267,7 +273,8 @@ fn render_generic_sub_entry(
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
-    let content_preview = truncate_str(&entry.content, width.saturating_sub(4));
+    let content_preview =
+        crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default()),
@@ -347,14 +354,6 @@ fn build_status_indicators(tool_calls: usize, errors: usize, successes: usize) -
     }
 
     indicators.join(" · ")
-}
-
-/// 截断字符串
-///
-/// 以前是字节切片 `&s[..n]`，切点落在多字节字符中间直接 panic；现在统一走
-/// 显示宽度口径（`utils::text::truncate_display`）。
-fn truncate_str(s: &str, max_len: usize) -> String {
-    crate::ui::utils::text::truncate_display(s, max_len)
 }
 
 /// 折叠组的切换逻辑

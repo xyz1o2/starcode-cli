@@ -1103,64 +1103,64 @@ fn render_table(
             spans.push(Span::styled("│", border_style));
             for ci in 0..col_count {
                 let target_width = adjusted_widths.get(ci).copied().unwrap_or(3);
-                    let display_cell = cell_lines[ci]
-                        .get(line_idx)
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    let cell_w = display_width(display_cell);
+                let display_cell = cell_lines[ci]
+                    .get(line_idx)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let cell_w = display_width(display_cell);
 
-                    let pad = target_width.saturating_sub(cell_w);
-                    let alignment = col_alignments.get(ci).unwrap_or(&Alignment::Left);
-                    let padded = match alignment {
-                        Alignment::Left => format!("{}{}", display_cell, " ".repeat(pad)),
-                        Alignment::Center => {
-                            let left_pad = pad / 2;
-                            let right_pad = pad - left_pad;
-                            format!(
-                                "{}{}{}",
-                                " ".repeat(left_pad),
-                                display_cell,
-                                " ".repeat(right_pad)
-                            )
-                        }
-                        Alignment::Right => format!("{}{}", " ".repeat(pad), display_cell),
-                    };
-                    spans.push(Span::styled(format!(" {} ", padded), cell_style));
-                    spans.push(Span::styled("│", border_style));
+                let pad = target_width.saturating_sub(cell_w);
+                let alignment = col_alignments.get(ci).unwrap_or(&Alignment::Left);
+                let padded = match alignment {
+                    Alignment::Left => format!("{}{}", display_cell, " ".repeat(pad)),
+                    Alignment::Center => {
+                        let left_pad = pad / 2;
+                        let right_pad = pad - left_pad;
+                        format!(
+                            "{}{}{}",
+                            " ".repeat(left_pad),
+                            display_cell,
+                            " ".repeat(right_pad)
+                        )
                     }
-                    lines.push(Line::from(spans));
-                }
+                    Alignment::Right => format!("{}{}", " ".repeat(pad), display_cell),
+                };
+                spans.push(Span::styled(format!(" {} ", padded), cell_style));
+                spans.push(Span::styled("│", border_style));
+            }
+            lines.push(Line::from(spans));
+        }
 
-                // Header-body separator
-                if is_header && rows.len() > 1 {
-                    let mut sep_spans = Vec::new();
-                    sep_spans.push(Span::styled("├", border_style));
-                    for (ci, w) in adjusted_widths.iter().enumerate() {
-                        sep_spans.push(Span::styled("─".repeat(w + 2), border_style));
-                        if ci < col_count - 1 {
-                            sep_spans.push(Span::styled("┼", border_style));
-                        }
-                    }
-                    sep_spans.push(Span::styled("┤", border_style));
-                    lines.push(Line::from(sep_spans));
+        // Header-body separator
+        if is_header && rows.len() > 1 {
+            let mut sep_spans = Vec::new();
+            sep_spans.push(Span::styled("├", border_style));
+            for (ci, w) in adjusted_widths.iter().enumerate() {
+                sep_spans.push(Span::styled("─".repeat(w + 2), border_style));
+                if ci < col_count - 1 {
+                    sep_spans.push(Span::styled("┼", border_style));
                 }
+            }
+            sep_spans.push(Span::styled("┤", border_style));
+            lines.push(Line::from(sep_spans));
+        }
 
-                // Data row separator — every data row (except the last) gets a
-                // horizontal line, so multi-row tables read as distinct cells
-                // instead of one continuous column of text. Multi-line cells
-                // share one separator after their final physical line.
-                if !is_header && row_idx + 1 < rows.len() {
-                    let mut sep_spans = Vec::new();
-                    sep_spans.push(Span::styled("├", border_style));
-                    for (ci, w) in adjusted_widths.iter().enumerate() {
-                        sep_spans.push(Span::styled("─".repeat(w + 2), border_style));
-                        if ci < col_count - 1 {
-                            sep_spans.push(Span::styled("┼", border_style));
-                        }
-                    }
-                    sep_spans.push(Span::styled("┤", border_style));
-                    lines.push(Line::from(sep_spans));
+        // Data row separator — every data row (except the last) gets a
+        // horizontal line, so multi-row tables read as distinct cells
+        // instead of one continuous column of text. Multi-line cells
+        // share one separator after their final physical line.
+        if !is_header && row_idx + 1 < rows.len() {
+            let mut sep_spans = Vec::new();
+            sep_spans.push(Span::styled("├", border_style));
+            for (ci, w) in adjusted_widths.iter().enumerate() {
+                sep_spans.push(Span::styled("─".repeat(w + 2), border_style));
+                if ci < col_count - 1 {
+                    sep_spans.push(Span::styled("┼", border_style));
                 }
+            }
+            sep_spans.push(Span::styled("┤", border_style));
+            lines.push(Line::from(sep_spans));
+        }
     }
 
     // Bottom border
@@ -1606,9 +1606,7 @@ mod boundary_tests {
             rendered
         );
         assert!(
-            rendered
-                .iter()
-                .any(|line| line.contains("extremely-long")),
+            rendered.iter().any(|line| line.contains("extremely-long")),
             "长单元格折行后应保留首段: {:?}",
             rendered
         );
@@ -2362,7 +2360,11 @@ mod safe_boundary_tests {
             "代码块被切进前半部分: {:?}",
             stable
         );
-        assert!(unstable.contains("```"), "代码块应完整留在后半: {:?}", unstable);
+        assert!(
+            unstable.contains("```"),
+            "代码块应完整留在后半: {:?}",
+            unstable
+        );
     }
 
     #[test]
@@ -2397,7 +2399,11 @@ mod safe_boundary_tests {
         // 把代码块留在前半、违反"代码块整体留在后半"的契约
         let content = "```rust\nfn main() {}\n\nmore code\n";
         let (stable, unstable) = split_markdown_at_safe_boundary(content);
-        assert!(stable.is_empty(), "代码块从 0 开始时前半应为空: {:?}", stable);
+        assert!(
+            stable.is_empty(),
+            "代码块从 0 开始时前半应为空: {:?}",
+            stable
+        );
         assert_eq!(unstable, content, "代码块应整体留在后半");
         assert_roundtrip(content);
     }

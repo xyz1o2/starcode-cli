@@ -32,7 +32,7 @@ serde_json = "1.0"
 # osc52: 打开 crossterm 的 `clipboard::CopyToClipboard`。SSH/WSL 下 `arboard` 写的是
 #       远端剪贴板（必然不是用户想要的那个），OSC 52 由本地终端程序接收，才是那条路。
 crossterm = { version = "0.29", features = ["use-dev-tty", "bracketed-paste", "osc52"] }
-ratatui = "0.30"
+ratatui = { version = "0.30", features = ["layout-cache"] }
 
 # Third-party widgets
 # 0.13 起默认 feature `crossterm` 即 crossterm 0.29；`crossterm_0_28` 是降级用的可选项。

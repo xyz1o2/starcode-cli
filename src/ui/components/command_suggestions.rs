@@ -247,7 +247,7 @@ fn render_mention_hints_overlay(
                     Style::default().fg(theme.primary).bg(bg),
                 ),
                 Span::styled(
-                    truncate_str(&display_path, 60),
+                    crate::ui::utils::text::truncate_display(&display_path, 60),
                     Style::default().fg(fg).bg(bg).add_modifier(if is_selected {
                         Modifier::BOLD
                     } else {
@@ -289,11 +289,6 @@ fn simplify_path(path: &str, cwd: &std::path::Path) -> String {
     }
 
     path.to_string()
-}
-
-/// Truncate string to max length（按字符数截断，中文安全）
-fn truncate_str(s: &str, max_len: usize) -> String {
-    crate::ui::utils::text::truncate_display(s, max_len)
 }
 
 fn render_command_hints_overlay(

@@ -26,6 +26,12 @@ const DEFAULT_AUTO_CODEBASE_SEARCH_MAX_FILE_BYTES: u64 = 256 * 1024;
 const DEFAULT_AUTO_CODEBASE_SEARCH_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_AUTO_CODEBASE_SEARCH_TIMEOUT_MS: u64 = 5_000;
 const CODEBASE_SEARCH_PROGRESS_EVERY_FILES: usize = 120;
+const DEFAULT_LEXICAL_RESULT_LIMIT: usize = 5;
+const MAX_LEXICAL_SNIPPET_LINES: usize = 60;
+const MAX_LEXICAL_SNIPPET_CHARS: usize = 3000;
+const DEFAULT_STRUCTURE_SYMBOL_LIMIT: usize = 2;
+const DEFAULT_STRUCTURE_SOURCE_LINES: usize = 40;
+const MAX_STRUCTURE_SOURCE_CHARS: usize = 3000;
 
 /// 语义索引可纳入的**唯一权威**扩展名白名单。
 ///
@@ -637,7 +643,11 @@ impl ToolInvocation for CodebaseSearchInvocation {
         let budget_profile = self.params.budget_profile.clone();
         let mode = self.params.mode.clone();
         let depth = self.params.depth.unwrap_or(2).clamp(1, 4);
-        let max_symbols = self.params.max_symbols.unwrap_or(3).clamp(1, 5);
+        let max_symbols = self
+            .params
+            .max_symbols
+            .unwrap_or(DEFAULT_STRUCTURE_SYMBOL_LIMIT)
+            .clamp(1, 5);
         let cache = self.tool.search_cache.clone();
 
         Box::pin(async move {
@@ -647,7 +657,7 @@ impl ToolInvocation for CodebaseSearchInvocation {
                 let limits = ExploreLimits {
                     max_symbols,
                     depth,
-                    max_source_lines: ExploreLimits::default().max_source_lines,
+                    max_source_lines: DEFAULT_STRUCTURE_SOURCE_LINES,
                 };
                 match tokio::task::spawn_blocking(move || {
                     explore_symbol(&root_path, &query, limits)
@@ -720,7 +730,7 @@ impl BaseDeclarativeTool for CodebaseSearchTool {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 5,
-                    "description": "Structure mode maximum matching symbols to expand (default: 3)."
+                    "description": "Structure mode maximum matching symbols to expand (default: 2)."
                 },
                 "path": {
                     "type": "string",
@@ -1259,9 +1269,9 @@ fn search_codebase_with_limits(
         TOP_N_CANDIDATE
     };
     let final_cap = if conservative {
-        TOP_N_FINAL / 2
+        DEFAULT_LEXICAL_RESULT_LIMIT / 2
     } else {
-        TOP_N_FINAL
+        DEFAULT_LEXICAL_RESULT_LIMIT
     };
 
     if matches!(source, EngineSource::Warming) {
@@ -1330,7 +1340,6 @@ fn search_codebase_with_limits(
     // This dual-strategy approach surfaces results that either strategy alone would miss.
     const TOP_N_CANDIDATE: usize = 40;
     const TOP_N_FUSED: usize = 25;
-    const TOP_N_FINAL: usize = 10;
 
     let progress_msg = if was_cached {
         "Using cached index · RRF hybrid search"
@@ -1480,9 +1489,9 @@ fn search_codebase_with_limits(
     // 重复 token —— 正常路径一行头部 + 结果正文就够了。
     let mut output = String::new();
     output.push_str(&format!(
-        "Ranked results for '{}' — {} file(s):\n",
-        query,
+        "CodebaseSearch: {} result(s) for `{}`.\n",
         reranked.len(),
+        query,
     ));
     if matches!(source, EngineSource::Stale) {
         output.push_str(
@@ -1558,26 +1567,29 @@ fn search_codebase_with_limits(
     // ── 有结果：正常渲染 ────────────────────────────────────────────────────────
     for r in &reranked {
         let c = &r.candidate;
-        // 元数据行按有无内容输出：Matched terms / Signals 空的时候不再各占
-        // 一行 "Matched terms: " 空壳（把非空的 and/in 这类词显示出来更吵）。
+        // Terms 为空时不输出空壳行；评分与内部重排信号对模型没有额外价值。
         output.push_str(&format!(
-            "File: {} (Score: {:.2}, Lines: {}-{})\n",
-            c.file_path, r.final_score, c.start_line, c.end_line
+            "{}:{}-{}\n",
+            c.file_path, c.start_line, c.end_line
         ));
         if let Some(ctx) = &c.context_header {
             output.push_str(&format!("Context: {}\n", ctx));
         }
         if !c.matched_terms.is_empty() {
-            output.push_str(&format!("Matched terms: {}\n", c.matched_terms.join(", ")));
-        }
-        if !r.boost_signals.is_empty() {
-            output.push_str(&format!("Signals: {}\n", r.boost_signals.join("; ")));
+            output.push_str(&format!("Terms: {}\n", c.matched_terms.join(", ")));
         }
         output.push_str("```\n");
-        output.push_str(&c.content);
-        output.push_str("\n```\n\n");
+        append_bounded_snippet(
+            &mut output,
+            &c.content,
+            MAX_LEXICAL_SNIPPET_LINES,
+            MAX_LEXICAL_SNIPPET_CHARS,
+        );
+        output.push_str("```\n\n");
     }
-    output.push_str("Suggested next step: read the top 1-3 files above before editing or explaining cross-file behavior.\n");
+    output.push_str(
+        "For full context, read a returned file at its listed line range; use Grep for exact text matches.\n",
+    );
 
     // ── Store in query cache ─────────────────────────────────────────────────
     // LRU eviction is handled automatically by lru::LruCache.
@@ -1592,6 +1604,50 @@ fn search_codebase_with_limits(
     }
 
     Ok(output)
+}
+
+fn append_bounded_snippet(
+    output: &mut String,
+    content: &str,
+    max_lines: usize,
+    max_chars: usize,
+) -> bool {
+    let mut shown_lines = 0usize;
+    let mut shown_chars = 0usize;
+    let mut truncated = false;
+
+    for line in content.lines() {
+        if shown_lines >= max_lines || shown_chars >= max_chars {
+            truncated = true;
+            break;
+        }
+
+        let remaining = max_chars - shown_chars;
+        let line_chars = line.chars().count();
+        if line_chars > remaining {
+            output.extend(line.chars().take(remaining));
+            output.push('\n');
+            shown_chars += remaining;
+            shown_lines += 1;
+            truncated = true;
+            break;
+        }
+
+        output.push_str(line);
+        output.push('\n');
+        shown_chars += line_chars;
+        shown_lines += 1;
+    }
+
+    if !truncated && shown_lines < content.lines().count() {
+        truncated = true;
+    }
+    if truncated {
+        output.push_str(&format!(
+            "[snippet limited to {shown_lines} lines / {shown_chars} characters]\n"
+        ));
+    }
+    truncated
 }
 
 fn emit_progress(update_output: &Option<ProgressCallback>, message: impl Into<String>) {
@@ -2240,11 +2296,10 @@ fn source_snippet(root: &Path, symbol: &symbol::SymbolDef, max_lines: usize) -> 
         .min(lines.len())
         .min(start + cap - 1);
 
+    let source = lines[start - 1..end].join("\n");
     let mut snippet = String::from("```\n");
-    for line in &lines[start - 1..end] {
-        snippet.push_str(line);
-        snippet.push('\n');
-    }
+    let char_truncated =
+        append_bounded_snippet(&mut snippet, &source, cap, MAX_STRUCTURE_SOURCE_CHARS);
     snippet.push_str("```\n");
 
     if symbol.end_line > end {
@@ -2253,6 +2308,11 @@ fn source_snippet(root: &Path, symbol: &symbol::SymbolDef, max_lines: usize) -> 
             symbol.end_line - end,
             symbol.file_path,
             end + 1
+        ));
+    } else if char_truncated {
+        snippet.push_str(&format!(
+            "… (source excerpt capped; Read `{}:{}` for the full source)\n",
+            symbol.file_path, start
         ));
     }
     Some(snippet)
@@ -2265,6 +2325,30 @@ mod tests {
     use crate::core::context::indexer::{IndexResult, Indexer};
     use crate::core::context::search_cache::{CachedSearchEngine, SearchEngineCacheManager};
     use std::fs;
+
+    #[test]
+    fn lexical_snippets_respect_both_line_and_character_budgets() {
+        let content = (1..=100)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut output = String::new();
+
+        append_bounded_snippet(&mut output, &content, 3, 100);
+
+        assert!(output.starts_with("line 1\nline 2\nline 3\n"));
+        assert!(output.contains("snippet limited to 3 lines"));
+        assert!(!output.contains("line 4"));
+    }
+
+    #[test]
+    fn lexical_snippets_do_not_split_unicode_characters_at_the_budget() {
+        let mut output = String::new();
+        append_bounded_snippet(&mut output, "错误处理入口", 10, 3);
+
+        assert!(output.starts_with("错误处\n"));
+        assert!(output.contains("snippet limited to 1 lines / 3 characters"));
+    }
 
     /// 字面召回通道：ripgrep 命中但语义排序漏掉的文件，必须能进结果。
     ///

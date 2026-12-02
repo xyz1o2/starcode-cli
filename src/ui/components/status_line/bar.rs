@@ -472,7 +472,7 @@ pub(super) fn format_cache_telemetry(usage: Option<&crate::types::StarUsage>) ->
     if let Some(rate) = crate::types::cache_hit_rate(usage) {
         parts.push(format!("{rate:.0}%"));
     }
-    (!parts.is_empty()).then(|| format!("Cache {}", parts.join(" · ")))
+    (!parts.is_empty()).then(|| format!("Cache last response: {}", parts.join(" · ")))
 }
 
 pub(super) fn format_elapsed(secs: u64) -> String {

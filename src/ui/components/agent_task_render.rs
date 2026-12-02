@@ -235,7 +235,10 @@ fn render_agent_header(
             .saturating_sub(2);
         if description_width >= 3 {
             spans.push(Span::styled(
-                format!(" ({})", truncate_str(description, description_width)),
+                format!(
+                    " ({})",
+                    crate::ui::utils::text::truncate_display(description, description_width)
+                ),
                 Style::default().fg(theme.inactive),
             ));
         }
@@ -318,7 +321,11 @@ fn render_done_line(
         Span::styled("⎿  ", Style::default().fg(theme.inactive)),
         // 状态图标和标签
         Span::styled(
-            if flat { String::new() } else { format!("{} ", icon) },
+            if flat {
+                String::new()
+            } else {
+                format!("{} ", icon)
+            },
             Style::default().fg(color),
         ),
         Span::styled(label.to_string(), Style::default().fg(color)),
@@ -477,7 +484,7 @@ fn render_activity_line(
     let text = if text_budget < 3 {
         String::new()
     } else {
-        truncate_str(&item.text, text_budget)
+        crate::ui::utils::text::truncate_display(&item.text, text_budget)
     };
 
     let color = if item.is_assistant {
@@ -550,7 +557,10 @@ fn render_sub_entry_verbose(
             // 参数预览（最多显示 3 行）
             let args_lines: Vec<&str> = args.lines().take(3).collect();
             for arg_line in args_lines {
-                let truncated = truncate_str(arg_line, inner_width.saturating_sub(4));
+                let truncated = crate::ui::utils::text::truncate_display(
+                    arg_line,
+                    inner_width.saturating_sub(4),
+                );
                 lines.push(Line::from(vec![
                     Span::styled("    ", Style::default()),
                     Span::styled(truncated, Style::default().fg(theme.inactive)),
@@ -576,7 +586,8 @@ fn render_sub_entry_verbose(
 
             let mut lines = Vec::new();
             for (i, line) in content.lines().take(10).enumerate() {
-                let truncated = truncate_str(line, inner_width.saturating_sub(4));
+                let truncated =
+                    crate::ui::utils::text::truncate_display(line, inner_width.saturating_sub(4));
                 if i == 0 {
                     lines.push(Line::from(vec![
                         Span::styled("  ⎿ ", Style::default().fg(icon_color)),
@@ -623,7 +634,10 @@ fn render_sub_entry_verbose(
             lines
         }
         _ => {
-            let content = truncate_str(&entry.content, inner_width.saturating_sub(4));
+            let content = crate::ui::utils::text::truncate_display(
+                &entry.content,
+                inner_width.saturating_sub(4),
+            );
             if content.is_empty() {
                 Vec::new()
             } else {
@@ -646,15 +660,6 @@ fn format_tokens(count: u32) -> String {
         count.to_string()
     };
     format!("{} tokens", scaled)
-}
-
-/// 截断字符串到 `max_len` 个终端显示单元。
-///
-/// 原实现是 `&s[..max_len]` 这类**字节**切片。子代理的 description 与工具参数都由
-/// 模型生成，中文/emoji 一律会把切点落在多字节字符中间，直接 panic 掉整个 TUI。
-/// 现在统一走 CJK 宽度感知的公共实现，顺带修正宽字符的对齐。
-fn truncate_str(s: &str, max_len: usize) -> String {
-    crate::ui::utils::text::truncate_display(s, max_len)
 }
 
 #[cfg(test)]
@@ -700,20 +705,20 @@ mod tests {
     fn truncate_str_survives_multibyte_at_every_width() {
         let cjk = "研究 src/hooks 目录下的组件实现";
         for width in 0..=cjk.len() + 4 {
-            let out = truncate_str(cjk, width);
+            let out = crate::ui::utils::text::truncate_display(cjk, width);
             // 只要不 panic 即通过；顺带确认输出仍是合法 UTF-8 的前缀语义
             assert!(out.chars().count() <= cjk.chars().count() + 3);
         }
         let emoji = "✅ done 🎉🎉🎉";
         for width in 0..=emoji.len() + 4 {
-            let _ = truncate_str(emoji, width);
+            let _ = crate::ui::utils::text::truncate_display(emoji, width);
         }
     }
 
     #[test]
     fn truncate_str_keeps_short_input_intact() {
-        assert_eq!(truncate_str("abc", 10), "abc");
-        assert_eq!(truncate_str("中文", 10), "中文");
+        assert_eq!(crate::ui::utils::text::truncate_display("abc", 10), "abc");
+        assert_eq!(crate::ui::utils::text::truncate_display("中文", 10), "中文");
     }
 
     #[test]

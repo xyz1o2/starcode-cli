@@ -759,8 +759,8 @@ pub(crate) fn render_entry_lines(
 
                 if let Some(mut curr) = current_span.take() {
                     if curr.style == span.style {
-                        // Merge
-                        curr.content = format!("{}{}", curr.content, span.content).into();
+                        // 原地合并：Cow 已持有内容时 to_mut() 不再重新分配整段字符串。
+                        curr.content.to_mut().push_str(span.content.as_ref());
                         current_span = Some(curr);
                     } else {
                         // Push previous, start new
