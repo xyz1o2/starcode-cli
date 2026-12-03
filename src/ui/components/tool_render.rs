@@ -1623,6 +1623,7 @@ mod tests {
             },
             is_dangerous: false,
             outcome: Some(i18n::t1("ui.confirm.outcome.persisted")),
+            outcome_state: crate::types::ConfirmationOutcomeState::Persisted,
             reason: None,
             presentation: Default::default(),
         });

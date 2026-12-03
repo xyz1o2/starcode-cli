@@ -19,6 +19,7 @@ impl ChatState {
         // 排队时把 outcome 写成占位文案，现在要恢复成可回答的选项列表。
         if let Some(confirmation) = self.chat_history[queued.entry_idx].confirmation.as_mut() {
             confirmation.outcome = None;
+            confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Pending;
         }
         self.chat_history[queued.entry_idx].is_streaming = Some(false);
         self.rendered_cache.remove(&queued.entry_idx);
@@ -52,6 +53,7 @@ impl ChatState {
             if let Some(entry) = self.chat_history.get_mut(item.entry_idx) {
                 if let Some(confirmation) = entry.confirmation.as_mut() {
                     confirmation.outcome = Some(reason.to_string());
+                    confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Cancelled;
                 }
             }
             self.rendered_cache.remove(&item.entry_idx);
@@ -75,6 +77,7 @@ impl ChatState {
                 if let Some(confirmation) = entry.confirmation.as_mut() {
                     confirmation.outcome =
                         Some(crate::core::i18n::t1("ui.confirm.cancelled_tool_done"));
+                    confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Cancelled;
                 }
             }
             self.rendered_cache.remove(&idx);

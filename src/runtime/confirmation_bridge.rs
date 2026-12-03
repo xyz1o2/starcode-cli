@@ -117,6 +117,7 @@ pub async fn relay_confirmation_bus_message(
                 .await;
             confirmation.tool_name = rej.tool_call.name.clone();
             confirmation.outcome = Some(i18n::t1("ui.tool.policy_rejected"));
+            confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Rejected;
 
             let _ = tx
                 .send(StreamMessage::ToolConfirmationRequest {
@@ -205,6 +206,7 @@ fn build_ask_user_question_confirmation(
         details: ConfirmationDetails::AskUserQuestion { questions },
         is_dangerous: false,
         outcome: None,
+        outcome_state: Default::default(),
         reason: None,
         presentation: Default::default(),
     }

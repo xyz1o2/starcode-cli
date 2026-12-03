@@ -1405,6 +1405,66 @@ pub struct ConfirmationPresentation {
     pub tool_warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmationOutcomeState {
+    /// 尚未裁决；`outcome` 为 `None` 时的唯一合法状态。
+    #[default]
+    Pending,
+    Queued,
+    AllowedOnce,
+    AllowedSession,
+    AllowedAlways,
+    Persisting,
+    Persisted,
+    PersistFailed,
+    Rejected,
+    Cancelled,
+    Superseded,
+    Answered,
+    /// 其他写入方提供的自定义文案；只保留文本，不猜测语义。
+    Other,
+}
+
+impl ConfirmationOutcomeState {
+    /// 用户确实点了「允许」才算放行。保存失败/排队/取消都不能穿放行标记。
+    pub fn is_allowed_approval(self) -> bool {
+        matches!(
+            self,
+            Self::AllowedOnce | Self::AllowedSession | Self::AllowedAlways | Self::Persisted
+        )
+    }
+
+    /// 这些结果只复述用户刚选过的权限范围，不占历史行。
+    pub fn is_silent_receipt(self) -> bool {
+        matches!(
+            self,
+            Self::AllowedOnce | Self::AllowedSession | Self::AllowedAlways | Self::Persisted
+        )
+    }
+
+    /// 用户已经做过授权裁决，包括保存失败/提交中这类附带信息。
+    /// 用于判断回执是否需要复述待审批标题；不能用于显示成功态。
+    pub fn is_approval_receipt(self) -> bool {
+        matches!(
+            self,
+            Self::AllowedOnce
+                | Self::AllowedSession
+                | Self::AllowedAlways
+                | Self::Persisted
+                | Self::Persisting
+                | Self::PersistFailed
+        )
+    }
+}
+
+impl ToolConfirmation {
+    /// 裁决状态是唯一真相源。展示文案只负责显示，不参与语义判断。
+    pub fn resolved_outcome_state(&self) -> ConfirmationOutcomeState {
+        self.outcome_state
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolConfirmation {
     pub tool_name: String,
@@ -1413,6 +1473,10 @@ pub struct ToolConfirmation {
     pub is_dangerous: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// 裁决的结构化语义。展示文案仍留在 `outcome`，渲染与后续状态判断
+    /// 只读这里，不再对本地化字符串做大小写/子串猜测。
+    #[serde(default)]
+    pub outcome_state: ConfirmationOutcomeState,
     /// **为什么这次被问** —— 卡片上的一行说明，回应「有时候要同意有时候不用」
     /// 的困惑：用户看得出这次拦截来自哪一层，才不会把几种弹框混成一个谜。
     ///
@@ -1787,6 +1851,65 @@ impl ModelInfo {
     /// Get short display string (just model name)
     pub fn short_display(&self) -> String {
         self.display_name.clone().unwrap_or_else(|| self.id.clone())
+    }
+}
+
+#[cfg(test)]
+mod confirmation_outcome_state_tests {
+    use super::*;
+
+    fn conf(outcome: Option<&str>) -> ToolConfirmation {
+        ToolConfirmation {
+            tool_name: "Bash".into(),
+            operation_type: ConfirmationType::Generic,
+            details: ConfirmationDetails::Generic {
+                title: "Permission required: Bash".into(),
+                prompt: "ls".into(),
+            },
+            is_dangerous: false,
+            outcome: outcome.map(str::to_string),
+            outcome_state: Default::default(),
+            reason: None,
+            presentation: Default::default(),
+        }
+    }
+
+    #[test]
+    fn explicit_state_wins_over_any_display_text() {
+        let mut confirmation = conf(Some("anything at all"));
+        confirmation.outcome_state = ConfirmationOutcomeState::Cancelled;
+        assert_eq!(
+            confirmation.resolved_outcome_state(),
+            ConfirmationOutcomeState::Cancelled
+        );
+    }
+
+    #[test]
+    fn display_text_never_infers_semantics() {
+        assert_eq!(
+            conf(Some("please cancel my subscription")).resolved_outcome_state(),
+            ConfirmationOutcomeState::Pending
+        );
+        assert_eq!(
+            conf(Some("Allowed but not really")).resolved_outcome_state(),
+            ConfirmationOutcomeState::Pending
+        );
+        assert_eq!(
+            conf(None).resolved_outcome_state(),
+            ConfirmationOutcomeState::Pending
+        );
+    }
+
+    #[test]
+    fn outcome_state_survives_serialization() {
+        let mut confirmation = conf(Some("anything"));
+        confirmation.outcome_state = ConfirmationOutcomeState::AllowedSession;
+        let json = serde_json::to_string(&confirmation).unwrap();
+        let restored: ToolConfirmation = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored.resolved_outcome_state(),
+            ConfirmationOutcomeState::AllowedSession
+        );
     }
 }
 

@@ -2,6 +2,7 @@
 //!
 use super::*;
 use crate::core::i18n;
+use crate::types::ConfirmationOutcomeState as OutState;
 
 /// 只有请求成功送进运行时后才收起卡片，发送失败保留选择与反馈以便重试。
 async fn submit_permission_choice(
@@ -9,22 +10,26 @@ async fn submit_permission_choice(
     agent_tx: &mpsc::Sender<AgentRequest>,
     id: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (outcome, label) = match state.pending_confirmation_choice {
+    let (outcome, label, outcome_state) = match state.pending_confirmation_choice {
         1 => (
             crate::types::ToolConfirmationOutcome::ProceedOnce,
             i18n::t1("ui.confirm.outcome.once"),
+            OutState::AllowedOnce,
         ),
         2 => (
             crate::types::ToolConfirmationOutcome::AllowSession,
             i18n::t1("ui.confirm.outcome.session"),
+            OutState::AllowedSession,
         ),
         3 => (
             crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave,
             i18n::t1("ui.confirm.outcome.persisting"),
+            OutState::Persisting,
         ),
         _ => (
             crate::types::ToolConfirmationOutcome::Cancel,
             i18n::t1("ui.confirm.option.deny"),
+            OutState::Rejected,
         ),
     };
     let feedback = (!state.pending_confirmation_feedback.is_empty())
@@ -43,6 +48,7 @@ async fn submit_permission_choice(
             .and_then(|entry| entry.confirmation.as_mut())
         {
             confirmation.outcome = Some(label);
+            confirmation.outcome_state = outcome_state;
         }
         state.rendered_cache.remove(&idx);
         state.virtual_list.mark_dirty(idx);
@@ -334,6 +340,7 @@ mod approval_regressions {
                 },
                 is_dangerous: false,
                 outcome: None,
+                outcome_state: Default::default(),
                 reason: None,
                 presentation: Default::default(),
             },

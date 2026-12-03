@@ -2390,6 +2390,7 @@ async fn confirmation_feedback_draft_resets_for_new_request_and_matching_result(
         },
         is_dangerous: false,
         outcome: None,
+        outcome_state: Default::default(),
         reason: None,
         presentation: Default::default(),
     };
@@ -2746,6 +2747,11 @@ async fn persistence_receipt_updates_only_the_matching_confirmation_card() {
         .as_mut()
         .unwrap()
         .outcome = Some(crate::core::i18n::t1("ui.confirm.outcome.persisting"));
+    state.chat_history[answered_idx]
+        .confirmation
+        .as_mut()
+        .unwrap()
+        .outcome_state = crate::types::ConfirmationOutcomeState::Persisting;
     state.clear_pending_confirmation();
     assert_eq!(state.pending_confirmation_entry_idx, Some(queued_idx));
     for persisted in [true, false] {
@@ -2821,7 +2827,12 @@ async fn approved_bash_failure_preserves_output_and_failure_marker() {
         .confirmation
         .as_mut()
         .expect("approval card")
-        .outcome = Some("Allowed (once)".into());
+        .outcome = Some(crate::core::i18n::t1("ui.confirm.outcome.once"));
+    state.chat_history[1]
+        .confirmation
+        .as_mut()
+        .expect("approval card")
+        .outcome_state = crate::types::ConfirmationOutcomeState::AllowedOnce;
     state.clear_pending_confirmation();
     let result = ToolResult {
         success: false,
@@ -2903,6 +2914,7 @@ async fn approved_multi_edit_history_shows_target_without_once_receipt() {
                 },
                 is_dangerous: true,
                 outcome: None,
+                outcome_state: Default::default(),
                 reason: None,
                 presentation: Default::default(),
             },
@@ -2915,7 +2927,12 @@ async fn approved_multi_edit_history_shows_target_without_once_receipt() {
         .confirmation
         .as_mut()
         .expect("approval card")
-        .outcome = Some("Allowed (once)".into());
+        .outcome = Some(crate::core::i18n::t1("ui.confirm.outcome.once"));
+    state.chat_history[1]
+        .confirmation
+        .as_mut()
+        .expect("approval card")
+        .outcome_state = crate::types::ConfirmationOutcomeState::AllowedOnce;
     state.clear_pending_confirmation();
     handle_tool_result_message(
         &mut state,
@@ -2959,6 +2976,7 @@ fn shell_confirmation(command: &str) -> crate::types::ToolConfirmation {
         },
         is_dangerous: true,
         outcome: None,
+        outcome_state: Default::default(),
         reason: None,
         presentation: Default::default(),
     }

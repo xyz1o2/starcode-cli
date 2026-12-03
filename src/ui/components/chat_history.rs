@@ -1125,6 +1125,7 @@ mod teammate_view_tests {
             },
             is_dangerous: false,
             outcome: Some(crate::core::i18n::t1("ui.confirm.outcome.once")),
+            outcome_state: crate::types::ConfirmationOutcomeState::AllowedOnce,
             reason: None,
             presentation: Default::default(),
         });

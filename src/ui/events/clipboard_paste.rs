@@ -358,6 +358,7 @@ mod tests {
             },
             is_dangerous: false,
             outcome: None,
+            outcome_state: Default::default(),
             reason: None,
             presentation: Default::default(),
         });

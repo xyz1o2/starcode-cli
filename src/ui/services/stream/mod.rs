@@ -1470,6 +1470,11 @@ pub async fn handle_stream_update(
             }) {
                 if let Some(confirmation) = state.chat_history[idx].confirmation.as_mut() {
                     if requested_persist {
+                        confirmation.outcome_state = if persisted {
+                            crate::types::ConfirmationOutcomeState::Persisted
+                        } else {
+                            crate::types::ConfirmationOutcomeState::PersistFailed
+                        };
                         confirmation.outcome = Some(if persisted {
                             i18n::t1("ui.confirm.outcome.persisted")
                         } else {
@@ -1534,6 +1539,7 @@ pub async fn handle_stream_update(
             if has_active_confirmation {
                 if let Some(pending) = entry.confirmation.as_mut() {
                     pending.outcome = Some(i18n::t1("ui.confirm.queued"));
+                    pending.outcome_state = crate::types::ConfirmationOutcomeState::Queued;
                 }
             }
             state.chat_history.push(entry);

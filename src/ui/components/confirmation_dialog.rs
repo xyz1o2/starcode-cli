@@ -262,50 +262,45 @@ async fn build_edit_preview_diff(path: &str, old_str: &str, new_str: &str) -> St
     crate::core::tools::edit::build_edit_diff(path, &normalized, &replacement.new_content)
 }
 
-fn is_approval_outcome(outcome: &str) -> bool {
-    let lowered = outcome.to_lowercase();
-    if lowered.contains("queued")
-        || outcome.contains("排队")
-        || lowered.eq_ignore_ascii_case("cancelled")
-        || lowered.contains("cancel")
-        || lowered.contains("reject")
-        || lowered.contains("denied")
-        || lowered.contains("superseded")
-        || outcome.contains("作废")
-        || outcome.contains("取代")
-        || lowered.contains("persist_failed")
-        || outcome.contains("保存失败")
-    {
-        return false;
-    }
-    lowered.starts_with("allowed")
-        || lowered.contains("permitted")
-        || outcome.contains("允许")
-        || outcome.contains("已批准")
-}
-
 /// 已裁决的确认卡该配什么颜色和图标。
 ///
-/// 默认是绿色 （= 放行）。**任何没走到"用户同意"这一步的结局都不能穿绿勾** ——
-/// 审批卡上的 只有"已批准"一个读法，被顶掉（superseded）、超时这类"根本没问到"
-/// 的状态如果也画成 ，用户回头扫一眼历史就会以为那条命令已经获批了。
-fn outcome_style(outcome: &str, palette: &ConfirmPalette) -> (Color, &'static str) {
-    let lowered = outcome.to_lowercase();
-    // 排队中的请求既不是批准也不是拒绝；用灰色省略号，避免和"已放行"的绿勾混淆。
-    if lowered.contains("queued") || outcome.contains("排队") {
-        return (palette.secondary, "…");
+/// 状态由 [`crate::types::ToolConfirmation::resolved_outcome_state`] 给出。
+/// 这里不再对本地化文案做大小写折叠或子串匹配：未知文案落到 `Other`，
+/// 按保守的失败态处理，绝不会因为碰巧含有 "allowed" 就穿绿勾。
+fn outcome_style(
+    state: crate::types::ConfirmationOutcomeState,
+    palette: &ConfirmPalette,
+) -> (Color, &'static str) {
+    use crate::types::ConfirmationOutcomeState as S;
+
+    match state {
+        S::Pending => (palette.secondary, "·"),
+        S::Queued | S::Persisting => (palette.secondary, "…"),
+        S::Rejected | S::Cancelled | S::Superseded | S::PersistFailed | S::Other => {
+            (palette.error, "")
+        }
+        S::AllowedOnce | S::AllowedSession | S::AllowedAlways | S::Persisted | S::Answered => {
+            (palette.success, "")
+        }
     }
-    let refused = lowered.eq_ignore_ascii_case("cancelled")
-        || lowered.contains("cancel")
-        || lowered.contains("reject")
-        || lowered.contains("denied")
-        || lowered.contains("superseded")
-        || outcome.contains("作废")
-        || outcome.contains("取代");
-    if refused {
-        (palette.error, "")
-    } else {
-        (palette.success, "")
+}
+
+/// 只有「用户刚选过且没有附带新信息」的授权回执才不占历史行。
+///
+/// 这里只比较精确文案（本地化 key），不再做 `starts_with("allowed")`
+/// 这类猜测；带反馈、保存失败、排队都必须继续显示。
+fn is_silent_receipt(outcome: &str, state: crate::types::ConfirmationOutcomeState) -> bool {
+    use crate::types::ConfirmationOutcomeState as S;
+
+    if !state.is_silent_receipt() {
+        return false;
+    }
+    match state {
+        S::AllowedOnce => outcome == i18n::t1("ui.confirm.outcome.once"),
+        S::AllowedSession => outcome == i18n::t1("ui.confirm.outcome.session"),
+        S::AllowedAlways => outcome == i18n::t1("ui.confirm.outcome.always"),
+        S::Persisted => outcome == i18n::t1("ui.confirm.outcome.persisted"),
+        _ => false,
     }
 }
 
@@ -329,23 +324,14 @@ pub fn build_confirmation_card_block(
     // （`… · user feedback`）、保存失败（`persist_failed`）、提交中
     // （`persisting`）都必须继续显示 —— 它们携带的是用户还不知道的信息。
     //
-    // 旧会话（`.star/sessions/*.json`）里存的是英文硬编码文案，恢复时原样
-    // 读回，所以两种写法都要认；只认词典 key 的话，老会话的回执会重新冒出来。
+    // 裁决状态是唯一真相源；旧数据不做兼容推定。
+    //
     if let Some(outcome) = &confirmation.outcome {
-        if [
-            "Allowed (once)",
-            "Allowed (session)",
-            "Allowed (always)",
-            i18n::t1("ui.confirm.outcome.once").as_str(),
-            i18n::t1("ui.confirm.outcome.session").as_str(),
-            i18n::t1("ui.confirm.outcome.always").as_str(),
-            i18n::t1("ui.confirm.outcome.persisted").as_str(),
-        ]
-        .contains(&outcome.as_str())
-        {
+        let state = confirmation.resolved_outcome_state();
+        if is_silent_receipt(outcome, state) {
             return Vec::new();
         }
-        let (color, icon) = outcome_style(outcome, &palette);
+        let (color, icon) = outcome_style(state, &palette);
         let detail = match &confirmation.details {
             ConfirmationDetails::EditFile { file_path, .. } => format_display_path(file_path),
             ConfirmationDetails::CreateFile { file_path, .. } => format_display_path(file_path),
@@ -385,21 +371,13 @@ pub fn build_confirmation_card_block(
         };
         // 审批结果与执行结果分开表达：放行用中性色及明确文字，避免绿色勾号
         // 被读成命令执行成功；拒绝和排队仍保留各自标记。
-        let allowed = icon == "";
-        let (color, icon) = if allowed {
+        let approval_receipt = state.is_approval_receipt();
+        let (color, icon) = if state.is_allowed_approval() {
             (palette.secondary, "›")
         } else {
             (color, icon)
         };
-        let label = if let Some(suffix) = outcome.strip_prefix("Allowed (once)") {
-            format!("{}{suffix}", i18n::t1("ui.confirm.outcome.once"))
-        } else if let Some(suffix) = outcome.strip_prefix("Allowed (session)") {
-            format!("{}{suffix}", i18n::t1("ui.confirm.outcome.session"))
-        } else if let Some(suffix) = outcome.strip_prefix("Allowed (always)") {
-            format!("{}{suffix}", i18n::t1("ui.confirm.outcome.always"))
-        } else {
-            outcome.clone()
-        };
+        let label = outcome.clone();
         // 这些工具的标题已经由调用行表达；裁决后只保留授权范围，不再复述待审批标题。
         let generic_permission_title = match &confirmation.details {
             ConfirmationDetails::Generic { title, .. } => title
@@ -407,7 +385,7 @@ pub fn build_confirmation_card_block(
                 .is_some_and(|name| name.trim() == confirmation.tool_name),
             _ => false,
         };
-        let summary = if allowed
+        let summary = if approval_receipt
             && (generic_permission_title
                 || (matches!(
                     confirmation.tool_name.as_str(),
@@ -829,7 +807,9 @@ pub fn build_ask_user_question_card(
     // 这个渲染器没有内容摘要可配，所以整行就只剩一个图标 —— 那正好，
     // 它本来就是「一行摘要」的形状。
     if let Some(outcome) = &confirmation.outcome {
-        let (color, icon) = outcome_style(outcome, &palette);
+        let _ = outcome;
+        let state = confirmation.resolved_outcome_state();
+        let (color, icon) = outcome_style(state, &palette);
         return vec![Line::from(vec![Span::styled(
             format!("{} ", icon),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -1130,6 +1110,7 @@ pub async fn build_confirmation_from_tool_call(
                 },
                 is_dangerous: false,
                 outcome: None,
+                outcome_state: Default::default(),
                 reason: None,
                 presentation: Default::default(),
             }
@@ -1155,6 +1136,7 @@ pub async fn build_confirmation_from_tool_call(
                 },
                 is_dangerous: false,
                 outcome: None,
+                outcome_state: Default::default(),
                 reason: None,
                 presentation: Default::default(),
             }
@@ -1180,6 +1162,7 @@ pub async fn build_confirmation_from_tool_call(
                 },
                 is_dangerous: false,
                 outcome: None,
+                outcome_state: Default::default(),
                 reason: None,
                 presentation: Default::default(),
             }
@@ -1245,6 +1228,7 @@ pub async fn build_confirmation_from_tool_call(
                 },
                 is_dangerous: false,
                 outcome: None,
+                outcome_state: Default::default(),
                 reason: None,
                 presentation: Default::default(),
             }
@@ -1301,6 +1285,7 @@ pub async fn build_confirmation_from_tool_call(
                 },
                 is_dangerous,
                 outcome: None,
+                outcome_state: Default::default(),
                 reason: None,
                 presentation: Default::default(),
             }
@@ -1328,6 +1313,7 @@ pub async fn build_confirmation_from_tool_call(
                 },
                 is_dangerous: false,
                 outcome: None,
+                outcome_state: Default::default(),
                 reason: None,
                 presentation: Default::default(),
             }
@@ -1371,6 +1357,7 @@ pub async fn build_confirmation_from_tool_call(
                 },
                 is_dangerous: false,
                 outcome: None,
+                outcome_state: Default::default(),
                 reason: None,
                 presentation: Default::default(),
             }
@@ -1393,6 +1380,7 @@ pub async fn build_confirmation_from_tool_call(
             },
             is_dangerous: false,
             outcome: None,
+            outcome_state: Default::default(),
             reason: None,
             presentation: Default::default(),
         },
@@ -1411,16 +1399,17 @@ mod tests {
             details,
             is_dangerous: false,
             outcome: None,
+            outcome_state: Default::default(),
             reason: None,
             presentation: Default::default(),
         }
     }
 
     /// 放行不占行：授权范围是用户刚选的，不必再复述一遍。
-    ///
-    /// 新旧两种文案写法都要认 —— 旧会话恢复时读回的是英文硬编码。
     #[test]
-    fn approval_receipts_are_hidden_in_both_the_old_and_new_wording() {
+    fn approval_receipts_are_hidden() {
+        use crate::types::ConfirmationOutcomeState as S;
+
         let mut confirmation = conf(
             ConfirmationType::Generic,
             ConfirmationDetails::Generic {
@@ -1435,16 +1424,14 @@ mod tests {
         };
         // 裁决前照常是一张完整的卡。
         assert!(!render(&confirmation).is_empty());
-        for outcome in [
-            "Allowed (once)",
-            "Allowed (session)",
-            "Allowed (always)",
-            i18n::t1("ui.confirm.outcome.once").as_str(),
-            i18n::t1("ui.confirm.outcome.session").as_str(),
-            i18n::t1("ui.confirm.outcome.always").as_str(),
-            i18n::t1("ui.confirm.outcome.persisted").as_str(),
+        for (outcome, state) in [
+            (i18n::t1("ui.confirm.outcome.once"), S::AllowedOnce),
+            (i18n::t1("ui.confirm.outcome.session"), S::AllowedSession),
+            (i18n::t1("ui.confirm.outcome.always"), S::AllowedAlways),
+            (i18n::t1("ui.confirm.outcome.persisted"), S::Persisted),
         ] {
-            confirmation.outcome = Some(outcome.to_string());
+            confirmation.outcome = Some(outcome.clone());
+            confirmation.outcome_state = state;
             assert!(render(&confirmation).is_empty(), "{outcome}");
         }
     }
@@ -1453,6 +1440,8 @@ mod tests {
     /// 保存失败、提交中，以及任何带反馈的结果。
     #[test]
     fn meaningful_outcomes_survive_the_hidden_receipt() {
+        use crate::types::ConfirmationOutcomeState as S;
+
         let mut confirmation = conf(
             ConfirmationType::Generic,
             ConfirmationDetails::Generic {
@@ -1464,21 +1453,31 @@ mod tests {
         let render = |confirmation: &ToolConfirmation| {
             build_confirmation_card_block(confirmation, 80, 1, false, false, false, "", &theme)
         };
-        for outcome in [
-            i18n::t1("ui.confirm.outcome.persisting"),
-            i18n::t1("ui.confirm.outcome.persist_failed").replace("{error}", "disk is read-only"),
-            "Rejected".to_string(),
-            "Rejected: user feedback".to_string(),
-            "Cancelled".to_string(),
-            "Allowed (once) · user feedback".to_string(),
-            format!("{} · user feedback", i18n::t1("ui.confirm.outcome.session")),
+        for (outcome, state) in [
+            (i18n::t1("ui.confirm.outcome.persisting"), S::Persisting),
+            (
+                i18n::t1("ui.confirm.outcome.persist_failed")
+                    .replace("{error}", "disk is read-only"),
+                S::PersistFailed,
+            ),
+            ("Rejected".to_string(), S::Rejected),
+            ("Rejected: user feedback".to_string(), S::Rejected),
+            ("Cancelled".to_string(), S::Cancelled),
+            (
+                format!("{} · user feedback", i18n::t1("ui.confirm.outcome.once")),
+                S::AllowedOnce,
+            ),
+            (
+                format!("{} · user feedback", i18n::t1("ui.confirm.outcome.session")),
+                S::AllowedSession,
+            ),
         ] {
             confirmation.outcome = Some(outcome.clone());
+            confirmation.outcome_state = state;
             let lines = render(&confirmation);
             assert_eq!(lines.len(), 1, "{outcome}");
             let text = crate::ui::utils::text::line_plain_text(&lines[0]);
-            let expected = outcome.replace("Allowed (once)", &i18n::t1("ui.confirm.outcome.once"));
-            assert!(text.contains(&expected), "{text}");
+            assert!(text.contains(&outcome), "{text}");
         }
     }
 
@@ -1486,6 +1485,8 @@ mod tests {
     /// 的原因必须保留，且不带绿色勾号（勾号会被读成"执行成功"）。
     #[test]
     fn skill_permission_receipt_does_not_repeat_pending_title() {
+        use crate::types::ConfirmationOutcomeState as S;
+
         let _state = crate::ui::state::ChatState::test_fixture();
         let mut confirmation = conf(
             ConfirmationType::Generic,
@@ -1507,21 +1508,24 @@ mod tests {
                 &test_theme(),
             )
         };
-        for outcome in [
-            i18n::t1("ui.confirm.outcome.persisted"),
-            i18n::t1("ui.confirm.outcome.session"),
+        for (outcome, state) in [
+            (i18n::t1("ui.confirm.outcome.persisted"), S::Persisted),
+            (i18n::t1("ui.confirm.outcome.session"), S::AllowedSession),
         ] {
             confirmation.outcome = Some(outcome.clone());
+            confirmation.outcome_state = state;
             assert!(render(&confirmation).is_empty(), "{outcome}");
         }
         confirmation.outcome =
             Some(i18n::t1("ui.confirm.outcome.persist_failed").replace("{error}", "read-only"));
+        confirmation.outcome_state = S::PersistFailed;
         let text = crate::ui::utils::text::line_plain_text(&render(&confirmation)[0]);
         assert!(text.contains("read-only"), "{text}");
         assert!(!text.contains("Permission required"), "{text}");
 
         // 拒绝：保留原因与用户反馈。拒绝时标题不去重 —— 它说明拒的是哪一张卡。
         confirmation.outcome = Some("Rejected: user feedback".into());
+        confirmation.outcome_state = S::Rejected;
         let text = crate::ui::utils::text::line_plain_text(&render(&confirmation)[0]);
         assert!(text.contains("user feedback"), "{text}");
         assert!(text.contains("Permission required: Skill"), "{text}");
@@ -1530,6 +1534,8 @@ mod tests {
     /// MCP 授权回执同样不占行，更不会把待审批标题拼在结果后面。
     #[test]
     fn mcp_permission_receipt_does_not_repeat_pending_title() {
+        use crate::types::ConfirmationOutcomeState as S;
+
         let mut confirmation = conf(
             ConfirmationType::Generic,
             ConfirmationDetails::Generic {
@@ -1539,11 +1545,12 @@ mod tests {
         );
         confirmation.tool_name = "mcp__magpie__anysearch__search".into();
 
-        for outcome in [
-            i18n::t1("ui.confirm.outcome.persisted"),
-            i18n::t1("ui.confirm.outcome.session"),
+        for (outcome, state) in [
+            (i18n::t1("ui.confirm.outcome.persisted"), S::Persisted),
+            (i18n::t1("ui.confirm.outcome.session"), S::AllowedSession),
         ] {
             confirmation.outcome = Some(outcome.clone());
+            confirmation.outcome_state = state;
             let lines = build_confirmation_card_block(
                 &confirmation,
                 100,
@@ -1560,6 +1567,7 @@ mod tests {
         // 保存失败仍要说出来：用户以为自己选了"永久允许"，实际没存上。
         confirmation.outcome =
             Some(i18n::t1("ui.confirm.outcome.persist_failed").replace("{error}", "disk full"));
+        confirmation.outcome_state = S::PersistFailed;
         let lines = build_confirmation_card_block(
             &confirmation,
             100,

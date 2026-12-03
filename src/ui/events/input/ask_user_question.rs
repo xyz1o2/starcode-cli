@@ -303,6 +303,7 @@ async fn submit_current_question(
                     } else {
                         format!("Answered {} questions: {}", answers.len(), summary)
                     });
+                    conf.outcome_state = crate::types::ConfirmationOutcomeState::Answered;
                 }
             }
             state.rendered_cache.remove(&idx);
