@@ -922,17 +922,20 @@ mod output_tests {
                 directory.path().join("output.txt"),
             );
             tasks.attach_cancel(subagent_id, cancel.clone());
-            let result = tool
-                .create_invocation(serde_json::json!({"task_id": subagent_id}))
-                .unwrap()
-                .execute(None, None)
-                .await
-                .unwrap();
-            assert_eq!(result.data.unwrap()["stop_requested"], true);
-            assert!(result.output.contains("Stop requested"));
-            assert!(result.output.contains("terminal notification"));
-            assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
-            assert!(!tasks.request_stop(subagent_id).unwrap());
+        }
+        let result = tool
+            .create_invocation(serde_json::json!({"task_id": subagent_id}))
+            .unwrap()
+            .execute(None, None)
+            .await
+            .unwrap();
+        assert_eq!(result.data.unwrap()["stop_requested"], true);
+        assert!(result.output.contains("Stop requested"));
+        assert!(result.output.contains("terminal notification"));
+        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+        {
+            let tasks = subagent_tasks.lock().await;
+            assert!(tasks.get(subagent_id).unwrap().status.is_none());
         }
     }
 }

@@ -5,6 +5,7 @@ use ratatui::{
 
 use crate::core::i18n;
 use crate::ui::themes::Theme;
+use crate::ui::utils::format::tool_display_name;
 
 /// 确认卡的调色板 —— **从当前主题取色**，不再写死一套 RGB。
 ///
@@ -261,6 +262,28 @@ async fn build_edit_preview_diff(path: &str, old_str: &str, new_str: &str) -> St
     crate::core::tools::edit::build_edit_diff(path, &normalized, &replacement.new_content)
 }
 
+fn is_approval_outcome(outcome: &str) -> bool {
+    let lowered = outcome.to_lowercase();
+    if lowered.contains("queued")
+        || outcome.contains("排队")
+        || lowered.eq_ignore_ascii_case("cancelled")
+        || lowered.contains("cancel")
+        || lowered.contains("reject")
+        || lowered.contains("denied")
+        || lowered.contains("superseded")
+        || outcome.contains("作废")
+        || outcome.contains("取代")
+        || lowered.contains("persist_failed")
+        || outcome.contains("保存失败")
+    {
+        return false;
+    }
+    lowered.starts_with("allowed")
+        || lowered.contains("permitted")
+        || outcome.contains("允许")
+        || outcome.contains("已批准")
+}
+
 /// 已裁决的确认卡该配什么颜色和图标。
 ///
 /// 默认是绿色 （= 放行）。**任何没走到"用户同意"这一步的结局都不能穿绿勾** ——
@@ -412,7 +435,8 @@ pub fn build_confirmation_card_block(
         ConfirmationType::ShellCommand => i18n::t1("ui.confirm.title.bash"),
         ConfirmationType::CreateFile => i18n::t1("ui.confirm.title.create_file"),
         ConfirmationType::AskUserQuestion => "Question".to_string(), // rendered by build_ask_user_question_card
-        _ => i18n::t1("ui.confirm.title.tool_use").replace("{tool}", &confirmation.tool_name),
+        _ => i18n::t1("ui.confirm.title.tool_use")
+            .replace("{tool}", &tool_display_name(&confirmation.tool_name)),
     };
     lines.push(Line::from(Span::styled(
         title,
