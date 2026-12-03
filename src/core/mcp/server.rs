@@ -1,4 +1,5 @@
 use crate::core::mcp::client::McpClient;
+use crate::core::mcp::request::{CancelOutcome, RequestHandle, RequestId, RequestStatus};
 use crate::core::mcp::transport::{Transport, SseTransport, StdioTransport, StreamableHttpTransport};
 use crate::core::mcp::types::{
     MCPPrompt, MCPPromptArgument, MCPResource, MCPResourceContent, MCPServerConfig,
@@ -501,6 +502,45 @@ impl MCPServer {
                 }
             }
         }
+    }
+
+    /// 发起带 request id 的调用；返回的句柄可交给上层在等待与取消之间选择。
+    pub async fn begin_tool_call(
+        &mut self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<RequestHandle, McpError> {
+        self.ensure_connected().await?;
+        let cli_arc = self
+            .client
+            .as_ref()
+            .ok_or("MCP client not connected")?
+            .clone();
+        let mut cli = cli_arc.lock().await;
+        cli.begin_tool_call(tool_name, arguments).await
+    }
+
+    pub async fn cancel_request(&self, id: RequestId) -> CancelOutcome {
+        let Some(cli_arc) = self.client.clone() else {
+            return CancelOutcome::Unavailable {
+                id,
+                reason: "MCP 客户端未连接；远端状态未知".to_string(),
+            };
+        };
+        let cli = cli_arc.lock().await;
+        cli.cancel_request(id).await
+    }
+
+    pub fn request_status(&self, id: RequestId) -> Option<RequestStatus> {
+        let cli_arc = self.client.clone()?;
+        let cli = cli_arc.try_lock().ok()?;
+        cli.request_status(id)
+    }
+
+    /// 连接故障或取消不可达时，只声明远端状态未知，不宣称成功停止。
+    pub fn mark_remote_unknown(&mut self, reason: &str) {
+        self.status = MCPServerStatus::Error;
+        self.last_error = Some(reason.to_string());
     }
 
     pub async fn get_prompt(

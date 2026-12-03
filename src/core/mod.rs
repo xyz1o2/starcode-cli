@@ -1,6 +1,7 @@
 pub mod context;
 pub mod routing;
 
+pub mod run_identity;
 pub mod acp;
 pub mod agents;
 pub mod analytics;

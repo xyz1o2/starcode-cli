@@ -61,6 +61,7 @@ async fn bash_notifications_render_real_duration_and_results_in_standalone_and_g
         let notification = TaskNotification {
             task_id: id.into(),
             tool_use_id: None,
+            run_id: None,
             status,
             summary: "cargo test".into(),
             result: format!(

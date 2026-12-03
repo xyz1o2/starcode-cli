@@ -17,6 +17,9 @@ pub struct TaskNotification {
     pub task_id: String,
     /// 对应的 tool_use id
     pub tool_use_id: Option<String>,
+    /// 统一运行身份（阶段一：跨 Bash/SubAgent/MCP/Skill 的身份关联）。
+    #[serde(default)]
+    pub run_id: Option<crate::core::run_identity::RunId>,
     /// 完成状态
     pub status: NotificationStatus,
     /// 简短摘要（3-5 词，用于 spinner/日志）
@@ -251,6 +254,7 @@ mod tests {
         TaskNotification {
             task_id: id.to_string(),
             tool_use_id: None,
+            run_id: None,
             status: NotificationStatus::Completed,
             summary: "done".to_string(),
             result: "result".to_string(),

@@ -4,6 +4,7 @@ pub mod context_server;
 pub mod manager;
 pub mod oauth_provider;
 pub mod oauth_utils;
+pub mod request;
 pub mod server;
 pub mod transport;
 pub mod types;

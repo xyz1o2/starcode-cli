@@ -311,9 +311,16 @@ impl Agent {
                         note.clone(),
                     ));
 
-                    // 发送 AgentTaskUpdate 让 UI 更新对应的 AgentTask 条目
+                    // 发送 AgentTaskUpdate 让 UI 更新对应的 AgentTask 条目。
+                    // notification.ui_payload() 不归本文件修改，这里补齐统一身份：
+                    // tool_use_id/run_id 会从 payload 经 StreamingChunk 透传到 UI，
+                    // 由 stream 层回绑到原 BashTask/Agent/Mcp 工具调用记录。
+                    let payload = notification
+                        .ui_payload()
+                        .with_originating_tool_call_id(notification.tool_use_id.clone())
+                        .with_run_id(notification.run_id.clone());
                     self.emit_direct_chunk(crate::types::StreamingChunk::agent_task_update(
-                        notification.ui_payload(),
+                        payload,
                     ));
 
                     crate::utils::logging::append_debug_log_line(&format!(
@@ -480,6 +487,13 @@ impl Agent {
                                     "Background subagent(s) did not report back in time; finishing without their results.".to_string(),
                                 ));
                             }
+                        }
+                    }
+                    // 子任务收尾与投递共用路由锁：有信则续跑，无信则原子关闭寻址。
+                    // lead 保持常驻，由同一个到信信号唤醒下一个用户回合。
+                    if let (Some(hub), Some(identity)) = (&self.agent_hub, &self.hub_identity) {
+                        if !hub.lock().await.close_if_idle(identity) {
+                            continue;
                         }
                     }
                     crate::utils::logging::append_debug_log_line(&format!(

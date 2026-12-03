@@ -18,6 +18,8 @@ pub struct RuntimeServices {
     /// Agent 间消息路由 hub（进程级单例，见 `agent::messaging::hub`）。
     agent_hub: Option<crate::agent::messaging::SharedAgentRouter>,
     subagent_tasks: crate::agent::subagent::tasks::SharedSubagentTasks,
+    /// 统一运行注册表；跨 invocation 存活，供 Bash/SubAgent/MCP/Skill 共用身份与控制语义。
+    run_registry: crate::core::run_identity::RunRegistry,
 }
 
 impl RuntimeServices {
@@ -36,6 +38,7 @@ impl RuntimeServices {
             model_switch_cell: None,
             agent_hub: None,
             subagent_tasks: Arc::new(Mutex::new(Default::default())),
+            run_registry: crate::core::run_identity::RunRegistry::new(),
         }
     }
 
@@ -104,6 +107,20 @@ impl RuntimeServices {
 
     pub(crate) fn agent_hub(&self) -> Option<crate::agent::messaging::SharedAgentRouter> {
         self.agent_hub.clone()
+    }
+
+    /// 统一运行注册表；所有后台/长运行工作共用身份与控制语义。
+    pub fn run_registry(&self) -> crate::core::run_identity::RunRegistry {
+        self.run_registry.clone()
+    }
+
+    /// 用指定注册表替换（子代理共享父注册表以便父子关联）。
+    pub fn with_run_registry(
+        mut self,
+        registry: crate::core::run_identity::RunRegistry,
+    ) -> Self {
+        self.run_registry = registry;
+        self
     }
 }
 

@@ -352,12 +352,11 @@ impl ToolInvocation for AgentToolInvocation {
                             })
                         }
                         Err(err) => {
-                            // 递归超限属于「被拒绝」语义（对标
-                            // renderToolUseRejectedMessage），其余算执行失败
-                            let status = if err.kind == SubAgentErrorKind::RecursionLimitExceeded {
-                                AgentTaskStatus::Rejected
-                            } else {
-                                AgentTaskStatus::Failed
+                            // 停止、拒绝与失败沿用 runner 的统一终态，不把中断伪装成完成。
+                            let status = match err.kind {
+                                SubAgentErrorKind::Stopped => AgentTaskStatus::Killed,
+                                SubAgentErrorKind::RecursionLimitExceeded => AgentTaskStatus::Rejected,
+                                _ => AgentTaskStatus::Failed,
                             };
                             emit_to_ui(StreamingChunk::agent_task_update(
                                 AgentTaskUpdatePayload::new(&agent_id, &type_label)
@@ -371,6 +370,7 @@ impl ToolInvocation for AgentToolInvocation {
                                 SubAgentErrorKind::RecursionLimitExceeded => {
                                     "RecursionLimitExceeded".to_string()
                                 }
+                                SubAgentErrorKind::Stopped => "SubAgentStopped".to_string(),
                                 SubAgentErrorKind::InitializationFailed
                                 | SubAgentErrorKind::ExecutionFailed => {
                                     "SubAgentExecutionError".to_string()
@@ -385,7 +385,7 @@ impl ToolInvocation for AgentToolInvocation {
                                     message: err.message,
                                 }),
                                 data: Some(serde_json::json!({
-                                    "status": "failed",
+                                    "status": if err.kind == SubAgentErrorKind::Stopped { "killed" } else { "failed" },
                                     "agent_id": agent_id,
                                     "agent_type": type_label,
                                 })),

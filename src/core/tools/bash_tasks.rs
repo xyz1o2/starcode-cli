@@ -29,7 +29,8 @@ use tokio::sync::Mutex as AsyncMutex;
 const STATE_RUNNING: u8 = 0;
 const STATE_COMPLETED: u8 = 1;
 const STATE_FAILED: u8 = 2;
-const STATE_STOPPED: u8 = 3;
+const STATE_STOPPING: u8 = 3;
+const STATE_STOPPED: u8 = 4;
 
 /// 内存输出尾部的上限（按字符数）；完整输出始终落盘。
 const TAIL_CAP_CHARS: usize = 30 * 1024;
@@ -45,6 +46,8 @@ pub struct BashTaskHandle {
     pub description: Option<String>,
     /// 发起后台任务的工具调用身份；必须在注册任务与启动 watcher 前绑定。
     pub originating_tool_call_id: Option<String>,
+    /// 统一运行身份；通知与注册表共用，绑定调用来源。
+    pub run_id: Option<crate::core::run_identity::RunId>,
     /// 完整输出（stdout+stderr 追加）的落盘文件。
     pub output_path: PathBuf,
     pub cwd: PathBuf,
@@ -69,7 +72,7 @@ impl BashTaskHandle {
     }
 
     pub fn is_running(&self) -> bool {
-        self.state() == STATE_RUNNING
+        matches!(self.state(), STATE_RUNNING | STATE_STOPPING)
     }
 
     /// 退出码；还在跑时为 None。
@@ -100,6 +103,7 @@ impl BashTaskHandle {
             STATE_COMPLETED => "completed",
             STATE_FAILED => "failed",
             STATE_STOPPED => "stopped",
+            STATE_STOPPING => "stopping",
             _ => "running",
         }
     }
@@ -110,7 +114,19 @@ impl BashTaskHandle {
 static BASH_TASKS: Lazy<StdMutex<HashMap<String, Arc<BashTaskHandle>>>> =
     Lazy::new(|| StdMutex::new(HashMap::new()));
 
+/// Bash 任务的统一运行注册表；与 BASH_TASKS 同进程存活，供身份与控制语义共用。
+static BASH_RUNS: Lazy<crate::core::run_identity::RunRegistry> =
+    Lazy::new(crate::core::run_identity::RunRegistry::new);
+
+/// 进程级统一运行注册表（供 RuntimeServices 之外的控制入口读取）。
+pub fn bash_run_registry() -> &'static crate::core::run_identity::RunRegistry {
+    &BASH_RUNS
+}
+
 fn register_task(handle: Arc<BashTaskHandle>) {
+    if let Some(run_id) = &handle.run_id {
+        BASH_RUNS.register(run_id.clone(), crate::core::run_identity::RunKind::Bash);
+    }
     BASH_TASKS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -125,6 +141,57 @@ pub fn lookup_bash_task(task_id: &str) -> Option<Arc<BashTaskHandle>> {
         .unwrap_or_else(|e| e.into_inner())
         .get(task_id)
         .cloned()
+}
+
+/// 仅测试使用：注册一条无子进程的运行句柄，避免停止语义测试依赖真实 shell。
+#[cfg(test)]
+pub(crate) fn register_test_bash_task(
+    task_id: &str,
+    owner: &crate::core::run_identity::RunId,
+    state: u8,
+) -> Arc<BashTaskHandle> {
+    let handle = Arc::new(BashTaskHandle {
+        id: task_id.to_owned(),
+        command: "test".to_owned(),
+        description: None,
+        originating_tool_call_id: None,
+        run_id: Some(owner.clone()),
+        output_path: PathBuf::new(),
+        cwd: PathBuf::new(),
+        child: Arc::new(AsyncMutex::new(None)),
+        state: Arc::new(AtomicU8::new(state)),
+        exit_code: Arc::new(AtomicI32::new(0)),
+        stop_requested: Arc::new(AtomicBool::new(false)),
+        tail: Arc::new(StdMutex::new(String::new())),
+        started_at: Instant::now(),
+    });
+    BASH_RUNS.register(
+        owner.clone(),
+        crate::core::run_identity::RunKind::Bash,
+    );
+    BASH_TASKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(task_id.to_owned(), handle.clone());
+    handle
+}
+
+/// 仅测试使用：注册一条 RUNNING 句柄。
+#[cfg(test)]
+pub(crate) fn register_running_test_bash_task(
+    task_id: &str,
+    owner: &crate::core::run_identity::RunId,
+) -> Arc<BashTaskHandle> {
+    register_test_bash_task(task_id, owner, STATE_RUNNING)
+}
+
+/// 仅测试使用：移除句柄；注册表记录保留以供后续断言。
+#[cfg(test)]
+pub(crate) fn unregister_test_bash_task(task_id: &str) {
+    BASH_TASKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(task_id);
 }
 
 /// 判断一段 task_id 是不是本模块签发的后台 bash 任务 id。
@@ -207,11 +274,15 @@ pub fn attach_running_with_origin(
         .join("bash_outputs")
         .join(format!("{}.txt", task_id));
 
+    // 所有后台任务（包括没有工具调用来源的前台转后台）都绑定当前配置的真实 owner；
+    // 不能再用 local/local 让不同 session/agent 互相通过 owner 校验。
+    let run_id = Some(config.run_identity(task_id.clone(), originating_tool_call_id.clone()));
     let handle = Arc::new(BashTaskHandle {
         id: task_id.clone(),
         command: command.clone(),
         description,
         originating_tool_call_id,
+        run_id,
         output_path,
         cwd,
         child: child_slot,
@@ -359,8 +430,14 @@ fn spawn_watcher(
         if let Some(code) = exit_code {
             handle.exit_code.store(code, Ordering::SeqCst);
         }
+        if let Some(run_id) = &handle.run_id {
+            BASH_RUNS.confirm_stopped(&run_id.run_id, exit_code);
+        }
         let killed = handle.stop_requested.load(Ordering::SeqCst)
-            || handle.state.load(Ordering::SeqCst) == STATE_STOPPED;
+            || matches!(
+                handle.state.load(Ordering::SeqCst),
+                STATE_STOPPING | STATE_STOPPED
+            );
         if killed {
             handle.state.store(STATE_STOPPED, Ordering::SeqCst);
         } else {
@@ -407,6 +484,7 @@ fn completion_notification(
     TaskNotification {
         task_id: handle.id.clone(),
         tool_use_id: handle.originating_tool_call_id.clone(),
+        run_id: handle.run_id.clone(),
         status,
         summary: handle
             .command
@@ -624,6 +702,93 @@ fn kill_group(pid: u32, sig: &str) {
         .status();
 }
 
+/// 请求停止 Bash 任务：只接受同 owner 且仍在 RUNNING/STOPPING 的任务。
+///
+/// 返回 `Ok(true)` 表示本次请求被接受；`Ok(false)` 表示已经终态；`Err` 表示任务
+/// 不存在或不属于调用方 owner。重复请求不会重复发 TERM，也不会覆盖已有控制状态。
+/// 这是「请求停止」，真正的终态由 watcher 后续通知发布。
+pub async fn request_stop_bash_task(
+    task_id: &str,
+    owner: &crate::core::run_identity::RunId,
+) -> Result<bool, String> {
+    let Some(handle) = lookup_bash_task(task_id) else {
+        return Err(format!("No background task with id {task_id}."));
+    };
+
+    let confirmed_stopped = BASH_RUNS
+        .with_record(task_id, owner, |record| {
+            record.control.is_confirmed_stopped()
+        })
+        .ok_or_else(|| format!("Task {task_id} is not owned by the current run."))?;
+    if confirmed_stopped || !handle.is_running() {
+        return Ok(false);
+    }
+
+    // swap 是幂等边界：另一个控制入口已经发起停止时，只报告已接受，不重复发信号。
+    if handle.stop_requested.swap(true, Ordering::SeqCst) {
+        return Ok(true);
+    }
+    handle.state.store(STATE_STOPPING, Ordering::SeqCst);
+    BASH_RUNS.request_stop(task_id);
+    BASH_RUNS.signal(task_id, crate::core::run_identity::StopSignal::Term);
+
+    {
+        let mut slot = handle.child.lock().await;
+        if let Some(child) = slot.as_mut() {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                kill_group(pid, "-TERM");
+            }
+            #[cfg(not(unix))]
+            let _ = child.kill();
+        }
+    }
+
+    // 宽限期后未退 —— 升级 SIGKILL（watcher 仍会收尸并结案）。
+    let escalation = handle.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(KILL_GRACE_MS)).await;
+        let mut slot = escalation.child.lock().await;
+        if let Some(child) = slot.as_mut() {
+            let running = matches!(child.try_wait(), Err(_) | Ok(None));
+            if running {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    kill_group(pid, "-KILL");
+                }
+                #[cfg(not(unix))]
+                let _ = child.kill();
+            }
+        }
+    });
+
+    Ok(true)
+}
+
+/// 前台命令取消/无输出终止时复用后台的进程组清理语义。
+///
+/// 与旧 `Child::kill()` 不同，这里对独立的进程组发 TERM，短暂等待后升级
+/// KILL，避免子进程持有 stdout 管道或变成孤儿；watcher 外没有后台收尸者，
+/// 所以这里必须自己 `wait()`。
+pub async fn terminate_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            kill_group(pid, "-TERM");
+            if tokio::time::timeout(Duration::from_millis(200), child.wait())
+                .await
+                .is_err()
+            {
+                kill_group(pid, "-KILL");
+                let _ = child.wait().await;
+            }
+            return;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 impl ToolInvocation for KillShellInvocation {
     fn get_description(&self) -> String {
         format!("KillShell: {}", self.params.task_id)
@@ -660,61 +825,31 @@ impl ToolInvocation for KillShellInvocation {
                 });
             };
 
-            if !handle.is_running() {
-                let msg = format!(
-                    "Task {} already finished ({}).",
+            let owner = handle
+                .run_id
+                .clone()
+                .ok_or_else(|| format!("Task {} has no run identity.", params.task_id))?;
+            let requested = request_stop_bash_task(&params.task_id, &owner).await?;
+            let msg = if requested {
+                format!(
+                    "Stop requested for background task {}. Wait for its terminal notification before claiming it stopped.",
+                    handle.id
+                )
+            } else {
+                format!(
+                    "Task {} already finished ({}); no stop request was sent.",
                     handle.id,
                     handle.status_label()
-                );
-                return Ok(ToolResult {
-                    llm_content: Some(msg.clone()),
-                    return_display: Some(msg.clone()),
-                    output: msg,
-                    error: None,
-                    data: None,
-                });
-            }
-
-            handle.stop_requested.store(true, Ordering::SeqCst);
-            handle.state.store(STATE_STOPPED, Ordering::SeqCst);
-
-            {
-                let mut slot = handle.child.lock().await;
-                if let Some(child) = slot.as_mut() {
-                    #[cfg(unix)]
-                    if let Some(pid) = child.id() {
-                        kill_group(pid, "-TERM");
-                    }
-                    #[cfg(not(unix))]
-                    let _ = child.kill();
-                }
-            }
-
-            // 宽限期后未退 —— 升级 SIGKILL（watcher 仍会收尸并结案）。
-            let escalation = handle.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(KILL_GRACE_MS)).await;
-                let mut slot = escalation.child.lock().await;
-                if let Some(child) = slot.as_mut() {
-                    let running = matches!(child.try_wait(), Err(_) | Ok(None));
-                    if running {
-                        #[cfg(unix)]
-                        if let Some(pid) = child.id() {
-                            kill_group(pid, "-KILL");
-                        }
-                        #[cfg(not(unix))]
-                        let _ = child.kill();
-                    }
-                }
-            });
-
-            let msg = format!("Sent stop signal to background task {}.", handle.id);
+                )
+            };
             Ok(ToolResult {
                 llm_content: Some(msg.clone()),
                 return_display: Some(msg.clone()),
                 output: msg,
                 error: None,
-                data: None,
+                data: Some(
+                    serde_json::json!({"task_id": handle.id, "stop_requested": requested}),
+                ),
             })
         })
     }
@@ -765,6 +900,61 @@ impl BaseDeclarativeTool for KillShellTool {
 mod tests {
     use super::*;
 
+    fn test_owner(task_id: &str, session: &str, agent: &str) -> crate::core::run_identity::RunId {
+        crate::core::run_identity::RunId::root(task_id, session, agent, None)
+    }
+
+    #[tokio::test]
+    async fn stop_helper_rejects_foreign_owner() {
+        let task_id = "bash-owner-mismatch";
+        let owner = test_owner(task_id, "session-a", "agent-a");
+        let handle = register_running_test_bash_task(task_id, &owner);
+        let other = test_owner(task_id, "session-b", "agent-a");
+
+        let error = request_stop_bash_task(task_id, &other)
+            .await
+            .expect_err("foreign owner must not control the task");
+        assert!(error.contains("not owned"));
+        assert_eq!(handle.state(), STATE_RUNNING);
+        assert!(!handle.stop_requested.load(Ordering::SeqCst));
+        unregister_test_bash_task(task_id);
+    }
+
+    #[tokio::test]
+    async fn stop_helper_is_idempotent_for_running_task() {
+        let task_id = "bash-stop-idempotent";
+        let owner = test_owner(task_id, "session-a", "agent-a");
+        let handle = register_running_test_bash_task(task_id, &owner);
+
+        assert!(request_stop_bash_task(task_id, &owner).await.unwrap());
+        assert!(request_stop_bash_task(task_id, &owner).await.unwrap());
+        assert_eq!(handle.state(), STATE_STOPPING);
+        assert!(handle.stop_requested.load(Ordering::SeqCst));
+        let control = BASH_RUNS
+            .with_record(task_id, &owner, |record| record.control.clone())
+            .unwrap();
+        assert!(matches!(
+            control,
+            crate::core::run_identity::ControlState::Signalled {
+                signal: crate::core::run_identity::StopSignal::Term,
+                ..
+            }
+        ));
+        unregister_test_bash_task(task_id);
+    }
+
+    #[tokio::test]
+    async fn stop_helper_returns_false_for_terminal_task() {
+        let task_id = "bash-stop-terminal";
+        let owner = test_owner(task_id, "session-a", "agent-a");
+        let handle = register_test_bash_task(task_id, &owner, STATE_COMPLETED);
+
+        assert!(!request_stop_bash_task(task_id, &owner).await.unwrap());
+        assert_eq!(handle.state(), STATE_COMPLETED);
+        assert!(!handle.stop_requested.load(Ordering::SeqCst));
+        unregister_test_bash_task(task_id);
+    }
+
     #[test]
     fn bash_completion_notification_keeps_spawn_time_exit_code_and_output_tail() {
         for (status, state, code, tail, origin) in [
@@ -803,6 +993,7 @@ mod tests {
                 command: "cargo test --lib -- --test-threads=1".into(),
                 description: None,
                 originating_tool_call_id: origin.map(str::to_owned),
+                run_id: None,
                 output_path: PathBuf::new(),
                 cwd: PathBuf::new(),
                 child: Arc::new(AsyncMutex::new(None)),

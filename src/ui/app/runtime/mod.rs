@@ -806,7 +806,12 @@ pub async fn run_ui_loop(
         }
         if let Some(signal) = agent_mail_wakeup
             .as_ref()
-            .filter(|_| !state.should_exit && state.pending_session_restore.is_none())
+            .filter(|_| {
+                !state.should_exit
+                    && state.pending_session_restore.is_none()
+                    && !state.is_processing
+                    && state.pending_user_messages.is_empty()
+            })
         {
             let woke =
                 tokio::time::timeout(std::time::Duration::from_millis(0), signal.wait_mail())

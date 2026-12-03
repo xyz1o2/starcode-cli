@@ -56,6 +56,9 @@ struct ScopedTurnPolicy {
     denials: std::collections::HashSet<String>,
 }
 
+/// 按当前调用的策略身份提供摘要；`None` 只代表主代理。
+pub type AutoTranscriptProvider = std::sync::Arc<dyn Fn(Option<&str>) -> String + Send + Sync>;
+
 pub struct PolicyEngine {
     rules: Vec<PolicyRule>,
     checkers: Vec<SafetyCheckerRule>,
@@ -92,8 +95,8 @@ pub struct PolicyEngine {
     /// 交给模型裁决，模型也判不出来就退回弹确认。
     auto_classifier:
         Option<std::sync::Arc<dyn crate::core::auto_mode::service::AutoModeClassifier>>,
-    /// 对话上下文提供者 —— 分类器需要知道"用户到底想要什么"。
-    auto_transcript: Option<std::sync::Arc<dyn Fn() -> String + Send + Sync>>,
+    /// 对话上下文提供者 —— 只能读取当前调用身份对应的摘要。
+    auto_transcript: Option<AutoTranscriptProvider>,
     /// 分类调用计数（诊断用）。
     auto_counter: crate::core::auto_mode::service::ClassifierCounter,
 }
@@ -128,15 +131,29 @@ impl PolicyEngine {
         }
     }
 
-    /// 装上 auto 档位的 LLM 分类器与对话上下文来源。
-    ///
-    /// 两者都是可选的：没装分类器时 auto 档位退回纯本地护栏（0 LLM 开销）。
-    /// `transcript_provider` 返回**当前**对话摘要 —— 每次分类都重新取，
-    /// 因为对话在整轮里一直在变。
+    /// 兼容无参上下文来源；该来源只供主代理使用，子代理得到空摘要。
     pub fn set_auto_classifier(
         &mut self,
         classifier: std::sync::Arc<dyn crate::core::auto_mode::service::AutoModeClassifier>,
         transcript_provider: Option<std::sync::Arc<dyn Fn() -> String + Send + Sync>>,
+    ) {
+        let provider = transcript_provider.map(|provider| {
+            std::sync::Arc::new(move |identity: Option<&str>| {
+                if identity.is_none() {
+                    provider()
+                } else {
+                    String::new()
+                }
+            }) as AutoTranscriptProvider
+        });
+        self.set_auto_classifier_for(classifier, provider);
+    }
+
+    /// 装上分类器与身份感知的上下文来源，每次分类都传入当前调用身份重新读取。
+    pub fn set_auto_classifier_for(
+        &mut self,
+        classifier: std::sync::Arc<dyn crate::core::auto_mode::service::AutoModeClassifier>,
+        transcript_provider: Option<AutoTranscriptProvider>,
     ) {
         self.auto_classifier = Some(classifier);
         self.auto_transcript = transcript_provider;
@@ -156,6 +173,7 @@ impl PolicyEngine {
         &self,
         tool_name: &str,
         args: &serde_json::Value,
+        policy_identity: Option<&str>,
     ) -> Option<crate::core::auto_mode::service::AutoVerdict> {
         if self.approval_mode != ApprovalMode::Auto {
             return None;
@@ -170,7 +188,7 @@ impl PolicyEngine {
         let transcript = self
             .auto_transcript
             .as_ref()
-            .map(|provider| provider())
+            .map(|provider| provider(policy_identity))
             .unwrap_or_default();
 
         let request = crate::core::auto_mode::service::ClassificationRequest::new(
@@ -751,7 +769,8 @@ impl PolicyEngine {
         }
         if self.approval_mode == ApprovalMode::Auto {
             let verdict = if stage == EvaluationStage::Complete {
-                self.classify_with_llm(&tool_call.name, args).await
+                self.classify_with_llm(&tool_call.name, args, policy_identity)
+                    .await
             } else {
                 None
             };
@@ -1973,6 +1992,104 @@ mod tests {
             PolicyDecision::AskUser
         );
         assert_eq!(engine.auto_classifier_stats().total_classifications, 1);
+    }
+
+    /// 返回摘要作为询问原因，直接验证分类请求收到的上下文，不调用真实模型。
+    #[derive(Debug)]
+    struct TranscriptClassifier;
+
+    #[async_trait::async_trait]
+    impl crate::core::auto_mode::service::AutoModeClassifier for TranscriptClassifier {
+        async fn classify(
+            &self,
+            request: &crate::core::auto_mode::service::ClassificationRequest,
+        ) -> crate::core::auto_mode::service::AutoVerdict {
+            crate::core::auto_mode::service::AutoVerdict::Ask {
+                reason: request.transcript.clone(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_classifier_reads_current_call_identity_on_every_check() {
+        let mut engine = engine_in(ApprovalMode::Auto);
+        let state = std::sync::Arc::new(crate::core::state::GlobalState::new());
+        state.set_auto_mode_transcript(Some("main".into())).await;
+        state
+            .set_auto_mode_transcript_for(Some("child-a"), Some("a".into()))
+            .await;
+        state
+            .set_auto_mode_transcript_for(Some("child-b"), Some("b".into()))
+            .await;
+        let provider_state = state.clone();
+        engine.set_auto_classifier_for(
+            std::sync::Arc::new(TranscriptClassifier),
+            Some(std::sync::Arc::new(move |identity| {
+                provider_state
+                    .try_auto_mode_transcript_for(identity)
+                    .unwrap_or_default()
+            })),
+        );
+        let tool_call = call("Write", serde_json::json!({"file_path": "src/example.rs"}));
+        for (identity, expected) in [
+            (Some("child-a"), "a"),
+            (None, "main"),
+            (Some("child-b"), "b"),
+            (Some("missing"), ""),
+            (Some("child-a"), "a"),
+        ] {
+            let result = engine.check_for(&tool_call, None, identity).await;
+            assert_eq!(result.decision, PolicyDecision::AskUser);
+            assert_eq!(result.ask_reason.as_deref(), Some(expected));
+        }
+        state
+            .set_auto_mode_transcript_for(Some("child-a"), Some("updated-a".into()))
+            .await;
+        assert_eq!(
+            engine
+                .check_for(&tool_call, None, Some("child-a"))
+                .await
+                .ask_reason
+                .as_deref(),
+            Some("updated-a")
+        );
+        state
+            .set_auto_mode_transcript_for(Some("child-a"), None)
+            .await;
+        assert_eq!(
+            engine
+                .check_for(&tool_call, None, Some("child-a"))
+                .await
+                .ask_reason
+                .as_deref(),
+            Some("")
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_auto_transcript_provider_is_only_used_for_main() {
+        let mut engine = engine_in(ApprovalMode::Auto);
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider_reads = reads.clone();
+        engine.set_auto_classifier(
+            std::sync::Arc::new(TranscriptClassifier),
+            Some(std::sync::Arc::new(move || {
+                provider_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                "legacy-main".into()
+            })),
+        );
+        let tool_call = call("Write", serde_json::json!({"file_path": "src/example.rs"}));
+        for (identity, expected) in [(Some("child"), ""), (None, "legacy-main"), (Some(""), "")] {
+            assert_eq!(
+                engine
+                    .check_for(&tool_call, None, identity)
+                    .await
+                    .ask_reason
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// 显式 `ask` 规则仍然压得住 auto 模式 —— 模式默认值不能吃掉"每次都问我"。

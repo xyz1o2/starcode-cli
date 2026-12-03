@@ -874,6 +874,69 @@ mod output_tests {
                 .is_err());
         }
     }
+    #[tokio::test]
+    async fn task_stop_routes_bash_and_subagent_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = crate::core::config::Config::new(
+            crate::core::config::ConfigParameters {
+                target_dir: directory.path().to_owned(),
+                ..Default::default()
+            },
+        );
+        let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::policy_engine::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let services = crate::core::config::RuntimeServices::new(
+            None,
+            bus,
+            None,
+            Arc::new(crate::core::state::GlobalState::new()),
+        );
+        let subagent_tasks = services.subagent_tasks();
+        config.install_runtime_services(services);
+        let config = Arc::new(config);
+
+        let bash_id = "bash-taskstop-route";
+        let owner = config.run_identity(bash_id, None);
+        let bash_handle =
+            crate::core::tools::bash_tasks::register_running_test_bash_task(bash_id, &owner);
+        let tool = TaskStopTool::new(config.clone());
+        let result = tool
+            .create_invocation(serde_json::json!({"task_id": bash_id}))
+            .unwrap()
+            .execute(None, None)
+            .await
+            .unwrap();
+        assert_eq!(result.data.unwrap()["stop_requested"], true);
+        assert!(result.output.contains("Stop requested"));
+        assert!(result.output.contains("terminal notification"));
+        assert!(bash_handle.is_running());
+        crate::core::tools::bash_tasks::unregister_test_bash_task(bash_id);
+
+        let subagent_id = "subagent-taskstop-route";
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut tasks = subagent_tasks.lock().await;
+            tasks.register(
+                subagent_id,
+                "inspect".into(),
+                directory.path().join("output.txt"),
+            );
+            tasks.attach_cancel(subagent_id, cancel.clone());
+            let result = tool
+                .create_invocation(serde_json::json!({"task_id": subagent_id}))
+                .unwrap()
+                .execute(None, None)
+                .await
+                .unwrap();
+            assert_eq!(result.data.unwrap()["stop_requested"], true);
+            assert!(result.output.contains("Stop requested"));
+            assert!(result.output.contains("terminal notification"));
+            assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!tasks.request_stop(subagent_id).unwrap());
+        }
+    }
 }
 
 // ── TaskStop ─────────────────────────────────────────────────────────
@@ -912,19 +975,25 @@ impl ToolInvocation for TaskStopInvocation {
         >,
     > {
         Box::pin(async move {
-            let tasks = self
-                .config
-                .runtime_subagent_tasks()
-                .ok_or("Background task registry unavailable")?;
-            let requested = tasks.lock().await.request_stop(&self.task_id)?;
+            let requested = if crate::core::tools::bash_tasks::is_bash_task_id(&self.task_id) {
+                let owner = self.config.run_identity(&self.task_id, None);
+                crate::core::tools::bash_tasks::request_stop_bash_task(&self.task_id, &owner).await?
+            } else {
+                let tasks = self
+                    .config
+                    .runtime_subagent_tasks()
+                    .ok_or("Background task registry unavailable")?;
+                let requested = tasks.lock().await.request_stop(&self.task_id)?;
+                requested
+            };
             let message = if requested {
                 format!(
-                    "Stop requested for {}. Wait for terminal status before claiming it stopped.",
+                    "Stop requested for {}. Wait for its terminal notification before claiming it stopped.",
                     self.task_id
                 )
             } else {
                 format!(
-                    "Task {} has finished execution or is already finalizing.",
+                    "Task {} has finished execution or is already finalizing; no new stop request was sent.",
                     self.task_id
                 )
             };

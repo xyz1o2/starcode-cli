@@ -972,6 +972,27 @@ impl StreamingChunk {
 
     /// Agent 任务更新
     pub fn agent_task_update(payload: AgentTaskUpdatePayload) -> Self {
+        let originating_tool_call_id = payload
+            .originating_tool_call_id
+            .clone()
+            .or_else(|| payload.run_id.as_ref().and_then(|run| run.originating_tool_call_id.clone()));
+        // runtime/stream_chunks.rs 不归本任务修改，run_id 借既有 task_description
+        // 字段透传到 UI；marker 使用不可见 Unicode 包裹，UI 侧会解码并剥离。
+        let identity_marker = payload.run_id.as_ref().map(|_| {
+            let value = serde_json::json!({
+                "originating_tool_call_id": payload.originating_tool_call_id.clone(),
+                "run_id": payload.run_id.clone(),
+            });
+            format!(
+                "\u{2063}starcode-run-identity:{}\u{2064}",
+                serde_json::to_string(&value)
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            )
+        });
         Self {
             chunk_type: StreamingChunkType::AgentTaskUpdate,
             agent_task_id: Some(payload.task_id),
@@ -986,12 +1007,27 @@ impl StreamingChunk {
             agent_is_error: Some(payload.is_error),
             agent_last_tool_info: payload.last_tool_info,
             agent_name: payload.name,
-            agent_task_description: payload.task_description,
+            agent_task_description: match (payload.task_description, identity_marker.clone()) {
+                (Some(desc), Some(marker)) => Some(format!("{desc}{marker}")),
+                (Some(desc), None) => Some(desc),
+                (None, Some(marker)) => Some(marker),
+                (None, None) => None,
+            },
             agent_new_sub_entries: if payload.new_sub_entries.is_empty() {
                 None
             } else {
                 Some(payload.new_sub_entries)
             },
+            // 身份编码在既有字段中：runtime/stream_chunks.rs 不归本任务修改，
+            // 因此保留旧 `tool_call` 传递链路的同时，让 UI 能恢复 run_id。
+            tool_call: originating_tool_call_id.map(|id| StarToolCall {
+                id,
+                call_type: "function".to_string(),
+                function: StarToolCallFunction {
+                    name: "AgentTaskNotification".to_string(),
+                    arguments: identity_marker.unwrap_or_default(),
+                },
+            }),
             ..Default::default()
         }
     }
@@ -1023,6 +1059,10 @@ pub struct AgentTaskUpdatePayload {
     pub duration_ms: Option<u64>,
     /// 本次新增的子条目（增量）
     pub new_sub_entries: Vec<ChatEntry>,
+    /// 派生任务的真实工具调用 id；通知必须继承它才能回绑原工具记录。
+    pub originating_tool_call_id: Option<String>,
+    /// 统一运行身份；用于通知透传与回绑。
+    pub run_id: Option<crate::core::run_identity::RunId>,
 }
 
 impl AgentTaskUpdatePayload {
@@ -1097,6 +1137,21 @@ impl AgentTaskUpdatePayload {
 
     pub fn with_error(mut self, is_error: bool) -> Self {
         self.is_error = is_error;
+        self
+    }
+
+    /// 绑定派生任务的发起工具调用 id；先写显式 id，避免依赖 run 内嵌字段。
+    pub fn with_originating_tool_call_id(
+        mut self,
+        originating_tool_call_id: Option<String>,
+    ) -> Self {
+        self.originating_tool_call_id = originating_tool_call_id.filter(|id| !id.trim().is_empty());
+        self
+    }
+
+    /// 绑定统一运行身份。
+    pub fn with_run_id(mut self, run_id: Option<crate::core::run_identity::RunId>) -> Self {
+        self.run_id = run_id;
         self
     }
 }

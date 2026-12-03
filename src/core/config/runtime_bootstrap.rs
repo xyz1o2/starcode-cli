@@ -79,6 +79,10 @@ pub async fn build_runtime_services(
     let subagent_tasks = existing_runtime
         .map(|runtime| runtime.subagent_tasks())
         .unwrap_or_default();
+    // 统一运行注册表也随 RuntimeServices 跨重建/子代理传递，避免父子运行身份断裂。
+    let run_registry = existing_runtime
+        .map(|runtime| runtime.run_registry())
+        .unwrap_or_else(crate::core::run_identity::RunRegistry::new);
 
     let mut registry_config = config.clone();
     registry_config.install_runtime_services(
@@ -90,7 +94,8 @@ pub async fn build_runtime_services(
         )
         .with_model_switch_cell(model_switch_cell.clone())
         .with_agent_hub(agent_hub_for_registry)
-        .with_subagent_tasks(subagent_tasks.clone()),
+        .with_subagent_tasks(subagent_tasks.clone())
+        .with_run_registry(run_registry.clone()),
     );
     let registry_config = Arc::new(registry_config);
 
@@ -122,7 +127,8 @@ pub async fn build_runtime_services(
         .with_notification_queue(notification_queue)
         .with_model_switch_cell(model_switch_cell)
         .with_agent_hub(agent_hub)
-        .with_subagent_tasks(subagent_tasks);
+        .with_subagent_tasks(subagent_tasks)
+        .with_run_registry(run_registry);
 
     Ok(RuntimeBootstrapArtifacts { services })
 }

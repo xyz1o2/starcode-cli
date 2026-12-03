@@ -148,6 +148,8 @@ pub enum SubAgentErrorKind {
     RecursionLimitExceeded,
     InitializationFailed,
     ExecutionFailed,
+    /// 协作取消已完成；不得作为成功或普通执行失败展示。
+    Stopped,
 }
 
 #[derive(Debug, Clone)]

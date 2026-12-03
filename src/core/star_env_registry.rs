@@ -34,6 +34,8 @@ pub const DOCUMENTED_STAR_ENVS: &[&str] = &[
     "STAR_LOG_DIR",
     "STAR_PROMPT_DIR",
     "STAR_RUNTIME_SUPERVISOR",
+    "STAR_RUNTIME_SUPERVISOR_PHASE",
+    "STAR_RUNTIME_SUPERVISOR_STRATEGY",
     "STAR_TOOL_TIMEOUT_SECS",
     // AgentMail 局域网互通（docs/agent-messaging-design.zh-CN.md §7）
     "STAR_AGENT_MAIL_ENABLED",

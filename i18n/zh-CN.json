@@ -1,4 +1,7 @@
 {
+  "agent.mail.stopping": "代理正在停止；请等待终态结果，再通过 Agent 的 resume 参数继续。",
+  "agent.mail.full": "代理邮箱已满；未丢弃任何未读消息。",
+  "agent.mail.rejected": "未能向“{target}”投递消息：{reason}",
   "tool.plugin.confirmation.title.readonly": "允许插件只读工具 `{name}` 执行",
   "tool.plugin.confirmation.title.workspace_write": "允许插件工具 `{name}` 写入工作区",
   "tool.plugin.confirmation.title.full_access": "允许插件工具 `{name}` 完全访问本地环境",

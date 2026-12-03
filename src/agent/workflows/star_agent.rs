@@ -87,11 +87,19 @@ impl StarAgent {
         self.inner.config.runtime_subagent_tasks()
     }
 
-    /// 请求停止单个后台子代理，不影响 lead agent 的当前回合。
+    /// 请求停止单个后台任务，不影响 lead agent 的当前回合。
+    ///
+    /// Bash 后台任务与子代理共用控制入口，但走各自的注册表；两者都只发停止请求，
+    /// 终态仍由后续通知发布。
     pub(crate) async fn request_stop_background_agent(
         &self,
         task_id: &str,
     ) -> Result<bool, String> {
+        if crate::core::tools::bash_tasks::is_bash_task_id(task_id) {
+            let config = &self.inner.config;
+            let owner = config.run_identity(task_id, None);
+            return crate::core::tools::bash_tasks::request_stop_bash_task(task_id, &owner).await;
+        }
         let tasks = self
             .runtime_subagent_tasks()
             .ok_or_else(|| "Background task registry unavailable".to_string())?;
@@ -1534,6 +1542,31 @@ mod tests {
             agent.client.provider_id, None,
             "空白 provider id 应当按“没有 provider”处理"
         );
+    }
+
+    #[tokio::test]
+    async fn stop_background_agent_routes_bash_tasks_with_current_owner() {
+        let agent = StarAgent::new_for_runtime_settings_test().await;
+        let task_id = "bash-agent-stop-route";
+        let owner = agent.inner.config.run_identity(task_id, None);
+        let handle =
+            crate::core::tools::bash_tasks::register_running_test_bash_task(task_id, &owner);
+
+        assert!(agent
+            .request_stop_background_agent(task_id)
+            .await
+            .unwrap());
+        assert!(handle.is_running());
+        assert!(matches!(
+            crate::core::tools::bash_tasks::bash_run_registry()
+                .with_record(task_id, &owner, |record| record.control.clone())
+                .unwrap(),
+            crate::core::run_identity::ControlState::Signalled {
+                signal: crate::core::run_identity::StopSignal::Term,
+                ..
+            }
+        ));
+        crate::core::tools::bash_tasks::unregister_test_bash_task(task_id);
     }
 
     #[tokio::test]

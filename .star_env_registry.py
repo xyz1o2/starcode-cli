@@ -30,6 +30,8 @@ DOCUMENTED = [
     "STAR_LOG_DIR",
     "STAR_PROMPT_DIR",
     "STAR_RUNTIME_SUPERVISOR",  # 默认关闭；仅 shadow 启用 Bash 影子判断，不执行后台或停止动作
+    "STAR_RUNTIME_SUPERVISOR_PHASE",  # 默认 shadow；仅接受 off/shadow，非法值回退关闭，无自动执行阶段
+    "STAR_RUNTIME_SUPERVISOR_STRATEGY",  # 默认 off（沿用 provider）；仅接受 provider/rule/mock，非法值回退关闭
     "STAR_TOOL_TIMEOUT_SECS",
     # ── AgentMail 局域网互通（docs/agent-messaging-design.zh-CN.md §7）──
     "STAR_AGENT_MAIL_ENABLED",

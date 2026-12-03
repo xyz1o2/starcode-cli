@@ -64,3 +64,12 @@ MCP adapter 要先具备真实请求身份／取消能力；Skill 应跟随其�
 当前结论：第一阶段代码已写入并通过编译与专项测试，没有真实模型成本／效果测量。未改变权限配置或绕过分类服务。
 
 自动提前后台、MCP／Skill adapter、AI kill、权限 judge 和跨后台生命周期协调仍未交付。本轮格式化和测试修复未提交；未推送或部署。
+
+### 本轮续作（待最终测试结果确认）
+
+- 已补统一运行身份地基 `src/core/run_identity.rs`：区分停止请求、已发信号、确认退出与远端未知，声明能力由 adapter 提供而非模型自称；`RuntimeServices` 与 `Config` 暴露共享 `RunRegistry`。
+- 已把 Bash 后台任务接入 owner-scoped 运行身份：显式后台与超时转后台都绑定发起工具调用 id，`KillShell` 通过共享 helper 请求停止并保留终态通知；前台取消改为复用进程组清理。
+- 已把 `TaskStop`、UI Ctrl+C 与运行时停止入口接成同一控制语义：Bash 与 SubAgent 仍用各自注册表，但都先校验 owner，且只返回“已请求停止”，不把信号当终态。
+- 已把 `TaskNotification.tool_use_id/run_id` 贯通到 `AgentTaskUpdatePayload` 和 UI 工具记录回绑；BashTask 完成通知可绑定回原 Bash 调用，不再只认名为 `Agent` 的工具。
+- 已补调度策略抽象（`provider`/`rule`/`mock`）与两个环境变量登记；仍为 shadow-only，结果保持 `applied=false`，回退 `Wait`。
+- 已补权限分类器按调用身份隔离 transcript、MCP stdio 控制发送不等待响应锁的收尾；两者均不改变原有 Allow/Deny/Ask 语义。

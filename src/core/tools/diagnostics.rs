@@ -3,11 +3,14 @@ use crate::core::tools::tools::{
     BaseDeclarativeTool, Kind, ToolError, ToolInvocation, ToolLocation, ToolResult,
 };
 use crate::core::utils::paths::{make_relative, shorten_path};
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetDiagnosticsParams {
@@ -121,7 +124,9 @@ impl Checker {
         let mut command = match self {
             Self::Rust => {
                 let mut command = Command::new("cargo");
-                command.args(["check", "--message-format=json"]);
+                // 复用已构建产物，避免 GetDiagnostics 每次都做完整编译。
+                // `--message-format=json` 保留结构化解析；check 不产出最终二进制。
+                command.args(["check", "--message-format=json", "--locked"]);
                 command
             }
             Self::Eslint if cfg!(windows) => {
@@ -172,6 +177,123 @@ pub(crate) fn supports_automatic_check(root: &Path, edited_paths: &[PathBuf]) ->
     detected_checkers(root).into_iter().any(|checker| {
         checker.available(root) && edited_paths.iter().any(|path| checker.supports(path))
     })
+}
+
+/// 一次诊断结果缓存。签名覆盖源码与锁文件变更，避免同一轮反复跑完整 cargo check。
+#[derive(Clone)]
+struct CachedDiagnostics {
+    output: String,
+    data: Value,
+}
+
+static DIAGNOSTICS_CACHE: Lazy<Mutex<HashMap<String, CachedDiagnostics>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 源码指纹：只对检查器关心的文件取路径、长度与修改时间，忽略构建产物和依赖目录。
+fn diagnostics_signature(root: &Path) -> String {
+    fn visit(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(
+                name.as_str(),
+                "target" | ".git" | "node_modules" | ".star" | ".study"
+            ) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                visit(root, &entry.path(), depth + 1, out);
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !Checker::Rust.supports(&path)
+                && !Checker::Eslint.supports(&path)
+                && !Checker::Pylint.supports(&path)
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let modified = meta
+                .modified()
+                .map(|time| format!("{time:?}"))
+                .unwrap_or_default();
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            out.push(format!(
+                "{}|{}|{}",
+                relative.display(),
+                meta.len(),
+                modified
+            ));
+        }
+    }
+
+    let mut entries = Vec::new();
+    visit(root, root, 0, &mut entries);
+    entries.sort();
+    let mut hasher = DefaultHasher::new();
+    for entry in entries {
+        entry.hash(&mut hasher);
+    }
+    format!("{:x}", hasher.finish())
+}
+
+fn diagnostics_cache_key(root: &Path, filter: Option<&str>) -> String {
+    format!(
+        "{}|{}|{}",
+        root.display(),
+        filter.unwrap_or_default(),
+        diagnostics_signature(root)
+    )
+}
+
+fn cached_diagnostics(key: &str) -> Option<ToolResult> {
+    let cached = DIAGNOSTICS_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .cloned()?;
+    let status = cached.data["verification_status"]
+        .as_str()
+        .unwrap_or_default();
+    Some(ToolResult {
+        output: cached.output,
+        llm_content: None,
+        return_display: None,
+        error: matches!(status, "failed" | "unavailable").then(|| ToolError {
+            error_type: "verification_incomplete".into(),
+            message: "Verification did not complete for all detected checkers; do not claim a clean build.".into(),
+        }),
+        data: Some(cached.data),
+    })
+}
+
+fn remember_diagnostics(key: String, result: &ToolResult) {
+    let Some(data) = result.data.clone() else {
+        return;
+    };
+    DIAGNOSTICS_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            key,
+            CachedDiagnostics {
+                output: result.output.clone(),
+                data,
+            },
+        );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -502,14 +624,20 @@ impl ToolInvocation for GetDiagnosticsInvocation {
     > {
         let root = self.config.target_dir().to_path_buf();
         let filter = self.params.uri.clone();
+        let cache_key = diagnostics_cache_key(&root, filter.as_deref());
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            if let Some(result) = cached_diagnostics(&cache_key) {
+                return Ok(result);
+            }
+            let result = tokio::task::spawn_blocking(move || {
                 run_diagnostics_with(&root, filter.as_deref(), |checker| {
                     checker.command(&root).output()
                 })
             })
             .await
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
+            remember_diagnostics(cache_key, &result);
+            Ok(result)
         })
     }
 }
@@ -517,6 +645,35 @@ impl ToolInvocation for GetDiagnosticsInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_cache_key_tracks_source_changes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let source = root.path().join("src/lib.rs");
+        std::fs::write(&source, "fn a() {}\n").unwrap();
+        let before = diagnostics_cache_key(root.path(), None);
+        std::fs::write(&source, "fn a() { let n = 1; let _ = n; }\n").unwrap();
+        let after = diagnostics_cache_key(root.path(), None);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn cached_diagnostics_restore_status_and_error() {
+        let root = tempfile::tempdir().unwrap();
+        let result = run_diagnostics_with(root.path(), None, |_| panic!("no checker should run"));
+        let key = format!("{}|cache-roundtrip", root.path().display());
+        remember_diagnostics(key.clone(), &result);
+        let cached = cached_diagnostics(&key).expect("cache hit");
+        assert_eq!(cached.output, result.output);
+        assert_eq!(cached.data, result.data);
+        assert_eq!(cached.error.is_some(), result.error.is_some());
+    }
 
     #[test]
     fn unsupported_svg_does_not_trigger_a_project_cargo_check() {

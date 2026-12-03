@@ -293,6 +293,26 @@ impl Config {
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
+
+    /// 当前运行 owner 的 agent 部分：子代理取自身身份，lead 使用 hub 侧固定身份。
+    /// 与 `RunId::same_owner` 的 session+agent 语义保持一致。
+    pub fn agent_identity_or_lead(&self) -> &str {
+        self.agent_identity.as_deref().unwrap_or("lead")
+    }
+
+    /// 构造当前配置的统一运行身份。
+    pub(crate) fn run_identity(
+        &self,
+        run_id: impl Into<String>,
+        originating_tool_call_id: Option<String>,
+    ) -> crate::core::run_identity::RunId {
+        crate::core::run_identity::RunId::root(
+            run_id,
+            self.session_id(),
+            self.agent_identity_or_lead(),
+            originating_tool_call_id,
+        )
+    }
     /// 是否通过 `--resume` 选择了已有会话；canonical 上下文由启动器显式安装。
     pub fn is_resume_session(&self) -> bool {
         self.resume_session
@@ -722,6 +742,15 @@ impl Config {
         self.runtime_services
             .as_ref()
             .map(|services| services.subagent_tasks())
+    }
+
+    /// 统一运行注册表；所有长运行工作共用身份与停止语义。
+    pub(crate) fn runtime_run_registry(
+        &self,
+    ) -> Option<crate::core::run_identity::RunRegistry> {
+        self.runtime_services
+            .as_ref()
+            .map(|services| services.run_registry())
     }
 
     pub fn install_runtime_services(&mut self, runtime_services: RuntimeServices) {

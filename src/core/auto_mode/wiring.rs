@@ -7,7 +7,7 @@
 //! 1. **模型客户端** —— `StarClient`，在 `Agent` 手上；
 //! 2. **副模型名** —— `small_fast_model`（"小而快"的旁路模型），要走 provider
 //!    解析链（`ProviderStore` / user settings / 环境变量）才能拿到；
-//! 3. **对话上下文** —— 存在 `GlobalState` 里（`auto_mode_transcript` 槽位）。
+//! 3. **对话上下文** —— 存在 `GlobalState` 按 policy identity 分域的槽位里。
 //!
 //! 把这段装配集中在这里，`Agent::lazy_init` 只调一个函数，策略层只认 trait。
 
@@ -139,22 +139,11 @@ pub async fn install_auto_classifier(
         ),
     );
 
-    // 对话上下文提供者：每次判定都重新读共享状态里的最新摘要。
-    //
-    // 用 `tokio::sync::RwLock` 读一个槽位 —— 不能用 `blocking_read`，
-    // 那会在 async 运行时里阻塞 executor 线程。
-    let transcript_state = global_state.clone();
-    let transcript_provider: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
-        // 这里拿不到 async 上下文，所以用 `try_read` 拿不到就返回空串 ——
-        // 分类器拿不到上下文时判不准，但它**只收紧不放宽**，拿不到上下文
-        // 最坏的结果是多问一次人，不会误放行。
-        transcript_state
-            .try_auto_mode_transcript()
-            .unwrap_or_default()
-    });
-
     message_bus
-        .set_auto_classifier(classifier, Some(transcript_provider))
+        .set_auto_classifier_for(
+            classifier,
+            Some(auto_transcript_provider(global_state.clone())),
+        )
         .await;
 
     crate::utils::logging::append_debug_log_line(&format!(
@@ -164,10 +153,49 @@ pub async fn install_auto_classifier(
     true
 }
 
+/// 每次判定只读取当前调用身份的最新摘要；缺失或锁争用时不跨域回退。
+fn auto_transcript_provider(
+    global_state: Arc<crate::core::state::GlobalState>,
+) -> crate::core::policy::AutoTranscriptProvider {
+    Arc::new(move |identity| {
+        // 同步闭包不能阻塞异步执行器，拿不到读锁就返回空摘要。
+        global_state
+            .try_auto_mode_transcript_for(identity)
+            .unwrap_or_default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::config::provider_resolution as pr;
+
+    #[tokio::test]
+    async fn transcript_provider_reads_only_current_identity_and_latest_value() {
+        let state = Arc::new(crate::core::state::GlobalState::new());
+        let provider = auto_transcript_provider(state.clone());
+        state.set_auto_mode_transcript(Some("main".into())).await;
+        state
+            .set_auto_mode_transcript_for(Some("child-a"), Some("a".into()))
+            .await;
+        state
+            .set_auto_mode_transcript_for(Some("child-b"), Some("b".into()))
+            .await;
+        assert_eq!(provider(None), "main");
+        assert_eq!(provider(Some("child-a")), "a");
+        assert_eq!(provider(Some("child-b")), "b");
+        assert_eq!(provider(Some("missing")), "");
+        state
+            .set_auto_mode_transcript_for(Some("child-a"), Some("updated-a".into()))
+            .await;
+        assert_eq!(provider(Some("child-a")), "updated-a");
+        state
+            .set_auto_mode_transcript_for(Some("child-a"), None)
+            .await;
+        assert_eq!(provider(Some("child-a")), "");
+        assert_eq!(provider(None), "main");
+        assert_eq!(provider(Some("child-b")), "b");
+    }
 
     /// 本项目自己 provider 配置给出的副模型 —— 直接采用。
     #[test]

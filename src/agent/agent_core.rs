@@ -272,11 +272,12 @@ impl Agent {
             );
         }
 
-        // 连接 Agent 间消息 hub：默认身份是 lead（主 agent 的固定可寻址名，
-        // worker 回话的默认收件人）。子 agent 由 runner 调 `set_agent_hub`
-        // 覆盖成自己的身份。
+        // 同一核心按配置身份连接邮箱；只有主会话使用 lead 默认身份。
         if let Some(hub) = agent.config.runtime_agent_hub() {
-            agent.set_agent_hub(hub, crate::agent::messaging::LEAD_IDENTITY);
+            let identity = agent.config.agent_identity.clone().unwrap_or_else(|| {
+                crate::agent::messaging::LEAD_IDENTITY.to_owned()
+            });
+            agent.set_agent_hub(hub, identity);
         }
 
         agent
@@ -1023,6 +1024,7 @@ mod tests {
         crate::agent::subagent::notification::TaskNotification {
             task_id: task_id.to_string(),
             tool_use_id: None,
+            run_id: None,
             status: crate::agent::subagent::notification::NotificationStatus::Completed,
             summary: "done".to_string(),
             result: "result".to_string(),

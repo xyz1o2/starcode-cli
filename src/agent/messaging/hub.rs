@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use futures::FutureExt;
 use tokio::sync::Mutex;
 
 /// 单个 mailbox 的消息上限（对齐 swarm/mailbox.rs 的 MAX_RETAINED_MESSAGES 缩水版：
@@ -129,6 +130,8 @@ pub enum Delivery {
     Broadcast { delivered_to: Vec<String> },
     /// 无此目标 —— 显式失败，绝不写死信
     UnknownTarget { to: String },
+    /// 目标已停止接收或邮箱已满；本地明确拒绝，不转发到其他会话。
+    Rejected { to: String, reason: String },
 }
 
 // ── AgentRouter ──────────────────────────────────────────────────────────
@@ -143,11 +146,24 @@ pub struct AgentRouter {
     entries: HashMap<String, AgentEntry>,
     /// 身份键 → mailbox
     mailboxes: HashMap<String, VecDeque<AgentMessage>>,
+    /// UI 在初始化时接入；所有真实投递入口共用这一到信信号。
+    wakeup: Option<MailWakeupSignal>,
+    /// 与实际循环共用取消标志，停止请求一旦提交就拒绝新邮件。
+    stop_flags: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl AgentRouter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 取得 UI 与实际投递共用的信号；listener 关闭也不影响进程内消息唤醒。
+    pub fn wakeup_signal(&mut self) -> MailWakeupSignal {
+        let signal = self.wakeup.get_or_insert_with(MailWakeupSignal::new).clone();
+        if self.pending_count(LEAD_IDENTITY) > 0 {
+            signal.notify_mail();
+        }
+        signal
     }
 
     /// 注册一个 agent。`name` 非空时 name 与 agent_id 都解析到同一身份键。
@@ -189,6 +205,41 @@ impl AgentRouter {
                 entry.status = AgentStatus::Completed;
             }
             self.aliases.retain(|_, v| v != &identity);
+        }
+    }
+
+    /// 绑定同一个运行实例的取消标志，不另起停止机制。
+    pub fn bind_stop_flag(&mut self, identity: &str, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.stop_flags.insert(identity.to_owned(), flag);
+    }
+
+    /// 完成前在同一把路由锁下检查邮箱并关闭寻址，消除最后一次检查后的投递窗口。
+    pub fn close_if_idle(&mut self, identity: &str) -> bool {
+        if self.pending_count(identity) > 0 {
+            return false;
+        }
+        if identity != LEAD_IDENTITY {
+            self.close_mailbox(identity);
+        }
+        true
+    }
+
+    /// 无论成功、失败或取消，都关闭本次子任务的接收入口。
+    pub fn close_mailbox(&mut self, identity: &str) {
+        if let Some(entry) = self.entries.get_mut(identity) {
+            entry.status = AgentStatus::Completed;
+        }
+        self.aliases.retain(|_, target| target != identity);
+        self.stop_flags.remove(identity);
+    }
+
+    fn rejection_reason(&self, identity: &str) -> Option<String> {
+        if self.stop_flags.get(identity).is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+            Some(crate::core::i18n::t1("agent.mail.stopping"))
+        } else if self.pending_count(identity) >= MAX_MAILBOX_MESSAGES {
+            Some(crate::core::i18n::t1("agent.mail.full"))
+        } else {
+            None
         }
     }
 
@@ -236,7 +287,7 @@ impl AgentRouter {
             let mut delivered_to = Vec::new();
             let identities = self.registered_identities();
             for identity in &identities {
-                if identity == from_identity {
+                if identity == from_identity || self.rejection_reason(identity).is_some() {
                     continue;
                 }
                 let mut m = message.clone();
@@ -251,6 +302,9 @@ impl AgentRouter {
         let Some(identity) = self.resolve(to) else {
             return Delivery::UnknownTarget { to: to.to_string() };
         };
+        if let Some(reason) = self.rejection_reason(&identity) {
+            return Delivery::Rejected { to: to.to_owned(), reason: reason.to_owned() };
+        }
         message.to = identity.clone();
         let message_id = message.id.clone();
         self.push(identity.clone(), message);
@@ -262,6 +316,11 @@ impl AgentRouter {
 
     /// 排出某身份的所有待处理消息（读后即清，与 NotificationQueue.drain 语义一致）。
     pub fn drain(&mut self, identity: &str) -> Vec<AgentMessage> {
+        if identity == LEAD_IDENTITY {
+            if let Some(signal) = &self.wakeup {
+                signal.clear();
+            }
+        }
         self.mailboxes
             .get_mut(identity)
             .map(|mailbox| std::mem::take(mailbox).into())
@@ -274,11 +333,13 @@ impl AgentRouter {
     }
 
     fn push(&mut self, identity: String, message: AgentMessage) {
+        if identity == LEAD_IDENTITY {
+            if let Some(signal) = &self.wakeup {
+                signal.notify_mail();
+            }
+        }
         let mailbox = self.mailboxes.entry(identity).or_default();
         mailbox.push_back(message);
-        while mailbox.len() > MAX_MAILBOX_MESSAGES {
-            mailbox.pop_front();
-        }
     }
 }
 
@@ -307,7 +368,13 @@ impl MailWakeupSignal {
 
     /// 有信落入寄存时触发。
     pub fn notify_mail(&self) {
-        self.inner.notify_waiters();
+        // UI 以 tick 轮询，投递时通常没有 waiter，必须保留一次待消费许可。
+        self.inner.notify_one();
+    }
+
+    /// 消费完邮箱后清掉已经保留的唤醒许可，避免下一轮空转。
+    pub fn clear(&self) {
+        let _ = self.inner.notified().now_or_never();
     }
 
     /// 等下一次到信。
@@ -503,19 +570,51 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_cap_trims_oldest() {
+    fn mailbox_cap_rejects_new_messages_without_discarding_unread_mail() {
         let mut router = AgentRouter::new();
         router.register_entry("w1", "agent-111111", Some("w1".to_string()));
-        for i in 0..(MAX_MAILBOX_MESSAGES + 10) {
-            router.deliver(
-                AgentMessage::new(LEAD_IDENTITY, format!("m{}", i), "灌水"),
-                "w1",
-                LEAD_IDENTITY,
-            );
+        for i in 0..MAX_MAILBOX_MESSAGES {
+            assert!(matches!(router.deliver(
+                AgentMessage::new(LEAD_IDENTITY, format!("m{i}"), "update"),
+                "w1", LEAD_IDENTITY,
+            ), Delivery::Delivered { .. }));
         }
+        assert!(matches!(router.deliver(
+            AgentMessage::new(LEAD_IDENTITY, "overflow", "update"), "w1", LEAD_IDENTITY,
+        ), Delivery::Rejected { .. }));
         assert_eq!(router.pending_count("w1"), MAX_MAILBOX_MESSAGES);
-        let drained = router.drain("w1");
-        assert_eq!(drained.first().unwrap().content, "m10"); // 最早的 10 条被裁掉
+        assert_eq!(router.drain("w1").first().unwrap().content, "m0");
+    }
+
+    #[test]
+    fn stopping_and_atomic_close_never_accept_unconsumable_mail() {
+        let mut router = AgentRouter::new();
+        router.register_entry("worker", "worker", None);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        router.bind_stop_flag("worker", flag.clone());
+        assert!(matches!(router.deliver(AgentMessage::new("lead", "update", "update"), "worker", "lead"), Delivery::Delivered { .. }));
+        assert!(!router.close_if_idle("worker"));
+        assert_eq!(router.drain("worker").len(), 1);
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(router.deliver(AgentMessage::new("lead", "late", "update"), "worker", "lead"), Delivery::Rejected { .. }));
+        assert!(router.close_if_idle("worker"));
+        assert!(matches!(router.deliver(AgentMessage::new("lead", "ended", "update"), "worker", "lead"), Delivery::UnknownTarget { .. }));
+    }
+
+    #[tokio::test]
+    async fn real_router_delivery_retains_idle_wakeup_and_drain_clears_it() {
+        use futures::FutureExt;
+        let mut router = AgentRouter::new();
+        router.register_entry(LEAD_IDENTITY, "lead-session", Some(LEAD_IDENTITY.into()));
+        let signal = router.wakeup_signal();
+        router.deliver(AgentMessage::new("worker", "answer", "report"), LEAD_IDENTITY, "worker");
+        assert!(signal.wait_mail().now_or_never().is_some());
+        assert!(signal.wait_mail().now_or_never().is_none());
+        router.deliver(AgentMessage::new("worker", "next", "report"), LEAD_IDENTITY, "worker");
+        assert_eq!(router.drain(LEAD_IDENTITY).len(), 2);
+        assert!(signal.wait_mail().now_or_never().is_none());
+        assert!(router.close_if_idle(LEAD_IDENTITY));
+        assert!(router.resolve(LEAD_IDENTITY).is_some());
     }
 
     #[test]

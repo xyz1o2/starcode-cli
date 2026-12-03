@@ -1619,8 +1619,31 @@ pub async fn handle_stream_update(
             duration_ms,
             new_sub_entries,
         } => {
+            let encoded_identity = new_sub_entries
+                .iter()
+                .find_map(|entry| decode_agent_run_identity(&entry.content))
+                .or_else(|| task_description.as_deref().and_then(decode_agent_run_identity))
+                .or_else(|| decode_agent_run_identity(&description))
+                .or_else(|| {
+                    state
+                        .chat_history
+                        .iter()
+                        .rev()
+                        .find_map(|entry| {
+                            entry
+                                .agent_task_description
+                                .as_deref()
+                                .and_then(decode_agent_run_identity)
+                        })
+                });
+            let cleaned_task_description =
+                task_description.as_deref().map(strip_agent_run_identity);
             if let Some(call_id) = originating_tool_call_id {
                 agent_task::bind_agent_tool_call(state, &call_id, &task_id);
+            } else if let Some(encoded) = encoded_identity.as_ref() {
+                if !encoded.tool_call_id.is_empty() {
+                    agent_task::bind_agent_tool_call(state, &encoded.tool_call_id, &task_id);
+                }
             }
             handle_agent_task_update(
                 state,
@@ -1636,7 +1659,7 @@ pub async fn handle_stream_update(
                     is_error,
                     last_tool_info,
                     name,
-                    task_description,
+                    task_description: cleaned_task_description,
                     duration_ms,
                     new_sub_entries,
                 },
@@ -1668,6 +1691,70 @@ pub async fn handle_stream_update(
 /// 对标 Claude Code 把同一条 assistant 消息里的多个 Agent tool_use 合并成
 /// 一个 group 渲染；这里用「相邻启动」近似「同一批并发」。
 const AGENT_GROUP_WINDOW_MS: i64 = 3000;
+
+/// 从兼容字段中恢复通知身份。旧消息没有这些标记时返回 None，行为不变。
+fn decode_agent_run_identity(text: &str) -> Option<AgentRunIdentity> {
+    let marker = "\u{2063}starcode-run-identity:";
+    let marker_start = text.find(marker)?;
+    let rest = &text[marker_start + marker.len()..];
+    let end = rest.find('\u{2064}')?;
+    let encoded = &rest[..end];
+    let bytes = encoded
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let hex = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(hex, 16).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let json = std::str::from_utf8(&bytes).ok()?;
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tool_call_id = value
+        .get("originating_tool_call_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let run_id = value
+        .get("run_id")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .map(|run_value| {
+            let mut full = serde_json::json!({
+                "originating_tool_call_id": tool_call_id,
+            });
+            if let Some(obj) = full.as_object_mut() {
+                obj.insert("run_id".to_string(), run_value);
+            }
+            full
+        })
+        .and_then(|full| serde_json::from_value(full).ok());
+    Some(AgentRunIdentity {
+        tool_call_id,
+        run_id,
+    })
+}
+
+struct AgentRunIdentity {
+    tool_call_id: String,
+    #[allow(dead_code)]
+    run_id: Option<crate::core::run_identity::RunId>,
+}
+
+fn strip_agent_run_identity(text: &str) -> String {
+    let marker = "\u{2063}starcode-run-identity:";
+    let Some(marker_start) = text.find(marker) else {
+        return text.to_string();
+    };
+    let rest_start = marker_start + marker.len();
+    let rest = &text[rest_start..];
+    let Some(end) = rest.find('\u{2064}') else {
+        return text.to_string();
+    };
+    let mut cleaned = String::with_capacity(text.len());
+    cleaned.push_str(&text[..marker_start]);
+    cleaned.push_str(&rest[end + '\u{2064}'.len_utf8()..]);
+    cleaned
+}
 
 /// 一次 Agent 进度更新的全部字段（原先是 12 个位置参数）
 pub(crate) struct AgentTaskUpdateArgs {

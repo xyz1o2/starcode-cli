@@ -1,12 +1,18 @@
+use crate::core::mcp::request::{
+    CancelOutcome, CancellationSupport, RequestController, RequestHandle, RequestId, RequestStatus,
+};
 use crate::core::mcp::transport::Transport;
-use crate::core::mcp::types::{MCPResourceContent, McpError, McpJsonRpcError};
+use crate::core::mcp::types::{MCPResourceContent, McpError};
 use serde_json::Value;
-use tokio::time::Duration;
+use std::sync::Arc;
+use tokio::time::{timeout, Duration};
 
 pub struct McpClient {
-    transport: Box<dyn Transport>,
+    transport: Arc<dyn Transport>,
+    controller: RequestController,
     pub next_id: u64,
     initialized: bool,
+    pub cancellation_support: CancellationSupport,
     pub tool_list_changed_seen: bool,
     pub resource_list_changed_seen: bool,
     pub prompt_list_changed_seen: bool,
@@ -14,10 +20,14 @@ pub struct McpClient {
 
 impl McpClient {
     pub fn new(transport: Box<dyn Transport>) -> Self {
+        let transport: Arc<dyn Transport> = Arc::from(transport);
+        let controller = RequestController::new(Arc::clone(&transport));
         Self {
             transport,
+            controller,
             next_id: 1,
             initialized: false,
+            cancellation_support: CancellationSupport::Unknown,
             tool_list_changed_seen: false,
             resource_list_changed_seen: false,
             prompt_list_changed_seen: false,
@@ -44,7 +54,10 @@ impl McpClient {
             }
         });
         self.next_id += 1;
-        let _ = self.send_and_wait(req).await?;
+        let result = self.send_and_wait(req).await?;
+        self.cancellation_support = CancellationSupport::from_initialize_result(&result);
+        self.controller
+            .set_cancellation_support(self.cancellation_support);
 
         let notif = serde_json::json!({
             "jsonrpc": "2.0",
@@ -72,87 +85,75 @@ impl McpClient {
     }
 
     pub async fn send_and_wait(&mut self, msg: Value) -> Result<Value, McpError> {
-        let id = msg
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .ok_or("jsonrpc request missing id")?;
+        let handle = self.controller.begin_request(msg)?;
+        let result = timeout(Duration::from_secs(60), handle.wait())
+            .await
+            .map_err(|_| -> McpError { "MCP 调用超过 60 秒；远端结果未知".into() })??;
 
-        self.transport.send(msg).await?;
-
-        let result = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let resp = self.transport.receive().await?;
-                let v = match resp {
-                    Some(v) => v,
-                    None => return Err::<Value, McpError>("mcp server closed transport".into()),
-                };
-
-                if v.is_null() {
-                    continue;
-                }
-
-                if v.get("id").is_none() {
-                    if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
-                        let m = method.to_lowercase();
-                        if m.contains("tools") && m.contains("list") && m.contains("changed") {
-                            self.tool_list_changed_seen = true;
-                        }
-                        if m.contains("resources") && m.contains("list") && m.contains("changed") {
-                            self.resource_list_changed_seen = true;
-                        }
-                        if m.contains("prompts") && m.contains("list") && m.contains("changed") {
-                            self.prompt_list_changed_seen = true;
-                        }
-                        if m == "notifications/message" {
-                            if let Some(params) = v.get("params") {
-                                let level = params
-                                    .get("level")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("info");
-                                let data = params.get("data");
-                                let logger = params
-                                    .get("logger")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("mcp");
-                                crate::utils::logging::append_debug_log_line(&format!(
-                                    "[MCP:{}:{}] {:?}",
-                                    logger, level, data
-                                ));
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if v.get("id").and_then(|x| x.as_u64()) != Some(id) {
-                    continue;
-                }
-
-                if let Some(err) = v.get("error") {
-                    let error: McpError = Box::new(McpJsonRpcError {
-                        code: err.get("code").and_then(Value::as_i64),
-                        message: err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unspecified JSON-RPC error")
-                            .to_string(),
-                        data: err.get("data").cloned(),
-                    });
-                    return Err(error);
-                }
-
-                return Ok(v
-                    .get("result")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({})));
-            }
-        })
-        .await
-        .map_err(|_| -> McpError { "MCP call timed out after 60s".into() })??;
+        let flags = self.controller.notification_state().take();
+        if flags.tool_list_changed {
+            self.tool_list_changed_seen = true;
+        }
+        if flags.resource_list_changed {
+            self.resource_list_changed_seen = true;
+        }
+        if flags.prompt_list_changed {
+            self.prompt_list_changed_seen = true;
+        }
         Ok(result)
     }
 
+    pub fn cancellation_support(&self) -> CancellationSupport {
+        self.cancellation_support
+    }
+
+    pub fn transport_handle(&self) -> Arc<dyn Transport> {
+        Arc::clone(&self.transport)
+    }
+
+    /// 发起带显式 request id 的请求，调用方可以边等待边取消。
+    pub async fn begin_cancellable_request(
+        &mut self,
+        msg: Value,
+    ) -> Result<RequestHandle, McpError> {
+        self.controller.begin_request(msg)
+    }
+
+    /// 发起可由 request id 取消的 `tools/call`。
+    pub async fn begin_tool_call(
+        &mut self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<RequestHandle, McpError> {
+        self.ensure_initialized().await?;
+
+        let args_obj = match arguments {
+            serde_json::Value::Object(m) => serde_json::Value::Object(m),
+            _ => serde_json::json!({}),
+        };
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": self.next_id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": args_obj
+            }
+        });
+        self.next_id += 1;
+        self.controller.begin_request(req)
+    }
+
+    pub async fn cancel_request(&self, id: RequestId) -> CancelOutcome {
+        self.controller.cancel_request(id).await
+    }
+
+    pub fn request_status(&self, id: RequestId) -> Option<RequestStatus> {
+        self.controller.request_status(id)
+    }
+
     pub async fn close(&mut self) -> Result<(), McpError> {
+        self.controller.shutdown();
         self.transport.close().await
     }
 
@@ -260,12 +261,15 @@ impl McpClient {
 mod tests {
     use super::*;
     use crate::core::mcp::transport::Transport;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
-    use tokio::sync::Mutex;
+    use tokio::sync::{Mutex, Notify};
 
     struct CapturingTransport {
         sent: Arc<Mutex<Vec<Value>>>,
         response: Arc<Mutex<Option<Value>>>,
+        notify: Arc<Notify>,
+        closed: Arc<AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -281,14 +285,26 @@ mod tests {
                 "result": {"content": []}
             }));
             self.sent.lock().await.push(message);
+            self.notify.notify_one();
             Ok(())
         }
 
         async fn receive(&self) -> Result<Option<Value>, McpError> {
-            Ok(self.response.lock().await.take())
+            loop {
+                let next = self.response.lock().await.take();
+                if next.is_some() {
+                    return Ok(next);
+                }
+                if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                self.notify.notified().await;
+            }
         }
 
         async fn close(&self) -> Result<(), McpError> {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.notify.notify_waiters();
             Ok(())
         }
     }
@@ -297,6 +313,8 @@ mod tests {
         reply: Value,
         sent: Arc<Mutex<Vec<Value>>>,
         response: Arc<Mutex<Option<Value>>>,
+        notify: Arc<Notify>,
+        closed: Arc<AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -310,14 +328,26 @@ mod tests {
             *self.response.lock().await = Some(serde_json::json!({
                 "jsonrpc": "2.0", "id": message["id"], "result": self.reply
             }));
+            self.notify.notify_one();
             Ok(())
         }
 
         async fn receive(&self) -> Result<Option<Value>, McpError> {
-            Ok(self.response.lock().await.take())
+            loop {
+                let next = self.response.lock().await.take();
+                if next.is_some() {
+                    return Ok(next);
+                }
+                if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                self.notify.notified().await;
+            }
         }
 
         async fn close(&self) -> Result<(), McpError> {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.notify.notify_waiters();
             Ok(())
         }
     }
@@ -335,6 +365,8 @@ mod tests {
             reply: remote_result.clone(),
             sent: sent.clone(),
             response,
+            notify: Arc::new(Notify::new()),
+            closed: Arc::new(AtomicBool::new(false)),
         }));
         client.initialized = true;
 
@@ -353,6 +385,8 @@ mod tests {
         let transport = CapturingTransport {
             sent: sent.clone(),
             response,
+            notify: Arc::new(Notify::new()),
+            closed: Arc::new(AtomicBool::new(false)),
         };
         let mut client = McpClient::new(Box::new(transport));
         client.initialized = true;

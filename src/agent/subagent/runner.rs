@@ -295,6 +295,15 @@ impl StarAgentRunner {
             .identity
             .get_or_insert_with(|| format!("agent-{}", uuid::Uuid::new_v4()))
             .clone();
+        if let Some(hub) = &self.agent_hub {
+            let mut router = hub.lock().await;
+            if router.resolve(&identity).is_none() {
+                router.register_entry(&identity, &identity, None);
+            }
+            if let Some(flag) = &stop {
+                router.bind_stop_flag(&identity, flag.clone());
+            }
+        }
         let prompt = request.prompt.clone();
         let kind = request.subagent_type.as_str().to_owned();
         let project_root = self.project_root();
@@ -389,6 +398,10 @@ impl StarAgentRunner {
                 .run_inner(request, sink, stop.clone(), self.config.storage())
                 .await
         };
+        // 执行结束即停止收信，不让保存结果或 hook 期间的消息假装仍可处理。
+        if let Some(hub) = &self.agent_hub {
+            hub.lock().await.close_mailbox(&identity);
+        }
         if let Some(worktree) = worktree {
             let note = match worktree.finish().await {
                 Ok(true) => None,
@@ -418,14 +431,15 @@ impl StarAgentRunner {
         let stopped = stop
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
-        let reason = if stopped {
-            Some(match result.as_ref().err() {
-                Some(error) => format!("SubAgent stopped; {error}"),
-                None => "SubAgent stopped".to_owned(),
-            })
-        } else {
-            result.as_ref().err().map(ToString::to_string)
-        };
+        // 所有前后台入口共用终态裁决；上下文保存与工作目录清理完成后再报告停止。
+        if stopped {
+            let message = match result {
+                Err(error) => format!("SubAgent stopped by request; {error}"),
+                Ok(_) => "SubAgent stopped by request".to_owned(),
+            };
+            result = Err(SubAgentError::new(SubAgentErrorKind::Stopped, message));
+        }
+        let reason = result.as_ref().err().map(ToString::to_string);
         crate::agent::hooks::run_subagent_lifecycle_hook(
             &project_root,
             ManagedHookEvent::SubagentStop,
@@ -1331,6 +1345,96 @@ mod tests {
         .expect("turn-budget HTTP regression timed out");
     }
 
+    /// 真实流式入口必须消费自己的邮箱，且不能从配置里的另一个 hub 抢走 lead 来信。
+    #[tokio::test]
+    async fn child_stream_keeps_mailbox_identity_and_injected_hub() {
+        use crate::agent::messaging::{AgentMessage, Delivery, LEAD_IDENTITY};
+        use crate::core::agents::SubagentType;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&buffer[..count]);
+                    assert!(bytes.len() < 1024 * 1024);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let length = String::from_utf8_lossy(&bytes[..end])
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        if bytes.len() >= end + 4 + length {
+                            requests.push(serde_json::from_slice::<serde_json::Value>(
+                                &bytes[end + 4..end + 4 + length],
+                            ).unwrap());
+                            break;
+                        }
+                    }
+                }
+                let body = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"child answer\"}}]}\n\ndata: [DONE]\n\n";
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        struct StopServer(tokio::task::AbortHandle);
+        impl Drop for StopServer {
+            fn drop(&mut self) { self.0.abort(); }
+        }
+        let _guard = StopServer(server.abort_handle());
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let mut config = Config::new(crate::core::config::ConfigParameters {
+                target_dir: root.path().to_owned(),
+                core_tools: Some(vec![]),
+                mcp_enabled: Some(false),
+                enable_agents: Some(false),
+                ..Default::default()
+            });
+            config.initialize().await.unwrap();
+            let config = Arc::new(config);
+            let hub = crate::agent::messaging::new_shared_router();
+            let mut runner = StarAgentRunner::new(StarClient::new(
+                "local-key", Some("local-model".into()), Some(endpoint), Some(true), None,
+            ), config.clone());
+            runner.agent_hub = Some(hub.clone());
+            {
+                let mut router = hub.lock().await;
+                router.register_entry(LEAD_IDENTITY, "lead-session", Some(LEAD_IDENTITY.into()));
+                router.deliver(AgentMessage::new("sender", "lead-only-marker", "lead"), LEAD_IDENTITY, "sender");
+            }
+            for (id, kind) in [("general-mail", SubagentType::GeneralPurpose), ("explore-mail", SubagentType::Explorer)] {
+                {
+                    let mut router = hub.lock().await;
+                    router.register_entry(id, id, None);
+                    assert!(matches!(router.deliver(AgentMessage::new(LEAD_IDENTITY, id, "child follow-up"), id, LEAD_IDENTITY), Delivery::Delivered { .. }));
+                }
+                let result = runner.run(SubAgentRequest::new("inspect")
+                    .with_identity(id).with_subagent_type(kind).with_max_rounds(2)).await.unwrap();
+                assert_eq!(result.output, "child answer");
+                assert_eq!(hub.lock().await.pending_count(id), 0);
+                assert_eq!(hub.lock().await.pending_count(LEAD_IDENTITY), 1);
+                let snapshot = super::super::session::AgentSession::load(config.storage(), id).await.unwrap();
+                assert!(snapshot.messages.iter().any(|message| message.content.as_deref().is_some_and(|text| text.contains("child follow-up"))));
+            }
+            for request in server.await.unwrap() {
+                let messages = request["messages"].to_string();
+                assert!(messages.contains("child follow-up"), "{messages}");
+                assert!(!messages.contains("lead-only-marker"), "{messages}");
+            }
+        }).await.expect("mailbox HTTP regression timed out");
+    }
+
     #[tokio::test]
     async fn resume_reaches_http_with_native_history_and_current_client() {
         assert_resume_http(false, false, false).await;
@@ -1446,6 +1550,7 @@ mod tests {
                 assert!(first.is_err(), "a tool turn at the turn limit must fail");
             } else if cancel_first {
                 assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(first.unwrap_err().kind, SubAgentErrorKind::Stopped);
             } else {
                 assert_eq!(first.unwrap().output, "original answer");
             }
@@ -2473,6 +2578,7 @@ impl AsyncSubagentRunner {
             hub.lock()
                 .await
                 .register_entry(&hub_identity, &agent_id, name.clone());
+            hub.lock().await.bind_stop_flag(&hub_identity, stop.clone());
             emit_team_snapshot(hub).await;
         }
 
@@ -2540,19 +2646,6 @@ impl AsyncSubagentRunner {
                 .await;
             // 控制入口已在 Stop hook 前关闭，标志与 hook 看到的终态保持一致。
             let stopped = stop.load(std::sync::atomic::Ordering::SeqCst);
-            let result = if stopped {
-                let message = match result {
-                    Err(error) => format!("SubAgent stopped by request; {error}"),
-                    Ok(_) => "SubAgent stopped by request".to_owned(),
-                };
-                Err(SubAgentError::new(
-                    SubAgentErrorKind::ExecutionFailed,
-                    message,
-                ))
-            } else {
-                result
-            };
-
             let (status, output, entries, tokens, tool_uses) = match result {
                 Ok(r) => (
                     NotificationStatus::Completed,
@@ -2669,6 +2762,7 @@ impl AsyncSubagentRunner {
             q.enqueue(TaskNotification {
                 task_id: aid.clone(),
                 tool_use_id: None,
+                run_id: None,
                 status,
                 summary: desc,
                 result: notification_output,
@@ -2757,6 +2851,10 @@ impl AsyncSubagentRunner {
                         "delivered_to": delivered_to,
                     })),
                 })
+            }
+            crate::agent::messaging::Delivery::Rejected { to, reason } => {
+                Err(crate::core::i18n::t1("agent.mail.rejected")
+                    .replace("{target}", &to).replace("{reason}", &reason).into())
             }
             crate::agent::messaging::Delivery::UnknownTarget { to } => {
                 let known = router.registered_names();

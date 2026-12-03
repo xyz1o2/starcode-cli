@@ -1424,8 +1424,7 @@ impl ShellToolInvocation {
                         if let Some(signal) = &signal {
                             if signal.is_cancelled() {
                                 if let Some(c) = child_slot.lock().await.as_mut() {
-                                    let _ = c.kill().await;
-                                    let _ = c.wait().await;
+                                    crate::core::tools::bash_tasks::terminate_process_tree(c).await;
                                 }
                                 return Ok(ToolResult {
                                     llm_content: Some("Command was cancelled by user.".to_string()),
@@ -1488,8 +1487,7 @@ impl ShellToolInvocation {
                             && status.is_none()
                         {
                             if let Some(c) = child_slot.lock().await.as_mut() {
-                                let _ = c.kill().await;
-                                let _ = c.wait().await;
+                                crate::core::tools::bash_tasks::terminate_process_tree(c).await;
                             }
                             return Ok(ToolResult {
                                 llm_content: Some(format!(

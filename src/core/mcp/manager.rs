@@ -1,4 +1,5 @@
 use crate::core::mcp::config::load_effective_mcp_config;
+use crate::core::mcp::request::{CancelOutcome, RequestHandle, RequestId, RequestStatus};
 use crate::core::mcp::server::MCPServer;
 use crate::core::mcp::types::{
     MCPPrompt, MCPResource, MCPResourceContent, MCPServerConfig, MCPTool, McpError, TransportConfig,
@@ -138,6 +139,55 @@ impl MCPManager {
         // `MCPServer::call_tool` 是唯一的传输重连边界。这里不能再包一层
         // retry：业务错误已由它区分，且调用结果不确定时重发可能重复副作用。
         server.call_tool(tool_name, arguments).await
+    }
+
+    /// 发起带显式 request id 的调用，供上层在等待与取消之间选择。
+    pub async fn call_tool_cancellable(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<RequestHandle, McpError> {
+        let mut servers = self.servers.write().await;
+        let server = servers
+            .get_mut(server_name)
+            .ok_or_else(|| format!("未知 MCP server: {}", server_name))?;
+
+        let refresh = server.refresh_tools().await;
+        resolve_tool_call(server_name, tool_name, refresh, server.get_tools())?;
+        server.begin_tool_call(tool_name, arguments).await
+    }
+
+    /// 按 server 名和 request id 取消请求；未知 server / 连接不可用一律返回远端未知。
+    pub async fn cancel_request(&self, server_name: &str, id: RequestId) -> CancelOutcome {
+        let server = {
+            let servers = self.servers.read().await;
+            servers.get(server_name).cloned()
+        };
+        let Some(server) = server else {
+            return CancelOutcome::Unavailable {
+                id,
+                reason: format!("未知 MCP server: {}；远端状态未知", server_name),
+            };
+        };
+
+        let outcome = server.cancel_request(id).await;
+        if let CancelOutcome::Unavailable { reason, .. } = &outcome {
+            let message = format!("取消请求失败: {}；远端状态未知", reason);
+            let mut servers = self.servers.write().await;
+            if let Some(target) = servers.get_mut(server_name) {
+                target.mark_remote_unknown(&message);
+            }
+        }
+        outcome
+    }
+
+    pub async fn request_status(&self, server_name: &str, id: RequestId) -> Option<RequestStatus> {
+        let server = {
+            let servers = self.servers.read().await;
+            servers.get(server_name).cloned()
+        }?;
+        server.request_status(id)
     }
 
     pub async fn get_prompt(

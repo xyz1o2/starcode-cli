@@ -167,11 +167,11 @@ pub struct GlobalState {
     ///
     /// 分类器要判断"这次调用是不是用户要的"，就得看见对话。放在共享状态里是
     /// 因为分类器跑在 `PolicyEngine`（策略层）里，而对话在 `Agent` 里 ——
-    /// 两者之间没有直接引用，这个槽位是唯一的桥。
+    /// 两者之间没有直接引用，这些按 policy identity 分域的槽位是两者的桥。
+    /// `None` 专属主代理，子代理只读取自己的槽位，不回退到其他代理。
     ///
-    /// 每轮开始时由运行时写入最新摘要；分类器每次判定都重新读，所以它看到的
-    /// 永远是当前上下文，而不是某个陈旧快照。
-    auto_mode_transcript: Arc<RwLock<Option<String>>>,
+    /// 每轮开始时由运行时写入最新摘要；分类器每次判定都重新读。
+    auto_mode_transcripts: Arc<RwLock<HashMap<Option<String>, String>>>,
 }
 
 impl GlobalState {
@@ -182,30 +182,55 @@ impl GlobalState {
             execution_state: Arc::new(RwLock::new(ExecutionState::new())),
             current_message_id: Arc::new(RwLock::new(None)),
             permission_managers: Arc::new(Mutex::new(HashMap::new())),
-            auto_mode_transcript: Arc::new(RwLock::new(None)),
+            auto_mode_transcripts: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    /// 写入 auto 分类器要看的对话上下文。
+    /// 写入主代理的 auto 分类上下文，保留无身份接口的兼容性。
     pub async fn set_auto_mode_transcript(&self, transcript: Option<String>) {
-        *self.auto_mode_transcript.write().await = transcript;
+        self.set_auto_mode_transcript_for(None, transcript).await;
     }
 
-    /// 读出 auto 分类器要看的对话上下文。
+    /// 写入指定身份的上下文；`None` 摘要只清除该身份，不影响其他代理。
+    pub async fn set_auto_mode_transcript_for(
+        &self,
+        policy_identity: Option<&str>,
+        transcript: Option<String>,
+    ) {
+        let mut transcripts = self.auto_mode_transcripts.write().await;
+        let identity = policy_identity.map(str::to_owned);
+        if let Some(transcript) = transcript {
+            transcripts.insert(identity, transcript);
+        } else {
+            transcripts.remove(&identity);
+        }
+    }
+
+    /// 读出主代理的 auto 分类上下文。
     pub async fn auto_mode_transcript(&self) -> Option<String> {
-        self.auto_mode_transcript.read().await.clone()
+        self.auto_mode_transcript_for(None).await
     }
 
-    /// **同步**读出 auto 分类器要看的对话上下文。
-    ///
-    /// 分类器的 transcript provider 是同步闭包（`Fn() -> String`），拿不到
-    /// async 上下文。这里用 `try_read`：拿不到锁就返回 `None` —— 分类器没拿到
-    /// 上下文时会判不准，但那只影响精度，不影响安全（分类器只收紧不放宽）。
+    /// 严格按身份读取，不回退到主代理或其他子代理的摘要。
+    pub async fn auto_mode_transcript_for(&self, policy_identity: Option<&str>) -> Option<String> {
+        self.auto_mode_transcripts
+            .read()
+            .await
+            .get(&policy_identity.map(str::to_owned))
+            .cloned()
+    }
+
+    /// 同步读出主代理的 auto 分类上下文。
     pub fn try_auto_mode_transcript(&self) -> Option<String> {
-        self.auto_mode_transcript
+        self.try_auto_mode_transcript_for(None)
+    }
+
+    /// 同步按身份读取；同步 provider 无法等待锁，争用时只返回缺失，不跨域回退。
+    pub fn try_auto_mode_transcript_for(&self, policy_identity: Option<&str>) -> Option<String> {
+        self.auto_mode_transcripts
             .try_read()
             .ok()
-            .and_then(|g| g.clone())
+            .and_then(|g| g.get(&policy_identity.map(str::to_owned)).cloned())
     }
 
     /// 取得运行时共享的会话权限管理器。
@@ -249,6 +274,60 @@ impl Default for GlobalState {
 mod tests {
     use super::GlobalState;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn auto_transcripts_are_shared_but_strictly_scoped_by_identity() {
+        let state = GlobalState::new();
+        let clone = state.clone();
+        state.set_auto_mode_transcript(Some("main".into())).await;
+        for (identity, transcript) in [("child-a", "a"), ("child-b", "b"), ("", "empty-id")] {
+            clone
+                .set_auto_mode_transcript_for(Some(identity), Some(transcript.into()))
+                .await;
+        }
+        for (identity, expected) in [
+            (None, Some("main")),
+            (Some("child-a"), Some("a")),
+            (Some("child-b"), Some("b")),
+            (Some(""), Some("empty-id")),
+            (Some("missing"), None),
+        ] {
+            assert_eq!(
+                state.auto_mode_transcript_for(identity).await.as_deref(),
+                expected
+            );
+            assert_eq!(
+                state.try_auto_mode_transcript_for(identity).as_deref(),
+                expected
+            );
+        }
+        clone
+            .set_auto_mode_transcript_for(Some("child-a"), Some("updated-a".into()))
+            .await;
+        clone
+            .set_auto_mode_transcript_for(Some("child-b"), None)
+            .await;
+        state.set_auto_mode_transcript(None).await;
+        assert_eq!(clone.auto_mode_transcript().await, None);
+        assert_eq!(clone.try_auto_mode_transcript(), None);
+        assert_eq!(state.auto_mode_transcript_for(Some("child-b")).await, None);
+        assert_eq!(
+            state
+                .auto_mode_transcript_for(Some("child-a"))
+                .await
+                .as_deref(),
+            Some("updated-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_transcript_lock_contention_returns_missing_without_blocking() {
+        let state = GlobalState::new();
+        state.set_auto_mode_transcript(Some("main".into())).await;
+        let _guard = state.auto_mode_transcripts.write().await;
+        assert_eq!(state.try_auto_mode_transcript(), None);
+        assert_eq!(state.try_auto_mode_transcript_for(Some("child")), None);
+    }
 
     #[test]
     fn permission_managers_are_shared_per_grant_path_not_across_worktrees() {

@@ -1,4 +1,7 @@
 {
+  "agent.mail.stopping": "Agent is stopping; wait for its terminal result, then use Agent with resume.",
+  "agent.mail.full": "Agent mailbox is full; no unread message was discarded.",
+  "agent.mail.rejected": "Message not delivered to '{target}': {reason}",
   "tool.plugin.confirmation.title.readonly": "Allow read-only plugin tool `{name}` to run",
   "tool.plugin.confirmation.title.workspace_write": "Allow plugin tool `{name}` to write to the workspace",
   "tool.plugin.confirmation.title.full_access": "Allow plugin tool `{name}` full access to the local environment",

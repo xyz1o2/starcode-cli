@@ -3,18 +3,23 @@
 use super::*;
 
 /// 根据真实调用 ID 关联派生任务；保留原始工具记录供完整转录查看。
+///
+/// 这里是统一 run identity 的通知回绑点：不再只认 `Agent`，而是按
+/// `tool_call.id` 匹配任意 ToolCall/ToolResult。允许集合只覆盖会派生后台任务、
+/// 因而会发通知的工具；同 id 但不属于这些工具的 entry 不绑定，避免误伤。
 pub(super) fn bind_agent_tool_call(state: &mut ChatState, call_id: &str, task_id: &str) {
     if call_id.is_empty() || task_id.is_empty() {
         return;
     }
     for (idx, entry) in state.chat_history.iter_mut().enumerate() {
+        let is_notification_source = entry
+            .tool_call
+            .as_ref()
+            .is_some_and(|call| call.id == call_id && is_notification_tool(&call.function.name));
         if matches!(
             entry.entry_type,
             ChatEntryType::ToolCall | ChatEntryType::ToolResult
-        ) && entry
-            .tool_call
-            .as_ref()
-            .is_some_and(|call| call.id == call_id && call.function.name == "Agent")
+        ) && is_notification_source
         {
             entry.agent_task_id = Some(task_id.to_string());
             state.rendered_cache.remove(&idx);
@@ -26,6 +31,18 @@ pub(super) fn bind_agent_tool_call(state: &mut ChatState, call_id: &str, task_id
             state.virtual_list.mark_dirty(idx + 1);
         }
     }
+}
+
+fn is_notification_tool(tool_name: &str) -> bool {
+    let name = tool_name.trim();
+    if name == "Agent" || name == "BashTask" || name == "Skill" {
+        return true;
+    }
+    let resolved = crate::core::tools::constants::resolve_registered_tool_name(name);
+    resolved == "Agent"
+        || resolved == "BashTask"
+        || resolved == "Skill"
+        || resolved.starts_with("Mcp")
 }
 
 /// 处理 Agent 任务更新：创建或更新 chat_history 中的 AgentTask / AgentGroup 条目

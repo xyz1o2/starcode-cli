@@ -407,6 +407,11 @@ pub async fn handle_request(
             // 非回环无密钥直接拒绝启动。失败不致命：单机互通是增量能力，
             // 折日志说明原因即可。成功时一并回传 [AgentMail] 绑定地址、
             // 到信唤醒信号与 peers 列表（Phase 6 / 5.4b）。
+            // 到信信号属于现有 hub，不能另建一个没有投递者的 UI 信号。
+            let wakeup = match agent.agent_hub() {
+                Some(hub) => hub.lock().await.wakeup_signal(),
+                None => MailWakeupSignal::new(),
+            };
             let result = match agent.agent_hub() {
                 None => Err("hub missing".to_string()),
                 Some(hub) => {
@@ -433,7 +438,7 @@ pub async fn handle_request(
                 crate::agent::messaging::remote::PeerMailClient::from_env().peer_base_urls();
             let result = InitAgentMailResult {
                 bound: result.ok(),
-                wakeup: MailWakeupSignal::new(),
+                wakeup,
                 peers,
             };
             let _ = response.send(Ok(result)).await;

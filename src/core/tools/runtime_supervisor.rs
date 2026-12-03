@@ -1,7 +1,8 @@
-/// 工具运行监督的影子阶段：能力与采样由适配器提供，judge 只返回等待／后台建议。
+/// 工具运行监督的影子阶段：能力与采样由适配器提供，策略只返回等待／后台建议。
 ///
-/// 与权限门和进程控制解耦；没有允许执行、信号或 PID 接口。判断 future 由调用方
-/// select 轮询并随调用销毁，不生成脱离生命周期的任务。错误和超时保守退回等待。
+/// 与权限门和进程控制解耦；没有允许执行、信号或 PID 接口。策略可替换，但只能产出
+/// `Wait`／`Background` 两类建议；判断 future 由调用方 select 轮询并随调用销毁，
+/// 不生成脱离生命周期的任务。错误和超时保守退回等待，任何阶段都不自动执行后台。
 use crate::core::tools::tools::ToolResult;
 use crate::llm::client::StarClient;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 const JUDGE_BUDGET: Duration = Duration::from_secs(2);
 const RUNNING_SAMPLE_AFTER: Duration = Duration::from_secs(5);
+const RULE_IDLE_THRESHOLD_MS: u64 = 3_000;
 const MAX_ASSESSMENTS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,71 @@ impl SupervisorMode {
             Some("shadow") => Self::Shadow,
             _ => Self::Off,
         }
+    }
+}
+
+/// 分阶段开放开关：缺省沿用影子阶段；显式 off 或任何非法值都退回关闭。
+/// 这里刻意没有 auto 值，避免任何后台动作被默认执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorPhase {
+    Off,
+    Shadow,
+}
+
+impl SupervisorPhase {
+    pub fn from_env() -> Self {
+        Self::parse(
+            std::env::var("STAR_RUNTIME_SUPERVISOR_PHASE")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            None | Some("shadow") => Self::Shadow,
+            Some("off") => Self::Off,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// 策略选择只接受小写枚举；off 表示不启用新策略、沿用现有 provider judge。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorStrategyKind {
+    Off,
+    Provider,
+    Rule,
+    Mock,
+}
+
+impl SupervisorStrategyKind {
+    pub fn from_env() -> Self {
+        Self::parse(
+            std::env::var("STAR_RUNTIME_SUPERVISOR_STRATEGY")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("provider") => Self::Provider,
+            Some("rule") => Self::Rule,
+            Some("mock") => Self::Mock,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// 只有影子模式且阶段为 shadow 时才允许采样。
+fn effective_mode(mode: SupervisorMode, phase: SupervisorPhase) -> SupervisorMode {
+    if mode == SupervisorMode::Shadow && phase == SupervisorPhase::Shadow {
+        SupervisorMode::Shadow
+    } else {
+        SupervisorMode::Off
     }
 }
 
@@ -63,7 +130,7 @@ pub struct RunCapabilities {
     pub may_have_side_effects: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SamplePhase {
     Started,
@@ -100,6 +167,13 @@ pub enum JudgeFailure {
 #[async_trait::async_trait]
 pub trait RuntimeJudge: Send + Sync {
     async fn assess(&self, snapshot: &RunSnapshot) -> Result<Recommendation, JudgeFailure>;
+}
+
+/// 可替换调度策略的统一抽象：建议集合只有 `Wait`／`Background`，
+/// 不提供权限批准、进程终止或任何执行动作入口。
+#[async_trait::async_trait]
+pub trait SupervisorStrategy: Send + Sync {
+    async fn recommend(&self, snapshot: &RunSnapshot) -> Result<Recommendation, JudgeFailure>;
 }
 
 /// 复用调用者当前 provider；不选择额外供应商，不变更主请求的 thinking 配置。
@@ -163,6 +237,80 @@ impl RuntimeJudge for LlmRuntimeJudge {
     }
 }
 
+/// 把现有 provider judge 包装成策略；请求仍由 judge 负责，字段不变。
+pub struct ProviderJudgeStrategy {
+    judge: Arc<dyn RuntimeJudge>,
+}
+
+impl ProviderJudgeStrategy {
+    pub fn new(judge: Arc<dyn RuntimeJudge>) -> Self {
+        Self { judge }
+    }
+}
+
+#[async_trait::async_trait]
+impl SupervisorStrategy for ProviderJudgeStrategy {
+    async fn recommend(&self, snapshot: &RunSnapshot) -> Result<Recommendation, JudgeFailure> {
+        self.judge.assess(snapshot).await
+    }
+}
+
+/// 确定性规则策略：只对已知的、运行足够久且近期无输出的任务建议后台。
+#[derive(Debug, Default)]
+pub struct RuleStrategy;
+
+#[async_trait::async_trait]
+impl SupervisorStrategy for RuleStrategy {
+    async fn recommend(&self, snapshot: &RunSnapshot) -> Result<Recommendation, JudgeFailure> {
+        let can_background = snapshot.capabilities.background
+            && snapshot.phase == SamplePhase::Running
+            && snapshot.workload != Workload::Unknown
+            && snapshot.elapsed_ms >= RUNNING_SAMPLE_AFTER.as_millis() as u64
+            && snapshot.idle_ms >= RULE_IDLE_THRESHOLD_MS;
+        Ok(if can_background {
+            Recommendation::Background
+        } else {
+            Recommendation::Wait
+        })
+    }
+}
+
+/// 纯 mock 策略：只返回预设建议或失败，并记录调用次数，不接触进程或权限。
+#[derive(Debug, Clone)]
+pub struct MockStrategy {
+    outcome: Result<Recommendation, JudgeFailure>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl MockStrategy {
+    pub fn new(outcome: Result<Recommendation, JudgeFailure>) -> Self {
+        Self {
+            outcome,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn wait() -> Self {
+        Self::new(Ok(Recommendation::Wait))
+    }
+
+    pub fn background() -> Self {
+        Self::new(Ok(Recommendation::Background))
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl SupervisorStrategy for MockStrategy {
+    async fn recommend(&self, _snapshot: &RunSnapshot) -> Result<Recommendation, JudgeFailure> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.outcome
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Assessment {
     snapshot: RunSnapshot,
@@ -175,7 +323,9 @@ type PendingAssessment = Pin<Box<dyn Future<Output = Assessment> + Send>>;
 /// 每次工具调用独占的影子会话；无全局任务，不持有 child 或输出接收端。
 pub struct ShadowSession {
     mode: SupervisorMode,
-    judge: Option<Arc<dyn RuntimeJudge>>,
+    phase: SupervisorPhase,
+    strategy_kind: SupervisorStrategyKind,
+    strategy: Option<Arc<dyn SupervisorStrategy>>,
     pending: Option<PendingAssessment>,
     attempts: usize,
     running_sampled: bool,
@@ -184,19 +334,67 @@ pub struct ShadowSession {
 }
 
 impl ShadowSession {
+    /// 生产入口读取三个显式环境变量；未配置新策略时保持原有 provider judge 行为。
     pub fn new(mode: SupervisorMode, client: Option<StarClient>) -> Self {
-        let judge = if mode == SupervisorMode::Shadow {
-            client.map(|client| Arc::new(LlmRuntimeJudge::new(client)) as Arc<dyn RuntimeJudge>)
-        } else {
+        Self::with_selection(
+            mode,
+            SupervisorPhase::from_env(),
+            SupervisorStrategyKind::from_env(),
+            client,
+        )
+    }
+
+    pub(crate) fn with_selection(
+        mode: SupervisorMode,
+        phase: SupervisorPhase,
+        kind: SupervisorStrategyKind,
+        client: Option<StarClient>,
+    ) -> Self {
+        let mode = effective_mode(mode, phase);
+        let strategy = if mode != SupervisorMode::Shadow {
             None
+        } else {
+            match kind {
+                SupervisorStrategyKind::Off | SupervisorStrategyKind::Provider => {
+                    client.map(|client| {
+                        let judge: Arc<dyn RuntimeJudge> = Arc::new(LlmRuntimeJudge::new(client));
+                        Arc::new(ProviderJudgeStrategy::new(judge)) as Arc<dyn SupervisorStrategy>
+                    })
+                }
+                SupervisorStrategyKind::Rule => {
+                    Some(Arc::new(RuleStrategy) as Arc<dyn SupervisorStrategy>)
+                }
+                SupervisorStrategyKind::Mock => {
+                    Some(Arc::new(MockStrategy::background()) as Arc<dyn SupervisorStrategy>)
+                }
+            }
         };
-        Self::with_judge(mode, judge)
+        Self::with_strategy(mode, phase, kind, strategy)
     }
 
     pub(crate) fn with_judge(mode: SupervisorMode, judge: Option<Arc<dyn RuntimeJudge>>) -> Self {
+        let strategy = judge.map(|judge| {
+            Arc::new(ProviderJudgeStrategy::new(judge)) as Arc<dyn SupervisorStrategy>
+        });
+        Self::with_strategy(
+            mode,
+            SupervisorPhase::Shadow,
+            SupervisorStrategyKind::Off,
+            strategy,
+        )
+    }
+
+    pub(crate) fn with_strategy(
+        mode: SupervisorMode,
+        phase: SupervisorPhase,
+        kind: SupervisorStrategyKind,
+        strategy: Option<Arc<dyn SupervisorStrategy>>,
+    ) -> Self {
         Self {
             mode,
-            judge,
+            phase,
+            strategy_kind: kind,
+            strategy,
             pending: None,
             attempts: 0,
             running_sampled: false,
@@ -231,12 +429,12 @@ impl ShadowSession {
             }
             _ => {}
         }
-        let Some(judge) = self.judge.clone() else {
+        let Some(strategy) = self.strategy.clone() else {
             return;
         };
         self.attempts += 1;
         self.pending = Some(Box::pin(async move {
-            let result = tokio::time::timeout(JUDGE_BUDGET, judge.assess(&snapshot)).await;
+            let result = tokio::time::timeout(JUDGE_BUDGET, strategy.recommend(&snapshot)).await;
             let result = result.unwrap_or(Err(JudgeFailure::Timeout));
             let result = match result {
                 Ok(Recommendation::Background) if !snapshot.capabilities.background => {
@@ -268,8 +466,12 @@ impl ShadowSession {
         self.pending = None;
         self.failed |= assessment.failure.is_some();
         crate::utils::logging::append_debug_log_line(&format!(
-            "[RuntimeSupervisor] mode=shadow recommendation={:?} failure={:?} elapsed_ms={}",
-            assessment.recommendation, assessment.failure, assessment.snapshot.elapsed_ms,
+            "[RuntimeSupervisor] mode=shadow phase={:?} strategy={:?} recommendation={:?} failure={:?} elapsed_ms={}",
+            self.phase,
+            self.strategy_kind,
+            assessment.recommendation,
+            assessment.failure,
+            assessment.snapshot.elapsed_ms,
         ));
         self.assessments.push(assessment);
     }
@@ -280,8 +482,10 @@ impl ShadowSession {
         }
         let metadata = serde_json::json!({
             "mode": "shadow",
+            "phase": self.phase,
+            "strategy": self.strategy_kind,
             "attempts": self.attempts,
-            "available": self.judge.is_some(),
+            "available": self.strategy.is_some(),
             "unfinished": self.pending.is_some(),
             "assessments": self.assessments,
             "applied": false,
@@ -440,6 +644,228 @@ mod tests {
             SupervisorMode::parse(Some("shadow")),
             SupervisorMode::Shadow
         );
+    }
+
+    #[test]
+    fn strategy_and_phase_env_are_lowercase_enums_with_off_fallback() {
+        assert_eq!(
+            SupervisorStrategyKind::parse(None),
+            SupervisorStrategyKind::Off
+        );
+        assert_eq!(
+            SupervisorStrategyKind::parse(Some("provider")),
+            SupervisorStrategyKind::Provider
+        );
+        assert_eq!(
+            SupervisorStrategyKind::parse(Some("rule")),
+            SupervisorStrategyKind::Rule
+        );
+        assert_eq!(
+            SupervisorStrategyKind::parse(Some("mock")),
+            SupervisorStrategyKind::Mock
+        );
+        for value in [
+            Some("off"),
+            Some("Rule"),
+            Some("RULES"),
+            Some("mock "),
+            Some("auto"),
+            Some("shadow"),
+            Some(""),
+        ] {
+            assert_eq!(
+                SupervisorStrategyKind::parse(value),
+                SupervisorStrategyKind::Off
+            );
+        }
+
+        assert_eq!(SupervisorPhase::parse(None), SupervisorPhase::Shadow);
+        assert_eq!(
+            SupervisorPhase::parse(Some("shadow")),
+            SupervisorPhase::Shadow
+        );
+        assert_eq!(SupervisorPhase::parse(Some("off")), SupervisorPhase::Off);
+        for value in [Some("SHADOW"), Some("auto"), Some("true"), Some("")] {
+            assert_eq!(SupervisorPhase::parse(value), SupervisorPhase::Off);
+        }
+    }
+
+    #[test]
+    fn phase_gate_disables_every_strategy_without_auto_rollout() {
+        let (client, seen) = recording_client(Ok(r#"{"action":"background"}"#));
+        for phase in [SupervisorPhase::Off] {
+            let mut session = ShadowSession::with_selection(
+                SupervisorMode::Shadow,
+                phase,
+                SupervisorStrategyKind::Mock,
+                Some(client.clone()),
+            );
+            session.sample(snapshot(SamplePhase::Started));
+            assert!(!session.has_pending());
+        }
+        let mut off_mode = ShadowSession::with_selection(
+            SupervisorMode::Off,
+            SupervisorPhase::Shadow,
+            SupervisorStrategyKind::Rule,
+            Some(client),
+        );
+        off_mode.sample(snapshot(SamplePhase::Started));
+        assert!(!off_mode.has_pending());
+        assert!(seen.lock().expect("录制锁被污染").is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_strategy_selection_uses_only_the_chosen_adapter() {
+        let (client, seen) = recording_client(Ok(r#"{"action":"background"}"#));
+
+        let mut rules = ShadowSession::with_selection(
+            SupervisorMode::Shadow,
+            SupervisorPhase::Shadow,
+            SupervisorStrategyKind::Rule,
+            Some(client.clone()),
+        );
+        rules.sample(snapshot(SamplePhase::Started));
+        let assessment = rules.next().await;
+        assert_eq!(assessment.recommendation, Recommendation::Wait);
+        rules.record(assessment);
+        assert!(seen.lock().expect("录制锁被污染").is_empty());
+
+        let mut mock = ShadowSession::with_selection(
+            SupervisorMode::Shadow,
+            SupervisorPhase::Shadow,
+            SupervisorStrategyKind::Mock,
+            None,
+        );
+        mock.sample(snapshot(SamplePhase::Started));
+        let assessment = mock.next().await;
+        assert_eq!(assessment.recommendation, Recommendation::Background);
+        mock.record(assessment);
+        assert!(seen.lock().expect("录制锁被污染").is_empty());
+
+        let mut provider = ShadowSession::with_selection(
+            SupervisorMode::Shadow,
+            SupervisorPhase::Shadow,
+            SupervisorStrategyKind::Provider,
+            Some(client),
+        );
+        provider.sample(snapshot(SamplePhase::Started));
+        let assessment = provider.next().await;
+        assert_eq!(assessment.recommendation, Recommendation::Background);
+        provider.record(assessment);
+        assert_eq!(seen.lock().expect("录制锁被污染").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rule_strategy_only_suggests_background_for_quiet_known_running_work() {
+        let rule = RuleStrategy;
+        let mut running = snapshot(SamplePhase::Running);
+        running.idle_ms = RULE_IDLE_THRESHOLD_MS;
+        assert_eq!(
+            rule.recommend(&running).await,
+            Ok(Recommendation::Background)
+        );
+
+        let mut quiet_start = running.clone();
+        quiet_start.phase = SamplePhase::Started;
+        assert_eq!(rule.recommend(&quiet_start).await, Ok(Recommendation::Wait));
+
+        let mut active = running.clone();
+        active.idle_ms = RULE_IDLE_THRESHOLD_MS - 1;
+        assert_eq!(rule.recommend(&active).await, Ok(Recommendation::Wait));
+
+        let mut unknown = running.clone();
+        unknown.workload = Workload::Unknown;
+        assert_eq!(rule.recommend(&unknown).await, Ok(Recommendation::Wait));
+
+        let mut no_capability = running.clone();
+        no_capability.capabilities.background = false;
+        assert_eq!(
+            rule.recommend(&no_capability).await,
+            Ok(Recommendation::Wait)
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_strategy_errors_and_timeout_fall_back_to_wait() {
+        let (client, _) = recording_client(Err("PRIVATE_PROVIDER_ERROR"));
+        let mut failed = ShadowSession::with_selection(
+            SupervisorMode::Shadow,
+            SupervisorPhase::Shadow,
+            SupervisorStrategyKind::Provider,
+            Some(client),
+        );
+        failed.sample(snapshot(SamplePhase::Started));
+        let assessment = failed.next().await;
+        assert_eq!(assessment.recommendation, Recommendation::Wait);
+        assert_eq!(assessment.failure, Some(JudgeFailure::Unavailable));
+
+        let judge: Arc<dyn RuntimeJudge> = Arc::new(FakeJudge {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: Ok(Recommendation::Background),
+            hang: true,
+        });
+        let mut timed_out = ShadowSession::with_strategy(
+            SupervisorMode::Shadow,
+            SupervisorPhase::Shadow,
+            SupervisorStrategyKind::Provider,
+            Some(Arc::new(ProviderJudgeStrategy::new(judge)) as Arc<dyn SupervisorStrategy>),
+        );
+        timed_out.sample(snapshot(SamplePhase::Started));
+        let assessment = tokio::time::timeout(Duration::from_secs(3), timed_out.next())
+            .await
+            .expect("策略判断不应超过外层测试等待");
+        assert_eq!(assessment.recommendation, Recommendation::Wait);
+        assert_eq!(assessment.failure, Some(JudgeFailure::Timeout));
+    }
+
+    #[tokio::test]
+    async fn mock_background_recommendation_is_recorded_but_never_applied() {
+        let mock = MockStrategy::background();
+        let mut session = ShadowSession::with_strategy(
+            SupervisorMode::Shadow,
+            SupervisorPhase::Shadow,
+            SupervisorStrategyKind::Mock,
+            Some(Arc::new(mock.clone()) as Arc<dyn SupervisorStrategy>),
+        );
+        session.sample(snapshot(SamplePhase::Started));
+        let assessment = session.next().await;
+        assert_eq!(assessment.recommendation, Recommendation::Background);
+        assert_eq!(assessment.failure, None);
+        session.record(assessment);
+        assert_eq!(mock.calls(), 1);
+
+        let mut result = ToolResult {
+            output: "原始输出".into(),
+            data: Some(serde_json::json!({"task_id":"已有任务"})),
+            ..Default::default()
+        };
+        session.annotate(&mut result);
+        assert_eq!(result.output, "原始输出");
+        let data = result.data.expect("标注应保留原数据");
+        assert_eq!(data["task_id"], "已有任务");
+        assert_eq!(data["runtime_supervisor"]["strategy"], "mock");
+        assert_eq!(data["runtime_supervisor"]["phase"], "shadow");
+        assert_eq!(data["runtime_supervisor"]["applied"], false);
+        assert_eq!(data["runtime_supervisor"]["attempts"], 1);
+    }
+
+    #[tokio::test]
+    async fn mock_failure_falls_back_to_wait_and_consumes_no_retry() {
+        let mock = MockStrategy::new(Err(JudgeFailure::InvalidResponse));
+        let mut session = ShadowSession::with_strategy(
+            SupervisorMode::Shadow,
+            SupervisorPhase::Shadow,
+            SupervisorStrategyKind::Mock,
+            Some(Arc::new(mock.clone()) as Arc<dyn SupervisorStrategy>),
+        );
+        session.sample(snapshot(SamplePhase::Started));
+        let assessment = session.next().await;
+        assert_eq!(assessment.recommendation, Recommendation::Wait);
+        assert_eq!(assessment.failure, Some(JudgeFailure::InvalidResponse));
+        session.record(assessment);
+        session.sample(snapshot(SamplePhase::Running));
+        assert!(!session.has_pending());
+        assert_eq!(mock.calls(), 1);
     }
 
     #[test]

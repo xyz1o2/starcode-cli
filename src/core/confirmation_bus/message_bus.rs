@@ -89,6 +89,16 @@ impl MessageBus {
         policy_engine.set_auto_classifier(classifier, transcript_provider);
     }
 
+    /// 装上身份感知的上下文来源；分类时使用当前调用的 policy identity。
+    pub async fn set_auto_classifier_for(
+        &self,
+        classifier: std::sync::Arc<dyn crate::core::auto_mode::service::AutoModeClassifier>,
+        transcript_provider: Option<crate::core::policy::AutoTranscriptProvider>,
+    ) {
+        let mut policy_engine = self.policy_engine.write().await;
+        policy_engine.set_auto_classifier_for(classifier, transcript_provider);
+    }
+
     /// auto 分类器统计（诊断用）。
     pub async fn auto_classifier_stats(&self) -> crate::core::auto_mode::service::ClassifierStats {
         self.policy_engine.read().await.auto_classifier_stats()
@@ -523,6 +533,83 @@ impl std::error::Error for DecisionWaitError {}
 mod tests {
     use super::*;
     use crate::core::policy::types::PolicyEngineConfig;
+
+    #[tokio::test]
+    async fn auto_classifier_provider_uses_call_identity_and_respects_explicit_rules() {
+        use crate::core::auto_mode::service::{mock_classifier, AutoVerdict};
+        use crate::core::policy::{
+            ApprovalMode, FunctionCall, PermissionRuleSpec, SettingsPermissions,
+        };
+
+        let bus = MessageBus::new(
+            PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(ApprovalMode::Auto),
+                ..Default::default()
+            }),
+            false,
+        );
+        let identities = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = identities.clone();
+        bus.set_auto_classifier_for(
+            mock_classifier(vec![AutoVerdict::Ask {
+                reason: "unsure".into(),
+            }]),
+            Some(Arc::new(move |identity| {
+                recorded.lock().unwrap().push(identity.map(str::to_owned));
+                String::new()
+            })),
+        )
+        .await;
+        let tool_call = FunctionCall {
+            name: "Write".into(),
+            args: Some(serde_json::json!({"file_path": "src/example.rs"})),
+            read_only: None,
+        };
+        let (main, child_a, child_b) = tokio::join!(
+            bus.check_tool_policy(&tool_call, None),
+            bus.check_tool_policy_for(&tool_call, None, Some("child-a")),
+            bus.check_tool_policy_for(&tool_call, None, Some("child-b")),
+        );
+        for result in [main, child_a, child_b] {
+            assert_eq!(result.decision, PolicyDecision::AskUser);
+        }
+        let mut actual = identities.lock().unwrap().clone();
+        actual.sort();
+        assert_eq!(
+            actual,
+            vec![None, Some("child-a".into()), Some("child-b".into())]
+        );
+
+        bus.allow_tool_for_session("Write".into()).await;
+        for deny in [false, true] {
+            let rule = PermissionRuleSpec::parse("Write").unwrap();
+            bus.policy_engine
+                .write()
+                .await
+                .set_settings_permissions(if deny {
+                    SettingsPermissions {
+                        deny: vec![rule],
+                        ..Default::default()
+                    }
+                } else {
+                    SettingsPermissions {
+                        ask: vec![rule],
+                        ..Default::default()
+                    }
+                });
+            for identity in [None, Some("child-a"), Some("child-b")] {
+                let result = bus.check_tool_policy_for(&tool_call, None, identity).await;
+                assert!(result.explicit_rule);
+                if deny {
+                    assert!(matches!(result.decision, PolicyDecision::DenyWithReason(_)));
+                } else {
+                    assert_eq!(result.decision, PolicyDecision::AskUser);
+                }
+            }
+        }
+        assert_eq!(identities.lock().unwrap().len(), 3);
+        assert_eq!(bus.auto_classifier_stats().await.total_classifications, 3);
+    }
 
     #[tokio::test]
     async fn confirmation_recheck_preserves_scoped_policy_identity() {
