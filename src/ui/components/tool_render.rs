@@ -1393,13 +1393,9 @@ fn push_collapsed_summary(
     push_expand_hint(lines);
 }
 
-/// 折叠态摘要行的统一构造：`<label> <count> <unit>[ <extra>]` + 一个轻量展开标记。
-///
-/// 用户反馈 `(Tab to expand)` 这类整句提示太多、太占空间；这里只保留一个窄标记，
-/// Tab 展开能力不变。若以后需要重新显示完整提示，只改这一处。
-fn push_expand_hint(lines: &mut Vec<Line<'static>>) {
-    lines.push(crate::ui::components::common::expand_hint("  ·"));
-}
+/// 展开提示已移除：Tab 依然可以展开折叠结果，但不再为每个工具块重复输出提示行。
+/// 保留集中空实现，避免调用点散落判断；若以后要恢复提示，只改这一处。
+fn push_expand_hint(_lines: &mut Vec<Line<'static>>) {}
 
 /// ToolResult 文本渲染的公共函数（折叠态：第一行预览 + 行数；展开态：完整内容）
 /// `soft` = 软失败（回合未因它终结）：错误正文不刷红，灰化呈现
