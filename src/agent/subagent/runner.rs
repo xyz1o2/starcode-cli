@@ -936,7 +936,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_hook_closes_control_before_reporting_the_outcome() {
-        use crate::core::hooks::store::{list_hooks, save_store, HookStore, ManagedHookEvent};
+        use crate::core::hooks::store::{HookStore, ManagedHookEvent, list_hooks, save_store};
         let root = tempfile::tempdir().unwrap();
         crate::agent::hooks::install_subagent_hook_recorder(root.path()).await;
         let mut hooks = list_hooks(root.path()).await.unwrap();
@@ -1010,7 +1010,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn lifecycle_hooks_freeze_the_current_session_root_for_each_attempt() {
-        use crate::core::hooks::store::{list_hooks, save_store, HookStore, ManagedHookEvent};
+        use crate::core::hooks::store::{HookStore, ManagedHookEvent, list_hooks, save_store};
         let original = tempfile::tempdir().unwrap();
         let current = tempfile::tempdir().unwrap();
         let next = tempfile::tempdir().unwrap();
@@ -1053,10 +1053,12 @@ mod tests {
         assert!(!next.path().join("lifecycle.log").exists());
         let log = std::fs::read_to_string(current.path().join("lifecycle.log")).unwrap();
         assert_eq!(log.lines().count(), 2, "Start/Stop 必须使用同一目录");
-        assert!(runner
-            .run(SubAgentRequest::new("next attempt").with_parent_depth(usize::MAX))
-            .await
-            .is_err());
+        assert!(
+            runner
+                .run(SubAgentRequest::new("next attempt").with_parent_depth(usize::MAX))
+                .await
+                .is_err()
+        );
         let log = std::fs::read_to_string(next.path().join("lifecycle.log")).unwrap();
         assert_eq!(log.lines().count(), 2);
     }
@@ -1162,7 +1164,10 @@ mod tests {
                     }
                 }
                 let body = r#"{"id":"child-test","object":"chat.completion","created":1,"model":"local-test","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"child response"}}]}"#;
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
             requests
@@ -1273,7 +1278,9 @@ mod tests {
                     serde_json::json!({"content":"Collected findings in auth.rs; verification unfinished."})
                 };
                 let frame = serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta}]});
-                let body = format!("data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                let body = format!(
+                    "data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
             requests
@@ -1331,15 +1338,21 @@ mod tests {
             );
             let requests = server.await.unwrap();
             assert_eq!(requests.len(), 2);
-            assert!(requests[0]["tools"]
-                .as_array()
-                .is_some_and(|tools| !tools.is_empty()));
-            assert!(requests[1]
-                .get("tools")
-                .is_none_or(|tools| tools.as_array().is_none_or(Vec::is_empty)));
-            assert!(requests[1]
-                .to_string()
-                .contains("final turn within your existing turn budget"));
+            assert!(
+                requests[0]["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty())
+            );
+            assert!(
+                requests[1]
+                    .get("tools")
+                    .is_none_or(|tools| tools.as_array().is_none_or(Vec::is_empty))
+            );
+            assert!(
+                requests[1]
+                    .to_string()
+                    .contains("final turn within your existing turn budget")
+            );
         })
         .await
         .expect("turn-budget HTTP regression timed out");
@@ -1376,21 +1389,30 @@ mod tests {
                             })
                             .unwrap();
                         if bytes.len() >= end + 4 + length {
-                            requests.push(serde_json::from_slice::<serde_json::Value>(
-                                &bytes[end + 4..end + 4 + length],
-                            ).unwrap());
+                            requests.push(
+                                serde_json::from_slice::<serde_json::Value>(
+                                    &bytes[end + 4..end + 4 + length],
+                                )
+                                .unwrap(),
+                            );
                             break;
                         }
                     }
                 }
-                let body = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"child answer\"}}]}\n\ndata: [DONE]\n\n";
+                let body = concat!(
+                    "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"child answer\"}}]}\n\n",
+                    "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                );
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
             requests
         });
         struct StopServer(tokio::task::AbortHandle);
         impl Drop for StopServer {
-            fn drop(&mut self) { self.0.abort(); }
+            fn drop(&mut self) {
+                self.0.abort();
+            }
         }
         let _guard = StopServer(server.abort_handle());
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -1404,35 +1426,72 @@ mod tests {
             config.initialize().await.unwrap();
             let config = Arc::new(config);
             let hub = crate::agent::messaging::new_shared_router();
-            let mut runner = StarAgentRunner::new(StarClient::new(
-                "local-key", Some("local-model".into()), Some(endpoint), Some(true), None,
-            ), config.clone());
+            let mut runner = StarAgentRunner::new(
+                StarClient::new(
+                    "local-key",
+                    Some("local-model".into()),
+                    Some(endpoint),
+                    Some(true),
+                    None,
+                ),
+                config.clone(),
+            );
             runner.agent_hub = Some(hub.clone());
             {
                 let mut router = hub.lock().await;
                 router.register_entry(LEAD_IDENTITY, "lead-session", Some(LEAD_IDENTITY.into()));
-                router.deliver(AgentMessage::new("sender", "lead-only-marker", "lead"), LEAD_IDENTITY, "sender");
+                router.deliver(
+                    AgentMessage::new("sender", "lead-only-marker", "lead"),
+                    LEAD_IDENTITY,
+                    "sender",
+                );
             }
-            for (id, kind) in [("general-mail", SubagentType::GeneralPurpose), ("explore-mail", SubagentType::Explorer)] {
+            for (id, kind) in [
+                ("general-mail", SubagentType::GeneralPurpose),
+                ("explore-mail", SubagentType::Explorer),
+            ] {
                 {
                     let mut router = hub.lock().await;
                     router.register_entry(id, id, None);
-                    assert!(matches!(router.deliver(AgentMessage::new(LEAD_IDENTITY, id, "child follow-up"), id, LEAD_IDENTITY), Delivery::Delivered { .. }));
+                    assert!(matches!(
+                        router.deliver(
+                            AgentMessage::new(LEAD_IDENTITY, id, "child follow-up"),
+                            id,
+                            LEAD_IDENTITY
+                        ),
+                        Delivery::Delivered { .. }
+                    ));
                 }
-                let result = runner.run(SubAgentRequest::new("inspect")
-                    .with_identity(id).with_subagent_type(kind).with_max_rounds(2)).await.unwrap();
+                let result = runner
+                    .run(
+                        SubAgentRequest::new("inspect")
+                            .with_identity(id)
+                            .with_subagent_type(kind)
+                            .with_max_rounds(2),
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(result.output, "child answer");
                 assert_eq!(hub.lock().await.pending_count(id), 0);
                 assert_eq!(hub.lock().await.pending_count(LEAD_IDENTITY), 1);
-                let snapshot = super::super::session::AgentSession::load(config.storage(), id).await.unwrap();
-                assert!(snapshot.messages.iter().any(|message| message.content.as_deref().is_some_and(|text| text.contains("child follow-up"))));
+                let snapshot = super::super::session::AgentSession::load(config.storage(), id)
+                    .await
+                    .unwrap();
+                assert!(snapshot.messages.iter().any(|message| {
+                    message
+                        .content
+                        .as_deref()
+                        .is_some_and(|text| text.contains("child follow-up"))
+                }));
             }
             for request in server.await.unwrap() {
                 let messages = request["messages"].to_string();
                 assert!(messages.contains("child follow-up"), "{messages}");
                 assert!(!messages.contains("lead-only-marker"), "{messages}");
             }
-        }).await.expect("mailbox HTTP regression timed out");
+        })
+        .await
+        .expect("mailbox HTTP regression timed out");
     }
 
     #[tokio::test]
@@ -1516,7 +1575,9 @@ mod tests {
                 } else {
                     serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content": answer}}]})
                 };
-                let body = format!("data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                let body = format!(
+                    "data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
             requests
@@ -1626,7 +1687,7 @@ mod tests {
 
     #[tokio::test]
     async fn resume_inherits_type_before_routing_and_rejects_conflicts() {
-        use crate::agent::subagent::router::{route_agent_call, AgentRoute};
+        use crate::agent::subagent::router::{AgentRoute, route_agent_call};
         use crate::core::agents::{AgentToolFullInput, SubagentType};
         let root = tempfile::tempdir().unwrap();
         let config = Arc::new(Config::new(crate::core::config::ConfigParameters {
@@ -1664,20 +1725,24 @@ mod tests {
             }
         ));
         input.subagent_type = Some(SubagentType::Editor);
-        assert!(runner
-            .resolve_resume_type(&mut input)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("original subagent type"));
+        assert!(
+            runner
+                .resolve_resume_type(&mut input)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("original subagent type")
+        );
         let mut request = SubAgentRequest::new("continue").with_identity("explore-old");
         request.resume = Some("explore-old".into());
-        assert!(runner
-            .run(request)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("new task identity"));
+        assert!(
+            runner
+                .run(request)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("new task identity")
+        );
         input.resume = Some("missing".into());
         assert!(runner.resolve_resume_type(&mut input).await.is_err());
     }
@@ -1751,13 +1816,15 @@ mod tests {
                 ..Default::default()
             });
             fresh.initialize().await.unwrap();
-            assert!(fresh
-                .runtime_subagent_tasks()
-                .unwrap()
-                .lock()
-                .await
-                .get(&launch.agent_id)
-                .is_none());
+            assert!(
+                fresh
+                    .runtime_subagent_tasks()
+                    .unwrap()
+                    .lock()
+                    .await
+                    .get(&launch.agent_id)
+                    .is_none()
+            );
             let historical =
                 crate::core::tools::task_management::TaskOutputTool::new(Arc::new(fresh))
                     .create_invocation(serde_json::json!({"task_id": launch.agent_id}))
@@ -1776,10 +1843,12 @@ mod tests {
             assert_eq!(stored.status, Some(NotificationStatus::Failed));
             assert_eq!(stored.output_file, launch.output_file);
             assert!(stored.output_error.is_none());
-            assert!(tokio::fs::read_to_string(&stored.output_file)
-                .await
-                .unwrap()
-                .contains("SubAgent failed"));
+            assert!(
+                tokio::fs::read_to_string(&stored.output_file)
+                    .await
+                    .unwrap()
+                    .contains("SubAgent failed")
+            );
             assert!(matches!(
                 notifications[0].status,
                 NotificationStatus::Failed
@@ -1947,21 +2016,25 @@ mod tests {
         assert!(!queue.lock().await.has_inflight());
         assert!(queue.lock().await.drain_for_next_turn().is_empty());
         assert!(runner.resolve_name("stoppable-worker").await.is_none());
-        assert!(config
-            .runtime_agent_hub()
-            .unwrap()
-            .lock()
-            .await
-            .resolve(&launch.agent_id)
-            .is_none());
+        assert!(
+            config
+                .runtime_agent_hub()
+                .unwrap()
+                .lock()
+                .await
+                .resolve(&launch.agent_id)
+                .is_none()
+        );
         let snapshot =
             crate::agent::subagent::session::AgentSession::load(config.storage(), &launch.agent_id)
                 .await;
         if block_session_save {
             assert!(snapshot.is_err());
-            assert!(notifications[0]
-                .result
-                .contains("Failed to create agent session directory"));
+            assert!(
+                notifications[0]
+                    .result
+                    .contains("Failed to create agent session directory")
+            );
         } else {
             assert!(snapshot.unwrap().messages.iter().any(|m| m.role == "user"));
         }
@@ -1974,9 +2047,11 @@ mod tests {
         assert_eq!(output.data.unwrap()["status"], "killed");
         assert!(output.output.contains("stopped by request"));
         if block_session_save {
-            assert!(output
-                .output
-                .contains("Failed to create agent session directory"));
+            assert!(
+                output
+                    .output
+                    .contains("Failed to create agent session directory")
+            );
         }
         let response = tool
             .create_invocation(serde_json::json!({"task_id": launch.agent_id}))
@@ -2040,23 +2115,29 @@ mod tests {
         .await
         .expect("panic must close both streams and finish the background task");
         assert_eq!(notification.status, NotificationStatus::Failed);
-        assert!(notification
-            .result
-            .contains("without returning session context"));
-        assert!(!config
-            .storage()
-            .project_subagent_sessions_dir()
-            .join(format!("{}.json", launch.agent_id))
-            .exists());
+        assert!(
+            notification
+                .result
+                .contains("without returning session context")
+        );
+        assert!(
+            !config
+                .storage()
+                .project_subagent_sessions_dir()
+                .join(format!("{}.json", launch.agent_id))
+                .exists()
+        );
         assert!(runner.resolve_name("panic-worker").await.is_none());
         assert!(!queue.lock().await.has_inflight());
-        assert!(config
-            .runtime_agent_hub()
-            .unwrap()
-            .lock()
-            .await
-            .resolve(&launch.agent_id)
-            .is_none());
+        assert!(
+            config
+                .runtime_agent_hub()
+                .unwrap()
+                .lock()
+                .await
+                .resolve(&launch.agent_id)
+                .is_none()
+        );
         assert_eq!(
             runner
                 .tasks
@@ -2145,18 +2226,22 @@ mod tests {
             }]);
         progress.content = Some("intermediate progress must not leak".into());
         history.push(progress);
-        assert!(!subagent_execution_error("limit", &history)
-            .message
-            .contains("intermediate"));
+        assert!(
+            !subagent_execution_error("limit", &history)
+                .message
+                .contains("intermediate")
+        );
         history.push(StarMessage::assistant(
             "auth.rs contains the handler; tests unfinished",
         ));
         let error = subagent_execution_error("Max turns reached", &history);
         assert_eq!(error.kind, SubAgentErrorKind::ExecutionFailed);
         assert!(error.message.contains("Partial result"));
-        assert!(error
-            .message
-            .contains("auth.rs contains the handler; tests unfinished"));
+        assert!(
+            error
+                .message
+                .contains("auth.rs contains the handler; tests unfinished")
+        );
         assert!(!error.message.contains("parent answer"));
         assert!(!error.message.contains("intermediate"));
     }
@@ -2836,25 +2921,25 @@ impl AsyncSubagentRunner {
                     "mailbox": mailbox_key,
                 })),
             }),
-            crate::agent::messaging::Delivery::Broadcast { delivered_to } => {
-                Ok(ToolResult {
-                    llm_content: Some(format!(
-                        "Broadcast delivered to {} registered agents: {}.",
-                        delivered_to.len(),
-                        delivered_to.join(", ")
-                    )),
-                    return_display: Some(format!("Broadcast to {} agents", delivered_to.len())),
-                    output: format!("Broadcast to {} agents", delivered_to.len()),
-                    error: None,
-                    data: Some(serde_json::json!({
-                        "status": "broadcast_delivered",
-                        "delivered_to": delivered_to,
-                    })),
-                })
-            }
+            crate::agent::messaging::Delivery::Broadcast { delivered_to } => Ok(ToolResult {
+                llm_content: Some(format!(
+                    "Broadcast delivered to {} registered agents: {}.",
+                    delivered_to.len(),
+                    delivered_to.join(", ")
+                )),
+                return_display: Some(format!("Broadcast to {} agents", delivered_to.len())),
+                output: format!("Broadcast to {} agents", delivered_to.len()),
+                error: None,
+                data: Some(serde_json::json!({
+                    "status": "broadcast_delivered",
+                    "delivered_to": delivered_to,
+                })),
+            }),
             crate::agent::messaging::Delivery::Rejected { to, reason } => {
                 Err(crate::core::i18n::t1("agent.mail.rejected")
-                    .replace("{target}", &to).replace("{reason}", &reason).into())
+                    .replace("{target}", &to)
+                    .replace("{reason}", &reason)
+                    .into())
             }
             crate::agent::messaging::Delivery::UnknownTarget { to } => {
                 let known = router.registered_names();
@@ -2876,7 +2961,11 @@ impl AsyncSubagentRunner {
                                 .map(|(p, e)| format!("{} ({})", p, e))
                                 .collect::<Vec<_>>()
                                 .join(", "),
-                            if known.is_empty() { "(none)".to_string() } else { known.join(", ") }
+                            if known.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                known.join(", ")
+                            }
                         )
                         .into());
                     }
@@ -2886,7 +2975,10 @@ impl AsyncSubagentRunner {
                             report.accepted.join(", "),
                             to
                         )),
-                        return_display: Some(format!("Forwarded to {}", report.accepted.join(", "))),
+                        return_display: Some(format!(
+                            "Forwarded to {}",
+                            report.accepted.join(", ")
+                        )),
                         output: format!("Forwarded to peer(s): {}", report.accepted.join(", ")),
                         error: None,
                         data: Some(serde_json::json!({

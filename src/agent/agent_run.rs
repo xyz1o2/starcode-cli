@@ -118,6 +118,17 @@ fn build_auto_mode_transcript(messages: &[StarMessage], user_input: &str) -> Str
     out
 }
 
+/// 把摘要写入当前代理自己的 Auto 分类上下文槽位。
+async fn publish_auto_mode_transcript(
+    config: &crate::core::config::Config,
+    global_state: &crate::core::state::GlobalState,
+    transcript: String,
+) {
+    global_state
+        .set_auto_mode_transcript_for(config.agent_identity.as_deref(), Some(transcript))
+        .await;
+}
+
 /// 把当轮的用户消息并进对话。
 ///
 /// **紧跟在另一条 user 消息后面时合并成一条。** 运行中插入的需求（steering）
@@ -226,9 +237,12 @@ impl Agent {
                 self.tool_executor.set_agent_parent_client(&self.client);
                 self.tool_executor.set_agent_parent_thinking_effort(self.thinking_effort.clone());
                 if let Some(gs) = self.runtime_global_state() {
-                    gs.set_auto_mode_transcript(Some(build_auto_mode_transcript(
-                        &parent_messages, &user_input,
-                    ))).await;
+                    publish_auto_mode_transcript(
+                        &self.config,
+                        gs.as_ref(),
+                        build_auto_mode_transcript(&parent_messages, &user_input),
+                    )
+                    .await;
                 }
                 // 先发布开始事件，确保后续 provider 失败不能触发整条输入重放，
                 // 否则技能 shell 或 fork 的副作用可能被执行两次。
@@ -568,7 +582,7 @@ impl Agent {
             // 或系统提醒误当成用户意图，否则会改变 auto 档位对工具调用的授权判断。
             if let Some(gs) = self.runtime_global_state() {
                 let transcript = build_auto_mode_transcript(&self.session_messages, &routing_input);
-                gs.set_auto_mode_transcript(Some(transcript)).await;
+                publish_auto_mode_transcript(&self.config, gs.as_ref(), transcript).await;
             }
 
             // Create the event bridging channel and wire it on the agent.
@@ -830,9 +844,11 @@ mod tests {
     fn skill_protocol_requires_trusted_intent_and_preserves_positional_arguments() {
         let args = vec!["two  words", "", r"C:\work\path", "中文\nnext"];
         let text = format!("/directory-id {}", serde_json::to_string(&args).unwrap());
-        assert!(user_skill_call(crate::types::InputIntent::Literal, &text)
-            .unwrap()
-            .is_none());
+        assert!(
+            user_skill_call(crate::types::InputIntent::Literal, &text)
+                .unwrap()
+                .is_none()
+        );
         let call = user_skill_call(crate::types::InputIntent::CommandEligible, &text)
             .unwrap()
             .unwrap();
@@ -906,7 +922,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn trusted_user_skill_blocking_pre_hooks_prevent_execution_and_post_hooks() {
-        use crate::core::hooks::store::{save_store, HookStore, ManagedHookEvent};
+        use crate::core::hooks::store::{HookStore, ManagedHookEvent, save_store};
         use crate::core::policy::{ApprovalMode, PolicyEngine, PolicyEngineConfig};
         for definition_level in [false, true] {
             let (directory, mut agent, bus) = user_skill_fixture(
@@ -969,7 +985,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn trusted_user_skill_post_hooks_observe_success_and_failure() {
-        use crate::core::hooks::store::{save_store, HookStore, ManagedHookEvent};
+        use crate::core::hooks::store::{HookStore, ManagedHookEvent, save_store};
         for available in [true, false] {
             let (directory, mut agent, _) = user_skill_fixture(
                 crate::core::policy::PolicyEngine::new(crate::core::policy::PolicyEngineConfig {
@@ -1213,11 +1229,13 @@ mod tests {
             panic!("expected tool result before any provider activity");
         };
         assert!(result.success, "{result:?}");
-        assert!(result
-            .llm_content
-            .as_deref()
-            .unwrap()
-            .contains("Run argument"));
+        assert!(
+            result
+                .llm_content
+                .as_deref()
+                .unwrap()
+                .contains("Run argument")
+        );
         assert_eq!(
             result.data.as_ref().unwrap()["turn_thinking_effort"],
             serde_json::to_value(crate::types::ThinkingEffort::High).unwrap()
@@ -1292,7 +1310,9 @@ mod tests {
                     }
                 }
                 let frame = serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"The local fixture returned the expected result without further actions."}}]});
-                let body = format!("data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                let body = format!(
+                    "data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
             requests
@@ -1358,9 +1378,11 @@ mod tests {
             let requests = server.await.unwrap();
             assert_eq!(requests[0]["reasoning_effort"], "high");
             assert_eq!(requests[1]["reasoning_effort"], "low");
-            assert!(requests[0]["messages"]
-                .to_string()
-                .contains("skill_sandbox"));
+            assert!(
+                requests[0]["messages"]
+                    .to_string()
+                    .contains("skill_sandbox")
+            );
         })
         .await
         .expect("user skill effort regression must finish using only the local server");
@@ -1469,6 +1491,67 @@ mod tests {
                 .await
                 .expect("回合收尾后 direct stream 应关闭")
                 .is_none()
+        );
+    }
+
+    /// 生产发布入口必须使用配置身份，多个子代理不能覆盖主代理或彼此的摘要。
+    #[tokio::test]
+    async fn auto_transcript_publication_uses_current_agent_identity() {
+        let global_state = crate::core::state::GlobalState::new();
+        let main = crate::core::config::Config::new(Default::default());
+        let mut child_a = main.clone();
+        child_a.agent_identity = Some("child-a".into());
+        let mut child_b = main.clone();
+        child_b.agent_identity = Some("child-b".into());
+
+        tokio::join!(
+            publish_auto_mode_transcript(
+                &main,
+                &global_state,
+                build_auto_mode_transcript(&[], "main request"),
+            ),
+            publish_auto_mode_transcript(
+                &child_a,
+                &global_state,
+                build_auto_mode_transcript(&[], "child a request"),
+            ),
+            publish_auto_mode_transcript(
+                &child_b,
+                &global_state,
+                build_auto_mode_transcript(&[], "child b request"),
+            ),
+        );
+        for (identity, expected) in [
+            (None, "user: main request\n"),
+            (Some("child-a"), "user: child a request\n"),
+            (Some("child-b"), "user: child b request\n"),
+        ] {
+            assert_eq!(
+                global_state
+                    .auto_mode_transcript_for(identity)
+                    .await
+                    .as_deref(),
+                Some(expected),
+            );
+        }
+        publish_auto_mode_transcript(&child_a, &global_state, "updated child a".into()).await;
+        assert_eq!(
+            global_state.auto_mode_transcript_for(None).await.as_deref(),
+            Some("user: main request\n"),
+        );
+        assert_eq!(
+            global_state
+                .auto_mode_transcript_for(Some("child-b"))
+                .await
+                .as_deref(),
+            Some("user: child b request\n"),
+        );
+        assert_eq!(
+            global_state
+                .auto_mode_transcript_for(Some("child-a"))
+                .await
+                .as_deref(),
+            Some("updated child a"),
         );
     }
 
