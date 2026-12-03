@@ -806,8 +806,7 @@ pub fn build_ask_user_question_card(
     // 与上面那条一样：**只显示图标**，不显示 "Allowed (once)" 这类裁决文字。
     // 这个渲染器没有内容摘要可配，所以整行就只剩一个图标 —— 那正好，
     // 它本来就是「一行摘要」的形状。
-    if let Some(outcome) = &confirmation.outcome {
-        let _ = outcome;
+    if confirmation.outcome.is_some() {
         let state = confirmation.resolved_outcome_state();
         let (color, icon) = outcome_style(state, &palette);
         return vec![Line::from(vec![Span::styled(

@@ -144,45 +144,30 @@ impl StructuredError {
     }
 
     fn extract_code_context(output: &str, error: &str) -> Option<CodeContext> {
-        let patterns = [
-            r#"at (\S+):(\d+)"#,
-            r#"(\S+):(\d+):\d+"#,
-            r#"in (\S+) line (\d+)"#,
-            r#"(\S+)\((\d+),"#,
-        ];
+        static PATTERNS: std::sync::LazyLock<[regex::Regex; 4]> = std::sync::LazyLock::new(|| {
+            [
+                regex::Regex::new(r#"at (\S+):(\d+)"#).expect("valid code context pattern"),
+                regex::Regex::new(r#"(\S+):(\d+):\d+"#).expect("valid code context pattern"),
+                regex::Regex::new(r#"in (\S+) line (\d+)"#).expect("valid code context pattern"),
+                regex::Regex::new(r#"(\S+)\((\d+),"#).expect("valid code context pattern"),
+            ]
+        });
 
-        for pattern in &patterns {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                if let Some(cap) = re.captures(error) {
-                    let file = cap.get(1)?.as_str().to_string();
-                    let line = cap.get(2)?.as_str().parse().unwrap_or(0);
+        for (text, error_line) in [(error, error), (output, output)] {
+            for re in PATTERNS.iter() {
+                let Some(cap) = re.captures(text) else {
+                    continue;
+                };
+                let file = cap.get(1)?.as_str().to_string();
+                let line = cap.get(2)?.as_str().parse().ok()?;
 
-                    return Some(CodeContext {
-                        file,
-                        line,
-                        column: 0,
-                        surrounding_code: String::new(),
-                        error_line: error.lines().next().unwrap_or("").to_string(),
-                    });
-                }
-            }
-        }
-
-        // Try to extract from output as well
-        for pattern in &patterns {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                if let Some(cap) = re.captures(output) {
-                    let file = cap.get(1)?.as_str().to_string();
-                    let line = cap.get(2)?.as_str().parse().unwrap_or(0);
-
-                    return Some(CodeContext {
-                        file,
-                        line,
-                        column: 0,
-                        surrounding_code: String::new(),
-                        error_line: output.lines().next().unwrap_or("").to_string(),
-                    });
-                }
+                return Some(CodeContext {
+                    file,
+                    line,
+                    column: 0,
+                    surrounding_code: String::new(),
+                    error_line: error_line.lines().next().unwrap_or("").to_string(),
+                });
             }
         }
 
