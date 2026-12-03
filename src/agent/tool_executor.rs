@@ -1013,8 +1013,6 @@ impl ToolExecutor {
         let mut requires_prompt = false;
         let mut policy_requires_confirmation = false;
         let mut approved = false;
-        // 卡片是谁要求弹的，只用于面包屑。
-        let mut card_source = "unknown";
         let mut auto_ask_reason = None;
 
         let permission_hit = self.permission_manager.check_allowed_with_identity(
@@ -1191,11 +1189,9 @@ impl ToolExecutor {
             return Gate::Open;
         };
 
-        let details = match should_confirm {
-            Ok(Some(details)) => {
-                card_source = "tool";
-                details
-            }
+        // 卡片来源与详情由同一分支生成，避免无效的默认来源。
+        let (card_source, details) = match should_confirm {
+            Ok(Some(details)) => ("tool", details),
             // 工具自己没话说。兜底卡片只在**没有人授权过**的时候才需要：一旦策略
             // 放行、或用户已经给过会话/持久授权，就不该再弹。
             //
@@ -1205,17 +1201,19 @@ impl ToolExecutor {
                 // 敏感文件卡片优先于 ask 规则/兜底：它解释的是"你点过的允许
                 // 为什么这次不算数"，语义最特殊，文案最要紧，别被兜底话术盖掉。
                 if let Some(hit) = &sensitive_hit {
-                    card_source = "sensitive_file";
-                    sensitive_confirmation_details(tool_name, args, hit)
+                    (
+                        "sensitive_file",
+                        sensitive_confirmation_details(tool_name, args, hit),
+                    )
                 } else if policy_requires_confirmation {
-                    card_source = "ask_rule";
-                    policy_confirmation_details(tool_name, args)
+                    ("ask_rule", policy_confirmation_details(tool_name, args))
                 } else if auto_ask_reason.is_some() {
-                    card_source = "auto_fallback";
-                    auto_confirmation_details(tool_name, args)
+                    ("auto_fallback", auto_confirmation_details(tool_name, args))
                 } else {
-                    card_source = "fallback_default";
-                    default_confirmation_details(tool_name, args)
+                    (
+                        "fallback_default",
+                        default_confirmation_details(tool_name, args),
+                    )
                 }
             }
             Ok(None) => return Gate::Open,
@@ -5913,7 +5911,6 @@ mod tests {
         use crate::core::policy::PolicyEngine;
         use crate::types::StarToolCallFunction;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
 
         let temp = tempfile::tempdir().expect("create temporary directory");
         let mut params = ConfigParameters::default();

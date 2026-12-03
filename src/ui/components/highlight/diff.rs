@@ -173,10 +173,6 @@ pub fn render_diff_lines(diff_text: &str, filename: &str, width: u16) -> Vec<Lin
                     .old_line
                     .map(|n| format!("{:>4}", n))
                     .unwrap_or_else(|| "    ".to_string());
-                let new_num = diff_line
-                    .new_line
-                    .map(|n| format!("{:>4}", n))
-                    .unwrap_or_else(|| "    ".to_string());
                 result.push(Line::from(vec![
                     Span::styled(
                         format!("{} │ ", old_num),

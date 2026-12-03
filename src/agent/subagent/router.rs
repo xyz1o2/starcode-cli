@@ -3,9 +3,7 @@
 //! 对标 CCB sub-agents.mdx §路由规则 + coordinator-and-swarm.mdx §AgentTool 分流。
 //! 纯决策函数：根据参数和上下文返回 AgentRoute，不执行任何副作用。
 
-use crate::core::agents::{
-    AgentExecutionMode, AgentIsolation, AgentToolFullInput, SubAgentRequest, SubagentType,
-};
+use crate::core::agents::{AgentToolFullInput, SubAgentRequest, SubagentType};
 
 // ── AgentRoute ───────────────────────────────────────────────────────────
 

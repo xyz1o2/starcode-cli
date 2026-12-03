@@ -690,11 +690,8 @@ pub fn wrap_char_ranges(
         if has_word && width + pending + tok_w > avail {
             push_line(&mut out, chars, start.unwrap_or(tok_start), end);
             start = None;
-            end = 0;
             width = 0;
             pending = 0;
-            keep_indent = false;
-            has_word = false;
             avail = rest_width.max(1);
         }
         match start {

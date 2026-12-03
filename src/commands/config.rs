@@ -58,7 +58,7 @@ pub async fn config(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     }
 }
 
-fn reply(mut ctx: CommandContext<'_>, message: String) -> CommandResult {
+fn reply(ctx: CommandContext<'_>, message: String) -> CommandResult {
     ctx.state
         .chat_history
         .push(ChatEntry::assistant(message).with_streaming(false));
@@ -272,7 +272,7 @@ fn runtime_context_from_applied(
         .map(crate::core::context_policy::ContextWindowSelection::Fixed)
 }
 
-pub(crate) async fn set_from_args(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub(crate) async fn set_from_args(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     // `extended::config_set` calls this with the already-stripped argument list;
     // accepting a leading `set` too keeps both entry points honest.
     let args = if args.first().map(|s| s.as_str()) == Some("set") {
@@ -380,7 +380,7 @@ pub(crate) async fn set_from_args(mut ctx: CommandContext<'_>, args: Vec<String>
     reply(ctx, lines.join("\n"))
 }
 
-async fn show_value(mut ctx: CommandContext<'_>, key: &str) -> CommandResult {
+async fn show_value(ctx: CommandContext<'_>, key: &str) -> CommandResult {
     let settings_manager = get_settings_manager().await.map_err(|e| e.to_string())?;
     let settings = settings_manager
         .load_user_settings()
@@ -442,7 +442,7 @@ fn render_config_value(settings: &UserSettings, key: &str) -> String {
     }
 }
 
-pub(crate) async fn reset_preferences(mut ctx: CommandContext<'_>) -> CommandResult {
+pub(crate) async fn reset_preferences(ctx: CommandContext<'_>) -> CommandResult {
     let settings_manager = get_settings_manager().await.map_err(|e| e.to_string())?;
     let mut settings = settings_manager
         .load_user_settings()
@@ -525,7 +525,7 @@ fn redact_secrets(value: &mut serde_json::Value) {
     }
 }
 
-async fn export_snapshot(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+async fn export_snapshot(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let settings_manager = get_settings_manager().await.map_err(|e| e.to_string())?;
     let settings = settings_manager
         .load_user_settings()
@@ -559,10 +559,7 @@ async fn export_snapshot(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
     )
 }
 
-pub(crate) async fn import_snapshot(
-    mut ctx: CommandContext<'_>,
-    args: Vec<String>,
-) -> CommandResult {
+pub(crate) async fn import_snapshot(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let Some(path) = args.first() else {
         return reply(ctx, "Usage: /config import <path>".to_string());
     };
@@ -844,7 +841,7 @@ pub async fn lang(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     settings(ctx, fwd).await
 }
 
-pub async fn theme(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub async fn theme(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if args.is_empty() {
         // 打开交互式主题选择器（↑↓ 实时预览 / Enter 应用 / Esc 取消恢复）
         let themes = crate::ui::components::highlight::theme_picker::available_themes();

@@ -425,7 +425,7 @@ impl ToolInvocation for ReadFileToolInvocation {
                     if result.is_truncated.unwrap_or(false) {
                         let (start, end) = result.lines_shown.unwrap_or((0, 0));
                         let total = result.original_line_count.unwrap_or(0);
-                        let next_offset = end; // 0-based offset for next read
+                        let _next_offset = end; // 0-based offset for next read
 
                         format!(
                     "The file content has been truncated (showing lines {}-{} of {} total).\n\

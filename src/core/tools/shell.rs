@@ -1247,7 +1247,7 @@ impl ToolInvocation for ShellToolInvocation {
             let mut stdout_output = String::new();
             let mut stderr_output = String::new();
 
-            let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+            let (tx, rx) = tokio::sync::mpsc::channel(100);
             let tx_out = tx.clone();
             let tx_err = tx.clone();
 

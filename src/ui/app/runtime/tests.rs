@@ -1,8 +1,6 @@
 //! UI 循环里那几个纯函数的测试。
 //!
 use super::*;
-
-use super::*;
 use crate::types::ChatEntry;
 
 #[test]

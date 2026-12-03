@@ -13,9 +13,6 @@ use crate::core::config::providers::{
 };
 use crate::core::i18n;
 use crate::ui::state::{ChatState, PaletteAction, PaletteItem, PaletteMode};
-use crate::ui::utils::status::{
-    approval_mode_label, current_model_id, current_provider_display, current_provider_id,
-};
 use std::collections::HashSet;
 
 pub fn get_main_palette_items() -> Vec<PaletteItem> {

@@ -8,8 +8,6 @@ use crate::commands::parity::remote::goal_manager;
 use crate::commands::parity::remote::goal_status_icon;
 use crate::commands::parity::remote::resolve_goal_id;
 use crate::commands::parity::remote::short_id;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// 参数先校验再加载存储；`--` 或 `add` 可显式创建保留词开头的标题。
@@ -178,6 +176,7 @@ fn goal_output(
 #[cfg(test)]
 mod goal_tests {
     use super::*;
+    use crate::runtime::messages::AgentRequest;
 
     #[test]
     fn parser_handles_help_reserved_title_and_strict_arguments() {

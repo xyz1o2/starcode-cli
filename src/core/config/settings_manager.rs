@@ -899,7 +899,7 @@ mod env_block_tests {
     fn env_block_never_overrides_process_critical_keys() {
         const BLOCKED: &[&str] = &["PATH", "HOME", "PWD"];
         for key in BLOCKED {
-            let settings: ProjectSettings =
+            let _: ProjectSettings =
                 serde_json::from_str(&format!(r#"{{"env":{{"{}":"x"}}}}"#, key)).expect("合法形状");
             let would_apply = !BLOCKED.contains(key);
             assert!(!would_apply, "{} 必须被 apply_env_block 的黑名单拦下", key);

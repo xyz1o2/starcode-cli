@@ -23,7 +23,6 @@ use super::{AgentMessage, SharedAgentRouter};
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
-use std::sync::Arc;
 
 /// 消息体上限（设计 §7.2 第 5 条：64 KB，对齐 mailbox 节流思路）。
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -134,7 +133,7 @@ impl PeerMailClient {
 
     /// 转发一条消息到全部对端（单播消息按对端自行解析 identity；
     /// `to == "*all"` 是跨机广播，普通 `"*"` 只在本进程广播，见 §7.2 第 3 条）。
-    pub async fn forward(&self, mut msg: AgentMessage, to: &str) -> PeerForwardReport {
+    pub async fn forward(&self, msg: AgentMessage, _to: &str) -> PeerForwardReport {
         let mut accepted = Vec::new();
         let mut failed = Vec::new();
         for peer in &self.peers {
@@ -602,7 +601,7 @@ mod tests {
             "lead-a",
             Some(crate::agent::messaging::LEAD_IDENTITY.into()),
         );
-        let (bound_a, handle_a) =
+        let (_bound_a, handle_a) =
             spawn_inbound_listener(hub_a.clone(), cfg("127.0.0.1", 0, None, true))
                 .await
                 .unwrap();

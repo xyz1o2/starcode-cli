@@ -207,7 +207,7 @@ impl PromptBuilder {
     ///
     /// 刻意**不接收**当轮短名单：指南清单由 `CORE_TOOL_NAMES` 决定，
     /// 正文由 loader 按 mtime 读取；新增工具发现不应改动这份清单。
-    fn load_selective_system_prompts(mode: PromptMode) -> Option<String> {
+    fn load_selective_system_prompts(_mode: PromptMode) -> Option<String> {
         let enabled = cached_system_prompts_dir_enabled();
 
         if !enabled {

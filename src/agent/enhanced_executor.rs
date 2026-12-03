@@ -1,4 +1,4 @@
-use crate::types::{StarMessage, StarToolCall};
+use crate::types::StarMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -171,10 +171,10 @@ impl PostSamplingHooksManager {
     /// 执行Post-sampling hooks
     pub async fn execute_hooks(
         &self,
-        messages: &[StarMessage],
-        system_prompt: &str,
-        user_context: &str,
-        system_context: &str,
+        _messages: &[StarMessage],
+        _system_prompt: &str,
+        _user_context: &str,
+        _system_context: &str,
     ) -> Vec<PostSamplingHookResult> {
         let mut results = Vec::new();
 
@@ -233,7 +233,7 @@ impl BashClassifierChecker {
     }
 
     /// 开始推测性检查
-    pub fn start_speculative_check(&mut self, command: &str, permission_mode: &str) {
+    pub fn start_speculative_check(&mut self, command: &str, _permission_mode: &str) {
         self.is_checking = true;
         self.check_result = None;
 
@@ -605,7 +605,12 @@ impl ToolUseSummaryGenerator {
     }
 
     /// 生成工具使用摘要
-    pub fn generate_summary(&self, tool_name: &str, input: &Value, output: &str) -> Option<String> {
+    pub fn generate_summary(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        _output: &str,
+    ) -> Option<String> {
         match tool_name {
             "Bash" => {
                 if let Some(command) = input.get("command").and_then(|v| v.as_str()) {

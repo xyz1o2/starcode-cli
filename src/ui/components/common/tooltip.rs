@@ -65,7 +65,7 @@ fn render_tooltip_arrow(position: TooltipPosition, theme: &Theme) -> Line<'stati
 }
 
 /// 渲染快捷键提示
-pub fn render_key_hint(key: &str, description: &str, theme: &Theme) -> Span<'static> {
+pub fn render_key_hint(key: &str, _description: &str, theme: &Theme) -> Span<'static> {
     Span::styled(
         format!(" {} ", key),
         Style::default()

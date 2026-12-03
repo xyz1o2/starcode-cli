@@ -820,8 +820,8 @@ impl Agent {
         messages: &mut Vec<StarMessage>,
         tool_call: &StarToolCall,
         result: ToolResult,
-        skip_verification: bool,
-        verification_required: &mut tool_helpers::VerificationState,
+        _skip_verification: bool,
+        _verification_required: &mut tool_helpers::VerificationState,
         loop_state: &mut LoopState,
         successful_edit_happened: &mut bool,
     ) {
@@ -930,7 +930,7 @@ impl Agent {
         user_input: &str,
         messages: &mut Vec<StarMessage>,
         active_tools: &HashSet<String>,
-        current_turn: i32,
+        _current_turn: i32,
         state: &mut tool_helpers::VerificationState,
         skip_verification: bool,
         loop_state: &mut LoopState,
@@ -2161,7 +2161,7 @@ mod tests {
 
     #[tokio::test]
     async fn loaded_skill_effort_updates_only_the_calling_agent() {
-        use crate::core::tools::tools::{BaseDeclarativeTool, ToolInvocation};
+        use crate::core::tools::tools::BaseDeclarativeTool;
         use crate::types::ThinkingEffort;
 
         let directory = tempfile::tempdir().expect("temporary project");

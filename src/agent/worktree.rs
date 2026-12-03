@@ -167,7 +167,7 @@ impl WorktreeManager {
     }
 
     /// 合并 worktree 分支到主分支
-    pub fn merge_worktree(&self, branch: &str, target: &str) -> Result<(), String> {
+    pub fn merge_worktree(&self, branch: &str, _target: &str) -> Result<(), String> {
         let output = Command::new("git")
             .args(["merge", "--no-ff", branch])
             .output()

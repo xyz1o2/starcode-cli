@@ -1,8 +1,8 @@
 use crate::core::config::Config;
 use crate::core::confirmation_bus::MessageBus;
 use crate::core::tools::tools::{
-    BaseDeclarativeTool, Kind, ToolCallConfirmationDetails, ToolError, ToolInvocation,
-    ToolLocation, ToolResult,
+    BaseDeclarativeTool, Kind, ToolCallConfirmationDetails, ToolInvocation, ToolLocation,
+    ToolResult,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

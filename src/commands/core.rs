@@ -1,7 +1,7 @@
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::types::ChatEntry;
 
-pub async fn help(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub async fn help(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     // /help keys — 打开键位快捷键弹窗（与 F1 相同）
     if args.first().map(|s| s.as_str()) == Some("keys") {
         ctx.state.show_help = true;

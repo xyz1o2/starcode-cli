@@ -8,7 +8,7 @@ use super::*;
 /// Parse ANSI escape sequences from raw stdin bytes into crossterm Events.
 /// Returns (bytes_consumed, Option<Event>). If 0 consumed, need more bytes.
 pub(super) fn parse_ansi_event(buf: &[u8]) -> (usize, Option<Event>) {
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     if buf.is_empty() {
         return (0, None);

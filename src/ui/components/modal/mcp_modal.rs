@@ -28,14 +28,13 @@ pub fn render_mcp_modal(
     );
     let (body, footer) = with_footer(inner);
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    match &view {
-        McpView::List => lines = mcp_list_lines(state, body.height),
-        McpView::ServerMenu { name } => lines = mcp_menu_lines(state, name),
-        McpView::Tools { name } => lines = mcp_tools_lines(state, name, body.height),
-        McpView::ToolDetail { name, index } => lines = mcp_detail_lines(state, name, *index),
-        McpView::ConfirmRemove { name } => lines = mcp_confirm_lines(name),
-    }
+    let lines = match &view {
+        McpView::List => mcp_list_lines(state, body.height),
+        McpView::ServerMenu { name } => mcp_menu_lines(state, name),
+        McpView::Tools { name } => mcp_tools_lines(state, name, body.height),
+        McpView::ToolDetail { name, index } => mcp_detail_lines(state, name, *index),
+        McpView::ConfirmRemove { name } => mcp_confirm_lines(name),
+    };
     render_body(f, body, lines);
 
     let hints: &[(&str, &str)] = match &view {

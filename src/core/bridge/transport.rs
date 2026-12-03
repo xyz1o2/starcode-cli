@@ -3,9 +3,7 @@
 /// 对标claude-code-main的src/bridge/replBridgeTransport.ts
 /// 提供WebSocket、Stdio和HTTP传输
 use async_trait::async_trait;
-use futures::Stream;
 use std::collections::VecDeque;
-use std::pin::Pin;
 use tokio::sync::mpsc;
 
 /// 传输类型

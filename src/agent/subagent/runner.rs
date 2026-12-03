@@ -6,9 +6,7 @@
 use crate::agent::subagent::notification::{
     NotificationQueue, NotificationStatus, NotificationUsage, TaskNotification,
 };
-use crate::agent::subagent::progress::{
-    AgentProgressTracker, SubAgentProgress, SubAgentProgressSink,
-};
+use crate::agent::subagent::progress::{AgentProgressTracker, SubAgentProgressSink};
 use crate::core::agents::{
     SharedSubAgentRunner, SubAgentError, SubAgentErrorKind, SubAgentRequest, SubAgentResult,
 };
@@ -290,7 +288,7 @@ impl StarAgentRunner {
         sink: Option<SubAgentProgressSink>,
         stop: Option<Arc<std::sync::atomic::AtomicBool>>,
         tasks: Option<&crate::agent::subagent::tasks::SharedSubagentTasks>,
-        session_storage: &crate::core::config::storage::Storage,
+        _session_storage: &crate::core::config::storage::Storage,
     ) -> Result<SubAgentResult, SubAgentError> {
         use crate::core::hooks::store::ManagedHookEvent;
         let identity = request

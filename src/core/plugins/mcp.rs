@@ -85,7 +85,6 @@ pub fn qualify_plugin_mcp_server_name(plugin_name: &str, server_name: &str) -> S
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     /// 插件 manifest 里的 `mcpServers` 必须能被解析成可注册的 server 配置。
     ///

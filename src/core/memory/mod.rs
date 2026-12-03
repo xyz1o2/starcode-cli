@@ -383,7 +383,6 @@ pub fn format_memory_summary(summary: &MemorySummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[tokio::test]
     async fn test_memory_roundtrip() {

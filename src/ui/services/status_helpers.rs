@@ -1,10 +1,5 @@
-use super::*;
 use crate::ui::utils::text::format_elapsed_for_tool;
-use std::time::Instant;
 
-use crate::core::i18n;
-use crate::runtime::messages::StreamMessage;
-use crate::types::{ChatEntry, ChatEntryType};
 use crate::ui::state::store::ChatState;
 
 pub(super) fn should_suppress_redundant_result_after_confirmation(

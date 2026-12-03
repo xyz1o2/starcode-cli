@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn reveal_all_drops_progress_for_one_entry() {
-        let mut state = state_with_streaming("abcdef");
+        let state = state_with_streaming("abcdef");
         let idx = state.chat_history.len() - 1;
         let mut tw = TypewriterState::new();
         tw.cps = 10.0;

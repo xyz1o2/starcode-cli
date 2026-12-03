@@ -43,9 +43,7 @@ use crate::runtime::messages::{
     AgentRequest, RuntimeSettingsAcknowledgement, StreamMessage, StreamStartKind,
 };
 use crate::types::{ChatEntry, ChatEntryType, EntryStatus, StarToolCall, ToolResult};
-use crate::ui::app::logic::{
-    emit_status_text, enqueue_user_message, recover_missing_tool_results, save_tool_output,
-};
+use crate::ui::app::logic::{emit_status_text, recover_missing_tool_results, save_tool_output};
 use crate::ui::state::store::{
     ChatState, QueuedConfirmation, RuntimeSettingsPersistence, ToastKind,
 };
@@ -1017,11 +1015,6 @@ pub async fn handle_stream_update(
             message_id,
             tool_calls,
         } => {
-            let _start_idx = state
-                .message_start_indices
-                .get(&message_id)
-                .copied()
-                .unwrap_or(0);
             // Get the current associated Assistant message index
             let assistant_idx = match state.stream_targets.get(&message_id).copied() {
                 Some(v) => v,
@@ -1032,15 +1025,6 @@ pub async fn handle_stream_update(
             }
             clear_stale_retry_status(state);
             // 1. End the current Assistant message's streaming state
-            let had_thinking = if let Some(entry) = state.chat_history.get(assistant_idx) {
-                entry.entry_type == ChatEntryType::Assistant
-                    && entry
-                        .reasoning_content
-                        .as_deref()
-                        .is_some_and(|text| !text.trim().is_empty())
-            } else {
-                false
-            };
             finalize_entry_streaming(state, assistant_idx);
             // 工具行会立刻出现在正文下方；如果此时正文还在打字机“落针”，
             // 屏幕上就是“工具先显示、文字还在慢慢冒”的双行错位。
@@ -1049,8 +1033,7 @@ pub async fn handle_stream_update(
 
             // 2. Append tool calls with individual transition messages
             // This creates: thinking → explain1 → tool1 → explain2 → tool2 → ...
-            let mut _insert_pos = state.chat_history.len();
-            for (i, tc) in tool_calls.iter().cloned().enumerate() {
+            for tc in tool_calls.iter().cloned() {
                 // Skip if this tool call already exists (e.g., re-emitted after confirmation)
                 let existing_idx = state.chat_history.iter().position(|e| {
                     e.entry_type == ChatEntryType::ToolCall
@@ -1116,7 +1099,6 @@ pub async fn handle_stream_update(
                         "arguments": tc.function.arguments,
                     }),
                 );
-                _insert_pos += 1;
             }
             // 3. Update stream_targets to point to the next position
             // This way, when the next Content message arrives, it will create a new Assistant Entry because idx == len

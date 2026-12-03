@@ -7,7 +7,7 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::types::{AgentTaskStatus, ChatEntry, ChatEntryType};
+use crate::types::{AgentTaskStatus, ChatEntry};
 use crate::ui::state::ChatState;
 use crate::ui::themes::theme::Theme;
 

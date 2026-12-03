@@ -61,7 +61,7 @@ impl SkillGenerator {
     }
 
     /// 生成技能名称
-    fn generate_skill_name(&self, observation: &Observation) -> String {
+    fn generate_skill_name(&self, _observation: &Observation) -> String {
         format!("skill_{}", self.generation_count)
     }
 

@@ -5,7 +5,6 @@ use crate::core::extensions::marketplace::Marketplace;
 use crate::core::extensions::registry::ExtensionRegistryManager;
 use crate::core::extensions::types::*;
 use crate::core::i18n;
-use std::path::Path;
 
 pub async fn execute_extension_command(args: &[&str]) -> Result<String, String> {
     let registry = ExtensionRegistryManager::new();
@@ -259,7 +258,7 @@ impl Sandbox {
         }
     }
 
-    fn root(&self) -> &Path {
+    fn root(&self) -> &std::path::Path {
         self._dir.path()
     }
 

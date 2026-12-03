@@ -119,7 +119,7 @@ impl SessionMemoryCompactStrategy {
 
             if !tool_msgs.is_empty() {
                 let summary = self.summarize_tool_messages(&tool_msgs);
-                let mut summary_msg = StarMessage::system(&summary);
+                let summary_msg = StarMessage::system(&summary);
                 result.push(summary_msg);
             }
         }

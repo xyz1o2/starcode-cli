@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::store::{matcher_matches, ManagedHook, ManagedHookEvent};
+use super::store::{ManagedHook, ManagedHookEvent};
 
 /// CC 对 `command` 类 hook 的默认超时（秒）。`runner.rs` 另有 1000ms 下限。
 const DEFAULT_COMMAND_HOOK_TIMEOUT_SECS: u64 = 600;
@@ -218,6 +218,7 @@ pub fn load_settings_hooks(cwd: &Path) -> Vec<ManagedHook> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::hooks::store::matcher_matches;
 
     #[test]
     fn matcher_wildcard_and_absent_match_everything() {

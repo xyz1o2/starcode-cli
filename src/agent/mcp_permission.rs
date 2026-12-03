@@ -1,6 +1,6 @@
-use crate::types::{StarMessage, StarToolCall};
+use crate::types::StarMessage;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// MCP服务器类型 - 对标claude-code的McpServerType
 #[derive(Debug, Clone, PartialEq, Eq)]

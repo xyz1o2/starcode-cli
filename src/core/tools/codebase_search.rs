@@ -1451,12 +1451,12 @@ fn search_codebase_with_limits(
     // 字面独有候选（`file:0`）不在语义结果里，lookup 查不到 —— 这里补一份
     // 最小可用的 SearchResult，让它照样能进重排。分数给 0：它靠 RRF 的
     // 排名位置进入，而不是靠伪造的高分挤掉语义真正命中的块。
-    let mut rerank_candidates: Vec<RerankCandidate> = fused
+    let rerank_candidates: Vec<RerankCandidate> = fused
         .iter()
         .filter_map(|f| {
             result_lookup.get(&f.id).map(|r| (*r).clone()).or_else(|| {
                 let (file_path, start_line) = f.id.rsplit_once(':')?;
-                let start_line: usize = start_line.parse().ok()?;
+                let _start_line: usize = start_line.parse().ok()?;
                 let chunk = literal_only_files.get(file_path)?.clone();
                 Some(crate::core::context::search_engine::SearchResult {
                     file_path: file_path.to_string(),

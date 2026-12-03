@@ -367,7 +367,7 @@ fn format_bytes(bytes: usize) -> String {
     }
 }
 
-pub async fn run(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if args
         .iter()
         .any(|arg| arg == "-h" || arg == "--help" || arg == "help")

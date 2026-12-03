@@ -1869,7 +1869,7 @@ fn execute_with_env(env: &ImportEnv, options: &ImportOptions) -> Result<String, 
     ))
 }
 
-pub async fn run(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(error) => {

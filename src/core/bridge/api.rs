@@ -1,4 +1,4 @@
-use super::message::{BridgeMessage, MessageType};
+use super::message::BridgeMessage;
 /// Bridge API
 use super::BridgeManager;
 
@@ -20,7 +20,7 @@ impl BridgeApi {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, ApiError> {
-        let message = BridgeMessage::command(method, params);
+        let _message = BridgeMessage::command(method, params);
 
         Err(ApiError::InternalError(
             "bridge command execution is not wired".to_string(),
@@ -29,7 +29,7 @@ impl BridgeApi {
 
     /// 查询状态
     pub async fn query_status(&self, method: &str) -> Result<serde_json::Value, ApiError> {
-        let message = BridgeMessage::query(method);
+        let _message = BridgeMessage::query(method);
 
         Err(ApiError::InternalError(
             "bridge query execution is not wired".to_string(),

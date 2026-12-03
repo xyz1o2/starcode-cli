@@ -98,7 +98,7 @@ fn verify_python(file_path: &str, _content: &str) -> EditVerificationResult {
             errors: vec![],
             suggestion: None,
         },
-        Err(e) => {
+        Err(_e) => {
             // python3 not found - skip verification
             EditVerificationResult {
                 file_path: file_path.to_string(),

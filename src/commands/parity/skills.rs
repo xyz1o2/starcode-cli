@@ -3,8 +3,6 @@
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::on_off;
 use crate::commands::parity::core::push_msg;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// 载入**所有来源**的 SKILL.md（项目 / 全局 / 扩展安装）。

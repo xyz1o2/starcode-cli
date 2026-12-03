@@ -76,7 +76,7 @@ pub fn render_bordered_block(
     content: Vec<Line<'static>>,
     width: usize,
     border_color: Color,
-    title_color: Color,
+    _title_color: Color,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 

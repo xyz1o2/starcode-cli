@@ -245,8 +245,6 @@ pub fn sanitize_for_tui(input: &str) -> String {
 /// being displayed as raw text in the UI.
 fn strip_xml_tags_inplace(s: &mut String) {
     let mut result = String::with_capacity(s.len());
-    let mut in_tag = false;
-    let mut tag_start = 0;
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
 
@@ -263,8 +261,6 @@ fn strip_xml_tags_inplace(s: &mut String) {
                 || remaining.starts_with("<tool")
                 || remaining.starts_with("<system")
             {
-                in_tag = true;
-                tag_start = i;
                 // Skip to end of tag
                 while i < chars.len() && chars[i] != '>' {
                     i += 1;
@@ -272,7 +268,6 @@ fn strip_xml_tags_inplace(s: &mut String) {
                 if i < chars.len() {
                     i += 1; // Skip '>'
                 }
-                in_tag = false;
                 continue;
             }
         }

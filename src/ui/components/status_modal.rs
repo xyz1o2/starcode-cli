@@ -230,7 +230,7 @@ const SETTING_ITEMS: &[SettingItem] = &[
     SettingItem {
         id: "output_style",
         label: "Output Style",
-        get_value: |s| {
+        get_value: |_s| {
             crate::core::config::settings_manager::SettingsManager::new()
                 .ok()
                 .and_then(|_| Some("default".to_string()))

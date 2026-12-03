@@ -1,7 +1,7 @@
 use crate::agent::skills::{register_custom_subagents, SubAgentManager, SubTask};
 use crate::core::tools::{
-    BaseDeclarativeTool, Kind, ToolCallConfirmationDetails, ToolError, ToolInvocation,
-    ToolLocation, ToolResult as CoreToolResult,
+    BaseDeclarativeTool, Kind, ToolError, ToolInvocation, ToolLocation,
+    ToolResult as CoreToolResult,
 };
 
 use async_trait::async_trait;

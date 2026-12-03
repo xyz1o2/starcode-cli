@@ -362,7 +362,7 @@ pub struct BudgetModeStatus {
 
 impl BudgetModeStatus {
     pub fn new(
-        manager: &BudgetModeManager,
+        _manager: &BudgetModeManager,
         config: BudgetModeConfig,
         stats: BudgetModeStats,
     ) -> Self {

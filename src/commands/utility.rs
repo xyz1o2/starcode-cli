@@ -2,7 +2,6 @@ use crate::commands::execution::{CommandContext, CommandResult};
 use crate::core::i18n;
 use crate::types::{ChatEntry, ChatEntryType};
 use crate::utils::checkpoint_manager;
-use arboard::Clipboard;
 
 pub async fn undo(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     // File-history rewind: revert to the most recent snapshot.
@@ -70,7 +69,7 @@ pub(crate) fn nth_latest_assistant(history: &[ChatEntry], index: usize) -> Optio
         .nth(index - 1)
 }
 
-pub async fn copy(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub async fn copy(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let index = match args.first() {
         None => 1,
         Some(raw) => match raw.parse::<usize>() {

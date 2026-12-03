@@ -1,6 +1,6 @@
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::core::config::provider_store::ProviderStore;
-use crate::core::config::providers::{get_provider_by_id, ALL_PROVIDERS};
+use crate::core::config::providers::ALL_PROVIDERS;
 use crate::types::ChatEntry;
 use clap::Subcommand;
 
@@ -22,7 +22,7 @@ pub async fn execute_model_command(ctx: CommandContext<'_>, cmd: ModelCommand) -
     }
 }
 
-async fn list_models(mut ctx: CommandContext<'_>) -> CommandResult {
+async fn list_models(ctx: CommandContext<'_>) -> CommandResult {
     // 优先显示实际从 API 获取到的模型列表（含当前模型标记），而不是静态占位文本
     if !ctx.state.available_models.is_empty() {
         let current = &ctx.state.current_model;
@@ -153,7 +153,7 @@ pub(crate) fn split_provider_qualified_model(
     }
 }
 
-async fn use_model(mut ctx: CommandContext<'_>, model_id: String) -> CommandResult {
+async fn use_model(ctx: CommandContext<'_>, model_id: String) -> CommandResult {
     // Bare model names resolve against the worker-confirmed active provider. Disk settings are
     // persistence output, not runtime authority, so they must not select this transition.
     let (qualified_provider, model_name) =

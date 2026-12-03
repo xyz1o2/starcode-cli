@@ -20,7 +20,6 @@ mod tool_approval;
 use ask_user_question::*;
 use bg_agent::*;
 use chat_search::*;
-use palette_action::*;
 use provider_form::*;
 use tool_approval::*;
 
@@ -35,8 +34,7 @@ pub(crate) use tool_approval::{handle_input_modal, handle_task_panel_key};
 
 pub(crate) use super::clipboard_paste::push_cursor_off_sentinel_pub;
 use super::clipboard_paste::{
-    collect_modal_input, detect_file_paths, insert_file_paste_block, insert_image_paste_block,
-    insert_paste_block, maybe_auto_fold_input, normalize_modal_api_key, normalize_modal_base_url,
+    collect_modal_input, normalize_modal_api_key, normalize_modal_base_url,
     push_cursor_off_sentinel, reset_main_textarea, save_clipboard_image, sync_input_from_textarea,
 };
 use super::clipboard_paste::{PASTE_ENTER_GUARD_MS, RAPID_PASTE_KEY_INTERVAL_MS};
@@ -2120,6 +2118,7 @@ fn apply_vim_motion(state: &mut ChatState, motion: &crate::ui::vim::motions::Mot
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::events::clipboard_paste::{insert_image_paste_block, insert_paste_block};
     use crate::ui::state::store::AgentTaskInfo;
 
     #[tokio::test]

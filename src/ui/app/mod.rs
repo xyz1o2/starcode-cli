@@ -7,8 +7,6 @@ mod tests;
 
 use crate::ui::state::ChatState;
 use ratatui::prelude::Rect;
-use ratatui::style::{Color, Style};
-use ratatui::widgets::Block;
 
 /// 渲染算出来、需要写回 [`ChatState`] 的布局结果。
 ///
@@ -56,7 +54,6 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
 
     // Spinner between chat and footer — always reserve space to avoid layout jump
     // The spinner provides feedback that work is happening
-    let show_spinner = state.is_processing;
     let spinner_h = 2u16; // Always reserve 2 lines to prevent layout jumps
 
     // Token warning: show when context window is getting full

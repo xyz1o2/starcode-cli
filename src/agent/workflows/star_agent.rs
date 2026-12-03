@@ -18,7 +18,7 @@ pub struct AgentRunOutcome {
 use crate::agent::Agent;
 use crate::core::config::Config;
 use crate::core::context_policy::{
-    ContextWindowEvidence, ContextWindowSelection, ResolvedContextPolicy, RuntimeSettingOutcome,
+    ContextWindowEvidence, ResolvedContextPolicy, RuntimeSettingOutcome,
 };
 use crate::core::state::{FileSnapshot, ReadFileState};
 use crate::llm::client::StarClient;
@@ -32,7 +32,6 @@ use crate::types::{
     ChatEntry, StarMessage, StarUsage, StreamingChunk, StreamingChunkType, ToolResult,
 };
 use futures::Stream;
-use sha2::{Digest, Sha256};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::pin::Pin;

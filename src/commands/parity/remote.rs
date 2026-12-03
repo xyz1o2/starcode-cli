@@ -5,8 +5,6 @@ use crate::commands::parity::core::on_off;
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::redact;
 use crate::commands::parity::core::run;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// 收集本机可用于配对的 LAN 地址

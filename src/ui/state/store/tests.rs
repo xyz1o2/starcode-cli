@@ -55,7 +55,6 @@ fn no_flag_means_not_loading_even_with_a_stale_timestamp() {
     state.awaiting_models_since = Some(std::time::Instant::now() - MODELS_LOADING_DEADLINE);
     assert!(!state.models_loading());
 }
-use super::*;
 use crate::types::{ChatEntry, ChatEntryType};
 
 /// 测试用例的输入文本绝不能落进用户真实的草稿文件：`save_draft` 每次输入变化都写盘，

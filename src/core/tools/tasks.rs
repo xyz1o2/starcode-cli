@@ -371,7 +371,7 @@ impl ToolInvocation for TodoWriteInvocation {
         let workspace = self.workspace.clone();
 
         Box::pin(async move {
-            let output = tokio::task::spawn_blocking(move || {
+            let _output = tokio::task::spawn_blocking(move || {
                 let mut manager =
                     TaskManager::load_from_file(&path).unwrap_or_else(|_| TaskManager::new());
                 // 整表替换前把旧图交给 next_todo_graph：旧节点的 completed_at 按

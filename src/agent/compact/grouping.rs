@@ -49,7 +49,7 @@ impl MessageGroupingStrategy {
         &self,
         msg: &StarMessage,
         current_group: &MessageGroup,
-        index: usize,
+        _index: usize,
     ) -> bool {
         // 如果当前组为空，不需要开始新组
         if current_group.is_empty() {

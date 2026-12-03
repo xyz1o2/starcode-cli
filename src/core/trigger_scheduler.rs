@@ -8,7 +8,7 @@
 //!
 //! 本模块只负责存储与时间换算；到期消息由 UI 按所属会话投递。
 
-use chrono::{Local, Timelike};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

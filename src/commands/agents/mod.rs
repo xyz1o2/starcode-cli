@@ -358,7 +358,7 @@ async fn execute_agent_team_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::{CommandFactory, FromArgMatches};
+    use clap::FromArgMatches;
 
     /// 与 `commands/mod.rs` 的 `simple_command_wrapper!` 走同一条 clap 路径：
     /// `augment_subcommands` + `from_arg_matches`。

@@ -109,7 +109,11 @@ impl SessionManager {
     }
 
     /// 处理命令
-    pub fn handle_command(&mut self, connection_id: &str, message: &super::message::BridgeMessage) {
+    pub fn handle_command(
+        &mut self,
+        connection_id: &str,
+        _message: &super::message::BridgeMessage,
+    ) {
         // 更新会话活动时间
         for session in self.sessions.values_mut() {
             if session.connection_id == connection_id {
@@ -122,7 +126,7 @@ impl SessionManager {
     }
 
     /// 处理查询
-    pub fn handle_query(&self, connection_id: &str, message: &super::message::BridgeMessage) {
+    pub fn handle_query(&self, _connection_id: &str, _message: &super::message::BridgeMessage) {
         // bridge 未接线：查询处理暂为空操作
     }
 }

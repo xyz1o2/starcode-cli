@@ -200,7 +200,7 @@ pub fn user_facing_tool_name(tool_name: &str) -> String {
 /// 从工具参数里提取一行摘要（对标 `tool.getToolUseSummary()`）
 ///
 /// 返回 `None` 表示该工具没有可展示的摘要，只显示工具名。
-pub fn tool_use_summary(tool_name: &str, arguments: &str) -> Option<String> {
+pub fn tool_use_summary(_tool_name: &str, arguments: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let obj = parsed.as_object()?;
 

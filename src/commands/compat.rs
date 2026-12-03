@@ -648,7 +648,7 @@ pub async fn feedback(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Comman
 
 // ── /tasks — show and manage tasks ─────────────────────────────
 
-pub async fn tasks(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
+pub async fn tasks(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     // 无参数：打开交互式任务面板（与 Ctrl+T 相同），而不是倾倒原始 JSON
     ctx.state.task_panel.reload();
     ctx.state.task_panel.manually_hidden = false;

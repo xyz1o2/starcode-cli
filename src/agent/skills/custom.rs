@@ -1,6 +1,5 @@
 use super::loader::{SkillLoader, SkillMetadata};
 use super::{SubAgent, SubAgentManager, SubTask, SubTaskResult};
-use crate::agent::StarAgent;
 use crate::core::config::storage::Storage;
 use crate::core::config::Config;
 use crate::llm::client::StarClient;
@@ -8,8 +7,6 @@ use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-use super::loader::execute_shell_in_prompt;
 
 #[derive(Debug, Clone)]
 pub struct CustomSubAgentDefinition {

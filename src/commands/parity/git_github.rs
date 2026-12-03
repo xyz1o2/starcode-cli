@@ -4,9 +4,6 @@ use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::run;
 use crate::commands::parity::core::star_dir;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
-use std::path::PathBuf;
 
 /// `gh` 是否可用（未安装时给出一致的提示）
 pub(crate) fn gh_ready() -> Result<(), String> {

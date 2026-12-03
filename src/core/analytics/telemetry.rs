@@ -3,7 +3,7 @@ use super::event_logger::{Event, EventLogger, EventType};
 use super::metrics::{MetricsCollector, TimerGuard};
 use super::sink::{AnalyticsSink, SinkManager, SinkType};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 /// 遥测管理器
 ///

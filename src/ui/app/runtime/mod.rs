@@ -100,8 +100,6 @@ mod input;
 mod key;
 
 use anchor::*;
-use ansi::*;
-use input::*;
 use key::*;
 
 #[cfg(test)]
@@ -232,9 +230,7 @@ pub async fn run_ui_loop(
     agent_tx: mpsc::Sender<AgentRequest>,
     mut rx: mpsc::Receiver<StreamMessage>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut last_key: Option<(KeyCode, KeyModifiers, Instant)> = None;
     let mut last_processed_key_time: Option<Instant> = None;
-    let mut last_paste_time: Option<Instant> = None;
 
     // Initialize Watchdog (check every 1s, alert after 5s)
     let watchdog = Watchdog::default();
@@ -252,21 +248,17 @@ pub async fn run_ui_loop(
             crate::utils::logging::append_debug_log_line(
                 "[KEY_THREAD] Started (crossterm + use-dev-tty)",
             );
-            let mut ev_count: u64 = 0;
             loop {
                 match crossterm::event::read() {
-                    Ok(ev) => {
-                        ev_count += 1;
-                        match key_tx.blocking_send(ev) {
-                            Ok(()) => {}
-                            Err(_) => {
-                                crate::utils::logging::append_debug_log_line(
-                                    "[KEY_THREAD] send FAILED (receiver dropped)",
-                                );
-                                break;
-                            }
+                    Ok(ev) => match key_tx.blocking_send(ev) {
+                        Ok(()) => {}
+                        Err(_) => {
+                            crate::utils::logging::append_debug_log_line(
+                                "[KEY_THREAD] send FAILED (receiver dropped)",
+                            );
+                            break;
                         }
-                    }
+                    },
                     Err(e) => {
                         crate::utils::logging::append_debug_log_line(&format!(
                             "[KEY_THREAD] read error: {}",
@@ -326,7 +318,6 @@ pub async fn run_ui_loop(
         response: mail_result_tx.clone(),
     });
     let mut agent_mail_wakeup: Option<crate::agent::messaging::MailWakeupSignal> = None;
-    let mut agent_mail_peers: Vec<String> = Vec::new();
     // Trigger async MCP server initialization — loads .star/mcp.json,
     // connects to servers, and registers tools in the background.
     let _ = agent_tx.try_send(AgentRequest::McpRefresh);
@@ -377,7 +368,6 @@ pub async fn run_ui_loop(
             };
             {
                 key_event_count += 1;
-                let ev_type = std::mem::discriminant(&ev);
                 match ev {
                     Event::Key(key) => {
                         if key.kind != KeyEventKind::Release {
@@ -812,7 +802,6 @@ pub async fn run_ui_loop(
                     }
                 }
                 agent_mail_wakeup = Some(result.wakeup);
-                agent_mail_peers = result.peers;
             }
         }
         if let Some(signal) = agent_mail_wakeup
@@ -1096,7 +1085,7 @@ pub async fn run_app(
     use crate::ui::services::worker::agent_worker;
     use crossterm::execute;
     use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
-    use std::io::{stdout, Write};
+    use std::io::stdout;
 
     // ── panic hook 必须在进 alternate screen 之前装好 ──
     //

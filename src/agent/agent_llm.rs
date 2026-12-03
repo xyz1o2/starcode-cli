@@ -916,7 +916,7 @@ impl Agent {
         err_str: String,
         messages: &mut Vec<StarMessage>,
         recovery_manager: &mut RecoveryManager,
-        loop_state: &mut LoopState,
+        _loop_state: &mut LoopState,
         current_turn: i32,
         estimated_tokens: usize,
         context_window: usize,

@@ -138,7 +138,7 @@ impl ProviderSettings {
         // 按用户声明的序号排 —— `models` 是 HashMap，直接迭代会让候选列表
         // 每次刷新换一次排列。缺序号的（老配置）回落到按名字排序，
         // 保证「顺序确定」这条性质对任何配置都成立。
-        let mut rest: Vec<(usize, String)> = self
+        let rest: Vec<(usize, String)> = self
             .models
             .as_ref()
             .map(|models| {

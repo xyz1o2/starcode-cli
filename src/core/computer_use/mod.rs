@@ -267,7 +267,7 @@ impl ComputerAdapter for LinuxComputerAdapter {
         })
     }
 
-    fn scroll(&self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<(), String> {
+    fn scroll(&self, x: i32, y: i32, _delta_x: i32, delta_y: i32) -> Result<(), String> {
         let btn = if delta_y > 0 { "4" } else { "5" };
         std::process::Command::new("xdotool")
             .args(["mousemove", &x.to_string(), &y.to_string(), "click", btn])

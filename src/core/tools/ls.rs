@@ -1,6 +1,6 @@
 use crate::core::tools::tools::{
-    BaseDeclarativeTool, Kind, ToolCallConfirmationDetails, ToolError, ToolInvocation,
-    ToolLocation, ToolResult as CoreToolResult,
+    BaseDeclarativeTool, Kind, ToolError, ToolInvocation, ToolLocation,
+    ToolResult as CoreToolResult,
 };
 use crate::core::utils::file_utils::format_file_size;
 use crate::core::utils::paths::normalize_cross_platform_path;

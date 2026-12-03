@@ -1,5 +1,3 @@
-use crate::types::StarMessage;
-
 /// Media Recovery配置
 #[derive(Debug, Clone)]
 pub struct MediaRecoveryConfig {

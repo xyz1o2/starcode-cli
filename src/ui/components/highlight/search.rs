@@ -6,10 +6,10 @@
 /// - Syntax-highlighted preview
 /// - Keyboard navigation
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 use std::{path::Path, process::Stdio};
@@ -613,10 +613,6 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
             &state.results,
             state.selected_index,
             |result, _is_focused| {
-                let file_name = std::path::Path::new(&result.file)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| result.file.clone());
                 let mut spans = vec![];
                 let path_display = truncate_path_middle(&result.file, 40);
                 spans.push(Span::styled(

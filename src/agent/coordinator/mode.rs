@@ -6,7 +6,6 @@
 use crate::agent::subagent::notification::TaskNotification;
 use crate::agent::subagent::runner::AsyncSubagentRunner;
 use crate::core::agents::SubAgentRequest as CoreSubAgentRequest;
-use crate::core::config::Config;
 use crate::types::ApprovalMode;
 use chrono::Utc;
 use std::collections::HashMap;

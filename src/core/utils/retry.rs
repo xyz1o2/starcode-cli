@@ -1,4 +1,4 @@
-use rand::{Rng, RngExt};
+use rand::RngExt;
 use std::time::Duration;
 use tokio::time::sleep;
 

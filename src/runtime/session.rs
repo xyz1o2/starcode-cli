@@ -1,6 +1,6 @@
 use crate::agent::messaging::AsyncMessageQueue;
 use crate::agent::StarAgent;
-use crate::core::confirmation_bus::types::{Message, MessageBusType, ToolConfirmationResponse};
+use crate::core::confirmation_bus::types::{Message, ToolConfirmationResponse};
 use crate::runtime::messages::{
     AgentRequest, PendingCheckpointAction, RuntimeSettingsMutation, StreamMessage, StreamStartKind,
 };

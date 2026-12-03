@@ -6,7 +6,7 @@
 //! - 消息路由
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -118,8 +118,8 @@ impl LanPipesManager {
     pub async fn send_message(
         &self,
         to: &str,
-        message_type: &str,
-        payload: Value,
+        _message_type: &str,
+        _payload: Value,
     ) -> Result<(), String> {
         let instances = self.instances.lock().await;
         let target = instances

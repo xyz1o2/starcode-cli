@@ -1,13 +1,10 @@
+use crate::{types::ChatEntryType, ui::state::ChatState};
+#[cfg(test)]
+use ratatui::layout::Rect;
 use ratatui::{
-    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::Block,
-    Frame,
 };
-use unicode_width::UnicodeWidthStr;
-
-use crate::{types::ChatEntryType, ui::state::ChatState};
 
 /// Apply selection highlight to text lines (Optimized)
 ///

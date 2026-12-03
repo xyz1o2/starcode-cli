@@ -161,7 +161,7 @@ impl ComputerAdapter for WindowsComputerAdapter {
         })
     }
 
-    fn scroll(&self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<(), String> {
+    fn scroll(&self, x: i32, y: i32, _delta_x: i32, delta_y: i32) -> Result<(), String> {
         let script = format!(
             r#"Add-Type -AssemblyName System.Windows.Forms
             [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({}, {})

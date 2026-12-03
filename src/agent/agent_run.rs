@@ -639,24 +639,19 @@ impl Agent {
             });
 
             // Yield events in real-time as they arrive
-            let mut result_rx = Some(result_rx);
+            let mut result_rx = Box::pin(result_rx);
             loop {
                 tokio::select! {
                     Some(event) = event_rx.recv() => {
                         yield event;
                     }
-                    result = async {
-                        match &mut result_rx {
-                            Some(rx) => rx.await.ok(),
-                            None => None,
-                        }
-                    }, if result_rx.is_some() => {
+                    result = &mut result_rx => {
                         // Loop completed, drain remaining events
                         while let Ok(event) = event_rx.try_recv() {
                             yield event;
                         }
                         // 更新 session_messages 以保留对话历史
-                        if let Some((loop_result, updated_session_messages)) = result {
+                        if let Ok((loop_result, updated_session_messages)) = result {
                             self.session_messages = updated_session_messages;
                             self.turn_context_handed_back = true;
 
@@ -679,7 +674,6 @@ impl Agent {
                         } else {
                             yield AgentEvent::Error("Agent execution task exited without returning session context".to_owned());
                         }
-                        result_rx = None;
                         break;
                     }
                 }

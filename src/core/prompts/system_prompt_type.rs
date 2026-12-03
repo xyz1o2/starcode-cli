@@ -264,7 +264,7 @@ impl SectionRegistry {
         name: &str,
         section_type: SectionType,
         priority: i32,
-        cache_break_reason: &str,
+        _cache_break_reason: &str,
         content_fn: impl FnOnce() -> String,
     ) {
         let content = content_fn();

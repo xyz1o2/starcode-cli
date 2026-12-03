@@ -272,7 +272,7 @@ impl MemoryExtractor {
             ("Bash", "npm run", "Node.js script workflow"),
         ];
 
-        for (tool, pattern, description) in &workflow_patterns {
+        for (tool, _pattern, description) in &workflow_patterns {
             if tool_name == *tool {
                 return Some(ExtractedMemory {
                     id: uuid::Uuid::new_v4().to_string(),

@@ -1,7 +1,6 @@
 use crate::core::utils::file_utils::read_file_with_encoding;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};

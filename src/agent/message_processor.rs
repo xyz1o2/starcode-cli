@@ -1,6 +1,6 @@
-use crate::types::{StarMessage, StarToolCall};
+use crate::types::StarMessage;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// 消息处理增强模块 - 对标claude-code的消息处理功能
 ///
@@ -514,6 +514,7 @@ impl MessageProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::StarToolCall;
 
     #[test]
     fn test_message_tag_appender() {

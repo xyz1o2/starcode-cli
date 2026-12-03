@@ -1,5 +1,5 @@
 use super::client::{LangfuseClient, LangfuseConfig};
-use super::tracing::{Span, SpanStatus, Trace, TraceManager};
+use super::tracing::{SpanStatus, TraceManager};
 use serde::{Deserialize, Serialize};
 /// Langfuse集成模块
 ///

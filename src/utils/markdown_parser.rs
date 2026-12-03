@@ -511,7 +511,6 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
     // 当前列表项标记（"• " / "1. " 含缩进）的显示宽度，用于续行悬挂缩进
     let mut list_marker_width: usize = 0;
     let mut language = String::new();
-    let mut code_line_number: usize = 0;
     // 代码块上边框的占位行下标 + 正文最宽一行的显示宽度：上边框在正文之前就要
     // 发出，宽度却取决于正文，所以先占位，到 TagEnd::CodeBlock 再回填
     let mut code_fence_top_idx: Option<usize> = None;
@@ -563,7 +562,6 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                 }
                 Tag::CodeBlock(kind) => {
                     in_code_block = true;
-                    code_line_number = 0;
                     language = match kind {
                         CodeBlockKind::Fenced(lang) => lang.to_string(),
                         CodeBlockKind::Indented => String::new(),
@@ -767,7 +765,6 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
             Event::Code(text) => {
                 if in_code_block {
                     for line_str in text.lines() {
-                        code_line_number += 1;
                         for l in code_block_lines(line_str, &language, wrap_width) {
                             code_fence_content_w =
                                 code_fence_content_w.max(line_spans_display_width(&l.spans));
@@ -787,7 +784,6 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                 let text = text.as_ref();
                 if in_code_block {
                     for line_str in text.lines() {
-                        code_line_number += 1;
                         for l in code_block_lines(line_str, &language, wrap_width) {
                             code_fence_content_w =
                                 code_fence_content_w.max(line_spans_display_width(&l.spans));
@@ -1063,8 +1059,6 @@ fn render_table(
     for (row_idx, row) in rows.iter().enumerate() {
         let is_header = row_idx == 0;
         let cell_style = if is_header { header_style } else { body_style };
-
-        let mut spans: Vec<Span<'static>> = Vec::new();
 
         // Top border for first row
         if row_idx == 0 {

@@ -259,7 +259,7 @@ fn installed_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
     entry_rows(state, body_h, std::collections::HashSet::new(), lookup)
 }
 
-fn sources_lines(state: &ChatState) -> Vec<Line<'static>> {
+fn sources_lines(_state: &ChatState) -> Vec<Line<'static>> {
     use crate::core::extensions::marketplace::Marketplace;
     use crate::core::extensions::registry::ExtensionRegistryManager;
 

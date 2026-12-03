@@ -334,7 +334,7 @@ mod tests {
     }
 
     async fn harness(
-        tag: &str,
+        _tag: &str,
     ) -> (
         tempfile::TempDir,
         Arc<crate::core::config::Config>,

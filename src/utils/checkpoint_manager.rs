@@ -20,7 +20,6 @@ use crate::core::utils::paths::current_project_star_dir;
 use crate::types::{ChatEntry, StarMessage, StarToolCall};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 

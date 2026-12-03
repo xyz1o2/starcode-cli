@@ -1083,14 +1083,6 @@ pub async fn build_confirmation_from_tool_call(
         }
         None
     };
-    let get_bool = |keys: &[&str]| -> Option<bool> {
-        for k in keys {
-            if let Some(v) = args_value.get(*k).and_then(|vv| vv.as_bool()) {
-                return Some(v);
-            }
-        }
-        None
-    };
 
     match name {
         "ExitPlanMode" => {

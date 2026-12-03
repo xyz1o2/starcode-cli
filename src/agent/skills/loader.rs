@@ -6,7 +6,6 @@ use std::time::Duration;
 use tokio::fs;
 
 use crate::core::config::storage::Storage;
-use sha2::{Digest, Sha256};
 
 const SHELL_EXEC_TIMEOUT: Duration = Duration::from_secs(5);
 

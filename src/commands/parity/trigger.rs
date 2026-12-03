@@ -8,8 +8,6 @@ use crate::commands::parity::git_github::repo_slug;
 use crate::commands::parity::goal_job::render_jobs;
 use crate::commands::parity::remote::remote_surface;
 use crate::core::trigger_scheduler;
-use crate::types::ChatEntry;
-use std::path::PathBuf;
 
 /// `/schedule [add <desc> [in <secs>|at <HH:MM>]|list|remove <id>]` — 会话内定时触发
 /// （对标 Claude Code 的 /schedule、/triggers）。实现挂在 `.star/triggers.json`，

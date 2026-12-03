@@ -110,7 +110,7 @@ impl AnalyticsConfig {
             return true;
         }
 
-        use rand::{Rng, RngExt};
+        use rand::RngExt;
         let mut rng = rand::rng();
         rng.random::<f64>() < self.sampling_rate
     }

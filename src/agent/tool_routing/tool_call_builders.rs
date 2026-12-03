@@ -216,7 +216,7 @@ pub(crate) fn extract_search_keywords(query: &str) -> String {
 
     let mut kept: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut push = |term: String, kept: &mut Vec<String>, seen: &mut HashSet<String>| {
+    let push = |term: String, kept: &mut Vec<String>, seen: &mut HashSet<String>| {
         if term.is_empty() || kept.len() >= 8 {
             return;
         }

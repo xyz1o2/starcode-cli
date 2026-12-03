@@ -1,4 +1,4 @@
-use crate::types::{StarMessage, StarToolCall};
+use crate::types::StarMessage;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -243,7 +243,7 @@ impl StreamPermissionChecker {
     /// 在流式执行时检查权限并调用工具
     pub async fn check_and_call_tool(
         tool_name: &str,
-        tool_use_id: &str,
+        _tool_use_id: &str,
         input: &Value,
         can_use_tool: &dyn Fn(&str, &Value) -> bool,
         on_progress: Option<Box<dyn Fn(String) + Send + Sync>>,

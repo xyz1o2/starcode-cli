@@ -601,7 +601,7 @@ async fn handle_market(
 }
 
 /// 通过 plugins 系统卸载插件（`U` 键 / 确认回车），返回结果消息。
-async fn uninstall_plugin(state: &mut ChatState, name: &str) -> String {
+async fn uninstall_plugin(_state: &mut ChatState, name: &str) -> String {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     match crate::core::plugins::remove_plugin(&cwd, name).await {
         Ok(true) => format!("Uninstalled plugin {}", name),

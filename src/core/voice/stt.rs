@@ -88,10 +88,10 @@ impl AnthropicSttProvider {
 impl SttProvider for AnthropicSttProvider {
     async fn transcribe(
         &self,
-        audio_data: &[u8],
+        _audio_data: &[u8],
         config: &SttConfig,
     ) -> Result<SttResult, SttError> {
-        let api_key = config.api_key.as_ref().ok_or(SttError::MissingApiKey)?;
+        let _api_key = config.api_key.as_ref().ok_or(SttError::MissingApiKey)?;
 
         // TODO: 实现Anthropic STT API调用
         // 这里是简化实现
@@ -139,10 +139,10 @@ impl DoubaoSttProvider {
 impl SttProvider for DoubaoSttProvider {
     async fn transcribe(
         &self,
-        audio_data: &[u8],
+        _audio_data: &[u8],
         config: &SttConfig,
     ) -> Result<SttResult, SttError> {
-        let api_key = config.api_key.as_ref().ok_or(SttError::MissingApiKey)?;
+        let _api_key = config.api_key.as_ref().ok_or(SttError::MissingApiKey)?;
 
         // TODO: 实现豆包STT API调用
         Ok(SttResult {

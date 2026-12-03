@@ -199,7 +199,7 @@ impl Agent {
         all_active_tools: &HashSet<String>,
         shortlist_profile: &str,
         history_len: usize,
-        initial_tool_selection: &ToolSelection,
+        _initial_tool_selection: &ToolSelection,
     ) -> LoopResult {
         let mut current_turn = 0i32;
         let max_turns = {
@@ -1001,7 +1001,7 @@ impl Agent {
         file_read_tracker: &mut std::collections::HashMap<String, usize>,
         recovery_manager: &mut RecoveryManager,
         loop_state: &mut LoopState,
-        history_len: usize,
+        _history_len: usize,
     ) -> TurnResult {
         // 运行中切模型：用户在 agent 还在跑的时候换了模型，这个改动落在
         // **下一次请求**上（Claude Code / OpenCode 的做法），不是等整轮结束。

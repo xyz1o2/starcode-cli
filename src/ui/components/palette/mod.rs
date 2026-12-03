@@ -24,15 +24,11 @@
 pub mod describe;
 pub mod items;
 
-use crate::core::config::providers::{get_provider_by_id, ALL_PROVIDERS};
-use crate::core::i18n;
+use crate::core::config::providers::ALL_PROVIDERS;
 use crate::ui::state::{ChatState, PaletteAction, PaletteItem, PaletteMode};
-use crate::ui::utils::status::{
-    approval_mode_label, current_model_id, current_provider_display, current_provider_id,
-};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph},
     Frame,
@@ -40,7 +36,6 @@ use ratatui::{
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthStr;
 
-use describe::*;
 pub use items::*;
 
 /// 命令面板（Ctrl+P）占屏比例。宽度刻意压得比常见弹窗窄。
@@ -890,6 +885,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::providers::get_provider_by_id;
 
     fn ids(items: &[PaletteItem]) -> Vec<&str> {
         items.iter().map(|i| i.label.as_str()).collect()

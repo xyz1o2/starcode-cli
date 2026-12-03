@@ -196,14 +196,14 @@ impl ProactiveManager {
     }
 
     /// 记录用户接受了建议
-    pub fn accept_suggestion(&mut self, suggestion_id: &str) {
+    pub fn accept_suggestion(&mut self, _suggestion_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.suggestions_accepted += 1;
         state.idle_ticks = 0;
     }
 
     /// 记录用户拒绝了建议
-    pub fn reject_suggestion(&mut self, suggestion_id: &str) {
+    pub fn reject_suggestion(&mut self, _suggestion_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.idle_ticks = 0;
     }

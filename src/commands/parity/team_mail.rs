@@ -3,8 +3,6 @@
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::run;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// `~/.star/teams` 下的 mailbox 目录

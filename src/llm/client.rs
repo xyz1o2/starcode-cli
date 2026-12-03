@@ -5,9 +5,8 @@ use crate::llm::{
     AUTH_ERROR_INCORRECT_KEY, AUTH_ERROR_UNAUTHORIZED, BEARER_PREFIX, CONTENT_TYPE_JSON,
     DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE, ENV_STAR_API_KEY, ENV_STAR_MAX_TOKENS,
     ENV_STAR_TEMPERATURE, HEADER_ANTHROPIC_VERSION, HEADER_AUTHORIZATION, HEADER_CONTENT_TYPE,
-    HEADER_X_API_KEY, HTTP_STATUS_401, KIMI_CODE_URL_PATTERN, OPENAI_DEFAULT_BASE_URL,
-    PROVIDER_ENV_ID_ANTHROPIC, PROVIDER_ENV_ID_DEEPSEEK, PROVIDER_ENV_ID_OPENCODE,
-    PROVIDER_ENV_ID_XIAOMI, PROVIDER_NAME_OPENAI_COMPATIBLE,
+    HEADER_X_API_KEY, OPENAI_DEFAULT_BASE_URL, PROVIDER_ENV_ID_ANTHROPIC, PROVIDER_ENV_ID_DEEPSEEK,
+    PROVIDER_ENV_ID_OPENCODE, PROVIDER_ENV_ID_XIAOMI, PROVIDER_NAME_OPENAI_COMPATIBLE,
 };
 pub use crate::types::StarResponse;
 use crate::types::{StarMessage, StarTool};
@@ -1737,7 +1736,7 @@ mod tests {
     async fn unspecified_effort_is_frozen_once_for_the_whole_turn() {
         use futures::StreamExt;
 
-        let (recorder, seen) = RecordingClient::new();
+        let (recorder, _) = RecordingClient::new();
         let (recorder, seen) = recorder.flipping_global_effort_on_stream();
         let client = StarClient::new(
             "test-key",

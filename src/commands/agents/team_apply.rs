@@ -1,6 +1,4 @@
-use super::team_definitions::{
-    normalize_agent_name, validate_team_run_id, TeamAgentDef, TeamMemberWorkspace,
-};
+use super::team_definitions::{normalize_agent_name, validate_team_run_id};
 use super::*;
 
 /// `git apply --3way` 是否留下了冲突标记。

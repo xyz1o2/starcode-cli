@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
 use std::pin::Pin;
-use std::time::Duration;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // ─────────────────────────────────────────────────────────────────────

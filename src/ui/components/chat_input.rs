@@ -9,7 +9,6 @@ use ratatui::{
 use crate::core::i18n;
 use crate::ui::events::key_context::KeyContext;
 use crate::ui::state::{ChatState, PasteKind};
-use crate::ui::themes::theme::Theme;
 
 const MAX_RENDER_LINES: usize = 100;
 const FOLDED_PREVIEW_MAX_CHARS: usize = 72;
@@ -122,7 +121,6 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
 
     let border_color = resolve_border_color(state);
 
-    let all_lines = state.textarea.lines();
     let total_lines = state.input_line_count;
     let has_paste_blocks = has_active_paste_blocks(state);
     let can_fold = total_lines >= crate::ui::state::INPUT_FOLD_MIN_LINES;

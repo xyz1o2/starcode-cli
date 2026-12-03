@@ -3,7 +3,6 @@ use crate::core::state::{GlobalState, ReadFileState};
 use crate::core::tools::constants::ToolErrorType;
 use crate::core::tools::tools::{BaseDeclarativeTool, Kind, ToolError, ToolResult};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use similar::TextDiff;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2081,7 +2080,6 @@ mod tests {
     #[test]
     fn crlf_file_diff_only_shows_the_changed_lines() {
         let original_lf = "fn main() {\n    println!(\"hello\");\n}\n";
-        let original_crlf = original_lf.replace('\n', "\r\n");
 
         // 改一行，然后按原文件行尾（CRLF）还原 —— 这正是写盘前的那份内容。
         let new_lf = original_lf.replace("hello", "world");

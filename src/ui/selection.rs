@@ -25,7 +25,7 @@
 //! let text = crate::ui::selection::entry_text(state, entry_idx);
 //! ```
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Modifier};
 use ratatui::text::Line;
 
 use crate::ui::state::store::TextSelection;

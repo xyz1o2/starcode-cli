@@ -56,8 +56,8 @@ fn format_tokens(count: u32) -> String {
 pub fn render_agent_progress_line(
     progress: &AgentProgress,
     is_last: bool,
-    theme_color: Color,
-    description_color: Option<Color>,
+    _theme_color: Color,
+    _description_color: Option<Color>,
 ) -> Line<'static> {
     let tree_char = if is_last { "└─" } else { "├─" };
     let is_backgrounded = progress.is_async && progress.is_resolved;
@@ -99,7 +99,7 @@ pub fn render_agent_progress_line(
                 .add_modifier(Modifier::BOLD),
         ));
 
-        if let (Some(name), Some(desc)) = (&progress.name, &progress.description) {
+        if let (Some(_name), Some(desc)) = (&progress.name, &progress.description) {
             spans.push(Span::styled(
                 format!(": {}", desc),
                 crate::ui::themes::theme::muted_style(),

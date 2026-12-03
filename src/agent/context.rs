@@ -1,5 +1,4 @@
 use crate::types::StarMessage;
-use std::path::Path;
 
 pub(crate) fn truncate_chars_for_injection(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {

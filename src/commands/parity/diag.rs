@@ -3,10 +3,7 @@
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::approval_label;
 use crate::commands::parity::core::ask_agent;
-use crate::commands::parity::core::autocompact;
-use crate::commands::parity::core::format_token_count;
 use crate::commands::parity::core::on_off;
-use crate::commands::parity::core::parse_autocompact_tokens;
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::run;
 use crate::commands::parity::core::star_dir;
@@ -15,11 +12,6 @@ use crate::commands::parity::memory::dir_stats;
 use crate::commands::parity::memory::human_bytes;
 use crate::commands::parity::memory::store_row;
 use crate::commands::parity::team_mail::now_ms;
-use crate::commands::parity::trigger::format_schedule_when;
-use crate::commands::parity::trigger::parse_schedule_delay;
-use crate::commands::parity::trigger::split_schedule_args;
-use crate::commands::parity::trigger::DEFAULT_SCHEDULE_DELAY_SECS;
-use crate::runtime::messages::AgentRequest;
 use crate::types::ChatEntry;
 use std::path::PathBuf;
 
@@ -1949,6 +1941,13 @@ pub async fn stickers(mut ctx: CommandContext<'_>, args: &[String]) -> CommandRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::parity::core::{
+        autocompact, format_token_count, parse_autocompact_tokens,
+    };
+    use crate::commands::parity::trigger::{
+        format_schedule_when, parse_schedule_delay, split_schedule_args,
+        DEFAULT_SCHEDULE_DELAY_SECS,
+    };
 
     #[test]
     fn autocompact_tokens_accept_compact_units_and_separators() {

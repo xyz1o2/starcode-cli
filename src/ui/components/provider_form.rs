@@ -25,7 +25,7 @@
 //! 面板底部是操作行：`‹ Back` 取消回上一层，`Save ›` 提交，←/→ 选、Enter 定。
 //! Tab/↓ 从末字段进操作行，再按继续循环回 Type。
 
-use crate::ui::state::palette::{ProviderFormState, PROVIDER_FORM_FIELDS, PROVIDER_FORM_TYPES};
+use crate::ui::state::palette::PROVIDER_FORM_FIELDS;
 use crate::ui::state::ChatState;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -311,6 +311,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::state::palette::{ProviderFormState, PROVIDER_FORM_TYPES};
 
     #[test]
     fn type_field_defaults_to_openai_compatible() {

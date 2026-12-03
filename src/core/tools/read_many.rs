@@ -13,7 +13,7 @@ use crate::core::tools::tools::{
 };
 use crate::core::utils::file_utils::{detect_encoding_simple, format_file_size, is_binary_file};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
@@ -456,6 +456,7 @@ impl BaseDeclarativeTool for ReadManyFilesTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     async fn config_for(root: &Path) -> crate::core::config::Config {
         let mut params = crate::core::config::ConfigParameters::default();

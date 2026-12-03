@@ -1,5 +1,4 @@
 use super::CompactConfig;
-use crate::types::StarMessage;
 
 /// 压缩警告钩子
 ///
@@ -30,7 +29,7 @@ pub struct CompactWarningState {
 }
 
 impl CompactWarningHook {
-    pub fn new(config: &CompactConfig) -> Self {
+    pub fn new(_config: &CompactConfig) -> Self {
         Self {
             enabled: true,
             warning_threshold_percent: 80.0,

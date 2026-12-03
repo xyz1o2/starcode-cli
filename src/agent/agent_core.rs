@@ -170,7 +170,7 @@ impl Agent {
             "[INIT] build_agent_runtime_artifacts completed",
         );
 
-        let tool_registry = runtime.tool_registry.clone();
+        let _tool_registry = runtime.tool_registry.clone();
 
         crate::utils::logging::append_agent_log_line("[INIT] ToolExecutor::new...");
         let tool_executor = ToolExecutor::new(

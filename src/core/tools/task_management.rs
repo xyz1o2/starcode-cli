@@ -217,7 +217,7 @@ impl ToolInvocation for TaskListInvocation {
                 // 且 id 是随机 uuid——之前的 `sort_by(id)` 会把清单顺序完全打乱，
                 // 导致模型不按面板上从上往下的顺序执行。
                 let ordered: Vec<String> = manager.graph.ordered_ids();
-                let mut tasks: Vec<_> = ordered
+                let tasks: Vec<_> = ordered
                     .iter()
                     .filter_map(|id| manager.graph.nodes.get(id).cloned())
                     .filter(|t| {

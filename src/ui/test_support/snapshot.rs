@@ -93,7 +93,6 @@ struct RowWalk {
 fn walk_row(buf: &Buffer, area: Rect, y: u16) -> RowWalk {
     let mut text = String::with_capacity(area.width as usize);
     let mut runs: Vec<(u16, u16, String)> = Vec::new();
-    let mut used = 0u16;
     let mut x = 0u16;
 
     while x < area.width {
@@ -113,7 +112,6 @@ fn walk_row(buf: &Buffer, area: Rect, y: u16) -> RowWalk {
             _ => runs.push((x, span_end, style)),
         }
 
-        used += width;
         x += width;
     }
 

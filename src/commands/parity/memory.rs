@@ -6,8 +6,6 @@ use crate::commands::parity::core::on_off;
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::star_dir;
 use crate::commands::parity::team_mail::now_ms;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// 项目级分类记忆库根目录：`.star/memory/`

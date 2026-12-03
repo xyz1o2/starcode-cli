@@ -1,6 +1,5 @@
 use crate::ui::state::ChatState;
 
-use arboard::Clipboard;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 pub fn scroll_chat_by_lines(state: &mut ChatState, delta_lines: i32) {
@@ -846,7 +845,6 @@ mod tests {
     #[test]
     fn a_real_drag_still_selects_for_copy() {
         let mut state = setup_state();
-        let idx = state.chat_history.len() - 1;
 
         handle_mouse_event(
             &mut state,

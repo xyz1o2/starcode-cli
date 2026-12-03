@@ -877,7 +877,7 @@ mod tests {
         let provider = "yunjunet";
 
         // 正确顺序：先落盘真列表，再补（补只作用于返回值）。
-        let mut cached = fetched.clone();
+        let cached = fetched.clone();
         let mut returned = cached.clone();
         if let Some(entry) = synthesize_current_model_entry(&cached, current, provider) {
             returned.push(entry);

@@ -1,5 +1,4 @@
-use super::*;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tui_textarea::TextArea;
 
 use crate::ui::state::ChatState;

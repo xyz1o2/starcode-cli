@@ -576,7 +576,7 @@ mod tests {
     }
 
     impl Harness {
-        async fn new(tag: &str) -> Self {
+        async fn new(_tag: &str) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut params = crate::core::config::ConfigParameters::default();
             params.model = "test-model".to_string();

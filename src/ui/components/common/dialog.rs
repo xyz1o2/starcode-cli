@@ -140,7 +140,7 @@ pub fn render_input_dialog(
     title: &str,
     prompt: &str,
     input: &str,
-    cursor_pos: usize,
+    _cursor_pos: usize,
     area: Rect,
 ) {
     let mut content = Vec::new();

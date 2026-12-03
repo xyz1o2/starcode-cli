@@ -81,10 +81,10 @@ impl MessageLookups {
     /// 构建消息查找表
     pub fn build(messages: &[StarMessage]) -> Self {
         let mut sibling_tool_use_ids: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut progress_messages_by_tool_use_id: HashMap<String, Vec<ProgressMessage>> =
+        let progress_messages_by_tool_use_id: HashMap<String, Vec<ProgressMessage>> =
             HashMap::new();
-        let mut in_progress_hook_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
-        let mut resolved_hook_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let in_progress_hook_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let resolved_hook_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
         let mut tool_result_by_tool_use_id: HashMap<String, usize> = HashMap::new();
         let mut tool_use_by_tool_use_id: HashMap<String, StarToolCall> = HashMap::new();
         let mut resolved_tool_use_ids: HashSet<String> = HashSet::new();
@@ -309,11 +309,11 @@ impl PostToolUseHookManager {
     /// 执行PostToolUse hooks
     pub async fn run_post_tool_use_hooks(
         &self,
-        tool_name: &str,
-        tool_use_id: &str,
-        input: &Value,
-        output: &Value,
-        success: bool,
+        _tool_name: &str,
+        _tool_use_id: &str,
+        _input: &Value,
+        _output: &Value,
+        _success: bool,
     ) -> Vec<HookResult> {
         let mut results = Vec::new();
 
@@ -337,11 +337,11 @@ impl PostToolUseHookManager {
     /// 执行PostToolUseFailure hooks
     pub async fn run_post_tool_use_failure_hooks(
         &self,
-        tool_name: &str,
-        tool_use_id: &str,
-        input: &Value,
-        error: &str,
-        is_interrupt: bool,
+        _tool_name: &str,
+        _tool_use_id: &str,
+        _input: &Value,
+        _error: &str,
+        _is_interrupt: bool,
     ) -> Vec<HookResult> {
         let mut results = Vec::new();
 

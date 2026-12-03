@@ -65,7 +65,6 @@ use std::sync::OnceLock;
 
 use rig_core::driver::{Exchange, Opening, Transport};
 use rig_core::error::EncodeError;
-use rig_core::http_client::HttpClientExt;
 use rig_core::wire::{Body, Encoded, Wire, WireFrame};
 
 /// Anthropic 一次请求的断点上限（anthropic/wire.rs 的断点预算）。我们只用 2 个。

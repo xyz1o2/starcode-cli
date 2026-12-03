@@ -13,8 +13,6 @@ use ratatui::{
     Frame,
 };
 
-use crate::ui::themes::theme::Theme;
-
 /// Geometry spec for a modal shell.
 pub struct ModalSpec {
     pub percent_x: u16,

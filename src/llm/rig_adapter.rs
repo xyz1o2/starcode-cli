@@ -35,7 +35,6 @@
 
 use crate::llm::{LlmClient, LlmError, LlmEvent, ModelInfo};
 use crate::types::{StarChoice, StarMessage, StarResponse, StarTool, StarUsage};
-use async_stream::stream;
 use async_trait::async_trait;
 use futures::Stream;
 use serde_json::Value;
@@ -564,7 +563,6 @@ async fn drive_stream_events(
     use futures::StreamExt;
 
     let mut has_tool_calls = false;
-    let mut saw_usage_carrier = false;
     let mut last_usage: Option<rig_core::completion::request::Usage> = None;
 
     while let Some(item) = streamed.next().await {
@@ -634,8 +632,7 @@ async fn drive_stream_events(
     // 中途出错时 finish() 也返回 Err —— 那条错误已经在上面以流内 Err 形式
     // 发过了，这里不再重复。
     if let Ok(response) = streamed.finish().await {
-        saw_usage_carrier = usage_reported(&response.usage);
-        if saw_usage_carrier {
+        if usage_reported(&response.usage) {
             last_usage = Some(response.usage.clone());
         }
     }

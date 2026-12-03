@@ -1,6 +1,3 @@
-use crate::llm::client::StarClient;
-use crate::types::StarMessage;
-
 /// 模型回退配置
 #[derive(Debug, Clone)]
 pub struct ModelFallbackConfig {

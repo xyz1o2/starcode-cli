@@ -1,9 +1,8 @@
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::types::ChatEntryType;
 use crate::ui::state::ChatState;
-use crate::ui::themes::theme::Theme;
 
 /// 渲染非工具条目（assistant / user）的文本块。
 ///
@@ -14,7 +13,7 @@ pub(crate) fn render_non_tool_entry_blocks(
     entry: &crate::types::ChatEntry,
     entry_idx: usize,
     wrap_width: usize,
-    is_sub_transcript: bool,
+    _is_sub_transcript: bool,
 ) -> Vec<Vec<Line<'static>>> {
     let mut blocks = Vec::new();
     let theme = state.theme_manager.current();
@@ -694,6 +693,7 @@ fn estimate_reasoning_tokens(text: &str) -> u32 {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
 
     #[test]
     fn sent_image_metadata_is_visible() {
@@ -1493,12 +1493,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // 旧实现的宽度组合：流式 -1、完成 0 —— 行数不同即跳动的形状
+        // 两种状态统一使用相同宽度，直接断言逐行一致（去掉光标 ▌）。
         let wrap = 80usize;
-        let old_stream = rendered(true, wrap);
-        let old_final = rendered(false, wrap.saturating_sub(1));
-        // 用旧宽度组合复现就必须让两个调用点各走各的宽度，而这里统一走
-        // 同一函数；直接断言**新统一宽度**下流式与完成逐行一致（去掉光标 ▌）。
         let stream_now = rendered(true, wrap);
         let final_now = rendered(false, wrap);
 

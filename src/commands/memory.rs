@@ -96,7 +96,7 @@ async fn show_memory(ctx: CommandContext<'_>) -> CommandResult {
     Ok(())
 }
 
-async fn add_memory(mut ctx: CommandContext<'_>, content: String) -> CommandResult {
+async fn add_memory(ctx: CommandContext<'_>, content: String) -> CommandResult {
     let path = current_memory_path()?;
     match append_memory_to_path(&path, &content).await {
         Ok(()) => {
@@ -119,7 +119,7 @@ async fn add_memory(mut ctx: CommandContext<'_>, content: String) -> CommandResu
     Ok(())
 }
 
-async fn refresh_memory(mut ctx: CommandContext<'_>) -> CommandResult {
+async fn refresh_memory(ctx: CommandContext<'_>) -> CommandResult {
     // memory.md 在每次请求时自动重读（agent/context.rs 按内容哈希检测变化并重注入），
     // 无需手动刷新。这里只做存在性检查并如实告知。
     let path = current_memory_path()?;

@@ -3,10 +3,7 @@
 //! 它们散在 store.rs 里时，要读 ChatState 的字段定义得先跳过一堆不相干的东西；
 //! 拆出来后 state/store/mod.rs 只剩状态本体。
 
-use std::collections::HashMap;
 use std::time::Instant;
-
-use crate::types::ChatEntry;
 
 /// Simple placeholder for preview scroll state (replaces tui-scrollview, unused in rendering)
 #[derive(Default, Clone)]

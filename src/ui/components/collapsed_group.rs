@@ -1,12 +1,9 @@
 use ratatui::{
-    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, Paragraph, Wrap},
-    Frame,
 };
 
-use crate::types::{ChatEntry, ChatEntryType, EntryStatus};
+use crate::types::{ChatEntry, ChatEntryType};
 use crate::ui::state::ChatState;
 
 /// 折叠组的最大预览行数
@@ -22,8 +19,6 @@ pub fn render_collapsed_group(
     area_width: usize,
 ) -> Vec<Line<'static>> {
     let is_expanded = entry.is_collapsed == Some(false);
-    let entries = entry.collapsed_entries.as_ref();
-    let summary = entry.collapse_summary.as_ref();
 
     if is_expanded {
         // 展开状态：渲染所有子条目
@@ -36,9 +31,9 @@ pub fn render_collapsed_group(
 
 /// 渲染折叠状态的摘要
 fn render_collapsed_summary(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
-    area_width: usize,
+    _area_width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let entries = entry.collapsed_entries.as_ref();
@@ -130,7 +125,7 @@ fn render_expanded_group(
             // 为每个子条目添加缩进
             let sub_lines = render_sub_entry(state, sub_entry, area_width.saturating_sub(2));
 
-            for (j, line) in sub_lines.into_iter().enumerate() {
+            for line in sub_lines {
                 let mut indented_spans = vec![Span::styled("  ", Style::default())];
                 indented_spans.extend(line.spans);
                 lines.push(Line::from(indented_spans));
@@ -165,7 +160,7 @@ fn render_sub_entry(state: &ChatState, entry: &ChatEntry, width: usize) -> Vec<L
 
 /// 渲染工具调用子条目
 fn render_tool_call_sub_entry(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -199,7 +194,7 @@ fn render_tool_call_sub_entry(
 
 /// 渲染工具结果子条目
 fn render_tool_result_sub_entry(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -229,7 +224,7 @@ fn render_tool_result_sub_entry(
 
 /// 渲染助手消息子条目
 fn render_assistant_sub_entry(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -249,7 +244,11 @@ fn render_assistant_sub_entry(
 }
 
 /// 渲染用户消息子条目
-fn render_user_sub_entry(state: &ChatState, entry: &ChatEntry, width: usize) -> Vec<Line<'static>> {
+fn render_user_sub_entry(
+    _state: &ChatState,
+    entry: &ChatEntry,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
     // 用户消息预览
@@ -267,7 +266,7 @@ fn render_user_sub_entry(state: &ChatState, entry: &ChatEntry, width: usize) -> 
 
 /// 渲染通用子条目
 fn render_generic_sub_entry(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {

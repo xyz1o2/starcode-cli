@@ -15,7 +15,7 @@ use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 
 const MAX_CALLS: usize = 64;
 const RUNTIME: &str = include_str!("workflow_runtime.cjs");
@@ -754,6 +754,7 @@ mod tool_tests;
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
 
     struct LocalHttp {
         endpoint: String,

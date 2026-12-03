@@ -8,8 +8,6 @@ use crate::commands::parity::core::redact;
 use crate::commands::parity::core::run;
 use crate::commands::parity::git_github::repo_slug;
 use crate::commands::parity::memory::store_row;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// 渲染一行「环境变量 | 当前值 | 说明」表格行（值按名字脱敏）

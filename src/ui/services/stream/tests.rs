@@ -851,9 +851,7 @@ fn confirmed_context_tokens(state: &ChatState) -> u32 {
 /// 模型、后者仍是原来的那个。
 #[tokio::test]
 async fn a_failed_model_switch_says_which_model_and_why() {
-    use crate::core::context_policy::{
-        ContextWindowSelection, ContextWindowSource, ResolvedContextPolicy, RuntimeSettingOutcome,
-    };
+    use crate::core::context_policy::{ContextWindowSelection, RuntimeSettingOutcome};
 
     crate::core::i18n::reset_for_tests();
     let mut state = ChatState::test_fixture();
@@ -2051,7 +2049,6 @@ fn terminal_agent_does_not_hide_other_running_agents() {
 
 #[test]
 fn late_background_launch_result_cannot_resurrect_completed_agent() {
-    let mut state = ChatState::test_fixture();
     let update = |status| AgentTaskUpdateArgs {
         duration_ms: None,
         task_id: "fast-agent".to_string(),
@@ -2072,7 +2069,7 @@ fn late_background_launch_result_cannot_resurrect_completed_agent() {
         crate::types::AgentTaskStatus::Completed,
         crate::types::AgentTaskStatus::Killed,
     ] {
-        state = ChatState::test_fixture();
+        let mut state = ChatState::test_fixture();
         handle_agent_task_update(&mut state, update(crate::types::AgentTaskStatus::Running));
         handle_agent_task_update(&mut state, update(terminal.clone()));
         let finished_at = state.active_agent_tasks["fast-agent"].finished_at;

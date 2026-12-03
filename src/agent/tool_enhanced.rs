@@ -1,4 +1,4 @@
-use crate::types::{StarMessage, StarToolCall};
+use crate::types::StarMessage;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -10,7 +10,7 @@ impl ToolUseSummaryGenerator {
     pub fn generate_summary(
         tool_name: &str,
         input: &Value,
-        output: Option<&str>,
+        _output: Option<&str>,
     ) -> Option<String> {
         // 入口归一：内部只匹配注册名，别名由 constants 统一处理
         let tool_name = crate::core::tools::constants::resolve_registered_tool_name(tool_name);
@@ -76,7 +76,7 @@ impl ToolUseSummaryGenerator {
         tool_name: &str,
         input: &Value,
         output: Option<&str>,
-        tool_use_id: &str,
+        _tool_use_id: &str,
     ) -> Option<StarMessage> {
         let summary = Self::generate_summary(tool_name, input, output)?;
         Some(StarMessage::system(&format!(
@@ -530,19 +530,7 @@ impl ToolExecutionEnhancer {
         // 4. 计算工具结果大小
         let result_size = ToolResultSizeCalculator::calculate(output);
 
-        // 5. 提取Git commit ID（如果是git commit）
-        let mut git_commit_id = None;
-        if crate::core::tools::constants::resolve_registered_tool_name(tool_name) == "Bash" {
-            if let Some(command) = input.get("command").and_then(|v| v.as_str()) {
-                if command.contains("git commit") {
-                    if let Some(output_str) = output.get("output").and_then(|v| v.as_str()) {
-                        git_commit_id = GitCommitIdParser::parse(output_str);
-                    }
-                }
-            }
-        }
-
-        // 6. 记录OTLP日志
+        // 5. 记录 OTLP 日志
         self.otlp_logger
             .log_tool_result(tool_name, success, duration_ms, result_size, None, None);
     }

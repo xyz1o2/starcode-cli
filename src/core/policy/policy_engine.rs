@@ -2009,7 +2009,7 @@ mod tests {
 #[cfg(test)]
 mod turn_grant_tests {
     use super::*;
-    use crate::core::policy::settings_rules::{PermissionRuleSpec, SettingsPermissions};
+    use crate::core::policy::settings_rules::SettingsPermissions;
 
     fn call(name: &str) -> FunctionCall {
         FunctionCall {

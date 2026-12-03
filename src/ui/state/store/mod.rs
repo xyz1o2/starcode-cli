@@ -7,7 +7,6 @@ mod confirmation;
 mod history;
 mod types;
 
-pub use confirmation::*;
 pub use history::*;
 pub use types::*;
 

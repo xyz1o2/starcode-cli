@@ -161,6 +161,7 @@ impl SecureStorage for KeychainStorage {
 
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = (key, value);
             Err(StorageError::Unsupported)
         }
     }
@@ -176,6 +177,7 @@ impl SecureStorage for KeychainStorage {
 
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = key;
             Err(StorageError::Unsupported)
         }
     }
@@ -191,6 +193,7 @@ impl SecureStorage for KeychainStorage {
 
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = key;
             Err(StorageError::Unsupported)
         }
     }
