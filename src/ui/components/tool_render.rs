@@ -1360,7 +1360,7 @@ fn summarise_grep_output(text: &str) -> (usize, Option<usize>) {
     (body, None)
 }
 
-/// 折叠态摘要行的统一构造：`<label> <count> <unit>[ <extra>]` + `(Tab to expand)`。
+/// 折叠态摘要行的统一构造：`<label> <count> <unit>[ <extra>]`。
 ///
 /// `render_rich_tool_content` 里 Read / Grep / Glob / LS / CodebaseSearch /
 /// ProjectMap / WebFetch 各写一份同样的三四行 `lines.push(...)`，样式和提示文案
@@ -1393,14 +1393,12 @@ fn push_collapsed_summary(
     push_expand_hint(lines);
 }
 
-/// 折叠态的「按 Tab 展开」提示 —— 所有工具共用这一份措辞与样式。
+/// 折叠态摘要行的统一构造：`<label> <count> <unit>[ <extra>]` + 一个轻量展开标记。
 ///
-/// thinking / 子代理块用的是 **Ctrl+O**（见 `events/input.rs`），与此处的 Tab 是
-/// 两套真实按键；措辞与样式共用 `common::expand_hint`，按键由调用方给。
+/// 用户反馈 `(Tab to expand)` 这类整句提示太多、太占空间；这里只保留一个窄标记，
+/// Tab 展开能力不变。若以后需要重新显示完整提示，只改这一处。
 fn push_expand_hint(lines: &mut Vec<Line<'static>>) {
-    lines.push(crate::ui::components::common::expand_hint(
-        "  (Tab to expand)",
-    ));
+    lines.push(crate::ui::components::common::expand_hint("  ·"));
 }
 
 /// ToolResult 文本渲染的公共函数（折叠态：第一行预览 + 行数；展开态：完整内容）
@@ -1465,11 +1463,11 @@ fn render_tool_result_text(
                 shown += 1;
             }
         }
-        // 折叠提示行（内容更多时给出明确指引）
+        // 折叠提示行（内容更多时只标省略，不再反复提醒按键）
         if total > shown.max(1) {
             let hidden = total.saturating_sub(shown);
             lines.push(Line::from(Span::styled(
-                format!("... +{} lines  (press Tab to expand)", hidden),
+                format!("... +{} lines", hidden),
                 crate::ui::themes::theme::muted_dim_style(),
             )));
         }

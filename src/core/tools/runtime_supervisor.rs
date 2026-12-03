@@ -429,19 +429,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn response_size_limit_is_enforced_before_json_parsing() {
+        let valid = r#"{"action":"wait"}"#;
+        let at_limit = format!("{valid}{}", " ".repeat(256 - valid.len()));
+        assert_eq!(at_limit.len(), 256);
+        assert_eq!(
+            LlmRuntimeJudge::parse_response(&at_limit),
+            Ok(Recommendation::Wait)
+        );
+        let oversized = format!("{at_limit} ");
+        assert_eq!(
+            LlmRuntimeJudge::parse_response(&oversized),
+            Err(JudgeFailure::InvalidResponse)
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_work_is_sampled_only_once_at_the_running_threshold() {
+        let (mut session, calls) = session(Ok(Recommendation::Wait), false);
+        let mut sample = snapshot(SamplePhase::Started);
+        sample.workload = Workload::Unknown;
+        session.sample(sample.clone());
+        assert!(!session.has_pending());
+        sample.phase = SamplePhase::Running;
+        sample.elapsed_ms = 4999;
+        session.sample(sample.clone());
+        assert!(!session.has_pending());
+        sample.elapsed_ms = 5000;
+        session.sample(sample.clone());
+        assert!(session.has_pending());
+        let assessment = session.next().await;
+        assert!(matches!(assessment.snapshot.phase, SamplePhase::Running));
+        assert_eq!(assessment.snapshot.workload, Workload::Unknown);
+        session.record(assessment);
+        sample.elapsed_ms = 10000;
+        session.sample(sample);
+        assert!(!session.has_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn observations_are_bounded_and_never_applied() {
         let (mut session, calls) = session(Ok(Recommendation::Background), false);
-        session.sample(snapshot(SamplePhase::Started));
-        let assessment = session.next().await;
-        session.record(assessment);
+        let mut started = snapshot(SamplePhase::Started);
+        started.elapsed_ms = 0;
+        session.sample(started);
+        // 启动判断未完成时，不能被运行中采样替换，也不能消耗后者的额度。
         session.sample(snapshot(SamplePhase::Running));
         let assessment = session.next().await;
+        assert!(matches!(assessment.snapshot.phase, SamplePhase::Started));
+        assert_eq!(assessment.snapshot.elapsed_ms, 0);
+        session.record(assessment);
+        session.sample(snapshot(SamplePhase::Started));
+        assert!(!session.has_pending());
+        let mut early = snapshot(SamplePhase::Running);
+        early.elapsed_ms = 4999;
+        session.sample(early);
+        assert!(!session.has_pending());
+        session.sample(snapshot(SamplePhase::Running));
+        let assessment = session.next().await;
+        assert!(matches!(assessment.snapshot.phase, SamplePhase::Running));
         session.record(assessment);
         session.sample(snapshot(SamplePhase::Running));
         assert!(!session.has_pending());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let mut result = ToolResult { output: "original".into(), data: Some(serde_json::json!({"task_id":"existing"})), ..Default::default() };
+        let mut result = ToolResult {
+            output: "original".into(),
+            data: Some(serde_json::json!({"task_id":"existing"})),
+            ..Default::default()
+        };
         session.annotate(&mut result);
         assert_eq!(result.output, "original");
         let data = result.data.unwrap();
@@ -611,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn no_client_is_available_and_off_does_not_create_an_adapter() {
+    fn missing_client_is_unavailable_and_off_does_not_create_an_adapter() {
         let mut unavailable = ShadowSession::new(SupervisorMode::Shadow, None);
         unavailable.sample(snapshot(SamplePhase::Started));
         assert!(!unavailable.has_pending());

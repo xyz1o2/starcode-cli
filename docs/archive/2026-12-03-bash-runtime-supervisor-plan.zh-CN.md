@@ -12,14 +12,14 @@
 
 1. `src/core/tools/runtime_supervisor.rs`：provider-neutral 的 typed snapshot、能力、决策与 judge trait；LLM adapter 复用 `StarClient`；单次 2 秒预算、每次 Bash 最多两次判断。只允许等待／后台建议，无权限批准或 kill 类型。
 2. `src/core/tools/shell.rs`：在真实 `ToolInvocation::execute`（权限门之后）异步采样。已知构建／测试／安装命令启动后立即判一次，其余命令运行 5 秒后再判；最多再作一次运行中判断。采样阈值不触发控制动作。判断和 stdout/stderr、取消、进程退出并发轮询，不阻塞启动，不等待短任务的 judge 结果，不产生脱离调用生命周期的 judge task。
-3. 请求仅含通用工作负载类别、工具家族、经过时间、输出字节计数和能力。**不发送原始命令、目录、stdout/stderr、历史或环境变量**。复用当前调用方客户端，不引入 Jev、独立凭据或跨 provider 模型路由。
+3. 请求仅含 `phase`、`workload`、`capabilities`、`elapsed_ms`、`idle_ms` 和 `output_bytes` 六个字段；能力限定为可否后台及是否可能有副作用，字节数在 stdout/stderr 解码前累计。**不发送原始命令、目录、stdout/stderr 正文、历史或环境变量**。复用当前调用方客户端，不引入 Jev、独立凭据或跨 provider 模型路由。
 4. 工具结果的 `data.runtime_supervisor` 保存模式、尝试次数和已完成判断；文件日志仅写固定枚举和计数，不记录 judge 原始答复。LLM 结果正文不注入主上下文，也不作为授权。
 5. `src/core/tools/bash_tasks.rs`：后台交接时就绑定真实 `tool_call_id`，通知继承身份；保留旧 attach API；先发布退出码再发布终态。Shell 的显式后台及既有超时后台都接新接口。
 6. `src/core/star_env_registry.rs` / `.star_env_registry.py`：登记可选影子开关与实际消费点。无新增依赖，无配置文件迁移。
 
 ## 失败与回退
 
-- 无 client、超时、请求错误、空结果、非法或越界 JSON：保守 `wait`，仅记录机器可读原因；不改变现有 Bash 行为。
+- 无 client 时不发请求、不生成判断，metadata 记录 `available=false`、`attempts=0`。超时、请求错误、空结果、非法或越界 JSON、后台能力不支持时，回退 `wait`，仅记录固定失败枚举，并停止本次调用的后续采样；不改变现有 Bash 行为。
 - 显式后台不再启动额外 judge；取消／完成丢弃未完成 judge future。丢弃本地 future 不宣称服务端请求已取消。
 - 原有总时长后台与 inactivity 行为保持不变；尤其不把“安静”当成新 AI kill 依据。现有 inactivity kill 本身不在本阶段重构范围。
 - 关闭开关即可退回原执行路径，不留新的后台 supervisor task。
@@ -39,4 +39,23 @@ MCP adapter 要先具备真实请求身份／取消能力；Skill 应跟随其�
 
 ## 实施记录
 
-计划已落盘；实现与实测结果将在完成后补记。未提交、推送或部署。
+### 已写入，待编译与运行验证
+
+- 已新增 supervisor 契约、严格响应解析、复用 `StarClient` 的 adapter 和调用内 `ShadowSession`，并接入 Bash 执行循环；模式仅接受小写 `shadow`，结果始终标记 `applied=false`。
+- 已新增独立 prompt，并在两份环境变量清单登记开关。judge 请求单独指定 `ThinkingEffort::Off`，不修改主请求的全局 effort；这不保证所有兼容 provider 都在服务端关闭思考。
+- 已为后台 handle 增加调用来源，在注册／启动 watcher 前绑定；显式后台、既有总时长后台和完成通知已接线。旧 attach API 保留。
+- 已写入 supervisor mock 单测，覆盖严格 JSON、预算、采样上限、能力与失败回退、关闭无请求和短调用生命周期。
+- 已写入 adapter 记录替身测试，覆盖真实请求的 snapshot-only 数据边界、无工具／主历史、主请求 Max → judge Off → 主请求 Max 的 effort 隔离、错误脱敏、无 client 与关闭模式。替身截断 provider 调用，不访问网络。
+- 已写入五个 Unix Bash helper 回归：后台建议不执行且保留 stdout/stderr/非零退出；短命令丢弃挂起 judge；关闭及无 client 正文保持；取消不被 judge 阻塞；显式后台跳过 judge 并保持 origin → handle → 完成通知身份。短 fixture 通过预置 snapshot 检查执行循环生命周期，**尚不证明真实命令分类到启动采样、5 秒运行中采样或字节统计的完整端到端路径**。
+- 已写入后台 attach／通知测试，覆盖新旧入口和退出码发布顺序。通知入队不等于空闲主 Agent 已被唤醒；既有 KillShell 与后代持有输出管道等边界未重构。
+
+### 当前验证阻塞
+
+尝试执行以下操作时，Bash 权限分类服务返回 `temporarily unavailable (timed out)`，命令均未启动：
+
+- `cargo test --manifest-path /mnt/h/test/starcode/Cargo.toml --lib runtime_supervisor --locked -- --test-threads=1`
+- `rustfmt --edition 2021`，目标为 `runtime_supervisor.rs`、`shell.rs` 和 `bash_tasks.rs`。
+
+因此目前只有文件写入成功的证据，**没有格式化、编译或测试通过的结论**，也没有真实模型成本／效果测量。未改变权限配置或绕过分类服务；服务恢复后需运行本计划中的检查，按真实诊断修复并更新记录。
+
+自动提前后台、MCP／Skill adapter、AI kill、权限 judge 和跨后台生命周期协调仍未交付。未提交、推送或部署。
