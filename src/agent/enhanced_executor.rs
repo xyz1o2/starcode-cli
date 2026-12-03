@@ -50,33 +50,16 @@ impl ErrorWithholdingManager {
 
     /// 检查是否应该扣留消息
     pub fn should_withhold(&self, message: &StarMessage) -> Option<WithholdReason> {
-        if let Some(content) = &message.content {
-            let content_lower = content.to_lowercase();
-
-            // 检查是否是prompt-too-long错误
-            if content_lower.contains("prompt_too_long")
-                || content_lower.contains("context_length_exceeded")
-                || content_lower.contains("maximum context length")
-            {
-                return Some(WithholdReason::PromptTooLong);
+        let content = message.content.as_deref()?;
+        let kind = crate::llm::error_kind::LlmErrorKind::classify(content);
+        Some(match kind {
+            crate::llm::error_kind::LlmErrorKind::ContextWindow => WithholdReason::PromptTooLong,
+            crate::llm::error_kind::LlmErrorKind::OutputLimit => WithholdReason::MaxOutputTokens,
+            _ if crate::llm::protocol_error::is_media_too_large(content) => {
+                WithholdReason::MediaSizeError
             }
-
-            // 检查是否是max-output-tokens错误
-            if content_lower.contains("max_output_tokens")
-                || content_lower.contains("output token limit")
-            {
-                return Some(WithholdReason::MaxOutputTokens);
-            }
-
-            // 检查是否是媒体大小错误
-            if content_lower.contains("image_too_large")
-                || content_lower.contains("pdf_too_large")
-                || content_lower.contains("media_size")
-            {
-                return Some(WithholdReason::MediaSizeError);
-            }
-        }
-        None
+            _ => return None,
+        })
     }
 
     /// 扣留消息

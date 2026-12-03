@@ -246,10 +246,15 @@ pub(crate) fn parse_options_value(
             let s = s.trim();
             if (s.starts_with('[') && s.ends_with(']')) || (s.starts_with('{') && s.ends_with('}'))
             {
-                serde_json::from_str::<serde_json::Value>(s)
-                    .ok()
-                    .map(|parsed| parse_options_value(&parsed))
-                    .unwrap_or_default()
+                match serde_json::from_str::<serde_json::Value>(s) {
+                    Ok(parsed) => parse_options_value(&parsed),
+                    Err(e) => {
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "[AskUserQuestion] invalid options JSON: {e}"
+                        ));
+                        Vec::new()
+                    }
+                }
             } else {
                 s.split(',')
                     .map(|label| {

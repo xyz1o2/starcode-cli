@@ -981,7 +981,7 @@ impl Agent {
         let agent_error = match kind {
             LlmErrorKind::ContextWindow => AgentError::PromptTooLong,
             LlmErrorKind::RateLimit => AgentError::RateLimit,
-            _ if err_str.contains("max_output_tokens") => AgentError::MaxOutputTokens,
+            LlmErrorKind::OutputLimit => AgentError::MaxOutputTokens,
             _ => AgentError::StreamingError,
         };
 
@@ -1317,7 +1317,7 @@ impl Agent {
             return None;
         }
         // 计数按类别分桶：一次网络抖动不该消耗 5xx 的重试预算。
-        let key = format!("llm_backoff:{:?}", kind);
+        let key = crate::agent::loop_engineering::RetryBucket::Llm(kind);
         let attempt = recovery_manager
             .retry_counts
             .get(&key)

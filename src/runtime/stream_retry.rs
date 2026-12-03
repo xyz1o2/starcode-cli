@@ -35,7 +35,7 @@ pub(crate) enum StreamFailureDecision {
 /// 5xx 的重试预算 —— 与 `agent_llm::backoff_retry` 同一口径。
 #[derive(Default)]
 pub(crate) struct StreamRetryPolicy {
-    counts: HashMap<String, u32>,
+    counts: HashMap<LlmErrorKind, u32>,
 }
 
 impl StreamRetryPolicy {
@@ -65,8 +65,7 @@ impl StreamRetryPolicy {
             return StreamFailureDecision::GiveUp(diagnose(err_str));
         }
 
-        let key = format!("llm_backoff:{:?}", kind);
-        let attempt = self.counts.get(&key).copied().unwrap_or(0);
+        let attempt = self.counts.get(&kind).copied().unwrap_or(0);
         if attempt >= max_attempts {
             append_debug_log_line(&format!(
                 "[STREAM_RETRY] {}",
@@ -74,7 +73,7 @@ impl StreamRetryPolicy {
             ));
             return StreamFailureDecision::GiveUp(diagnose(err_str));
         }
-        self.counts.insert(key, attempt + 1);
+        self.counts.insert(kind, attempt + 1);
 
         let delay = retry::delay_ms(err_str, attempt);
         append_debug_log_line(&format!(

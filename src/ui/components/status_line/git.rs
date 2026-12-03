@@ -39,33 +39,7 @@ pub fn get_git_info() -> Option<(String, String)> {
         (branch_info, None)
     };
 
-    let mut status_flags = Vec::new();
-
-    // Check for dirty state (remaining lines)
-    let mut dirty = false;
-    if lines.next().is_some() {
-        dirty = true;
-    }
-
-    if dirty {
-        status_flags.push("*"); // Dirty symbol
-    }
-
-    // Parse remote info for ahead/behind
-    if let Some(remote) = remote_info {
-        if let Some(start) = remote.find('[') {
-            if let Some(end) = remote.find(']') {
-                let status_part = &remote[start + 1..end];
-                // e.g. ahead 1, behind 2, ahead 1, behind 2
-                if status_part.contains("ahead") {
-                    status_flags.push("↑");
-                }
-                if status_part.contains("behind") {
-                    status_flags.push("↓");
-                }
-            }
-        }
-    }
+    let dirty = lines.next().is_some();
 
     // Construct final branch string
     // e.g. "main" or "main *" or "main ↑"
