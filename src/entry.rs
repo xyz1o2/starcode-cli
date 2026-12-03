@@ -311,7 +311,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // No API key provided - if in headless mode, exit with error; if interactive, allow to continue but warn
         if args.prompt.is_some() {
             eprintln!(
-                "❌ Error: API key required. Set STAR_API_KEY environment variable, use --api-key flag, or set \"apiKey\" field in ~/.star/user-settings.json"
+                "Error: API key required. Set STAR_API_KEY environment variable, use --api-key flag, or set \"apiKey\" field in ~/.star/user-settings.json"
             );
             std::process::exit(1);
         } else {
@@ -487,7 +487,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::utils::logging::append_agent_log_line(
                 "Error: API key required for headless mode.",
             );
-            eprintln!("❌ Error: API key required for headless mode.");
+            eprintln!("Error: API key required for headless mode.");
             std::process::exit(1);
         }
 
@@ -1209,7 +1209,7 @@ async fn process_prompt_headless(
             e
         );
         crate::utils::logging::append_agent_log_line(&msg);
-        eprintln!("⚠️ MCP 初始化失败（已忽略，MCP 工具不可用）: {}", e);
+        eprintln!("MCP 初始化失败（已忽略，MCP 工具不可用）: {}", e);
     }
 
     // `stream-json` 走自己的路径：边跑边把事件吐出去，而不是等整轮跑完。

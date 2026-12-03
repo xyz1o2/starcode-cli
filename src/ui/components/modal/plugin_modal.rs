@@ -184,7 +184,7 @@ fn discover_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
     }
     if let Some(hint) = &state.plugin_errors_hint {
         lines.push(Line::from(Span::styled(
-            format!("  ⚠ {}", hint),
+            format!("  {}", hint),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -546,7 +546,7 @@ fn errors_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
         let (kind, retryable, color) = classify_plugin_error(err);
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled("✗", Style::default().fg(Color::Red)),
+            Span::styled("", Style::default().fg(Color::Red)),
             Span::styled(format!(" {} ", kind), Style::default().fg(color)),
             Span::styled(format!(" {}: ", name), style),
             Span::styled(

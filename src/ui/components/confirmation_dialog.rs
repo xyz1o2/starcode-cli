@@ -263,9 +263,9 @@ async fn build_edit_preview_diff(path: &str, old_str: &str, new_str: &str) -> St
 
 /// 已裁决的确认卡该配什么颜色和图标。
 ///
-/// 默认是绿色 ✓（= 放行）。**任何没走到"用户同意"这一步的结局都不能穿绿勾** ——
-/// 审批卡上的 ✓ 只有"已批准"一个读法，被顶掉（superseded）、超时这类"根本没问到"
-/// 的状态如果也画成 ✓，用户回头扫一眼历史就会以为那条命令已经获批了。
+/// 默认是绿色 （= 放行）。**任何没走到"用户同意"这一步的结局都不能穿绿勾** ——
+/// 审批卡上的 只有"已批准"一个读法，被顶掉（superseded）、超时这类"根本没问到"
+/// 的状态如果也画成 ，用户回头扫一眼历史就会以为那条命令已经获批了。
 fn outcome_style(outcome: &str, palette: &ConfirmPalette) -> (Color, &'static str) {
     let lowered = outcome.to_lowercase();
     // 排队中的请求既不是批准也不是拒绝；用灰色省略号，避免和"已放行"的绿勾混淆。
@@ -280,9 +280,9 @@ fn outcome_style(outcome: &str, palette: &ConfirmPalette) -> (Color, &'static st
         || outcome.contains("作废")
         || outcome.contains("取代");
     if refused {
-        (palette.error, "✗")
+        (palette.error, "")
     } else {
-        (palette.success, "✓")
+        (palette.success, "")
     }
 }
 
@@ -362,7 +362,7 @@ pub fn build_confirmation_card_block(
         };
         // 审批结果与执行结果分开表达：放行用中性色及明确文字，避免绿色勾号
         // 被读成命令执行成功；拒绝和排队仍保留各自标记。
-        let allowed = icon == "✓";
+        let allowed = icon == "";
         let (color, icon) = if allowed {
             (palette.secondary, "›")
         } else {
@@ -623,7 +623,7 @@ pub fn build_confirmation_card_block(
         let selected = selected_choice == choice;
         let indicator = if selected {
             Span::styled(
-                "❯ ",
+                "",
                 Style::default()
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD),
@@ -898,7 +898,7 @@ pub fn build_ask_user_question_card(
 
         let pointer = if is_focused {
             Span::styled(
-                "❯ ",
+                "",
                 Style::default()
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD),
@@ -951,7 +951,7 @@ pub fn build_ask_user_question_card(
     let is_other_focused = selected_choice == other_idx;
     let pointer = if is_other_focused {
         Span::styled(
-            "❯ ",
+            "",
             Style::default()
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
@@ -1495,14 +1495,14 @@ mod tests {
         let text = crate::ui::utils::text::line_plain_text(&render(&confirmation)[0]);
         assert!(text.contains("read-only"), "{text}");
         assert!(!text.contains("Permission required"), "{text}");
-        assert!(!text.contains('✓'), "{text}");
+        assert!(!text.contains(''), "{text}");
 
         // 拒绝：保留原因与用户反馈。拒绝时标题不去重 —— 它说明拒的是哪一张卡。
         confirmation.outcome = Some("Rejected: user feedback".into());
         let text = crate::ui::utils::text::line_plain_text(&render(&confirmation)[0]);
         assert!(text.contains("user feedback"), "{text}");
         assert!(text.contains("Permission required: Skill"), "{text}");
-        assert!(!text.contains('✓'), "{text}");
+        assert!(!text.contains(''), "{text}");
     }
 
     /// MCP 授权回执同样不占行，更不会把待审批标题拼在结果后面。
@@ -1845,7 +1845,7 @@ mod tests {
                 .find(|line| crate::ui::utils::text::line_plain_text(line) == label)
                 .expect("risk warning remains visible");
             assert_eq!(risk_line.spans[0].style.fg, Some(theme.error));
-            assert!(!label.contains(['✓', '○', '△', '▲', '⚠']));
+            assert!(!label.contains(['', '○', '△', '▲', '']));
         }
     }
 

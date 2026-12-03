@@ -45,7 +45,7 @@ pub async fn schedule(mut ctx: CommandContext<'_>, args: Vec<String>) -> Command
                     std::time::Duration::from_secs(secs),
                 );
             }
-            Err(e) => push_msg(&mut ctx, format!("❌ {}", e)),
+            Err(e) => push_msg(&mut ctx, format!("{}", e)),
         }
         return Ok(());
     }
@@ -270,7 +270,7 @@ pub async fn break_cache(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Com
     ctx.state.break_cache_next = true;
     push_msg(
         &mut ctx,
-        "🛠 Cache break armed for the next message.\n\n\
+        "Cache break armed for the next message.\n\n\
          Before that message is sent, the in-process prompt cache is dropped so every \
          system-prompt and tool-description `.md` is re-read from disk, and a \
          `[CACHE-BREAK]` breadcrumb is written to `.star/logs/starcode_debug.log`. \
@@ -381,7 +381,7 @@ pub async fn force_snip(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
     push_msg(
         &mut ctx,
         format!(
-            "✂️ Forced context snip requested (~{} estimated chars before). The agent streams the compacted result back; check `/debug state` for exact token counts.",
+            "Forced context snip requested (~{} estimated chars before). The agent streams the compacted result back; check `/debug state` for exact token counts.",
             before_tokens
         ),
     );

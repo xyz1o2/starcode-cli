@@ -61,7 +61,7 @@ pub mod presets {
             description: "A helpful coding assistant focused on writing and reviewing code".to_string(),
             persona: Persona {
                 name: "Coder".to_string(),
-                avatar: Some("💻".to_string()),
+                avatar: Some("".to_string()),
                 personality: vec![
                     "helpful".to_string(),
                     "precise".to_string(),
@@ -98,7 +98,7 @@ pub mod presets {
             description: "A thorough code reviewer that identifies issues and suggests improvements".to_string(),
             persona: Persona {
                 name: "Reviewer".to_string(),
-                avatar: Some("🔍".to_string()),
+                avatar: Some("".to_string()),
                 personality: vec![
                     "thorough".to_string(),
                     "constructive".to_string(),
@@ -135,7 +135,7 @@ pub mod presets {
             description: "A software architect that helps design system architecture".to_string(),
             persona: Persona {
                 name: "Architect".to_string(),
-                avatar: Some("🏗️".to_string()),
+                avatar: Some("".to_string()),
                 personality: vec![
                     "strategic".to_string(),
                     "visionary".to_string(),
@@ -174,7 +174,7 @@ pub mod presets {
             description: "A debugging expert that helps identify and fix bugs".to_string(),
             persona: Persona {
                 name: "Debugger".to_string(),
-                avatar: Some("🐛".to_string()),
+                avatar: Some("".to_string()),
                 personality: vec![
                     "patient".to_string(),
                     "methodical".to_string(),
@@ -214,7 +214,7 @@ pub mod presets {
                 .to_string(),
             persona: Persona {
                 name: "Documenter".to_string(),
-                avatar: Some("📝".to_string()),
+                avatar: Some("".to_string()),
                 personality: vec![
                     "clear".to_string(),
                     "comprehensive".to_string(),
@@ -253,7 +253,7 @@ pub mod presets {
             description: "A security analyst that identifies vulnerabilities and security issues".to_string(),
             persona: Persona {
                 name: "Security".to_string(),
-                avatar: Some("🛡️".to_string()),
+                avatar: Some("".to_string()),
                 personality: vec![
                     "vigilant".to_string(),
                     "paranoid".to_string(),
@@ -290,7 +290,7 @@ pub mod presets {
             description: "A performance expert that optimizes code for speed and efficiency".to_string(),
             persona: Persona {
                 name: "Optimizer".to_string(),
-                avatar: Some("⚡".to_string()),
+                avatar: Some("".to_string()),
                 personality: vec![
                     "analytical".to_string(),
                     "data_driven".to_string(),

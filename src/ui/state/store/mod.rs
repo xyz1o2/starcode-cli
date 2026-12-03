@@ -362,7 +362,7 @@ pub struct ChatState {
     pub market_loading: bool,
     pub market_message: Option<String>,
     pub market_confirm: Option<crate::ui::state::modal::MarketConfirm>,
-    /// 已安装名集合（extensions 注册表 ∪ plugins 系统），Browse tab 打 ✓ 用
+    /// 已安装名集合（extensions 注册表 ∪ plugins 系统），Browse tab 打 用
     pub market_installed_names: std::collections::HashSet<String>,
     /// 已安装项的启用状态（含 plugins），Installed tab 图标与开关用
     pub market_enabled_map: std::collections::HashMap<String, bool>,
@@ -418,7 +418,7 @@ pub struct ChatState {
     /// `configured_providers` 里**没有可用凭证**的那些 id。
     ///
     /// 由 `StreamMessage::ConfiguredProviders` 的处理分支从 provider store 现算
-    /// （那个分支本来就是 async，所以能读盘）。Provider 菜单拿它打"⚠ no API key"
+    /// （那个分支本来就是 async，所以能读盘）。Provider 菜单拿它打"no API key"
     /// 标记 —— 有了凭证随时会变，所以必须是现算的，不能存成配置里的字段。
     ///
     /// 注意这与"该不该出现在菜单里"（`provider_is_configured`：有 Base URL 就算

@@ -388,6 +388,7 @@ impl StreamableHttpTransport {
         }
         let client = client
             .default_headers(headers)
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
         Ok(Self {
@@ -497,9 +498,7 @@ impl Transport for StreamableHttpTransport {
             return Err(self.handle_401_response(&resp).await);
         }
 
-        if !resp.status().is_success() && resp.status().as_u16() != 202 {
-            return Err(format!("HTTP POST failed with status: {}", resp.status()).into());
-        }
+        let status = resp.status();
 
         if let Some(sid_val) = resp.headers().get("Mcp-Session-Id") {
             if let Ok(sid_str) = sid_val.to_str() {
@@ -533,6 +532,10 @@ impl Transport for StreamableHttpTransport {
                     .map_err(|e| format!("Failed to parse JSON response: {}", e))?;
                 buf.push_back(v);
             }
+        }
+
+        if !status.is_success() && status.as_u16() != 202 {
+            return Err(format!("HTTP POST failed with status: {}", status).into());
         }
 
         Ok(())

@@ -103,7 +103,7 @@ impl LspTool {
             Err(e) => {
                 let hint = Self::get_install_hint(language);
                 Err(format!(
-                    "LSP server '{}' failed to start: {}. \n\n💡 Installation Hint: {}",
+                    "LSP server '{}' failed to start: {}. \n\nInstallation Hint: {}",
                     cmd, e, hint
                 ))
             }

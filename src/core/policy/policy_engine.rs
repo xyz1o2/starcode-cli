@@ -19,7 +19,7 @@ pub struct FunctionCall {
     /// 现场：`RepoMap` / `CodebaseSearch` / `ProjectMap` 都实现了
     /// `is_read_only() == true`，但都不在名单里 —— 于是
     /// 「读一下项目符号图」这种纯读操作也要用户点确认
-    /// （截图里的 `✓ Permission required: RepoMap`）。
+    /// （截图里的 `Permission required: RepoMap`）。
     ///
     /// 工具自己声明是**更权威**的来源（写工具的人最清楚它读不读），
     /// 所以优先用它；名单只作为拿不到声明时的兜底。
@@ -374,7 +374,7 @@ impl PolicyEngine {
         // 工具的实现者最清楚它读不读（`RepoMap` / `CodebaseSearch` / `ProjectMap`
         // 都实现了 `is_read_only() == true`）。硬编码名单 `is_safe_query_tool`
         // 是兜底 —— 新加只读工具时忘了加进名单，那份纯读操作就会每次都弹
-        // 权限确认（现场：`✓ Permission required: RepoMap`）。
+        // 权限确认（现场：`Permission required: RepoMap`）。
         if tool_declared_read_only == Some(true) {
             return AutoVerdict::Allow {
                 reason: "tool declares itself read-only".to_string(),

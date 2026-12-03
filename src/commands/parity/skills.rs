@@ -213,7 +213,7 @@ pub async fn skill_store(mut ctx: CommandContext<'_>, args: &[String]) -> Comman
                     &mut ctx,
                     format!(
                         "{} **{}** ({}) — {}\n\nReload with `/reload-plugins`.",
-                        if r.success { "✓" } else { "✗" },
+                        if r.success { "" } else { "" },
                         r.name,
                         r.extension_type,
                         r.message
@@ -235,7 +235,7 @@ pub async fn skill_store(mut ctx: CommandContext<'_>, args: &[String]) -> Comman
                     &mut ctx,
                     format!(
                         "{} **{}** — {}",
-                        if r.success { "✓" } else { "✗" },
+                        if r.success { "" } else { "" },
                         r.name,
                         r.message
                     ),
@@ -328,7 +328,7 @@ pub(crate) fn render_store_entries(
             e.extension_type,
             e.version,
             if registry.is_installed(&e.name) {
-                "✓"
+                ""
             } else {
                 "-"
             },

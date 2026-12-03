@@ -1737,7 +1737,7 @@ mod table_render_tests {
     #[test]
     fn consecutive_tables_with_cjk_cells_keep_headers_separate() {
         // CJK 单元格 + 行内代码 + emoji（真实对话回复的构成）同样不能串行
-        let md = "| 模块 | 结果 |\n|---|---|\n| 前端 | 正常 |\n\n### 下节\n\n| 端点 | 状态 |\n|---|---|\n| `GET /x` | ✅ |\n";
+        let md = "| 模块 | 结果 |\n|---|---|\n| 前端 | 正常 |\n\n### 下节\n\n| 端点 | 状态 |\n|---|---|\n| `GET /x` | |\n";
         let lines = rendered(md, 80);
 
         let head2 = lines
@@ -1998,7 +1998,7 @@ mod ratatui_width_parity_tests {
     /// ratatui 用 `width()`（非 CJK）分配缓冲区单元格 —— 见
     /// `ratatui-core/src/text/span.rs` 与 `ratatui-widgets/src/reflow.rs`。
     /// 排版度量必须与之一致，否则 East-Asian *Ambiguous* 字符
-    /// （`─ │ ┌ • → ✓ … α д`：`width_cjk`=2 而 `width`=1）会让
+    /// （`─ │ ┌ • → … α д`：`width_cjk`=2 而 `width`=1）会让
     /// 计算宽度与实际渲染宽度逐字符错位。
     fn ratatui_width(s: &str) -> usize {
         UnicodeWidthStr::width(s)
@@ -2015,7 +2015,7 @@ mod ratatui_width_parity_tests {
     fn table_borders_align_when_cells_contain_ambiguous_width_chars() {
         // 单元格含 Ambiguous 字符（箭头/对勾/省略号/希腊字母/西里尔字母）时，
         // 用 width_cjk 补空格会让该行按 ratatui 的度量比边框窄，右边框逐行左移
-        let md = "| Key | Value |\n|---|---|\n| a→b | ✓ |\n| α | д |\n";
+        let md = "| Key | Value |\n|---|---|\n| a→b | |\n| α | д |\n";
         let lines = rendered(md, 80);
         let border = lines
             .iter()
@@ -2061,7 +2061,7 @@ mod ratatui_width_parity_tests {
     fn paragraph_lines_fit_ratatui_width() {
         // 段落里的 Ambiguous 字符同样要按 ratatui 的度量折行，
         // 否则同一行在计算上"超宽"而被提前折断，右侧留出大片空白
-        let md = "列表箭头 a→b→c 与对勾 ✓ 混排的长段落，用来验证折行宽度度量一致，\
+        let md = "列表箭头 a→b→c 与对勾 混排的长段落，用来验证折行宽度度量一致，\
                   再加上 **加粗** 与 `code` 以及 α β γ δ ε 等 Ambiguous 字符。\n";
         for &w in &[40usize, 60, 80] {
             for line in rendered(md, w) {

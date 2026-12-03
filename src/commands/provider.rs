@@ -232,23 +232,23 @@ async fn list_providers(ctx: CommandContext<'_>) -> CommandResult {
         is_active: bool,
         config: &StoredProviderConfig,
     ) -> String {
-        let status_icon = if is_active { "🟢" } else { "⚪" };
+        let status_icon = if is_active { "" } else { "" };
         let key_status = if !requires_api_key {
             "Not Required"
         } else if providers::resolve_api_key_from_env(id).is_some() {
-            "✅ Env"
+            "Env"
         } else if id == providers::CLAUDE_CODE_PROVIDER_ID
             && providers::claude_code_profile_available()
         {
-            "✅ Claude Code"
+            "Claude Code"
         } else if let Some(settings) = config.providers.get(id) {
             if providers::normalize_api_key_value(settings.api_key.clone()).is_some() {
-                "✅ Config"
+                "Config"
             } else {
-                "❌ Missing"
+                "Missing"
             }
         } else {
-            "❌ Missing"
+            "Missing"
         };
         format!(
             "{} **{}** (`{}`) — {} | key: {}",
@@ -257,7 +257,7 @@ async fn list_providers(ctx: CommandContext<'_>) -> CommandResult {
     }
 
     let mut output = String::from("# Available Providers\n\n");
-    output.push_str("*Grouped by category. Active provider marked with 🟢.*\n\n");
+    output.push_str("*Grouped by category. Active provider marked with .*\n\n");
 
     let mut listed_ids = std::collections::HashSet::new();
 
@@ -314,11 +314,11 @@ async fn list_providers(ctx: CommandContext<'_>) -> CommandResult {
             let requires_key =
                 providers::normalize_api_key_value(settings.api_key.clone()).is_some();
             let key_status = if requires_key {
-                "✅ Config"
+                "Config"
             } else {
-                "⚪ Optional"
+                "Optional"
             };
-            let status_icon = if is_active { "🟢" } else { "⚪" };
+            let status_icon = if is_active { "" } else { "" };
             output.push_str(&format!(
                 "- {} **{}** (`{}`) — {} | type: {} | key: {}\n",
                 status_icon,

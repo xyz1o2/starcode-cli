@@ -85,9 +85,9 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// 结果是日志里这种自相矛盾的序列：
 /// ```text
-/// 🔔 Edit (source=tool, granted=false)   ← 第一次
-/// 🔐 Permission Granted: Allowing tool Edit for session
-/// 🔔 Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
+/// Edit (source=tool, granted=false)   ← 第一次
+/// Permission Granted: Allowing tool Edit for session
+/// Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
 /// ```
 ///
 /// 修法：工具层与策略层**共用同一张卡**。工具层有话说就用它的（信息更具体，
@@ -856,7 +856,7 @@ impl ToolExecutor {
             },
         );
         crate::utils::logging::append_debug_log_line(&format!(
-            "🔔 Asking for approval: {} (source={}, registryless)",
+            "Asking for approval: {} (source={}, registryless)",
             tool_name, card_source
         ));
 
@@ -912,7 +912,7 @@ impl ToolExecutor {
 
         if !response.confirmed {
             crate::utils::logging::append_debug_log_line(&format!(
-                "🚫 Approval declined for {} (registryless gate)",
+                "Approval declined for {} (registryless gate)",
                 tool_name
             ));
             return Gate::Closed(format!(
@@ -1125,7 +1125,7 @@ impl ToolExecutor {
                     PermissionHit::None => "none",
                 };
                 crate::utils::logging::append_debug_log_line(&format!(
-                    "✅ Permission: Allowing {} without prompt (source={})",
+                    "Permission: Allowing {} without prompt (source={})",
                     tool_name, source
                 ));
                 approved = true;
@@ -1139,9 +1139,9 @@ impl ToolExecutor {
         // 以前这里在 `approved` 为真时仍然会弹（只要工具声明了
         // `requires_invocation_confirmation`），于是日志里出现自相矛盾的序列：
         // ```text
-        // 🔔 Edit (source=tool, granted=false)   ← 第一次问
-        // 🔐 Permission Granted: Allowing tool Edit for session
-        // 🔔 Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
+        // Edit (source=tool, granted=false)   ← 第一次问
+        // Permission Granted: Allowing tool Edit for session
+        // Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
         // ```
         // 用户点一次「允许本会话」却还是每次被问 —— 这正是「权限老是弹窗」
         // 的一半原因。
@@ -1172,9 +1172,9 @@ impl ToolExecutor {
         // 就是「这个工具能不能用」—— 用户已经就这个工具给过会话授权，
         // 再问一遍是纯粹的噪音。现场（ARTEX 日志）：
         // ```text
-        // 🔔 Edit (source=tool, granted=false)   ← 第一次
-        // 🔐 Permission Granted: Allowing tool Edit for session
-        // 🔔 Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
+        // Edit (source=tool, granted=false)   ← 第一次
+        // Permission Granted: Allowing tool Edit for session
+        // Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
         // ```
         if approved && tool_has_own_card && !requires_invocation_confirmation {
             return Gate::Open;
@@ -1230,7 +1230,7 @@ impl ToolExecutor {
         // 说明第二次到底是谁要求弹的。卡片来源（工具自己 / ask 规则 / 兜底）正是
         // 判断依据，缺了它就只能靠猜。
         crate::utils::logging::append_debug_log_line(&format!(
-            "🔔 Asking for approval: {} (source={}, granted={}, policy_ask={}, explicit_rule={}, sensitive={})",
+            "Asking for approval: {} (source={}, granted={}, policy_ask={}, explicit_rule={}, sensitive={})",
             tool_name,
             card_source,
             approved,
@@ -1301,7 +1301,7 @@ impl ToolExecutor {
 
         if !response.confirmed {
             crate::utils::logging::append_debug_log_line(&format!(
-                "🚫 Approval declined for {} (source={})",
+                "Approval declined for {} (source={})",
                 tool_name, card_source
             ));
             // 用户明确拒绝（含 ESC 取消）。这是一次决定，不是错误、更不是超时。
@@ -1350,7 +1350,7 @@ impl ToolExecutor {
         let outcome = tool.normalize_confirmation_outcome(requested_outcome.clone());
         if outcome != requested_outcome {
             crate::utils::logging::append_debug_log_line(&format!(
-                "🔐 Permission outcome normalized for {}: {:?} -> {:?}",
+                "Permission outcome normalized for {}: {:?} -> {:?}",
                 tool_name, requested_outcome, outcome
             ));
         }
@@ -1373,7 +1373,7 @@ impl ToolExecutor {
                 if sensitive_gated =>
             {
                 crate::utils::logging::append_debug_log_line(&format!(
-                    "🔐 Permission NOT stored: {} touched a sensitive file — approval is one-shot, it will ask again next time",
+                    "Permission NOT stored: {} touched a sensitive file — approval is one-shot, it will ask again next time",
                     tool_name
                 ));
                 requested_persist.then(|| {
@@ -1387,7 +1387,7 @@ impl ToolExecutor {
                 self.permission_manager
                     .allow_tool_session_with_identity(tool_name, permission_identity);
                 crate::utils::logging::append_debug_log_line(&format!(
-                    "🔐 Permission Granted: Allowing tool {} for session",
+                    "Permission Granted: Allowing tool {} for session",
                     tool_name
                 ));
                 None
@@ -1399,7 +1399,7 @@ impl ToolExecutor {
                     permission_identity,
                 );
                 crate::utils::logging::append_debug_log_line(&format!(
-                    "🔐 Permission Granted: Allowing {} for session (signature)",
+                    "Permission Granted: Allowing {} for session (signature)",
                     tool_name
                 ));
                 None
@@ -1410,7 +1410,7 @@ impl ToolExecutor {
                     .allow_tool_persisted_with_identity(tool_name, permission_identity);
                 if result.is_ok() {
                     crate::utils::logging::append_debug_log_line(&format!(
-                        "🔐 Permission Granted: Persisted allow for tool {}",
+                        "Permission Granted: Persisted allow for tool {}",
                         tool_name
                     ));
                 }
@@ -1562,7 +1562,7 @@ impl ToolExecutor {
                     let age_ms = now.saturating_sub(cached.timestamp);
                     if age_ms < Self::CACHE_TTL_MS {
                         crate::utils::logging::append_debug_log_line(&format!(
-                            "🚀 Cache Hit: {} (age: {}ms)",
+                            "Cache Hit: {} (age: {}ms)",
                             name, age_ms
                         ));
 
@@ -1794,7 +1794,7 @@ impl ToolExecutor {
                                 {
                                     if should_retry.as_bool().unwrap_or(false) {
                                         crate::utils::logging::append_debug_log_line(
-                                             &format!("🔄 Sandbox restriction detected, retrying without sandbox for {}", name)
+                                             &format!("Sandbox restriction detected, retrying without sandbox for {}", name)
                                          );
 
                                         // Re-execute with sandbox disabled
@@ -1917,7 +1917,7 @@ impl ToolExecutor {
                 if !cache.is_empty() {
                     cache.clear();
                     crate::utils::logging::append_debug_log_line(
-                        "🧹 Cache invalidated due to write operation",
+                        "Cache invalidated due to write operation",
                     );
                 }
             }

@@ -71,7 +71,7 @@ impl ContextManager {
             merged.push_str("## Technology Stack\n\n");
             merged.push_str("This project uses the following technologies:\n\n");
             for tech in &tech_stacks {
-                merged.push_str(&format!("- ✅ {}\n", tech));
+                merged.push_str(&format!("- {}\n", tech));
             }
 
             // 兼容性说明

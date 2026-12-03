@@ -133,13 +133,13 @@ pub async fn agent_mail(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
         for card in cards {
             match card.status {
                 Ok(()) => out.push_str(&format!(
-                    "- ✅ `{}` — agent-mail v{}, inbox `{}`, auth `{}`\n",
+                    "- `{}` — agent-mail v{}, inbox `{}`, auth `{}`\n",
                     card.base_url,
                     card.version.unwrap_or(0),
                     card.inbox_path.as_deref().unwrap_or("?"),
                     card.auth.as_deref().unwrap_or("?"),
                 )),
-                Err(reason) => out.push_str(&format!("- ❌ `{}` — {}\n", card.base_url, reason)),
+                Err(reason) => out.push_str(&format!("- `{}` — {}\n", card.base_url, reason)),
             }
         }
         push_msg(&mut ctx, out);
@@ -283,9 +283,9 @@ pub(crate) fn goal_status_icon(status: &crate::core::goal_tracking::GoalStatus) 
     use crate::core::goal_tracking::GoalStatus as S;
     match status {
         S::InProgress => "▶",
-        S::Completed => "✅",
+        S::Completed => "",
         S::Paused => "⏸",
-        S::Cancelled => "✖",
+        S::Cancelled => "",
     }
 }
 

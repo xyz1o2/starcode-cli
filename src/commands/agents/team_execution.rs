@@ -1092,7 +1092,7 @@ pub(super) async fn run_agent_team(
     lines.push("## Members".to_string());
 
     for item in &final_round_outcomes {
-        let status = if item.result.success { "✅" } else { "❌" };
+        let status = if item.result.success { "" } else { "" };
         lines.push(format!(
             "### {} `{}` (`{}`) [round={} {}ms]",
             status, item.member_name, item.member_internal_id, item.round, item.duration_ms

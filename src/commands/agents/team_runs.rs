@@ -138,7 +138,7 @@ pub(super) async fn list_team_runs_in(
 
     if runs.is_empty() {
         let msg = format!(
-            "ℹ️ no team runs found in `{}`",
+            "ℹno team runs found in `{}`",
             team_runs_root(&storage).display()
         );
         ctx.state
@@ -239,7 +239,7 @@ pub(super) async fn clean_team_runs_in(
 
     if run_ids.is_empty() {
         let msg = format!(
-            "ℹ️ no team runs to clean in `{}`",
+            "ℹno team runs to clean in `{}`",
             team_runs_root(&storage).display()
         );
         ctx.state
@@ -266,7 +266,7 @@ pub(super) async fn clean_team_runs_in(
             Ok(id) => id,
             Err(e) => {
                 warn_count += 1;
-                lines.push(format!("- ⚠️ `{}` skipped: {}", run_id, e));
+                lines.push(format!("- `{}` skipped: {}", run_id, e));
                 continue;
             }
         };
@@ -275,7 +275,7 @@ pub(super) async fn clean_team_runs_in(
             Ok(r) => r,
             Err(e) => {
                 warn_count += 1;
-                lines.push(format!("- ⚠️ `{}` skipped: {}", safe_run_id, e));
+                lines.push(format!("- `{}` skipped: {}", safe_run_id, e));
                 continue;
             }
         };
@@ -285,7 +285,7 @@ pub(super) async fn clean_team_runs_in(
         if report.issues.is_empty() {
             ok_count += 1;
             lines.push(format!(
-                "- ✅ `{}` cleaned: worktrees={}/{} temp_dir_removed={} run_dir_removed={}",
+                "- `{}` cleaned: worktrees={}/{} temp_dir_removed={} run_dir_removed={}",
                 safe_run_id,
                 report.removed_worktrees,
                 report.worktree_members,
@@ -295,7 +295,7 @@ pub(super) async fn clean_team_runs_in(
         } else {
             warn_count += 1;
             lines.push(format!(
-                "- ⚠️ `{}` cleaned with issues: worktrees={}/{} temp_dir_removed={} run_dir_removed={}",
+                "- `{}` cleaned with issues: worktrees={}/{} temp_dir_removed={} run_dir_removed={}",
                 safe_run_id,
                 report.removed_worktrees,
                 report.worktree_members,
@@ -511,7 +511,7 @@ mod tests {
         .unwrap();
 
         let out = last(&state);
-        assert!(out.starts_with("ℹ️ no team runs found in `"), "{out}");
+        assert!(out.starts_with("ℹno team runs found in `"), "{out}");
         assert!(out.contains("agent-teams"), "{out}");
     }
 
@@ -796,7 +796,7 @@ mod tests {
         let out = last(&state);
         assert!(out.contains("- scope: single run"), "{out}");
         assert!(out.contains("- requested_runs: 1"), "{out}");
-        assert!(out.contains("✅ `run-a` cleaned"), "{out}");
+        assert!(out.contains("`run-a` cleaned"), "{out}");
         assert!(
             out.contains("- summary: success=1 with_warnings=0"),
             "{out}"
@@ -868,7 +868,7 @@ mod tests {
         .unwrap();
 
         let out = last(&state);
-        assert!(out.contains("⚠️ `ghost` skipped:"), "{out}");
+        assert!(out.contains("`ghost` skipped:"), "{out}");
         assert!(
             out.contains("- summary: success=0 with_warnings=1"),
             "{out}"

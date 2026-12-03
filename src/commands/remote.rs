@@ -44,7 +44,7 @@ pub(crate) async fn execute_remote_command_in(
                 .map_err(|e| format!("failed to read remote inbox: {}", e))?;
 
             let msg = format!(
-                "📡 Remote Control 状态\n\n- inbox: {}\n- queued: {}",
+                "Remote Control 状态\n\n- inbox: {}\n- queued: {}",
                 path.display(),
                 queued
             );
@@ -64,7 +64,7 @@ pub(crate) async fn execute_remote_command_in(
                 .map_err(|e| format!("failed to read remote inbox: {}", e))?;
 
             let out = format!(
-                "✅ 已写入 remote inbox\n\n- message: {}\n- source: {}\n- queued: {}",
+                "已写入 remote inbox\n\n- message: {}\n- source: {}\n- queued: {}",
                 msg,
                 source.unwrap_or_else(|| "-".to_string()),
                 queued
@@ -92,7 +92,7 @@ pub(crate) async fn execute_remote_command_in(
                 .map_err(|e| format!("failed to drain remote inbox: {}", e))?;
 
             let mut lines = vec![format!(
-                "📥 已消费 remote inbox: accepted={}, rejected={}",
+                "已消费 remote inbox: accepted={}, rejected={}",
                 drained.accepted.len(),
                 drained.rejected.len()
             )];
@@ -165,7 +165,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = run_in(dir.path(), RemoteCommand::Status).await.unwrap();
 
-        assert!(out.contains("📡 Remote Control 状态"), "{out}");
+        assert!(out.contains("Remote Control 状态"), "{out}");
         assert!(out.contains("- queued: 0"), "{out}");
         assert!(out.contains("inbox.jsonl"), "{out}");
         // 只读命令不该顺手建目录

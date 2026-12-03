@@ -154,7 +154,7 @@ pub fn status_spans(connected: bool, disabled: bool) -> Vec<Span<'static>> {
     if connected {
         return vec![Span::styled("●", Style::default().fg(theme.success))];
     }
-    vec![Span::styled("✗", Style::default().fg(theme.error))]
+    vec![Span::styled("", Style::default().fg(theme.error))]
 }
 
 /// Build highlight/normal styles for row `index` given `selected`.

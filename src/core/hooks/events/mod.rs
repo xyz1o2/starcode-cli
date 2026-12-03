@@ -1,7 +1,7 @@
 //! Hook **执行过程**的事件广播（`HookExecutionEvent::Started` /
 //! `Progress` / `Response`）。
 //!
-//! # ⚠️ 这个模块没有接线 —— 它不参与编译
+//! # 这个模块没有接线 —— 它不参与编译
 //!
 //! `super::mod`（`core/hooks/mod.rs`）**没有** `pub mod events;` 这一行，
 //! 所以本目录下的代码**从来不会被编译**。它描述的是"hook 脚本跑到哪一步了"

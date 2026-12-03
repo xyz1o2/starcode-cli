@@ -1396,7 +1396,7 @@ pub async fn handle_stream_update(
             if note.is_empty() {
                 return Ok(());
             }
-            let entry = if note.starts_with("⚠️") {
+            let entry = if note.starts_with("") {
                 note.to_string()
             } else {
                 format!("**{}**\n\n{}", kind.label(), note)
@@ -1803,7 +1803,7 @@ async fn handle_done_message(
         state.clear_pending_confirmation();
     }
     if !cancelling_graceful {
-        state.current_status_line = Some("✓ Done".to_string());
+        state.current_status_line = Some("Done".to_string());
     }
 
     if let Some(idx) = assistant_idx.filter(|&idx| idx < state.chat_history.len()) {
@@ -1885,7 +1885,7 @@ async fn handle_error_message(
 
     recover_missing_tool_results(state, message_id, &error);
     let assistant_idx = state.stream_targets.get(&message_id).copied();
-    // 回合终结性门控的红 ✗ 提级：回合走到 Error，说明这一轮没有产出正常回复，
+    // 回合终结性门控的红 提级：回合走到 Error，说明这一轮没有产出正常回复，
     // 本回合的软失败（SoftError）很可能就是原因 —— 全部提级回红，让用户一眼
     // 看到是哪些工具坏了。正常 Done 收尾则保持软失败灰化不动。
     let turn_start_idx = state

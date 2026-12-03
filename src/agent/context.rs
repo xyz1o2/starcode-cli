@@ -323,7 +323,7 @@ pub(crate) fn trim_context_if_needed(messages: &mut Vec<StarMessage>) -> Option<
         if non_system_indices.len() <= keep_last {
             return Some((
                 format!(
-                    "⚠️ [Context Warning] Estimated context too large (~{} chars) but insufficient room to trim. Consider increasing STAR_CONTEXT_MAX_CHARS or reducing keep_last.",
+                    "[Context Warning] Estimated context too large (~{} chars) but insufficient room to trim. Consider increasing STAR_CONTEXT_MAX_CHARS or reducing keep_last.",
                     before_chars
                 ),
                 false,
@@ -448,7 +448,7 @@ pub(crate) fn trim_context_if_needed(messages: &mut Vec<StarMessage>) -> Option<
     // 2. 插入压缩摘要
     if let Some(summary) = compact_summary {
         new_messages.push(StarMessage::system(format!(
-            "📦 [History Summary] (Compressed {} old messages, keeping key information)\n{}",
+            "[History Summary] (Compressed {} old messages, keeping key information)\n{}",
             removed.len(),
             summary
         )));
@@ -468,7 +468,7 @@ pub(crate) fn trim_context_if_needed(messages: &mut Vec<StarMessage>) -> Option<
     if after_chars >= before_chars {
         return Some((
             format!(
-                "⚠️ [Context Compression Skipped] Compressed size not smaller: {} → {} chars, keeping original context.",
+                "[Context Compression Skipped] Compressed size not smaller: {} → {} chars, keeping original context.",
                 before_chars, after_chars
             ),
             false,
@@ -488,7 +488,7 @@ pub(crate) fn trim_context_if_needed(messages: &mut Vec<StarMessage>) -> Option<
 
     Some((
         format!(
-            "✅ [上下文已压缩] 压缩 {} 条旧消息为摘要 | 估算大小: {} → {} 字符 (减少 {:.1}%) | 保留最近 {} 条",
+            "[上下文已压缩] 压缩 {} 条旧消息为摘要 | 估算大小: {} → {} 字符 (减少 {:.1}%) | 保留最近 {} 条",
             removed_count,
             before_chars,
             after_chars,

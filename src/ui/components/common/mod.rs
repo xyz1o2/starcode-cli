@@ -87,9 +87,9 @@ pub fn render_action_buttons(
 /// 渲染状态图标
 pub fn render_status_icon(status: &str) -> Span<'static> {
     match status {
-        "success" | "✓" => Span::styled("✓", Style::default().fg(Color::Green)),
-        "error" | "✗" => Span::styled("✗", Style::default().fg(Color::Red)),
-        "warning" | "⚠" => Span::styled("⚠", Style::default().fg(Color::Yellow)),
+        "success" | "" => Span::styled("", Style::default().fg(Color::Green)),
+        "error" | "" => Span::styled("", Style::default().fg(Color::Red)),
+        "warning" | "" => Span::styled("", Style::default().fg(Color::Yellow)),
         "info" | "ℹ" => Span::styled("ℹ", Style::default().fg(Color::Blue)),
         "loading" | "●" => Span::styled("●", Style::default().fg(Color::Blue)),
         "pending" | "○" => Span::styled("○", crate::ui::themes::theme::muted_style()),

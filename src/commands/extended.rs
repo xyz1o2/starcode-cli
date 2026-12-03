@@ -1008,9 +1008,9 @@ pub async fn notifications_cmd(mut ctx: CommandContext<'_>, args: Vec<String>) -
                 for n in unread.iter().take(20) {
                     let icon = match n.notification_type {
                         crate::core::notifications::NotificationType::Info => "ℹ",
-                        crate::core::notifications::NotificationType::Success => "✓",
-                        crate::core::notifications::NotificationType::Warning => "⚠",
-                        crate::core::notifications::NotificationType::Error => "✗",
+                        crate::core::notifications::NotificationType::Success => "",
+                        crate::core::notifications::NotificationType::Warning => "",
+                        crate::core::notifications::NotificationType::Error => "",
                     };
                     let time = chrono::DateTime::from_timestamp(n.timestamp, 0)
                         .map(|dt| dt.format("%H:%M:%S").to_string())
@@ -1029,9 +1029,9 @@ pub async fn notifications_cmd(mut ctx: CommandContext<'_>, args: Vec<String>) -
                 for n in all.iter().rev().take(30) {
                     let _icon = match n.notification_type {
                         crate::core::notifications::NotificationType::Info => "ℹ",
-                        crate::core::notifications::NotificationType::Success => "✓",
-                        crate::core::notifications::NotificationType::Warning => "⚠",
-                        crate::core::notifications::NotificationType::Error => "✗",
+                        crate::core::notifications::NotificationType::Success => "",
+                        crate::core::notifications::NotificationType::Warning => "",
+                        crate::core::notifications::NotificationType::Error => "",
                     };
                     let read_marker = if n.read { " " } else { "!" };
                     let time = chrono::DateTime::from_timestamp(n.timestamp, 0)
@@ -1352,7 +1352,7 @@ pub async fn rewind(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
         if snapshots.is_empty() {
             push_msg(
                 &mut ctx,
-                "⚠️ No file-history snapshots found.\n\n\
+                "No file-history snapshots found.\n\n\
                  Snapshots are created automatically when write_file / edit / multi_edit modify files. \
                  Try writing a file first.",
             );
@@ -1364,7 +1364,7 @@ pub async fn rewind(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
         let start = snapshots.len().saturating_sub(display_count);
         let recent = &snapshots[start..];
 
-        let mut lines = String::from("📋 File-history snapshots (newest last):\n\n");
+        let mut lines = String::from("File-history snapshots (newest last):\n\n");
         lines
             .push_str("  id                            | time              | tool       | files\n");
         lines
@@ -1416,7 +1416,7 @@ pub async fn rewind(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
         push_msg(
             &mut ctx,
             format!(
-                "⚠️ Snapshot '{}' not found. Run /rewind (no args) to list available snapshots.",
+                "Snapshot '{}' not found. Run /rewind (no args) to list available snapshots.",
                 target
             ),
         );
@@ -1439,7 +1439,7 @@ pub async fn rewind(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
 
     push_msg(
         &mut ctx,
-        format!("✅ Rewound to snapshot: {}\n\n{}", target, summary),
+        format!("Rewound to snapshot: {}\n\n{}", target, summary),
     );
 
     Ok(())
@@ -1500,7 +1500,7 @@ pub fn add_working_dir_to_state(
 
     state.extra_working_dirs.push(canonical.clone());
     Ok(format!(
-        "✅ Added working directory: {}\n\nExtra working directories: {}. \
+        "Added working directory: {}\n\nExtra working directories: {}. \
          Files under it are now accessible via @ mentions.",
         canonical.display(),
         state.extra_working_dirs.len()
@@ -1532,7 +1532,7 @@ pub async fn add_dir(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     let path = args.join(" ");
     match add_working_dir_to_state(ctx.state, &path) {
         Ok(msg) => push_msg(&mut ctx, msg),
-        Err(e) => push_msg(&mut ctx, format!("❌ {}", e)),
+        Err(e) => push_msg(&mut ctx, format!("{}", e)),
     }
     Ok(())
 }
@@ -1601,7 +1601,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     if ctx.state.is_processing || ctx.state.is_streaming {
         push_msg(
             &mut ctx,
-            "❌ Cannot change the working directory while a turn is running. Wait for the reply to finish, then run `/cd` again.",
+            "Cannot change the working directory while a turn is running. Wait for the reply to finish, then run `/cd` again.",
         );
         return Ok(());
     }
@@ -1610,7 +1610,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     let target = match resolve_cd_target(&args.join(" "), &base) {
         Ok(target) => target,
         Err(error) => {
-            push_msg(&mut ctx, format!("❌ {}", error));
+            push_msg(&mut ctx, format!("{}", error));
             return Ok(());
         }
     };
@@ -1636,7 +1636,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     {
         push_msg(
             &mut ctx,
-            "❌ Agent worker is unavailable; the working directory was not changed.",
+            "Agent worker is unavailable; the working directory was not changed.",
         );
         return Ok(());
     }
@@ -1652,7 +1652,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
             ctx.state.git_status = None;
 
             let mut message = format!(
-                "✅ Session moved to `{}`.\n\nThe conversation is unchanged. Sessions, memory, skills and the context index now resolve from this directory and refresh on the next turn.",
+                "Session moved to `{}`.\n\nThe conversation is unchanged. Sessions, memory, skills and the context index now resolve from this directory and refresh on the next turn.",
                 target.display()
             );
             if let Some(id) = released_session {
@@ -1666,13 +1666,13 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
         Some(Err(error)) => {
             push_msg(
                 &mut ctx,
-                format!("❌ Could not change directory: {}", error),
+                format!("Could not change directory: {}", error),
             );
         }
         None => {
             push_msg(
                 &mut ctx,
-                "❌ Agent worker dropped the directory-change request.",
+                "Agent worker dropped the directory-change request.",
             );
         }
     }
@@ -1737,7 +1737,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
     if ctx.state.is_processing || ctx.state.is_streaming {
         push_msg(
             &mut ctx,
-            "❌ Cannot branch while a turn is running. Wait for the reply to finish, then run `/branch` again.",
+            "Cannot branch while a turn is running. Wait for the reply to finish, then run `/branch` again.",
         );
         return Ok(());
     }
@@ -1789,7 +1789,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
         push_msg(
             &mut ctx,
             format!(
-                "❌ Could not save the original conversation before branching: {}. Nothing changed.",
+                "Could not save the original conversation before branching: {}. Nothing changed.",
                 error
             ),
         );
@@ -1813,7 +1813,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
         push_msg(
             &mut ctx,
             format!(
-                "❌ Original saved as `{}`, but the branch could not be saved: {}. The session was not switched.",
+                "Original saved as `{}`, but the branch could not be saved: {}. The session was not switched.",
                 original_id, error
             ),
         );
@@ -1826,7 +1826,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
     push_msg(
         &mut ctx,
         format!(
-            "🌿 Branched conversation as `{}` ({} messages).\n\n\
+            "Branched conversation as `{}` ({} messages).\n\n\
              Original preserved as `{}`.\n\
              Future snapshots go to the branch. Return with `/resume {}`.",
             branch_id,
@@ -1881,7 +1881,7 @@ pub async fn list_agents(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
                     .replace('\n', " ")
                     .replace('|', "\\|");
                 let status = if task.is_error {
-                    format!("{:?} ⚠", task.status)
+                    format!("{:?} ", task.status)
                 } else {
                     format!("{:?}", task.status)
                 };
@@ -1927,7 +1927,7 @@ pub async fn effort(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
             push_msg(
                 &mut ctx,
                 format!(
-                    "❌ Unknown effort level: {}. Usage: /effort [off|low|medium|high|xhigh]",
+                    "Unknown effort level: {}. Usage: /effort [off|low|medium|high|xhigh]",
                     other
                 ),
             );
@@ -1958,7 +1958,7 @@ pub async fn effort(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
     ) {
         // 模型压根没有思考开关时说清楚，否则用户以为设了没生效
         msg.push_str(
-            "\n\n⚠️ The current model has no thinking mode — this takes effect \
+            "\n\nThe current model has no thinking mode — this takes effect \
              after you switch to one that does.",
         );
     }
@@ -2061,7 +2061,7 @@ pub async fn fast(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
         other => {
             push_msg(
                 &mut ctx,
-                format!("❌ Unknown action: {}. Usage: /fast [on|off]", other),
+                format!("Unknown action: {}. Usage: /fast [on|off]", other),
             );
             return Ok(());
         }
@@ -2457,7 +2457,7 @@ pub async fn fork(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
     {
         Ok(()) => {
             let mut msg = format!(
-                "🍴 Forked session saved as `{}` ({} messages).\n\n\
+                "Forked session saved as `{}` ({} messages).\n\n\
                  The fork preserves the conversation up to this point. \
                  Resume it later with `/chat resume {}`.",
                 fork_id,
@@ -2482,7 +2482,7 @@ pub async fn fork(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
             }
             push_msg(&mut ctx, msg);
         }
-        Err(e) => push_msg(&mut ctx, format!("❌ Fork failed: {}", e)),
+        Err(e) => push_msg(&mut ctx, format!("Fork failed: {}", e)),
     }
     Ok(())
 }
@@ -2534,7 +2534,7 @@ pub async fn subtask(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     {
         push_msg(
             &mut ctx,
-            "❌ Subtask could not reach the agent worker. Is the session still running?",
+            "Subtask could not reach the agent worker. Is the session still running?",
         );
         return Ok(());
     }
@@ -2543,13 +2543,13 @@ pub async fn subtask(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         match tokio::time::timeout(std::time::Duration::from_secs(5), response_rx.recv()).await {
             Ok(Some(Ok(launch))) => launch,
             Ok(Some(Err(error))) => {
-                push_msg(&mut ctx, format!("❌ Subtask failed to start: {}", error));
+                push_msg(&mut ctx, format!("Subtask failed to start: {}", error));
                 return Ok(());
             }
             Ok(None) => {
                 push_msg(
                     &mut ctx,
-                    "❌ Subtask failed to start: the agent worker closed the response channel.",
+                    "Subtask failed to start: the agent worker closed the response channel.",
                 );
                 return Ok(());
             }

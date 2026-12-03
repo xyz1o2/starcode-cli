@@ -2389,7 +2389,7 @@ mod tests {
                 state.paste_in_progress = true;
                 state.paste_end_time = Some(Instant::now());
             }
-            let text = "长文本🙂abcdefghijklmnopqrstuvwx".repeat(3);
+            let text = "长文本abcdefghijklmnopqrstuvwx".repeat(3);
             for ch in text.chars() {
                 handle_key_event(
                     &mut state,

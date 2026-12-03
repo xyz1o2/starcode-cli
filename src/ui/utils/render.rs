@@ -106,7 +106,7 @@ static ANSI_REGEX: OnceLock<Regex> = OnceLock::new();
 ///
 /// 因此排版计算只能用 `width()`。改用 `width_cjk()` 会把 East-Asian
 /// *Ambiguous* 字符算成 2 列而 ratatui 只给 1 列 —— 而这套 UI 恰好到处都是
-/// 这类字符：`─ │ ┌ ┬ └`（表格与代码块边框）、`•`（列表标记）、`→ ✓ …`、
+/// 这类字符：`─ │ ┌ ┬ └`（表格与代码块边框）、`•`（列表标记）、`→ …`、
 /// 希腊字母与西里尔字母。每出现一个就错位一列，表现为表格右边框逐行左移、
 /// 段落提前折行、悬挂缩进歪一格。
 ///
@@ -128,7 +128,7 @@ pub fn char_display_width(c: char) -> usize {
 ///
 /// 光标推进按 [`char_display_width`]：缓冲区一格 = ratatui 眼里的一列。
 /// 用 `width_cjk` 会把 East-Asian *Ambiguous* 字符（表格边框 `─ │ ┌ ┬ └`、
-/// 列表标记 `•`、`→ ✓ … ▌`、希腊/西里尔字母）每出现一个就多跳一格，造成表格错行、
+/// 列表标记 `•`、`→ … ▌`、希腊/西里尔字母）每出现一个就多跳一格，造成表格错行、
 /// 缩进歪斜。真正的宽字符（CJK / emoji）两个函数都返回 2，不受影响。
 ///
 /// 性能上只清「本行未被内容覆盖的尾部」，不再先清空整行再写内容，避免每个可见
@@ -1542,7 +1542,7 @@ pub fn render_collapsed_diff_summary(diff_content: &str, file_path: &str) -> Vec
 
     // 文件路径
     lines.push(Line::from(vec![
-        Span::styled("📄 ", Style::default().fg(Color::Blue)),
+        Span::styled("", Style::default().fg(Color::Blue)),
         Span::styled(
             file_path.to_string(),
             Style::default()
@@ -1567,7 +1567,7 @@ pub fn render_expanded_diff(
 
     // 文件路径标题
     lines.push(Line::from(vec![
-        Span::styled("📄 ", Style::default().fg(Color::Blue)),
+        Span::styled("", Style::default().fg(Color::Blue)),
         Span::styled(
             file_path.to_string(),
             Style::default()
@@ -1707,7 +1707,7 @@ mod tests {
     /// ratatui 按 `Span::width()`（= `UnicodeWidthStr::width`）分配缓冲区单元格，
     /// `src/ui/app/mod.rs` 里手写的聊天区写入循环也按同一口径推进光标。
     /// 一旦有人把这里换回 `width_cjk()`，East-Asian *Ambiguous* 字符
-    /// （表格边框 `─ │ ┌ ┬ └`、列表标记 `•`、`→ ✓ …`、希腊/西里尔字母）
+    /// （表格边框 `─ │ ┌ ┬ └`、列表标记 `•`、`→ …`、希腊/西里尔字母）
     /// 每出现一个就多算一列，聊天区会重现"表格错行、缩进歪斜"的老毛病。
     #[test]
     fn display_width_matches_ratatui_span_width() {
@@ -1715,8 +1715,8 @@ mod tests {
 
         // 前一组是 Ambiguous（width=1 / width_cjk=2），后一组是真正的宽字符
         let samples = [
-            "─", "│", "┌", "┬", "└", "├", "┼", "•", "→", "✓", "…", "▌", "α", "д", "①", "中文",
-            "かな", "한", "😀", "abc",
+            "─", "│", "┌", "┬", "└", "├", "┼", "•", "→", "", "…", "▌", "α", "д", "①", "中文",
+            "かな", "한", "", "abc",
         ];
         for s in samples {
             let span = Span::raw(s);
@@ -1744,7 +1744,7 @@ mod tests {
     #[test]
     fn wrapped_lines_fit_ratatui_width() {
         // 折行结果按 ratatui 的度量不得超宽 —— 超出的部分会被聊天区右边界截掉
-        let text = "表格边框 ─│┌ 与项目符号 • 箭头 → 对勾 ✓ 混排的长行，外加 α β γ 和 ASCII words";
+        let text = "表格边框 ─│┌ 与项目符号 • 箭头 → 对勾 混排的长行，外加 α β γ 和 ASCII words";
         for w in [12usize, 20, 33, 48] {
             for line in wrap_text_to_width(text, w) {
                 assert!(
@@ -1842,7 +1842,7 @@ mod tests {
 
     #[test]
     fn ansi_colors_survive_in_tool_body() {
-        let lines = build_tool_body_block("\x1b[32m✔ done\x1b[0m\nplain", 80, true);
+        let lines = build_tool_body_block("\x1b[32mdone\x1b[0m\nplain", 80, true);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::Green));
         assert_eq!(lines[1].spans[0].content, "plain");

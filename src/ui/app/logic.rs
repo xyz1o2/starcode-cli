@@ -130,7 +130,7 @@ pub fn recover_missing_tool_results(state: &mut ChatState, message_id: u64, reas
             llm_content: None,
         });
         state.chat_history[i].is_streaming = Some(false);
-        // 中断的工具结果同样是软失败：回合还在收尾，不提级红 ✗
+        // 中断的工具结果同样是软失败：回合还在收尾，不提级红 
         // （回合走到 Error 时由 handle_error_message 统一提级）。
         state.chat_history[i].status = Some(EntryStatus::SoftError);
 
@@ -589,7 +589,7 @@ pub async fn enqueue_user_input(
         if state.approval_mode == crate::types::ApprovalMode::Plan {
             state.chat_history.push(ChatEntry {
                  is_streaming: Some(false),
-                 ..ChatEntry::assistant("⚠️ Plan Mode is active. Direct shell execution is disabled in this mode to prevent accidental changes. Please switch to Default mode (Shift+Tab) to execute commands.")
+                 ..ChatEntry::assistant("Plan Mode is active. Direct shell execution is disabled in this mode to prevent accidental changes. Please switch to Default mode (Shift+Tab) to execute commands.")
              });
             return Ok(());
         }

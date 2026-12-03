@@ -295,7 +295,7 @@ pub(crate) async fn set_from_args(ctx: CommandContext<'_>, args: Vec<String>) ->
     for (key, value) in assignments {
         match apply_config_value(&mut settings, &key, &value) {
             Ok(applied_value) => applied.push(applied_value),
-            Err(message) => return reply(ctx, format!("❌ {}\n\n{}", message, CONFIG_USAGE)),
+            Err(message) => return reply(ctx, format!("{}\n\n{}", message, CONFIG_USAGE)),
         }
     }
 
@@ -368,14 +368,14 @@ pub(crate) async fn set_from_args(ctx: CommandContext<'_>, args: Vec<String>) ->
         }
     }
 
-    let mut lines = vec!["✅ Configuration updated:".to_string()];
+    let mut lines = vec!["Configuration updated:".to_string()];
     lines.extend(
         applied
             .iter()
             .map(|(key, value)| format!("- {}: {}", key, value)),
     );
     for note in runtime_notes {
-        lines.push(format!("⚠️ {}", note));
+        lines.push(format!("{}", note));
     }
     reply(ctx, lines.join("\n"))
 }
@@ -465,7 +465,7 @@ pub(crate) async fn reset_preferences(ctx: CommandContext<'_>) -> CommandResult 
 
     reply(
         ctx,
-        "✅ Configuration preferences reset to defaults.\n\
+        "Configuration preferences reset to defaults.\n\
          Credentials, providers, and project settings were left untouched."
             .to_string(),
     )
@@ -552,7 +552,7 @@ async fn export_snapshot(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     reply(
         ctx,
         format!(
-            "✅ Wrote a redacted configuration snapshot to `{}`.\n\
+            "Wrote a redacted configuration snapshot to `{}`.\n\
              API keys are replaced with [redacted].",
             path.display()
         ),
@@ -565,14 +565,14 @@ pub(crate) async fn import_snapshot(ctx: CommandContext<'_>, args: Vec<String>) 
     };
     let content = match tokio::fs::read_to_string(path).await {
         Ok(content) => content,
-        Err(error) => return reply(ctx, format!("❌ Cannot read `{}`: {}", path, error)),
+        Err(error) => return reply(ctx, format!("Cannot read `{}`: {}", path, error)),
     };
     let imported: UserSettings = match serde_json::from_str(&content) {
         Ok(settings) => settings,
         Err(error) => {
             return reply(
                 ctx,
-                format!("❌ `{}` is not a valid config snapshot: {}", path, error),
+                format!("`{}` is not a valid config snapshot: {}", path, error),
             )
         }
     };
@@ -596,7 +596,7 @@ pub(crate) async fn import_snapshot(ctx: CommandContext<'_>, args: Vec<String>) 
     reply(
         ctx,
         format!(
-            "✅ Imported {} preference(s) from `{}`: {}\n\
+            "Imported {} preference(s) from `{}`: {}\n\
              Credentials and provider definitions were not imported.",
             changed.len(),
             path,

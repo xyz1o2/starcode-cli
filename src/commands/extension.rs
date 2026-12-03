@@ -97,7 +97,7 @@ fn cmd_list(registry: &ExtensionRegistryManager) -> Result<String, String> {
     let mut output = i18n::t1("cmd.extension.registry_title");
 
     for entry in &entries {
-        let status = if entry.enabled { "✓" } else { "✗" };
+        let status = if entry.enabled { "" } else { "" };
         output.push_str(&format!(
             "  {} {:<20} {:<8} v{}\n",
             status, entry.name, entry.extension_type, entry.version
@@ -130,7 +130,7 @@ fn cmd_list_by_type(
     };
 
     for entry in &entries {
-        let status = if entry.enabled { "✓" } else { "✗" };
+        let status = if entry.enabled { "" } else { "" };
         output.push_str(&format!(
             "  {} {:<20} v{}\n",
             status, entry.name, entry.version

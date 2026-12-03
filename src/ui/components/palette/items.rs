@@ -695,7 +695,7 @@ pub fn get_provider_palette_items(
         let has_key = !keyless_providers.contains(id);
         items.push(PaletteItem {
             id: format!("provider_{}", id),
-            // 状态写在描述里，不写进 label：label 是名字（`✓` 混在名字里，
+            // 状态写在描述里，不写进 label：label 是名字（`` 混在名字里，
             // 用户没法直接拿它去 grep 配置），描述才是状态该待的地方。
             label: id.clone(),
             description: if has_key {

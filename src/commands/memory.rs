@@ -102,7 +102,7 @@ async fn add_memory(ctx: CommandContext<'_>, content: String) -> CommandResult {
         Ok(()) => {
             ctx.state.chat_history.push(
                 ChatEntry::assistant(format!(
-                    "✅ Added to project memory: {}\n\nSaved in `{}`.",
+                    "Added to project memory: {}\n\nSaved in `{}`.",
                     content.trim(),
                     path.display()
                 ))
@@ -111,7 +111,7 @@ async fn add_memory(ctx: CommandContext<'_>, content: String) -> CommandResult {
         }
         Err(error) => {
             ctx.state.chat_history.push(
-                ChatEntry::assistant(format!("❌ Could not save memory: {}", error))
+                ChatEntry::assistant(format!("Could not save memory: {}", error))
                     .with_streaming(false),
             );
         }

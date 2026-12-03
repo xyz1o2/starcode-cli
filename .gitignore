@@ -31,3 +31,4 @@ logs/
 !tests/snapshots/ui/task_panel_readable_goals_only.snap
 !tests/snapshots/ui/task_panel_readable_tasks_only.snap
 skills-lock.json
+.claude/

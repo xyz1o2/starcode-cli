@@ -1332,7 +1332,7 @@ pub async fn apply_deferred_runtime_actions(
     if let Some((kind, message_id, question)) = deferred.pending_generate_note.take() {
         let content = match agent.generate_note(kind, question).await {
             Ok(text) => text,
-            Err(e) => format!("⚠️ {}", e),
+            Err(e) => format!("{}", e),
         };
         let _ = tx
             .send(StreamMessage::NoteGenerated {

@@ -69,7 +69,7 @@ fn terminal_owned_by_ui_loop() -> bool {
 /// 此前写死 30s —— 那是**模型出首 token 的正常等待量级**，不是"agent 死了"的
 /// 量级：agent 侧自己的下限就是 `STAR_LLM_TIMEOUT`（默认 120s）的整段请求，
 /// 首轮还要叠上冷缓存与���下文重建。于是每逢一个慢回合，UI 在第 30 秒就把
-/// `is_processing` 清掉、spinner 停转、并写下 "✓ Done (timeout)" —— 而 agent
+/// `is_processing` 清掉、spinner 停转、并写下 "Done (timeout)" —— 而 agent
 /// 还在干活。用户看到的就是"计时器还在走、界面上什么都没有"，等第一个 chunk
 /// 到达时所有内容又整块冒出来。
 ///
@@ -586,7 +586,7 @@ pub async fn run_ui_loop(
             state.is_streaming = false;
             state.current_tool_name = None;
             state.end_thinking();
-            // 不能写 "✓ Done"：走到这里只说明 UI 没等到信号，agent 是否还在跑
+            // 不能写 "Done"：走到这里只说明 UI 没等到信号，agent 是否还在跑
             // 并不知道。谎报完成正是"界面上什么都不剩"的最后一环。
             state.current_status_line = Some(
                 crate::core::i18n::t1("ui.status.stalled").replace("{0}", &stall_secs.to_string()),
@@ -1103,7 +1103,7 @@ pub async fn run_app(
         Err(e) => {
             let _ = disable_raw_mode();
             let _ = execute!(stdout(), LeaveAlternateScreen);
-            eprintln!("❌ Terminal initialization failed: {}", e);
+            eprintln!("Terminal initialization failed: {}", e);
             eprintln!("   This usually means the terminal does not support DSR queries.");
             eprintln!("   Try using a modern terminal (iTerm2, Windows Terminal, Alacritty).");
             std::process::exit(1);
@@ -1143,13 +1143,13 @@ pub async fn run_app(
                     Ok(Err(e)) => {
                         super::early_input::stop_capturing();
                         cleanup_terminal();
-                        eprintln!("❌ {}", e);
+                        eprintln!("{}", e);
                         std::process::exit(1);
                     }
                     Err(_) => {
                         super::early_input::stop_capturing();
                         cleanup_terminal();
-                        eprintln!("❌ Init task crashed");
+                        eprintln!("Init task crashed");
                         std::process::exit(1);
                     }
                 }

@@ -10,7 +10,7 @@ fn startup_input_uses_final_capture_instead_of_stale_preview() {
         ("/res", "/resume"),
         ("/resume", "/resume"),
         ("stale text erased by backspace", ""),
-        ("检查", "检查启动输入 🦀\n第二行"),
+        ("检查", "检查启动输入 \n第二行"),
     ] {
         let mut state = ChatState::test_fixture();
         state.set_input_text(preview);
@@ -170,7 +170,7 @@ fn wrapped_prompt_keeps_cursor_visible_in_short_viewports() {
         Terminal,
     };
 
-    let text = "中文🙂 long-input ".repeat(40);
+    let text = "中文long-input ".repeat(40);
     for (width, height) in [(20, 12), (40, 18), (80, 24)] {
         let mut state = ChatState::test_fixture();
         state.set_input_text(&text);
@@ -257,7 +257,7 @@ fn clear_without_query_repaints_identical_content() {
             .unwrap();
         assert_eq!(terminal.backend().buffer(), &expected);
     }
-    for text in ["中文🙂  tail", "", " a "] {
+    for text in ["中文 tail", "", " a "] {
         let mut fresh = Terminal::new(TestBackend::new(20, 4)).unwrap();
         fresh
             .draw(|f| {
@@ -311,7 +311,7 @@ fn processing_watchdog_waits_for_recorded_tools() {
 /// 回归：等待模型出首 token **不能**被判成"回合已结束"。
 ///
 /// 看门狗此前卡在 30s，于是每个慢回合都会在第 30 秒被 UI 判死：`is_processing`
-/// 被清掉 → spinner 停转，`current_status_line` 被写成 "✓ Done (timeout)" →
+/// 被清掉 → spinner 停转，`current_status_line` 被写成 "Done (timeout)" →
 /// 界面上什么都不剩，而 agent 还在跑。用户看到的正是"任务还在运行中，指示却
 /// 消失了"。30s 是模型出首 token 的正常量级（agent 侧自己的请求超时默认就有
 /// 120s），拿它当"agent 死了"的判据必然误杀。

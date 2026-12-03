@@ -105,7 +105,7 @@ pub fn render_help_text(text: &str) -> Line<'static> {
 /// 渲染错误提示
 pub fn render_error_tooltip(text: &str) -> Vec<Line<'static>> {
     vec![Line::from(Span::styled(
-        format!(" ✗ {} ", text),
+        format!(" {} ", text),
         Style::default().fg(Color::White).bg(Color::Red),
     ))]
 }
@@ -113,7 +113,7 @@ pub fn render_error_tooltip(text: &str) -> Vec<Line<'static>> {
 /// 渲染成功提示
 pub fn render_success_tooltip(text: &str) -> Vec<Line<'static>> {
     vec![Line::from(Span::styled(
-        format!(" ✓ {} ", text),
+        format!(" {} ", text),
         Style::default().fg(Color::White).bg(Color::Green),
     ))]
 }
@@ -121,7 +121,7 @@ pub fn render_success_tooltip(text: &str) -> Vec<Line<'static>> {
 /// 渲染警告提示
 pub fn render_warning_tooltip(text: &str) -> Vec<Line<'static>> {
     vec![Line::from(Span::styled(
-        format!(" ⚠ {} ", text),
+        format!(" {} ", text),
         Style::default().fg(Color::Black).bg(Color::Yellow),
     ))]
 }

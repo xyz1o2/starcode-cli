@@ -337,7 +337,7 @@ impl TaskPanel {
 /// 测试不用落盘也能验。
 fn toggle_task_status(task: &mut TaskNode) {
     // completed_at 不盖章，面板的 30s TTL（`is_completed_expired`）永远判
-    // false，✔ 项赖在清单最前下不去——就是"Todo 有残留"；反向把已完成项
+    // false，项赖在清单最前下不去——就是"Todo 有残留"；反向把已完成项
     // 重新打开时不清掉旧章，它又会被 TTL 当已完成项直接从清单里删掉。
     match task.status {
         TaskStatus::Completed => {
@@ -1004,7 +1004,7 @@ pub fn render_task_panel_mut(
                 let (status_icon, icon_color) = match node.status {
                     TaskStatus::Pending => ("▫", None),
                     TaskStatus::InProgress => (spinner_frame, Some(theme.primary)),
-                    TaskStatus::Completed => ("✔", Some(theme.success)),
+                    TaskStatus::Completed => ("", Some(theme.success)),
                     TaskStatus::Blocked => ("▫", Some(theme.error)),
                     TaskStatus::Skipped => ("▫", Some(theme.inactive)),
                 };
@@ -1504,7 +1504,7 @@ mod tests {
     // 后者末尾 save() 会写 cwd 下的真实 .star/tasks.json，测试不能落盘。
 
     /// 回归：手动勾完成必须同步盖 `completed_at`。`is_completed_expired` 只认
-    /// 这个字段，不盖章的话 ✔ 项永远不过期、永远排在清单最前——就是"Todo
+    /// 这个字段，不盖章的话 项永远不过期、永远排在清单最前——就是"Todo
     /// 有残留"。
     #[test]
     fn toggling_to_completed_stamps_completed_at() {
@@ -1886,7 +1886,7 @@ mod tests {
         assert!(rows[1].contains("0% stale goal"));
         assert!(rows[2].contains("100% fresh goal"));
         let text = rows.join("\n");
-        for noise in ["🎯", "░", "█", "aaaaaaaa", "bbbbbbbb", "d ·", "Next:"] {
+        for noise in ["", "░", "█", "aaaaaaaa", "bbbbbbbb", "d ·", "Next:"] {
             assert!(!text.contains(noise), "目标摘要不应包含噪声 {noise:?}");
         }
     }

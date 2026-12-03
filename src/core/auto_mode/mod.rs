@@ -10,12 +10,12 @@
 //!
 //! 两层都接上了：
 //!
-//! - ✅ **本地护栏层**：`dangerous_patterns::is_dangerous_pattern` / `is_system_path`
+//! - **本地护栏层**：`dangerous_patterns::is_dangerous_pattern` / `is_system_path`
 //!   被 `core::policy::PolicyEngine` 的 `ApprovalMode::Auto` 档位消费
 //!   （`mode_auto_verdict`）。危险命令模式与系统路径写入在这里**直接拒**，
 //!   不进分类器 —— 模型没有机会放行 `rm -rf /`。
 //!
-//! - ✅ **LLM 分类层**：[`service::AutoModeClassifier`] 是权限判定链路上的
+//! - **LLM 分类层**：[`service::AutoModeClassifier`] 是权限判定链路上的
 //!   分类器 trait；[`service::LlmAutoModeClassifier`] 是走
 //!   `llm::client::StarClient` 的真模型实现（复用 provider 解析与鉴权）；
 //!   [`wiring::install_auto_classifier`] 在 `Agent::lazy_init` 把它装进

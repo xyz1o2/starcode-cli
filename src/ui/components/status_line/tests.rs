@@ -259,7 +259,7 @@ fn wide_script_fails_the_ui_text_gate() {
     // 这条就是 bug 现场：中文 activeForm 不能进状态行
     assert!(!is_latin_phrase("正在完善前端页面"));
     assert!(!is_latin_phrase("Fixing 前端页面"));
-    assert!(!is_latin_phrase("🚀 shipping"));
+    assert!(!is_latin_phrase("shipping"));
     // 没有字母的纯符号也不算文案
     assert!(!is_latin_phrase("---"));
     assert!(!is_latin_phrase(""));

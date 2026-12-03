@@ -624,7 +624,7 @@ fn render_sub_entry_verbose(
             for md_line in md_lines.into_iter().take(50) {
                 // 最多显示 50 行
                 let mut prefixed_spans =
-                    vec![Span::styled("  ✦ ", Style::default().fg(theme.agent_blue))];
+                    vec![Span::styled("  ", Style::default().fg(theme.agent_blue))];
                 // 将原始 spans 添加缩进
                 for span in md_line.spans {
                     prefixed_spans.push(span);
@@ -709,7 +709,7 @@ mod tests {
             // 只要不 panic 即通过；顺带确认输出仍是合法 UTF-8 的前缀语义
             assert!(out.chars().count() <= cjk.chars().count() + 3);
         }
-        let emoji = "✅ done 🎉🎉🎉";
+        let emoji = "done ";
         for width in 0..=emoji.len() + 4 {
             let _ = crate::ui::utils::text::truncate_display(emoji, width);
         }

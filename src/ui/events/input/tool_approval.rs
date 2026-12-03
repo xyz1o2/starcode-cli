@@ -662,7 +662,7 @@ pub(crate) async fn handle_input_modal(
                             }
                             Err(e) => {
                                 state.chat_history.push(
-                                    crate::types::ChatEntry::assistant(format!("❌ {}", e))
+                                    crate::types::ChatEntry::assistant(format!("{}", e))
                                         .with_streaming(false),
                                 );
                             }

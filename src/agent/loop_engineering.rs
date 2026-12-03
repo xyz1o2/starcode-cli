@@ -275,8 +275,8 @@ impl AttemptHistory {
         let mut summary = String::from("Recent attempts:\n");
         for (i, attempt) in self.attempts.iter().rev().take(5).enumerate() {
             let status = match &attempt.result {
-                AttemptResult::Success => "✓",
-                AttemptResult::Failure(_) => "✗",
+                AttemptResult::Success => "",
+                AttemptResult::Failure(_) => "",
                 AttemptResult::Partial(_) => "~",
             };
             summary.push_str(&format!(
@@ -304,7 +304,7 @@ impl AttemptHistory {
 
         if recent_failures.len() >= 3 {
             summary.push_str(
-                "\n⚠️ Multiple consecutive failures detected. Try a different approach.\n",
+                "\nMultiple consecutive failures detected. Try a different approach.\n",
             );
         }
 
@@ -562,13 +562,13 @@ impl LoopState {
         match &self.strategy {
             LoopStrategy::Normal => {}
             LoopStrategy::RetryWithDifferentArgs => {
-                summary.push_str("\n💡 Strategy: Try a different approach or arguments.\n");
+                summary.push_str("\nStrategy: Try a different approach or arguments.\n");
             }
             LoopStrategy::FallbackToSimplerTool => {
-                summary.push_str("\n💡 Strategy: Fall back to a simpler tool.\n");
+                summary.push_str("\nStrategy: Fall back to a simpler tool.\n");
             }
             LoopStrategy::BreakAndReport => {
-                summary.push_str("\n⚠️ Strategy: Break loop and report issue to user.\n");
+                summary.push_str("\nStrategy: Break loop and report issue to user.\n");
             }
         }
 

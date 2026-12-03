@@ -1874,7 +1874,7 @@ pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
         Ok(options) => options,
         Err(error) => {
             ctx.state.chat_history.push(
-                crate::types::ChatEntry::assistant(format!("❌ {error}")).with_streaming(false),
+                crate::types::ChatEntry::assistant(format!("{error}")).with_streaming(false),
             );
             return Ok(());
         }
@@ -1883,7 +1883,7 @@ pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
         Ok(env) => env,
         Err(error) => {
             ctx.state.chat_history.push(
-                crate::types::ChatEntry::assistant(format!("❌ {error}")).with_streaming(false),
+                crate::types::ChatEntry::assistant(format!("{error}")).with_streaming(false),
             );
             return Ok(());
         }
@@ -1896,7 +1896,7 @@ pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
         }
         Err(error) => {
             ctx.state.chat_history.push(
-                crate::types::ChatEntry::assistant(format!("❌ Import failed: {error}"))
+                crate::types::ChatEntry::assistant(format!("Import failed: {error}"))
                     .with_streaming(false),
             );
         }

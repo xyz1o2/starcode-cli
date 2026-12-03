@@ -75,7 +75,7 @@ fn mcp_list_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
     }
     if let Some(err) = &state.mcp_modal_error {
         lines.push(Line::from(Span::styled(
-            format!("  ⚠ {}", err),
+            format!("  {}", err),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -250,7 +250,7 @@ fn mcp_tools_lines(state: &ChatState, name: &str, body_h: u16) -> Vec<Line<'stat
     }
     if let Some(err) = &state.mcp_modal_error {
         lines.push(Line::from(Span::styled(
-            format!("  ⚠ {}", err),
+            format!("  {}", err),
             Style::default().fg(Color::Yellow),
         )));
     }

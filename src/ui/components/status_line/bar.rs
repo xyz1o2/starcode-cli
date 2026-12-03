@@ -514,7 +514,7 @@ pub fn build_status_lines(state: &ChatState, width: u16) -> Vec<Line<'static>> {
             .unwrap_or_default();
         let theme = state.theme_manager.current();
         lines.push(Line::from(vec![
-            Span::styled(" ⚠ ", Style::default().fg(theme.warning)),
+            Span::styled(" ", Style::default().fg(theme.warning)),
             Span::styled(
                 crate::core::i18n::t1("ui.model.confirm_switch").replace("{0}", &model),
                 Style::default().fg(theme.warning),
@@ -597,7 +597,7 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
         spans.push(Span::styled(dir_name, Style::default().fg(dir_color)));
     }
 
-    // ── 3. Git  ⎇ branch  ↑N / ↓N / ✗ / ✓ ─────────────────────────────────
+    // ── 3. Git  ⎇ branch  ↑N / ↓N / / ─────────────────────────────────
     if !minimal {
         if let Some(branch) = &state.git_branch {
             let git_color = theme.success; // 使用主题的 success 颜色
@@ -610,7 +610,7 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
                 let (ahead, behind) = parse_ahead_behind(status_str);
 
                 if dirty {
-                    spans.push(Span::styled(" ✗", Style::default().fg(theme.warning)));
+                    spans.push(Span::styled(" ", Style::default().fg(theme.warning)));
                 }
                 if let Some(a) = ahead {
                     spans.push(Span::styled(
@@ -625,13 +625,13 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
                     ));
                 }
                 if !dirty && ahead.is_none() && behind.is_none() {
-                    spans.push(Span::styled(" ✓", Style::default().fg(git_color)));
+                    spans.push(Span::styled(" ", Style::default().fg(git_color)));
                 }
             }
         }
     }
 
-    // ── 4. Tokens  ⚡ 23.4k in / 5.2k out · 41.1% ────────────────────────
+    // ── 4. Tokens  23.4k in / 5.2k out · 41.1% ────────────────────────
     if !compact {
         spans.push(sep());
         match &state.token_usage {
@@ -674,11 +674,11 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
                     } else {
                         Style::default().fg(token_color)
                     };
-                    spans.push(Span::styled("⚡ ", icon_style));
+                    spans.push(Span::styled("", icon_style));
                     spans.push(Span::styled(token_label, Style::default().fg(token_color)));
                 } else {
                     let dim = theme.inactive;
-                    spans.push(Span::styled("⚡ ", Style::default().fg(dim)));
+                    spans.push(Span::styled("", Style::default().fg(dim)));
                     spans.push(Span::styled(
                         format_token_count(tokens),
                         Style::default().fg(dim),
@@ -690,7 +690,7 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
                 // 根据聊天历史估算。新回合不再清空 token_usage，故基线一旦建立，
                 // 本分支在整个会话里都不会再被命中——估算与真实不再来回横跳。
                 // 真正的清空只发生在 /clear（见 ui/events/input.rs），届时历史为空，
-                // estimated 为 0，显示「⚡ —」。
+                // estimated 为 0，显示「—」。
                 let estimated: u32 = state
                     .chat_history
                     .iter()
@@ -714,7 +714,7 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
                             }
                         };
                         let dim = theme.inactive;
-                        spans.push(Span::styled("⚡ ", Style::default().fg(dim)));
+                        spans.push(Span::styled("", Style::default().fg(dim)));
                         spans.push(Span::styled(
                             format!(
                                 "{}/{} ({:.1}%)",
@@ -726,7 +726,7 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
                         ));
                     } else {
                         let dim = theme.inactive;
-                        spans.push(Span::styled("⚡ ", Style::default().fg(dim)));
+                        spans.push(Span::styled("", Style::default().fg(dim)));
                         spans.push(Span::styled(
                             format!("~{}", format_token_count(estimated)),
                             Style::default().fg(dim),
@@ -734,7 +734,7 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
                     }
                 } else {
                     let dim = theme.inactive;
-                    spans.push(Span::styled("⚡ ", Style::default().fg(dim)));
+                    spans.push(Span::styled("", Style::default().fg(dim)));
                     spans.push(Span::styled("—", Style::default().fg(dim)));
                 }
             }
@@ -809,7 +809,7 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
     if state.fast_mode {
         spans.push(sep());
         spans.push(Span::styled(
-            "⚡fast",
+            "fast",
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
@@ -862,7 +862,7 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
         if let Some(summary) = state.task_panel.get_summary() {
             let task_color = theme.info; // 使用主题的 info 颜色
             spans.push(sep());
-            spans.push(Span::styled("☐ ", Style::default().fg(task_color)));
+            spans.push(Span::styled("", Style::default().fg(task_color)));
             spans.push(Span::styled(summary, Style::default().fg(task_color)));
         }
     }
@@ -874,7 +874,7 @@ pub(super) fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'sta
             let lang_color = theme.secondary;
             spans.push(sep());
             spans.push(Span::styled(
-                format!("🌐 {}", lang_code),
+                format!("{}", lang_code),
                 Style::default().fg(lang_color),
             ));
         }

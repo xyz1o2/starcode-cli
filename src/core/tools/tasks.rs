@@ -176,7 +176,7 @@ fn json_type_name(value: &Value) -> &'static str {
 /// `prev` 是落盘文件里的旧图。TodoWrite 每次整表替换，节点 id 全换新的，
 /// 但完成时间戳要尽量延续：面板的 30s TTL（`is_completed_expired`）和
 /// "最近完成排最前"的排序都读 `completed_at`，如果每次重写都盖成 now，
-/// 模型只要不停地把已完成项原样发回来，它们就永远不过期，清单被 ✔ 顶满
+/// 模型只要不停地把已完成项原样发回来，它们就永远不过期，清单被 顶满
 /// 下不去。按 content（= 落库后的 title）匹配旧节点，命中就沿用旧时间戳。
 fn next_todo_graph(items: &[TodoItemInput], prev: &TaskGraph) -> TaskGraph {
     let mut graph = TaskGraph::new();
@@ -588,7 +588,7 @@ mod tests {
     }
 
     /// 回归：completed 项必须带 `completed_at`，否则面板的 30s TTL
-    /// （`TaskPanel::is_completed_expired`）永远判 false，✔ 项既不淡出也不
+    /// （`TaskPanel::is_completed_expired`）永远判 false，项既不淡出也不
     /// 排到末尾，清单被已完成项顶满——用户看到的就是"Todo 有残留"。
     /// pending / in_progress 项则必须留 None，否则会被 TTL 误删。
     #[test]

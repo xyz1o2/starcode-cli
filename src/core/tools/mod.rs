@@ -46,6 +46,7 @@ pub mod result_budget;
 pub mod ripgrep;
 pub mod rtk;
 pub mod run_tests;
+pub mod runtime_supervisor;
 pub mod schedule_wakeup;
 pub mod self_config;
 pub mod shell;

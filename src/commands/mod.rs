@@ -571,7 +571,7 @@ async fn extension_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         Err(e) => {
             ctx.state.chat_history.push(crate::types::ChatEntry {
                 is_streaming: Some(false),
-                ..crate::types::ChatEntry::assistant(format!("❌ {}", e))
+                ..crate::types::ChatEntry::assistant(format!("{}", e))
             });
             Ok(())
         }
@@ -773,18 +773,18 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         "on" | "enable" => {
             ctx.state.sandbox_enabled = true;
             if crate::core::sandbox::SandboxManager::is_available() {
-                "✅ Sandbox enabled\n\nSandbox will isolate file system and network access for command execution.".to_string()
+                "Sandbox enabled\n\nSandbox will isolate file system and network access for command execution.".to_string()
             } else {
                 let help = crate::core::sandbox::SandboxManager::get_installation_help();
                 format!(
-                    "⚠️ Sandbox not available\n\n{}\n\nPlease follow the steps above to install and try again.",
+                    "Sandbox not available\n\n{}\n\nPlease follow the steps above to install and try again.",
                     help.join("\n")
                 )
             }
         }
         "off" | "disable" => {
             ctx.state.sandbox_enabled = false;
-            "✅ Sandbox disabled\n\nCommands will execute directly without isolation protection."
+            "Sandbox disabled\n\nCommands will execute directly without isolation protection."
                 .to_string()
         }
         "help" | "install" => {
@@ -823,9 +823,9 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
             };
 
             format!(
-                "📦 沙箱状态\n\n状态: {}\n模式: {}{}",
+                "沙箱状态\n\n状态: {}\n模式: {}{}",
                 if enabled {
-                    "已启用 ✅"
+                    "已启用 "
                 } else {
                     "已禁用 ⭕"
                 },
@@ -962,7 +962,7 @@ async fn index_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
         ctx.state.chat_history.push(crate::types::ChatEntry {
             is_streaming: Some(false),
             ..crate::types::ChatEntry::assistant(format!(
-                "❌ Directory not found: {}",
+                "Directory not found: {}",
                 dir.display()
             ))
         });
@@ -1008,18 +1008,18 @@ async fn index_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
 
     // Build summary
     let mut summary = Vec::new();
-    summary.push(format!("📊 Code Structure Index Complete"));
+    summary.push(format!("Code Structure Index Complete"));
     summary.push(format!(""));
-    summary.push(format!("📁 Directory: {}", dir.display()));
-    summary.push(format!("📄 Files indexed: {}", file_count));
-    summary.push(format!("⏱️  Time: {:.2}s", elapsed.as_secs_f64()));
+    summary.push(format!("Directory: {}", dir.display()));
+    summary.push(format!("Files indexed: {}", file_count));
+    summary.push(format!("⏱ Time: {:.2}s", elapsed.as_secs_f64()));
 
     if error_count > 0 {
-        summary.push(format!("⚠️  Errors: {}", error_count));
+        summary.push(format!(" Errors: {}", error_count));
     }
 
     summary.push(format!(""));
-    summary.push(format!("📈 Index Statistics:"));
+    summary.push(format!("Index Statistics:"));
     summary.push(format!("   Functions: {}", index.functions.len()));
     summary.push(format!("   Types: {}", index.types.len()));
     summary.push(format!("   Imports: {}", index.imports.len()));
@@ -1041,10 +1041,10 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
     if args.is_empty() {
         // List all feature flags
         let flags = ctx.state.feature_flags.list_flags();
-        let mut output = String::from("🚩 Feature Flags:\n\n");
+        let mut output = String::from("Feature Flags:\n\n");
 
         for (name, enabled) in flags {
-            let status = if enabled { "✅" } else { "❌" };
+            let status = if enabled { "" } else { "" };
             output.push_str(&format!(
                 "  {} {}: {}\n",
                 status,
@@ -1065,10 +1065,10 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         let flag_name = &args[0];
         if let Some(flag) = ctx.state.feature_flags.get_flag(flag_name) {
             let output = format!(
-                "🚩 Feature Flag: {}\n\nDescription: {}\nStatus: {}\nRollout: {}%\nAllowed users: {}\nDenied users: {}",
+                "Feature Flag: {}\n\nDescription: {}\nStatus: {}\nRollout: {}%\nAllowed users: {}\nDenied users: {}",
                 flag.name,
                 flag.description,
-                if flag.enabled { "✅ enabled" } else { "❌ disabled" },
+                if flag.enabled { "enabled" } else { "disabled" },
                 flag.rollout_percentage,
                 if flag.allowed_users.is_empty() { "none".to_string() } else { flag.allowed_users.join(", ") },
                 if flag.denied_users.is_empty() { "none".to_string() } else { flag.denied_users.join(", ") }
@@ -1082,7 +1082,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
             ctx.state.chat_history.push(crate::types::ChatEntry {
                 is_streaming: Some(false),
                 ..crate::types::ChatEntry::assistant(format!(
-                    "❌ Unknown feature flag: {}",
+                    "Unknown feature flag: {}",
                     flag_name
                 ))
             });
@@ -1096,7 +1096,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
             ctx.state.chat_history.push(crate::types::ChatEntry {
                 is_streaming: Some(false),
                 ..crate::types::ChatEntry::assistant(format!(
-                    "❌ Unknown feature flag: {}",
+                    "Unknown feature flag: {}",
                     flag_name
                 ))
             });
@@ -1109,7 +1109,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
                 ctx.state.chat_history.push(crate::types::ChatEntry {
                     is_streaming: Some(false),
                     ..crate::types::ChatEntry::assistant(format!(
-                        "✅ Feature flag '{}' enabled",
+                        "Feature flag '{}' enabled",
                         flag_name
                     ))
                 });
@@ -1119,7 +1119,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
                 ctx.state.chat_history.push(crate::types::ChatEntry {
                     is_streaming: Some(false),
                     ..crate::types::ChatEntry::assistant(format!(
-                        "✅ Feature flag '{}' disabled",
+                        "Feature flag '{}' disabled",
                         flag_name
                     ))
                 });
@@ -1128,7 +1128,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
                 ctx.state.chat_history.push(crate::types::ChatEntry {
                     is_streaming: Some(false),
                     ..crate::types::ChatEntry::assistant(format!(
-                        "❌ Invalid state '{}'. Use: on/off, enable/disable, true/false",
+                        "Invalid state '{}'. Use: on/off, enable/disable, true/false",
                         state
                     ))
                 });
@@ -1154,27 +1154,27 @@ async fn mdm_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
         "enroll" => {
             if let Some(server_url) = args.get(1) {
                 match ctx.state.mdm.enroll(server_url) {
-                    Ok(()) => format!("✅ Enrolled in MDM server: {}", server_url),
-                    Err(e) => format!("❌ Failed to enroll: {}", e),
+                    Ok(()) => format!("Enrolled in MDM server: {}", server_url),
+                    Err(e) => format!("Failed to enroll: {}", e),
                 }
             } else {
-                "❌ Usage: /mdm enroll <server_url>".to_string()
+                "Usage: /mdm enroll <server_url>".to_string()
             }
         }
         "unenroll" => {
             ctx.state.mdm.unenroll();
-            "✅ Unenrolled from MDM server".to_string()
+            "Unenrolled from MDM server".to_string()
         }
         "sync" => match ctx.state.mdm.sync_policies().await {
             Ok(()) => {
                 let status = ctx.state.mdm.get_status();
-                format!("✅ Policies synced\n\n{}", status)
+                format!("Policies synced\n\n{}", status)
             }
-            Err(e) => format!("❌ Failed to sync policies: {}", e),
+            Err(e) => format!("Failed to sync policies: {}", e),
         },
         "status" | _ => {
             let status = ctx.state.mdm.get_status();
-            format!("📋 MDM Status\n\n{}", status)
+            format!("MDM Status\n\n{}", status)
         }
     };
 

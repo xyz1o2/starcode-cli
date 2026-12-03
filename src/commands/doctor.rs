@@ -12,19 +12,19 @@ use std::process::Command;
 /// 失败恰恰发生在 TUI 起不来的时候，那时用户只能用 CLI。所以诊断逻辑全部
 /// 放这里，两条入口只负责"往哪儿输出"。
 pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
-    let mut report = String::from("# 🩺 StarCode Doctor Report\n\n");
+    let mut report = String::from("# StarCode Doctor Report\n\n");
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
 
     // 1. Check Project Context
     let context_file = crate::utils::project_context::find_project_context_file(&cwd);
     if let Some(path) = context_file {
         report.push_str(&format!(
-            "✅ Project Context: Found at `{}`\n",
+            "Project Context: Found at `{}`\n",
             path.display()
         ));
     } else {
         report.push_str(
-            "⚠️ Project Context: Missing `STAR.md` / `STARCODE.md` (Run `/init` to create)\n",
+            "Project Context: Missing `STAR.md` / `STARCODE.md` (Run `/init` to create)\n",
         );
     }
 
@@ -53,13 +53,13 @@ pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
             Ok(output) => {
                 if output.status.success() {
                     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    report.push_str(&format!("✅ {}: {}\n", tool, version));
+                    report.push_str(&format!("{}: {}\n", tool, version));
                 } else {
-                    report.push_str(&format!("❌ {}: Error executing command\n", tool));
+                    report.push_str(&format!("{}: Error executing command\n", tool));
                 }
             }
             Err(_) => {
-                report.push_str(&format!("⚪ {}: Not found\n", tool));
+                report.push_str(&format!("{}: Not found\n", tool));
             }
         }
     }
@@ -74,7 +74,7 @@ pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
     match load_transcript_summary(&transcript_path) {
         Ok(Some(summary)) => {
             report.push_str(&format!(
-                "✅ Latest Trace Run: `{}` with {} events ({} decision traces)\n",
+                "Latest Trace Run: `{}` with {} events ({} decision traces)\n",
                 summary.latest_run_id, summary.events_in_run, summary.decision_events
             ));
             report.push_str(&format!(
@@ -94,11 +94,11 @@ pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
             }
         }
         Ok(None) => {
-            report.push_str("ℹ️ Transcript Trace: No transcript events recorded yet\n");
+            report.push_str("ℹTranscript Trace: No transcript events recorded yet\n");
         }
         Err(err) => {
             report.push_str(&format!(
-                "❌ Transcript Trace: Failed to parse transcript ({})\n",
+                "Transcript Trace: Failed to parse transcript ({})\n",
                 err
             ));
         }
@@ -146,24 +146,24 @@ async fn render_config_section() -> String {
             // 复用 provider_store 的两段式判定，保证这里报的口径和加载时一致
             if parse_json_with_comments::<UserSettings>(&content).is_ok() {
                 out.push_str(&format!(
-                    "✅ Global Config: parses as user-settings at `{}`\n",
+                    "Global Config: parses as user-settings at `{}`\n",
                     global_path.display()
                 ));
             } else if parse_json_with_comments::<ProviderConfig>(&content).is_ok() {
                 out.push_str(&format!(
-                    "⚠️ Global Config: `{}` is legacy providers.json format — it will be migrated on next start\n",
+                    "Global Config: `{}` is legacy providers.json format — it will be migrated on next start\n",
                     global_path.display()
                 ));
             } else {
                 out.push_str(&format!(
-                    "❌ Global Config: `{}` exists but is NOT valid JSON — provider config is being ignored. Fix or delete it.\n",
+                    "Global Config: `{}` exists but is NOT valid JSON — provider config is being ignored. Fix or delete it.\n",
                     global_path.display()
                 ));
             }
         }
         Err(_) => {
             out.push_str(&format!(
-                "ℹ️ Global Config: `{}` not found (providers may still come from env vars)\n",
+                "ℹGlobal Config: `{}` not found (providers may still come from env vars)\n",
                 global_path.display()
             ));
         }
@@ -175,17 +175,17 @@ async fn render_config_section() -> String {
     match std::fs::read_to_string(&project_path) {
         Ok(content) => match parse_json_with_comments::<UserSettings>(&content) {
             Ok(_) => out.push_str(&format!(
-                "✅ Project Config: parses at `{}`\n",
+                "Project Config: parses at `{}`\n",
                 project_path.display()
             )),
             Err(err) => out.push_str(&format!(
-                "❌ Project Config: `{}` is NOT valid JSON ({}): project settings ignored\n",
+                "Project Config: `{}` is NOT valid JSON ({}): project settings ignored\n",
                 project_path.display(),
                 err
             )),
         },
         Err(_) => out.push_str(&format!(
-            "ℹ️ Project Config: `{}` not found\n",
+            "ℹProject Config: `{}` not found\n",
             project_path.display()
         )),
     }
@@ -206,25 +206,25 @@ async fn render_config_section() -> String {
                 active.as_deref().unwrap_or("<none>")
             ));
             if std::env::var("STAR_API_KEY").is_ok() {
-                out.push_str("✅ API Key: STAR_API_KEY env var is set (overrides file)\n");
+                out.push_str("API Key: STAR_API_KEY env var is set (overrides file)\n");
             } else if api_key.is_some() {
-                out.push_str("✅ API Key: set in config file\n");
+                out.push_str("API Key: set in config file\n");
             } else {
-                out.push_str("❌ API Key: not set — chat will fail with 'API key required'\n");
+                out.push_str("API Key: not set — chat will fail with 'API key required'\n");
             }
             if std::env::var("STAR_BASE_URL").is_ok() {
-                out.push_str("✅ Base URL: STAR_BASE_URL env var is set (overrides file)\n");
+                out.push_str("Base URL: STAR_BASE_URL env var is set (overrides file)\n");
             } else if let Some(url) = base_url {
                 if url == crate::core::config::providers::PLACEHOLDER_BASE_URL {
-                    out.push_str("❌ Base URL: placeholder value in config — set STAR_BASE_URL or the provider base_url\n");
+                    out.push_str("Base URL: placeholder value in config — set STAR_BASE_URL or the provider base_url\n");
                 } else {
-                    out.push_str(&format!("✅ Base URL: {}\n", url));
+                    out.push_str(&format!("Base URL: {}\n", url));
                 }
             } else {
-                out.push_str("⚠️ Base URL: not set (provider default will be used, if any)\n");
+                out.push_str("Base URL: not set (provider default will be used, if any)\n");
             }
         }
-        Err(err) => out.push_str(&format!("❌ Provider Config: failed to load ({})\n", err)),
+        Err(err) => out.push_str(&format!("Provider Config: failed to load ({})\n", err)),
     }
 
     out
@@ -235,13 +235,13 @@ fn render_logging_section() -> String {
     let mut out = String::new();
     if !crate::utils::logging::is_log_enabled() {
         out.push_str(
-            "⚠️ Logging: disabled by STAR_LOG_ENABLED=0 — no diagnostics will be recorded\n",
+            "Logging: disabled by STAR_LOG_ENABLED=0 — no diagnostics will be recorded\n",
         );
         return out;
     }
     let dir = crate::utils::logging::agent_log_path();
     let Some(parent) = dir.parent() else {
-        out.push_str("⚠️ Logging: cannot resolve log directory\n");
+        out.push_str("Logging: cannot resolve log directory\n");
         return out;
     };
     // 真写一次再删，比检查目录存在更可靠（只读挂载/权限不足时目录可能存在但写不了）
@@ -250,12 +250,12 @@ fn render_logging_section() -> String {
         Ok(()) => {
             let _ = std::fs::remove_file(&probe);
             out.push_str(&format!(
-                "✅ Logging: writable, agent log at `{}`\n",
+                "Logging: writable, agent log at `{}`\n",
                 dir.display()
             ));
         }
         Err(err) => out.push_str(&format!(
-            "❌ Logging: cannot write to `{}` ({}) — diagnostics are being lost\n",
+            "Logging: cannot write to `{}` ({}) — diagnostics are being lost\n",
             parent.display(),
             err
         )),
@@ -500,7 +500,7 @@ mod tests {
 
         let report = &state.chat_history.last().expect("doctor report").content;
         assert!(
-            report.starts_with("# 🩺 StarCode Doctor Report"),
+            report.starts_with("# StarCode Doctor Report"),
             "{report}"
         );
         for section in ["## Configuration", "## Toolchain Status", "## Logging"] {

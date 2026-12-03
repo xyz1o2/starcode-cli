@@ -367,7 +367,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::env::set_var(
             overrides::ENV_PATH_OVERRIDE,
-            std::env::temp_dir().join("starcode-self-config-tool-test.json"),
+            overrides::test_persistence_path("self-config-tool"),
         );
         overrides::reset(None).expect("clear overrides");
         overrides::reset_budget_for_test();

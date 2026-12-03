@@ -1304,7 +1304,7 @@ mod tests {
             .find(|i| i.label.starts_with("no-key"))
             .expect("no-key 应在列表中");
         // 标记写在**描述**里，不在 label 里：label 是名字，混进状态符号
-        // （`✓` / `⚠`）之后就没法直接拿它去 grep 配置了。
+        // （`` / ``）之后就没法直接拿它去 grep 配置了。
         assert!(
             flagged.description.contains("no API key"),
             "必须被标出缺密钥：{}",

@@ -49,7 +49,7 @@ pub fn render_market_modal(
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled(
-                format!("  ⚠ {} '{}'? ", verb, confirm.name),
+                format!("  {} '{}'? ", verb, confirm.name),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -196,7 +196,7 @@ fn entry_rows(
             Some(false) => spans.push(Span::styled("○", crate::ui::themes::theme::muted_style())),
             None => {
                 if installed.contains(&entry.name) {
-                    spans.push(Span::styled("✓", Style::default().fg(Color::Green)));
+                    spans.push(Span::styled("", Style::default().fg(Color::Green)));
                 } else {
                     spans.push(Span::styled(" ", Style::default()));
                 }

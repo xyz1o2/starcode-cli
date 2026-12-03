@@ -146,7 +146,7 @@ pub(crate) fn render_team_run_details(run: &TeamRunRecord) -> String {
         lines.push("- (empty after member filter)".to_string());
     } else {
         for member in &run.members {
-            let status = if member.success { "✅" } else { "❌" };
+            let status = if member.success { "" } else { "" };
             lines.push(format!(
                 "### {} `{}` (`{}`) [round={} {}ms]",
                 status, member.name, member.internal_id, member.round, member.duration_ms
@@ -299,11 +299,11 @@ mod tests {
         assert!(out.contains("- build is broken on main"), "{out}");
         assert!(out.contains("## Members"), "{out}");
         assert!(
-            out.contains("### ✅ `alice` (`alice-id`) [round=1 42ms]"),
+            out.contains("### `alice` (`alice-id`) [round=1 42ms]"),
             "{out}"
         );
         assert!(
-            out.contains("### ❌ `bob` (`bob-id`) [round=1 42ms]"),
+            out.contains("### `bob` (`bob-id`) [round=1 42ms]"),
             "{out}"
         );
     }

@@ -99,7 +99,7 @@ impl CompactWarningHook {
                     current_tokens,
                     max_tokens,
                     message: format!(
-                        "⚠️ CRITICAL: Token usage at {:.1}% ({}/{}). Compaction will be triggered soon.",
+                        "CRITICAL: Token usage at {:.1}% ({}/{}). Compaction will be triggered soon.",
                         usage_percent, current_tokens, max_tokens
                     ),
                     recommendation: "Consider ending the conversation or requesting a summary.".to_string(),
@@ -186,10 +186,10 @@ impl CompactWarning {
     pub fn format_for_user(&self) -> String {
         match self.level {
             WarningLevel::Warning => {
-                format!("⚠️ {}\n💡 {}", self.message, self.recommendation)
+                format!("{}\n{}", self.message, self.recommendation)
             }
             WarningLevel::Critical => {
-                format!("🚨 {}\n💡 {}", self.message, self.recommendation)
+                format!("{}\n{}", self.message, self.recommendation)
             }
         }
     }

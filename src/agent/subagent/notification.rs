@@ -108,8 +108,8 @@ impl TaskNotification {
             None
         } else {
             Some(match self.status {
-                NotificationStatus::Completed => "✓ Done".to_string(),
-                NotificationStatus::Failed => "✗ Failed".to_string(),
+                NotificationStatus::Completed => "Done".to_string(),
+                NotificationStatus::Failed => "Failed".to_string(),
                 NotificationStatus::Killed => "⏹ Killed".to_string(),
             })
         };

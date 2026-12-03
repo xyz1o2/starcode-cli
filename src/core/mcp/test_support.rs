@@ -75,16 +75,18 @@ async fn respond(
                 ));
             }
             ToolReply::ResponseLost => {
-                // 先记下已执行的模拟副作用，再丢弃响应，不能靠重发恢复未知结果。
+                // 先记下已执行的模拟副作用，再让本次调用拿不到可用响应；
+                // 直接断开连接会让 reqwest 与 fixture 的记录时序竞争，
+                // 偶发漏记 tools/call。500 同样表示响应不可用，且不会重放调用。
                 observed
                     .side_effects
                     .lock()
                     .await
                     .push(message["params"]["arguments"].clone());
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionReset,
-                    "fixture dropped tool response",
-                ));
+                return Ok(Response::builder()
+                    .status(500)
+                    .body(Full::new(Bytes::new()))
+                    .expect("fixture HTTP error response"));
             }
         },
         method => panic!("unexpected fixture method: {method:?}"),

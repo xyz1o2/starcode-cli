@@ -658,7 +658,7 @@ fn build_tool_argument_display(
 }
 
 /// TodoWrite 结果块：把 args 里的 todos 渲染成清单（对标 Claude Code TaskListV2::TaskItem）。
-/// completed `✔` + 删除线暗色；in_progress `▪` 高亮加粗（优先显示 activeForm）；
+/// completed `` + 删除线暗色；in_progress `▪` 高亮加粗（优先显示 activeForm）；
 /// pending `▫` 默认色。args 解析不出条目时返回空，由调用方回退到通用渲染。
 fn render_todo_checklist(
     tc: &crate::types::StarToolCall,
@@ -685,7 +685,7 @@ fn render_todo_checklist(
 
         let (icon, icon_style, text_style) = match status {
             "completed" => (
-                "✔",
+                "",
                 Style::default().fg(theme.success),
                 Style::default()
                     .fg(theme.inactive)
@@ -1543,7 +1543,7 @@ mod tests {
     }
 
     /// 三种状态按 CC TaskListV2 渲染：pending ▫、in_progress ▪ + activeForm、
-    /// completed ✔ + 删除线
+    /// completed + 删除线
     #[test]
     fn todo_checklist_renders_cc_styling() {
         let tc = todo_call(
@@ -1564,8 +1564,8 @@ mod tests {
         assert_eq!(lines[1].spans[1].content, "▪ ");
         assert_eq!(lines[1].spans[2].content, "跑回测中");
 
-        // completed：✔ + 删除线
-        assert_eq!(lines[2].spans[1].content, "✔ ");
+        // completed：+ 删除线
+        assert_eq!(lines[2].spans[1].content, "");
         assert!(lines[2].spans[2]
             .style
             .add_modifier
@@ -2302,7 +2302,7 @@ mod tests {
     // 整个 UI 里样式最密的地方（状态图标色、工具名按状态取色、缩进、截断、删除
     // 线），最适合当快照的样板：改任何一处样式都会变成一条 diff。
 
-    /// TodoWrite 三种状态：▫ / ▪ / ✔ 三种符号、三种颜色，completed 带删除线。
+    /// TodoWrite 三种状态：▫ / ▪ / 三种符号、三种颜色，completed 带删除线。
     /// 宽度压到 52 是为了把 CJK 截断也一起钉进基线。
     #[test]
     fn snapshot_todo_checklist_states() {

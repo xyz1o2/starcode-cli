@@ -1354,7 +1354,7 @@ mod tests {
             let mut state = ChatState::test_fixture();
             state.chat_history.clear();
             state.set_input_text("untouched draft");
-            let original = format!("/help {} END-OF-ORIGINAL", "检查长消息 🦀 ".repeat(30));
+            let original = format!("/help {} END-OF-ORIGINAL", "检查长消息 ".repeat(30));
             let mut entry = ChatEntry::new(role.clone(), original.clone());
             entry.input_intent = InputIntent::CommandEligible;
             state.chat_history.push(entry);

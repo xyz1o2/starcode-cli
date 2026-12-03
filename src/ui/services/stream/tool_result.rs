@@ -276,7 +276,7 @@ pub(super) fn handle_tool_result_message(
     } else {
         // 区分"工具执行报错"与"用户拒绝/策略拒绝"：被拒的 ToolResult 的
         // error 文本含 denied/rejected（由 tool_executor / policy 生成）。
-        // 单独显示为 ⛔ denied，而不是笼统的 Error，让用户一眼区分。
+        // 单独显示为 denied，而不是笼统的 Error，让用户一眼区分。
         let denied = tool_result
             .error
             .as_deref()
@@ -287,9 +287,9 @@ pub(super) fn handle_tool_result_message(
             .unwrap_or(false);
         if denied {
             if let Some(ref e) = elapsed_for_status {
-                format!("⛔ {} denied ({})", tool_pretty, e)
+                format!("{} denied ({})", tool_pretty, e)
             } else {
-                format!("⛔ {} denied", tool_pretty)
+                format!("{} denied", tool_pretty)
             }
         } else if let Some(ref e) = elapsed_for_status {
             format!("Error {} ({})", tool_pretty, e)

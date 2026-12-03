@@ -187,7 +187,7 @@ pub fn render_log_selector(f: &mut Frame, state: &LogSelectorState, area: Rect, 
                 )),
         )
         .highlight_style(Style::default().bg(theme.selection_bg).fg(theme.foreground))
-        .highlight_symbol("❯ ");
+        .highlight_symbol("");
 
     let mut list_state = ListState::default();
     list_state.select(Some(state.selected_index));

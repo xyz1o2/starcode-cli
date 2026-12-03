@@ -294,10 +294,10 @@ impl Agent {
                     // 实时推送到 UI，让用户立刻看到后台子 Agent 的完成情况
                     let status_str = match notification.status {
                         crate::agent::subagent::notification::NotificationStatus::Completed => {
-                            "✓ Done"
+                            "Done"
                         }
                         crate::agent::subagent::notification::NotificationStatus::Failed => {
-                            "✗ Failed"
+                            "Failed"
                         }
                         crate::agent::subagent::notification::NotificationStatus::Killed => {
                             "⏹ Killed"
@@ -959,7 +959,7 @@ impl Agent {
             // 通知 UI：auto-compact 发生（对标 Claude Code 的实时提示）。
             // 只有真正的上下文摘要压缩才打扰用户 —— tool_output_compact /
             // micro_compact / snip_compact 是每轮可能跑的例行裁剪，每轮弹一条
-            // 「✓ Context compacted」是噪声（Claude Code 对微压缩也不出提示）。
+            // 「Context compacted」是噪声（Claude Code 对微压缩也不出提示）。
             if compression_result.decision == "auto_compact" {
                 self.emit_event(crate::agent::messaging::AgentEvent::Trace {
                     event: "auto_compact".to_string(),

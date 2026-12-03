@@ -389,7 +389,7 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
     all_lines
 }
 
-/// ⚠️ 曾经的死函数 `render_chat_history` 已于 2026-10-13 删除。**不要在这里找聊天区的渲染逻辑。**
+/// 曾经的死函数 `render_chat_history` 已于 2026-10-13 删除。**不要在这里找聊天区的渲染逻辑。**
 ///
 /// 它是 `render_chat_lines` + `write_lines_to_buffer` 之前的旧实现，`ui/app/mod.rs`
 /// 里真正跑的是那条路径。它内部唯一值得留的逻辑 —— 右侧滚动条与

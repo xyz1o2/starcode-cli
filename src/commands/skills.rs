@@ -160,7 +160,7 @@ pub async fn reload(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResul
 
     if let Some(error) = write_error {
         out.push_str(&format!(
-            "\n\n⚠ Could not persist the reload snapshot: {}",
+            "\n\nCould not persist the reload snapshot: {}",
             error
         ));
     }
@@ -285,7 +285,7 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
 
             let msg = match skill {
                 None => format!(
-                    "⚠️ Skill `{}` not found.\n\nUse `/skills list` to see available skills.",
+                    "Skill `{}` not found.\n\nUse `/skills list` to see available skills.",
                     name
                 ),
                 Some(s) => {
@@ -360,7 +360,7 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
 
             let scope = if user { "user" } else { "project" };
             let msg = format!(
-                "✅ Created skill `{}`\n\n- scope: {}\n- location: `{}`\n\nEdit the file to add instructions, then invoke with `skill(\"{}\")` or ask the agent to use it.",
+                "Created skill `{}`\n\n- scope: {}\n- location: `{}`\n\nEdit the file to add instructions, then invoke with `skill(\"{}\")` or ask the agent to use it.",
                 safe_name,
                 scope,
                 skill_file.display(),
@@ -392,7 +392,7 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
                 }
                 ctx.state.chat_history.push(
                     crate::types::ChatEntry::assistant(format!(
-                        "✅ Deleted skill `{}` (removed `{}`)",
+                        "Deleted skill `{}` (removed `{}`)",
                         name,
                         skill_dir.display()
                     ))
@@ -404,7 +404,7 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
                     .map_err(|e| format!("failed to remove skill file: {}", e))?;
                 ctx.state.chat_history.push(
                     crate::types::ChatEntry::assistant(format!(
-                        "✅ Deleted skill `{}` (removed `{}`)",
+                        "Deleted skill `{}` (removed `{}`)",
                         name,
                         skill_file_flat.display()
                     ))
@@ -413,7 +413,7 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
             } else {
                 ctx.state.chat_history.push(
                     crate::types::ChatEntry::assistant(format!(
-                        "⚠️ Skill `{}` not found in {} skills directory.\n\nUse `/skills list` to see available skills.",
+                        "Skill `{}` not found in {} skills directory.\n\nUse `/skills list` to see available skills.",
                         name,
                         if user { "user" } else { "project" }
                     ))

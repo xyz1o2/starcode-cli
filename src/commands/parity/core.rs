@@ -36,15 +36,15 @@ pub async fn lens(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
     let profile = lens_service::scope_profile();
     let out = match sub {
         "status" | "" => match lens_service::check_drift(&storage, profile) {
-            Some(d) if d.is_aligned() => "# StarLens status\n\n✅ 对齐，无漂移。".to_string(),
+            Some(d) if d.is_aligned() => "# StarLens status\n\n对齐，无漂移。".to_string(),
             Some(d) => format!(
-                "# StarLens status\n\n⚠️ 漂移 {} 项\n- stale: {:?}\n- missing: {:?}\n- orphan: {:?}\n- unbaselined: {:?}\n\n运行 `/lens update` 增量重算。",
+                "# StarLens status\n\n漂移 {} 项\n- stale: {:?}\n- missing: {:?}\n- orphan: {:?}\n- unbaselined: {:?}\n\n运行 `/lens update` 增量重算。",
                 d.total(), d.stale, d.missing, d.orphan, d.unbaselined
             ),
             None => "# StarLens status\n\n尚无索引，先运行 `/lens build`。".to_string(),
         },
         "update" => match lens_service::update(&storage, profile) {
-            Some(d) if d.is_aligned() => "# StarLens update\n\n✅ 本已对齐，无需重算。".to_string(),
+            Some(d) if d.is_aligned() => "# StarLens update\n\n本已对齐，无需重算。".to_string(),
             Some(d) => format!(
                 "# StarLens update\n\n已增量重算 {} 项（stale {} / unbaselined {} 刷新，missing {} / orphan {} 清理）。",
                 d.total(), d.stale.len(), d.unbaselined.len(), d.missing.len(), d.orphan.len()
@@ -185,7 +185,7 @@ pub async fn env(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResu
         out.push_str(&format!(
             "- `{}` {}\n",
             p.display(),
-            if p.exists() { "✅" } else { "—" }
+            if p.exists() { "" } else { "—" }
         ));
     }
     out.push_str("_Run `starcode doctor` for a parse check of each file._\n");
@@ -338,7 +338,7 @@ pub async fn autocompact(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
             &mut ctx,
             format!("{}\n\nIt takes effect on the next loop iteration.", message),
         ),
-        Err(error) => push_msg(&mut ctx, format!("❌ {}", error)),
+        Err(error) => push_msg(&mut ctx, format!("{}", error)),
     }
     Ok(())
 }
@@ -392,7 +392,7 @@ pub async fn history(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         ctx.state.command_history.clear();
         ctx.state.history_index = None;
         ctx.state.save_input_history();
-        push_msg(&mut ctx, "✅ Input history cleared for this project.");
+        push_msg(&mut ctx, "Input history cleared for this project.");
         return Ok(());
     }
 
@@ -474,7 +474,7 @@ pub async fn mode(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
             push_msg(
                 &mut ctx,
                 format!(
-                    "❌ Unknown mode: `{}`. Usage: /mode [auto|default|acceptEdits|plan|bypassPermissions|dontAsk]",
+                    "Unknown mode: `{}`. Usage: /mode [auto|default|acceptEdits|plan|bypassPermissions|dontAsk]",
                     arg
                 ),
             );
@@ -502,7 +502,7 @@ pub async fn output_style(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
             push_msg(
                 &mut ctx,
                 format!(
-                    "❌ Unknown output style: `{}`. Usage: /output-style [default|concise|verbose]",
+                    "Unknown output style: `{}`. Usage: /output-style [default|concise|verbose]",
                     other
                 ),
             );
@@ -516,18 +516,18 @@ pub async fn output_style(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
             let mut settings = mgr.load_user_settings().await.unwrap_or_default();
             settings.output_style = Some(style_owned.clone());
             if let Err(e) = mgr.save_user_settings(&settings).await {
-                push_msg(&mut ctx, format!("❌ Failed to save settings: {}", e));
+                push_msg(&mut ctx, format!("Failed to save settings: {}", e));
                 return Ok(());
             }
             push_msg(
                 &mut ctx,
                 format!(
-                    "✅ Output style: **{}** (saved to user settings)",
+                    "Output style: **{}** (saved to user settings)",
                     style_owned
                 ),
             );
         }
-        Err(e) => push_msg(&mut ctx, format!("❌ Settings unavailable: {}", e)),
+        Err(e) => push_msg(&mut ctx, format!("Settings unavailable: {}", e)),
     }
     Ok(())
 }
@@ -592,14 +592,14 @@ pub async fn tag(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
                     format!("Tag `{}` not found on this session.", name)
                 } else {
                     save_tags(&map)?;
-                    format!("✅ Removed tag `{}`.", name)
+                    format!("Removed tag `{}`.", name)
                 }
             }
         }
         "clear" => {
             map.remove(&key);
             save_tags(&map)?;
-            "✅ All tags cleared for this session.".to_string()
+            "All tags cleared for this session.".to_string()
         }
         _ => {
             let name = args.join(" ").trim().to_string();
@@ -611,7 +611,7 @@ pub async fn tag(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
                 let all = entry.join(", ");
                 save_tags(&map)?;
                 format!(
-                    "🏷️ Tagged session `{}` with `{}`.\n\nTags: {}",
+                    "Tagged session `{}` with `{}`.\n\nTags: {}",
                     key, name, all
                 )
             }
@@ -658,11 +658,11 @@ pub async fn reload_plugins(mut ctx: CommandContext<'_>, _args: Vec<String>) -> 
     let marketplaces = ctx.state.plugin_marketplaces.len();
     let errors = ctx.state.plugin_errors.len();
     let mut out = format!(
-        "🔄 Plugins reloaded — **{}** installed, **{}** marketplace(s).",
+        "Plugins reloaded — **{}** installed, **{}** marketplace(s).",
         installed, marketplaces
     );
     if errors > 0 {
-        out.push_str(&format!("\n\n⚠️ {} plugin(s) reported errors:\n", errors));
+        out.push_str(&format!("\n\n{} plugin(s) reported errors:\n", errors));
         for (name, err) in ctx.state.plugin_errors.iter().take(5) {
             out.push_str(&format!("- `{}`: {}\n", name, err));
         }
@@ -695,7 +695,7 @@ pub async fn statusline(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
             push_msg(
                 &mut ctx,
                 format!(
-                    "❌ Unknown option `{}`. Usage: /statusline [verbose|vim]",
+                    "Unknown option `{}`. Usage: /statusline [verbose|vim]",
                     other
                 ),
             );
@@ -906,14 +906,14 @@ pub async fn advisor(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         Err(other) => {
             push_msg(
                 &mut ctx,
-                format!("❌ Unknown action `{}`. Usage: /advisor [on|off]", other),
+                format!("Unknown action `{}`. Usage: /advisor [on|off]", other),
             );
             return Ok(());
         }
     };
     ctx.state.advisor_mode = enable;
     let out = if enable {
-        "🧭 Advisor mode **on** — responses end with a short \"what I'd do next\" note."
+        "Advisor mode **on** — responses end with a short \"what I'd do next\" note."
     } else {
         "Advisor mode **off**."
     };
@@ -928,7 +928,7 @@ pub async fn autonomy(mut ctx: CommandContext<'_>, args: Vec<String>) -> Command
             ctx.state.auto_continue_enabled = rounds > 0;
             ctx.state.auto_continue_remaining = rounds;
             let out = format!(
-                "🤖 Autonomy: auto-continue for **{}** more round(s).",
+                "Autonomy: auto-continue for **{}** more round(s).",
                 rounds
             );
             push_msg(&mut ctx, out);
@@ -942,7 +942,7 @@ pub async fn autonomy(mut ctx: CommandContext<'_>, args: Vec<String>) -> Command
             push_msg(
                 &mut ctx,
                 format!(
-                    "❌ Unknown action `{}`. Usage: /autonomy [on|off|<rounds>]",
+                    "Unknown action `{}`. Usage: /autonomy [on|off|<rounds>]",
                     other
                 ),
             );
@@ -1009,7 +1009,7 @@ pub async fn tui(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
             None => push_msg(
                 &mut ctx,
                 format!(
-                    "❌ Unknown toggle `{}`. Usage: /tui [vim|verbose|colorblind|transcript|preview]",
+                    "Unknown toggle `{}`. Usage: /tui [vim|verbose|colorblind|transcript|preview]",
                     which
                 ),
             ),
@@ -1052,7 +1052,7 @@ pub async fn network(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         other => {
             push_msg(
                 &mut ctx,
-                format!("❌ Unknown action: {}. Usage: /network [on|off]", other),
+                format!("Unknown action: {}. Usage: /network [on|off]", other),
             );
             return Ok(());
         }
@@ -1061,15 +1061,15 @@ pub async fn network(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     crate::core::offline::set_offline(enable);
     ctx.state.network_offline = enable;
     ctx.state.current_status_line = Some(if enable {
-        "📴 Offline mode ON".to_string()
+        "Offline mode ON".to_string()
     } else {
-        "🌐 Offline mode OFF".to_string()
+        "Offline mode OFF".to_string()
     });
     push_msg(
         &mut ctx,
         format!(
             "{} Offline mode is now **{}**.\n\n{}\n\nUse `/network on` / `/network off` to toggle. The status bar shows `OFFLINE` while it is active.",
-            if enable { "📴" } else { "🌐" },
+            if enable { "" } else { "" },
             if enable { "ON" } else { "OFF" },
             if enable {
                 "Messages will not be sent and web tools (WebSearch/WebFetch) will refuse requests."
@@ -1121,7 +1121,7 @@ pub async fn attach(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
     if resolved.is_empty() {
         push_msg(
             &mut ctx,
-            format!("❌ No readable files: {}", missing.join(", ")),
+            format!("No readable files: {}", missing.join(", ")),
         );
         return Ok(());
     }
@@ -1129,10 +1129,10 @@ pub async fn attach(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
     let count = resolved.len();
     crate::ui::events::clipboard_paste::insert_file_paste_block(ctx.state, resolved);
 
-    let mut out = format!("📎 Attached **{}** file(s) to your next message.", count);
+    let mut out = format!("Attached **{}** file(s) to your next message.", count);
     if !missing.is_empty() {
         out.push_str(&format!(
-            "\n\n⚠️ Skipped (not found): {}",
+            "\n\nSkipped (not found): {}",
             missing.join(", ")
         ));
     }
@@ -1416,12 +1416,12 @@ mod poor_tests {
         assert!(!state.poor_mode);
         assert!(state.proactive_preference);
         assert!(state.proactive_suggestions.enabled);
-        assert!(reply.starts_with("❌"));
+        assert!(reply.starts_with(""));
         let reply = run_proactive(&mut state, &["off"]).await;
         assert!(!state.poor_mode);
         assert!(state.proactive_preference);
         assert!(state.proactive_suggestions.enabled);
-        assert!(reply.starts_with("❌"));
+        assert!(reply.starts_with(""));
     }
 
     /// 启动加载：项目层覆盖用户层 —— 与 `env` block 同序。

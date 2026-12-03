@@ -466,7 +466,7 @@ pub(super) async fn clear_provider_key(
         })
         .await;
 
-    // Provider 菜单上那枚"⚠ no API key"标记是现算的，重新拉一次名单让它更新。
+    // Provider 菜单上那枚"no API key"标记是现算的，重新拉一次名单让它更新。
     let _ = agent_tx.send(AgentRequest::LoadConfiguredProviders).await;
 
     crate::utils::logging::append_debug_log_line(&format!(

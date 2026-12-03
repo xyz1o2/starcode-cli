@@ -1,11 +1,15 @@
 use crate::core::mcp::client::McpClient;
-use crate::core::mcp::transport::{SseTransport, StdioTransport, StreamableHttpTransport};
+use crate::core::mcp::transport::{Transport, SseTransport, StdioTransport, StreamableHttpTransport};
 use crate::core::mcp::types::{
     MCPPrompt, MCPPromptArgument, MCPResource, MCPResourceContent, MCPServerConfig,
-    MCPServerStatus, MCPTool, McpError,
+    MCPServerStatus, MCPTool, McpError, TransportConfig,
 };
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+#[cfg(test)]
+type TestTransportFactory =
+    Arc<dyn Fn(&TransportConfig) -> Result<Box<dyn Transport>, McpError> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct MCPServer {
@@ -24,6 +28,8 @@ pub struct MCPServer {
     pending_resource_refresh: bool,
     is_refreshing_prompts: bool,
     pending_prompt_refresh: bool,
+    #[cfg(test)]
+    transport_factory: Option<TestTransportFactory>,
     retry_count: u32,
     max_retries: u32,
     last_retry_at: Option<i64>,
@@ -49,6 +55,8 @@ impl MCPServer {
             pending_resource_refresh: false,
             is_refreshing_prompts: false,
             pending_prompt_refresh: false,
+            #[cfg(test)]
+            transport_factory: None,
             retry_count: 0,
             max_retries: 5,
             last_retry_at: None,
@@ -77,39 +85,51 @@ impl MCPServer {
         &self.prompts
     }
 
+    fn build_transport(&self, t: &TransportConfig) -> Result<Box<dyn Transport>, McpError> {
+        #[cfg(test)]
+        if let Some(factory) = &self.transport_factory {
+            return factory(t);
+        }
+
+        match t.transport_type.as_str() {
+            "stdio" => Ok(Box::new(StdioTransport::new(t)?)),
+            "sse" => Ok(Box::new(SseTransport::new(t)?)),
+            "streamable_http" | "http" => Ok(Box::new(StreamableHttpTransport::new(t)?)),
+            other => Err(format!("unsupported MCP transport: {}", other).into()),
+        }
+    }
+
     async fn ensure_connected(&mut self) -> Result<(), McpError> {
         if self.client.is_some() {
             return Ok(());
         }
         let t = &self.config.transport;
 
-        let mut client = match t.transport_type.as_str() {
-            "stdio" => {
-                let transport = StdioTransport::new(t)?;
-                McpClient::new(Box::new(transport))
-            }
-            "sse" => {
-                let transport = SseTransport::new(t)?;
-                McpClient::new(Box::new(transport))
-            }
-            "streamable_http" | "http" => {
-                let transport = StreamableHttpTransport::new(t)?;
-                McpClient::new(Box::new(transport))
-            }
-            _ => {
-                self.status = MCPServerStatus::Error;
-                self.last_error = Some(format!("unsupported MCP transport: {}", t.transport_type));
-                return Err(format!("unsupported MCP transport: {}", t.transport_type).into());
-            }
-        };
-
+        // Any failure while constructing/starting/initialising the client must
+        // leave the server in Error (never stuck at Connecting) so callers can
+        // see why the connection failed and retry cleanly.
         self.status = MCPServerStatus::Connecting;
-        client.start().await?;
-        client.ensure_initialized().await?;
-        self.client = Some(Arc::new(Mutex::new(client)));
-        self.status = MCPServerStatus::Connected;
-        self.last_error = None;
-        Ok(())
+        let connection: Result<McpClient, McpError> = async {
+            let mut client = McpClient::new(self.build_transport(t)?);
+            client.start().await?;
+            client.ensure_initialized().await?;
+            Ok(client)
+        }
+        .await;
+
+        match connection {
+            Ok(client) => {
+                self.client = Some(Arc::new(Mutex::new(client)));
+                self.status = MCPServerStatus::Connected;
+                self.last_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.status = MCPServerStatus::Error;
+                self.last_error = Some(e.to_string());
+                Err(e)
+            }
+        }
     }
 
     pub async fn disconnect(&mut self) {
@@ -640,51 +660,110 @@ mod tests {
         fixture.shutdown().await;
     }
 
+    #[derive(Default)]
+    struct LostResponseState {
+        tools_calls: Vec<serde_json::Value>,
+        pending: Option<(u64, String)>,
+    }
+
+    struct LostResponseTransport {
+        state: Arc<Mutex<LostResponseState>>,
+        fail_tools_call: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for LostResponseTransport {
+        async fn start(&self) -> Result<(), McpError> {
+            Ok(())
+        }
+
+        async fn send(&self, message: serde_json::Value) -> Result<(), McpError> {
+            let method = message["method"].as_str().unwrap_or("").to_string();
+            if method == "tools/call" {
+                self.state
+                    .lock()
+                    .await
+                    .tools_calls
+                    .push(message["params"]["arguments"].clone());
+                if self.fail_tools_call {
+                    return Err("lost tool response".into());
+                }
+            }
+            if message.get("id").is_some() {
+                self.state.lock().await.pending = Some((
+                    message["id"].as_u64().unwrap_or(0),
+                    method,
+                ));
+            }
+            Ok(())
+        }
+
+        async fn receive(&self) -> Result<Option<serde_json::Value>, McpError> {
+            let pending = self.state.lock().await.pending.take();
+            let Some((id, method)) = pending else {
+                return Ok(None);
+            };
+            let result = match method.as_str() {
+                "initialize" => serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "serverInfo": {"name": "scripted", "version": "1"}
+                }),
+                "tools/call" => serde_json::json!({"content": []}),
+                _ => serde_json::json!({}),
+            };
+            Ok(Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            })))
+        }
+
+        async fn close(&self) -> Result<(), McpError> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn lost_tool_response_reconnects_without_replaying_the_call() {
-        use crate::core::mcp::test_support::{McpFixture, ToolReply};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use serde_json::json;
 
-        let fixture = McpFixture::start(ToolReply::ResponseLost).await;
-        let mut server = MCPServer::new(fixture.config.clone());
+        let config: MCPServerConfig = serde_json::from_value(json!({
+            "name": "scripted-regression",
+            "transport": {"type": "http", "url": "http://127.0.0.1:1/mcp"}
+        }))
+        .expect("scripted MCP config");
+        let mut server = MCPServer::new(config);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(LostResponseState::default()));
+        let factory_connections = connections.clone();
+        let factory_observed = observed.clone();
+        server.transport_factory = Some(Arc::new(move |_| {
+            let index = factory_connections.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(LostResponseTransport {
+                state: factory_observed.clone(),
+                fail_tools_call: index == 0,
+            }))
+        }));
+
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             server.call_tool("inspect", json!({"libraryName": "react"})),
         )
         .await
-        .expect("response loss fixture timed out")
-        .expect_err("unknown result must fail");
-        assert!(error.to_string().contains("HTTP POST failed"), "{error}");
-        assert_eq!(
-            server.status,
-            MCPServerStatus::Connected,
-            "reconnect must succeed"
-        );
+        .expect("scripted response loss timed out")
+        .expect_err("lost response must fail");
+        assert!(error.to_string().contains("lost tool response"), "{error}");
+        assert_eq!(server.status, MCPServerStatus::Connected);
         assert_eq!(server.retry_count, 0);
-        let requests = fixture.requests().await;
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
         assert_eq!(
-            requests
-                .iter()
-                .filter(|v| v["method"] == "initialize")
-                .count(),
-            2
+            observed.lock().await.tools_calls,
+            vec![json!({"libraryName": "react"})],
+            "a lost response must never replay the tool call"
         );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|v| v["method"] == "tools/call")
-                .count(),
-            1
-        );
-        assert_eq!(
-            fixture.side_effects().await,
-            vec![json!({"libraryName": "react"})]
-        );
-        assert!(requests
-            .last()
-            .is_some_and(|v| v["method"] == "notifications/initialized"));
         server.disconnect().await;
-        fixture.shutdown().await;
     }
 
     struct FailedCallTransport;
@@ -754,5 +833,43 @@ mod tests {
                 assert!(error.contains("unsupported MCP transport"), "{error}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn failed_connection_rolls_back_to_error_instead_of_staying_connecting() {
+        let mut server = MCPServer::new(MCPServerConfig {
+            name: "failed-connection-test".into(),
+            transport: TransportConfig {
+                transport_type: "http".into(),
+                command: None,
+                args: None,
+                env: None,
+                // Port 1 is reserved and has no listener; initialization must fail.
+                url: Some("http://127.0.0.1:1/mcp".into()),
+                headers: None,
+            },
+            command: None,
+            args: None,
+            env: None,
+            disabled: None,
+        });
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.call_tool("inspect", serde_json::json!({})),
+        )
+        .await
+        .expect("failed connection test timed out");
+
+        assert!(result.is_err(), "unreachable MCP server must fail");
+        assert_eq!(
+            server.status,
+            MCPServerStatus::Error,
+            "failed connection must roll back to Error, not stay Connecting"
+        );
+        assert!(
+            server.last_error.is_some(),
+            "failed connection must record last_error"
+        );
     }
 }

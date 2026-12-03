@@ -139,7 +139,7 @@ pub(super) async fn apply_team_run_in(
     if selected_members.is_empty() {
         ctx.state.chat_history.push(
             ChatEntry::assistant(format!(
-                "ℹ️ run `{}` has no matching changed members to apply.",
+                "ℹrun `{}` has no matching changed members to apply.",
                 run_id
             ))
             .with_streaming(false),
@@ -203,7 +203,7 @@ pub(super) async fn apply_team_run_in(
                 if !patch_path.exists() {
                     missing_patch += 1;
                     lines.push(format!(
-                        "- ❌ `{}` patch file not found: {}",
+                        "- `{}` patch file not found: {}",
                         member.name,
                         patch_path.display()
                     ));
@@ -233,12 +233,12 @@ pub(super) async fn apply_team_run_in(
                     ok_count += 1;
                     if args.dry_run {
                         lines.push(format!(
-                            "- ✅ `{}` check passed (would apply): {}",
+                            "- `{}` check passed (would apply): {}",
                             member.name, member.patch_path
                         ));
                     } else {
                         lines.push(format!(
-                            "- ✅ `{}` applied ({})",
+                            "- `{}` applied ({})",
                             member.name, member.patch_path
                         ));
                     }
@@ -247,17 +247,17 @@ pub(super) async fn apply_team_run_in(
                     let summary = summarize_output(&output);
                     if args.dry_run {
                         lines.push(format!(
-                            "- ⚠️ `{}` check failed (would conflict): {}",
+                            "- `{}` check failed (would conflict): {}",
                             member.name, summary
                         ));
                     } else if conflicted {
                         lines.push(format!(
-                            "- ⚠️ `{}` left conflict markers (ours keeps current changes): {}",
+                            "- `{}` left conflict markers (ours keeps current changes): {}",
                             member.name, summary
                         ));
                     } else {
                         lines.push(format!(
-                            "- ⚠️ `{}` skipped (ours keeps current changes): {}",
+                            "- `{}` skipped (ours keeps current changes): {}",
                             member.name, summary
                         ));
                     }
@@ -290,7 +290,7 @@ pub(super) async fn apply_team_run_in(
                 let report = cleanup_team_run_artifacts(&storage, &run_id, &run).await;
                 if report.issues.is_empty() {
                     lines.push(format!(
-                        "- auto_clean: ✅ done (worktrees={}/{} temp_dir_removed={} run_dir_removed={})",
+                        "- auto_clean: done (worktrees={}/{} temp_dir_removed={} run_dir_removed={})",
                         report.removed_worktrees,
                         report.worktree_members,
                         report.removed_temp_dir,
@@ -298,7 +298,7 @@ pub(super) async fn apply_team_run_in(
                     ));
                 } else {
                     lines.push(format!(
-                        "- auto_clean: ⚠️ partial (worktrees={}/{} temp_dir_removed={} run_dir_removed={})",
+                        "- auto_clean: partial (worktrees={}/{} temp_dir_removed={} run_dir_removed={})",
                         report.removed_worktrees,
                         report.worktree_members,
                         report.removed_temp_dir,
@@ -774,7 +774,7 @@ mod tests {
         let out = last(&state);
         assert!(out.contains("## Apply Check Results"), "{out}");
         assert!(
-            out.contains("✅ `alice` check passed (would apply)"),
+            out.contains("`alice` check passed (would apply)"),
             "{out}"
         );
         assert!(
@@ -819,7 +819,7 @@ mod tests {
 
         let out = last(&state);
         assert!(out.contains("## Apply Results"), "{out}");
-        assert!(out.contains("✅ `alice` applied"), "{out}");
+        assert!(out.contains("`alice` applied"), "{out}");
         assert!(
             out.contains("- summary: applied=1 conflicted=0 missing_patch=0"),
             "{out}"
@@ -903,7 +903,7 @@ mod tests {
         let out = last(&state);
         // `--3way` 留下冲突标记时退出码仍是 0，只能靠输出识别 —— 认不出来
         // 就会把带冲突标记的半成品文件报成"已应用"。
-        assert!(out.contains("⚠️ `alice` left conflict markers"), "{out}");
+        assert!(out.contains("`alice` left conflict markers"), "{out}");
         assert!(out.contains("- conflict_files: file.txt"), "{out}");
         assert!(
             out.contains("- summary: applied=0 conflicted=1 missing_patch=0"),

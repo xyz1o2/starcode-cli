@@ -92,7 +92,7 @@ fn render_collapsed_summary(
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default()),
             Span::styled(
-                format!("⚠ {} error(s) occurred", errors),
+                format!("{} error(s) occurred", errors),
                 Style::default().fg(Color::Red),
             ),
         ]));
@@ -235,7 +235,7 @@ fn render_assistant_sub_entry(
         crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("✦ ", Style::default().fg(Color::Blue)),
+            Span::styled("", Style::default().fg(Color::Blue)),
             Span::styled(content_preview, Style::default().fg(Color::White)),
         ]));
     }
@@ -256,7 +256,7 @@ fn render_user_sub_entry(
         crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(Color::Blue)),
+            Span::styled("", Style::default().fg(Color::Blue)),
             Span::styled(content_preview, Style::default().fg(Color::White)),
         ]));
     }
@@ -345,11 +345,11 @@ fn build_status_indicators(tool_calls: usize, errors: usize, successes: usize) -
     }
 
     if successes > 0 {
-        indicators.push(format!("{} ✓", successes));
+        indicators.push(format!("{} ", successes));
     }
 
     if errors > 0 {
-        indicators.push(format!("{} ✗", errors));
+        indicators.push(format!("{} ", errors));
     }
 
     indicators.join(" · ")

@@ -312,7 +312,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     if state.show_clear_confirmation {
         let confirm_text = ratatui::text::Line::from(vec![
             ratatui::text::Span::styled(
-                " ⚠ ",
+                " ",
                 ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
             ),
             ratatui::text::Span::styled(
@@ -335,7 +335,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             .unwrap_or(0);
         let paste_confirm_text = ratatui::text::Line::from(vec![
             ratatui::text::Span::styled(
-                " ⚠ ",
+                " ",
                 ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
             ),
             ratatui::text::Span::styled(
@@ -511,9 +511,9 @@ fn render_toasts(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
     for toast in state.toast_queue.iter().take(5) {
         let (icon, color) = match toast.kind {
             ToastKind::Info => ("ℹ", ratatui::style::Color::Cyan),
-            ToastKind::Success => ("✓", ratatui::style::Color::Green),
-            ToastKind::Warning => ("⚠", ratatui::style::Color::Yellow),
-            ToastKind::Error => ("✗", ratatui::style::Color::Red),
+            ToastKind::Success => ("", ratatui::style::Color::Green),
+            ToastKind::Warning => ("", ratatui::style::Color::Yellow),
+            ToastKind::Error => ("", ratatui::style::Color::Red),
         };
         let text = format!(" {} {} ", icon, toast.message);
         let width = text.len().min(max_width as usize) as u16;

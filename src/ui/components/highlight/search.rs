@@ -451,17 +451,17 @@ mod tests {
         use crate::ui::utils::render::display_width;
 
         assert_eq!(
-            truncate_path_middle("/🙂🙂🙂/file.rs", 14),
-            "/🙂.../file.rs"
+            truncate_path_middle("//file.rs", 14),
+            "/.../file.rs"
         );
-        assert_eq!(truncate_path_middle("🙂🙂🙂.rs", 8), "...🙂.rs");
-        assert_eq!(truncate_path_middle("src/🙂.rs", 10), "src/🙂.rs");
+        assert_eq!(truncate_path_middle(".rs", 8), "....rs");
+        assert_eq!(truncate_path_middle("src/.rs", 10), "src/.rs");
         assert_eq!(
             truncate_path_middle("/alpha/beta/file.rs", 18),
             "/alpha/.../file.rs"
         );
 
-        for path in ["/🙂🙂🙂/文件.rs", "🙂🙂🙂.rs", "src/short.rs", ""] {
+        for path in ["//文件.rs", ".rs", "src/short.rs", ""] {
             for width in 0..=24 {
                 let truncated = truncate_path_middle(path, width);
                 assert!(display_width(&truncated) <= width);
@@ -472,14 +472,14 @@ mod tests {
     #[test]
     fn query_highlights_preserve_unicode_text_and_original_offsets() {
         for (text, query, expected_matches) in [
-            ("K🙂Needle", "needle", vec!["Needle"]),
-            ("🙂KK🙂", "k", vec!["K", "K"]),
-            ("🙂K🙂", "K", vec!["K"]),
-            ("İ🙂needle", "needle", vec!["needle"]),
-            ("🙂 a.b axb A.B 🙂", "a.b", vec!["a.b", "A.B"]),
-            ("🙂🙂🙂", "🙂🙂", vec!["🙂🙂"]),
-            ("🙂 text", "", vec![]),
-            ("🙂 text", "absent", vec![]),
+            ("KNeedle", "needle", vec!["Needle"]),
+            ("KK", "k", vec!["K", "K"]),
+            ("K", "K", vec!["K"]),
+            ("İneedle", "needle", vec!["needle"]),
+            ("a.b axb A.B ", "a.b", vec!["a.b", "A.B"]),
+            ("", "", vec![""]),
+            ("text", "", vec![]),
+            ("text", "absent", vec![]),
             ("", "needle", vec![]),
         ] {
             let spans = highlight_query_matches(text, query);

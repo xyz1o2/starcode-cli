@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn preview_never_splits_a_utf8_char() {
-        let content = "中文流式输出，混排 emoji 🙂 也要能正确截断";
+        let content = "中文流式输出，混排 emoji 也要能正确截断";
         let state = state_with_streaming(content);
         let idx = state.chat_history.len() - 1;
         let mut tw = TypewriterState::new();

@@ -60,7 +60,7 @@ impl SearchTool {
         // 默认只做一件事：`@` 开头明显是在找文件，否则只搜内容。
         //
         // 以前默认 `"both"` —— 一次纯内容搜索也会顺带跑一遍文件名搜索，再把最多
-        // 20 行文件路径贴进上下文（"📂 Matched Files" 那一节）。对"这个词在哪
+        // 20 行文件路径贴进上下文（"Matched Files" 那一节）。对"这个词在哪
         // 用过"这类问题，那一节基本没有信息量，纯粹烧 token。要文件名列表就显式
         // 传 `search_type` 或 `output_mode: "files_with_matches"`。
         let search_type = search_type.unwrap_or_else(|| {

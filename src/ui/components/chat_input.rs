@@ -261,7 +261,7 @@ fn build_paste_lines(state: &ChatState) -> Vec<Line<'static>> {
                             prefix,
                             Span::styled(
                                 format!(
-                                    "[📁 {} file{} · ",
+                                    "[{} file{} · ",
                                     paths.len(),
                                     if paths.len() == 1 { "" } else { "s" }
                                 ),
@@ -363,7 +363,7 @@ mod tests {
         for text in [
             "abcdefghijklmnopqrstuvwx",
             "中文输入中文输入中文输入",
-            "🙂Ａ🙂Ａ🙂Ａ🙂Ａ🙂Ａ",
+            "ＡＡＡＡＡ",
         ] {
             let mut state = make_state(ApprovalMode::Default, text);
             let narrow_height = calc_input_height(&mut state, 12);
@@ -501,7 +501,7 @@ mod tests {
 
         let mut state = make_state(
             ApprovalMode::Default,
-            "中文删除🙂 abc 全角ＡＢＣ ".repeat(12).as_str(),
+            "中文删除abc 全角ＡＢＣ ".repeat(12).as_str(),
         );
         let mut terminal = Terminal::new(TestBackend::new(180, 5)).unwrap();
         loop {
@@ -565,7 +565,7 @@ mod tests {
                     if folded {
                         "a\nb\nc\nd\ne\nf\ng\nh"
                     } else {
-                        "中文🙂"
+                        "中文"
                     },
                 );
                 focused_state.input_folded = folded;

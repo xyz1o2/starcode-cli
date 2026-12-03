@@ -169,7 +169,7 @@ async fn start_goal_loop(
     let next_time = crate::commands::loop_cmd::format_ts(task.next_run_at);
     let sid = crate::commands::parity::short_id(&goal_id);
     Ok(format!(
-        "✅ 已创建 goal-loop\n\n\
+        "已创建 goal-loop\n\n\
          - 名称: `{}`\n\
          - 目标: **{}** (`{}`)\n\
          - 节奏: 每 {} 分钟 · 最多 {} 轮\n\
@@ -244,10 +244,10 @@ async fn stop_goal_loop(cwd: &std::path::Path, name: &str) -> LoopOutput {
         .map_err(|e| format!("Failed to remove goal loop: {}", e))?;
 
     if removed {
-        Ok(format!("✅ 已删除 goal-loop `{}`", name))
+        Ok(format!("已删除 goal-loop `{}`", name))
     } else {
         Ok(format!(
-            "⚠️ 未找到 goal-loop `{}`（`/goal-loop list` 查看）",
+            "未找到 goal-loop `{}`（`/goal-loop list` 查看）",
             name
         ))
     }

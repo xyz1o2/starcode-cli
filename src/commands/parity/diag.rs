@@ -164,8 +164,8 @@ pub async fn debug_tool_call(mut ctx: CommandContext<'_>, args: Vec<String>) -> 
             for (i, e) in calls.iter().rev().enumerate().take(30) {
                 let tc = e.tool_call.as_ref().unwrap();
                 let status = match &e.tool_result {
-                    Some(r) if r.success => "✅",
-                    Some(_) => "❌",
+                    Some(r) if r.success => "",
+                    Some(_) => "",
                     None => "…",
                 };
                 out.push_str(&format!(
@@ -212,9 +212,9 @@ pub(crate) fn render_tool_call(entry: &ChatEntry, back: usize) -> String {
             out.push_str(&format!(
                 "\n## Result — {}\n",
                 if r.success {
-                    "success ✅"
+                    "success "
                 } else {
-                    "failure ❌"
+                    "failure "
                 }
             ));
             if let Some(err) = &r.error {
@@ -690,7 +690,7 @@ pub(crate) fn render_checks(checks: &[Check]) -> String {
     let mut out = String::from("## /torch — environment self-check\n\n");
     out.push_str(&format!(
         "{} **{} passed, {} failed** out of {} checks.\n\n",
-        if failed == 0 { "✅" } else { "⚠️" },
+        if failed == 0 { "" } else { "" },
         passed,
         failed,
         checks.len()
@@ -699,7 +699,7 @@ pub(crate) fn render_checks(checks: &[Check]) -> String {
     for c in checks {
         out.push_str(&format!(
             "| {} | {} | {} |\n",
-            if c.ok { "✅" } else { "❌" },
+            if c.ok { "" } else { "" },
             c.name,
             c.detail.replace('\n', " ").replace('|', "\\|")
         ));
@@ -856,7 +856,7 @@ pub(crate) fn perf_report_runtime(ctx: &CommandContext<'_>) -> String {
             "- since last token: {:.1}s{}\n",
             t.elapsed().as_secs_f64(),
             if t.elapsed().as_secs() > 30 {
-                " ⚠️ stalled"
+                " stalled"
             } else {
                 ""
             }
@@ -1462,7 +1462,7 @@ pub(crate) fn render_steps(steps: &[Step]) -> String {
     for s in steps {
         out.push_str(&format!(
             "| {} | {} | {} | `{}` |\n",
-            if s.done { "✅" } else { "⬜" },
+            if s.done { "" } else { "⬜" },
             s.title,
             s.detail.replace('|', "\\|"),
             s.action

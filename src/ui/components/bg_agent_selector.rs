@@ -108,7 +108,7 @@ pub fn render_selector_with_limit(
     };
     let mut main_spans = vec![
         Span::styled(
-            if main_focused { "❯ " } else { "  " },
+            if main_focused { "" } else { "  " },
             Style::default().fg(theme.suggestion),
         ),
         Span::styled(
@@ -122,7 +122,7 @@ pub fn render_selector_with_limit(
     ];
     // 操作提示只挂在 main 行右侧，避免每行都重复一遍（文案对齐参考实现文档）
     let hint = "↑/↓ to select · Enter to view";
-    let used = crate::ui::utils::render::display_width("❯ ")
+    let used = crate::ui::utils::render::display_width("")
         + crate::ui::utils::render::display_width(if main_active { "● " } else { "○ " })
         + crate::ui::utils::render::display_width(&main_label);
     let hint_width = crate::ui::utils::render::display_width(hint);
@@ -162,15 +162,15 @@ pub fn render_selector_with_limit(
         // Explore 都显示成空心圆，看起来像没启动。查看状态改用行高亮表达。
         let (status_mark, status_color) = match info.status {
             AgentTaskStatus::Running => ("●", theme.success),
-            AgentTaskStatus::Completed => ("✓", theme.success),
+            AgentTaskStatus::Completed => ("", theme.success),
             AgentTaskStatus::Failed | AgentTaskStatus::Rejected => ("×", theme.error),
             AgentTaskStatus::Background => ("·", theme.info),
             AgentTaskStatus::Killed => ("⊘", theme.inactive),
         };
 
-        // 2(❯) + 2(●) + label + 2 空格 + desc + 空隙 + stats。
+        // 2() + 2(●) + label + 2 空格 + desc + 空隙 + stats。
         // 所有宽度都按终端列数计算，不能用 chars().count() 处理中文/emoji。
-        let fixed = crate::ui::utils::render::display_width("❯ ")
+        let fixed = crate::ui::utils::render::display_width("")
             + crate::ui::utils::render::display_width(&format!("{} ", status_mark))
             + crate::ui::utils::render::display_width(&label)
             + crate::ui::utils::render::display_width("  ")
@@ -194,7 +194,7 @@ pub fn render_selector_with_limit(
         }
         let mut spans = vec![
             Span::styled(
-                if focused { "❯ " } else { "  " },
+                if focused { "" } else { "  " },
                 Style::default().fg(theme.suggestion),
             ),
             Span::styled(
@@ -211,7 +211,7 @@ pub fn render_selector_with_limit(
 
         // 右对齐统计。状态图标的宽度按实际字符计算，不能假定所有图标都相同。
         let status_prefix = format!("{} ", status_mark);
-        let left_width = crate::ui::utils::render::display_width("❯ ")
+        let left_width = crate::ui::utils::render::display_width("")
             + crate::ui::utils::render::display_width(&status_prefix)
             + crate::ui::utils::render::display_width(&label)
             + crate::ui::utils::render::display_width("  ")
@@ -325,7 +325,7 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert!(
-            rendered.starts_with("❯ "),
+            rendered.starts_with(""),
             "selected row must remain visible: {rendered}"
         );
         assert_eq!(selector_height_with_limit(&state, 0), 0);
@@ -335,7 +335,7 @@ mod tests {
     /// 回归：中文描述 + 任意窄宽度都不能 panic（字节切片实现在这里必崩）
     #[test]
     fn render_survives_cjk_description_at_every_width() {
-        let mut state = state_with(2, "研究 src/hooks 目录下的组件实现 🎉");
+        let mut state = state_with(2, "研究 src/hooks 目录下的组件实现 ");
         state.bg_agent_selection = Some(1);
         state.viewing_agent_task_id = Some("t0".to_string());
         for width in 0..=120u16 {

@@ -507,7 +507,7 @@ pub async fn handle_request(
             // 结果经 NoteGenerated 回 UI（session.rs 的 deferred 路径同样直等）。
             let content = match agent.generate_note(kind, question).await {
                 Ok(text) => text,
-                Err(e) => format!("⚠️ {}", e),
+                Err(e) => format!("{}", e),
             };
             let _ = tx
                 .send(StreamMessage::NoteGenerated {

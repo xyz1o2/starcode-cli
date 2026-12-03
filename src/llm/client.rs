@@ -349,7 +349,7 @@ fn missing_api_key_error(provider_env_id: Option<&'static str>) -> String {
             let env_hint = crate::core::config::providers::api_key_env_hint(pid)
                 .unwrap_or_else(|| "ENV".to_string());
             return format!(
-                "✦ API key not set in config. Found key in environment variable(s) {}, but it's not being used. Please run `/provider select {}` to apply it.",
+                "API key not set in config. Found key in environment variable(s) {}, but it's not being used. Please run `/provider select {}` to apply it.",
                 env_hint, pid
             );
         }
@@ -359,12 +359,12 @@ fn missing_api_key_error(provider_env_id: Option<&'static str>) -> String {
     if let Ok(key) = std::env::var(ENV_STAR_API_KEY) {
         if !key.trim().is_empty() && !crate::core::config::providers::is_placeholder_api_key(&key) {
             return format!(
-                "✦ API key not set in config, but `STAR_API_KEY` is present. If this key is for the current provider, set it via Ctrl+P → Providers, or unset `STAR_API_KEY` to use provider-specific settings."
+                "API key not set in config, but `STAR_API_KEY` is present. If this key is for the current provider, set it via Ctrl+P → Providers, or unset `STAR_API_KEY` to use provider-specific settings."
             );
         }
     }
 
-    "✦ No API key configured. Open the command palette with Ctrl+P, then choose Providers before proceeding.".to_string()
+    "No API key configured. Open the command palette with Ctrl+P, then choose Providers before proceeding.".to_string()
 }
 
 fn authentication_error_message(
@@ -391,13 +391,13 @@ fn authentication_error_message(
         || matches!(provider_env_id, Some(PROVIDER_ENV_ID_DEEPSEEK))
     {
         return format!(
-            "✦ DeepSeek 认证失败 (401)：当前生效的 API Key 无效、已过期，或命中了错误的 Key 来源。请先检查 `DEEPSEEK_API_KEY`、Provider 已保存的 Key，以及 `STAR_API_KEY` 是否混用；也可以运行 `/provider doctor` 查看当前运行时命中的来源。\n{}\nOriginal Error: {}",
+            "DeepSeek 认证失败 (401)：当前生效的 API Key 无效、已过期，或命中了错误的 Key 来源。请先检查 `DEEPSEEK_API_KEY`、Provider 已保存的 Key，以及 `STAR_API_KEY` 是否混用；也可以运行 `/provider doctor` 查看当前运行时命中的来源。\n{}\nOriginal Error: {}",
             debug_context, original_error
         );
     }
 
     format!(
-        "✦ API Key Error (401): The configured API key is invalid or expired. Open the command palette with Ctrl+P, then choose Providers.\n{}\nOriginal Error: {}",
+        "API Key Error (401): The configured API key is invalid or expired. Open the command palette with Ctrl+P, then choose Providers.\n{}\nOriginal Error: {}",
         debug_context, original_error
     )
 }
@@ -790,7 +790,7 @@ impl StarClient {
         };
 
         Some(format!(
-            "✦ 模型 `{}` 在 OpenCode Zen 上走的是 {} 端点，本版本尚未接入该协议。\n{}",
+            "模型 `{}` 在 OpenCode Zen 上走的是 {} 端点，本版本尚未接入该协议。\n{}",
             self.model.trim(),
             endpoint,
             hint
@@ -1388,7 +1388,7 @@ impl StarClient {
         let provider = self.detect_provider();
 
         logging::append_agent_log_line(&format!(
-            "➡️  GET {} [Provider: {}, KeyPrefix: {}...]",
+            " GET {} [Provider: {}, KeyPrefix: {}...]",
             url,
             provider,
             self.api_key.chars().take(8).collect::<String>()

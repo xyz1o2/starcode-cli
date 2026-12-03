@@ -25,9 +25,9 @@ pub struct SkillArgument {
 ///
 /// | frontmatter | 用户可调 | 模型可自动调 |
 /// |---|---|---|
-/// | （默认） | ✓ | ✓ |
-/// | `disable-model-invocation: true` | ✓ | ✗ |
-/// | `user-invocable: false` | ✗ | ✓ |
+/// | （默认） | | |
+/// | `disable-model-invocation: true` | | |
+/// | `user-invocable: false` | | |
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillMetadata {
     pub name: String,

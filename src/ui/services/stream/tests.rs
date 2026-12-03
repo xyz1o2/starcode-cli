@@ -2838,7 +2838,7 @@ async fn approved_bash_failure_preserves_output_and_failure_marker() {
     );
     assert!(!text.contains("Allowed once"), "{text}");
     assert!(
-        !text.contains('✓'),
+        !text.contains(''),
         "approval must not look like execution success: {text}"
     );
     assert!(text.contains("src/main.rs"), "{text}");
@@ -3704,7 +3704,7 @@ async fn a_model_failure_never_opens_a_modal_but_stays_visible() {
 
 /// 失败的工具结果到达时应置为 SoftError，正常 Done 收尾后保持软失败。
 ///
-///之前失败结果一律红 ✗：模型自己重试就能修好的工具报错（比如一次 Grep 空手而归、
+///之前失败结果一律红 ：模型自己重试就能修好的工具报错（比如一次 Grep 空手而归、
 /// Bash 退出码非零）会在流水里挂满红灯，视觉上和"回合失败了"分不开。
 #[tokio::test]
 async fn failed_tool_results_arrive_soft_and_stay_soft_on_normal_done() {
@@ -3749,7 +3749,7 @@ async fn failed_tool_results_arrive_soft_and_stay_soft_on_normal_done() {
     assert_eq!(
         entry.status,
         Some(EntryStatus::SoftError),
-        "失败结果到达时应为软失败，而不是红 ✗"
+        "失败结果到达时应为软失败，而不是红 "
     );
 
     // 回合正常收尾：软失败保持灰化，不提级。
@@ -3764,11 +3764,11 @@ async fn failed_tool_results_arrive_soft_and_stay_soft_on_normal_done() {
     assert_eq!(
         entry.status,
         Some(EntryStatus::SoftError),
-        "正常 Done 不该把软失败提级成红 ✗"
+        "正常 Done 不该把软失败提级成红 "
     );
 }
 
-/// 回合走到 Error（终结性失败）时，本回合的软失败全部提级回红 ✗ ——
+/// 回合走到 Error（终结性失败）时，本回合的软失败全部提级回红 ——
 /// 用户需要一眼看到是哪些工具坏了。
 #[tokio::test]
 async fn turn_error_promotes_soft_tool_failures_back_to_red() {
@@ -3831,11 +3831,11 @@ async fn turn_error_promotes_soft_tool_failures_back_to_red() {
     assert_eq!(
         entry.status,
         Some(EntryStatus::Error),
-        "回合终结性失败必须把本回合的软失败提级回红 ✗"
+        "回合终结性失败必须把本回合的软失败提级回红 "
     );
 }
 
-/// auto_compact Trace 除 toast 外，必须往对话区插一条 `✓ Context compacted: …`
+/// auto_compact Trace 除 toast 外，必须往对话区插一条 `Context compacted: …`
 /// 的可见提示行 —— toast 一闪而过，而"上下文被压缩过"是用户必须知道的事。
 #[tokio::test]
 async fn auto_compact_trace_inserts_a_visible_chat_line() {
@@ -3929,11 +3929,11 @@ async fn auto_compact_feedback_is_localized_and_keeps_usage() {
     for (payload, expected) in [
         (
             serde_json::json!({"on": true, "strategy": "predictive"}),
-            "✓ 上下文已压缩（predictive）",
+            "上下文已压缩（predictive）",
         ),
         (
             serde_json::json!({"on": true, "tokens_before": 120000, "tokens_after": 50000, "strategy": "auto_compact"}),
-            "✓ 上下文已压缩：120000 → 50000 tokens（auto_compact）",
+            "上下文已压缩：120000 → 50000 tokens（auto_compact）",
         ),
     ] {
         let before = state.chat_history.len();

@@ -43,6 +43,8 @@ pub struct BashTaskHandle {
     pub id: String,
     pub command: String,
     pub description: Option<String>,
+    /// 发起后台任务的工具调用身份；必须在注册任务与启动 watcher 前绑定。
+    pub originating_tool_call_id: Option<String>,
     /// 完整输出（stdout+stderr 追加）的落盘文件。
     pub output_path: PathBuf,
     pub cwd: PathBuf,
@@ -171,6 +173,33 @@ pub fn attach_running(
     initial_stderr: String,
     started_at: Instant,
 ) -> Arc<BashTaskHandle> {
+    attach_running_with_origin(
+        config,
+        command,
+        description,
+        cwd,
+        child_slot,
+        rx,
+        initial_stdout,
+        initial_stderr,
+        started_at,
+        None,
+    )
+}
+
+/// 前台转后台时一并绑定发起工具调用身份，避免短命进程先完成、后补绑的竞态。
+pub fn attach_running_with_origin(
+    config: &Arc<crate::core::config::Config>,
+    command: String,
+    description: Option<String>,
+    cwd: PathBuf,
+    child_slot: ChildSlot,
+    rx: SharedRx,
+    initial_stdout: String,
+    initial_stderr: String,
+    started_at: Instant,
+    originating_tool_call_id: Option<String>,
+) -> Arc<BashTaskHandle> {
     let task_id = next_task_id();
     let output_path = config
         .target_dir()
@@ -182,6 +211,7 @@ pub fn attach_running(
         id: task_id.clone(),
         command: command.clone(),
         description,
+        originating_tool_call_id,
         output_path,
         cwd,
         child: child_slot,
@@ -221,7 +251,34 @@ pub fn attach_new(
     initial_stderr: String,
     started_at: Instant,
 ) -> Arc<BashTaskHandle> {
-    attach_running(
+    attach_new_with_origin(
+        config,
+        command,
+        description,
+        cwd,
+        child,
+        rx,
+        initial_stdout,
+        initial_stderr,
+        started_at,
+        None,
+    )
+}
+
+/// 新建后台任务时直接绑定发起工具调用身份，与前台转后台共用原子交接入口。
+pub fn attach_new_with_origin(
+    config: &Arc<crate::core::config::Config>,
+    command: String,
+    description: Option<String>,
+    cwd: PathBuf,
+    child: tokio::process::Child,
+    rx: SharedRx,
+    initial_stdout: String,
+    initial_stderr: String,
+    started_at: Instant,
+    originating_tool_call_id: Option<String>,
+) -> Arc<BashTaskHandle> {
+    attach_running_with_origin(
         config,
         command,
         description,
@@ -231,6 +288,7 @@ pub fn attach_new(
         initial_stdout,
         initial_stderr,
         started_at,
+        originating_tool_call_id,
     )
 }
 
@@ -297,6 +355,10 @@ fn spawn_watcher(
             code
         };
 
+        // 先发布退出码，再发布 watcher 终态；观察到完成状态的读者必须拿到最终退出码。
+        if let Some(code) = exit_code {
+            handle.exit_code.store(code, Ordering::SeqCst);
+        }
         let killed = handle.stop_requested.load(Ordering::SeqCst)
             || handle.state.load(Ordering::SeqCst) == STATE_STOPPED;
         if killed {
@@ -311,9 +373,6 @@ fn spawn_watcher(
                 .state
                 .compare_exchange(STATE_RUNNING, finished, Ordering::SeqCst, Ordering::SeqCst)
                 .ok();
-        }
-        if let Some(code) = exit_code {
-            handle.exit_code.store(code, Ordering::SeqCst);
         }
 
         crate::utils::logging::append_debug_log_line(&format!(
@@ -347,7 +406,7 @@ fn completion_notification(
     let tail = handle.output_tail();
     TaskNotification {
         task_id: handle.id.clone(),
-        tool_use_id: None,
+        tool_use_id: handle.originating_tool_call_id.clone(),
         status,
         summary: handle
             .command
@@ -708,16 +767,42 @@ mod tests {
 
     #[test]
     fn bash_completion_notification_keeps_spawn_time_exit_code_and_output_tail() {
-        for (status, state, code, tail) in [
-            (NotificationStatus::Completed, STATE_COMPLETED, 0, "success"),
-            (NotificationStatus::Failed, STATE_FAILED, 7, "error details"),
-            (NotificationStatus::Killed, STATE_STOPPED, -1, ""),
+        for (status, state, code, tail, origin) in [
+            (
+                NotificationStatus::Completed,
+                STATE_COMPLETED,
+                0,
+                "success",
+                Some("tool-call-completed"),
+            ),
+            (
+                NotificationStatus::Failed,
+                STATE_FAILED,
+                7,
+                "error details",
+                Some("tool-call-failed"),
+            ),
+            (
+                NotificationStatus::Killed,
+                STATE_STOPPED,
+                -1,
+                "",
+                Some("tool-call-killed"),
+            ),
+            (
+                NotificationStatus::Completed,
+                STATE_COMPLETED,
+                0,
+                "legacy",
+                None,
+            ),
         ] {
             // 纯内存句柄：不启动进程，也不创建或读取输出文件。
             let handle = BashTaskHandle {
                 id: "bash-fixture".into(),
                 command: "cargo test --lib -- --test-threads=1".into(),
                 description: None,
+                originating_tool_call_id: origin.map(str::to_owned),
                 output_path: PathBuf::new(),
                 cwd: PathBuf::new(),
                 child: Arc::new(AsyncMutex::new(None)),
@@ -729,6 +814,7 @@ mod tests {
             };
             let notification = completion_notification(&handle, status.clone());
             assert_eq!(notification.status, status);
+            assert_eq!(notification.tool_use_id.as_deref(), origin);
             assert_eq!(notification.summary, handle.command);
             assert!(!notification.summary.contains("[completed]"));
             assert!(notification.result.contains(&format!("Exit code: {code}")));
@@ -741,6 +827,137 @@ mod tests {
             let payload = notification.ui_payload();
             assert_eq!(payload.duration_ms, Some(notification.usage.duration_ms));
             assert_eq!(payload.new_sub_entries[0].content, notification.result);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attach_binds_origin_before_watcher_and_publishes_final_exit_code() {
+        use crate::agent::subagent::notification::NotificationQueue;
+        use crate::core::config::{Config, ConfigParameters, RuntimeServices};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::new(ConfigParameters {
+            target_dir: directory.path().to_owned(),
+            ..Default::default()
+        });
+        let queue = Arc::new(AsyncMutex::new(NotificationQueue::new()));
+        let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::policy_engine::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        config.install_runtime_services(
+            RuntimeServices::new(
+                None,
+                bus,
+                None,
+                Arc::new(crate::core::state::GlobalState::new()),
+            )
+            .with_notification_queue(queue.clone()),
+        );
+        let config = Arc::new(config);
+
+        // 两条新入口和两条兼容入口都用已退出的本地进程，覆盖立即完成的身份竞态。
+        for mode in 0..4 {
+            let command = "exit 7".to_string();
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &command])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            assert_eq!(child.wait().await.unwrap().code(), Some(7));
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let rx: SharedRx = Arc::new(AsyncMutex::new(rx));
+            let cwd = directory.path().to_owned();
+            let started_at = Instant::now();
+            let origin = (mode < 2).then(|| format!("tool-call-{mode}"));
+            let handle = match mode {
+                0 => attach_running_with_origin(
+                    &config,
+                    command,
+                    None,
+                    cwd,
+                    Arc::new(AsyncMutex::new(Some(child))),
+                    rx,
+                    "partial stdout".into(),
+                    "partial stderr".into(),
+                    started_at,
+                    origin.clone(),
+                ),
+                1 => attach_new_with_origin(
+                    &config,
+                    command,
+                    None,
+                    cwd,
+                    child,
+                    rx,
+                    "partial stdout".into(),
+                    "partial stderr".into(),
+                    started_at,
+                    origin.clone(),
+                ),
+                2 => attach_running(
+                    &config,
+                    command,
+                    None,
+                    cwd,
+                    Arc::new(AsyncMutex::new(Some(child))),
+                    rx,
+                    "partial stdout".into(),
+                    "partial stderr".into(),
+                    started_at,
+                ),
+                _ => attach_new(
+                    &config,
+                    command,
+                    None,
+                    cwd,
+                    child,
+                    rx,
+                    "partial stdout".into(),
+                    "partial stderr".into(),
+                    started_at,
+                ),
+            };
+            assert_eq!(handle.originating_tool_call_id, origin);
+            assert_eq!(
+                lookup_bash_task(&handle.id).unwrap().originating_tool_call_id,
+                origin
+            );
+            assert!(handle.is_running());
+            assert_eq!(handle.exit_code(), None);
+
+            // 输出通道交接完成后才允许 watcher 收尾，不使用墙钟推断任务完成。
+            tx.send((false, "last output".into())).await.unwrap();
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while handle.is_running() {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(handle.state(), STATE_FAILED);
+                assert_eq!(handle.exit_code(), Some(7));
+                loop {
+                    let notifications = queue.lock().await.drain_for_next_turn();
+                    if let Some(notification) = notifications.first() {
+                        assert_eq!(notifications.len(), 1);
+                        assert_eq!(notification.task_id, handle.id);
+                        assert_eq!(notification.tool_use_id, origin);
+                        assert_eq!(notification.status, NotificationStatus::Failed);
+                        assert!(notification.result.contains("Exit code: 7"));
+                        assert!(notification
+                            .result
+                            .contains("partial stdoutpartial stderrlast output"));
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("watcher must publish completion and enqueue its notification");
+            BASH_TASKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&handle.id);
         }
     }
 

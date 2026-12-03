@@ -16,7 +16,7 @@ pub(crate) async fn run_in(
     // Check if we have args. If not, show help/status
     if args.is_empty() {
         ctx.state.chat_history.push(crate::types::ChatEntry::assistant(
-            "🔗 **Connect Command**\n\nUsage:\n- `/connect <provider>` (e.g., openai, anthropic) - Configure API Key interactively\n- `/connect mcp <server-name>` - Show MCP config instructions"
+            "**Connect Command**\n\nUsage:\n- `/connect <provider>` (e.g., openai, anthropic) - Configure API Key interactively\n- `/connect mcp <server-name>` - Show MCP config instructions"
         ).with_streaming(false));
         return Ok(());
     }
@@ -37,7 +37,7 @@ pub(crate) async fn run_in(
             crate::core::config::storage::Storage::new(cwd.to_path_buf()).project_mcp_config_path();
 
         ctx.state.chat_history.push(crate::types::ChatEntry::assistant(
-            format!("📝 Project MCP config has been prepared at:\n{}\n\nThe file supports inline comments, so you can keep the generated examples.\n\nStarter configuration:\n```jsonc\n{{\n  \"mcpServers\": {{\n    \"{}\": {{\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@modelcontextprotocol/server-{}\"]\n    }}\n  }}\n}}\n```\n\nYou can also ask StarCode directly: `Configure {} MCP for this project and update .star/mcp.json`.", config_path.display(), server_name, server_name, server_name)
+            format!("Project MCP config has been prepared at:\n{}\n\nThe file supports inline comments, so you can keep the generated examples.\n\nStarter configuration:\n```jsonc\n{{\n  \"mcpServers\": {{\n    \"{}\": {{\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@modelcontextprotocol/server-{}\"]\n    }}\n  }}\n}}\n```\n\nYou can also ask StarCode directly: `Configure {} MCP for this project and update .star/mcp.json`.", config_path.display(), server_name, server_name, server_name)
         ).with_streaming(false));
         return Ok(());
     }

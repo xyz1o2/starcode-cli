@@ -323,9 +323,9 @@ pub fn inject_elapsed_into_tool_first_line(content: String, elapsed: Option<Stri
     };
     if let Some(pos) = content.find('\n') {
         let (first, rest) = content.split_at(pos);
-        // Star CLI 风格：✓ tool_name 或 × tool_name
-        let updated = if first.starts_with("✓ ") {
-            first.replacen("✓ ", &format!("✓({}) ", e), 1)
+        // Star CLI 风格：tool_name 或 × tool_name
+        let updated = if first.starts_with("") {
+            first.replacen("", &format!("({}) ", e), 1)
         } else if first.starts_with("× ") {
             first.replacen("× ", &format!("×({}) ", e), 1)
         } else {
@@ -334,8 +334,8 @@ pub fn inject_elapsed_into_tool_first_line(content: String, elapsed: Option<Stri
         let mut out = updated;
         out.push_str(rest);
         out
-    } else if content.starts_with("✓ ") {
-        content.replacen("✓ ", &format!("✓({}) ", e), 1)
+    } else if content.starts_with("") {
+        content.replacen("", &format!("({}) ", e), 1)
     } else if content.starts_with("× ") {
         content.replacen("× ", &format!("×({}) ", e), 1)
     } else {

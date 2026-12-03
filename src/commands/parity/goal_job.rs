@@ -495,11 +495,11 @@ pub async fn job(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
             .await
             {
                 Ok(()) => format!(
-                    "📥 Queued background job: **{}**\n\nThe background poller picks it up on its \
+                    "Queued background job: **{}**\n\nThe background poller picks it up on its \
                      next tick; watch it with `/job` or `/monitor`.",
                     body
                 ),
-                Err(e) => format!("⚠️ {}", e),
+                Err(e) => format!("{}", e),
             };
             push_msg(&mut ctx, out);
         }
@@ -518,7 +518,7 @@ pub async fn job(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
             push_msg(
                 &mut ctx,
                 format!(
-                    "🧹 Cleared {} completion marker(s) in `{}`.",
+                    "Cleared {} completion marker(s) in `{}`.",
                     removed,
                     dir.display()
                 ),
@@ -581,7 +581,7 @@ pub(crate) async fn render_jobs(cwd: &std::path::Path) -> String {
     done.sort();
     out.push_str(&format!("\n**Completed one-shots** ({})\n\n", done.len()));
     for d in done.iter().take(20) {
-        out.push_str(&format!("- ✅ {}\n", d));
+        out.push_str(&format!("- {}\n", d));
     }
     if done.is_empty() {
         out.push_str("_none_\n");
