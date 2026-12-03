@@ -155,7 +155,7 @@ sc -p "列出所有 Rust 文件" --output-format text
 
 #### 项目指令
 
-StarCode 会从项目根目录下依次查找 `STAR.md`、`STARCODE.md`、`CLAUDE.md`、`AGENTS.md`，取第一个存在的文件（截断到 8000 字符）。执行 `starcode init` 可生成 `STAR.md` 模板。
+StarCode 会合并项目根目录及上层目录中的指令，顺序为 `STAR.md`、`STARCODE.md`、`CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md`，以及（不存在 `CLAUDE.md` 时的）`AGENTS.md`。某目录中的 `AGENTS.override.md` 会替代该目录的其他候选文件。注入总长度默认封顶 8000 字符，可通过 `STAR_PROJECT_CONTEXT_MAX_CHARS` 调整。执行 `starcode init` 可生成 `AGENTS.md` 模板。
 
 ### 命令
 
@@ -200,7 +200,7 @@ starcode --permission-mode plan        # 只读，先规划再动手
 starcode --permission-mode yolo        # 跳过所有权限（危险！）
 ```
 
-`acceptEdits` 与 `bypassPermissions` 分别是 `default` 和 `yolo` 的别名。
+`auto`、`default`、`acceptEdits`、`plan`、`bypassPermissions` 都是正式档位；`yolo` 只是 `bypassPermissions` 的别名。
 
 `auto` 是默认档位：只读工具免确认；本地护栏判不了的调用交给 **AI 安全分类器**
 裁决（结合对话上下文判断这次操作是不是用户要的）。`sudo`、`rm -rf /`、
@@ -230,7 +230,7 @@ starcode --permission-mode yolo        # 跳过所有权限（危险！）
 | `NotebookRead` / `NotebookEdit` | Jupyter Notebook 支持 |
 | `Bash` | Shell 执行，带沙箱与超时 |
 | `Grep` / `Glob` | 基于 ripgrep 的搜索与文件模式匹配 |
-| `CodebaseSearch` | 基于 AST 的代码库语义搜索 |
+| `CodebaseSearch` | 基于 AST 的代码库词法搜索（BM25 风格 + RRF 融合，非语义/embedding） |
 | `Agent` / `SendMessage` | 派生并驱动子 Agent |
 | `TodoWrite` / `TaskGet` | 任务与待办跟踪 |
 | `WebFetch` | 抓取并分析网页 |
@@ -254,6 +254,8 @@ starcode mcp add filesystem "npx -y @modelcontextprotocol/server-filesystem /pat
 starcode mcp list
 starcode mcp remove filesystem
 ```
+
+`starcode mcp serve` 只对外暴露两个只读工具（`search_code` 和 `trace_call_chain`），并非完整 Agent 工具集。出站 MCP 调用使用可取消的请求句柄，默认超时 60 秒；运行中请求可通过 `notifications/cancelled` 按 id 取消。
 
 ### 开发
 

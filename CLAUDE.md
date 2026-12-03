@@ -135,6 +135,7 @@ steering 会把 assistant 输出切成两半，用户消息插在中间，因此
 必须保持以下约束：
 
 - watcher 与 `CodebaseSearchTool` 共享 `search_cache::shared_search_cache()`，否则后台索引不会被工具复用。
+- 引擎缓存是真实 LRU，6 个槽位；查询结果缓存也是 LRU，256 条。`get_engine` 命中会把条目提到队首，不要退回 HashMap + 随机淘汰。
 - stopwords 不进入 index，否则高频词会压低真实匹配。
 - `should_trigger_codebase_search_with_flag` 只判断 enabled/attempted/tool presence；query 形状由 `score_rank_locate_route` 决定。"why/explain" 是评分惩罚，不是 veto。
 - 冷索引返回 `Warming` 时，agent 应等待索引后重试，而不是依赖模型自行重试。
@@ -143,7 +144,7 @@ steering 会把 assistant 输出切成两半，用户消息插在中间，因此
 
 系统 prompt 和 tool description 在 `src/core/prompts/system-prompts/` 的 `.md` 中，通过 `rust_embed` 内嵌。运行时覆盖顺序为：`STAR_PROMPT_DIR` → `~/.starcode/prompts/` → `./.star/prompts/` → embedded。tool description 的 frontmatter `description:` 进入 schema，文件 body 进入 system prompt；改模型看到的工具说明时编辑 `.md`，并检查 `tool_descriptions.rs` 的 registry-name mapping。
 
-配置路径统一经过 `Storage`，不要手写 `.star` 路径。全局设置是 `~/.star/settings.json`，项目设置是 `./.star/settings.json`；项目上下文优先读取 `STAR.md`、`STARCODE.md`、`CLAUDE.md`，最多注入 8000 字符。
+配置路径统一经过 `Storage`，不要手写 `.star` 路径。全局设置是 `~/.star/settings.json`，项目设置是 `./.star/settings.json`；项目上下文会合并 `STAR.md`、`STARCODE.md`、`CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md`（后者仅在无 `CLAUDE.md` 时纳入），`AGENTS.override.md` 在单目录内独占；默认最多注入 8000 字符，`STAR_PROJECT_CONTEXT_MAX_CHARS` 可覆盖。
 
 环境变量多在使用点直接读取，没有集中 registry；文档级清单与消费点由 `src/core/star_env_registry.rs` 的测试校验。常用变量包括 `STAR_API_KEY`、`STAR_BASE_URL`、`STAR_MODEL`、`STAR_CONTEXT_WINDOW`、`STAR_AUTO_COMPACT`、`STAR_TOOL_TIMEOUT_SECS`、`STAR_LOG_ENABLED`、`STAR_LOG_DIR`、`STAR_PROMPT_DIR`。
 
@@ -153,7 +154,7 @@ self-tuning 的优先级是 `override > env > default`，仅允许真正按使�
 
 ## i18n
 
-调用点只能使用单参 `i18n::t1("key")`；文案只维护在 `i18n/en-US.json` 与 `i18n/zh-CN.json`。不要恢复旧的三参形式。词典通过 `src/core/i18n_dict.rs` 内嵌，外部覆盖顺序为 embedded → `cwd/i18n/` → `~/.starcode/i18n/` → `.star/i18n/`。缺 key 时返回 key 本身。
+调用点只能使用单参 `i18n::t1("key")`；文案只维护在 `i18n/en-US.json` 与 `i18n/zh-CN.json`。不要恢复旧的三参形式。词典通过 `src/core/i18n_dict.rs` 内嵌，外部覆盖顺序为 embedded → `cwd/i18n/` → `~/.star/i18n/` → `.star/i18n/`。缺 key 时返回 key 本身。
 
 修改文案后检查 `src/core/i18n.rs` 的四类测试：源码 key 必须存在于两份词典、词典不得有孤儿 key、两种语言 key 集合相同、换行必须是真换行而不是字面量 `\\n`。动态 key 必须登记到 `DYNAMIC_KEY_SOURCES`；插值使用词典模板的 `{name}` / `{count}` 等占位符。
 
@@ -174,6 +175,8 @@ self-tuning 的优先级是 `override > env > default`，仅允许真正按使�
 运行中的 `/model` 不阻塞当前 turn：新选择在下一次 provider request 生效，当前 provider request 不重启。共享 cell 在 `agent::model_switch`；`runtime/session.rs` 写入，`Agent::execute_turn` 在每次 provider request 前读取，并通过 `model_switch::resolve` 解析 provider。UI 在 acknowledgement 前显示 requested model 和 `⏳`；确认提示必须放在 always-visible status line，不能只放 processing spinner。
 
 `StarAgent`（`src/agent/workflows/star_agent.rs`）是 wrapper；核心状态在 `Agent`（`src/agent/agent_core.rs`），包括 tool executor、compact manager、lazy context engine、session messages、token budget 和 stall detector。主循环是 `run_agentic_loop` → `execute_turn`；工具路由、重复检测、nudge 与 compaction 位于 `src/agent/`。
+
+自动模式回合结束时，`agent_run.rs::publish_auto_mode_transcript` 会把会话摘要写入 `config.agent_identity` 对应的 transcript 槽位；发布路径必须用当前 agent 的身份，不能硬编码或跨身份串写。
 
 ## 其他不可忽略的事实
 

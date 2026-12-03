@@ -107,7 +107,7 @@
 | 标准 | 形态 | 取什么 | 留什么 |
 |---|---|---|---|
 | **A2A**（Google → Linux Foundation，v1.0 于 2025-11 批准） | Agent Card 发现 + HTTP/JSON-RPC + 长任务 + webhook push | 发现（Agent Card）、寻址 URL、任务状态回购回 | 它的 task 生命周期（本仓库已有 notification 语义，不重造） |
-| **MCP** | 客户端↔服务器工具协议 | stdio/TCP 传输层的成帧（LSP 风格 Content-Length 头） | 客户端角色（本仓库是 agent↔agent，不是宿主↔工具） |
+| **MCP** | 客户端↔服务器工具协议 | stdio/TCP 传输层的逐行 JSON 成帧（每行一条消息；HTTP/SSE 走 JSON-RPC 消息体） | 客户端角色（本仓库是 agent↔agent，不是宿主↔工具） |
 | **社区 swarm 编排**（claude-swarm 等） | git 分支 / 文件信箱 / tmux+SSH | 「文件即邮箱」的降级路径 | 无协议、无对账——正是 §2 断点 1 的死信反模式 |
 
 结论：**不整体拥抱 A2A**（它的 Agent Card / OAuth / 签名链对局域网可信
