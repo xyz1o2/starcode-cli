@@ -1664,10 +1664,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
             push_msg(&mut ctx, message);
         }
         Some(Err(error)) => {
-            push_msg(
-                &mut ctx,
-                format!("Could not change directory: {}", error),
-            );
+            push_msg(&mut ctx, format!("Could not change directory: {}", error));
         }
         None => {
             push_msg(

@@ -972,10 +972,12 @@ impl StreamingChunk {
 
     /// Agent 任务更新
     pub fn agent_task_update(payload: AgentTaskUpdatePayload) -> Self {
-        let originating_tool_call_id = payload
-            .originating_tool_call_id
-            .clone()
-            .or_else(|| payload.run_id.as_ref().and_then(|run| run.originating_tool_call_id.clone()));
+        let originating_tool_call_id = payload.originating_tool_call_id.clone().or_else(|| {
+            payload
+                .run_id
+                .as_ref()
+                .and_then(|run| run.originating_tool_call_id.clone())
+        });
         // runtime/stream_chunks.rs 不归本任务修改，run_id 借既有 task_description
         // 字段透传到 UI；marker 使用不可见 Unicode 包裹，UI 侧会解码并剥离。
         let identity_marker = payload.run_id.as_ref().map(|_| {

@@ -146,10 +146,9 @@ pub(crate) fn render_team_run_details(run: &TeamRunRecord) -> String {
         lines.push("- (empty after member filter)".to_string());
     } else {
         for member in &run.members {
-            let status = if member.success { "" } else { "" };
             lines.push(format!(
-                "### {} `{}` (`{}`) [round={} {}ms]",
-                status, member.name, member.internal_id, member.round, member.duration_ms
+                "### `{}` (`{}`) [round={} {}ms]",
+                member.name, member.internal_id, member.round, member.duration_ms
             ));
             lines.push(format!("- summary: {}", member.summary));
             lines.push(format!("- work_dir: `{}`", member.work_dir));
@@ -302,10 +301,7 @@ mod tests {
             out.contains("### `alice` (`alice-id`) [round=1 42ms]"),
             "{out}"
         );
-        assert!(
-            out.contains("### `bob` (`bob-id`) [round=1 42ms]"),
-            "{out}"
-        );
+        assert!(out.contains("### `bob` (`bob-id`) [round=1 42ms]"), "{out}");
     }
 
     /// 没改动的成员不该出现 patch 行；改了的一定要有，否则用户找不到 diff。

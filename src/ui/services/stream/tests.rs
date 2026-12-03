@@ -22,6 +22,31 @@ fn bash_card_text(state: &ChatState, entry_idx: usize) -> String {
         .join("\n")
 }
 
+#[test]
+fn agent_run_identity_decodes_non_none_run_id() {
+    let run = crate::core::run_identity::RunId::root(
+        "run-42",
+        "session-1",
+        "agent-1",
+        Some("tool-call-7".to_string()),
+    );
+    let value = serde_json::json!({
+        "originating_tool_call_id": "tool-call-7",
+        "run_id": run,
+    });
+    let encoded = value
+        .to_string()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let marker = format!("\u{2063}starcode-run-identity:{encoded}\u{2064}");
+    let identity =
+        super::decode_agent_run_identity(&marker).expect("identity marker should decode");
+    assert_eq!(identity.tool_call_id, "tool-call-7");
+    assert_eq!(identity.run_id.expect("run id should decode"), run);
+}
+
 #[tokio::test]
 async fn bash_notifications_render_real_duration_and_results_in_standalone_and_group_cards() {
     use crate::agent::subagent::notification::{

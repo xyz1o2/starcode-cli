@@ -3560,7 +3560,48 @@ async fn execute_mcp_dynamic_tool(
         args.clone()
     };
 
-    match mcp_manager.call_tool(&server, &tool, arg_payload).await {
+    let handle = match mcp_manager
+        .call_tool_cancellable(&server, &tool, arg_payload)
+        .await
+    {
+        Ok(handle) => handle,
+        Err(e) => {
+            return ToolResult {
+                success: false,
+                output: None,
+                error: Some(e.to_string()),
+                data: None,
+                llm_content: None,
+            }
+        }
+    };
+
+    let request_id = handle.id();
+    let task_id = format!("mcp:{}:{}", server, request_id);
+    let owner = config.run_identity(task_id.clone(), None);
+    if let Some(registry) = config.runtime_run_registry() {
+        registry.register(owner.clone(), crate::core::run_identity::RunKind::Mcp);
+    }
+    if let Some(requests) = config.runtime_mcp_requests() {
+        requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(task_id.clone(), (server.clone(), request_id));
+    }
+
+    let result = handle.wait().await;
+
+    if let Some(requests) = config.runtime_mcp_requests() {
+        requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&task_id);
+    }
+    if let Some(registry) = config.runtime_run_registry() {
+        registry.forget(&task_id, &owner);
+    }
+
+    match result {
         Ok(value) => {
             let output = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
             let is_error = value

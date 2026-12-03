@@ -18,10 +18,7 @@ pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
     // 1. Check Project Context
     let context_file = crate::utils::project_context::find_project_context_file(&cwd);
     if let Some(path) = context_file {
-        report.push_str(&format!(
-            "Project Context: Found at `{}`\n",
-            path.display()
-        ));
+        report.push_str(&format!("Project Context: Found at `{}`\n", path.display()));
     } else {
         report.push_str(
             "Project Context: Missing `STAR.md` / `STARCODE.md` (Run `/init` to create)\n",
@@ -234,9 +231,7 @@ async fn render_config_section() -> String {
 fn render_logging_section() -> String {
     let mut out = String::new();
     if !crate::utils::logging::is_log_enabled() {
-        out.push_str(
-            "Logging: disabled by STAR_LOG_ENABLED=0 — no diagnostics will be recorded\n",
-        );
+        out.push_str("Logging: disabled by STAR_LOG_ENABLED=0 — no diagnostics will be recorded\n");
         return out;
     }
     let dir = crate::utils::logging::agent_log_path();
@@ -499,10 +494,7 @@ mod tests {
         .unwrap();
 
         let report = &state.chat_history.last().expect("doctor report").content;
-        assert!(
-            report.starts_with("# StarCode Doctor Report"),
-            "{report}"
-        );
+        assert!(report.starts_with("# StarCode Doctor Report"), "{report}");
         for section in ["## Configuration", "## Toolchain Status", "## Logging"] {
             assert!(report.contains(section), "missing {section}:\n{report}");
         }

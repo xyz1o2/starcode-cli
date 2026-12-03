@@ -450,10 +450,7 @@ mod tests {
     fn path_truncation_uses_character_boundaries_and_display_width() {
         use crate::ui::utils::render::display_width;
 
-        assert_eq!(
-            truncate_path_middle("//file.rs", 14),
-            "/.../file.rs"
-        );
+        assert_eq!(truncate_path_middle("//file.rs", 14), "/.../file.rs");
         assert_eq!(truncate_path_middle(".rs", 8), "....rs");
         assert_eq!(truncate_path_middle("src/.rs", 10), "src/.rs");
         assert_eq!(

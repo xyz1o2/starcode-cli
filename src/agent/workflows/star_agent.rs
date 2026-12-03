@@ -95,8 +95,30 @@ impl StarAgent {
         &self,
         task_id: &str,
     ) -> Result<bool, String> {
+        let config = &self.inner.config;
+        if let Some(rest) = task_id.strip_prefix("mcp:") {
+            let Some((server, id_text)) = rest.rsplit_once(':') else {
+                return Err(format!("Invalid MCP task id: {task_id}"));
+            };
+            let Ok(id) = id_text.parse::<crate::core::mcp::request::RequestId>() else {
+                return Err(format!("Invalid MCP request id: {task_id}"));
+            };
+            let Some(manager) = config.runtime_mcp_manager() else {
+                return Err("MCP manager unavailable".to_string());
+            };
+            let outcome = manager.cancel_request(server, id).await;
+            if let Some(requests) = config.runtime_mcp_requests() {
+                requests
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(task_id);
+            }
+            return Ok(matches!(
+                outcome,
+                crate::core::mcp::request::CancelOutcome::Sent { .. }
+            ));
+        }
         if crate::core::tools::bash_tasks::is_bash_task_id(task_id) {
-            let config = &self.inner.config;
             let owner = config.run_identity(task_id, None);
             return crate::core::tools::bash_tasks::request_stop_bash_task(task_id, &owner).await;
         }
@@ -1552,10 +1574,7 @@ mod tests {
         let handle =
             crate::core::tools::bash_tasks::register_running_test_bash_task(task_id, &owner);
 
-        assert!(agent
-            .request_stop_background_agent(task_id)
-            .await
-            .unwrap());
+        assert!(agent.request_stop_background_agent(task_id).await.unwrap());
         assert!(handle.is_running());
         assert!(matches!(
             crate::core::tools::bash_tasks::bash_run_registry()

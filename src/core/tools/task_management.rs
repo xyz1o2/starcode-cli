@@ -877,12 +877,10 @@ mod output_tests {
     #[tokio::test]
     async fn task_stop_routes_bash_and_subagent_tasks() {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = crate::core::config::Config::new(
-            crate::core::config::ConfigParameters {
-                target_dir: directory.path().to_owned(),
-                ..Default::default()
-            },
-        );
+        let mut config = crate::core::config::Config::new(crate::core::config::ConfigParameters {
+            target_dir: directory.path().to_owned(),
+            ..Default::default()
+        });
         let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
             crate::core::policy::policy_engine::PolicyEngine::new(Default::default()),
             false,
@@ -977,7 +975,8 @@ impl ToolInvocation for TaskStopInvocation {
         Box::pin(async move {
             let requested = if crate::core::tools::bash_tasks::is_bash_task_id(&self.task_id) {
                 let owner = self.config.run_identity(&self.task_id, None);
-                crate::core::tools::bash_tasks::request_stop_bash_task(&self.task_id, &owner).await?
+                crate::core::tools::bash_tasks::request_stop_bash_task(&self.task_id, &owner)
+                    .await?
             } else {
                 let tasks = self
                     .config

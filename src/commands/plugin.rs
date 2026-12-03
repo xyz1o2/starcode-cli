@@ -1293,10 +1293,7 @@ mod tests {
             error: None,
         };
         let rendered = render_update_result(&ok);
-        assert!(
-            rendered.starts_with("`demo` [git] updated"),
-            "{rendered}"
-        );
+        assert!(rendered.starts_with("`demo` [git] updated"), "{rendered}");
         assert!(!rendered.contains('\n') || rendered.lines().count() == 2);
 
         let failed = crate::core::plugins::UpdatePluginResult {

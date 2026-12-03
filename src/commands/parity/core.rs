@@ -521,10 +521,7 @@ pub async fn output_style(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
             }
             push_msg(
                 &mut ctx,
-                format!(
-                    "Output style: **{}** (saved to user settings)",
-                    style_owned
-                ),
+                format!("Output style: **{}** (saved to user settings)", style_owned),
             );
         }
         Err(e) => push_msg(&mut ctx, format!("Settings unavailable: {}", e)),
@@ -610,10 +607,7 @@ pub async fn tag(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
                 entry.push(name.clone());
                 let all = entry.join(", ");
                 save_tags(&map)?;
-                format!(
-                    "Tagged session `{}` with `{}`.\n\nTags: {}",
-                    key, name, all
-                )
+                format!("Tagged session `{}` with `{}`.\n\nTags: {}", key, name, all)
             }
         }
     };
@@ -927,10 +921,7 @@ pub async fn autonomy(mut ctx: CommandContext<'_>, args: Vec<String>) -> Command
         if let Ok(rounds) = first.parse::<u32>() {
             ctx.state.auto_continue_enabled = rounds > 0;
             ctx.state.auto_continue_remaining = rounds;
-            let out = format!(
-                "Autonomy: auto-continue for **{}** more round(s).",
-                rounds
-            );
+            let out = format!("Autonomy: auto-continue for **{}** more round(s).", rounds);
             push_msg(&mut ctx, out);
             return Ok(());
         }
@@ -1131,10 +1122,7 @@ pub async fn attach(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
 
     let mut out = format!("Attached **{}** file(s) to your next message.", count);
     if !missing.is_empty() {
-        out.push_str(&format!(
-            "\n\nSkipped (not found): {}",
-            missing.join(", ")
-        ));
+        out.push_str(&format!("\n\nSkipped (not found): {}", missing.join(", ")));
     }
     push_msg(&mut ctx, out);
     Ok(())

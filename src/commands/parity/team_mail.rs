@@ -288,10 +288,7 @@ pub(crate) fn write_claim(
     let path = claim_file(team);
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            push_msg(
-                ctx,
-                format!("Cannot create `{}`: {}", parent.display(), e),
-            );
+            push_msg(ctx, format!("Cannot create `{}`: {}", parent.display(), e));
             return;
         }
     }

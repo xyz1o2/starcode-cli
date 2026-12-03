@@ -1,6 +1,8 @@
 use crate::core::mcp::client::McpClient;
 use crate::core::mcp::request::{CancelOutcome, RequestHandle, RequestId, RequestStatus};
-use crate::core::mcp::transport::{Transport, SseTransport, StdioTransport, StreamableHttpTransport};
+use crate::core::mcp::transport::{
+    SseTransport, StdioTransport, StreamableHttpTransport, Transport,
+};
 use crate::core::mcp::types::{
     MCPPrompt, MCPPromptArgument, MCPResource, MCPResourceContent, MCPServerConfig,
     MCPServerStatus, MCPTool, McpError, TransportConfig,
@@ -179,10 +181,8 @@ impl MCPServer {
             cli.tool_list_changed_seen = false;
             let req = serde_json::json!({
                 "jsonrpc": "2.0",
-                "id": cli.next_id,
                 "method": "tools/list"
             });
-            cli.next_id += 1;
 
             let result = match cli.send_and_wait(req).await {
                 Ok(v) => v,
@@ -293,10 +293,8 @@ impl MCPServer {
             cli.resource_list_changed_seen = false;
             let req = serde_json::json!({
                 "jsonrpc": "2.0",
-                "id": cli.next_id,
                 "method": "resources/list"
             });
-            cli.next_id += 1;
             let result = match cli.send_and_wait(req).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -388,10 +386,8 @@ impl MCPServer {
             cli.prompt_list_changed_seen = false;
             let req = serde_json::json!({
                 "jsonrpc": "2.0",
-                "id": cli.next_id,
                 "method": "prompts/list"
             });
-            cli.next_id += 1;
 
             let result = match cli.send_and_wait(req).await {
                 Ok(v) => v,
@@ -651,6 +647,7 @@ mod tests {
     use super::*;
     use crate::core::mcp::transport::Transport;
     use crate::core::mcp::types::TransportConfig;
+    use tokio::sync::Notify;
 
     #[tokio::test]
     async fn protocol_error_preserves_details_without_reconnecting_or_replaying() {
@@ -704,6 +701,7 @@ mod tests {
     struct LostResponseState {
         tools_calls: Vec<serde_json::Value>,
         pending: Option<(u64, String)>,
+        notify: Arc<Notify>,
     }
 
     struct LostResponseTransport {
@@ -730,33 +728,36 @@ mod tests {
                 }
             }
             if message.get("id").is_some() {
-                self.state.lock().await.pending = Some((
-                    message["id"].as_u64().unwrap_or(0),
-                    method,
-                ));
+                let mut state = self.state.lock().await;
+                state.pending = Some((message["id"].as_u64().unwrap_or(0), method));
+                state.notify.notify_one();
             }
             Ok(())
         }
 
         async fn receive(&self) -> Result<Option<serde_json::Value>, McpError> {
-            let pending = self.state.lock().await.pending.take();
-            let Some((id, method)) = pending else {
-                return Ok(None);
-            };
-            let result = match method.as_str() {
-                "initialize" => serde_json::json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "serverInfo": {"name": "scripted", "version": "1"}
-                }),
-                "tools/call" => serde_json::json!({"content": []}),
-                _ => serde_json::json!({}),
-            };
-            Ok(Some(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result
-            })))
+            let notify = self.state.lock().await.notify.clone();
+            loop {
+                let pending = self.state.lock().await.pending.take();
+                let Some((id, method)) = pending else {
+                    notify.notified().await;
+                    continue;
+                };
+                let result = match method.as_str() {
+                    "initialize" => serde_json::json!({
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "serverInfo": {"name": "scripted", "version": "1"}
+                    }),
+                    "tools/call" => serde_json::json!({"content": []}),
+                    _ => serde_json::json!({}),
+                };
+                return Ok(Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result
+                })));
+            }
         }
 
         async fn close(&self) -> Result<(), McpError> {
@@ -766,8 +767,8 @@ mod tests {
 
     #[tokio::test]
     async fn lost_tool_response_reconnects_without_replaying_the_call() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let config: MCPServerConfig = serde_json::from_value(json!({
             "name": "scripted-regression",
@@ -806,7 +807,9 @@ mod tests {
         server.disconnect().await;
     }
 
-    struct FailedCallTransport;
+    struct FailedCallTransport {
+        pending_id: Arc<std::sync::atomic::AtomicU64>,
+    }
 
     #[async_trait::async_trait]
     impl Transport for FailedCallTransport {
@@ -819,14 +822,26 @@ mod tests {
             if message["method"] == "tools/call" {
                 Err("original tool transport failure".into())
             } else {
+                if let Some(id) = message["id"].as_u64() {
+                    self.pending_id
+                        .store(id, std::sync::atomic::Ordering::SeqCst);
+                }
                 Ok(())
             }
         }
 
         async fn receive(&self) -> Result<Option<serde_json::Value>, McpError> {
-            Ok(Some(
-                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
-            ))
+            loop {
+                let id = self.pending_id.swap(0, std::sync::atomic::Ordering::SeqCst);
+                if id != 0 {
+                    return Ok(Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {}
+                    })));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
 
         async fn close(&self) -> Result<(), McpError> {
@@ -853,7 +868,9 @@ mod tests {
                 disabled: None,
             });
             server.client = Some(Arc::new(Mutex::new(McpClient::new(Box::new(
-                FailedCallTransport,
+                FailedCallTransport {
+                    pending_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                },
             )))));
             if exhausted {
                 server.retry_count = server.max_retries;

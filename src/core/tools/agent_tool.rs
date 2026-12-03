@@ -355,7 +355,9 @@ impl ToolInvocation for AgentToolInvocation {
                             // 停止、拒绝与失败沿用 runner 的统一终态，不把中断伪装成完成。
                             let status = match err.kind {
                                 SubAgentErrorKind::Stopped => AgentTaskStatus::Killed,
-                                SubAgentErrorKind::RecursionLimitExceeded => AgentTaskStatus::Rejected,
+                                SubAgentErrorKind::RecursionLimitExceeded => {
+                                    AgentTaskStatus::Rejected
+                                }
                                 _ => AgentTaskStatus::Failed,
                             };
                             emit_to_ui(StreamingChunk::agent_task_update(

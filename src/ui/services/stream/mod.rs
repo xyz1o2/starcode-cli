@@ -1622,19 +1622,19 @@ pub async fn handle_stream_update(
             let encoded_identity = new_sub_entries
                 .iter()
                 .find_map(|entry| decode_agent_run_identity(&entry.content))
-                .or_else(|| task_description.as_deref().and_then(decode_agent_run_identity))
+                .or_else(|| {
+                    task_description
+                        .as_deref()
+                        .and_then(decode_agent_run_identity)
+                })
                 .or_else(|| decode_agent_run_identity(&description))
                 .or_else(|| {
-                    state
-                        .chat_history
-                        .iter()
-                        .rev()
-                        .find_map(|entry| {
-                            entry
-                                .agent_task_description
-                                .as_deref()
-                                .and_then(decode_agent_run_identity)
-                        })
+                    state.chat_history.iter().rev().find_map(|entry| {
+                        entry
+                            .agent_task_description
+                            .as_deref()
+                            .and_then(decode_agent_run_identity)
+                    })
                 });
             let cleaned_task_description =
                 task_description.as_deref().map(strip_agent_run_identity);
@@ -1718,16 +1718,7 @@ fn decode_agent_run_identity(text: &str) -> Option<AgentRunIdentity> {
         .get("run_id")
         .filter(|v| !v.is_null())
         .cloned()
-        .map(|run_value| {
-            let mut full = serde_json::json!({
-                "originating_tool_call_id": tool_call_id,
-            });
-            if let Some(obj) = full.as_object_mut() {
-                obj.insert("run_id".to_string(), run_value);
-            }
-            full
-        })
-        .and_then(|full| serde_json::from_value(full).ok());
+        .and_then(|run_value| serde_json::from_value(run_value).ok());
     Some(AgentRunIdentity {
         tool_call_id,
         run_id,

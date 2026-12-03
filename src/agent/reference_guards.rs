@@ -137,6 +137,7 @@ const WHITELISTED: &[&str] = &[
     "repo",
     "reset",
     "reset_to",
+    "resume", // MCP 采样/任务恢复的协议动作词，不是工具名
     "resolve_engine",
     "respect_git_ignore",
     "respect_star_ignore",

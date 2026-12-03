@@ -18,10 +18,7 @@ pub async fn deep_link(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         "register" => {
             let mut handler = crate::core::deep_link::DeepLinkHandler::new();
             match handler.register() {
-                Ok(()) => push_msg(
-                    &mut ctx,
-                    "Deep link handler registered for cc:// protocol",
-                ),
+                Ok(()) => push_msg(&mut ctx, "Deep link handler registered for cc:// protocol"),
                 Err(e) => push_msg(&mut ctx, format!("Failed to register: {}", e)),
             }
         }
@@ -246,10 +243,7 @@ pub async fn buddy(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
             } else {
                 push_msg(
                     &mut ctx,
-                    format!(
-                        "Incredible work on {}! You should be proud!",
-                        achievement
-                    ),
+                    format!("Incredible work on {}! You should be proud!", achievement),
                 );
             }
         }

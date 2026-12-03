@@ -396,8 +396,9 @@ async fn handle_mail_request(
                         mailbox_key == super::LEAD_IDENTITY
                     }
                     super::Delivery::Broadcast { .. } => true,
-                    super::Delivery::UnknownTarget { .. }
-                    | super::Delivery::Rejected { .. } => false,
+                    super::Delivery::UnknownTarget { .. } | super::Delivery::Rejected { .. } => {
+                        false
+                    }
                 };
                 if wake {
                     sig.notify_mail();
@@ -419,7 +420,8 @@ async fn handle_mail_request(
                     )
                 }
                 super::Delivery::Rejected { to, reason } => {
-                    let body = serde_json::json!({"error":"delivery_rejected","to":to,"reason":reason});
+                    let body =
+                        serde_json::json!({"error":"delivery_rejected","to":to,"reason":reason});
                     json_response(
                         StatusCode::CONFLICT,
                         &serde_json::to_string(&body).unwrap_or_default(),

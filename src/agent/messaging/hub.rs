@@ -8,10 +8,10 @@
 //! 消费侧（agent_loop 每轮 turn 开头 drain → user-role XML 注入）见
 //! `docs/agent-messaging-design.zh-CN.md` §4/§5。接线状态同文档 §6。
 
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use futures::FutureExt;
 use tokio::sync::Mutex;
 
 /// 单个 mailbox 的消息上限（对齐 swarm/mailbox.rs 的 MAX_RETAINED_MESSAGES 缩水版：
@@ -159,7 +159,10 @@ impl AgentRouter {
 
     /// 取得 UI 与实际投递共用的信号；listener 关闭也不影响进程内消息唤醒。
     pub fn wakeup_signal(&mut self) -> MailWakeupSignal {
-        let signal = self.wakeup.get_or_insert_with(MailWakeupSignal::new).clone();
+        let signal = self
+            .wakeup
+            .get_or_insert_with(MailWakeupSignal::new)
+            .clone();
         if self.pending_count(LEAD_IDENTITY) > 0 {
             signal.notify_mail();
         }
@@ -234,7 +237,11 @@ impl AgentRouter {
     }
 
     fn rejection_reason(&self, identity: &str) -> Option<String> {
-        if self.stop_flags.get(identity).is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+        if self
+            .stop_flags
+            .get(identity)
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
             Some(crate::core::i18n::t1("agent.mail.stopping"))
         } else if self.pending_count(identity) >= MAX_MAILBOX_MESSAGES {
             Some(crate::core::i18n::t1("agent.mail.full"))
@@ -303,7 +310,10 @@ impl AgentRouter {
             return Delivery::UnknownTarget { to: to.to_string() };
         };
         if let Some(reason) = self.rejection_reason(&identity) {
-            return Delivery::Rejected { to: to.to_owned(), reason: reason.to_owned() };
+            return Delivery::Rejected {
+                to: to.to_owned(),
+                reason: reason.to_owned(),
+            };
         }
         message.to = identity.clone();
         let message_id = message.id.clone();
@@ -574,14 +584,23 @@ mod tests {
         let mut router = AgentRouter::new();
         router.register_entry("w1", "agent-111111", Some("w1".to_string()));
         for i in 0..MAX_MAILBOX_MESSAGES {
-            assert!(matches!(router.deliver(
-                AgentMessage::new(LEAD_IDENTITY, format!("m{i}"), "update"),
-                "w1", LEAD_IDENTITY,
-            ), Delivery::Delivered { .. }));
+            assert!(matches!(
+                router.deliver(
+                    AgentMessage::new(LEAD_IDENTITY, format!("m{i}"), "update"),
+                    "w1",
+                    LEAD_IDENTITY,
+                ),
+                Delivery::Delivered { .. }
+            ));
         }
-        assert!(matches!(router.deliver(
-            AgentMessage::new(LEAD_IDENTITY, "overflow", "update"), "w1", LEAD_IDENTITY,
-        ), Delivery::Rejected { .. }));
+        assert!(matches!(
+            router.deliver(
+                AgentMessage::new(LEAD_IDENTITY, "overflow", "update"),
+                "w1",
+                LEAD_IDENTITY,
+            ),
+            Delivery::Rejected { .. }
+        ));
         assert_eq!(router.pending_count("w1"), MAX_MAILBOX_MESSAGES);
         assert_eq!(router.drain("w1").first().unwrap().content, "m0");
     }
@@ -592,13 +611,34 @@ mod tests {
         router.register_entry("worker", "worker", None);
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         router.bind_stop_flag("worker", flag.clone());
-        assert!(matches!(router.deliver(AgentMessage::new("lead", "update", "update"), "worker", "lead"), Delivery::Delivered { .. }));
+        assert!(matches!(
+            router.deliver(
+                AgentMessage::new("lead", "update", "update"),
+                "worker",
+                "lead"
+            ),
+            Delivery::Delivered { .. }
+        ));
         assert!(!router.close_if_idle("worker"));
         assert_eq!(router.drain("worker").len(), 1);
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(matches!(router.deliver(AgentMessage::new("lead", "late", "update"), "worker", "lead"), Delivery::Rejected { .. }));
+        assert!(matches!(
+            router.deliver(
+                AgentMessage::new("lead", "late", "update"),
+                "worker",
+                "lead"
+            ),
+            Delivery::Rejected { .. }
+        ));
         assert!(router.close_if_idle("worker"));
-        assert!(matches!(router.deliver(AgentMessage::new("lead", "ended", "update"), "worker", "lead"), Delivery::UnknownTarget { .. }));
+        assert!(matches!(
+            router.deliver(
+                AgentMessage::new("lead", "ended", "update"),
+                "worker",
+                "lead"
+            ),
+            Delivery::UnknownTarget { .. }
+        ));
     }
 
     #[tokio::test]
@@ -607,10 +647,18 @@ mod tests {
         let mut router = AgentRouter::new();
         router.register_entry(LEAD_IDENTITY, "lead-session", Some(LEAD_IDENTITY.into()));
         let signal = router.wakeup_signal();
-        router.deliver(AgentMessage::new("worker", "answer", "report"), LEAD_IDENTITY, "worker");
+        router.deliver(
+            AgentMessage::new("worker", "answer", "report"),
+            LEAD_IDENTITY,
+            "worker",
+        );
         assert!(signal.wait_mail().now_or_never().is_some());
         assert!(signal.wait_mail().now_or_never().is_none());
-        router.deliver(AgentMessage::new("worker", "next", "report"), LEAD_IDENTITY, "worker");
+        router.deliver(
+            AgentMessage::new("worker", "next", "report"),
+            LEAD_IDENTITY,
+            "worker",
+        );
         assert_eq!(router.drain(LEAD_IDENTITY).len(), 2);
         assert!(signal.wait_mail().now_or_never().is_none());
         assert!(router.close_if_idle(LEAD_IDENTITY));

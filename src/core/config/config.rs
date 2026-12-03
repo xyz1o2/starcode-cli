@@ -745,12 +745,24 @@ impl Config {
     }
 
     /// 统一运行注册表；所有长运行工作共用身份与停止语义。
-    pub(crate) fn runtime_run_registry(
-        &self,
-    ) -> Option<crate::core::run_identity::RunRegistry> {
+    pub(crate) fn runtime_run_registry(&self) -> Option<crate::core::run_identity::RunRegistry> {
         self.runtime_services
             .as_ref()
             .map(|services| services.run_registry())
+    }
+
+    pub(crate) fn runtime_mcp_requests(
+        &self,
+    ) -> Option<
+        Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<String, (String, crate::core::mcp::request::RequestId)>,
+            >,
+        >,
+    > {
+        self.runtime_services
+            .as_ref()
+            .map(|services| services.mcp_requests())
     }
 
     pub fn install_runtime_services(&mut self, runtime_services: RuntimeServices) {

@@ -344,7 +344,10 @@ pub async fn commit_push_pr(mut ctx: CommandContext<'_>, args: Vec<String>) -> C
         Ok(pr_url) => {
             let url = pr_url.trim().lines().last().unwrap_or("").to_string();
             if url.is_empty() {
-                push_msg(&mut ctx, "Committed and pushed. `gh pr create` ran (no URL returned).");
+                push_msg(
+                    &mut ctx,
+                    "Committed and pushed. `gh pr create` ran (no URL returned).",
+                );
             } else {
                 push_msg(&mut ctx, format!("PR opened: {}", url));
             }

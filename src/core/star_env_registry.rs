@@ -163,4 +163,56 @@ mod tests {
             ghost
         );
     }
+
+    /// 对账 3：人读版 `.star_env_registry.py` 与 Rust 文档级清单必须一致。
+    /// 两份清单手工维护，缺少这条测试时任何一侧漂移都不会被 CI 发现。
+    #[test]
+    fn documented_python_registry_matches_rust_list() {
+        let Ok(py) = std::fs::read_to_string(".star_env_registry.py") else {
+            return;
+        };
+        let mut documented = std::collections::HashSet::new();
+        let mut in_list = false;
+        for line in py.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("DOCUMENTED = [") {
+                in_list = true;
+                continue;
+            }
+            if in_list && trimmed.starts_with(']') {
+                break;
+            }
+            if !in_list {
+                continue;
+            }
+            if let Some(name) = trimmed
+                .strip_prefix('"')
+                .and_then(|rest| rest.split('"').next())
+            {
+                if name.starts_with("STAR_") {
+                    documented.insert(name.to_string());
+                }
+            }
+        }
+        assert!(
+            !documented.is_empty(),
+            "无法从 .star_env_registry.py 解析 DOCUMENTED 列表"
+        );
+        let missing: Vec<&str> = DOCUMENTED_STAR_ENVS
+            .iter()
+            .copied()
+            .filter(|name| !documented.contains(*name))
+            .collect();
+        let extra: Vec<&str> = documented
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !DOCUMENTED_STAR_ENVS.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "STAR_* 注册表漂移：Rust 缺失={:?}，Python 额外={:?}",
+            missing,
+            extra
+        );
+    }
 }

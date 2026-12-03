@@ -126,7 +126,10 @@ impl Checker {
                 let mut command = Command::new("cargo");
                 // 复用已构建产物，避免 GetDiagnostics 每次都做完整编译。
                 // `--message-format=json` 保留结构化解析；check 不产出最终二进制。
-                command.args(["check", "--message-format=json", "--locked"]);
+                command.args(["check", "--message-format=json"]);
+                if root.join("Cargo.lock").is_file() {
+                    command.arg("--locked");
+                }
                 command
             }
             Self::Eslint if cfg!(windows) => {

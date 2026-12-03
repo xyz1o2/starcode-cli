@@ -313,11 +313,7 @@ async fn list_providers(ctx: CommandContext<'_>) -> CommandResult {
             let description = settings.description.as_deref().unwrap_or("Custom Provider");
             let requires_key =
                 providers::normalize_api_key_value(settings.api_key.clone()).is_some();
-            let key_status = if requires_key {
-                "Config"
-            } else {
-                "Optional"
-            };
+            let key_status = if requires_key { "Config" } else { "Optional" };
             let status_icon = if is_active { "" } else { "" };
             output.push_str(&format!(
                 "- {} **{}** (`{}`) — {} | type: {} | key: {}\n",

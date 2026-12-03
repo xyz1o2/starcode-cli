@@ -400,9 +400,7 @@ impl ContextCompressor {
                 .await
             {
                 summary_text = generated_summary;
-                crate::utils::logging::append_debug_log_line(
-                    "Forced AU2 Compression successful.",
-                );
+                crate::utils::logging::append_debug_log_line("Forced AU2 Compression successful.");
             }
         }
 

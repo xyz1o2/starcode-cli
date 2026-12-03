@@ -7,9 +7,9 @@ use crate::core::mcp::transport::Transport;
 use crate::core::mcp::types::{McpError, McpJsonRpcError};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Duration};
 
@@ -66,7 +66,11 @@ impl CancellationSupport {
             }
         }
 
-        if result.get("protocolVersion").and_then(Value::as_str).is_some() {
+        if result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .is_some()
+        {
             return Self::Supported;
         }
 
@@ -92,22 +96,39 @@ pub enum RequestStatus {
     InFlight,
     CancelSending,
     /// 协议取消已发出；`remote` 说明远端最终结果是否已知。
-    ProtocolCancelled { remote: RemoteOutcome },
+    ProtocolCancelled {
+        remote: RemoteOutcome,
+    },
     /// 尝试取消但协议或能力不支持；原请求仍在继续。
     Unsupported,
     Completed,
     Failed(String),
-    Unavailable { remote: RemoteOutcome, reason: String },
+    Unavailable {
+        remote: RemoteOutcome,
+        reason: String,
+    },
 }
 
 /// 取消调用方的返回语义。绝不把"已发出取消"伪装成"远端已停止"。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelOutcome {
-    Sent { id: RequestId, status: RequestStatus },
-    Unsupported { id: RequestId },
-    AlreadyCompleted { id: RequestId },
-    NotFound { id: RequestId },
-    Unavailable { id: RequestId, reason: String },
+    Sent {
+        id: RequestId,
+        status: RequestStatus,
+    },
+    Unsupported {
+        id: RequestId,
+    },
+    AlreadyCompleted {
+        id: RequestId,
+    },
+    NotFound {
+        id: RequestId,
+    },
+    Unavailable {
+        id: RequestId,
+        reason: String,
+    },
 }
 
 /// 列表变更等通知的共享标记，由响应读取任务写入，调用方取走后清零。
@@ -134,13 +155,22 @@ impl NotificationState {
             return;
         };
         let normalized = method.to_lowercase();
-        if normalized.contains("tools") && normalized.contains("list") && normalized.contains("changed") {
+        if normalized.contains("tools")
+            && normalized.contains("list")
+            && normalized.contains("changed")
+        {
             self.tool.store(true, Ordering::SeqCst);
         }
-        if normalized.contains("resources") && normalized.contains("list") && normalized.contains("changed") {
+        if normalized.contains("resources")
+            && normalized.contains("list")
+            && normalized.contains("changed")
+        {
             self.resource.store(true, Ordering::SeqCst);
         }
-        if normalized.contains("prompts") && normalized.contains("list") && normalized.contains("changed") {
+        if normalized.contains("prompts")
+            && normalized.contains("list")
+            && normalized.contains("changed")
+        {
             self.prompt.store(true, Ordering::SeqCst);
         }
         if method == "notifications/message" {
@@ -193,11 +223,15 @@ impl RequestRegistry {
     }
 
     fn pending(&self) -> MutexGuard<'_, HashMap<RequestId, PendingRequest>> {
-        self.pending.lock().unwrap_or_else(|error| error.into_inner())
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn status_write(&self) -> RwLockWriteGuard<'_, HashMap<RequestId, RequestStatus>> {
-        self.status.write().unwrap_or_else(|error| error.into_inner())
+        self.status
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn insert(
@@ -206,7 +240,8 @@ impl RequestRegistry {
         respond: oneshot::Sender<Result<Value, McpError>>,
         status: watch::Sender<RequestStatus>,
     ) {
-        self.pending().insert(id, PendingRequest { respond, status });
+        self.pending()
+            .insert(id, PendingRequest { respond, status });
         self.set_status(id, RequestStatus::InFlight);
     }
 
@@ -350,6 +385,7 @@ pub struct RequestController {
     cancellation_support: Arc<AtomicU8>,
     cancel_timeout: Duration,
     reader: Mutex<Option<JoinHandle<()>>>,
+    first_send: Arc<Notify>,
 }
 
 impl RequestController {
@@ -360,9 +396,36 @@ impl RequestController {
     pub fn with_cancel_timeout(transport: Arc<dyn Transport>, cancel_timeout: Duration) -> Self {
         let notifications = Arc::new(NotificationState::default());
         let registry = Arc::new(RequestRegistry::new(Arc::clone(&notifications)));
-        let reader_transport = Arc::clone(&transport);
-        let reader_registry = Arc::clone(&registry);
-        let reader = tokio::spawn(async move {
+        let first_send = Arc::new(Notify::new());
+
+        Self {
+            transport,
+            registry,
+            cancellation_support: Arc::new(AtomicU8::new(CancellationSupport::Unknown as u8)),
+            cancel_timeout,
+            reader: Mutex::new(None),
+            first_send,
+        }
+    }
+
+    /// 读取任务延迟到第一次注册请求时再启动：调用方需要先 `transport.start()`。
+    /// 已结束的读取任务会在下一次请求时重建，避免 once-only 的竞态永久击穿控制器。
+    fn ensure_reader(&self) {
+        let mut guard = self
+            .reader
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if guard.as_ref().map_or(false, |handle| !handle.is_finished()) {
+            return;
+        }
+
+        let reader_transport = Arc::clone(&self.transport);
+        let reader_registry = Arc::clone(&self.registry);
+        let reader_first_send = Arc::clone(&self.first_send);
+        *guard = Some(tokio::spawn(async move {
+            // 第一次真正发送完成前不读取：避免某些传输在“尚未写入”时把空缓冲
+            // 报告成关闭，也保证响应到来时读取任务已经在位。
+            reader_first_send.notified().await;
             loop {
                 match reader_transport.receive().await {
                     Ok(Some(message)) => reader_registry.route(message),
@@ -371,27 +434,18 @@ impl RequestController {
                         break;
                     }
                     Err(error) => {
-                        reader_registry.fail_all(&format!(
-                            "接收 MCP 响应失败: {}；远端结果未知",
-                            error
-                        ));
+                        reader_registry
+                            .fail_all(&format!("接收 MCP 响应失败: {}；远端结果未知", error));
                         break;
                     }
                 }
             }
-        });
-
-        Self {
-            transport,
-            registry,
-            cancellation_support: Arc::new(AtomicU8::new(CancellationSupport::Unknown as u8)),
-            cancel_timeout,
-            reader: Mutex::new(Some(reader)),
-        }
+        }));
     }
 
     pub fn set_cancellation_support(&self, support: CancellationSupport) {
-        self.cancellation_support.store(support as u8, Ordering::SeqCst);
+        self.cancellation_support
+            .store(support as u8, Ordering::SeqCst);
     }
 
     pub fn cancellation_support(&self) -> CancellationSupport {
@@ -408,9 +462,8 @@ impl RequestController {
 
     /// 注册请求并把发送放进独立 future；因此发送被阻塞时也能拿到句柄并发起取消。
     pub fn begin_request(&self, mut message: Value) -> Result<RequestHandle, McpError> {
-        let object = message
-            .as_object_mut()
-            .ok_or("JSON-RPC 请求必须是对象")?;
+        let object = message.as_object_mut().ok_or("JSON-RPC 请求必须是对象")?;
+        self.ensure_reader();
         let id = self.next_id();
         object.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
         object.insert("id".to_string(), json!(id));
@@ -421,11 +474,13 @@ impl RequestController {
 
         let transport = Arc::clone(&self.transport);
         let registry = Arc::clone(&self.registry);
+        let first_send = Arc::clone(&self.first_send);
         let outgoing = message.clone();
         tokio::spawn(async move {
             if let Err(error) = transport.send(outgoing).await {
                 registry.fail(id, format!("请求发送失败: {}；远端结果未知", error));
             }
+            first_send.notify_one();
         });
 
         Ok(RequestHandle {
@@ -442,17 +497,27 @@ impl RequestController {
 
     /// 通过独立控制发送路径取消请求；返回语义严格区分协议取消与远端停止。
     pub async fn cancel_request(&self, id: RequestId) -> CancelOutcome {
+        let current = match self.registry.get_status(id) {
+            Some(status) => status,
+            None => return CancelOutcome::NotFound { id },
+        };
+        match current {
+            RequestStatus::Unsupported => return CancelOutcome::Unsupported { id },
+            RequestStatus::Completed
+            | RequestStatus::Failed(_)
+            | RequestStatus::ProtocolCancelled { .. }
+            | RequestStatus::Unavailable { .. }
+            | RequestStatus::CancelSending => return CancelOutcome::AlreadyCompleted { id },
+            RequestStatus::InFlight => {}
+        }
+
         if !self.cancellation_support().allows_cancel() {
             self.registry.mark_unsupported(id);
             return CancelOutcome::Unsupported { id };
         }
 
         let Some(pending) = self.registry.claim(id) else {
-            return match self.registry.get_status(id) {
-                Some(RequestStatus::Unsupported) => CancelOutcome::Unsupported { id },
-                Some(_) => CancelOutcome::AlreadyCompleted { id },
-                None => CancelOutcome::NotFound { id },
-            };
+            return CancelOutcome::AlreadyCompleted { id };
         };
 
         let _ = pending.status.send(RequestStatus::CancelSending);
@@ -467,7 +532,11 @@ impl RequestController {
             }
         });
 
-        let send_result = timeout(self.cancel_timeout, self.transport.send_control(notification)).await;
+        let send_result = timeout(
+            self.cancel_timeout,
+            self.transport.send_control(notification),
+        )
+        .await;
         let (status, respond_error): (RequestStatus, McpError) = match send_result {
             Ok(Ok(())) => (
                 RequestStatus::ProtocolCancelled {

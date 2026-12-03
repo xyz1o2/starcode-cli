@@ -773,10 +773,7 @@ mod tests {
 
         let out = last(&state);
         assert!(out.contains("## Apply Check Results"), "{out}");
-        assert!(
-            out.contains("`alice` check passed (would apply)"),
-            "{out}"
-        );
+        assert!(out.contains("`alice` check passed (would apply)"), "{out}");
         assert!(
             out.contains("- summary: would_apply=1 would_conflict=0 missing_patch=0"),
             "{out}"

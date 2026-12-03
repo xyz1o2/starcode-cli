@@ -274,9 +274,11 @@ impl Agent {
 
         // 同一核心按配置身份连接邮箱；只有主会话使用 lead 默认身份。
         if let Some(hub) = agent.config.runtime_agent_hub() {
-            let identity = agent.config.agent_identity.clone().unwrap_or_else(|| {
-                crate::agent::messaging::LEAD_IDENTITY.to_owned()
-            });
+            let identity = agent
+                .config
+                .agent_identity
+                .clone()
+                .unwrap_or_else(|| crate::agent::messaging::LEAD_IDENTITY.to_owned());
             agent.set_agent_hub(hub, identity);
         }
 

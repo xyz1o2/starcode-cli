@@ -390,10 +390,7 @@ pub async fn vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
             None => "Usage: `/vault endpoint <url>`".to_string(),
             Some(url) => {
                 ctx.state.remote_settings.set_endpoint(url);
-                format!(
-                    "Remote settings endpoint set to `{}` (this session).",
-                    url
-                )
+                format!("Remote settings endpoint set to `{}` (this session).", url)
             }
         };
         push_msg(&mut ctx, out);

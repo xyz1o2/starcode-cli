@@ -211,11 +211,7 @@ pub(crate) fn render_tool_call(entry: &ChatEntry, back: usize) -> String {
         Some(r) => {
             out.push_str(&format!(
                 "\n## Result — {}\n",
-                if r.success {
-                    "success "
-                } else {
-                    "failure "
-                }
+                if r.success { "success " } else { "failure " }
             ));
             if let Some(err) = &r.error {
                 out.push_str(&format!("\n**error:** {}\n", err));

@@ -546,4 +546,17 @@ mod tests {
     fn truncate_display_keeps_short_input_intact() {
         assert_eq!(truncate_display("abc", 10), "abc");
     }
+
+    /// harness 注入的 system-reminder 块不能漏到 UI 文本里。
+    #[test]
+    fn sanitize_for_tui_strips_system_reminder_blocks() {
+        let open = format!("<{}>", "system-reminder");
+        let close = format!("</{}>", "system-reminder");
+        let raw = format!("before\n{open}\nHidden harness prompt\n{close}\nafter");
+        let out = sanitize_for_tui(&raw);
+        assert!(!out.contains("Hidden harness prompt"));
+        assert!(!out.contains("system-reminder"));
+        assert!(out.contains("before"));
+        assert!(out.contains("after"));
+    }
 }

@@ -44,7 +44,11 @@ impl RunId {
     }
 
     /// 派生子运行，保留 session/agent 归属并绑定父 id。
-    pub fn child(&self, run_id: impl Into<String>, originating_tool_call_id: Option<String>) -> Self {
+    pub fn child(
+        &self,
+        run_id: impl Into<String>,
+        originating_tool_call_id: Option<String>,
+    ) -> Self {
         Self {
             run_id: run_id.into(),
             session_id: self.session_id.clone(),
@@ -79,9 +83,15 @@ pub enum ControlState {
     /// 已请求取消/停止，但尚未确认。
     StopRequested { requested_ms: u64 },
     /// 已发出信号，等待确认。
-    Signalled { signal: StopSignal, signalled_ms: u64 },
+    Signalled {
+        signal: StopSignal,
+        signalled_ms: u64,
+    },
     /// 已确认退出，附带真实退出码。
-    ConfirmedStopped { stopped_ms: u64, exit_code: Option<i32> },
+    ConfirmedStopped {
+        stopped_ms: u64,
+        exit_code: Option<i32>,
+    },
     /// 远端结果未知：不能宣称已停止，也不能盲目重试。
     RemoteUnknown { since_ms: u64 },
 }
@@ -96,9 +106,7 @@ impl ControlState {
     pub fn stop_requested(&self) -> bool {
         matches!(
             self,
-            Self::StopRequested { .. }
-                | Self::Signalled { .. }
-                | Self::ConfirmedStopped { .. }
+            Self::StopRequested { .. } | Self::Signalled { .. } | Self::ConfirmedStopped { .. }
         )
     }
 }
@@ -160,6 +168,9 @@ impl RunRecord {
     }
 
     fn mark_remote_unknown(&mut self) {
+        if self.control.is_confirmed_stopped() {
+            return;
+        }
         self.control = ControlState::RemoteUnknown {
             since_ms: self.elapsed_ms(),
         };
@@ -180,11 +191,18 @@ impl RunRegistry {
     /// 注册一条运行；同 run_id 重复注册忽略。
     pub fn register(&self, id: RunId, kind: RunKind) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entry(id.run_id.clone()).or_insert_with(|| RunRecord::new(id, kind));
+        inner
+            .entry(id.run_id.clone())
+            .or_insert_with(|| RunRecord::new(id, kind));
     }
 
     /// 仅当 owner 匹配时返回记录的可变引用，防止跨 session 控制。
-    pub fn with_record<R>(&self, run_id: &str, owner: &RunId, f: impl FnOnce(&RunRecord) -> R) -> Option<R> {
+    pub fn with_record<R>(
+        &self,
+        run_id: &str,
+        owner: &RunId,
+        f: impl FnOnce(&RunRecord) -> R,
+    ) -> Option<R> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let record = inner.get(run_id)?;
         if !record.id.same_owner(owner) {
@@ -193,18 +211,18 @@ impl RunRegistry {
         Some(f(record))
     }
 
-    fn mutate(&self, run_id: &str, f: impl FnOnce(&mut RunRecord) -> bool) -> bool {
+    fn mutate(&self, run_id: &str, owner: &RunId, f: impl FnOnce(&mut RunRecord) -> bool) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.get_mut(run_id) {
-            Some(record) => f(record),
-            None => false,
+            Some(record) if record.id.same_owner(owner) => f(record),
+            _ => false,
         }
     }
 
     /// 请求停止：只在未请求过时写入，不重复消耗信号预算。
     /// 返回 true 表示本次调用真的产生了状态变化。
-    pub fn request_stop(&self, run_id: &str) -> bool {
-        self.mutate(run_id, |record| {
+    pub fn request_stop(&self, run_id: &str, owner: &RunId) -> bool {
+        self.mutate(run_id, owner, |record| {
             if record.control.stop_requested() {
                 return false;
             }
@@ -214,24 +232,24 @@ impl RunRegistry {
     }
 
     /// 记录已发信号（协作取消 / TERM / KILL）。
-    pub fn signal(&self, run_id: &str, signal: StopSignal) -> bool {
-        self.mutate(run_id, |record| {
+    pub fn signal(&self, run_id: &str, owner: &RunId, signal: StopSignal) -> bool {
+        self.mutate(run_id, owner, |record| {
             record.signal(signal);
             true
         })
     }
 
     /// 确认退出，写入真实退出码。
-    pub fn confirm_stopped(&self, run_id: &str, exit_code: Option<i32>) -> bool {
-        self.mutate(run_id, |record| {
+    pub fn confirm_stopped(&self, run_id: &str, owner: &RunId, exit_code: Option<i32>) -> bool {
+        self.mutate(run_id, owner, |record| {
             record.confirm_stopped(exit_code);
             true
         })
     }
 
     /// 远端结果未知：不宣称停止，留给确定性策略处理。
-    pub fn mark_remote_unknown(&self, run_id: &str) -> bool {
-        self.mutate(run_id, |record| {
+    pub fn mark_remote_unknown(&self, run_id: &str, owner: &RunId) -> bool {
+        self.mutate(run_id, owner, |record| {
             record.mark_remote_unknown();
             true
         })
@@ -248,10 +266,23 @@ impl RunRegistry {
     }
 
     /// 移除已确认停止的记录（清理）；未确认的不能静默移除。
-    pub fn cleanup(&self, run_id: &str) -> bool {
+    pub fn cleanup(&self, run_id: &str, owner: &RunId) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.get(run_id) {
-            Some(record) if record.control.is_confirmed_stopped() => inner.remove(run_id).is_some(),
+            Some(record)
+                if record.control.is_confirmed_stopped() && record.id.same_owner(owner) =>
+            {
+                inner.remove(run_id).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// 正常完成时移除记录；与 cleanup 不同，不要求已进入停止终态。
+    pub fn forget(&self, run_id: &str, owner: &RunId) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.get(run_id) {
+            Some(record) if record.id.same_owner(owner) => inner.remove(run_id).is_some(),
             _ => false,
         }
     }
@@ -272,8 +303,6 @@ pub struct RunCapabilities {
     pub cooperative_cancel: bool,
     pub process_signal: bool,
     pub confirm_stopped: bool,
-    pub progress: bool,
-    pub needs_user_input: bool,
 }
 
 impl RunCapabilities {
@@ -284,8 +313,6 @@ impl RunCapabilities {
             cooperative_cancel: true,
             process_signal: true,
             confirm_stopped: true,
-            progress: false,
-            needs_user_input: false,
         }
     }
 
@@ -331,7 +358,10 @@ mod tests {
         let child = root.child("child", Some("tool-child".into()));
         assert_eq!(child.parent_run_id.as_deref(), Some("root"));
         assert!(root.same_owner(&child));
-        assert_eq!(child.originating_tool_call_id.as_deref(), Some("tool-child"));
+        assert_eq!(
+            child.originating_tool_call_id.as_deref(),
+            Some("tool-child")
+        );
 
         let different = RunId::root("other", "session-2", "agent-1", None);
         assert!(!root.same_owner(&different));
@@ -379,12 +409,14 @@ mod tests {
         assert!(registry.with_record("r", &stranger, |_| ()).is_none());
         assert!(registry.with_record("r", &id, |_| ()).is_some());
 
-        assert!(registry.request_stop("r"));
+        assert!(registry.request_stop("r", &id));
         // 重复请求不覆盖首次时间，也不重复消耗预算。
-        assert!(!registry.request_stop("r"));
-        assert!(registry.signal("r", StopSignal::Kill));
-        assert!(registry.confirm_stopped("r", Some(-1)));
-        assert!(registry.cleanup("r"));
+        assert!(!registry.request_stop("r", &id));
+        assert!(!registry.request_stop("r", &stranger));
+        assert!(registry.signal("r", &id, StopSignal::Kill));
+        assert!(!registry.signal("r", &stranger, StopSignal::Kill));
+        assert!(registry.confirm_stopped("r", &id, Some(-1)));
+        assert!(registry.cleanup("r", &id));
         assert!(registry.is_empty());
     }
 
@@ -392,8 +424,8 @@ mod tests {
     fn cleanup_refuses_unconfirmed_runs() {
         let registry = RunRegistry::new();
         let id = owner("r");
-        registry.register(id, RunKind::Bash);
-        assert!(!registry.cleanup("r"));
+        registry.register(id.clone(), RunKind::Bash);
+        assert!(!registry.cleanup("r", &id));
         assert_eq!(registry.len(), 1);
     }
 

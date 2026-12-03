@@ -303,9 +303,8 @@ impl AttemptHistory {
             .collect();
 
         if recent_failures.len() >= 3 {
-            summary.push_str(
-                "\nMultiple consecutive failures detected. Try a different approach.\n",
-            );
+            summary
+                .push_str("\nMultiple consecutive failures detected. Try a different approach.\n");
         }
 
         summary

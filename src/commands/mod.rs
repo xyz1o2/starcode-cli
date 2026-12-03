@@ -961,10 +961,7 @@ async fn index_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
     if !dir.exists() {
         ctx.state.chat_history.push(crate::types::ChatEntry {
             is_streaming: Some(false),
-            ..crate::types::ChatEntry::assistant(format!(
-                "Directory not found: {}",
-                dir.display()
-            ))
+            ..crate::types::ChatEntry::assistant(format!("Directory not found: {}", dir.display()))
         });
         return Ok(());
     }
@@ -1081,10 +1078,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         } else {
             ctx.state.chat_history.push(crate::types::ChatEntry {
                 is_streaming: Some(false),
-                ..crate::types::ChatEntry::assistant(format!(
-                    "Unknown feature flag: {}",
-                    flag_name
-                ))
+                ..crate::types::ChatEntry::assistant(format!("Unknown feature flag: {}", flag_name))
             });
         }
     } else if args.len() == 2 {
@@ -1095,10 +1089,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         if ctx.state.feature_flags.get_flag(flag_name).is_none() {
             ctx.state.chat_history.push(crate::types::ChatEntry {
                 is_streaming: Some(false),
-                ..crate::types::ChatEntry::assistant(format!(
-                    "Unknown feature flag: {}",
-                    flag_name
-                ))
+                ..crate::types::ChatEntry::assistant(format!("Unknown feature flag: {}", flag_name))
             });
             return Ok(());
         }

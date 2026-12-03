@@ -552,8 +552,15 @@ impl Transport for StreamableHttpTransport {
     }
 
     async fn receive(&self) -> Result<Option<Value>, McpError> {
-        let mut buf = self.buffer.lock().await;
-        Ok(buf.pop_front())
+        loop {
+            let message = self.buffer.lock().await.pop_front();
+            if let Some(message) = message {
+                return Ok(Some(message));
+            }
+            // HTTP 请求是逐次 POST：没有后台推送时缓冲区为空是正常的，
+            // 不能把它当作连接关闭，否则读取任务会永久退出。
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     async fn close(&self) -> Result<(), McpError> {

@@ -165,10 +165,7 @@ pub(crate) fn register_test_bash_task(
         tail: Arc::new(StdMutex::new(String::new())),
         started_at: Instant::now(),
     });
-    BASH_RUNS.register(
-        owner.clone(),
-        crate::core::run_identity::RunKind::Bash,
-    );
+    BASH_RUNS.register(owner.clone(), crate::core::run_identity::RunKind::Bash);
     BASH_TASKS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -431,7 +428,7 @@ fn spawn_watcher(
             handle.exit_code.store(code, Ordering::SeqCst);
         }
         if let Some(run_id) = &handle.run_id {
-            BASH_RUNS.confirm_stopped(&run_id.run_id, exit_code);
+            BASH_RUNS.confirm_stopped(&run_id.run_id, &run_id, exit_code);
         }
         let killed = handle.stop_requested.load(Ordering::SeqCst)
             || matches!(
@@ -729,8 +726,8 @@ pub async fn request_stop_bash_task(
         return Ok(true);
     }
     handle.state.store(STATE_STOPPING, Ordering::SeqCst);
-    BASH_RUNS.request_stop(task_id);
-    BASH_RUNS.signal(task_id, crate::core::run_identity::StopSignal::Term);
+    BASH_RUNS.request_stop(task_id, owner);
+    BASH_RUNS.signal(task_id, owner, crate::core::run_identity::StopSignal::Term);
 
     {
         let mut slot = handle.child.lock().await;
@@ -847,9 +844,7 @@ impl ToolInvocation for KillShellInvocation {
                 return_display: Some(msg.clone()),
                 output: msg,
                 error: None,
-                data: Some(
-                    serde_json::json!({"task_id": handle.id, "stop_requested": requested}),
-                ),
+                data: Some(serde_json::json!({"task_id": handle.id, "stop_requested": requested})),
             })
         })
     }

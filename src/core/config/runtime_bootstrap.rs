@@ -83,6 +83,9 @@ pub async fn build_runtime_services(
     let run_registry = existing_runtime
         .map(|runtime| runtime.run_registry())
         .unwrap_or_else(crate::core::run_identity::RunRegistry::new);
+    let mcp_requests = existing_runtime
+        .map(|runtime| runtime.mcp_requests())
+        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())));
 
     let mut registry_config = config.clone();
     registry_config.install_runtime_services(
@@ -95,7 +98,8 @@ pub async fn build_runtime_services(
         .with_model_switch_cell(model_switch_cell.clone())
         .with_agent_hub(agent_hub_for_registry)
         .with_subagent_tasks(subagent_tasks.clone())
-        .with_run_registry(run_registry.clone()),
+        .with_run_registry(run_registry.clone())
+        .with_mcp_requests(mcp_requests.clone()),
     );
     let registry_config = Arc::new(registry_config);
 
@@ -128,7 +132,8 @@ pub async fn build_runtime_services(
         .with_model_switch_cell(model_switch_cell)
         .with_agent_hub(agent_hub)
         .with_subagent_tasks(subagent_tasks)
-        .with_run_registry(run_registry);
+        .with_run_registry(run_registry)
+        .with_mcp_requests(mcp_requests);
 
     Ok(RuntimeBootstrapArtifacts { services })
 }

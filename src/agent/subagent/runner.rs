@@ -936,7 +936,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_hook_closes_control_before_reporting_the_outcome() {
-        use crate::core::hooks::store::{HookStore, ManagedHookEvent, list_hooks, save_store};
+        use crate::core::hooks::store::{list_hooks, save_store, HookStore, ManagedHookEvent};
         let root = tempfile::tempdir().unwrap();
         crate::agent::hooks::install_subagent_hook_recorder(root.path()).await;
         let mut hooks = list_hooks(root.path()).await.unwrap();
@@ -1010,7 +1010,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn lifecycle_hooks_freeze_the_current_session_root_for_each_attempt() {
-        use crate::core::hooks::store::{HookStore, ManagedHookEvent, list_hooks, save_store};
+        use crate::core::hooks::store::{list_hooks, save_store, HookStore, ManagedHookEvent};
         let original = tempfile::tempdir().unwrap();
         let current = tempfile::tempdir().unwrap();
         let next = tempfile::tempdir().unwrap();
@@ -1053,12 +1053,10 @@ mod tests {
         assert!(!next.path().join("lifecycle.log").exists());
         let log = std::fs::read_to_string(current.path().join("lifecycle.log")).unwrap();
         assert_eq!(log.lines().count(), 2, "Start/Stop 必须使用同一目录");
-        assert!(
-            runner
-                .run(SubAgentRequest::new("next attempt").with_parent_depth(usize::MAX))
-                .await
-                .is_err()
-        );
+        assert!(runner
+            .run(SubAgentRequest::new("next attempt").with_parent_depth(usize::MAX))
+            .await
+            .is_err());
         let log = std::fs::read_to_string(next.path().join("lifecycle.log")).unwrap();
         assert_eq!(log.lines().count(), 2);
     }
@@ -1338,21 +1336,15 @@ mod tests {
             );
             let requests = server.await.unwrap();
             assert_eq!(requests.len(), 2);
-            assert!(
-                requests[0]["tools"]
-                    .as_array()
-                    .is_some_and(|tools| !tools.is_empty())
-            );
-            assert!(
-                requests[1]
-                    .get("tools")
-                    .is_none_or(|tools| tools.as_array().is_none_or(Vec::is_empty))
-            );
-            assert!(
-                requests[1]
-                    .to_string()
-                    .contains("final turn within your existing turn budget")
-            );
+            assert!(requests[0]["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()));
+            assert!(requests[1]
+                .get("tools")
+                .is_none_or(|tools| tools.as_array().is_none_or(Vec::is_empty)));
+            assert!(requests[1]
+                .to_string()
+                .contains("final turn within your existing turn budget"));
         })
         .await
         .expect("turn-budget HTTP regression timed out");
@@ -1687,7 +1679,7 @@ mod tests {
 
     #[tokio::test]
     async fn resume_inherits_type_before_routing_and_rejects_conflicts() {
-        use crate::agent::subagent::router::{AgentRoute, route_agent_call};
+        use crate::agent::subagent::router::{route_agent_call, AgentRoute};
         use crate::core::agents::{AgentToolFullInput, SubagentType};
         let root = tempfile::tempdir().unwrap();
         let config = Arc::new(Config::new(crate::core::config::ConfigParameters {
@@ -1725,24 +1717,20 @@ mod tests {
             }
         ));
         input.subagent_type = Some(SubagentType::Editor);
-        assert!(
-            runner
-                .resolve_resume_type(&mut input)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("original subagent type")
-        );
+        assert!(runner
+            .resolve_resume_type(&mut input)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("original subagent type"));
         let mut request = SubAgentRequest::new("continue").with_identity("explore-old");
         request.resume = Some("explore-old".into());
-        assert!(
-            runner
-                .run(request)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("new task identity")
-        );
+        assert!(runner
+            .run(request)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("new task identity"));
         input.resume = Some("missing".into());
         assert!(runner.resolve_resume_type(&mut input).await.is_err());
     }
@@ -1816,15 +1804,13 @@ mod tests {
                 ..Default::default()
             });
             fresh.initialize().await.unwrap();
-            assert!(
-                fresh
-                    .runtime_subagent_tasks()
-                    .unwrap()
-                    .lock()
-                    .await
-                    .get(&launch.agent_id)
-                    .is_none()
-            );
+            assert!(fresh
+                .runtime_subagent_tasks()
+                .unwrap()
+                .lock()
+                .await
+                .get(&launch.agent_id)
+                .is_none());
             let historical =
                 crate::core::tools::task_management::TaskOutputTool::new(Arc::new(fresh))
                     .create_invocation(serde_json::json!({"task_id": launch.agent_id}))
@@ -1843,12 +1829,10 @@ mod tests {
             assert_eq!(stored.status, Some(NotificationStatus::Failed));
             assert_eq!(stored.output_file, launch.output_file);
             assert!(stored.output_error.is_none());
-            assert!(
-                tokio::fs::read_to_string(&stored.output_file)
-                    .await
-                    .unwrap()
-                    .contains("SubAgent failed")
-            );
+            assert!(tokio::fs::read_to_string(&stored.output_file)
+                .await
+                .unwrap()
+                .contains("SubAgent failed"));
             assert!(matches!(
                 notifications[0].status,
                 NotificationStatus::Failed
@@ -2016,25 +2000,21 @@ mod tests {
         assert!(!queue.lock().await.has_inflight());
         assert!(queue.lock().await.drain_for_next_turn().is_empty());
         assert!(runner.resolve_name("stoppable-worker").await.is_none());
-        assert!(
-            config
-                .runtime_agent_hub()
-                .unwrap()
-                .lock()
-                .await
-                .resolve(&launch.agent_id)
-                .is_none()
-        );
+        assert!(config
+            .runtime_agent_hub()
+            .unwrap()
+            .lock()
+            .await
+            .resolve(&launch.agent_id)
+            .is_none());
         let snapshot =
             crate::agent::subagent::session::AgentSession::load(config.storage(), &launch.agent_id)
                 .await;
         if block_session_save {
             assert!(snapshot.is_err());
-            assert!(
-                notifications[0]
-                    .result
-                    .contains("Failed to create agent session directory")
-            );
+            assert!(notifications[0]
+                .result
+                .contains("Failed to create agent session directory"));
         } else {
             assert!(snapshot.unwrap().messages.iter().any(|m| m.role == "user"));
         }
@@ -2047,11 +2027,9 @@ mod tests {
         assert_eq!(output.data.unwrap()["status"], "killed");
         assert!(output.output.contains("stopped by request"));
         if block_session_save {
-            assert!(
-                output
-                    .output
-                    .contains("Failed to create agent session directory")
-            );
+            assert!(output
+                .output
+                .contains("Failed to create agent session directory"));
         }
         let response = tool
             .create_invocation(serde_json::json!({"task_id": launch.agent_id}))
@@ -2115,29 +2093,23 @@ mod tests {
         .await
         .expect("panic must close both streams and finish the background task");
         assert_eq!(notification.status, NotificationStatus::Failed);
-        assert!(
-            notification
-                .result
-                .contains("without returning session context")
-        );
-        assert!(
-            !config
-                .storage()
-                .project_subagent_sessions_dir()
-                .join(format!("{}.json", launch.agent_id))
-                .exists()
-        );
+        assert!(notification
+            .result
+            .contains("without returning session context"));
+        assert!(!config
+            .storage()
+            .project_subagent_sessions_dir()
+            .join(format!("{}.json", launch.agent_id))
+            .exists());
         assert!(runner.resolve_name("panic-worker").await.is_none());
         assert!(!queue.lock().await.has_inflight());
-        assert!(
-            config
-                .runtime_agent_hub()
-                .unwrap()
-                .lock()
-                .await
-                .resolve(&launch.agent_id)
-                .is_none()
-        );
+        assert!(config
+            .runtime_agent_hub()
+            .unwrap()
+            .lock()
+            .await
+            .resolve(&launch.agent_id)
+            .is_none());
         assert_eq!(
             runner
                 .tasks
@@ -2226,22 +2198,18 @@ mod tests {
             }]);
         progress.content = Some("intermediate progress must not leak".into());
         history.push(progress);
-        assert!(
-            !subagent_execution_error("limit", &history)
-                .message
-                .contains("intermediate")
-        );
+        assert!(!subagent_execution_error("limit", &history)
+            .message
+            .contains("intermediate"));
         history.push(StarMessage::assistant(
             "auth.rs contains the handler; tests unfinished",
         ));
         let error = subagent_execution_error("Max turns reached", &history);
         assert_eq!(error.kind, SubAgentErrorKind::ExecutionFailed);
         assert!(error.message.contains("Partial result"));
-        assert!(
-            error
-                .message
-                .contains("auth.rs contains the handler; tests unfinished")
-        );
+        assert!(error
+            .message
+            .contains("auth.rs contains the handler; tests unfinished"));
         assert!(!error.message.contains("parent answer"));
         assert!(!error.message.contains("intermediate"));
     }

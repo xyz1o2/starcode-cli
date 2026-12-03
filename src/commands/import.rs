@@ -1873,18 +1873,18 @@ pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(error) => {
-            ctx.state.chat_history.push(
-                crate::types::ChatEntry::assistant(format!("{error}")).with_streaming(false),
-            );
+            ctx.state
+                .chat_history
+                .push(crate::types::ChatEntry::assistant(format!("{error}")).with_streaming(false));
             return Ok(());
         }
     };
     let env = match ImportEnv::from_process() {
         Ok(env) => env,
         Err(error) => {
-            ctx.state.chat_history.push(
-                crate::types::ChatEntry::assistant(format!("{error}")).with_streaming(false),
-            );
+            ctx.state
+                .chat_history
+                .push(crate::types::ChatEntry::assistant(format!("{error}")).with_streaming(false));
             return Ok(());
         }
     };

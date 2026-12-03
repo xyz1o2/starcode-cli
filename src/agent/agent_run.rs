@@ -844,11 +844,9 @@ mod tests {
     fn skill_protocol_requires_trusted_intent_and_preserves_positional_arguments() {
         let args = vec!["two  words", "", r"C:\work\path", "中文\nnext"];
         let text = format!("/directory-id {}", serde_json::to_string(&args).unwrap());
-        assert!(
-            user_skill_call(crate::types::InputIntent::Literal, &text)
-                .unwrap()
-                .is_none()
-        );
+        assert!(user_skill_call(crate::types::InputIntent::Literal, &text)
+            .unwrap()
+            .is_none());
         let call = user_skill_call(crate::types::InputIntent::CommandEligible, &text)
             .unwrap()
             .unwrap();
@@ -922,7 +920,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn trusted_user_skill_blocking_pre_hooks_prevent_execution_and_post_hooks() {
-        use crate::core::hooks::store::{HookStore, ManagedHookEvent, save_store};
+        use crate::core::hooks::store::{save_store, HookStore, ManagedHookEvent};
         use crate::core::policy::{ApprovalMode, PolicyEngine, PolicyEngineConfig};
         for definition_level in [false, true] {
             let (directory, mut agent, bus) = user_skill_fixture(
@@ -985,7 +983,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn trusted_user_skill_post_hooks_observe_success_and_failure() {
-        use crate::core::hooks::store::{HookStore, ManagedHookEvent, save_store};
+        use crate::core::hooks::store::{save_store, HookStore, ManagedHookEvent};
         for available in [true, false] {
             let (directory, mut agent, _) = user_skill_fixture(
                 crate::core::policy::PolicyEngine::new(crate::core::policy::PolicyEngineConfig {
@@ -1229,13 +1227,11 @@ mod tests {
             panic!("expected tool result before any provider activity");
         };
         assert!(result.success, "{result:?}");
-        assert!(
-            result
-                .llm_content
-                .as_deref()
-                .unwrap()
-                .contains("Run argument")
-        );
+        assert!(result
+            .llm_content
+            .as_deref()
+            .unwrap()
+            .contains("Run argument"));
         assert_eq!(
             result.data.as_ref().unwrap()["turn_thinking_effort"],
             serde_json::to_value(crate::types::ThinkingEffort::High).unwrap()
@@ -1378,11 +1374,9 @@ mod tests {
             let requests = server.await.unwrap();
             assert_eq!(requests[0]["reasoning_effort"], "high");
             assert_eq!(requests[1]["reasoning_effort"], "low");
-            assert!(
-                requests[0]["messages"]
-                    .to_string()
-                    .contains("skill_sandbox")
-            );
+            assert!(requests[0]["messages"]
+                .to_string()
+                .contains("skill_sandbox"));
         })
         .await
         .expect("user skill effort regression must finish using only the local server");

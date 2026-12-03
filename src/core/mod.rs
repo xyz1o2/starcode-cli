@@ -1,7 +1,6 @@
 pub mod context;
 pub mod routing;
 
-pub mod run_identity;
 pub mod acp;
 pub mod agents;
 pub mod analytics;
@@ -47,6 +46,7 @@ pub mod proactive;
 pub mod prompt_suggestion;
 pub mod remote;
 pub mod remote_settings;
+pub mod run_identity;
 pub mod sandbox;
 pub mod secure_storage;
 pub mod self_tuning;

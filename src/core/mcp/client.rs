@@ -10,7 +10,6 @@ use tokio::time::{timeout, Duration};
 pub struct McpClient {
     transport: Arc<dyn Transport>,
     controller: RequestController,
-    pub next_id: u64,
     initialized: bool,
     pub cancellation_support: CancellationSupport,
     pub tool_list_changed_seen: bool,
@@ -25,7 +24,6 @@ impl McpClient {
         Self {
             transport,
             controller,
-            next_id: 1,
             initialized: false,
             cancellation_support: CancellationSupport::Unknown,
             tool_list_changed_seen: false,
@@ -45,7 +43,6 @@ impl McpClient {
 
         let req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": self.next_id,
             "method": "initialize",
             "params": {
                 "protocolVersion": "2024-11-05",
@@ -53,7 +50,6 @@ impl McpClient {
                 "capabilities": {}
             }
         });
-        self.next_id += 1;
         let result = self.send_and_wait(req).await?;
         self.cancellation_support = CancellationSupport::from_initialize_result(&result);
         self.controller
@@ -77,10 +73,8 @@ impl McpClient {
         self.ensure_initialized().await?;
         let req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": self.next_id,
             "method": "ping"
         });
-        self.next_id += 1;
         self.send_and_wait(req).await.map(|_| ())
     }
 
@@ -133,14 +127,12 @@ impl McpClient {
         };
         let req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": self.next_id,
             "method": "tools/call",
             "params": {
                 "name": tool_name,
                 "arguments": args_obj
             }
         });
-        self.next_id += 1;
         self.controller.begin_request(req)
     }
 
@@ -171,14 +163,12 @@ impl McpClient {
 
         let req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": self.next_id,
             "method": "tools/call",
             "params": {
                 "name": tool_name,
                 "arguments": args_obj
             }
         });
-        self.next_id += 1;
         self.send_and_wait(req).await
     }
 
@@ -198,11 +188,9 @@ impl McpClient {
 
         let req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": self.next_id,
             "method": "prompts/get",
             "params": params
         });
-        self.next_id += 1;
         self.send_and_wait(req).await
     }
 
@@ -211,13 +199,11 @@ impl McpClient {
 
         let req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": self.next_id,
             "method": "resources/read",
             "params": {
                 "uri": uri
             }
         });
-        self.next_id += 1;
 
         let result = self.send_and_wait(req).await?;
 
