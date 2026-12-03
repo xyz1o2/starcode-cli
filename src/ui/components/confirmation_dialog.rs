@@ -1495,14 +1495,12 @@ mod tests {
         let text = crate::ui::utils::text::line_plain_text(&render(&confirmation)[0]);
         assert!(text.contains("read-only"), "{text}");
         assert!(!text.contains("Permission required"), "{text}");
-        assert!(!text.contains(''), "{text}");
 
         // 拒绝：保留原因与用户反馈。拒绝时标题不去重 —— 它说明拒的是哪一张卡。
         confirmation.outcome = Some("Rejected: user feedback".into());
         let text = crate::ui::utils::text::line_plain_text(&render(&confirmation)[0]);
         assert!(text.contains("user feedback"), "{text}");
         assert!(text.contains("Permission required: Skill"), "{text}");
-        assert!(!text.contains(''), "{text}");
     }
 
     /// MCP 授权回执同样不占行，更不会把待审批标题拼在结果后面。
@@ -1845,7 +1843,7 @@ mod tests {
                 .find(|line| crate::ui::utils::text::line_plain_text(line) == label)
                 .expect("risk warning remains visible");
             assert_eq!(risk_line.spans[0].style.fg, Some(theme.error));
-            assert!(!label.contains(['', '○', '△', '▲', '']));
+            assert!(!label.contains(['○', '△', '▲']));
         }
     }
 

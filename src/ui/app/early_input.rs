@@ -268,7 +268,7 @@ mod tests {
             KeyCode::Char('检'),
             KeyCode::Char('查'),
             KeyCode::Enter,
-            KeyCode::Char(''),
+            KeyCode::Char('a'),
             KeyCode::Backspace,
         ] {
             assert!(handle_key(&buffer, KeyEvent::new(code, KeyModifiers::NONE)).is_continue());

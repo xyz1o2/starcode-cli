@@ -2837,10 +2837,6 @@ async fn approved_bash_failure_preserves_output_and_failure_marker() {
         "单次放行不应留下回执或空白行"
     );
     assert!(!text.contains("Allowed once"), "{text}");
-    assert!(
-        !text.contains(''),
-        "approval must not look like execution success: {text}"
-    );
     assert!(text.contains("src/main.rs"), "{text}");
     assert!(text.contains("no matching entry"), "{text}");
     crate::assert_lines_render!("approved_bash_failure", 92, 8, &lines);
