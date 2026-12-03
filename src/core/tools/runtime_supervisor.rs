@@ -222,7 +222,8 @@ impl ShadowSession {
             SamplePhase::Started if snapshot.workload == Workload::Unknown => return,
             SamplePhase::Started if self.attempts > 0 => return,
             SamplePhase::Running => {
-                if self.running_sampled || snapshot.elapsed_ms < RUNNING_SAMPLE_AFTER.as_millis() as u64
+                if self.running_sampled
+                    || snapshot.elapsed_ms < RUNNING_SAMPLE_AFTER.as_millis() as u64
                 {
                     return;
                 }
@@ -332,11 +333,14 @@ mod tests {
             tools: Option<Vec<crate::types::StarTool>>,
             options: &crate::llm::LlmRequestOptions,
         ) -> Result<crate::types::StarResponse, Box<dyn std::error::Error + Send + Sync>> {
-            self.seen.lock().expect("recording lock poisoned").push(RecordedRequest {
-                messages,
-                tools,
-                effort: options.thinking_effort.clone(),
-            });
+            self.seen
+                .lock()
+                .expect("recording lock poisoned")
+                .push(RecordedRequest {
+                    messages,
+                    tools,
+                    effort: options.thinking_effort.clone(),
+                });
             match self.reply {
                 Ok(reply) => Ok(crate::types::StarResponse {
                     choices: vec![crate::types::StarChoice {
@@ -345,11 +349,7 @@ mod tests {
                     }],
                     usage: None,
                 }),
-                Err(message) => Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    message,
-                )
-                .into()),
+                Err(message) => Err(std::io::Error::new(std::io::ErrorKind::Other, message).into()),
             }
         }
 
@@ -370,7 +370,10 @@ mod tests {
             Some(true),
             None,
         )
-        .with_inner_for_test(Box::new(RecordingClient { seen: seen.clone(), reply }));
+        .with_inner_for_test(Box::new(RecordingClient {
+            seen: seen.clone(),
+            reply,
+        }));
         (client, seen)
     }
 
@@ -406,26 +409,62 @@ mod tests {
         }
     }
 
-    fn session(result: Result<Recommendation, JudgeFailure>, hang: bool) -> (ShadowSession, Arc<AtomicUsize>) {
+    fn session(
+        result: Result<Recommendation, JudgeFailure>,
+        hang: bool,
+    ) -> (ShadowSession, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let judge = Arc::new(FakeJudge { calls: calls.clone(), result, hang });
-        (ShadowSession::with_judge(SupervisorMode::Shadow, Some(judge)), calls)
+        let judge = Arc::new(FakeJudge {
+            calls: calls.clone(),
+            result,
+            hang,
+        });
+        (
+            ShadowSession::with_judge(SupervisorMode::Shadow, Some(judge)),
+            calls,
+        )
     }
 
     #[test]
     fn mode_is_opt_in_and_does_not_accept_auto() {
-        for value in [None, Some("off"), Some("auto"), Some("true"), Some("SHADOW")] {
+        for value in [
+            None,
+            Some("off"),
+            Some("auto"),
+            Some("true"),
+            Some("SHADOW"),
+        ] {
             assert_eq!(SupervisorMode::parse(value), SupervisorMode::Off);
         }
-        assert_eq!(SupervisorMode::parse(Some("shadow")), SupervisorMode::Shadow);
+        assert_eq!(
+            SupervisorMode::parse(Some("shadow")),
+            SupervisorMode::Shadow
+        );
     }
 
     #[test]
     fn response_is_strict_and_has_no_permission_or_kill_action() {
-        assert_eq!(LlmRuntimeJudge::parse_response(r#"{"action":"background"}"#), Ok(Recommendation::Background));
-        assert_eq!(LlmRuntimeJudge::parse_response(r#"{"action":"wait"}"#), Ok(Recommendation::Wait));
-        for text in ["", "background", r#"{"action":"kill"}"#, r#"{"action":"allow"}"#, r#"{"action":"wait","reason":"background"}"#, "```json\n{\"action\":\"background\"}\n```", r#"{"action":"wait","action":"background"}"#] {
-            assert_eq!(LlmRuntimeJudge::parse_response(text), Err(JudgeFailure::InvalidResponse));
+        assert_eq!(
+            LlmRuntimeJudge::parse_response(r#"{"action":"background"}"#),
+            Ok(Recommendation::Background)
+        );
+        assert_eq!(
+            LlmRuntimeJudge::parse_response(r#"{"action":"wait"}"#),
+            Ok(Recommendation::Wait)
+        );
+        for text in [
+            "",
+            "background",
+            r#"{"action":"kill"}"#,
+            r#"{"action":"allow"}"#,
+            r#"{"action":"wait","reason":"background"}"#,
+            "```json\n{\"action\":\"background\"}\n```",
+            r#"{"action":"wait","action":"background"}"#,
+        ] {
+            assert_eq!(
+                LlmRuntimeJudge::parse_response(text),
+                Err(JudgeFailure::InvalidResponse)
+            );
         }
     }
 
@@ -515,7 +554,10 @@ mod tests {
         session.sample(sample);
         let assessment = session.next().await;
         assert_eq!(assessment.recommendation, Recommendation::Wait);
-        assert_eq!(assessment.failure, Some(JudgeFailure::UnsupportedCapability));
+        assert_eq!(
+            assessment.failure,
+            Some(JudgeFailure::UnsupportedCapability)
+        );
         session.record(assessment);
         session.sample(snapshot(SamplePhase::Running));
         assert!(!session.has_pending());
@@ -534,7 +576,9 @@ mod tests {
     async fn judge_has_a_separate_timeout_budget() {
         let (mut session, _) = session(Ok(Recommendation::Background), true);
         session.sample(snapshot(SamplePhase::Started));
-        let assessment = tokio::time::timeout(Duration::from_secs(3), session.next()).await.unwrap();
+        let assessment = tokio::time::timeout(Duration::from_secs(3), session.next())
+            .await
+            .unwrap();
         assert_eq!(assessment.failure, Some(JudgeFailure::Timeout));
         assert_eq!(assessment.recommendation, Recommendation::Wait);
     }
@@ -628,7 +672,10 @@ mod tests {
         assert_eq!(request.messages[0].role, "system");
         assert_eq!(request.messages[1].role, "user");
         let payload: serde_json::Value = serde_json::from_str(
-            request.messages[1].content.as_deref().expect("snapshot body"),
+            request.messages[1]
+                .content
+                .as_deref()
+                .expect("snapshot body"),
         )
         .expect("structured snapshot");
         assert_eq!(payload, serde_json::to_value(sample).unwrap());

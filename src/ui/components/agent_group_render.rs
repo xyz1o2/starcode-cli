@@ -670,6 +670,7 @@ mod tests {
 
     #[test]
     fn bash_tasks_are_not_labeled_agents() {
+        crate::core::i18n::reset_for_tests();
         let mut info = task("bash", AgentTaskStatus::Completed);
         info.agent_type = "BashTask".into();
         let stats = [AgentStat::from_info(&info, 80)];

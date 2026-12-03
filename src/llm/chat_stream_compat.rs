@@ -262,6 +262,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reasoning_aliases_stay_separate_from_body_without_final_replay() {
+        for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+            let mut delta = serde_json::json!({"content": "answer "});
+            delta[key] = Value::String("trace ".into());
+            let events = mock_stream(vec![
+                serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta}]}),
+                serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta}]}),
+                serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            ]).await;
+            let mut body = String::new();
+            let mut reasoning = String::new();
+            let mut finished = false;
+            for event in events {
+                match event.expect("structured reasoning and body must decode") {
+                    LlmEvent::TextChunk(text) => body.push_str(&text),
+                    LlmEvent::ReasoningChunk(text) => reasoning.push_str(&text),
+                    LlmEvent::Finish(_) => finished = true,
+                    _ => {}
+                }
+            }
+            assert_eq!(body, "answer answer ", "reasoning field: {key}");
+            assert_eq!(reasoning, "trace trace ", "reasoning field: {key}");
+            assert!(finished);
+        }
+    }
+
+    #[tokio::test]
     async fn actual_empty_completion_is_still_an_error() {
         for reply in [
             serde_json::json!({"object":"chat.completion","choices":[]}),

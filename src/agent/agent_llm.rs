@@ -106,7 +106,7 @@ pub(crate) enum LlmResult {
         usage: Option<crate::types::StarUsage>,
         /// Whether content was already streamed to the UI via TextDelta (Branch B).
         content_streamed: bool,
-        /// Whether reasoning was already streamed to the UI via ReasoningDelta (Branch B).
+        /// 推理是否已通过 UI 直连或 headless 事件通道发送，避免工具前整段重放。
         reasoning_streamed: bool,
         /// True when the model hit its output token limit (finish_reason="length").
         /// Truncated tool calls have already been removed.
@@ -117,6 +117,19 @@ pub(crate) enum LlmResult {
 }
 
 impl Agent {
+    /// 推理增量只走一个通道；普通增量和净化器尾部必须采用相同的分发规则。
+    fn emit_reasoning_delta(&self, reasoning: &str) -> bool {
+        if let Some(tx) = &self.stream_tx {
+            tx.send(crate::types::StreamingChunk::reasoning_delta(reasoning))
+                .is_ok()
+        } else if let Some(tx) = &self.event_tx {
+            tx.send(AgentEvent::ReasoningDelta(reasoning.to_owned()))
+                .is_ok()
+        } else {
+            false
+        }
+    }
+
     // 调用 LLM 并处理流式响应
     pub(crate) async fn call_llm(
         &mut self,
@@ -587,8 +600,8 @@ impl Agent {
                                     }
                                 }
 
-                                // Reasoning content — streamed in real-time via Branch B
-                                // for typewriter effect, also buffered for session history.
+                                // 推理实时发送到 UI 直连或 headless 事件通道，
+                                // 同时单独累积，供会话历史保存。
                                 if let Some(raw_reasoning) =
                                     delta.get("reasoning_content").and_then(|r| r.as_str())
                                 {
@@ -619,19 +632,8 @@ impl Agent {
                                                     thinking_elapsed.as_secs_f64(), max_thinking_duration.as_secs(),
                                                 ));
                                             } else {
-                                                self.emit_direct_chunk(
-                                                    crate::types::StreamingChunk::reasoning_delta(
-                                                        &reasoning,
-                                                    ),
-                                                );
-                                                reasoning_streamed = self.stream_tx.is_some();
-                                                // 同上：headless 没有 UI 通道，
-                                                // Branch B 的思考增量没人收。
-                                                if self.stream_tx.is_none() {
-                                                    self.emit_event(AgentEvent::ReasoningDelta(
-                                                        reasoning.clone(),
-                                                    ));
-                                                }
+                                                reasoning_streamed |=
+                                                    self.emit_reasoning_delta(&reasoning);
                                                 current_reasoning.push_str(&reasoning);
                                             }
                                         }
@@ -773,10 +775,7 @@ impl Agent {
         {
             let tail = reasoning_sanitizer.flush();
             if !tail.is_empty() && !thinking_limit_reached {
-                self.emit_direct_chunk(crate::types::StreamingChunk::reasoning_delta(&tail));
-                if self.stream_tx.is_some() {
-                    reasoning_streamed = true;
-                }
+                reasoning_streamed |= self.emit_reasoning_delta(&tail);
                 current_reasoning.push_str(&tail);
             }
         }

@@ -921,7 +921,9 @@ mod tests {
             };
             assert_eq!(handle.originating_tool_call_id, origin);
             assert_eq!(
-                lookup_bash_task(&handle.id).unwrap().originating_tool_call_id,
+                lookup_bash_task(&handle.id)
+                    .unwrap()
+                    .originating_tool_call_id,
                 origin
             );
             assert!(handle.is_running());

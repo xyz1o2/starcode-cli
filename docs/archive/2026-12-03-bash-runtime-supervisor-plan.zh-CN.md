@@ -39,23 +39,28 @@ MCP adapter 要先具备真实请求身份／取消能力；Skill 应跟随其�
 
 ## 实施记录
 
-### 已写入，待编译与运行验证
+### 已写入并完成验证
 
 - 已新增 supervisor 契约、严格响应解析、复用 `StarClient` 的 adapter 和调用内 `ShadowSession`，并接入 Bash 执行循环；模式仅接受小写 `shadow`，结果始终标记 `applied=false`。
 - 已新增独立 prompt，并在两份环境变量清单登记开关。judge 请求单独指定 `ThinkingEffort::Off`，不修改主请求的全局 effort；这不保证所有兼容 provider 都在服务端关闭思考。
 - 已为后台 handle 增加调用来源，在注册／启动 watcher 前绑定；显式后台、既有总时长后台和完成通知已接线。旧 attach API 保留。
-- 已写入 supervisor mock 单测，覆盖严格 JSON、预算、采样上限、能力与失败回退、关闭无请求和短调用生命周期。
+- 已写入 supervisor mock 单测，覆盖严格 JSON、预算、采样上限、能力与失败回退、关闭无请求和短调用生命周期。已补充 256／257 字节响应边界、Unknown 工作负载的 4999／5000 ms 运行采样边界，以及 pending 启动判断不被替换、不提前消耗运行采样额度、重复 Started 不重复请求的断言；这些测试均已通过。256 字节仅为本地响应解析上限，不是 provider 输出 token 上限。
 - 已写入 adapter 记录替身测试，覆盖真实请求的 snapshot-only 数据边界、无工具／主历史、主请求 Max → judge Off → 主请求 Max 的 effort 隔离、错误脱敏、无 client 与关闭模式。替身截断 provider 调用，不访问网络。
 - 已写入五个 Unix Bash helper 回归：后台建议不执行且保留 stdout/stderr/非零退出；短命令丢弃挂起 judge；关闭及无 client 正文保持；取消不被 judge 阻塞；显式后台跳过 judge 并保持 origin → handle → 完成通知身份。短 fixture 通过预置 snapshot 检查执行循环生命周期，**尚不证明真实命令分类到启动采样、5 秒运行中采样或字节统计的完整端到端路径**。
 - 已写入后台 attach／通知测试，覆盖新旧入口和退出码发布顺序。通知入队不等于空闲主 Agent 已被唤醒；既有 KillShell 与后代持有输出管道等边界未重构。
 
-### 当前验证阻塞
+### 验证结果（2026-12-03 补跑）
 
-尝试执行以下操作时，Bash 权限分类服务返回 `temporarily unavailable (timed out)`，命令均未启动：
+此前受阻的命令已重新执行：
 
-- `cargo test --manifest-path /mnt/h/test/starcode/Cargo.toml --lib runtime_supervisor --locked -- --test-threads=1`
-- `rustfmt --edition 2021`，目标为 `runtime_supervisor.rs`、`shell.rs` 和 `bash_tasks.rs`。
+- `cargo check --workspace --all-targets --locked`：通过。
+- `cargo test --lib runtime_supervisor --locked -- --test-threads=1`：14 项通过。
+- `cargo test --lib shell --locked -- --test-threads=1`：19 项通过。
+- `cargo test --lib bash_tasks --locked -- --test-threads=1`：6 项通过；另有一项 UI 测试 `bash_tasks_are_not_labeled_agents` 因未重置 i18n 而失败，已在测试中补 `reset_for_tests()` 修复。
+- `rustfmt --edition 2021` 已对 `runtime_supervisor.rs`、`shell.rs`、`bash_tasks.rs` 执行；`cargo fmt --all -- --check` 仍因仓库既存格式漂移未全绿。
 
-因此目前只有文件写入成功的证据，**没有格式化、编译或测试通过的结论**，也没有真实模型成本／效果测量。未改变权限配置或绕过分类服务；服务恢复后需运行本计划中的检查，按真实诊断修复并更新记录。
+已静态核对 `StarClient::chat` → `chat_with_options` → `chat_completion_with_options`：显式调用级 effort 会在请求入口冻结并向内层 client 传递；当前 adapter 不传 model override，并仅构造独立 system prompt 与 snapshot 消息。替身测试已验证 Max → Off → Max 的请求级隔离，但这仍不替代多 provider 运行验证。
 
-自动提前后台、MCP／Skill adapter、AI kill、权限 judge 和跨后台生命周期协调仍未交付。未提交、推送或部署。
+当前结论：第一阶段代码已写入并通过编译与专项测试，没有真实模型成本／效果测量。未改变权限配置或绕过分类服务。
+
+自动提前后台、MCP／Skill adapter、AI kill、权限 judge 和跨后台生命周期协调仍未交付。本轮格式化和测试修复未提交；未推送或部署。

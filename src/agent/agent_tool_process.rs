@@ -172,10 +172,8 @@ impl Agent {
                 *analyzer_skill_attempted = true;
             }
 
-            // Emit the assistant's text / reasoning content BEFORE tool
-            // execution so the UI renders it above the tool-call entries.
-            // Skip if already streamed in real-time via Branch B (TextDelta/ReasoningDelta)
-            // to avoid duplicating content in the UI.
+            // 工具前补发尚未交付的内容。正文保留 headless 的 Message 契约，
+            // 推理则在 UI 直连或 headless 增量已发送后跳过整段重放。
             if !content.is_empty() && !content_streamed {
                 self.emit_event(crate::agent::messaging::AgentEvent::Message(
                     content.clone(),
@@ -2014,6 +2012,16 @@ mod tests {
 
     #[tokio::test]
     async fn verification_runs_before_the_next_local_http_request_and_emits_one_final_report() {
+        assert_local_stream_reasoning(false).await;
+    }
+
+    #[tokio::test]
+    async fn direct_stream_reasoning_is_not_replayed_on_the_event_channel() {
+        assert_local_stream_reasoning(true).await;
+    }
+
+    // 同时覆盖工具前推理、无工具最终推理和净化器尾部；相同增量必须原样保留。
+    async fn assert_local_stream_reasoning(direct_stream: bool) {
         use crate::agent::messaging::AgentEvent;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let root = tempfile::tempdir().unwrap();
@@ -2057,7 +2065,15 @@ mod tests {
                     serde_json::json!({"content":"The requested change is complete. The local verification passed."})
                 };
                 let frame = serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta}]});
-                let body = format!("data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                let mut body = String::new();
+                for reasoning in ["trace\n", "trace\n", "<"] {
+                    let frame = serde_json::json!({
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {"reasoning_content": reasoning}}],
+                    });
+                    body.push_str(&format!("data: {frame}\n\n"));
+                }
+                body.push_str(&format!("data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"));
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
             requests
@@ -2067,6 +2083,10 @@ mod tests {
             let (mut agent, _, calls) = verification_fixture(root.path(), endpoint, "passed").await;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             agent.event_tx = Some(tx);
+            let (direct_tx, mut direct_rx) = tokio::sync::mpsc::unbounded_channel();
+            if direct_stream {
+                agent.stream_tx = Some(direct_tx);
+            }
             let tools = agent.tool_executor.get_tool_definitions();
             let names = tools
                 .iter()
@@ -2110,21 +2130,66 @@ mod tests {
                     .count(),
                 1
             );
+            let expected_reasoning = "trace\ntrace\n<trace\ntrace\n<";
             let mut order = Vec::new();
+            let mut event_reasoning = String::new();
             while let Ok(event) = rx.try_recv() {
                 match event {
+                    AgentEvent::ReasoningDelta(text) => event_reasoning.push_str(&text),
                     AgentEvent::ToolFinished { tool_call, .. } => {
                         order.push(tool_call.function.name)
                     }
-                    AgentEvent::TextDelta(text) | AgentEvent::Message(text)
-                        if text.contains("The requested change is complete.") =>
-                    {
-                        order.push("final".into())
+                    AgentEvent::TextDelta(text) | AgentEvent::Message(text) => {
+                        assert!(
+                            !text.contains("trace"),
+                            "reasoning must not enter body events"
+                        );
+                        if text.contains("The requested change is complete.") {
+                            order.push("final".into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut direct_reasoning = String::new();
+            while let Ok(chunk) = direct_rx.try_recv() {
+                match chunk.chunk_type {
+                    crate::types::StreamingChunkType::ReasoningDelta => {
+                        direct_reasoning.push_str(chunk.content.as_deref().unwrap());
+                    }
+                    crate::types::StreamingChunkType::TextDelta => {
+                        let text = chunk.content.as_deref().unwrap();
+                        assert!(!text.contains("trace"));
+                        if text.contains("The requested change is complete.") {
+                            order.push("final".into());
+                        }
                     }
                     _ => {}
                 }
             }
             assert_eq!(order, ["Edit", "GetDiagnostics", "final"]);
+            assert_eq!(
+                event_reasoning,
+                if direct_stream {
+                    ""
+                } else {
+                    expected_reasoning
+                }
+            );
+            assert_eq!(
+                direct_reasoning,
+                if direct_stream {
+                    expected_reasoning
+                } else {
+                    ""
+                }
+            );
+            let saved_reasoning = messages
+                .iter()
+                .filter(|message| message.role == "assistant")
+                .filter_map(|message| message.reasoning_content.as_deref())
+                .collect::<String>();
+            assert_eq!(saved_reasoning, expected_reasoning);
         })
         .await;
         server_abort.abort();

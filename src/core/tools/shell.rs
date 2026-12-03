@@ -1781,7 +1781,10 @@ mod runtime_shadow_tests {
 
     #[tokio::test]
     async fn background_advice_preserves_foreground_output_and_failure() {
-        let fixture = Fixture::new("printf 'stdout-marker'; printf 'stderr-marker' >&2; exit 7", false);
+        let fixture = Fixture::new(
+            "printf 'stdout-marker'; printf 'stderr-marker' >&2; exit 7",
+            false,
+        );
         let (session, probe) = session(SupervisorMode::Shadow, false, true);
         let result = fixture
             .invocation
@@ -1815,7 +1818,9 @@ mod runtime_shadow_tests {
         let (session, probe) = session(SupervisorMode::Shadow, true, true);
         let result = tokio::time::timeout(
             Duration::from_millis(1500),
-            fixture.invocation.execute_with_supervisor(None, None, session),
+            fixture
+                .invocation
+                .execute_with_supervisor(None, None, session),
         )
         .await
         .expect("short command must not wait for the two-second judge budget")
@@ -1842,11 +1847,7 @@ mod runtime_shadow_tests {
         assert!(baseline.data.is_none());
         let result = fixture
             .invocation
-            .execute_with_supervisor(
-                None,
-                None,
-                ShadowSession::new(SupervisorMode::Shadow, None),
-            )
+            .execute_with_supervisor(None, None, ShadowSession::new(SupervisorMode::Shadow, None))
             .await
             .unwrap();
         assert_eq!(result.output, baseline.output);
@@ -1906,7 +1907,10 @@ mod runtime_shadow_tests {
         assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
         let task_id = data["task_id"].as_str().unwrap();
         let handle = crate::core::tools::bash_tasks::lookup_bash_task(task_id).unwrap();
-        assert_eq!(handle.originating_tool_call_id.as_deref(), Some(call.id.as_str()));
+        assert_eq!(
+            handle.originating_tool_call_id.as_deref(),
+            Some(call.id.as_str())
+        );
         let notifications = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notifications = fixture.queue.lock().await.drain_for_next_turn();
@@ -1922,7 +1926,10 @@ mod runtime_shadow_tests {
         assert_eq!(handle.exit_code(), Some(7));
         assert_eq!(notifications.len(), 1);
         assert_eq!(notifications[0].task_id, task_id);
-        assert_eq!(notifications[0].tool_use_id.as_deref(), Some(call.id.as_str()));
+        assert_eq!(
+            notifications[0].tool_use_id.as_deref(),
+            Some(call.id.as_str())
+        );
         assert_eq!(notifications[0].status, NotificationStatus::Failed);
         assert!(notifications[0].result.contains("background-output"));
         assert!(notifications[0].result.contains("Exit code: 7"));
