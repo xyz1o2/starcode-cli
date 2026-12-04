@@ -26,6 +26,9 @@ pub fn render_agent_task_entry(
     area_width: u16,
     _entry_idx: usize,
 ) -> Vec<Vec<Line<'static>>> {
+    if area_width == 0 {
+        return Vec::new();
+    }
     let mut blocks = Vec::new();
     let is_transcript = state.is_transcript_mode;
     let theme = state.theme_manager.current();
@@ -33,7 +36,7 @@ pub fn render_agent_task_entry(
     let is_bash = entry.agent_type.as_deref() == Some("BashTask");
 
     // ── 1. 头部汇总行 ──
-    let header = render_agent_header(entry, area_width, theme, is_bash);
+    let header = render_agent_header(entry, area_width, theme, is_bash, is_transcript);
     blocks.push(header);
 
     // ── 2. 子消息列表 ──
@@ -58,10 +61,19 @@ pub fn render_agent_task_entry(
         blocks.push(render_done_line(state, entry, area_width, is_bash));
     } else if sub_entries.is_empty() {
         // 初始化中
-        blocks.push(vec![Line::from(Span::styled(
-            "      Initializing…",
-            Style::default().fg(theme.inactive),
-        ))]);
+        blocks.push(wrap_task_spans(
+            vec![Span::styled(
+                format!(
+                    "      {}",
+                    entry
+                        .agent_last_tool_info
+                        .clone()
+                        .unwrap_or_else(|| crate::core::i18n::t1("agent.initializing"))
+                ),
+                theme.subtle_style(),
+            )],
+            area_width,
+        ));
     } else {
         // 分组模式：先把子条目折叠成“工具活动”行，再取尾部 N 条 + "+N more"。
         // ToolCall 条目不占进度行（结果行会给出同一活动的描述，保留会把
@@ -178,6 +190,7 @@ fn render_agent_header(
     area_width: u16,
     theme: &Theme,
     flat: bool,
+    transcript: bool,
 ) -> Vec<Line<'static>> {
     let agent_type = entry.agent_type.as_deref().unwrap_or("agent");
     let description = entry.agent_description.as_deref().unwrap_or("");
@@ -187,68 +200,18 @@ fn render_agent_header(
         .unwrap_or(&AgentTaskStatus::Running);
     let tool_count = entry.agent_tool_use_count.unwrap_or(0);
     let tokens = entry.agent_tokens.unwrap_or(0);
-    // teammate 的 `@name` 优先于类型名显示（对标 renderGroupedAgentToolUse）
-    let display_name = entry
-        .agent_name
-        .clone()
-        .unwrap_or_else(|| crate::ui::utils::format::agent_task_display_name(agent_type));
-
-    let mut spans = Vec::new();
-
-    // BashTask 没有父节点，树形字符会像从左边缘凭空长出的树枝；压平成缩进。
     let prefix = if flat { "  " } else { "├─ " };
-    spans.push(Span::styled(prefix, Style::default().fg(theme.inactive)));
+    let mut spans = task_header_spans(
+        description,
+        entry.agent_name.as_deref(),
+        agent_type,
+        status,
+        prefix,
+        theme,
+    );
 
-    // Agent 类型（粗体，带颜色）
-    let type_color = match status {
-        AgentTaskStatus::Running => theme.warning,
-        AgentTaskStatus::Completed => theme.success,
-        AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.error,
-        AgentTaskStatus::Background | AgentTaskStatus::Killed => theme.inactive,
-    };
-    spans.push(Span::styled(
-        display_name.to_string(),
-        Style::default().fg(type_color).add_modifier(Modifier::BOLD),
-    ));
-
-    let stats = if tool_count > 0 || tokens > 0 {
-        let mut parts = Vec::new();
-        if tool_count > 0 {
-            parts.push(format!(
-                "{} tool {}",
-                tool_count,
-                if tool_count == 1 { "use" } else { "uses" }
-            ));
-        }
-        if tokens > 0 {
-            parts.push(format_tokens(tokens));
-        }
-        format!(" · {}", parts.join(" · "))
-    } else {
-        String::new()
-    };
-    let fixed_width = crate::ui::utils::render::display_width(prefix)
-        + crate::ui::utils::render::display_width(&display_name)
-        + crate::ui::utils::render::display_width(&stats);
-
-    // 描述（灰色括号）：按剩余终端列数截断，不使用固定字符预算。
-    if !description.is_empty() {
-        let description_width = (area_width as usize)
-            .saturating_sub(fixed_width)
-            .saturating_sub(2);
-        if description_width >= 3 {
-            spans.push(Span::styled(
-                format!(
-                    " ({})",
-                    crate::ui::utils::text::truncate_display(description, description_width)
-                ),
-                Style::default().fg(theme.inactive),
-            ));
-        }
-    }
-
-    // 统计信息：工具使用次数 + Token 使用量
-    if tool_count > 0 || tokens > 0 {
+    // 默认卡先回答任务是什么；诊断统计只在完整转录中展开。
+    if transcript && (tool_count > 0 || tokens > 0) {
         spans.push(Span::styled(
             " · ".to_string(),
             Style::default().fg(theme.inactive),
@@ -277,7 +240,63 @@ fn render_agent_header(
         }
     }
 
-    vec![Line::from(spans)]
+    wrap_task_spans(spans, area_width)
+}
+
+/// 独立卡与组内卡共用任务优先的标题层级，不给统计预留挤占任务的列宽。
+pub(super) fn task_header_spans(
+    description: &str,
+    name: Option<&str>,
+    agent_type: &str,
+    status: &AgentTaskStatus,
+    prefix: &str,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let label = crate::ui::utils::format::agent_task_display_name(agent_type);
+    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = if description.is_empty() {
+        label.clone()
+    } else {
+        description
+    };
+    let color = match status {
+        AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.error,
+        AgentTaskStatus::Killed => theme.inactive,
+        _ => theme.foreground,
+    };
+    let mut spans = vec![
+        Span::styled(prefix.to_string(), theme.subtle_style()),
+        Span::styled(
+            title.clone(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let mut metadata = Vec::new();
+    if label != title {
+        metadata.push(label.clone());
+    }
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        if name != label && name != title {
+            metadata.push(name.to_string());
+        }
+    }
+    if !metadata.is_empty() {
+        spans.push(Span::styled(
+            format!(" · {}", metadata.join(" · ")),
+            theme.subtle_style(),
+        ));
+    }
+    spans
+}
+
+fn wrap_task_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    crate::ui::utils::render::wrap_spans_to_width(spans, usize::from(width))
+        .into_iter()
+        .map(Line::from)
+        .collect()
 }
 
 /// 渲染完成行
@@ -334,16 +353,16 @@ fn render_done_line(
         Span::styled(label.to_string(), Style::default().fg(color)),
     ];
 
-    // 统计信息
+    // 工具与 token 统计在转录中可查；默认终态只留下状态和耗时。
     let mut stats = Vec::new();
-    if tool_count > 0 {
+    if state.is_transcript_mode && tool_count > 0 {
         stats.push(format!(
             "{} tool {}",
             tool_count,
             if tool_count == 1 { "use" } else { "uses" }
         ));
     }
-    if tokens > 0 {
+    if state.is_transcript_mode && tokens > 0 {
         stats.push(format_tokens(tokens));
     }
     // 耗时取 AgentTaskInfo 的冻结值，完成后不再增长
@@ -366,23 +385,31 @@ fn render_done_line(
         spans.push(Span::styled(")", Style::default().fg(theme.inactive)));
     }
 
-    let mut lines = vec![Line::from(spans)];
+    let mut lines = wrap_task_spans(spans, area_width);
     if matches!(status, AgentTaskStatus::Failed | AgentTaskStatus::Rejected) {
         if let Some(reason) = entry
             .agent_last_tool_info
             .as_deref()
             .filter(|s| !s.is_empty())
         {
-            let width = area_width.saturating_sub(6).max(1) as usize;
-            let summary = crate::ui::utils::text::truncate_display(
-                &reason.split_whitespace().collect::<Vec<_>>().join(" "),
-                width * 2,
+            let prefix = if area_width >= 10 { "      " } else { "" };
+            let width = usize::from(area_width).saturating_sub(prefix.len()).max(1);
+            let summary = if state.is_transcript_mode {
+                reason.to_string()
+            } else {
+                crate::ui::utils::text::truncate_display(
+                    &reason.split_whitespace().collect::<Vec<_>>().join(" "),
+                    width * 2,
+                )
+            };
+            let rows = wrap_task_spans(
+                vec![Span::styled(summary, Style::default().fg(color))],
+                width as u16,
             );
-            for line in crate::ui::utils::text::wrap_detail(&summary, width) {
-                lines.push(Line::from(Span::styled(
-                    format!("      {}", line),
-                    Style::default().fg(color),
-                )));
+            for row in rows {
+                let mut spans = vec![Span::styled(prefix, theme.subtle_style())];
+                spans.extend(row.spans);
+                lines.push(Line::from(spans));
             }
         }
     }
@@ -771,6 +798,7 @@ mod tests {
     /// 同一工具连读三次 → 一行活动 ×3；ToolCall 条目不产生活动行
     #[test]
     fn condense_merges_duplicates_and_skips_tool_calls() {
+        crate::core::i18n::reset_for_tests();
         let tc = progress_tool_call("Read", r#"{"file_path":"/a/b.txt"}"#);
         let mut subs = Vec::new();
         subs.push(ChatEntry::tool_call(String::new(), tc.clone()));
@@ -790,12 +818,13 @@ mod tests {
         let items = condense_sub_activities(&subs);
         assert_eq!(items.len(), 1, "call 条目被跳过，重复活动合并");
         assert_eq!(items[0].repeats, 3);
-        assert!(items[0].text.starts_with("Read:"));
+        assert!(items[0].text.starts_with("Reading "));
     }
 
     /// 不同活动不合并，失败结果标记 success=false
     #[test]
     fn condense_keeps_distinct_activities() {
+        crate::core::i18n::reset_for_tests();
         let mut subs = Vec::new();
         for (name, args, ok) in [
             ("Read", r#"{"file_path":"/a/b.txt"}"#, true),
@@ -817,8 +846,8 @@ mod tests {
         }
         let items = condense_sub_activities(&subs);
         assert_eq!(items.len(), 3);
-        assert!(items[0].text.starts_with("Read:"));
-        assert!(items[1].text.starts_with("Bash:"));
+        assert!(items[0].text.starts_with("Reading "));
+        assert!(items[1].text.starts_with("Running "));
         assert!(!items[2].success);
     }
 }

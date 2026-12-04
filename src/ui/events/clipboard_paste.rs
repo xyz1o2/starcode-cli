@@ -265,6 +265,12 @@ pub(crate) fn poll_clipboard_read(state: &mut ChatState) -> bool {
             if !paste_confirmation_text(state, &text) {
                 if let Some(paths) = detect_file_paths(&text) {
                     insert_file_paste_block(state, paths);
+                } else if text.trim().is_empty() {
+                    // 图片读取失败且文本为空：不要静默无反馈。
+                    state.push_toast(
+                        "Clipboard has no readable image or text (unsupported terminal?)",
+                        crate::ui::state::ToastKind::Info,
+                    );
                 } else {
                     insert_paste_block(state, text);
                     maybe_auto_fold_input(state);

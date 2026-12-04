@@ -39,7 +39,7 @@ fn retry_progress_stays_visible_at_narrow_width_without_extra_rows() {
 }
 
 use super::spinner::{
-    is_latin_phrase, SHIMMER_BAND_HALF_WIDTH, SHIMMER_GAP_COLUMNS, SHIMMER_TICKS_PER_COLUMN,
+    is_latin_phrase, text_color, SHIMMER_BAND_HALF_WIDTH, SHIMMER_GAP_COLUMNS, SHIMMER_TICKS_PER_COLUMN,
     SPINNER_VERBS,
 };
 use super::*;
@@ -749,9 +749,9 @@ fn a_slow_turn_warms_to_amber_and_never_to_red() {
     );
 }
 
-/// 反向保证：工具超时仍然是真报警，且压过变暖。
+/// 像素 helper 仍支持显式报警色；仅耗时的 live 接线不能使用该通道。
 #[test]
-fn a_tool_that_never_finishes_still_turns_red() {
+fn explicit_alarm_color_remains_available_to_spinner_helper() {
     let base = Color::Rgb(10, 10, 10);
     const STALLED: Color = Color::Rgb(171, 43, 63);
 
@@ -771,6 +771,55 @@ fn a_tool_that_never_finishes_still_turns_red() {
     );
     // 工具报警优先于变暖：正在跑一个四分钟的构建恰恰最该让人知道它在占资源。
     assert_eq!(spinner_color(base, 1.0, overdue, 0), STALLED);
+}
+
+/// 慢工具不等于执行失败：真实行构建只让字形变暖，不把文字、时钟和 token 染红。
+#[test]
+fn elapsed_tool_wait_does_not_color_processing_row_as_error() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.is_streaming = true;
+    state.current_status_line = Some("Working".into());
+    state.current_tool_name = Some("Bash".into());
+    state.turn_tokens = 1200;
+    state.tool_started_at.insert(
+        "build".into(),
+        std::time::Instant::now() - std::time::Duration::from_secs(300),
+    );
+    let theme = state.theme_manager.current();
+    for tick in [0, 1, 15, 60, 120] {
+        state.animation_tick = tick;
+        let lines = processing_spinner_line(&state, 120);
+        assert_eq!(
+            lines[1].spans[0].style.fg,
+            Some(spinner_color(
+                theme.primary,
+                tool_stall_intensity(latest_active_tool_started_at(&state), tick),
+                0.0,
+                tick,
+            ))
+        );
+        for span in &lines[1].spans[1..] {
+            let color = span.style.fg.unwrap();
+            assert!(
+                [
+                    theme.primary,
+                    theme.primary_shimmer,
+                    theme.secondary,
+                    theme.inactive,
+                    Color::DarkGray,
+                ]
+                .contains(&color),
+                "unexpected wait color: {color:?}"
+            );
+        }
+    }
+    state.is_awaiting_confirmation = true;
+    let lines = processing_spinner_line(&state, 120);
+    assert_eq!(
+        lines[1].spans[0].style.fg,
+        Some(spinner_color(theme.primary, 0.0, 0.0, state.animation_tick))
+    );
 }
 
 /// 回归：`current_status_line` 此前全仓 40+ 处写入、零处渲染。

@@ -4,7 +4,7 @@
 /// - 头部汇总行：全部完成/异步/运行中
 /// - 每个 Agent 两行进度：AgentProgressLine 风格
 /// - 嵌套抑制：内部消息不显示展开提示
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::types::{AgentTaskStatus, ChatEntry};
@@ -271,69 +271,27 @@ fn render_agent_progress_lines(
 ) -> Vec<Vec<Line<'static>>> {
     let theme = state.theme_manager.current();
     let tree_char = if is_last { "└─" } else { "├─" };
-    // ── 第一行：Agent 类型 + 描述 + 统计 ──
-    let mut line1_spans = Vec::new();
-
-    // 树形连接符
-    line1_spans.push(Span::styled(
-        format!("{} ", tree_char),
-        theme.subtle_style(),
-    ));
-
-    // Agent 类型（粗体，带颜色）
-    let type_color = match stat.status {
-        AgentTaskStatus::Running | AgentTaskStatus::Background => theme.warning,
-        AgentTaskStatus::Completed => theme.success,
-        AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.error,
-        AgentTaskStatus::Killed => theme.inactive,
-    };
-    let display_name = stat
-        .name
-        .clone()
-        .unwrap_or_else(|| crate::ui::utils::format::agent_task_display_name(&stat.agent_type));
-    line1_spans.push(Span::styled(
-        display_name.clone(),
-        Style::default().fg(type_color).add_modifier(Modifier::BOLD),
-    ));
-
-    // 描述（灰色括号）
-    if let Some(desc) = &stat.description {
-        // 先保留完整描述，再按真实可用列宽折行，不使用固定减四十列预算。
-        let truncated = format!(
-            " ({})",
-            desc.split_whitespace().collect::<Vec<_>>().join(" ")
-        );
-        line1_spans.push(Span::styled(truncated, theme.subtle_style()));
-    }
-
-    // 后台运行期间也显示已经产生的工具次数和 token。
-    if matches!(
-        stat.status,
-        AgentTaskStatus::Running | AgentTaskStatus::Background
-    ) && (stat.tool_use_count > 0 || stat.tokens.unwrap_or(0) > 0)
+    // 独立与分组使用同一标题层级；统计在转录模式下提供。
+    let mut line1_spans = super::agent_task_render::task_header_spans(
+        stat.description.as_deref().unwrap_or(""),
+        stat.name.as_deref(),
+        &stat.agent_type,
+        &stat.status,
+        &format!("{tree_char} "),
+        theme,
+    );
+    if state.is_transcript_mode
+        && matches!(
+            stat.status,
+            AgentTaskStatus::Running | AgentTaskStatus::Background
+        )
     {
-        line1_spans.push(Span::styled(" · ".to_string(), theme.subtle_style()));
-        if stat.tool_use_count > 0 {
+        let usage = task_usage(stat);
+        if !usage.is_empty() {
             line1_spans.push(Span::styled(
-                format!(
-                    "{} tool {}",
-                    stat.tool_use_count,
-                    if stat.tool_use_count == 1 {
-                        "use"
-                    } else {
-                        "uses"
-                    }
-                ),
+                format!(" · {}", usage.join(" · ")),
                 theme.subtle_style(),
             ));
-        }
-        if let Some(tokens) = stat.tokens {
-            if tokens > 0 {
-                if stat.tool_use_count > 0 {
-                    line1_spans.push(Span::styled(" · ".to_string(), theme.subtle_style()));
-                }
-                line1_spans.push(Span::styled(format_tokens(tokens), theme.subtle_style()));
-            }
         }
     }
 
@@ -355,11 +313,11 @@ fn render_agent_progress_lines(
             (text, theme.warning)
         }
         AgentTaskStatus::Completed => (
-            with_elapsed(&crate::core::i18n::t1("agent.done"), stat),
+            with_elapsed(&crate::core::i18n::t1("agent.done"), stat, state.is_transcript_mode),
             theme.success,
         ),
         AgentTaskStatus::Failed => {
-            let status = with_elapsed(&crate::core::i18n::t1("agent.failed"), stat);
+            let status = with_elapsed(&crate::core::i18n::t1("agent.failed"), stat, state.is_transcript_mode);
             let reason = stat.last_tool_info.as_deref().unwrap_or("");
             let text = if reason.is_empty() {
                 status
@@ -380,13 +338,14 @@ fn render_agent_progress_lines(
             (text, theme.error)
         }
         AgentTaskStatus::Killed => (
-            with_elapsed(&crate::core::i18n::t1("agent.killed"), stat),
+            with_elapsed(&crate::core::i18n::t1("agent.killed"), stat, state.is_transcript_mode),
             theme.inactive,
         ),
         AgentTaskStatus::Background => {
             let text = stat
-                .task_description
+                .last_tool_info
                 .clone()
+                .or_else(|| stat.task_description.clone())
                 .unwrap_or_else(|| crate::core::i18n::t1("agent.background"));
             (text, theme.warning)
         }
@@ -476,7 +435,7 @@ impl AgentStat {
 }
 
 /// `Done (12 tool uses · 10.2k tokens · 8.4s)`（对标参考实现的完成态括号）
-fn with_elapsed(label: &str, stat: &AgentStat) -> String {
+fn task_usage(stat: &AgentStat) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     if stat.tool_use_count > 0 {
         parts.push(format!(
@@ -492,6 +451,11 @@ fn with_elapsed(label: &str, stat: &AgentStat) -> String {
     if let Some(tokens) = stat.tokens.filter(|t| *t > 0) {
         parts.push(format_tokens(tokens));
     }
+    parts
+}
+
+fn with_elapsed(label: &str, stat: &AgentStat, transcript: bool) -> String {
+    let mut parts = if transcript { task_usage(stat) } else { Vec::new() };
     if !stat.elapsed.is_zero() {
         parts.push(format_duration(stat.elapsed));
     }
@@ -568,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn background_counts_as_running_and_keeps_usage_visible() {
+    fn background_counts_as_running_and_keeps_usage_in_transcript() {
         crate::core::i18n::reset_for_tests();
         let background = AgentStat::from_info(&task("a", AgentTaskStatus::Background), 80);
         let finished = AgentStat::from_info(&task("b", AgentTaskStatus::Completed), 80);
@@ -579,13 +543,17 @@ mod tests {
         )]);
         assert!(header.contains("Running 1 of 1 agents"), "{header}");
 
-        let state = ChatState::test_fixture();
+        let mut state = ChatState::test_fixture();
         let lines = text(render_agent_progress_lines(&state, &finished, true, 80));
         assert!(lines.contains("Done"), "{lines}");
         assert!(!lines.contains("Exploring sources"), "{lines}");
         let background = AgentStat::from_info(&task("a", AgentTaskStatus::Background), 80);
         let lines = text(render_agent_progress_lines(&state, &background, true, 80));
-        assert!(lines.contains("Exploring sources"), "{lines}");
+        assert!(lines.contains("Read: source.rs"), "{lines}");
+        assert!(!lines.contains("2 tool uses"), "{lines}");
+        assert!(!lines.contains("1.2k tokens"), "{lines}");
+        state.is_transcript_mode = true;
+        let lines = text(render_agent_progress_lines(&state, &background, true, 80));
         assert!(lines.contains("2 tool uses"), "{lines}");
         assert!(lines.contains("1.2k tokens"), "{lines}");
     }
@@ -664,7 +632,7 @@ mod tests {
             assert!(blocks[1].len() <= 2);
         }
         let compact = text(render_agent_progress_lines(&state, &stat, true, 80));
-        assert_eq!(compact.matches("2 tool uses").count(), 1);
+        assert_eq!(compact.matches("2 tool uses").count(), 0);
         assert!(!compact.contains("END_OF_DIAGNOSTIC"));
         state.is_transcript_mode = true;
         let full = text(render_agent_progress_lines(&state, &stat, true, 80));

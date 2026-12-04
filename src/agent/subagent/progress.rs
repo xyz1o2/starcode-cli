@@ -135,7 +135,7 @@ pub fn classify_tool(tool_name: &str) -> ToolKindHint {
 
 /// 连续 search/read/repl 操作的聚合文案（对标 `getSearchReadSummaryText`）
 ///
-/// 例：`Searched 5 files, read 3 files…`
+/// 计数来自工具结果次数，不代表命中文件数或不同文件数。
 pub fn search_read_summary_text(
     search_count: u32,
     read_count: u32,
@@ -143,34 +143,36 @@ pub fn search_read_summary_text(
     repl_count: u32,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if search_count > 0 {
-        parts.push(format!(
-            "Searched {} {}",
+    use crate::core::i18n::t1;
+    for (count, label) in [
+        (
             search_count,
-            if search_count == 1 { "file" } else { "files" }
-        ));
-    }
-    if read_count > 0 {
-        let verb = if parts.is_empty() { "Read" } else { "read" };
-        parts.push(format!(
-            "{} {} {}",
-            verb,
+            if search_count == 1 {
+                t1("agent.progress.search_count")
+            } else {
+                t1("agent.progress.searches_count")
+            },
+        ),
+        (
             read_count,
-            if read_count == 1 { "file" } else { "files" }
-        ));
-    }
-    if repl_count > 0 {
-        let verb = if parts.is_empty() { "Ran" } else { "ran" };
-        parts.push(format!(
-            "{} {} {}",
-            verb,
+            if read_count == 1 {
+                t1("agent.progress.read_count")
+            } else {
+                t1("agent.progress.reads_count")
+            },
+        ),
+        (
             repl_count,
             if repl_count == 1 {
-                "snippet"
+                t1("agent.progress.snippet_count")
             } else {
-                "snippets"
-            }
-        ));
+                t1("agent.progress.snippets_count")
+            },
+        ),
+    ] {
+        if count > 0 {
+            parts.push(label.replace("{count}", &count.to_string()));
+        }
     }
     if parts.is_empty() {
         return String::new();
@@ -200,14 +202,42 @@ pub fn user_facing_tool_name(tool_name: &str) -> String {
 /// 从工具参数里提取一行摘要（对标 `tool.getToolUseSummary()`）
 ///
 /// 返回 `None` 表示该工具没有可展示的摘要，只显示工具名。
-pub fn tool_use_summary(_tool_name: &str, arguments: &str) -> Option<String> {
+pub fn tool_use_summary(tool_name: &str, arguments: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let obj = parsed.as_object()?;
+    let value = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            obj.get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    };
+    // 使用真实 schema 的字段，搜索同时保留查询与范围，Bash 优先保留实际命令。
+    if classify_tool(tool_name) == ToolKindHint::Search {
+        let query = value(&["pattern", "query", "Query", "Pattern"]);
+        let path = value(&["dir_path", "path", "SearchPath", "SearchDirectory"]);
+        return match (query, path) {
+            (Some(query), Some(path)) => Some(
+                crate::core::i18n::t1("agent.progress.search_target")
+                    .replace("{query}", &first_line(query))
+                    .replace("{path}", &shorten_path(path)),
+            ),
+            (Some(query), None) => Some(first_line(query)),
+            (None, Some(path)) => Some(shorten_path(path)),
+            _ => None,
+        };
+    }
+    if tool_name.eq_ignore_ascii_case("Bash") {
+        return value(&["command", "CommandLine"]).map(first_line);
+    }
 
     // 按优先级挑选最有信息量的字段
-    const KEYS: [&str; 10] = [
+    const KEYS: [&str; 12] = [
         "file_path",
         "path",
+        "directory",
+        "dir_path",
         "pattern",
         "query",
         "command",
@@ -224,7 +254,7 @@ pub fn tool_use_summary(_tool_name: &str, arguments: &str) -> Option<String> {
                 continue;
             }
             // 路径类只保留末段，避免占满一行
-            let display = if matches!(key, "file_path" | "path" | "notebook_path") {
+            let display = if matches!(key, "file_path" | "path" | "notebook_path" | "directory" | "dir_path") {
                 shorten_path(trimmed)
             } else {
                 first_line(trimmed)
@@ -248,12 +278,29 @@ fn shorten_path(path: &str) -> String {
     segments[segments.len() - 2..].join("/")
 }
 
-/// 组合出 `ToolName: summary` 形式的一行状态（对标 `extractLastToolInfo` 尾部逻辑）
+/// 默认活动使用动作语义；只改变进度文案，转录中的原始调用名和参数保持不变。
 pub fn describe_tool_use(tool_name: &str, arguments: &str) -> String {
+    use crate::core::i18n::t1;
     let display_name = user_facing_tool_name(tool_name);
-    match tool_use_summary(tool_name, arguments) {
-        Some(summary) if !summary.is_empty() => format!("{}: {}", display_name, summary),
-        _ => display_name,
+    let action = match classify_tool(tool_name) {
+        ToolKindHint::Search => Some(t1("agent.progress.searching")),
+        ToolKindHint::Read => Some(t1("agent.progress.reading")),
+        _ => match display_name.as_str() {
+            "Bash" => Some(t1("agent.progress.running")),
+            "Write" => Some(t1("agent.progress.writing")),
+            "Edit" | "MultiEdit" | "SmartEdit" => Some(t1("agent.progress.editing")),
+            "LS" => Some(t1("agent.progress.listing")),
+            _ => None,
+        },
+    };
+    let summary = tool_use_summary(tool_name, arguments).unwrap_or_default();
+    if let Some(action) = action {
+        return action.replace("{target}", &summary).trim().to_string();
+    }
+    if summary.is_empty() {
+        display_name
+    } else {
+        format!("{display_name}: {summary}")
     }
 }
 
@@ -437,13 +484,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summary_text_matches_reference_phrasing() {
-        assert_eq!(
-            search_read_summary_text(5, 3, true, 0),
-            "Searched 5 files, read 3 files…"
-        );
-        assert_eq!(search_read_summary_text(1, 0, false, 0), "Searched 1 file");
-        assert_eq!(search_read_summary_text(0, 2, false, 0), "Read 2 files");
+    fn summary_text_counts_operations_not_files() {
+        crate::core::i18n::reset_for_tests();
+        assert_eq!(search_read_summary_text(5, 3, true, 0), "5 searches, 3 reads…");
+        assert_eq!(search_read_summary_text(1, 0, false, 0), "1 search");
+        assert_eq!(search_read_summary_text(0, 2, false, 0), "2 reads");
         assert_eq!(search_read_summary_text(0, 0, true, 0), "");
     }
 
@@ -455,7 +500,56 @@ mod tests {
 
     #[test]
     fn describe_falls_back_to_name_without_args() {
-        assert_eq!(describe_tool_use("Bash", "not json"), "Bash");
+        crate::core::i18n::reset_for_tests();
+        assert_eq!(describe_tool_use("Bash", "not json"), "Running");
+    }
+
+    #[test]
+    fn activity_uses_real_search_scope_read_path_and_bash_command() {
+        crate::core::i18n::reset_for_tests();
+        for (name, args, expected) in [
+            (
+                "Grep",
+                r#"{"pattern":"TODO","dir_path":"src/ui"}"#,
+                "Searching TODO in src/ui",
+            ),
+            (
+                "CodebaseSearch",
+                r#"{"query":"routing","path":"src/agent"}"#,
+                "Searching routing in src/agent",
+            ),
+            (
+                "Read",
+                r#"{"file_path":"/workspace/src/main.rs"}"#,
+                "Reading src/main.rs",
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test --lib --locked","description":"Check code"}"#,
+                "Running cargo test --lib --locked",
+            ),
+        ] {
+            assert_eq!(describe_tool_use(name, args), expected);
+        }
+    }
+
+    #[test]
+    fn semantic_progress_does_not_rename_transcript_tool_calls() {
+        crate::core::i18n::reset_for_tests();
+        let mut tracker = AgentProgressTracker::new(None);
+        let call = crate::types::StarToolCall {
+            id: "grep-original".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Grep".into(),
+                arguments: r#"{"pattern":"TODO","dir_path":"src/ui"}"#.into(),
+            },
+        };
+        tracker.on_tool_started(&call);
+        assert_eq!(tracker.last_tool_info().as_deref(), Some("Searching TODO in src/ui"));
+        let entries = tracker.into_entries();
+        assert_eq!(entries[0].tool_call.as_ref().unwrap().function.name, "Grep");
+        assert_eq!(entries[0].tool_call.as_ref().unwrap().function.arguments, call.function.arguments);
     }
 
     #[test]
@@ -526,6 +620,7 @@ mod tests {
 
     #[test]
     fn trailing_search_reads_collapse_into_summary() {
+        crate::core::i18n::reset_for_tests();
         let mut t = AgentProgressTracker::new(None);
         let call = |id: &str, name: &str| crate::types::StarToolCall {
             id: id.to_string(),
@@ -546,12 +641,12 @@ mod tests {
         t.on_tool_finished(&call("2", "Read"), &ok);
         assert_eq!(
             t.last_tool_info().as_deref(),
-            Some("Searched 1 file, read 1 file…")
+            Some("1 search, 1 read…")
         );
 
         // 非 search/read 工具打断聚合窗口
         t.on_tool_finished(&call("3", "Bash"), &ok);
-        assert_eq!(t.last_tool_info().as_deref(), Some("Bash"));
+        assert_eq!(t.last_tool_info().as_deref(), Some("Running"));
         assert_eq!(t.tool_use_count(), 3);
     }
 }

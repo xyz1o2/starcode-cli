@@ -938,7 +938,7 @@ pub fn build_ask_user_question_card(
     };
     lines.push(Line::from(vec![
         pointer,
-        Span::styled(format!("{}. Other: ", other_idx), other_style),
+        Span::styled(format!("{}. Other: ", other_idx + 1), other_style),
         Span::styled(
             other_display,
             if other_input_owned.is_empty() {

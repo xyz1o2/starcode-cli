@@ -143,7 +143,16 @@ pub(super) async fn handle_ask_user_question_input(
                 if digit >= 1 && digit <= option_count {
                     let opt_idx = digit - 1;
                     if multi_select {
-                        // Multi-select: just focus that option
+                        // Multi-select: digit toggles the option (same as Space) and focuses it.
+                        if let Some(pos) = state
+                            .pending_question_selections
+                            .iter()
+                            .position(|&i| i == opt_idx)
+                        {
+                            state.pending_question_selections.remove(pos);
+                        } else {
+                            state.pending_question_selections.push(opt_idx);
+                        }
                         state.pending_confirmation_choice = opt_idx;
                     } else {
                         // Single-select: select and confirm immediately
@@ -178,8 +187,9 @@ pub(super) async fn handle_ask_user_question_input(
                 invalidate_cache(state);
             }
             KeyCode::Enter => {
-                if !multi_select && state.pending_confirmation_choice == other_idx {
-                    // "Other" is focused — switch to text input mode instead of submitting
+                if state.pending_confirmation_choice == other_idx {
+                    // "Other" is focused (single or multi) — switch to text input
+                    // mode instead of submitting.
                     state.pending_question_other_focused = true;
                     invalidate_cache(state);
                 } else if multi_select {

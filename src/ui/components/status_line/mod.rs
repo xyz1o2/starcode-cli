@@ -15,9 +15,8 @@ pub mod spinner;
 pub use spinner::random_spinner_verb;
 
 use spinner::{
-    in_progress_todo_verb, latest_active_tool_started_at, lerp_color, shimmer_segments,
-    spinner_color, text_color, tool_stall_intensity, turn_spinner_verb, warmup_intensity,
-    BRAILLE_SPINNER,
+    in_progress_todo_verb, latest_active_tool_started_at, shimmer_segments, spinner_color,
+    tool_stall_intensity, turn_spinner_verb, warmup_intensity, BRAILLE_SPINNER,
 };
 
 const SEP: &str = " │ ";
@@ -339,10 +338,11 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
     // —— 起点即终点，那套写了三段注释论证的安抚通道在真实主题下一个像素都不会
     // 变（`a_slow_turn_warms_to_amber_and_never_to_red` 之所以是绿的，是因为它
     // 传进去的 base 是 `Rgb(10,10,10)` 而不是 `theme.warning`）。
-    let spinner_color = spinner_color(theme.primary, warmup, stall, state.animation_tick);
+    // 仅由耗时推导出的 stall 不是执行错误，只复用温和的变暖通道。
+    let spinner_color = spinner_color(theme.primary, warmup.max(stall), 0.0, state.animation_tick);
     // 元数据一律 `secondary` 退后。此前工具名独占 `info` 蓝并自带脉动，于是全行
     // 最亮的东西既不是动词也不是时钟，而是一个 trivia。
-    let meta_color = text_color(theme.secondary, stall);
+    let meta_color = theme.secondary;
 
     let spinner_prefix = format!(" {} ", spinner);
     let status_indent_width = spinner_prefix.width();
@@ -353,9 +353,7 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
 
     // 动词是这一行的主角：主题强调色 + 全行唯一的流光。
     for (text, is_shimmer) in shimmer_segments(verb, state.animation_tick) {
-        let color = if stall > 0.5 {
-            lerp_color(theme.primary, theme.error, stall * 0.5)
-        } else if is_shimmer {
+        let color = if is_shimmer {
             theme.primary_shimmer
         } else {
             theme.primary
@@ -409,11 +407,7 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
     //    轮就涨一格，随回合实时变化。`token_usage` 是最近一次响应的上下文口径，
     //    由 token_warning_line 负责，两套数字不混用。
     if state.turn_tokens > 0 {
-        let color = if stall > 0.5 {
-            lerp_color(theme.secondary, theme.error, stall * 0.3)
-        } else {
-            theme.secondary
-        };
+        let color = theme.secondary;
         groups.push((
             color,
             crate::core::i18n::t1("ui.status.turn_tokens")
