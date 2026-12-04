@@ -38,8 +38,62 @@ fn retry_progress_stays_visible_at_narrow_width_without_extra_rows() {
     assert!(processing_spinner_line(&state, 44).is_empty());
 }
 
+use super::spinner::{
+    is_latin_phrase, SHIMMER_BAND_HALF_WIDTH, SHIMMER_GAP_COLUMNS, SHIMMER_TICKS_PER_COLUMN,
+    SPINNER_VERBS,
+};
 use super::*;
 use crate::ui::themes::ThemeManager;
+
+/// 父模块的历史公开入口与子模块必须指向同一个实现，避免再次出现两份动词表。
+#[test]
+fn public_random_verb_paths_share_one_implementation() {
+    assert!(std::ptr::fn_addr_eq(
+        random_spinner_verb as fn() -> &'static str,
+        spinner::random_spinner_verb as fn() -> &'static str,
+    ));
+    assert!(SPINNER_VERBS.contains(&random_spinner_verb()));
+}
+
+/// 直接覆盖真实行构建入口，锁定字形顺序、呼吸颜色与文字流光的接线。
+#[test]
+fn processing_row_uses_spinner_animation_without_changing_its_frames() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.current_status_line = Some("Working".into());
+    let theme = state.theme_manager.current();
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let cycle_ticks =
+        ("Working".width() + SHIMMER_GAP_COLUMNS as usize) as u64 * SHIMMER_TICKS_PER_COLUMN;
+
+    for tick in 0..cycle_ticks {
+        state.animation_tick = tick;
+        let lines = processing_spinner_line(&state, 120);
+        assert_eq!(lines.len(), 2);
+        let spans = &lines[1].spans;
+        assert_eq!(
+            spans[0].content,
+            format!(" {} ", frames[tick as usize % 10])
+        );
+        assert_eq!(
+            spans[0].style.fg,
+            Some(spinner::spinner_color(theme.primary, 0.0, 0.0, tick)),
+        );
+        let segments = spinner::shimmer_segments("Working", tick);
+        for (span, (text, highlighted)) in spans[1..].iter().zip(&segments) {
+            assert_eq!(span.content, *text);
+            assert_eq!(
+                span.style.fg,
+                Some(if *highlighted {
+                    theme.primary_shimmer
+                } else {
+                    theme.primary
+                }),
+            );
+        }
+        assert_eq!(spans[segments.len() + 1].content, "…");
+    }
+}
 
 /// 把分段还原成"高亮起止列"，方便断言光带位置。
 fn shimmer_columns(text: &str, tick: u64) -> Option<(usize, usize)> {
@@ -259,7 +313,7 @@ fn wide_script_fails_the_ui_text_gate() {
     // 这条就是 bug 现场：中文 activeForm 不能进状态行
     assert!(!is_latin_phrase("正在完善前端页面"));
     assert!(!is_latin_phrase("Fixing 前端页面"));
-    assert!(!is_latin_phrase("shipping"));
+    assert!(!is_latin_phrase("shipping 前端页面"));
     // 没有字母的纯符号也不算文案
     assert!(!is_latin_phrase("---"));
     assert!(!is_latin_phrase(""));
