@@ -59,6 +59,22 @@ pub fn get_tool_name_color(entry: &crate::types::ChatEntry, theme: &Theme) -> Co
     }
 }
 
+/// 工具运行灯按实际运行时间闪烁，不依赖事件循环处理了多少轮。
+fn tool_status_blink_visible_for(elapsed: std::time::Duration) -> bool {
+    (elapsed.as_millis() / 600) % 2 == 0
+}
+
+fn tool_status_blink_visible(state: &ChatState, entry: &crate::types::ChatEntry) -> bool {
+    let started_at = entry
+        .tool_call
+        .as_ref()
+        .and_then(|call| state.tool_started_at.get(&call.id));
+    started_at
+        .map(|started| tool_status_blink_visible_for(started.elapsed()))
+        // 旧会话若残留了 streaming 标记但没有运行时钟，保留原有显示回退。
+        .unwrap_or_else(|| (state.animation_tick / 18) % 2 == 0)
+}
+
 pub(crate) const MAX_CONFIRMATION_CARD_WRAP_WIDTH: usize = 96;
 
 /// 工具结果预览最大行数（类似 codex 的 TOOL_CALL_MAX_LINES=5，这里更宽松一些）
@@ -227,9 +243,8 @@ pub(crate) fn render_tool_entry_blocks(
     let mut boxed_lines = Vec::new();
     let is_streaming = entry.is_streaming == Some(true);
     let cancelling = state.cancelling_since.is_some() && is_streaming;
-    // 使用 600ms 间隔闪烁，和 Claude Code 一致
-    // animation_tick 每帧递增（约 30fps），600ms ≈ 18 帧
-    let blink_visible = (state.animation_tick / 18) % 2 == 0;
+    // 活动灯使用工具自身的启动时刻计时，不受并行流消息数量影响。
+    let blink_visible = tool_status_blink_visible(state, entry);
 
     // ToolCall: ● (闪烁) + ToolName (args)
     // ToolResult: 无标记，直接显示结果内容
@@ -2207,6 +2222,38 @@ mod tests {
 
         let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
         assert_eq!(first_line_text(&blocks), "● Update Todos");
+    }
+
+    #[test]
+    fn tool_status_blink_uses_elapsed_time_instead_of_loop_ticks() {
+        use std::time::{Duration, Instant};
+
+        assert!(tool_status_blink_visible_for(Duration::ZERO));
+        assert!(tool_status_blink_visible_for(Duration::from_millis(599)));
+        assert!(!tool_status_blink_visible_for(Duration::from_millis(600)));
+        assert!(!tool_status_blink_visible_for(Duration::from_millis(1199)));
+        assert!(tool_status_blink_visible_for(Duration::from_millis(1200)));
+
+        let mut state = ChatState::test_fixture();
+        let mut entry = tool_call_entry("Bash", r#"{"command":"sleep 1"}"#);
+        entry.is_streaming = Some(true);
+        state.animation_tick = 18; // 与刚启动工具的实际阶段相反。
+        state.tool_started_at.insert("t1".into(), Instant::now());
+        let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
+        assert_eq!(
+            blocks[0][0].spans[0].style.fg,
+            Some(state.theme_manager.current().primary)
+        );
+
+        state.animation_tick = 0;
+        state
+            .tool_started_at
+            .insert("t1".into(), Instant::now() - Duration::from_millis(700));
+        let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
+        assert_eq!(
+            blocks[0][0].spans[0].style.fg,
+            Some(state.theme_manager.current().inactive)
+        );
     }
 
     /// 状态只改变圆点颜色，失败、取消和排队都不能切换成另一种符号。
