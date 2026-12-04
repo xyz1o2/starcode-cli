@@ -126,7 +126,8 @@ pub fn char_display_width(c: char) -> usize {
 /// 聊天区不走 `Paragraph`，而是直接写缓冲区 —— 单元格位置稳定，ratatui 的
 /// 帧间 diff 才能只重绘变化的格子（长会话滚动时这是主要的性能来源）。
 ///
-/// 光标推进按 [`char_display_width`]：缓冲区一格 = ratatui 眼里的一列。
+/// 光标按 ratatui 字素簇的显示宽度推进：组合音标与 ZWJ emoji 必须一起写入，
+/// 不能逐 char 丢弃零宽部分，否则字形被拆开，后面的边框也会错位。
 /// 用 `width_cjk` 会把 East-Asian *Ambiguous* 字符（表格边框 `─ │ ┌ ┬ └`、
 /// 列表标记 `•`、`→ … ▌`、希腊/西里尔字母）每出现一个就多跳一格，造成表格错行、
 /// 缩进歪斜。真正的宽字符（CJK / emoji）两个函数都返回 2，不受影响。
@@ -152,24 +153,23 @@ pub fn write_lines_to_buffer(
         };
         let mut cx = area.x;
         'spans: for span in &line.spans {
-            for ch in span.content.chars() {
-                let w = char_display_width(ch);
-                // 零宽字符（组合音标等）不能推进光标，否则后续内容整体错位。
+            for grapheme in span.styled_graphemes(line.style) {
+                let w = display_width(grapheme.symbol);
                 if w == 0 {
                     continue;
                 }
                 let w = w as u16;
-                // 宽字符放不下就整字丢弃，避免只写半格导致终端吞掉下一格。
+                // 宽字素放不下就整体停止，不能写入半个字形或拆开 emoji。
                 if cx.saturating_add(w) > right {
                     break 'spans;
                 }
                 if let Some(cell) = buf.cell_mut((cx, row)) {
-                    cell.set_char(ch).set_style(span.style);
+                    cell.set_symbol(grapheme.symbol).set_style(grapheme.style);
                 }
-                // 宽字符占两格：第二格也写入 span 样式，保证底色铺满。
-                if w > 1 && cx.saturating_add(1) < right {
-                    if let Some(cell) = buf.cell_mut((cx + 1, row)) {
-                        cell.set_char(' ').set_style(span.style);
+                // 宽字素的后续格也覆盖旧内容，并继承底色。
+                for offset in 1..w {
+                    if let Some(cell) = buf.cell_mut((cx + offset, row)) {
+                        cell.set_char(' ').set_style(grapheme.style);
                     }
                 }
                 cx = cx.saturating_add(w);
@@ -1702,13 +1702,39 @@ mod tests {
         }
     }
 
-    /// 度量口径守卫：`display_width` 必须与 ratatui 自己算出的宽度逐字符一致。
-    ///
-    /// ratatui 按 `Span::width()`（= `UnicodeWidthStr::width`）分配缓冲区单元格，
-    /// `src/ui/app/mod.rs` 里手写的聊天区写入循环也按同一口径推进光标。
-    /// 一旦有人把这里换回 `width_cjk()`，East-Asian *Ambiguous* 字符
-    /// （表格边框 `─ │ ┌ ┬ └`、列表标记 `•`、`→ …`、希腊/西里尔字母）
-    /// 每出现一个就多算一列，聊天区会重现"表格错行、缩进歪斜"的老毛病。
+    /// 组合字形必须完整写入一个 cell，后续边框不能因 ZWJ 被拆分而右移。
+    #[test]
+    fn buffer_writer_preserves_graphemes_and_following_border() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let area = Rect::new(0, 0, 12, 1);
+        let mut buffer = Buffer::empty(area);
+        let line = Line::from("│e\u{301}👩‍💻│");
+        write_lines_to_buffer(&mut buffer, area, &[line], 0);
+        assert_eq!(buffer[(1, 0)].symbol(), "e\u{301}");
+        assert_eq!(buffer[(2, 0)].symbol(), "👩‍💻");
+        assert_eq!(buffer[(4, 0)].symbol(), "│");
+    }
+
+    #[test]
+    fn buffer_writer_applies_line_style_to_code_and_borders() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buffer = Buffer::empty(area);
+        let line = Line::from(vec![
+            Span::raw("┌"),
+            Span::styled("─", Style::default().fg(Color::Cyan)),
+        ])
+        .style(Style::default().fg(Color::Red).bg(Color::Black));
+        write_lines_to_buffer(&mut buffer, area, &[line], 0);
+        assert_eq!(buffer[(0, 0)].fg, Color::Red);
+        assert_eq!(buffer[(1, 0)].fg, Color::Cyan);
+        assert_eq!(buffer[(1, 0)].bg, Color::Black);
+    }
+
+    /// 度量口径守卫：独立字符的显示宽度必须与 ratatui 一致。
+    /// 组合字形不能用逐 char 求和，另由上面的写屏测试覆盖。
     #[test]
     fn display_width_matches_ratatui_span_width() {
         use ratatui::text::Line as RLine;

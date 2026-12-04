@@ -311,62 +311,51 @@ fn code_block_lines(
     wrap_width: Option<usize>,
 ) -> Vec<Line<'static>> {
     const GUTTER: &str = "  ";
+    // 完成态、流式态与思考块共用同一个 tab 展开点，避免流结束时缩进跳变。
+    let expanded = line_str.replace('\t', "    ");
+    let line_str = expanded.as_str();
     /// 扣掉 GUTTER 与源行缩进后，正文区至少要有这么宽，才值得保留缩进对齐。
     const MIN_BODY_W: usize = 4;
 
     if line_str.trim().is_empty() {
-        return vec![Line::from("")];
+        // 保留代码内部的空行；非空的 gutter 同时避免块间空行归一逻辑吞掉它们。
+        return vec![Line::from(" ".repeat(wrap_width.unwrap_or(2).min(2)))];
     }
 
     // 单行源码的 OOM 护栏。超限不再静默截尾，而是在末尾追加可见提示。
     let total_chars = line_str.chars().count();
-    let chars: Vec<char> = line_str.chars().take(MAX_WRAP_SOURCE_CHARS).collect();
-    let indent_len = chars
-        .iter()
-        .take_while(|c| **c == ' ' || **c == '\t')
-        .count();
-    let indent: String = chars[..indent_len].iter().collect();
-    let indent_w = display_width(&indent);
-    // 正文不含前导缩进：缩进只通过前缀保留，折行器不会再把它算一遍
-    let body = &chars[indent_len..];
+    let source: String = line_str.chars().take(MAX_WRAP_SOURCE_CHARS).collect();
+    let indent_len = source.bytes().take_while(|&ch| ch == b' ').count();
+    let indent = &source[..indent_len];
+    let indent_w = display_width(indent);
+    // 正文不含前导缩进：缩进只通过前缀保留，折行器不会再把它算一遍。
+    let body = &source[indent_len..];
 
     let mut out: Vec<Line<'static>> = match wrap_width {
-        // 极窄终端（1~3 列）放不下 GUTTER：无缩进硬折，不做语法高亮
-        Some(w) if w < 4 => {
-            let w = w.max(1);
-            crate::ui::utils::render::wrap_char_ranges(&chars, w, w)
-                .into_iter()
-                .map(|(s, e)| Line::from(chars[s..e].iter().collect::<String>()))
-                .collect()
-        }
+        // 极窄终端放不下 GUTTER：移除装饰缩进，但仍按完整字素折行。
+        Some(w) if w < 4 => wrap_code_body("", &source, language, w),
         Some(max_w) => {
             let body_w = max_w.saturating_sub(GUTTER.len()).saturating_sub(indent_w);
             if indent_len == 0 || body_w >= MIN_BODY_W {
                 // 首行与续行同宽：两者的前缀都是 GUTTER + 源行缩进
                 let prefix = format!("{GUTTER}{indent}");
                 let width = body_w.max(1);
-                crate::ui::utils::render::wrap_char_ranges(body, width, width)
-                    .into_iter()
-                    .map(|(s, e)| code_body_line(&prefix, &body[s..e], language))
-                    .collect()
+                wrap_code_body(&prefix, body, language, width)
             } else {
                 // 源行缩进深到正文区放不下：放弃缩进对齐，正文按整宽折行，
                 // 保证内容完整可见。旧实现整行原样输出，超出右边界的部分会被裁掉。
                 let width = max_w.saturating_sub(GUTTER.len()).max(1);
-                crate::ui::utils::render::wrap_char_ranges(body, width, width)
-                    .into_iter()
-                    .map(|(s, e)| code_body_line(GUTTER, &body[s..e], language))
-                    .collect()
+                wrap_code_body(GUTTER, body, language, width)
             }
         }
         None => vec![code_body_line(&format!("{GUTTER}{indent}"), body, language)],
     };
 
-    if total_chars > chars.len() {
+    if total_chars > MAX_WRAP_SOURCE_CHARS {
         out.push(Line::from(Span::styled(
             format!(
                 "{GUTTER}… [本行过长，省略了后面 {} 字符]",
-                total_chars - chars.len()
+                total_chars - MAX_WRAP_SOURCE_CHARS
             ),
             Style::default().fg(Color::DarkGray),
         )));
@@ -374,10 +363,39 @@ fn code_block_lines(
     out
 }
 
+/// 预格式化内容按 ratatui 字素簇折行，不丢弃断点空格，也不拆开组合字形。
+/// 普通段落的按词折行会吞空格，不能用于源码和依赖列对齐的文字图。
+fn wrap_code_body(prefix: &str, body: &str, language: &str, width: usize) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let source = Span::raw(body);
+    let mut lines = Vec::new();
+    let mut piece = String::new();
+    let mut used = 0;
+    for grapheme in source.styled_graphemes(Style::default()) {
+        // 单列视口放不下双宽字形时给出占位，避免写屏直接吞字。
+        let symbol = if display_width(grapheme.symbol) > width {
+            "…"
+        } else {
+            grapheme.symbol
+        };
+        let symbol_width = display_width(symbol);
+        if used + symbol_width > width && !piece.is_empty() {
+            lines.push(code_body_line(prefix, &piece, language));
+            piece.clear();
+            used = 0;
+        }
+        piece.push_str(symbol);
+        used += symbol_width;
+    }
+    if !piece.is_empty() {
+        lines.push(code_body_line(prefix, &piece, language));
+    }
+    lines
+}
+
 /// 代码块正文的一条折行：前缀（GUTTER + 源行缩进）原样保留，正文做语法高亮。
-fn code_body_line(prefix: &str, piece: &[char], language: &str) -> Line<'static> {
-    let text: String = piece.iter().collect();
-    let highlighted = highlight_code_line(&text, language);
+fn code_body_line(prefix: &str, text: &str, language: &str) -> Line<'static> {
+    let highlighted = highlight_code_line(text, language);
     let mut spans: Vec<Span<'static>> = vec![Span::raw(prefix.to_string())];
     spans.extend(highlighted.spans.iter().cloned());
     Line::from(spans)
@@ -1413,6 +1431,52 @@ mod code_block_tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect())
             .collect()
+    }
+
+    #[test]
+    fn code_wrapping_preserves_spaces_and_graphemes() {
+        let source = "foo    👩‍💻 e\u{301}  bar";
+        let lines = wrap_code_body("", source, "text", 5);
+        let joined: String = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(joined, source);
+        assert!(lines.iter().all(|line| line.width() <= 5));
+        assert!(lines.iter().any(|line| line.to_string().contains("👩‍💻")));
+        assert!(lines
+            .iter()
+            .any(|line| line.to_string().contains("e\u{301}")));
+    }
+
+    #[test]
+    fn streaming_code_tabs_match_completed_rendering() {
+        let md = "```rust\nfn main() {\n\tprintln!(\"中文\");\n}\n```";
+        let (stable, unstable) = render_markdown_incremental(md, Some(30));
+        let streaming: Vec<_> = stable.into_iter().chain(unstable).collect();
+        let completed = render_content_blocks(&[ContentBlock::Text(md.into())], Some(30));
+        assert_eq!(streaming, completed);
+    }
+
+    #[test]
+    fn code_block_preserves_consecutive_blank_lines() {
+        let lines = rendered("```text\nA\n\n\nB\n```", 40);
+        assert_eq!(
+            lines,
+            ["  ┌ text ─", "  A", "  ", "  ", "  B", "  └───────"]
+        );
+    }
+
+    #[test]
+    fn narrow_code_with_wide_characters_fits_viewport() {
+        for width in 1..=8 {
+            let lines = rendered("```java\n中文😀\n```", width);
+            assert!(
+                lines.iter().all(|line| display_width(line) <= width),
+                "width {width}: {lines:?}"
+            );
+        }
     }
 
     /// 折行后的代码行必须仍然读作**一条**语句：续行重复源行的前导缩进。

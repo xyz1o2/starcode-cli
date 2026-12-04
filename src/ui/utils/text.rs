@@ -207,11 +207,8 @@ pub fn sanitize_for_tui(input: &str) -> String {
                 prev_was_cr = false;
                 last_was_newline = false;
             }
-            // 零宽空格和其他不可见的空白字符转换为普通空格
-            // 这样 split_whitespace() 能正确分割，避免单词挤在一起
+            // 普通不可见空白统一为空格；连接符必须保留，否则会拆散 emoji 和文字字形。
             '\u{200B}' | // Zero-width space
-            '\u{200C}' | // Zero-width non-joiner
-            '\u{200D}' | // Zero-width joiner
             '\u{FEFF}' | // Zero-width no-break space (BOM)
             '\u{00A0}' | // Non-breaking space
             '\u{202F}' | // Narrow no-break space
@@ -234,10 +231,49 @@ pub fn sanitize_for_tui(input: &str) -> String {
         }
     }
 
-    strip_system_reminder_blocks_inplace(&mut out);
-    strip_dsml_blocks_inplace(&mut out);
-    strip_xml_tags_inplace(&mut out);
-    out
+    strip_internal_markup_outside_code(&out)
+}
+
+/// 内部提示和工具协议只从普通正文中清理，代码示例必须保留原文。
+///
+/// 使用 Markdown 解析器的源偏移识别代码范围，覆盖缩进代码、嵌套围栏、
+/// 尚未闭合的流式围栏和行内代码，避免手写围栏判断与实际解析结果不一致。
+fn strip_internal_markup_outside_code(text: &str) -> String {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+
+    let mut result = String::with_capacity(text.len());
+    let mut copied_until = 0;
+    let mut code_start = None;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        let protected = match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                code_start = Some(range.start);
+                None
+            }
+            Event::End(TagEnd::CodeBlock) => code_start.take().map(|start| start..range.end),
+            Event::Code(_) => Some(range),
+            _ => None,
+        };
+        if let Some(range) = protected {
+            let mut prose = text[copied_until..range.start].to_owned();
+            strip_system_reminder_blocks_inplace(&mut prose);
+            strip_dsml_blocks_inplace(&mut prose);
+            strip_xml_tags_inplace(&mut prose);
+            result.push_str(&prose);
+            result.push_str(&text[range.clone()]);
+            copied_until = range.end;
+        }
+    }
+    let mut prose = text[copied_until..].to_owned();
+    strip_system_reminder_blocks_inplace(&mut prose);
+    strip_dsml_blocks_inplace(&mut prose);
+    strip_xml_tags_inplace(&mut prose);
+    result.push_str(&prose);
+    result
 }
 
 /// Strip XML/HTML tags that LLMs sometimes generate in thinking content.
@@ -545,6 +581,41 @@ mod tests {
     #[test]
     fn truncate_display_keeps_short_input_intact() {
         assert_eq!(truncate_display("abc", 10), "abc");
+    }
+
+    #[test]
+    fn sanitize_preserves_html_svg_and_inline_code() {
+        let samples = [
+            "```html\n<div><span>中文</span></div>\n```",
+            "```svg\n<svg><text>图</text></svg>\n```",
+            "~~~xml\n<tool>example</tool>\n~~~",
+            "```html\n<div>streaming</div>",
+            "    <div>indented</div>\n",
+            "inline `</div>` example",
+        ];
+        for sample in samples {
+            assert_eq!(sanitize_for_tui(sample), sample);
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_joiners_and_diagram_spacing() {
+        let diagram = "```text\n┌───────┐\n│👩‍💻   │\n└───────┘\n```";
+        assert_eq!(sanitize_for_tui(diagram), diagram);
+        assert_eq!(
+            sanitize_for_tui("e\u{301} a\u{200c}b"),
+            "e\u{301} a\u{200c}b"
+        );
+    }
+
+    #[test]
+    fn sanitize_removes_internal_markup_but_keeps_neighboring_code() {
+        let open = format!("<{}>", "system-reminder");
+        let close = format!("</{}>", "system-reminder");
+        let raw = format!("{open}\nhidden\n{close}\n\n```html\n<div>visible</div>\n```\n");
+        let out = sanitize_for_tui(&raw);
+        assert!(!out.contains("hidden"));
+        assert!(out.contains("<div>visible</div>"));
     }
 
     /// harness 注入的 system-reminder 块不能漏到 UI 文本里。

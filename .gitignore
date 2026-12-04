@@ -30,5 +30,7 @@ logs/
 !tests/snapshots/ui/task_panel_readable_narrow.snap
 !tests/snapshots/ui/task_panel_readable_goals_only.snap
 !tests/snapshots/ui/task_panel_readable_tasks_only.snap
+# Markdown、代码块和文字图的真实聊天绘制回归基线。
+!tests/snapshots/ui/fenced_markdown_code_and_text_diagram.snap
 skills-lock.json
 .claude/

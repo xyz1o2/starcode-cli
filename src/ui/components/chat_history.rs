@@ -915,6 +915,75 @@ mod typewriter_cache_tests {
 }
 
 #[cfg(test)]
+mod markdown_layout_tests {
+    use super::*;
+
+    fn markdown_fixture(streaming: bool) -> ChatState {
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        assert!(state.theme_manager.set_theme("dark"));
+        let content = "```markdown\n# 文档\n**bold** `code`\n```\n\n\
+            ```rust\nfn main() {\n\tprintln!(\"中文\");\n}\n```\n\n\
+            ```java\nclass Demo {}\n```\n\n\
+            ```svg\n<svg><text>图</text></svg>\n```\n\n\
+            ```text\n┌─────────┐\n│ 👩‍💻 e\u{301}    │\n└─────────┘\n```";
+        state.chat_history =
+            vec![crate::types::ChatEntry::assistant(content).with_streaming(streaming)];
+        state
+    }
+
+    #[test]
+    fn fenced_content_survives_the_live_chat_pipeline() {
+        for streaming in [false, true] {
+            for width in [16, 24, 52, 96] {
+                let mut state = markdown_fixture(streaming);
+                let lines = render_chat_lines(&mut state, width);
+                assert!(lines.iter().all(|line| line.width() <= width as usize));
+                let area = Rect::new(0, 0, width, lines.len() as u16);
+                let mut buffer = ratatui::buffer::Buffer::empty(area);
+                crate::ui::utils::render::write_lines_to_buffer(&mut buffer, area, &lines, 0);
+                let cells: Vec<_> = buffer.content.iter().map(|cell| cell.symbol()).collect();
+                assert!(
+                    cells.contains(&"👩‍💻"),
+                    "width={width}, streaming={streaming}"
+                );
+                assert!(
+                    cells.contains(&"e\u{301}"),
+                    "width={width}, streaming={streaming}"
+                );
+                let source: String = lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                // 窄屏会在标签中间换行并补 gutter；忽略装饰空白后仍须保留完整闭合标签。
+                let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+                assert!(
+                    compact.contains("</svg>"),
+                    "width={width}, streaming={streaming}"
+                );
+                assert!(source.contains("# 文档"));
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_fenced_markdown_code_and_text_diagram() {
+        let mut state = markdown_fixture(false);
+        let lines = render_chat_lines(&mut state, 40);
+        crate::ui::test_support::assert_render!(
+            "fenced_markdown_code_and_text_diagram",
+            40,
+            31,
+            |f| {
+                let area = f.area();
+                crate::ui::utils::render::write_lines_to_buffer(f.buffer_mut(), area, &lines, 0);
+            }
+        );
+    }
+}
+
+#[cfg(test)]
 mod teammate_view_tests {
     use super::*;
 
