@@ -1916,15 +1916,17 @@ pub async fn effort(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
     let level = args[0].to_lowercase();
     let effort = match level.as_str() {
         "off" | "none" | "disable" | "disabled" => crate::types::ThinkingEffort::Off,
+        "auto" => crate::types::ThinkingEffort::Auto,
         "low" => crate::types::ThinkingEffort::Low,
-        "medium" | "auto" => crate::types::ThinkingEffort::Medium,
+        "medium" => crate::types::ThinkingEffort::Medium,
         "high" => crate::types::ThinkingEffort::High,
-        "xhigh" | "max" | "ultra" | "ultrathink" => crate::types::ThinkingEffort::Xhigh,
+        "xhigh" | "ultra" | "ultrathink" => crate::types::ThinkingEffort::Xhigh,
+        "max" => crate::types::ThinkingEffort::Max,
         other => {
             push_msg(
                 &mut ctx,
                 format!(
-                    "Unknown effort level: {}. Usage: /effort [off|low|medium|high|xhigh]",
+                    "Unknown effort level: {}. Usage: /effort [auto|off|low|medium|high|xhigh|max]",
                     other
                 ),
             );

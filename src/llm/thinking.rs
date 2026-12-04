@@ -27,6 +27,9 @@
 //! 自动判断猜错时用 `STAR_THINKING_DIALECT` 强制指定方言，
 //! `STAR_THINKING_EFFORT` 仍然作为没设过会话档位时的默认值。
 
+mod auto_effort;
+pub use auto_effort::resolve_effort_for_request;
+
 use crate::types::ThinkingEffort;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -58,6 +61,7 @@ const UNSET: u8 = 0;
 fn encode(effort: &ThinkingEffort) -> u8 {
     match effort {
         ThinkingEffort::Off => 1,
+        ThinkingEffort::Auto => 7,
         ThinkingEffort::Low => 2,
         ThinkingEffort::Medium => 3,
         ThinkingEffort::High => 4,
@@ -69,6 +73,7 @@ fn encode(effort: &ThinkingEffort) -> u8 {
 fn decode(raw: u8) -> Option<ThinkingEffort> {
     match raw {
         1 => Some(ThinkingEffort::Off),
+        7 => Some(ThinkingEffort::Auto),
         2 => Some(ThinkingEffort::Low),
         3 => Some(ThinkingEffort::Medium),
         4 => Some(ThinkingEffort::High),
@@ -88,7 +93,8 @@ pub fn parse_effort(raw: &str) -> Option<ThinkingEffort> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "disable" | "disabled" | "false" | "0" => Some(ThinkingEffort::Off),
         "low" | "minimal" | "think" => Some(ThinkingEffort::Low),
-        "medium" | "mid" | "auto" | "on" | "true" => Some(ThinkingEffort::Medium),
+        "auto" => Some(ThinkingEffort::Auto),
+        "medium" | "mid" | "on" | "true" => Some(ThinkingEffort::Medium),
         "high" => Some(ThinkingEffort::High),
         // xhigh / ultrathink 归扩展档；max 是独立档（对标 CC 的 `max`），
         // 仅在 provider 声明白名单里原词下发，否则 clamp 降档。
@@ -340,7 +346,8 @@ pub fn resolve_dialect(profile: &ProviderProfile<'_>) -> ThinkingDialect {
 fn effort_word(effort: &ThinkingEffort) -> &'static str {
     match effort {
         ThinkingEffort::Off | ThinkingEffort::Low => "low",
-        ThinkingEffort::Medium => "medium",
+        // Auto 在请求入口解析；直接调用方言编码时保留 Medium 降级。
+        ThinkingEffort::Auto | ThinkingEffort::Medium => "medium",
         ThinkingEffort::High => "high",
         ThinkingEffort::Xhigh => "xhigh",
         ThinkingEffort::Max => "max",
@@ -424,7 +431,7 @@ fn supports_effort_for(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -
 fn budget_ladder(effort: &ThinkingEffort) -> (u64, u64) {
     match effort {
         ThinkingEffort::Off | ThinkingEffort::Low => (4_096, 16_384),
-        ThinkingEffort::Medium => (10_000, 24_576),
+        ThinkingEffort::Auto | ThinkingEffort::Medium => (10_000, 24_576),
         ThinkingEffort::High => (24_576, 32_000),
         ThinkingEffort::Xhigh => (30_720, 32_000),
         // Max 档：预算顶格。这里的 (budget, max_tokens) 只在 AnthropicBudget
@@ -621,6 +628,7 @@ mod tests {
     fn every_effort_survives_encoding_including_max() {
         for effort in [
             ThinkingEffort::Off,
+            ThinkingEffort::Auto,
             ThinkingEffort::Low,
             ThinkingEffort::Medium,
             ThinkingEffort::High,
@@ -637,6 +645,7 @@ mod tests {
     fn effort_strings_parse_the_way_the_commands_spell_them() {
         assert_eq!(parse_effort("OFF"), Some(ThinkingEffort::Off));
         assert_eq!(parse_effort(" none "), Some(ThinkingEffort::Off));
+        assert_eq!(parse_effort("AUTO"), Some(ThinkingEffort::Auto));
         assert_eq!(parse_effort("medium"), Some(ThinkingEffort::Medium));
         assert_eq!(parse_effort("high"), Some(ThinkingEffort::High));
         assert_eq!(parse_effort("xhigh"), Some(ThinkingEffort::Xhigh));

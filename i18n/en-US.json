@@ -491,6 +491,7 @@
   "palette.desc.mode_dont_ask": "永不弹确认，会弹的直接拒（CI/headless）",
   "palette.desc.output_style": "Change response formatting style",
   "palette.desc.thinking_off": "Disable thinking/reasoning",
+  "palette.desc.thinking_auto": "Choose Low, Medium, or High locally for each request (never Xhigh or Max)",
   "palette.desc.thinking_unavailable": "Current model does not support thinking/reasoning",
   "palette.git.create_pr_desc": "Create a pull request with AI assistance",
   "palette.git.diff_desc": "Show staged and unstaged changes",

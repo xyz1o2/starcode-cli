@@ -52,7 +52,7 @@ UI --AgentRequest--> agent_worker --StreamMessage--> UI
 
 - `src/runtime/messages.rs` 是 UI/agent 协议的首要入口，定义所有 `AgentRequest` 与 `StreamMessage`。
 - `src/ui/services/worker.rs` 先排空 `steering_queue`，因此中断/转向优先于普通队列；消息处理进入 `runtime::agent_runtime`。
-- `src/ui/services/stream.rs::handle_stream_update` 是把每种 `StreamMessage` 转成 `ChatState` 变化的集中匹配点。
+- `src/ui/services/stream/mod.rs::handle_stream_update` 是把每种 `StreamMessage` 转成 `ChatState` 变化的集中匹配点；模型列表同步、缓存预填充与候选集合并位于子模块 `stream/model_list.rs`，由父模块重导出以保持命令与输入处理的调用路径不变。
 - `src/ui/app/runtime.rs` 负责 tokio 渲染线程、TTY 读键线程、agent task 和 ANR watchdog。不要在 TUI 渲染路径打印；使用 `utils::logging` 的文件日志（默认 `.star/logs/starcode_debug.log` 和 `.star/logs/agent.log`，可由 `STAR_LOG_DIR` 调整，`STAR_LOG_ENABLED=0` 关闭）。
 
 外部 harness 的现有接口：
@@ -72,6 +72,8 @@ UI --AgentRequest--> agent_worker --StreamMessage--> UI
 `render_*` 只能写两类状态：布局记忆（如 `last_chat_area`、`last_max_scroll`）和 memoization（如 `rendered_cache`、`virtual_list`）。计时器、模式切换、业务状态迁移必须放在事件循环/tick 或 service 中，不能因为 render 被调用而发生。组件若完整拥有自己的私有状态，可保留组件旁的输入处理；目前例子包括 task panel、theme picker、global search。
 
 真实聊天绘制路径是 `render_chat_lines` + `write_lines_to_buffer`；修改 UI 前先确认新文件确实被调用。聊天区域始终比终端少一列，因为最后一列给 scrollbar；不要用“是否可滚动”动态决定宽度。
+
+Markdown 的解析与增量渲染入口保留在 `src/utils/markdown_parser.rs`；子模块 `markdown_parser/table.rs` 负责列宽、单元格清理与表格绘制，`markdown_parser/safe_boundary.rs` 负责围栏、段落、列表和表格的安全切分判定。公开的 `split_markdown_at_safe_boundary` 仍从父模块导出，steering 与增量渲染共用这组边界规则。
 
 ## 快照测试
 

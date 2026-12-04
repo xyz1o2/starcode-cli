@@ -172,6 +172,71 @@ async fn non_bash_prompts_and_edit_diffs_keep_their_details() {
     );
 }
 
+/// 策略拒绝仍保留关联 ID 和拒绝状态，不进入等待审批的分支。
+#[tokio::test]
+async fn policy_rejections_keep_ids_and_resolved_outcome() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let rejection = crate::core::confirmation_bus::types::ToolPolicyRejection {
+        message_type: MessageBusType::ToolPolicyRejection,
+        tool_call: request(
+            "Bash",
+            serde_json::json!({"command": "pwd", "dir_path": "."}),
+        )
+        .tool_call,
+    };
+    relay_confirmation_bus_message(&tx, 7, Message::ToolPolicyRejection(rejection)).await;
+    let Some(StreamMessage::ToolConfirmationRequest {
+        message_id,
+        tool_call_id,
+        originating_tool_call_id,
+        confirmation,
+    }) = rx.recv().await
+    else {
+        panic!("expected rejected confirmation");
+    };
+    assert_eq!(message_id, 7);
+    assert_eq!(tool_call_id, "policy_reject:7:Bash");
+    assert!(originating_tool_call_id.is_none());
+    assert_eq!(confirmation.tool_name, "Bash");
+    assert_eq!(
+        confirmation.outcome,
+        Some(i18n::t1("ui.tool.policy_rejected"))
+    );
+    assert_eq!(
+        confirmation.outcome_state,
+        crate::types::ConfirmationOutcomeState::Rejected
+    );
+    assert!(
+        matches!(confirmation.details, ConfirmationDetails::ShellCommand {
+        command, working_dir, ..
+    } if command == "pwd" && working_dir == ".")
+    );
+}
+
+/// 专用提问入口不能误走通用工具参数的降级展示。
+#[tokio::test]
+async fn ask_user_question_keeps_its_dedicated_confirmation_type() {
+    let confirmation = relay(request(
+        "AskUserQuestion",
+        serde_json::json!({
+            "question": "Choose a target", "options": ["Library", "Binary"],
+            "multiSelect": true
+        }),
+    ))
+    .await;
+    assert!(matches!(
+        confirmation.operation_type,
+        ConfirmationType::AskUserQuestion
+    ));
+    let ConfirmationDetails::AskUserQuestion { questions } = confirmation.details else {
+        panic!("expected question details");
+    };
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].question, "Choose a target");
+    assert!(questions[0].multi_select);
+    assert_eq!(questions[0].options.len(), 2);
+}
+
 /// 旧会话和旧总线请求没有展示字段时仍能读取，未知来源不隐藏原始原因。
 #[tokio::test]
 async fn old_payloads_default_to_visible_reasons() {

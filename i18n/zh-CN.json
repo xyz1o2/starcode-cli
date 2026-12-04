@@ -491,6 +491,7 @@
   "palette.desc.mode_dont_ask": "永不弹确认，会弹的直接拒（CI/headless）",
   "palette.desc.output_style": "切换回复的排版风格",
   "palette.desc.thinking_off": "关闭思考/推理",
+  "palette.desc.thinking_auto": "每次请求在本地自动选择 Low、Medium 或 High（不会使用 Xhigh 或 Max）",
   "palette.desc.thinking_unavailable": "当前模型不支持思考/推理",
   "palette.git.create_pr_desc": "借助 AI 创建一个 Pull Request",
   "palette.git.diff_desc": "显示已暂存和未暂存的改动",

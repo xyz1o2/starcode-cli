@@ -160,7 +160,7 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "effort": {
                     "type": "string",
-                    "enum": ["off", "low", "medium", "high", "xhigh", "max"],
+                    "enum": ["auto", "off", "low", "medium", "high", "xhigh", "max"],
                     "description": "Thinking effort for this agent call. Omit to inherit the caller's current turn setting."
                 },
                 "max_rounds": {

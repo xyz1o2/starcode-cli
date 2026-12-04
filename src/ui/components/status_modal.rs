@@ -213,7 +213,7 @@ const SETTING_ITEMS: &[SettingItem] = &[
                 _ => format!("{:?}", s.thinking_effort),
             }
         },
-        description: "Controls reasoning depth.\nOff, Low, Medium, High, Xhigh\n(Xhigh falls back to High on models\nthat do not support it)",
+        description: "Controls reasoning depth.\nAuto chooses per request; Max is explicit.\nOff, Low, Medium, High, Xhigh, Max\n(extended levels fall back when unsupported)",
     },
     SettingItem {
         id: "context_window",

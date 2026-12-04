@@ -1,10 +1,12 @@
 use crate::core::utils::paths::current_project_star_dir;
-use crate::types::{ChatEntry, ChatEntryType, StarMessage, StarToolCall, StarUsage};
+use crate::types::{ChatEntry, ChatEntryType, StarMessage, StarUsage};
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+
+mod legacy_restore;
+use legacy_restore::reconstruct_legacy_agent_messages;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -190,98 +192,6 @@ pub fn agent_messages_for_restore(session: &Session) -> Vec<StarMessage> {
         .unwrap_or_else(|| reconstruct_legacy_agent_messages(&session.chat_history))
 }
 
-fn reconstruct_legacy_agent_messages(history: &[ChatEntry]) -> Vec<StarMessage> {
-    let mut messages = Vec::new();
-    let mut known_tool_call_ids = HashSet::new();
-
-    for entry in history {
-        if entry.is_welcome || entry.is_streaming == Some(true) {
-            continue;
-        }
-
-        match entry.entry_type {
-            ChatEntryType::User if !entry.content.trim().is_empty() || !entry.images.is_empty() => {
-                let mut message = StarMessage::user(entry.content.clone());
-                message.images = entry.images.clone();
-                messages.push(message);
-            }
-            ChatEntryType::User => {}
-            ChatEntryType::Assistant => {
-                let tool_calls = entry
-                    .tool_calls
-                    .as_ref()
-                    .map(|calls| valid_tool_calls(calls))
-                    .unwrap_or_default();
-                let has_content = !entry.content.trim().is_empty();
-                let has_reasoning = entry
-                    .reasoning_content
-                    .as_ref()
-                    .is_some_and(|reasoning| !reasoning.trim().is_empty());
-
-                if has_content || has_reasoning || !tool_calls.is_empty() {
-                    let mut message = StarMessage::assistant(entry.content.clone());
-                    if has_reasoning {
-                        message = message.with_reasoning(
-                            entry.reasoning_content.clone().expect("checked above"),
-                        );
-                    }
-                    if !tool_calls.is_empty() {
-                        known_tool_call_ids.extend(tool_calls.iter().map(|call| call.id.clone()));
-                        message = message.with_tool_calls(tool_calls);
-                    }
-                    messages.push(message);
-                }
-            }
-            ChatEntryType::ToolCall => {
-                let tool_call = entry
-                    .tool_call
-                    .as_ref()
-                    .filter(|call| valid_tool_call(call))
-                    .cloned();
-                if let Some(tool_call) = tool_call {
-                    known_tool_call_ids.insert(tool_call.id.clone());
-                    messages.push(StarMessage::assistant_with_tool_calls(vec![tool_call]));
-                }
-            }
-            ChatEntryType::ToolResult => {
-                let Some(tool_call_id) = entry
-                    .tool_call
-                    .as_ref()
-                    .map(|call| call.id.as_str())
-                    .filter(|id| known_tool_call_ids.contains(*id))
-                else {
-                    continue;
-                };
-                let output = entry
-                    .tool_result
-                    .as_ref()
-                    .and_then(|result| result.output.as_deref().or(result.error.as_deref()))
-                    .filter(|output| !output.trim().is_empty());
-                if let Some(output) = output {
-                    messages.push(StarMessage::tool(tool_call_id, output));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    messages
-}
-
-fn valid_tool_calls(calls: &[StarToolCall]) -> Vec<StarToolCall> {
-    calls
-        .iter()
-        .filter(|call| valid_tool_call(call))
-        .cloned()
-        .collect()
-}
-
-fn valid_tool_call(call: &StarToolCall) -> bool {
-    !call.id.trim().is_empty()
-        && !call.function.name.trim().is_empty()
-        && serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_ok()
-}
-
 pub async fn load_session(id: &str) -> Result<Session, Box<dyn Error + Send + Sync>> {
     load_session_in(&sessions_dir()?, id).await
 }
@@ -451,7 +361,7 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{StarToolCallFunction, ToolResult};
+    use crate::types::{StarToolCall, StarToolCallFunction, ToolResult};
 
     fn tool_call(id: &str, name: &str, arguments: &str) -> StarToolCall {
         StarToolCall {
@@ -705,6 +615,57 @@ mod tests {
         };
 
         assert!(agent_messages_for_restore(&session).is_empty());
+    }
+
+    #[test]
+    fn legacy_reconstruction_keeps_embedded_tool_calls_images_and_result_fallback_order() {
+        let first = tool_call("call_whitespace", "Read", "[]");
+        let second = tool_call("call_error", "Read", r#""any-json-value""#);
+        let image = crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "AA==".into(),
+            width: 1,
+            height: 1,
+        };
+        let mut image_entry = ChatEntry::user("  ");
+        image_entry.images.push(image.clone());
+        let history = vec![
+            image_entry,
+            ChatEntry::assistant_with_tool_calls(vec![first.clone(), second.clone()]),
+            ChatEntry::tool_result(
+                "whitespace output takes precedence over error",
+                first,
+                ToolResult {
+                    success: false,
+                    output: Some("  \n".to_string()),
+                    error: Some("must not replace selected output".to_string()),
+                    data: None,
+                    llm_content: Some("not used for restored tool output".to_string()),
+                },
+            ),
+            ChatEntry::tool_result(
+                "fallback to error only when output is absent",
+                second,
+                ToolResult {
+                    success: false,
+                    output: None,
+                    error: Some("restored error".to_string()),
+                    data: None,
+                    llm_content: None,
+                },
+            ),
+        ];
+
+        let messages = reconstruct_legacy_agent_messages(&history);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content.as_deref(), Some("  "));
+        assert_eq!(messages[0].images, vec![image]);
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].tool_calls.as_ref().unwrap().len(), 2);
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_error"));
+        assert_eq!(messages[2].content.as_deref(), Some("restored error"));
     }
 
     #[test]

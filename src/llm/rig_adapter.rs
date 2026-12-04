@@ -342,11 +342,13 @@ fn build_request(
     // 档位由**调用方**传进来（调用级冻结），本函数不再读全局状态：
     // 全局读法在同一次回答里可能给出两个不同的档位（流式请求与非流式
     // fallback 之间用户改了 `/effort`），用户看到的思考深度就和实际请求不一致了。
-    let thinking = crate::llm::thinking::thinking_params(&profile, effort);
+    let resolved_effort = crate::llm::thinking::resolve_effort_for_request(effort, messages, tools);
+    let thinking = crate::llm::thinking::thinking_params(&profile, &resolved_effort);
     if !thinking.is_empty() {
         crate::utils::logging::append_debug_log_line(&format!(
-            "[LLM] thinking effort={} dialect={:?} params={}",
+            "[LLM] thinking effort={} resolved={} dialect={:?} params={}",
             effort.as_str(),
+            resolved_effort.as_str(),
             thinking.dialect,
             serde_json::Value::Object(thinking.extra.clone())
         ));
@@ -1302,6 +1304,32 @@ mod tests {
             low["reasoning_effort"], "low",
             "显式 low 必须落在请求体顶层: {low}"
         );
+    }
+
+    /// Auto 必须先解析为具体档位，再由现有方言编码进请求体。
+    #[test]
+    fn auto_effort_reaches_the_encoded_request_as_a_concrete_level() {
+        use crate::types::ThinkingEffort;
+        for (messages, expected) in [
+            (vec![StarMessage::user("hello")], "low"),
+            (vec![StarMessage::user("界".repeat(201))], "medium"),
+            (vec![StarMessage::user("界".repeat(801))], "high"),
+            (
+                vec![
+                    StarMessage::user("界".repeat(801)),
+                    StarMessage::assistant("prior work"),
+                    StarMessage::user("continue"),
+                ],
+                "low",
+            ),
+            (
+                vec![StarMessage::user("Debug this concurrent memory leak")],
+                "low",
+            ),
+        ] {
+            let body = encoded_body(&messages, &ThinkingEffort::Auto);
+            assert_eq!(body["reasoning_effort"], expected);
+        }
     }
 
     /// 显式 `Off` 与"没指定"必须区分开。

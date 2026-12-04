@@ -1442,11 +1442,19 @@ mod tests {
 
         // 两个能力等级的面板完全一致
         assert_eq!(binary_labels, granular_labels);
-        // 刻度固定为 Off → Low → Medium → High → Xhigh → Max，没有 “On”
+        // 刻度固定为 Off → Auto → Low → Medium → High → Xhigh → Max，没有 “On”。
         // label 是「符号 + 档位名」；"当前"不在 label 里（写进描述）。
         assert_eq!(
             binary_labels,
-            vec!["◌ Off", "○ Low", "◐ Medium", "● High", "◆ Xhigh", "◇ Max"]
+            vec![
+                "◌ Off",
+                "◎ Auto",
+                "○ Low",
+                "◐ Medium",
+                "● High",
+                "◆ Xhigh",
+                "◇ Max"
+            ]
         );
     }
 

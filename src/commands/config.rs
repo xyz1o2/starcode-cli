@@ -154,7 +154,7 @@ pub(crate) fn apply_config_value(
         }
         "thinking" => {
             let normalized = normalize_thinking(value).ok_or_else(|| {
-                "Invalid thinking effort. Supported: off, low, medium, high, xhigh, max."
+                "Invalid thinking effort. Supported: auto, off, low, medium, high, xhigh, max."
                     .to_string()
             })?;
             settings.thinking_effort = Some(normalized.to_string());

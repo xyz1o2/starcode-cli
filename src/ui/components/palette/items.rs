@@ -430,6 +430,7 @@ pub fn get_thinking_effort_palette_items(
 
     let current_id = match current {
         crate::types::ThinkingEffort::Off => "thinking_off",
+        crate::types::ThinkingEffort::Auto => "thinking_auto",
         crate::types::ThinkingEffort::Low => "thinking_low",
         crate::types::ThinkingEffort::Medium => "thinking_medium",
         crate::types::ThinkingEffort::High => "thinking_high",
@@ -470,6 +471,11 @@ pub fn get_thinking_effort_palette_items(
     // 自动 clamp 回 high。UI 无需关心差异。
     if !matches!(cap, crate::core::config::models::ThinkingCapability::None) {
         let levels = [
+            (
+                "thinking_auto",
+                crate::types::ThinkingEffort::Auto,
+                "palette.desc.thinking_auto",
+            ),
             (
                 "thinking_low",
                 crate::types::ThinkingEffort::Low,

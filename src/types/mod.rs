@@ -1296,6 +1296,7 @@ impl From<crate::core::policy::types::ApprovalMode> for ApprovalMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ThinkingEffort {
     Off,    // 禁用思考
+    Auto,   // 自动：按每次请求的本地任务特征选择档位
     Low,    // 低努力：快速简单思考
     Medium, // 中等努力：平衡思考
     High,   // 高努力：深度思考
@@ -1313,6 +1314,7 @@ impl ThinkingEffort {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Auto => "auto",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
@@ -1324,6 +1326,7 @@ impl ThinkingEffort {
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::Off => "Off",
+            Self::Auto => "Auto",
             Self::Low => "Low",
             Self::Medium => "Medium",
             Self::High => "High",
@@ -1339,6 +1342,7 @@ impl ThinkingEffort {
     pub fn parse_skill_effort(raw: &str) -> Option<Self> {
         match raw.trim().to_lowercase().as_str() {
             "off" | "none" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
             "low" => Some(Self::Low),
             "medium" | "default" => Some(Self::Medium),
             "high" => Some(Self::High),
@@ -1350,7 +1354,8 @@ impl ThinkingEffort {
 
     pub fn next(&self) -> Self {
         match self {
-            Self::Off => Self::Low,
+            Self::Off => Self::Auto,
+            Self::Auto => Self::Low,
             Self::Low => Self::Medium,
             Self::Medium => Self::High,
             Self::High => Self::Xhigh,
@@ -1369,6 +1374,7 @@ impl ThinkingEffort {
     pub fn symbol(&self) -> &'static str {
         match self {
             Self::Off => "◌",
+            Self::Auto => "◎",
             Self::Low => "○",
             Self::Medium => "◐",
             Self::High => "●",
@@ -1953,9 +1959,12 @@ mod thinking_effort_tests {
         // 四档的符号必须互不相同，否则状态栏上看不出按 Alt+T 到底动没动
         let gears = [
             ThinkingEffort::Off,
+            ThinkingEffort::Auto,
             ThinkingEffort::Low,
             ThinkingEffort::Medium,
             ThinkingEffort::High,
+            ThinkingEffort::Xhigh,
+            ThinkingEffort::Max,
         ];
         let mut symbols: Vec<&str> = gears.iter().map(|g| g.symbol()).collect();
         symbols.sort_unstable();
@@ -1976,11 +1985,13 @@ mod thinking_effort_tests {
     #[test]
     fn cycling_all_gears_returns_to_the_start() {
         let mut gear = ThinkingEffort::Off;
-        for _ in 0..6 {
+        for _ in 0..7 {
             gear = gear.next();
         }
         assert!(matches!(gear, ThinkingEffort::Off));
         // 刻度不跳档：High → Xhigh → Max 逐级上升，Max 之后才回到 Off
+        assert!(matches!(ThinkingEffort::Off.next(), ThinkingEffort::Auto));
+        assert!(matches!(ThinkingEffort::Auto.next(), ThinkingEffort::Low));
         assert!(matches!(ThinkingEffort::High.next(), ThinkingEffort::Xhigh));
         assert!(matches!(ThinkingEffort::Xhigh.next(), ThinkingEffort::Max));
     }
