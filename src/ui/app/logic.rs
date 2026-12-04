@@ -400,7 +400,11 @@ async fn steer_user_message(
         return Err("Agent worker channel closed".into());
     }
 
-    state.current_status_line = Some(crate::core::i18n::t1("ui.status.steered"));
+    // 提交回执是一次性反馈，不覆盖当前真正的运行阶段（例如正在执行的 Bash）。
+    state.push_toast(
+        &i18n::t1("ui.status.steered"),
+        crate::ui::state::store::ToastKind::Info,
+    );
 
     Ok(())
 }
@@ -1132,6 +1136,7 @@ mod steering_tests {
         state.is_awaiting_confirmation = true;
         state.pending_confirmation_entry_idx = Some(0);
         state.pending_tool_call_id = Some("approval-7".into());
+        state.current_status_line = Some("Running Bash".into());
         state.chat_history.push(crate::types::ChatEntry::new(
             ChatEntryType::ToolConfirmation,
             String::new(),
@@ -1152,6 +1157,13 @@ mod steering_tests {
         assert!(state.is_awaiting_confirmation);
         assert_eq!(state.pending_tool_call_id.as_deref(), Some("approval-7"));
         assert!(state.pending_user_messages.is_empty());
+        assert_eq!(state.current_status_line.as_deref(), Some("Running Bash"));
+        let toast = state.toast_queue.back().expect("steering confirmation toast");
+        assert_eq!(toast.message, crate::core::i18n::t1("ui.status.steered"));
+        assert!(matches!(
+            toast.kind,
+            crate::ui::state::store::ToastKind::Info
+        ));
         assert_eq!(state.chat_history[1].entry_type, ChatEntryType::User);
         assert_eq!(state.stream_targets.get(&7), Some(&2));
     }

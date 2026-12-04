@@ -107,12 +107,23 @@ fn apply_preview_limit(lines: &mut Vec<Line<'static>>, max_lines: usize, theme: 
 pub(crate) fn render_tool_entry_blocks(
     state: &ChatState,
     entry: &crate::types::ChatEntry,
-    _entry_idx: usize,
+    entry_idx: usize,
     area_width: u16,
     _prev_is_tool: bool,
     _next_is_tool: bool,
     _prev_is_confirmation: bool,
 ) -> Vec<Vec<Line<'static>>> {
+    // 审批卡被提升为顶层模态后，主历史里不再重复画同一张卡。
+    // 只隐藏当前正等待裁决的那一张；排队中的卡仍作为上下文留在聊天流里。
+    if state.pending_confirmation_entry_idx == Some(entry_idx)
+        && state
+            .modal_stack
+            .iter()
+            .any(|m| matches!(m, crate::ui::state::modal::Modal::PermissionConfirm))
+    {
+        return Vec::new();
+    }
+
     let theme = state.theme_manager.current();
     let mut blocks = Vec::new();
     let is_tool_result = entry.entry_type == ChatEntryType::ToolResult;

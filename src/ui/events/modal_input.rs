@@ -100,6 +100,7 @@ pub async fn handle_modal_key(
         Modal::LogSelector => {
             crate::ui::events::input::handle_log_selector_key(state, key, agent_tx).await
         }
+        Modal::PermissionConfirm => Ok(false),
         // 已在上面提前返回（输入框未必在栈顶）。
         Modal::InputModal => Ok(false),
     }

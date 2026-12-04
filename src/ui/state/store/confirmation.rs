@@ -40,6 +40,7 @@ impl ChatState {
         self.pending_question_answers.clear();
         self.chat_list_state.select(Some(queued.entry_idx));
         self.auto_follow = true;
+        self.ensure_permission_modal();
         true
     }
 
@@ -87,6 +88,7 @@ impl ChatState {
 
     /// 当前这张卡处理完了，接上下一张排队的卡。
     pub fn clear_pending_confirmation(&mut self) {
+        self.close_permission_modal();
         self.is_awaiting_confirmation = false;
         self.pending_tool_call_id = None;
         self.pending_confirmation_originating_id = None;

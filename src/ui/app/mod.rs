@@ -425,6 +425,13 @@ pub fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
             Modal::StatusModal => {
                 crate::ui::components::status_modal::render_status_modal(f, f.area(), state);
             }
+            Modal::PermissionConfirm => {
+                crate::ui::components::permission_modal::render_permission_modal(
+                    f,
+                    f.area(),
+                    state,
+                );
+            }
             Modal::GlobalSearch => crate::ui::components::highlight::search::render_global_search(
                 f,
                 &state.global_search_state,

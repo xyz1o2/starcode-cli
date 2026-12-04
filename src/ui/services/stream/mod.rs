@@ -1465,6 +1465,7 @@ pub async fn handle_stream_update(
                 } else {
                     1 // 1-based: "Allow once" is option 1
                 };
+                state.ensure_permission_modal();
             } else if !state.is_awaiting_confirmation {
                 state.pending_confirmation_entry_idx = Some(idx);
                 state.pending_message_id = Some(message_id);

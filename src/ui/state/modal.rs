@@ -55,6 +55,11 @@ pub enum Modal {
     InputModal,
     /// 状态模态（provider/session 选择）
     StatusModal,
+    /// 工具权限确认 / AskUserQuestion 的顶层模态层。
+    ///
+    /// 状态仍由 `pending_confirmation_*` 持有；这个变体只负责让顶层渲染画覆盖层、
+    /// 让模态系统知道它是独占窗口。行内确认卡在它打开时隐藏。
+    PermissionConfirm,
 }
 
 /// Tabs for the plugin manager modal (mirrors Claude Code PluginSettings).
@@ -310,6 +315,41 @@ impl ChatState {
 
     pub fn is_modal_open(&self) -> bool {
         !self.modal_stack.is_empty()
+    }
+
+    /// 把当前工具审批提升为顶层模态。
+    ///
+    /// 状态真相源仍是 `pending_confirmation_*`；这里只维护覆盖层的存在性，
+    /// 并让行内卡片的缓存失效，避免旧帧把同一张卡再画一遍。
+    pub fn ensure_permission_modal(&mut self) {
+        if !self
+            .modal_stack
+            .iter()
+            .any(|m| matches!(m, Modal::PermissionConfirm))
+        {
+            self.modal_stack.push(Modal::PermissionConfirm);
+        }
+        if let Some(idx) = self.pending_confirmation_entry_idx {
+            self.rendered_cache.remove(&idx);
+            self.virtual_list.mark_dirty(idx);
+        }
+    }
+
+    /// 撤销权限确认覆盖层。用 `retain` 而不是 `pop`：审批期间用户仍可能打开
+    /// 别的浮层，`PermissionConfirm` 未必恰好在栈顶。
+    pub fn close_permission_modal(&mut self) {
+        if self
+            .modal_stack
+            .iter()
+            .any(|m| matches!(m, Modal::PermissionConfirm))
+        {
+            if let Some(idx) = self.pending_confirmation_entry_idx {
+                self.rendered_cache.remove(&idx);
+                self.virtual_list.mark_dirty(idx);
+            }
+            self.modal_stack
+                .retain(|m| !matches!(m, Modal::PermissionConfirm));
+        }
     }
 
     // ---- palette (replaces the old `show_palette: bool`) ----

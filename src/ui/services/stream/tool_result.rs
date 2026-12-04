@@ -247,7 +247,11 @@ pub(super) fn handle_tool_result_message(
                         .with_streaming(false)
                         .with_soft_error_on_failure(&tool_result);
                 entry.tool_elapsed_ms = elapsed_ms;
-                state.chat_history.push(entry);
+                // 确认回执与工具调用属于同一块。即使 steering 用户消息已经追加到末尾，
+                // 结果仍紧跟确认卡，避免视觉上变成用户消息的子项。
+                let insert_pos = (i + 2).min(state.chat_history.len());
+                state.chat_history.insert(insert_pos, entry);
+                shift_index_caches_after_insert(state, insert_pos);
             }
         } else {
             state.chat_history[i].is_streaming = Some(false);

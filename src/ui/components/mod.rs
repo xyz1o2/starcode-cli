@@ -17,6 +17,7 @@ pub mod log_selector;
 pub mod message_render;
 pub mod modal;
 pub mod palette;
+pub mod permission_modal;
 pub mod provider_form;
 pub mod queued_input;
 pub mod status_line;
