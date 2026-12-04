@@ -640,6 +640,27 @@ mod tests {
     }
 
     #[test]
+    fn grouped_and_standalone_headers_share_task_first_hierarchy() {
+        let state = ChatState::test_fixture();
+        let mut info = task("inspect", AgentTaskStatus::Running);
+        info.description = "Locate input handlers".into();
+        info.name = Some("ui-review".into());
+        let stat = AgentStat::from_info(&info, 80);
+        let entry = ChatEntry::agent_task("inspect", "Explore")
+            .with_agent_description(&info.description)
+            .with_agent_name(info.name.clone());
+        let grouped = render_agent_progress_lines(&state, &stat, false, 80);
+        let standalone = super::super::agent_task_render::render_agent_task_entry(
+            &state, &entry, 80, 0,
+        );
+        assert_eq!(grouped[0], standalone[0]);
+        let title = text(vec![grouped[0].clone()]);
+        assert!(title.starts_with("├─ Locate input handlers · Explore · ui-review"));
+        assert!(!title.contains("tool uses"));
+        assert!(!title.contains("tokens"));
+    }
+
+    #[test]
     fn bash_tasks_are_not_labeled_agents() {
         crate::core::i18n::reset_for_tests();
         let mut info = task("bash", AgentTaskStatus::Completed);

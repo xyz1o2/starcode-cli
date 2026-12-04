@@ -81,37 +81,62 @@ pub struct AskUserQuestionTool {
 /// Pre-process ask_user_question params to handle LLM passing options as JSON string.
 /// Some LLMs pass `options` as a JSON string like `"[{\"label\": \"Yes\"}]"` instead
 /// of an actual array. This function detects and converts such cases.
+/// 把可能被字符串化的 `options` 值还原成数组对象列表。
+///
+/// 有些调用方会把整个参数对象做一次 JSON.stringify，导致嵌套的 `options`
+/// 变成字符串。这里统一容错：优先按 JSON 数组解析，失败则按逗号分隔的
+/// label 串生成选项。
+fn coerce_options_value(value: &mut serde_json::Value) {
+    let Some(options) = value.get_mut("options") else {
+        return;
+    };
+    if !options.is_string() {
+        return;
+    }
+    let raw = options.as_str().unwrap_or("").to_string();
+    let parsed = serde_json::from_str::<serde_json::Value>(&raw).unwrap_or_else(|_| {
+        let labels: Vec<serde_json::Value> = raw
+            .split(',')
+            .map(|s| {
+                let label = s.trim().trim_matches('"').trim();
+                serde_json::json!({"label": label, "description": label})
+            })
+            .collect();
+        serde_json::Value::Array(labels)
+    });
+    *options = parsed;
+}
+
 fn preprocess_ask_user_params(
     params: serde_json::Value,
 ) -> Result<AskUserQuestionParams, Box<dyn std::error::Error + Send + Sync>> {
     let mut params = params;
 
-    // If options is a string, try to parse it as JSON
-    if let Some(options) = params.get("options") {
-        if options.is_string() {
-            if let Some(options_str) = options.as_str() {
-                match serde_json::from_str::<serde_json::Value>(options_str) {
-                    Ok(parsed) => {
-                        params["options"] = parsed;
+    // 整个 questions 数组可能被序列化成 JSON 字符串。
+    if let Some(questions) = params.get_mut("questions") {
+        if questions.is_string() {
+            if let Some(raw) = questions.as_str() {
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+                    if let Some(arr) = parsed.as_array_mut() {
+                        for question in arr.iter_mut() {
+                            coerce_options_value(question);
+                        }
                     }
-                    Err(_) => {
-                        // Try to parse as comma-separated labels
-                        let labels: Vec<serde_json::Value> = options_str
-                            .split(',')
-                            .map(|s| {
-                                let label = s.trim().trim_matches('"').trim();
-                                serde_json::json!({
-                                    "label": label,
-                                    "description": label
-                                })
-                            })
-                            .collect();
-                        params["options"] = serde_json::Value::Array(labels);
-                    }
+                    *questions = parsed;
+                }
+            }
+        } else if questions.is_array() {
+            // 数组形态下，每题的 options 也可能被单独字符串化。
+            if let Some(arr) = questions.as_array_mut() {
+                for question in arr.iter_mut() {
+                    coerce_options_value(question);
                 }
             }
         }
     }
+
+    // 顶层单问题形态的 options 也可能是字符串。
+    coerce_options_value(&mut params);
 
     Ok(serde_json::from_value(params)?)
 }
@@ -530,5 +555,27 @@ mod tests {
         assert_eq!(normalized.questions.len(), 2);
         assert_eq!(normalized.questions[0].question, "First");
         assert_eq!(normalized.questions[1].question, "Second");
+    }
+
+    #[test]
+    fn stringified_questions_and_options_are_coerced() {
+        // 模拟工具框架把整个 questions 数组做了一次 JSON.stringify，
+        // 且每题的 options 也被字符串化的场景。
+        let questions_json = serde_json::json!([
+            {"question": "Pick one", "header": "Target", "multiSelect": true,
+             "options": "[{\"label\":\"A\",\"description\":\"first\"},{\"label\":\"B\",\"description\":\"second\"}]"},
+            {"question": "Pick two", "options": "C, D"}
+        ])
+        .to_string();
+        let raw = serde_json::json!({"questions": questions_json});
+        let params = preprocess_ask_user_params(raw).unwrap();
+        let normalized = normalize_params(params);
+        assert_eq!(normalized.questions.len(), 2);
+        assert_eq!(normalized.questions[0].question, "Pick one");
+        assert_eq!(normalized.questions[0].header.as_deref(), Some("Target"));
+        assert!(normalized.questions[0].multi_select);
+        assert_eq!(normalized.questions[0].options.len(), 2);
+        assert_eq!(normalized.questions[0].options[0].label, "A");
+        assert_eq!(normalized.questions[1].options[1].label, "D");
     }
 }

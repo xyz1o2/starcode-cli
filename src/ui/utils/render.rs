@@ -1105,6 +1105,7 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
         old_line: Option<usize>,
         new_line: Option<usize>,
         content: String,
+        language: &'static str,
     }
 
     let mut parsed_lines: Vec<DiffLine> = Vec::new();

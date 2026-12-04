@@ -203,6 +203,7 @@ pub fn user_facing_tool_name(tool_name: &str) -> String {
 ///
 /// 返回 `None` 表示该工具没有可展示的摘要，只显示工具名。
 pub fn tool_use_summary(tool_name: &str, arguments: &str) -> Option<String> {
+    let tool_name = crate::core::tools::constants::resolve_registered_tool_name(tool_name);
     let parsed: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let obj = parsed.as_object()?;
     let value = |keys: &[&str]| {
@@ -228,7 +229,7 @@ pub fn tool_use_summary(tool_name: &str, arguments: &str) -> Option<String> {
             _ => None,
         };
     }
-    if tool_name.eq_ignore_ascii_case("Bash") {
+    if tool_name == "Bash" {
         return value(&["command", "CommandLine"]).map(first_line);
     }
 
@@ -373,6 +374,10 @@ impl AgentProgressTracker {
 
     /// 最近状态文案：尾部连续 search/read 达到 2 次以上时折叠为聚合文案
     pub fn last_tool_info(&self) -> Option<String> {
+        // 新工具正在执行时优先回答当前动作，不让上一批累计统计覆盖它。
+        if !self.pending.is_empty() {
+            return self.last_tool_desc.clone();
+        }
         let grouped = self.trailing_search + self.trailing_read + self.trailing_repl;
         if grouped >= 2 {
             let text = search_read_summary_text(

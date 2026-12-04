@@ -253,7 +253,12 @@ pub(super) fn task_header_spans(
     theme: &Theme,
 ) -> Vec<Span<'static>> {
     let label = crate::ui::utils::format::agent_task_display_name(agent_type);
-    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let description = if agent_type == "BashTask" {
+        // 命令参数中的连续空格可能有语义，不能像普通任务描述那样全部压缩。
+        description.lines().collect::<Vec<_>>().join(" ")
+    } else {
+        description.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
     let title = if description.is_empty() {
         label.clone()
     } else {
@@ -695,6 +700,68 @@ fn format_tokens(count: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rendered_text(blocks: &[Vec<Line<'static>>]) -> String {
+        blocks
+            .iter()
+            .flatten()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn task_title_is_primary_and_usage_is_available_in_transcript() {
+        let mut state = ChatState::test_fixture();
+        let mut entry = ChatEntry::agent_task("inspect", "Explore")
+            .with_agent_description("Locate input handlers")
+            .with_agent_name(Some("ui-review".into()));
+        entry.agent_tool_use_count = Some(12);
+        entry.agent_tokens = Some(2300);
+        let blocks = render_agent_task_entry(&state, &entry, 80, 0);
+        let text = rendered_text(&blocks);
+        assert!(text.starts_with("├─ Locate input handlers · Explore · ui-review"));
+        assert!(!text.contains("tool uses"));
+        assert!(!text.contains("tokens"));
+        assert!(blocks[0][0].spans[1].style.add_modifier.contains(Modifier::BOLD));
+        assert!(!blocks[0][0].spans[2].style.add_modifier.contains(Modifier::BOLD));
+        state.is_transcript_mode = true;
+        let text = rendered_text(&render_agent_task_entry(&state, &entry, 80, 0));
+        assert!(text.contains("12 tool uses"));
+        assert!(text.contains("2.3k tokens"));
+    }
+
+    #[test]
+    fn bash_command_title_wraps_without_losing_actual_command() {
+        let state = ChatState::test_fixture();
+        let command = "cargo test --workspace --lib --locked -- --test-threads=1";
+        let mut entry = ChatEntry::agent_task("build", "BashTask")
+            .with_agent_description(command);
+        entry.agent_is_resolved = Some(true);
+        entry.agent_status = Some(AgentTaskStatus::Completed);
+        for width in [1, 2, 5, 12, 24, 80] {
+            let blocks = render_agent_task_entry(&state, &entry, width, 0);
+            assert!(blocks.iter().flatten().all(|line| line.width() <= usize::from(width)));
+            let title = blocks[0]
+                .iter()
+                .map(crate::ui::utils::text::line_plain_text)
+                .collect::<String>();
+            assert!(title.contains(command), "width={width}: {title}");
+            assert!(title.contains("Bash"));
+            assert!(!title.contains("BashTask"));
+        }
+        assert!(render_agent_task_entry(&state, &entry, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn task_first_header_snapshot() {
+        let state = ChatState::test_fixture();
+        let entry = ChatEntry::agent_task("inspect", "Explore")
+            .with_agent_description("Locate input handlers")
+            .with_agent_name(Some("ui-review".into()));
+        let lines = render_agent_header(&entry, 64, state.theme_manager.current(), false, false);
+        crate::ui::test_support::assert_lines_render!("agent_task_task_first_header", 64, 2, &lines);
+    }
 
     #[test]
     fn bash_results_keep_raw_markup_blank_lines_and_long_tail_at_narrow_widths() {
