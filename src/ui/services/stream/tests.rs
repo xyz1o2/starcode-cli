@@ -55,6 +55,7 @@ async fn bash_notifications_render_real_duration_and_results_in_standalone_and_g
     use crate::types::{AgentTaskStatus, StreamingChunk};
 
     let mut state = ChatState::test_fixture();
+    state.chat_history.clear();
     let (agent_tx, _agent_rx) = mpsc::channel(4);
     let (stream_tx, mut stream_rx) = mpsc::channel(4);
     for (id, status, expected_status, label, exit_code, output) in [
@@ -83,9 +84,45 @@ async fn bash_notifications_render_real_duration_and_results_in_standalone_and_g
             "STOP-END",
         ),
     ] {
+        let call_id = format!("{id}-call");
+        let call = StarToolCall {
+            id: call_id.clone(),
+            call_type: "function".into(),
+            function: StarToolCallFunction {
+                name: "Bash".into(),
+                arguments: r#"{"command":"cargo test"}"#.into(),
+            },
+        };
+        state
+            .chat_history
+            .push(ChatEntry::tool_call("", call.clone()).with_streaming(true));
+        handle_tool_result_message(
+            &mut state,
+            42,
+            call,
+            ToolResult {
+                success: true,
+                output: Some(format!("Background task {id}")),
+                error: None,
+                data: Some(serde_json::json!({"task_id": id})),
+                llm_content: None,
+            },
+        );
+        let call_idx = state
+            .chat_history
+            .iter()
+            .position(|entry| {
+                entry.entry_type == ChatEntryType::ToolCall
+                    && entry.tool_call.as_ref().is_some_and(|tc| tc.id == call_id)
+            })
+            .unwrap();
+        assert!(
+            !crate::ui::components::chat_history::render_entry_lines(&state, call_idx, 80)
+                .is_empty()
+        );
         let notification = TaskNotification {
             task_id: id.into(),
-            tool_use_id: None,
+            tool_use_id: Some(call_id.clone()),
             run_id: None,
             status,
             summary: "cargo test".into(),
@@ -114,10 +151,29 @@ async fn bash_notifications_render_real_duration_and_results_in_standalone_and_g
         let info = &state.active_agent_tasks[id];
         assert_eq!(info.status, expected_status);
         assert_eq!(info.elapsed(), std::time::Duration::from_millis(4321));
+        for (idx, entry) in state.chat_history.iter().enumerate() {
+            if matches!(
+                entry.entry_type,
+                ChatEntryType::ToolCall | ChatEntryType::ToolResult
+            ) && entry
+                .tool_call
+                .as_ref()
+                .is_some_and(|call| call.id == call_id)
+            {
+                assert_eq!(entry.agent_task_id.as_deref(), Some(id));
+                assert!(
+                    crate::ui::components::chat_history::render_entry_lines(&state, idx, 80)
+                        .is_empty()
+                );
+            }
+        }
         let entry_idx = info.entry_idx;
         let frozen_start = info.started_at;
         let frozen_end = info.finished_at;
         let collapsed = bash_card_text(&state, entry_idx);
+        assert!(collapsed.contains("Bash"), "{collapsed}");
+        assert!(!collapsed.contains("BashTask"), "{collapsed}");
+        assert!(collapsed.contains("cargo test"), "{collapsed}");
         assert!(collapsed.contains("4.3s"), "{collapsed}");
         assert!(
             collapsed.contains(&crate::core::i18n::t1("agent.bash.expand")),
@@ -150,6 +206,79 @@ async fn bash_notifications_render_real_duration_and_results_in_standalone_and_g
     for output in ["SUCCESS-END", "FAILURE-END", "STOP-END"] {
         assert!(expanded.contains(output), "{expanded}");
     }
+}
+
+/// 后台进程可在启动结果转发前结束，迟到的结果也必须归属到已有任务卡片。
+#[tokio::test]
+async fn bash_launch_result_after_terminal_notification_stays_linked_to_task() {
+    use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload, StreamingChunk};
+
+    let mut state = ChatState::test_fixture();
+    state.chat_history.clear();
+    let call = StarToolCall {
+        id: "bash-call".into(),
+        call_type: "function".into(),
+        function: StarToolCallFunction {
+            name: "Bash".into(),
+            arguments: r#"{"command":"cargo test","run_in_background":true}"#.into(),
+        },
+    };
+    state
+        .chat_history
+        .push(ChatEntry::tool_call("", call.clone()).with_streaming(true));
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    let (stream_tx, mut stream_rx) = mpsc::channel(4);
+    let payload = AgentTaskUpdatePayload::new("bash-task", "BashTask")
+        .with_description("cargo test")
+        .with_status(AgentTaskStatus::Completed)
+        .with_async(true)
+        .with_originating_tool_call_id(Some(call.id.clone()));
+    let chunk = StreamingChunk::agent_task_update(payload);
+    crate::runtime::stream_chunks::handle_stream_chunk(&stream_tx, 42, chunk).await;
+    handle_stream_update(&mut state, stream_rx.recv().await.unwrap(), &agent_tx)
+        .await
+        .unwrap();
+
+    handle_tool_result_message(
+        &mut state,
+        42,
+        call.clone(),
+        ToolResult {
+            success: true,
+            output: Some("Background task bash-task".into()),
+            error: None,
+            data: Some(serde_json::json!({"task_id": "bash-task"})),
+            llm_content: None,
+        },
+    );
+    let entries: Vec<_> = state
+        .chat_history
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.tool_call.as_ref().is_some_and(|tc| tc.id == call.id))
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].1.entry_type, ChatEntryType::ToolResult);
+    for (idx, entry) in entries {
+        assert_eq!(entry.agent_task_id.as_deref(), Some("bash-task"));
+        assert!(!entry.is_streaming.unwrap_or(false));
+        assert!(
+            crate::ui::components::chat_history::render_entry_lines(&state, idx, 80).is_empty()
+        );
+    }
+    assert_eq!(
+        state.active_agent_tasks["bash-task"].status,
+        AgentTaskStatus::Completed
+    );
+    state.is_transcript_mode = true;
+    let result_idx = state
+        .chat_history
+        .iter()
+        .position(|entry| entry.entry_type == ChatEntryType::ToolResult)
+        .unwrap();
+    assert!(
+        !crate::ui::components::chat_history::render_entry_lines(&state, result_idx, 80).is_empty()
+    );
 }
 
 #[tokio::test]

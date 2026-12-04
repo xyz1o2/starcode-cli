@@ -34,15 +34,8 @@ pub(super) fn bind_agent_tool_call(state: &mut ChatState, call_id: &str, task_id
 }
 
 fn is_notification_tool(tool_name: &str) -> bool {
-    let name = tool_name.trim();
-    if name == "Agent" || name == "BashTask" || name == "Skill" {
-        return true;
-    }
-    let resolved = crate::core::tools::constants::resolve_registered_tool_name(name);
-    resolved == "Agent"
-        || resolved == "BashTask"
-        || resolved == "Skill"
-        || resolved.starts_with("Mcp")
+    let resolved = crate::core::tools::constants::resolve_registered_tool_name(tool_name.trim());
+    matches!(resolved, "Agent" | "Bash" | "BashTask" | "Skill") || resolved.starts_with("Mcp")
 }
 
 /// 处理 Agent 任务更新：创建或更新 chat_history 中的 AgentTask / AgentGroup 条目

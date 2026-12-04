@@ -188,7 +188,10 @@ fn render_agent_header(
     let tool_count = entry.agent_tool_use_count.unwrap_or(0);
     let tokens = entry.agent_tokens.unwrap_or(0);
     // teammate 的 `@name` 优先于类型名显示（对标 renderGroupedAgentToolUse）
-    let display_name = entry.agent_name.as_deref().unwrap_or(agent_type);
+    let display_name = entry
+        .agent_name
+        .clone()
+        .unwrap_or_else(|| crate::ui::utils::format::agent_task_display_name(agent_type));
 
     let mut spans = Vec::new();
 
@@ -225,7 +228,7 @@ fn render_agent_header(
         String::new()
     };
     let fixed_width = crate::ui::utils::render::display_width(prefix)
-        + crate::ui::utils::render::display_width(display_name)
+        + crate::ui::utils::render::display_width(&display_name)
         + crate::ui::utils::render::display_width(&stats);
 
     // 描述（灰色括号）：按剩余终端列数截断，不使用固定字符预算。

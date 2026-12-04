@@ -24,13 +24,6 @@ logs/
 .image/
 .claude/
 *.snap
-# 任务面板与代理摘要的可读性回归基线需要随代码交付。
-!tests/snapshots/ui/agent_group_mixed_header.snap
-!tests/snapshots/ui/task_panel_readable_mixed.snap
-!tests/snapshots/ui/task_panel_readable_narrow.snap
-!tests/snapshots/ui/task_panel_readable_goals_only.snap
-!tests/snapshots/ui/task_panel_readable_tasks_only.snap
-# Markdown、代码块和文字图的真实聊天绘制回归基线。
-!tests/snapshots/ui/fenced_markdown_code_and_text_diagram.snap
+tests/*.snap
 skills-lock.json
 .claude/

@@ -1098,10 +1098,10 @@ mod tests {
             .unwrap_or_else(|| panic!("渲染结果里没有 {needle:?} 那一行"))
     }
 
-    /// 工具名那一行（工具名被渲染成 "view(...)" —— `tool_display_name` 的映射）。
+    /// 工具名按注册名渲染。
     fn tool_header_row(state: &mut ChatState) -> usize {
         let lines = render(state);
-        row_containing(&lines, "view(")
+        row_containing(&lines, "Read(")
     }
 
     fn click_at(state: &mut ChatState, row: u16) {
@@ -1127,7 +1127,7 @@ mod tests {
         ];
         state.last_chat_area = Some(Rect::new(0, 0, 80, 24));
         let lines = render(&mut state);
-        let header = row_containing(&lines, "bash");
+        let header = row_containing(&lines, "Bash");
         assert!(lines[header - 1]
             .spans
             .iter()
@@ -1241,7 +1241,7 @@ mod tests {
             height: 24,
         });
         let lines = render(&mut state);
-        let header_row = row_containing(&lines, "Update Todos");
+        let header_row = row_containing(&lines, "TodoWrite");
 
         click_at(&mut state, header_row as u16);
         assert!(

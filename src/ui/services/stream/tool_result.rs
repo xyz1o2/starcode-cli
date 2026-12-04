@@ -151,12 +151,22 @@ pub(super) fn handle_tool_result_message(
         }
     }
 
-    // 同步完成/失败也带真实 agent_id，不能只对后台启动结果去重。
-    let linked_agent_id = (tool_call.function.name == "Agent")
-        .then(|| tool_result.data.as_ref()?.get("agent_id")?.as_str())
-        .flatten()
-        .filter(|id| !id.is_empty());
-    if let Some(task_id) = linked_agent_id {
+    // 同步 Agent 结果及后台 Bash 启动结果都携带真实任务 ID。
+    // 通知可能先于启动结果到达，插入结果后还需回绑，避免终态卡片旁重复显示原始结果。
+    let linked_task_id = match tool_call.function.name.as_str() {
+        "Agent" => tool_result
+            .data
+            .as_ref()
+            .and_then(|data| data.get("agent_id")),
+        "Bash" => tool_result
+            .data
+            .as_ref()
+            .and_then(|data| data.get("task_id")),
+        _ => None,
+    }
+    .and_then(|id| id.as_str())
+    .filter(|id| !id.is_empty());
+    if let Some(task_id) = linked_task_id {
         agent_task::bind_agent_tool_call(state, &tool_call.id, task_id);
     }
 
@@ -262,7 +272,7 @@ pub(super) fn handle_tool_result_message(
         entry.tool_elapsed_ms = elapsed_ms;
         state.chat_history.push(entry);
     }
-    if let Some(task_id) = linked_agent_id {
+    if let Some(task_id) = linked_task_id {
         agent_task::bind_agent_tool_call(state, &tool_call.id, task_id);
     }
     // 状态更新：Done 或 Error

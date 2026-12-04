@@ -287,9 +287,12 @@ fn render_agent_progress_lines(
         AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.error,
         AgentTaskStatus::Killed => theme.inactive,
     };
-    let display_name = stat.name.as_deref().unwrap_or(&stat.agent_type);
+    let display_name = stat
+        .name
+        .clone()
+        .unwrap_or_else(|| crate::ui::utils::format::agent_task_display_name(&stat.agent_type));
     line1_spans.push(Span::styled(
-        display_name.to_string(),
+        display_name.clone(),
         Style::default().fg(type_color).add_modifier(Modifier::BOLD),
     ));
 

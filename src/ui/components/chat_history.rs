@@ -1372,7 +1372,7 @@ mod teammate_view_tests {
                 .map(|span| span.content.as_ref())
                 .collect::<String>();
             assert_eq!(
-                text.matches("mcp__").count(),
+                text.matches("demo:inspect").count(),
                 1,
                 "the call label appears once at width={width}: {text}"
             );

@@ -1,5 +1,5 @@
 ─── 92x8 ───
-  0│● bash(git status --porcelain && grep missing changes.txt)                                  │
+  0│● Bash(git status --porcelain && grep missing changes.txt)                                  │
   1│  ⎿  Exit code: 1                                                                           │
   2│     M src/main.rs                                                                          │
   3│     stderr: no matching entry                                                              │

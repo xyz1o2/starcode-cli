@@ -125,6 +125,8 @@ impl TaskNotification {
             .with_last_tool_info(last_tool_info)
             .with_name(self.name.clone())
             .with_task_description(Some(self.summary.clone()))
+            .with_originating_tool_call_id(self.tool_use_id.clone())
+            .with_run_id(self.run_id.clone())
             .with_sub_entries(entries)
     }
 
@@ -289,6 +291,32 @@ mod tests {
         assert!(bash.last_tool_info.is_none());
         notification.result = " \n\t".into();
         assert_eq!(notification.ui_payload().new_sub_entries.len(), 1);
+    }
+
+    #[test]
+    fn ui_payload_preserves_call_identity_and_run_identity() {
+        let run = crate::core::run_identity::RunId::root(
+            "run-42",
+            "session-1",
+            "agent-1",
+            Some("run-origin".into()),
+        );
+        for agent_type in ["BashTask", "Explore"] {
+            for explicit_id in [None, Some("explicit-origin")] {
+                let mut notification = completed("task-fixture");
+                notification.agent_type = Some(agent_type.into());
+                notification.tool_use_id = explicit_id.map(str::to_string);
+                notification.run_id = Some(run.clone());
+                let payload = notification.ui_payload();
+                assert_eq!(payload.originating_tool_call_id, notification.tool_use_id);
+                assert_eq!(payload.run_id, Some(run.clone()));
+                let chunk = crate::types::StreamingChunk::agent_task_update(payload);
+                assert_eq!(
+                    chunk.tool_call.as_ref().map(|call| call.id.as_str()),
+                    Some(explicit_id.unwrap_or("run-origin"))
+                );
+            }
+        }
     }
 
     #[test]

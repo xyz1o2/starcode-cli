@@ -169,7 +169,7 @@ pub(crate) fn render_tool_entry_blocks(
             let (args_str, _extra_info) = build_tool_argument_display(tc, state.ui_verbose);
             let tool_name = crate::ui::utils::format::tool_display_name(tc.function.name.as_str());
 
-            // 构建完整行：工具名(参数)；参数为空时不带括号（如 TodoWrite → "Update Todos"）
+            // 构建完整行：工具名(参数)；参数为空时只显示注册名（如 TodoWrite）。
             let full_line = if args_str.trim().is_empty() {
                 tool_name.clone()
             } else {
@@ -583,8 +583,8 @@ fn build_tool_argument_display(
             let path = get_str(&["path", "target_file", "file_path"])
                 .map(|p| shorten(&p))
                 .unwrap_or_else(|| "(no path provided)".to_string());
-            if let Some(rep) = obj.get("replace_all").and_then(|x| x.as_bool()) {
-                extra_info.push(format!("replace_all: {}", rep));
+            if obj.get("replace_all").and_then(|x| x.as_bool()) == Some(true) {
+                extra_info.push("replace_all: true".to_string());
             }
             path
         }
@@ -1808,6 +1808,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn false_replace_all_is_not_shown_as_a_tool_argument() {
+        let make_args = |replace_all| {
+            serde_json::json!({
+                "file_path": "src/lib.rs",
+                "replace_all": replace_all,
+            })
+            .to_string()
+        };
+        let (summary, extra) =
+            build_tool_argument_display(&call_for("Edit", &make_args(false)), false);
+        assert_eq!(summary, "src/lib.rs");
+        assert!(extra.is_empty());
+
+        let (_, extra) = build_tool_argument_display(&call_for("Edit", &make_args(true)), false);
+        assert_eq!(extra, ["replace_all: true"]);
+    }
+
     /// MultiEdit 同款回归：edits 数组不该占掉调用行，路径 + 编辑数分开交代。
     #[test]
     fn multi_edit_call_line_shows_path_and_edit_count() {
@@ -2197,7 +2215,7 @@ mod tests {
         let entry = tool_call_entry("LS", &args);
 
         let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
-        assert_eq!(first_line_text(&blocks), "● ls(.)");
+        assert_eq!(first_line_text(&blocks), "● LS(.)");
     }
 
     #[test]
@@ -2209,7 +2227,7 @@ mod tests {
         let entry = tool_call_entry("LS", &args);
 
         let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
-        assert_eq!(first_line_text(&blocks), "● ls(src)");
+        assert_eq!(first_line_text(&blocks), "● LS(src)");
     }
 
     /// 回归：参数摘要为空时渲染行仍硬写 "(" ")"，
@@ -2221,7 +2239,7 @@ mod tests {
         let entry = tool_call_entry("TodoWrite", r#"{"todos":[]}"#);
 
         let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
-        assert_eq!(first_line_text(&blocks), "● Update Todos");
+        assert_eq!(first_line_text(&blocks), "● TodoWrite");
     }
 
     #[test]
@@ -2256,6 +2274,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn multi_edit_name_uses_the_registered_spelling_without_an_inserted_space() {
+        let state = ChatState::test_fixture();
+        let entry = tool_call_entry(
+            "MultiEdit",
+            r#"{"edits":[{"file_path":"src/lib.rs","old_string":"a","new_string":"b"}]}"#,
+        );
+        let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
+        assert!(first_line_text(&blocks).starts_with("● MultiEdit("));
+    }
+
     /// 状态只改变圆点颜色，失败、取消和排队都不能切换成另一种符号。
     #[test]
     fn tool_status_uses_a_dot_for_every_state() {
@@ -2274,7 +2303,7 @@ mod tests {
             entry.status = Some(status);
             assert_eq!(get_tool_status_icon(&entry, &theme), ("●", color));
             let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
-            assert!(first_line_text(&blocks).starts_with("● bash("));
+            assert!(first_line_text(&blocks).starts_with("● Bash("));
             assert_eq!(blocks[0][0].spans[0].style.fg, Some(color));
         }
         let mut entry = tool_call_entry("Bash", r#"{"command":"sleep 1"}"#);

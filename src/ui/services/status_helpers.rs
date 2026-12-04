@@ -26,17 +26,7 @@ pub(super) fn truncate_status_detail(detail: &str, max_chars: usize) -> String {
 }
 
 pub(super) fn format_tool_name_for_status(name: &str) -> String {
-    match name {
-        // CodebaseSearch / ProjectMap 保持注册名（理由同 tool_display_name）
-        "Write" => "write file".to_string(),
-        "Read" => "read file".to_string(),
-        "Edit" => "edit file".to_string(),
-        "SmartEdit" => "smart edit".to_string(),
-        "MultiEdit" => "multi edit".to_string(),
-        "EnterPlanMode" => "enter plan mode".to_string(),
-        "ExitPlanMode" => "exit plan mode".to_string(),
-        _ => name.replace(['_', '-'], " "),
-    }
+    crate::ui::utils::format::tool_display_name(name)
 }
 
 pub(super) fn format_running_tool_label(
@@ -52,5 +42,37 @@ pub(super) fn format_running_tool_label(
     {
         Some(ms) if ms >= 1_000 => format!("{} ({})", pretty_name, format_elapsed_for_tool(ms)),
         _ => pretty_name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_labels_share_the_tool_call_display_names() {
+        for tool in crate::core::tools::constants::ToolName::all_builtin() {
+            assert_eq!(format_tool_name_for_status(tool.as_str()), tool.as_str());
+        }
+        assert_eq!(
+            format_tool_name_for_status("mcp__exa__web_search"),
+            "exa:web_search"
+        );
+    }
+
+    #[test]
+    fn running_tool_labels_keep_the_registered_name_with_elapsed_time() {
+        let mut state = ChatState::test_fixture();
+        assert_eq!(
+            format_running_tool_label(&state, "edit-1", "MultiEdit"),
+            "MultiEdit"
+        );
+        state.tool_started_at.insert(
+            "edit-1".into(),
+            std::time::Instant::now() - std::time::Duration::from_secs(2),
+        );
+        let label = format_running_tool_label(&state, "edit-1", "MultiEdit");
+        assert!(label.starts_with("MultiEdit ("), "{label}");
+        assert!(label.ends_with(')'), "{label}");
     }
 }
