@@ -472,8 +472,99 @@ pub fn format_processed_message(processed: &ProcessedAt) -> String {
 }
 
 #[cfg(test)]
-mod quoted_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn literal_at_markers_are_not_file_references() {
+        for input in [
+            "@",
+            "@ ",
+            "@\n",
+            "@@",
+            "@@:",
+            "@@::",
+            "@@@src/main.rs",
+            "@:",
+            "@, @; @! @? @( @) @[ @] @{ @}",
+            "@.",
+            "diff --git a/main.rs b/main.rs\n@@ -1,3 +1,4 @@\n+new line\n",
+            "Failed to read @@: File does not exist: /workspace/@\n\
+             Failed to read @@:: File does not exist: /workspace/@:",
+            r"escaped \@src/main.rs",
+        ] {
+            assert!(
+                !may_contain_at_command(input),
+                "literal input must not trigger file lookup: {input:?}"
+            );
+            let parts = parse_at_commands(input);
+            assert_eq!(parts.len(), 1, "input={input:?}");
+            assert_eq!(parts[0].part_type, AtPartType::Text, "input={input:?}");
+            assert_eq!(parts[0].content, input);
+        }
+    }
+
+    #[test]
+    fn pasted_diff_and_read_errors_are_preserved_without_file_lookups() {
+        let root = tempfile::tempdir().unwrap();
+        let input = format!(
+            "  Pasted output:\n{}\n",
+            "@@ -1,3 +1,4 @@\n@ @@: @:\n\
+             Failed to read @@: File does not exist: /workspace/@\n"
+                .repeat(128)
+        );
+        let processed = process_at_command(&input, Some(root.path()), &[]);
+        assert!(processed.errors.is_empty(), "{:?}", processed.errors);
+        assert!(processed.file_contents.is_empty());
+        assert_eq!(processed.original_query, input);
+        assert_eq!(processed.processed_query, input);
+        assert_eq!(format_processed_message(&processed), input);
+    }
+
+    #[test]
+    fn valid_references_still_work_alongside_literal_at_markers() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        fs::create_dir(root.path().join("My Documents")).unwrap();
+        for path in [
+            "README.md",
+            "src/main.rs",
+            "notes with spaces.txt",
+            "My Documents/file.txt",
+            "@notes.txt",
+        ] {
+            fs::write(root.path().join(path), path).unwrap();
+        }
+        let input = "@@ -1,3 +1,4 @@\n@ @@: @: @\"\"\n\
+                     读取@README.md @src/main.rs @\"notes with spaces.txt\" \
+                     @My\\ Documents/file.txt @src/ @\"@notes.txt\"";
+        let processed = process_at_command(input, Some(root.path()), &[]);
+        assert!(processed.errors.is_empty(), "{:?}", processed.errors);
+        assert_eq!(processed.file_contents.len(), 6);
+        assert!(processed.processed_query.contains("@ @@: @: @\"\""));
+        for path in [
+            "README.md",
+            "src/main.rs",
+            "notes with spaces.txt",
+            "My Documents/file.txt",
+            "@notes.txt",
+        ] {
+            assert!(processed.file_contents.iter().any(|file| file.content == path));
+        }
+        assert!(processed
+            .file_contents
+            .iter()
+            .any(|file| file.content.starts_with("Directory:")));
+    }
+
+    #[test]
+    fn missing_explicit_file_reference_still_reports_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let processed = process_at_command("read @missing.rs", Some(root.path()), &[]);
+        assert!(processed.file_contents.is_empty());
+        assert_eq!(processed.errors.len(), 1);
+        assert!(processed.errors[0].starts_with("Failed to read @missing.rs:"));
+    }
 
     #[test]
     fn quoted_at_path_with_spaces() {

@@ -4,6 +4,10 @@ use crate::core::policy::types::*;
 use crate::core::{auto_mode::dangerous_patterns, tools::constants};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+#[path = "project_edit_tests.rs"]
+mod project_edit_tests;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionCall {
     pub name: String,
@@ -411,9 +415,8 @@ impl PolicyEngine {
         // —— 同一条命令「时而静默放行、时而弹框」，用户看到的就是权限混乱。
         // Default / AcceptEdits 两档一直在用下面的白名单，Auto 档没有理由更严。
         //
-        // 白名单口径与 Default 完全一致（`is_safe_query_tool` +
-        // `is_readonly_fs_command`），不含文件编辑 —— 那是 acceptEdits 的增量，
-        // auto 档里写操作仍要过分类器。
+        // 只读快路径与 Default 一致；文件编辑在下面另做工作目录与受保护路径
+        // 检查，不能照搬 AcceptEdits 的工具名白名单。
         if self.approval_mode == ApprovalMode::Auto
             && (crate::types::is_safe_query_tool(tool_name)
                 || crate::types::is_readonly_fs_command(tool_name, args))
@@ -464,10 +467,10 @@ impl PolicyEngine {
             }
             ApprovalMode::Auto => {
                 // auto 模式 = 本地护栏 + LLM 分类器（对标 Claude Code yoloClassifier）：
-                // 字面能判的已经在上面的白名单里判掉了（只读工具 / 只读命令），
-                // 这里只处理「字面能判出**危险**」的硬拦截，其余交给模型。
+                // 只读已由上面的快路径处理；普通项目编辑在此校验实际路径。
+                // 灾难性命令和系统路径硬拒，其余风险交给模型。
                 match tool_name {
-                    // Bash 命令：命中危险模式一律拦截（curl|bash / sudo / rm -rf / 等），
+                    // Bash 命令：命中灾难性模式一律拦截（rm -rf /、格式化设备等），
                     // 其余交给分类器 —— 「这条命令用户到底要不要」只有模型能判。
                     "Bash" => {
                         let command = args
@@ -504,16 +507,6 @@ impl PolicyEngine {
                 }
             }
         }
-    }
-
-    /// 从 Edit/Write 类工具的 args 里取文件路径（兼容不同工具的字段名）。
-    fn tool_params_path(args: &serde_json::Value) -> Option<String> {
-        args.get("file_path")
-            .or_else(|| args.get("path"))
-            .or_else(|| args.get("filePath"))
-            .or_else(|| args.get("filename"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
     }
 
     /// 先检查显式拒绝、本轮禁用与模式硬限制，再检查显式询问。

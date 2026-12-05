@@ -117,6 +117,17 @@ impl PermissionRuleSpec {
         if let Some(domain) = spec.strip_prefix("domain:") {
             return url_domain_matches(domain, args);
         }
+        if canonical(tool) == "MultiEdit" {
+            let Some(paths) = super::project_edit::targets("MultiEdit", args) else {
+                return false;
+            };
+            // 拒绝/询问覆盖任一文件即生效；allow 必须覆盖整个批次。
+            return if strict {
+                paths.iter().all(|path| path_specifier_matches(spec, path))
+            } else {
+                paths.iter().any(|path| path_specifier_matches(spec, path))
+            };
+        }
         if let Some(path) = extract_path_arg(args) {
             return path_specifier_matches(spec, &path);
         }
