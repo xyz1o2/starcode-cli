@@ -609,6 +609,7 @@ impl Agent {
             // steering 队列要一路传到这个 fresh Agent —— 运行中插入的需求
             // 是在这里被消费、插进对话的。
             agent_for_loop.steering_queue = self.steering_queue.clone();
+            agent_for_loop.steering_signal = self.steering_signal.clone();
             // 实际循环继承外层的寻址身份，不能退回构造器的 lead 默认值。
             agent_for_loop.agent_hub = self.agent_hub.clone();
             agent_for_loop.hub_identity = self.hub_identity.clone();

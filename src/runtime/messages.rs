@@ -321,8 +321,9 @@ pub enum StreamMessage {
         task_description: Option<String>,
         /// 后端报告的终态耗时。
         duration_ms: Option<u64>,
-        /// 新增的子消息（追加到现有列表）
+        /// 子消息；默认增量追加，完整累计快照由下面的标志区分。
         new_sub_entries: Vec<ChatEntry>,
+        sub_entries_is_snapshot: bool,
     },
     /// 后台子代理停止请求处理结果。
     BackgroundAgentStopResult {

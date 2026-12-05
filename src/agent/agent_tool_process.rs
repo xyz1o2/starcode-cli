@@ -661,8 +661,12 @@ impl Agent {
                             let count = file_read_tracker.entry(file_path.clone()).or_insert(0);
                             *count += 1;
 
-                            // If same file read 3+ times, inject strong nudge
-                            if *count >= 3 {
+                            // 检索可能按行段多次读同一文件；Explore 用下方证据收敛提醒，
+                            // 不使用要求立即编辑、禁止再次读文件的规则。
+                            if *count >= 3
+                                && self.config.subagent_type
+                                    != Some(crate::core::agents::SubagentType::Explorer)
+                            {
                                 messages.push(StarMessage::system(format!(
                                     "[REPEATED_READ] You have read '{}' {} times without making any changes. \
                                      You MUST now make the edit or provide your analysis. Do NOT read this file again.",
@@ -677,10 +681,11 @@ impl Agent {
                 if *consecutive_read_only_turns >= read_only_limit {
                     let count = *consecutive_read_only_turns;
                     *consecutive_read_only_turns = 0;
-                    // Send a natural language instruction instead of a system marker
-                    messages.push(StarMessage::system(
-                        i18n::t1("agent.exploration.limit").replace("{count}", &count.to_string()),
-                    ));
+                    // 检索代理只做证据收敛；不能把编辑型任务的催促注入只读任务。
+                    messages.push(StarMessage::system(read_only_turn_nudge(
+                        self.config.subagent_type.as_ref(),
+                        count,
+                    )));
                 }
             }
         }
@@ -1606,6 +1611,16 @@ fn record_tool_outcome(
     instruction
 }
 
+/// 共用循环的收敛策略按任务职责区分，不按“多久没有写代码”惩罚检索代理。
+fn read_only_turn_nudge(kind: Option<&crate::core::agents::SubagentType>, count: usize) -> String {
+    let template = if matches!(kind, Some(crate::core::agents::SubagentType::Explorer)) {
+        i18n::t1("agent.exploration.readonly_limit")
+    } else {
+        i18n::t1("agent.exploration.limit")
+    };
+    template.replace("{count}", &count.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1734,7 +1749,7 @@ mod tests {
             config.clone(),
         ));
         let calls = FakeCallLog::default();
-        for name in ["Edit", "Bash", "GetDiagnostics"] {
+        for name in ["Edit", "Bash", "GetDiagnostics", "Grep"] {
             registry.register_tool(std::sync::Arc::new(VerificationFakeTool {
                 name,
                 status,
@@ -1773,6 +1788,60 @@ mod tests {
                 loop_state,
             )
             .await;
+    }
+
+    #[tokio::test]
+    async fn explorer_read_only_turns_receive_evidence_nudge_not_editing_orders() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut agent, _, calls) =
+            verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), "passed").await;
+        let mut config = (*agent.config).clone();
+        config.subagent_type = Some(crate::core::agents::SubagentType::Explorer);
+        agent.config = std::sync::Arc::new(config);
+        let limit = resolved_read_only_turn_limit();
+        let mut messages = vec![StarMessage::user("Locate the registration only.")];
+        let mut consecutive = 0;
+        let mut reads = std::collections::HashMap::new();
+        let mut loop_state = LoopState::new(limit + 1);
+        let mut verification = tool_helpers::VerificationState::default();
+        for round in 0..limit {
+            let mut call = tool_call(round, "Grep");
+            call.function.arguments = serde_json::json!({"file_path":"src/lib.rs"}).to_string();
+            messages.push(StarMessage::assistant_with_tool_calls(vec![call.clone()]));
+            agent
+                .execute_tool_calls_in_loop(
+                    "Locate the registration only.",
+                    &mut messages,
+                    &[call],
+                    round as i32 + 1,
+                    true,
+                    &mut verification,
+                    &mut consecutive,
+                    &mut reads,
+                    &mut loop_state,
+                )
+                .await;
+        }
+        assert_eq!(calls.lock().unwrap().len(), limit);
+        assert_eq!(consecutive, 0);
+        let expected =
+            read_only_turn_nudge(Some(&crate::core::agents::SubagentType::Explorer), limit);
+        assert!(messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some(expected.as_str())));
+        assert!(!expected.contains("Edit/Write"));
+        assert!(!messages.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|c| c.starts_with("[REPEATED_READ]"))));
+        crate::agent::message_processing::normalize_messages_for_llm(&mut messages, false);
+        assert!(messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some(expected.as_str())));
+        assert_eq!(
+            read_only_turn_nudge(None, limit),
+            i18n::t1("agent.exploration.limit").replace("{count}", &limit.to_string())
+        );
     }
 
     #[tokio::test]

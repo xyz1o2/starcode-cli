@@ -297,6 +297,7 @@ async fn bash_terminal_without_duration_or_results_does_not_invent_zero_ms_or_ex
         // 旧生产者省略新增字段时仍能解码。
         let json = serde_json::to_value(chunk).unwrap();
         assert!(json.get("agent_duration_ms").is_none());
+        assert!(json.get("agent_sub_entries_is_snapshot").is_none());
         let chunk = serde_json::from_value(json).unwrap();
         crate::runtime::stream_chunks::handle_stream_chunk(&stream_tx, 42, chunk).await;
         handle_stream_update(&mut state, stream_rx.recv().await.unwrap(), &agent_tx)
@@ -1593,6 +1594,7 @@ fn sync_agent_results_use_real_identity_and_keep_original_transcript() {
                 name: None,
                 task_description: None,
                 new_sub_entries: Vec::new(),
+                sub_entries_is_snapshot: false,
             },
         );
         agent_task::bind_agent_tool_call(&mut state, &call.id, "worker-1");
@@ -1671,6 +1673,7 @@ fn agent_without_task_record_remains_visible_and_shell_groups_stay_separate() {
                 name: None,
                 task_description: None,
                 new_sub_entries: Vec::new(),
+                sub_entries_is_snapshot: false,
             },
         );
     }
@@ -1716,6 +1719,7 @@ fn async_launch_result_does_not_reset_progress_or_resurrect_finished_agent() {
                 name: None,
                 task_description: None,
                 new_sub_entries: Vec::new(),
+                sub_entries_is_snapshot: false,
             },
         );
         handle_tool_result_message(
@@ -1814,6 +1818,7 @@ fn async_agent_launch_remaps_indices_before_follow_up_updates() {
             name: None,
             task_description: Some("scan".to_string()),
             new_sub_entries: Vec::new(),
+            sub_entries_is_snapshot: false,
         },
     );
 
@@ -1851,6 +1856,7 @@ fn tool_result_insert_before_agent_keeps_progress_on_its_own_card() {
             name: None,
             task_description: None,
             new_sub_entries: Vec::new(),
+            sub_entries_is_snapshot: false,
         },
     );
     assert_eq!(state.active_agent_tasks["worker-1"].entry_idx, 1);
@@ -1885,6 +1891,7 @@ fn tool_result_insert_before_agent_keeps_progress_on_its_own_card() {
             name: None,
             task_description: None,
             new_sub_entries: Vec::new(),
+            sub_entries_is_snapshot: false,
         },
     );
     assert_eq!(state.chat_history[2].agent_tool_use_count, Some(1));
@@ -1893,6 +1900,236 @@ fn tool_result_insert_before_agent_keeps_progress_on_its_own_card() {
         Some("worker-1")
     );
     assert_eq!(state.chat_history[1].entry_type, ChatEntryType::ToolResult);
+}
+
+async fn apply_agent_payload(state: &mut ChatState, payload: crate::types::AgentTaskUpdatePayload) {
+    let (agent_tx, _agent_rx) = mpsc::channel(1);
+    let (stream_tx, mut stream_rx) = mpsc::channel(1);
+    let chunk = crate::types::StreamingChunk::agent_task_update(payload);
+    // 同时覆盖序列化与 runtime/UI 透传，防止快照标志在中间层丢失。
+    let value = serde_json::to_value(chunk).unwrap();
+    let chunk = serde_json::from_value(value).unwrap();
+    crate::runtime::stream_chunks::handle_stream_chunk(&stream_tx, 42, chunk).await;
+    handle_stream_update(state, stream_rx.recv().await.unwrap(), &agent_tx)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn agent_transcript_snapshot_replaces_deltas_and_replay_is_idempotent() {
+    use crate::agent::subagent::notification::{
+        NotificationStatus, NotificationUsage, TaskNotification,
+    };
+    use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload};
+
+    let mut state = ChatState::test_fixture();
+    let text = "same wording from independent events";
+    for _ in 0..2 {
+        apply_agent_payload(
+            &mut state,
+            AgentTaskUpdatePayload::new("snapshot-agent", "Explore")
+                .with_status(AgentTaskStatus::Running)
+                .with_async(true)
+                .with_sub_entries(vec![ChatEntry::assistant(text)]),
+        )
+        .await;
+    }
+    assert_eq!(
+        state.active_agent_tasks["snapshot-agent"].sub_entries.len(),
+        2
+    );
+    let notification = TaskNotification {
+        task_id: "snapshot-agent".into(),
+        tool_use_id: None,
+        run_id: None,
+        status: NotificationStatus::Completed,
+        summary: "inspect".into(),
+        result: text.into(),
+        usage: NotificationUsage {
+            total_tokens: 42,
+            tool_uses: 1,
+            duration_ms: 1200,
+        },
+        entries: vec![ChatEntry::assistant(text), ChatEntry::assistant(text)],
+        agent_type: Some("Explore".into()),
+        name: None,
+    };
+    for _ in 0..2 {
+        apply_agent_payload(&mut state, notification.ui_payload()).await;
+        let info = &state.active_agent_tasks["snapshot-agent"];
+        assert_eq!(info.sub_entries.len(), 2);
+        assert!(info.sub_entries.iter().all(|entry| entry.content == text));
+        assert_eq!(info.tokens, 42);
+        assert_eq!(info.elapsed(), std::time::Duration::from_millis(1200));
+        assert_eq!(
+            state.chat_history[info.entry_idx]
+                .agent_sub_entries
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    apply_agent_payload(
+        &mut state,
+        AgentTaskUpdatePayload::new("another-agent", "Explore")
+            .with_sub_entries_snapshot(vec![ChatEntry::assistant(text)]),
+    )
+    .await;
+    assert_eq!(
+        state.active_agent_tasks["snapshot-agent"].sub_entries.len(),
+        2
+    );
+    assert_eq!(
+        state.active_agent_tasks["another-agent"].sub_entries.len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn agent_transcript_snapshot_repairs_out_of_order_tools_and_can_clear_mirror() {
+    use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload, EntryStatus};
+    let call = StarToolCall {
+        id: "snapshot-call".into(),
+        call_type: "function".into(),
+        function: StarToolCallFunction {
+            name: "Read".into(),
+            arguments: "{}".into(),
+        },
+    };
+    let snapshot = vec![
+        ChatEntry::tool_result(
+            "result",
+            call.clone(),
+            ToolResult {
+                success: false,
+                output: None,
+                error: Some("failed".into()),
+                data: None,
+                llm_content: None,
+            },
+        ),
+        ChatEntry::assistant("same"),
+        ChatEntry::tool_call("", call),
+        ChatEntry::assistant("same"),
+    ];
+    let mut state = ChatState::test_fixture();
+    for _ in 0..2 {
+        apply_agent_payload(
+            &mut state,
+            AgentTaskUpdatePayload::new("snapshot-tools", "Explore")
+                .with_status(AgentTaskStatus::Completed)
+                .with_sub_entries_snapshot(snapshot.clone()),
+        )
+        .await;
+        let entries = &state.active_agent_tasks["snapshot-tools"].sub_entries;
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].entry_type, ChatEntryType::ToolCall);
+        assert_eq!(entries[0].status, Some(EntryStatus::SoftError));
+        assert_eq!(entries[1].entry_type, ChatEntryType::ToolResult);
+        assert_eq!(entries[2].content, "same");
+        assert_eq!(entries[3].content, "same");
+    }
+    apply_agent_payload(
+        &mut state,
+        AgentTaskUpdatePayload::new("snapshot-tools", "Explore")
+            .with_status(AgentTaskStatus::Completed)
+            .with_sub_entries_snapshot(Vec::new()),
+    )
+    .await;
+    let info = &state.active_agent_tasks["snapshot-tools"];
+    assert!(info.sub_entries.is_empty());
+    assert!(state.chat_history[info.entry_idx]
+        .agent_sub_entries
+        .as_ref()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn agent_terminal_replay_preserves_specific_failure_and_accumulated_stats() {
+    use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload};
+    let mut state = ChatState::test_fixture();
+    apply_agent_payload(
+        &mut state,
+        AgentTaskUpdatePayload::new("failed-replay", "Explore")
+            .with_status(AgentTaskStatus::Failed)
+            .with_stats(3, 120)
+            .with_async(true)
+            .with_last_tool_info(Some("SubAgent failed: unavailable".into()))
+            .with_sub_entries(vec![ChatEntry::assistant("progress survives")]),
+    )
+    .await;
+    let finished_at = state.active_agent_tasks["failed-replay"].finished_at;
+    for reason in [Some("Failed".into()), None] {
+        apply_agent_payload(
+            &mut state,
+            AgentTaskUpdatePayload::new("failed-replay", "Explore")
+                .with_status(AgentTaskStatus::Failed)
+                .with_stats(0, 0)
+                .with_last_tool_info(reason)
+                .with_duration_ms(2400),
+        )
+        .await;
+        let info = &state.active_agent_tasks["failed-replay"];
+        assert_eq!(
+            info.last_tool_info.as_deref(),
+            Some("SubAgent failed: unavailable")
+        );
+        assert_eq!(info.tool_use_count, 3);
+        assert_eq!(info.tokens, 120);
+        assert_eq!(info.finished_at, finished_at);
+        assert_eq!(info.elapsed(), std::time::Duration::from_millis(2400));
+        assert_eq!(info.sub_entries.len(), 1);
+        assert_eq!(
+            state.chat_history[info.entry_idx].agent_last_tool_info,
+            info.last_tool_info
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_agent_notification_enriches_generic_reason_and_preserves_progress() {
+    use crate::agent::subagent::notification::{
+        NotificationStatus, NotificationUsage, TaskNotification,
+    };
+    use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload};
+
+    let mut state = ChatState::test_fixture();
+    apply_agent_payload(
+        &mut state,
+        AgentTaskUpdatePayload::new("failed-notification", "Explore")
+            .with_status(AgentTaskStatus::Failed)
+            .with_last_tool_info(Some("Failed".into()))
+            .with_sub_entries(vec![ChatEntry::assistant("collected evidence")]),
+    )
+    .await;
+    let notification = TaskNotification {
+        task_id: "failed-notification".into(),
+        tool_use_id: None,
+        run_id: None,
+        status: NotificationStatus::Failed,
+        summary: "inspect".into(),
+        result: "SubAgent failed: unavailable".into(),
+        usage: NotificationUsage {
+            total_tokens: 0,
+            tool_uses: 0,
+            duration_ms: 42,
+        },
+        entries: Vec::new(),
+        agent_type: Some("Explore".into()),
+        name: None,
+    };
+    for _ in 0..2 {
+        apply_agent_payload(&mut state, notification.ui_payload()).await;
+        let info = &state.active_agent_tasks["failed-notification"];
+        assert_eq!(
+            info.last_tool_info.as_deref(),
+            Some(notification.result.as_str())
+        );
+        assert_eq!(info.sub_entries.len(), 1);
+        assert_eq!(info.sub_entries[0].content, "collected evidence");
+    }
 }
 
 #[test]
@@ -1929,6 +2166,7 @@ fn teammate_tool_results_stay_paired_by_call_id_across_updates() {
         name: None,
         task_description: None,
         new_sub_entries,
+        sub_entries_is_snapshot: false,
     };
 
     let mut state = ChatState::test_fixture();
@@ -2016,6 +2254,7 @@ fn teammate_result_arriving_before_call_is_repaired_without_losing_text() {
         name: None,
         task_description: None,
         new_sub_entries,
+        sub_entries_is_snapshot: false,
     };
     let mut state = ChatState::test_fixture();
     let mut result = ChatEntry::tool_result(
@@ -2061,6 +2300,7 @@ fn completed_background_agent_returns_to_main_and_keeps_history() {
         name: None,
         task_description: None,
         new_sub_entries,
+        sub_entries_is_snapshot: false,
     };
     handle_agent_task_update(
         &mut state,
@@ -2118,6 +2358,7 @@ fn failed_background_agent_shows_reason_after_detail_is_closed() {
         name: None,
         task_description: None,
         new_sub_entries: Vec::new(),
+        sub_entries_is_snapshot: false,
     };
     handle_agent_task_update(
         &mut state,
@@ -2175,6 +2416,7 @@ fn terminal_agent_does_not_hide_other_running_agents() {
         name: None,
         task_description: None,
         new_sub_entries: Vec::new(),
+        sub_entries_is_snapshot: false,
     };
     handle_agent_task_update(
         &mut state,
@@ -2219,6 +2461,7 @@ fn late_background_launch_result_cannot_resurrect_completed_agent() {
         name: None,
         task_description: None,
         new_sub_entries: Vec::new(),
+        sub_entries_is_snapshot: false,
     };
     for terminal in [
         crate::types::AgentTaskStatus::Completed,

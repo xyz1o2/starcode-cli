@@ -42,6 +42,8 @@ enum DeferredContextAction {
 
 #[derive(Default)]
 pub struct DeferredRuntimeActions {
+    /// 取消状态与 abort flag 分离，保证重复 Abort 不会重复运行 hook 或发送提示。
+    abort_notified: bool,
     /// 运行时设置必须保留 UI 到达顺序：在流式回合结束后逐项确认，绝不能把
     /// 模型和 thinking 的最新值各自覆盖成两条无序的副作用。
     pending_runtime_settings: VecDeque<RuntimeSettingsMutation>,
@@ -102,9 +104,39 @@ pub async fn handle_streaming_request(
     request: Option<AgentRequest>,
     context: StreamingRequestContext<'_>,
 ) -> StreamingRequestOutcome {
+    if deferred
+        .pending_context_actions
+        .iter()
+        .any(|action| matches!(action, DeferredContextAction::Shutdown { .. }))
+    {
+        // Shutdown 是上下文队列的屏障：其后的动作不会执行，必须及时答复而非悬空。
+        // 不挡确认、定向停止等安全控制，也不在这里启动新的主回合。
+        match request {
+            Some(AgentRequest::SaveSession { response, .. }) => {
+                let _ = response
+                    .send(Err(crate::core::i18n::t1("ui.session.restore.worker_busy")))
+                    .await;
+                return StreamingRequestOutcome::Continue;
+            }
+            Some(AgentRequest::RunSubtask { response, .. }) => {
+                let _ = response
+                    .send(Err(crate::core::i18n::t1("ui.session.restore.worker_busy")))
+                    .await;
+                return StreamingRequestOutcome::Continue;
+            }
+            Some(AgentRequest::AppendContext { .. } | AgentRequest::ResetSession) => {
+                return StreamingRequestOutcome::Continue;
+            }
+            _ => {}
+        }
+    }
     match request {
         Some(AgentRequest::Abort) => {
             context.abort_flag.store(true, Ordering::SeqCst);
+            if deferred.abort_notified {
+                return StreamingRequestOutcome::Abort;
+            }
+            deferred.abort_notified = true;
             crate::runtime::hooks::run_stop_hooks(
                 context.project_root,
                 context.user_message,
@@ -123,12 +155,7 @@ pub async fn handle_streaming_request(
                 "user_abort",
             )
             .await;
-            let _ = context
-                .tx
-                .send(StreamMessage::Done {
-                    message_id: context.message_id,
-                })
-                .await;
+            // Done 由流的拥有者在排空并交还原生上下文后统一发布。
             StreamingRequestOutcome::Abort
         }
         Some(AgentRequest::StopBackgroundAgent { task_id }) => {
@@ -143,6 +170,17 @@ pub async fn handle_streaming_request(
             StreamingRequestOutcome::Continue
         }
         Some(AgentRequest::Shutdown { response }) => {
+            if deferred
+                .pending_context_actions
+                .iter()
+                .any(|action| matches!(action, DeferredContextAction::Shutdown { .. }))
+            {
+                // 首个退出请求拥有最终快照回执，重复请求不能被静默排到它之后。
+                let _ = response
+                    .send(Err(crate::core::i18n::t1("ui.session.restore.worker_busy")))
+                    .await;
+                return StreamingRequestOutcome::Shutdown;
+            }
             // 不直接丢掉 outer stream：它负责接收 agent loop 的最终 session_messages。
             // 保持 drain，等取消后的 Done 抵达再让 worker 统一收尾。
             context.abort_flag.store(true, Ordering::SeqCst);
@@ -364,22 +402,12 @@ pub async fn handle_streaming_request(
             StreamingRequestOutcome::Continue
         }
         Some(AgentRequest::ListCheckpoints { message_id }) => {
-            let _ = context
-                .tx
-                .send(StreamMessage::Done {
-                    message_id: context.message_id,
-                })
-                .await;
+            context.abort_flag.store(true, Ordering::SeqCst);
             deferred.pending_checkpoint_action = Some(PendingCheckpointAction::List { message_id });
             StreamingRequestOutcome::Break
         }
         Some(AgentRequest::RestoreCheckpoint { message_id, id }) => {
-            let _ = context
-                .tx
-                .send(StreamMessage::Done {
-                    message_id: context.message_id,
-                })
-                .await;
+            context.abort_flag.store(true, Ordering::SeqCst);
             deferred.pending_checkpoint_action =
                 Some(PendingCheckpointAction::Restore { message_id, id });
             StreamingRequestOutcome::Break
@@ -390,6 +418,7 @@ pub async fn handle_streaming_request(
             approved,
             always_allow,
         }) => {
+            context.abort_flag.store(true, Ordering::SeqCst);
             deferred.pending_tool_confirmation =
                 Some((tool_calls, message_id, approved, always_allow));
             StreamingRequestOutcome::Break

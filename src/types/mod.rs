@@ -851,6 +851,9 @@ pub struct StreamingChunk {
     pub agent_task_description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_new_sub_entries: Option<Vec<ChatEntry>>,
+    /// 为 true 时子条目是同一任务的完整累计快照；旧生产者缺省为增量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_sub_entries_is_snapshot: Option<bool>,
     /// 后端报告的终态耗时；旧生产者可以不提供。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_duration_ms: Option<u64>,
@@ -1015,6 +1018,7 @@ impl StreamingChunk {
                 (None, Some(marker)) => Some(marker),
                 (None, None) => None,
             },
+            agent_sub_entries_is_snapshot: payload.sub_entries_is_snapshot.then_some(true),
             agent_new_sub_entries: if payload.new_sub_entries.is_empty() {
                 None
             } else {
@@ -1059,8 +1063,10 @@ pub struct AgentTaskUpdatePayload {
     pub task_description: Option<String>,
     /// 后端报告的终态耗时；缺省时使用 UI 观察到的运行区间。
     pub duration_ms: Option<u64>,
-    /// 本次新增的子条目（增量）
+    /// 默认是本次新增的子条目；完整快照由 sub_entries_is_snapshot 显式标记。
     pub new_sub_entries: Vec<ChatEntry>,
+    /// 同一任务的完整累计 transcript，替换旧正文而不是再次追加。
+    pub sub_entries_is_snapshot: bool,
     /// 派生任务的真实工具调用 id；通知必须继承它才能回绑原工具记录。
     pub originating_tool_call_id: Option<String>,
     /// 统一运行身份；用于通知透传与回绑。
@@ -1126,8 +1132,17 @@ impl AgentTaskUpdatePayload {
         self
     }
 
+    /// 追加独立事件；同文的不同事件也必须保留。
     pub fn with_sub_entries(mut self, entries: Vec<ChatEntry>) -> Self {
         self.new_sub_entries = entries;
+        self.sub_entries_is_snapshot = false;
+        self
+    }
+
+    /// 提供同一任务的完整累计快照；空快照也表示清空，而不是无更新。
+    pub fn with_sub_entries_snapshot(mut self, entries: Vec<ChatEntry>) -> Self {
+        self.new_sub_entries = entries;
+        self.sub_entries_is_snapshot = true;
         self
     }
 

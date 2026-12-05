@@ -43,7 +43,7 @@ fn is_notification_tool(tool_name: &str) -> bool {
 /// 条目归属只在该 task 的**第一条**更新时决定，之后一直复用
 /// `AgentTaskInfo::entry_idx`。否则每条进度更新都会重新走一遍归属判断，
 /// 把同一个 agent 反复追加进 `agent_task_ids`。
-pub(super) fn handle_agent_task_update(state: &mut ChatState, args: AgentTaskUpdateArgs) {
+pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTaskUpdateArgs) {
     use crate::types::ChatEntryType;
 
     let prior = state.active_agent_tasks.get(&args.task_id);
@@ -59,6 +59,26 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, args: AgentTaskUpd
     let first_terminal = incoming_terminal && prior.is_none_or(|info| info.finished_at.is_none());
     if prior.is_some_and(|info| info.finished_at.is_some()) && !incoming_terminal {
         return;
+    }
+    if let Some(info) = prior {
+        // 双通道的终态重放只能补全数据，不能回退终态或累计统计。
+        args.tool_use_count = args.tool_use_count.max(info.tool_use_count);
+        args.tokens = args.tokens.max(info.tokens);
+        if info.finished_at.is_some() {
+            args.status = info.status.clone();
+            args.is_resolved = info.is_resolved;
+            args.is_error = info.is_error;
+            args.is_async = info.is_async;
+            if matches!(info.status, crate::types::AgentTaskStatus::Failed) {
+                if let Some(reason) = info
+                    .last_tool_info
+                    .as_ref()
+                    .filter(|reason| !reason.trim().is_empty() && reason.trim() != "Failed")
+                {
+                    args.last_tool_info = Some(reason.clone());
+                }
+            }
+        }
     }
     let now = std::time::Instant::now();
     let observed_start = prior.map(|i| i.started_at).unwrap_or(now);
@@ -77,7 +97,13 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, args: AgentTaskUpd
                 .and_then(|ms| end.checked_sub(std::time::Duration::from_millis(ms)))
         })
         .unwrap_or(observed_start);
-    let mut sub_entries = prior.map(|i| i.sub_entries.clone()).unwrap_or_default();
+    // 完整累计快照是该 task 的权威正文，不与已有增量再次拼接；同文的独立
+    // 条目仍全部保留。仍通过统一合并器修复快照内按完成顺序到达的工具结果。
+    let mut sub_entries = if args.sub_entries_is_snapshot {
+        Vec::new()
+    } else {
+        prior.map(|i| i.sub_entries.clone()).unwrap_or_default()
+    };
     merge_sub_entries(&mut sub_entries, &args.new_sub_entries);
     // 进度 chunk 未携带这些字段时沿用旧值，避免状态行闪回 "Initializing…"
     // 失败终态缺正文时只保留之前的失败原因，不能把成功的工具活动当作错误。
@@ -151,7 +177,7 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, args: AgentTaskUpd
             entry.agent_last_tool_info = last_tool_info.clone();
             entry.agent_name = name.clone();
             entry.agent_task_description = task_description.clone();
-            if !sub_entries.is_empty() {
+            if !sub_entries.is_empty() || args.sub_entries_is_snapshot {
                 entry.agent_sub_entries = Some(sub_entries.clone());
             }
         }

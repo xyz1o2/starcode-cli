@@ -112,11 +112,13 @@ impl TaskNotification {
         } else {
             Some(match self.status {
                 NotificationStatus::Completed => "Done".to_string(),
-                NotificationStatus::Failed => "Failed".to_string(),
+                // 失败通知保留实际原因；不能用通用终态标签覆盖 runner 的诊断。
+                NotificationStatus::Failed => self.result.clone(),
                 NotificationStatus::Killed => "⏹ Killed".to_string(),
             })
         };
-        AgentTaskUpdatePayload::new(&self.task_id, agent_type)
+        let has_transcript_snapshot = !entries.is_empty();
+        let payload = AgentTaskUpdatePayload::new(&self.task_id, agent_type)
             .with_description(&self.summary)
             .with_status(status)
             .with_stats(self.usage.tool_uses as u32, self.usage.total_tokens as u32)
@@ -126,8 +128,14 @@ impl TaskNotification {
             .with_name(self.name.clone())
             .with_task_description(Some(self.summary.clone()))
             .with_originating_tool_call_id(self.tool_use_id.clone())
-            .with_run_id(self.run_id.clone())
-            .with_sub_entries(entries)
+            .with_run_id(self.run_id.clone());
+        // runner 失败时没有累计 entries，并不表示先前的进度正文应被清空。
+        // 真正存在的累计 transcript（含命令结果）才以完整快照替换。
+        if has_transcript_snapshot {
+            payload.with_sub_entries_snapshot(entries)
+        } else {
+            payload
+        }
     }
 
     fn status_str(&self) -> &str {
@@ -277,11 +285,13 @@ mod tests {
         let mut notification = completed("task-fixture");
         notification.entries = vec![ChatEntry::assistant("existing transcript")];
         let agent = notification.ui_payload();
+        assert!(agent.sub_entries_is_snapshot);
         assert_eq!(agent.new_sub_entries.len(), 1);
         assert_eq!(agent.new_sub_entries[0].content, "existing transcript");
         assert!(agent.last_tool_info.is_some());
         notification.agent_type = Some("BashTask".into());
         let bash = notification.ui_payload();
+        assert!(bash.sub_entries_is_snapshot);
         assert_eq!(bash.new_sub_entries.len(), 2);
         assert_eq!(
             bash.new_sub_entries[1].entry_type,
@@ -291,6 +301,20 @@ mod tests {
         assert!(bash.last_tool_info.is_none());
         notification.result = " \n\t".into();
         assert_eq!(notification.ui_payload().new_sub_entries.len(), 1);
+    }
+
+    #[test]
+    fn failed_ui_payload_carries_actual_reason_without_claiming_an_empty_snapshot() {
+        let mut notification = completed("failed-agent");
+        notification.status = NotificationStatus::Failed;
+        notification.result = "SubAgent failed: provider unavailable".into();
+        let payload = notification.ui_payload();
+        assert_eq!(
+            payload.last_tool_info.as_deref(),
+            Some(notification.result.as_str())
+        );
+        assert!(!payload.sub_entries_is_snapshot);
+        assert!(payload.new_sub_entries.is_empty());
     }
 
     #[test]

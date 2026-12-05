@@ -64,6 +64,8 @@ pub struct Agent {
     /// 队列；这里在每轮 turn 开始时消费，把它们作为 user 消息插进对话。
     pub(crate) steering_queue:
         Option<Arc<crate::agent::messaging::AsyncMessageQueue<(u64, crate::types::UserInput)>>>,
+    /// 入队唤醒信号只结束等待，不消费消息；正文仍在 turn 边界注入。
+    pub(crate) steering_signal: Option<Arc<tokio::sync::Notify>>,
     /// Agent 间消息 hub：`SendMessage` 投递进来的邮箱。
     ///
     /// lead 与 worker 跑的是同一份 `agent_loop.rs`，所以 drain 注入写一次两个
@@ -125,13 +127,15 @@ fn consumes_subagent_notifications(recursion_depth: usize) -> bool {
 
 /// 等待后台子代理的结果。
 ///
-/// 调用方必须按这个区分下一步：**只有 `GotNotifications` 才继续下一轮**
-/// 让模型汇总；`TimedOut` 必须收工 —— 否则会死循环（超时后继续，模型又
+/// 调用方必须按这个区分下一步：有通知或新输入才继续下一轮；
+/// `TimedOut` 必须收工 —— 否则会死循环（超时后继续，模型又
 /// Done，in-flight 还在，又等、又超时……）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackgroundWaitOutcome {
     /// 终态通知已入队，下一轮 turn 开头会被 drain 注入。
     GotNotifications,
+    /// 用户补充或邮箱来信待处理，返回 turn 边界处理，不提前取走输入。
+    GotInput,
     /// 等待超时，或在等的过程中队列被别的消费者取空了 —— 没有可汇总的。
     TimedOut,
     /// 用户中断了。
@@ -232,6 +236,7 @@ impl Agent {
             denial_tracker: crate::core::permission_rules::deny_log::DenialTracker::new(),
             async_notification_queue: None,
             steering_queue: None,
+            steering_signal: None,
             agent_hub: None,
             hub_identity: None,
             model_switch_cell,
@@ -506,7 +511,8 @@ impl Agent {
         }
     }
 
-    /// 等到至少一个后台子代理终态入队（或超时 / abort 兜底醒来）。
+    /// 等到后台终态或新输入；steering 用信号立即唤醒，邮箱用轮询兜底。
+    /// 新输入和通知均留在原队列，返回后由 turn 边界统一消费。
     ///
     /// 不在这里消费通知 —— 醒来后由 Done 分支 `continue` 进下一轮 turn 开头
     /// 的 drain 统一注入，保持「通知只在 turn 边界进对话」的既有不变量。
@@ -531,7 +537,47 @@ impl Agent {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(500));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            // notify_one 会保留一个许可；队列检查覆盖先入队，许可覆盖检查后入队。
+            // 空许可只导致重新检查，不能凭空启动下一次 provider 请求。
+            let input_ready = async {
+                if let Some(signal) = &self.steering_signal {
+                    signal.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(input_ready);
+            if self
+                .abort_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                return BackgroundWaitOutcome::Aborted;
+            }
+            if self
+                .steering_queue
+                .as_ref()
+                .is_some_and(|queue| !queue.is_empty())
+            {
+                return BackgroundWaitOutcome::GotInput;
+            }
+            if let (Some(hub), Some(identity)) = (&self.agent_hub, &self.hub_identity) {
+                if hub.lock().await.pending_count(identity) > 0 {
+                    return BackgroundWaitOutcome::GotInput;
+                }
+            }
+            let Some(ref q) = self.async_notification_queue else {
+                return BackgroundWaitOutcome::TimedOut;
+            };
+            let outcome = {
+                let mut guard = q.lock().await;
+                background_wait_signal(&mut guard)
+            };
+            if let Some(outcome) = outcome {
+                return outcome;
+            }
             tokio::select! {
+                _ = &mut input_ready => {}
                 _ = interval.tick() => {}
                 _ = tokio::time::sleep_until(deadline) => {
                     crate::utils::logging::append_agent_log_line(&format!(
@@ -548,24 +594,6 @@ impl Agent {
                     }
                     return BackgroundWaitOutcome::TimedOut;
                 }
-            }
-            if self
-                .abort_flag
-                .as_ref()
-                .map(|f| f.load(std::sync::atomic::Ordering::SeqCst))
-                .unwrap_or(false)
-            {
-                return BackgroundWaitOutcome::Aborted;
-            }
-            let Some(ref q) = self.async_notification_queue else {
-                return BackgroundWaitOutcome::TimedOut;
-            };
-            let signal = {
-                let mut guard = q.lock().await;
-                background_wait_signal(&mut guard)
-            };
-            if let Some(outcome) = signal {
-                return outcome;
             }
         }
     }
@@ -1020,6 +1048,108 @@ mod tests {
         assert!(!consumes_subagent_notifications(1));
         assert!(!consumes_subagent_notifications(2));
         assert!(!consumes_subagent_notifications(3));
+    }
+
+    fn waiting_agent(root: &std::path::Path) -> Agent {
+        let mut config = Config::new(crate::core::config::ConfigParameters {
+            target_dir: root.to_path_buf(),
+            ..Default::default()
+        });
+        let registry = Arc::new(crate::core::tools::ToolRegistry::new(Arc::new(
+            config.clone(),
+        )));
+        let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::policy_engine::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        config.install_runtime_services(crate::core::config::RuntimeServices::new(
+            Some(registry),
+            bus,
+            None,
+            Arc::new(crate::core::state::GlobalState::new()),
+        ));
+        let mut agent = Agent::new(
+            StarClient::new("", None, None, None, None),
+            Arc::new(config),
+        );
+        let mut notifications = NotificationQueue::new();
+        notifications.mark_spawned("still-running");
+        agent.set_notification_queue(Arc::new(Mutex::new(notifications)));
+        agent.set_steering_queue(Arc::new(crate::agent::messaging::AsyncMessageQueue::new()));
+        agent.steering_signal = Some(Arc::new(tokio::sync::Notify::new()));
+        agent
+    }
+
+    #[tokio::test]
+    async fn background_wait_handles_input_queued_before_wait_without_consuming_it() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = waiting_agent(root.path());
+        let queue = agent.steering_queue.as_ref().unwrap();
+        queue
+            .enqueue((42, "Focus on registration".to_string().into()))
+            .unwrap();
+        assert_eq!(
+            agent.wait_for_background_subagents().await,
+            BackgroundWaitOutcome::GotInput
+        );
+        assert_eq!(queue.try_next().unwrap().0, 42);
+        assert!(agent.has_inflight_subagents().await);
+    }
+
+    #[tokio::test]
+    async fn background_wait_wakes_for_steering_and_ignores_stale_notify() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = waiting_agent(root.path());
+        let signal = agent.steering_signal.as_ref().unwrap();
+        signal.notify_one();
+        let wait = agent.wait_for_background_subagents();
+        tokio::pin!(wait);
+        // 空许可不能凭空触发一次 provider turn；轮询进入真正等待后再投递输入。
+        assert!(futures::poll!(&mut wait).is_pending());
+        tokio::task::yield_now().await;
+        assert!(futures::poll!(&mut wait).is_pending());
+        agent
+            .steering_queue
+            .as_ref()
+            .unwrap()
+            .enqueue((43, "Stop investigating unrelated files".to_string().into()))
+            .unwrap();
+        signal.notify_one();
+        let outcome = tokio::time::timeout(std::time::Duration::from_millis(100), &mut wait)
+            .await
+            .expect("Notify should wake before the 500ms fallback tick");
+        assert_eq!(outcome, BackgroundWaitOutcome::GotInput);
+        assert_eq!(
+            agent.steering_queue.as_ref().unwrap().try_next().unwrap().0,
+            43
+        );
+    }
+
+    #[tokio::test]
+    async fn background_wait_handles_mail_and_abort_without_abandoning_children() {
+        let root = tempfile::tempdir().unwrap();
+        let mut agent = waiting_agent(root.path());
+        let hub = Arc::new(Mutex::new(crate::agent::messaging::AgentRouter::new()));
+        agent.set_agent_hub(hub.clone(), "lead");
+        // 使用真实投递 API，等待只观察当前身份邮箱，不提前消费来信。
+        hub.lock().await.register_entry("worker", "worker", None);
+        hub.lock().await.register_entry("lead", "lead", None);
+        hub.lock().await.deliver(
+            crate::agent::messaging::AgentMessage::new("worker", "Findings ready", "result"),
+            "lead",
+            "worker",
+        );
+        assert_eq!(
+            agent.wait_for_background_subagents().await,
+            BackgroundWaitOutcome::GotInput
+        );
+        assert_eq!(hub.lock().await.pending_count("lead"), 1);
+        agent.abort_flag = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        assert_eq!(
+            agent.wait_for_background_subagents().await,
+            BackgroundWaitOutcome::Aborted
+        );
+        assert!(agent.has_inflight_subagents().await);
     }
 
     fn completed(task_id: &str) -> crate::agent::subagent::notification::TaskNotification {

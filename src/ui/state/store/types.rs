@@ -319,6 +319,8 @@ pub struct TextSelection {
     pub end: Option<(usize, usize)>,
     /// 是否正在拖拽选择中
     pub is_selecting: bool,
+    /// 鼠标按下时的终端坐标；手势判定不能依赖随流式输出变化的内容行号。
+    pub mouse_down_position: Option<(u16, u16)>,
     /// 选择开始的聊天项索引
     pub start_entry_idx: Option<usize>,
     /// 选择结束的聊天项索引
@@ -331,6 +333,7 @@ impl TextSelection {
             start: None,
             end: None,
             is_selecting: false,
+            mouse_down_position: None,
             start_entry_idx: None,
             end_entry_idx: None,
         }
@@ -341,6 +344,7 @@ impl TextSelection {
         self.start = Some((row, col));
         self.end = Some((row, col));
         self.is_selecting = true;
+        self.mouse_down_position = None;
         self.start_entry_idx = Some(entry_idx);
         self.end_entry_idx = Some(entry_idx);
     }
@@ -356,6 +360,7 @@ impl TextSelection {
     /// 结束选择
     pub fn end_selection(&mut self) {
         self.is_selecting = false;
+        self.mouse_down_position = None;
     }
 
     /// 清除选择
@@ -363,6 +368,7 @@ impl TextSelection {
         self.start = None;
         self.end = None;
         self.is_selecting = false;
+        self.mouse_down_position = None;
         self.start_entry_idx = None;
         self.end_entry_idx = None;
     }

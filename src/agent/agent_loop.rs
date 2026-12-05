@@ -466,8 +466,9 @@ impl Agent {
                             "Waiting for background subagent(s) to finish…".to_string(),
                         ));
                         match self.wait_for_background_subagents().await {
-                            crate::agent::agent_core::BackgroundWaitOutcome::GotNotifications => {
-                                // 下一轮 turn 开头 drain 会把结果注入，让模型汇总。
+                            crate::agent::agent_core::BackgroundWaitOutcome::GotNotifications
+                            | crate::agent::agent_core::BackgroundWaitOutcome::GotInput => {
+                                // 下一轮边界统一注入结果或新输入，等待层不消费消息。
                                 continue;
                             }
                             crate::agent::agent_core::BackgroundWaitOutcome::Aborted => {

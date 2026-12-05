@@ -204,6 +204,9 @@ pub async fn handle_stream_chunk(
                         name: chunk.agent_name,
                         task_description: chunk.agent_task_description,
                         new_sub_entries: chunk.agent_new_sub_entries.unwrap_or_default(),
+                        sub_entries_is_snapshot: chunk
+                            .agent_sub_entries_is_snapshot
+                            .unwrap_or(false),
                     })
                     .await;
             }

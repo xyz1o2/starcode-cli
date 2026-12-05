@@ -3022,6 +3022,7 @@ mod tests {
                 name: None,
                 task_description: None,
                 new_sub_entries: Vec::new(),
+                sub_entries_is_snapshot: false,
             },
             &tx,
         )

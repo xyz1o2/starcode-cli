@@ -125,6 +125,7 @@ pub(super) fn handle_tool_result_message(
                                 name,
                                 task_description: Some(description),
                                 new_sub_entries: Vec::new(),
+                                sub_entries_is_snapshot: false,
                             },
                         );
                     }

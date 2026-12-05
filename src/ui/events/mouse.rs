@@ -405,6 +405,8 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
             wheel_scroll(state, 1, turbo);
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            // 新按下事件终止旧手势，面板点击和 Shift 原生选区不能沿用聊天选区。
+            state.text_selection.clear();
             // Shift+Click bypasses TUI mouse capture to allow native terminal text selection
             if m.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
                 return;
@@ -428,6 +430,7 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
                 // 2) 按下瞬间折叠/展开内容、行号整体位移，正在显示的选区错位，
                 //    表现为“拖选总是断”。
                 state.text_selection.start_selection(entry_idx, row, col);
+                state.text_selection.mouse_down_position = Some((m.column, m.row));
             } else {
                 state.text_selection.clear();
             }
@@ -458,9 +461,28 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
         }
         MouseEventKind::Up(MouseButton::Left) => {
             if m.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
+                state.text_selection.end_selection();
                 return;
             }
-            // 先用松开位置补一次选区终点，再判定单击/拖选。
+            // 松开必须属于当前手势，不能把保留高亮的旧选区再次写进剪贴板。
+            if !state.text_selection.is_selecting {
+                return;
+            }
+            let Some((down_col, down_row)) = state.text_selection.mouse_down_position else {
+                return;
+            };
+            // 单击按终端坐标判定。流式增高、自动滚屏或思考块收起会改变内容
+            // 锚点，但鼠标没动就不是拖选；只比较内容锚点会误复制 ∴ Thought。
+            let clicked = if down_row == m.row && down_col.abs_diff(m.column) <= 1 {
+                state
+                    .text_selection
+                    .start_entry_idx
+                    .zip(state.text_selection.start)
+                    .map(|(entry_idx, (row, _))| (entry_idx, row))
+            } else {
+                None
+            };
+            // 先用松开位置补一次选区终点，再完成单击/拖选。
             // 终端经常不上报、或在上报途中丢失中间的 Drag 事件（tmux 转发、
             // 非 SGR 鼠标模式、事件被节流/合并），此时终点还停在按下位置，
             // 下面 start==end 的单击判定会把真正的拖选误判成单击并清掉选区——
@@ -480,27 +502,7 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
                     move_selection_end_to(state, m.column, m.row);
                 }
             }
-            // 未拖动 = 单击（起止锚点重合，或偏移不足 2 列）：执行折叠/展开切换，
-            // 并清掉单格选区高亮。
-            //
-            // 「不足 2 列也算单击」修的是另一个问题：鼠标/触摸板按下到松开之间
-            // 有 1 列级抖动是常态，旧判定 `s == e` 只要差 1 列就落进
-            // `has_selection()` 分支 → 松开即复制把 `∴ Thin` 这种几字符的碎片
-            // 塞进剪贴板。用户的意图是单击，不是复制。
-            let clicked = match (
-                state.text_selection.start_entry_idx,
-                state.text_selection.end_entry_idx,
-                state.text_selection.start,
-                state.text_selection.end,
-            ) {
-                (Some(se), Some(ee), Some(s), Some(e))
-                    if se == ee && s.0 == e.0 && e.1.abs_diff(s.1) <= 1 =>
-                {
-                    Some((se, s.0))
-                }
-                _ => None,
-            };
-
+            // 未拖动或仅有一列抖动时只执行点击，不写剪贴板。
             if let Some((entry_idx, row)) = clicked {
                 let _toggled = try_toggle_on_click(state, entry_idx, row);
                 state.text_selection.clear();
@@ -743,10 +745,10 @@ mod tests {
         assert!(state.viewing_agent_task_id.is_none());
     }
 
-    /// ChatState::new() 自带欢迎条目（高 1 行），思考条目在其后（3 行）。
+    /// 测试夹具自带欢迎条目（高 1 行），思考条目在其后（3 行）。
     /// 思考条目占文档第 1..=3 行。
     fn setup_state() -> ChatState {
-        let mut state = ChatState::new();
+        let mut state = ChatState::test_fixture();
         let mut entry = crate::types::ChatEntry::assistant("");
         entry.reasoning_content = Some("first step\n\nsecond step".to_string());
         state.chat_history.push(entry);
@@ -964,6 +966,87 @@ mod tests {
             state.text_selection.start.is_none(),
             "抖动选区必须被清掉，不得残留成可复制选区"
         );
+    }
+
+    /// 流式滚屏改变内容行号，但鼠标不动时不能触发自动复制。
+    #[test]
+    fn stationary_click_during_stream_scroll_does_not_copy() {
+        let mut state = setup_state();
+        let idx = state.chat_history.len() - 1;
+        state.current_status_line = Some("unchanged".to_string());
+        handle_mouse_event(
+            &mut state,
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 1),
+        );
+        state.scroll = 1;
+        handle_mouse_event(
+            &mut state,
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 0, 1),
+        );
+
+        assert!(state.expanded_thinking_indices.contains(&idx));
+        assert!(!state.text_selection.has_selection());
+        assert_eq!(state.current_status_line.as_deref(), Some("unchanged"));
+    }
+
+    /// 流式重排跨条目时仍按原点击处理，不复制头部碎片。
+    #[test]
+    fn click_during_layout_change_does_not_copy() {
+        let mut state = setup_state();
+        let idx = state.chat_history.len() - 1;
+        state.current_status_line = Some("unchanged".to_string());
+        handle_mouse_event(
+            &mut state,
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 1),
+        );
+        state.last_item_heights = vec![2, 3];
+        state.total_rendered_lines = 5;
+        handle_mouse_event(
+            &mut state,
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 1, 1),
+        );
+
+        assert!(state.expanded_thinking_indices.contains(&idx));
+        assert!(!state.text_selection.has_selection());
+        assert_eq!(state.current_status_line.as_deref(), Some("unchanged"));
+    }
+
+    /// 没有当前按下动作的松开事件不能再次复制旧选区。
+    #[test]
+    fn unmatched_release_keeps_old_selection_without_copying() {
+        let mut state = setup_state();
+        let idx = state.chat_history.len() - 1;
+        state.text_selection.start_selection(idx, 0, 0);
+        state.text_selection.update_selection(idx, 0, 5);
+        state.text_selection.end_selection();
+        state.current_status_line = Some("unchanged".to_string());
+        handle_mouse_event(
+            &mut state,
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 5, 1),
+        );
+
+        assert!(state.text_selection.has_selection());
+        assert_eq!(state.text_selection.end, Some((0, 5)));
+        assert!(state.expanded_thinking_indices.is_empty());
+        assert_eq!(state.current_status_line.as_deref(), Some("unchanged"));
+    }
+
+    /// Shift 原生选区结束后不能遗留 TUI 拖选手势。
+    #[test]
+    fn shift_release_ends_the_tui_gesture_without_copying() {
+        let mut state = setup_state();
+        state.current_status_line = Some("unchanged".to_string());
+        handle_mouse_event(
+            &mut state,
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 1),
+        );
+        let mut release = mouse_event(MouseEventKind::Up(MouseButton::Left), 5, 1);
+        release.modifiers = crossterm::event::KeyModifiers::SHIFT;
+        handle_mouse_event(&mut state, release);
+
+        assert!(!state.text_selection.is_selecting);
+        assert!(state.text_selection.mouse_down_position.is_none());
+        assert_eq!(state.current_status_line.as_deref(), Some("unchanged"));
     }
 
     /// 真正的拖选（≥2 列位移）仍然走「松开即复制」，不受抖动阈值影响。

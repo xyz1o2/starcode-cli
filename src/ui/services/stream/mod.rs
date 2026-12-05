@@ -1516,6 +1516,7 @@ pub async fn handle_stream_update(
             task_description,
             duration_ms,
             new_sub_entries,
+            sub_entries_is_snapshot,
         } => {
             let encoded_identity = new_sub_entries
                 .iter()
@@ -1560,6 +1561,7 @@ pub async fn handle_stream_update(
                     task_description: cleaned_task_description,
                     duration_ms,
                     new_sub_entries,
+                    sub_entries_is_snapshot,
                 },
             );
         }
@@ -1661,6 +1663,7 @@ pub(crate) struct AgentTaskUpdateArgs {
     pub task_description: Option<String>,
     pub duration_ms: Option<u64>,
     pub new_sub_entries: Vec<crate::types::ChatEntry>,
+    pub sub_entries_is_snapshot: bool,
 }
 
 async fn handle_done_message(

@@ -19,6 +19,11 @@ impl<T: Send + 'static> AsyncMessageQueue<T> {
         Ok(())
     }
 
+    /// 检查待处理输入而不消费，供等待层决定是否返回 turn 边界。
+    pub fn is_empty(&self) -> bool {
+        self.items.lock().is_empty()
+    }
+
     /// 取走队首消息；与撤回使用同一把短临界区锁，保证只会有一个胜者。
     pub fn try_next(&self) -> Option<T> {
         self.items.lock().pop_front()

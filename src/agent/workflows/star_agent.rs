@@ -772,10 +772,7 @@ impl StarAgent {
         &mut self,
         instructions: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(self
-            .compress_context_with_stats(instructions)
-            .await?
-            .0)
+        Ok(self.compress_context_with_stats(instructions).await?.0)
     }
 
     /// 与 [`Self::compress_context`] 走同一条压缩路径，但额外返回 `auto_compact`
@@ -1476,7 +1473,8 @@ impl StarAgent {
     }
 
     pub fn set_steering_signal(&mut self, signal: Arc<Notify>) {
-        self.steering_signal = Some(signal);
+        self.steering_signal = Some(signal.clone());
+        self.inner.steering_signal = Some(signal);
     }
 
     /// 运行中切模型的交接槽（见 `agent::model_switch`）。
@@ -1609,6 +1607,17 @@ mod tests {
             agent.client.provider_id, None,
             "空白 provider id 应当按“没有 provider”处理"
         );
+    }
+
+    #[tokio::test]
+    async fn steering_signal_reaches_the_inner_agent() {
+        let mut agent = StarAgent::new_for_runtime_settings_test().await;
+        let signal = Arc::new(Notify::new());
+        agent.set_steering_signal(signal.clone());
+        assert!(Arc::ptr_eq(
+            agent.inner.steering_signal.as_ref().unwrap(),
+            &signal
+        ));
     }
 
     #[tokio::test]
