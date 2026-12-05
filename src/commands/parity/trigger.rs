@@ -356,8 +356,8 @@ pub async fn thinkback_play(mut ctx: CommandContext<'_>, _args: Vec<String>) -> 
     Ok(())
 }
 
-/// `/force-snip` — 立即触发一次上下文压缩（对标 Claude Code /force-snip）。
-/// 复用 `/compress` 的底层压缩，并显示压缩前后的 token 变化。
+/// `/force-snip` — 立即触发一次上下文压缩。
+/// 复用 `/compact` 的底层压缩，并显示压缩前后的 token 变化。
 pub async fn force_snip(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let before_tokens = ctx
         .state
@@ -366,7 +366,7 @@ pub async fn force_snip(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
         .map(|e| e.content.len())
         .sum::<usize>()
         / 4;
-    // 与 `/compress` 走同一个底层：发一条 AgentRequest::Compress（异步返回，
+    // 与 `/compact` 走同一个底层：发一条 AgentRequest::Compress（异步返回，
     // 所以精确的压缩后 token 只能由 agent 流式回传），状态行给即时反馈。
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
@@ -377,7 +377,7 @@ pub async fn force_snip(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
             instructions: crate::commands::utility::compact_instructions(&args),
         })
         .await;
-    ctx.state.current_status_line = Some("Compressing context...".to_string());
+    ctx.state.current_status_line = Some("Compacting conversation...".to_string());
     push_msg(
         &mut ctx,
         format!(

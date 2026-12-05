@@ -1,6 +1,7 @@
 pub mod at_processor;
 pub mod file_search;
 pub(crate) mod plugin_commands;
+pub(crate) mod provider_models;
 pub(crate) mod session_list;
 pub(crate) mod session_restore;
 pub(crate) mod session_schedules;

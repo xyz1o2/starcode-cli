@@ -418,6 +418,8 @@ pub async fn run_ui_loop(
                             // 当前确认卡已接收正文。
                         } else if state.is_awaiting_confirmation {
                             // 确认卡状态尚未就绪时不能把内容写到背后的输入框。
+                        } else if crate::ui::services::provider_models::paste(state, &pasted_text) {
+                            // 多选页粘贴进入搜索，非文本字段直接忽略。
                         } else if state.is_input_modal_open() {
                             let normalized = pasted_text.replace("\r\n", "\n").replace('\r', "\n");
                             state.modal_textarea.insert_str(&normalized);
@@ -607,6 +609,7 @@ pub async fn run_ui_loop(
             }
         }
 
+        needs_redraw |= crate::ui::services::provider_models::poll(state);
         needs_redraw |= crate::ui::services::session_schedules::poll(state, &agent_tx);
         needs_redraw |= crate::runtime::background::poll_loop_tasks(state, &agent_tx);
 

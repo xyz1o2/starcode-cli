@@ -25,6 +25,9 @@
 //! 面板底部是操作行：`‹ Back` 取消回上一层，`Save ›` 提交，←/→ 选、Enter 定。
 //! Tab/↓ 从末字段进操作行，再按继续循环回 Type。
 
+mod model_picker;
+
+use crate::core::i18n;
 use crate::ui::state::palette::PROVIDER_FORM_FIELDS;
 use crate::ui::state::ChatState;
 use ratatui::{
@@ -49,7 +52,22 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
         return;
     }
 
-    let area = centered_rect(72, 62, area);
+    if state.provider_form.model_picker.open {
+        let picker_area = if area.width < 80 || area.height < 28 {
+            area
+        } else {
+            centered_rect(90, 90, area)
+        };
+        model_picker::render(f, picker_area, state);
+        return;
+    }
+
+    // 表单至少需要 28 行；小终端使用可用高度，避免百分比布局挤掉底部按钮。
+    let area = if area.height < 45 {
+        area
+    } else {
+        centered_rect(80, 85, area)
+    };
 
     let title = if state.provider_form.editing_id.is_some() {
         " Edit Provider "
@@ -67,14 +85,17 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
 
     let inner = block.inner(area);
 
-    // 每个字段两行（标签 + 输入框），外加底部提示和错误行
+    // 小终端改用无框单行控件，保留模型入口与保存按钮，不让五个字段挤掉页脚。
+    let compact = inner.height < 26;
+    let borders = if compact { Borders::NONE } else { Borders::ALL };
+    let control_height = if compact { 1 } else { 3 };
     let mut constraints: Vec<Constraint> = Vec::new();
     for _ in 0..PROVIDER_FORM_FIELDS.len() {
         constraints.push(Constraint::Length(1)); // 标签
-        constraints.push(Constraint::Length(3)); // 输入框
+        constraints.push(Constraint::Length(control_height)); // 控件
     }
-    constraints.push(Constraint::Length(1)); // 空行
-    constraints.push(Constraint::Length(3)); // 操作行（‹ Back / Save ›）
+    constraints.push(Constraint::Length(if compact { 0 } else { 1 }));
+    constraints.push(Constraint::Length(control_height)); // 操作行
     constraints.push(Constraint::Length(1)); // 快捷键提示
     if state.provider_form.error.is_some() {
         constraints.push(Constraint::Length(1)); // 错误
@@ -134,7 +155,7 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
         // 非活动时灰色边框，几何（框大小、内容行位置）完全一致：这样焦点在
         // 字段之间移动时只有颜色变化，不会出现框忽隐忽现、文本位置跳变。
         let input_block = Block::default()
-            .borders(Borders::ALL)
+            .borders(borders)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(if is_active {
                 Color::Cyan
@@ -142,7 +163,17 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
                 Color::DarkGray
             }));
 
-        if *is_text {
+        if index == 4 {
+            let count = state.provider_form.selected_models().len();
+            let summary = i18n::t1("provider.models.summary")
+                .replace("{count}", &count.to_string());
+            f.render_widget(
+                Paragraph::new(summary)
+                    .block(input_block)
+                    .style(Style::default().fg(if is_active { Color::White } else { Color::Gray })),
+                input_area,
+            );
+        } else if *is_text {
             // textarea 全表单共用一份，里面只有活动字段的内容。非活动字段要是也
             // 画 textarea，四个文本框会同时显示同一段文字（联动 bug），所以它们
             // 直接画 `values` 里存好的值。
@@ -217,7 +248,7 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
     for (index, label) in ["‹ Back", "Save ›"].iter().enumerate() {
         let selected = state.provider_form.on_actions && state.provider_form.action_index == index;
         let action_block = Block::default()
-            .borders(Borders::ALL)
+            .borders(borders)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(if selected {
                 Color::Cyan
@@ -243,6 +274,12 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
 
     // 快捷键提示按焦点位置变：操作行上 ←/→ 是"选择"、Enter 是"确认"，
     // Type 上 Enter 是"下一字段"，文本字段上才是"保存"
+    if !state.provider_form.on_actions && state.provider_form.active_field == 4 {
+        f.render_widget(
+            Paragraph::new(i18n::t1("provider.models.field_keys")),
+            chunks[footer_index + 1],
+        );
+    }
     let hint_parts: &[(&str, &str)] = if state.provider_form.on_actions {
         &[
             (" Tab/↑↓", " back to fields"),
@@ -272,10 +309,12 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
         ));
         hint_spans.push(Span::styled(*label_part, Style::default().fg(Color::Gray)));
     }
-    f.render_widget(
-        Paragraph::new(Line::from(hint_spans)),
-        chunks[footer_index + 1],
-    );
+    if state.provider_form.on_actions || state.provider_form.active_field != 4 {
+        f.render_widget(
+            Paragraph::new(Line::from(hint_spans)),
+            chunks[footer_index + 1],
+        );
+    }
 
     if let Some(error) = state.provider_form.error.clone() {
         f.render_widget(
@@ -354,6 +393,21 @@ mod tests {
     }
 
     #[test]
+    fn provider_form_compact_keeps_model_chooser_and_save_visible() {
+        let mut state = ChatState::test_fixture();
+        state.enter_input_modal();
+        state.input_context = Some(crate::ui::state::palette::InputContext::ProviderForm);
+        state.provider_form.active_field = 4;
+        state.provider_form.toggle_model("saved-model");
+        let rendered = crate::ui::test_support::capture(80, 24, |f| {
+            render_provider_form(f, f.area(), &mut state);
+        });
+        assert!(rendered.contains("1 selected"));
+        assert!(rendered.contains("Save ›"));
+        assert!(!rendered.contains("Comma / newline"));
+    }
+
+    #[test]
     fn form_state_and_field_table_stay_in_sync() {
         // values 与 PROVIDER_FORM_FIELDS 下标对齐：长度不一致时 render 里的
         // `values.get(index)` 会读到 None，字段就变成空白。
@@ -361,13 +415,13 @@ mod tests {
             ProviderFormState::new().values.len(),
             PROVIDER_FORM_FIELDS.len()
         );
-        // 只有 Type 一个字段不是自由文本
+        // Type 和 Models 都不是自由文本
         assert_eq!(
             PROVIDER_FORM_FIELDS
                 .iter()
                 .filter(|(_, _, is_text)| !is_text)
                 .count(),
-            1
+            2
         );
         // 类型选项固定两个，←/→ 才有地方循环
         assert_eq!(PROVIDER_FORM_TYPES.len(), 2);

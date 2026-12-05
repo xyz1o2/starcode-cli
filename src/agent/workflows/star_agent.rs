@@ -772,25 +772,70 @@ impl StarAgent {
         &mut self,
         instructions: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self
+            .compress_context_with_stats(instructions)
+            .await?
+            .0)
+    }
+
+    /// 与 [`Self::compress_context`] 走同一条压缩路径，但额外返回 `auto_compact`
+    /// trace payload（没有真正压缩时为 `None`）。
+    ///
+    /// 手动 `/compact` 此前只回一行文本，UI 既不弹 toast 也不写
+    /// 压缩摘要行，用户看到那行字之后什么都没发生。这里把压缩前后的 token 与
+    /// 实际策略交给运行时发 trace，复用自动压缩那套可见反馈。
+    pub async fn compress_context_with_stats(
+        &mut self,
+        instructions: Option<&str>,
+    ) -> Result<(String, Option<serde_json::Value>), Box<dyn std::error::Error + Send + Sync>> {
         let result = self
             .inner
             .force_compress_session_messages(instructions)
             .await?;
         if result.messages.is_empty() {
-            return Ok("Session context is empty; no compression needed.".to_string());
-        }
-        if !result.was_compacted {
-            return Ok(format!(
-                "No compression needed: current context is about {} tokens.",
-                result.new_token_count
+            return Ok((
+                "Session context is empty; no compression needed.".to_string(),
+                None,
             ));
         }
-        Ok(format!(
-            "Context compressed: tokens {} -> {}, message count {}.",
+        if !result.was_compacted {
+            return Ok((
+                format!(
+                    "No compression needed: current context is about {} tokens.",
+                    result.new_token_count
+                ),
+                None,
+            ));
+        }
+        let payload = Self::compression_trace_payload(
             result.original_token_count,
             result.new_token_count,
-            result.messages.len()
+            result.decision,
+        );
+        Ok((
+            format!(
+                "Context compressed: tokens {} -> {}, message count {}.",
+                result.original_token_count,
+                result.new_token_count,
+                result.messages.len()
+            ),
+            payload,
         ))
+    }
+
+    /// 压缩完成事件的 payload；字段与自动压缩路径保持一致，UI 的
+    /// `auto_compact` 分支据此弹 toast 并把摘要行写进聊天历史。
+    fn compression_trace_payload(
+        tokens_before: usize,
+        tokens_after: usize,
+        strategy: &str,
+    ) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "on": true,
+            "tokens_before": tokens_before,
+            "tokens_after": tokens_after,
+            "strategy": strategy,
+        }))
     }
 
     /// /summary、/recap、/btw：对当前会话消息做一次旁路 LLM 生成（对标 Claude Code

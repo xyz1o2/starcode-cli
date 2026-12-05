@@ -184,7 +184,7 @@ pub fn save_tool_output(tool_call: &crate::types::StarToolCall, output: &str) ->
 }
 
 /// 流式期间可安全立即执行的命令（纯 UI / 只读查询）。
-/// 会替换会话（/resume /clear）、与 agent 交互（/compress /review）、
+/// 会替换会话（/resume /clear）、与 agent 交互（/compact /review）、
 /// 或做破坏性操作（/session delete /restore）的命令不在此列，仍排队等待。
 fn is_streaming_safe_command(input: &str) -> bool {
     let Some(rest) = input.strip_prefix('/') else {

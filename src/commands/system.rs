@@ -665,9 +665,9 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         ],
     },
     SlashCommand {
-        name: "compress",
-        alt_names: &["compact"],
-        description: "Compress conversation context",
+        name: "compact",
+        alt_names: &[],
+        description: "Clear conversation history but keep a summary in context",
         category: "Utility",
         sub_commands: &[],
     },
@@ -1554,8 +1554,6 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         category: "Utility",
         sub_commands: &[],
     },
-    // `/compact` 已由 `compress` 的 alt_names 覆盖（两者分派到同一个 `utility::compress`），
-    // 独立声明只会让它在 /help 与补全里各出现两次。
     SlashCommand {
         name: "cost-breakdown",
         alt_names: &[],
@@ -2667,7 +2665,7 @@ pub fn parsed_command_args(parsed: &ParsedCommand) -> Vec<String> {
 /// Resolve a command path (`["config", "set"]`) against `ALL_COMMANDS`.
 ///
 /// Both canonical names and aliases are accepted at every level, so
-/// `/help compact` finds `compress` and `/help ?` finds `help`.
+/// `/help new` finds `clear` and `/help ?` finds `help`.
 pub(crate) fn find_command_path(
     parts: &[String],
 ) -> Option<(&'static SlashCommand, Vec<&'static str>)> {
@@ -3570,7 +3568,7 @@ mod tests {
             ("/clear", "clear"),
             ("/new", "clear"),
             ("/reset", "clear"),
-            ("/compact", "compress"),
+            ("/compact", "compact"),
             ("/config", "config"),
             ("/settings", "config"),
             ("/model", "models"),
@@ -3655,18 +3653,18 @@ mod tests {
         }
     }
 
-    /// 部分命令名的前缀唯一化（对标 Claude Code：`/comp` + Enter 应解析成
-    /// `/compress`，而不是报 Unknown command）。
+    /// 部分命令名的前缀唯一化：`/comp` + Enter 应解析成 `/compact`，
+    /// 而不是报 Unknown command。
     #[test]
     fn partial_command_names_resolve_by_unique_prefix() {
-        // /comp 在顶层命令里是唯一前缀（compress）
+        // /comp 在顶层命令里是唯一前缀（compact）
         let parsed = parse_command("/comp focus on API").expect("unique prefix must resolve");
-        assert_eq!(parsed.path, vec!["compress".to_string()]);
+        assert_eq!(parsed.path, vec!["compact".to_string()]);
         assert_eq!(parsed.args, "focus on API");
 
         // 无参形态
         let parsed = parse_command("/comp").expect("unique prefix must resolve");
-        assert_eq!(parsed.path, vec!["compress".to_string()]);
+        assert_eq!(parsed.path, vec!["compact".to_string()]);
         assert_eq!(parsed.args, "");
 
         // /mem 是已声明的独立命令（alias of /memory），精确匹配优先于前缀
@@ -3690,7 +3688,7 @@ mod tests {
             "",
             "plain  words",
         ] {
-            let full = parse_command(&format!("/compress {tail}")).expect("完整命令应解析");
+            let full = parse_command(&format!("/compact {tail}")).expect("完整命令应解析");
             let prefix = parse_command(&format!("/comp {tail}")).expect("唯一前缀应解析");
             assert_eq!(prefix.path, full.path);
             assert_eq!(prefix.args, full.args, "原始参数必须保留：{tail:?}");
@@ -3804,14 +3802,14 @@ mod tests {
         assert!(names.contains(&"set"), "got: {names:?}");
     }
 
-    /// 子命令路径也要按别名解析，`/help compact` 才能看到 `/compress` 的说明，
+    /// 子命令路径也要按别名解析，`/help new` 才能看到 `/clear` 的说明，
     /// `/config set` 也才能被 `/help config set` 找到。
     #[test]
     fn command_paths_follow_aliases_and_subcommands() {
-        let parts = vec!["compact".to_string()];
+        let parts = vec!["new".to_string()];
         let (command, path) = find_command_path(&parts).expect("alias resolves");
-        assert_eq!(command.name, "compress");
-        assert_eq!(path, vec!["compress"]);
+        assert_eq!(command.name, "clear");
+        assert_eq!(path, vec!["clear"]);
 
         let parts = vec!["config".to_string(), "set".to_string()];
         let (command, path) = find_command_path(&parts).expect("nested subcommand resolves");

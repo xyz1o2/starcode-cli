@@ -4326,17 +4326,18 @@ mod tests {
     /// （Model 的值就是这时候存走的），否则填了也白填。
     #[tokio::test]
     async fn provider_form_saves_field_value_when_moving_on() {
-        let mut state = ChatState::new();
+        let mut state = ChatState::test_fixture();
         open_provider_form(&mut state, None).await;
         switch_provider_form_field(&mut state, true); // → Name
         state.modal_textarea.insert_str("My Provider");
         switch_provider_form_field(&mut state, true); // → Base URL
         assert_eq!(state.provider_form.values[1], "My Provider");
 
-        // 直接站到 Model 上填值，然后进操作行
+        // Models 只接受勾选，共享 textarea 中的残留不能覆盖选择。
         state.provider_form.active_field = 4;
+        state.provider_form.toggle_model("gpt-5");
         state.modal_textarea = TextArea::default();
-        state.modal_textarea.insert_str("gpt-5");
+        state.modal_textarea.insert_str("must-not-be-saved");
         switch_provider_form_field(&mut state, true);
         assert!(state.provider_form.on_actions);
         assert_eq!(state.provider_form.values[4], "gpt-5");

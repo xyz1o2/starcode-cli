@@ -1306,8 +1306,20 @@ pub async fn apply_deferred_runtime_actions(
                 .await;
             let _ = tx.send(StreamMessage::Done { message_id }).await;
         } else {
-            match agent.compress_context(instructions.as_deref()).await {
-                Ok(msg) => {
+            match agent
+                .compress_context_with_stats(instructions.as_deref())
+                .await
+            {
+                Ok((msg, trace_payload)) => {
+                    if let Some(payload) = trace_payload {
+                        let _ = tx
+                            .send(StreamMessage::Trace {
+                                message_id,
+                                event: "auto_compact".to_string(),
+                                payload,
+                            })
+                            .await;
+                    }
                     let _ = tx
                         .send(StreamMessage::Content {
                             message_id,

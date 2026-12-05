@@ -529,6 +529,28 @@ pub(crate) async fn handle_input_modal(
         state.input_context,
         Some(crate::ui::state::palette::InputContext::ProviderForm)
     );
+    if is_provider_form && state.provider_form.model_picker.open {
+        handle_provider_model_picker(state, key);
+        return Ok(true);
+    }
+    let form_on_models = is_provider_form
+        && !state.provider_form.on_actions
+        && state.provider_form.active_field == 4;
+    if form_on_models {
+        match key.code {
+            KeyCode::Enter => {
+                crate::ui::services::provider_models::open(state);
+                return Ok(true);
+            }
+            KeyCode::F(5) => {
+                crate::ui::services::provider_models::open(state);
+                crate::ui::services::provider_models::refresh(state);
+                return Ok(true);
+            }
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => return Ok(true),
+            _ => {}
+        }
+    }
     let form_on_type_field = is_provider_form && state.provider_form.active_field == 0;
     let form_on_actions = is_provider_form && state.provider_form.on_actions;
 

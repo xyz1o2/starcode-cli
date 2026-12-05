@@ -735,7 +735,7 @@ pub async fn context(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Command
          Current model: {}\n\
          {}\n\
          \n\
-         Use /compress to compact context if it grows too large.\n\
+         Use /compact to compact context if it grows too large.\n\
          Use /cost for cost estimation.",
         history_len, model, token_info
     );
@@ -1292,7 +1292,7 @@ mod tests {
         );
         assert!(out.contains("Current model: claude-sonnet-5-5"), "{out}");
         assert!(out.contains("Total tokens: 15"), "{out}");
-        assert!(out.contains("/compress"), "{out}");
+        assert!(out.contains("/compact"), "{out}");
     }
 
     #[tokio::test]

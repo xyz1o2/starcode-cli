@@ -153,6 +153,8 @@ pub struct ProviderFormState {
     pub action_index: usize,
     /// 编辑模式：正在改的 provider id。`None` 是新增。
     pub editing_id: Option<String>,
+    /// 模型发现与多选；模型字段不再接受自由文本。
+    pub model_picker: super::provider_models::ProviderModelPicker,
     /// 校验错误，显示在面板底部
     pub error: Option<String>,
 }
@@ -172,6 +174,7 @@ impl ProviderFormState {
             // 默认落在 Save 上：填完五个字段后通常就是要保存
             action_index: 1,
             editing_id: None,
+            model_picker: Default::default(),
             error: None,
         }
     }
@@ -200,6 +203,21 @@ impl ProviderFormState {
         self.values.get(4).map(String::as_str).unwrap_or("")
     }
 
+    pub fn selected_models(&self) -> Vec<String> {
+        crate::core::config::models::split_model_names(self.model())
+    }
+
+    /// 勾选顺序就是默认候选优先级，显示排序不能重排持久化配置。
+    pub fn toggle_model(&mut self, model: &str) {
+        let mut selected = self.selected_models();
+        if selected.iter().any(|id| id == model) {
+            selected.retain(|id| id != model);
+        } else {
+            selected.push(model.to_string());
+        }
+        self.values[4] = selected.join(", ");
+    }
+
     /// ←/→ 切换类型；循环。只在 Type 字段获得焦点时调用。
     pub fn cycle_type(&mut self, forward: bool) {
         // `provider_type()` 返回的已经是类型串（"anthropic-compatible" 之类），
@@ -218,6 +236,8 @@ impl ProviderFormState {
             (idx + len - 1) % len
         };
         self.values[0] = PROVIDER_FORM_TYPES[next].to_string();
+        let selected = self.selected_models();
+        self.model_picker.invalidate(&selected);
     }
 }
 
@@ -264,9 +284,5 @@ pub const PROVIDER_FORM_FIELDS: &[(&str, &str, bool)] = &[
         true,
     ),
     ("API Key", "Leave empty to skip", true),
-    (
-        "Models",
-        "Comma / newline separated · first is the default · leave empty to auto-fetch",
-        true,
-    ),
+    ("Models", "", false),
 ];

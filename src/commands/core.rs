@@ -130,14 +130,14 @@ mod tests {
                 state: &mut state,
                 agent_tx: &agent_tx,
             },
-            vec!["compact".to_string()],
+            vec!["new".to_string()],
         )
         .await
         .unwrap();
 
         let reply = &state.chat_history.last().expect("command details").content;
-        assert!(reply.contains("# /compress"), "got: {reply}");
-        assert!(reply.contains("`/compact`"));
+        assert!(reply.contains("# /clear"), "got: {reply}");
+        assert!(reply.contains("`/new`"));
     }
 
     #[tokio::test]
@@ -330,7 +330,7 @@ mod tests {
         let fixture = PluginHelpFixture::new();
         fixture.register("fixture-plugin", "compact", true).await;
         let reply = plugin_help_reply(&["compact"]).await;
-        assert!(reply.contains("# /compress"), "{reply}");
+        assert!(reply.contains("# /compact"), "{reply}");
         assert!(!reply.contains("plugin:fixture-plugin"), "{reply}");
 
         fixture
@@ -346,9 +346,9 @@ mod tests {
         let fixture = PluginHelpFixture::new();
         fixture.register("fixture-prefix", "comp", true).await;
         let parsed = crate::commands::system::parse_command("/comp").expect("唯一内置前缀");
-        assert_eq!(parsed.path, vec!["compress"]);
+        assert_eq!(parsed.path, vec!["compact"]);
         let reply = plugin_help_reply(&["comp"]).await;
-        assert!(reply.contains("# /compress"), "{reply}");
+        assert!(reply.contains("# /compact"), "{reply}");
         assert!(!reply.contains("plugin:fixture-prefix"), "{reply}");
         fixture.assert_not_executed("fixture-prefix");
     }
@@ -417,7 +417,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("manifest directory")).unwrap();
         std::fs::write(path, "{broken").unwrap();
         let builtin = plugin_help_reply(&["compact"]).await;
-        assert!(builtin.contains("# /compress"), "{builtin}");
+        assert!(builtin.contains("# /compact"), "{builtin}");
         let reply = plugin_help_reply(&["fixture-check"]).await;
         assert!(
             reply.contains("Unable to load plugin command help"),

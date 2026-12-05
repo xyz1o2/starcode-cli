@@ -1400,7 +1400,8 @@ impl StarClient {
             .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON);
 
         if !self.api_key.is_empty() && self.api_key != API_KEY_NOT_SET {
-            if self.base_url.contains(ANTHROPIC_API_URL_PATTERN) {
+            // 自定义 Anthropic 网关也按用户选定的协议认证，不只识别官方域名。
+            if !self.is_openai_compatible || self.base_url.contains(ANTHROPIC_API_URL_PATTERN) {
                 req = req
                     .header(HEADER_X_API_KEY, &self.api_key)
                     .header(HEADER_ANTHROPIC_VERSION, ANTHROPIC_API_VERSION);
@@ -1930,6 +1931,47 @@ mod tests {
                 LlmProvider::Anthropic,
                 "model {m} must use the Anthropic protocol"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_models_uses_configured_protocol_and_preserves_upstream_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for openai in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let mut chunk = [0; 4096];
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                let body = r#"{"data":[{"id":"zeta"},{"id":"alpha"}]}"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+                String::from_utf8(request).unwrap().to_lowercase()
+            });
+            let mut client = StarClient::new(
+                "local-discovery-key", None, Some(format!("http://{address}/v1")),
+                Some(openai), Some("discovery-test".into()),
+            );
+            // 不受运行测试的机器上的认证环境变量影响。
+            client.api_key = "local-discovery-key".into();
+            let models = tokio::time::timeout(std::time::Duration::from_secs(5), client.list_models())
+                .await.unwrap().unwrap();
+            assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["zeta", "alpha"]);
+            let request = server.await.unwrap();
+            assert!(request.starts_with("get /v1/models "));
+            if openai {
+                assert!(request.contains("authorization: bearer local-discovery-key"));
+                assert!(!request.contains("x-api-key:"));
+            } else {
+                assert!(request.contains("x-api-key: local-discovery-key"));
+                assert!(request.contains("anthropic-version:"));
+                assert!(!request.contains("authorization:"));
+            }
         }
     }
 

@@ -312,6 +312,38 @@ pub(crate) fn try_toggle_on_click(state: &mut ChatState, entry_idx: usize, row: 
     false
 }
 
+/// 模型多选页独占鼠标，避免点击和滚轮穿透到底层聊天区。
+fn handle_provider_models_mouse(state: &mut ChatState, m: MouseEvent) -> bool {
+    if !crate::ui::components::provider_form::is_provider_form_active(state)
+        || !state.provider_form.model_picker.open
+    {
+        return false;
+    }
+    let picker = &mut state.provider_form.model_picker;
+    let Some(area) = picker.list_area else {
+        return true;
+    };
+    if !area.contains(ratatui::layout::Position::new(m.column, m.row)) {
+        return true;
+    }
+    match m.kind {
+        MouseEventKind::ScrollUp => picker.move_cursor(-1),
+        MouseEventKind::ScrollDown => picker.move_cursor(1),
+        MouseEventKind::Down(MouseButton::Left) => {
+            let height = picker.page_size.max(1);
+            let start = (picker.cursor / height) * height;
+            let row = start + usize::from(m.row - area.y);
+            if let Some(&index) = picker.visible_indices().get(row) {
+                picker.cursor = row;
+                let model = picker.models[index].clone();
+                state.provider_form.toggle_model(&model);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
     // 终端鼠标编码差异大（SGR / X10 / RXVT、tmux 转发），左键拖选失效时
     // 先看这条轨迹确认到达的事件种类与坐标，而不是猜映射逻辑。
@@ -321,6 +353,9 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
             "[MOUSE] {:?} at ({},{}) selecting={}",
             m.kind, m.column, m.row, state.text_selection.is_selecting
         ));
+    }
+    if handle_provider_models_mouse(state, m) {
+        return;
     }
     match m.kind {
         MouseEventKind::ScrollUp => {
@@ -520,6 +555,27 @@ mod tests {
         state.last_chat_height = 5;
         state.scroll = 50;
         state
+    }
+
+    #[test]
+    fn provider_models_mouse_selects_visible_page_without_scrolling_chat() {
+        let mut state = scrollable_state();
+        state.enter_input_modal();
+        state.input_context = Some(crate::ui::state::palette::InputContext::ProviderForm);
+        let picker = &mut state.provider_form.model_picker;
+        picker.open = true;
+        picker.models = (0..100).map(|i| format!("model-{i}")).collect();
+        picker.page_size = 10;
+        picker.list_area = Some(Rect::new(5, 5, 30, 10));
+        picker.cursor = 20;
+        handle_mouse_event(&mut state, mouse_event(MouseEventKind::Down(MouseButton::Left), 8, 7));
+        assert_eq!(state.provider_form.selected_models(), ["model-22"]);
+        assert_eq!(state.provider_form.model_picker.cursor, 22);
+        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 8, 7));
+        assert_eq!(state.provider_form.model_picker.cursor, 23);
+        assert_eq!(state.scroll, 50);
+        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 1, 1));
+        assert_eq!(state.scroll, 50, "outside clicks must not reach the chat behind the picker");
     }
 
     #[test]

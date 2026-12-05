@@ -137,7 +137,7 @@ pub async fn handle_command(
         // ── Aliases ─────────────────────────────────────────
         "version" => core::about(ctx, args).await,
         "config" => config::config(ctx, args).await,
-        "compact" => utility::compress(ctx, args).await,
+        "compact" => utility::compact(ctx, args).await,
         "tokens" => compat::cost(ctx, args).await,
         "usage" => compat::cost(ctx, args).await,
         "remember" => {
@@ -194,7 +194,6 @@ pub async fn handle_command(
         "theme" => config::theme(ctx, args).await,
         "copy" => utility::copy(ctx, args).await,
         "undo" => utility::undo(ctx, args).await,
-        "compress" => utility::compress(ctx, args).await,
         // /init 的帮助、预览、离线参数及补充要求由 topic module 统一校验。
         "init" => init::run(ctx, args).await,
         "plan" => plan::run(ctx, args).await,

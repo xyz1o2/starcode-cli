@@ -321,8 +321,20 @@ pub async fn handle_request(
                     kind: StreamStartKind::Operation,
                 })
                 .await;
-            match agent.compress_context(instructions.as_deref()).await {
-                Ok(msg) => {
+            match agent
+                .compress_context_with_stats(instructions.as_deref())
+                .await
+            {
+                Ok((msg, trace_payload)) => {
+                    if let Some(payload) = trace_payload {
+                        let _ = tx
+                            .send(StreamMessage::Trace {
+                                message_id,
+                                event: "auto_compact".to_string(),
+                                payload,
+                            })
+                            .await;
+                    }
                     let _ = tx
                         .send(StreamMessage::Content {
                             message_id,

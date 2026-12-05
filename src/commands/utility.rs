@@ -143,7 +143,7 @@ pub(crate) fn compact_instructions(args: &[String]) -> Option<String> {
     }
 }
 
-pub async fn compress(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub async fn compact(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
 
@@ -156,7 +156,7 @@ pub async fn compress(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
         .await;
 
     // 即时反馈：压缩结果稍后由 agent 流式返回，先给状态提示
-    ctx.state.current_status_line = Some("Compressing context...".to_string());
+    ctx.state.current_status_line = Some("Compacting conversation...".to_string());
 
     Ok(())
 }

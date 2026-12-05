@@ -17,6 +17,9 @@ pub(super) fn flush_input_batch(state: &mut ChatState, buf: &mut String) {
         }
     }
     let text = std::mem::take(buf);
+    if crate::ui::services::provider_models::paste(state, &text) {
+        return;
+    }
 
     // When the palette is open, route chars to the search filter, not the main textarea.
     if state.is_palette_open() {
