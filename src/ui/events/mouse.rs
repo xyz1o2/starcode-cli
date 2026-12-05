@@ -341,7 +341,7 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
                     return;
                 }
             }
-            // 普通滚轮固定一行，避免快速输入时事件被合并为大跨步。
+            // 普通滚轮固定一行，快速连续输入也不自动放大步长。
             let turbo = m
                 .modifiers
                 .contains(crossterm::event::KeyModifiers::CONTROL);
@@ -363,7 +363,7 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
                     return;
                 }
             }
-            // 普通滚轮固定一行，避免快速输入时事件被合并为大跨步。
+            // 普通滚轮固定一行，快速连续输入也不自动放大步长。
             let turbo = m
                 .modifiers
                 .contains(crossterm::event::KeyModifiers::CONTROL);
@@ -519,15 +519,7 @@ mod tests {
         state.total_rendered_lines = 100;
         state.last_chat_height = 5;
         state.scroll = 50;
-        state.wheel_speed = 1.0;
-        state.last_scroll_time = None;
         state
-    }
-
-    /// 模拟"紧接着上一格"的连续滚轮：把时间锚到当下，避开测试执行快慢。
-    fn continuous_tick(state: &mut ChatState, kind: MouseEventKind) {
-        state.last_scroll_time = Some(std::time::Instant::now());
-        handle_mouse_event(state, mouse_event(kind, 5, 5));
     }
 
     #[test]
@@ -536,21 +528,21 @@ mod tests {
 
         handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
         assert_eq!(state.scroll, 51, "孤立一格只滚 1 行，眼睛跟得住");
-        assert_eq!(state.wheel_speed, 1.0);
+        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollUp, 5, 5));
+        assert_eq!(state.scroll, 50, "向上也只滚 1 行");
     }
 
     #[test]
-    fn continuous_wheel_ticks_accelerate() {
+    fn continuous_wheel_ticks_keep_a_one_line_step() {
         let mut state = scrollable_state();
-
-        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
-        assert_eq!(state.scroll, 51, "第 1 格滚 1 行");
-
-        continuous_tick(&mut state, MouseEventKind::ScrollDown);
-        assert_eq!(state.scroll, 53, "第 2 格滚 2 行");
-
-        continuous_tick(&mut state, MouseEventKind::ScrollDown);
-        assert_eq!(state.scroll, 56, "第 3 格滚 3 行");
+        for step in 1..=12 {
+            handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
+            assert_eq!(state.scroll, 50 + step, "连续向下第 {step} 格仍为一行");
+        }
+        for step in 1..=12 {
+            handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollUp, 5, 5));
+            assert_eq!(state.scroll, 62 - step, "连续向上第 {step} 格仍为一行");
+        }
     }
 
     #[test]
@@ -568,29 +560,26 @@ mod tests {
     }
 
     #[test]
-    fn reversing_direction_resets_speed() {
+    fn reversing_direction_keeps_a_one_line_step() {
         let mut state = scrollable_state();
-
-        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
-        assert_eq!(state.scroll, 51);
-        assert_eq!(state.wheel_speed, 1.0);
-
-        continuous_tick(&mut state, MouseEventKind::ScrollUp);
-        assert_eq!(state.scroll, 50, "反向重置为 1 行，不继承下行速度");
-        assert_eq!(state.wheel_speed, -1.0);
+        for _ in 0..12 {
+            handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
+            assert_eq!(state.scroll, 51);
+            handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollUp, 5, 5));
+            assert_eq!(state.scroll, 50, "反向立即移动一行，不累积速度或残留位移");
+        }
     }
 
     #[test]
-    fn idle_gap_resets_speed() {
+    fn wheel_step_does_not_depend_on_the_previous_scroll_time() {
         let mut state = scrollable_state();
-        state.wheel_speed = 5.0;
-        state.last_scroll_time = Some(
-            std::time::Instant::now() - std::time::Duration::from_millis(200),
-        );
-
-        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
-        assert_eq!(state.scroll, 51, "隔了 200ms 再滚，回到 1 行");
-        assert_eq!(state.wheel_speed, 1.0);
+        for elapsed in [0, 50, 150, 200, 1000] {
+            state.scroll = 50;
+            state.last_scroll_time =
+                Some(std::time::Instant::now() - std::time::Duration::from_millis(elapsed));
+            handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
+            assert_eq!(state.scroll, 51, "间隔 {elapsed}ms 的步长也必须是一行");
+        }
     }
 
     fn background_task(id: &str) -> crate::ui::state::AgentTaskInfo {
