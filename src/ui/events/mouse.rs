@@ -568,14 +568,20 @@ mod tests {
         picker.page_size = 10;
         picker.list_area = Some(Rect::new(5, 5, 30, 10));
         picker.cursor = 20;
-        handle_mouse_event(&mut state, mouse_event(MouseEventKind::Down(MouseButton::Left), 8, 7));
+        handle_mouse_event(
+            &mut state,
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 8, 7),
+        );
         assert_eq!(state.provider_form.selected_models(), ["model-22"]);
         assert_eq!(state.provider_form.model_picker.cursor, 22);
         handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 8, 7));
         assert_eq!(state.provider_form.model_picker.cursor, 23);
         assert_eq!(state.scroll, 50);
         handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 1, 1));
-        assert_eq!(state.scroll, 50, "outside clicks must not reach the chat behind the picker");
+        assert_eq!(
+            state.scroll, 50,
+            "outside clicks must not reach the chat behind the picker"
+        );
     }
 
     #[test]

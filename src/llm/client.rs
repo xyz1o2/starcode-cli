@@ -1954,14 +1954,23 @@ mod tests {
                 String::from_utf8(request).unwrap().to_lowercase()
             });
             let mut client = StarClient::new(
-                "local-discovery-key", None, Some(format!("http://{address}/v1")),
-                Some(openai), Some("discovery-test".into()),
+                "local-discovery-key",
+                None,
+                Some(format!("http://{address}/v1")),
+                Some(openai),
+                Some("discovery-test".into()),
             );
             // 不受运行测试的机器上的认证环境变量影响。
             client.api_key = "local-discovery-key".into();
-            let models = tokio::time::timeout(std::time::Duration::from_secs(5), client.list_models())
-                .await.unwrap().unwrap();
-            assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["zeta", "alpha"]);
+            let models =
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.list_models())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                ["zeta", "alpha"]
+            );
             let request = server.await.unwrap();
             assert!(request.starts_with("get /v1/models "));
             if openai {

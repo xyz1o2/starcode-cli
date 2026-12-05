@@ -31,7 +31,10 @@ impl ProviderModelPicker {
             .collect();
         if self.sort_by_name {
             indices.sort_by_cached_key(|&index| {
-                (self.models[index].to_lowercase(), self.models[index].clone())
+                (
+                    self.models[index].to_lowercase(),
+                    self.models[index].clone(),
+                )
             });
         }
         indices

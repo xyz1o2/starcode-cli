@@ -14,7 +14,9 @@ pub(crate) fn paste(state: &mut ChatState, text: &str) -> bool {
     }
     let form = &mut state.provider_form;
     if form.model_picker.open {
-        form.model_picker.query.extend(text.chars().filter(|c| !c.is_control()));
+        form.model_picker
+            .query
+            .extend(text.chars().filter(|c| !c.is_control()));
         form.model_picker.cursor = 0;
         return true;
     }
@@ -39,12 +41,20 @@ pub(crate) fn refresh(state: &mut ChatState) {
     if form.model_picker.pending.is_some() {
         return;
     }
-    let base_url: String = form.base_url().chars().filter(|c| !c.is_whitespace()).collect();
+    let base_url: String = form
+        .base_url()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     if base_url.is_empty() {
         form.model_picker.error = Some(i18n::t1("provider.models.url_required"));
         return;
     }
-    let api_key: String = form.api_key().chars().filter(|c| !c.is_whitespace()).collect();
+    let api_key: String = form
+        .api_key()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     let editing_id = form.editing_id.clone();
     let openai_compatible = form.provider_type() == "openai-compatible";
     let (tx, rx) = tokio::sync::watch::channel(None);
@@ -73,7 +83,9 @@ pub(crate) fn refresh(state: &mut ChatState) {
                 editing_id,
             );
             // 上游错误可能包含响应正文及密钥前缀，不直接显示到配置面板。
-            client.list_models().await
+            client
+                .list_models()
+                .await
                 .map(|models| models.into_iter().map(|model| model.id).collect())
                 .map_err(|_| i18n::t1("provider.models.fetch_failed"))
         };
@@ -127,10 +139,14 @@ mod tests {
         state.provider_form.values[4] = "saved".into();
         let (tx, rx) = tokio::sync::watch::channel(None);
         state.provider_form.model_picker.pending = Some(rx);
-        tx.send(Some(Ok(vec!["zeta".into(), "alpha".into()]))).unwrap();
+        tx.send(Some(Ok(vec!["zeta".into(), "alpha".into()])))
+            .unwrap();
         drop(tx);
         assert!(poll(&mut state));
-        assert_eq!(state.provider_form.model_picker.models, ["zeta", "alpha", "saved"]);
+        assert_eq!(
+            state.provider_form.model_picker.models,
+            ["zeta", "alpha", "saved"]
+        );
         assert_eq!(state.provider_form.model(), "saved");
         assert_eq!(state.current_provider_id.as_deref(), Some("active"));
         assert_eq!(state.current_model, "running-model");
@@ -176,9 +192,15 @@ mod tests {
         open(&mut state);
         assert!(state.provider_form.model_picker.open);
         let rx = state.provider_form.model_picker.pending.as_mut().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), rx.changed()).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(poll(&mut state));
-        assert_eq!(state.provider_form.model_picker.models, ["zeta", "alpha", "saved"]);
+        assert_eq!(
+            state.provider_form.model_picker.models,
+            ["zeta", "alpha", "saved"]
+        );
         assert_eq!(state.provider_form.model(), "saved");
         assert_eq!(state.current_provider_id.as_deref(), Some("running"));
         assert_eq!(state.current_model, "running-model");
@@ -211,7 +233,9 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(None);
         state.provider_form.model_picker.pending = Some(rx);
         state.provider_form.cycle_type(true);
-        assert!(tx.send(Some(Ok(vec!["old-endpoint-model".into()]))).is_err());
+        assert!(tx
+            .send(Some(Ok(vec!["old-endpoint-model".into()])))
+            .is_err());
         assert!(!poll(&mut state));
         assert!(state.provider_form.model_picker.models.is_empty());
     }

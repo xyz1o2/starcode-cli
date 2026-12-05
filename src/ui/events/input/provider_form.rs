@@ -206,7 +206,11 @@ pub(super) fn handle_provider_model_picker(state: &mut ChatState, key: KeyEvent)
             picker.query.clear();
             picker.cursor = 0;
         }
-        KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
             picker.query.push(c);
             picker.cursor = 0;
         }
@@ -450,20 +454,30 @@ mod model_picker_tests {
         let (tx, mut rx) = mpsc::channel(4);
         for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Char('a')] {
             handle_input_modal(&mut state, KeyEvent::new(code, KeyModifiers::NONE), &tx)
-                .await.unwrap();
+                .await
+                .unwrap();
         }
         assert!(state.provider_form.model_picker.open);
         assert_eq!(state.provider_form.model_picker.query, "a");
         assert!(state.provider_form.model().is_empty());
-        handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        handle_provider_model_picker(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
         assert_eq!(state.provider_form.model(), "zeta");
         handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        handle_provider_model_picker(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
         assert_eq!(state.provider_form.selected_models(), ["zeta", "alpha"]);
         handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!state.provider_form.model_picker.open);
         assert!(state.is_input_modal_open());
-        assert!(rx.try_recv().is_err(), "discovery must not update the active provider");
+        assert!(
+            rx.try_recv().is_err(),
+            "discovery must not update the active provider"
+        );
         save_active_field_to_form(&mut state);
         assert_eq!(state.provider_form.model(), "zeta, alpha");
     }
@@ -471,7 +485,8 @@ mod model_picker_tests {
     #[test]
     fn provider_models_search_paging_and_empty_toggle_are_safe() {
         let mut state = ChatState::test_fixture();
-        state.provider_form.model_picker.models = (0..1000).map(|i| format!("model-{i:04}")).collect();
+        state.provider_form.model_picker.models =
+            (0..1000).map(|i| format!("model-{i:04}")).collect();
         state.provider_form.model_picker.page_size = 10;
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         handle_provider_model_picker(&mut state, key(KeyCode::PageDown));

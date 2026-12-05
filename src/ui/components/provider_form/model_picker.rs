@@ -47,9 +47,12 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut ChatState) {
         .replace("{visible}", &indices.len().to_string())
         .replace("{total}", &picker.models.len().to_string())
         .replace("{order}", &order);
-    let summary = format!("{} · {}–{}", summary,
+    let summary = format!(
+        "{} · {}–{}",
+        summary,
         if indices.is_empty() { 0 } else { start + 1 },
-        (start + page_height).min(indices.len()));
+        (start + page_height).min(indices.len())
+    );
     f.render_widget(Paragraph::new(summary), chunks[0]);
     let query = if picker.query.is_empty() {
         i18n::t1("provider.models.search_hint")
@@ -101,20 +104,25 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut ChatState) {
             let model = &picker.models[index];
             let checked = selected_set.contains(model);
             let marker = if checked { "[x] " } else { "[ ] " };
-            let text = truncate_to_display_width(
-                model,
-                list_area.width.saturating_sub(7) as usize,
-            );
+            let text = truncate_to_display_width(model, list_area.width.saturating_sub(7) as usize);
             let style = if row == cursor {
                 Style::default()
                     .fg(theme.foreground)
                     .bg(theme.selection_bg)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(if checked { theme.success } else { theme.foreground })
+                Style::default().fg(if checked {
+                    theme.success
+                } else {
+                    theme.foreground
+                })
             };
-            Line::from(vec![Span::raw(if row == cursor { "▸ " } else { "  " }),
-                Span::raw(marker), Span::raw(text)]).style(style)
+            Line::from(vec![
+                Span::raw(if row == cursor { "▸ " } else { "  " }),
+                Span::raw(marker),
+                Span::raw(text),
+            ])
+            .style(style)
         })
         .collect();
     if indices.is_empty() {
@@ -157,9 +165,8 @@ mod tests {
         state.input_context = Some(crate::ui::state::palette::InputContext::ProviderForm);
         state.provider_form.model_picker.open = true;
         state.provider_form.model_picker.loaded = true;
-        state.provider_form.model_picker.models = (0..1000)
-            .map(|i| format!("vendor/model-{i:04}"))
-            .collect();
+        state.provider_form.model_picker.models =
+            (0..1000).map(|i| format!("vendor/model-{i:04}")).collect();
         state.provider_form.toggle_model("vendor/model-0500");
         state.provider_form.model_picker.cursor = 500;
         state

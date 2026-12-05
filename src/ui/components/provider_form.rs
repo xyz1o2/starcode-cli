@@ -165,8 +165,8 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
 
         if index == 4 {
             let count = state.provider_form.selected_models().len();
-            let summary = i18n::t1("provider.models.summary")
-                .replace("{count}", &count.to_string());
+            let summary =
+                i18n::t1("provider.models.summary").replace("{count}", &count.to_string());
             f.render_widget(
                 Paragraph::new(summary)
                     .block(input_block)
