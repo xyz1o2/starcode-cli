@@ -26,9 +26,5 @@ logs/
 *.snap
 tests/*.snap
 # 本次 UI 渲染基线需要随测试代码版本化。
-!tests/snapshots/ui/edit_diff_file_location.snap
-!tests/snapshots/ui/agent_task_task_first_header.snap
-!tests/snapshots/ui/provider_model_picker_small.snap
-!tests/snapshots/ui/provider_model_picker_thousand.snap
 skills-lock.json
 .claude/
