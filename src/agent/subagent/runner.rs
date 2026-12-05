@@ -64,7 +64,7 @@ fn install_parent_context(agent: &mut crate::agent::StarAgent, request: &SubAgen
 const DEFAULT_SUBAGENT_MAX_ROUNDS: u32 = 50;
 const DEFAULT_EXPLORER_MAX_ROUNDS: u32 = 12;
 
-fn default_max_rounds(kind: &crate::core::agents::SubagentType) -> u32 {
+pub(crate) fn default_max_rounds(kind: &crate::core::agents::SubagentType) -> u32 {
     if *kind == crate::core::agents::SubagentType::Explorer {
         DEFAULT_EXPLORER_MAX_ROUNDS
     } else {
@@ -2397,28 +2397,25 @@ mod tests {
         );
     }
 
-    /// 子代理的轮次上限兜底：没显式给 max_rounds 时回落到 50。
-    ///
-    /// 不兜底的话子代理继承主会话的 `max_session_turns`（默认 200），
-    /// 一个空转的 Explore 能烧几十万 token（本次事故：子代理跑到 turn 54+，
-    /// token 烧到 84k+ 还没停）。
+    /// 同步与后台子代理共用按类型选择的有限轮数；显式预算仍由调用方覆盖。
     #[test]
-    fn subagent_turn_budget_falls_back_to_a_bounded_default() {
-        assert_eq!(DEFAULT_SUBAGENT_MAX_ROUNDS, 50);
+    fn subagent_turn_budget_is_bounded_and_explorer_is_tighter() {
+        use crate::core::agents::SubagentType;
 
-        // 显式指定的轮次优先于兜底值。
+        assert_eq!(DEFAULT_SUBAGENT_MAX_ROUNDS, 50);
+        assert_eq!(DEFAULT_EXPLORER_MAX_ROUNDS, 12);
+        assert_eq!(default_max_rounds(&SubagentType::GeneralPurpose), 50);
+        assert_eq!(default_max_rounds(&SubagentType::Explorer), 12);
+        assert_eq!(default_max_rounds(&SubagentType::Editor), 50);
+
+        // 显式指定的轮次仍优先于类型默认值。
         let explicit = SubAgentRequest::new("x").with_max_rounds(7);
         assert_eq!(explicit.max_rounds, Some(7));
-
-        // 没指定时由 runner 层兜底 —— 这里锁「兜底发生在 runner 层」
-        // （覆盖 spawn_background / run_foreground / skill fork 三条路径）。
-        let unspecified = SubAgentRequest::new("x");
-        assert_eq!(unspecified.max_rounds, None);
         assert_eq!(
-            unspecified
+            explicit
                 .max_rounds
-                .unwrap_or(DEFAULT_SUBAGENT_MAX_ROUNDS),
-            DEFAULT_SUBAGENT_MAX_ROUNDS
+                .unwrap_or_else(|| default_max_rounds(&SubagentType::Explorer)),
+            7
         );
     }
 }

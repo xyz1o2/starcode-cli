@@ -260,15 +260,20 @@ impl TodoWriteTool {
         self
     }
 
-    /// 按 session > team > workspace 的优先级选落盘文件（与旧 Todo 工具一致）
+    /// 按 team > session > workspace 的优先级选落盘文件。
+    ///
+    /// 构造期通常没有 session/team（注册处是 `TodoWriteTool::new(config)`），
+    /// 所以回落到进程级当前会话 id，保证与面板读的是同一个文件。
     fn task_file(&self) -> PathBuf {
-        if let Some(team) = &self.team_name {
-            TaskManager::task_file_for_team(self.config.working_dir(), team)
-        } else if let Some(session) = &self.session_id {
-            TaskManager::task_file_for_session(self.config.working_dir(), session)
-        } else {
-            TaskManager::task_file_for_workspace(self.config.working_dir())
-        }
+        let session = self
+            .session_id
+            .clone()
+            .or_else(TaskManager::current_session_id);
+        TaskManager::resolve_task_file(
+            self.config.working_dir(),
+            session.as_deref(),
+            self.team_name.as_deref(),
+        )
     }
 }
 

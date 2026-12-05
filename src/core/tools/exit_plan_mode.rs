@@ -292,7 +292,7 @@ async fn seed_tasks_from_plan(
 
     let outcome =
         tokio::task::spawn_blocking(move || -> Result<PlanSeedOutcome, std::io::Error> {
-            let tasks_path = TaskManager::task_file_for_workspace(&cwd);
+            let tasks_path = TaskManager::current_task_file(&cwd);
             let star_dir = tasks_path
                 .parent()
                 .map(|path| path.to_path_buf())

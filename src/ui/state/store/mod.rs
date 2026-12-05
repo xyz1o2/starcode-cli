@@ -1270,6 +1270,11 @@ impl ChatState {
     ///
     /// 1Hz 足够：清单变更是 TodoWrite 驱动的，收起计时本身也是秒级。
     pub fn tick_task_panel(&mut self) {
+        // 会话 id 是任务清单的隔离键：TodoWrite 在调用时才解析落盘路径，面板必须
+        // 看到同一个 id，否则会一个写 session 文件、另一个读 workspace 文件。
+        crate::core::tasks::manager::TaskManager::set_current_session_id(
+            self.active_session_id.as_deref(),
+        );
         // 先自愈：磁盘清单比内存新（TodoWrite 被打断、别的进程改了文件等没人
         // 通知面板的路径）就 reload，下面的显隐判定才基于最新数据。
         self.task_panel.reload_if_stale();

@@ -1,6 +1,6 @@
 use crate::agent::subagent::progress::{emit_to_ui, SubAgentProgressSink};
 use crate::agent::subagent::router::{route_agent_call, AgentRoute};
-use crate::agent::subagent::runner::AsyncSubagentRunner;
+use crate::agent::subagent::runner::{default_max_rounds, AsyncSubagentRunner};
 use crate::core::agents::{
     agent_type_label, AgentToolFullInput, SharedSubAgentRunner, SubAgentErrorKind, SubAgentRequest,
     SubagentType,
@@ -10,9 +10,6 @@ use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload, StreamingChunk};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
-
-/// 同步 Agent 未显式指定 max_rounds 时的默认轮次上限
-const DEFAULT_SYNC_MAX_ROUNDS: u32 = 50;
 
 fn deserialize_effort<'de, D>(
     deserializer: D,
@@ -165,7 +162,7 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "max_rounds": {
                     "type": "integer",
-                    "description": "Maximum conversation turns for this agent. Default: 50."
+                    "description": "Maximum conversation turns for this agent. Default: 12 for explorer; 50 for other types."
                 }
             },
             "required": ["description", "prompt"]
@@ -317,8 +314,10 @@ impl ToolInvocation for AgentToolInvocation {
                         })
                     };
 
-                    // max_rounds 现在真正生效：调用方给了就用，否则回落默认值
-                    let rounds = request.max_rounds.unwrap_or(DEFAULT_SYNC_MAX_ROUNDS);
+                    // 调用方给出的预算优先；未指定时同步/后台共用按类型默认值。
+                    let rounds = request
+                        .max_rounds
+                        .unwrap_or_else(|| default_max_rounds(&request.subagent_type));
                     let request = request
                         .with_max_rounds(rounds)
                         .with_identity(agent_id.clone());

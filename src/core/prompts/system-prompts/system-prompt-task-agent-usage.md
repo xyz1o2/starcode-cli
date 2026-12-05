@@ -7,6 +7,7 @@
 **Instruction**:
 - Give the agent a specific goal, relevant context, and the expected deliverable. State whether it may edit files; do not assume every agent is read-only.
 - Launch independent agents in parallel when useful; avoid delegating the same investigation twice.
+- While an Explore is actively investigating a scope, keep the main agent's work on distinct paths or a separate subproblem. If the result is needed before proceeding, wait for its handoff instead of repeating its search; any later cross-check should verify one specific claim, not redo the investigation.
 - Use the `Agent` tool when it is available; if it is not declared, discover it with `ToolSearch` (`select:Agent`).
 - An Explore agent runs in the background by default unless `background: false` is set; other types run in the foreground by default unless `background: true` is set.
 - A background launch returns an agent ID and output-file path, **not the result**. While it runs, continue independent work. Do not sleep, poll, or repeatedly read the output file to await completion.

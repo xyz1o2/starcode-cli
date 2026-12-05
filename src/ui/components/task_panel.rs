@@ -56,6 +56,9 @@ pub struct TaskPanel {
     /// `/goal progress` 落盘后由 1Hz tick 的 mtime 自愈刷新。
     pub active_goals: Vec<crate::core::goal_tracking::Goal>,
     pub last_goals_mtime: Option<std::time::SystemTime>,
+    /// 上次读写的清单文件。会话切换会换文件（`tasks_<session>.json`），
+    /// 只比 mtime 认不出这种切换，会把上一个会话的清单留在面板上。
+    pub last_loaded_path: Option<std::path::PathBuf>,
 }
 
 use std::path::PathBuf;
@@ -63,7 +66,7 @@ use std::path::PathBuf;
 impl TaskPanel {
     pub fn new() -> Self {
         let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let path = TaskManager::task_file_for_workspace(&workspace);
+        let path = TaskManager::current_task_file(&workspace);
 
         let mtime = std::fs::metadata(&path)
             .ok()
@@ -88,6 +91,7 @@ impl TaskPanel {
             last_loaded_mtime: mtime,
             active_goals,
             last_goals_mtime,
+            last_loaded_path: Some(path),
         }
     }
 
@@ -122,25 +126,31 @@ impl TaskPanel {
 
     fn save(&mut self) {
         let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let path = TaskManager::task_file_for_workspace(&workspace);
+        let path = TaskManager::current_task_file(&workspace);
         if self.task_manager.save_to_file(&path).is_ok() {
             // 自己写完要记下 mtime，否则下一帧的自愈检查会把刚写的文件
             // 当成"别人更新过"再无谓地 reload 一遍。
             self.last_loaded_mtime = std::fs::metadata(&path)
                 .ok()
                 .and_then(|m| m.modified().ok());
+            self.last_loaded_path = Some(path);
         }
     }
 
     pub fn reload(&mut self) {
         let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let path = TaskManager::task_file_for_workspace(&workspace);
-        if let Ok(manager) = TaskManager::load_from_file(&path) {
-            self.task_manager = manager;
-            self.last_loaded_mtime = std::fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok());
+        let path = TaskManager::current_task_file(&workspace);
+        let path_changed = self.last_loaded_path.as_deref() != Some(path.as_path());
+        match TaskManager::load_from_file(&path) {
+            Ok(manager) => self.task_manager = manager,
+            // 切到新会话时文件可能还不存在：必须清空，否则上一个会话的清单会留在面板上
+            Err(_) if path_changed => self.task_manager = TaskManager::new(),
+            Err(_) => {}
         }
+        self.last_loaded_mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        self.last_loaded_path = Some(path);
     }
 
     /// 渲染每帧调用：磁盘上的清单比内存里新就 reload。
@@ -155,9 +165,13 @@ impl TaskPanel {
         if self.editing_task_id.is_some() {
             return;
         }
-        let path = TaskManager::task_file_for_workspace(
+        let path = TaskManager::current_task_file(
             &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         );
+        if self.last_loaded_path.as_deref() != Some(path.as_path()) {
+            self.reload();
+            return;
+        }
         let Some(mtime) = std::fs::metadata(&path)
             .ok()
             .and_then(|m| m.modified().ok())
@@ -1268,6 +1282,7 @@ mod tests {
             last_loaded_mtime: None,
             active_goals: Vec::new(),
             last_goals_mtime: None,
+            last_loaded_path: None,
         }
     }
 

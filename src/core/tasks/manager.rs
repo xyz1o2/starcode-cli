@@ -67,6 +67,57 @@ impl TaskManager {
             .join(format!("tasks_team_{}.json", sanitized_team))
     }
 
+    /// 按 team > session > workspace 选任务清单落盘文件。
+    ///
+    /// 此前只有 `TodoWriteTool::task_file()` 各自实现这套优先级，而注册时从不传
+    /// session/team，于是同目录的两个实例都落到 `.star/tasks.json`：面板靠 1Hz
+    /// mtime 自愈会看到对方的清单，写盘又是整图覆盖（last-writer-wins）互相清空。
+    /// 所有读写方统一走这里，隔离键只有一个来源。
+    ///
+    /// `STARCODE_TASKS_SHARED=1` 保留旧的「项目共享看板」语义。
+    pub fn resolve_task_file(
+        workspace: &Path,
+        session_id: Option<&str>,
+        team_name: Option<&str>,
+    ) -> PathBuf {
+        if tasks_shared_via_env() {
+            return Self::task_file_for_workspace(workspace);
+        }
+        if let Some(team) = team_name.filter(|t| !t.trim().is_empty()) {
+            return Self::task_file_for_team(workspace, team);
+        }
+        if let Some(session) = session_id.filter(|s| !s.trim().is_empty()) {
+            return Self::task_file_for_session(workspace, session);
+        }
+        Self::task_file_for_workspace(workspace)
+    }
+
+    /// 进程级当前会话 id：UI 在会话切换/恢复时写入，工具在**调用时**读取。
+    ///
+    /// `ToolRegistry` 是长生命周期对象，会话会切换，所以不能像
+    /// `TodoWriteTool::with_session_id` 那样在构造期绑定。
+    pub fn set_current_session_id(session_id: Option<&str>) {
+        let mut guard = CURRENT_SESSION_ID
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    pub fn current_session_id() -> Option<String> {
+        CURRENT_SESSION_ID
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 当前会话的清单文件；没有会话 id 时回落到项目级 `.star/tasks.json`。
+    pub fn current_task_file(workspace: &Path) -> PathBuf {
+        Self::resolve_task_file(workspace, Self::current_session_id().as_deref(), None)
+    }
+
     pub fn archive_file_for_workspace(workspace: &Path) -> PathBuf {
         workspace.join(".star").join("tasks_archive.json")
     }
@@ -729,6 +780,17 @@ fn dedup_retain_existing(ids: &mut Vec<String>, existing: &HashSet<String>) {
 }
 
 /// 清理路径组件，移除危险字符
+static CURRENT_SESSION_ID: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+fn tasks_shared_via_env() -> bool {
+    std::env::var("STARCODE_TASKS_SHARED")
+        .map(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        })
+        .unwrap_or(false)
+}
+
 fn sanitize_path_component(input: &str) -> String {
     input
         .chars()

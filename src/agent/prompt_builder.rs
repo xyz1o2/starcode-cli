@@ -906,6 +906,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(prompt.contains("# Explore existing code"));
+        assert!(prompt.contains("## Scope discipline"));
         assert!(prompt.contains("very thorough"));
         assert!(prompt.contains("file_path:line_number"));
         assert!(prompt.contains("project instructions"));

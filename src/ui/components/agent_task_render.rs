@@ -406,7 +406,7 @@ fn render_done_line(
             } else {
                 crate::ui::utils::text::truncate_display(
                     &reason.split_whitespace().collect::<Vec<_>>().join(" "),
-                    width * 2,
+                    width.min(120),
                 )
             };
             let rows = wrap_task_spans(
@@ -576,130 +576,36 @@ pub(super) fn render_sub_entries_verbose(
     all_blocks
 }
 
-/// Transcript 模式下单个子条目的完整渲染
+/// Transcript 模式复用后台详情页的消息/工具渲染器，避免同一子条目因入口不同而变形。
 fn render_sub_entry_verbose(
     state: &ChatState,
     entry: &ChatEntry,
     area_width: u16,
 ) -> Vec<Line<'static>> {
-    use crate::types::ChatEntryType;
-
     if area_width == 0 {
         return Vec::new();
     }
-    let theme = state.theme_manager.current();
-    // 极窄终端优先保留正文，不让固定缩进耗尽可用列。
-    let indent = if area_width >= 8 { "    " } else { "" };
-    let wrap_raw = |content: &str, first_prefix: &str, style: Style| {
-        content
-            .replace('\t', "    ")
-            .split('\n')
-            .enumerate()
-            .flat_map(|(i, text)| {
-                wrap_verbose_line(
-                    Line::from(Span::styled(text.trim_end_matches('\r').to_string(), style)),
-                    if i == 0 { first_prefix } else { indent },
-                    area_width,
-                    theme.subtle_style(),
-                )
-            })
-            .collect::<Vec<_>>()
+
+    let blocks = if super::tool_render::is_tool_entry(entry) {
+        super::tool_render::render_tool_entry_blocks(
+            state,
+            entry,
+            usize::MAX,
+            area_width,
+            false,
+            false,
+            false,
+        )
+    } else {
+        super::message_render::render_non_tool_entry_blocks(
+            state,
+            entry,
+            usize::MAX,
+            area_width.saturating_sub(2) as usize,
+            true,
+        )
     };
-
-    match entry.entry_type {
-        ChatEntryType::ToolCall => {
-            let tool_name = entry
-                .tool_call
-                .as_ref()
-                .map(|tc| tc.function.name.as_str())
-                .unwrap_or("unknown");
-            let args = entry
-                .tool_call
-                .as_ref()
-                .map(|tc| tc.function.arguments.as_str())
-                .unwrap_or("{}");
-            let mut lines = wrap_verbose_line(
-                Line::from(Span::styled(
-                    tool_name.to_string(),
-                    Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
-                )),
-                if indent.is_empty() { "" } else { "  ● " },
-                area_width,
-                Style::default().fg(theme.info),
-            );
-            lines.extend(wrap_raw(args, indent, Style::default().fg(theme.inactive)));
-            lines
-        }
-        ChatEntryType::ToolResult => {
-            let success = entry
-                .tool_result
-                .as_ref()
-                .map(|tr| tr.success)
-                .unwrap_or(true);
-            let prefix = if indent.is_empty() { "" } else { "  ⎿ " };
-            let mut lines = wrap_raw(
-                &entry.content,
-                prefix,
-                Style::default().fg(theme.foreground),
-            );
-            if let Some(first) = lines.first_mut().and_then(|line| line.spans.first_mut()) {
-                first.style = first
-                    .style
-                    .fg(if success { theme.success } else { theme.error });
-            }
-            lines
-        }
-        ChatEntryType::Assistant => {
-            if entry.content.trim().is_empty() {
-                return Vec::new();
-            }
-            let prefix = if area_width >= 6 { "  " } else { "" };
-            let inner_width = usize::from(area_width).saturating_sub(prefix.len()).max(1);
-            let blocks = crate::utils::markdown_parser::parse_markdown_content(&entry.content);
-            crate::utils::markdown_parser::render_content_blocks(&blocks, Some(inner_width))
-                .into_iter()
-                .flat_map(|line| {
-                    wrap_verbose_line(
-                        line,
-                        prefix,
-                        area_width,
-                        Style::default().fg(theme.agent_blue),
-                    )
-                })
-                .collect()
-        }
-        _ if entry.content.is_empty() => Vec::new(),
-        _ => wrap_raw(
-            &entry.content,
-            indent,
-            Style::default().fg(theme.foreground),
-        ),
-    }
-}
-
-/// 折行后逐行补缩进；保留空行和 Markdown 样式，不重复扣除内容宽度。
-fn wrap_verbose_line(
-    line: Line<'static>,
-    prefix: &str,
-    area_width: u16,
-    prefix_style: Style,
-) -> Vec<Line<'static>> {
-    let prefix_width = crate::ui::utils::render::display_width(prefix);
-    let width = usize::from(area_width).saturating_sub(prefix_width).max(1);
-    let style = line.style;
-    let spans = line
-        .spans
-        .into_iter()
-        .map(|span| Span::styled(span.content, style.patch(span.style)))
-        .collect();
-    wrap_task_spans(spans, width as u16)
-        .into_iter()
-        .map(|line| {
-            let mut spans = vec![Span::styled(prefix.to_string(), prefix_style)];
-            spans.extend(line.spans);
-            Line::from(spans)
-        })
-        .collect()
+    blocks.into_iter().flatten().collect()
 }
 
 /// 格式化 token 数量
@@ -752,6 +658,28 @@ mod tests {
         let text = rendered_text(&render_agent_task_entry(&state, &entry, 80, 0));
         assert!(text.contains("12 tool uses"));
         assert!(text.contains("2.3k tokens"));
+    }
+
+    #[test]
+    fn failed_task_card_keeps_error_compact_but_transcript_preserves_details() {
+        let mut state = ChatState::test_fixture();
+        let reason = format!(
+            "Max turns reached: {} TAIL-SENTINEL",
+            "partial result ".repeat(40)
+        );
+        let mut entry = ChatEntry::agent_task("inspect", "Explore")
+            .with_agent_description("Locate input handlers");
+        entry.agent_is_resolved = Some(true);
+        entry.agent_status = Some(AgentTaskStatus::Failed);
+        entry.agent_is_error = Some(true);
+        entry.agent_last_tool_info = Some(reason.clone());
+
+        let compact = rendered_text(&render_agent_task_entry(&state, &entry, 80, 0));
+        assert!(!compact.contains("TAIL-SENTINEL"));
+
+        state.is_transcript_mode = true;
+        let transcript = rendered_text(&render_agent_task_entry(&state, &entry, 80, 0));
+        assert!(transcript.contains("TAIL-SENTINEL"));
     }
 
     #[test]

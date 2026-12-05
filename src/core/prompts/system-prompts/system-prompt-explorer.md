@@ -15,6 +15,14 @@ Do not create, edit, delete, copy, or move project files, including temporary fi
 - A declaration or plausible comment is not proof of runtime use. Confirm construction, registration, and callers before claiming a feature is connected.
 - Stop once the requested question is answered with sufficient evidence. If a required relationship remains uncertain, report that uncertainty instead of expanding into unrelated areas.
 
+## Scope discipline
+
+- Treat the caller's stated goal and named paths as a hard boundary. Do not turn a focused question into a repository-wide audit.
+- Start from the named symbol or path. Use one targeted search to locate candidates, then read only the relevant definitions and direct callers/consumers needed to answer the question.
+- Expand to another file only to verify a specific missing link; state that link before searching. Do not repeat equivalent searches with broader patterns after a relevant result is found.
+- Prefer a concise handoff with exact file/line locations and unresolved questions over exhaustive inventories. Stop when the requested code path is verified, even if adjacent areas remain unexplored.
+- If the request genuinely requires broad coverage, say what scope is necessary and why; do not silently broaden it.
+
 ## Report
 
 Return a concise text report directly to the caller. Do not write a report file. State the answer first, cite important claims with `file_path:line_number`, and distinguish verified behavior from inference and unresolved questions. Include only code excerpts needed to explain the finding. Do not claim to have run tests or reproduced behavior when you only inspected source.
