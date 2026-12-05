@@ -24,8 +24,13 @@ pub(crate) fn save_clipboard_image() -> Option<(String, u32, u32)> {
         }
     }
 
-    let mut clipboard = Clipboard::new().ok()?;
-    let image_data = clipboard.get_image().ok()?;
+    let mut clipboard = Clipboard::new()
+        .map_err(|error| log_clipboard_error("arboard initialization", &error.to_string()))
+        .ok()?;
+    let image_data = clipboard
+        .get_image()
+        .map_err(|error| log_clipboard_error("arboard image read", &error.to_string()))
+        .ok()?;
     let width = u32::try_from(image_data.width).ok()?;
     let height = u32::try_from(image_data.height).ok()?;
     let img = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
@@ -95,6 +100,47 @@ fn save_pasted_image_in(
     ))
 }
 
+/// 剪贴板错误只写文件日志，不把剪贴板正文打印到终端。
+fn log_clipboard_error(stage: &str, error: &str) {
+    crate::utils::logging::append_debug_log_line(&format!("[PASTE] {stage}: {error}"));
+}
+
+/// WSL 可以关闭 Windows PATH 注入；优先 PATH，缺失时使用系统安装路径。
+#[cfg(any(target_os = "linux", test))]
+fn resolve_wsl_powershell(
+    search_path: Option<&std::ffi::OsStr>,
+    system_path: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    search_path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("powershell.exe"))
+        .chain(std::iter::once(system_path.to_path_buf()))
+        .find(|path| path.is_file())
+}
+
+/// wslpath 遵循发行版的 automount 配置，不假定 Windows 总挂载在 /mnt/c。
+#[cfg(target_os = "linux")]
+fn wsl_powershell_path() -> Option<std::path::PathBuf> {
+    let system_path = std::process::Command::new("wslpath")
+        .args([
+            "-u",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|path| std::path::PathBuf::from(path.trim()))
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(
+                "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+            )
+        });
+    resolve_wsl_powershell(std::env::var_os("PATH").as_deref(), &system_path)
+}
+
 /// WSL 下通过 STA PowerShell 读取 Windows 图片，解码后保存到项目状态目录。
 ///
 /// 返回 None 表示 Windows 侧没有图片（或桥失败）——调用方回落 arboard。
@@ -103,12 +149,18 @@ fn save_pasted_image_in(
 fn save_clipboard_image_wsl() -> Option<(String, u32, u32)> {
     use std::process::Command;
 
-    let win_temp = Command::new("powershell.exe")
+    let powershell = wsl_powershell_path().or_else(|| {
+        log_clipboard_error("WSL bridge", "Windows PowerShell executable not found");
+        None
+    })?;
+    let win_temp = Command::new(powershell)
         .args([
             "-NoProfile",
+            "-NonInteractive",
             "-STA",
             "-Command",
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+            "$ErrorActionPreference = 'Stop'; \
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              Add-Type -AssemblyName System.Windows.Forms; \
              $img = [System.Windows.Forms.Clipboard]::GetImage(); \
              if ($img) { \
@@ -118,16 +170,34 @@ fn save_clipboard_image_wsl() -> Option<(String, u32, u32)> {
              }",
         ])
         .output()
+        .map_err(|error| log_clipboard_error("WSL bridge launch", &error.to_string()))
         .ok()?;
     if !win_temp.status.success() {
+        log_clipboard_error(
+            "WSL bridge",
+            &format!("PowerShell exited with {}", win_temp.status),
+        );
         return None;
     }
     let stdout = String::from_utf8_lossy(&win_temp.stdout);
-    let path = windows_clipboard_path(stdout.trim())?;
+    if stdout.trim().is_empty() {
+        log_clipboard_error("WSL bridge", "Windows clipboard has no image");
+        return None;
+    }
+    let path = windows_clipboard_path(stdout.trim()).or_else(|| {
+        log_clipboard_error("WSL bridge", "Invalid clipboard image path");
+        None
+    })?;
     let decoded = image::open(&path);
     // 只清理本次桥创建的唯一临时文件。
     let _ = fs::remove_file(&path);
-    save_pasted_image(decoded.ok()?)
+    let image = decoded
+        .map_err(|error| log_clipboard_error("WSL image decode", &error.to_string()))
+        .ok()?;
+    save_pasted_image(image).or_else(|| {
+        log_clipboard_error("WSL image save", "Image encoding or storage failed");
+        None
+    })
 }
 
 /// Windows 临时路径按实际盘符映射到 WSL 挂载点。
@@ -393,6 +463,42 @@ mod tests {
         let decoded = image::open(first).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (width, height));
         assert!(fs::metadata(second).unwrap().len() <= IMAGE_MAX_SIZE_BYTES);
+    }
+
+    #[test]
+    fn wsl_powershell_falls_back_when_windows_path_is_not_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let linux_bin = dir.path().join("bin");
+        fs::create_dir(&linux_bin).unwrap();
+        let system_path = dir.path().join("powershell.exe");
+        fs::write(&system_path, b"").unwrap();
+        let search_path = std::env::join_paths([&linux_bin]).unwrap();
+
+        assert_eq!(
+            resolve_wsl_powershell(Some(&search_path), &system_path),
+            Some(system_path.clone())
+        );
+        assert_eq!(
+            resolve_wsl_powershell(None, &system_path),
+            Some(system_path)
+        );
+    }
+
+    #[test]
+    fn wsl_powershell_prefers_path_and_handles_missing_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let preferred = bin.join("powershell.exe");
+        fs::write(&preferred, b"").unwrap();
+        let system_path = dir.path().join("missing.exe");
+        let search_path = std::env::join_paths([&bin]).unwrap();
+
+        assert_eq!(
+            resolve_wsl_powershell(Some(&search_path), &system_path),
+            Some(preferred)
+        );
+        assert_eq!(resolve_wsl_powershell(None, &system_path), None);
     }
 
     #[test]

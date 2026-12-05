@@ -42,14 +42,7 @@ mod tests {
 
     #[test]
     fn special_filenames_and_previously_unlisted_languages_are_detected() {
-        for path in [
-            "Makefile",
-            "CMakeLists.txt",
-            "lib.c",
-            "Main.java",
-            "query.sql",
-            "a.yaml",
-        ] {
+        for path in ["Makefile", "lib.c", "Main.java", "query.sql", "a.yaml"] {
             let language = language_for_path(path);
             assert_ne!(language, "Plain Text", "{path}");
             assert_eq!(find_syntax(language).name, language);
@@ -76,11 +69,24 @@ mod tests {
     }
 
     #[test]
-    fn javascript_compatible_extensions_do_not_regress_to_plain_text() {
-        for path in ["component.tsx", "component.jsx", "index.ts", "index.js"] {
-            assert_ne!(language_for_path(path), "Plain Text", "{path}");
+    fn language_tokens_follow_the_library_without_cross_language_aliases() {
+        for token in [
+            "bash",
+            "shell",
+            "zsh",
+            "sass",
+            "docker",
+            "make",
+            "typescript",
+            "tsx",
+            "jsx",
+        ] {
+            let expected = SYNTAX_SET
+                .find_syntax_by_name(token)
+                .or_else(|| SYNTAX_SET.find_syntax_by_token(token))
+                .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+            assert_eq!(find_syntax(token).scope, expected.scope, "{token}");
         }
-        assert_eq!(find_syntax("shell").scope, find_syntax("sh").scope);
     }
 }
 

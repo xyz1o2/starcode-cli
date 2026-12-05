@@ -2,31 +2,9 @@ use crate::ui::state::ChatState;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-/// 滚轮滚动：单次一格走 1 行，连续快速滚动逐步加速。
-///
-/// 单次点击一格只滚 1 行，眼睛跟得住；但 150ms 内同向连续滚时，每格在
-/// 上一格基础上 +1 行（上限 6），于是长文档翻页不至于要滚几十下。
-/// 方向反转或间隔过久都重置为 1 行。Ctrl 保留 3 倍加速档。
+/// 普通滚轮事件固定移动一行，不随输入频率自动加速；Ctrl 显式切换为三行。
 fn wheel_scroll(state: &mut ChatState, direction: i32, turbo: bool) {
-    let now = std::time::Instant::now();
-    let gap_ms = state
-        .last_scroll_time
-        .map(|t| now.duration_since(t).as_millis())
-        .unwrap_or(u128::MAX);
-
-    // 同向、且两次滚轮间隔不超过 150ms → 视为一次连续滚动，逐级加速。
-    // 150ms 是常见的鼠标"连滚"节奏阈值：手拨轮盘一格接一格远小于它，
-    // 停下来重新拨则明显大于它，正好区分用户意图。
-    let continuous = gap_ms <= 150 && state.wheel_speed.signum() == direction as f64;
-    let speed = if continuous {
-        (state.wheel_speed.abs() + 1.0).min(6.0)
-    } else {
-        1.0
-    };
-    state.wheel_speed = speed.copysign(direction as f64);
-    state.last_scroll_time = Some(now);
-
-    let lines = speed as i32 * if turbo { 3 } else { 1 };
+    let lines = if turbo { 3 } else { 1 };
     scroll_chat_by_lines(state, lines * direction);
 }
 
@@ -363,7 +341,7 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
                     return;
                 }
             }
-            // 亚行累加：两格走一行，比逐格跳一行更跟眼（Ctrl 仍是加速档）。
+            // 普通滚轮固定一行，避免快速输入时事件被合并为大跨步。
             let turbo = m
                 .modifiers
                 .contains(crossterm::event::KeyModifiers::CONTROL);
@@ -385,7 +363,7 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
                     return;
                 }
             }
-            // 亚行累加：两格走一行，比逐格跳一行更跟眼（Ctrl 仍是加速档）。
+            // 普通滚轮固定一行，避免快速输入时事件被合并为大跨步。
             let turbo = m
                 .modifiers
                 .contains(crossterm::event::KeyModifiers::CONTROL);
