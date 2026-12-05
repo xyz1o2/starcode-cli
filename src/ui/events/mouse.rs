@@ -2,6 +2,34 @@ use crate::ui::state::ChatState;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
+/// 滚轮滚动：单次一格走 1 行，连续快速滚动逐步加速。
+///
+/// 单次点击一格只滚 1 行，眼睛跟得住；但 150ms 内同向连续滚时，每格在
+/// 上一格基础上 +1 行（上限 6），于是长文档翻页不至于要滚几十下。
+/// 方向反转或间隔过久都重置为 1 行。Ctrl 保留 3 倍加速档。
+fn wheel_scroll(state: &mut ChatState, direction: i32, turbo: bool) {
+    let now = std::time::Instant::now();
+    let gap_ms = state
+        .last_scroll_time
+        .map(|t| now.duration_since(t).as_millis())
+        .unwrap_or(u128::MAX);
+
+    // 同向、且两次滚轮间隔不超过 150ms → 视为一次连续滚动，逐级加速。
+    // 150ms 是常见的鼠标"连滚"节奏阈值：手拨轮盘一格接一格远小于它，
+    // 停下来重新拨则明显大于它，正好区分用户意图。
+    let continuous = gap_ms <= 150 && state.wheel_speed.signum() == direction as f64;
+    let speed = if continuous {
+        (state.wheel_speed.abs() + 1.0).min(6.0)
+    } else {
+        1.0
+    };
+    state.wheel_speed = speed.copysign(direction as f64);
+    state.last_scroll_time = Some(now);
+
+    let lines = speed as i32 * if turbo { 3 } else { 1 };
+    scroll_chat_by_lines(state, lines * direction);
+}
+
 pub fn scroll_chat_by_lines(state: &mut ChatState, delta_lines: i32) {
     crate::ui::state::scroll_chat(state, delta_lines);
 }
@@ -335,17 +363,11 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
                     return;
                 }
             }
-            // Scroll up by 3 lines (standard mouse wheel increment)
-            let speed_multiplier = if m
+            // 亚行累加：两格走一行，比逐格跳一行更跟眼（Ctrl 仍是加速档）。
+            let turbo = m
                 .modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL)
-            {
-                5 // Turbo mode with Ctrl
-            } else {
-                1
-            };
-
-            scroll_chat_by_lines(state, -3 * speed_multiplier);
+                .contains(crossterm::event::KeyModifiers::CONTROL);
+            wheel_scroll(state, -1, turbo);
         }
         MouseEventKind::ScrollDown => {
             if let Some(area) = palette_area_at(state, m.column, m.row) {
@@ -363,17 +385,11 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
                     return;
                 }
             }
-            // Scroll down by 3 lines (standard mouse wheel increment)
-            let speed_multiplier = if m
+            // 亚行累加：两格走一行，比逐格跳一行更跟眼（Ctrl 仍是加速档）。
+            let turbo = m
                 .modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL)
-            {
-                5 // Turbo mode with Ctrl
-            } else {
-                1
-            };
-
-            scroll_chat_by_lines(state, 3 * speed_multiplier);
+                .contains(crossterm::event::KeyModifiers::CONTROL);
+            wheel_scroll(state, 1, turbo);
         }
         MouseEventKind::Down(MouseButton::Left) => {
             // Shift+Click bypasses TUI mouse capture to allow native terminal text selection
@@ -517,6 +533,86 @@ mod tests {
             row,
             modifiers: crossterm::event::KeyModifiers::empty(),
         }
+    }
+
+    /// 滚动测试用的状态：100 行内容、5 行视口，初始滚到第 50 行。
+    fn scrollable_state() -> ChatState {
+        let mut state = ChatState::test_fixture();
+        state.total_rendered_lines = 100;
+        state.last_chat_height = 5;
+        state.scroll = 50;
+        state.wheel_speed = 1.0;
+        state.last_scroll_time = None;
+        state
+    }
+
+    /// 模拟"紧接着上一格"的连续滚轮：把时间锚到当下，避开测试执行快慢。
+    fn continuous_tick(state: &mut ChatState, kind: MouseEventKind) {
+        state.last_scroll_time = Some(std::time::Instant::now());
+        handle_mouse_event(state, mouse_event(kind, 5, 5));
+    }
+
+    #[test]
+    fn single_wheel_tick_scrolls_one_line() {
+        let mut state = scrollable_state();
+
+        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
+        assert_eq!(state.scroll, 51, "孤立一格只滚 1 行，眼睛跟得住");
+        assert_eq!(state.wheel_speed, 1.0);
+    }
+
+    #[test]
+    fn continuous_wheel_ticks_accelerate() {
+        let mut state = scrollable_state();
+
+        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
+        assert_eq!(state.scroll, 51, "第 1 格滚 1 行");
+
+        continuous_tick(&mut state, MouseEventKind::ScrollDown);
+        assert_eq!(state.scroll, 53, "第 2 格滚 2 行");
+
+        continuous_tick(&mut state, MouseEventKind::ScrollDown);
+        assert_eq!(state.scroll, 56, "第 3 格滚 3 行");
+    }
+
+    #[test]
+    fn ctrl_wheel_is_a_turbo_step() {
+        let mut state = scrollable_state();
+        let event = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: crossterm::event::KeyModifiers::CONTROL,
+        };
+
+        handle_mouse_event(&mut state, event);
+        assert_eq!(state.scroll, 53, "Ctrl 一格直接滚 3 行");
+    }
+
+    #[test]
+    fn reversing_direction_resets_speed() {
+        let mut state = scrollable_state();
+
+        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
+        assert_eq!(state.scroll, 51);
+        assert_eq!(state.wheel_speed, 1.0);
+
+        continuous_tick(&mut state, MouseEventKind::ScrollUp);
+        assert_eq!(state.scroll, 50, "反向重置为 1 行，不继承下行速度");
+        assert_eq!(state.wheel_speed, -1.0);
+    }
+
+    #[test]
+    fn idle_gap_resets_speed() {
+        let mut state = scrollable_state();
+        state.wheel_speed = 5.0;
+        state.last_scroll_time = Some(
+            std::time::Instant::now() - std::time::Duration::from_millis(200),
+        );
+
+        handle_mouse_event(&mut state, mouse_event(MouseEventKind::ScrollDown, 5, 5));
+        assert_eq!(state.scroll, 51, "隔了 200ms 再滚，回到 1 行");
+        assert_eq!(state.wheel_speed, 1.0);
     }
 
     fn background_task(id: &str) -> crate::ui::state::AgentTaskInfo {

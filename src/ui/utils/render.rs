@@ -1089,18 +1089,7 @@ fn diff_header_path(path: &str) -> &str {
 }
 
 fn diff_language(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("") {
-        "rs" => "rust",
-        "ts" | "tsx" | "js" | "jsx" => "javascript",
-        "py" => "python",
-        "go" => "go",
-        "html" => "html",
-        "css" => "css",
-        "json" => "json",
-        "md" => "markdown",
-        "toml" => "toml",
-        _ => "text",
-    }
+    crate::utils::syntax_highlight::language_for_path(path)
 }
 
 pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'static>> {
@@ -1923,6 +1912,40 @@ mod tests {
             (stats.additions, stats.deletions, stats.files_changed),
             (1, 1, 1)
         );
+    }
+
+    /// 真实 diff 渲染复用统一语法库，并为任意文本保留正文及增删背景。
+    #[test]
+    fn diff_block_uses_shared_syntax_for_code_and_plain_text() {
+        for (path, content) in [
+            ("lib.c", "int answer = 42;"),
+            ("query.sql", "SELECT value FROM records;"),
+            ("Makefile", "all: target"),
+            ("notes.unknown_ext", "中文 arbitrary text"),
+        ] {
+            let language = crate::utils::syntax_highlight::language_for_path(path);
+            assert_eq!(diff_language(path), language);
+            let diff = format!("--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+{content}\n");
+            let lines = build_diff_block(&diff, 100);
+            let added = lines
+                .iter()
+                .find(|line| line.to_string().contains(content))
+                .unwrap();
+            let mut expected: Vec<Span<'static>> = vec![];
+            for span in crate::utils::syntax_highlight::highlight_line(content, language).spans {
+                let style = span.style.bg(Color::Indexed(22));
+                if let Some(last) = expected.last_mut().filter(|last| last.style == style) {
+                    last.content = format!("{}{}", last.content, span.content).into();
+                } else {
+                    expected.push(Span::styled(span.content, style));
+                }
+            }
+            assert_eq!(
+                &added.spans[3..3 + expected.len()],
+                expected.as_slice(),
+                "{path}"
+            );
+        }
     }
 
     #[test]

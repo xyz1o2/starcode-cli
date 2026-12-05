@@ -479,6 +479,12 @@ pub struct ChatState {
     pub scroll_velocity: f64,
     /// Last scroll input time for momentum decay
     pub last_scroll_time: Option<Instant>,
+    /// 连续滚轮的当前速度（行/格），带符号：正=向下，负=向上。
+    ///
+    /// 孤立的一格只走 1 行；150ms 内同向连续滚动逐格加速（上限 6 行），
+    /// 避免单次点击跳行刺眼、同时让连续翻页不至于太慢。方向反转或间隔
+    /// 过久都重置为 1 行。
+    pub wheel_speed: f64,
     // ============ Tool Progress ============
     /// Currently executing tool name for spinner display
     pub current_tool_name: Option<String>,
@@ -1088,6 +1094,7 @@ impl ChatState {
             animation_tick: 0,
             scroll_velocity: 0.0,
             last_scroll_time: None,
+            wheel_speed: 1.0,
             current_tool_name: None,
             active_session_id: None,
             pending_session_restore: None,
