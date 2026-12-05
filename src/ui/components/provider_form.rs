@@ -28,13 +28,14 @@
 mod model_picker;
 
 use crate::core::i18n;
+use crate::ui::components::common::modal_shell::{modal_shell, ModalSpec};
 use crate::ui::state::palette::PROVIDER_FORM_FIELDS;
 use crate::ui::state::ChatState;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Paragraph},
     Frame,
 };
 
@@ -53,37 +54,32 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
     }
 
     if state.provider_form.model_picker.open {
-        let picker_area = if area.width < 80 || area.height < 28 {
-            area
-        } else {
-            centered_rect(90, 90, area)
-        };
-        model_picker::render(f, picker_area, state);
+        model_picker::render(f, area, state);
         return;
     }
 
-    // 表单至少需要 28 行；小终端使用可用高度，避免百分比布局挤掉底部按钮。
-    let area = if area.height < 45 {
-        area
+    let theme = state.theme_manager.current();
+    let error_height = u16::from(state.provider_form.error.is_some());
+    // 按内容高度居中，和模型页共用固定宽度与圆角外框，不随终端拉成整屏表单。
+    let height = if area.height.saturating_sub(2) < 28 + error_height {
+        14 + error_height
     } else {
-        centered_rect(80, 85, area)
+        28 + error_height
     };
-
-    let title = if state.provider_form.editing_id.is_some() {
-        " Edit Provider "
-    } else {
-        " Add New Provider "
-    };
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan));
-
-    f.render_widget(Clear, area);
-    f.render_widget(block.clone(), area);
-
-    let inner = block.inner(area);
+    let inner = modal_shell(
+        f,
+        area,
+        &ModalSpec {
+            title: if state.provider_form.editing_id.is_some() {
+                "Edit Provider".into()
+            } else {
+                "Add New Provider".into()
+            },
+            accent: theme.primary,
+            size: Some((76, height)),
+            ..ModalSpec::default()
+        },
+    );
 
     // 小终端改用无框单行控件，保留模型入口与保存按钮，不让五个字段挤掉页脚。
     let compact = inner.height < 26;
@@ -134,15 +130,19 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
         let mut label_line = vec![Span::styled(
             if is_active { "▸ " } else { "  " },
             Style::default().fg(if is_active {
-                Color::Cyan
+                theme.primary
             } else {
-                Color::DarkGray
+                theme.subtle
             }),
         )];
         label_line.push(Span::styled(
             *label,
             Style::default()
-                .fg(if is_active { Color::White } else { Color::Gray })
+                .fg(if is_active {
+                    theme.foreground
+                } else {
+                    theme.foreground
+                })
                 .add_modifier(if is_active {
                     Modifier::BOLD
                 } else {
@@ -158,9 +158,9 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
             .borders(borders)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(if is_active {
-                Color::Cyan
+                theme.primary
             } else {
-                Color::DarkGray
+                theme.subtle
             }));
 
         if index == 4 {
@@ -170,7 +170,11 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
             f.render_widget(
                 Paragraph::new(summary)
                     .block(input_block)
-                    .style(Style::default().fg(if is_active { Color::White } else { Color::Gray })),
+                    .style(Style::default().fg(if is_active {
+                        theme.foreground
+                    } else {
+                        theme.foreground
+                    })),
                 input_area,
             );
         } else if *is_text {
@@ -188,9 +192,9 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
                     Paragraph::new(if is_placeholder { hint } else { value })
                         .block(input_block)
                         .style(Style::default().fg(if is_placeholder {
-                            Color::DarkGray
+                            theme.subtle
                         } else {
-                            Color::Gray
+                            theme.foreground
                         })),
                     input_area,
                 );
@@ -201,23 +205,23 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
                 Span::styled(
                     "◀ ",
                     Style::default().fg(if is_active {
-                        Color::Cyan
+                        theme.primary
                     } else {
-                        Color::DarkGray
+                        theme.subtle
                     }),
                 ),
                 Span::styled(
                     value,
                     Style::default()
-                        .fg(Color::White)
+                        .fg(theme.foreground)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     " ▶",
                     Style::default().fg(if is_active {
-                        Color::Cyan
+                        theme.primary
                     } else {
-                        Color::DarkGray
+                        theme.subtle
                     }),
                 ),
             ]);
@@ -251,9 +255,9 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
             .borders(borders)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(if selected {
-                Color::Cyan
+                theme.primary
             } else {
-                Color::DarkGray
+                theme.subtle
             }));
         f.render_widget(
             Paragraph::new(*label)
@@ -261,7 +265,11 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
                 .alignment(Alignment::Center)
                 .style(
                     Style::default()
-                        .fg(if selected { Color::White } else { Color::Gray })
+                        .fg(if selected {
+                            theme.foreground
+                        } else {
+                            theme.foreground
+                        })
                         .add_modifier(if selected {
                             Modifier::BOLD
                         } else {
@@ -303,11 +311,11 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
     };
     let mut hint_spans = Vec::new();
     for (key_part, label_part) in hint_parts {
+        hint_spans.push(Span::styled(*key_part, theme.subtle_style()));
         hint_spans.push(Span::styled(
-            *key_part,
-            crate::ui::themes::theme::muted_style(),
+            *label_part,
+            Style::default().fg(theme.foreground),
         ));
-        hint_spans.push(Span::styled(*label_part, Style::default().fg(Color::Gray)));
     }
     if state.provider_form.on_actions || state.provider_form.active_field != 4 {
         f.render_widget(
@@ -320,31 +328,11 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
         f.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 error,
-                Style::default().fg(Color::Red),
+                Style::default().fg(theme.error),
             )])),
             chunks[footer_index + 2],
         );
     }
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
 }
 
 #[cfg(test)]

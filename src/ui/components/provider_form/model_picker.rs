@@ -2,32 +2,55 @@
 ///
 /// 不在绘制中发网络请求或更改选择；只记录列表高度，供翻页键使用。
 use crate::core::i18n;
+use crate::ui::components::common::modal_shell::{modal_shell, ModalSpec};
 use crate::ui::state::ChatState;
 use crate::ui::utils::render::truncate_to_display_width;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarState, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarState, Wrap},
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn render(f: &mut Frame, area: Rect, state: &mut ChatState) {
     let theme = state.theme_manager.current();
-    let block = Block::default()
-        .title(i18n::t1("provider.models.title"))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.primary));
-    let inner = block.inner(area);
-    f.render_widget(Clear, area);
-    f.render_widget(block, area);
+    // 与 Provider 表单共用宽度和外框；最多展示十行，模型多时翻页而非撑大窗口。
+    // 高度按未过滤列表计算，输入搜索时窗口不会反复缩放、跳位。
+    let footer_height = if area.width.min(78) < 74 { 4 } else { 2 };
+    let rows = state.provider_form.model_picker.models.len().clamp(1, 10) as u16;
+    let inner = modal_shell(
+        f,
+        area,
+        &ModalSpec {
+            title: i18n::t1("provider.models.title").trim().to_string(),
+            accent: theme.primary,
+            size: Some((76, rows + 9 + footer_height)),
+            ..ModalSpec::default()
+        },
+    );
+    if inner.is_empty() {
+        state.provider_form.model_picker.page_size = 1;
+        state.provider_form.model_picker.list_area = None;
+        return;
+    }
+    let compact = inner.height < rows.min(4) + 7 + footer_height;
     let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(3),
-        Constraint::Length(1),
+        Constraint::Length(u16::from(inner.height >= 4)),
+        Constraint::Length(if compact {
+            u16::from(inner.height >= 3)
+        } else {
+            3
+        }),
+        Constraint::Length(u16::from(!compact)),
         Constraint::Min(1),
-        Constraint::Length(2),
-        Constraint::Length(if inner.width < 70 { 4 } else { 2 }),
+        Constraint::Length(if compact {
+            u16::from(inner.height >= 8)
+        } else {
+            2
+        }),
+        Constraint::Length(if inner.height >= 8 { footer_height } else { 0 }),
     ])
     .split(inner);
     let selected = state.provider_form.selected_models();
@@ -60,21 +83,26 @@ pub(super) fn render(f: &mut Frame, area: Rect, state: &mut ChatState) {
         picker.query.clone()
     };
     // 搜索字符串保留尾部，输入很长时仍能看到刚输入的字符。
-    let width = chunks[1].width.saturating_sub(2) as usize;
+    let search_prefix = format!("{}: ", i18n::t1("provider.models.search").trim());
+    let width =
+        (chunks[1].width as usize).saturating_sub(if compact { search_prefix.width() } else { 2 });
     let reversed: String = query.chars().rev().collect();
     let visible_query: String = truncate_to_display_width(&reversed, width)
         .chars()
         .rev()
         .collect();
-    f.render_widget(
+    let search = if compact {
+        Paragraph::new(format!("{search_prefix}{visible_query}"))
+    } else {
         Paragraph::new(visible_query).block(
             Block::default()
                 .title(i18n::t1("provider.models.search"))
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme.primary)),
-        ),
-        chunks[1],
-    );
+        )
+    };
+    f.render_widget(search, chunks[1]);
     let status = if picker.pending.is_some() {
         i18n::t1("provider.models.loading")
     } else if let Some(error) = &picker.error {
@@ -188,6 +216,30 @@ mod tests {
         assert_render!("provider_model_picker_small", 48, 18, |f| {
             render(f, f.area(), &mut state);
         });
+    }
+
+    #[test]
+    fn provider_model_picker_caps_size_and_keeps_search_geometry_stable() {
+        let mut state = fixture();
+        for (width, height) in [(160, 50), (240, 80)] {
+            capture(width, height, |f| {
+                super::super::render_provider_form(f, f.area(), &mut state);
+            });
+            let list = state.provider_form.model_picker.list_area.unwrap();
+            assert_eq!((list.width, list.height), (74, 10));
+            assert_eq!(state.provider_form.model_picker.page_size, 10);
+            assert!(list.x > 1 && list.y > 1);
+
+            state.provider_form.model_picker.query = "050".into();
+            capture(width, height, |f| render(f, f.area(), &mut state));
+            assert_eq!(state.provider_form.model_picker.list_area, Some(list));
+            state.provider_form.model_picker.query.clear();
+        }
+
+        state.provider_form.model_picker.models.truncate(3);
+        state.provider_form.model_picker.cursor = 0;
+        capture(160, 50, |f| render(f, f.area(), &mut state));
+        assert_eq!(state.provider_form.model_picker.page_size, 3);
     }
 
     #[test]
