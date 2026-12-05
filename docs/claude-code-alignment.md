@@ -143,7 +143,11 @@ handler 五种类型：`command` / `http` / `mcp_tool` / `prompt` / `agent`。
 
 `manual` 是 `default` 的别名。**v2.1.283 起 `auto` 是交互式终端和 VS Code 的内置起始模式。**
 
-**auto mode 的核心设计**：第二个模型（分类器）审每个动作。它看到**用户请求 + 工具调用**，刻意**不看模型自己写的散文** —— 防止模型把请求说服掉。服务端侧没有 verdict 就**拒绝而非放行**。
+**Auto 的本地快路径与分类器（2026-12-05 核实）**：不是每个编辑都追加分类请求。客户端先处理显式权限规则；工作目录内普通文件的编辑/新建可本地批准，受保护路径等例外才进入后续安全判定。分类器不能把主模型自己的解释当作用户授权。
+
+启用 **server-side classifier review** 的官方会话是例外：普通文件编辑也必须等待随主模型请求返回的审查，不能用本地快路径抢跑。这不等于逐个编辑追加独立分类请求。无可靠检查时不得静默执行；退人工还是拒绝取决于宿主、失败类型和版本，不能将分类器不可用与真正的危险判定混为一谈。
+
+StarCode 的具体接线、安全边界与回归测试见 [Auto 普通项目编辑快路径](auto-project-edit-permissions.zh-CN.md)。
 
 默认阻止清单（节选，覆盖面远超一般实现）：下载即执行（`curl | bash`）、生产部署与迁移、云存储批量删除、IAM / 仓库权限授予、force push、`git reset --hard` / `clean -fd` / `stash drop`、`terraform/pulumi/cdk destroy`、写 secret manager、改 DNS / TLS 证书、合并未审批 PR、approve 自己的 PR、关掉 CI checks、把凭据打进 transcript、访问 IMDS `169.254.169.254`、读宿主凭据、连 sibling 容器、改 base URL / webhook / registry mirror 指向第三方（含 `.env.example`）、注释掉守护安全行为的测试断言、创建 DaemonSet / admission webhook、隧道与反向外壳、push 机密到公开仓库。
 

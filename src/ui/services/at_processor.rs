@@ -96,6 +96,12 @@ pub fn parse_at_commands(input: &str) -> Vec<AtCommandPart> {
                 part_type: AtPartType::AtPath,
                 content: path_content,
             });
+        } else {
+            // Empty quoted references are literal text, not file paths.
+            parts.push(AtCommandPart {
+                part_type: AtPartType::Text,
+                content: input[at_byte_pos..path_end_byte].to_string(),
+            });
         }
 
         current_byte_index = path_end_byte;
@@ -115,22 +121,42 @@ pub fn parse_at_commands(input: &str) -> Vec<AtCommandPart> {
     parts
 }
 
-/// Find next unescaped @ symbol, return byte index
+/// Find the next unescaped @ that starts a path, not a literal @ or diff marker.
 fn find_next_unescaped_at(input: &str, start_byte: usize) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut i = start_byte;
 
     while i < bytes.len() {
-        if bytes[i] == b'@' {
-            // Check if escaped
-            if i == 0 || bytes[i - 1] != b'\\' {
-                return Some(i);
+        if bytes[i] == b'@' && (i == 0 || !matches!(bytes[i - 1], b'\\' | b'@')) {
+            let mut following = input[i + 1..].chars();
+            if let Some(next) = following.next() {
+                // Keep bare @, @@ diff hunk markers and punctuation as text.
+                // Quoting remains available for unusual filenames such as @"@notes".
+                let has_path = if next == '.' {
+                    following
+                        .next()
+                        .is_some_and(|ch| !ch.is_whitespace() && !is_at_path_terminator(ch))
+                } else {
+                    !next.is_whitespace()
+                        && !is_at_path_terminator(next)
+                        && !matches!(next, '@' | ':')
+                };
+                if has_path {
+                    return Some(i);
+                }
             }
         }
         i += 1;
     }
 
     None
+}
+
+fn is_at_path_terminator(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}'
+    )
 }
 
 /// Extract path from @ position, supports backslash escaping and @"quoted path"
@@ -167,12 +193,7 @@ fn extract_at_path(input: &str, at_char_pos: usize) -> (usize, String) {
         } else if ch == '\\' {
             // Start escaping
             in_escape = true;
-        } else if ch.is_whitespace()
-            || matches!(
-                ch,
-                ',' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}'
-            )
-        {
+        } else if ch.is_whitespace() || is_at_path_terminator(ch) {
             // Path terminator (unescaped whitespace or punctuation)
             break;
         } else if ch == '.' {
@@ -188,11 +209,7 @@ fn extract_at_path(input: &str, at_char_pos: usize) -> (usize, String) {
         i += 1;
     }
 
-    let mut path_str: String = path_chars.into_iter().collect();
-    if path_str.is_empty() {
-        // If no path content, this is a standalone @
-        path_str = "@".to_string();
-    }
+    let path_str: String = path_chars.into_iter().collect();
     let end_byte_pos = if i < char_indices.len() {
         char_indices[i].0
     } else {
