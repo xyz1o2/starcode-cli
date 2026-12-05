@@ -293,8 +293,38 @@ mod tests {
     }
 
     #[test]
-    fn plain_char_is_not_a_global_binding() {        assert_eq!(
+    fn plain_char_is_not_a_global_binding() {
+        assert_eq!(
             binding_for(&key(KeyCode::Char('a'), KeyModifiers::NONE)),
+            None
+        );
+    }
+
+    #[test]
+    fn shift_enter_never_accepts_a_suggestion() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.show_command_hints = true;
+        state.command_hints = vec!["/help - Show help".into()];
+
+        // 浮层开着：普通 Enter 仍然采纳建议。
+        assert_eq!(
+            map_key(&state, &key(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiAction::AcceptSuggestion)
+        );
+        // Shift+Enter 留给输入框换行，不能被「采纳建议」吃掉 —— 否则想换行却发了消息。
+        assert_eq!(
+            map_key(&state, &key(KeyCode::Enter, KeyModifiers::SHIFT)),
+            None
+        );
+        // 没有浮层时两者都不属于浮层键。
+        state.show_command_hints = false;
+        state.command_hints.clear();
+        assert_eq!(
+            map_key(&state, &key(KeyCode::Enter, KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            map_key(&state, &key(KeyCode::Enter, KeyModifiers::SHIFT)),
             None
         );
     }

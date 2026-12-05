@@ -59,11 +59,18 @@ fn install_parent_context(agent: &mut crate::agent::StarAgent, request: &SubAgen
 
 /// 子代理未显式指定 max_rounds 时的默认轮次上限。
 ///
-/// 与 agent_tool.rs 的 `DEFAULT_SYNC_MAX_ROUNDS` 同值：那处只护同步路径，
-/// 这里是 runner 层的总收口（后台 / fork / skill / coordinator 全过这里）。
-/// 不设兜底的话子代理继承主会话的 max_session_turns（默认 200），空转的
-/// 子代理能把一个简单检索烧成几十万 token。
+/// Explore 的定向检索通常应在少量轮次内收敛；独立预算避免继承主会话的大
+/// 轮数后反复扩大搜索。其他子代理保留原有默认值。
 const DEFAULT_SUBAGENT_MAX_ROUNDS: u32 = 50;
+const DEFAULT_EXPLORER_MAX_ROUNDS: u32 = 12;
+
+fn default_max_rounds(kind: &crate::core::agents::SubagentType) -> u32 {
+    if *kind == crate::core::agents::SubagentType::Explorer {
+        DEFAULT_EXPLORER_MAX_ROUNDS
+    } else {
+        DEFAULT_SUBAGENT_MAX_ROUNDS
+    }
+}
 
 /// 深度到达此值即拒绝创建；lead 为 0，允许的子代理深度为 1、2。
 /// runner 和构造器共用边界，让超限在派生前返回明确的递归错误。
@@ -544,12 +551,11 @@ impl StarAgentRunner {
         sub_config.recursion_depth = child_depth;
         sub_config.subagent_type = Some(request.subagent_type.clone());
         //
-        // 轮次上限兜底：调用方（AgentTool 的 max_rounds 参数）给了就用，没给
-        // 回落 50 —— 不兜底的话子代理继承主会话的 max_session_turns（默认
-        // 200），一个空转的 Explore 能烧几十万 token（本次事故：子代理跑到
-        // turn 54+）。同步路径在 agent_tool.rs 有同样的回落，这里收口在
-        // runner 层，spawn_background / run_foreground / skill fork 全覆盖。
-        let rounds = request.max_rounds.unwrap_or(DEFAULT_SUBAGENT_MAX_ROUNDS);
+        // 轮次上限兜底：调用方给出的预算优先；否则按类型限制，Explore
+        // 用更小的默认预算，避免只读搜索持续扩张。此处覆盖所有 runner 路径。
+        let rounds = request
+            .max_rounds
+            .unwrap_or_else(|| default_max_rounds(&request.subagent_type));
         sub_config.set_max_session_turns(rounds as i32);
         //
         // Explorer 只暴露专用检索工具；Bash 缺少参数级只读隔离，不能提供。

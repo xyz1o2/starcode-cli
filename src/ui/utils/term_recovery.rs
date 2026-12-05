@@ -77,7 +77,10 @@ pub fn push_keyboard_enhancement() {
 /// 无条件是因为它同时承担「上一次会话崩溃后的恢复」：栈是终端侧的全局状态，
 /// 与本进程是否推过无关。栈空时终端忽略该序列。
 pub fn pop_keyboard_enhancement() {
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::PopKeyboardEnhancementFlags
+    );
     let _ = std::io::stdout().flush();
 }
 

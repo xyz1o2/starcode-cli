@@ -2177,6 +2177,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shift_enter_inserts_newline_instead_of_sending() {
+        let _project = crate::ui::test_support::TestProject::new();
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        state.draft_path = None;
+        state.current_model = "test-model".into();
+        state.set_user_input("first".into());
+        let (tx, mut rx) = mpsc::channel(8);
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &tx,
+            None,
+        )
+        .await
+        .expect("shift+enter must not error");
+
+        assert!(rx.try_recv().is_err(), "Shift+Enter must not send anything");
+        assert!(
+            state.pending_user_messages.is_empty(),
+            "Shift+Enter must not queue a message"
+        );
+        assert_eq!(
+            state.textarea.lines().join("\n"),
+            "first\n",
+            "Shift+Enter must append a newline"
+        );
+
+        // 同一份输入再按普通 Enter 仍然发送 —— 新增修饰键不能改变原有行为。
+        state.set_user_input("second".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .expect("plain enter must submit");
+        match rx.try_recv().expect("plain Enter must send") {
+            AgentRequest::SendMessage { message, .. } => assert_eq!(message, "second"),
+            AgentRequest::SendUserInput { input, .. } => assert_eq!(input.text, "second"),
+            other => panic!("unexpected submission request: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn argument_help_enter_submits_original_command_and_arrows_reach_history() {
         let _project = crate::ui::test_support::TestProject::new();
         for text in [
