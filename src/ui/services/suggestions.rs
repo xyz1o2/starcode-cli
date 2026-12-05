@@ -475,7 +475,10 @@ mod tests {
             assert_eq!(state.input, input);
         }
         assert_eq!(last_at_token_start("看看@"), Some(("看看".len(), false)));
-        assert_eq!(last_at_token_start("看看@Cargo"), Some(("看看".len(), false)));
+        assert_eq!(
+            last_at_token_start("看看@Cargo"),
+            Some(("看看".len(), false))
+        );
     }
 
     /// 回归：任意段落中的裸 `/` 不得再弹出目录列表。

@@ -258,11 +258,11 @@ mod tests {
         for text in [
             "abcdefghijklmnopqrstuvwx",
             "中文输入中文输入中文输入",
-            "ＡＡＡＡＡ",
+            "ＡＡＡＡＡＡＡＡ",
         ] {
             let mut state = make_state(ApprovalMode::Default, text);
             let narrow_height = calc_input_height(&mut state, 12);
-            assert!(narrow_height > 3);
+            assert!(narrow_height > 3, "text={text:?}, height={narrow_height}");
             let mut terminal = Terminal::new(TestBackend::new(12, narrow_height)).unwrap();
             terminal
                 .draw(|f| render_input(f, &state, f.area()))

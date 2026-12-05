@@ -407,7 +407,7 @@
   "agent.group.failed": "{count} failed",
   "agent.group.stopped": "{count} stopped",
   "tool.done": "Done",
-  "ui.tasks.header": "Tasks {count}",
+  "ui.tasks.header": "Todo {count}",
   "ui.tasks.summary": "{done} done · {active} active · {open} open",
   "ui.tasks.goals_header": "Goals {count}",
   "agent.group.tasks_running": "Running {running} of {total} background tasks…",
