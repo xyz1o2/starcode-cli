@@ -1,6 +1,6 @@
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
@@ -79,11 +79,19 @@ pub fn resolve_border_color(state: &ChatState) -> Color {
     }
 }
 
-/// 粘贴记录保留供撤销恢复；只有正文里仍存在的引用才接管输入绘制。
+/// 粘贴记录保留供撤销恢复；只有正文里仍存在完整引用时才禁用旧式整框折叠。
 fn has_active_paste_blocks(state: &ChatState) -> bool {
-    state.textarea.lines().iter().any(|line| {
-        crate::ui::state::parse_paste_reference(line)
-            .is_some_and(|id| state.paste_segments.get(id).is_some())
+    state.paste_segments.iter().any(|segment| {
+        let reference = match &segment.kind {
+            PasteKind::Text => {
+                crate::ui::state::format_text_paste_ref(segment.id, segment.line_count)
+            }
+            PasteKind::Image { .. } | PasteKind::AttachedImage(_) => {
+                crate::ui::state::format_image_paste_ref(segment.id)
+            }
+            PasteKind::Files(_) => crate::ui::state::format_files_paste_ref(segment.id),
+        };
+        state.textarea.lines().iter().any(|line| line.contains(&reference))
     })
 }
 
@@ -94,9 +102,7 @@ pub fn calc_input_height(state: &mut ChatState, width: u16) -> u16 {
     let can_fold = total_lines >= crate::ui::state::INPUT_FOLD_MIN_LINES;
     let is_folded = can_fold && state.input_folded && !has_paste_blocks;
 
-    let content_lines = if has_paste_blocks {
-        total_lines.min(MAX_RENDER_LINES)
-    } else if is_folded {
+    let content_lines = if is_folded {
         2
     } else if total_lines > MAX_RENDER_LINES {
         MAX_RENDER_LINES
@@ -152,12 +158,8 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
     let context = KeyContext::of(state);
     let show_cursor = !context.is_exclusive() || context == KeyContext::SuggestionOverlay;
 
-    // Render content based on state
-    if has_paste_blocks {
-        let lines = build_paste_lines(state);
-        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-        f.render_widget(para, inner_area);
-    } else if is_folded {
+    // 行内粘贴引用与普通文字共用 textarea 的软换行、滚动和光标布局。
+    if is_folded {
         let lines = build_folded_lines(state, total_lines);
         let para = Paragraph::new(lines).wrap(Wrap { trim: false });
         f.render_widget(para, inner_area);
@@ -174,118 +176,6 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
             }
         }
     }
-}
-
-fn build_paste_lines(state: &ChatState) -> Vec<Line<'static>> {
-    let theme = state.theme_manager.current();
-    let lines = state.textarea.lines();
-    let mut rendered: Vec<Line> = Vec::new();
-    for line in lines.iter().take(MAX_RENDER_LINES) {
-        if let Some(id) = crate::ui::state::parse_paste_reference(line) {
-            if let Some(seg) = state.paste_segments.get(id) {
-                let prefix = Span::styled(
-                    "› ".to_string(),
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                );
-                let line = match &seg.kind {
-                    PasteKind::Text => {
-                        let char_count = seg.content.len();
-                        Line::from(vec![
-                            prefix,
-                            Span::styled(
-                                "[Pasted · ~".to_string(),
-                                Style::default().fg(Color::Cyan),
-                            ),
-                            Span::styled(
-                                format!("{} lines", seg.line_count),
-                                Style::default()
-                                    .fg(Color::Yellow)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(" · ".to_string(), Style::default().fg(Color::Cyan)),
-                            Span::styled(
-                                format!("{} chars", char_count),
-                                Style::default()
-                                    .fg(Color::Yellow)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled("]".to_string(), Style::default().fg(Color::Cyan)),
-                        ])
-                    }
-                    PasteKind::Image { width, height, .. } => Line::from(vec![
-                        prefix,
-                        Span::styled(
-                            format!(
-                                "[{} #{} · {}×{}]",
-                                crate::core::i18n::t1("ui.image.label"),
-                                id + 1,
-                                width,
-                                height
-                            ),
-                            Style::default().fg(theme.primary),
-                        ),
-                    ]),
-                    PasteKind::AttachedImage(image) => Line::from(vec![
-                        prefix,
-                        Span::styled(
-                            format!(
-                                "[{} #{} · {}×{}]",
-                                crate::core::i18n::t1("ui.image.label"),
-                                id + 1,
-                                image.width,
-                                image.height
-                            ),
-                            Style::default().fg(Color::Magenta),
-                        ),
-                    ]),
-                    PasteKind::Files(paths) => {
-                        let names: Vec<String> = paths
-                            .iter()
-                            .take(3)
-                            .map(|p| {
-                                std::path::Path::new(p.as_str())
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or(p.as_str())
-                                    .to_string()
-                            })
-                            .collect();
-                        let extra = if paths.len() > 3 {
-                            format!(" +{}", paths.len() - 3)
-                        } else {
-                            String::new()
-                        };
-                        Line::from(vec![
-                            prefix,
-                            Span::styled(
-                                format!(
-                                    "[{} file{} · ",
-                                    paths.len(),
-                                    if paths.len() == 1 { "" } else { "s" }
-                                ),
-                                Style::default().fg(Color::Blue),
-                            ),
-                            Span::styled(
-                                format!("{}{}", names.join(", "), extra),
-                                Style::default()
-                                    .fg(Color::LightBlue)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled("]".to_string(), Style::default().fg(Color::Blue)),
-                        ])
-                    }
-                };
-                rendered.push(line);
-            } else {
-                rendered.push(Line::raw(line.to_string()));
-            }
-        } else {
-            rendered.push(Line::raw(line.to_string()));
-        }
-    }
-    rendered
 }
 
 fn build_folded_lines(state: &ChatState, total_lines: usize) -> Vec<Line<'static>> {
@@ -325,6 +215,7 @@ mod tests {
     use crate::ui::state::ChatState;
     use crate::ui::test_support::assert_render;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
     use ratatui::Terminal;
 
     fn make_state(mode: ApprovalMode, input: &str) -> ChatState {

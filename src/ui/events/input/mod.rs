@@ -32,10 +32,9 @@ pub(crate) use bg_agent::{
 pub(crate) use palette_action::execute_palette_action;
 pub(crate) use tool_approval::{handle_input_modal, handle_task_panel_key};
 
-pub(crate) use super::clipboard_paste::push_cursor_off_sentinel_pub;
 use super::clipboard_paste::{
     collect_modal_input, normalize_modal_api_key, normalize_modal_base_url,
-    push_cursor_off_sentinel, reset_main_textarea, save_clipboard_image, sync_input_from_textarea,
+    reset_main_textarea, save_clipboard_image, sync_input_from_textarea,
 };
 use super::clipboard_paste::{PASTE_ENTER_GUARD_MS, RAPID_PASTE_KEY_INTERVAL_MS};
 use arboard::Clipboard;
@@ -1670,7 +1669,6 @@ pub async fn handle_key_event(
                 state.show_help = !state.show_help;
             } else {
                 // Otherwise insert ? normally
-                push_cursor_off_sentinel(state);
                 state.textarea.input(key);
                 sync_input_from_textarea(state);
             }
@@ -1900,7 +1898,6 @@ pub async fn handle_key_event(
         }
         _ => {
             if !state.show_help {
-                push_cursor_off_sentinel(state);
                 let mut handled = state.textarea.input(key);
                 // Fallback: if textarea.input() didn't handle a regular Char, insert it directly
                 if !handled {

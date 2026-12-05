@@ -1,4 +1,8 @@
 use crate::agent::loop_engineering::StructuredError;
+
+#[cfg(test)]
+#[path = "tool_executor_auto_edit_tests.rs"]
+mod auto_edit_tests;
 use crate::core::tools::ToolRegistry;
 use crate::llm::client::StarClient;
 use crate::types::{StarTool, StarToolCall, ToolResult};

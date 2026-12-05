@@ -38,29 +38,12 @@ pub(super) fn flush_input_batch(state: &mut ChatState, buf: &mut String) {
     if !state.is_input_modal_open() && is_large {
         state.paste_in_progress = true;
         state.paste_end_time = Some(Instant::now());
-        let id = state.paste_segments.len();
-        let placeholder = crate::ui::state::format_text_paste_ref(id, line_count);
-        state.paste_segments.push(crate::ui::state::PasteSegment {
-            id,
-            content: text,
-            line_count,
-            kind: crate::ui::state::PasteKind::Text,
-        });
-        let (_, cur_col) = state.textarea.cursor();
-        if cur_col > 0 {
-            state.textarea.insert_newline();
-        }
-        state.textarea.insert_str(&placeholder);
-        state.textarea.insert_newline();
-        state.current_status_line = Some(format!(
-            "Pasted block #{}: {} lines (continue typing or paste again)",
-            id + 1,
-            line_count
-        ));
+        crate::ui::events::clipboard_paste::insert_paste_block(state, text);
+        crate::ui::events::clipboard_paste::sync_input_from_textarea(state);
+        crate::ui::services::suggestions::on_input_changed(state);
     } else if state.is_input_modal_open() {
         state.modal_textarea.insert_str(&text);
     } else {
-        crate::ui::events::input::push_cursor_off_sentinel_pub(state);
         state.textarea.insert_str(&text);
         state.input_line_count = state.textarea.lines().len();
         state.input = state.textarea.lines().join("\n");

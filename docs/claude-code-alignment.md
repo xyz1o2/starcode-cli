@@ -137,7 +137,7 @@ handler 五种类型：`command` / `http` / `mcp_tool` / `prompt` / `agent`。
 | `default` | Manual | 只读 |
 | `acceptEdits` | Accept edits | 读 + 文件编辑 + 常用 fs 命令 |
 | `plan` | Plan | 读 + 分类器批准的只读命令 |
-| `auto` | Auto | 全部，**后台分类器兜底** |
+| `auto` | Auto | 只读 + 普通项目编辑快路径；其余按权限规则和安全判定 |
 | `dontAsk` | Don't ask | 工作目录内读 + 预批准工具；其余**直接拒** |
 | `bypassPermissions` | Bypass | 全部 |
 

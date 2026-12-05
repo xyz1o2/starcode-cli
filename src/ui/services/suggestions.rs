@@ -20,13 +20,14 @@ fn extract_mention_path(hint: &str) -> &str {
 /// 返回 Some((start, quoted))：start 是 '@' 的字节位置，quoted 表示 @" 引号形式。
 /// 引号形式允许 token 内含空格；普通形式以空白结尾即失效。
 ///
-/// 触发规则：输入里的**每一个** `@` 都算（取最后一个）。发送侧
-/// `at_processor::find_next_unescaped_at` 就是不管前缀直接解析所有 `@` 的，
-/// UI 若还要求「@ 前面必须是空白」，`看看@src` 这类紧贴文字的引用就会
-/// 发送时被解析、输入时却弹不出提示 —— 两侧必须同一条规则。
+/// 与发送侧一致，跳过转义的 `@` 和连续 `@@`，保留紧贴文字的 `看看@src`。
+/// 裸 `@` 仍可打开候选，让用户继续选择文件。
 fn last_at_token_start(input: &str) -> Option<(usize, bool)> {
     let at = input.rfind('@')?;
     let bytes = input.as_bytes();
+    if at > 0 && matches!(bytes[at - 1], b'\\' | b'@') {
+        return None;
+    }
     let quoted = bytes.get(at + 1) == Some(&b'"');
     if quoted {
         // 引号形式：闭合引号出现即 token 已终结，不再激活 —— 否则引用完
@@ -459,6 +460,23 @@ fn refresh_mention_hints(state: &mut ChatState) {
 mod tests {
     use super::*;
     use crate::ui::state::ChatState;
+
+    #[test]
+    fn literal_at_markers_do_not_open_or_accept_file_hints() {
+        let mut state = ChatState::test_fixture();
+        for input in ["@@", "@@:", "@@Cargo", "@@@Cargo", r"转义 \@Cargo"] {
+            state.set_input_text(input);
+            on_input_changed(&mut state);
+            assert!(last_at_token_start(input).is_none(), "{input:?}");
+            assert!(!state.show_mention_hints, "{input:?}");
+            assert!(state.mention_hints.is_empty(), "{input:?}");
+            assert!(!handle_tab(&mut state));
+            assert!(!handle_enter(&mut state));
+            assert_eq!(state.input, input);
+        }
+        assert_eq!(last_at_token_start("看看@"), Some(("看看".len(), false)));
+        assert_eq!(last_at_token_start("看看@Cargo"), Some(("看看".len(), false)));
+    }
 
     /// 回归：任意段落中的裸 `/` 不得再弹出目录列表。
     ///

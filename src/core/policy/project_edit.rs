@@ -15,7 +15,10 @@ pub(super) fn targets(tool: &str, args: &Value) -> Option<Vec<String>> {
         if edits.is_empty() {
             return None;
         }
-        return edits.iter().map(|edit| target(edit).map(str::to_owned)).collect();
+        return edits
+            .iter()
+            .map(|edit| target(edit).map(str::to_owned))
+            .collect();
     }
     Some(vec![target(args)?.to_owned()])
 }
@@ -31,8 +34,12 @@ fn target(args: &Value) -> Option<&str> {
 /// 不复用 AcceptEdits 的工具名白名单：Auto 的本地授权必须有实际路径边界。
 pub(super) fn allowed(tool: &str, args: &Value, cwd: Option<&Path>) -> bool {
     let Some(cwd) = cwd else { return false };
-    let Ok(root) = cwd.canonicalize() else { return false };
-    let Some(paths) = targets(tool, args) else { return false };
+    let Ok(root) = cwd.canonicalize() else {
+        return false;
+    };
+    let Some(paths) = targets(tool, args) else {
+        return false;
+    };
     paths.iter().all(|raw| {
         // Edit/Write 使用跨平台路径归一，其余编辑工具直接 join；与执行端同口径。
         let path = if matches!(tool, "Edit" | "Write") {
@@ -41,10 +48,15 @@ pub(super) fn allowed(tool: &str, args: &Value, cwd: Option<&Path>) -> bool {
             cwd.join(raw)
         };
         // 即使当前工具会折叠 ..，也不为带父目录穿越的调用启用快路径。
-        if Path::new(raw).components().any(|c| c == std::path::Component::ParentDir) {
+        if Path::new(raw)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
             return false;
         }
-        let Some(real) = resolve_new_path(&path) else { return false };
+        let Some(real) = resolve_new_path(&path) else {
+            return false;
+        };
         path.starts_with(cwd)
             && real.starts_with(&root)
             && !protected(&path)
@@ -60,7 +72,9 @@ fn resolve_new_path(path: &Path) -> Option<PathBuf> {
     loop {
         match ancestor.canonicalize() {
             Ok(mut real) => {
-                for part in missing.iter().rev() { real.push(part); }
+                for part in missing.iter().rev() {
+                    real.push(part);
+                }
                 return Some(real);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -81,20 +95,58 @@ fn resolve_new_path(path: &Path) -> Option<PathBuf> {
 /// `.star` 是本项目运行配置边界，刻意比参考客户端多保护一项。
 fn protected(path: &Path) -> bool {
     const COMPONENTS: &[&str] = &[
-        ".git", ".claude", ".star", ".config", ".vscode", ".idea", ".husky", ".cargo",
-        ".devcontainer", ".yarn", ".mvn", ".ssh",
+        ".git",
+        ".claude",
+        ".star",
+        ".config",
+        ".vscode",
+        ".idea",
+        ".husky",
+        ".cargo",
+        ".devcontainer",
+        ".yarn",
+        ".mvn",
+        ".ssh",
     ];
     if path.components().any(|part| {
-        COMPONENTS.iter().any(|name| part.as_os_str().to_string_lossy().eq_ignore_ascii_case(name))
-    }) { return true; }
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return true };
+        COMPONENTS.iter().any(|name| {
+            part.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(name)
+        })
+    }) {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
     let lower = name.to_ascii_lowercase();
-    matches!(lower.as_str(), ".gitconfig" | ".gitmodules" | ".git-credentials" | ".npmrc"
-        | ".yarnrc" | ".yarnrc.yml" | ".envrc" | ".mcp.json" | ".claude.json"
-        | ".bashrc" | ".bash_profile" | ".bash_login" | ".profile" | ".zshrc"
-        | ".zprofile" | ".zshenv" | ".zlogin" | ".pam_environment")
-        || lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".pem")
-        || ["id_rsa", "id_ed25519", "id_ecdsa"].iter().any(|stem| lower.starts_with(stem))
+    matches!(
+        lower.as_str(),
+        ".gitconfig"
+            | ".gitmodules"
+            | ".git-credentials"
+            | ".npmrc"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+            | ".envrc"
+            | ".mcp.json"
+            | ".claude.json"
+            | ".bashrc"
+            | ".bash_profile"
+            | ".bash_login"
+            | ".profile"
+            | ".zshrc"
+            | ".zprofile"
+            | ".zshenv"
+            | ".zlogin"
+            | ".pam_environment"
+    ) || lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || ["id_rsa", "id_ed25519", "id_ecdsa"]
+            .iter()
+            .any(|stem| lower.starts_with(stem))
 }
 
 #[cfg(test)]
@@ -106,13 +158,29 @@ mod tests {
     fn new_files_and_all_edit_tools_have_a_bounded_fast_path() {
         let dir = tempfile::tempdir().unwrap();
         for tool in ["Edit", "Write", "SmartEdit", "NotebookEdit"] {
-            assert!(allowed(tool, &json!({"file_path":"src/new/file.rs"}), Some(dir.path())));
+            assert!(allowed(
+                tool,
+                &json!({"file_path":"src/new/file.rs"}),
+                Some(dir.path())
+            ));
         }
-        assert!(allowed("MultiEdit", &json!({"edits":[{"file_path":"a"},{"file_path":"b"}]}), Some(dir.path())));
-        for args in [json!({}), json!({"file_path":""}), json!({"file_path":"../outside"})] {
+        assert!(allowed(
+            "MultiEdit",
+            &json!({"edits":[{"file_path":"a"},{"file_path":"b"}]}),
+            Some(dir.path())
+        ));
+        for args in [
+            json!({}),
+            json!({"file_path":""}),
+            json!({"file_path":"../outside"}),
+        ] {
             assert!(!allowed("Edit", &args, Some(dir.path())));
         }
-        for args in [json!({"edits":[]}), json!({"edits":[{"file_path":"a"},{}]}), json!({"edits":[{"file_path":"a"},{"file_path":"../b"}]})] {
+        for args in [
+            json!({"edits":[]}),
+            json!({"edits":[{"file_path":"a"},{}]}),
+            json!({"edits":[{"file_path":"a"},{"file_path":"../b"}]}),
+        ] {
             assert!(!allowed("MultiEdit", &args, Some(dir.path())));
         }
     }
@@ -120,11 +188,31 @@ mod tests {
     #[test]
     fn protected_paths_and_sibling_prefix_are_not_fast_approved() {
         let dir = tempfile::tempdir().unwrap();
-        for path in [".git/config", ".claude/settings.json", ".star/settings.json", ".cargo/config.toml", ".env", ".npmrc", "keys/id_rsa", "keys/tls.pem"] {
-            assert!(!allowed("Write", &json!({"file_path":path}), Some(dir.path())), "{path}");
+        for path in [
+            ".git/config",
+            ".claude/settings.json",
+            ".star/settings.json",
+            ".cargo/config.toml",
+            ".env",
+            ".npmrc",
+            "keys/id_rsa",
+            "keys/tls.pem",
+        ] {
+            assert!(
+                !allowed("Write", &json!({"file_path":path}), Some(dir.path())),
+                "{path}"
+            );
         }
-        assert!(!allowed("Write", &json!({"file_path":format!("{}-sibling/file", dir.path().display())}), Some(dir.path())));
-        assert!(allowed("Write", &json!({"file_path":".gitignore"}), Some(dir.path())));
+        assert!(!allowed(
+            "Write",
+            &json!({"file_path":format!("{}-sibling/file", dir.path().display())}),
+            Some(dir.path())
+        ));
+        assert!(allowed(
+            "Write",
+            &json!({"file_path":".gitignore"}),
+            Some(dir.path())
+        ));
     }
 
     #[cfg(unix)]
@@ -137,11 +225,23 @@ mod tests {
         symlink(outside.path().join("missing"), dir.path().join("dangling")).unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         symlink(dir.path().join(".git"), dir.path().join("alias")).unwrap();
-        for path in ["escape/new/file", "dangling/file", "alias/config", "escape/../file"] {
-            assert!(!allowed("Write", &json!({"file_path":path}), Some(dir.path())), "{path}");
+        for path in [
+            "escape/new/file",
+            "dangling/file",
+            "alias/config",
+            "escape/../file",
+        ] {
+            assert!(
+                !allowed("Write", &json!({"file_path":path}), Some(dir.path())),
+                "{path}"
+            );
         }
         std::fs::create_dir(dir.path().join("src")).unwrap();
         symlink(dir.path().join("src"), dir.path().join("local")).unwrap();
-        assert!(allowed("Write", &json!({"file_path":"local/new"}), Some(dir.path())));
+        assert!(allowed(
+            "Write",
+            &json!({"file_path":"local/new"}),
+            Some(dir.path())
+        ));
     }
 }

@@ -489,14 +489,19 @@ impl PolicyEngine {
                     // 普通工作目录内编辑本地批准；显式 ask/deny 在消费 Allow 前处理。
                     // 不安全或无法确定的路径仍走分类器，不能只按工具名放行。
                     "Edit" | "Write" | "MultiEdit" | "SmartEdit" | "NotebookEdit" => {
-                        let paths = super::project_edit::targets(tool_name, args).unwrap_or_default();
-                        if let Some(path) = paths.iter().find(|path| dangerous_patterns::is_system_path(path)) {
+                        let paths =
+                            super::project_edit::targets(tool_name, args).unwrap_or_default();
+                        if let Some(path) = paths
+                            .iter()
+                            .find(|path| dangerous_patterns::is_system_path(path))
+                        {
                             AutoVerdict::Deny {
                                 reason: format!("Write to system path blocked: {}", path),
                             }
                         } else if super::project_edit::allowed(tool_name, args, working_dir) {
                             AutoVerdict::Allow {
-                                reason: "auto mode: ordinary edit within the working directory".into(),
+                                reason: "auto mode: ordinary edit within the working directory"
+                                    .into(),
                             }
                         } else {
                             AutoVerdict::Undecided
@@ -540,7 +545,14 @@ impl PolicyEngine {
         policy_identity: Option<&str>,
         permission: crate::core::permissions::PermissionHit,
     ) -> CheckResult {
-        self.check_with_permission_in_dir_for(tool_call, server_name, policy_identity, permission, None).await
+        self.check_with_permission_in_dir_for(
+            tool_call,
+            server_name,
+            policy_identity,
+            permission,
+            None,
+        )
+        .await
     }
 
     /// 工作目录来自执行器配置，不从模型参数获取，隔离 worktree 不借用主会话目录。
@@ -636,10 +648,13 @@ impl PolicyEngine {
         }
         // 本地判定只做一次，硬拒绝必须先于所有授权，白名单仍沿用原来的口径。
         let local_verdict = match self.approval_mode {
-            ApprovalMode::Default | ApprovalMode::AcceptEdits | ApprovalMode::Auto => {
-                self.mode_auto_verdict(&tool_call.name, args, tool_call.read_only,
-                    working_dir.or(self.project_dir.as_deref()))
-            }
+            ApprovalMode::Default | ApprovalMode::AcceptEdits | ApprovalMode::Auto => self
+                .mode_auto_verdict(
+                    &tool_call.name,
+                    args,
+                    tool_call.read_only,
+                    working_dir.or(self.project_dir.as_deref()),
+                ),
             _ => AutoVerdict::Undecided,
         };
         if let AutoVerdict::Deny { reason } = local_verdict {

@@ -596,12 +596,7 @@ pub(crate) fn insert_image_paste_block(
             height,
         },
     });
-    let (_, cur_col) = state.textarea.cursor();
-    if cur_col > 0 {
-        state.textarea.insert_newline();
-    }
     state.textarea.insert_str(&placeholder);
-    state.textarea.insert_newline();
     state.push_toast(
         &format!(
             "{} · {}×{}",
@@ -636,12 +631,7 @@ pub(crate) fn insert_file_paste_block(state: &mut ChatState, paths: Vec<String>)
         line_count: count,
         kind: crate::ui::state::PasteKind::Files(paths),
     });
-    let (_, cur_col) = state.textarea.cursor();
-    if cur_col > 0 {
-        state.textarea.insert_newline();
-    }
     state.textarea.insert_str(&placeholder);
-    state.textarea.insert_newline();
     state.current_status_line = Some(format!(
         "{} {} {}",
         crate::core::i18n::t1("paste.files"),
@@ -649,27 +639,6 @@ pub(crate) fn insert_file_paste_block(state: &mut ChatState, paths: Vec<String>)
         crate::core::i18n::t1("paste.file_paths")
     ));
     let _ = names;
-}
-
-/// 如果光标当前在占位符行，将光标移到下一行，避免在 sentinel 行插入文字导致其损坏
-pub(crate) fn push_cursor_off_sentinel_pub(state: &mut ChatState) {
-    push_cursor_off_sentinel(state);
-}
-
-pub(super) fn push_cursor_off_sentinel(state: &mut ChatState) {
-    if state.paste_segments.is_empty() {
-        return;
-    }
-    let (row, _) = state.textarea.cursor();
-    if state
-        .textarea
-        .lines()
-        .get(row)
-        .and_then(|l| crate::ui::state::parse_paste_reference(l.as_str()))
-        .is_some()
-    {
-        state.textarea.move_cursor(tui_textarea::CursorMove::Down);
-    }
 }
 
 pub(super) const PASTE_ENTER_GUARD_MS: u64 = 350;
@@ -759,14 +728,6 @@ pub(crate) fn insert_paste_block(state: &mut ChatState, text: String) {
         .replace("\u{2029}", "\n");
     let line_count = normalized.lines().count();
 
-    // Large paste warning: ask for confirmation when pasting 50+ lines
-    const PASTE_WARNING_LINES: usize = 50;
-    if line_count >= PASTE_WARNING_LINES && !state.show_paste_confirmation {
-        state.pending_paste = Some(normalized);
-        state.show_paste_confirmation = true;
-        return;
-    }
-
     if !normalized.is_empty() {
         state.input_intent = crate::types::InputIntent::Literal;
     }
@@ -781,12 +742,7 @@ pub(crate) fn insert_paste_block(state: &mut ChatState, text: String) {
             kind: crate::ui::state::PasteKind::Text,
         });
         let placeholder = crate::ui::state::format_text_paste_ref(id, line_count);
-        let (_, cur_col) = state.textarea.cursor();
-        if cur_col > 0 {
-            state.textarea.insert_newline();
-        }
         state.textarea.insert_str(&placeholder);
-        state.textarea.insert_newline();
         state.current_status_line = Some(format!(
             "{} #{}: {} {}",
             crate::core::i18n::t1("paste.block"),
@@ -799,42 +755,7 @@ pub(crate) fn insert_paste_block(state: &mut ChatState, text: String) {
     }
 }
 
-/// 确认后直接插入粘贴块（跳过大段粘贴警告）
+/// 兼容旧确认状态；所有粘贴共用免确认的插入路径。
 pub(crate) fn insert_paste_block_confirmed(state: &mut ChatState, text: String) {
-    let normalized = text
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace("\u{2028}", "\n")
-        .replace("\u{2029}", "\n");
-    let line_count = normalized.lines().count();
-    if !normalized.is_empty() {
-        state.input_intent = crate::types::InputIntent::Literal;
-    }
-    let is_large = line_count >= crate::ui::state::INPUT_FOLD_MIN_LINES
-        || normalized.len() >= PASTE_CHAR_THRESHOLD;
-    if is_large {
-        let id = state.paste_segments.len();
-        state.paste_segments.push(crate::ui::state::PasteSegment {
-            id,
-            content: normalized.clone(),
-            line_count,
-            kind: crate::ui::state::PasteKind::Text,
-        });
-        let placeholder = crate::ui::state::format_text_paste_ref(id, line_count);
-        let (_, cur_col) = state.textarea.cursor();
-        if cur_col > 0 {
-            state.textarea.insert_newline();
-        }
-        state.textarea.insert_str(&placeholder);
-        state.textarea.insert_newline();
-        state.current_status_line = Some(format!(
-            "{} #{}: {} {}",
-            crate::core::i18n::t1("paste.block"),
-            id + 1,
-            line_count,
-            crate::core::i18n::t1("paste.lines_with_hint")
-        ));
-    } else {
-        state.textarea.insert_str(&normalized);
-    }
+    insert_paste_block(state, text);
 }

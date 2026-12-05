@@ -153,7 +153,13 @@ impl MessageBus {
         self.policy_engine
             .read()
             .await
-            .check_with_permission_in_dir_for(tool_call, server_name, policy_identity, permission, Some(working_dir))
+            .check_with_permission_in_dir_for(
+                tool_call,
+                server_name,
+                policy_identity,
+                permission,
+                Some(working_dir),
+            )
             .await
     }
 
