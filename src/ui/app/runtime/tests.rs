@@ -4,6 +4,27 @@ use super::*;
 use crate::types::ChatEntry;
 
 #[test]
+fn batched_large_paste_is_inline_and_literal_without_confirmation() {
+    for text in ["@@ -1,2 +1,3 @@\n正文\n".repeat(60), "长段落 ".repeat(1000)] {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("前后");
+        state.textarea.move_cursor(tui_textarea::CursorMove::Back);
+        let mut buffer = text.clone();
+        input::flush_input_batch(&mut state, &mut buffer);
+        assert!(buffer.is_empty());
+        assert!(!state.show_paste_confirmation);
+        assert!(state.pending_paste.is_none());
+        assert_eq!(state.paste_segments.len(), 1);
+        let reference = crate::ui::state::format_text_paste_ref(0, text.lines().count());
+        assert_eq!(state.input, format!("前{reference}后"));
+        assert_eq!(state.input_line_count, 1);
+        let prepared = state.prepared_input().unwrap();
+        assert_eq!(prepared.text, format!("前{text}后"));
+        assert_eq!(prepared.intent, crate::types::InputIntent::Literal);
+    }
+}
+
+#[test]
 fn startup_input_uses_final_capture_instead_of_stale_preview() {
     for (preview, final_capture) in [
         ("", "/resume"),

@@ -374,6 +374,63 @@ mod tests {
     }
 
     #[test]
+    fn large_paste_is_inline_without_confirmation_and_preserves_content() {
+        for text in [
+            "@@ -1,2 +1,3 @@\r\n正文\r\n".repeat(60),
+            "长段落文本 @@: ".repeat(PASTE_CHAR_THRESHOLD),
+        ] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("中文前缀后缀");
+            state.textarea.move_cursor(tui_textarea::CursorMove::Head);
+            for _ in "中文前缀".chars() {
+                state
+                    .textarea
+                    .move_cursor(tui_textarea::CursorMove::Forward);
+            }
+            ready_clipboard(&mut state, ClipboardPayload::Text(text.clone()));
+            assert!(poll_clipboard_read(&mut state));
+            assert!(!state.show_paste_confirmation);
+            assert!(state.pending_paste.is_none());
+            let normalized = text.replace("\r\n", "\n");
+            let reference = crate::ui::state::format_text_paste_ref(0, normalized.lines().count());
+            assert_eq!(state.input, format!("中文前缀{reference}后缀"));
+            assert_eq!(state.input_line_count, 1);
+            assert_eq!(state.textarea.cursor(), (0, 4 + reference.chars().count()));
+            let prepared = state.prepared_input().unwrap();
+            assert_eq!(prepared.text, format!("中文前缀{normalized}后缀"));
+            assert_eq!(prepared.intent, crate::types::InputIntent::Literal);
+        }
+    }
+
+    #[test]
+    fn mixed_inline_pastes_prepare_without_added_newlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        image::DynamicImage::new_rgb8(1, 1).save(&path).unwrap();
+        let image = crate::types::ImageAttachment::from_path(&path).unwrap();
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("前后");
+        state.textarea.move_cursor(tui_textarea::CursorMove::Back);
+        let text = "原始段落\n".repeat(60);
+        insert_paste_block(&mut state, text.clone());
+        insert_image_paste_block(&mut state, path.to_string_lossy().into_owned(), 1, 1);
+        insert_file_paste_block(&mut state, vec!["/tmp/a.txt".into(), "/tmp/b.txt".into()]);
+        state.textarea.insert_str("续写");
+        sync_input_from_textarea(&mut state);
+        assert_eq!(
+            state.input,
+            "前[Pasted text #0 +60 lines][Image #1][Files #2]续写后"
+        );
+        assert_eq!(state.input_line_count, 1);
+        let prepared = state.prepared_input().unwrap();
+        assert_eq!(
+            prepared.text,
+            format!("前{text}[Image]/tmp/a.txt\n/tmp/b.txt续写后")
+        );
+        assert_eq!(prepared.images, vec![image]);
+    }
+
+    #[test]
     fn image_paste_preserves_running_status() {
         let mut state = ChatState::test_fixture();
         state.current_status_line = Some("Waiting for provider".into());

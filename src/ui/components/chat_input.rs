@@ -91,7 +91,11 @@ fn has_active_paste_blocks(state: &ChatState) -> bool {
             }
             PasteKind::Files(_) => crate::ui::state::format_files_paste_ref(segment.id),
         };
-        state.textarea.lines().iter().any(|line| line.contains(&reference))
+        state
+            .textarea
+            .lines()
+            .iter()
+            .any(|line| line.contains(&reference))
     })
 }
 
@@ -278,6 +282,50 @@ mod tests {
             assert_eq!(calc_input_height(&mut state, 12), narrow_height);
             state.set_input_text("");
             assert_eq!(calc_input_height(&mut state, 12), 3);
+        }
+    }
+
+    #[test]
+    fn inline_paste_references_keep_text_wrapping_and_cursor_visible() {
+        use crate::ui::events::clipboard_paste::{
+            insert_image_paste_block, insert_paste_block, sync_input_from_textarea,
+        };
+        use ratatui::backend::Backend;
+
+        for prefix in ["", "前文"] {
+            let mut state = make_state(ApprovalMode::Default, prefix);
+            insert_paste_block(&mut state, "段落正文\n".repeat(60));
+            insert_image_paste_block(&mut state, "/tmp/render-only.png".into(), 1, 1);
+            state.textarea.insert_str("后续说明abc");
+            sync_input_from_textarea(&mut state);
+            let raw = state.input.clone();
+            for width in [120, 12, 40] {
+                let height = calc_input_height(&mut state, width);
+                assert_eq!(height, state.textarea.measure(width).content_rows + 2);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|f| render_input(f, &state, f.area()))
+                    .unwrap();
+                let drawn: String = (1..height - 1)
+                    .flat_map(|y| (0..width).map(move |x| (x, y)))
+                    .filter_map(|pos| terminal.backend().buffer().cell(pos))
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .replace(' ', "");
+                assert_eq!(drawn, raw.replace(' ', ""), "width={width}");
+                assert!(terminal.backend().cursor_visible());
+                let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+                assert_eq!(Some(cursor), state.textarea.rendered_cursor_position());
+                assert!(cursor.y >= 1 && cursor.y < height - 1);
+                assert_eq!(state.textarea.lines().join("\n"), raw);
+            }
+            let mut terminal = Terminal::new(TestBackend::new(12, 4)).unwrap();
+            terminal
+                .draw(|f| render_input(f, &state, f.area()))
+                .unwrap();
+            let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+            assert!(terminal.backend().cursor_visible());
+            assert!(cursor.y >= 1 && cursor.y < 3);
         }
     }
 

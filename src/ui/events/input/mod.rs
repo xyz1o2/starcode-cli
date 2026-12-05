@@ -33,8 +33,8 @@ pub(crate) use palette_action::execute_palette_action;
 pub(crate) use tool_approval::{handle_input_modal, handle_task_panel_key};
 
 use super::clipboard_paste::{
-    collect_modal_input, normalize_modal_api_key, normalize_modal_base_url,
-    reset_main_textarea, save_clipboard_image, sync_input_from_textarea,
+    collect_modal_input, normalize_modal_api_key, normalize_modal_base_url, reset_main_textarea,
+    save_clipboard_image, sync_input_from_textarea,
 };
 use super::clipboard_paste::{PASTE_ENTER_GUARD_MS, RAPID_PASTE_KEY_INTERVAL_MS};
 use arboard::Clipboard;
@@ -2498,6 +2498,53 @@ mod tests {
         assert_eq!(state.task_panel.edit_input.lines(), ["taskyx"]);
         assert_eq!(state.input, "/");
         assert_eq!(state.selected_hint, 0);
+    }
+
+    #[tokio::test]
+    async fn inline_paste_typing_and_deleting_do_not_jump_rows() {
+        for image in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("前后\n第二行");
+            state.textarea.move_cursor(tui_textarea::CursorMove::Top);
+            state.textarea.move_cursor(tui_textarea::CursorMove::Head);
+            state
+                .textarea
+                .move_cursor(tui_textarea::CursorMove::Forward);
+            if image {
+                insert_image_paste_block(&mut state, "/tmp/edit-only.png".into(), 1, 1);
+            } else {
+                insert_paste_block(&mut state, "粘贴正文\n".repeat(60));
+            }
+            sync_input_from_textarea(&mut state);
+            let reference = if image {
+                crate::ui::state::format_image_paste_ref(0)
+            } else {
+                crate::ui::state::format_text_paste_ref(0, 60)
+            };
+            let (tx, mut rx) = mpsc::channel(16);
+            for (key, expected) in [
+                (KeyCode::Char('续'), format!("前{reference}续后\n第二行")),
+                (KeyCode::Char('?'), format!("前{reference}续?后\n第二行")),
+                (KeyCode::Backspace, format!("前{reference}续后\n第二行")),
+                (KeyCode::Left, format!("前{reference}续后\n第二行")),
+                (KeyCode::Delete, format!("前{reference}后\n第二行")),
+                (KeyCode::Right, format!("前{reference}后\n第二行")),
+                (KeyCode::Backspace, format!("前{reference}\n第二行")),
+            ] {
+                handle_key_event(
+                    &mut state,
+                    KeyEvent::new(key, KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(state.input, expected, "image={image}, key={key:?}");
+                assert_eq!(state.textarea.cursor().0, 0);
+                assert_eq!(state.input_line_count, 2);
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     /// 删除引用不能让已失效的粘贴记录继续隐藏编辑器和原生光标。
