@@ -840,16 +840,10 @@ fn render_rich_tool_content(
         // 编辑工具：始终显示摘要行 + 完整 diff
         if has_diff {
             let diff_content = diff_str.unwrap();
-            // 计算新增/删除行数
-            let mut added = 0usize;
-            let mut removed = 0usize;
-            for line in diff_content.lines() {
-                if line.starts_with('+') && !line.starts_with("+++") {
-                    added += 1;
-                } else if line.starts_with('-') && !line.starts_with("---") {
-                    removed += 1;
-                }
-            }
+            // 与 diff 解析使用相同的 hunk 边界，正文中的 ---/+++ 也属于改动。
+            let stats = crate::ui::utils::render::calculate_diff_stats(diff_content);
+            let added = stats.additions;
+            let removed = stats.deletions;
             // 摘要行（对标 FileEditToolUpdatedMessage）
             lines.push(Line::from(vec![
                 Span::raw("Added "),
@@ -1622,6 +1616,37 @@ mod tests {
                 arguments: args.to_string(),
             },
         }
+    }
+
+    #[test]
+    fn snapshot_edit_diff_file_location_and_header_like_content() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        let call = call_for("Edit", r#"{"file_path":"notes.md"}"#);
+        state
+            .chat_history
+            .push(crate::types::ChatEntry::tool_call("", call.clone()));
+        state.chat_history.push(crate::types::ChatEntry::tool_result("", call, crate::types::ToolResult {
+            success: true,
+            output: None,
+            error: None,
+            data: Some(serde_json::json!({"diff": "--- a/notes.md\n+++ b/notes.md\n@@ -1,2 +1,2 @@\n--- old heading\n+++ new heading\n tail\n"})),
+            llm_content: None,
+        }));
+        let lines = super::super::chat_history::render_chat_lines(&mut state, 64);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Added 1 lines, removed 1 lines"), "{text}");
+        assert!(text.contains("notes.md"), "{text}");
+        assert!(text.contains("Lines 1–2"), "{text}");
+        assert!(text.contains("-- old heading"), "{text}");
+        assert!(text.contains("++ new heading"), "{text}");
+        assert!(!text.contains("@@"), "{text}");
+        assert_lines_render!("edit_diff_file_location", 64, 10, &lines);
     }
 
     fn skill_display_fixture() -> ChatState {

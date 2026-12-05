@@ -2453,21 +2453,8 @@ impl ToolExecutor {
             obj.insert("regex".to_string(), Value::Bool(true));
         }
 
-        if obj.get("include_pattern").is_none() {
-            let legacy_path = Self::first_string_arg(obj, &["path", "dir_path"]);
-            let legacy_file_pattern =
-                Self::first_string_arg(obj, &["file_pattern", "include", "Glob"]);
-            if let Some(include_pattern) = Self::build_legacy_search_include_pattern(
-                legacy_path.as_deref(),
-                legacy_file_pattern.as_deref(),
-            ) {
-                obj.insert(
-                    "include_pattern".to_string(),
-                    Value::String(include_pattern),
-                );
-            }
-        }
-
+        // path 已由 Grep 实现解析成 walker 根，不能再按进程 cwd 生成 include。
+        // 旧 include/file_pattern 参数也交给工具按同一个绑定根处理。
         args
     }
 
@@ -2495,60 +2482,6 @@ impl ToolExecutor {
                 .map(|value| value.to_string())
                 .filter(|value| !value.trim().is_empty())
         })
-    }
-
-    fn build_legacy_search_include_pattern(
-        legacy_path: Option<&str>,
-        legacy_file_pattern: Option<&str>,
-    ) -> Option<String> {
-        let normalized_path = legacy_path
-            .map(str::trim)
-            .filter(|value| !value.is_empty() && *value != ".")
-            .map(Self::normalize_search_scope);
-        let normalized_file_pattern = legacy_file_pattern
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.replace('\\', "/"));
-
-        match (normalized_path, normalized_file_pattern) {
-            (None, None) => None,
-            (None, Some(pattern)) => Some(pattern),
-            (Some(path), None) => {
-                if Self::looks_like_glob(&path) || std::path::Path::new(&path).extension().is_some()
-                {
-                    Some(path)
-                } else {
-                    Some(format!("{}/**", path.trim_end_matches('/')))
-                }
-            }
-            (Some(path), Some(pattern)) => {
-                let path = path.trim_end_matches('/');
-                let pattern = pattern.trim_start_matches('/');
-                if Self::looks_like_glob(pattern) && pattern.starts_with(path) {
-                    Some(pattern.to_string())
-                } else if pattern.contains('/') {
-                    Some(format!("{}/{}", path, pattern))
-                } else {
-                    Some(format!("{}/**/{}", path, pattern))
-                }
-            }
-        }
-    }
-
-    fn normalize_search_scope(raw: &str) -> String {
-        let path = std::path::Path::new(raw);
-        if path.is_absolute() {
-            let cwd = crate::core::utils::paths::current_dir_cached();
-            if let Ok(relative) = path.strip_prefix(cwd) {
-                return relative.to_string_lossy().replace('\\', "/");
-            }
-        }
-
-        raw.trim_start_matches("./").replace('\\', "/")
-    }
-
-    fn looks_like_glob(value: &str) -> bool {
-        value.contains('*') || value.contains('?') || value.contains('[') || value.contains('{')
     }
 
     /// 获取最大工具并发数（从环境变量读取，默认10）
@@ -3630,6 +3563,64 @@ async fn execute_mcp_dynamic_tool(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 搜索范围只相对代理工作目录解析，不能再按进程 cwd 推导一层 include。
+    #[tokio::test]
+    async fn grep_scopes_are_resolved_against_the_agent_working_directory() {
+        use crate::core::config::ConfigParameters;
+        use crate::core::state::GlobalState;
+        use crate::tools::SearchTool;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worktree");
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("src/needle.rs"), "scoped_needle expected_scope\n").unwrap();
+        std::fs::write(root.join("other/needle.rs"), "scoped_needle wrong_scope\n").unwrap();
+        let config = Arc::new(Config::new(ConfigParameters {
+            target_dir: root.clone(),
+            cwd: root.clone(),
+            ..Default::default()
+        }));
+        let state = Arc::new(GlobalState::new());
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(SearchTool::new_with_base_dir(
+            state.clone(),
+            root.clone(),
+        )));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            None,
+            config,
+        );
+        let cases = [
+            json!({"path": "src"}),
+            json!({"path": root.join("src")}),
+            json!({"path": "src/nested/.."}),
+            json!({"path": root.join("src/needle.rs")}),
+            json!({"dir_path": "src", "include": "*.rs"}),
+            json!({"path": "src", "include_pattern": "src/*.rs"}),
+        ];
+        for (index, mut args) in cases.into_iter().enumerate() {
+            args["pattern"] = json!("scoped_needle");
+            let call = StarToolCall {
+                id: format!("grep-scope-{index}"),
+                call_type: "function".into(),
+                function: crate::types::StarToolCallFunction {
+                    name: "Grep".into(),
+                    arguments: args.to_string(),
+                },
+            };
+            let result = executor.execute(&call, None, None).await;
+            assert!(result.success, "{args}: {:?}", result.error);
+            let output = result.display_output();
+            assert!(output.contains("expected_scope"), "{args}: {output}");
+            assert!(!output.contains("wrong_scope"), "{args}: {output}");
+        }
+        let key = crate::core::utils::paths::read_state_key(&root.join("src/needle.rs"));
+        assert!(state.read_file_state.read().await.contains_key(&key));
+    }
 
     #[test]
     fn multi_edit_confirmation_lists_each_target_without_replacement_text() {

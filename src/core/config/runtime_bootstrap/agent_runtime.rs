@@ -395,8 +395,11 @@ fn ensure_fallback_core_tools(
         crate::utils::logging::append_debug_log_line(
             "Grep missing, attempting manual registration.",
         );
-        use crate::core::tools::grep::GrepTool;
-        tool_registry.register_tool(Arc::new(GrepTool::new(config.clone(), message_bus.clone())));
+        use crate::tools::SearchTool;
+        tool_registry.register_tool(Arc::new(SearchTool::new_with_config(
+            global_state.clone(),
+            config,
+        )));
     }
 
     // Other important tools
@@ -429,5 +432,70 @@ fn ensure_fallback_core_tools(
             message_bus.clone(),
             global_state.clone(),
         )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::ConfigParameters;
+    use serde_json::json;
+
+    /// 正常注册与缺名兜底必须使用同一契约，并共享搜索后的 read state 行为。
+    #[tokio::test]
+    async fn grep_fallback_matches_the_primary_schema_and_read_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src/needle.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "literal_needle(\n").unwrap();
+        let mut primary_schema = None;
+        for enabled in [true, false] {
+            let config = Arc::new(Config::new(ConfigParameters {
+                target_dir: temp.path().to_path_buf(),
+                cwd: temp.path().to_path_buf(),
+                core_tools: Some(if enabled { vec!["Grep".into()] } else { vec![] }),
+                ..Default::default()
+            }));
+            let state = Arc::new(GlobalState::new());
+            let bus = Arc::new(MessageBus::new(
+                crate::core::policy::PolicyEngine::new(Default::default()),
+                false,
+            ));
+            let registry = super::super::build_core_tool_registry(
+                &config,
+                config.clone(),
+                bus.clone(),
+                state.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(registry.get_tool("Grep").is_some(), enabled);
+            ensure_fallback_core_tools(&config, &registry, &bus, &state);
+            let tool = registry.get_tool("Grep").unwrap();
+            let schema = tool.parameter_schema();
+            if let Some(expected) = &primary_schema {
+                assert_eq!(&schema, expected);
+            } else {
+                primary_schema = Some(schema);
+            }
+            let invocation = tool
+                .create_invocation(json!({
+                    "query": "literal_needle(",
+                    "path": "src",
+                    "regex": false,
+                    "output_mode": "files_with_matches"
+                }))
+                .unwrap();
+            let result = invocation.execute(None, None).await.unwrap();
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert!(result.output.contains("src/needle.rs"), "{}", result.output);
+            assert!(
+                !result.output.contains("literal_needle"),
+                "{}",
+                result.output
+            );
+            let key = crate::core::utils::paths::read_state_key(&source);
+            assert!(state.read_file_state.read().await.contains_key(&key));
+        }
     }
 }

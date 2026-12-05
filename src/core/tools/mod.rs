@@ -23,8 +23,6 @@ pub mod git_pr_subscribe;
 pub mod git_rewind;
 mod git_utils;
 pub mod glob;
-/// GrepTool：ensure_fallback_core_tools 的兜底实现（主实现是 crate::tools::search::SearchTool）。
-pub mod grep;
 pub mod ls;
 pub mod mcp_auth;
 pub mod mcp_resources;

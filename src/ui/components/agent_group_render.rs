@@ -79,6 +79,12 @@ pub fn render_agent_group(
                         &info.sub_entries,
                         area_width,
                     ));
+                } else {
+                    blocks.extend(super::agent_task_render::render_sub_entries_verbose(
+                        state,
+                        &info.sub_entries,
+                        area_width,
+                    ));
                 }
             }
         }
@@ -283,7 +289,7 @@ fn render_agent_progress_lines(
     if state.is_transcript_mode
         && matches!(
             stat.status,
-            AgentTaskStatus::Running | AgentTaskStatus::Background
+            AgentTaskStatus::Running | AgentTaskStatus::Background | AgentTaskStatus::Rejected
         )
     {
         let usage = task_usage(stat);
@@ -313,11 +319,19 @@ fn render_agent_progress_lines(
             (text, theme.warning)
         }
         AgentTaskStatus::Completed => (
-            with_elapsed(&crate::core::i18n::t1("agent.done"), stat, state.is_transcript_mode),
+            with_elapsed(
+                &crate::core::i18n::t1("agent.done"),
+                stat,
+                state.is_transcript_mode,
+            ),
             theme.success,
         ),
         AgentTaskStatus::Failed => {
-            let status = with_elapsed(&crate::core::i18n::t1("agent.failed"), stat, state.is_transcript_mode);
+            let status = with_elapsed(
+                &crate::core::i18n::t1("agent.failed"),
+                stat,
+                state.is_transcript_mode,
+            );
             let reason = stat.last_tool_info.as_deref().unwrap_or("");
             let text = if reason.is_empty() {
                 status
@@ -338,7 +352,11 @@ fn render_agent_progress_lines(
             (text, theme.error)
         }
         AgentTaskStatus::Killed => (
-            with_elapsed(&crate::core::i18n::t1("agent.killed"), stat, state.is_transcript_mode),
+            with_elapsed(
+                &crate::core::i18n::t1("agent.killed"),
+                stat,
+                state.is_transcript_mode,
+            ),
             theme.inactive,
         ),
         AgentTaskStatus::Background => {
@@ -455,7 +473,11 @@ fn task_usage(stat: &AgentStat) -> Vec<String> {
 }
 
 fn with_elapsed(label: &str, stat: &AgentStat, transcript: bool) -> String {
-    let mut parts = if transcript { task_usage(stat) } else { Vec::new() };
+    let mut parts = if transcript {
+        task_usage(stat)
+    } else {
+        Vec::new()
+    };
     if !stat.elapsed.is_zero() {
         parts.push(format_duration(stat.elapsed));
     }
@@ -650,14 +672,70 @@ mod tests {
             .with_agent_description(&info.description)
             .with_agent_name(info.name.clone());
         let grouped = render_agent_progress_lines(&state, &stat, false, 80);
-        let standalone = super::super::agent_task_render::render_agent_task_entry(
-            &state, &entry, 80, 0,
-        );
+        let standalone =
+            super::super::agent_task_render::render_agent_task_entry(&state, &entry, 80, 0);
         assert_eq!(grouped[0], standalone[0]);
         let title = text(vec![grouped[0].clone()]);
         assert!(title.starts_with("├─ Locate input handlers · Explore · ui-review"));
         assert!(!title.contains("tool uses"));
         assert!(!title.contains("tokens"));
+    }
+
+    #[test]
+    fn grouped_transcript_keeps_original_tool_name_and_arguments() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = ChatState::test_fixture();
+        let mut info = task("inspect", AgentTaskStatus::Running);
+        let call = crate::types::StarToolCall {
+            id: "grep-original".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Grep".into(),
+                arguments: r#"{"pattern":"TODO","dir_path":"src/ui"}"#.into(),
+            },
+        };
+        info.last_tool_info = Some(crate::agent::subagent::progress::describe_tool_use(
+            &call.function.name,
+            &call.function.arguments,
+        ));
+        info.sub_entries = vec![
+            ChatEntry::tool_call(String::new(), call.clone()),
+            ChatEntry::tool_result(
+                format!("{}GROUP_RESULT_END", "result detail\n".repeat(15)),
+                call,
+                crate::types::ToolResult {
+                    success: true,
+                    output: None,
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            ),
+            ChatEntry::assistant(format!("{}GROUP_ASSISTANT_END", "paragraph\n\n".repeat(60))),
+        ];
+        state.active_agent_tasks.insert("inspect".into(), info);
+        let entry = ChatEntry::agent_group(vec!["inspect".into()]);
+        let compact = text(render_agent_group(&state, &entry, 80));
+        assert!(compact.contains("Searching TODO in src/ui"));
+        assert!(!compact.contains("Grep"));
+        state.is_transcript_mode = true;
+        let expanded = text(render_agent_group(&state, &entry, 80));
+        assert!(expanded.contains("Grep"));
+        assert!(expanded.contains(r#""pattern":"TODO""#));
+        assert!(expanded.contains("GROUP_RESULT_END"));
+        assert!(expanded.contains("GROUP_ASSISTANT_END"));
+        assert!(expanded.contains("2 tool uses"));
+        assert!(expanded.contains("1.2k tokens"));
+        for width in [1, 2, 5, 8, 24] {
+            assert!(render_agent_group(&state, &entry, width)
+                .iter()
+                .flatten()
+                .all(|line| line.width() <= usize::from(width)));
+        }
+        state.active_agent_tasks.get_mut("inspect").unwrap().status = AgentTaskStatus::Rejected;
+        let rejected = text(render_agent_group(&state, &entry, 80));
+        assert!(rejected.contains("2 tool uses"));
+        assert!(rejected.contains("1.2k tokens"));
     }
 
     #[test]

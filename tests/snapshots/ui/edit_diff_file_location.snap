@@ -1,0 +1,20 @@
+─── 64x10 ───
+  0│● Edit(notes.md)                                                │
+  1│  ⎿  Added 1 lines, removed 1 lines                             │
+  2│     notes.md                                                   │
+  3│              Lines 1–2                                         │
+  4│        1 │ - -- old heading                                    │
+  5│        1 │ + ++ new heading                                    │
+  6│        2 │   tail                                              │
+  7│                                                                │
+  8│                                                                │
+  9│                                                                │
+
+─── styles ───
+  0│0-1 bold,fg:rgb(153,153,153) · 2-5 bold,fg:cyan · 6-63 plain│
+  1│0-4 fg:rgb(80,80,80),bg:rgb(55,55,55) · 5-10 bg:rgb(55,55,55) · 11 bold,fg:green,bg:rgb(55,55,55) · 12-27 bg:rgb(55,55,55) · 28 bold,fg:red,bg:rgb(55,55,55) · 29-63 bg:rgb(55,55,55)│
+  2│0-4 bg:rgb(55,55,55) · 5-12 bold,fg:cyan,bg:rgb(55,55,55) · 13-63 bg:rgb(55,55,55)│
+  3│0-4 bg:rgb(55,55,55) · 5-22 fg:darkgray,bg:rgb(55,55,55) · 23-63 bg:rgb(55,55,55)│
+  4│0-4 bg:rgb(55,55,55) · 5-10 fg:darkgray,bg:idx(52) · 11-13 fg:red,bg:idx(52) · 14-27 fg:rgb(192,197,206),bg:idx(52) · 28-63 bg:rgb(55,55,55)│
+  5│0-4 bg:rgb(55,55,55) · 5-10 fg:darkgray,bg:idx(22) · 11-13 fg:green,bg:idx(22) · 14-27 fg:rgb(192,197,206),bg:idx(22) · 28-63 bg:rgb(55,55,55)│
+  6│0-4 bg:rgb(55,55,55) · 5-13 fg:darkgray,bg:rgb(55,55,55) · 14-17 fg:rgb(192,197,206),bg:rgb(55,55,55) · 18-63 bg:rgb(55,55,55)│

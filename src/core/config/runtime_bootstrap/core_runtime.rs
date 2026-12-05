@@ -103,9 +103,9 @@ fn register_core_command_tools(
     use crate::tools::SearchTool;
 
     if is_core_tool_enabled(selection_config, "Grep") {
-        registry.register_tool(Arc::new(SearchTool::new_with_base_dir(
+        registry.register_tool(Arc::new(SearchTool::new_with_config(
             global_state.clone(),
-            selection_config.agent_working_dir().to_path_buf(),
+            selection_config,
         )));
     }
 

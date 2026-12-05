@@ -1024,9 +1024,7 @@ fn pad_line_to_width(content_span: Span<'static>, target_width: usize) -> Line<'
     Line::from(vec![content_span, Span::styled(pad, span_style)])
 }
 
-/// hunk 头（`@@ -961,11 +961,36 @@`）里的行号区间是给 patch 工具看的定位信息：
-/// diff 块左侧栏已经给出每一行的行号，区间只是重复；只有 git 风格的尾部
-/// 章节/函数名（`@@ ... @@ fn main() {`）对人有信息量。
+/// 提取 hunk 头末尾的章节或函数名，不向用户暴露原始 patch 语法。
 pub fn hunk_header_context(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("@@")?;
     let end = rest.find("@@")?;
@@ -1038,70 +1036,84 @@ pub fn hunk_header_context(line: &str) -> Option<&str> {
     }
 }
 
-/// 面向用户的 hunk 头：保留章节名，去掉行号区间。
+/// 面向用户的分段位置：优先显示章节名，否则显示新文件中的实际行区间。
 pub fn format_hunk_header(line: &str) -> String {
-    match hunk_header_context(line) {
-        Some(context) => format!("@@ {} @@", context),
-        None => "@@".to_string(),
+    if let Some(context) = hunk_header_context(line) {
+        return context.to_string();
+    }
+    let Some((old_range, new_range)) = parse_hunk_ranges(line) else {
+        return crate::core::i18n::t1("ui.tool.diff_section");
+    };
+    // 纯删除 hunk 在新文件中没有内容，定位到旧文件的实际删除范围。
+    let (start, count) = if new_range.1 == 0 {
+        old_range
+    } else {
+        new_range
+    };
+    let range = if count > 1 {
+        format!("{}–{}", start, start.saturating_add(count - 1))
+    } else {
+        start.to_string()
+    };
+    crate::core::i18n::t1("ui.tool.diff_location").replace("{range}", &range)
+}
+
+/// 返回 hunk 范围；省略计数表示一行，显式零表示该侧没有内容。
+fn parse_diff_range(part: &str, sign: char) -> Option<(usize, usize)> {
+    let mut parts = part.strip_prefix(sign)?.split(',');
+    let start = parts.next()?.parse().ok()?;
+    let count = parts.next().map(str::parse).transpose().ok()?.unwrap_or(1);
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((start, count))
+}
+
+/// 仅接受完整的 unified diff hunk 定位头，避免把普通文本误当行号。
+fn parse_hunk_ranges(line: &str) -> Option<((usize, usize), (usize, usize))> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "@@" {
+        return None;
+    }
+    let old = parse_diff_range(parts.next()?, '-')?;
+    let new = parse_diff_range(parts.next()?, '+')?;
+    (parts.next()? == "@@").then_some((old, new))
+}
+
+/// 文件头可携带制表符分隔的时间戳；路径中的普通空格属于文件名。
+fn diff_header_path(path: &str) -> &str {
+    let path = path.split('\t').next().unwrap_or(path).trim();
+    path.strip_prefix("a/")
+        .or_else(|| path.strip_prefix("b/"))
+        .unwrap_or(path)
+}
+
+fn diff_language(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "rs" => "rust",
+        "ts" | "tsx" | "js" | "jsx" => "javascript",
+        "py" => "python",
+        "go" => "go",
+        "html" => "html",
+        "css" => "css",
+        "json" => "json",
+        "md" => "markdown",
+        "toml" => "toml",
+        _ => "text",
     }
 }
 
 pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-
-    // 1. Detect language from diff header
-    let mut language = "text";
-    for line in diff_content.lines().take(10) {
-        if line.starts_with("diff --git") {
-            // diff --git a/path/to/file.rs b/path/to/file.rs
-            if let Some(last) = line.split_whitespace().last() {
-                if let Some(ext) = last.split('.').last() {
-                    language = match ext {
-                        "rs" => "rust",
-                        "ts" | "tsx" | "js" | "jsx" => "javascript",
-                        "py" => "python",
-                        "go" => "go",
-                        "html" => "html",
-                        "css" => "css",
-                        "json" => "json",
-                        "md" => "markdown",
-                        "toml" => "toml",
-                        _ => "text",
-                    };
-                }
-            }
-            if language != "text" {
-                break;
-            }
-        } else if line.starts_with("+++ ") || line.starts_with("--- ") {
-            if let Some(path) = line.split_whitespace().last() {
-                if let Some(ext) = path.split('.').last() {
-                    let detected = match ext {
-                        "rs" => "rust",
-                        "ts" | "tsx" | "js" | "jsx" => "javascript",
-                        "py" => "python",
-                        "go" => "go",
-                        "html" => "html",
-                        "css" => "css",
-                        "json" => "json",
-                        "md" => "markdown",
-                        "toml" => "toml",
-                        _ => "text",
-                    };
-                    if detected != "text" {
-                        language = detected;
-                    }
-                }
-            }
-            if language != "text" {
-                break;
-            }
-        }
+    if wrap_width == 0 {
+        return lines;
     }
 
-    // 2. Parse lines
+    // 文件语言随行保存，后续文件不能改变前一个文件的高亮。
+    let mut language = "text";
+    let mut old_path = String::new();
     struct DiffLine {
-        line_type: u8, // 0: other, 1: hunk, 2: add, 3: del, 4: context
+        line_type: u8, // 0: 其他，1: 分段，2: 新增，3: 删除，4: 上下文，5: 文件
         old_line: Option<usize>,
         new_line: Option<usize>,
         content: String,
@@ -1112,6 +1124,8 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
     let mut current_old_line = 0;
     let mut current_new_line = 0;
     let mut in_hunk = false;
+    let mut remaining_old = 0usize;
+    let mut remaining_new = 0usize;
 
     // Safety limit for parsing large diffs to prevent UI freeze
     const MAX_PARSE_LINES: usize = 3000;
@@ -1128,67 +1142,71 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
         };
         let line = line_string.as_str();
 
-        if line.starts_with("@@") {
-            // @@ -192,4 +192,9 @@
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                let new_part = parts[2].trim_start_matches('+');
-                current_new_line = new_part
-                    .split(',')
-                    .next()
-                    .unwrap_or("0")
-                    .parse()
-                    .unwrap_or(0);
-
-                let old_part = parts[1].trim_start_matches('-');
-                current_old_line = old_part
-                    .split(',')
-                    .next()
-                    .unwrap_or("0")
-                    .parse()
-                    .unwrap_or(0);
-
-                // Adjust because hunk header is 1-based start
-                if current_new_line > 0 {
-                    current_new_line -= 1;
-                }
-                if current_old_line > 0 {
-                    current_old_line -= 1;
-                }
+        // 只在 hunk 内容耗尽后解释文件头，避免把正文中以 ---/+++ 开始的行吞掉。
+        if !in_hunk {
+            if line.starts_with("diff --git ") {
+                old_path.clear();
+                language = "text";
+                continue;
             }
-            in_hunk = true;
+            if let Some(path) = line.strip_prefix("--- ") {
+                old_path = diff_header_path(path).to_string();
+                continue;
+            }
+            if let Some(path) = line.strip_prefix("+++ ") {
+                let path = diff_header_path(path);
+                let path = if path == "/dev/null" { &old_path } else { path };
+                language = diff_language(path);
+                parsed_lines.push(DiffLine {
+                    line_type: 5,
+                    old_line: None,
+                    new_line: None,
+                    content: path.to_string(),
+                    language,
+                });
+                continue;
+            }
+        }
+
+        if let Some(((old_start, old_count), (new_start, new_count))) = parse_hunk_ranges(line) {
+            current_old_line = old_start.saturating_sub(1);
+            current_new_line = new_start.saturating_sub(1);
+            remaining_old = old_count;
+            remaining_new = new_count;
+            in_hunk = remaining_old > 0 || remaining_new > 0;
             parsed_lines.push(DiffLine {
                 line_type: 1,
                 old_line: None,
                 new_line: None,
                 content: format_hunk_header(line),
+                language,
             });
             continue;
         }
 
-        if !in_hunk {
-            if line.starts_with("---") || line.starts_with("+++") {
-                continue;
-            }
-        }
-
-        if line.starts_with('+') && !line.starts_with("+++") {
+        if in_hunk && line.starts_with('+') {
+            remaining_new = remaining_new.saturating_sub(1);
             current_new_line += 1;
             parsed_lines.push(DiffLine {
                 line_type: 2,
                 old_line: None,
                 new_line: Some(current_new_line),
                 content: line[1..].to_string(),
+                language,
             });
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if in_hunk && line.starts_with('-') {
+            remaining_old = remaining_old.saturating_sub(1);
             current_old_line += 1;
             parsed_lines.push(DiffLine {
                 line_type: 3,
                 old_line: Some(current_old_line),
                 new_line: None,
                 content: line[1..].to_string(),
+                language,
             });
-        } else if line.starts_with(' ') {
+        } else if in_hunk && line.starts_with(' ') {
+            remaining_old = remaining_old.saturating_sub(1);
+            remaining_new = remaining_new.saturating_sub(1);
             current_old_line += 1;
             current_new_line += 1;
             parsed_lines.push(DiffLine {
@@ -1196,9 +1214,12 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
                 old_line: Some(current_old_line),
                 new_line: Some(current_new_line),
                 content: line[1..].to_string(),
+                language,
             });
         } else if in_hunk && line.trim().is_empty() {
-            // Empty lines in hunk are context
+            // 兼容省略了空格前缀的空白上下文行。
+            remaining_old = remaining_old.saturating_sub(1);
+            remaining_new = remaining_new.saturating_sub(1);
             current_old_line += 1;
             current_new_line += 1;
             parsed_lines.push(DiffLine {
@@ -1206,16 +1227,11 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
                 old_line: Some(current_old_line),
                 new_line: Some(current_new_line),
                 content: String::new(),
-            });
-        } else {
-            // Other lines (e.g. diff header)
-            parsed_lines.push(DiffLine {
-                line_type: 0,
-                old_line: None,
-                new_line: None,
-                content: line.to_string(),
+                language,
             });
         }
+        // 元数据与无换行标记不消耗 hunk 行数，也不作为源代码渲染。
+        in_hunk = remaining_old > 0 || remaining_new > 0;
     }
 
     // 3. Calculate base indentation (Smart Indentation)
@@ -1247,13 +1263,8 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
     let mut last_line_num: Option<usize> = None;
     let _max_context_lines_without_gap = 5;
 
-    // 文件头（type 0，如 `diff --git` / `---` / `+++`）不显示；hunk 头要留
-    // （type 1），但只保留章节名 —— 左侧栏已有行号，`@@ -12,7 +12,9 @@` 的
-    // 区间数字是给 patch 工具看的重复信息。
-    let displayable_lines: Vec<&DiffLine> = parsed_lines
-        .iter()
-        .filter(|l| l.line_type == 1 || l.line_type == 2 || l.line_type == 3 || l.line_type == 4)
-        .collect();
+    // 文件名与分段位置是视觉元信息，不进入新增/删除计数或代码缩进计算。
+    let displayable_lines: Vec<&DiffLine> = parsed_lines.iter().collect();
 
     if displayable_lines.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -1271,20 +1282,32 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
     let render_limit = total_lines.min(MAX_RENDER_LINES);
 
     for (_idx, line) in displayable_lines.iter().enumerate().take(render_limit) {
-        // hunk 头单独渲染：它自己就是位置标记，所以清掉 `last_line_num` ——
-        // 否则紧随其后的内容行还会补一条 `═` 间隔线，同一个跳跃出现两个指示器。
-        if line.line_type == 1 {
+        // 文件和分段标题本身就是跳跃标记，避免紧随的正文重复补间隔线。
+        if line.line_type == 1 || line.line_type == 5 {
             last_line_num = None;
-            // 内容行的前缀是 `" {num} │ {marker} "`（gutter_width + 6 列），
-            // hunk 头缩进同样的宽度，视觉上就在同一列。
-            let indent = gutter_width + 6;
-            lines.push(Line::from(vec![
-                Span::styled(" ".repeat(indent), crate::ui::themes::theme::muted_style()),
-                Span::styled(
-                    truncate_to_display_width(&line.content, wrap_width.saturating_sub(indent)),
-                    Style::default().fg(Color::Cyan),
-                ),
-            ]));
+            let indent = if line.line_type == 1 {
+                (gutter_width + 6).min(wrap_width.saturating_sub(1))
+            } else {
+                0
+            };
+            let style = if line.line_type == 5 {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                crate::ui::themes::theme::muted_style()
+            };
+            lines.extend(
+                wrap_spans_to_width(
+                    vec![Span::styled(
+                        format!("{}{content}", " ".repeat(indent), content = line.content),
+                        style,
+                    )],
+                    wrap_width,
+                )
+                .into_iter()
+                .map(Line::from),
+            );
             continue;
         }
 
@@ -1382,7 +1405,7 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
         };
 
         // Render syntax highlighted content
-        let highlighted_line = highlight_code_line(display_content, language);
+        let highlighted_line = highlight_code_line(display_content, line.language);
 
         let mut spans = Vec::new();
         let gutter_style = crate::ui::themes::theme::muted_style();
@@ -1453,7 +1476,11 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
             spans.push(last);
         }
 
-        lines.push(Line::from(spans));
+        lines.extend(
+            wrap_spans_to_width(spans, wrap_width)
+                .into_iter()
+                .map(Line::from),
+        );
     }
 
     if total_lines > MAX_RENDER_LINES {
@@ -1486,20 +1513,33 @@ pub fn calculate_diff_stats(diff_content: &str) -> DiffStats {
     let mut current_file_added = false;
     let mut current_file_deleted = false;
 
-    for line in diff_content.lines() {
-        if line.starts_with("diff --git") {
-            // 新文件开始
+    let mut remaining_old = 0usize;
+    let mut remaining_new = 0usize;
+    for raw_line in diff_content.lines() {
+        let line = strip_ansi_codes(raw_line);
+        if let Some(((_, old_count), (_, new_count))) = parse_hunk_ranges(&line) {
+            remaining_old = old_count;
+            remaining_new = new_count;
+        } else if remaining_old > 0 || remaining_new > 0 {
+            if line.starts_with('+') {
+                additions += 1;
+                current_file_added = true;
+                remaining_new = remaining_new.saturating_sub(1);
+            } else if line.starts_with('-') {
+                deletions += 1;
+                current_file_deleted = true;
+                remaining_old = remaining_old.saturating_sub(1);
+            } else if line.starts_with(' ') || line.trim().is_empty() {
+                remaining_old = remaining_old.saturating_sub(1);
+                remaining_new = remaining_new.saturating_sub(1);
+            }
+        } else if line.starts_with("diff --git ") || line.starts_with("--- ") {
+            // 同时支持 git patch 与没有 diff --git 行的多文件 unified diff。
             if current_file_added || current_file_deleted {
                 files_changed += 1;
             }
             current_file_added = false;
             current_file_deleted = false;
-        } else if line.starts_with('+') && !line.starts_with("+++") {
-            additions += 1;
-            current_file_added = true;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            deletions += 1;
-            current_file_deleted = true;
         }
     }
 
@@ -1786,8 +1826,8 @@ mod tests {
     }
 
     #[test]
-    fn diff_block_keeps_hunk_section_but_drops_line_ranges() {
-        // 行号区间是给 patch 工具看的，左侧栏已有行号；章节名才对人有信息量。
+    fn diff_block_keeps_file_and_section_without_patch_syntax() {
+        // 文件归属与章节名保留，原始 patch 定位语法不直接展示。
         let diff = "diff --git a/src/main.rs b/src/main.rs\n\
 --- a/src/main.rs\n\
 +++ b/src/main.rs\n\
@@ -1803,7 +1843,7 @@ mod tests {
             .collect();
 
         assert!(
-            rendered.iter().any(|l| l.contains("@@ fn main() { @@")),
+            rendered.iter().any(|l| l.trim() == "fn main() {"),
             "章节名要保留，实际渲染: {rendered:#?}"
         );
         assert!(
@@ -1814,8 +1854,9 @@ mod tests {
             !rendered
                 .iter()
                 .any(|l| l.contains("diff --git") || l.contains("+++ b/")),
-            "文件头不进 diff 块，实际渲染: {rendered:#?}"
+            "原始文件头不进 diff 块，实际渲染: {rendered:#?}"
         );
+        assert_eq!(rendered[0], "src/main.rs");
         assert!(
             rendered.iter().any(|l| l.contains("let z = 4;")),
             "新增行必须在，实际渲染: {rendered:#?}"
@@ -1829,7 +1870,7 @@ mod tests {
         }
     }
 
-    /// 无章节名的 hunk 头退化为 `@@` 分隔标记 —— 仍然只渲染头部，不补 `═`。
+    /// 无章节名时显示可读行区间，同一位置不重复补 `═`。
     #[test]
     fn hunk_headers_replace_the_gap_separator() {
         let diff = "@@ -1,2 +1,2 @@\n a\n-b\n+B\n\
@@ -1840,11 +1881,94 @@ mod tests {
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
         assert!(!rendered.iter().any(|l| l.contains('═')));
+        for range in ["1–2", "40–41"] {
+            let label = crate::core::i18n::t1("ui.tool.diff_location").replace("{range}", range);
+            assert!(
+                rendered.iter().any(|line| line.trim() == label),
+                "{rendered:#?}"
+            );
+        }
+        assert!(!rendered.iter().any(|line| line.contains("@@")));
+    }
+
+    #[test]
+    fn hunk_locations_handle_omitted_counts_and_pure_deletions() {
+        let label =
+            |range| crate::core::i18n::t1("ui.tool.diff_location").replace("{range}", range);
+        assert_eq!(format_hunk_header("@@ -4 +5 @@"), label("5"));
+        assert_eq!(format_hunk_header("@@ -7,3 +6,0 @@"), label("7–9"));
+        assert_eq!(format_hunk_header("@@ -0,0 +1,2 @@"), label("1–2"));
+        assert_eq!(format_hunk_header("@@ -1 +1 @@ fn main()"), "fn main()");
         assert_eq!(
-            rendered.iter().filter(|l| l.contains("@@")).count(),
-            2,
-            "两个 hunk 头都要渲染: {rendered:#?}"
+            format_hunk_header("@@ invalid @@"),
+            crate::core::i18n::t1("ui.tool.diff_section")
         );
+        assert!(parse_diff_range("+1,2,3", '+').is_none());
+    }
+
+    #[test]
+    fn diff_block_preserves_header_like_source_lines_and_counts_them() {
+        let diff = "--- a/notes.md\n+++ b/notes.md\n@@ -1,2 +1,2 @@\n--- old heading\n+++ new heading\n tail\n";
+        let lines = build_diff_block(diff, 80);
+        let text = lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("-- old heading"), "{text}");
+        assert!(text.contains("++ new heading"), "{text}");
+        assert!(text.contains("  2 │   tail"), "{text}");
+        let stats = calculate_diff_stats(diff);
+        assert_eq!(
+            (stats.additions, stats.deletions, stats.files_changed),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn diff_block_keeps_each_file_and_its_syntax_language() {
+        let first = "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-let n = 1;\n+let n = 2;\n";
+        let second =
+            "--- a/settings.json\n+++ b/settings.json\n@@ -1 +1 @@\n-{\"n\":1}\n+{\"n\":2}\n";
+        let combined = build_diff_block(&format!("{first}{second}"), 80);
+        let rust = build_diff_block(first, 80);
+        let json = build_diff_block(second, 80);
+        assert_eq!(&combined[..rust.len()], rust.as_slice());
+        assert_eq!(&combined[rust.len()..], json.as_slice());
+        let stats = calculate_diff_stats(&format!("{first}{second}"));
+        assert_eq!(
+            (stats.additions, stats.deletions, stats.files_changed),
+            (2, 2, 2)
+        );
+    }
+
+    #[test]
+    fn diff_block_deleted_file_uses_old_path_and_range() {
+        let diff = "--- a/old file.rs\t2026-01-01\n+++ /dev/null\n@@ -4,2 +3,0 @@\n-old\n-file\n\\ No newline at end of file\n";
+        let lines = build_diff_block(diff, 80);
+        assert_eq!(lines[0].to_string(), "old file.rs");
+        let label = crate::core::i18n::t1("ui.tool.diff_location").replace("{range}", "4–5");
+        assert_eq!(lines[1].to_string().trim(), label);
+        assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn diff_block_wraps_long_metadata_and_source_at_narrow_widths() {
+        let diff = "--- a/very/long/中文文件.rs\n+++ b/very/long/中文文件.rs\n@@ -1 +1 @@ a long section name\n-old content\n+一段很长的新增代码 with ASCII content\n";
+        assert!(build_diff_block(diff, 0).is_empty());
+        for width in [2, 8, 20, 44] {
+            let lines = build_diff_block(diff, width);
+            assert!(!lines.is_empty());
+            for line in &lines {
+                assert!(line.width() <= width, "width={width}: {line:?}");
+            }
+            let text: String = lines.iter().map(|line| line.to_string()).collect();
+            assert!(text.contains("very/long/中文文件.rs"), "{text}");
+            assert!(
+                text.contains("一段很长的新增代码 with ASCII content"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
