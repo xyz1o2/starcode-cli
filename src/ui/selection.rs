@@ -303,7 +303,28 @@ pub fn copy_selection(state: &mut ChatState) -> Result<(), String> {
     };
     let text = selected_text(&range, |entry_idx| entry_rendered_lines(state, entry_idx))
         .ok_or_else(|| "选区为空".to_string())?;
-    crate::ui::utils::clipboard::copy_to_clipboard(&text)
+    #[cfg(not(test))]
+    {
+        crate::ui::utils::clipboard::copy_to_clipboard(&text)
+    }
+    #[cfg(test)]
+    {
+        TEST_CLIPBOARD_WRITES.with(|writes| writes.borrow_mut().push(text));
+        Ok(())
+    }
+}
+
+// 单元测试只记录复制结果，不触碰系统剪贴板或向终端发送 OSC 52。
+#[cfg(test)]
+thread_local! {
+    static TEST_CLIPBOARD_WRITES: std::cell::RefCell<Vec<String>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_clipboard_writes() -> Vec<String> {
+    TEST_CLIPBOARD_WRITES.with(|writes| std::mem::take(&mut *writes.borrow_mut()))
 }
 
 #[cfg(test)]

@@ -60,10 +60,36 @@ Abort 只请求取消并进入收尾，不提前宣布 Done。流排空/上下�
 - B：`StarAgent` → inner Agent → fresh loop 逐层传递 steering Notify；等待层优先检查 abort、steering 队列与当前身份邮箱，`GotInput` 返回循环 turn 边界，不提前消费消息或放弃子任务。steering 立即唤醒，邮箱保留 500ms 轮询兜底；空许可不触发空 provider turn。
 - D：任务更新新增显式 `sub_entries_is_snapshot`，旧载荷缺省仍为增量。通知中的非空累计 transcript 作为快照替换；同文不同事件不去重；显式空快照可清空，但失败通知无 entries 时保留已有证据。终态重放保留已落定状态、具体失败诊断与累计统计，允许通用 Failed 被实际原因补全。
 
-### 验证进度（完成后汇总最终门禁）
+- C：Abort 只置取消标记，重复请求不重复运行 hooks；流拥有者完整排空到 EOF、释放借用后才发布唯一 Done。收尾仍接收确认、定向 stop 与安全控制；关闭的请求/广播分支退出 select，避免忙循环。重试前也排空旧流，并把错误之后的实际输出计入重试判据，避免重放副作用。Shutdown 之后的 SaveSession/RunSubtask 显式失败回执，不启动后置任务。
+- 失败通知的空白诊断不再覆盖已有内容；完整错误仍保留在原始通知/输出文件中。
 
-- A/B 定向：agent core 11 passed，Explore 只读策略 1 passed，wrapper signal 接线 1 passed，i18n 一致性 4 passed。
-- D 定向：UI stream 85 passed，notification 10 passed，详情 Ctrl+C 定向 stop 1 passed。
-- `cargo check --workspace --all-targets --locked` 已执行通过；取消收尾仍在补测，最终修改后会重新验证。
-- 全量 fmt 检查发现未修改的既有文件也有格式差异：`src/agent/subagent/progress.rs`、`src/ui/app/logic.rs`、`src/ui/components/status_line/tests.rs`。已用 git diff 确认这三处未修改；不为本次修复批量格式化无关文件。本轮修改文件单独格式化，最终结果另记。
-- 首轮新增测试因 `LoopState::new` 的 usize/i32 参数不匹配编译失败，已修正并重跑上述 A/B 测试通过；不将首次失败隐去。
+### 最终验证
+
+| 检查 | 实际结果 |
+| --- | --- |
+| locked 全目标 check | 最终代码重新执行，通过 |
+| runner 生命周期 | 29 passed |
+| agent core | 11 passed |
+| 工具处理策略 | 18 passed（包含新增 Explore 只读策略回归） |
+| wrapper signal 接线 | 1 passed |
+| i18n 一致性 | 4 passed |
+| streaming session / session | 5 / 10 passed |
+| UI stream / notification | 85 / 10 passed |
+| 详情 Ctrl+C 定向 stop | 1 passed |
+| 文档测试 | exit 0，3 ignored，无实际执行的 doctest |
+| 本轮修改文件 rustfmt / git diff --check | 通过 |
+| 全量 lib，最终重跑 | **3030 passed / 14 failed / 7 ignored**，exit 101，不是全绿 |
+| 全量 fmt | 未通过，仍有下列三个既有文件的格式差异 |
+
+全量 lib 失败复核：首轮为 3022 passed / 13 failed / 7 ignored；在独立临时目录从开工 HEAD `b237552` 导出未修改基线复跑，**这 13 项均复现**。最终重跑额外出现 `core::mcp::transport::tests::http_headers_reach_the_configured_origin_but_not_a_redirect` 的 `contains("307")` 断言失败；该测试随后在当前代码单独重跑 **1 passed**，尚未查明整套运行下的偶发原因。没有修改这些无关失败或自动接受快照。
+
+全量 fmt 的既有差异文件：`src/agent/subagent/progress.rs`、`src/ui/app/logic.rs`、`src/ui/components/status_line/tests.rs`。未将无关格式修改混入本轮。
+
+首轮新增测试曾因 `LoopState::new` 的 usize/i32 参数不匹配编译失败，修正后相关测试通过；取消测试亦修正了一处测试字符串的泛型推断错误后重跑通过。
+
+### 边界与未验证项
+
+- 未发真实计费模型请求、未做真实 TUI/终端交互复现。模拟流覆盖控制请求与 Done/EOF 时序，不等同于真实终端验收。
+- UI 原有 1.5 秒取消宽限期仍可恢复输入外观，不代表 worker 已退出；本轮统一的是执行流与 Done 的提交时序，没有新增真暂停状态机。
+- 本轮不调整后台默认值、不扩大 Explore 权限、不自动向子任务广播 steering；邮箱来信仍用 500ms 轮询兜底。
+- 实施期间出现其他并行的鼠标/状态修改，未覆盖；最终检查时 HEAD 已由外部并行操作变为 `c229e00`，包含本轮主要改动。本执行者未运行 commit/push，额外空白诊断保护与本段验收记录仍作为未提交补丁保留。

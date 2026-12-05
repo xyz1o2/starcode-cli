@@ -116,6 +116,7 @@ impl TaskNotification {
                 NotificationStatus::Failed => self.result.clone(),
                 NotificationStatus::Killed => "⏹ Killed".to_string(),
             })
+            .filter(|text| !text.trim().is_empty())
         };
         let has_transcript_snapshot = !entries.is_empty();
         let payload = AgentTaskUpdatePayload::new(&self.task_id, agent_type)
@@ -315,6 +316,8 @@ mod tests {
         );
         assert!(!payload.sub_entries_is_snapshot);
         assert!(payload.new_sub_entries.is_empty());
+        notification.result = " \n\t".into();
+        assert!(notification.ui_payload().last_tool_info.is_none());
     }
 
     #[test]
