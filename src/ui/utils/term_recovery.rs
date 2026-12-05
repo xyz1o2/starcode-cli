@@ -27,6 +27,60 @@ pub fn mouse_capture_disabled_by_env() -> bool {
         .unwrap_or(false)
 }
 
+/// 是否被环境变量显式关闭了键盘增强协议（STARCODE_KITTY_KEYS=0/false/off）。
+///
+/// 关掉后终端继续发 legacy 编码：Esc 仍然有歧义（crossterm 要等一小段时间才能
+/// 断定「这是 Esc 而不是某个序列的前半截」），Shift+Enter 也退化成普通 Enter。
+/// 排障用 —— 怀疑某个终端/多路复用器对 CSI > Ps u 处理不当时设成 0。
+pub fn keyboard_enhancement_disabled_by_env() -> bool {
+    std::env::var("STARCODE_KITTY_KEYS")
+        .map(|v| v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+        .unwrap_or(false)
+}
+
+/// 请求终端进入 **kitty 键盘协议**（CSI > Ps u，crossterm 0.29 已内建解析）。
+///
+/// # 为什么值得开
+///
+/// legacy 编码下终端把 Esc 与 `ESC [` 开头的序列挤在同一个字节流里，应用只能靠
+/// 超时猜「这是 Esc 还是方向键的前半截」——代价是每次 Esc 都晚一拍，而 Esc 恰好
+/// 是打断模型回合最需要即时的那个键。开启 `DISAMBIGUATE_ESCAPE_CODES` 后终端
+/// 直接给出无歧义编码，Esc 立即到达；同时 Shift+Enter / Ctrl+Enter 变成可区分的
+/// 组合键，输入框才真正有条件支持「Shift+Enter 换行」（见
+/// `events::input` 的 Enter 分支）。
+///
+/// `REPORT_EVENT_TYPES` 让终端上报按下/松开/重复三类事件，松开事件由事件循环
+/// 统一过滤（`key.kind != KeyEventKind::Release`），换来的是按键重复不再靠
+/// 终端的重复率猜测。
+///
+/// # 失败与兼容
+///
+/// 不支持的终端按「未知 CSI 序列」忽略，行为与不开完全一致；tmux 等多路复用器
+/// 也会吞掉它。所以这里是 best-effort，写失败不报错。
+///
+/// **必须配对弹出**：进程异常退出而没弹栈，用户的外层 shell 会开始收到 CSI-u
+/// 编码的按键（回车、方向键全部失效）。`init_terminal` 的「clean slate」阶段与
+/// `cleanup_terminal` 都会无条件弹一次，panic hook 也走 `cleanup_terminal`。
+pub fn push_keyboard_enhancement() {
+    if keyboard_enhancement_disabled_by_env() {
+        return;
+    }
+    use crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+    let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+    let _ = crossterm::execute!(std::io::stdout(), PushKeyboardEnhancementFlags(flags));
+    let _ = std::io::stdout().flush();
+}
+
+/// 弹出键盘增强协议栈（best-effort，无条件执行）。
+///
+/// 无条件是因为它同时承担「上一次会话崩溃后的恢复」：栈是终端侧的全局状态，
+/// 与本进程是否推过无关。栈空时终端忽略该序列。
+pub fn pop_keyboard_enhancement() {
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+    let _ = std::io::stdout().flush();
+}
+
 /// 按默认开启的策略（重新）启用鼠标捕获。
 ///
 /// 恢复流程中 `disable_raw_mode` 会还原初始控制台模式，连带丢失 Windows

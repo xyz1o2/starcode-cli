@@ -870,6 +870,10 @@ fn init_terminal() -> Result<
     // This handles the case where a previous session crashed without cleanup.
     let _ = disable_raw_mode();
     let _ = execute!(stdout(), LeaveAlternateScreen);
+    // 键盘增强协议栈是**终端侧全局状态**：上一次会话若在推栈后崩溃没弹，用户
+    // 的 shell 会继续收到 CSI-u 编码的按键（回车/方向键全部失效）。这里无条件
+    // 弹一次，栈空时终端忽略该序列。
+    crate::ui::utils::term_recovery::pop_keyboard_enhancement();
 
     // Reset terminal state: disable bracketed paste, switch to main screen, show cursor
     let _ = crossterm::execute!(stdout(), crossterm::event::DisableBracketedPaste);
@@ -897,6 +901,11 @@ fn init_terminal() -> Result<
     let _ = stdout().write_all(b"\x1b[22;0t");
     let _ = crossterm::execute!(stdout(), crossterm::terminal::SetTitle("StarCode"));
     let _ = crossterm::execute!(stdout(), crossterm::event::EnableBracketedPaste);
+    // kitty 键盘协议：Esc 不再需要 crossterm 靠超时判定（立即到达），Shift+Enter /
+    // Ctrl+Enter 变成可区分的组合键。必须在 raw mode 与 alternate screen 就位之后
+    // 推 —— 之前推的话，这期间的按键会以未解析的 CSI-u 形态漏进来。
+    // `STARCODE_KITTY_KEYS=0` 可关；cleanup_terminal 负责弹栈。
+    crate::ui::utils::term_recovery::push_keyboard_enhancement();
     // 默认启用鼠标捕获：滚轮以真实鼠标事件到达，直接滚动聊天区，
     // 不再经终端转成 Up/Down 箭头键污染输入历史。
     //
@@ -1007,6 +1016,9 @@ pub(crate) fn cleanup_terminal() {
     let _ = std::io::stdout().write_all(b"\x1b[23;0t");
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+    // 弹键盘增强协议栈。必须在这里（panic hook 也走这条路）：漏弹一次，用户
+    // 回到的 shell 就再也认不出回车和方向键。无条件执行，栈空时终端忽略。
+    crate::ui::utils::term_recovery::pop_keyboard_enhancement();
     let _ = std::io::stdout().write_all(b"\x1b[?25h"); // show cursor
     let _ = std::io::stdout().write_all(b"\x1b[0m"); // reset attributes
     let _ = std::io::stdout().flush();

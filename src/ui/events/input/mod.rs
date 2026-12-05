@@ -1398,9 +1398,15 @@ pub async fn handle_key_event(
             }
 
             if !state.show_help {
-                // Check for Alt+Enter or Ctrl+Enter for newline
+                // 修饰键 + Enter = 换行（不发送）。
+                //
+                // Shift+Enter 依赖 kitty 键盘协议（见
+                // `term_recovery::push_keyboard_enhancement`）：legacy 编码下终端把
+                // Shift+Enter 发成普通 Enter，所以不支持该协议的终端上这一项不会
+                // 生效，行为与从前一致。Alt/Ctrl+Enter 是原有的两条路径，不受影响。
                 if key.modifiers.contains(KeyModifiers::ALT)
                     || key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::SHIFT)
                 {
                     state.textarea.insert_newline();
                     sync_input_from_textarea(state);

@@ -270,7 +270,11 @@ pub fn map_key(state: &crate::ui::state::ChatState, key: &KeyEvent) -> Option<Ui
     match key.code {
         KeyCode::Up if overlay => Some(UiAction::SelectPrev),
         KeyCode::Down if overlay => Some(UiAction::SelectNext),
-        KeyCode::Enter if overlay => Some(UiAction::AcceptSuggestion),
+        // Shift+Enter 留给输入框换行：浮层开着时它也不能被「采纳建议」吃掉，
+        // 否则「想换行却发出了消息」。不带 SHIFT 的 Enter 行为不变。
+        KeyCode::Enter if overlay && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            Some(UiAction::AcceptSuggestion)
+        }
         KeyCode::Tab | KeyCode::Char('\t')
             if state.show_mention_hints || state.show_command_hints =>
         {
@@ -289,8 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_char_is_not_a_global_binding() {
-        assert_eq!(
+    fn plain_char_is_not_a_global_binding() {        assert_eq!(
             binding_for(&key(KeyCode::Char('a'), KeyModifiers::NONE)),
             None
         );

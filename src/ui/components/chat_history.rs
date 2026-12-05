@@ -277,6 +277,11 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
 
     // Single pass: render once, use for both height tracking and output.
     let mut all_lines: Vec<Line<'static>> = Vec::new();
+    // 条目 [0, idx) 的累计高度。原先每处理一个脏条目就调一次
+    // `virtual_list.prefix_height(idx)`，那是一次 O(n) 遍历 —— 主题/宽度变化触发
+    // `mark_all_dirty` 时整份重建退化成 O(n²)，长会话里就是一次肉眼可见的卡顿。
+    // 高度按 idx 顺序定稿，所以这里顺序累加即可，O(1) 拿到同一个值。
+    let mut running_prefix = 0usize;
     for idx in 0..history_len {
         let entry = &state.chat_history[idx];
         let represented = agent_tool_is_represented(state, entry);
@@ -325,7 +330,7 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
             }
             let h = lines.len().min(u16::MAX as usize) as u16;
             let old_height = state.virtual_list.get_height(idx);
-            let prefix_height = state.virtual_list.prefix_height(idx);
+            let prefix_height = running_prefix;
             state.virtual_list.set_height(idx, h);
             // 高度变化不能把用户正在看的内容整体推走。auto-follow 时滚动位置
             // 会在 app/mod.rs 按底部重新计算；只有用户主动往上看时，才补偿
@@ -369,6 +374,9 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
                 all_lines.extend(lines);
             }
         }
+        // 本条目高度已定稿（stale 分支刚写入，非 stale 分支沿用缓存值），
+        // 累加进前缀和供下一个条目使用。
+        running_prefix += state.virtual_list.get_height(idx) as usize;
     }
 
     // Apply text selection highlighting to visible entries
