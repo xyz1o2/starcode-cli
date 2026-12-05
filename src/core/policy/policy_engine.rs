@@ -67,6 +67,8 @@ pub struct PolicyEngine {
     non_interactive: bool,
     allow_hooks: bool,
     approval_mode: ApprovalMode,
+    /// 主会话规则加载目录；执行器调用另传当前代理工作目录，不能串用父代理路径。
+    project_dir: Option<std::path::PathBuf>,
     session_allowances: std::collections::HashSet<String>, // tool_name
     /// **本轮**免确认放行的工具（skill 的 `allowed-tools`）。
     ///
@@ -119,6 +121,7 @@ impl PolicyEngine {
             non_interactive: config.non_interactive.unwrap_or(false),
             allow_hooks: config.allow_hooks.unwrap_or(true),
             approval_mode: config.approval_mode.unwrap_or(ApprovalMode::Default),
+            project_dir: None,
             session_allowances: std::collections::HashSet::new(),
             turn_grants: std::collections::HashSet::new(),
             turn_denials: std::collections::HashSet::new(),
@@ -229,6 +232,7 @@ impl PolicyEngine {
 
     /// 装载 `.star/permissions.json`（旧格式）+ settings.json 的 `permissions` 段（新格式）。
     pub fn load_project_permissions(&mut self, cwd: &std::path::Path) {
+        self.project_dir = cwd.canonicalize().ok();
         let home = dirs::home_dir().unwrap_or_else(|| cwd.to_path_buf());
         self.load_permission_rules(&cwd.to_path_buf(), &home);
         self.settings_permissions = SettingsPermissions::from_project(cwd);
@@ -385,6 +389,7 @@ impl PolicyEngine {
         tool_name: &str,
         args: &serde_json::Value,
         tool_declared_read_only: Option<bool>,
+        working_dir: Option<&std::path::Path>,
     ) -> crate::core::auto_mode::service::AutoVerdict {
         use crate::core::auto_mode::service::AutoVerdict;
         // 工具自己声明「只读」→ 放行。
@@ -478,16 +483,17 @@ impl PolicyEngine {
                             AutoVerdict::Undecided
                         }
                     }
-                    // Edit/Write：项目目录内交给分类器（写文件通常安全，但要看用户
-                    // 意图），系统路径一律拦截。
+                    // 普通工作目录内编辑本地批准；显式 ask/deny 在消费 Allow 前处理。
+                    // 不安全或无法确定的路径仍走分类器，不能只按工具名放行。
                     "Edit" | "Write" | "MultiEdit" | "SmartEdit" | "NotebookEdit" => {
-                        if let Some(path) = Self::tool_params_path(args) {
-                            if dangerous_patterns::is_system_path(&path) {
-                                AutoVerdict::Deny {
-                                    reason: format!("Write to system path blocked: {}", path),
-                                }
-                            } else {
-                                AutoVerdict::Undecided
+                        let paths = super::project_edit::targets(tool_name, args).unwrap_or_default();
+                        if let Some(path) = paths.iter().find(|path| dangerous_patterns::is_system_path(path)) {
+                            AutoVerdict::Deny {
+                                reason: format!("Write to system path blocked: {}", path),
+                            }
+                        } else if super::project_edit::allowed(tool_name, args, working_dir) {
+                            AutoVerdict::Allow {
+                                reason: "auto mode: ordinary edit within the working directory".into(),
                             }
                         } else {
                             AutoVerdict::Undecided
@@ -541,12 +547,25 @@ impl PolicyEngine {
         policy_identity: Option<&str>,
         permission: crate::core::permissions::PermissionHit,
     ) -> CheckResult {
+        self.check_with_permission_in_dir_for(tool_call, server_name, policy_identity, permission, None).await
+    }
+
+    /// 工作目录来自执行器配置，不从模型参数获取，隔离 worktree 不借用主会话目录。
+    pub(crate) async fn check_with_permission_in_dir_for(
+        &self,
+        tool_call: &FunctionCall,
+        server_name: Option<&str>,
+        policy_identity: Option<&str>,
+        permission: crate::core::permissions::PermissionHit,
+        working_dir: Option<&std::path::Path>,
+    ) -> CheckResult {
         self.evaluate_for(
             tool_call,
             server_name,
             policy_identity,
             permission,
             EvaluationStage::Complete,
+            working_dir,
         )
         .await
     }
@@ -564,6 +583,7 @@ impl PolicyEngine {
             policy_identity,
             crate::core::permissions::PermissionHit::None,
             EvaluationStage::LocalRecheck,
+            None,
         )
         .await
     }
@@ -575,6 +595,7 @@ impl PolicyEngine {
         policy_identity: Option<&str>,
         permission: crate::core::permissions::PermissionHit,
         stage: EvaluationStage,
+        working_dir: Option<&std::path::Path>,
     ) -> CheckResult {
         use crate::core::auto_mode::service::AutoVerdict;
 
@@ -623,7 +644,8 @@ impl PolicyEngine {
         // 本地判定只做一次，硬拒绝必须先于所有授权，白名单仍沿用原来的口径。
         let local_verdict = match self.approval_mode {
             ApprovalMode::Default | ApprovalMode::AcceptEdits | ApprovalMode::Auto => {
-                self.mode_auto_verdict(&tool_call.name, args, tool_call.read_only)
+                self.mode_auto_verdict(&tool_call.name, args, tool_call.read_only,
+                    working_dir.or(self.project_dir.as_deref()))
             }
             _ => AutoVerdict::Undecided,
         };

@@ -148,11 +148,12 @@ impl MessageBus {
         server_name: Option<&str>,
         policy_identity: Option<&str>,
         permission: crate::core::permissions::PermissionHit,
+        working_dir: &std::path::Path,
     ) -> crate::core::policy::CheckResult {
         self.policy_engine
             .read()
             .await
-            .check_with_permission_for(tool_call, server_name, policy_identity, permission)
+            .check_with_permission_in_dir_for(tool_call, server_name, policy_identity, permission, Some(working_dir))
             .await
     }
 

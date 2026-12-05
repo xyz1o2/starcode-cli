@@ -792,6 +792,7 @@ impl ToolExecutor {
                 None,
                 self.config.agent_identity.as_deref(),
                 permission_hit,
+                self.config.agent_working_dir(),
             )
             .await;
 
@@ -1034,6 +1035,7 @@ impl ToolExecutor {
                     None,
                     self.config.agent_identity.as_deref(),
                     permission_hit,
+                    self.config.agent_working_dir(),
                 )
                 .await;
 
