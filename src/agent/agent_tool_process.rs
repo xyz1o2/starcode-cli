@@ -1928,10 +1928,21 @@ mod tests {
                 );
             }
             let count_reminders = |messages: &[StarMessage]| {
-                messages.iter().filter(|message| message.content.as_deref()
-                    .is_some_and(|text| text.starts_with("[VERIFICATION_REMINDER]"))).count()
+                messages
+                    .iter()
+                    .filter(|message| {
+                        message
+                            .content
+                            .as_deref()
+                            .is_some_and(|text| text.starts_with("[VERIFICATION_REMINDER]"))
+                    })
+                    .count()
             };
-            assert_eq!(count_reminders(&messages), usize::from(!suppressed), "{scenario}");
+            assert_eq!(
+                count_reminders(&messages),
+                usize::from(!suppressed),
+                "{scenario}"
+            );
             assert_eq!(loop_state.budget.calls_total, budget_before);
             assert_eq!(*calls.lock().unwrap(), ["Edit"]);
             assert!(!state.is_pending(), "{scenario}");
@@ -2047,7 +2058,11 @@ mod tests {
         agent.remind_pending_verification(&mut messages, &mut state, false);
         assert!(calls.lock().unwrap().is_empty());
         assert!(!state.is_pending());
-        assert_eq!(messages.len(), 1, "a denied command must not trigger another reminder");
+        assert_eq!(
+            messages.len(),
+            1,
+            "a denied command must not trigger another reminder"
+        );
     }
 
     #[tokio::test]
