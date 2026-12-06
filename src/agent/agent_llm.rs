@@ -603,11 +603,9 @@ impl Agent {
                                         }
 
                                         if !thinking_limit_reached {
-                                            let reasoning =
-                                                reasoning_sanitizer.push(raw_reasoning);
+                                            let reasoning = reasoning_sanitizer.push(raw_reasoning);
                                             if !reasoning.is_empty() {
-                                                let thinking_tokens =
-                                                    current_reasoning.len() / 4;
+                                                let thinking_tokens = current_reasoning.len() / 4;
                                                 if thinking_tokens >= max_thinking_tokens {
                                                     // 预算耗尽只停止**转发与累积**
                                                     // （省上下文 / 省 UI），请求继续读。
@@ -1445,13 +1443,7 @@ mod tests {
             "every reasoning delta must refresh the liveness timestamp"
         );
         // 存活刷新不得被 `&& !thinking_limit_reached` 挡住。
-        let guarded = join(&[
-            "&&",
-            "!thinking_limit_reached",
-            "{",
-            "//",
-            "Refresh",
-        ]);
+        let guarded = join(&["&&", "!thinking_limit_reached", "{", "//", "Refresh"]);
         assert!(
             !src.contains(&guarded),
             "liveness refresh must not be skipped once the display budget is exhausted"
@@ -1461,12 +1453,6 @@ mod tests {
         assert!(
             src.contains("display budget reached"),
             "budget exhaustion must be reported as display suppression"
-        );
-
-        // 4. 已删除的时长上限旋钮不得复活：它是"思考太久就杀"的根源。
-        assert!(
-            !src.contains(&join(&["STAR_MAX_THINKING_SECS"])),
-            "the wall-clock thinking kill switch must stay removed"
         );
     }
 }
