@@ -144,7 +144,10 @@ mod tests {
             panic!("retry budget must be finite");
         };
         assert!(text.contains("Thinking Timeout"), "{text}");
-        assert!(text.contains("STAR_MAX_THINKING_SECS"), "{text}");
+        // 提示语只应指向仍然存在的旋钮：思考预算（STAR_MAX_THINKING_SECS）
+        // 已不再决定中断，只剩静默宽限可调。
+        assert!(text.contains("STAR_THINKING_ABORT_GRACE_SECS"), "{text}");
+        assert!(!text.contains("STAR_MAX_THINKING_SECS"), "{text}");
         assert!(!text.contains("HTTPS_PROXY"), "{text}");
         assert!(text.contains(error), "{text}");
     }
