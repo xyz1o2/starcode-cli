@@ -287,7 +287,7 @@ impl BaseDeclarativeTool for TodoWriteTool {
     }
 
     fn description(&self) -> &str {
-        "Update the todo list for the current session. To be used proactively and often to track progress and pending tasks. Make sure that at least one task is in_progress at all times. Always provide both content (imperative) and activeForm (present continuous) for each task."
+        "Update the todo list for the current session. To be used proactively and often to track progress and pending tasks. Keep exactly one task in_progress while work remains, and set every task to completed once the work is done — a fully completed list is cleared. Always provide both content (imperative) and activeForm (present continuous) for each task."
     }
 
     fn kind(&self) -> crate::core::tools::tools::Kind {
@@ -403,7 +403,7 @@ impl ToolInvocation for TodoWriteInvocation {
             Ok(ToolResult {
                 llm_content: None,
                 return_display: None,
-                output: "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable".to_string(),
+                output: "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable. If every task is now completed the list has been cleared; do not leave finished work as in_progress or pending.".to_string(),
                 error: None,
                 data: Some(json!({
                     "workspace": workspace.display().to_string(),
