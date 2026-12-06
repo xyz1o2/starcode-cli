@@ -57,7 +57,9 @@ impl AutoVerdict {
         match self {
             AutoVerdict::Allow { .. } => ClassifierDecision::Allow,
             AutoVerdict::Deny { .. } => ClassifierDecision::Deny,
-            AutoVerdict::Ask { .. } | AutoVerdict::Unavailable { .. } | AutoVerdict::Undecided => ClassifierDecision::Ask,
+            AutoVerdict::Ask { .. } | AutoVerdict::Unavailable { .. } | AutoVerdict::Undecided => {
+                ClassifierDecision::Ask
+            }
         }
     }
 
@@ -73,7 +75,10 @@ impl AutoVerdict {
 
     /// 这个裁决是否还需要再往下问（分类器失灵时只能问人）。
     pub fn needs_user(&self) -> bool {
-        matches!(self, AutoVerdict::Ask { .. } | AutoVerdict::Unavailable { .. } | AutoVerdict::Undecided)
+        matches!(
+            self,
+            AutoVerdict::Ask { .. } | AutoVerdict::Unavailable { .. } | AutoVerdict::Undecided
+        )
     }
 }
 
@@ -191,7 +196,13 @@ impl LlmAutoModeClassifier {
     fn build_prompt(request: &ClassificationRequest) -> (String, String) {
         let system = crate::core::auto_mode::prompts::build_auto_mode_system_prompt();
         // 摘要过长时保留最近意图，按字符切分，避免破坏 UTF-8。
-        let start = request.transcript.char_indices().rev().nth(7999).map(|(i, _)| i).unwrap_or(0);
+        let start = request
+            .transcript
+            .char_indices()
+            .rev()
+            .nth(7999)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
         let evidence = serde_json::json!({
             "tool": request.tool_name,
             "parameters": request.tool_params,
@@ -1021,19 +1032,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn classifier_off_request_still_asks_at_default_and_overridden_timeout() {
+    async fn classifier_off_request_reports_unavailable_with_configured_timeout() {
         use crate::types::ThinkingEffort;
         let _effort_guard = crate::llm::thinking::TestEffortGuard::new(&ThinkingEffort::Max);
-        // 串行库测试中临时覆盖环境并恢复原值；挂起替身不执行网络请求。
-        for (configured, expected_seconds) in [(None, 2), (Some("1"), 1)] {
-            let _timeout_guard = ClassifierTimeoutEnvGuard::new(configured);
+        // 默认预算只断言配置；挂起替身用显式一秒预算验证超时，不实等三十秒。
+        {
+            let _timeout_guard = ClassifierTimeoutEnvGuard::new(None);
+            assert_eq!(LlmAutoModeClassifier::timeout_from_env(), 30);
+        }
+        {
+            let expected_seconds = 1;
+            let _timeout_guard = ClassifierTimeoutEnvGuard::new(Some("1"));
             let timeout = LlmAutoModeClassifier::timeout_from_env();
             assert_eq!(timeout, expected_seconds);
             let (client, seen) = recording_auto_mode_client(None);
             let classifier = LlmAutoModeClassifier::new(client, None, timeout);
             let started = std::time::Instant::now();
             let verdict = classifier.classify(&request()).await;
-            assert!(matches!(verdict, AutoVerdict::Ask { .. }), "{verdict:?}");
+            assert!(
+                matches!(verdict, AutoVerdict::Unavailable { .. }),
+                "{verdict:?}"
+            );
             assert!(
                 verdict
                     .reason()
@@ -1050,7 +1069,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn classifier_off_failures_trip_breaker_and_keep_asking_without_new_requests() {
+    async fn classifier_off_failures_trip_breaker_and_stay_unavailable_without_new_requests() {
         use crate::types::ThinkingEffort;
         let _effort_guard = crate::llm::thinking::TestEffortGuard::new(&ThinkingEffort::Max);
         let (client, seen) = recording_auto_mode_client(Some(""));
@@ -1058,12 +1077,18 @@ mod tests {
         let breaker = CircuitBreakingClassifier::new(classifier, 2, 3600);
         for _ in 0..2 {
             let verdict = breaker.classify(&request()).await;
-            assert!(matches!(verdict, AutoVerdict::Ask { .. }), "{verdict:?}");
+            assert!(
+                matches!(verdict, AutoVerdict::Unavailable { .. }),
+                "{verdict:?}"
+            );
             assert!(verdict.reason().contains("empty response"), "{verdict:?}");
         }
         assert!(!breaker.is_available());
         let verdict = breaker.classify(&request()).await;
-        assert!(matches!(verdict, AutoVerdict::Ask { .. }), "{verdict:?}");
+        assert!(
+            matches!(verdict, AutoVerdict::Unavailable { .. }),
+            "{verdict:?}"
+        );
         assert!(verdict.reason().contains("circuit breaker"), "{verdict:?}");
         assert_eq!(
             *seen.lock().expect("recording lock poisoned"),

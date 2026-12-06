@@ -736,6 +736,7 @@ mod tests {
     #[test]
     fn diagnostic_result_exposes_actual_scope_command_timing_and_progress() {
         use std::sync::Mutex;
+        crate::core::i18n::reset_for_tests();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("Cargo.toml"), "[package]\n").unwrap();
         let progress = Mutex::new(Vec::new());

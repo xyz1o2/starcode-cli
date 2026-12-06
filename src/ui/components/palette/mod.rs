@@ -212,9 +212,8 @@ pub fn palette_category_has_header(mode: &PaletteMode, query: &str, category: &s
 ///
 /// # 置顶 / 置底
 ///
-/// 面板顺序不是简单的"分组在前、散项在后"：刷新模型列表永远在最前，
-/// 「Add New Provider」紧跟其后，返回项固定压到最后。这三条都是**跨分组的
-/// 全局动作**，混在 provider/模型分组里只会让人先翻过一屏才找到它们。
+/// Providers 页的刷新与「Add New Provider」置顶，返回项固定压到最后。
+/// Models 页只列模型，当前模型保留在所属分组内，刷新状态单独绘制。
 pub fn palette_display_items(
     mode: &PaletteMode,
     state: &ChatState,
@@ -292,8 +291,7 @@ pub fn palette_display_items(
 
 /// 返回模型面板打开时应聚焦的条目：当前模型优先，其次第一个可选项。
 ///
-/// 刷新入口是置顶的全局动作，但不应该抢默认焦点；用户打开 Ctrl+P 后通常
-/// 先确认/切换当前模型，而不是立刻重新请求所有 provider。
+/// 自动刷新不占可选项；默认焦点跟随当前模型在所属分组中的位置。
 pub fn model_selection_index(state: &ChatState) -> usize {
     let items = palette_display_items(&PaletteMode::Model, state, "");
     items
@@ -1485,7 +1483,7 @@ mod tests {
         assert!(!ids.contains(&"thinking_high"), "{ids:?}");
     }
 
-    /// 模型面板里只有模型（外加空闲时的刷新入口）。
+    /// 模型面板只有模型，刷新状态不是可选项。
     ///
     /// 回归点：这里曾平铺着 `← Back`、`⌨ Enter model name...` 以及两条加载态
     /// 伪装的菜单项。`← Back` 与 Esc 的实现完全相同（都走
@@ -1547,7 +1545,7 @@ mod tests {
         assert!(get_model_palette_items(&[], "", true, &Default::default(), None).is_empty());
     }
 
-    /// 空列表（已加载完但一个模型都没拿到）仍要给出当前模型与刷新出口。
+    /// API 返回空列表时仍保留当前模型。
     #[test]
     fn an_empty_list_still_offers_a_way_forward() {
         let items = get_model_palette_items(
@@ -1567,12 +1565,9 @@ mod tests {
         );
     }
 
-    /// 加载中列表不跳：刷新行留在原位，只换描述 —— 列表形状不变，就不会闪。
-    ///
-    /// 回归点：此前加载中把刷新行整行撤掉（也曾经把 label 换成
-    /// "⟳ Fetching model list..."），行数/行序一变，整个列表在眼前跳动。
+    /// 刷新只更新独立状态行，不改变可选模型的行数与顺序。
     #[test]
-    fn loading_does_not_remove_or_relabel_the_refresh_row() {
+    fn loading_keeps_model_rows_stable() {
         let idle = get_model_palette_items(
             &["a".to_string()],
             "a",
@@ -1712,7 +1707,7 @@ mod tests {
         let long_items = vec![layout_item(&"model-".repeat(100), None)];
         let wide = palette_rect(terminal, &PaletteMode::Model, &long_items);
         assert_eq!(wide.width, PALETTE_MAX_WIDTH as u16);
-        assert_eq!(wide.height, 4);
+        assert_eq!(wide.height, 5); // 搜索、刷新状态、模型与上下边框
     }
 
     #[test]
@@ -1818,7 +1813,7 @@ mod tests {
         let rendered = crate::ui::test_support::capture(80, 24, |f| {
             render_palette(f, f.area(), &mut state);
         });
-        assert_eq!(state.palette_visible_rows, 19);
+        assert_eq!(state.palette_visible_rows, 18); // 状态行不计入可选列表高度
         assert!(rendered.contains(&last_label));
         assert_eq!(state.selected_palette_index, page_items.len() - 1);
     }
