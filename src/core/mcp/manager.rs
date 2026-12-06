@@ -513,6 +513,8 @@ mod call_tool_error_tests {
             name: name.to_string(),
             description: String::new(),
             input_schema: serde_json::json!({"type": "object"}),
+            annotations: None,
+            meta: None,
         }
     }
 

@@ -16,19 +16,8 @@ pub(crate) async fn execute_palette_action(
         PaletteAction::Navigate(mode) => {
             state.palette_history.push(state.palette_mode.clone());
 
-            if matches!(mode, PaletteMode::Model) && state.available_models.is_empty() {
-                // 先用磁盘缓存把列表填上：面板立刻能显示真实模型，
-                // 不会先闪一下 "Loading models..." 再等一个多半会命中
-                // 缓存的请求回来。随后那条请求照发，拿到新数据再覆盖。
-                let pid = state
-                    .current_provider_id
-                    .clone()
-                    .unwrap_or_else(|| crate::agent::model_cache::DEFAULT_BUCKET.to_string());
-                crate::ui::services::stream::seed_models_from_disk_cache(state, &pid);
-
-                let _ = agent_tx
-                    .send(AgentRequest::ListModels { force: false })
-                    .await;
+            if matches!(mode, PaletteMode::Model) {
+                crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
             }
 
             // Entering from the settings modal (ShowStatus closes the palette)
@@ -46,22 +35,7 @@ pub(crate) async fn execute_palette_action(
             state.open_status_modal();
         }
         PaletteAction::ShowModelMenu => {
-            if state.available_models.is_empty() {
-                // 同上：先吃磁盘缓存，避免假 loading。
-                let pid = state
-                    .current_provider_id
-                    .clone()
-                    .unwrap_or_else(|| crate::agent::model_cache::DEFAULT_BUCKET.to_string());
-                let seeded = crate::ui::services::stream::seed_models_from_disk_cache(state, &pid);
-                // 只有缓存也没能给出列表时才标 loading —— 有缓存可显示时
-                // 面板已经是完整列表，不该再显示"正在获取"。
-                if !seeded {
-                    state.awaiting_models = true;
-                }
-                let _ = agent_tx
-                    .send(AgentRequest::ListModels { force: false })
-                    .await;
-            }
+            crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
             state.push_palette_mode(PaletteMode::Model);
             if !state.is_palette_open() {
                 state.modal_stack.push(crate::ui::state::Modal::Palette);
@@ -73,7 +47,7 @@ pub(crate) async fn execute_palette_action(
             // 显式刷新：跳过内存/磁盘缓存，扇出到所有已配置 provider。
             // 面板留在原地（不 push 历史，否则 Back 会退回自己），只把 "⟳ Fetching..."
             // 的状态刷出来；列表到货后由 StreamMessage::ModelsList 重建 items。
-            state.awaiting_models = true;
+            crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
             if !state.is_palette_open() {
                 state.palette_history.clear();
                 state.open_palette(crate::ui::state::palette::PaletteMode::Model);
@@ -82,9 +56,6 @@ pub(crate) async fn execute_palette_action(
             }
             state.selected_palette_index =
                 crate::ui::components::palette::model_selection_index(state);
-            let _ = agent_tx
-                .send(AgentRequest::ListModels { force: true })
-                .await;
         }
         PaletteAction::ShowProviderMenu => {
             open_provider_selection_menu(state, None, true);
@@ -205,7 +176,10 @@ pub(crate) async fn execute_palette_action(
         }
         PaletteAction::Back => {
             if let Some(prev_mode) = state.palette_history.pop() {
-                state.palette_mode = prev_mode.clone();
+                if matches!(prev_mode, PaletteMode::Model) {
+                    crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
+                }
+                state.palette_mode = prev_mode;
                 state.selected_palette_index = 0;
                 state.palette_filter.clear();
             } else {
@@ -292,7 +266,7 @@ pub(crate) async fn execute_palette_action(
                     })
                     .await;
 
-                let _ = tx.send(AgentRequest::ListModels { force: false }).await;
+                let _ = tx.send(AgentRequest::ListModels { force: true }).await;
             });
 
             crate::ui::app::logic::emit_status_text(
@@ -308,14 +282,10 @@ pub(crate) async fn execute_palette_action(
             // 先用磁盘缓存把面板填上：这个 provider 以前拉过的话，一按就是完整列表，
             // 既不用空白闪一下，也不必等网络。缓存按 provider 分桶，切回用过的
             // provider 是秒开。缓存为空才真的进入"加载中"。
-            let seeded =
-                crate::ui::services::stream::seed_models_from_disk_cache(state, &provider_id);
-            state.awaiting_models = !seeded;
-            state.awaiting_models_since = if seeded {
-                None
-            } else {
-                Some(std::time::Instant::now())
-            };
+            crate::ui::services::stream::seed_models_from_disk_cache(state, &provider_id);
+            // 缓存只负责立即展示，切换提供商后仍在后台刷新。
+            state.awaiting_models = true;
+            state.awaiting_models_since = Some(std::time::Instant::now());
             state.push_palette_mode(PaletteMode::Model);
             if !state.is_palette_open() {
                 state.modal_stack.push(crate::ui::state::Modal::Palette);

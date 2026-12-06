@@ -5,6 +5,33 @@
 
 use crate::ui::state::store::ChatState;
 
+/// 进入 Models 时保留已有列表，并在后台强制刷新；进行中的请求不重复发送。
+pub(crate) async fn refresh_models_on_entry(
+    state: &mut ChatState,
+    agent_tx: &tokio::sync::mpsc::Sender<crate::runtime::messages::AgentRequest>,
+) -> bool {
+    if state.models_loading() {
+        return false;
+    }
+    let provider_id = state
+        .current_provider_id
+        .clone()
+        .unwrap_or_else(|| crate::agent::model_cache::DEFAULT_BUCKET.to_string());
+    seed_models_from_disk_cache(state, &provider_id);
+    state.awaiting_models = true;
+    state.awaiting_models_since = Some(std::time::Instant::now());
+    if agent_tx
+        .send(crate::runtime::messages::AgentRequest::ListModels { force: true })
+        .await
+        .is_err()
+    {
+        state.awaiting_models = false;
+        state.awaiting_models_since = None;
+        return false;
+    }
+    true
+}
+
 /// 把一份模型列表灌进 UI state。
 ///
 /// `StreamMessage::ModelsList` 和"打开面板前先读磁盘缓存"两条路径共用，
@@ -122,8 +149,56 @@ fn merge_declared_and_discovered_models_with(
 
 #[cfg(test)]
 mod tests {
-    use super::merge_declared_and_discovered_models_with;
+    use super::{merge_declared_and_discovered_models_with, refresh_models_on_entry};
+    use crate::runtime::messages::AgentRequest;
     use crate::ui::state::store::ChatState;
+
+    #[tokio::test]
+    async fn entering_models_refreshes_cached_models_and_deduplicates_requests() {
+        let mut state = ChatState::test_fixture();
+        state.available_models = vec!["cached-model".to_string()];
+        state.model_provider_map.insert("cached-model".into(), "example".into());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+        assert!(refresh_models_on_entry(&mut state, &tx).await);
+        assert!(matches!(rx.try_recv(), Ok(AgentRequest::ListModels { force: true })));
+        assert!(state.models_loading());
+        assert!(state.awaiting_models_since.is_some());
+        assert_eq!(state.available_models, ["cached-model"]);
+        assert_eq!(state.model_provider_map.get("cached-model").map(String::as_str), Some("example"));
+        assert!(!refresh_models_on_entry(&mut state, &tx).await);
+        assert!(rx.try_recv().is_err());
+
+        // 上次刷新结束后再次进入，即使有列表也必须重新刷新。
+        state.awaiting_models = false;
+        state.awaiting_models_since = None;
+        assert!(refresh_models_on_entry(&mut state, &tx).await);
+        assert!(matches!(rx.try_recv(), Ok(AgentRequest::ListModels { force: true })));
+    }
+
+    #[tokio::test]
+    async fn failed_model_refresh_send_clears_loading_and_keeps_cached_models() {
+        let mut state = ChatState::test_fixture();
+        state.available_models = vec!["cached-model".to_string()];
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        assert!(!refresh_models_on_entry(&mut state, &tx).await);
+        assert!(!state.awaiting_models);
+        assert!(state.awaiting_models_since.is_none());
+        assert_eq!(state.available_models, ["cached-model"]);
+    }
+
+    #[tokio::test]
+    async fn entering_models_retries_an_expired_refresh() {
+        let mut state = ChatState::test_fixture();
+        state.available_models = vec!["cached-model".to_string()];
+        state.awaiting_models = true;
+        state.awaiting_models_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        assert!(refresh_models_on_entry(&mut state, &tx).await);
+        assert!(state.models_loading());
+        assert!(matches!(rx.try_recv(), Ok(AgentRequest::ListModels { force: true })));
+    }
 
     /// 面板列表必须是「声明的候选」与「API 发现的」的**并集**。
     ///

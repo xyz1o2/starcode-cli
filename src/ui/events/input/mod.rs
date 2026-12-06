@@ -1441,27 +1441,7 @@ pub async fn handle_key_event(
                 if commands_allowed && (trimmed_raw == "/model" || trimmed_raw == "/models") {
                     reset_main_textarea(state);
 
-                    if state.available_models.is_empty() {
-                        // 先吃磁盘缓存：面板直接显示真实列表，不闪假 loading。
-                        let pid = state.current_provider_id.clone().unwrap_or_else(|| {
-                            crate::agent::model_cache::DEFAULT_BUCKET.to_string()
-                        });
-                        let seeded =
-                            crate::ui::services::stream::seed_models_from_disk_cache(state, &pid);
-                        state.awaiting_models = !seeded;
-                        state.awaiting_models_since = if seeded {
-                            None
-                        } else {
-                            Some(std::time::Instant::now())
-                        };
-                        // Trigger model list fetch
-                        if let Err(_e) = agent_tx
-                            .send(AgentRequest::ListModels { force: false })
-                            .await
-                        {
-                            // Handle error silently or log
-                        }
-                    }
+                    crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
 
                     state.palette_history.clear();
                     state.open_palette(PaletteMode::Model);

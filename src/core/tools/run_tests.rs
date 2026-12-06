@@ -26,20 +26,47 @@ pub struct RunTestsParams {
 }
 
 pub struct RunTestsInvocation {
-    params: RunTestsParams,
+    /// 创建调用时解析并冻结；批准后不再根据磁盘重新自动检测。
+    program: String,
+    args: Vec<String>,
     working_dir: PathBuf,
+}
+
+impl RunTestsInvocation {
+    fn command_label(&self) -> String {
+        std::iter::once(&self.program)
+            .chain(self.args.iter())
+            .map(|arg| {
+                if !arg.is_empty()
+                    && arg.chars().all(|ch| ch.is_ascii_alphanumeric() || "_./:=+-".contains(ch))
+                {
+                    arg.clone()
+                } else {
+                    format!("'{}'", arg.replace('\'', "'\\''"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 impl ToolInvocation for RunTestsInvocation {
     fn get_description(&self) -> String {
-        format!(
-            "Run Tests: {}",
-            self.params.command.as_deref().unwrap_or("auto-detect")
-        )
+        format!("Run Tests: {}", self.command_label())
     }
 
     fn tool_locations(&self) -> Vec<ToolLocation> {
         vec![]
+    }
+
+    fn permission_arguments(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "command": self.command_label(),
+            "executable": self.program,
+            "argv": self.args,
+            "working_directory": self.working_dir,
+            "shell": false,
+        }))
     }
 
     fn execute(
@@ -53,23 +80,13 @@ impl ToolInvocation for RunTestsInvocation {
                 + '_,
         >,
     > {
-        let command = self.params.command.clone();
-        let filter = self.params.filter.clone();
+        let cmd = self.program.clone();
+        let args = self.args.clone();
         let working_dir = self.working_dir.clone();
 
         Box::pin(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<CoreToolResult, String> {
-                let (cmd, args) = match command {
-                    Some(command) => parse_test_command(&command).map_err(|e| e.to_string())?,
-                    None => detect_test_runner(&working_dir).map_err(|e| e.to_string())?,
-                };
-
                 let mut command_builder = test_command(&cmd, &args, &working_dir);
-
-                if let Some(f) = filter {
-                    command_builder.arg(f);
-                }
-
                 let output = command_builder.output().map_err(|e| e.to_string())?;
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -188,8 +205,16 @@ impl BaseDeclarativeTool for RunTestsTool {
         params: serde_json::Value,
     ) -> Result<Box<dyn ToolInvocation>, Box<dyn std::error::Error + Send + Sync>> {
         let params: RunTestsParams = serde_json::from_value(params)?;
+        let (program, mut args) = match params.command {
+            Some(command) => parse_test_command(&command)?,
+            None => detect_test_runner(&self.working_dir)?,
+        };
+        if let Some(filter) = params.filter {
+            args.push(filter);
+        }
         Ok(Box::new(RunTestsInvocation {
-            params,
+            program,
+            args,
             working_dir: self.working_dir.clone(),
         }))
     }

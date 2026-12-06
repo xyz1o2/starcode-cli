@@ -578,6 +578,32 @@ fn build_tool_argument_display(
             };
             format!("{}{}", path, range)
         }
+        "ReadManyFiles" => {
+            let paths: Vec<_> = obj
+                .get("file_paths")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str())
+                .collect();
+            let path = if verbose {
+                paths.join(", ")
+            } else {
+                paths.first().map(|path| shorten(path)).unwrap_or_default()
+            };
+            let mut summary = i18n::t1("ui.tool.read_many_targets")
+                .replace("{count}", &paths.len().to_string())
+                .replace("{path}", &path);
+            if let Some(limit) = get_u64(&["truncate_lines"]) {
+                summary.push_str(&format!(" · truncate_lines={limit}"));
+            }
+            summary
+        }
+        "GetDiagnostics" => match get_str(&["uri"]).filter(|uri| !uri.trim().is_empty()) {
+            Some(uri) => i18n::t1("ui.tool.diagnostics_filter")
+                .replace("{filter}", &shorten(&uri)),
+            None => i18n::t1("ui.tool.diagnostics_auto"),
+        },
         "Write" | "NotebookEdit" => {
             // 调用行只显示目标路径 —— `content=` 倾倒的是整个文件正文，
             // 把真正有决策价值的 path 挤到截断省略号之后

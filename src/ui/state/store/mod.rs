@@ -1282,7 +1282,7 @@ impl ChatState {
         // 先自愈：磁盘清单比内存新（TodoWrite 被打断、别的进程改了文件等没人
         // 通知面板的路径）就 reload，下面的显隐判定才基于最新数据。
         self.task_panel.reload_if_stale();
-        self.task_panel.auto_show_if_needed();
+        self.task_panel.auto_show_if_needed(self.is_processing);
         // is_processing 在 agent 收到 Done 时回落 false（stream.rs）——残留
         // in_progress 的清单在 agent 停下后才能开始 5 秒收起计时
         self.task_panel.check_auto_hide(self.is_processing);

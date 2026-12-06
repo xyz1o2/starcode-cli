@@ -22,14 +22,14 @@
 use std::sync::OnceLock;
 
 /// 工具注册名 → `tool-description-*.md` 文件名键 的映射。
-/// 多个工具可共享同一份描述（如 Read/ReadManyFiles → readfile）。
+/// 描述键按实际 schema 区分，避免单文件读取与批量读取的参数说明互相污染。
 fn tool_description_key_map() -> &'static std::collections::HashMap<&'static str, &'static str> {
     static MAP: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {
         let mut m = std::collections::HashMap::new();
         // 文件操作
         m.insert("Read", "readfile");
-        m.insert("ReadManyFiles", "readfile");
+        m.insert("ReadManyFiles", "readmanyfiles");
         m.insert("Edit", "edit");
         m.insert("Write", "write");
         m.insert("MultiEdit", "multiedit");
@@ -168,7 +168,7 @@ pub fn resolve_tool_routing(tool_name: &str) -> Option<String> {
 /// 列出**磁盘上**所有声明了 `routing:` 的描述文件：
 /// `[(文件名, 槽 id, 映射到该文件的工具注册名…)]`。
 ///
-/// 一个描述文件可以服务多个工具（如 `readfile` 同时喂 `Read` 和 `ReadManyFiles`），
+/// 一个描述文件可以服务多个工具（如 `cron` 同时描述三个调度工具），
 /// 所以第三项是列表（已排序——`tool_description_key_map` 是 HashMap，迭代序不稳定）。
 /// 拿不到任何注册名的条目由测试判为孤儿描述。
 pub fn declared_routing_claims() -> Vec<(String, String, Vec<String>)> {

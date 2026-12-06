@@ -49,7 +49,10 @@ pub struct TaskPanel {
     pub edit_input: TextArea<'static>,
     pub view_mode: TaskViewMode,
     pub auto_hide_at: Option<std::time::Instant>, // When to auto-hide after all tasks complete
-    pub tasks_modified_since_load: bool,          // Track if tasks were modified since startup
+    /// 一次性修改信号：下一次自动显示检查后消费，不能让旧修改反复重开面板。
+    pub tasks_modified_since_load: bool,
+    /// 仅在 agent 从 idle 进入新回合时允许重新自动显示，普通 tick 不重复触发。
+    was_agent_active: bool,
     /// 上次装载数据时文件的 mtime。渲染每帧比对一次，发现文件更新就自动 reload。
     pub last_loaded_mtime: Option<std::time::SystemTime>,
     /// 项目级 active 目标（`.star/goals.json`）。面板首段显示目标标题和百分比，
@@ -88,6 +91,7 @@ impl TaskPanel {
             view_mode: TaskViewMode::All,
             auto_hide_at: None,
             tasks_modified_since_load: false,
+            was_agent_active: false,
             last_loaded_mtime: mtime,
             active_goals,
             last_goals_mtime,
@@ -381,37 +385,33 @@ impl TaskPanel {
         }
     }
 
-    /// Auto-show panel when tasks are added (unless user manually hid it)
-    /// Matches Claude Code behavior: todo list appears automatically when TodoWrite is called
-    /// Only shows when tasks have been modified since startup (not on initial load)
-    pub fn auto_show_if_needed(&mut self) {
-        // Only auto-show if tasks were modified since startup (e.g., via TodoWrite)
-        if !self.is_visible && !self.manually_hidden && self.tasks_modified_since_load {
-            let has_active = self
-                .task_manager
-                .graph
-                .nodes
-                .values()
-                .any(|n| matches!(n.status, TaskStatus::Pending | TaskStatus::InProgress));
-            if has_active {
-                self.is_visible = true;
-            }
+    /// 仅在任务修改或新回合开始时自动显示；启动加载与普通 tick 不触发。
+    ///
+    /// idle 下残留的 InProgress 仍允许延迟收起，但旧修改不能在下一 tick 把它
+    /// 重开。即使当前已显示或被手动隐藏，也要消费信号和活动边沿，避免延后重放。
+    pub fn auto_show_if_needed(&mut self, agent_active: bool) {
+        let tasks_modified = std::mem::take(&mut self.tasks_modified_since_load);
+        let activity_started = agent_active && !self.was_agent_active;
+        self.was_agent_active = agent_active;
+        let has_unfinished = self.task_manager.graph.nodes.values().any(|n| {
+            matches!(
+                n.status,
+                TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::Blocked
+            )
+        });
+
+        if !has_unfinished {
+            self.manually_hidden = false;
+            return;
         }
-        // Reset manually_hidden when all tasks are complete
-        if self.manually_hidden {
-            let has_active = self
-                .task_manager
-                .graph
-                .nodes
-                .values()
-                .any(|n| matches!(n.status, TaskStatus::Pending | TaskStatus::InProgress));
-            if !has_active {
-                self.manually_hidden = false;
-            }
+        if (tasks_modified || activity_started) && !self.is_visible && !self.manually_hidden {
+            self.is_visible = true;
+            // 新事件重开面板时才重置计时；同一批任务收尾期间不能每 tick 续期。
+            self.auto_hide_at = None;
         }
     }
 
-    /// Mark tasks as modified (called when TodoWrite tool is executed)
+    /// 记录本次任务修改；多个写者通知可合并，自动显示检查只消费一次。
     pub fn mark_modified(&mut self) {
         self.tasks_modified_since_load = true;
     }
@@ -1279,6 +1279,7 @@ mod tests {
             view_mode: TaskViewMode::All,
             auto_hide_at: None,
             tasks_modified_since_load: false,
+            was_agent_active: false,
             last_loaded_mtime: None,
             active_goals: Vec::new(),
             last_goals_mtime: None,
@@ -1511,6 +1512,246 @@ mod tests {
                 panel.auto_hide_at.is_none(),
                 "pending 任务在 agent_active={agent_active} 下都不该收起"
             );
+        }
+    }
+
+    /// 只推进真实显隐链路，不调用会读磁盘的 `tick_task_panel`。
+    fn tick_visibility(state: &mut crate::ui::state::ChatState) {
+        state.task_panel.auto_show_if_needed(state.is_processing);
+        state.task_panel.check_auto_hide(state.is_processing);
+    }
+
+    fn visibility_state(status: TaskStatus) -> (crate::ui::state::ChatState, String) {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.task_panel = empty_panel();
+        state.task_panel.is_visible = false;
+        let id = add_root(&mut state.task_panel, with_status("Run tests", status));
+        (state, id)
+    }
+
+    fn expire_visibility_timer(state: &mut crate::ui::state::ChatState) {
+        assert!(state.task_panel.auto_hide_at.is_some(), "应先启动收起计时");
+        state.task_panel.auto_hide_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(6));
+        tick_visibility(state);
+        assert!(!state.task_panel.is_visible);
+        assert!(state.task_panel.auto_hide_at.is_none());
+    }
+
+    #[test]
+    fn visibility_ticks_do_not_reopen_idle_in_progress_after_auto_hide() {
+        let (mut state, id) = visibility_state(TaskStatus::InProgress);
+        state.is_processing = true;
+        state.task_panel.mark_modified();
+        tick_visibility(&mut state);
+        assert!(state.task_panel.is_visible);
+        assert!(state.task_panel.auto_hide_at.is_none());
+
+        state.is_processing = false;
+        tick_visibility(&mut state);
+        let hide_at = state.task_panel.auto_hide_at;
+        assert!(hide_at.is_some());
+        for _ in 0..4 {
+            tick_visibility(&mut state);
+            assert_eq!(state.task_panel.auto_hide_at, hide_at, "收尾计时不能续期");
+        }
+        expire_visibility_timer(&mut state);
+        for _ in 0..12 {
+            tick_visibility(&mut state);
+            assert!(!state.task_panel.is_visible, "普通 tick 不能重开残留任务");
+            assert!(state.task_panel.auto_hide_at.is_none());
+        }
+        let task = state.task_panel.task_manager.get_task(&id).unwrap();
+        assert_eq!(task.status, TaskStatus::InProgress);
+        assert!(task.completed_at.is_none());
+        assert_eq!(state.task_panel.task_manager.graph.nodes.len(), 1);
+    }
+
+    #[test]
+    fn visibility_ticks_allow_one_reappearance_per_real_modification() {
+        let (mut state, id) = visibility_state(TaskStatus::InProgress);
+        for revision in 0..3 {
+            state
+                .task_panel
+                .task_manager
+                .get_task_mut(&id)
+                .unwrap()
+                .title = format!("Run tests {revision}");
+            state.task_panel.mark_modified();
+            tick_visibility(&mut state);
+            assert!(state.task_panel.is_visible, "真实修改后应重新显示");
+            expire_visibility_timer(&mut state);
+            for _ in 0..8 {
+                tick_visibility(&mut state);
+                assert!(!state.task_panel.is_visible, "同一修改不能反复重开");
+                assert!(state.task_panel.auto_hide_at.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_ticks_allow_new_turns_to_reopen_remaining_work() {
+        let (mut state, _) = visibility_state(TaskStatus::InProgress);
+        state.task_panel.mark_modified();
+        for _ in 0..3 {
+            state.is_processing = true;
+            for _ in 0..4 {
+                tick_visibility(&mut state);
+                assert!(state.task_panel.is_visible, "新回合可重新显示未完成任务");
+                assert!(state.task_panel.auto_hide_at.is_none());
+            }
+            state.is_processing = false;
+            tick_visibility(&mut state);
+            expire_visibility_timer(&mut state);
+            for _ in 0..4 {
+                tick_visibility(&mut state);
+                assert!(!state.task_panel.is_visible);
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_ticks_respect_manual_hiding_and_consume_modifications() {
+        let (mut state, id) = visibility_state(TaskStatus::InProgress);
+        state.is_processing = true;
+        state.task_panel.mark_modified();
+        tick_visibility(&mut state);
+        state.task_panel.toggle_visibility();
+        state
+            .task_panel
+            .task_manager
+            .get_task_mut(&id)
+            .unwrap()
+            .title = "Still hidden".into();
+        state.task_panel.mark_modified();
+        for agent_active in [true, true, false, false, true] {
+            state.is_processing = agent_active;
+            tick_visibility(&mut state);
+            assert!(!state.task_panel.is_visible);
+            assert!(state.task_panel.manually_hidden);
+        }
+        assert!(
+            !state.task_panel.tasks_modified_since_load,
+            "手动隐藏时也应消费修改信号，不能延后重放"
+        );
+
+        state
+            .task_panel
+            .task_manager
+            .graph
+            .nodes
+            .get_mut(&id)
+            .unwrap()
+            .status = TaskStatus::Completed;
+        tick_visibility(&mut state);
+        assert!(
+            !state.task_panel.manually_hidden,
+            "本批任务完成后解除手动隐藏"
+        );
+        assert!(!state.task_panel.is_visible);
+        state
+            .task_panel
+            .task_manager
+            .graph
+            .nodes
+            .get_mut(&id)
+            .unwrap()
+            .status = TaskStatus::Pending;
+        state.task_panel.mark_modified();
+        tick_visibility(&mut state);
+        assert!(state.task_panel.is_visible);
+    }
+
+    #[test]
+    fn visibility_ticks_keep_pending_and_blocked_work_open() {
+        for status in [TaskStatus::Pending, TaskStatus::Blocked] {
+            let (mut state, _) = visibility_state(status.clone());
+            state.task_panel.mark_modified();
+            for agent_active in [false, false, true, true, false] {
+                state.is_processing = agent_active;
+                tick_visibility(&mut state);
+                assert!(state.task_panel.is_visible, "{status:?} 任务不能被收起");
+                assert!(state.task_panel.auto_hide_at.is_none());
+            }
+            state.task_panel.toggle_visibility();
+            for _ in 0..4 {
+                tick_visibility(&mut state);
+                assert!(!state.task_panel.is_visible);
+                assert!(state.task_panel.manually_hidden);
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_ticks_keep_goals_open_without_overriding_manual_hiding() {
+        let (mut state, _) = visibility_state(TaskStatus::InProgress);
+        state.task_panel.active_goals.push(goal(
+            "active-goal",
+            "Keep goal visible",
+            crate::core::goal_tracking::GoalStatus::InProgress,
+            50,
+        ));
+        state.task_panel.mark_modified();
+        for agent_active in [true, false, false, true, false] {
+            state.is_processing = agent_active;
+            tick_visibility(&mut state);
+            assert!(state.task_panel.is_visible);
+            assert!(state.task_panel.auto_hide_at.is_none());
+        }
+        state.task_panel.toggle_visibility();
+        for _ in 0..4 {
+            tick_visibility(&mut state);
+            assert!(!state.task_panel.is_visible);
+        }
+    }
+
+    #[test]
+    fn visibility_ticks_start_terminal_countdown_once_without_reopening() {
+        for status in [TaskStatus::Completed, TaskStatus::Skipped] {
+            let (mut state, id) = visibility_state(TaskStatus::InProgress);
+            state.is_processing = true;
+            state.task_panel.mark_modified();
+            tick_visibility(&mut state);
+            let task = state.task_panel.task_manager.get_task_mut(&id).unwrap();
+            task.status = status;
+            task.completed_at = Some(Utc::now());
+            state.task_panel.mark_modified();
+            tick_visibility(&mut state);
+            let hide_at = state.task_panel.auto_hide_at;
+            assert!(hide_at.is_some());
+            for _ in 0..4 {
+                state.task_panel.mark_modified();
+                tick_visibility(&mut state);
+                assert_eq!(state.task_panel.auto_hide_at, hide_at, "重复终态不能续期");
+            }
+            expire_visibility_timer(&mut state);
+            for agent_active in [true, false, true, false] {
+                state.is_processing = agent_active;
+                tick_visibility(&mut state);
+                assert!(!state.task_panel.is_visible, "已结束的任务不能自动重开面板");
+                assert!(state.task_panel.auto_hide_at.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_ticks_do_not_show_initial_load_or_reopen_cleared_list() {
+        let (mut state, _) = visibility_state(TaskStatus::Pending);
+        for _ in 0..4 {
+            tick_visibility(&mut state);
+            assert!(!state.task_panel.is_visible, "启动加载不是任务修改");
+        }
+        state.task_panel.mark_modified();
+        tick_visibility(&mut state);
+        assert!(state.task_panel.is_visible);
+        state.task_panel.task_manager.graph.nodes.clear();
+        state.task_panel.task_manager.graph.root_ids.clear();
+        state.task_panel.mark_modified();
+        for agent_active in [false, false, true, false] {
+            state.is_processing = agent_active;
+            tick_visibility(&mut state);
+            assert!(!state.task_panel.is_visible, "空清单应立即收起且不再重开");
+            assert!(state.task_panel.auto_hide_at.is_none());
         }
     }
 

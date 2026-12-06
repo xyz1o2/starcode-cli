@@ -1078,7 +1078,7 @@ pub(super) fn push_model_refresh_option(
     });
 }
 
-/// 模型面板：**只有模型**（加上空闲时的刷新入口）。
+/// 模型面板只包含模型；自动刷新状态由渲染器单独绘制。
 ///
 /// 这里曾经平铺着四条与"选一个模型"无关的行：
 ///
@@ -1091,22 +1091,25 @@ pub(super) fn push_model_refresh_option(
 pub fn get_model_palette_items(
     models: &[String],
     current: &str,
-    is_loading: bool,
+    _is_loading: bool,
     model_provider_map: &std::collections::HashMap<String, String>,
-    cache_age_secs: Option<u64>,
+    _cache_age_secs: Option<u64>,
 ) -> Vec<PaletteItem> {
     let mut items = Vec::new();
 
-    push_model_refresh_option(&mut items, is_loading, cache_age_secs);
-
     if models.is_empty() {
-        // 加载中：返回空列表，由 `render_palette` 画一条不可选的 "Loading models..."。
-        if !is_loading && !current.is_empty() {
+        // 首次刷新期间仍能看到当前模型，不因加载状态切换而闪动。
+        if !current.is_empty() {
             items.push(PaletteItem {
                 id: format!("model_{}", current),
                 label: current.to_string(),
-                description: "Current model".to_string(),
-                category: Some("Models".to_string()),
+                description: i18n::t1("palette.desc.current_model"),
+                category: Some(format_provider_name(&normalize_model_group(
+                    &model_provider_map
+                        .get(current)
+                        .cloned()
+                        .unwrap_or_else(|| infer_provider_from_model(current)),
+                ))),
                 action: PaletteAction::SetModel {
                     model: current.to_string(),
                     provider_id: model_provider_map.get(current).cloned(),
@@ -1130,6 +1133,11 @@ pub fn get_model_palette_items(
         // 真实的归属（见下面 `SetModel` 的 `provider_id`），端点/凭证不会被换掉。
         let group = normalize_model_group(&provider);
         provider_models.entry(group).or_default().push(model);
+    }
+
+    // 当前模型仅在所属分组内置顶，稳定排序保留其它模型和分组的顺序。
+    for provider_model_list in provider_models.values_mut() {
+        provider_model_list.sort_by_key(|model| model.as_str() != current);
     }
 
     // 合并后同一组里可能出现同 id 的模型（Anthropic 与 Claude Code 都列了

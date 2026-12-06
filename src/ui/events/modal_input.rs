@@ -135,6 +135,9 @@ async fn handle_palette(
     match key.code {
         Esc => {
             if let Some(prev_mode) = state.palette_history.pop() {
+                if matches!(prev_mode, crate::ui::state::PaletteMode::Model) {
+                    crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
+                }
                 state.palette_mode = prev_mode;
                 state.selected_palette_index = 0;
                 state.palette_filter.clear();

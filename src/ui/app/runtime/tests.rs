@@ -4,6 +4,26 @@ use super::*;
 use crate::types::ChatEntry;
 
 #[test]
+fn model_refresh_animates_while_idle_only_when_the_model_panel_is_visible() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = false;
+    state.is_streaming = false;
+    state.awaiting_models = true;
+    state.awaiting_models_since = Some(Instant::now());
+    assert!(!is_animating(&state));
+    state.open_palette(crate::ui::state::PaletteMode::Model);
+    assert!(is_animating(&state), "空闲时模型刷新也必须推进动画");
+    state.palette_mode = crate::ui::state::PaletteMode::Provider;
+    assert!(!is_animating(&state));
+    state.palette_mode = crate::ui::state::PaletteMode::Model;
+    state.awaiting_models_since = Some(Instant::now() - Duration::from_secs(60));
+    assert!(!is_animating(&state), "超时后停止动画");
+    state.awaiting_models = false;
+    state.awaiting_models_since = None;
+    assert!(!is_animating(&state));
+}
+
+#[test]
 fn batched_large_paste_is_inline_and_literal_without_confirmation() {
     for text in ["@@ -1,2 +1,3 @@\n正文\n".repeat(60), "长段落 ".repeat(1000)] {
         let mut state = ChatState::test_fixture();

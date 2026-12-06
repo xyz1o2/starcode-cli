@@ -1,16 +1,16 @@
+/// 项目诊断后端：阻塞检查器在线程池运行，逐项报告命令与范围。
+/// 每次调用都执行检查器，由其原生增量构建复用产物；执行或解析失败不得记为验证通过。
 use crate::core::tools::constants::ToolName;
 use crate::core::tools::tools::{
     BaseDeclarativeTool, Kind, ToolError, ToolInvocation, ToolLocation, ToolResult,
 };
 use crate::core::utils::paths::{make_relative, shorten_path};
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetDiagnosticsParams {
@@ -48,11 +48,15 @@ impl BaseDeclarativeTool for GetDiagnosticsTool {
         true
     }
 
+    fn can_update_output(&self) -> bool {
+        true
+    }
+
     fn parameter_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "uri": {"type": "string", "description": "Optional file path to filter diagnostics for."}
+                "uri": {"type": "string", "description": "Optional file path substring to filter returned diagnostics. Checkers still run against the project root; this does not narrow verification scope."}
             }
         })
     }
@@ -87,8 +91,12 @@ impl Checker {
             Self::Rust => which::which("cargo").is_ok(),
             Self::Eslint => {
                 let local = root.join("node_modules/.bin");
-                (local.join("eslint").is_file() || local.join("eslint.cmd").is_file())
-                    && which::which(if cfg!(windows) { "npx.cmd" } else { "npx" }).is_ok()
+                if cfg!(windows) {
+                    (local.join("eslint").is_file() || local.join("eslint.cmd").is_file())
+                        && which::which("npx.cmd").is_ok()
+                } else {
+                    local.join("eslint").is_file()
+                }
             }
             Self::Pylint => which::which("pylint").is_ok(),
         }
@@ -132,24 +140,7 @@ impl Checker {
                 }
                 command
             }
-            Self::Eslint if cfg!(windows) => {
-                let mut command = Command::new("cmd");
-                command.args([
-                    "/C",
-                    "npx",
-                    "--no-install",
-                    "eslint",
-                    ".",
-                    "--format",
-                    "json",
-                ]);
-                command
-            }
-            Self::Eslint => {
-                let mut command = Command::new("npx");
-                command.args(["--no-install", "eslint", ".", "--format", "json"]);
-                command
-            }
+            Self::Eslint => eslint_command(root, cfg!(windows)),
             Self::Pylint => {
                 let mut command = Command::new("pylint");
                 command.args([".", "--output-format=json", "--recursive=y"]);
@@ -157,6 +148,27 @@ impl Checker {
             }
         };
         command.current_dir(root);
+        command
+    }
+}
+
+/// Unix 直接执行已有本地 shim，避免 npx 启动与包解析开销；Windows 保留原有 cmd 路径。
+fn eslint_command(root: &Path, windows: bool) -> Command {
+    if windows {
+        let mut command = Command::new("cmd");
+        command.args([
+            "/C",
+            "npx",
+            "--no-install",
+            "eslint",
+            ".",
+            "--format",
+            "json",
+        ]);
+        command
+    } else {
+        let mut command = Command::new(root.join("node_modules/.bin/eslint"));
+        command.args([".", "--format", "json"]);
         command
     }
 }
@@ -182,121 +194,56 @@ pub(crate) fn supports_automatic_check(root: &Path, edited_paths: &[PathBuf]) ->
     })
 }
 
-/// 一次诊断结果缓存。签名覆盖源码与锁文件变更，避免同一轮反复跑完整 cargo check。
-#[derive(Clone)]
-struct CachedDiagnostics {
-    output: String,
-    data: Value,
+/// 命令信息只用于展示，不拼接回 shell；空格参数保留可见边界。
+fn command_display(command: &Command) -> String {
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| {
+            let arg = arg.to_string_lossy();
+            if arg.chars().any(char::is_whitespace) {
+                format!("{arg:?}")
+            } else {
+                arg.into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-static DIAGNOSTICS_CACHE: Lazy<Mutex<HashMap<String, CachedDiagnostics>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+fn elapsed_millis(elapsed: Duration) -> u64 {
+    elapsed.as_millis().min(u64::MAX as u128) as u64
+}
 
-/// 源码指纹：只对检查器关心的文件取路径、长度与修改时间，忽略构建产物和依赖目录。
-fn diagnostics_signature(root: &Path) -> String {
-    fn visit(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
-        if depth > 8 {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if matches!(
-                name.as_str(),
-                "target" | ".git" | "node_modules" | ".star" | ".study"
-            ) {
-                continue;
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                visit(root, &entry.path(), depth + 1, out);
-                continue;
-            }
-            if !kind.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if !Checker::Rust.supports(&path)
-                && !Checker::Eslint.supports(&path)
-                && !Checker::Pylint.supports(&path)
-            {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let modified = meta
-                .modified()
-                .map(|time| format!("{time:?}"))
-                .unwrap_or_default();
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            out.push(format!(
-                "{}|{}|{}",
-                relative.display(),
-                meta.len(),
-                modified
-            ));
-        }
+fn elapsed_display(elapsed_ms: u64) -> String {
+    if elapsed_ms < 1000 {
+        format!("{elapsed_ms}ms")
+    } else {
+        format!("{:.2}s", elapsed_ms as f64 / 1000.0)
     }
-
-    let mut entries = Vec::new();
-    visit(root, root, 0, &mut entries);
-    entries.sort();
-    let mut hasher = DefaultHasher::new();
-    for entry in entries {
-        entry.hash(&mut hasher);
-    }
-    format!("{:x}", hasher.finish())
 }
 
-fn diagnostics_cache_key(root: &Path, filter: Option<&str>) -> String {
-    format!(
-        "{}|{}|{}",
-        root.display(),
-        filter.unwrap_or_default(),
-        diagnostics_signature(root)
-    )
-}
-
-fn cached_diagnostics(key: &str) -> Option<ToolResult> {
-    let cached = DIAGNOSTICS_CACHE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(key)
-        .cloned()?;
-    let status = cached.data["verification_status"]
-        .as_str()
-        .unwrap_or_default();
-    Some(ToolResult {
-        output: cached.output,
-        llm_content: None,
-        return_display: None,
-        error: matches!(status, "failed" | "unavailable").then(|| ToolError {
-            error_type: "verification_incomplete".into(),
-            message: "Verification did not complete for all detected checkers; do not claim a clean build.".into(),
-        }),
-        data: Some(cached.data),
-    })
-}
-
-fn remember_diagnostics(key: String, result: &ToolResult) {
-    let Some(data) = result.data.clone() else {
-        return;
-    };
-    DIAGNOSTICS_CACHE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(
-            key,
-            CachedDiagnostics {
-                output: result.output.clone(),
-                data,
-            },
+fn scope_display(root: &Path, filter: Option<&str>) -> String {
+    let mut scope = crate::core::i18n::t1("tool.diagnostics.scope")
+        .replace("{root}", &root.to_string_lossy());
+    if let Some(filter) = filter {
+        scope.push('\n');
+        scope.push_str(
+            &crate::core::i18n::t1("tool.diagnostics.filter").replace("{filter}", filter),
         );
+    }
+    scope
+}
+
+fn check_display(checker: Checker, status: Option<CheckStatus>, command: &str, elapsed_ms: u64) -> String {
+    let template = match status {
+        Some(_) => crate::core::i18n::t1("tool.diagnostics.summary"),
+        None => crate::core::i18n::t1("tool.diagnostics.running"),
+    };
+    template
+        .replace("{checker}", &format!("{checker:?}"))
+        .replace("{status}", &status.map(|status| format!("{status:?}")).unwrap_or_default())
+        .replace("{elapsed}", &elapsed_display(elapsed_ms))
+        .replace("{command}", command)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -311,6 +258,8 @@ enum CheckStatus {
 #[derive(Debug, Serialize)]
 struct CheckReport {
     checker: Checker,
+    command: String,
+    elapsed_ms: u64,
     status: CheckStatus,
     diagnostics: Vec<String>,
     detail: String,
@@ -378,6 +327,8 @@ fn parse_checker_output(
 ) -> CheckReport {
     let mut report = CheckReport {
         checker,
+        command: command_display(&checker.command(root)),
+        elapsed_ms: 0,
         status: CheckStatus::Failed,
         diagnostics: Vec::new(),
         detail: String::new(),
@@ -508,11 +459,16 @@ fn parse_checker_output(
 fn run_diagnostics_with(
     root: &Path,
     filter: Option<&str>,
+    update_output: Option<&(dyn Fn(String) + Send + Sync)>,
     mut run: impl FnMut(Checker) -> std::io::Result<Output>,
 ) -> ToolResult {
+    let started = Instant::now();
+    let scope = scope_display(root, filter);
     let reports = detected_checkers(root)
         .into_iter()
         .map(|checker| {
+            let check_started = Instant::now();
+            let command = command_display(&checker.command(root));
             if !checker.available(root) {
                 return CheckReport {
                     checker,

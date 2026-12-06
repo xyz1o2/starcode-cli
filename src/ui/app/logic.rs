@@ -712,13 +712,7 @@ pub async fn enqueue_user_input(
         let was_already_open = state.is_palette_open()
             && state.palette_mode == crate::ui::state::palette::PaletteMode::Model;
         state.open_palette(crate::ui::state::palette::PaletteMode::Model);
-        if state.available_models.is_empty() {
-            state.awaiting_models = true;
-            state.awaiting_models_since = Some(std::time::Instant::now());
-            let _ = agent_tx
-                .send(AgentRequest::ListModels { force: false })
-                .await;
-        }
+        crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
         // 已经在模型面板上、而且上一条就是这条提示时，**不要再推一条一模一样的**。
         //
         // 没有这个去重就会形成死循环：Esc 重发上一条 → 这里挡住并开面板 → 用户再按

@@ -365,15 +365,9 @@ pub(super) async fn submit_provider_form(
         // 既不用闪 "Loading models..."，也不必空等。缓存按 provider 分桶，
         // 所以切回以前用过的 provider 是秒开。
         let seeded = crate::ui::services::stream::seed_models_from_disk_cache(state, &provider_id);
-        state.awaiting_models = !seeded;
-        state.awaiting_models_since = if seeded {
-            None
-        } else {
-            Some(std::time::Instant::now())
-        };
-        let _ = agent_tx
-            .send(AgentRequest::ListModels { force: false })
-            .await;
+        state.awaiting_models = false;
+        state.awaiting_models_since = None;
+        crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
         state.palette_history.clear();
         state.open_palette(PaletteMode::Model);
         crate::ui::app::logic::emit_status_text(
@@ -423,6 +417,7 @@ pub(super) async fn submit_provider_form(
             .await;
         state.palette_history.clear();
         state.open_palette(PaletteMode::Model);
+        crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
         crate::ui::app::logic::emit_status_text(
             state,
             0,

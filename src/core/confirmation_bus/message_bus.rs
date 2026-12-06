@@ -23,6 +23,8 @@ pub struct MessageBus {
     /// `Arc::get_mut` 要求**没有其他强引用** —— 实际上永远不满足（config
     /// 与 agent 各持一份）。内部可变性绕开这个限制。
     external_responder: std::sync::atomic::AtomicBool,
+    /// 仅统计因安全检查故障而拒绝的调用，不把用户拒绝算成系统故障。
+    unchecked_actions: std::sync::atomic::AtomicU64,
 }
 
 impl MessageBus {
@@ -33,6 +35,19 @@ impl MessageBus {
             debug,
             sender,
             external_responder: std::sync::atomic::AtomicBool::new(false),
+            unchecked_actions: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn unchecked_action_count(&self) -> u64 {
+        self.unchecked_actions.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_unchecked_action(&self, result: &crate::core::policy::CheckResult) {
+        if result.auto_check_failed
+            && matches!(result.decision, PolicyDecision::Deny | PolicyDecision::DenyWithReason(_))
+        {
+            self.unchecked_actions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -136,9 +151,9 @@ impl MessageBus {
         policy_identity: Option<&str>,
     ) -> crate::core::policy::CheckResult {
         let policy_engine = self.policy_engine.read().await;
-        policy_engine
-            .check_for(tool_call, server_name, policy_identity)
-            .await
+        let result = policy_engine.check_for(tool_call, server_name, policy_identity).await;
+        self.record_unchecked_action(&result);
+        result
     }
 
     /// 同一策略入口消费已有授权；显式规则与模式限制仍优先。
@@ -150,17 +165,23 @@ impl MessageBus {
         permission: crate::core::permissions::PermissionHit,
         working_dir: &std::path::Path,
     ) -> crate::core::policy::CheckResult {
-        self.policy_engine
-            .read()
-            .await
-            .check_with_permission_in_dir_for(
-                tool_call,
-                server_name,
-                policy_identity,
-                permission,
-                Some(working_dir),
-            )
-            .await
+        self.check_tool_policy_with_context_for(tool_call, server_name, policy_identity, permission, working_dir, None).await
+    }
+
+    pub(crate) async fn check_tool_policy_with_context_for(
+        &self,
+        tool_call: &crate::core::policy::FunctionCall,
+        server_name: Option<&str>,
+        policy_identity: Option<&str>,
+        permission: crate::core::permissions::PermissionHit,
+        working_dir: &std::path::Path,
+        tool_context: Option<&serde_json::Value>,
+    ) -> crate::core::policy::CheckResult {
+        let result = self.policy_engine.read().await.check_with_tool_context_for(
+            tool_call, server_name, policy_identity, permission, Some(working_dir), tool_context,
+        ).await;
+        self.record_unchecked_action(&result);
+        result
     }
 
     /// 应用 skill 的本轮工具策略（`allowed-tools` / `disallowed-tools`）。

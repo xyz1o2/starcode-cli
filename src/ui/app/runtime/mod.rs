@@ -126,6 +126,10 @@ fn is_animating(state: &ChatState) -> bool {
     state.is_processing
         // 流式输出中：token 计数脉动、工具调用 ● 闪烁、打字机揭示
         || state.is_streaming
+        // 模型列表在后台刷新时也要推进同行 spinner，不能依赖聊天输出或按键。
+        || (state.is_palette_open()
+            && matches!(state.palette_mode, crate::ui::state::PaletteMode::Model)
+            && state.models_loading())
         // 平滑滚动的惯性尚未停下
         || state.scroll_velocity.abs() > f64::EPSILON
         // 打字机还有没铺完的正文（流结束后的"落针"阶段）。

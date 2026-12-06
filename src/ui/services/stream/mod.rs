@@ -58,7 +58,8 @@ use crate::ui::utils::text::{
 };
 
 pub(crate) use model_list::{
-    apply_models_to_state, merge_declared_and_discovered_models, seed_models_from_disk_cache,
+    apply_models_to_state, merge_declared_and_discovered_models, refresh_models_on_entry,
+    seed_models_from_disk_cache,
 };
 
 /// 结束 entry 的 streaming 状态，并冻结 thinking 计时器。

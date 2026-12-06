@@ -50,6 +50,12 @@ pub const ROUTING_MATRIX: &[RouteSlot] = &[
         never_via_bash: "`cat`, `head`, `tail`",
     },
     RouteSlot {
+        id: "read-known-text-batch",
+        job: "Read several known small text files with the same options; use Read for targeted ranges",
+        primary: "ReadManyFiles",
+        never_via_bash: "`cat`",
+    },
+    RouteSlot {
         id: "exact-content",
         job: "Exact string, symbol or regex inside file contents",
         primary: "Grep",
@@ -175,6 +181,7 @@ pub fn render_workflow_markdown() -> String {
     let exact = primary_for("exact-content").unwrap_or("Grep");
     let by_name = primary_for("file-name").unwrap_or("Glob");
     let read = primary_for("read-known-file").unwrap_or("Read");
+    let read_batch = primary_for("read-known-text-batch").unwrap_or("ReadManyFiles");
     let edit_one = primary_for("edit-one").unwrap_or("Edit");
     let edit_many = primary_for("edit-many").unwrap_or("MultiEdit");
     let diag = primary_for("check-compile").unwrap_or("GetDiagnostics");
@@ -186,7 +193,7 @@ pub fn render_workflow_markdown() -> String {
          most relevant regions across the codebase, call `{ranked}` in default lexical mode: it ranks and fuses matches\n   \
          so you get the important files, not every hit. For exact string/symbol/regex content\n   \
          matches, use `{exact}`. For callers/callees or impact, use `{structure}` with mode=structure and query=known symbol. For file names use `{by_name}`.\n\
-         2. **Read** — `{read}` the relevant range, then edit in the same response.\n\
+         2. **Read** — `{read}` the relevant range; use `{read_batch}` for several known small text files with the same options. Then edit in the same response.\n\
          3. **Edit** — `{edit_one}` for one change; `{edit_many}` when changes are coupled across sites.\n\
          4. **Verify** — `{diag}`, then `{tests}` or the project's test command.\n"
     )

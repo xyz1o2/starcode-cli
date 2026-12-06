@@ -240,26 +240,6 @@ pub fn palette_display_items(
     }
     pinned_top.sort_by_key(|item| palette_pin_rank(item, mode));
 
-    // 模型页：当前正在用的模型置顶 —— 排在刷新入口之后、其它分组之前。
-    //
-    // 用户打开模型面板第一眼要回答的是"我现在在用哪个"，而不是在一屏
-    // provider 分组里翻找那个名字。
-    if matches!(mode, PaletteMode::Model) {
-        if let Some(pos) = rest
-            .iter()
-            .position(|item| palette_item_is_current_model(item, &state.current_model))
-        {
-            let mut current = rest.remove(pos);
-            // 置顶项顶格显示，不带分组标题。
-            //
-            // 它**不能**消费掉后面那个分组的标题：渲染器靠"分类是否变化"决定
-            // 画不画标题，置顶项若还带着 "OpenAI"，真正的 OpenAI 分组就会
-            // 不再画标题，而 "OpenAI" 这个字却留在 Anthropic 的模型上。
-            current.category = None;
-            pinned_top.push(current);
-        }
-    }
-
     let mut ordered = pinned_top;
     // 分不分组：**只有**渲染器也会画标题时才重排。
     //
@@ -645,12 +625,24 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
         .title_style(Style::default().fg(inactive_color));
     f.render_widget(block, area);
 
-    // 外框之内：标题行（搜索）1 行 + 列表。列表至少留 1 行。
+    // 模型页保留一行不可选的刷新状态，加载与结束时列表位置保持不变。
+    let is_model_page = matches!(state.palette_mode, PaletteMode::Model);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
-        .constraints([Constraint::Length(1), Constraint::Min(1)].as_ref())
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(u16::from(is_model_page)),
+            Constraint::Min(1),
+        ])
         .split(area);
+    if is_model_page {
+        f.render_widget(
+            Paragraph::new(model_refresh_status(state)).style(Style::default().fg(inactive_color)),
+            chunks[1],
+        );
+    }
+    let list_area = chunks[2];
 
     let is_empty = query.is_empty();
 
@@ -685,7 +677,7 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     let mut list_items: Vec<ListItem> = Vec::new();
     // 列表区的可用列数 —— 决定一行里还塞不塞得下描述。
     // 选中标记（`highlight_symbol`）占掉的开头几列也要扣掉。
-    let list_width = (chunks[1].width as usize).saturating_sub(HIGHLIGHT_SYMBOL_WIDTH);
+    let list_width = (list_area.width as usize).saturating_sub(HIGHLIGHT_SYMBOL_WIDTH);
     // `display_items[i]` 对应 `list_items` 里的哪一行（标题行不占位）。
     let mut row_of_item: Vec<usize> = Vec::with_capacity(display_items.len());
     // 反向映射：列表第几行对应第几个条目。鼠标点选用 —— 分组标题行不占位，
@@ -698,10 +690,10 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     if display_items.is_empty() {
         // 空列表只出一条**不可选**的提示。模型面板加载中时说明原因，而不是
         // 摆一条 action=Back 的"加载中"菜单项让人去选。
-        let hint = if matches!(state.palette_mode, PaletteMode::Model) && state.awaiting_models {
-            "Loading models..."
+        let hint = if is_model_page && query.is_empty() {
+            crate::core::i18n::t1("palette.models.empty")
         } else {
-            "No matches"
+            "No matches".to_string()
         };
         list_items.push(ListItem::new(Line::from(Span::styled(
             hint,
@@ -826,15 +818,32 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
         // 选中标记也得说同一种。
         .highlight_symbol("  ");
 
-    f.render_stateful_widget(list, chunks[1], &mut list_state);
+    f.render_stateful_widget(list, list_area, &mut list_state);
 
     // 列表可视行数写回状态，供 PageUp/PageDown 按**实际行数**翻页。
     // 此前固定跳 10 行：34 行终端上跳过头，60 行终端上跳不满。
-    state.palette_visible_rows = chunks[1].height as usize;
+    state.palette_visible_rows = list_area.height as usize;
     // 命中测试用的几何与行号映射。鼠标滚轮与点选靠它们落在面板而不是
     // 穿过去落到聊天区（见 `events::mouse`）。
-    state.palette_area = Some(chunks[1]);
+    state.palette_area = Some(list_area);
     state.palette_row_to_item = item_of_row;
+}
+
+/// 刷新状态与字符动画在同一行，不占用可选择的模型条目。
+fn model_refresh_status(state: &ChatState) -> String {
+    if state.models_loading() {
+        format!(
+            "{} {}",
+            crate::ui::components::common::spinner::get_spinner_frame(state.animation_tick),
+            crate::core::i18n::t1("palette.models.refreshing"),
+        )
+    } else if state.awaiting_models {
+        crate::core::i18n::t1("palette.models.refresh_timeout")
+    } else if let Some(age) = format_cache_age(state.models_list_age_secs()) {
+        crate::core::i18n::t1("palette.models.cached").replace("{age}", &age)
+    } else {
+        crate::core::i18n::t1("palette.models.auto_refresh")
+    }
 }
 
 /// 一段文本在终端里占几列。
@@ -882,7 +891,7 @@ fn palette_rect(terminal: Rect, mode: &PaletteMode, items: &[PaletteItem]) -> Re
     let width = (content_width + 2) // 左右边框
         .clamp(PALETTE_MIN_WIDTH, PALETTE_MAX_WIDTH)
         .min(usize::from(available_width)) as u16;
-    let height = (rows + 3) // 搜索行 + 上下边框
+    let height = (rows + 3 + usize::from(matches!(mode, PaletteMode::Model))) // 搜索、状态与边框
         .min(usize::from(available_height)) as u16;
 
     Rect::new(
@@ -902,6 +911,46 @@ mod tests {
         items.iter().map(|i| i.label.as_str()).collect()
     }
 
+    #[test]
+    fn model_refresh_status_animates_inline_without_changing_model_rows() {
+        let mut state = ChatState::test_fixture();
+        state.available_models = vec!["example-model".to_string()];
+        state.current_model = "example-model".to_string();
+        state.open_palette(PaletteMode::Model);
+        state.awaiting_models = true;
+        state.awaiting_models_since = Some(std::time::Instant::now());
+        state.animation_tick = 0;
+        let first = model_refresh_status(&state);
+        state.animation_tick = 3;
+        let next = model_refresh_status(&state);
+        assert_ne!(first, next);
+        assert!(first.ends_with(&crate::core::i18n::t1("palette.models.refreshing")));
+        assert_eq!(first.lines().count(), 1);
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|f| render_palette(f, f.area(), &mut state)).unwrap();
+        let loading_area = state.palette_area.unwrap();
+        let row_text = |y: u16, buffer: &ratatui::buffer::Buffer| -> String {
+            (0..90).map(|x| buffer[(x, y)].symbol()).collect()
+        };
+        let status = row_text(loading_area.y - 1, terminal.backend().buffer());
+        assert!(status.contains(&next), "动画和状态文字必须在同一行：{status}");
+        assert!(!status.contains("Fetch model list from API"));
+        assert_eq!(palette_display_items(&PaletteMode::Model, &state, "").len(), 1);
+
+        state.awaiting_models = false;
+        state.awaiting_models_since = None;
+        state.set_models_list_age(Some(0));
+        terminal.draw(|f| render_palette(f, f.area(), &mut state)).unwrap();
+        assert_eq!(state.palette_area, Some(loading_area), "刷新结束不能让列表跳动");
+        assert!(!model_refresh_status(&state).contains("⠙"));
+        assert!(model_refresh_status(&state).contains("just now"));
+
+        state.awaiting_models = true;
+        state.awaiting_models_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        assert_eq!(model_refresh_status(&state), crate::core::i18n::t1("palette.models.refresh_timeout"));
+    }
+
     /// 回归：高亮画在第几行，Enter 必须触发**同一个**条目。
     ///
     /// 真实事故：用户在模型面板把高亮移到 `opencode-zen/space-bunny-free` 上按
@@ -917,106 +966,36 @@ mod tests {
     /// 不再是"原始 vec 里第一、屏幕上最后"。
     #[test]
     fn the_model_panels_highlight_order_is_the_order_enter_uses() {
-        let models = vec![
-            "opencode-zen/longcat-2.5-preview-free".to_string(),
-            "opencode-zen/space-bunny-free".to_string(),
-        ];
-        let mut map = std::collections::HashMap::new();
-        map.insert(
-            "opencode-zen/longcat-2.5-preview-free".to_string(),
-            "magpie".to_string(),
-        );
-        map.insert(
-            "opencode-zen/space-bunny-free".to_string(),
-            "magpie".to_string(),
-        );
-
-        // 刷新入口在原始 vec 里就是第一项。
-        let raw = get_model_palette_items(
-            &models,
-            "opencode-zen/longcat-2.5-preview-free",
-            false,
-            &map,
-            Some(60),
-        );
-        assert_eq!(
-            raw.first().map(|i| i.id.as_str()),
-            Some("refresh_models"),
-            "刷新入口应当排在最前，实际：{:?}",
-            raw.first().map(|i| i.label.clone())
-        );
-
-        let mut state = crate::ui::state::ChatState::test_fixture();
-        state.palette_mode = crate::ui::state::PaletteMode::Model;
-        state.available_models = models;
-        state.model_provider_map = map;
-        state.current_model = "opencode-zen/longcat-2.5-preview-free".to_string();
-
-        let display =
-            palette_display_items(&state.palette_mode, &state, state.palette_filter.trim());
-
-        // 渲染序：刷新入口置顶，其余按 provider 分组。
-        assert_eq!(display.len(), raw.len(), "可选项数量不能因为重排而变化");
-        assert_eq!(
-            display.first().map(|i| i.id.as_str()),
-            Some("refresh_models"),
-            "渲染序里刷新入口必须在第一项，实际：{:?}",
-            display.first().map(|i| i.label.clone())
-        );
-        assert!(
-            display.first().map(|i| i.category.is_none()) == Some(true),
-            "刷新入口不该被提升成一级分组标题"
-        );
-
-        // 关键断言：下标 0 在渲染时是刷新入口，Enter 也必须是它。
-        assert_eq!(
-            display.first().map(|i| i.id.as_str()),
-            Some("refresh_models"),
-            "渲染序里刷新入口必须在第一项，实际：{:?}",
-            display.first().map(|i| i.label.clone())
-        );
-        assert!(
-            display.first().map(|i| i.category.is_none()) == Some(true),
-            "刷新入口不该被提升成一级分组标题"
-        );
-
-        // 当前正在用的模型紧跟刷新入口置顶：用户打开面板第一眼要看到
-        // "我现在在用哪个"，而不是在一屏 provider 分组里翻那个名字。
-        assert_eq!(
-            display.get(1).map(|i| i.label.as_str()),
-            Some("opencode-zen/longcat-2.5-preview-free"),
-            "当前模型应当紧跟刷新入口置顶，实际：{:?}",
-            display.iter().map(|i| &i.label).collect::<Vec<_>>()
-        );
-        assert!(
-            display.get(1).map(|i| i.category.is_none()) == Some(true),
-            "置顶的当前模型被提出了分组 —— 否则它的分组标题会标到别的组的模型上"
-        );
-
-        // 其余才是分组模型。
-        assert!(
-            display[2..].iter().all(|i| i.category.is_some()),
-            "刷新入口与置顶的当前模型之后应当全是分组模型"
-        );
-        let raw_models: Vec<&str> = raw
+        let mut state = ChatState::test_fixture();
+        state.palette_mode = PaletteMode::Model;
+        state.available_models = ["alpha-first", "beta-first", "alpha-second", "beta-current", "beta-last"]
+            .map(str::to_string)
+            .to_vec();
+        state.model_provider_map = state
+            .available_models
             .iter()
-            .filter(|i| i.category.is_some())
-            .map(|i| i.label.as_str())
+            .map(|model| (model.clone(), model.split('-').next().unwrap().to_string()))
             .collect();
-        let display_models: Vec<&str> = display
-            .iter()
-            .filter(|i| i.category.is_some())
-            .map(|i| i.label.as_str())
-            .collect();
+        state.current_model = "beta-current".to_string();
+
+        let display = palette_display_items(&PaletteMode::Model, &state, "");
         assert_eq!(
-            display_models,
-            raw_models
-                .iter()
-                .copied()
-                .filter(|label| *label != "opencode-zen/longcat-2.5-preview-free")
-                .collect::<Vec<_>>(),
-            "分组模型之间的相对顺序不能被重排改变"
+            ids(&display),
+            ["alpha-first", "alpha-second", "beta-current", "beta-first", "beta-last"],
+            "当前模型只在 beta 组内置顶，不移动分组或打乱其它模型"
         );
+        assert_eq!(display[2].category.as_deref(), Some("beta"));
+        assert!(matches!(
+            &display[2].action,
+            PaletteAction::SetModel { model, provider_id }
+                if model == "beta-current" && provider_id.as_deref() == Some("beta")
+        ));
+        assert_eq!(model_selection_index(&state), 2);
+        assert!(display.iter().all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
+
+        let filtered = palette_display_items(&PaletteMode::Model, &state, "beta");
+        assert_eq!(ids(&filtered), ["beta-current", "beta-first", "beta-last"]);
+        assert!(filtered.iter().all(|item| item.category.as_deref() == Some("beta")));
     }
 
     /// 模型面板没开筛选时，`palette_display_items` 的顺序就是屏幕上的顺序：
@@ -1036,16 +1015,8 @@ mod tests {
         let display = palette_display_items(&state.palette_mode, &state, "");
         assert!(palette_is_grouped(&state.palette_mode, ""));
 
-        // 第一项一定是 category: None 的刷新入口，后面全是分组模型。
-        assert_eq!(
-            display.first().map(|i| i.id.as_str()),
-            Some("refresh_models")
-        );
-        assert!(display.first().unwrap().category.is_none());
-        assert!(
-            display[1..].iter().all(|i| i.category.is_some()),
-            "只有刷新入口可以没有分组，其余都该在某个 provider 分组下"
-        );
+        assert_eq!(ids(&display), ["m-a", "m-b"]);
+        assert!(display.iter().all(|item| item.category.is_some()));
     }
 
     /// Main 页的分类标题不得在同一屏里出现两次。
@@ -1510,12 +1481,9 @@ mod tests {
             "加载状态不该是可选条目：{labels:?}"
         );
 
-        // 空闲时保留刷新入口，且它不参与 provider 分组（分组标题只服务于模型本身）
-        assert_eq!(labels[0], "Fetch model list from API", "{labels:?}");
-        assert!(
-            items[0].category.is_none(),
-            "刷新入口不应被提升成一级分组标题"
-        );
+        assert_eq!(items.len(), models.len());
+        assert!(items.iter().all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
+        assert!(items.iter().all(|item| item.category.is_some()));
 
         // 模型仍带 provider 分组（这是真正有用的标题）
         assert!(
@@ -1526,13 +1494,9 @@ mod tests {
         );
     }
 
-    /// 加载中、空列表：刷新行仍在（描述显示加载状态），没有其它占位项。
-    ///
-    /// 回归点：此前加载中连刷新行都撤掉，渲染层只在**空列表**时画一条
-    /// "Loading models..." 提示 —— 非空列表刷新时刷新行消失、列表上移一格、
-    /// 响应到达后跳回来，第一项闪一下。
+    /// 首次刷新期间仍可看到当前模型，状态行不是菜单项。
     #[test]
-    fn loading_keeps_the_refresh_row_and_yields_nothing_else() {
+    fn loading_keeps_the_current_model_without_a_refresh_action() {
         let items = get_model_palette_items(
             &[],
             "claude-opus-5",
@@ -1540,13 +1504,10 @@ mod tests {
             &std::collections::HashMap::new(),
             None,
         );
-        assert_eq!(items.len(), 1, "加载中只留刷新行：{:?}", ids(&items));
-        assert_eq!(items[0].id, "refresh_models");
-        assert!(
-            items[0].description.contains("Fetching"),
-            "加载状态写在描述里：{}",
-            items[0].description
-        );
+        assert_eq!(ids(&items), ["claude-opus-5"]);
+        assert_eq!(items[0].category.as_deref(), Some("Anthropic"));
+        assert!(matches!(items[0].action, PaletteAction::SetModel { .. }));
+        assert!(get_model_palette_items(&[], "", true, &Default::default(), None).is_empty());
     }
 
     /// 空列表（已加载完但一个模型都没拿到）仍要给出当前模型与刷新出口。
@@ -1561,10 +1522,7 @@ mod tests {
         );
 
         let labels = ids(&items);
-        assert!(
-            labels.iter().any(|l| l.contains("Fetch model list")),
-            "{labels:?}"
-        );
+        assert_eq!(labels, ["claude-opus-5"]);
         // 当前模型即使不在列表里也要能选回来
         assert!(
             labels.iter().any(|l| l.starts_with("claude-opus-5")),
@@ -1599,33 +1557,15 @@ mod tests {
             ids(&idle),
             ids(&loading)
         );
-        let refresh = loading
-            .iter()
-            .find(|i| i.id == "refresh_models")
-            .expect("刷新行必须始终存在");
-        assert_eq!(refresh.label, "Fetch model list from API", "label 不变");
-        assert!(
-            refresh.description.contains("Fetching"),
-            "加载状态只写在描述里：{}",
-            refresh.description
-        );
+        assert_eq!(ids(&idle), ids(&loading));
+        assert!(loading.iter().all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
     }
 
     #[test]
-    fn cache_age_shows_up_in_the_refresh_hint() {
-        let items = get_model_palette_items(
-            &["a".to_string()],
-            "a",
-            false,
-            &std::collections::HashMap::new(),
-            Some(7_200),
-        );
-        let refresh = items.iter().find(|i| i.id == "refresh_models").unwrap();
-        assert!(
-            refresh.description.contains("2h ago"),
-            "{}",
-            refresh.description
-        );
+    fn cache_age_shows_up_in_the_refresh_status() {
+        let mut state = ChatState::test_fixture();
+        state.set_models_list_age(Some(7_200));
+        assert!(model_refresh_status(&state).contains("2h ago"));
     }
 
     #[test]
@@ -1653,7 +1593,8 @@ mod tests {
         let mut merged = Vec::new();
         push_unique_actionable_items(&mut merged, &mut seen, items);
 
-        assert!(merged.iter().any(|i| i.id == "refresh_models"));
+        assert!(merged.iter().all(|i| i.id != "refresh_models"));
+        assert_eq!(ids(&merged), ["a"]);
         assert_eq!(
             seen.len(),
             merged.len(),

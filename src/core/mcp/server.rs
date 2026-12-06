@@ -242,6 +242,8 @@ impl MCPServer {
                     name,
                     description,
                     input_schema,
+                    annotations: t.get("annotations").cloned(),
+                    meta: t.get("_meta").cloned(),
                 });
             }
 

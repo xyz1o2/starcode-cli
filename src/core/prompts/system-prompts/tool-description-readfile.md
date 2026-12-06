@@ -14,9 +14,7 @@ Reads a file from the local filesystem. You can access any file directly by usin
 - `offset`: 0-based start line (requires `limit`)
 - `limit`: max lines to read
 
-**Key params** (`ReadManyFiles` — same tool family, batch-oriented):
-- `items`: list of paths to read
-- `max_size_per_file` / `skip_binary` / `truncate_lines`: optional size and binary control
+For several known small text files that need the same reading options, use `ReadManyFiles` with `file_paths`. Keep `Read` for large files, targeted ranges, images and PDFs.
 
 **Rules**:
 - Paths must be absolute, not relative
