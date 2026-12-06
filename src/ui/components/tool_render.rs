@@ -1797,14 +1797,28 @@ mod tests {
         let files: Vec<_> = ["a.rs", "b.rs"].into_iter().enumerate().map(|(index, path)| {
             serde_json::json!({"path": path, "success": index >= failed, "error": (index < failed).then_some("File not found")})
         }).collect();
-        let output = format!(
-            "Read 2 files: {succeeded} succeeded, {failed} failed\n{}",
-            if succeeded > 0 {
-                "File: b.rs\n```\nsource-only-on-expand\nsecond-source-line\n```"
-            } else {
-                "Failed:\n  a.rs: File not found\n  b.rs: File not found"
-            }
-        );
+        use crate::core::tools::read_many::{format_batch_results, FileMetadata, FileOpResult};
+        let results: Vec<_> = ["a.rs", "b.rs"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, path)| {
+                if index < failed {
+                    FileOpResult::error(path.into(), "File not found".into())
+                } else {
+                    FileOpResult::success(
+                        path.into(),
+                        "source-only-on-expand\nsecond-source-line".into(),
+                        FileMetadata {
+                            size: 45,
+                            lines: 2,
+                            is_binary: false,
+                            encoding: "UTF-8".into(),
+                        },
+                    )
+                }
+            })
+            .collect();
+        let output = format_batch_results(&results);
         state
             .chat_history
             .push(crate::types::ChatEntry::tool_call("", call.clone()));
@@ -1858,7 +1872,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("source-only-on-expand"), "{text}");
-        let mut state = batch_read_display_fixture(2);
+        let state = batch_read_display_fixture(2);
         let entry = &state.chat_history[1];
         let lines = render_rich_tool_content(
             entry,
@@ -1876,6 +1890,7 @@ mod tests {
         assert!(text.contains("0/2"), "{text}");
         assert!(text.contains("2 failed"), "{text}");
         assert!(text.contains("b.rs: File not found"), "{text}");
+        let mut state = batch_read_display_fixture(0);
         state.chat_history[1]
             .tool_result
             .as_mut()

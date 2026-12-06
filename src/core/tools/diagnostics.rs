@@ -493,7 +493,7 @@ fn run_diagnostics_with(
             }
             if let Some(update) = update_output {
                 update(format!(
-                    "{}\n{scope}",
+                    "{scope}\n{}",
                     check_display(checker, None, &command, 0)
                 ));
             }
@@ -519,7 +519,7 @@ fn run_diagnostics_with(
             report.elapsed_ms = elapsed_millis(check_started.elapsed());
             if let Some(update) = update_output {
                 update(format!(
-                    "{}\n{scope}",
+                    "{scope}\n{}",
                     check_display(
                         checker,
                         Some(report.status),
@@ -716,7 +716,12 @@ mod tests {
             [".", "--format", "json"]
         );
         let relative = eslint_command(Path::new("fixture-project"), false);
-        assert_eq!(relative.get_program(), std::path::absolute("fixture-project/node_modules/.bin/eslint").unwrap().as_os_str());
+        assert_eq!(
+            relative.get_program(),
+            std::path::absolute("fixture-project/node_modules/.bin/eslint")
+                .unwrap()
+                .as_os_str()
+        );
         let windows = eslint_command(root.path(), true);
         assert_eq!(
             command_display(&windows),
@@ -768,11 +773,22 @@ mod tests {
             assert!(text.contains("cargo check --message-format=json"));
             assert!(text.contains(root.path().to_string_lossy().as_ref()));
             assert!(text.contains("src/lib.rs"));
-            assert!(text.contains("ms"));
+            assert!(text.contains(&elapsed_display(
+                data["checks"][0]["elapsed_ms"].as_u64().unwrap()
+            )));
         }
         assert_eq!(progress.lock().unwrap().len(), 2);
         assert!(progress.lock().unwrap()[0].contains("cargo check"));
         assert!(progress.lock().unwrap()[1].contains("Passed"));
+        // 现有 UI 仅展示进度的最后一条非空行，因此命令必须留在末尾。
+        for text in progress.lock().unwrap().iter() {
+            assert!(text
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap()
+                .ends_with("cargo check --message-format=json"));
+        }
     }
 
     #[test]
