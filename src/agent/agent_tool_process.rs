@@ -1691,8 +1691,8 @@ mod tests {
                     .push(self.name.into());
                 Ok(crate::core::tools::tools::ToolResult {
                     output: format!("local-{}-{}", self.name, self.status),
-                    data: Some(serde_json::json!({"verification_status":self.status})),
-                    error: (self.name == "GetDiagnostics" && self.status == "failed").then(|| {
+                    data: None,
+                    error: (self.status == "failed").then(|| {
                         crate::core::tools::tools::ToolError {
                             error_type: "fixture_failure".into(),
                             message: "local checker failed".into(),
@@ -1751,7 +1751,7 @@ mod tests {
             config.clone(),
         ));
         let calls = FakeCallLog::default();
-        for name in ["Edit", "Bash", "GetDiagnostics", "Grep"] {
+        for name in ["Edit", "Bash", "Grep"] {
             registry.register_tool(std::sync::Arc::new(VerificationFakeTool {
                 name,
                 status,
@@ -1848,7 +1848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verification_explicit_bash_in_the_edit_batch_avoids_duplicate_diagnostics() {
+    async fn verification_reminder_does_not_repeat_a_bash_command_in_the_edit_batch() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("Cargo.toml"), "[package]\n").unwrap();
         let (mut agent, _, calls) =
@@ -1870,38 +1870,37 @@ mod tests {
             &mut loop_state,
         )
         .await;
+        assert!(state.is_pending());
+        let budget_before = loop_state.budget.calls_total;
+        for _ in 0..2 {
+            agent.remind_pending_verification(&mut messages, &mut state, false);
+        }
         assert!(!state.is_pending());
-        agent
-            .settle_pending_verification(
-                "Return the requested change.",
-                &mut messages,
-                &HashSet::from(["GetDiagnostics".into()]),
-                2,
-                &mut state,
-                false,
-                &mut loop_state,
-            )
-            .await;
+        assert_eq!(loop_state.budget.calls_total, budget_before);
         assert_eq!(*calls.lock().unwrap(), ["Edit", "Bash"]);
+        let reminders: Vec<_> = messages
+            .iter()
+            .filter_map(|message| message.content.as_deref())
+            .filter(|text| text.starts_with("[VERIFICATION_REMINDER]"))
+            .collect();
+        assert_eq!(reminders.len(), 1);
+        assert!(reminders[0].contains("do not rerun them just because of this reminder"));
     }
 
     #[tokio::test]
-    async fn verification_failure_unavailable_skip_and_new_edits_do_not_retry_forever() {
-        for scenario in ["failed", "unavailable", "skip", "svg", "cancel"] {
+    async fn verification_reminders_respect_skip_cancel_and_new_edits_in_any_language() {
+        for scenario in ["rust", "go", "svg", "skip", "cancel", "skip_after_edit"] {
             let root = tempfile::tempdir().unwrap();
-            std::fs::write(root.path().join("Cargo.toml"), "[package]\n").unwrap();
-            let (mut agent, _, calls) = verification_fixture(
-                root.path(),
-                "http://127.0.0.1:1/v1".into(),
-                if scenario == "failed" {
-                    "failed"
-                } else {
-                    "passed"
-                },
-            )
-            .await;
+            let (mut agent, _, calls) =
+                verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), "passed").await;
             let mut edit = tool_call(30, "Edit");
-            edit.function.arguments = serde_json::json!({"file_path":root.path().join(if scenario == "svg" {"logo.svg"} else {"lib.rs"})}).to_string();
+            let filename = match scenario {
+                "go" => "main.go",
+                "svg" => "logo.svg",
+                _ => "lib.rs",
+            };
+            edit.function.arguments =
+                serde_json::json!({"file_path":root.path().join(filename)}).to_string();
             let mut state = tool_helpers::VerificationState::default();
             let mut messages = vec![StarMessage::user("Return the requested change.")];
             let mut loop_state = LoopState::new(8);
@@ -1919,74 +1918,45 @@ mod tests {
                 token.cancel();
                 agent.abort_token = Some(token);
             }
-            let active = if scenario == "unavailable" {
-                HashSet::new()
-            } else {
-                HashSet::from(["GetDiagnostics".into()])
-            };
+            let suppressed = matches!(scenario, "skip" | "cancel" | "skip_after_edit");
+            let budget_before = loop_state.budget.calls_total;
             for _ in 0..2 {
-                agent
-                    .settle_pending_verification(
-                        "Return the requested change.",
-                        &mut messages,
-                        &active,
-                        2,
-                        &mut state,
-                        scenario == "skip",
-                        &mut loop_state,
-                    )
-                    .await;
-            }
-            let count = calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.as_str() == "GetDiagnostics")
-                .count();
-            assert_eq!(count, usize::from(scenario == "failed"), "{scenario}");
-            if scenario != "skip" {
-                assert!(!state.is_pending(), "{scenario}");
-            }
-            if scenario == "failed" {
-                apply_fake_batch(
-                    &mut agent,
-                    &mut state,
+                agent.remind_pending_verification(
                     &mut messages,
-                    &[edit],
-                    false,
-                    &mut loop_state,
-                )
-                .await;
-                assert!(
-                    state.is_pending(),
-                    "a new successful edit creates fresh debt"
-                );
-                agent
-                    .settle_pending_verification(
-                        "Return the requested change.",
-                        &mut messages,
-                        &active,
-                        3,
-                        &mut state,
-                        false,
-                        &mut loop_state,
-                    )
-                    .await;
-                assert_eq!(
-                    calls
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|call| call.as_str() == "GetDiagnostics")
-                        .count(),
-                    2
+                    &mut state,
+                    matches!(scenario, "skip" | "skip_after_edit"),
                 );
             }
+            let count_reminders = |messages: &[StarMessage]| {
+                messages.iter().filter(|message| message.content.as_deref()
+                    .is_some_and(|text| text.starts_with("[VERIFICATION_REMINDER]"))).count()
+            };
+            assert_eq!(count_reminders(&messages), usize::from(!suppressed), "{scenario}");
+            assert_eq!(loop_state.budget.calls_total, budget_before);
+            assert_eq!(*calls.lock().unwrap(), ["Edit"]);
+            assert!(!state.is_pending(), "{scenario}");
+            // 恢复不会补发过期提醒，但新的成功编辑会产生新一代提醒。
+            agent.abort_token = None;
+            agent.remind_pending_verification(&mut messages, &mut state, false);
+            assert_eq!(count_reminders(&messages), usize::from(!suppressed));
+            apply_fake_batch(
+                &mut agent,
+                &mut state,
+                &mut messages,
+                &[edit],
+                false,
+                &mut loop_state,
+            )
+            .await;
+            assert!(state.is_pending());
+            agent.remind_pending_verification(&mut messages, &mut state, false);
+            assert_eq!(count_reminders(&messages), usize::from(!suppressed) + 1);
+            assert_eq!(*calls.lock().unwrap(), ["Edit", "Edit"]);
         }
     }
 
     #[tokio::test]
-    async fn verification_permission_refusal_uses_the_real_executor_and_is_not_retried() {
+    async fn explicit_bash_verification_keeps_permission_gates_and_is_not_retried_by_reminders() {
         use crate::core::confirmation_bus::types::{Message, ToolConfirmationResponse};
         use crate::core::policy::{
             types::{PolicyDecision, PolicyEngineConfig, PolicyRule},
@@ -2001,14 +1971,14 @@ mod tests {
             config.clone(),
         ));
         registry.register_tool(std::sync::Arc::new(VerificationFakeTool {
-            name: "GetDiagnostics",
+            name: "Bash",
             status: "passed",
             calls: calls.clone(),
         }));
         let bus = std::sync::Arc::new(crate::core::confirmation_bus::MessageBus::new(
             PolicyEngine::new(PolicyEngineConfig {
                 rules: Some(vec![PolicyRule {
-                    tool_name: Some("GetDiagnostics".into()),
+                    tool_name: Some("Bash".into()),
                     args_pattern: None,
                     decision: PolicyDecision::AskUser,
                     priority: Some(100),
@@ -2058,32 +2028,30 @@ mod tests {
             false,
         );
         let mut messages = Vec::new();
-        let mut loop_state = LoopState::new(5);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            for _ in 0..2 {
-                agent
-                    .settle_pending_verification(
-                        "Return the requested change.",
-                        &mut messages,
-                        &HashSet::from(["GetDiagnostics".into()]),
-                        2,
-                        &mut state,
-                        false,
-                        &mut loop_state,
-                    )
-                    .await;
-            }
+        for _ in 0..2 {
+            agent.remind_pending_verification(&mut messages, &mut state, false);
+        }
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "system");
+        let mut bash = tool_call(41, "Bash");
+        bash.function.arguments = serde_json::json!({"command":"cargo check --lib"}).to_string();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let result = agent.execute_single_tool(&bash).await;
             responder.await.unwrap();
+            result
         })
         .await
-        .expect("permission refusal must resolve without retrying");
+        .expect("explicit Bash must resolve its real permission request");
+        assert!(!result.success);
+        state.observe_batch(&[bash], &[result], false);
+        agent.remind_pending_verification(&mut messages, &mut state, false);
         assert!(calls.lock().unwrap().is_empty());
         assert!(!state.is_pending());
-        assert!(messages.iter().any(|message| message.role == "tool"));
+        assert_eq!(messages.len(), 1, "a denied command must not trigger another reminder");
     }
 
     #[tokio::test]
-    async fn verification_runs_before_the_next_local_http_request_and_emits_one_final_report() {
+    async fn verification_reminder_precedes_the_next_request_without_running_a_checker() {
         assert_local_stream_reasoning(false).await;
     }
 
@@ -2134,7 +2102,7 @@ mod tests {
                 let delta = if index == 0 {
                     serde_json::json!({"tool_calls":[{"index":0,"id":"edit-http","type":"function","function":{"name":"Edit","arguments":serde_json::json!({"file_path":file}).to_string()}}]})
                 } else {
-                    serde_json::json!({"content":"The requested change is complete. The local verification passed."})
+                    serde_json::json!({"content":"The requested change is complete. Verification was not run."})
                 };
                 let frame = serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta}]});
                 let mut body = String::new();
@@ -2188,8 +2156,9 @@ mod tests {
             assert_eq!(requests.len(), 2);
             assert!(requests[1]["messages"]
                 .to_string()
-                .contains("local-GetDiagnostics-passed"));
-            assert_eq!(*calls.lock().unwrap(), ["Edit", "GetDiagnostics"]);
+                .contains("[VERIFICATION_REMINDER]"));
+            assert!(!requests[1]["messages"].to_string().contains("local-Bash"));
+            assert_eq!(*calls.lock().unwrap(), ["Edit"]);
             assert_eq!(
                 messages
                     .iter()
@@ -2239,7 +2208,7 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(order, ["Edit", "GetDiagnostics", "final"]);
+            assert_eq!(order, ["Edit", "final"]);
             assert_eq!(
                 event_reasoning,
                 if direct_stream {

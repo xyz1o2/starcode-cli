@@ -316,22 +316,22 @@ mod tests {
     }
 
     #[test]
-    fn verification_debt_is_per_edit_generation_and_failed_attempts_do_not_retry() {
+    fn verification_reminder_is_once_per_successful_edit_generation() {
         let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
-        let check = call("GetDiagnostics", serde_json::json!({}));
         let mut state = VerificationState::default();
+        state.observe_batch(&[edit.clone()], &[result(false, "edit denied")], false);
+        assert!(!state.is_pending());
         state.observe_batch(&[edit.clone()], &[result(true, "edited")], false);
         assert!(state.is_pending());
-        state.observe_batch(&[check], &[result(false, "checker failed")], false);
+        state.record_reminder();
         assert!(!state.is_pending());
-        assert_eq!(state.outcome, Some(VerificationOutcome::Failed));
         state.observe_batch(&[edit], &[result(true, "edited again")], false);
         assert!(state.is_pending());
         assert_eq!(state.edit_generation, 2);
     }
 
     #[test]
-    fn concurrent_edit_and_check_leave_debt_regardless_of_result_order() {
+    fn concurrent_edit_and_check_still_require_a_reminder() {
         let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
         let check = call("Bash", serde_json::json!({"command":"cargo check --lib"}));
         for calls in [vec![edit.clone(), check.clone()], vec![check, edit]] {
@@ -339,39 +339,45 @@ mod tests {
             state.observe_batch(&calls, &[result(true, "ok"), result(true, "ok")], false);
             assert!(
                 state.is_pending(),
-                "concurrent checks cannot verify the final edit"
+                "command results must not be interpreted as verification coverage"
             );
         }
     }
 
     #[test]
-    fn only_explicit_completed_cargo_checks_count_as_bash_verification() {
+    fn bash_results_do_not_infer_verification_or_consume_reminders() {
         let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
-        for (command, expected) in [
-            ("cargo check --workspace --all-targets --locked", true),
-            ("cargo test --lib -- --test-threads=1", true),
-            ("echo cargo test", false),
-            ("cargo test || true", false),
-            ("cargo test &", false),
-            ("cargo check; echo ok", false),
-            ("printf test", false),
-            ("cargo test --no-run", false),
+        for command in [
+            "cargo check --workspace --all-targets --locked",
+            "cargo test --lib -- --test-threads=1",
+            "npm test",
+            "go test ./...",
+            "python -m pytest",
+            "cargo test || true",
+            "cargo test &",
+            "cargo test --no-run",
         ] {
-            let mut state = VerificationState::default();
-            state.observe_batch(&[edit.clone()], &[result(true, "edited")], false);
-            state.observe_batch(
-                &[call("Bash", serde_json::json!({"command":command}))],
-                &[result(true, "ok")],
-                false,
-            );
-            assert_eq!(!state.is_pending(), expected, "{command}");
+            for success in [true, false] {
+                let mut state = VerificationState::default();
+                state.observe_batch(&[edit.clone()], &[result(true, "edited")], false);
+                state.observe_batch(
+                    &[call("Bash", serde_json::json!({"command":command}))],
+                    &[result(success, "command output")],
+                    false,
+                );
+                assert!(state.is_pending(), "{command}: success={success}");
+                state.record_reminder();
+                assert!(!state.is_pending());
+            }
         }
+    }
+
+    #[test]
+    fn skipped_verification_does_not_create_a_reminder() {
+        let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
         let mut state = VerificationState::default();
         state.observe_batch(&[edit], &[result(true, "edited")], true);
-        assert!(
-            !state.is_pending(),
-            "skip_verification must not create debt"
-        );
+        assert!(!state.is_pending());
     }
 
     /// 模拟流式：逐片喂入并拼接输出，最后 flush。
