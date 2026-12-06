@@ -4,7 +4,7 @@ use crate::core::tools::constants::ToolName;
 use crate::core::tools::tools::{
     BaseDeclarativeTool, Kind, ToolError, ToolInvocation, ToolLocation, ToolResult,
 };
-use crate::core::utils::paths::{make_relative, shorten_path};
+use crate::core::utils::paths::make_relative;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -167,6 +167,8 @@ fn eslint_command(root: &Path, windows: bool) -> Command {
         ]);
         command
     } else {
+        // current_dir 改变子进程目录前固定可执行路径，避免相对 root 被重复拼接。
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
         let mut command = Command::new(root.join("node_modules/.bin/eslint"));
         command.args([".", "--format", "json"]);
         command
@@ -223,8 +225,8 @@ fn elapsed_display(elapsed_ms: u64) -> String {
 }
 
 fn scope_display(root: &Path, filter: Option<&str>) -> String {
-    let mut scope = crate::core::i18n::t1("tool.diagnostics.scope")
-        .replace("{root}", &root.to_string_lossy());
+    let mut scope =
+        crate::core::i18n::t1("tool.diagnostics.scope").replace("{root}", &root.to_string_lossy());
     if let Some(filter) = filter {
         scope.push('\n');
         scope.push_str(
@@ -234,14 +236,24 @@ fn scope_display(root: &Path, filter: Option<&str>) -> String {
     scope
 }
 
-fn check_display(checker: Checker, status: Option<CheckStatus>, command: &str, elapsed_ms: u64) -> String {
+fn check_display(
+    checker: Checker,
+    status: Option<CheckStatus>,
+    command: &str,
+    elapsed_ms: u64,
+) -> String {
     let template = match status {
         Some(_) => crate::core::i18n::t1("tool.diagnostics.summary"),
         None => crate::core::i18n::t1("tool.diagnostics.running"),
     };
     template
         .replace("{checker}", &format!("{checker:?}"))
-        .replace("{status}", &status.map(|status| format!("{status:?}")).unwrap_or_default())
+        .replace(
+            "{status}",
+            &status
+                .map(|status| format!("{status:?}"))
+                .unwrap_or_default(),
+        )
         .replace("{elapsed}", &elapsed_display(elapsed_ms))
         .replace("{command}", command)
 }
@@ -472,12 +484,20 @@ fn run_diagnostics_with(
             if !checker.available(root) {
                 return CheckReport {
                     checker,
+                    command,
+                    elapsed_ms: elapsed_millis(check_started.elapsed()),
                     status: CheckStatus::Unavailable,
                     diagnostics: Vec::new(),
                     detail: "Checker is not installed locally; no check was run.".into(),
                 };
             }
-            match run(checker) {
+            if let Some(update) = update_output {
+                update(format!(
+                    "{}\n{scope}",
+                    check_display(checker, None, &command, 0)
+                ));
+            }
+            let mut report = match run(checker) {
                 Ok(output) => parse_checker_output(
                     checker,
                     output.status.code(),
@@ -488,11 +508,27 @@ fn run_diagnostics_with(
                 ),
                 Err(error) => CheckReport {
                     checker,
+                    command: command.clone(),
+                    elapsed_ms: 0,
                     status: CheckStatus::Failed,
                     diagnostics: Vec::new(),
                     detail: format!("Could not execute checker: {error}"),
                 },
+            };
+            report.command = command;
+            report.elapsed_ms = elapsed_millis(check_started.elapsed());
+            if let Some(update) = update_output {
+                update(format!(
+                    "{}\n{scope}",
+                    check_display(
+                        checker,
+                        Some(report.status),
+                        &report.command,
+                        report.elapsed_ms
+                    )
+                ));
             }
+            report
         })
         .collect::<Vec<_>>();
     let status = if reports.is_empty()
@@ -521,8 +557,14 @@ fn run_diagnostics_with(
             .iter()
             .map(|report| {
                 let mut text = format!(
-                    "{:?}: {:?}. {}",
-                    report.checker, report.status, report.detail
+                    "{}\n{}",
+                    check_display(
+                        report.checker,
+                        Some(report.status),
+                        &report.command,
+                        report.elapsed_ms
+                    ),
+                    report.detail
                 );
                 for diagnostic in &report.diagnostics {
                     text.push('\n');
@@ -533,29 +575,29 @@ fn run_diagnostics_with(
             .collect::<Vec<_>>()
             .join("\n\n")
     };
+    let output = format!("{output}\n{scope}");
+    let display = output.clone();
     ToolResult {
         output,
         llm_content: None,
-        return_display: None,
+        return_display: Some(display),
         error: matches!(status, CheckStatus::Failed | CheckStatus::Unavailable).then(|| ToolError {
             error_type: "verification_incomplete".into(),
             message: "Verification did not complete for all detected checkers; do not claim a clean build.".into(),
         }),
-        data: Some(json!({"verification_status":status,"checks":reports})),
+        data: Some(json!({
+            "verification_status": status,
+            "checks": reports,
+            "root": root.to_string_lossy(),
+            "filter": filter,
+            "elapsed_ms": elapsed_millis(started.elapsed()),
+        })),
     }
 }
 
 impl ToolInvocation for GetDiagnosticsInvocation {
     fn get_description(&self) -> String {
-        if let Some(uri) = &self.params.uri {
-            let relative_path = make_relative(Path::new(uri), &self.config.target_dir());
-            format!(
-                "Checking diagnostics for {}",
-                shorten_path(&relative_path.to_string_lossy(), 80)
-            )
-        } else {
-            "Checking diagnostics for project".to_string()
-        }
+        scope_display(&self.config.target_dir(), self.params.uri.as_deref())
     }
 
     fn tool_locations(&self) -> Vec<ToolLocation> {
@@ -573,7 +615,7 @@ impl ToolInvocation for GetDiagnosticsInvocation {
     fn execute(
         &self,
         _abort_signal: Option<&tokio_util::sync::CancellationToken>,
-        _update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
@@ -583,19 +625,18 @@ impl ToolInvocation for GetDiagnosticsInvocation {
     > {
         let root = self.config.target_dir().to_path_buf();
         let filter = self.params.uri.clone();
-        let cache_key = diagnostics_cache_key(&root, filter.as_deref());
         Box::pin(async move {
-            if let Some(result) = cached_diagnostics(&cache_key) {
-                return Ok(result);
-            }
+            // 不缓存验证结论，也不在异步线程上扫描目录；Cargo 自身负责可靠的增量复用。
             let result = tokio::task::spawn_blocking(move || {
-                run_diagnostics_with(&root, filter.as_deref(), |checker| {
-                    checker.command(&root).output()
-                })
+                run_diagnostics_with(
+                    &root,
+                    filter.as_deref(),
+                    update_output.as_deref(),
+                    |checker| checker.command(&root).output(),
+                )
             })
             .await
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
-            remember_diagnostics(cache_key, &result);
             Ok(result)
         })
     }
@@ -605,33 +646,133 @@ impl ToolInvocation for GetDiagnosticsInvocation {
 mod tests {
     use super::*;
 
-    #[test]
-    fn diagnostics_cache_key_tracks_source_changes() {
+    #[tokio::test]
+    async fn repeated_invocation_does_not_reuse_success_after_cargo_config_changes() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("src")).unwrap();
         std::fs::write(
             root.path().join("Cargo.toml"),
-            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"diagnostics_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        let source = root.path().join("src/lib.rs");
-        std::fs::write(&source, "fn a() {}\n").unwrap();
-        let before = diagnostics_cache_key(root.path(), None);
-        std::fs::write(&source, "fn a() { let n = 1; let _ = n; }\n").unwrap();
-        let after = diagnostics_cache_key(root.path(), None);
-        assert_ne!(before, after);
+        std::fs::write(
+            root.path().join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"diagnostics_fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("src/lib.rs"),
+            "pub fn value() -> u8 { 1 }\n",
+        )
+        .unwrap();
+        let config = Arc::new(crate::core::config::Config::new(
+            crate::core::config::ConfigParameters {
+                target_dir: root.path().to_path_buf(),
+                cwd: root.path().to_path_buf(),
+                ..Default::default()
+            },
+        ));
+        let tool = GetDiagnosticsTool::new(config);
+        // 同时覆盖 {} 兼容；第二次成功保证旧实现已缓存最终锁文件签名。
+        for _ in 0..2 {
+            let invocation = tool.create_invocation(json!({})).unwrap();
+            let result = invocation.execute(None, None).await.unwrap();
+            assert_eq!(
+                result.data.as_ref().unwrap()["verification_status"],
+                "passed",
+                "{}",
+                result.output
+            );
+        }
+        // .cargo 配置不是旧源码指纹的输入，但其变化必须重新验证而不能复用成功。
+        std::fs::create_dir(root.path().join(".cargo")).unwrap();
+        std::fs::write(root.path().join(".cargo/config.toml"), "[build\n").unwrap();
+        let invocation = tool.create_invocation(json!({})).unwrap();
+        let result = invocation.execute(None, None).await.unwrap();
+        assert_eq!(
+            result.data.as_ref().unwrap()["verification_status"],
+            "failed"
+        );
+        assert!(result.error.is_some());
     }
 
     #[test]
-    fn cached_diagnostics_restore_status_and_error() {
+    fn command_specs_preserve_scope_and_platform_launchers() {
         let root = tempfile::tempdir().unwrap();
-        let result = run_diagnostics_with(root.path(), None, |_| panic!("no checker should run"));
-        let key = format!("{}|cache-roundtrip", root.path().display());
-        remember_diagnostics(key.clone(), &result);
-        let cached = cached_diagnostics(&key).expect("cache hit");
-        assert_eq!(cached.output, result.output);
-        assert_eq!(cached.data, result.data);
-        assert_eq!(cached.error.is_some(), result.error.is_some());
+        std::fs::write(root.path().join("Cargo.lock"), "").unwrap();
+        let command = Checker::Rust.command(root.path());
+        assert_eq!(command.get_current_dir(), Some(root.path()));
+        assert_eq!(
+            command_display(&command),
+            "cargo check --message-format=json --locked"
+        );
+        let unix = eslint_command(root.path(), false);
+        assert_eq!(
+            unix.get_program(),
+            root.path().join("node_modules/.bin/eslint").as_os_str()
+        );
+        assert_eq!(
+            unix.get_args().collect::<Vec<_>>(),
+            [".", "--format", "json"]
+        );
+        let relative = eslint_command(Path::new("fixture-project"), false);
+        assert_eq!(relative.get_program(), std::path::absolute("fixture-project/node_modules/.bin/eslint").unwrap().as_os_str());
+        let windows = eslint_command(root.path(), true);
+        assert_eq!(
+            command_display(&windows),
+            "cmd /C npx --no-install eslint . --format json"
+        );
+        assert_eq!(
+            command_display(&Checker::Pylint.command(root.path())),
+            "pylint . --output-format=json --recursive=y"
+        );
+    }
+
+    #[test]
+    fn diagnostic_result_exposes_actual_scope_command_timing_and_progress() {
+        use std::sync::Mutex;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let progress = Mutex::new(Vec::new());
+        let update = |text| progress.lock().unwrap().push(text);
+        let result = run_diagnostics_with(root.path(), Some("src/lib.rs"), Some(&update), |_| {
+            assert_eq!(
+                progress.lock().unwrap().len(),
+                1,
+                "report command before starting checker"
+            );
+            #[cfg(unix)]
+            let status =
+                <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(0);
+            #[cfg(windows)]
+            let status =
+                <std::process::ExitStatus as std::os::windows::process::ExitStatusExt>::from_raw(0);
+            Ok(Output {
+                status,
+                stdout: b"{\"reason\":\"build-finished\",\"success\":true}\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        });
+        let data = result.data.as_ref().unwrap();
+        assert_eq!(data["verification_status"], "passed");
+        assert_eq!(data["root"], root.path().to_string_lossy().as_ref());
+        assert_eq!(data["filter"], "src/lib.rs");
+        assert_eq!(
+            data["checks"][0]["command"],
+            "cargo check --message-format=json"
+        );
+        assert!(data["elapsed_ms"].is_u64());
+        assert!(data["checks"][0]["elapsed_ms"].is_u64());
+        let display = result.return_display.as_ref().unwrap();
+        for text in [&result.output, display] {
+            assert!(text.contains("cargo check --message-format=json"));
+            assert!(text.contains(root.path().to_string_lossy().as_ref()));
+            assert!(text.contains("src/lib.rs"));
+            assert!(text.contains("ms"));
+        }
+        assert_eq!(progress.lock().unwrap().len(), 2);
+        assert!(progress.lock().unwrap()[0].contains("cargo check"));
+        assert!(progress.lock().unwrap()[1].contains("Passed"));
     }
 
     #[test]
@@ -645,7 +786,8 @@ mod tests {
     #[test]
     fn no_checker_is_unverified_not_a_clean_build() {
         let root = tempfile::tempdir().unwrap();
-        let result = run_diagnostics_with(root.path(), None, |_| panic!("no checker should run"));
+        let result =
+            run_diagnostics_with(root.path(), None, None, |_| panic!("no checker should run"));
         assert_eq!(
             result.data.as_ref().unwrap()["verification_status"],
             "unavailable"

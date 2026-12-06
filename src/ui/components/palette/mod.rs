@@ -927,28 +927,47 @@ mod tests {
         assert!(first.ends_with(&crate::core::i18n::t1("palette.models.refreshing")));
         assert_eq!(first.lines().count(), 1);
 
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
-        terminal.draw(|f| render_palette(f, f.area(), &mut state)).unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        terminal
+            .draw(|f| render_palette(f, f.area(), &mut state))
+            .unwrap();
         let loading_area = state.palette_area.unwrap();
         let row_text = |y: u16, buffer: &ratatui::buffer::Buffer| -> String {
             (0..90).map(|x| buffer[(x, y)].symbol()).collect()
         };
         let status = row_text(loading_area.y - 1, terminal.backend().buffer());
-        assert!(status.contains(&next), "动画和状态文字必须在同一行：{status}");
+        assert!(
+            status.contains(&next),
+            "动画和状态文字必须在同一行：{status}"
+        );
         assert!(!status.contains("Fetch model list from API"));
-        assert_eq!(palette_display_items(&PaletteMode::Model, &state, "").len(), 1);
+        assert_eq!(
+            palette_display_items(&PaletteMode::Model, &state, "").len(),
+            1
+        );
 
         state.awaiting_models = false;
         state.awaiting_models_since = None;
         state.set_models_list_age(Some(0));
-        terminal.draw(|f| render_palette(f, f.area(), &mut state)).unwrap();
-        assert_eq!(state.palette_area, Some(loading_area), "刷新结束不能让列表跳动");
+        terminal
+            .draw(|f| render_palette(f, f.area(), &mut state))
+            .unwrap();
+        assert_eq!(
+            state.palette_area,
+            Some(loading_area),
+            "刷新结束不能让列表跳动"
+        );
         assert!(!model_refresh_status(&state).contains("⠙"));
         assert!(model_refresh_status(&state).contains("just now"));
 
         state.awaiting_models = true;
-        state.awaiting_models_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
-        assert_eq!(model_refresh_status(&state), crate::core::i18n::t1("palette.models.refresh_timeout"));
+        state.awaiting_models_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        assert_eq!(
+            model_refresh_status(&state),
+            crate::core::i18n::t1("palette.models.refresh_timeout")
+        );
     }
 
     /// 回归：高亮画在第几行，Enter 必须触发**同一个**条目。
@@ -968,9 +987,15 @@ mod tests {
     fn the_model_panels_highlight_order_is_the_order_enter_uses() {
         let mut state = ChatState::test_fixture();
         state.palette_mode = PaletteMode::Model;
-        state.available_models = ["alpha-first", "beta-first", "alpha-second", "beta-current", "beta-last"]
-            .map(str::to_string)
-            .to_vec();
+        state.available_models = [
+            "alpha-first",
+            "beta-first",
+            "alpha-second",
+            "beta-current",
+            "beta-last",
+        ]
+        .map(str::to_string)
+        .to_vec();
         state.model_provider_map = state
             .available_models
             .iter()
@@ -981,7 +1006,13 @@ mod tests {
         let display = palette_display_items(&PaletteMode::Model, &state, "");
         assert_eq!(
             ids(&display),
-            ["alpha-first", "alpha-second", "beta-current", "beta-first", "beta-last"],
+            [
+                "alpha-first",
+                "alpha-second",
+                "beta-current",
+                "beta-first",
+                "beta-last"
+            ],
             "当前模型只在 beta 组内置顶，不移动分组或打乱其它模型"
         );
         assert_eq!(display[2].category.as_deref(), Some("beta"));
@@ -991,11 +1022,15 @@ mod tests {
                 if model == "beta-current" && provider_id.as_deref() == Some("beta")
         ));
         assert_eq!(model_selection_index(&state), 2);
-        assert!(display.iter().all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
+        assert!(display
+            .iter()
+            .all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
 
         let filtered = palette_display_items(&PaletteMode::Model, &state, "beta");
         assert_eq!(ids(&filtered), ["beta-current", "beta-first", "beta-last"]);
-        assert!(filtered.iter().all(|item| item.category.as_deref() == Some("beta")));
+        assert!(filtered
+            .iter()
+            .all(|item| item.category.as_deref() == Some("beta")));
     }
 
     /// 模型面板没开筛选时，`palette_display_items` 的顺序就是屏幕上的顺序：
@@ -1482,7 +1517,9 @@ mod tests {
         );
 
         assert_eq!(items.len(), models.len());
-        assert!(items.iter().all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
+        assert!(items
+            .iter()
+            .all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
         assert!(items.iter().all(|item| item.category.is_some()));
 
         // 模型仍带 provider 分组（这是真正有用的标题）
@@ -1558,7 +1595,9 @@ mod tests {
             ids(&loading)
         );
         assert_eq!(ids(&idle), ids(&loading));
-        assert!(loading.iter().all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
+        assert!(loading
+            .iter()
+            .all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
     }
 
     #[test]

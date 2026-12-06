@@ -155,28 +155,11 @@ pub async fn handle_command(
         "model" | "models" => match args.first().map(|s| s.as_str()) {
             None => {
                 ctx.state.palette_history.clear();
-                // 先吃磁盘缓存再开面板：列表立刻可见，也不闪假 loading。
-                let pid = ctx
-                    .state
-                    .current_provider_id
-                    .clone()
-                    .unwrap_or_else(|| crate::agent::model_cache::DEFAULT_BUCKET.to_string());
-                let seeded =
-                    crate::ui::services::stream::seed_models_from_disk_cache(ctx.state, &pid);
-                ctx.state.awaiting_models = !seeded;
-                ctx.state.awaiting_models_since = if seeded {
-                    None
-                } else {
-                    Some(std::time::Instant::now())
-                };
+                crate::ui::services::stream::refresh_models_on_entry(ctx.state, ctx.agent_tx).await;
                 ctx.state
                     .open_palette(crate::ui::state::palette::PaletteMode::Model);
-                if ctx.state.available_models.is_empty() {
-                    let _ = ctx
-                        .agent_tx
-                        .send(crate::runtime::messages::AgentRequest::ListModels { force: false })
-                        .await;
-                }
+                ctx.state.selected_palette_index =
+                    crate::ui::components::palette::model_selection_index(ctx.state);
                 Ok(())
             }
             Some("list") | Some("use") | Some("help") | Some("--help") | Some("-h") => {
@@ -1181,6 +1164,35 @@ mod dispatch_tests {
     use super::*;
     use crate::runtime::messages::AgentRequest;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn bare_model_commands_refresh_even_when_models_are_cached() {
+        for command in ["model", "models"] {
+            let mut state = crate::ui::state::ChatState::test_fixture();
+            state.available_models = vec!["cached-model".into()];
+            state.current_model = "cached-model".into();
+            let (agent_tx, mut agent_rx) = mpsc::channel(2);
+            handle_command(
+                command,
+                Vec::new(),
+                CommandContext {
+                    state: &mut state,
+                    agent_tx: &agent_tx,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(state.is_palette_open());
+            assert_eq!(state.palette_mode, crate::ui::state::PaletteMode::Model);
+            assert!(state.models_loading());
+            assert_eq!(state.available_models, ["cached-model"]);
+            assert!(matches!(
+                agent_rx.try_recv(),
+                Ok(AgentRequest::ListModels { force: true })
+            ));
+            assert!(agent_rx.try_recv().is_err());
+        }
+    }
 
     fn directory_skill(user_invocable: bool) -> crate::agent::skills::loader::SkillDefinition {
         crate::agent::skills::loader::SkillDefinition {

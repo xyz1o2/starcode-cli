@@ -600,8 +600,7 @@ fn build_tool_argument_display(
             summary
         }
         "GetDiagnostics" => match get_str(&["uri"]).filter(|uri| !uri.trim().is_empty()) {
-            Some(uri) => i18n::t1("ui.tool.diagnostics_filter")
-                .replace("{filter}", &shorten(&uri)),
+            Some(uri) => i18n::t1("ui.tool.diagnostics_filter").replace("{filter}", &shorten(&uri)),
             None => i18n::t1("ui.tool.diagnostics_auto"),
         },
         "Write" | "NotebookEdit" => {
@@ -808,6 +807,93 @@ fn render_todo_checklist(
     lines
 }
 
+/// 只从工具元数据统计批读结果；旧会话回退到原有摘要头，不按正文行数猜测。
+fn render_read_many_summary(
+    result: &crate::types::ToolResult,
+    text: &str,
+    width: usize,
+    color: Color,
+    theme: &Theme,
+) -> Option<Vec<Line<'static>>> {
+    let mut lines = Vec::new();
+    if let Some(data) = result
+        .data
+        .as_ref()
+        .filter(|data| data.get("total_files").is_some())
+    {
+        let total = data.get("total_files")?.as_u64()?;
+        let succeeded = data.get("succeeded")?.as_u64()?;
+        let failed = data.get("failed")?.as_u64()?;
+        let shown = data.get("shown_lines")?.as_u64()?;
+        if succeeded.checked_add(failed)? != total {
+            return None;
+        }
+        let count = if failed > 0 {
+            format!("{succeeded}/{total}")
+        } else {
+            succeeded.to_string()
+        };
+        let mut summary = i18n::t1("ui.tool.read_many_summary")
+            .replace("{count}", &count)
+            .replace("{lines}", &shown.to_string());
+        if failed > 0 {
+            summary.push_str(" · ");
+            summary.push_str(
+                &i18n::t1("ui.tool.read_many_failed").replace("{count}", &failed.to_string()),
+            );
+        }
+        if let Some(truncated) = data
+            .get("truncated_files")
+            .and_then(|value| value.as_u64())
+            .filter(|count| *count > 0)
+        {
+            summary.push_str(" · ");
+            summary.push_str(
+                &i18n::t1("ui.tool.read_many_truncated").replace("{count}", &truncated.to_string()),
+            );
+        }
+        lines.push(Line::from(Span::styled(
+            summary,
+            Style::default().fg(color),
+        )));
+        if let Some(files) = data.get("files").and_then(|value| value.as_array()) {
+            for file in files
+                .iter()
+                .filter(|file| file.get("success").and_then(|value| value.as_bool()) == Some(false))
+                .take(2)
+            {
+                let path = file
+                    .get("path")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let error = file
+                    .get("error")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let detail = crate::ui::utils::text::sanitize_for_tui(&format!("{path}: {error}"));
+                let detail = crate::ui::utils::render::truncate_to_display_width(
+                    detail.lines().next().unwrap_or(""),
+                    width,
+                );
+                lines.push(Line::from(Span::styled(
+                    detail,
+                    Style::default().fg(theme.tool_error),
+                )));
+            }
+        }
+    } else {
+        let header = text.lines().next()?;
+        let (count, _) = header.strip_prefix("Read ")?.split_once(" files")?;
+        count.parse::<usize>().ok()?;
+        lines.push(Line::from(Span::styled(
+            header.to_string(),
+            Style::default().fg(color),
+        )));
+    }
+    push_expand_hint(&mut lines);
+    Some(lines)
+}
+
 fn render_rich_tool_content(
     entry: &crate::types::ChatEntry,
     tc: &crate::types::StarToolCall,
@@ -930,6 +1016,15 @@ fn render_rich_tool_content(
         // 非 diff 工具：根据工具类型决定折叠态显示方式
         let display_output = tr.display_output();
         let text = display_output.as_ref();
+
+        // 批量读的成功、部分失败和全失败都只展示摘要，原文留给手动展开。
+        if !expanded && name == "ReadManyFiles" {
+            if let Some(summary) =
+                render_read_many_summary(tr, text, tool_inner_width, tool_color, theme)
+            {
+                return summary;
+            }
+        }
 
         // 仅目录技能带加载标记。fork、custom agent 以及失败结果仍走原有结果路径。
         if tr.success
@@ -1691,6 +1786,156 @@ mod tests {
                 arguments: args.to_string(),
             },
         }
+    }
+
+    fn batch_read_display_fixture(failed: usize) -> ChatState {
+        crate::core::i18n::reset_for_tests();
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        let call = call_for("ReadManyFiles", r#"{"file_paths":["a.rs","b.rs"]}"#);
+        let succeeded = 2 - failed;
+        let files: Vec<_> = ["a.rs", "b.rs"].into_iter().enumerate().map(|(index, path)| {
+            serde_json::json!({"path": path, "success": index >= failed, "error": (index < failed).then_some("File not found")})
+        }).collect();
+        let output = format!(
+            "Read 2 files: {succeeded} succeeded, {failed} failed\n{}",
+            if succeeded > 0 {
+                "File: b.rs\n```\nsource-only-on-expand\nsecond-source-line\n```"
+            } else {
+                "Failed:\n  a.rs: File not found\n  b.rs: File not found"
+            }
+        );
+        state
+            .chat_history
+            .push(crate::types::ChatEntry::tool_call("", call.clone()));
+        state.chat_history.push(crate::types::ChatEntry::tool_result("", call, crate::types::ToolResult {
+            success: failed == 0,
+            output: Some(output), error: (failed > 0).then_some("Batch read error".into()),
+            data: Some(serde_json::json!({"total_files": 2, "succeeded": succeeded, "failed": failed, "shown_lines": succeeded * 2, "truncated_files": 0, "files": files})),
+            llm_content: None,
+        }));
+        state
+    }
+
+    #[test]
+    fn snapshot_read_many_collapsed_counts_without_source_preview() {
+        let mut state = batch_read_display_fixture(0);
+        assert!(!state.is_tool_expanded(&state.chat_history[1]));
+        let lines = super::super::chat_history::render_chat_lines(&mut state, 64);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Read 2 files"), "{text}");
+        assert!(!text.contains("source-only-on-expand"), "{text}");
+        assert_lines_render!("read_many_collapsed", 64, 6, &lines);
+    }
+
+    #[test]
+    fn snapshot_read_many_partial_failure_stays_compact_and_visible() {
+        let mut state = batch_read_display_fixture(1);
+        let lines = super::super::chat_history::render_chat_lines(&mut state, 64);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("1 failed"), "{text}");
+        assert!(text.contains("a.rs: File not found"), "{text}");
+        assert!(!text.contains("source-only-on-expand"), "{text}");
+        assert_lines_render!("read_many_partial_failure", 64, 7, &lines);
+    }
+
+    #[test]
+    fn read_many_expands_original_text_and_counts_total_failure_and_truncation() {
+        let mut state = batch_read_display_fixture(0);
+        state.expanded_tool_call_ids.insert("t1".into());
+        let lines = super::super::chat_history::render_chat_lines(&mut state, 80);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("source-only-on-expand"), "{text}");
+        let mut state = batch_read_display_fixture(2);
+        let entry = &state.chat_history[1];
+        let lines = render_rich_tool_content(
+            entry,
+            entry.tool_call.as_ref().unwrap(),
+            80,
+            false,
+            false,
+            &theme(),
+        );
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("0/2"), "{text}");
+        assert!(text.contains("2 failed"), "{text}");
+        assert!(text.contains("b.rs: File not found"), "{text}");
+        state.chat_history[1]
+            .tool_result
+            .as_mut()
+            .unwrap()
+            .data
+            .as_mut()
+            .unwrap()["truncated_files"] = serde_json::json!(1);
+        let entry = &state.chat_history[1];
+        let lines = render_rich_tool_content(
+            entry,
+            entry.tool_call.as_ref().unwrap(),
+            80,
+            false,
+            false,
+            &theme(),
+        );
+        assert!(lines
+            .iter()
+            .any(|line| crate::ui::utils::text::line_plain_text(line).contains("1 truncated")));
+    }
+
+    #[test]
+    fn batch_read_legacy_header_and_diagnostic_scope_are_not_json_dumps() {
+        crate::core::i18n::reset_for_tests();
+        let state = batch_read_display_fixture(0);
+        let mut result = state.chat_history[1].tool_result.clone().unwrap();
+        result.data = None;
+        let lines = render_read_many_summary(
+            &result,
+            result.output.as_deref().unwrap(),
+            64,
+            theme().tool_success,
+            &theme(),
+        )
+        .unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(!lines
+            .iter()
+            .any(|line| crate::ui::utils::text::line_plain_text(line)
+                .contains("source-only-on-expand")));
+        for (args, expected) in [
+            ("{}", "auto-detect checkers"),
+            (r#"{"uri":"src/lib.rs"}"#, "filter: src/lib.rs"),
+        ] {
+            let (summary, _) =
+                build_tool_argument_display(&call_for("GetDiagnostics", args), false);
+            assert!(summary.contains("project"), "{summary}");
+            assert!(summary.contains(expected), "{summary}");
+        }
+        let (summary, _) = build_tool_argument_display(
+            &call_for(
+                "ReadManyFiles",
+                r#"{"file_paths":["a.rs","b.rs"],"truncate_lines":100}"#,
+            ),
+            false,
+        );
+        assert!(summary.contains("2 files"), "{summary}");
+        assert!(summary.contains("a.rs"), "{summary}");
+        assert!(summary.contains("truncate_lines=100"), "{summary}");
+        assert!(!summary.contains("file_paths="), "{summary}");
     }
 
     #[test]

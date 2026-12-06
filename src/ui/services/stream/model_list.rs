@@ -157,15 +157,26 @@ mod tests {
     async fn entering_models_refreshes_cached_models_and_deduplicates_requests() {
         let mut state = ChatState::test_fixture();
         state.available_models = vec!["cached-model".to_string()];
-        state.model_provider_map.insert("cached-model".into(), "example".into());
+        state
+            .model_provider_map
+            .insert("cached-model".into(), "example".into());
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
 
         assert!(refresh_models_on_entry(&mut state, &tx).await);
-        assert!(matches!(rx.try_recv(), Ok(AgentRequest::ListModels { force: true })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentRequest::ListModels { force: true })
+        ));
         assert!(state.models_loading());
         assert!(state.awaiting_models_since.is_some());
         assert_eq!(state.available_models, ["cached-model"]);
-        assert_eq!(state.model_provider_map.get("cached-model").map(String::as_str), Some("example"));
+        assert_eq!(
+            state
+                .model_provider_map
+                .get("cached-model")
+                .map(String::as_str),
+            Some("example")
+        );
         assert!(!refresh_models_on_entry(&mut state, &tx).await);
         assert!(rx.try_recv().is_err());
 
@@ -173,7 +184,10 @@ mod tests {
         state.awaiting_models = false;
         state.awaiting_models_since = None;
         assert!(refresh_models_on_entry(&mut state, &tx).await);
-        assert!(matches!(rx.try_recv(), Ok(AgentRequest::ListModels { force: true })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentRequest::ListModels { force: true })
+        ));
     }
 
     #[tokio::test]
@@ -193,11 +207,15 @@ mod tests {
         let mut state = ChatState::test_fixture();
         state.available_models = vec!["cached-model".to_string()];
         state.awaiting_models = true;
-        state.awaiting_models_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        state.awaiting_models_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         assert!(refresh_models_on_entry(&mut state, &tx).await);
         assert!(state.models_loading());
-        assert!(matches!(rx.try_recv(), Ok(AgentRequest::ListModels { force: true })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentRequest::ListModels { force: true })
+        ));
     }
 
     /// 面板列表必须是「声明的候选」与「API 发现的」的**并集**。

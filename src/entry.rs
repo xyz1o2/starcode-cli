@@ -757,6 +757,7 @@ async fn run_headless_stream_json(
         session_id: remote_session_id,
     };
 
+    let unchecked_before = remote_ctx.bus.as_ref().map(|bus| bus.unchecked_action_count()).unwrap_or(0);
     let mut stream = agent.process_user_message_streaming(prompt);
     let mut final_response = String::new();
     let mut latest_usage: Option<crate::types::StarUsage> = None;
@@ -864,6 +865,14 @@ async fn run_headless_stream_json(
         latest_usage = Some(remote);
     }
 
+    let unchecked = remote_ctx.bus.as_ref()
+        .map(|bus| bus.unchecked_action_count().saturating_sub(unchecked_before))
+        .unwrap_or(0);
+    if unchecked > 0 {
+        is_error = true;
+        error_detail = Some(crate::core::i18n::t1("ui.confirm.headless_unchecked")
+            .replace("{count}", &unchecked.to_string()));
+    }
     let mut result = serde_json::json!({
         "type": "result",
         "is_error": is_error,
@@ -872,11 +881,14 @@ async fn run_headless_stream_json(
         "cost_usd": cost_usd,
         "session_id": session_id,
     });
-    if let Some(detail) = error_detail {
-        result["error"] = serde_json::Value::String(detail);
+    if let Some(detail) = error_detail.as_ref() {
+        result["error"] = serde_json::Value::String(detail.clone());
     }
     println!("{}", result);
 
+    if unchecked > 0 {
+        return Err(error_detail.unwrap_or_default().into());
+    }
     Ok(())
 }
 
@@ -1236,6 +1248,8 @@ async fn process_prompt_headless(
         .await;
     }
 
+    let approval_bus = agent.runtime_message_bus();
+    let unchecked_before = approval_bus.as_ref().map(|bus| bus.unchecked_action_count()).unwrap_or(0);
     // Process the user message
     let (chat_entries, latest_usage) = agent
         .process_user_message_with_usage(prompt)
@@ -1291,5 +1305,12 @@ async fn process_prompt_headless(
         }
     }
 
+    let unchecked = approval_bus.as_ref()
+        .map(|bus| bus.unchecked_action_count().saturating_sub(unchecked_before))
+        .unwrap_or(0);
+    if unchecked > 0 {
+        return Err(crate::core::i18n::t1("ui.confirm.headless_unchecked")
+            .replace("{count}", &unchecked.to_string()).into());
+    }
     Ok(())
 }

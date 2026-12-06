@@ -223,6 +223,132 @@ impl BaseDeclarativeTool for RunTestsTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::auto_mode::service::{mock_classifier, AutoVerdict};
+    use crate::core::permissions::{PermissionHit, SessionPermissionManager};
+    use crate::core::policy::{
+        ApprovalMode, FunctionCall, PolicyDecision, PolicyEngine, PolicyEngineConfig, PolicyRule,
+    };
+
+    fn permission_call(tool: &RunTestsTool, params: serde_json::Value) -> FunctionCall {
+        let invocation = tool.create_invocation(params).expect("create test invocation");
+        FunctionCall {
+            name: tool.name().into(),
+            args: invocation.permission_arguments(),
+            read_only: Some(tool.is_read_only()),
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classifies_frozen_cargo_test_invocation() {
+        let root = tempfile::tempdir().expect("create project directory");
+        std::fs::write(root.path().join("Cargo.toml"), "[workspace]\n")
+            .expect("write project marker");
+        let tool = RunTestsTool { working_dir: root.path().into() };
+        let command = "cargo test --lib ui::components::palette::tests -- --test-threads=1";
+        let call = permission_call(&tool, serde_json::json!({ "command": command }));
+        assert_eq!(call.read_only, Some(false));
+        assert_eq!(call.args, Some(serde_json::json!({
+            "command": command,
+            "executable": "cargo",
+            "argv": ["test", "--lib", "ui::components::palette::tests", "--", "--test-threads=1"],
+            "working_directory": root.path(),
+            "shell": false,
+        })));
+
+        // 自动检测同样先冻结真实命令；磁盘变化不能在批准后换掉测试执行器。
+        let detected = tool.create_invocation(serde_json::json!({ "filter": "target_test" }))
+            .expect("auto-detect cargo");
+        let frozen = detected.permission_arguments();
+        std::fs::remove_file(root.path().join("Cargo.toml")).expect("remove project marker");
+        std::fs::write(root.path().join("package.json"), "{}").expect("change project marker");
+        assert_eq!(detected.permission_arguments(), frozen);
+        assert_eq!(frozen.as_ref().expect("frozen arguments")["argv"],
+            serde_json::json!(["test", "target_test"]));
+
+        let mut engine = PolicyEngine::new(PolicyEngineConfig {
+            approval_mode: Some(ApprovalMode::Auto),
+            ..Default::default()
+        });
+        engine.set_auto_classifier(mock_classifier(vec![AutoVerdict::Allow {
+            reason: "requested targeted project tests".into(),
+        }]), None);
+        let result = engine.check(&call, None).await;
+        assert_eq!(result.decision, PolicyDecision::Allow);
+        assert_eq!(engine.auto_classifier_stats().total_classifications, 1);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_run_tests_preserves_uncertainty_and_real_denial() {
+        let root = tempfile::tempdir().expect("create project directory");
+        let tool = RunTestsTool { working_dir: root.path().into() };
+        for (verdict, expected, failed) in [
+            (AutoVerdict::Ask { reason: "cannot establish intent".into() }, PolicyDecision::AskUser, false),
+            (AutoVerdict::Unavailable { reason: "classifier timed out".into() }, PolicyDecision::AskUser, true),
+            (AutoVerdict::Deny { reason: "unsafe test execution".into() },
+                PolicyDecision::DenyWithReason("unsafe test execution".into()), false),
+        ] {
+            let mut engine = PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(ApprovalMode::Auto),
+                default_decision: Some(PolicyDecision::Allow),
+                ..Default::default()
+            });
+            engine.set_auto_classifier(mock_classifier(vec![verdict]), None);
+            let call = permission_call(&tool, serde_json::json!({ "command": "cargo test --lib" }));
+            let result = engine.check(&call, None).await;
+            assert_eq!(result.decision, expected);
+            assert_eq!(result.auto_check_failed, failed);
+            assert_eq!(engine.auto_classifier_stats().total_classifications, 1);
+        }
+        // 工具名不构成授权；外部路径、自定义命令和分类器缺失不能本地直接放行。
+        for command in ["cargo test --manifest-path /etc/project/Cargo.toml", "unknown-test-runner"] {
+            let engine = PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(ApprovalMode::Auto),
+                ..Default::default()
+            });
+            let call = permission_call(&tool, serde_json::json!({ "command": command }));
+            let result = engine.check(&call, None).await;
+            assert_eq!(result.decision, PolicyDecision::AskUser);
+            assert!(result.auto_check_failed);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tests_session_grants_distinguish_argv_and_preserve_explicit_rules() {
+        let root = tempfile::tempdir().expect("create project directory");
+        let other = tempfile::tempdir().expect("create other project directory");
+        let tool = RunTestsTool { working_dir: root.path().into() };
+        let call = permission_call(&tool, serde_json::json!({ "command": "cargo test --lib", "filter": "first" }));
+        let changed = permission_call(&tool, serde_json::json!({ "command": "cargo test --lib", "filter": "second" }));
+        let other_tool = RunTestsTool { working_dir: other.path().into() };
+        let other_call = permission_call(&other_tool, serde_json::json!({ "command": "cargo test --lib", "filter": "first" }));
+        let grants = SessionPermissionManager::new();
+        grants.allow_action(tool.name(), call.args.as_ref().expect("permission arguments"));
+        assert_eq!(grants.check_allowed(tool.name(), call.args.as_ref().unwrap()), PermissionHit::SignatureSession);
+        assert_eq!(grants.check_allowed(tool.name(), changed.args.as_ref().unwrap()), PermissionHit::None);
+        assert_eq!(grants.check_allowed(tool.name(), other_call.args.as_ref().unwrap()), PermissionHit::None);
+
+        // 全工具会话授权与精确签名授权是不同选择；两者都不能压过显式规则。
+        for permission in [PermissionHit::SignatureSession, PermissionHit::ToolSession] {
+            for decision in [PolicyDecision::Allow, PolicyDecision::AskUser, PolicyDecision::Deny] {
+                let rules = (decision != PolicyDecision::Allow).then(|| vec![PolicyRule {
+                    tool_name: Some(tool.name().into()),
+                    args_pattern: None,
+                    decision: decision.clone(),
+                    priority: None,
+                    modes: None,
+                    allow_redirection: None,
+                }]);
+                let mut engine = PolicyEngine::new(PolicyEngineConfig {
+                    approval_mode: Some(ApprovalMode::Auto), rules, ..Default::default()
+                });
+                engine.set_auto_classifier(mock_classifier(vec![AutoVerdict::Allow { reason: "must not run".into() }]), None);
+                let result = engine.check_with_permission_for(&call, None, None, permission).await;
+                assert_eq!(result.decision, decision);
+                assert_eq!(result.explicit_rule, decision != PolicyDecision::Allow);
+                assert_eq!(engine.auto_classifier_stats().total_classifications, 0);
+            }
+        }
+    }
 
     async fn config_for(root: &Path) -> crate::core::config::Config {
         let mut params = crate::core::config::ConfigParameters::default();

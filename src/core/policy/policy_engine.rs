@@ -689,6 +689,19 @@ impl PolicyEngine {
             };
         }
 
+        // 交互要求只能收紧，不能由通用 grant、分类器或 bypass 代替用户决定。
+        if tool_context.and_then(|context| context.get("requires_user_interaction"))
+            .and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            return CheckResult {
+                decision: self.apply_non_interactive_mode(PolicyDecision::AskUser),
+                rule: None,
+                explicit_rule: false,
+                ask_reason: None,
+                auto_check_failed: false,
+            };
+        }
+
         if self.approval_mode == ApprovalMode::BypassPermissions {
             return CheckResult {
                 decision: PolicyDecision::Allow,

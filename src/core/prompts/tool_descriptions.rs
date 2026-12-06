@@ -276,6 +276,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_read_guidance_matches_its_own_schema_and_route() {
+        assert_eq!(
+            tool_description_filename("ReadManyFiles").as_deref(),
+            Some("tool-description-readmanyfiles.md")
+        );
+        assert_eq!(
+            resolve_tool_routing("ReadManyFiles").as_deref(),
+            Some("read-known-text-batch")
+        );
+        let body = resolve_tool_body("ReadManyFiles").expect("batch read guide");
+        let description =
+            resolve_tool_description("ReadManyFiles").expect("batch read description");
+        assert!(body.contains("`file_paths` (required)"));
+        assert!(body.contains("omitted means full contents"));
+        assert!(!body.contains("`items`"));
+        assert!(description.contains("small text files"));
+        assert!(super::super::routing_matrix::render_workflow_markdown().contains("ReadManyFiles"));
+    }
+
+    #[test]
     fn tool_body_strips_frontmatter_and_returns_prose() {
         let body = resolve_tool_body("Edit").expect("Edit 必须有使用说明");
         assert!(!body.contains("<!--"), "正文不得包含 frontmatter");

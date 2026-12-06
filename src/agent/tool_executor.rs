@@ -994,6 +994,13 @@ impl ToolExecutor {
             originating_tool_call_id,
             abort_signal,
         } = input;
+        let effective_args = invocation.permission_arguments();
+        let args = effective_args.as_ref().unwrap_or(args);
+        let tool_context = serde_json::json!({
+            "description": tool.description(),
+            "invocation": invocation.classification_context(),
+            "requires_user_interaction": tool.requires_user_interaction(),
+        });
 
         // 必须在读取 grant 和 Auto 分类前取锁，并持有到 record_approval 完成。
         // 否则并发调用会在用户按 2/3 之前全部生成确认卡，旧卡不会消费新授权。
@@ -1026,22 +1033,30 @@ impl ToolExecutor {
             permission_identity,
         );
         if let Some(bus) = &self.message_bus {
-            let check = bus
-                .check_tool_policy_with_permission_for(
-                    &FunctionCall {
-                        name: tool_name.to_string(),
-                        args: Some(args.clone()),
-                        // 工具自己声明的只读性质 —— 策略引擎看不到工具注册表，
-                        // 只能由这里告知（`RepoMap` / `CodebaseSearch` 这类纯读工具
-                        // 靠它免确认，不必进硬编码名单）。
-                        read_only: Some(tool.is_read_only()),
-                    },
+            let policy_call = FunctionCall {
+                name: tool_name.to_string(),
+                args: Some(args.clone()),
+                read_only: Some(tool.is_read_only()),
+            };
+            let check_future = bus
+                .check_tool_policy_with_context_for(
+                    &policy_call,
                     None,
                     self.config.agent_identity.as_deref(),
                     permission_hit,
                     self.config.agent_working_dir(),
-                )
-                .await;
+                    Some(&tool_context),
+                );
+            // 分类等待不计入执行 watchdog，并且必须响应当前回合中断。
+            let check = if let Some(signal) = abort_signal {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => return Gate::Closed("Approval cancelled".into()),
+                    result = check_future => result,
+                }
+            } else {
+                check_future.await
+            };
 
             match check.decision {
                 PolicyDecision::Deny => {
@@ -1101,7 +1116,7 @@ impl ToolExecutor {
         // 口径与匹配规则见 `agent::sensitive_paths` 模块头；
         // `STAR_SENSITIVE_FILE_ASK=0` 可整体关闭。
         let sensitive_hit = crate::agent::sensitive_paths::guard_hit(tool_name, args);
-        if sensitive_hit.is_some() {
+        if sensitive_hit.is_some() || tool.requires_user_interaction() {
             requires_prompt = true;
             approved = false;
         }
@@ -1116,7 +1131,7 @@ impl ToolExecutor {
         //
         // 仍然压得住的有两件事：用户自己写下的 `ask` 规则（语义就是"每次都问我"），
         // 以及敏感文件门闸 —— 会话/持久授权不允许把它降级成"问过一次就放行"。
-        if !policy_requires_confirmation && sensitive_hit.is_none() {
+        if !policy_requires_confirmation && sensitive_hit.is_none() && !tool.requires_user_interaction() {
             let permission_hit = self.permission_manager.check_allowed_with_identity(
                 tool_name,
                 args,
@@ -1211,6 +1226,10 @@ impl ToolExecutor {
                         "sensitive_file",
                         sensitive_confirmation_details(tool_name, args, hit),
                     )
+                } else if tool.requires_user_interaction() {
+                    let mut details = default_confirmation_details(tool_name, args);
+                    details.prompt = crate::core::i18n::t1("ui.confirm.interaction_required");
+                    ("user_interaction", details)
                 } else if policy_requires_confirmation {
                     ("ask_rule", policy_confirmation_details(tool_name, args))
                 } else if auto_ask_reason.is_some() {
