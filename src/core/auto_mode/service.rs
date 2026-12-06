@@ -902,7 +902,7 @@ mod tests {
     async fn the_mock_classifier_falls_back_to_asking() {
         let classifier = mock_classifier(vec![]);
         let verdict = classifier.classify(&request()).await;
-        assert!(matches!(verdict, AutoVerdict::Unavailable { .. }));
+        assert!(matches!(verdict, AutoVerdict::Ask { .. }));
     }
 
     type RecordedEfforts = Arc<std::sync::Mutex<Vec<Option<crate::types::ThinkingEffort>>>>;

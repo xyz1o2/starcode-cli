@@ -1926,7 +1926,11 @@ mod tests {
             &theme(),
         )
         .unwrap();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            crate::ui::utils::text::line_plain_text(&lines[0]),
+            "Read 2 files"
+        );
         assert!(!lines
             .iter()
             .any(|line| crate::ui::utils::text::line_plain_text(line)
