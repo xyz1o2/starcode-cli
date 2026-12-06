@@ -338,7 +338,10 @@ impl AttemptHistory {
 pub struct ToolCallBudget {
     pub max_calls_per_turn: usize,
     pub max_calls_per_tool: usize,
+    /// Whole-loop cap; `usize::MAX` keeps the existing uncapped behavior.
+    pub max_calls_total: usize,
     pub calls_this_turn: usize,
+    pub calls_total: usize,
     pub tool_calls: std::collections::HashMap<String, usize>,
     pub total_cost_estimate: f64,
     pub max_cost_per_turn: f64,
@@ -349,7 +352,9 @@ impl ToolCallBudget {
         Self {
             max_calls_per_turn,
             max_calls_per_tool: 15, // Increased from 5 - SWE-bench needs more tool calls per tool
+            max_calls_total: usize::MAX,
             calls_this_turn: 0,
+            calls_total: 0,
             tool_calls: std::collections::HashMap::new(),
             total_cost_estimate: 0.0,
             max_cost_per_turn,
@@ -396,6 +401,8 @@ pub struct LoopState {
     pub strategy: LoopStrategy,
     pub attempt_history: AttemptHistory,
     pub budget: ToolCallBudget,
+    /// A hard task budget was reached; the next subagent request must be summary-only.
+    pub force_final_summary: bool,
     /// Tracks unique actions to detect loops (e.g. same file edit 3 times)
     pub recent_actions: VecDeque<String>,
     /// Maximum unique actions to track for loop detection
@@ -428,9 +435,17 @@ impl LoopState {
             strategy: LoopStrategy::Normal,
             attempt_history: AttemptHistory::new(30), // Increased from 20
             budget: ToolCallBudget::new(50, 50.0), // Increased from (20, 2.0) - SWE-bench needs more budget
+            force_final_summary: false,
             recent_actions: VecDeque::new(),
             max_recent_actions: 15, // Increased from 10
         }
+    }
+
+    /// Apply finite search-specific limits without changing other agent types.
+    pub(crate) fn configure_explorer_budget(&mut self) {
+        self.budget.max_calls_per_turn = 4;
+        self.budget.max_calls_per_tool = 3;
+        self.budget.max_calls_total = 24;
     }
 
     /// Advance to next turn
@@ -1126,6 +1141,17 @@ mod tests {
         ));
         assert!(manager
             .is_strategy_known_failed(RecoveryFailure::ContextOverflow, FailedStrategy::Compact));
+    }
+
+    #[test]
+    fn explorer_budget_caps_turn_tool_and_total_calls() {
+        let mut state = LoopState::new(12);
+        state.configure_explorer_budget();
+        assert_eq!(state.max_turns, 12);
+        assert_eq!(state.budget.max_calls_per_turn, 4);
+        assert_eq!(state.budget.max_calls_per_tool, 3);
+        assert_eq!(state.budget.max_calls_total, 24);
+        assert!(!state.force_final_summary);
     }
 
     #[test]

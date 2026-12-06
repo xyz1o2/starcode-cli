@@ -462,6 +462,9 @@ impl Agent {
                 "[BUDGET] turn {} rejected tool calls: {:?}",
                 current_turn, exhausted
             ));
+            if matches!(&exhausted, ToolBudgetExhausted::TotalSession { .. }) {
+                loop_state.force_final_summary = true;
+            }
             messages.push(StarMessage::system(
                 exhausted.recovery_message(tool_calls.len()),
             ));
@@ -1403,6 +1406,11 @@ enum ToolBudgetExhausted {
         pending: usize,
         limit: usize,
     },
+    TotalSession {
+        accepted: usize,
+        pending: usize,
+        limit: usize,
+    },
     PerTool {
         tool_name: String,
         accepted: usize,
@@ -1423,6 +1431,15 @@ impl ToolBudgetExhausted {
                  {pending} pending in this {batch_size}-call response). Summarize your progress \
                  so far and describe the remaining work."
             ),
+            Self::TotalSession {
+                accepted,
+                pending,
+                limit,
+            } => format!(
+                "Total tool-call budget exhausted ({accepted}/{limit} calls already made, \
+                 {pending} pending in this {batch_size}-call response). Do not call more tools; \
+                 return a concise handoff using evidence already collected and state any gaps."
+            ),
             Self::PerTool {
                 tool_name,
                 accepted,
@@ -1442,6 +1459,13 @@ fn accept_tool_calls(
     budget: &mut ToolCallBudget,
     tool_calls: &[StarToolCall],
 ) -> Result<(), ToolBudgetExhausted> {
+    if budget.calls_total.saturating_add(tool_calls.len()) > budget.max_calls_total {
+        return Err(ToolBudgetExhausted::TotalSession {
+            accepted: budget.calls_total,
+            pending: tool_calls.len(),
+            limit: budget.max_calls_total,
+        });
+    }
     if budget.calls_this_turn + tool_calls.len() > budget.max_calls_per_turn {
         return Err(ToolBudgetExhausted::Total {
             accepted: budget.calls_this_turn,
@@ -1473,6 +1497,7 @@ fn accept_tool_calls(
     }
 
     budget.calls_this_turn += tool_calls.len();
+    budget.calls_total += tool_calls.len();
     for tool_call in tool_calls {
         *budget
             .tool_calls
@@ -1830,6 +1855,7 @@ mod tests {
             .iter()
             .any(|m| m.content.as_deref() == Some(expected.as_str())));
         assert!(!expected.contains("Edit/Write"));
+        assert!(expected.contains("five candidate files"));
         assert!(!messages.iter().any(|m| m
             .content
             .as_deref()
@@ -2553,6 +2579,27 @@ mod tests {
             StarMessage::assistant("好的，我继续处理。".to_string()),
         ];
         assert!(!follows_tool_results(&messages));
+    }
+
+    #[test]
+    fn total_tool_budget_rejects_batches_atomically_and_survives_turn_reset() {
+        let mut budget = ToolCallBudget::new(4, 0.0);
+        budget.max_calls_total = 2;
+        accept_tool_calls(&mut budget, &[tool_call(0, "Grep"), tool_call(1, "Read")])
+            .expect("initial batch fits the session cap");
+        budget.reset_turn();
+
+        let rejected = accept_tool_calls(&mut budget, &[tool_call(2, "Glob")]);
+        assert!(matches!(
+            rejected,
+            Err(ToolBudgetExhausted::TotalSession {
+                accepted: 2,
+                pending: 1,
+                limit: 2,
+            })
+        ));
+        assert_eq!(budget.calls_this_turn, 0);
+        assert_eq!(budget.calls_total, 2);
     }
 
     #[test]

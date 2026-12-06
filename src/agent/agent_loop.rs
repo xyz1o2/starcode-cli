@@ -234,6 +234,9 @@ impl Agent {
         // 延迟初始化 ContextEngine（首次使用时才做 I/O）
         self.lazy_init().await;
         let mut loop_state = LoopState::new(max_turns as usize);
+        if self.config.subagent_type == Some(crate::core::agents::SubagentType::Explorer) {
+            loop_state.configure_explorer_budget();
+        }
 
         // Handle prefetch logic
         self.handle_prefetch(
@@ -1040,8 +1043,8 @@ impl Agent {
 
         // 只在子代理的既有预算内预留末轮；主会话的完成语义保持不变。
         // 单轮调用没有可留给后续总结的轮次，保留原有执行与限额语义。
-        let final_summary_turn =
-            self.config.subagent_type.is_some() && current_turn > 1 && loop_state.is_final_turn();
+        let final_summary_turn = self.config.subagent_type.is_some()
+            && ((current_turn > 1 && loop_state.is_final_turn()) || loop_state.force_final_summary);
         let turn_tool_selection = if final_summary_turn {
             ToolSelection {
                 tools: Vec::new(),

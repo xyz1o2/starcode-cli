@@ -742,7 +742,15 @@ fn render_todo_checklist(
             crate::ui::utils::render::truncate_to_display_width(label, width.saturating_sub(4));
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default()),
-            Span::styled(format!("{} ", icon), icon_style),
+            // completed 的图标为空串：此时不补尾随空格，避免左侧多出一个空格。
+            Span::styled(
+                if icon.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} ", icon)
+                },
+                icon_style,
+            ),
             Span::styled(label.to_string(), text_style),
         ]));
     }
@@ -1004,23 +1012,25 @@ fn render_rich_tool_content(
                         None => {}
                     }
                 }
-                // CodebaseSearch: 折叠态显示命中文件数 + 首个结果。
-                // 输出头部是索引元数据（query/root/统计），直接预览前 8 行
-                // 会让用户看到一堆统计而看不到任何代码命中。
+                // CodebaseSearch：词法模式折叠态显示命中数与首个文件，
+                // 避免索引元数据挤占预览；结构模式保留自己的符号与调用关系预览。
                 "CodebaseSearch" => {
-                    // 折叠摘要必须和正文里的命中数一致。正文预览可能被截断在
-                    // 头部之后，只数 "File: " 行会把有结果的查询渲染成 0；
-                    // 先读 "Ranked results for ... — N file(s):" 里的权威计数，
-                    // 取不到再退回数行。
+                    // 当前输出是 "CodebaseSearch: N result(s) ..."；旧会话仍可能
+                    // 保存 "Ranked results for ... — N file(s):"。优先读取头部，
+                    // 避免正文截断后误报 0；未知格式交给通用预览，不编造计数。
                     let hits = text
                         .lines()
                         .find_map(|line| {
+                            if let Some(tail) = line.strip_prefix("CodebaseSearch: ") {
+                                return leading_count_before(tail, "result(s)");
+                            }
                             let tail = line.strip_prefix("Ranked results for ")?;
-                            let tail = tail.split_once("— ")?.1;
-                            tail.split_whitespace().next()?.parse::<usize>().ok()
+                            let tail = tail.rsplit_once("— ")?.1;
+                            leading_count_before(tail, "file(s)")
                         })
-                        .unwrap_or_else(|| {
-                            text.lines().filter(|l| l.starts_with("File: ")).count()
+                        .or_else(|| {
+                            let count = text.lines().filter(|l| l.starts_with("File: ")).count();
+                            (count > 0).then_some(count)
                         });
                     // 索引未就绪时输出是"still building"——渲染成 `0 ranked results`
                     // 会让人以为是"搜了但没有"，实际是"还没建好"。这两件事必须
@@ -1036,24 +1046,38 @@ fn render_rich_tool_content(
                         push_expand_hint(&mut lines);
                         return lines;
                     }
-                    push_collapsed_summary(
-                        &mut lines,
-                        "CodebaseSearch ·",
-                        hits,
-                        "ranked result",
-                        None,
-                        tool_color,
-                    );
-                    if let Some(first) = text.lines().find(|l| l.starts_with("File: ")) {
-                        let path = first.trim_start_matches("File: ");
-                        // 去掉可能的 "(Score: ...)" 后缀
-                        let path = path.split(" (Score:").next().unwrap_or(path).trim();
-                        lines.push(Line::from(Span::styled(
-                            format!("  top: {}", path),
-                            crate::ui::themes::theme::muted_style(),
-                        )));
+                    if let Some(hits) = hits {
+                        push_collapsed_summary(
+                            &mut lines,
+                            "CodebaseSearch ·",
+                            hits,
+                            "ranked result",
+                            None,
+                            tool_color,
+                        );
+                        // 首个路径一定在首个代码围栏前；不把代码里的路径样式文本
+                        // 当成命中。从右拆行号，兼容 Windows 盘符里的冒号。
+                        let first_path = text
+                            .lines()
+                            .take_while(|line| !line.starts_with("```"))
+                            .find_map(|line| {
+                                if let Some(path) = line.strip_prefix("File: ") {
+                                    return Some(path.split(" (Score:").next()?.trim());
+                                }
+                                let (path, range) = line.rsplit_once(':')?;
+                                let (start, end) = range.split_once('-')?;
+                                start.parse::<usize>().ok()?;
+                                end.parse::<usize>().ok()?;
+                                Some(path)
+                            });
+                        if let Some(path) = first_path.filter(|_| hits > 0) {
+                            lines.push(Line::from(Span::styled(
+                                format!("  top: {}", path),
+                                crate::ui::themes::theme::muted_style(),
+                            )));
+                        }
+                        return lines;
                     }
-                    return lines;
                 }
                 // ProjectMap: 折叠态显示扫描概要
                 "ProjectMap" => {
@@ -1978,6 +2002,115 @@ mod tests {
             .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref().to_string()))
             .collect();
         assert!(body.contains("3 ranked results"), "got: {body:?}");
+    }
+
+    /// 当前工具输出采用精简头部和路径行，折叠态必须与正文一致，并兼容正文截断。
+    #[test]
+    fn codebase_search_collapsed_reads_current_output_format() {
+        for (output, expected_count, top_file) in [
+            (
+                concat!(
+                    "CodebaseSearch: 2 result(s) for `auth flow`.\n",
+                    "src/auth.rs:10-40\nContext: auth\nTerms: auth\n```\ncode here\n```\n\n",
+                    "src/session.rs:5-9\n```\ncode here\n```\n",
+                ),
+                "2 ranked results",
+                Some("src/auth.rs"),
+            ),
+            (
+                "CodebaseSearch: 3 result(s) for `auth flow`.\n",
+                "3 ranked results",
+                None,
+            ),
+            (
+                concat!(
+                    "CodebaseSearch: 0 result(s) for `auth flow`.\n",
+                    "No relevant code found.\nDiagnosis:\n",
+                ),
+                "0 ranked results",
+                None,
+            ),
+            (
+                concat!(
+                    "CodebaseSearch: 1 result(s) for `auth — 99 flow`.\n",
+                    "Index: serving previous revision — rebuild running in background\n",
+                    "C:\\repo\\auth.rs:10-40\n```\ncode here\n```\n",
+                ),
+                "1 ranked result",
+                Some("C:\\repo\\auth.rs"),
+            ),
+        ] {
+            let entry = crate::types::ChatEntry::tool_result(
+                "",
+                call_for("CodebaseSearch", r#"{"query":"auth flow"}"#),
+                crate::types::ToolResult {
+                    success: true,
+                    output: Some(output.to_string()),
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            );
+            let lines = render_rich_tool_content(
+                &entry,
+                entry.tool_call.as_ref().unwrap(),
+                80,
+                false,
+                false,
+                &theme(),
+            );
+            let body: String = lines
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+                .collect();
+            assert!(body.contains(expected_count), "got: {body:?}");
+            if let Some(path) = top_file {
+                assert!(body.contains(&format!("top: {path}")), "got: {body:?}");
+                assert!(!body.contains(":10-40"), "line range leaked: {body:?}");
+            } else {
+                assert!(!body.contains("top:"), "unexpected top file: {body:?}");
+            }
+        }
+    }
+
+    /// 结构模式没有词法排名头部，必须展示实际预览，不能误报零结果。
+    #[test]
+    fn codebase_search_structure_output_is_not_reported_as_zero_ranked_results() {
+        let entry = crate::types::ChatEntry::tool_result(
+            "",
+            call_for(
+                "CodebaseSearch",
+                r#"{"query":"auth_handler","mode":"structure"}"#,
+            ),
+            crate::types::ToolResult {
+                success: true,
+                output: Some(
+                    concat!(
+                        "Explore 'auth_handler' — 1 match(es); indexed 12 symbols / 8 edges\n\n",
+                        "── function `auth_handler` — src/auth.rs:10-40\n",
+                        "```rust\nfn auth_handler() {}\n```\n",
+                    )
+                    .to_string(),
+                ),
+                error: None,
+                data: None,
+                llm_content: None,
+            },
+        );
+        let lines = render_rich_tool_content(
+            &entry,
+            entry.tool_call.as_ref().unwrap(),
+            80,
+            false,
+            false,
+            &theme(),
+        );
+        let body: String = lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+            .collect();
+        assert!(!body.contains("0 ranked results"), "got: {body:?}");
+        assert!(body.contains("1 match(es)"), "missing preview: {body:?}");
     }
 
     /// 索引未就绪时不能渲染成 `0 ranked results`。

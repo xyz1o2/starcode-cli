@@ -907,6 +907,7 @@ mod tests {
             .join("\n");
         assert!(prompt.contains("# Explore existing code"));
         assert!(prompt.contains("## Scope discipline"));
+        assert!(prompt.contains("at most five candidate files"));
         assert!(prompt.contains("very thorough"));
         assert!(prompt.contains("file_path:line_number"));
         assert!(prompt.contains("project instructions"));
