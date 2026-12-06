@@ -414,11 +414,11 @@ pub async fn handle_request(
             let _ = tx.send(StreamMessage::ConfiguredProviders(ids)).await;
         }
         AgentRequest::InitAgentMail { response } => {
-            // AgentMail 入站 listener（Phase 5.2）。默认关闭；开了也只是回环
-            // 绑定 —— 安全闸门在 MailServerConfig::is_safe_to_start 里，
-            // 非回环无密钥直接拒绝启动。失败不致命：单机互通是增量能力，
-            // 折日志说明原因即可。成功时一并回传 [AgentMail] 绑定地址、
-            // 到信唤醒信号与 peers 列表（Phase 6 / 5.4b）。
+            // AgentMail 装配（listener + 局域网发现）统一走
+            // `start_mail_surface`：幂等，headless 路径已在 build_runtime_services
+            // 里调过，这里拿到的是同一份状态。默认关闭；开了也只是回环绑定 ——
+            // 安全闸门在 MailServerConfig::is_safe_to_start 里，非回环无密钥直接
+            // 拒绝启动。失败不致命：单机/局域网互通是增量能力，折日志即可。
             // 到信信号属于现有 hub，不能另建一个没有投递者的 UI 信号。
             let wakeup = match agent.agent_hub() {
                 Some(hub) => hub.lock().await.wakeup_signal(),
@@ -427,23 +427,11 @@ pub async fn handle_request(
             let result = match agent.agent_hub() {
                 None => Err("hub missing".to_string()),
                 Some(hub) => {
-                    let cfg = crate::agent::messaging::remote::MailServerConfig::from_env();
-                    match crate::agent::messaging::remote::spawn_inbound_listener(hub, cfg).await {
-                        Ok((bound, _handle)) => {
-                            append_debug_log_line(&format!(
-                                "[AgentMail] inbound listener ready on {}",
-                                bound
-                            ));
-                            Ok(bound)
-                        }
-                        Err(reason) => {
-                            append_debug_log_line(&format!(
-                                "[AgentMail] listener not started: {}",
-                                reason
-                            ));
-                            Err(reason)
-                        }
-                    }
+                    let surface = crate::agent::messaging::remote::start_mail_surface(hub).await;
+                    surface.bound.ok_or_else(|| {
+                        "listener not started (STAR_AGENT_MAIL_ENABLED unset or unsafe config)"
+                            .to_string()
+                    })
                 }
             };
             let peers =

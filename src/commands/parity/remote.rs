@@ -116,6 +116,62 @@ pub async fn agent_mail(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
         return Ok(());
     }
 
+    if sub == "discover" {
+        // 发现目录：UDP 组播信标看到的对端（只看，不投递）。
+        let dcfg = crate::agent::messaging::discovery::DiscoveryConfig::from_env();
+        let dir = crate::agent::messaging::discovery::shared_peer_directory();
+        let peers = dir.lock().list();
+        let mut out = String::from("## AgentMail LAN discovery\n\n");
+        out.push_str(&format!(
+            "- beacon: **{}** (group `{}:{}`, every {}s, instance name `{}`)\n",
+            if dcfg.enabled { "enabled" } else { "disabled" },
+            dcfg.group,
+            dcfg.port,
+            dcfg.interval_secs,
+            dcfg.instance_name,
+        ));
+        if !dcfg.enabled {
+            out.push_str("  - enable with `STAR_AGENT_DISCOVERY=1`\n");
+        }
+        out.push_str(&format!(
+            "- outbound to discovered peers: **{}**\n",
+            if dcfg.forward_to_discovered {
+                "allowed"
+            } else {
+                "blocked (opt-in via STAR_AGENT_DISCOVERY_FORWARD=1)"
+            }
+        ));
+        if peers.is_empty() {
+            out.push_str(
+                "\nNo peers seen yet. Beacons are sent every interval; peers appear after \
+                 the first exchange (or immediately when a new instance answers).\n",
+            );
+        } else {
+            out.push_str(&format!("\n### Peers seen ({})\n\n", peers.len()));
+            for p in peers.iter() {
+                out.push_str(&format!(
+                    "- `{}` (id `{}`) — base `{}`, auth `{}`, from `{}`, agents: {}\n",
+                    p.name,
+                    p.instance_id,
+                    p.base_url.as_deref().unwrap_or("(not reachable)"),
+                    if p.auth.is_empty() { "?" } else { &p.auth },
+                    p.source,
+                    if p.agents.is_empty() {
+                        "(none declared)".to_string()
+                    } else {
+                        p.agents.join(", ")
+                    },
+                ));
+            }
+            out.push_str(
+                "\nAddress one with `SendMessage target_agent=\"name@<peer>\"` \
+                 (peer = instance name / id / host / IP).\n",
+            );
+        }
+        push_msg(&mut ctx, out);
+        return Ok(());
+    }
+
     if sub == "probe" {
         // 探测模式：逐对端拉 well-known 卡片（3s 超时/对端）。
         let client = PeerMailClient::from_env();
@@ -183,10 +239,23 @@ pub async fn agent_mail(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
                 .join(", "),
         ));
     }
+    {
+        let dcfg = crate::agent::messaging::discovery::DiscoveryConfig::from_env();
+        let seen = crate::agent::messaging::discovery::shared_peer_directory()
+            .lock()
+            .len();
+        out.push_str(&format!(
+            "- LAN discovery: **{}** ({} peer(s) seen) — `/agent-mail discover` for details\n",
+            if dcfg.enabled { "enabled" } else { "disabled" },
+            seen,
+        ));
+    }
     out.push_str(
         "\n### Semantics\n\n\
          - in-process agents (lead / workers / forks) exchange messages through the \
            internal hub; `SendMessage target_agent=\"lead\"` is the reply path\n\
+         - `target_agent=\"*all\"` broadcasts to local agents AND LAN peers; \
+           `target_agent=\"name@peer\"` targets one machine (unknown peer = explicit error)\n\
          - unknown targets error explicitly (no dead-letter files)\n\
          - remote messages land in the local mailbox and are consumed at the start \
            of the agent's next turn; an idle lead is woken by the mail signal\n",

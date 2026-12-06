@@ -282,6 +282,32 @@ impl AgentRouter {
             .collect()
     }
 
+    /// 可被**外部**寻址的目标全集（发现信标名册 / 跨机 `name@peer` 路由用）。
+    ///
+    /// 与 `registered_names()` 的差别：这里同时给出身份键与全部别名（agent_id、
+    /// name），因为远端发来的 `to` 走的是 `resolve` 的别名表 —— 只报 name 会让
+    /// 远端按 agent_id 寻址时落进 UnknownTarget。输出稳定排序，便于信标比对。
+    pub fn addressable_targets(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.status == AgentStatus::Running)
+            .map(|(identity, _)| identity.clone())
+            .collect();
+        for (alias, target) in &self.aliases {
+            if self
+                .entries
+                .get(target)
+                .is_some_and(|entry| entry.status == AgentStatus::Running)
+            {
+                out.push(alias.clone());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// 投递一条消息。`from_identity` 用于广播时排除发送者自己。
     pub fn deliver(
         &mut self,

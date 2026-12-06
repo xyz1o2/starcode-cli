@@ -2876,6 +2876,11 @@ impl AsyncSubagentRunner {
         );
         msg.message_type = message_type;
 
+        // 跨机广播（设计 §7.2 第 3 条）：本地广播 + 转发全部对端。
+        if target_name.trim() == "*all" {
+            return self.deliver_all(hub, &msg, from_identity).await;
+        }
+
         let mut router = hub.lock().await;
         match router.deliver(msg.clone(), target_name, from_identity) {
             crate::agent::messaging::Delivery::Delivered { mailbox_key, .. } => Ok(ToolResult {
@@ -2916,52 +2921,57 @@ impl AsyncSubagentRunner {
                 let known = router.registered_names();
                 drop(router);
 
-                // 本地未命中 → 出站转发给 peers（Phase 5.1）。跨机广播用
-                // "*all"（设计 §7.2 第 3 条）；普通单播转发原 to，由对端
-                // 自行解析 identity。全部对端失败 → 显式 UnknownTarget。
-                if let Some(report) = self.forward_to_peers(&msg, &to).await {
-                    if report.accepted.is_empty() {
-                        return Err(format!(
-                            "UnknownTarget: no registered agent or lead matches '{}' locally, \
-                             and all {} peer(s) failed: {}. Registered agents: {}.",
-                            to,
-                            report.failed.len(),
-                            report
-                                .failed
-                                .iter()
-                                .map(|(p, e)| format!("{} ({})", p, e))
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            if known.is_empty() {
-                                "(none)".to_string()
-                            } else {
-                                known.join(", ")
-                            }
-                        )
-                        .into());
+                // 本地未命中 → 出站转发（Phase 5.1）：
+                // - `name@peer`：定向投到匹配 peer 的对端；无匹配显式报错；
+                // - 普通 `name`：扇出到全部对端，由对端自行解析 identity；
+                // - 全部对端失败 → 显式 UnknownTarget（无死信）。
+                match self.forward_to_peers(&msg, &to).await {
+                    Err(unknown_peer) => return Err(unknown_peer.into()),
+                    Ok(Some(report)) => {
+                        if report.accepted.is_empty() {
+                            return Err(format!(
+                                "UnknownTarget: no registered agent or lead matches '{}' locally, \
+                                 and all {} peer(s) failed: {}. Registered agents: {}.",
+                                to,
+                                report.failed.len(),
+                                report
+                                    .failed
+                                    .iter()
+                                    .map(|(p, e)| format!("{} ({})", p, e))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                if known.is_empty() {
+                                    "(none)".to_string()
+                                } else {
+                                    known.join(", ")
+                                }
+                            )
+                            .into());
+                        }
+                        return Ok(ToolResult {
+                            llm_content: Some(format!(
+                                "Message forwarded to peer(s): {}. Local registry has no match for '{}'.",
+                                report.accepted.join(", "),
+                                to
+                            )),
+                            return_display: Some(format!(
+                                "Forwarded to {}",
+                                report.accepted.join(", ")
+                            )),
+                            output: format!("Forwarded to peer(s): {}", report.accepted.join(", ")),
+                            error: None,
+                            data: Some(serde_json::json!({
+                                "status": "forwarded_to_peers",
+                                "accepted": report.accepted,
+                                "failed": report.failed,
+                            })),
+                        });
                     }
-                    return Ok(ToolResult {
-                        llm_content: Some(format!(
-                            "Message forwarded to peer(s): {}. Local registry has no match for '{}'.",
-                            report.accepted.join(", "),
-                            to
-                        )),
-                        return_display: Some(format!(
-                            "Forwarded to {}",
-                            report.accepted.join(", ")
-                        )),
-                        output: format!("Forwarded to peer(s): {}", report.accepted.join(", ")),
-                        error: None,
-                        data: Some(serde_json::json!({
-                            "status": "forwarded_to_peers",
-                            "accepted": report.accepted,
-                            "failed": report.failed,
-                        })),
-                    });
+                    Ok(None) => {}
                 }
 
                 Err(format!(
-                    "UnknownTarget: no registered agent or lead matches '{}'. Registered agents: {}. Use 'lead' to message the main agent, or 'target_agent=\"*\"' to broadcast.",
+                    "UnknownTarget: no registered agent or lead matches '{}'. Registered agents: {}. Use 'lead' to message the main agent, 'target_agent=\"*\"' to broadcast locally, or 'name@peer' to reach another machine.",
                     to,
                     if known.is_empty() { "(none)".to_string() } else { known.join(", ") }
                 ).into())
@@ -2969,19 +2979,110 @@ impl AsyncSubagentRunner {
         }
     }
 
-    /// 本地 UnknownTarget 时的出站转发（Phase 5.1）。
+    /// `*all` 跨机广播：本地广播 + 转发全部对端。
     ///
-    /// 未配置 peers（`STAR_AGENT_PEERS`）时返回 `None`——保持单机语义；
-    /// 配置了才构造 `PeerMailClient` 转发，并对账逐对端结果。
+    /// 没有本地 agent 且没有对端接收 → 显式报错（不假装广播成功）。
+    async fn deliver_all(
+        &self,
+        hub: &crate::agent::messaging::SharedAgentRouter,
+        msg: &crate::agent::messaging::AgentMessage,
+        from_identity: &str,
+    ) -> Result<ToolResult, Box<dyn std::error::Error>> {
+        let delivered_to = match hub.lock().await.deliver(msg.clone(), "*", from_identity) {
+            crate::agent::messaging::Delivery::Broadcast { delivered_to } => delivered_to,
+            _ => Vec::new(),
+        };
+        let (accepted, failed) = match self.forward_to_peers(msg, "*all").await? {
+            Some(report) => (report.accepted, report.failed),
+            None => (Vec::new(), Vec::new()),
+        };
+        if delivered_to.is_empty() && accepted.is_empty() {
+            return Err(format!(
+                "Broadcast '*all' reached nobody: no local agents and no peer accepted \
+                 ({} peer failure(s)).",
+                failed.len()
+            )
+            .into());
+        }
+        Ok(ToolResult {
+            llm_content: Some(format!(
+                "Broadcast '*all' delivered to {} local agent(s) [{}] and {} peer(s) [{}].",
+                delivered_to.len(),
+                delivered_to.join(", "),
+                accepted.len(),
+                accepted.join(", ")
+            )),
+            return_display: Some(format!(
+                "Broadcast to {} local + {} peer(s)",
+                delivered_to.len(),
+                accepted.len()
+            )),
+            output: format!(
+                "Broadcast to {} local agent(s) and {} peer(s)",
+                delivered_to.len(),
+                accepted.len()
+            ),
+            error: None,
+            data: Some(serde_json::json!({
+                "status": "broadcast_all",
+                "delivered_to": delivered_to,
+                "accepted": accepted,
+                "failed": failed,
+            })),
+        })
+    }
+
+    /// 出站转发（Phase 5.1 + `name@peer` 定向）。
+    ///
+    /// - `name@peer`：只投匹配 `peer` 的对端（实例名 / instance_id / base_url / IP）；
+    ///   没有任何对端匹配 → `Err`（显式 UnknownPeer，绝不退化成群发）；
+    /// - 其它（本地未命中的 `name`、`*all`）：扇出到全部对端；
+    /// - 没有任何可用对端 → `Ok(None)`，保持单机语义。
     async fn forward_to_peers(
         &self,
         msg: &crate::agent::messaging::AgentMessage,
         to: &str,
-    ) -> Option<crate::agent::messaging::remote::PeerForwardReport> {
-        let client = crate::agent::messaging::remote::PeerMailClient::from_env();
-        if !client.has_peers() {
-            return None;
+    ) -> Result<Option<crate::agent::messaging::remote::PeerForwardReport>, String> {
+        use crate::agent::messaging::remote::{
+            outbound_sources, resolve_outbound_route, PeerMailClient,
+        };
+
+        let src = outbound_sources();
+        let route = resolve_outbound_route(to, &src.static_peers, &src.discovered);
+        if let Some(peer_hint) = route.unknown_peer {
+            let known: Vec<String> = src
+                .static_peers
+                .iter()
+                .cloned()
+                .chain(src.discovered.iter().map(|p| p.name.clone()))
+                .collect();
+            return Err(format!(
+                "UnknownPeer: no peer matches '{}'. Known peers: {}. \
+                 Configure STAR_AGENT_PEERS or enable discovery, or drop the '@peer' suffix to fan out.",
+                peer_hint,
+                if known.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ));
         }
-        Some(client.forward(msg.clone(), to).await)
+        if route.targets.is_empty() {
+            return Ok(None);
+        }
+
+        // 发给对端的 `to` 必须是路由后的地址：`name@peer` → `name`，
+        // `*all` → `*`（对端入站会把 `*all` 归一为本地广播）。
+        let mut outbound = msg.clone();
+        outbound.to = route.remote_to.clone();
+        let client = PeerMailClient::with_sources(
+            src.static_peers,
+            src.discovered
+                .iter()
+                .filter_map(|p| p.base_url.clone())
+                .collect(),
+            src.shared_key,
+        );
+        Ok(Some(client.forward_to(&outbound, &route.targets).await))
     }
 }

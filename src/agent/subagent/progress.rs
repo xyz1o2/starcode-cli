@@ -255,7 +255,10 @@ pub fn tool_use_summary(tool_name: &str, arguments: &str) -> Option<String> {
                 continue;
             }
             // 路径类只保留末段，避免占满一行
-            let display = if matches!(key, "file_path" | "path" | "notebook_path" | "directory" | "dir_path") {
+            let display = if matches!(
+                key,
+                "file_path" | "path" | "notebook_path" | "directory" | "dir_path"
+            ) {
                 shorten_path(trimmed)
             } else {
                 first_line(trimmed)
@@ -491,7 +494,10 @@ mod tests {
     #[test]
     fn summary_text_counts_operations_not_files() {
         crate::core::i18n::reset_for_tests();
-        assert_eq!(search_read_summary_text(5, 3, true, 0), "5 searches, 3 reads…");
+        assert_eq!(
+            search_read_summary_text(5, 3, true, 0),
+            "5 searches, 3 reads…"
+        );
         assert_eq!(search_read_summary_text(1, 0, false, 0), "1 search");
         assert_eq!(search_read_summary_text(0, 2, false, 0), "2 reads");
         assert_eq!(search_read_summary_text(0, 0, true, 0), "");
@@ -551,10 +557,16 @@ mod tests {
             },
         };
         tracker.on_tool_started(&call);
-        assert_eq!(tracker.last_tool_info().as_deref(), Some("Searching TODO in src/ui"));
+        assert_eq!(
+            tracker.last_tool_info().as_deref(),
+            Some("Searching TODO in src/ui")
+        );
         let entries = tracker.into_entries();
         assert_eq!(entries[0].tool_call.as_ref().unwrap().function.name, "Grep");
-        assert_eq!(entries[0].tool_call.as_ref().unwrap().function.arguments, call.function.arguments);
+        assert_eq!(
+            entries[0].tool_call.as_ref().unwrap().function.arguments,
+            call.function.arguments
+        );
     }
 
     #[test]
@@ -644,10 +656,7 @@ mod tests {
         };
         t.on_tool_finished(&call("1", "Grep"), &ok);
         t.on_tool_finished(&call("2", "Read"), &ok);
-        assert_eq!(
-            t.last_tool_info().as_deref(),
-            Some("1 search, 1 read…")
-        );
+        assert_eq!(t.last_tool_info().as_deref(), Some("1 search, 1 read…"));
 
         // 非 search/read 工具打断聚合窗口
         t.on_tool_finished(&call("3", "Bash"), &ok);

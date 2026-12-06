@@ -208,7 +208,15 @@ fn render_input_ghost_hint(f: &mut Frame<'_>, state: &ChatState, inner_area: Rec
     let Some(usage) = crate::commands::system::command_usage(typed) else {
         return;
     };
-    let ghost = usage.strip_prefix(typed).unwrap_or(&usage).trim_start();
+    // 只补「还没输入的那一截」。已输入参数时 typed 不再是 usage 的前缀，
+    // 这时再把整条用法接上去会重复成 `/resume sess /resume [session]`；
+    // 命令名大小写折叠后仍算前缀（`/RESUME` 也要给提示）。
+    let ghost = usage
+        .get(..typed.len())
+        .filter(|head| head.eq_ignore_ascii_case(typed))
+        .and_then(|_| usage.get(typed.len()..))
+        .unwrap_or("")
+        .trim_start();
     if ghost.is_empty() {
         return;
     }
@@ -227,12 +235,18 @@ fn render_input_ghost_hint(f: &mut Frame<'_>, state: &ChatState, inner_area: Rec
     let area = Rect::new(x, cursor.y, width, 1);
     let hint = crate::ui::utils::text::truncate_display(ghost, width as usize);
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            hint,
-            crate::ui::themes::theme::muted_style(),
-        ))),
+        Paragraph::new(Line::from(Span::styled(hint, ghost_hint_style()))),
         area,
     );
+}
+
+/// 内联提示固定用中性灰 #888888，**不跟随主题**。
+///
+/// `muted_style()`（`Color::DarkGray`）和 `theme.subtle` 都可能被终端调色板或
+/// 主题映射成彩色（实测 `DarkGray` 在部分终端渲染成橙色），而"提示文字是灰的"
+/// 是用户明确要的语义，所以这里写死 RGB 灰，不再走 ANSI 索引色。
+fn ghost_hint_style() -> Style {
+    Style::default().fg(Color::Rgb(136, 136, 136))
 }
 
 fn build_folded_lines(state: &ChatState, total_lines: usize) -> Vec<Line<'static>> {
@@ -594,6 +608,12 @@ mod tests {
             row.contains("[<interval>]"),
             "参数占位应出现在输入框内: {row}"
         );
+        // 提示必须是中性灰：主题/终端可能把 DarkGray 渲染成彩色，写死 RGB 才稳。
+        let hint_cell = (0..60)
+            .filter_map(|x| terminal.backend().buffer().cell((x, 1)))
+            .find(|cell| cell.symbol() == "[")
+            .expect("提示起始格应存在");
+        assert_eq!(hint_cell.fg, Color::Rgb(136, 136, 136));
         // 提示不得改动提交内容与光标布局。
         assert_eq!(state.textarea.lines(), ["/loop"]);
         assert_eq!(
@@ -641,6 +661,22 @@ mod tests {
             let row = drawn_row(&state);
             assert!(!row.contains("[<interval>]"), "{text}: {row}");
         }
+
+        // 已经敲了参数就不再补整条用法：否则会重复成
+        // `/resume sess /resume [session]`（typed 不再是 usage 的前缀）。
+        for text in ["/loop 5m", "/resume sess", "/loop a"] {
+            let state = make_state(ApprovalMode::Default, text);
+            let row = drawn_row(&state);
+            assert!(
+                !row.contains("/loop [") && !row.contains("/resume ["),
+                "已输入参数时不应重复整条用法: {text} -> {row}"
+            );
+        }
+
+        // 大小写折叠后仍算前缀，提示照常给。
+        let upper = make_state(ApprovalMode::Default, "/LOOP");
+        let row = drawn_row(&upper);
+        assert!(row.contains("[<interval>]"), "大小写折叠应保留提示: {row}");
     }
 
     // ── 渲染快照 ────────────────────────────────────────────────────────────

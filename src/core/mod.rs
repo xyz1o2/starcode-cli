@@ -26,7 +26,6 @@ pub mod goal_tracking;
 pub mod hooks;
 pub mod i18n;
 pub mod i18n_dict;
-pub mod lan_pipes;
 pub mod langfuse;
 pub mod loops;
 pub mod mcp;

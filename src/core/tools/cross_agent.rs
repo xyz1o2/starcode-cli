@@ -137,7 +137,11 @@ impl ToolInvocation for SendMessageInvocation {
                         crate::agent::messaging::HubMessageType::PermissionRequest
                     }
                 };
-                let to = if params.message_type == MessageType::Broadcast {
+                let to = if params.target_agent.trim() == "*all" {
+                    // 跨机广播：本地广播 + 转发全部对端（§7.2 第 3 条）。
+                    // 必须原样传给 runner，不能在这里归一成 "*"。
+                    "*all".to_string()
+                } else if params.message_type == MessageType::Broadcast {
                     "*".to_string()
                 } else {
                     params.target_agent.clone()
@@ -185,7 +189,9 @@ impl BaseDeclarativeTool for SendMessageTool {
     }
 
     fn description(&self) -> &str {
-        "Send a message to another agent. Use target_agent='*' for broadcast. \
+        "Send a message to another agent. Use target_agent='*' for local broadcast, \
+         '*all' for broadcast across local agents AND LAN peers, and 'name@peer' to target \
+         one specific machine (peer = instance name / id / host; unknown peer is an explicit error). \
          Use message_type for structured protocol messages (shutdown_request/plan_approval_request/permission_request). \
          summary is REQUIRED (3-10 word short description)."
     }
@@ -200,7 +206,9 @@ impl BaseDeclarativeTool for SendMessageTool {
             "properties": {
                 "target_agent": {
                     "type": "string",
-                    "description": "Target agent name, or '*' to broadcast to all team members."
+                    "description": "Target agent name; '*' broadcasts to local team members; \
+                     '*all' broadcasts to local agents AND LAN peers; 'name@peer' sends to that agent on \
+                     one specific peer machine."
                 },
                 "message": {
                     "type": "string",

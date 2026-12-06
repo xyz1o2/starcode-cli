@@ -560,6 +560,13 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
                 category: "Automation",
                 sub_commands: &[],
             },
+            SlashCommand {
+                name: "discover",
+                alt_names: &[],
+                description: "List LAN peers seen via multicast beacons",
+                category: "Automation",
+                sub_commands: &[],
+            },
         ],
     },
     SlashCommand {

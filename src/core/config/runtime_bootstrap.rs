@@ -76,6 +76,11 @@ pub async fn build_runtime_services(
         .and_then(|runtime| runtime.agent_hub())
         .unwrap_or_else(crate::agent::messaging::new_shared_router);
     let agent_hub_for_registry = agent_hub.clone();
+    // AgentMail 局域网装配（入站 listener + 自动发现）在这里统一启动：
+    // 交互与 headless 两条路径都会经过 build_runtime_services，headless
+    // 不会发 InitAgentMail，若只在 UI 请求里装配就会收不到跨机来信。
+    // 幂等且默认关闭，失败只记日志（见 remote::start_mail_surface）。
+    let agent_hub_for_mail = agent_hub.clone();
     let subagent_tasks = existing_runtime
         .map(|runtime| runtime.subagent_tasks())
         .unwrap_or_default();
@@ -134,6 +139,9 @@ pub async fn build_runtime_services(
         .with_subagent_tasks(subagent_tasks)
         .with_run_registry(run_registry)
         .with_mcp_requests(mcp_requests);
+
+    // 启动 AgentMail 局域网装配（幂等；默认关闭，不起任何 socket）。
+    crate::agent::messaging::remote::start_mail_surface(agent_hub_for_mail).await;
 
     Ok(RuntimeBootstrapArtifacts { services })
 }

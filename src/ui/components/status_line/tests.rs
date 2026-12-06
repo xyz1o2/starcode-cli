@@ -39,8 +39,8 @@ fn retry_progress_stays_visible_at_narrow_width_without_extra_rows() {
 }
 
 use super::spinner::{
-    is_latin_phrase, text_color, SHIMMER_BAND_HALF_WIDTH, SHIMMER_GAP_COLUMNS, SHIMMER_TICKS_PER_COLUMN,
-    SPINNER_VERBS,
+    is_latin_phrase, text_color, SHIMMER_BAND_HALF_WIDTH, SHIMMER_GAP_COLUMNS,
+    SHIMMER_TICKS_PER_COLUMN, SPINNER_VERBS,
 };
 use super::*;
 use crate::ui::themes::ThemeManager;

@@ -1158,7 +1158,10 @@ mod steering_tests {
         assert_eq!(state.pending_tool_call_id.as_deref(), Some("approval-7"));
         assert!(state.pending_user_messages.is_empty());
         assert_eq!(state.current_status_line.as_deref(), Some("Running Bash"));
-        let toast = state.toast_queue.back().expect("steering confirmation toast");
+        let toast = state
+            .toast_queue
+            .back()
+            .expect("steering confirmation toast");
         assert_eq!(toast.message, crate::core::i18n::t1("ui.status.steered"));
         assert!(matches!(
             toast.kind,

@@ -17,9 +17,20 @@
 //! - `STAR_AGENT_PEERS`：逗号分隔的对端 base URL（如 `http://10.0.0.5:7901`）；
 //! - `STAR_AGENT_MAIL_KEY`：共享密钥（入站校验 + 出站附带）；
 //! - `STAR_AGENT_MAIL_HOST` / `STAR_AGENT_MAIL_PORT`（默认 `127.0.0.1:7901`）；
-//! - `STAR_AGENT_MAIL_ENABLED`：入站 listener 开关（默认关）。
+//! - `STAR_AGENT_MAIL_ENABLED`：入站 listener 开关（默认关）；
+//! - `STAR_AGENT_DISCOVERY*` / `STAR_AGENT_MAIL_NAME`：局域网自动发现，
+//!   见 [`super::discovery`]（信标不可信，出站仍需 `STAR_AGENT_DISCOVERY_FORWARD` opt-in）。
+//!
+//! 寻址语义（§7.2 第 3 条的完整落地）：
+//! - `to = "name"`：本地单播；本地无此身份且有对端 → 扇出到全部对端；
+//! - `to = "name@peer"`：**定向**投到匹配 `peer` 的对端（实例名 / instance_id /
+//!   base_url 子串 / 来源 IP）；没有任何对端匹配 → 显式报错，绝不静默群发；
+//! - `to = "*all"`：本地广播 + 转发到全部对端；入站把 `*all` 归一成 `*`。
 
-use super::{AgentMessage, SharedAgentRouter};
+use super::discovery::{
+    shared_peer_directory, spawn_discovery, DiscoveredPeer, DiscoveryConfig, DiscoveryHandle,
+};
+use super::{AgentMessage, MailWakeupSignal, SharedAgentRouter};
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
@@ -89,56 +100,95 @@ impl PeerForwardReport {
 }
 
 /// 出站投递客户端（reqwest 复用总线上的运行时）。
+///
+/// `peers` 是静态配置（`STAR_AGENT_PEERS`），`discovered` 是**已通过出站闸门**
+/// 的发现对端（见 [`filter_discovered_for_forward`]）—— 两者只有在
+/// [`Self::all_base_urls`] 里才合并。
 pub struct PeerMailClient {
     peers: Vec<String>,
+    discovered: Vec<String>,
     shared_key: Option<String>,
     http: reqwest::Client,
 }
 
 impl PeerMailClient {
-    /// `STAR_AGENT_PEERS` = 逗号分隔的 base URL；去空白、去尾斜杠。
+    /// 静态 peers + 已授权的发现对端（环境变量 + 进程级目录）。
     pub fn from_env() -> Self {
-        let peers = std::env::var("STAR_AGENT_PEERS")
-            .map(|v| {
-                v.split(',')
-                    .map(|p| p.trim().trim_end_matches('/').to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self::new(
-            peers,
-            std::env::var("STAR_AGENT_MAIL_KEY")
-                .ok()
-                .filter(|k| !k.is_empty()),
+        let src = outbound_sources();
+        Self::with_sources(
+            src.static_peers,
+            src.discovered
+                .iter()
+                .filter_map(|p| p.base_url.clone())
+                .collect(),
+            src.shared_key,
         )
     }
 
     pub fn new(peers: Vec<String>, shared_key: Option<String>) -> Self {
+        Self::with_sources(peers, Vec::new(), shared_key)
+    }
+
+    pub fn with_sources(
+        peers: Vec<String>,
+        discovered: Vec<String>,
+        shared_key: Option<String>,
+    ) -> Self {
+        Self::with_http_client(peers, discovered, shared_key, reqwest::Client::new())
+    }
+
+    /// 测试用：注入**禁用代理**的 http client（回环流量没有理由走系统代理）。
+    pub fn with_http_client(
+        peers: Vec<String>,
+        discovered: Vec<String>,
+        shared_key: Option<String>,
+        http: reqwest::Client,
+    ) -> Self {
         Self {
             peers,
+            discovered,
             shared_key,
-            http: reqwest::Client::new(),
+            http,
         }
     }
 
-    /// 配置的 peers 原始 URL 列表（`/agent-mail` 状态展示用）。
+    /// 配置的 peers 原始 URL 列表（`/agent-mail` 状态展示用，仅静态）。
     pub fn peer_base_urls(&self) -> Vec<String> {
         self.peers.clone()
     }
 
-    pub fn has_peers(&self) -> bool {
-        !self.peers.is_empty()
+    /// 已授权的发现对端 base URL（`/agent-mail discover` 展示用）。
+    pub fn discovered_base_urls(&self) -> Vec<String> {
+        self.discovered.clone()
     }
 
-    /// 转发一条消息到全部对端（单播消息按对端自行解析 identity；
-    /// `to == "*all"` 是跨机广播，普通 `"*"` 只在本进程广播，见 §7.2 第 3 条）。
+    /// 实际可投递的对端（静态在前，去重且保序）。
+    pub fn all_base_urls(&self) -> Vec<String> {
+        dedup_preserve(
+            self.peers
+                .iter()
+                .chain(self.discovered.iter())
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub fn has_peers(&self) -> bool {
+        !self.peers.is_empty() || !self.discovered.is_empty()
+    }
+
+    /// 转发一条消息到全部对端（`name@peer` 定向投递请用 [`Self::forward_to`]）。
     pub async fn forward(&self, msg: AgentMessage, _to: &str) -> PeerForwardReport {
+        self.forward_to(&msg, &self.all_base_urls()).await
+    }
+
+    /// 转发到**指定**对端集合；每个对端一条结果，不可达 / 拒收显式上报。
+    pub async fn forward_to(&self, msg: &AgentMessage, targets: &[String]) -> PeerForwardReport {
         let mut accepted = Vec::new();
         let mut failed = Vec::new();
-        for peer in &self.peers {
+        for peer in targets {
             let url = format!("{}/agent-mail/inbox", peer);
-            let mut req = self.http.post(&url).json(&msg);
+            let mut req = self.http.post(&url).json(msg);
             if let Some(ref key) = self.shared_key {
                 req = req.bearer_auth(key);
             }
@@ -153,9 +203,281 @@ impl PeerMailClient {
                 Err(e) => failed.push((peer.clone(), format!("unreachable: {}", e))),
             }
         }
-        let _ = msg; // 消息已按对端序列化发送；单条入参不区分已送达副本
         PeerForwardReport { accepted, failed }
     }
+}
+
+/// 去重并保持首次出现顺序（静态 peers 优先于发现对端）。
+fn dedup_preserve(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| seen.insert(item.clone()))
+        .collect()
+}
+
+// ── 出站路由：name@peer / *all（纯函数，便于单测）────────────────────────
+
+/// 出站路由解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundRoute {
+    /// 发给对端时使用的 `to`（`*all` 归一为 `*`，`name@peer` 去掉 peer 后缀）。
+    pub remote_to: String,
+    /// 实际投递的对端 base URL（去重保序）。
+    pub targets: Vec<String>,
+    /// `name@peer` 的 peer 提示没命中任何对端时带回提示，调用方必须显式报错。
+    pub unknown_peer: Option<String>,
+}
+
+fn url_matches_hint(url: &str, hint_lower: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains(hint_lower) {
+        return true;
+    }
+    // 允许只给主机名（不带端口）。
+    if let Some(rest) = lower.split("://").nth(1) {
+        let host = rest.split('/').next().unwrap_or(rest);
+        if host.split(':').next().unwrap_or(host) == hint_lower {
+            return true;
+        }
+    }
+    false
+}
+
+/// 解析 `to` 的出站路由。
+///
+/// - `"*all"` → 本地广播 + 全部对端（`remote_to = "*"`）；
+/// - `"name@peer"` → 只投匹配 `peer` 的对端；无匹配则 `unknown_peer = Some(peer)`；
+/// - 其它（本地未命中的 `name`）→ 扇出到全部对端。
+pub fn resolve_outbound_route(
+    to: &str,
+    static_peers: &[String],
+    discovered: &[DiscoveredPeer],
+) -> OutboundRoute {
+    let to = to.trim();
+    let all_targets = || {
+        let mut items: Vec<String> = static_peers.to_vec();
+        for peer in discovered {
+            if let Some(url) = &peer.base_url {
+                items.push(url.clone());
+            }
+        }
+        dedup_preserve(items)
+    };
+
+    if to == "*all" {
+        return OutboundRoute {
+            remote_to: "*".to_string(),
+            targets: all_targets(),
+            unknown_peer: None,
+        };
+    }
+
+    if let Some((local, hint)) = to.split_once('@') {
+        let hint_lower = hint.trim().to_ascii_lowercase();
+        let mut targets: Vec<String> = static_peers
+            .iter()
+            .filter(|url| url_matches_hint(url, &hint_lower))
+            .cloned()
+            .collect();
+        for peer in discovered {
+            if peer.matches_hint(&hint_lower) {
+                if let Some(url) = &peer.base_url {
+                    targets.push(url.clone());
+                }
+            }
+        }
+        let targets = dedup_preserve(targets);
+        let unknown_peer = if targets.is_empty() {
+            Some(hint.trim().to_string())
+        } else {
+            None
+        };
+        let local = local.trim();
+        return OutboundRoute {
+            remote_to: if local.is_empty() {
+                "*".to_string()
+            } else {
+                local.to_string()
+            },
+            targets,
+            unknown_peer,
+        };
+    }
+
+    OutboundRoute {
+        remote_to: to.to_string(),
+        targets: all_targets(),
+        unknown_peer: None,
+    }
+}
+
+/// 出站可用的对端集合（静态 + 已授权发现对端）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutboundSources {
+    pub static_peers: Vec<String>,
+    pub discovered: Vec<DiscoveredPeer>,
+    pub shared_key: Option<String>,
+}
+
+/// 发现对端的出站闸门（纯函数）：
+/// - 未 opt-in → 一个都不用：发现只用于「看见」，不允许静默外发内容；
+/// - 对端要求 bearer 而本机没有密钥 → 跳过（发了必然 401）。
+pub fn filter_discovered_for_forward(
+    peers: &[DiscoveredPeer],
+    allow: bool,
+    have_key: bool,
+) -> Vec<DiscoveredPeer> {
+    if !allow {
+        return Vec::new();
+    }
+    peers
+        .iter()
+        .filter(|p| p.base_url.is_some())
+        .filter(|p| !(p.requires_bearer() && !have_key))
+        .cloned()
+        .collect()
+}
+
+/// 当前出站可用的对端（读环境 + 进程级发现目录）。
+pub fn outbound_sources() -> OutboundSources {
+    let shared_key = std::env::var("STAR_AGENT_MAIL_KEY")
+        .ok()
+        .filter(|k| !k.is_empty());
+    let static_peers = active_peers();
+    let dcfg = DiscoveryConfig::from_env();
+    let discovered = {
+        let dir = shared_peer_directory();
+        let listed = dir.lock().list();
+        filter_discovered_for_forward(&listed, dcfg.forward_to_discovered, shared_key.is_some())
+    };
+    OutboundSources {
+        static_peers,
+        discovered,
+        shared_key,
+    }
+}
+
+// ── 进程级装配：listener + discovery（bootstrap 与 UI 共用，幂等）──────────
+
+/// 发现子系统的运行期状态（`/agent-mail status` / `discover` 展示用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryStatus {
+    pub instance_id: String,
+    pub multicast: bool,
+    pub listening: Option<std::net::SocketAddr>,
+    pub advertised_base_url: Option<String>,
+    pub unicast_targets: Vec<std::net::SocketAddr>,
+}
+
+impl From<DiscoveryHandle> for DiscoveryStatus {
+    fn from(handle: DiscoveryHandle) -> Self {
+        Self {
+            instance_id: handle.instance_id,
+            multicast: handle.multicast,
+            listening: handle.listening,
+            advertised_base_url: handle.advertised_base_url,
+            unicast_targets: handle.unicast_targets,
+        }
+    }
+}
+
+/// 进程级 mail 装配结果。`started = true` 后重复调用返回同一份状态。
+#[derive(Clone, Default)]
+pub struct MailSurface {
+    pub started: bool,
+    pub bound: Option<std::net::SocketAddr>,
+    pub wakeup: Option<MailWakeupSignal>,
+    pub discovery: Option<DiscoveryStatus>,
+}
+
+pub fn shared_mail_surface() -> std::sync::Arc<tokio::sync::Mutex<MailSurface>> {
+    static SURFACE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Mutex<MailSurface>>> =
+        std::sync::OnceLock::new();
+    SURFACE
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Mutex::new(MailSurface::default())))
+        .clone()
+}
+
+/// 启动 AgentMail 入站 listener 与局域网发现（幂等）。
+///
+/// 这是**唯一**装配入口：交互路径（`InitAgentMail`）与 headless 路径
+/// （`build_runtime_services`）都走它，避免 headless 进程收不到信。
+/// 两者默认关闭；任何一步失败只记日志，不影响主流程。
+pub async fn start_mail_surface(hub: SharedAgentRouter) -> MailSurface {
+    let surface = shared_mail_surface();
+    let mut guard = surface.lock().await;
+    if guard.started {
+        return guard.clone();
+    }
+
+    let wakeup = hub.lock().await.wakeup_signal();
+    let cfg = MailServerConfig::from_env();
+
+    let mut bound = None;
+    if cfg.enabled {
+        match spawn_inbound_listener_with_wakeup(
+            hub.clone(),
+            std::sync::Arc::new(wakeup.clone()),
+            cfg.clone(),
+        )
+        .await
+        {
+            Ok((addr, _handle)) => {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[AgentMail] inbound listener ready on {}",
+                    addr
+                ));
+                bound = Some(addr);
+            }
+            Err(reason) => {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[AgentMail] listener not started: {}",
+                    reason
+                ));
+            }
+        }
+    }
+
+    let dcfg = DiscoveryConfig::from_env();
+    let mut discovery = None;
+    if dcfg.enabled {
+        // 只在 listener 真的对外可达时才声明 base_url：绑回环的 listener
+        // 对远端不可达，声明了只会让对端投递失败。
+        let exposes_lan = cfg.host != "127.0.0.1" && cfg.host != "localhost";
+        let inbox_port = if exposes_lan {
+            bound.map(|addr| addr.port())
+        } else {
+            None
+        };
+        if bound.is_some() && !exposes_lan {
+            crate::utils::logging::append_debug_log_line(
+                "[DISCOVERY] listener is loopback-only; peers can see this instance but cannot deliver to it \
+                 (set STAR_AGENT_MAIL_HOST + STAR_AGENT_MAIL_KEY to expose)",
+            );
+        }
+        match spawn_discovery(dcfg, hub.clone(), inbox_port, cfg.shared_key.is_some()).await {
+            Ok(handle) => {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[DISCOVERY] active (multicast={}, listening={:?})",
+                    handle.multicast, handle.listening
+                ));
+                discovery = Some(DiscoveryStatus::from(handle));
+            }
+            Err(reason) => {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[DISCOVERY] not started: {}",
+                    reason
+                ));
+            }
+        }
+    }
+
+    guard.started = true;
+    guard.bound = bound;
+    guard.wakeup = Some(wakeup);
+    guard.discovery = discovery;
+    guard.clone()
 }
 
 // ── 发现（Phase 5.3 后半）：well-known 卡片探测 ──────────────────────────
@@ -385,7 +707,12 @@ async fn handle_mail_request(
 
             // 无死信：投本地 hub。目标未注册 → 404 显式拒绝（发送方按失败上报）。
             let mut router = hub.lock().await;
-            let to = msg.to.clone();
+            // 跨机广播 `*all` 在本机等价于本地广播 `*`（§7.2 第 3 条）。
+            let to = if msg.to.trim() == "*all" {
+                "*".to_string()
+            } else {
+                msg.to.clone()
+            };
             // 出站转发的发送者记作其原 from（广播排除自身用的是本地视角，
             // 远端来信的 from_identity 只影响 "*" 广播，这里单条投递不受影响）。
             let delivery = router.deliver(msg, &to, "remote");
@@ -677,5 +1004,252 @@ mod tests {
         let report = client.forward(msg, "researcher").await;
         assert!(report.is_all_failed());
         assert_eq!(report.failed.len(), 1);
+    }
+
+    fn discovered_peer(
+        instance_id: &str,
+        name: &str,
+        base_url: Option<&str>,
+        auth: &str,
+    ) -> DiscoveredPeer {
+        DiscoveredPeer {
+            instance_id: instance_id.into(),
+            name: name.into(),
+            base_url: base_url.map(String::from),
+            auth: auth.into(),
+            agents: vec!["researcher".into()],
+            capabilities: vec!["agent-mail".into()],
+            source: "10.0.0.7:9530".parse().expect("source addr"),
+            last_seen: 1,
+        }
+    }
+
+    #[test]
+    fn route_all_broadcast_normalizes_to_star_and_uses_every_peer() {
+        let route = resolve_outbound_route(
+            "*all",
+            &["http://10.0.0.5:7901".to_string()],
+            &[discovered_peer(
+                "abc",
+                "host-b",
+                Some("http://10.0.0.7:7901"),
+                "none",
+            )],
+        );
+        assert_eq!(route.remote_to, "*", "*all 必须归一为本地广播语义");
+        assert_eq!(
+            route.targets,
+            vec![
+                "http://10.0.0.5:7901".to_string(),
+                "http://10.0.0.7:7901".to_string()
+            ]
+        );
+        assert!(route.unknown_peer.is_none());
+    }
+
+    #[test]
+    fn route_peer_hint_targets_only_matching_peers() {
+        let static_peers = vec![
+            "http://10.0.0.5:7901".to_string(),
+            "http://10.0.0.6:7901".to_string(),
+        ];
+        let discovered = vec![
+            discovered_peer("abc", "host-b", Some("http://10.0.0.7:7901"), "none"),
+            discovered_peer("def", "host-c", Some("http://10.0.0.8:7901"), "none"),
+        ];
+
+        // 按实例名定向：只命中 host-c
+        let route = resolve_outbound_route("researcher@host-c", &static_peers, &discovered);
+        assert_eq!(route.remote_to, "researcher");
+        assert_eq!(route.targets, vec!["http://10.0.0.8:7901".to_string()]);
+        assert!(route.unknown_peer.is_none());
+
+        // 按 IP 定向：命中静态 peer
+        let route = resolve_outbound_route("researcher@10.0.0.5", &static_peers, &discovered);
+        assert_eq!(route.targets, vec!["http://10.0.0.5:7901".to_string()]);
+        assert_eq!(route.remote_to, "researcher");
+    }
+
+    #[test]
+    fn route_unknown_peer_hint_is_reported_not_broadcast() {
+        let route = resolve_outbound_route(
+            "researcher@nowhere",
+            &["http://10.0.0.5:7901".to_string()],
+            &[discovered_peer(
+                "abc",
+                "host-b",
+                Some("http://10.0.0.7:7901"),
+                "none",
+            )],
+        );
+        assert_eq!(route.unknown_peer.as_deref(), Some("nowhere"));
+        assert!(
+            route.targets.is_empty(),
+            "未知 peer 绝不能退化成群发（否则消息泄露到非预期机器）"
+        );
+        assert_eq!(route.remote_to, "researcher");
+    }
+
+    #[test]
+    fn route_plain_name_fans_out_to_all_peers() {
+        let route = resolve_outbound_route(
+            "researcher",
+            &["http://10.0.0.5:7901".to_string()],
+            &[discovered_peer(
+                "abc",
+                "host-b",
+                Some("http://10.0.0.7:7901"),
+                "none",
+            )],
+        );
+        assert_eq!(route.remote_to, "researcher");
+        assert_eq!(route.targets.len(), 2);
+        assert!(route.unknown_peer.is_none());
+    }
+
+    #[test]
+    fn route_bare_at_peer_broadcasts_to_that_peer_only() {
+        let route = resolve_outbound_route(
+            "@host-b",
+            &[],
+            &[discovered_peer(
+                "abc",
+                "host-b",
+                Some("http://10.0.0.7:7901"),
+                "none",
+            )],
+        );
+        assert_eq!(route.remote_to, "*");
+        assert_eq!(route.targets, vec!["http://10.0.0.7:7901".to_string()]);
+    }
+
+    #[test]
+    fn discovered_forward_gate_requires_opt_in_and_key() {
+        let peers = vec![
+            discovered_peer("a", "host-a", Some("http://10.0.0.7:7901"), "none"),
+            discovered_peer("b", "host-b", Some("http://10.0.0.8:7901"), "bearer"),
+            discovered_peer("c", "host-c", None, "none"),
+        ];
+        // 未 opt-in：一个都不用（发现只用于「看见」）。
+        assert!(filter_discovered_for_forward(&peers, false, true).is_empty());
+        // opt-in + 有密钥：要求 bearer 的对端也放行；无 base_url 的跳过。
+        let allowed = filter_discovered_for_forward(&peers, true, true);
+        assert_eq!(allowed.len(), 2);
+        // opt-in 但无密钥：跳过 bearer 对端（发了必然 401）。
+        let allowed = filter_discovered_for_forward(&peers, true, false);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].name, "host-a");
+    }
+
+    #[test]
+    fn client_merges_static_and_discovered_targets_without_duplicates() {
+        let client = PeerMailClient::with_sources(
+            vec!["http://a:1".into()],
+            vec!["http://b:2".into()],
+            None,
+        );
+        assert_eq!(client.peer_base_urls(), vec!["http://a:1".to_string()]);
+        assert_eq!(
+            client.discovered_base_urls(),
+            vec!["http://b:2".to_string()]
+        );
+        assert_eq!(
+            client.all_base_urls(),
+            vec!["http://a:1".to_string(), "http://b:2".to_string()]
+        );
+        assert!(client.has_peers());
+
+        let dup = PeerMailClient::with_sources(
+            vec!["http://a:1".into()],
+            vec!["http://a:1".into()],
+            None,
+        );
+        assert_eq!(dup.all_base_urls().len(), 1, "同一对端只投一次");
+    }
+
+    #[tokio::test]
+    async fn inbound_all_broadcast_lands_in_every_local_mailbox() {
+        let hub = new_shared_router();
+        {
+            let mut router = hub.lock().await;
+            router.register_entry("researcher", "agent-a", Some("researcher".into()));
+            router.register_entry("coder", "agent-b", Some("coder".into()));
+        }
+        let (bound, handle) = spawn_inbound_listener(hub.clone(), cfg("127.0.0.1", 0, None, true))
+            .await
+            .expect("listener should start");
+        let http = loopback_http();
+
+        let mut msg = AgentMessage::new("lead", "全体注意", "跨机广播");
+        msg.to = "*all".into();
+        let resp = http
+            .post(format!("http://{}/agent-mail/inbox", bound))
+            .json(&msg)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "queued");
+
+        let mut router = hub.lock().await;
+        assert_eq!(router.drain("researcher").len(), 1);
+        assert_eq!(router.drain("coder").len(), 1);
+        drop(router);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn forward_to_only_hits_the_named_peer() {
+        // 两个 listener 模拟两台机器；`name@peer` 定向只应命中其中一个。
+        let hub_a = new_shared_router();
+        hub_a
+            .lock()
+            .await
+            .register_entry("researcher", "agent-a", Some("researcher".into()));
+        let (_bound_a, handle_a) =
+            spawn_inbound_listener(hub_a.clone(), cfg("127.0.0.1", 0, None, true))
+                .await
+                .unwrap();
+
+        let hub_b = new_shared_router();
+        hub_b
+            .lock()
+            .await
+            .register_entry("researcher", "agent-b", Some("researcher".into()));
+        let (bound_b, handle_b) =
+            spawn_inbound_listener(hub_b.clone(), cfg("127.0.0.1", 0, None, true))
+                .await
+                .unwrap();
+
+        let client = PeerMailClient::with_http_client(vec![], vec![], None, loopback_http());
+        let mut msg = AgentMessage::new("lead", "只给 B", "定向");
+        msg.to = "researcher".into();
+        let target = format!("http://{}", bound_b);
+        let report = client.forward_to(&msg, &[target.clone()]).await;
+        assert_eq!(report.accepted, vec![target]);
+        assert!(report.failed.is_empty());
+
+        assert_eq!(hub_b.lock().await.drain("researcher").len(), 1);
+        assert_eq!(
+            hub_a.lock().await.pending_count("researcher"),
+            0,
+            "未被选中的对端不能收到"
+        );
+
+        handle_a.abort();
+        handle_b.abort();
+    }
+
+    #[tokio::test]
+    async fn mail_surface_start_is_idempotent() {
+        let hub = new_shared_router();
+        let first = start_mail_surface(hub.clone()).await;
+        let second = start_mail_surface(hub.clone()).await;
+        assert!(first.started && second.started);
+        assert_eq!(first.bound, second.bound);
+        assert_eq!(first.discovery, second.discovery);
+        // 唤醒信号必须来自 hub（不能另建一个没有投递者的信号）。
+        assert!(first.wakeup.is_some());
     }
 }

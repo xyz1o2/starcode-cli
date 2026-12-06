@@ -566,7 +566,10 @@ mod tests {
             "My Documents/file.txt",
             "@notes.txt",
         ] {
-            assert!(processed.file_contents.iter().any(|file| file.content == path));
+            assert!(processed
+                .file_contents
+                .iter()
+                .any(|file| file.content == path));
         }
         assert!(processed
             .file_contents
