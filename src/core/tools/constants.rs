@@ -43,7 +43,6 @@ pub enum ToolName {
 
     // 执行
     Bash,
-    RunTests,
 
     // 代理/任务
     Agent,
@@ -51,7 +50,6 @@ pub enum ToolName {
     Todo,
 
     // 分析
-    GetDiagnostics,
     CodebaseSearch,
     ProjectMap,
     /// 仓库符号地图（按调用图中心性排序的真实标识符清单）。
@@ -144,7 +142,6 @@ impl ToolName {
 
             // 执行
             ToolName::Bash => "Bash",
-            ToolName::RunTests => "RunTests",
 
             // 代理/任务
             ToolName::Agent => "Agent",
@@ -152,7 +149,6 @@ impl ToolName {
             ToolName::Todo => "TodoWrite",
 
             // 分析
-            ToolName::GetDiagnostics => "GetDiagnostics",
             ToolName::CodebaseSearch => "CodebaseSearch",
             ToolName::ProjectMap => "ProjectMap",
             ToolName::RepoMap => "RepoMap",
@@ -241,11 +237,9 @@ impl ToolName {
             "WebSearch" => Some(ToolName::WebSearch),
             "WebFetch" => Some(ToolName::WebFetch),
             "Bash" => Some(ToolName::Bash),
-            "RunTests" => Some(ToolName::RunTests),
             "Agent" => Some(ToolName::Agent),
             "Skill" => Some(ToolName::Skill),
             "TodoWrite" => Some(ToolName::Todo),
-            "GetDiagnostics" => Some(ToolName::GetDiagnostics),
             "CodebaseSearch" => Some(ToolName::CodebaseSearch),
             "ProjectMap" => Some(ToolName::ProjectMap),
             "RepoMap" => Some(ToolName::RepoMap),
@@ -321,13 +315,11 @@ impl ToolName {
             ToolName::WebFetch,
             // 执行
             ToolName::Bash,
-            ToolName::RunTests,
             // 代理/任务
             ToolName::Agent,
             ToolName::Skill,
             ToolName::Todo,
             // 分析
-            ToolName::GetDiagnostics,
             ToolName::CodebaseSearch,
             ToolName::ProjectMap,
             ToolName::RepoMap,
@@ -398,7 +390,6 @@ impl ToolName {
                 | ToolName::CodebaseSearch
                 | ToolName::ProjectMap
                 | ToolName::RepoMap
-                | ToolName::GetDiagnostics
                 | ToolName::LSP
                 | ToolName::WebSearch
                 | ToolName::WebFetch
@@ -426,7 +417,7 @@ impl ToolName {
 
     /// 判断是否是执行工具
     pub fn is_execute_tool(&self) -> bool {
-        matches!(self, ToolName::Bash | ToolName::RunTests)
+        matches!(self, ToolName::Bash)
     }
 }
 
@@ -470,7 +461,7 @@ impl ToolName {
             | ToolName::ToolSearch
             | ToolName::Snip => "Search",
             // 执行
-            ToolName::Bash | ToolName::RunTests | ToolName::GetDiagnostics => "Execution",
+            ToolName::Bash => "Execution",
             // 代理/任务
             ToolName::Agent
             | ToolName::Skill
@@ -623,6 +614,19 @@ mod alias_tests {
     }
 
     #[test]
+    fn verification_commands_do_not_have_separate_builtin_tools() {
+        let names = all_builtin_tool_names();
+        for retired in ["RunTests", "GetDiagnostics"] {
+            assert!(ToolName::from_str(retired).is_none());
+            assert!(find_builtin_tool_name(retired).is_none());
+            assert!(!names.contains(&retired));
+            assert!(!is_read_only_tool_name(retired));
+        }
+        assert!(ToolName::Bash.is_execute_tool());
+        assert!(!ToolName::Bash.is_read_only());
+    }
+
+    #[test]
     fn unknown_names_pass_through_unchanged() {
         // 没有别名表：未注册的名字原样返回，调用方拿不到对应工具，
         // 符合"唯一名"语义
@@ -658,7 +662,7 @@ mod alias_tests {
         assert!(is_read_only_tool_name("CodebaseSearch"));
         assert!(is_read_only_tool_name("ProjectMap"));
         assert!(!is_read_only_tool_name("CodeGraph"));
-        assert!(is_read_only_tool_name("GetDiagnostics"));
+        assert!(!is_read_only_tool_name("GetDiagnostics"));
         assert!(is_read_only_tool_name("LS"));
         // 编辑工具不是只读
         assert!(!is_read_only_tool_name("Edit"));

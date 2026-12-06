@@ -50,10 +50,8 @@ fn tool_description_key_map() -> &'static std::collections::HashMap<&'static str
         m.insert("ProjectMap", "projectmap");
         m.insert("RepoMap", "repomap");
         m.insert("ToolSearch", "toolsearch");
-        m.insert("GetDiagnostics", "getdiagnostics");
         // 执行
         m.insert("Bash", "bash");
-        m.insert("RunTests", "runtests");
         m.insert("BackgroundTask", "backgroundtask");
         m.insert("Monitor", "monitor");
         m.insert("Wait", "wait");
@@ -330,6 +328,45 @@ mod tests {
         assert!(resolve_tool_description("CodeGraph").is_none());
         assert!(resolve_tool_body("CodeGraph").is_none());
         assert!(super::super::SystemPrompts::get("tool-description-code_graph.md").is_none());
+    }
+
+    #[test]
+    fn retired_verification_tools_have_no_prompt_mapping_or_embedded_description() {
+        for (tool, key) in [
+            ("GetDiagnostics", "getdiagnostics"),
+            ("RunTests", "runtests"),
+        ] {
+            assert!(tool_description_filename(tool).is_none());
+            assert!(resolve_tool_description(tool).is_none());
+            assert!(resolve_tool_body(tool).is_none());
+            assert!(resolve_tool_routing(tool).is_none());
+            assert!(
+                super::super::SystemPrompts::get(&format!("tool-description-{key}.md")).is_none()
+            );
+            let active = std::collections::HashSet::from([tool.to_string()]);
+            assert!(!description_key_matches_active_tools(key, &active));
+        }
+    }
+
+    #[test]
+    fn bash_verification_guidance_uses_project_configuration_and_actual_results() {
+        let description = resolve_tool_description("Bash").expect("Bash description");
+        assert!(description.contains("builds, tests, and lint"));
+        let body = resolve_tool_body("Bash").expect("Bash guide");
+        for expected in [
+            "Read project instructions and build/test/lint configuration",
+            "Do not assume a language",
+            "no fixed check-before-test order",
+            "actual exit codes",
+            "checks not run with reasons",
+            "obtain the final result",
+            "Never invent a successful result",
+        ] {
+            assert!(
+                body.contains(expected),
+                "Bash guide missing {expected}: {body}"
+            );
+        }
     }
 
     #[test]

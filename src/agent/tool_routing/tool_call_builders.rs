@@ -302,10 +302,6 @@ pub(crate) fn build_repo_map_tool_call(user_input: &str, turn: i32) -> StarToolC
     build_tool_call("RepoMap", &args)
 }
 
-pub(crate) fn build_validation_tool_call() -> StarToolCall {
-    build_tool_call("GetDiagnostics", &serde_json::json!({}))
-}
-
 pub(crate) fn build_json_fallback_prompt(
     content: &str,
     active_tools: &std::collections::HashSet<String>,
@@ -483,14 +479,6 @@ mod tests {
     fn codebase_search_falls_back_to_raw_input_when_nothing_survives() {
         assert_eq!(extract_search_keywords("what is it"), "what is it");
         assert_eq!(extract_search_keywords("????"), "????");
-    }
-
-    #[test]
-    fn automatic_diagnostics_call_has_no_undeclared_arguments() {
-        let call = build_validation_tool_call();
-        let args: serde_json::Value = serde_json::from_str(&call.function.arguments).unwrap();
-        assert_eq!(call.function.name, "GetDiagnostics");
-        assert_eq!(args, serde_json::json!({}));
     }
 
     /// 冷启动补跑必须与首查**可区分**.

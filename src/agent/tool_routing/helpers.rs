@@ -14,11 +14,6 @@ pub(crate) fn is_read_only_tool_name(name: &str) -> bool {
     canonical_is_read_only(name)
 }
 
-/// 检查是否是验证工具
-pub(crate) fn is_validation_tool_name(name: &str) -> bool {
-    matches!(name, "GetDiagnostics" | "RunTests")
-}
-
 /// 检查是否是记忆工具（只认注册名；/remember、/recall 是斜杠命令，不是工具）
 pub(crate) fn is_memory_tool_name(name: &str) -> bool {
     matches!(name, "Memory")
@@ -270,8 +265,6 @@ pub(crate) const CORE_TOOL_NAMES: &[&str] = &[
     // 一并纳入核心集，保证模型随时能看到自己列过的待办。
     "TaskList",
     "TaskGet",
-    "GetDiagnostics",
-    "RunTests",
     // Background bash governance: the shortlist must contain the pair that
     // takes care of tasks moved to the background (CC keeps TaskOutput/KillShell
     // always visible, otherwise the model has no entry point to poll/stop them).
@@ -688,10 +681,7 @@ pub(crate) fn compute_tool_roles(tool: &StarTool) -> ToolRoles {
         is_read: is_read_tool(tool),
         is_search: is_search_tool(tool),
         is_edit: is_edit_tool_name(name),
-        is_execute: matches!(
-            crate::core::tools::constants::resolve_registered_tool_name(name),
-            "Bash" | "RunTests"
-        ),
+        is_execute: crate::core::tools::constants::resolve_registered_tool_name(name) == "Bash",
         is_project_map: is_project_map_tool(tool),
         is_codebase_search: is_codebase_search_tool(tool),
     }

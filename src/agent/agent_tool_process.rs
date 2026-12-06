@@ -5,9 +5,9 @@ use crate::agent::nudges;
 use crate::agent::tool_routing::{
     build_analyzer_skill_tool_call, build_editor_skill_tool_call, build_json_fallback_prompt,
     build_navigator_skill_tool_call, build_project_map_tool_call, build_repo_map_tool_call,
-    build_tool_loop_signature, build_validation_tool_call, detect_tool_loop, has_action_intent,
-    is_edit_tool_name, is_read_only_tool_name, json_fallback_extract_tool_call,
-    resolved_read_only_turn_limit, select_best_auto_trigger, AutoTriggerKind,
+    build_tool_loop_signature, detect_tool_loop, has_action_intent, is_edit_tool_name,
+    is_read_only_tool_name, json_fallback_extract_tool_call, resolved_read_only_turn_limit,
+    select_best_auto_trigger, AutoTriggerKind,
 };
 use crate::agent::{hooks, reflection, tool_helpers};
 use crate::core::i18n;
@@ -930,57 +930,34 @@ impl Agent {
         }
     }
 
-    /// 在下一次 provider 请求前补齐一代编辑的验证，不触碰已经发出的终稿。
-    pub(crate) async fn settle_pending_verification(
-        &mut self,
-        user_input: &str,
+    /// 下一次 provider 请求前每代编辑仅提醒一次；不执行命令、不占预算，也不报告检查结果。
+    pub(crate) fn remind_pending_verification(
+        &self,
         messages: &mut Vec<StarMessage>,
-        active_tools: &HashSet<String>,
-        _current_turn: i32,
         state: &mut tool_helpers::VerificationState,
         skip_verification: bool,
-        loop_state: &mut LoopState,
     ) {
-        if skip_verification || !state.is_pending() {
+        if !state.is_pending() {
             return;
         }
-        if self
-            .abort_token
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
+        // 跳过或取消也消费这代提醒，避免恢复后补发过期提醒；新编辑仍可触发。
+        state.record_reminder();
+        if skip_verification
+            || self
+                .abort_token
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
             || self
                 .abort_flag
                 .as_ref()
                 .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
         {
-            state.record_attempt(tool_helpers::VerificationOutcome::Failed);
             return;
         }
-        if !active_tools.contains("GetDiagnostics")
-            || !crate::core::tools::diagnostics::supports_automatic_check(
-                &self.config.target_dir(),
-                state.edited_paths(),
-            )
-        {
-            state.record_attempt(tool_helpers::VerificationOutcome::Unavailable);
-            messages.push(StarMessage::system(
-                "Automatic verification was not run: no active diagnostic tool or supported checker for the edited files. Do not claim the changes passed verification.".to_string(),
-            ));
-            return;
-        }
-        // 在 hooks/权限等待前记尝试，拒绝、取消或预算不足不能开启自动重试环。
-        state.record_attempt(tool_helpers::VerificationOutcome::Failed);
-        let call = build_validation_tool_call();
-        self.run_auto_trigger_tool(
-            user_input,
-            messages,
-            call,
-            state,
-            skip_verification,
-            loop_state,
-            None,
-        )
-        .await;
+        messages.push(StarMessage::system(
+            "[VERIFICATION_REMINDER] Files were edited. This reminder has not run any checks and is not evidence of verification. Use the repository instructions and build/test/lint configuration, changed scope, available toolchain, and user constraints to choose appropriate verification commands via Bash. Reuse relevant completed checks when they cover the latest edits; do not rerun them just because of this reminder. Report the commands actually run, working directory, scope, actual exit codes, and checks not run with reasons. Failed, denied, cancelled, unavailable, skipped, or unfinished checks are not passes. Respect instructions to skip verification."
+                .to_string(),
+        ));
     }
 
     /// 执行通用的自动触发器——构建工具调用、推送助手消息、执行工具、推送结果

@@ -125,9 +125,6 @@ fn register_agent_execution_tools(
     use crate::core::tools::tasks::TodoWriteTool;
     tool_registry.register_tool(Arc::new(TodoWriteTool::new(config.clone())));
 
-    use crate::core::tools::diagnostics::GetDiagnosticsTool;
-    tool_registry.register_tool(Arc::new(GetDiagnosticsTool::new(config.clone())));
-
     use crate::core::tools::enter_plan_mode::EnterPlanModeTool;
     tool_registry.register_tool(Arc::new(EnterPlanModeTool::new(
         config.clone(),
@@ -158,9 +155,6 @@ fn register_agent_execution_tools(
 
     use crate::core::tools::project_map::ProjectMapTool;
     tool_registry.register_tool(Arc::new(ProjectMapTool::new(config.clone())));
-
-    use crate::core::tools::run_tests::RunTestsTool;
-    tool_registry.register_tool(Arc::new(RunTestsTool::new(config.clone())));
 
     use crate::core::tools::codebase_search::CodebaseSearchTool;
     tool_registry.register_tool(Arc::new(CodebaseSearchTool::new(config.clone())));

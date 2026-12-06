@@ -228,7 +228,7 @@ starcode --permission-mode yolo        # 跳过所有权限（危险！）
 | --- | --- |
 | `Read` / `Write` / `Edit` / `MultiEdit` / `SmartEdit` | 文件读取与精确编辑（SmartEdit 会对格式错误的编辑做一次 LLM 修复） |
 | `NotebookRead` / `NotebookEdit` | Jupyter Notebook 支持 |
-| `Bash` | Shell 执行，带沙箱与超时 |
+| `Bash` | Shell 执行，包括按项目说明选择的编译、测试与 lint 检查 |
 | `Grep` / `Glob` | 基于 ripgrep 的搜索与文件模式匹配 |
 | `CodebaseSearch` | 基于 AST 的代码库词法搜索（BM25 风格 + RRF 融合，非语义/embedding） |
 | `Agent` / `SendMessage` | 派生并驱动子 Agent |
@@ -240,10 +240,12 @@ starcode --permission-mode yolo        # 跳过所有权限（危险！）
 | `CronCreate` / `CronList` / `CronDelete` | 定时任务 |
 | `BackgroundTask` / `ScheduleWakeup` / `RemoteTrigger` | 后台与延迟执行 |
 | `Memory` | 持久化 Agent 记忆 |
-| `GetDiagnostics` / `RunTests` / `ProjectMap` | LSP 诊断、测试运行、项目概览 |
+| `ProjectMap` | 项目概览 |
 | `Skill` / `ToolSearch` | 技能调用与工具发现 |
 
 再加上已配置的 MCP 服务器贡献的工具。
+
+验证时，Agent 先读取项目说明及构建、测试、lint 配置，再按改动范围选择命令通过 `Bash` 执行，不预设语言或强制先 check 后 test。如实报告实际命令、退出码、验证范围及未执行项与原因；工具不可用或命令未结束不能算通过。
 
 ### MCP 支持
 

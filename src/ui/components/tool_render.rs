@@ -609,10 +609,6 @@ fn build_tool_argument_display(
             }
             summary
         }
-        "GetDiagnostics" => match get_str(&["uri"]).filter(|uri| !uri.trim().is_empty()) {
-            Some(uri) => i18n::t1("ui.tool.diagnostics_filter").replace("{filter}", &shorten(&uri)),
-            None => i18n::t1("ui.tool.diagnostics_auto"),
-        },
         "Write" | "NotebookEdit" => {
             // 调用行只显示目标路径 —— `content=` 倾倒的是整个文件正文，
             // 把真正有决策价值的 path 挤到截断省略号之后
@@ -1954,7 +1950,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_read_legacy_header_and_diagnostic_scope_are_not_json_dumps() {
+    fn batch_read_legacy_header_and_arguments_are_not_json_dumps() {
         crate::core::i18n::reset_for_tests();
         let state = batch_read_display_fixture(0);
         let mut result = state.chat_history[1].tool_result.clone().unwrap();
@@ -1976,15 +1972,6 @@ mod tests {
             .iter()
             .any(|line| crate::ui::utils::text::line_plain_text(line)
                 .contains("source-only-on-expand")));
-        for (args, expected) in [
-            ("{}", "auto-detect checkers"),
-            (r#"{"uri":"src/lib.rs"}"#, "filter: src/lib.rs"),
-        ] {
-            let (summary, _) =
-                build_tool_argument_display(&call_for("GetDiagnostics", args), false);
-            assert!(summary.contains("project"), "{summary}");
-            assert!(summary.contains(expected), "{summary}");
-        }
         let (summary, _) = build_tool_argument_display(
             &call_for(
                 "ReadManyFiles",

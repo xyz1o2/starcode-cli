@@ -184,6 +184,19 @@ fn test_tool_description_resolution() {
 }
 
 #[test]
+fn embedded_prompts_do_not_reference_retired_verification_tools() {
+    for filename in SystemPrompts::iter().filter(|name| name.ends_with(".md")) {
+        let content = loader::embedded_prompt(filename.as_ref()).expect("embedded prompt");
+        for retired in ["GetDiagnostics", "RunTests"] {
+            assert!(
+                !content.contains(retired),
+                "{filename} still references retired tool {retired}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_description_key_matches_active_tools() {
     let active = HashSet::from(["Read".to_string(), "Edit".to_string()]);
     assert!(tool_descriptions::description_key_matches_active_tools(

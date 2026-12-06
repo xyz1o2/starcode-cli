@@ -1675,9 +1675,6 @@ pub fn is_safe_query_tool(tool_name: &str) -> bool {
             | "McpReadResource"
             | "McpListPrompts"
             | "McpGetPrompt"
-            // `GetDiagnostics` 只跑 `cargo check` / `eslint` / `pylint`，纯读不写任何状态，
-            // 只是把编译错误和 lint 警告收集一遍——每调用一次弹一次确认会让这个工具形同虚设。
-            | "GetDiagnostics"
     )
 }
 
@@ -2011,14 +2008,13 @@ mod thinking_effort_tests {
         assert!(matches!(ThinkingEffort::Xhigh.next(), ThinkingEffort::Max));
     }
 
-    /// `GetDiagnostics` 是只读工具（跑 `cargo check`/`eslint`/`pylint`，不写文件），
-    /// Default 模式不该对它有确认弹窗——它只是把编译错误和 lint 警告收集一遍。
+    /// 验证命令统一走 Bash，不再通过旧工具名获得只读豁免。
     #[test]
-    fn get_diagnostics_is_a_safe_query_tool() {
-        assert!(crate::types::is_safe_query_tool("GetDiagnostics"));
-        assert!(crate::core::tools::constants::is_read_only_tool_name(
-            "GetDiagnostics"
-        ));
+    fn retired_verification_tools_are_not_safe_queries() {
+        for name in ["GetDiagnostics", "RunTests", "Bash"] {
+            assert!(!crate::types::is_safe_query_tool(name));
+            assert!(!crate::core::tools::constants::is_read_only_tool_name(name));
+        }
     }
 
     /// 审批档位的 slug 必须**唯一** —— 加上 `Auto` 档位之后，

@@ -1,11 +1,11 @@
 <!--
 name: 'Tool Description: Bash'
-description: Execute shell commands in persistent session
-routing: run-command
+description: Execute shell commands, including project-selected builds, tests, and lint checks
+routing: run-command, check-compile, run-tests
 -->
 Execute shell command in persistent bash session.
 
-**Use for**: package install, test runner, build, git ops, system commands.
+**Use for**: project-selected tests, compilation/builds, lint/format checks, package install, git ops, system commands.
 **NOT for**: file read/edit/write/search — use `Read`/`Edit`/`Write`/`Grep`/`Glob`.
 
 IMPORTANT: Avoid using this tool to run `find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo` commands, unless explicitly instructed or after you have verified that a dedicated tool cannot accomplish your task. Instead, use the appropriate dedicated tool as this will provide a much better experience for the user:
@@ -18,6 +18,12 @@ IMPORTANT: Avoid using this tool to run `find`, `grep`, `cat`, `head`, `tail`, `
   - Communication: Output text directly (NOT echo/printf)
 
 While the Bash tool can do similar things, it's better to use the built-in tools as they provide a better user experience and make it easier to review tool calls and give permission.
+
+# Project verification
+- Read project instructions and build/test/lint configuration before selecting commands; choose checks for the changed scope, available toolchain, and user constraints. Do not assume a language or a default checker.
+- Run applicable, authorized verification commands through `Bash`; there is no fixed check-before-test order.
+- Report the commands actually run, working directory and scope, actual exit codes, relevant warnings/errors, and checks not run with reasons. A successful scoped command does not prove all targets, features, or the entire suite passed.
+- For background commands, obtain the final result before claiming a pass. Unavailable, failed, timed-out, unfinished, or skipped checks are not passes; if no exit code is available, say so. Never invent a successful result.
 
 # Instructions
 - If your command will create new directories or files, first use `LS` to verify the parent directory exists and is the correct location.

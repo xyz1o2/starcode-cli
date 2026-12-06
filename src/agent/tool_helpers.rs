@@ -1,5 +1,5 @@
 use crate::agent::tool_executor::ToolExecutor;
-use crate::agent::tool_routing::{is_edit_tool_name, is_validation_tool_name};
+use crate::agent::tool_routing::is_edit_tool_name;
 use crate::types::{StarToolCall, ToolResult};
 use std::sync::Arc;
 
@@ -95,38 +95,25 @@ pub(crate) fn execute_single_tool_with_progress<'a>(
     (progress_rx, future)
 }
 
-/// 每代编辑最多补验一次；失败、拒绝和不可用不等同于验证通过。
+/// 仅追踪每代成功编辑是否已提醒验证，不记录或推断验证通过。
 #[derive(Debug, Default)]
 pub(crate) struct VerificationState {
     edit_generation: u64,
-    attempted_generation: u64,
-    outcome: Option<VerificationOutcome>,
-    edited_paths: Vec<std::path::PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VerificationOutcome {
-    Passed,
-    Issues,
-    Failed,
-    Unavailable,
+    reminded_generation: u64,
 }
 
 impl VerificationState {
+    /// 待处理的是提醒，不是尚未运行或尚未通过的检查。
     pub(crate) fn is_pending(&self) -> bool {
-        self.edit_generation > self.attempted_generation
+        self.edit_generation > self.reminded_generation
     }
 
-    pub(crate) fn edited_paths(&self) -> &[std::path::PathBuf] {
-        &self.edited_paths
+    pub(crate) fn record_reminder(&mut self) {
+        self.reminded_generation = self.edit_generation;
     }
 
-    pub(crate) fn record_attempt(&mut self, outcome: VerificationOutcome) {
-        self.attempted_generation = self.edit_generation;
-        self.outcome = Some(outcome);
-    }
-
-    /// 同一并发段的检查可能先于编辑完成，不能用结果返回顺序证明覆盖关系。
+    /// 只观察成功编辑；并发段中的 Bash 无法按返回顺序证明覆盖关系。
+    /// 命令选择、实际执行结果与验证范围由模型根据仓库说明判断。
     pub(crate) fn observe_batch(
         &mut self,
         calls: &[StarToolCall],
@@ -136,110 +123,12 @@ impl VerificationState {
         if skip_verification {
             return;
         }
-        let mut edited = false;
         for (call, result) in calls.iter().zip(results) {
-            if !is_edit_tool_name(&call.function.name) || !result.success {
-                continue;
-            }
-            edited = true;
-            if !self.is_pending() {
-                self.edited_paths.clear();
-            }
-            self.edit_generation += 1;
-            self.outcome = None;
-            if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-                collect_edit_paths(&args, &mut self.edited_paths);
-            }
-        }
-        if edited || self.edit_generation == 0 {
-            return;
-        }
-        for (call, result) in calls.iter().zip(results) {
-            if is_validation_tool_name(&call.function.name) {
-                let status = result
-                    .data
-                    .as_ref()
-                    .and_then(|v| v.get("verification_status"))
-                    .and_then(|v| v.as_str());
-                let outcome = match status {
-                    Some("passed") if result.success => VerificationOutcome::Passed,
-                    Some("issues") if result.success => VerificationOutcome::Issues,
-                    Some("unavailable") => VerificationOutcome::Unavailable,
-                    _ if call.function.name == "RunTests" && result.success => {
-                        match result
-                            .data
-                            .as_ref()
-                            .and_then(|data| data.get("status"))
-                            .and_then(|status| status.as_str())
-                        {
-                            Some("passed") => VerificationOutcome::Passed,
-                            Some("failed") => VerificationOutcome::Issues,
-                            _ => VerificationOutcome::Failed,
-                        }
-                    }
-                    _ => VerificationOutcome::Failed,
-                };
-                self.record_attempt(outcome);
-            } else if explicit_cargo_verification(call, result) {
-                self.record_attempt(VerificationOutcome::Passed);
+            if is_edit_tool_name(&call.function.name) && result.success {
+                self.edit_generation += 1;
             }
         }
     }
-}
-
-fn collect_edit_paths(args: &serde_json::Value, paths: &mut Vec<std::path::PathBuf>) {
-    for key in ["file_path", "filePath", "path", "filename", "file"] {
-        if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
-            let path = std::path::PathBuf::from(path);
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-            break;
-        }
-    }
-    if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
-        for edit in edits {
-            collect_edit_paths(edit, paths);
-        }
-    }
-}
-
-/// 只接受无 shell 组合的前台 cargo check/test；成功启动后台任务不是验证完成。
-fn explicit_cargo_verification(call: &StarToolCall, result: &ToolResult) -> bool {
-    if call.function.name != "Bash"
-        || !result.success
-        || result.error.is_some()
-        || result
-            .data
-            .as_ref()
-            .is_some_and(|v| v.get("task_id").is_some())
-    {
-        return false;
-    }
-    let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) else {
-        return false;
-    };
-    if args.get("dir_path").is_some()
-        || args.get("run_in_background").and_then(|v| v.as_bool()) == Some(true)
-    {
-        return false;
-    }
-    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
-        return false;
-    };
-    if command.contains([
-        ';', '|', '&', '\n', '\r', '`', '$', '<', '>', '(', ')', '\\', '\'', '"',
-    ]) {
-        return false;
-    }
-    let words: Vec<_> = command.split_whitespace().collect();
-    matches!(words.as_slice(), ["cargo", "check" | "test", ..])
-        && !words.iter().any(|word| {
-            matches!(
-                *word,
-                "--no-run" | "--help" | "-h" | "--list" | "--version" | "-V" | "--manifest-path"
-            ) || word.starts_with("--manifest-path=")
-        })
 }
 
 /// 模型偶尔会把伪工具调用标签吐进 reasoning 流，这些标记不该出现在思考块里。

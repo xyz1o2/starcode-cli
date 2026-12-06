@@ -17,9 +17,8 @@ use crate::core::tools::constants::ToolName;
 /// 静态扫不到它们 —— 在这里列出，是为了让"扫到的都合法"这条断言
 /// 不至于因为漏扫而给出虚假的安全感。
 const NAMES_ELSEWHERE: &[&str] = &[
-    "TodoWrite",      // tasks.rs：构造时传入
-    "LSP",            // tools/lsp/mod.rs：ToolName::LSP.as_str()
-    "GetDiagnostics", // tools/diagnostics.rs：ToolName::GetDiagnostics.as_str()
+    "TodoWrite", // tasks.rs：构造时传入
+    "LSP",       // tools/lsp/mod.rs：ToolName::LSP.as_str()
 ];
 
 /// UI 里出现、但**语义不是工具名**的字面量。

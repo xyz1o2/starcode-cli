@@ -1778,6 +1778,28 @@ mod runtime_shadow_tests {
     }
 
     #[tokio::test]
+    async fn silent_failure_is_not_reported_as_success() {
+        let fixture = Fixture::new("exit 7", false);
+        let result = fixture
+            .invocation
+            .execute_with_supervisor(None, None, ShadowSession::new(SupervisorMode::Off, None))
+            .await
+            .unwrap();
+        assert!(result.output.is_empty());
+        assert_eq!(result.error.as_ref().unwrap().message, "Exit code: 7");
+        assert!(result
+            .llm_content
+            .as_deref()
+            .unwrap()
+            .contains("Exit Code: 7"));
+        assert!(result
+            .return_display
+            .as_deref()
+            .unwrap()
+            .contains("Command exited with code: 7"));
+    }
+
+    #[tokio::test]
     async fn background_advice_preserves_foreground_output_and_failure() {
         let fixture = Fixture::new(
             "printf 'stdout-marker'; printf 'stderr-marker' >&2; exit 7",

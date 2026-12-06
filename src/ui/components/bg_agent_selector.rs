@@ -1,13 +1,13 @@
 //! 后台代理选择器 —— 对标 Claude Code 的 background agent selector。
 //!
 //! 参照 `study_or_copy_projects/claude-code-main/docs/features/background-agent-selector.md`：
-//! 输入框下方一块可上下移动的列表，第一行是主会话，其余每行一个后台代理，
+//! 输入框上方一块可上下移动的列表，第一行是主会话，其余每行一个后台任务，
 //! `Enter` 在「看主会话」与「看某个代理的输出」之间切换。
 //!
 //! ```text
-//!   ○ main                                 ↑/↓ select · Enter view
-//!   ● Explore  Research src/hooks           23s · ↓ 10.9k tokens
-//!   ○ Explore  Research src/components      22s · ↓  9.5k tokens
+//!     ○ Main conversation                  ↑/↓ select · Enter view
+//!     ● Research src/hooks · Explore       23s · ↓ 10.9k tokens
+//!   › ● Research src/components · Explore · viewing
 //! ```
 //!
 //! 数据来源单一：[`ChatState::background_agent_rows`]。本模块只负责把它画出来，
@@ -18,7 +18,8 @@ use ratatui::text::{Line, Span};
 
 use crate::types::AgentTaskStatus;
 use crate::ui::state::ChatState;
-use crate::ui::utils::render::truncate_to_display_width;
+use crate::ui::themes::Theme;
+use crate::ui::utils::render::{display_width, line_spans_display_width, truncate_spans_to_width};
 
 /// 有后台代理时常驻显示 main 行 + 每个代理一行。
 ///
@@ -95,43 +96,35 @@ pub fn render_selector_with_limit(
     } else {
         theme.subtle
     };
-    let main_mod = if main_focused || main_active {
+    let main_mod = if main_focused {
         Modifier::BOLD
     } else {
         Modifier::empty()
     };
     let viewing_label = crate::core::i18n::t1("ui.agent.viewing");
-    let main_label = if main_active {
-        format!("main [{viewing_label}]")
-    } else {
-        "main".to_string()
-    };
-    let mut main_spans = vec![
-        Span::styled(
-            if main_focused { "" } else { "  " },
-            Style::default().fg(theme.suggestion),
-        ),
+    let mut main_spans = vec![Span::styled(
+        crate::core::i18n::t1("ui.agent.main_conversation"),
+        Style::default().fg(main_fg).add_modifier(main_mod),
+    )];
+    if main_active {
+        main_spans.push(Span::styled(
+            format!(" · {viewing_label}"),
+            theme.subtle_style(),
+        ));
+    }
+    // 操作提示和统计一样只使用剩余空间，窄窗口先保留名称。
+    let hint = crate::core::i18n::t1("ui.agent.selector_hint");
+    lines.push(selector_row(
+        main_focused,
         Span::styled(
             if main_active { "● " } else { "○ " },
             Style::default().fg(main_dot),
         ),
-        Span::styled(
-            main_label.clone(),
-            Style::default().fg(main_fg).add_modifier(main_mod),
-        ),
-    ];
-    // 操作提示只挂在 main 行右侧，避免每行都重复一遍（文案对齐参考实现文档）
-    let hint = "↑/↓ to select · Enter to view";
-    let used = crate::ui::utils::render::display_width("")
-        + crate::ui::utils::render::display_width(if main_active { "● " } else { "○ " })
-        + crate::ui::utils::render::display_width(&main_label);
-    let hint_width = crate::ui::utils::render::display_width(hint);
-    if (area_width as usize) > used + hint_width + 2 {
-        let pad = area_width as usize - used - hint_width - 1;
-        main_spans.push(Span::styled(" ".repeat(pad), Style::default()));
-        main_spans.push(Span::styled(hint, Style::default().fg(theme.inactive)));
-    }
-    lines.push(Line::from(main_spans));
+        main_spans,
+        &hint,
+        area_width,
+        theme,
+    ));
 
     // ── 各后台代理行 ──
     for (row_index, info) in rows {
@@ -139,23 +132,16 @@ pub fn render_selector_with_limit(
         let focused = selected == Some(idx);
         let viewing = state.viewing_agent_task_id.as_deref() == Some(info.task_id.as_str());
 
-        // 右侧统计先算出来，剩下的宽度才给描述
         let stats = format!(
             "{} · ↓ {}",
             super::agent_group_render::format_duration(info.elapsed()),
             format_tokens(info.tokens),
         );
-        let name = info.name.as_deref().unwrap_or(info.agent_type.as_str());
-        let label = if viewing {
-            format!("{name} [{viewing_label}]")
+        let desc = if info.description.trim().is_empty() {
+            info.task_description.as_deref().unwrap_or("")
         } else {
-            name.to_string()
+            info.description.as_str()
         };
-        let desc = info
-            .task_description
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(info.description.as_str());
 
         // 状态标记必须反映任务状态，而不是当前查看对象：之前用
         // `viewing_agent_task_id` 决定 ●/○，导致所有未打开详情的运行中
@@ -168,67 +154,79 @@ pub fn render_selector_with_limit(
             AgentTaskStatus::Killed => ("⊘", theme.inactive),
         };
 
-        // 2() + 2(●) + label + 2 空格 + desc + 空隙 + stats。
-        // 所有宽度都按终端列数计算，不能用 chars().count() 处理中文/emoji。
-        let fixed = crate::ui::utils::render::display_width("")
-            + crate::ui::utils::render::display_width(&format!("{} ", status_mark))
-            + crate::ui::utils::render::display_width(&label)
-            + crate::ui::utils::render::display_width("  ")
-            + crate::ui::utils::render::display_width(&stats)
-            + 2;
-        let desc_width = (area_width as usize).saturating_sub(fixed);
-        let desc_shown = truncate_to_display_width(desc, desc_width);
-
-        let row_fg = if focused || viewing {
-            theme.foreground
-        } else {
-            theme.subtle
-        };
-        let mut row_mod = if focused || viewing {
-            Modifier::BOLD
-        } else {
-            Modifier::empty()
-        };
-        if viewing && !focused {
-            row_mod |= Modifier::UNDERLINED;
+        // 与聊天区任务卡共用命名：任务标题在前，类型和自定义名字是次级信息。
+        let mut spans = super::agent_task_render::task_header_spans(
+            desc,
+            info.name.as_deref(),
+            &info.agent_type,
+            &info.status,
+            "",
+            theme,
+        );
+        if !focused {
+            for span in &mut spans {
+                span.style = span.style.remove_modifier(Modifier::BOLD);
+            }
         }
-        let mut spans = vec![
-            Span::styled(
-                if focused { "" } else { "  " },
-                Style::default().fg(theme.suggestion),
-            ),
-            Span::styled(
-                format!("{} ", status_mark),
-                Style::default().fg(status_color),
-            ),
-            Span::styled(
-                label.to_string(),
-                Style::default().fg(row_fg).add_modifier(row_mod),
-            ),
-            Span::styled("  ", Style::default()),
-            Span::styled(desc_shown.clone(), Style::default().fg(theme.inactive)),
-        ];
-
-        // 右对齐统计。状态图标的宽度按实际字符计算，不能假定所有图标都相同。
-        let status_prefix = format!("{} ", status_mark);
-        let left_width = crate::ui::utils::render::display_width("")
-            + crate::ui::utils::render::display_width(&status_prefix)
-            + crate::ui::utils::render::display_width(&label)
-            + crate::ui::utils::render::display_width("  ")
-            + crate::ui::utils::render::display_width(&desc_shown);
-        let stats_width = crate::ui::utils::render::display_width(&stats);
-        if (area_width as usize) > left_width + stats_width + 1 {
-            let pad = area_width as usize - left_width - stats_width - 1;
-            spans.push(Span::styled(" ".repeat(pad), Style::default()));
-        } else {
-            spans.push(Span::styled(" ", Style::default()));
+        if viewing {
+            spans.push(Span::styled(
+                format!(" · {viewing_label}"),
+                theme.subtle_style(),
+            ));
         }
-        spans.push(Span::styled(stats, Style::default().fg(theme.inactive)));
-
-        lines.push(Line::from(spans));
+        // 完成后不画图标，但仍保留两列状态位，名称不能因此左跳。
+        let status_prefix = if status_mark.is_empty() {
+            "  ".to_string()
+        } else {
+            format!("{status_mark} ")
+        };
+        lines.push(selector_row(
+            focused,
+            Span::styled(status_prefix, Style::default().fg(status_color)),
+            spans,
+            &stats,
+            area_width,
+            theme,
+        ));
     }
 
     lines
+}
+
+/// 固定两列焦点位和两列状态位；信息不足时隐藏右侧辅助内容，优先保留任务名。
+fn selector_row(
+    focused: bool,
+    status: Span<'static>,
+    title: Vec<Span<'static>>,
+    detail: &str,
+    width: u16,
+    theme: &Theme,
+) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(
+            if focused { "› " } else { "  " },
+            Style::default().fg(theme.suggestion),
+        ),
+        status,
+    ];
+    let available = usize::from(width).saturating_sub(1);
+    let content_width = available.saturating_sub(line_spans_display_width(&spans));
+    let detail_width = display_width(detail);
+    let title_width = line_spans_display_width(&title);
+    // 至少保留 24 列标题空间（短标题只留实际宽度），不能让统计挤掉任务名。
+    let show_detail = !detail.is_empty() && content_width >= title_width.min(24) + detail_width + 2;
+    let title_budget = if show_detail {
+        content_width - detail_width - 2
+    } else {
+        content_width
+    };
+    spans.extend(truncate_spans_to_width(&title, title_budget));
+    if show_detail {
+        let pad = available.saturating_sub(line_spans_display_width(&spans) + detail_width);
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(detail.to_string(), theme.subtle_style()));
+    }
+    Line::from(truncate_spans_to_width(&spans, usize::from(width)))
 }
 
 /// `10.9k tokens` / `1.2M tokens` 风格的 token 计数（与 agent_task_render 一致）
@@ -325,8 +323,8 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert!(
-            rendered.starts_with(""),
-            "selected row must remain visible: {rendered}"
+            rendered.starts_with("› ● 研究任务"),
+            "selected row must remain visible and aligned: {rendered}"
         );
         assert_eq!(selector_height_with_limit(&state, 0), 0);
         assert!(render_selector_with_limit(&state, 80, 0).is_empty());
@@ -341,7 +339,66 @@ mod tests {
         for width in 0..=120u16 {
             let lines = render_selector(&state, width);
             assert_eq!(lines.len(), 3, "width = {width}");
+            assert!(
+                lines.iter().all(|line| line.width() <= usize::from(width)),
+                "rows must not overflow at width = {width}: {lines:?}"
+            );
         }
+    }
+
+    #[test]
+    fn task_title_precedes_type_name_and_viewing_hint() {
+        let mut state = state_with(1, "统一 Bash 验证指引");
+        let info = state.active_agent_tasks.get_mut("t0").unwrap();
+        info.agent_type = "Edit".into();
+        info.name = Some("docs-editor".into());
+        info.task_description = Some("后台执行中".into());
+        state.viewing_agent_task_id = Some("t0".into());
+        let lines = render_selector(&state, 100);
+        let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+        let viewing = crate::core::i18n::t1("ui.agent.viewing");
+        assert!(
+            text.starts_with("  ● 统一 Bash 验证指引 · Edit · docs-editor"),
+            "{text}"
+        );
+        assert!(text.contains(&format!(" · {viewing}")), "{text}");
+        assert!(!text.contains('['));
+        assert!(!text.contains("后台执行中"));
+        assert!(lines[1].spans.iter().all(|span| !span
+            .style
+            .add_modifier
+            .intersects(Modifier::BOLD | Modifier::UNDERLINED)));
+        assert!(crate::ui::utils::text::line_plain_text(&lines[0])
+            .contains(&crate::core::i18n::t1("ui.agent.main_conversation")));
+    }
+
+    #[test]
+    fn focus_and_completed_state_keep_title_and_stats_aligned() {
+        let mut state = state_with(1, "检查工具依赖");
+        let info = state.active_agent_tasks.get_mut("t0").unwrap();
+        info.finished_at = Some(info.started_at + std::time::Duration::from_secs(3));
+        for status in [AgentTaskStatus::Running, AgentTaskStatus::Completed] {
+            state.active_agent_tasks.get_mut("t0").unwrap().status = status;
+            for focus in [None, Some(0), Some(1)] {
+                state.bg_agent_selection = focus;
+                let lines = render_selector(&state, 100);
+                let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+                let title_start = text.find("检查工具依赖").unwrap();
+                assert_eq!(display_width(&text[..title_start]), 4, "{text}");
+                assert_eq!(lines[1].width(), 99, "{text}");
+                assert_eq!(text.starts_with("› "), focus == Some(1));
+                assert!(text.ends_with("3.0s · ↓ 10.9k tokens"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_rows_preserve_task_title_before_statistics() {
+        let state = state_with(1, "检查工具依赖");
+        let lines = render_selector(&state, 24);
+        let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+        assert!(text.starts_with("  ● 检查工具依赖"), "{text}");
+        assert!(!text.contains("tokens"), "{text}");
     }
 
     #[test]

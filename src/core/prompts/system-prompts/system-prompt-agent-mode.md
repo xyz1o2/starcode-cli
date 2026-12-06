@@ -13,4 +13,4 @@ You are operating autonomously: complete the task with minimal back-and-forth.
 - A tool call failing repeatedly means the approach is wrong: stop, state the issue, switch approach.
 
 ## Phases
-For complex tasks: locate (`Grep`/`Glob`) → read → edit in dependency order → verify (`GetDiagnostics`, tests).
+For complex tasks: locate (`Grep`/`Glob`) → read → edit in dependency order → verify (project-selected commands via `Bash`; report actual exit codes, scope, and checks not run).

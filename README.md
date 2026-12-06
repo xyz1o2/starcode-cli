@@ -237,7 +237,7 @@ Roughly 300 slash commands are available, grouped into Automation, Tools, Sessio
 | ----------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `Read` / `Write` / `Edit` / `MultiEdit` / `SmartEdit` | File reading and precise editing (SmartEdit repairs malformed edits with an LLM pass) |
 | `NotebookRead` / `NotebookEdit`                       | Jupyter notebook support                                                              |
-| `Bash`                                                | Shell execution with sandboxing and timeouts                                          |
+| `Bash`                                                | Shell execution, including project-selected builds, tests, and lint checks             |
 | `Grep` / `Glob`                                       | ripgrep-backed search and file patterns                                               |
 | `CodebaseSearch`                                      | AST-aware lexical search over the codebase (BM25-style + RRF fusion)              |
 | `Agent` / `SendMessage`                               | Spawn and steer sub-agents                                                            |
@@ -249,10 +249,15 @@ Roughly 300 slash commands are available, grouped into Automation, Tools, Sessio
 | `CronCreate` / `CronList` / `CronDelete`              | Scheduled tasks                                                                       |
 | `BackgroundTask` / `ScheduleWakeup` / `RemoteTrigger` | Background and deferred execution                                                     |
 | `Memory`                                              | Persistent agent memory                                                               |
-| `GetDiagnostics` / `RunTests` / `ProjectMap`          | LSP diagnostics, test runner, project overview                                        |
+| `ProjectMap`                                         | Project overview                                                                      |
 | `Skill` / `ToolSearch`                                | Skill invocation and tool discovery                                                   |
 
 Plus any tools contributed by configured MCP servers.
+
+For verification, the agent reads project instructions and build/test/lint configuration,
+selects commands relevant to the changed scope, and runs them through `Bash`. No language
+or check-before-test order is imposed. It reports commands, actual exit codes, scope, and
+checks not run with reasons; unavailable or unfinished checks are not passes.
 
 ### MCP Support
 

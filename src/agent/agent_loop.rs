@@ -1067,16 +1067,7 @@ impl Agent {
 
         let turn_active_tools = turn_tool_selection.selected_names.clone();
         if !final_summary_turn {
-            self.settle_pending_verification(
-                user_input,
-                messages,
-                &turn_active_tools,
-                current_turn,
-                verification_required,
-                skip_verification,
-                loop_state,
-            )
-            .await;
+            self.remind_pending_verification(messages, verification_required, skip_verification);
         }
         if self
             .abort_token
