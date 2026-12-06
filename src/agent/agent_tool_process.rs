@@ -14,25 +14,27 @@ use crate::core::i18n;
 use crate::types::{StarMessage, StarToolCall, ToolResult};
 use std::collections::{HashSet, VecDeque};
 
-/// 这一轮的纯文本回应是不是**紧跟在工具结果之后**。
+/// 判断本轮纯文本是否在回应刚返回的工具结果。
 ///
-/// 判据：**最后一条 assistant 消息的前一条是不是 tool**。
-///
-/// `process_llm_response` 在检查本轮响应之前，已经把本轮的 assistant 消息
-/// （纯文本、无 tool_calls）压进 `messages`，所以「最后一条 assistant」就是
-/// 本轮这条；它前面若是 tool，说明工具结果刚回来、模型正在回应它 ——
-/// 那是合法收尾，不是「拒绝行动」。
-///
-/// 早先的写法是从后往前 find「role 是 tool/user/system **或**带 tool_calls
-/// 的消息」，再判断命中的是不是 tool —— 那会先撞上上一轮带 tool_calls 的
-/// assistant 消息并判成 false，判据几乎恒假，修复等于没生效。
+/// `process_llm_response` 已把本轮 assistant 消息压进 `messages`。
+/// 从它向前只略过目标收敛和验证提醒：它们允许报告完成或未执行的验证，
+/// 不应把合法收尾误判为拒绝行动。用户消息、其他系统指令和更早的
+/// assistant 消息仍是边界，不能拿历史工具调用作为本轮已行动的证据。
 fn follows_tool_results(messages: &[StarMessage]) -> bool {
-    messages
+    let Some(assistant_index) = messages.iter().rposition(|m| m.role == "assistant") else {
+        return false;
+    };
+    messages[..assistant_index]
         .iter()
-        .rposition(|m| m.role == "assistant")
-        .and_then(|idx| idx.checked_sub(1))
-        .map(|idx| messages[idx].role == "tool")
-        .unwrap_or(false)
+        .rev()
+        .find(|message| {
+            !(message.role == "system"
+                && message.content.as_deref().is_some_and(|text| {
+                    text.starts_with("[GOAL_CONVERGE] ")
+                        || text.starts_with("[VERIFICATION_REMINDER] ")
+                }))
+        })
+        .is_some_and(|message| message.role == "tool")
 }
 
 impl Agent {
@@ -1794,6 +1796,7 @@ mod tests {
 
     #[tokio::test]
     async fn explorer_read_only_turns_receive_evidence_nudge_not_editing_orders() {
+        i18n::reset_for_tests();
         let root = tempfile::tempdir().unwrap();
         let (mut agent, _, calls) =
             verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), "passed").await;
@@ -2527,6 +2530,51 @@ mod tests {
             !follows_tool_results(&messages),
             "the tool result is not adjacent to the latest assistant message"
         );
+    }
+
+    #[test]
+    fn completion_reminders_preserve_tool_result_adjacency() {
+        for reminders in [
+            vec!["[GOAL_CONVERGE] Report the completed scope."],
+            vec!["[VERIFICATION_REMINDER] Report checks not run."],
+            vec![
+                "[GOAL_CONVERGE] Report the completed scope.",
+                "[VERIFICATION_REMINDER] Report checks not run.",
+            ],
+        ] {
+            let mut messages = vec![
+                StarMessage::user("Make the requested change."),
+                StarMessage::assistant_with_tool_calls(vec![tool_call(0, "Edit")]),
+                StarMessage::tool("call_0", "file edited"),
+            ];
+            messages.extend(reminders.iter().map(|text| StarMessage::system(*text)));
+            messages.push(StarMessage::assistant("Done; verification was not run."));
+            assert!(follows_tool_results(&messages), "{reminders:?}");
+        }
+    }
+
+    #[test]
+    fn completion_reminders_do_not_hide_new_instructions_or_missing_tool_results() {
+        for boundary in [
+            StarMessage::user("Now fix another file."),
+            StarMessage::system("[CONCLUSION_REQUEST] please summarize"),
+            StarMessage::assistant("An earlier final response."),
+        ] {
+            let messages = vec![
+                StarMessage::user("Make the requested change."),
+                StarMessage::assistant_with_tool_calls(vec![tool_call(0, "Edit")]),
+                StarMessage::tool("call_0", "file edited"),
+                boundary,
+                StarMessage::system("[VERIFICATION_REMINDER] Report checks not run."),
+                StarMessage::assistant("Done; verification was not run."),
+            ];
+            assert!(!follows_tool_results(&messages));
+        }
+        let messages = vec![
+            StarMessage::system("[VERIFICATION_REMINDER] Report checks not run."),
+            StarMessage::assistant("No tools were called."),
+        ];
+        assert!(!follows_tool_results(&messages));
     }
 
     #[test]
