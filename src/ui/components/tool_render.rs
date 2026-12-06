@@ -2446,11 +2446,24 @@ mod tests {
         assert_eq!(tool_status_pulse_phase(Duration::from_millis(800)), 10);
         assert_eq!(tool_status_pulse_phase(Duration::from_millis(1600)), 0);
         assert_eq!(tool_status_pulse_phase(Duration::from_millis(300_800)), 0);
-        let theme = theme();
-        assert_eq!(tool_status_pulse_color(&theme, 0), theme.primary);
-        assert_eq!(tool_status_pulse_color(&theme, 10), theme.inactive);
-        assert_ne!(tool_status_pulse_color(&theme, 5), theme.primary);
-        assert_ne!(tool_status_pulse_color(&theme, 5), theme.inactive);
+        let mut rgb_theme = theme();
+        rgb_theme.inactive = Color::Rgb(40, 60, 80);
+        rgb_theme.primary = Color::Rgb(200, 180, 160);
+        assert_eq!(tool_status_pulse_color(&rgb_theme, 0), rgb_theme.primary);
+        assert_eq!(tool_status_pulse_color(&rgb_theme, 10), rgb_theme.inactive);
+        assert_eq!(
+            tool_status_pulse_color(&rgb_theme, 5),
+            Color::Rgb(120, 120, 120)
+        );
+
+        let mut ansi_theme = theme();
+        ansi_theme.inactive = Color::DarkGray;
+        ansi_theme.primary = Color::Cyan;
+        assert_eq!(tool_status_pulse_color(&ansi_theme, 0), ansi_theme.primary);
+        assert_eq!(
+            tool_status_pulse_color(&ansi_theme, 10),
+            ansi_theme.inactive
+        );
 
         let mut state = ChatState::test_fixture();
         let mut entry = tool_call_entry("Bash", r#"{"command":"sleep 1"}"#);
