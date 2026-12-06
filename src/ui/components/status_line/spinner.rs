@@ -441,47 +441,8 @@ pub(super) fn fit_label(text: &str, budget: usize) -> &str {
     text
 }
 
-/// spinner 动词的最大显示宽度（列）。
-///
-/// Claude Code 靠 SpinnerAnimationRow 的逐段宽度门控来保护右侧的耗时/token
-/// 后缀，我们这行没有门控，所以在源头卡一刀：太长的 todo 文案不进 spinner。
-pub(super) const MAX_TODO_VERB_WIDTH: usize = 32;
-
-/// 本轮对话固定使用的随机动词。
-///
-/// 对标 Claude Code：动词在 spinner 挂载时抽一次就定下来
-/// （`const [randomVerb] = useState(() => sample(getSpinnerVerbs()))`），整轮
-/// 不再变 —— 那一行的动感来自文字上扫过的流光，不是来自换词。之前这里写的是
-/// `SPINNER_VERBS[elapsed / 5 % len]`，每 5 秒跳一个词，反而不像参照实现。
-///
-/// 这里没有"挂载"可挂，就拿每轮递增的 `active_message_id` 当种子：轮内稳定，
-/// 换轮换词。哈希一遍是为了让相邻两轮不至于按 SPINNER_VERBS 的顺序往下念。
-pub(super) fn turn_spinner_verb(state: &ChatState) -> &'static str {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    state.active_message_id.unwrap_or(0).hash(&mut hasher);
-    SPINNER_VERBS[hasher.finish() as usize % SPINNER_VERBS.len()]
-}
-
-/// 这段文字能不能当界面文案用。
-///
-/// 判据是"每个字符都不超过 1 列，且至少有一个 ASCII 字母"：宽字符（CJK、
-/// emoji）直接排除，`Flambéing` 这种带变音符号的拉丁词照收 —— 参照实现的
-/// 动词表里就有。
-pub(super) fn is_latin_phrase(text: &str) -> bool {
-    text.chars().all(|c| c.width().unwrap_or(0) <= 1)
-        && text.chars().any(|c| c.is_ascii_alphabetic())
-}
-
-/// 取进行中 todo 的进行时描述当 spinner 动词，取不到就返回 None。
-///
-/// Claude Code 是无条件用的（`currentTodo?.activeForm ?? currentTodo?.subject`），
-/// 因为它的 activeForm 被 schema 约束成英文现在进行时（"Running tests"）。我们的
-/// 模型跟着对话语言走，中文会话里写出来的是「正在完善前端页面」—— 直接塞进状态行
-/// 就成了一句钉死的中文，既违反"界面文案用英文"，也让这行看起来卡住了。所以只收
-/// 英文短语，其余回落到动词池。
+/// 取进行中任务的真实描述。模型提供的内容不是固定界面文案，保留原语言；
+/// 不因中文或混合语言丢掉任务信息。固定提示仍由词典提供。
 pub(super) fn in_progress_todo_verb(state: &ChatState) -> Option<String> {
     use crate::core::tasks::models::TaskStatus;
 
@@ -511,7 +472,7 @@ pub(super) fn in_progress_todo_verb(state: &ChatState) -> Option<String> {
 
     // 模型有时自己带了省略号，而这行后面还会再补一个「… 」
     let text = text.trim_end_matches(['…', '.', ' ']);
-    if text.is_empty() || !is_latin_phrase(text) || text.width() > MAX_TODO_VERB_WIDTH {
+    if text.is_empty() || text.chars().any(char::is_control) {
         return None;
     }
     Some(text.to_string())

@@ -59,20 +59,60 @@ pub fn get_tool_name_color(entry: &crate::types::ChatEntry, theme: &Theme) -> Co
     }
 }
 
-/// 工具运行灯按实际运行时间闪烁，不依赖事件循环处理了多少轮。
-fn tool_status_blink_visible_for(elapsed: std::time::Duration) -> bool {
-    (elapsed.as_millis() / 600) % 2 == 0
+/// 运行灯按实际耗时作 1.6 秒的明暗呼吸，80ms 一档，长时间无输出也不中断。
+fn tool_status_pulse_phase(elapsed: std::time::Duration) -> u8 {
+    ((elapsed.as_millis() % 1_600) / 80) as u8
 }
 
-fn tool_status_blink_visible(state: &ChatState, entry: &crate::types::ChatEntry) -> bool {
-    let started_at = entry
+fn tool_status_pulse_color(theme: &Theme, phase: u8) -> Color {
+    let angle = f64::from(phase) / 20.0 * std::f64::consts::TAU;
+    let intensity = (1.0 + angle.cos()) / 2.0;
+    match (theme.inactive, theme.primary) {
+        (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => Color::Rgb(
+            (f64::from(ar) + (f64::from(br) - f64::from(ar)) * intensity).round() as u8,
+            (f64::from(ag) + (f64::from(bg) - f64::from(ag)) * intensity).round() as u8,
+            (f64::from(ab) + (f64::from(bb) - f64::from(ab)) * intensity).round() as u8,
+        ),
+        // ANSI 命名色无法直接插值，仍保留亮暗反馈。
+        _ if intensity >= 0.5 => theme.primary,
+        _ => theme.inactive,
+    }
+}
+
+/// 两层聊天缓存与实际绘制共用同一状态色，不能只在绘制时计算动画。
+pub(crate) fn tool_status_color(
+    state: &ChatState,
+    entry: &crate::types::ChatEntry,
+    theme: &Theme,
+) -> Color {
+    // 明确状态和结果优先于迟到的 streaming 标记，终态绝不能重新呼吸。
+    if entry.is_streaming != Some(true)
+        || entry.tool_result.is_some()
+        || matches!(
+            entry.status,
+            Some(
+                EntryStatus::Success
+                    | EntryStatus::Error
+                    | EntryStatus::SoftError
+                    | EntryStatus::Cancelled
+                    | EntryStatus::Pending
+                    | EntryStatus::Warning
+            )
+        )
+    {
+        return get_tool_status_icon(entry, theme).1;
+    }
+    if state.cancelling_since.is_some() {
+        return theme.warning;
+    }
+    let elapsed = entry
         .tool_call
         .as_ref()
-        .and_then(|call| state.tool_started_at.get(&call.id));
-    started_at
-        .map(|started| tool_status_blink_visible_for(started.elapsed()))
-        // 旧会话若残留了 streaming 标记但没有运行时钟，保留原有显示回退。
-        .unwrap_or_else(|| (state.animation_tick / 18) % 2 == 0)
+        .and_then(|call| state.tool_started_at.get(&call.id))
+        .map(std::time::Instant::elapsed)
+        // 子代理转录等无本地启动时钟的活动行仍沿用 UI 动画节拍。
+        .unwrap_or_else(|| std::time::Duration::from_millis(state.animation_tick.wrapping_mul(33)));
+    tool_status_pulse_color(theme, tool_status_pulse_phase(elapsed))
 }
 
 pub(crate) const MAX_CONFIRMATION_CARD_WRAP_WIDTH: usize = 96;
@@ -252,28 +292,13 @@ pub(crate) fn render_tool_entry_blocks(
     };
 
     let mut boxed_lines = Vec::new();
-    let is_streaming = entry.is_streaming == Some(true);
-    let cancelling = state.cancelling_since.is_some() && is_streaming;
-    // 活动灯使用工具自身的启动时刻计时，不受并行流消息数量影响。
-    let blink_visible = tool_status_blink_visible(state, entry);
-
-    // ToolCall: ● (闪烁) + ToolName (args)
+    // ToolCall: ● (呼吸) + ToolName (args)
     // ToolResult: 无标记，直接显示结果内容
     if entry.entry_type == ChatEntryType::ToolCall {
         // ToolCall 行：圆点 + 工具名称 + 参数
-        // 运行态和终态始终使用同一个圆点，闪烁也只切换颜色，不能改变字符宽度。
-        let (marker, status_color) = get_tool_status_icon(entry, theme);
-        let marker_color = if cancelling {
-            theme.warning
-        } else if is_streaming {
-            if blink_visible {
-                theme.primary
-            } else {
-                theme.inactive // 闪烁"灭"态：暗色圆点，宽度不变
-            }
-        } else {
-            status_color
-        };
+        // 运行态和终态始终使用同一个圆点，呼吸只改变亮度，不改变字符宽度。
+        let (marker, _) = get_tool_status_icon(entry, theme);
+        let marker_color = tool_status_color(state, entry, theme);
 
         // 第一行：圆点 + 工具信息（在 content_lines 中已经渲染好了）
         // 这里只需要添加前缀
@@ -2412,14 +2437,20 @@ mod tests {
     }
 
     #[test]
-    fn tool_status_blink_uses_elapsed_time_instead_of_loop_ticks() {
+    fn tool_status_pulse_uses_elapsed_time_instead_of_loop_ticks() {
         use std::time::{Duration, Instant};
 
-        assert!(tool_status_blink_visible_for(Duration::ZERO));
-        assert!(tool_status_blink_visible_for(Duration::from_millis(599)));
-        assert!(!tool_status_blink_visible_for(Duration::from_millis(600)));
-        assert!(!tool_status_blink_visible_for(Duration::from_millis(1199)));
-        assert!(tool_status_blink_visible_for(Duration::from_millis(1200)));
+        assert_eq!(tool_status_pulse_phase(Duration::ZERO), 0);
+        assert_eq!(tool_status_pulse_phase(Duration::from_millis(79)), 0);
+        assert_eq!(tool_status_pulse_phase(Duration::from_millis(400)), 5);
+        assert_eq!(tool_status_pulse_phase(Duration::from_millis(800)), 10);
+        assert_eq!(tool_status_pulse_phase(Duration::from_millis(1600)), 0);
+        assert_eq!(tool_status_pulse_phase(Duration::from_millis(300_800)), 0);
+        let theme = theme();
+        assert_eq!(tool_status_pulse_color(&theme, 0), theme.primary);
+        assert_eq!(tool_status_pulse_color(&theme, 10), theme.inactive);
+        assert_ne!(tool_status_pulse_color(&theme, 5), theme.primary);
+        assert_ne!(tool_status_pulse_color(&theme, 5), theme.inactive);
 
         let mut state = ChatState::test_fixture();
         let mut entry = tool_call_entry("Bash", r#"{"command":"sleep 1"}"#);
@@ -2435,7 +2466,7 @@ mod tests {
         state.animation_tick = 0;
         state
             .tool_started_at
-            .insert("t1".into(), Instant::now() - Duration::from_millis(700));
+            .insert("t1".into(), Instant::now() - Duration::from_millis(800));
         let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
         assert_eq!(
             blocks[0][0].spans[0].style.fg,
@@ -2477,7 +2508,7 @@ mod tests {
         }
         let mut entry = tool_call_entry("Bash", r#"{"command":"sleep 1"}"#);
         entry.is_streaming = Some(true);
-        for (tick, color) in [(0, theme.primary), (18, theme.inactive)] {
+        for (tick, color) in [(0, theme.primary), (25, theme.inactive)] {
             state.animation_tick = tick;
             let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
             assert_eq!(blocks[0][0].spans[0].content, "● ");

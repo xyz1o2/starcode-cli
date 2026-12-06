@@ -54,8 +54,7 @@ impl ToolInvocation for TaskGetInvocation {
         let config = self.config.clone();
         let task_id = self.params.task_id.clone();
         Box::pin(async move {
-            let workspace = config.working_dir();
-            let path = TaskManager::current_task_file(workspace);
+            let path = TaskManager::task_file_for_config(&config);
 
             let manager = tokio::task::spawn_blocking(move || {
                 TaskManager::load_from_file(&path).unwrap_or_else(|_| TaskManager::new())
@@ -197,8 +196,7 @@ impl ToolInvocation for TaskListInvocation {
         let params = self.params.clone();
         let status_label = params.status.clone();
         Box::pin(async move {
-            let workspace = config.working_dir();
-            let path = TaskManager::current_task_file(workspace);
+            let path = TaskManager::task_file_for_config(&config);
 
             let result = tokio::task::spawn_blocking(move || {
                 let manager =
@@ -380,8 +378,7 @@ impl ToolInvocation for TaskUpdateInvocation {
         let config = self.config.clone();
         let params = self.params.clone();
         Box::pin(async move {
-            let workspace = config.working_dir().clone();
-            let path = TaskManager::current_task_file(&workspace);
+            let path = TaskManager::task_file_for_config(&config);
 
             let result = tokio::task::spawn_blocking(move || {
                 let mut manager =
@@ -1086,7 +1083,6 @@ impl ToolInvocation for TaskOutputInvocation {
         let config = self.config.clone();
         let task_id = self.params.task_id.clone();
         Box::pin(async move {
-            let workspace = config.working_dir();
             let live_task = if let Some(tasks) = config.runtime_subagent_tasks() {
                 tasks.lock().await.get(&task_id)
             } else {
@@ -1147,7 +1143,7 @@ impl ToolInvocation for TaskOutputInvocation {
                 .join(format!("{}.json", task_id));
 
             if !output_path.exists() {
-                let path = TaskManager::current_task_file(workspace);
+                let path = TaskManager::task_file_for_config(&config);
                 let manager = tokio::task::spawn_blocking(move || {
                     TaskManager::load_from_file(&path).unwrap_or_else(|_| TaskManager::new())
                 })

@@ -194,7 +194,7 @@ pub(crate) fn finish(state: &mut ChatState, result: Result<(), String>) {
         .replace("{count}", &history.len().to_string())
         .replace("{id}", &id);
     crate::commands::chat::restore_session_history(state, history, usage, &format!("'{id}'"));
-    state.active_session_id = Some(id);
+    state.set_active_session_id(Some(id));
     state.session_schedules.change_session();
     state.current_status_line = Some(message.clone());
     state.push_toast(&message, ToastKind::Success);

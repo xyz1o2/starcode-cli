@@ -479,7 +479,7 @@ async fn handle_inline_confirm(
                         }
                     };
                 state.pending_clear_name = None;
-                state.active_session_id = None;
+                state.set_active_session_id(None);
                 state.session_schedules.change_session();
                 state.current_session_title = None;
                 state.chat_history.clear();

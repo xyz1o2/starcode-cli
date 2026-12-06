@@ -122,6 +122,7 @@ pub struct DocumentKey {
     theme: String,
     selection: Option<crate::ui::selection::SelectionRange>,
     typewriter: Vec<(usize, usize)>,
+    tool_status_colors: Vec<(usize, Color)>,
 }
 
 fn fnv_mix(mut hash: u64, value: u64) -> u64 {
@@ -190,6 +191,22 @@ impl DocumentKey {
             theme: state.theme_manager.current().name.clone(),
             selection: crate::ui::selection::SelectionRange::resolve(&state.text_selection),
             typewriter,
+            tool_status_colors: state
+                .chat_history
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.entry_type == ChatEntryType::ToolCall)
+                .map(|(idx, entry)| {
+                    (
+                        idx,
+                        super::tool_render::tool_status_color(
+                            state,
+                            entry,
+                            state.theme_manager.current(),
+                        ),
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -299,7 +316,24 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
         // Done 只结束上游流，打字机可能还在落针；前缀不能提前变成静态缓存。
         // 揭示进度回收时也要重画一次，才能安全退回完成态缓存。
         let has_live_text = is_streaming || (!represented && reveal_progress.is_some());
-        let stale = state.virtual_list.is_dirty(idx)
+        // 文档缓存失效还不够：无输出时正文长度不变，条目缓存也必须比较运行灯。
+        let tool_status_changed = !represented
+            && entry.entry_type == ChatEntryType::ToolCall
+            && state.rendered_cache.get(&idx).is_some_and(|(_, lines)| {
+                let cached_color = lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .find(|span| span.content.starts_with("● "))
+                    .and_then(|span| span.style.fg);
+                cached_color
+                    != Some(super::tool_render::tool_status_color(
+                        state,
+                        entry,
+                        state.theme_manager.current(),
+                    ))
+            });
+        let stale = tool_status_changed
+            || state.virtual_list.is_dirty(idx)
             || !state.rendered_cache.contains_key(&idx)
             || if has_live_text {
                 state.virtual_list.item_height(idx) == 0
@@ -901,6 +935,73 @@ mod typewriter_cache_tests {
         assert_eq!(*advanced, render_entry_lines(&state, 0, 44));
         assert!(state.streaming_height_floor.contains_key(&0));
         assert!(!state.virtual_list.is_dirty(0));
+    }
+
+    /// 无新输出的长工具也必须穿过文档和条目两层缓存刷新运行灯。
+    #[test]
+    fn silent_tool_keeps_animating_through_both_chat_caches() {
+        use crate::types::{ChatEntry, EntryStatus, StarToolCall, StarToolCallFunction};
+        use std::time::{Duration, Instant};
+
+        for width in [24, 44, 96] {
+            let mut state = ChatState::test_fixture();
+            state.typewriter.enabled = false;
+            let call = StarToolCall {
+                id: "silent-build".into(),
+                call_type: "function".into(),
+                function: StarToolCallFunction {
+                    name: "Bash".into(),
+                    arguments: r#"{"command":"cargo build"}"#.into(),
+                },
+            };
+            state.chat_history = vec![ChatEntry::tool_call("", call).with_streaming(true)];
+            state.tool_started_at.insert(
+                "silent-build".into(),
+                Instant::now() - Duration::from_secs(300),
+            );
+            let first = render_chat_lines(&mut state, width);
+            let first_height = state.last_item_heights.clone();
+            let text = |lines: &[Line<'_>]| -> String {
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            };
+            let first_text = text(&first);
+            state.tool_started_at.insert(
+                "silent-build".into(),
+                Instant::now() - Duration::from_millis(300_800),
+            );
+            let later = render_chat_lines(&mut state, width);
+            assert_ne!(first[0].spans[0].style.fg, later[0].spans[0].style.fg);
+            assert_eq!(text(&later), first_text);
+            assert_eq!(state.last_item_heights, first_height);
+            let area = Rect::new(0, 0, width, later.len() as u16);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            crate::ui::utils::render::write_lines_to_buffer(&mut buffer, area, &later, 0);
+            assert_eq!(buffer[(0, 0)].fg, later[0].spans[0].style.fg.unwrap());
+
+            // 取消只改状态而无新输出时，缓存仍须立即变为警告灯。
+            state.cancelling_since = Some(Instant::now());
+            let cancelling = render_chat_lines(&mut state, width);
+            assert_eq!(
+                cancelling[0].spans[0].style.fg,
+                Some(state.theme_manager.current().warning)
+            );
+            state.cancelling_since = None;
+            state.tool_started_at.clear();
+            state.chat_history[0].is_streaming = Some(false);
+            state.chat_history[0].status = Some(EntryStatus::Success);
+            let done = render_chat_lines(&mut state, width);
+            assert_eq!(
+                done[0].spans[0].style.fg,
+                Some(state.theme_manager.current().tool_success)
+            );
+            state.animation_tick += 100;
+            let reused = render_chat_lines(&mut state, width);
+            assert!(std::rc::Rc::ptr_eq(&done, &reused), "终态不再消耗动画重绘");
+        }
     }
 
     #[test]

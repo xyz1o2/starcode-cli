@@ -461,6 +461,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         headless: args.prompt.is_some().then_some(true),
     };
 
+    // 在任何工具注册或 TaskPanel 构造前绑定身份；headless 没有 UI tick。
+    let task_session_id = if config_params.resume_session {
+        config_params.session_id.clone()
+    } else {
+        format!("auto-{}", config_params.session_id)
+    };
+    crate::core::tasks::manager::TaskManager::set_current_session_id(Some(&task_session_id));
+
     if let Some(prompt) = args.prompt {
         // Headless mode: initialize config synchronously, then process prompt.
         // 与交互模式同样有初始化超时：否则网络/文件系统卡住时 -p 会永久挂起，

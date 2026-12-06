@@ -1643,7 +1643,8 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
 
     match response_rx.recv().await {
         Some(Ok(())) => {
-            let released_session = ctx.state.active_session_id.take();
+            let released_session = ctx.state.active_session_id.clone();
+            ctx.state.set_active_session_id(None);
             ctx.state.session_schedules.change_session();
             ctx.state.current_session_title = None;
             // The status-line poller follows the live root, but clear the old
@@ -1805,7 +1806,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
         // session had no ID before, adopt the original so exiting does not
         // invent a third identity.
         if ctx.state.active_session_id.is_none() {
-            ctx.state.active_session_id = Some(original_id.clone());
+            ctx.state.set_active_session_id(Some(original_id.clone()));
         }
         push_msg(
             &mut ctx,
@@ -1817,7 +1818,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
         return Ok(());
     }
 
-    ctx.state.active_session_id = Some(branch_id.clone());
+    ctx.state.set_active_session_id(Some(branch_id.clone()));
     ctx.state.session_schedules.change_session();
     ctx.state.current_session_title = Some(branch_id.clone());
     push_msg(
