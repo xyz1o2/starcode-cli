@@ -38,7 +38,9 @@ impl RunTestsInvocation {
             .chain(self.args.iter())
             .map(|arg| {
                 if !arg.is_empty()
-                    && arg.chars().all(|ch| ch.is_ascii_alphanumeric() || "_./:=+-".contains(ch))
+                    && arg
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || "_./:=+-".contains(ch))
                 {
                     arg.clone()
                 } else {

@@ -168,10 +168,18 @@ pub(crate) fn render_tool_entry_blocks(
     let mut blocks = Vec::new();
     let is_tool_result = entry.entry_type == ChatEntryType::ToolResult;
     let tool_box_width = area_width as usize;
-    // 统一使用 5 字符前缀宽度，确保 ToolCall 和 ToolResult 对齐
-    // "  ⎿  " (5) —— 对标 Claude Code MessageResponse 前缀
-    // 内容宽度再留 1 列右边距，避免与滚动条列重叠
-    let prefix_width: usize = 5;
+    // TodoWrite 清单紧跟连接线，其他工具保留原有的 5 列结果前缀。
+    let (result_prefix, continuation_prefix) = if is_tool_result
+        && entry.tool_call.as_ref().is_some_and(|tc| {
+            crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
+                == "TodoWrite"
+        }) {
+        ("  ⎿ ", "    ")
+    } else {
+        ("  ⎿  ", "     ")
+    };
+    // 内容宽度再留 1 列右边距，避免与滚动条列重叠。
+    let prefix_width = result_prefix.chars().count();
     let tool_inner_width = tool_box_width.saturating_sub(prefix_width + 1);
 
     // 折叠状态统一由 ChatState 判定（默认展开 + 翻转位），
@@ -326,8 +334,7 @@ pub(crate) fn render_tool_entry_blocks(
             boxed_lines.push(Line::from(spans));
         }
     } else if entry.entry_type == ChatEntryType::ToolResult {
-        // ToolResult: 对标 Claude Code MessageResponse 的 "  ⎿ " 前缀（5 列）——
-        // 首行带 ⎿ 标记，续行用等宽空格缩进，保证整个输出块左缘对齐，
+        // ToolResult: 首行带 ⎿ 标记，续行用等宽空格缩进，保证整个输出块左缘对齐，
         // 而不是只有首行缩进、其余行顶到行首。
         let mut first_line = true;
         for line in content_lines.into_iter() {
@@ -339,10 +346,13 @@ pub(crate) fn render_tool_entry_blocks(
 
             let mut spans = Vec::with_capacity(line.spans.len() + 1);
             if first_line {
-                spans.push(Span::styled("  ⎿  ", Style::default().fg(theme.subtle)));
+                spans.push(Span::styled(
+                    result_prefix,
+                    Style::default().fg(theme.subtle),
+                ));
                 first_line = false;
             } else {
-                spans.push(Span::raw("     "));
+                spans.push(Span::raw(continuation_prefix));
             }
             spans.extend(line.spans);
             boxed_lines.push(Line::from(spans));
@@ -787,11 +797,13 @@ fn render_todo_checklist(
         } else {
             content
         };
-        // 续行有 2 空格缩进 + 图标 + 空格，文本宽度按此收敛
-        let label =
-            crate::ui::utils::render::truncate_to_display_width(label, width.saturating_sub(4));
+        // 外层已提供结果前缀，不再叠加缩进；只为状态图标和空格预留宽度。
+        let marker_width = if icon.is_empty() { 0 } else { 2 };
+        let label = crate::ui::utils::render::truncate_to_display_width(
+            label,
+            width.saturating_sub(marker_width),
+        );
         lines.push(Line::from(vec![
-            Span::styled("  ", Style::default()),
             // completed 的图标为空串：此时不补尾随空格，避免左侧多出一个空格。
             Span::styled(
                 if icon.is_empty() {
@@ -1741,19 +1753,48 @@ mod tests {
         assert_eq!(lines.len(), 3);
 
         // pending：▫ + content（祈使句）
-        assert_eq!(lines[0].spans[1].content, "▫ ");
-        assert_eq!(lines[0].spans[2].content, "安装 recharts 图表库");
+        assert_eq!(lines[0].spans[0].content, "▫ ");
+        assert_eq!(lines[0].spans[1].content, "安装 recharts 图表库");
 
         // in_progress：▪ + activeForm（进行时）
-        assert_eq!(lines[1].spans[1].content, "▪ ");
-        assert_eq!(lines[1].spans[2].content, "跑回测中");
+        assert_eq!(lines[1].spans[0].content, "▪ ");
+        assert_eq!(lines[1].spans[1].content, "跑回测中");
 
         // completed：+ 删除线
-        assert_eq!(lines[2].spans[1].content, "");
-        assert!(lines[2].spans[2]
+        assert_eq!(lines[2].spans[0].content, "");
+        assert!(lines[2].spans[1]
             .style
             .add_modifier
             .contains(Modifier::CROSSED_OUT));
+    }
+
+    #[test]
+    fn todo_checklist_uses_compact_result_prefix() {
+        let state = ChatState::test_fixture();
+        let entry = crate::types::ChatEntry::tool_result(
+            "",
+            todo_call(
+                r#"{"todos":[
+                    {"content":"核查实现","status":"in_progress","activeForm":"核查中"},
+                    {"content":"对照说明","status":"pending"},
+                    {"content":"汇总建议","status":"completed"}
+                ]}"#,
+            ),
+            crate::types::ToolResult {
+                success: true,
+                output: None,
+                error: None,
+                data: None,
+                llm_content: None,
+            },
+        );
+        let blocks = render_tool_entry_blocks(&state, &entry, 0, 52, false, false, false);
+        let texts: Vec<_> = blocks[0]
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect();
+        let texts: Vec<_> = texts.iter().map(|line| line.trim_end()).collect();
+        assert_eq!(texts, ["  ⎿ ▪ 核查中", "    ▫ 对照说明", "    汇总建议"]);
     }
 
     /// 窄宽度下中文标签被截断但不能 panic
