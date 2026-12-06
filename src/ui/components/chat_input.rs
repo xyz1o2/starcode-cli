@@ -179,7 +179,60 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
                 f.set_cursor_position(position);
             }
         }
+        render_input_ghost_hint(f, state, inner_area);
     }
+}
+
+/// 输入框内的灰色提示：命令名敲完整后，把还没输入的参数占位接在光标后面。
+///
+/// 只在「候选浮层已收起 + 单行 + 光标在行尾」时绘制：浮层开着时提示与候选列表
+/// 重复，光标不在行尾时会盖住右侧已输入的文字。提示是纯视觉的，不进 textarea，
+/// 因此不改变提交内容、软换行和光标布局。
+fn render_input_ghost_hint(f: &mut Frame<'_>, state: &ChatState, inner_area: Rect) {
+    if !state.command_hints.is_empty() || inner_area.width < 8 || inner_area.height == 0 {
+        return;
+    }
+    let lines = state.textarea.lines();
+    let [line] = lines else {
+        return;
+    };
+    let typed = line.trim_end();
+    if !typed.starts_with('/') {
+        return;
+    }
+    // 光标必须落在行尾，否则提示会覆盖光标右侧的文字。
+    let (row, col) = state.textarea.cursor();
+    if row != 0 || col != line.chars().count() {
+        return;
+    }
+    let Some(usage) = crate::commands::system::command_usage(typed) else {
+        return;
+    };
+    let ghost = usage.strip_prefix(typed).unwrap_or(&usage).trim_start();
+    if ghost.is_empty() {
+        return;
+    }
+    let Some(cursor) = state.textarea.rendered_cursor_position() else {
+        return;
+    };
+    if cursor.y != inner_area.y || !inner_area.contains(cursor) {
+        return;
+    }
+    // 让开光标所在格：终端原生光标画在最上面，提示从下一格起。
+    let x = cursor.x.saturating_add(1);
+    let width = (inner_area.x + inner_area.width).saturating_sub(x);
+    if width < 4 {
+        return;
+    }
+    let area = Rect::new(x, cursor.y, width, 1);
+    let hint = crate::ui::utils::text::truncate_display(ghost, width as usize);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            crate::ui::themes::theme::muted_style(),
+        ))),
+        area,
+    );
 }
 
 fn build_folded_lines(state: &ChatState, total_lines: usize) -> Vec<Line<'static>> {
@@ -519,6 +572,74 @@ mod tests {
                     KeyContext::of(&focused_state),
                 );
             }
+        }
+    }
+
+    /// 输入框内的灰色提示：命令名完整后把参数占位接在光标后，不占新行、不改正文。
+    #[test]
+    fn ghost_hint_shows_remaining_arguments_after_cursor() {
+        use ratatui::backend::Backend;
+
+        let state = make_state(ApprovalMode::Default, "/loop");
+        let mut terminal = Terminal::new(TestBackend::new(60, 5)).unwrap();
+        terminal
+            .draw(|f| render_input(f, &state, f.area()))
+            .unwrap();
+        let row: String = (0..60)
+            .filter_map(|x| terminal.backend().buffer().cell((x, 1)))
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(row.contains("/loop"), "{row}");
+        assert!(
+            row.contains("[<interval>]"),
+            "参数占位应出现在输入框内: {row}"
+        );
+        // 提示不得改动提交内容与光标布局。
+        assert_eq!(state.textarea.lines(), ["/loop"]);
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position().unwrap(),
+            state.textarea.rendered_cursor_position().unwrap()
+        );
+    }
+
+    /// 光标不在行尾、候选浮层打开或非命令输入时都不画提示，避免覆盖已有文字。
+    #[test]
+    fn ghost_hint_skips_when_it_would_overwrite_text() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        fn drawn_row(state: &ChatState) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(60, 5)).unwrap();
+            terminal.draw(|f| render_input(f, state, f.area())).unwrap();
+            (0..60)
+                .filter_map(|x| terminal.backend().buffer().cell((x, 1)))
+                .map(|cell| cell.symbol())
+                .collect()
+        }
+
+        // 光标回到行首：右侧还有已输入文字，不画。
+        let mut mid = make_state(ApprovalMode::Default, "/loop");
+        mid.textarea
+            .input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let row = drawn_row(&mid);
+        assert!(
+            !row.contains("[<interval>]"),
+            "光标在行首时不应覆盖正文: {row}"
+        );
+
+        // 候选浮层打开时不重复提示。
+        let mut popup = make_state(ApprovalMode::Default, "/loop");
+        popup.command_hints = vec!["/loop add - Run a prompt on a schedule".to_string()];
+        let row = drawn_row(&popup);
+        assert!(
+            !row.contains("[<interval>]"),
+            "浮层打开时不应画内联提示: {row}"
+        );
+
+        // 普通文本与无参数的叶子命令都没有提示。
+        for text in ["hello", "/help"] {
+            let state = make_state(ApprovalMode::Default, text);
+            let row = drawn_row(&state);
+            assert!(!row.contains("[<interval>]"), "{text}: {row}");
         }
     }
 

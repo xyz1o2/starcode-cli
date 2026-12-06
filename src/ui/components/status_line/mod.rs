@@ -510,7 +510,7 @@ pub fn token_warning_line(state: &ChatState) -> Vec<ratatui::text::Line<'static>
         if auto_compact_enabled {
             (
                 format!(
-                    "Context {:.0}% used · compact target {}",
+                    "Context {:.0}% used · compact target {} · /clear (or /new) to start fresh",
                     pct_used,
                     crate::core::context_policy::format_context_window(
                         policy.compact_target_tokens
@@ -521,7 +521,7 @@ pub fn token_warning_line(state: &ChatState) -> Vec<ratatui::text::Line<'static>
         } else {
             (
                 format!(
-                    "Context low ({:.0}% remaining) · Run /compact to compact & continue",
+                    "Context low ({:.0}% remaining) · Run /compact to compact & continue · /clear (or /new) to start fresh",
                     pct_remaining
                 ),
                 theme.error,
@@ -530,15 +530,20 @@ pub fn token_warning_line(state: &ChatState) -> Vec<ratatui::text::Line<'static>
     } else if auto_compact_enabled {
         // 对齐 Claude Code 的 "Autocompact will trigger soon" 提示措辞：
         // 告诉用户压缩即将发生、会丢弃旧消息，并给出去手动 /compact 保内容的出口。
+        // 压缩一旦触发旧消息就没了，所以同时给出 /clear（别名 /new）这条"不压缩、
+        // 直接开新会话"的出口 —— 两者是不同取舍，用户需要都看得到。
         (
             format!(
-                "Autocompact will trigger soon · discards older messages · /compact to control what gets kept",
+                "Autocompact will trigger soon · discards older messages · /compact to control what gets kept · /clear (or /new) to start fresh",
             ),
             theme.warning,
         )
     } else {
         (
-            format!("Context {:.0}% used · consider running /compact", pct_used),
+            format!(
+                "Context {:.0}% used · consider running /compact · /clear (or /new) to start fresh",
+                pct_used
+            ),
             theme.warning,
         )
     };

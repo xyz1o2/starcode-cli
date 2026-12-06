@@ -2840,8 +2840,30 @@ pub fn command_palette_items(input: &str) -> Vec<crate::ui::state::PaletteItem> 
         .collect()
 }
 
-/// 命令名完整后显示最近匹配节点的用法，参数和子命令都只是说明，不进入默认选中列表。
-pub fn command_argument_hint(input: &str) -> Option<String> {
+/// 参数占位的声明式表：`命令路径` → `参数说明`。
+///
+/// 以前这张表写死在 `command_argument_hint` 的 match 里，提示文案、浮层和输入框
+/// 内联灰字各自维护一份。声明搬到数据后，新增命令只需加一行，三条提示路径
+/// （浮层、`command_usage`、插件弱提示）共用同一份真相源。
+const ARGUMENT_HINTS: &[(&str, &str)] = &[
+    ("resume", "[session]"),
+    ("chat resume", "[session]"),
+    ("chat save", "[name]"),
+    ("chat share", "[name]"),
+    ("chat delete", "<session>"),
+    ("goal", "[<condition>|view|clear [all]]"),
+    ("loop", "[<interval>] [<prompt...>]"),
+    ("loop add", "<name> <minutes> <prompt...>"),
+    ("loop remove", "<name>"),
+    ("loop pause", "<name>"),
+    ("loop resume", "<name>"),
+    ("models", "[list|use|<name>|help]"),
+];
+
+/// 沿输入解析命中的最深命令节点，返回（`a b` 形式的路径，节点）。
+///
+/// 别名与大小写折叠沿用原逻辑：`/remember ` 也要能下钻到 memory 的子命令。
+fn resolve_command_node(input: &str) -> Option<(String, &'static SlashCommand)> {
     let mut current = ALL_COMMANDS;
     let mut path = Vec::new();
     let mut matched = None;
@@ -2862,36 +2884,48 @@ pub fn command_argument_hint(input: &str) -> Option<String> {
         }
         current = cmd.sub_commands;
     }
-    let cmd = matched?;
-    let path = path.join(" ");
-    let arguments = match path.as_str() {
-        "resume" | "chat resume" => Some("[session]".to_string()),
-        "chat save" | "chat share" => Some("[name]".to_string()),
-        "chat delete" => Some("<session>".to_string()),
-        "goal" => Some("[<condition>|view|clear [all]]".to_string()),
-        "loop" => Some("[<interval>] [<prompt...>]".to_string()),
-        "loop add" => Some("<name> <minutes> <prompt...>".to_string()),
-        "loop remove" | "loop pause" | "loop resume" => Some("<name>".to_string()),
-        "models" => Some("[list|use|<name>|help]".to_string()),
-        _ if !cmd.sub_commands.is_empty() => Some(format!(
-            "[{}]",
-            cmd.sub_commands
-                .iter()
-                .map(|child| child.name)
-                .collect::<Vec<_>>()
-                .join("|")
-        )),
-        _ => None,
-    };
+    matched.map(|cmd| (path.join(" "), cmd))
+}
+
+/// 声明表优先；未声明的父命令退化为子命令清单，叶子命令没有参数提示。
+fn declared_arguments(path: &str, cmd: &SlashCommand) -> Option<String> {
+    if let Some((_, arguments)) = ARGUMENT_HINTS.iter().find(|(name, _)| *name == path) {
+        return Some((*arguments).to_string());
+    }
+    if cmd.sub_commands.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[{}]",
+        cmd.sub_commands
+            .iter()
+            .map(|child| child.name)
+            .collect::<Vec<_>>()
+            .join("|")
+    ))
+}
+
+/// 完整命令名的用法串，例如 `/loop add <name> <minutes> <prompt...>`。
+///
+/// 输入框内联灰字提示直接消费它（去掉已输入前缀后接在光标后），所以提示内容
+/// 不再由渲染层各自拼装。
+pub fn command_usage(input: &str) -> Option<String> {
+    let (path, cmd) = resolve_command_node(input)?;
+    Some(match declared_arguments(&path, cmd) {
+        Some(arguments) => format!("/{path} {arguments}"),
+        None => format!("/{path}"),
+    })
+}
+
+/// 命令名完整后显示最近匹配节点的用法，参数和子命令都只是说明，不进入默认选中列表。
+pub fn command_argument_hint(input: &str) -> Option<String> {
+    let (path, cmd) = resolve_command_node(input)?;
     let detail = if path == "resume" || path == "chat resume" {
         crate::core::i18n::t1("ui.command.resume_hint")
     } else {
         cmd.description.to_string()
     };
-    let usage = match arguments {
-        Some(arguments) => format!("/{path} {arguments}"),
-        None => format!("/{path}"),
-    };
+    let usage = command_usage(input)?;
     Some(
         crate::core::i18n::t1("ui.command.argument_hint")
             .replace("{usage}", &usage)
