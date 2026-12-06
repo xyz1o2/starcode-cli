@@ -38,14 +38,9 @@ use unicode_width::UnicodeWidthStr;
 
 pub use items::*;
 
-/// 命令面板（Ctrl+P）占屏比例。宽度刻意压得比常见弹窗窄。
-const PALETTE_WIDTH_PERCENT: u16 = 58;
-/// 高度比例。
-///
-/// 60% 在 34 行终端上只留 11 行可用，Main 页的 21 个条目加 5 个分组标题要
-/// 26 行 —— 一半多在屏幕外。收到 72% 后同样终端有 19 行可用，滚动一圈就能
-/// 看完，比"打开面板先滚半屏"好。
-const PALETTE_HEIGHT_PERCENT: u16 = 72;
+/// 按内容取宽度，并限制在可读范围内；小终端优先服从可用空间。
+const PALETTE_MIN_WIDTH: usize = 64;
+const PALETTE_MAX_WIDTH: usize = 96;
 
 /// 分组内条目的缩进列数。
 ///
@@ -56,7 +51,7 @@ const INDENT_GROUPED: usize = 2;
 /// 描述与标题之间的间隔列数。
 ///
 /// 两列：一个空格会让描述看起来像标题的一部分（"Status Not set"），四列以上
-/// 在 58% 宽的面板里会把描述挤到换行。
+/// 则会在窄面板里挤掉本来放得下的描述。
 const DESCRIPTION_GAP: usize = 2;
 
 /// 选中标记占的列数。
@@ -627,10 +622,16 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     // 循环里还要读 `state.current_model`。
     let success_color = theme.success;
 
-    // 70% 太宽：行内 label + description 拉得过开，视觉上压住整个会话区。
-    // 收到 58% 后两侧留白足够，最长的描述行（删除 provider 的那句）在 120 列
-    // 终端上正好放得下。
-    let area = centered_rect(PALETTE_WIDTH_PERCENT, PALETTE_HEIGHT_PERCENT, area);
+    // 几何只看未过滤的页面，避免每输入一个字就缩放、移动面板。
+    // 空查询复用这份条目，实际列表顺序仍统一由 palette_display_items 定义。
+    let query = state.palette_filter.trim();
+    let page_items = palette_display_items(&state.palette_mode, state, "");
+    let area = palette_rect(area, &state.palette_mode, &page_items);
+    let display_items = if query.is_empty() {
+        page_items
+    } else {
+        palette_display_items(&state.palette_mode, state, query)
+    };
     f.render_widget(Clear, area);
 
     // **一个边框**。此前外框套着内框（内框是"Search"），两条同色 hairline 相距
@@ -651,7 +652,6 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
         .constraints([Constraint::Length(1), Constraint::Min(1)].as_ref())
         .split(area);
 
-    let query = state.palette_filter.trim();
     let is_empty = query.is_empty();
 
     // 搜索行：空输入时显示这一页能搜什么，有输入时显示输入本身。
@@ -679,10 +679,6 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     ));
     f.render_widget(Paragraph::new(Line::from(input_spans)), chunks[0]);
 
-    // 顺序只在 `palette_display_items` 里定义一次（见它的文档注释）。这里和
-    // `handle_palette` 用的是同一个 vec，所以高亮画在第 `selected_palette_index`
-    // 项上、按 Enter 触发的也是第 `selected_palette_index` 项。
-    let display_items = palette_display_items(&state.palette_mode, state, query);
     // 当前模型 id 拷出来：`theme` 借用着 `state`，渲染循环里不能再读 state。
     let current_model = state.current_model.clone();
 
@@ -771,13 +767,8 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
 
             // 描述要么**完整**显示，要么**整条不显示** —— 不能显示一半。
             //
-            // 80 列终端上，面板内部只有 44 列可用；标签 + 缩进 + 间隔占掉
-            // 二十几列，剩下的放不下 "On · no terminal text selection" 这种
-            // 描述。此前是让 ratatui 去切，结果是 "Config paths, languag" ——
-            // 半个单词悬在那儿，读起来像 bug 而不是像省略。
-            //
-            // 放不下就不显示描述：标签本身已经能认出这是什么，次要信息在窄屏
-            // 上让位给标签。宽终端上（120 列以上）描述照常全显示。
+            // 极窄终端或达到面板宽度上限时，描述可能仍然放不下。
+            // 不让 ratatui 把描述切成半个词：次要信息在窄屏上让位给标签。
             let used = INDENT_GROUPED * usize::from(indented)
                 + display_width(item.label.as_str())
                 + DESCRIPTION_GAP;
@@ -854,32 +845,52 @@ fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(
-            [
-                Constraint::Percentage((100 - percent_y) / 2),
-                Constraint::Percentage(percent_y),
-                Constraint::Percentage((100 - percent_y) / 2),
-            ]
-            .as_ref(),
-        )
-        .split(r);
+/// 页面内容决定尺寸，终端只提供上限；items 必须是未过滤的显示顺序。
+fn palette_rect(terminal: Rect, mode: &PaletteMode, items: &[PaletteItem]) -> Rect {
+    // 与渲染器共用标题/缩进规则：标题被抑制的页不能多算行，散项不消费分组。
+    let mut rows = items.len().max(1);
+    let mut content_width = display_width(palette_placeholder(mode)) + 1; // 搜索光标
+    content_width = content_width.max(display_width(&palette_title(mode, "")));
+    let mut last_header: Option<&str> = None;
+    for item in items {
+        let mut indented = false;
+        if let Some(category) = item.category.as_deref() {
+            indented = palette_category_has_header(mode, "", category);
+            if last_header != Some(category) {
+                if indented {
+                    rows += 1;
+                    content_width = content_width.max(display_width(category));
+                }
+                last_header = Some(category);
+            }
+        }
+        let mut width = INDENT_GROUPED * usize::from(indented) + display_width(&item.label);
+        if !item.description.is_empty() {
+            width += DESCRIPTION_GAP + display_width(&item.description);
+        }
+        if matches!(item.action, PaletteAction::Back) {
+            width += DESCRIPTION_GAP + display_width(" Esc ");
+        }
+        content_width = content_width.max(width + HIGHLIGHT_SYMBOL_WIDTH);
+    }
 
-    let layout = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(
-            [
-                Constraint::Percentage((100 - percent_x) / 2),
-                Constraint::Percentage(percent_x),
-                Constraint::Percentage((100 - percent_x) / 2),
-            ]
-            .as_ref(),
-        )
-        .split(popup_layout[1]);
+    // 正常留出左右各 2 列、上下各 1 行；过小的终端先让出边距。
+    let margin_x = 2.min(terminal.width.saturating_sub(4) / 2);
+    let margin_y = 1.min(terminal.height.saturating_sub(4) / 2);
+    let available_width = terminal.width.saturating_sub(margin_x * 2);
+    let available_height = terminal.height.saturating_sub(margin_y * 2);
+    let width = (content_width + 2) // 左右边框
+        .clamp(PALETTE_MIN_WIDTH, PALETTE_MAX_WIDTH)
+        .min(usize::from(available_width)) as u16;
+    let height = (rows + 3) // 搜索行 + 上下边框
+        .min(usize::from(available_height)) as u16;
 
-    layout[1]
+    Rect::new(
+        terminal.x + (terminal.width - width) / 2,
+        terminal.y + margin_y + (available_height - height) / 3,
+        width,
+        height,
+    )
 }
 
 #[cfg(test)]
@@ -1696,6 +1707,137 @@ mod tests {
             &[],
         );
         assert!(matches!(item.action, PaletteAction::EditProvider(_)));
+    }
+
+    fn layout_item(label: &str, category: Option<&str>) -> PaletteItem {
+        PaletteItem {
+            id: label.to_string(),
+            label: label.to_string(),
+            description: String::new(),
+            category: category.map(str::to_string),
+            action: PaletteAction::ShowStatus,
+        }
+    }
+
+    #[test]
+    fn palette_layout_fits_content_and_caps_width() {
+        let items = vec![layout_item("Short action", None)];
+        let terminal = Rect::new(10, 5, 200, 60);
+        let compact = palette_rect(terminal, &PaletteMode::Main, &items);
+        assert_eq!(compact.width, PALETTE_MIN_WIDTH as u16);
+        assert_eq!(compact.height, 4);
+        assert_eq!(compact.x - terminal.x, (terminal.width - compact.width) / 2);
+        assert!(compact.y - terminal.y < (terminal.height - compact.height) / 2);
+
+        let long_items = vec![layout_item(&"model-".repeat(100), None)];
+        let wide = palette_rect(terminal, &PaletteMode::Model, &long_items);
+        assert_eq!(wide.width, PALETTE_MAX_WIDTH as u16);
+        assert_eq!(wide.height, 4);
+    }
+
+    #[test]
+    fn palette_layout_counts_only_visible_group_headers() {
+        let items = vec![
+            layout_item("one", Some("Settings")),
+            layout_item("two", Some("Settings")),
+            layout_item("three", Some("Other")),
+            layout_item("loose", None),
+        ];
+        let terminal = Rect::new(0, 0, 120, 40);
+        // Main 显示两个分组标题；System 的页面标题已是 Settings，只显示 Other。
+        assert_eq!(palette_rect(terminal, &PaletteMode::Main, &items).height, 9);
+        assert_eq!(palette_rect(terminal, &PaletteMode::System, &items).height, 8);
+        assert_eq!(palette_rect(terminal, &PaletteMode::Main, &[]).height, 4);
+    }
+
+    #[test]
+    fn palette_layout_measures_unicode_columns_and_descriptions() {
+        let terminal = Rect::new(0, 0, 200, 60);
+        let mut item = layout_item(&"模".repeat(32), None);
+        assert_eq!(
+            palette_rect(terminal, &PaletteMode::Model, &[item.clone()]).width,
+            68
+        );
+        item.description = "description".to_string();
+        assert_eq!(
+            palette_rect(terminal, &PaletteMode::Model, &[item]).width,
+            81
+        );
+    }
+
+    #[test]
+    fn palette_layout_stays_inside_small_and_offset_terminals() {
+        let items = vec![layout_item("a long action", Some("Group")); 100];
+        for width in [0, 1, 2, 4, 6, 20, 80, 120, 200] {
+            for height in [0, 1, 2, 4, 6, 24, 40, 60] {
+                let terminal = Rect::new(7, 9, width, height);
+                let popup = palette_rect(terminal, &PaletteMode::Main, &items);
+                assert!(popup.x >= terminal.x && popup.y >= terminal.y);
+                assert!(popup.right() <= terminal.right());
+                assert!(popup.bottom() <= terminal.bottom());
+                if width >= 8 && height >= 6 {
+                    assert!(popup.x >= terminal.x + 2);
+                    assert!(popup.right() <= terminal.right() - 2);
+                    assert!(popup.y > terminal.y);
+                    assert!(popup.bottom() < terminal.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_render_keeps_geometry_stable_while_filtering() {
+        let mut state = ChatState::test_fixture();
+        state.modal_stack.push(crate::ui::state::Modal::Palette);
+        for (width, height) in [(80, 24), (120, 40), (200, 60)] {
+            state.palette_filter.clear();
+            crate::ui::test_support::capture(width, height, |f| {
+                render_palette(f, f.area(), &mut state);
+            });
+            let initial_area = state.palette_area;
+            let initial_rows = state.palette_visible_rows;
+            assert!(initial_rows > 0);
+            assert!(initial_area.unwrap().width <= PALETTE_MAX_WIDTH as u16 - 2);
+
+            for query in ["model", "no-such-action-987654321"] {
+                state.palette_filter = query.to_string();
+                let rendered = crate::ui::test_support::capture(width, height, |f| {
+                    render_palette(f, f.area(), &mut state);
+                });
+                assert_eq!(state.palette_area, initial_area);
+                assert_eq!(state.palette_visible_rows, initial_rows);
+                if query.starts_with("no-such") {
+                    assert!(rendered.contains("No matches"));
+                    assert!(state.palette_row_to_item.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_short_page_shrinks_and_long_page_scrolls_to_selection() {
+        let mut state = ChatState::test_fixture();
+        state.modal_stack.push(crate::ui::state::Modal::Palette);
+        state.palette_mode = PaletteMode::Language;
+        let page_items = palette_display_items(&state.palette_mode, &state, "");
+        let expected = palette_rect(Rect::new(0, 0, 120, 40), &state.palette_mode, &page_items);
+        crate::ui::test_support::capture(120, 40, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+        assert!(expected.height < 20);
+        assert_eq!(state.palette_visible_rows, usize::from(expected.height - 3));
+
+        state.palette_mode = PaletteMode::Model;
+        state.available_models = (0..100).map(|i| format!("test-model-{i:03}")).collect();
+        let page_items = palette_display_items(&state.palette_mode, &state, "");
+        state.selected_palette_index = page_items.len() - 1;
+        let last_label = page_items.last().unwrap().label.clone();
+        let rendered = crate::ui::test_support::capture(80, 24, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+        assert_eq!(state.palette_visible_rows, 19);
+        assert!(rendered.contains(&last_label));
+        assert_eq!(state.selected_palette_index, page_items.len() - 1);
     }
 
     /// 面板的**样子**基线。
