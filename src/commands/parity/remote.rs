@@ -123,15 +123,52 @@ pub async fn agent_mail(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
         let peers = dir.lock().list();
         let mut out = String::from("## AgentMail LAN discovery\n\n");
         out.push_str(&format!(
-            "- beacon: **{}** (group `{}:{}`, every {}s, instance name `{}`)\n",
+            "- beacon: **{}** (every {}s, instance name `{}`)\n",
             if dcfg.enabled { "enabled" } else { "disabled" },
-            dcfg.group,
-            dcfg.port,
             dcfg.interval_secs,
             dcfg.instance_name,
         ));
         if !dcfg.enabled {
             out.push_str("  - enable with `STAR_AGENT_DISCOVERY=1`\n");
+        }
+        match dcfg.group {
+            Some(group) => out.push_str(&format!(
+                "- multicast group: `{}:{}` (TTL {}, from `STAR_AGENT_DISCOVERY_ADDR`)\n",
+                group, dcfg.port, dcfg.ttl
+            )),
+            None => out.push_str(&format!(
+                "- multicast group: **unset** — no default address; set \
+                 `STAR_AGENT_DISCOVERY_ADDR=<group>[:<port>]` for your network, or use \
+                 `STAR_AGENT_DISCOVERY_UNICAST` (port `{}`)\n",
+                dcfg.port
+            )),
+        }
+        let ifaces = crate::agent::messaging::discovery::local_ipv4_interfaces();
+        out.push_str(&format!(
+            "- NICs: {}{}\n",
+            if ifaces.is_empty() {
+                "(none enumerated — kernel default route)".to_string()
+            } else {
+                ifaces
+                    .iter()
+                    .map(|ip| format!("`{ip}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            match dcfg.iface {
+                Some(ip) => format!(" — pinned to `{ip}` by STAR_AGENT_DISCOVERY_IFACE"),
+                None => String::new(),
+            }
+        ));
+        if !dcfg.unicast_targets.is_empty() {
+            out.push_str(&format!(
+                "- unicast targets: {}\n",
+                dcfg.unicast_targets
+                    .iter()
+                    .map(|t| format!("`{t}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         out.push_str(&format!(
             "- outbound to discovered peers: **{}**\n",

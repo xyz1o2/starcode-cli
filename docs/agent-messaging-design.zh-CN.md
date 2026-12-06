@@ -143,10 +143,12 @@ HTTP+JSON 承载、回执语义 —— 包在本仓库已有的 `AgentMessage` �
      `STAR_AGENT_PEERS="http://10.0.0.5:7901,…"` 显式给出，
      `/agent-mail probe` 逐个核实。
    - **自动发现层**（opt-in，`STAR_AGENT_DISCOVERY=1`）：
-     `messaging/discovery.rs` 周期性向组播组 `239.255.95.28:9530`
-     （TTL=1，仅本局域网）发一条 [`Beacon`]，同时监听该组写入进程级
-     `PeerDirectory`；收到陌生实例立刻回发一次信标；组播不可用时降级为
-     `STAR_AGENT_DISCOVERY_UNICAST` 单播兜底。**信标不可信**：它只用于
+     `messaging/discovery.rs` 周期性向组播组发一条 [`Beacon`]（TTL=1，仅本局域网），
+     组播地址**没有默认值** —— 组地址属于网络环境的一部分，必须由
+     `STAR_AGENT_DISCOVERY_ADDR=<group>[:<port>]` 显式给出（默认端口
+     `STAR_AGENT_DISCOVERY_PORT` / `9530`）；未配置时自动发现降级为
+     `STAR_AGENT_DISCOVERY_UNICAST` 单播兜底。监听该组写入进程级
+     `PeerDirectory`；收到陌生实例立刻回发一次信标；**信标不可信**：它只用于
      「看见」对端，鉴权与投递仍由 Bearer 共享密钥 + 入站闸门负责；向
      发现到的对端转发内容必须显式 `STAR_AGENT_DISCOVERY_FORWARD=1`，
      且对端要 bearer 而本机无密钥时跳过（`filter_discovered_for_forward`）。

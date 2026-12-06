@@ -30,12 +30,13 @@ use super::SharedAgentRouter;
 pub const BEACON_KIND: &str = "starcode-agent-mail";
 /// 当前信标版本；收到更高版本时忽略（向前兼容由显式升级保证）。
 pub const BEACON_VERSION: i64 = 1;
-/// 默认组播组（管理域本地范围 239.0.0.0/8）。
-pub const DEFAULT_GROUP: &str = "239.255.95.28";
-/// 默认发现端口。
+/// 默认发现端口。**组播组没有默认值** —— 组地址属于网络环境的一部分，
+/// 必须由部署方用 `STAR_AGENT_DISCOVERY_ADDR` 显式给出（见 [`DiscoveryConfig`]）。
 pub const DEFAULT_PORT: u16 = 9530;
 /// 单条信标上限：留足 MTU 余量，避免 IP 分片。
 pub const MAX_BEACON_BYTES: usize = 1400;
+/// 默认组播 TTL：`1` = 只在本子网内传播（不向局域网外泄露）。
+pub const DEFAULT_TTL: u32 = 1;
 /// 信标里最多携带多少个可寻址目标（够路由用即可）。
 pub const MAX_ROSTER_ENTRIES: usize = 24;
 /// 单个字符串字段上限。
@@ -71,11 +72,15 @@ fn clamp_field(raw: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryConfig {
     pub enabled: bool,
-    pub group: Ipv4Addr,
+    /// 组播组地址；**无默认值**，必须由 `STAR_AGENT_DISCOVERY_ADDR` 给出。
+    /// `None` → 不做组播，只走 `unicast_targets`。
+    pub group: Option<Ipv4Addr>,
     pub port: u16,
     pub interval_secs: u64,
-    /// 绑定的网卡地址；`None` 表示由内核选择。
+    /// 绑定的网卡地址；`None` 表示**自动枚举全部可用网卡**（推荐）。
     pub iface: Option<Ipv4Addr>,
+    /// 组播 TTL：`1` = 只在本子网（默认，不向局域网外泄露）；跨网段需上调。
+    pub ttl: u32,
     /// 单播兜底目标（组播被交换机/容器吃掉时仍能互相发现）。
     pub unicast_targets: Vec<SocketAddr>,
     /// 本实例在信标里对外声明的名字（`name@peer` 路由用）。
@@ -88,12 +93,11 @@ impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            group: DEFAULT_GROUP
-                .parse()
-                .unwrap_or(Ipv4Addr::new(239, 255, 95, 28)),
+            group: None,
             port: DEFAULT_PORT,
             interval_secs: 15,
             iface: None,
+            ttl: DEFAULT_TTL,
             unicast_targets: Vec::new(),
             instance_name: default_instance_name(),
             forward_to_discovered: false,
@@ -118,9 +122,11 @@ impl DiscoveryConfig {
     ///
     /// - `STAR_AGENT_DISCOVERY`：总开关（`1/true/on` 打开）
     /// - `STAR_AGENT_DISCOVERY_FORWARD`：允许向发现到的对端转发（opt-in）
-    /// - `STAR_AGENT_DISCOVERY_ADDR`：`group:port` 或 `group`
+    /// - `STAR_AGENT_DISCOVERY_ADDR`：组播组 `group:port` 或 `group`（**无默认值**，
+    ///   组地址属于网络环境，必须由部署方给出；未设则只走单播目标）
     /// - `STAR_AGENT_DISCOVERY_INTERVAL`：信标间隔秒数（2..=300）
-    /// - `STAR_AGENT_DISCOVERY_IFACE`：绑定网卡 IPv4
+    /// - `STAR_AGENT_DISCOVERY_IFACE`：只在这块网卡上收发（默认自动枚举全部）
+    /// - `STAR_AGENT_DISCOVERY_TTL`：组播 TTL（1..=16，默认 1 = 仅本子网）
     /// - `STAR_AGENT_DISCOVERY_UNICAST`：逗号分隔的单播目标
     /// - `STAR_AGENT_MAIL_NAME`：本实例名字
     pub fn from_env() -> Self {
@@ -132,11 +138,11 @@ impl DiscoveryConfig {
             let raw = raw.trim();
             if let Some((group, port)) = raw.rsplit_once(':') {
                 if let (Ok(group), Ok(port)) = (group.parse::<Ipv4Addr>(), port.parse::<u16>()) {
-                    cfg.group = group;
+                    cfg.group = Some(group);
                     cfg.port = port;
                 }
             } else if let Ok(group) = raw.parse::<Ipv4Addr>() {
-                cfg.group = group;
+                cfg.group = Some(group);
             }
         }
 
@@ -149,6 +155,12 @@ impl DiscoveryConfig {
         if let Ok(raw) = std::env::var("STAR_AGENT_DISCOVERY_IFACE") {
             if let Ok(ip) = raw.trim().parse::<Ipv4Addr>() {
                 cfg.iface = Some(ip);
+            }
+        }
+
+        if let Ok(raw) = std::env::var("STAR_AGENT_DISCOVERY_TTL") {
+            if let Ok(ttl) = raw.trim().parse::<u32>() {
+                cfg.ttl = ttl.clamp(1, 16);
             }
         }
 
@@ -417,6 +429,90 @@ pub fn local_lan_ip(target: SocketAddrV4) -> Option<Ipv4Addr> {
     }
 }
 
+/// 枚举本机全部可用的 IPv4 网卡地址（UP、非回环、非链路本地），稳定排序去重。
+///
+/// **为什么不能只靠内核默认路由**：多网卡机器（WiFi + 有线 + VPN + docker0）
+/// 上默认路由往往指向 VPN / 容器网桥，只 join 一次会让「同一局域网的对端」
+/// 互相看不见。这里返回全部地址，接收端逐个 join、发送端逐个指定出口。
+///
+/// 非 unix 平台返回空列表 → 调用方退回内核默认行为。
+#[cfg(unix)]
+pub fn local_ipv4_interfaces() -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    // SAFETY: getifaddrs 成功时返回的链表由 freeifaddrs 释放；链表节点及其
+    // ifa_addr 在释放前一直有效，且我们只读取字段、不保留裸指针。
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            // ifa_flags 在不同 libc 绑定里是 i32 / u32，用 as _ 让两侧同型。
+            let up = (ifa.ifa_flags as u32 & (libc::IFF_UP as u32)) != 0;
+            if up && !ifa.ifa_addr.is_null() {
+                let family = (*ifa.ifa_addr).sa_family as i32;
+                if family == libc::AF_INET as i32 {
+                    let sin = ifa.ifa_addr as *const libc::sockaddr_in;
+                    let ip = Ipv4Addr::from(u32::from_be((*sin).sin_addr.s_addr));
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                        out.push(ip);
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 非 unix 平台没有 getifaddrs：返回空列表，调用方退回内核默认路由。
+#[cfg(not(unix))]
+pub fn local_ipv4_interfaces() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
+/// 指定组播的**出口网卡**（`IP_MULTICAST_IF`）。
+///
+/// tokio 只封装了 join/leave/ttl/loop，没有出口选择；不指定的话内核按
+/// 默认路由发，多网卡机器上信标会从 VPN / 容器网桥发出去而本局域网对端收不到。
+/// 返回 `Err` 时调用方应跳过该网卡（不中断整体发现）。
+#[cfg(unix)]
+pub fn set_multicast_egress_v4(socket: &UdpSocket, iface: Ipv4Addr) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let addr = libc::in_addr {
+        s_addr: u32::from_ne_bytes(iface.octets()),
+    };
+    // SAFETY: fd 来自存活的 UdpSocket；optval 指向栈上的 in_addr，长度一致。
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_IF,
+            &addr as *const libc::in_addr as *const libc::c_void,
+            std::mem::size_of::<libc::in_addr>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// 非 unix 平台不支持显式出口选择：恒返回 Unsupported，调用方跳过即可。
+#[cfg(not(unix))]
+pub fn set_multicast_egress_v4(_socket: &UdpSocket, _iface: Ipv4Addr) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "IP_MULTICAST_IF is not available on this platform",
+    ))
+}
+
 fn new_instance_id() -> String {
     let raw = uuid::Uuid::new_v4().to_string();
     raw.chars().filter(|c| *c != '-').take(12).collect()
@@ -431,6 +527,10 @@ pub struct DiscoveryHandle {
     pub multicast: bool,
     pub advertised_base_url: Option<String>,
     pub unicast_targets: Vec<SocketAddr>,
+    /// 实际参与收发的网卡地址（空 = 退回内核默认路由）。
+    pub interfaces: Vec<Ipv4Addr>,
+    /// 组播 TTL（1 = 仅本子网）。
+    pub ttl: u32,
 }
 
 /// 启动发现收发任务。
@@ -448,6 +548,14 @@ pub async fn spawn_discovery(
     if !cfg.enabled {
         return Err("discovery disabled (set STAR_AGENT_DISCOVERY=1)".to_string());
     }
+    if cfg.group.is_none() && cfg.unicast_targets.is_empty() {
+        return Err(
+            "discovery has no target: set STAR_AGENT_DISCOVERY_ADDR=<group>[:<port>] \
+             (multicast group belongs to your network environment, there is no default) \
+             or STAR_AGENT_DISCOVERY_UNICAST=<addr:port,...>"
+                .to_string(),
+        );
+    }
 
     let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port));
     let socket = UdpSocket::bind(bind_addr)
@@ -455,22 +563,39 @@ pub async fn spawn_discovery(
         .map_err(|e| format!("bind discovery udp {bind_addr}: {e}"))?;
     let listening = socket.local_addr().ok();
 
-    let multicast =
-        match socket.join_multicast_v4(cfg.group, cfg.iface.unwrap_or(Ipv4Addr::UNSPECIFIED)) {
-            Ok(()) => true,
-            Err(e) => {
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[DISCOVERY] multicast join {} failed: {e}; falling back to unicast",
-                    cfg.group
-                ));
-                false
+    // 网卡选择跟随网络环境：显式指定 > 自动枚举全部可用网卡 > 内核默认路由。
+    let interfaces: Vec<Ipv4Addr> = match cfg.iface {
+        Some(ip) => vec![ip],
+        None => local_ipv4_interfaces(),
+    };
+    let join_targets: Vec<Ipv4Addr> = if interfaces.is_empty() {
+        vec![Ipv4Addr::UNSPECIFIED]
+    } else {
+        interfaces.clone()
+    };
+    let mut joined = 0usize;
+    if let Some(group) = cfg.group {
+        for iface in &join_targets {
+            match socket.join_multicast_v4(group, *iface) {
+                Ok(()) => joined += 1,
+                Err(e) => crate::utils::logging::append_debug_log_line(&format!(
+                    "[DISCOVERY] multicast join {group} on {iface} failed: {e}"
+                )),
             }
-        };
-    // 只在本局域网内传播，且不回环给自己（仍按 instance_id 过滤，兜底双保险）。
-    let _ = socket.set_multicast_ttl_v4(1);
+        }
+    }
+    let multicast = joined > 0;
+    if cfg.group.is_some() && !multicast {
+        crate::utils::logging::append_debug_log_line(
+            "[DISCOVERY] no multicast join succeeded; falling back to unicast targets",
+        );
+    }
+    // TTL=1 只在本子网传播（默认不向局域网外泄露）；不回环给自己
+    // （仍按 instance_id 过滤，兜底双保险）。
+    let _ = socket.set_multicast_ttl_v4(cfg.ttl);
     let _ = socket.set_multicast_loop_v4(false);
 
-    let group_v4 = SocketAddrV4::new(cfg.group, cfg.port);
+    let group_v4 = SocketAddrV4::new(cfg.group.unwrap_or(Ipv4Addr::UNSPECIFIED), cfg.port);
     let advertised_base_url = match (inbox_port, local_lan_ip(group_v4)) {
         (Some(port), Some(ip)) => Some(format!("http://{ip}:{port}")),
         _ => None,
@@ -516,7 +641,7 @@ pub async fn spawn_discovery(
         let announce = announce_now.clone();
         let cfg = cfg.clone();
         let instance_id = instance_id.clone();
-        let advertised_base_url = advertised_base_url.clone();
+        let interfaces = interfaces.clone();
         tokio::spawn(async move {
             for _ in 0..3 {
                 announce_once(
@@ -524,7 +649,8 @@ pub async fn spawn_discovery(
                     &cfg,
                     &hub,
                     &instance_id,
-                    advertised_base_url.as_deref(),
+                    &interfaces,
+                    inbox_port,
                     auth_bearer,
                 )
                 .await;
@@ -543,7 +669,8 @@ pub async fn spawn_discovery(
                     &cfg,
                     &hub,
                     &instance_id,
-                    advertised_base_url.as_deref(),
+                    &interfaces,
+                    inbox_port,
                     auth_bearer,
                 )
                 .await;
@@ -557,6 +684,8 @@ pub async fn spawn_discovery(
         multicast,
         advertised_base_url,
         unicast_targets: cfg.unicast_targets.clone(),
+        interfaces,
+        ttl: cfg.ttl,
     })
 }
 
@@ -565,33 +694,94 @@ async fn announce_once(
     cfg: &DiscoveryConfig,
     hub: &SharedAgentRouter,
     instance_id: &str,
-    advertised_base_url: Option<&str>,
+    interfaces: &[Ipv4Addr],
+    inbox_port: Option<u16>,
     auth_bearer: bool,
 ) {
     let agents = { hub.lock().await.addressable_targets() };
-    let beacon = Beacon {
+    let auth = if auth_bearer { "bearer" } else { "none" }.to_string();
+
+    // 组播：逐网卡发，每块网卡声明**自己那侧的** base_url，对端拿到的地址才可达。
+    // 不指定出口时内核走默认路由（多网卡机器常是 VPN/网桥），本局域网对端收不到。
+    if let Some(group_addr) = cfg.group {
+        let group = SocketAddr::from((group_addr, cfg.port));
+        let egress: Vec<Option<Ipv4Addr>> = if interfaces.is_empty() {
+            vec![None]
+        } else {
+            interfaces.iter().copied().map(Some).collect()
+        };
+        for iface in egress {
+            let base_url = match (iface, inbox_port) {
+                (Some(ip), Some(port)) => Some(format!("http://{ip}:{port}")),
+                (None, Some(port)) => local_lan_ip(SocketAddrV4::new(group_addr, cfg.port))
+                    .map(|ip| format!("http://{ip}:{port}")),
+                _ => None,
+            };
+            let beacon = Beacon {
+                kind: BEACON_KIND.to_string(),
+                version: BEACON_VERSION,
+                instance_id: instance_id.to_string(),
+                name: cfg.instance_name.clone(),
+                base_url,
+                auth: auth.clone(),
+                agents: agents.clone(),
+                capabilities: vec!["agent-mail".to_string()],
+                ts: now_secs(),
+            };
+            let Some(bytes) = beacon.encode_fitting() else {
+                crate::utils::logging::append_debug_log_line(
+                    "[DISCOVERY] beacon encode failed; skipping announce",
+                );
+                continue;
+            };
+            if let Some(ip) = iface {
+                if let Err(e) = set_multicast_egress_v4(socket, ip) {
+                    crate::utils::logging::append_debug_log_line(&format!(
+                        "[DISCOVERY] cannot set multicast egress to {ip}: {e}; skipping this NIC"
+                    ));
+                    continue;
+                }
+            }
+            if let Err(e) = socket.send_to(&bytes, group).await {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[DISCOVERY] multicast send to {group} via {iface:?} failed: {e}"
+                ));
+            }
+        }
+    }
+
+    // 单播兜底：组播不可用 / 未配置组时的唯一通道。
+    if cfg.unicast_targets.is_empty() {
+        return;
+    }
+    let fallback = Beacon {
         kind: BEACON_KIND.to_string(),
         version: BEACON_VERSION,
         instance_id: instance_id.to_string(),
         name: cfg.instance_name.clone(),
-        base_url: advertised_base_url.map(|s| s.to_string()),
-        auth: if auth_bearer { "bearer" } else { "none" }.to_string(),
+        base_url: inbox_port.and_then(|port| {
+            interfaces
+                .first()
+                .map(|ip| format!("http://{ip}:{port}"))
+                .or_else(|| {
+                    local_lan_ip(SocketAddrV4::new(
+                        cfg.group.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                        cfg.port,
+                    ))
+                    .map(|ip| format!("http://{ip}:{port}"))
+                })
+        }),
+        auth,
         agents,
         capabilities: vec!["agent-mail".to_string()],
         ts: now_secs(),
     };
-    let Some(bytes) = beacon.encode_fitting() else {
+    let Some(bytes) = fallback.encode_fitting() else {
         crate::utils::logging::append_debug_log_line(
-            "[DISCOVERY] beacon encode failed; skipping announce",
+            "[DISCOVERY] beacon encode failed; skipping unicast announce",
         );
         return;
     };
-    let group = SocketAddr::from((cfg.group, cfg.port));
-    if let Err(e) = socket.send_to(&bytes, group).await {
-        crate::utils::logging::append_debug_log_line(&format!(
-            "[DISCOVERY] multicast send to {group} failed: {e}"
-        ));
-    }
     for target in &cfg.unicast_targets {
         if let Err(e) = socket.send_to(&bytes, target).await {
             crate::utils::logging::append_debug_log_line(&format!(

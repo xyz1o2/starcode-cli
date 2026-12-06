@@ -3893,7 +3893,8 @@ mod tests {
 
     /// `/agent-mail`（Phase 5.4b）：声明必须指向真实 handler —— `commands/mod.rs`
     /// 的 match 里有 `"agent-mail" => parity::agent_mail` 分支，且它的子命令
-    /// `status` / `probe` 能被 handler 消化。防 /eval 式悬空回归。
+    /// `status` / `probe` / `agents` / `discover` 能被 handler 消化。
+    /// 防 /eval 式悬空回归。
     #[test]
     fn agent_mail_is_declared_and_dispatched() {
         let cmd = ALL_COMMANDS
@@ -3908,6 +3909,6 @@ mod tests {
             cmd.category
         );
         let sub_names: Vec<&str> = cmd.sub_commands.iter().map(|s| s.name).collect();
-        assert_eq!(sub_names, vec!["status", "probe", "agents"]);
+        assert_eq!(sub_names, vec!["status", "probe", "agents", "discover"]);
     }
 }
