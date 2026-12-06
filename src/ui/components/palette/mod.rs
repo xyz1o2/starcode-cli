@@ -1746,7 +1746,10 @@ mod tests {
         let terminal = Rect::new(0, 0, 120, 40);
         // Main 显示两个分组标题；System 的页面标题已是 Settings，只显示 Other。
         assert_eq!(palette_rect(terminal, &PaletteMode::Main, &items).height, 9);
-        assert_eq!(palette_rect(terminal, &PaletteMode::System, &items).height, 8);
+        assert_eq!(
+            palette_rect(terminal, &PaletteMode::System, &items).height,
+            8
+        );
         assert_eq!(palette_rect(terminal, &PaletteMode::Main, &[]).height, 4);
     }
 
@@ -1849,8 +1852,8 @@ mod tests {
     /// 本仓库的基线把每个 cell 的 fg/bg/modifier 都编码进去（见
     /// `ui::test_support::snapshot`），所以改颜色即改基线。
     ///
-    /// 终端尺寸取 80x24 —— 最小、最常见的那一档。窄终端上描述被截断、
-    /// 列表要滚动，那正是最该被盯住的场景。
+    /// 终端尺寸取 80x24 —— 常见的小终端档位。验证边距、描述与需要滚动的
+    /// 列表，防止回到固定比例下空间利用不足的布局。
     #[test]
     fn palette_main_page_appearance() {
         let mut state = crate::ui::state::ChatState::test_fixture();
