@@ -125,7 +125,7 @@ impl StructuredError {
 
         match category {
             ErrorCategory::Compilation => {
-                Some("Read the error message carefully. Check syntax, imports, and type annotations. Use `GetDiagnostics` to see all issues.".to_string())
+                Some(crate::core::i18n::t1("agent.error.compilation_suggestion"))
             }
             ErrorCategory::TestFailure => {
                 Some("Read the test output to understand what failed. Check if your changes broke existing behavior. Run the specific failing test to isolate the issue.".to_string())

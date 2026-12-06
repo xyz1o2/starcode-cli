@@ -1216,8 +1216,8 @@ mod poor_tests {
                 id: "stale".to_string(),
                 suggestion_type:
                     crate::core::proactive::suggestions::SuggestionType::ActionSuggestion,
-                message: "Consider running tests.".to_string(),
-                action: Some("RunTests".to_string()),
+                message: crate::core::i18n::t1("proactive.verification.after_edits"),
+                action: None,
                 priority: crate::core::proactive::suggestions::SuggestionPriority::Medium,
                 timestamp: 0,
             },

@@ -33,10 +33,6 @@ impl SkillPrefetchManager {
                     let content_lower = content.to_lowercase();
 
                     // 基于关键词预测
-                    if content_lower.contains("test") || content_lower.contains("run") {
-                        predictions.push("RunTests".to_string());
-                    }
-
                     if content_lower.contains("git") || content_lower.contains("commit") {
                         predictions.push("git_commit".to_string());
                     }

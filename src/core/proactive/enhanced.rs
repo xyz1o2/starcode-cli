@@ -6,7 +6,7 @@
 //! - 主动建议系统
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -163,31 +163,20 @@ impl ProactiveManager {
             0 => ProactiveSuggestion {
                 id: uuid::Uuid::new_v4().to_string(),
                 suggestion_type: SuggestionType::RunTests,
-                title: "Run tests".to_string(),
-                description: "It's been a while since tests were run. Would you like to run them?"
-                    .to_string(),
+                title: crate::core::i18n::t1("proactive.verification.tests_title"),
+                description: crate::core::i18n::t1("proactive.verification.tests_description"),
                 confidence: 0.8,
-                auto_executable: true,
-                action: Some(SuggestedAction {
-                    tool: "Bash".to_string(),
-                    params: json!({"command": "cargo test"}),
-                    description: "Run project tests".to_string(),
-                }),
+                auto_executable: false,
+                action: None,
             },
             1 => ProactiveSuggestion {
                 id: uuid::Uuid::new_v4().to_string(),
                 suggestion_type: SuggestionType::CheckErrors,
-                title: "Check for errors".to_string(),
-                description:
-                    "Would you like me to check for any errors or warnings in the codebase?"
-                        .to_string(),
+                title: crate::core::i18n::t1("proactive.verification.checks_title"),
+                description: crate::core::i18n::t1("proactive.verification.checks_description"),
                 confidence: 0.7,
-                auto_executable: true,
-                action: Some(SuggestedAction {
-                    tool: "Bash".to_string(),
-                    params: json!({"command": "cargo check"}),
-                    description: "Run cargo check".to_string(),
-                }),
+                auto_executable: false,
+                action: None,
             },
             _ => return None,
         };
