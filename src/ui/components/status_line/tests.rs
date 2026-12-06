@@ -73,7 +73,7 @@ fn processing_row_uses_spinner_animation_without_changing_its_frames() {
         let spans = &lines[1].spans;
         assert_eq!(
             spans[0].content,
-            format!(" {} ", frames[tick as usize % 10])
+            format!(" {} ", frames[(tick / 3) as usize % 10])
         );
         assert_eq!(
             spans[0].style.fg,
@@ -93,6 +93,101 @@ fn processing_row_uses_spinner_animation_without_changing_its_frames() {
         }
         assert_eq!(spans[segments.len() + 1].content, "…");
     }
+}
+
+/// 字形保持三帧再推进，且整圈始终单列，不推挤后面的标题。
+#[test]
+fn spinner_frames_hold_their_cadence_and_column_width() {
+    use crate::ui::components::common::spinner::get_spinner_frame;
+
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    for tick in 0..90 {
+        let frame = get_spinner_frame(tick);
+        assert_eq!(frame, frames[(tick / 3) as usize % frames.len()]);
+        assert_eq!(frame.width(), 1);
+    }
+    assert!(frames.contains(&get_spinner_frame(u64::MAX)));
+}
+
+/// 呼吸应逐帧平滑、跨周期连续；颜色不是 RGB 时保持主题语义色。
+#[test]
+fn spinner_breathing_is_smooth_and_periodic() {
+    let base = Color::Rgb(200, 200, 200);
+    let channel = |tick| match spinner::pulse_color(base, tick, 3) {
+        Color::Rgb(r, _, _) => r,
+        color => panic!("unexpected color: {color:?}"),
+    };
+    assert_eq!(channel(0), 140);
+    assert_eq!(channel(36), 200);
+    assert_eq!(channel(72), channel(0));
+    for tick in 0..72 {
+        assert!(channel(tick).abs_diff(channel(tick + 1)) <= 3);
+    }
+    assert_eq!(spinner::pulse_color(Color::Cyan, 12, 3), Color::Cyan);
+    assert_eq!(
+        spinner::pulse_color(base, 0, 0),
+        spinner::pulse_color(base, 24, 0)
+    );
+}
+
+/// 逐列缩小到零宽也不能溢出；普通状态、确认状态及宽字符共用同一预算。
+#[test]
+fn spinner_title_and_metadata_fit_every_terminal_width() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.current_tool_name = Some("Bash".into());
+    state.turn_tokens = 8700;
+    for awaiting in [false, true] {
+        state.is_awaiting_confirmation = awaiting;
+        for status in [
+            None,
+            Some("Running preflight checks"),
+            Some("Waiting for a very long provider response"),
+            Some("正在检查工具执行状态"),
+            Some("Checking 👩‍💻 deployment"),
+        ] {
+            state.current_status_line = status.map(str::to_string);
+            for width in 0..=120 {
+                let lines = processing_spinner_line(&state, width);
+                assert_eq!(lines.len(), 2);
+                for line in &lines {
+                    assert!(line.width() <= width as usize, "{width}: {line:?}");
+                }
+            }
+        }
+    }
+}
+
+/// 刚好容纳时钟时也要显示，不额外收费首组分隔符或一列括号。
+#[test]
+fn spinner_metadata_uses_exact_remaining_columns() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.current_status_line = Some("Working".into());
+    let lines = processing_spinner_line(&state, 16);
+    let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+    assert_eq!(text, " ⠋ Working… (0s)");
+    assert_eq!(lines[1].width(), 16);
+
+    let groups = vec![(Color::Gray, "0s".into()), (Color::Gray, "Bash".into())];
+    assert_eq!(fit_meta_groups(&groups, 2).len(), 1);
+    assert_eq!(fit_meta_groups(&groups, 9).len(), 3);
+}
+
+/// 确认等待不能在收窄窗口时被随机动词取代，时钟仍应优先保留。
+#[test]
+fn narrow_spinner_keeps_the_real_phase_instead_of_a_random_verb() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.is_awaiting_confirmation = true;
+    let lines = processing_spinner_line(&state, 24);
+    let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+    let phase = crate::core::i18n::t1("ui.status.waiting_for_approval");
+    let title = text.strip_prefix(" ⠋ ").unwrap().split('…').next().unwrap();
+    assert!(!title.is_empty());
+    assert!(phase.starts_with(title), "{text}");
+    assert!(!text.contains(turn_spinner_verb(&state)), "{text}");
+    assert!(text.ends_with(" (0s)"), "{text}");
 }
 
 /// 把分段还原成"高亮起止列"，方便断言光带位置。

@@ -16,7 +16,7 @@ pub use spinner::random_spinner_verb;
 
 use spinner::{
     in_progress_todo_verb, latest_active_tool_started_at, shimmer_segments, spinner_color,
-    tool_stall_intensity, turn_spinner_verb, warmup_intensity, BRAILLE_SPINNER,
+    tool_stall_intensity, turn_spinner_verb, warmup_intensity,
 };
 
 const SEP: &str = " │ ";
@@ -215,7 +215,7 @@ const META_SEP: &str = " · ";
 
 /// 按优先级把元数据装进括号里，装不下就**整组**丢弃。
 ///
-/// `groups` 已经按优先级从高到低排好。每一组的代价是 `META_SEP` 加正文宽度；
+/// `groups` 已经按优先级从高到低排好。首组只占正文宽度，后续才计分隔符；
 /// 装不下的跳过而不是截断——于是窄屏退场的是"有工具名"/"有实时状态"这种语义，
 /// 不会在行尾留下 `· Verbose outp…` 这样的半个单词。
 ///
@@ -225,7 +225,12 @@ fn fit_meta_groups(groups: &[(Color, String)], budget: usize) -> Vec<Span<'stati
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
     for (color, text) in groups {
-        let need = text.width() + META_SEP.width();
+        let need = text.width()
+            + if spans.is_empty() {
+                0
+            } else {
+                META_SEP.width()
+            };
         if used + need > budget {
             continue;
         }
@@ -258,7 +263,10 @@ const TOOL_NAME_MAX_CHARS: usize = 30;
 pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::text::Line<'static>> {
     if state.pending_session_restore.is_some() && !state.is_awaiting_confirmation {
         return vec![Line::from(Span::styled(
-            crate::core::i18n::t1("ui.session.restore.loading"),
+            crate::ui::utils::render::truncate_to_display_width(
+                &crate::core::i18n::t1("ui.session.restore.loading"),
+                width as usize,
+            ),
             crate::ui::themes::theme::muted_style(),
         ))];
     }
@@ -270,7 +278,7 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         .map(|t| t.elapsed().as_secs())
         .unwrap_or(0);
 
-    let spinner = BRAILLE_SPINNER[state.animation_tick as usize % BRAILLE_SPINNER.len()];
+    let spinner = crate::ui::components::common::spinner::get_spinner_frame(state.animation_tick);
 
     // 对标 Claude Code Spinner 的动词优先级：
     // `overrideMessage ?? currentTodo?.activeForm ?? currentTodo?.subject ?? randomVerb`。
@@ -297,21 +305,13 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         status_suffix(state)
     }
     .map(|text| text.trim_end_matches(['.', '…', ' ']).to_string());
-    let hint_width = if width >= INTERRUPT_HINT_MIN_WIDTH {
-        META_SEP.width() + INTERRUPT_HINT.width()
-    } else {
-        0
-    };
-    // 明确的阶段替代随机动词；放不下完整阶段和时钟时，退回短动词。
+    // 真正的阶段始终优先，窄屏只缩短显示，不换成无关的随机动词。
     let verb: &str = live_status
         .as_deref()
         .filter(|text| !text.is_empty())
-        .filter(|text| {
-            text.width() + 8 + format_elapsed(elapsed).width() + META_SEP.width() + hint_width
-                <= width as usize
-        })
         .or(todo_verb.as_deref())
         .unwrap_or_else(|| turn_spinner_verb(state));
+    let elapsed_text = format_elapsed(elapsed);
 
     // 两个信号各司其职：`warmup` 是"还在算"，`stall` 是"工具可能卡住"。
     // 工具 ID 而不是显示标签才是权威来源——并行工具完成时不能把兄弟项藏掉。
@@ -344,8 +344,37 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
     // 最亮的东西既不是动词也不是时钟，而是一个 trivia。
     let meta_color = theme.secondary;
 
-    let spinner_prefix = format!(" {} ", spinner);
+    let spinner_prefix = match width {
+        0 => String::new(),
+        1 => spinner.to_string(),
+        2 => format!(" {spinner}"),
+        _ => format!(" {spinner} "),
+    };
     let status_indent_width = spinner_prefix.width();
+    let body_budget = (width as usize).saturating_sub(status_indent_width);
+    // 操作提示只能使用剩余空间，不应挤掉完整阶段或时钟。
+    let show_hint = width >= INTERRUPT_HINT_MIN_WIDTH
+        && status_indent_width
+            + verb.width()
+            + 1
+            + 3
+            + elapsed_text.width()
+            + META_SEP.width()
+            + INTERRUPT_HINT.width()
+            <= width as usize;
+    let hint_width = if show_hint {
+        META_SEP.width() + INTERRUPT_HINT.width()
+    } else {
+        0
+    };
+    let clock_width = 3 + elapsed_text.width() + hint_width;
+    // 至少能容纳一个标题列与省略号时才为时钟预留括号空间。
+    let reserved = if body_budget >= clock_width + 2 {
+        clock_width
+    } else {
+        0
+    };
+    let verb = spinner::fit_label(verb, body_budget.saturating_sub(1 + reserved));
     let mut spans = vec![Span::styled(
         spinner_prefix,
         Style::default().fg(spinner_color),
@@ -360,7 +389,9 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         };
         spans.push(Span::styled(text.to_string(), Style::default().fg(color)));
     }
-    spans.push(Span::styled("…", Style::default().fg(theme.primary)));
+    if body_budget > 0 {
+        spans.push(Span::styled("…", Style::default().fg(theme.primary)));
+    }
 
     // 元数据按优先级从高到低排。括号让它们读成"附注"而不是句子的一部分 ——
     // `Spelunking… 18s · Verbose output: OFF` 里，通知和耗时挤在同一串 `·` 里，
@@ -369,7 +400,7 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
 
     // 1) 时钟：这行唯一恒定不变的东西，回答"还卡着吗"。只跟着「真报警」变色 ——
     //    回合时长本身不是异常信号，一个四分钟的构建不该因为"超过 15 秒"就变红。
-    groups.push((meta_color, format_elapsed(elapsed)));
+    groups.push((meta_color, elapsed_text));
 
     // 2) 当前工具。静默等待确认时工具名后面不再追加任何按键提示：Esc 的用法在行尾
     //    已经写明了，再补一句 Ctrl+C 只会让人以为两者不等价。
@@ -415,16 +446,9 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         ));
     }
 
-    // 预算：行首缩进 1 + 字形 1 + 空格 1 + 动词 + "…" 1 + 空格 1 + "(" 1 + ")" 1
-    let lead_width = 6 + verb.width();
-    let show_hint = width >= INTERRUPT_HINT_MIN_WIDTH;
-    let fixed = lead_width
-        + 2
-        + if show_hint {
-            META_SEP.width() + INTERRUPT_HINT.width()
-        } else {
-            0
-        };
+    // 从已经构建的标题精确计宽；仅为括号与操作提示预留，首组不多算分隔符。
+    let lead_width: usize = spans.iter().map(Span::width).sum();
+    let fixed = lead_width + 3 + hint_width;
     let meta = fit_meta_groups(&groups, (width as usize).saturating_sub(fixed));
 
     if !meta.is_empty() {

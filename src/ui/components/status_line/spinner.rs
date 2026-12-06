@@ -6,19 +6,6 @@ use crate::ui::state::ChatState;
 use ratatui::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// spinner 字形：会转的十帧 braille。
-///
-/// 此前是 `●`/`○` 正反交替。两态、整圈 8 帧 ≈ 300ms，在终端里读起来是「抖」
-/// 而不是「转」；更糟的是 `○` 那个空心圈本身传达的是"空闲"，而它恰恰是
-/// "正在干活"时最常停住的那一帧。
-///
-/// 换 braille 还有一层安全性：`●`/`○` 是 East Asian **Ambiguous** 宽度类，
-/// 当初要小心翼翼正是怕 CJK 终端里变成双宽、与单宽字符交替时把整行文字推来推去
-/// （Alternating wide/narrow glyphs move subsequent text）。braille pattern
-/// (U+2800..U+28FF) 是 **Neutral**，任何终端下都是单宽，比被替换掉的两个字符
-/// 更不容易出问题。
-pub(super) const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
 /// spinner 动词表。
 ///
 /// 这一版直接采用 Claude Code 真实的 187 条（随 source map 泄露的 `getSpinnerVerbs`
@@ -308,17 +295,12 @@ pub(super) fn lerp_color(a: Color, b: Color, factor: f64) -> Color {
     }
 }
 
-/// 呼吸脉动：在 0.7–1.0 之间明暗循环，给静息状态一点生命感。
+/// 呼吸脉动：用平滑余弦代替阶梯亮度，避免字形转动时又叠加快速闪烁。
+/// 一个周期为 `speed * 24` 帧；默认约 2.4–3.6 秒，亮度保持在 0.7–1.0。
 pub(super) fn pulse_color(base: Color, tick: u64, speed: u64) -> Color {
-    let phase = (tick / speed) % 6;
-    let intensity = match phase {
-        0 => 0.7,
-        1 => 0.85,
-        2 => 1.0,
-        3 => 1.0,
-        4 => 0.85,
-        _ => 0.7,
-    };
+    let period = speed.max(1).saturating_mul(24);
+    let phase = (tick % period) as f64 / period as f64 * std::f64::consts::TAU;
+    let intensity = 0.85 - 0.15 * phase.cos();
     match base {
         Color::Rgb(r, g, b) => Color::Rgb(
             (r as f64 * intensity) as u8,
@@ -445,6 +427,18 @@ pub(super) fn shimmer_segments(text: &str, animation_tick: u64) -> Vec<(&str, bo
     }
 
     segments
+}
+
+/// 按显示列裁剪标题，省略号由行构建处统一追加，避免窄屏溢出或重复标点。
+pub(super) fn fit_label(text: &str, budget: usize) -> &str {
+    let mut used = 0;
+    for (offset, ch) in text.char_indices() {
+        used += ch.width().unwrap_or(0);
+        if used > budget {
+            return &text[..offset];
+        }
+    }
+    text
 }
 
 /// spinner 动词的最大显示宽度（列）。

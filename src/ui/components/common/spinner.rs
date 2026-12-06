@@ -7,10 +7,13 @@ const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦
 /// 简单的 ASCII spinner
 const ASCII_SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
 
-/// 获取当前 spinner 帧
+/// 字形每三帧推进一次；20–30fps 下每步约 100–150ms，避免高速闪动。
+const SPINNER_TICKS_PER_FRAME: u64 = 3;
+
+/// 获取当前 spinner 帧；渲染帧与字形帧分离，文字流光仍可逐帧更新。
 pub fn get_spinner_frame(tick: u64) -> &'static str {
-    let idx = (tick as usize) % SPINNER_FRAMES.len();
-    SPINNER_FRAMES[idx]
+    let idx = (tick / SPINNER_TICKS_PER_FRAME) % SPINNER_FRAMES.len() as u64;
+    SPINNER_FRAMES[idx as usize]
 }
 
 /// 获取 ASCII spinner 帧
