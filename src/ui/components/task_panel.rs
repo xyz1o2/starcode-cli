@@ -51,6 +51,11 @@ pub struct TaskPanel {
     pub auto_hide_at: Option<std::time::Instant>, // When to auto-hide after all tasks complete
     /// 一次性修改信号：下一次自动显示检查后消费，不能让旧修改反复重开面板。
     pub tasks_modified_since_load: bool,
+    /// 用户自己动过这份清单（面板按键写盘，或手动按 Ctrl+T 打开）。
+    ///
+    /// 只有这类清单在 agent 停下后仍算"活跃"；agent 写下的残留项在回合结束后
+    /// 一律视为过期，5 秒后收起——否则模型收尾没标完的 pending 会让框一直挂着。
+    pub user_edited_since_load: bool,
     /// 仅在 agent 从 idle 进入新回合时允许重新自动显示，普通 tick 不重复触发。
     was_agent_active: bool,
     /// 上次装载数据时文件的 mtime。渲染每帧比对一次，发现文件更新就自动 reload。
@@ -91,6 +96,7 @@ impl TaskPanel {
             view_mode: TaskViewMode::All,
             auto_hide_at: None,
             tasks_modified_since_load: false,
+            user_edited_since_load: false,
             was_agent_active: false,
             last_loaded_mtime: mtime,
             active_goals,
@@ -139,6 +145,11 @@ impl TaskPanel {
                 .and_then(|m| m.modified().ok());
             self.last_loaded_path = Some(path);
         }
+        // `save()` 只有面板按键（增删改、勾选、移动）会走，agent 的 TodoWrite /
+        // TaskUpdate 直接写文件不经过这里。所以这是"用户自己在管这份清单"的
+        // 权威信号：idle 时不能被 5 秒计时自动收走。
+        self.user_edited_since_load = true;
+        self.tasks_modified_since_load = true;
     }
 
     pub fn reload(&mut self) {
@@ -382,6 +393,9 @@ impl TaskPanel {
         } else {
             // Reset selection when showing to avoid stale index
             self.list_state.select(None);
+            // 用户明确按 Ctrl+T 打开：即使 agent 早已停下、清单只剩残留项，
+            // 也不能 5 秒后自己收走。
+            self.user_edited_since_load = true;
         }
     }
 
@@ -412,32 +426,33 @@ impl TaskPanel {
     }
 
     /// 记录本次任务修改；多个写者通知可合并，自动显示检查只消费一次。
+    ///
+    /// 走这条路径的是 agent 的 TodoWrite / TaskUpdate：清单重新回到 agent 手里，
+    /// 用户侧的"我在管这份清单"标记作废，回合结束后残留项按过期处理。
     pub fn mark_modified(&mut self) {
         self.tasks_modified_since_load = true;
+        self.user_edited_since_load = false;
     }
 
     /// Check if we should auto-hide (all tasks completed, 5s delay)
     ///
-    /// `agent_active` = agent 正在跑（`ChatState::is_processing`）。进行中的任务
-    /// 只有在 agent 真在跑时才算"活跃"——模型收尾经常不把最后一项标 completed，
-    /// 纯按数据状态判断的话这项会让 5 秒计时器永远启动不了，面板一直挂在输入框
-    /// 上方不收起。判定标准和面板 spinner 一致（`render_task_panel_mut` 的
-    /// `agent_active`），两处都由 turn 生命周期驱动而不是数据状态驱动
-    /// （对标 CCB issue #58297 的 v2.1.141 修复）。
+    /// `agent_active` = agent 正在跑（`ChatState::is_processing`）。未完成项只有在
+    /// agent 真在跑、或用户自己动过清单时才算"活跃"——模型收尾经常不把最后几项
+    /// 标 completed，纯按数据状态判断的话这些残留会让 5 秒计时器永远启动不了，
+    /// 面板一直挂在输入框上方不收起。判定标准和面板 spinner 一致
+    /// （`render_task_panel_mut` 的 `agent_active`），两处都由 turn 生命周期驱动
+    /// 而不是数据状态驱动（对标 CCB issue #58297 的 v2.1.141 修复）。
     pub fn check_auto_hide(&mut self, agent_active: bool) {
         // active goal 常驻面板：目标循环一跑几小时是常态，5 秒收起计时
         // 不该把 goal 进度条一起收走。手动隐藏不受影响（is_visible=false）。
+        let has_unfinished = self.task_manager.graph.nodes.values().any(|n| {
+            matches!(
+                n.status,
+                TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::Blocked
+            )
+        });
         let has_active = !self.active_goals.is_empty()
-            || self
-                .task_manager
-                .graph
-                .nodes
-                .values()
-                .any(|n| match n.status {
-                    TaskStatus::Pending | TaskStatus::Blocked => true,
-                    TaskStatus::InProgress => agent_active,
-                    TaskStatus::Completed | TaskStatus::Skipped => false,
-                });
+            || (has_unfinished && (agent_active || self.user_edited_since_load));
 
         if has_active {
             self.auto_hide_at = None;
@@ -972,11 +987,14 @@ pub fn render_task_panel_mut(
 
     // 对标 CCB TaskListV2 standalone 头："<N> tasks (<K> done, <M> in progress, <P> open)"
     // in_progress 计数只在 >0 时出现，和参考实现一致
+    //
+    // 计数只统计**实际渲染出来的行**（`flatten_tasks` 已按 30s TTL 过滤掉过期
+    // 的已完成项）。按整个 graph 计数会出现头部写 "3 · 1 done" 却只画 2 行。
     let mut total = 0usize;
     let mut completed = 0usize;
     let mut pending = 0usize;
     let mut in_progress = 0usize;
-    for node in panel.task_manager.graph.nodes.values() {
+    for (node, _) in &flat_tasks {
         total += 1;
         match node.status {
             TaskStatus::Pending => pending += 1,
@@ -1279,6 +1297,7 @@ mod tests {
             view_mode: TaskViewMode::All,
             auto_hide_at: None,
             tasks_modified_since_load: false,
+            user_edited_since_load: false,
             was_agent_active: false,
             last_loaded_mtime: None,
             active_goals: Vec::new(),
@@ -1500,19 +1519,49 @@ mod tests {
     }
 
     #[test]
-    fn pending_blocks_auto_hide_in_both_agent_states() {
-        // 未完成的任务无论 agent 是否在跑都算活跃——收起只针对"agent 停了 +
-        // 只剩残留 in_progress"这一种情况
-        for agent_active in [false, true] {
-            let mut panel = empty_panel();
-            add_root(&mut panel, TaskNode::new("real work".into()));
-            panel.is_visible = true;
-            panel.check_auto_hide(agent_active);
-            assert!(
-                panel.auto_hide_at.is_none(),
-                "pending 任务在 agent_active={agent_active} 下都不该收起"
-            );
-        }
+    fn pending_holds_only_while_agent_runs_or_user_owns_the_list() {
+        // agent 在跑：pending 是真待办，不能收起
+        let mut panel = empty_panel();
+        add_root(&mut panel, TaskNode::new("real work".into()));
+        panel.is_visible = true;
+        panel.check_auto_hide(true);
+        assert!(
+            panel.auto_hide_at.is_none(),
+            "agent 还在跑，pending 任务不该启动收起计时"
+        );
+
+        // agent 停了、清单也没人动过：残留 pending 是过期状态，必须启动收起计时。
+        // 这就是"todo 早就做完了，框却一直挂着"的成因。
+        panel.check_auto_hide(false);
+        assert!(
+            panel.auto_hide_at.is_some(),
+            "idle 残留 pending 该启动收起计时"
+        );
+
+        // 用户自己动过清单（面板按键写盘 / Ctrl+T 手动打开）：idle 也保持打开
+        let mut owned = empty_panel();
+        add_root(&mut owned, TaskNode::new("my own list".into()));
+        owned.is_visible = true;
+        owned.user_edited_since_load = true;
+        owned.check_auto_hide(false);
+        assert!(
+            owned.auto_hide_at.is_none(),
+            "用户自己在管的清单不能被自动收走"
+        );
+    }
+
+    #[test]
+    fn agent_write_releases_user_ownership() {
+        let mut panel = empty_panel();
+        add_root(&mut panel, TaskNode::new("agent work".into()));
+        panel.is_visible = true;
+        panel.user_edited_since_load = true;
+        panel.mark_modified();
+        panel.check_auto_hide(false);
+        assert!(
+            panel.auto_hide_at.is_some(),
+            "agent 重新接管清单后，idle 残留该能收起"
+        );
     }
 
     /// 只推进真实显隐链路，不调用会读磁盘的 `tick_task_panel`。
@@ -1663,22 +1712,44 @@ mod tests {
     }
 
     #[test]
-    fn visibility_ticks_keep_pending_and_blocked_work_open() {
+    fn visibility_ticks_collapse_idle_leftovers_and_keep_user_lists_open() {
+        // agent 写下的 pending/blocked：回合内可见，回合结束后 5 秒收起
         for status in [TaskStatus::Pending, TaskStatus::Blocked] {
             let (mut state, _) = visibility_state(status.clone());
+            state.is_processing = true;
             state.task_panel.mark_modified();
-            for agent_active in [false, false, true, true, false] {
-                state.is_processing = agent_active;
+            tick_visibility(&mut state);
+            assert!(state.task_panel.is_visible, "{status:?} 任务在回合内必须可见");
+            assert!(state.task_panel.auto_hide_at.is_none());
+
+            state.is_processing = false;
+            tick_visibility(&mut state);
+            assert!(
+                state.task_panel.auto_hide_at.is_some(),
+                "{status:?} 残留该启动收起计时"
+            );
+            expire_visibility_timer(&mut state);
+            for _ in 0..8 {
                 tick_visibility(&mut state);
-                assert!(state.task_panel.is_visible, "{status:?} 任务不能被收起");
+                assert!(
+                    !state.task_panel.is_visible,
+                    "{status:?} 残留不能被普通 tick 重开"
+                );
                 assert!(state.task_panel.auto_hide_at.is_none());
             }
-            state.task_panel.toggle_visibility();
-            for _ in 0..4 {
-                tick_visibility(&mut state);
-                assert!(!state.task_panel.is_visible);
-                assert!(state.task_panel.manually_hidden);
-            }
+        }
+
+        // 用户手动按 Ctrl+T 打开的清单：idle 也不收起
+        let (mut state, _) = visibility_state(TaskStatus::Pending);
+        state.task_panel.mark_modified();
+        tick_visibility(&mut state);
+        state.task_panel.toggle_visibility();
+        state.task_panel.toggle_visibility();
+        for agent_active in [false, false, true, false] {
+            state.is_processing = agent_active;
+            tick_visibility(&mut state);
+            assert!(state.task_panel.is_visible, "用户手动打开的清单不能自动收起");
+            assert!(state.task_panel.auto_hide_at.is_none());
         }
     }
 
@@ -2096,6 +2167,27 @@ mod tests {
             header.contains("Tasks 3 · 0 done · 0 active · 3 open"),
             "头部应把 blocked/skipped 计入 open，实际 {header:?}"
         );
+    }
+
+    /// 头部计数只统计实际渲染出来的行：超过 30s TTL 的已完成项已从清单里消失，
+    /// 不能再让 "N · done · active · open" 出现数字对不上行数的展示。
+    #[test]
+    fn header_counts_only_rendered_rows() {
+        let mut panel = empty_panel();
+        let mut stale = with_status("stale done", TaskStatus::Completed);
+        stale.completed_at = Some(Utc::now() - chrono::Duration::seconds(31));
+        add_root(&mut panel, stale);
+        add_root(&mut panel, with_status("fresh done", TaskStatus::Completed));
+        add_root(&mut panel, with_status("write report", TaskStatus::Pending));
+
+        let rows = render_rows(&mut panel, 80, false);
+        let header = &rows[0];
+        assert!(
+            header.contains("Tasks 2 · 1 done · 0 active · 1 open"),
+            "头部只应统计画出来的行，实际 {header:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("fresh done")));
+        assert!(!rows.iter().any(|row| row.contains("stale done")));
     }
 
     /// 固定内存数据；目标时间不会参与外观，任务也不使用依赖墙钟的完成状态。
