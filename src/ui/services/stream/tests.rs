@@ -8,7 +8,7 @@ async fn compaction_command_animation_lasts_until_done_or_error_including_noop()
         crate::commands::handle_command(
             "compact",
             Vec::new(),
-            crate::commands::CommandContext {
+            crate::commands::execution::CommandContext {
                 state: &mut state,
                 agent_tx: &agent_tx,
             },
@@ -85,7 +85,7 @@ async fn compaction_animation_is_cleared_by_interrupt_and_by_a_new_turn() {
         crate::commands::handle_command(
             "compact",
             Vec::new(),
-            crate::commands::CommandContext {
+            crate::commands::execution::CommandContext {
                 state: &mut state,
                 agent_tx: &agent_tx,
             },
