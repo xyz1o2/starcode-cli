@@ -3,7 +3,19 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const MODEL_ROLES: [&str; 3] = ["haiku", "sonnet", "opus"];
+pub const MODEL_ROLES: [&str; 3] = ["light", "balanced", "powerful"];
+const LEGACY_MODEL_ROLES: [&str; 3] = ["haiku", "sonnet", "opus"];
+
+/// 通用档位名用于新调用与配置；旧名称仍作为兼容别名，绝不改写真实模型 ID。
+pub fn canonical_model_role(role: &str) -> Option<&'static str> {
+    MODEL_ROLES
+        .iter()
+        .zip(LEGACY_MODEL_ROLES)
+        .find(|(current, legacy)| {
+            role.trim().eq_ignore_ascii_case(current) || role.trim().eq_ignore_ascii_case(legacy)
+        })
+        .map(|(current, _)| *current)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,6 +54,16 @@ impl SubagentModelSettings {
             .unwrap_or_default())
     }
 
+    /// 优先读取新档位键，兼容已有配置；映射值始终是实际模型 ID。
+    pub fn role_model(&self, role: &str) -> Option<&str> {
+        let role = canonical_model_role(role)?;
+        let index = MODEL_ROLES.iter().position(|current| *current == role)?;
+        self.roles
+            .get(role)
+            .or_else(|| self.roles.get(LEGACY_MODEL_ROLES[index]))
+            .map(String::as_str)
+    }
+
     /// 角色映射值是终端真实 ID，不再解析为角色或策略关键字。
     pub fn validate_role_model(model: &str) -> Result<&str, String> {
         let model = model.trim();
@@ -64,11 +86,8 @@ impl SubagentModelSettings {
         {
             return Ok(parent_model.to_string());
         }
-        if let Some(role) = MODEL_ROLES
-            .iter()
-            .find(|role| selection.eq_ignore_ascii_case(role))
-        {
-            let model = self.roles.get(*role).ok_or_else(|| {
+        if let Some(role) = canonical_model_role(selection) {
+            let model = self.role_model(role).ok_or_else(|| {
                 format!(
                     "Subagent model role '{role}' is not configured for the current provider. \
                      Configure it in the Subagent models panel, use a real model ID, or use inherit."
@@ -83,18 +102,18 @@ impl SubagentModelSettings {
     pub fn selection_hint(&self) -> String {
         let configured = MODEL_ROLES
             .iter()
-            .filter_map(|role| self.roles.get(*role).map(|model| format!("{role}={model}")))
+            .filter_map(|role| self.role_model(role).map(|model| format!("{role}={model}")))
             .collect::<Vec<_>>();
         format!(
             "Subagent model selection (current provider only): default={}. Configured roles: {}. \
              In auto mode you decide Agent.model based on the delegated task: prefer configured \
-             haiku for bounded lookups, sonnet for implementation/review, opus for difficult reasoning. \
+             light for bounded lookups, balanced for implementation/review, powerful for difficult reasoning. \
              Use only configured roles, a known real model ID, or inherit; do not guess model IDs. \
              When the default is not auto, omit Agent.model to honor the user's fixed policy unless \
              the user explicitly requests an override. An omitted model uses the custom agent's \
              configured model first, then the default policy. Explicit inherit keeps the parent model. No role changes the provider or reduces context. \
              Delegate a focused prompt; do not fork the full conversation unless needed.",
-            self.default_model,
+            canonical_model_role(&self.default_model).unwrap_or(&self.default_model),
             if configured.is_empty() {
                 "none (omit model or use inherit)".to_string()
             } else {
@@ -127,7 +146,7 @@ mod tests {
             settings.resolve(Some("haiku"), "parent").unwrap(),
             "small-model"
         );
-        assert!(settings.selection_hint().contains("haiku=small-model"));
+        assert!(settings.selection_hint().contains("light=small-model"));
         assert!(settings.selection_hint().contains("you decide Agent.model"));
     }
 
@@ -144,6 +163,41 @@ mod tests {
         ] {
             assert_eq!(settings.resolve(requested, "parent").unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn generic_tiers_and_legacy_aliases_resolve_the_same_configured_model() {
+        for (role, legacy) in MODEL_ROLES.into_iter().zip(LEGACY_MODEL_ROLES) {
+            let mut settings = SubagentModelSettings {
+                default_model: legacy.into(),
+                roles: HashMap::from([(legacy.into(), "old-model".into())]),
+            };
+            assert_eq!(
+                canonical_model_role(&format!(" {} ", role.to_uppercase())),
+                Some(role)
+            );
+            for selection in [role, legacy] {
+                assert_eq!(
+                    settings.resolve(Some(selection), "parent").unwrap(),
+                    "old-model"
+                );
+            }
+            assert_eq!(settings.resolve(None, "parent").unwrap(), "old-model");
+            settings.roles.insert(role.into(), "new-model".into());
+            // 新键优先，旧调用与旧默认策略也使用新绑定。
+            for selection in [role, legacy] {
+                assert_eq!(
+                    settings.resolve(Some(selection), "parent").unwrap(),
+                    "new-model"
+                );
+            }
+            assert_eq!(settings.resolve(None, "parent").unwrap(), "new-model");
+            let hint = settings.selection_hint();
+            assert!(hint.contains(&format!("default={role}")));
+            assert!(hint.contains(&format!("{role}=new-model")));
+            assert!(!hint.contains(legacy));
+        }
+        assert_eq!(canonical_model_role("real-model-id"), None);
     }
 
     #[test]
@@ -171,7 +225,9 @@ mod tests {
             );
         }
         let mut settings = settings();
-        for model_id in ["haiku", "SONNET", "opus", "inherit", "auto"] {
+        for model_id in [
+            "haiku", "SONNET", "opus", "inherit", "auto", "light", "balanced", "powerful",
+        ] {
             settings.roles.insert("haiku".into(), model_id.into());
             assert_eq!(settings.resolve(None, "parent").unwrap(), model_id);
             assert_eq!(settings.resolve(Some("haiku"), "parent").unwrap(), model_id);

@@ -380,7 +380,7 @@ fn palette_scope(mode: &PaletteMode, query: &str) -> String {
             return format!(
                 "{} · {}",
                 crate::core::i18n::t1("palette.subagent.role_mappings"),
-                role
+                crate::ui::services::subagent_models::role_label(role)
             );
         }
         PaletteMode::AgentMode => "Approval mode",
@@ -694,9 +694,12 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
             .clone()
             .unwrap_or_else(|| crate::core::i18n::t1("palette.subagent.description"));
         f.render_widget(
-            Paragraph::new(notice)
-                .style(Style::default().fg(inactive_color))
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(format!(
+                "{notice}\n{}",
+                crate::core::i18n::t1("palette.subagent.legend")
+            ))
+            .style(Style::default().fg(inactive_color))
+            .wrap(Wrap { trim: false }),
             chunks[1],
         );
     }
@@ -1038,6 +1041,54 @@ mod tests {
     }
 
     #[test]
+    fn subagent_tiers_and_model_bindings_are_visible_in_the_rendered_menu() {
+        let mut state = ChatState::test_fixture();
+        state.current_provider_id = Some("alpha".into());
+        state.current_model = "parent-model".into();
+        state.subagent_model_settings_provider_id = Some("alpha".into());
+        state.subagent_model_settings.default_model = "haiku".into();
+        state.subagent_model_settings.roles = [
+            ("haiku".into(), "mini-model".into()),
+            ("balanced".into(), "mid-model".into()),
+            ("powerful".into(), "large-model".into()),
+        ]
+        .into();
+        state.open_palette(PaletteMode::SubagentModels);
+        let original = state.subagent_model_settings.clone();
+        for width in [80, 120] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|f| render_palette(f, f.area(), &mut state))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..24)
+                .flat_map(|y| (0..width).map(move |x| buffer[(x, y)].symbol()))
+                .collect();
+            for (role, model) in [
+                ("light", "mini-model"),
+                ("balanced", "mid-model"),
+                ("powerful", "large-model"),
+            ] {
+                let label = format!(
+                    "{} -> {model}",
+                    crate::ui::services::subagent_models::role_label(role)
+                );
+                assert!(text.contains(&label), "width={width}: missing {label}");
+            }
+            assert!(text.contains(&crate::core::i18n::t1("palette.subagent.legend")));
+            for legacy in ["haiku", "sonnet", "opus"] {
+                assert!(
+                    !text.contains(legacy),
+                    "legacy tier leaked into menu: {legacy}"
+                );
+            }
+            assert_eq!(state.current_model, "parent-model");
+            assert_eq!(state.subagent_model_settings, original);
+        }
+    }
+
+    #[test]
     fn subagent_locale_keys_exist_in_both_languages() {
         let english: serde_json::Value =
             serde_json::from_str(include_str!("../../../../i18n/en-US.json")).unwrap();
@@ -1047,10 +1098,19 @@ mod tests {
             "title",
             "description",
             "default_strategy",
+            "legend",
             "auto",
             "auto_desc",
+            "inherit",
             "inherit_desc",
-            "fixed_desc",
+            "fixed",
+            "not_bound",
+            "tier.light",
+            "tier.balanced",
+            "tier.powerful",
+            "tier.light_desc",
+            "tier.balanced_desc",
+            "tier.powerful_desc",
             "current",
             "role_mappings",
             "unmapped",

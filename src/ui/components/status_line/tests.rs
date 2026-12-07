@@ -1,6 +1,53 @@
 //! 状态栏与 spinner 的测试。
 
 #[test]
+fn compaction_animation_is_ascii_stable_and_fits_narrow_widths() {
+    let mut state = crate::ui::state::ChatState::test_fixture();
+    state.is_processing = true;
+    state.compaction_started_at = Some(std::time::Instant::now());
+    state.current_status_line = Some("Waiting for provider response".into());
+    let label = crate::core::i18n::t1("ui.compaction.working");
+    let frames: Vec<_> = (0..24)
+        .map(crate::ui::components::common::spinner::get_compaction_frame)
+        .collect();
+    assert!(frames
+        .iter()
+        .all(|frame| frame.is_ascii() && frame.len() == 11));
+    assert_eq!(frames[0], frames[2]);
+    assert_ne!(frames[2], frames[3]);
+    for tick in [0, 3, 12, 23, u64::MAX] {
+        state.animation_tick = tick;
+        for width in [0, 1, 2, 3, 8, 16, 24, 44, 80, 120] {
+            let lines = processing_spinner_line(&state, width);
+            assert_eq!(lines.len(), 2);
+            assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+            let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+            if width >= 24 {
+                assert!(text.contains(&label), "{width}: {text}");
+            }
+            if width >= 44 {
+                assert!(text
+                    .contains(crate::ui::components::common::spinner::get_compaction_frame(tick)));
+            }
+            assert!(!text.contains("Waiting for provider"));
+        }
+    }
+    state.is_awaiting_confirmation = true;
+    assert!(
+        !crate::ui::utils::text::line_plain_text(&processing_spinner_line(&state, 80)[1])
+            .contains(&label)
+    );
+    state.is_awaiting_confirmation = false;
+    state.cancelling_since = Some(std::time::Instant::now());
+    assert!(
+        !crate::ui::utils::text::line_plain_text(&processing_spinner_line(&state, 80)[1])
+            .contains(&label)
+    );
+    state.is_processing = false;
+    assert!(processing_spinner_line(&state, 80).is_empty());
+}
+
+#[test]
 fn retry_progress_stays_visible_at_narrow_width_without_extra_rows() {
     let mut state = crate::ui::state::ChatState::test_fixture();
     state.is_processing = true;

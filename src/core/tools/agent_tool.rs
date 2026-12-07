@@ -149,7 +149,7 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Model role (haiku/sonnet/opus, only if configured) or real model ID on the current provider. In auto mode YOU choose per task: haiku for bounded lookups, sonnet for implementation/review, opus for difficult reasoning. Omit to use the custom agent's configured model, then the provider's subagent default policy. Use inherit explicitly to keep the parent model. Never guess an unconfigured role or model ID. This does not switch providers or trim context."
+                    "description": "Model tier (light/balanced/powerful, only if configured) or real model ID on the current provider. In auto mode YOU choose per task: light for bounded lookups, balanced for implementation/review, powerful for difficult reasoning. Omit to use the custom agent's configured model, then the provider's subagent default policy. Use inherit explicitly to keep the parent model. Never guess an unconfigured role or model ID. This does not switch providers or trim context."
                 },
                 "resume": {
                     "type": "string",

@@ -22,6 +22,21 @@ pub fn get_ascii_spinner_frame(tick: u64) -> &'static str {
     ASCII_SPINNER_FRAMES[idx]
 }
 
+/// 两侧向中心收拢的等宽 ASCII 动画，只表达忙碌，不伪造完成百分比。
+pub fn get_compaction_frame(tick: u64) -> &'static str {
+    const FRAMES: &[&str] = &[
+        "[>       <]",
+        "[ >     < ]",
+        "[  >   <  ]",
+        "[   > <   ]",
+        "[    #    ]",
+        "[   > <   ]",
+        "[  >   <  ]",
+        "[ >     < ]",
+    ];
+    FRAMES[((tick / SPINNER_TICKS_PER_FRAME) % FRAMES.len() as u64) as usize]
+}
+
 /// 渲染 spinner
 pub fn render_spinner(tick: u64, color: Color) -> Span<'static> {
     Span::styled(get_spinner_frame(tick), Style::default().fg(color))

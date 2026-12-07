@@ -132,12 +132,12 @@ pub(crate) async fn execute_palette_action(
         }
         PaletteAction::InputSubagentModelRole { provider_id, role } => {
             if !subagent_models::guard_provider(state, &provider_id)
-                || !crate::core::agents::model_selection::MODEL_ROLES.contains(&role.as_str())
+                || crate::core::agents::model_selection::canonical_model_role(&role).is_none()
             {
                 return Ok(());
             }
-            state.input_modal_title =
-                crate::core::i18n::t1("palette.subagent.input_title").replace("{role}", &role);
+            state.input_modal_title = crate::core::i18n::t1("palette.subagent.input_title")
+                .replace("{role}", &subagent_models::role_label(&role));
             state.input_modal_prompt = crate::core::i18n::t1("palette.subagent.input_prompt")
                 .replace("{provider}", &provider_id);
             state.input_modal_value.clear();
@@ -149,7 +149,7 @@ pub(crate) async fn execute_palette_action(
                 ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::REVERSED),
             );
             if state.subagent_model_settings_provider_id.as_deref() == Some(&provider_id) {
-                if let Some(model) = state.subagent_model_settings.roles.get(&role) {
+                if let Some(model) = state.subagent_model_settings.role_model(&role) {
                     state.modal_textarea.insert_str(model);
                 }
             }

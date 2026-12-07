@@ -320,6 +320,47 @@ fn confirmation_status_lines(state: &ChatState, width: u16) -> Vec<Line<'static>
     vec![Line::from(""), Line::from(spans)]
 }
 
+/// 压缩沿用固定的两行进度区；宽屏显示收拢动画，窄屏退为单列 ASCII spinner。
+fn compaction_status_lines(state: &ChatState, width: u16) -> Vec<Line<'static>> {
+    use crate::ui::components::common::spinner::{get_ascii_spinner_frame, get_compaction_frame};
+
+    let theme = state.theme_manager.current();
+    let label = crate::core::i18n::t1("ui.compaction.working");
+    let animation = if width as usize >= label.width() + 14 {
+        get_compaction_frame(state.animation_tick)
+    } else {
+        get_ascii_spinner_frame(state.animation_tick / 3)
+    };
+    let prefix = match width {
+        0 => String::new(),
+        1 => animation.to_string(),
+        2 => format!(" {animation}"),
+        _ => format!(" {animation} "),
+    };
+    let elapsed = state
+        .compaction_started_at
+        .map(|start| start.elapsed().as_secs())
+        .unwrap_or(0);
+    let clock = format!(" ({})", format_elapsed(elapsed));
+    let budget = (width as usize).saturating_sub(prefix.width());
+    // 优先保留完整阶段；时钟和中断提示只能使用剩余空间。
+    let title = spinner::fit_label(&label, budget);
+    let mut spans = vec![
+        Span::styled(prefix, Style::default().fg(theme.primary)),
+        Span::styled(title.to_string(), Style::default().fg(theme.primary)),
+    ];
+    let mut remaining = budget.saturating_sub(title.width());
+    if clock.width() <= remaining {
+        remaining -= clock.width();
+        spans.push(Span::styled(clock, Style::default().fg(theme.secondary)));
+    }
+    let hint = format!(" · {}", interrupt_hint());
+    if width >= INTERRUPT_HINT_MIN_WIDTH && hint.width() <= remaining {
+        spans.push(Span::styled(hint, Style::default().fg(theme.inactive)));
+    }
+    vec![Line::from(""), Line::from(spans)]
+}
+
 /// 工具名在状态行里的显示上限（字符数）。
 const TOOL_NAME_MAX_CHARS: usize = 30;
 
@@ -352,6 +393,9 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
     }
     if !state.is_processing {
         return vec![];
+    }
+    if state.compaction_started_at.is_some() && state.cancelling_since.is_none() {
+        return compaction_status_lines(state, width);
     }
     let elapsed = state
         .processing_started_at

@@ -1,5 +1,5 @@
 //! 子代理模型设置：导航时加载，保存成功后才更新 UI，不通知主会话运行时。
-use crate::core::agents::model_selection::{SubagentModelSettings, MODEL_ROLES};
+use crate::core::agents::model_selection::{canonical_model_role, SubagentModelSettings};
 use crate::core::config::settings_manager::SettingsManager;
 use crate::core::i18n;
 use crate::ui::state::{ChatState, PaletteMode};
@@ -12,6 +12,17 @@ pub(crate) enum SettingsEdit {
 
 pub(crate) fn is_current_provider(state: &ChatState, provider_id: &str) -> bool {
     !provider_id.trim().is_empty() && state.current_provider_id.as_deref() == Some(provider_id)
+}
+
+/// 标尺仅表达用户配置的能力档位，不是实测能力、参数规模或价格。
+pub(crate) fn role_label(role: &str) -> String {
+    let (meter, key) = match canonical_model_role(role) {
+        Some("light") => ("[#--]", "palette.subagent.tier.light"),
+        Some("balanced") => ("[##-]", "palette.subagent.tier.balanced"),
+        Some("powerful") => ("[###]", "palette.subagent.tier.powerful"),
+        _ => return role.to_string(),
+    };
+    format!("{meter} {}", i18n::t1(key))
 }
 
 fn notify(state: &mut ChatState, key: &str) {
@@ -74,7 +85,7 @@ pub(crate) async fn prepare_navigation(state: &mut ChatState, mode: &PaletteMode
             true
         }
         PaletteMode::SubagentModelRole { provider_id, role } => {
-            if !guard_provider(state, provider_id) || !MODEL_ROLES.contains(&role.as_str()) {
+            if !guard_provider(state, provider_id) || canonical_model_role(role).is_none() {
                 return false;
             }
             load(state).await
@@ -100,21 +111,25 @@ fn apply_edit(
     match edit {
         SettingsEdit::Default(model) => {
             if !matches!(model.as_str(), "auto" | "inherit")
-                && !MODEL_ROLES.contains(&model.as_str())
+                && canonical_model_role(&model).is_none()
             {
                 return None;
             }
-            updated.default_model = model;
+            updated.default_model = canonical_model_role(&model).unwrap_or(&model).to_string();
         }
         SettingsEdit::Role { role, model } => {
-            if !MODEL_ROLES.contains(&role.as_str()) {
-                return None;
-            }
+            let role = canonical_model_role(&role)?;
+            let model = model
+                .as_deref()
+                .map(SubagentModelSettings::validate_role_model)
+                .transpose()
+                .ok()?;
+            // 清除同档旧别名，避免取消新绑定后旧配置又悄悄生效。
+            updated
+                .roles
+                .retain(|key, _| canonical_model_role(key) != Some(role));
             if let Some(model) = model {
-                let model = SubagentModelSettings::validate_role_model(&model).ok()?;
-                updated.roles.insert(role, model.to_string());
-            } else {
-                updated.roles.remove(&role);
+                updated.roles.insert(role.to_string(), model.to_string());
             }
         }
     }
@@ -182,7 +197,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(mapped.roles["haiku"], "actual-small-model");
+        assert_eq!(mapped.roles["light"], "actual-small-model");
         assert_eq!(mapped.default_model, "auto");
         let fixed = apply_edit(
             &mut providers,
@@ -190,7 +205,7 @@ mod tests {
             SettingsEdit::Default("haiku".into()),
         )
         .unwrap();
-        assert_eq!(fixed.default_model, "haiku");
+        assert_eq!(fixed.default_model, "light");
         assert_eq!(fixed.roles, mapped.roles);
         let cleared = apply_edit(
             &mut providers,
@@ -201,9 +216,62 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!cleared.roles.contains_key("haiku"));
-        assert_eq!(cleared.default_model, "haiku");
+        assert!(cleared.role_model("light").is_none());
+        assert_eq!(cleared.default_model, "light");
         assert_eq!(providers.as_ref().unwrap()["beta"], beta);
+    }
+
+    #[test]
+    fn editing_a_tier_migrates_legacy_keys_and_clearing_removes_both_names() {
+        let mut providers = Some(HashMap::from([(
+            "alpha".into(),
+            SubagentModelSettings {
+                default_model: "haiku".into(),
+                roles: HashMap::from([
+                    ("haiku".into(), "legacy-small".into()),
+                    ("light".into(), "new-small".into()),
+                    ("sonnet".into(), "middle-model".into()),
+                    ("custom-role".into(), "custom-model".into()),
+                ]),
+            },
+        )]));
+        let cleared = apply_edit(
+            &mut providers,
+            "alpha",
+            SettingsEdit::Role {
+                role: "light".into(),
+                model: None,
+            },
+        )
+        .unwrap();
+        assert!(cleared.role_model("light").is_none());
+        assert!(!cleared.roles.contains_key("haiku"));
+        assert!(cleared.resolve(None, "parent").is_err());
+        let updated = apply_edit(
+            &mut providers,
+            "alpha",
+            SettingsEdit::Role {
+                role: "haiku".into(),
+                model: Some("light".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.roles["light"], "light");
+        assert!(!updated.roles.contains_key("haiku"));
+        assert_eq!(updated.resolve(None, "parent").unwrap(), "light");
+        assert_eq!(updated.role_model("balanced"), Some("middle-model"));
+        assert_eq!(updated.roles["custom-role"], "custom-model");
+        let before = providers.clone();
+        assert!(apply_edit(
+            &mut providers,
+            "alpha",
+            SettingsEdit::Role {
+                role: "light".into(),
+                model: Some("\n".into()),
+            }
+        )
+        .is_none());
+        assert_eq!(providers, before);
     }
 
     #[test]

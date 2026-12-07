@@ -697,7 +697,32 @@ pub(super) fn render_sub_entries_verbose(
     all_blocks
 }
 
-/// Transcript 模式复用后台详情页的消息/工具渲染器，避免同一子条目因入口不同而变形。
+/// 工具转录只过滤终端控制序列；不解析 Markdown、裁剪参数或限制预览行数。
+fn render_transcript_tool_text(
+    text: &str,
+    style: Style,
+    area_width: u16,
+    prefix: &str,
+) -> Vec<Line<'static>> {
+    if area_width == 0 {
+        return Vec::new();
+    }
+    let clean = crate::ui::utils::render::strip_ansi_codes(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    let clean: String = clean
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n')
+        .collect();
+    let width = usize::from(area_width).saturating_sub(prefix.len()).max(1);
+    crate::ui::utils::text::wrap_detail(&clean, width)
+        .into_iter()
+        .map(|text| Line::from(Span::styled(format!("{prefix}{text}"), style)))
+        .collect()
+}
+
+/// 工具读取原始参数和展示结果；普通消息仍复用 Markdown 渲染器。
 fn render_sub_entry_verbose(
     state: &ChatState,
     entry: &ChatEntry,
@@ -705,6 +730,44 @@ fn render_sub_entry_verbose(
 ) -> Vec<Line<'static>> {
     if area_width == 0 {
         return Vec::new();
+    }
+
+    let theme = state.theme_manager.current();
+    let prefix = if area_width >= 8 { "    " } else { "" };
+    if entry.entry_type == crate::types::ChatEntryType::ToolCall {
+        if let Some(call) = &entry.tool_call {
+            let name = crate::ui::utils::format::tool_display_name(&call.function.name);
+            let (marker, color) = super::tool_render::get_tool_status_icon(entry, theme);
+            let mut lines = render_transcript_tool_text(
+                &format!("{marker} {name}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                area_width,
+                "",
+            );
+            if !call.function.arguments.is_empty() {
+                lines.extend(render_transcript_tool_text(
+                    &call.function.arguments,
+                    theme.subtle_style(),
+                    area_width,
+                    prefix,
+                ));
+            }
+            return lines;
+        }
+    } else if entry.entry_type == crate::types::ChatEntryType::ToolResult {
+        let output = entry
+            .tool_result
+            .as_ref()
+            .map(|result| result.display_output());
+        let text = output
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .unwrap_or(&entry.content);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let (_, color) = super::tool_render::get_tool_status_icon(entry, theme);
+        return render_transcript_tool_text(text, Style::default().fg(color), area_width, prefix);
     }
 
     let blocks = if super::tool_render::is_tool_entry(entry) {
@@ -1116,6 +1179,7 @@ mod tests {
         assert!(render_sub_entries_verbose(&state, &entries, 0).is_empty());
         for width in [1, 2, 5, 7, 8, 12, 24, 80] {
             let blocks = render_sub_entries_verbose(&state, &entries, width);
+            assert_eq!(blocks.len(), entries.len(), "width={width}");
             assert!(blocks
                 .iter()
                 .flatten()
@@ -1134,6 +1198,77 @@ mod tests {
                     "width={width}: missing {tail}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn transcript_preserves_query_raw_text_errors_and_restored_result_content() {
+        let state = ChatState::test_fixture();
+        let args = "{\n  \"query\": \"<thinking>literal</thinking>\",\n  \"limit\": 12\n}";
+        let raw = "\u{1b}[13;5u\u{1b}[57442;1:3u\t<thinking>literal</thinking>\r\n\n  中文  e\u{301}  END\u{7}\n";
+        let expected = "    <thinking>literal</thinking>\n\n  中文  e\u{301}  END\n";
+        for name in ["TaskList", "TaskGet"] {
+            let call = progress_tool_call(name, args);
+            let mut result = ChatEntry::tool_result(
+                "content is not the complete result",
+                call.clone(),
+                crate::types::ToolResult {
+                    success: false,
+                    output: Some(raw.into()),
+                    error: Some("QUERY_FAILURE".into()),
+                    data: None,
+                    llm_content: None,
+                },
+            );
+            for width in [2, 5, 7, 8, 12, 80] {
+                let blocks = render_sub_entries_verbose(
+                    &state,
+                    &[ChatEntry::tool_call("", call.clone()), result.clone()],
+                    width,
+                );
+                assert_eq!(blocks.len(), 2);
+                assert!(blocks
+                    .iter()
+                    .flatten()
+                    .all(|line| line.width() <= usize::from(width)));
+                let text = rendered_text(&blocks);
+                assert!(!text.contains('\u{1b}'));
+                assert!(!text.contains('\u{7}'));
+                let joined = blocks[1]
+                    .iter()
+                    .map(crate::ui::utils::text::line_plain_text)
+                    .collect::<String>()
+                    .replace(' ', "");
+                assert!(joined.contains("QUERY_FAILURE"));
+                assert!(joined.contains("<thinking>literal</thinking>"));
+                assert!(joined.ends_with("中文e\u{301}END"));
+            }
+            let blocks = render_sub_entries_verbose(
+                &state,
+                &[ChatEntry::tool_call("", call), result.clone()],
+                80,
+            );
+            let arguments = blocks[0]
+                .iter()
+                .skip(1)
+                .map(|line| crate::ui::utils::text::line_plain_text(line)[4..].to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(arguments, args);
+            let output = blocks[1]
+                .iter()
+                .map(|line| crate::ui::utils::text::line_plain_text(line)[4..].to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(output, format!("QUERY_FAILURE\n{expected}"));
+
+            // 恢复的旧条目可能只有 content，没有 tool_result 结构。
+            result.tool_result = None;
+            result.content = "RESTORED_RESULT".into();
+            assert!(
+                rendered_text(&render_sub_entries_verbose(&state, &[result], 80))
+                    .contains("RESTORED_RESULT")
+            );
         }
     }
 

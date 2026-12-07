@@ -1030,6 +1030,7 @@ async fn copy_selection_or_interrupt(state: &mut ChatState, agent_tx: &mpsc::Sen
     if cancelling_stale {
         state.is_streaming = false;
         state.is_processing = false;
+        state.compaction_started_at = None;
         state.cancelling_since = None;
     }
 
@@ -1041,6 +1042,7 @@ async fn copy_selection_or_interrupt(state: &mut ChatState, agent_tx: &mpsc::Sen
                 state.current_status_line = Some(crate::core::i18n::t1("ui.thinking.cancelling"));
                 state.active_retry_status = None;
                 state.is_processing = false;
+                state.compaction_started_at = None;
                 state.cancelling_since = Some(now);
             }
             Err(error) => {
@@ -1711,6 +1713,7 @@ pub async fn handle_key_event(
                 state.current_status_line = Some("Cancelling...".to_string());
                 state.active_retry_status = None;
                 state.is_processing = false;
+                state.compaction_started_at = None;
                 state.cancelling_since = Some(Instant::now());
                 return Ok(());
             }

@@ -20,7 +20,7 @@ pub enum PaletteMode {
     AgentMode,
     /// 子代理默认策略与当前 provider 的模型角色映射，不切换主会话模型。
     SubagentModels,
-    /// 配置 haiku / sonnet / opus 角色对应的真实模型。
+    /// 配置轻量 / 均衡 / 高阶能力档位对应的真实模型。
     SubagentModelRole {
         provider_id: String,
         role: String,

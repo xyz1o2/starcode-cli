@@ -1,6 +1,140 @@
 //! handle_stream_update 的测试。
 
 #[tokio::test]
+async fn compaction_command_animation_lasts_until_done_or_error_including_noop() {
+    for outcome in ["compressed", "noop", "error"] {
+        let mut state = ChatState::test_fixture();
+        let (agent_tx, mut agent_rx) = mpsc::channel(4);
+        crate::commands::handle_command(
+            "compact",
+            Vec::new(),
+            crate::commands::CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+        let AgentRequest::Compress { message_id, .. } = agent_rx.try_recv().unwrap() else {
+            panic!("expected compression request");
+        };
+        let started = state.compaction_started_at;
+        assert!(started.is_some());
+        handle_stream_update(
+            &mut state,
+            StreamMessage::Start {
+                message_id,
+                kind: StreamStartKind::Operation,
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.compaction_started_at, started);
+        handle_stream_update(
+            &mut state,
+            StreamMessage::StatusUpdate {
+                message_id,
+                status: "waiting for summarizer".into(),
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        let label = i18n::t1("ui.compaction.working");
+        let lines = crate::ui::components::status_line::processing_spinner_line(&state, 80);
+        assert!(crate::ui::utils::text::line_plain_text(&lines[1]).contains(&label));
+        if outcome == "error" {
+            handle_stream_update(
+                &mut state,
+                StreamMessage::Error {
+                    message_id,
+                    error: "summarizer unavailable".into(),
+                },
+                &agent_tx,
+            )
+            .await
+            .unwrap();
+        } else if outcome == "compressed" {
+            handle_stream_update(
+                &mut state,
+                StreamMessage::Content {
+                    message_id,
+                    content: "Context compacted".into(),
+                },
+                &agent_tx,
+            )
+            .await
+            .unwrap();
+        }
+        handle_stream_update(&mut state, StreamMessage::Done { message_id }, &agent_tx)
+            .await
+            .unwrap();
+        assert!(state.compaction_started_at.is_none(), "{outcome}");
+        assert!(!state.is_processing && !state.is_streaming, "{outcome}");
+        assert!(crate::ui::components::status_line::processing_spinner_line(&state, 80).is_empty());
+        assert_eq!(state.last_turn_failed, outcome == "error");
+    }
+}
+
+#[tokio::test]
+async fn compaction_animation_is_cleared_by_interrupt_and_by_a_new_turn() {
+    for control_c in [false, true] {
+        let mut state = ChatState::test_fixture();
+        let (agent_tx, mut agent_rx) = mpsc::channel(4);
+        crate::commands::handle_command(
+            "compact",
+            Vec::new(),
+            crate::commands::CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            agent_rx.try_recv(),
+            Ok(AgentRequest::Compress { .. })
+        ));
+        let key = if control_c {
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('c'),
+                crossterm::event::KeyModifiers::CONTROL,
+            )
+        } else {
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            )
+        };
+        crate::ui::events::input::handle_key_event(&mut state, key, &agent_tx, None)
+            .await
+            .unwrap();
+        assert!(matches!(agent_rx.try_recv(), Ok(AgentRequest::Abort)));
+        assert!(state.compaction_started_at.is_none());
+        assert!(!state.is_processing);
+        assert!(crate::ui::components::status_line::processing_spinner_line(&state, 80).is_empty());
+    }
+    let mut state = ChatState::test_fixture();
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    state.compaction_started_at = Some(Instant::now());
+    state.active_message_id = Some(1);
+    handle_stream_update(
+        &mut state,
+        StreamMessage::Start {
+            message_id: 2,
+            kind: StreamStartKind::UserTurn {
+                model: "fixture-model".into(),
+            },
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert!(state.compaction_started_at.is_none());
+}
+
+#[tokio::test]
 async fn workspace_git_status_updates_display_and_clears_stale_branch() {
     let mut state = ChatState::test_fixture();
     let (agent_tx, _agent_rx) = mpsc::channel(4);

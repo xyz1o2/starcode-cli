@@ -264,6 +264,40 @@ fn subagent_view_hides_main_progress_and_todo_then_restores_them() {
 }
 
 #[test]
+fn compaction_animation_updates_in_the_live_page_and_leaves_no_residue() {
+    let mut state = ChatState::test_fixture();
+    let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    let chat_height = state.last_chat_height;
+    state.is_processing = true;
+    state.compaction_started_at = Some(std::time::Instant::now());
+    let label = crate::core::i18n::t1("ui.compaction.working");
+    for tick in [0, 3, 12] {
+        state.animation_tick = tick;
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        let input = state.last_input_area.unwrap();
+        let progress = row_text(terminal.backend().buffer(), input.y - 1);
+        assert!(progress.contains(&label), "{progress}");
+        assert!(
+            progress.contains(crate::ui::components::common::spinner::get_compaction_frame(tick))
+        );
+        assert_eq!(state.last_chat_height, chat_height);
+        assert_eq!(
+            state.animation_tick, tick,
+            "render must not advance the clock"
+        );
+    }
+    state.is_processing = false;
+    state.compaction_started_at = None;
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    let input = state.last_input_area.unwrap();
+    assert!(row_text(terminal.backend().buffer(), input.y - 1)
+        .trim()
+        .is_empty());
+    assert_eq!(state.last_chat_height, chat_height);
+}
+
+#[test]
 fn background_panel_leaves_no_residue_across_consecutive_frames() {
     let mut state = ChatState::test_fixture();
     // 紧凑状态栏不显示墙钟耗时，连续帧只比较面板带来的变化。

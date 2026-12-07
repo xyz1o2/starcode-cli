@@ -1,7 +1,7 @@
 //! 子代理模型菜单：仅从已加载的 UI 状态构造条目，不读设置文件。
-use crate::core::agents::model_selection::MODEL_ROLES;
+use crate::core::agents::model_selection::{canonical_model_role, MODEL_ROLES};
 use crate::core::i18n;
-use crate::ui::services::subagent_models::is_current_provider;
+use crate::ui::services::subagent_models::{is_current_provider, role_label};
 use crate::ui::state::{ChatState, PaletteAction, PaletteItem, PaletteMode};
 use std::collections::BTreeSet;
 
@@ -65,22 +65,39 @@ pub(super) fn settings_items(state: &ChatState) -> Vec<PaletteItem> {
         i18n::t1("palette.subagent.default_strategy"),
         provider_id
     ));
+    let current_policy = canonical_model_role(&state.subagent_model_settings.default_model)
+        .unwrap_or(&state.subagent_model_settings.default_model);
     for model in ["auto", "inherit"].into_iter().chain(MODEL_ROLES) {
         let (label, description) = match model {
             "auto" => (
                 i18n::t1("palette.subagent.auto"),
                 i18n::t1("palette.subagent.auto_desc"),
             ),
-            "inherit" => ("inherit".into(), i18n::t1("palette.subagent.inherit_desc")),
+            "inherit" => (
+                i18n::t1("palette.subagent.inherit"),
+                i18n::t1("palette.subagent.inherit_desc"),
+            ),
             role => (
-                role.to_string(),
-                i18n::t1("palette.subagent.fixed_desc").replace("{role}", role),
+                format!(
+                    "{} {}",
+                    i18n::t1("palette.subagent.fixed"),
+                    role_label(role)
+                ),
+                state
+                    .subagent_model_settings
+                    .role_model(role)
+                    .map(|model| format!("-> {model}"))
+                    .unwrap_or_else(|| i18n::t1("palette.subagent.unmapped")),
             ),
         };
         items.push(PaletteItem {
             id: format!("subagent_default_{model}"),
-            label,
-            description: if state.subagent_model_settings.default_model == model {
+            label: if current_policy == model {
+                format!("{label} *")
+            } else {
+                label
+            },
+            description: if current_policy == model {
                 format!("{} · {}", i18n::t1("palette.subagent.current"), description)
             } else {
                 description
@@ -95,13 +112,22 @@ pub(super) fn settings_items(state: &ChatState) -> Vec<PaletteItem> {
     for role in MODEL_ROLES {
         items.push(PaletteItem {
             id: format!("subagent_role_{role}"),
-            label: role.into(),
-            description: state
-                .subagent_model_settings
-                .roles
-                .get(role)
-                .cloned()
-                .unwrap_or_else(|| i18n::t1("palette.subagent.unmapped")),
+            // 模型 ID 放在主标签内，不因次要描述过长而被整体隐藏。
+            label: format!(
+                "{} -> {}",
+                role_label(role),
+                state
+                    .subagent_model_settings
+                    .role_model(role)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| i18n::t1("palette.subagent.not_bound"))
+            ),
+            description: i18n::t1(match role {
+                "light" => "palette.subagent.tier.light_desc",
+                "balanced" => "palette.subagent.tier.balanced_desc",
+                "powerful" => "palette.subagent.tier.powerful_desc",
+                _ => unreachable!("MODEL_ROLES only contains the three capability tiers"),
+            }),
             category: Some(i18n::t1("palette.subagent.role_mappings")),
             action: PaletteAction::Navigate(PaletteMode::SubagentModelRole {
                 provider_id: provider_id.into(),
@@ -133,10 +159,12 @@ fn candidates(state: &ChatState, provider_id: &str) -> Vec<String> {
 }
 
 pub(super) fn role_items(state: &ChatState, provider_id: &str, role: &str) -> Vec<PaletteItem> {
-    if loaded_provider(state) != Some(provider_id) || !MODEL_ROLES.contains(&role) {
+    let Some(role) =
+        canonical_model_role(role).filter(|_| loaded_provider(state) == Some(provider_id))
+    else {
         return settings_items(state);
-    }
-    let current = state.subagent_model_settings.roles.get(role);
+    };
+    let current = state.subagent_model_settings.role_model(role);
     let mut items = vec![
         back(),
         PaletteItem {
@@ -165,12 +193,12 @@ pub(super) fn role_items(state: &ChatState, provider_id: &str, role: &str) -> Ve
         items.push(PaletteItem {
             id: format!("subagent_role_{role}_{provider_id}_{model}"),
             label: model.clone(),
-            description: if current == Some(&model) {
+            description: if current == Some(model.as_str()) {
                 i18n::t1("palette.subagent.current")
             } else {
                 String::new()
             },
-            category: Some(format!("{role} · {provider_id}")),
+            category: Some(format!("{} · {provider_id}", role_label(role))),
             action: PaletteAction::SetSubagentModelRole {
                 provider_id: provider_id.into(),
                 role: role.into(),
@@ -235,7 +263,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(policies, ["auto", "inherit", "haiku", "sonnet", "opus"]);
+        assert_eq!(
+            policies,
+            ["auto", "inherit", "light", "balanced", "powerful"]
+        );
         for role in MODEL_ROLES {
             assert!(items.iter().any(|item| matches!(
                 &item.action,
@@ -253,6 +284,47 @@ mod tests {
                 .all(|item| !matches!(item.action, PaletteAction::SetModel { .. })));
         }
         assert_eq!(state.current_model, "parent-missing-from-list");
+    }
+
+    #[test]
+    fn tier_rows_show_ascii_levels_and_models_without_legacy_role_names() {
+        let mut state = fixture();
+        state.subagent_model_settings.default_model = "haiku".into();
+        state.subagent_model_settings.roles = [
+            ("haiku".into(), "small-model".into()),
+            ("balanced".into(), "middle-model".into()),
+        ]
+        .into();
+        let items = settings_items(&state);
+        for (role, meter, model) in [
+            ("light", "[#--]", "small-model"),
+            ("balanced", "[##-]", "middle-model"),
+            ("powerful", "[###]", ""),
+        ] {
+            let item = items
+                .iter()
+                .find(|item| item.id == format!("subagent_role_{role}"))
+                .unwrap();
+            assert!(item.label.contains(meter));
+            assert!(item.label.contains(" -> "));
+            assert!(item.label.contains(model));
+            assert!(!item.description.starts_with("palette."));
+        }
+        assert!(items
+            .iter()
+            .find(|item| item.id == "subagent_default_light")
+            .unwrap()
+            .label
+            .ends_with(" *"));
+        assert!(items.iter().all(|item| {
+            ["haiku", "sonnet", "opus"]
+                .iter()
+                .all(|legacy| !item.label.contains(legacy))
+        }));
+        let mappings = role_items(&state, "alpha", "light");
+        assert!(mappings.iter().any(|item| {
+            item.label == "small-model" && item.description == i18n::t1("palette.subagent.current")
+        }));
     }
 
     #[test]

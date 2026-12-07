@@ -116,6 +116,8 @@ pub struct ChatState {
     pub is_processing: bool,
     pub is_streaming: bool,
     pub processing_started_at: Option<Instant>,
+    /// 压缩阶段独立计时，不把整轮耗时或模型连接阶段当成压缩进度。
+    pub compaction_started_at: Option<Instant>,
     pub model_wait_started_at: Option<Instant>,
     /// ESC/Ctrl+C 取消流式操作的时间点，用于过渡动画
     pub cancelling_since: Option<Instant>,
@@ -1065,6 +1067,7 @@ impl ChatState {
             is_processing: false,
             is_streaming: false,
             processing_started_at: None,
+            compaction_started_at: None,
             model_wait_started_at: None,
             cancelling_since: None,
             processing_time_secs: 0,

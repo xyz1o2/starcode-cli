@@ -546,6 +546,7 @@ pub async fn run_ui_loop(
             state.is_streaming = false;
             state.active_retry_status = None;
             state.is_processing = false;
+            state.compaction_started_at = None;
             state.cancelling_since = None;
             state.current_tool_name = None;
             state.end_thinking();
@@ -595,6 +596,7 @@ pub async fn run_ui_loop(
             ));
             state.active_retry_status = None;
             state.is_processing = false;
+            state.compaction_started_at = None;
             state.is_streaming = false;
             state.current_tool_name = None;
             state.end_thinking();

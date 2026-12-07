@@ -432,6 +432,13 @@ pub async fn handle_stream_update(
             state.push_toast(&message, ToastKind::Info);
         }
         StreamMessage::Start { message_id, kind } => {
+            // 手动压缩在命令成功入队时就开始显示；同一操作的 Start 保留其计时。
+            // 新回合或其他操作不能继承上一次压缩的动画。
+            if state.active_message_id != Some(message_id)
+                || matches!(&kind, StreamStartKind::UserTurn { .. })
+            {
+                state.compaction_started_at = None;
+            }
             let is_fresh_user_turn = matches!(&kind, StreamStartKind::UserTurn { .. })
                 && !state.response_models.contains_key(&message_id);
             if let StreamStartKind::UserTurn { model } = &kind {
@@ -1791,6 +1798,7 @@ fn finish_terminal_stream(state: &mut ChatState, message_id: u64, cancelling_gra
     }
     state.model_wait_started_at = None;
     state.processing_started_at = None;
+    state.compaction_started_at = None;
     state.active_message_id = Some(message_id);
     state.complete_task_message_ids.insert(message_id);
     state.stream_targets.remove(&message_id);
