@@ -337,65 +337,14 @@ pub(super) fn handle_content_message(state: &mut ChatState, message_id: u64, con
             message_id
         ));
     }
-    if let Some(&idx0) = state.stream_targets.get(&message_id) {
-        let mut idx = idx0;
+    if let Some(idx) = assistant_stream_target(state, message_id) {
+        state.stream_targets.insert(message_id, idx);
         if verbose_debug_logging {
             crate::utils::logging::append_debug_log_line(&format!(
                 "[DEBUG] StreamHandler: target idx={}, history_len={}",
                 idx,
                 state.chat_history.len()
             ));
-        }
-        let mut should_create_new = false;
-        if idx < state.chat_history.len() {
-            let current_type = &state.chat_history[idx].entry_type;
-            if verbose_debug_logging {
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[DEBUG] StreamHandler: current_entry_type={:?}",
-                    current_type
-                ));
-            }
-            if *current_type == ChatEntryType::ToolCall
-                || *current_type == ChatEntryType::ToolResult
-                || *current_type == ChatEntryType::ToolConfirmation
-            {
-                if verbose_debug_logging {
-                    crate::utils::logging::append_debug_log_line(
-                        "[DEBUG] StreamHandler: Trigger new entry creation (Case 1: Tool entry detected)",
-                    );
-                }
-                should_create_new = true;
-            }
-            if *current_type == ChatEntryType::Assistant {
-                if idx < state.chat_history.len() - 1 {
-                    if verbose_debug_logging {
-                        crate::utils::logging::append_debug_log_line("[DEBUG] StreamHandler: Trigger new entry creation (Case 2: Assistant not last)");
-                    }
-                    should_create_new = true;
-                }
-                if state.chat_history[idx].is_streaming != Some(true) {
-                    if verbose_debug_logging {
-                        crate::utils::logging::append_debug_log_line("[DEBUG] StreamHandler: Trigger new entry creation (Case 3: Assistant stopped streaming)");
-                    }
-                    should_create_new = true;
-                }
-            }
-        } else {
-            if verbose_debug_logging {
-                crate::utils::logging::append_debug_log_line(
-                    "[DEBUG] StreamHandler: idx >= history_len (New Entry)",
-                );
-            }
-        }
-        if should_create_new {
-            idx = state.chat_history.len();
-            state.stream_targets.insert(message_id, idx);
-            if verbose_debug_logging {
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[DEBUG] StreamHandler: Updating target idx -> {}",
-                    idx
-                ));
-            }
         }
         if idx == state.chat_history.len() {
             if verbose_debug_logging {

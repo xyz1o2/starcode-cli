@@ -1137,6 +1137,61 @@ mod teammate_view_tests {
     }
 
     #[test]
+    fn expanded_single_line_receipt_keeps_chat_background_after_resize() {
+        use crate::types::{ChatEntry, StarToolCall, StarToolCallFunction, ToolResult};
+        let mut state = ChatState::test_fixture();
+        let call = StarToolCall {
+            id: "receipt".into(),
+            call_type: "function".into(),
+            function: StarToolCallFunction {
+                name: "SendMessage".into(),
+                arguments: r#"{"target":"agent-review","message":"status"}"#.into(),
+            },
+        };
+        let receipt = "Delivered to agent-review";
+        state.chat_history = vec![
+            ChatEntry::tool_call("", call.clone()),
+            ChatEntry::tool_result(
+                receipt,
+                call,
+                ToolResult {
+                    success: true,
+                    output: Some(receipt.into()),
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            ),
+        ];
+        state.expanded_tool_call_ids.insert("receipt".into());
+        // 先窄后宽：多行详情变回单行时，缓存中的整行背板也必须消失。
+        for width in [16, 80] {
+            let lines = render_chat_lines(&mut state, width);
+            let rows = &state.rendered_cache.get(&1).unwrap().1;
+            let nonblank: Vec<_> = rows
+                .iter()
+                .filter(|line| {
+                    !crate::ui::utils::text::line_plain_text(line)
+                        .trim()
+                        .is_empty()
+                })
+                .collect();
+            if width == 16 {
+                assert!(nonblank.len() > 1);
+                assert!(nonblank.iter().all(|line| line.style.bg.is_some()));
+                continue;
+            }
+            assert_eq!(nonblank.len(), 1);
+            assert_eq!(nonblank[0].style.bg, None);
+            assert!(nonblank[0].spans.iter().all(|span| span.style.bg.is_none()));
+            let area = Rect::new(0, 0, width, lines.len() as u16);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            crate::ui::utils::render::write_lines_to_buffer(&mut buffer, area, &lines, 0);
+            assert!(buffer.content.iter().all(|cell| cell.bg == Color::Reset));
+        }
+    }
+
+    #[test]
     fn expanded_backdrop_preserves_foreground_modifiers_and_diff_backgrounds() {
         let theme = crate::ui::themes::theme::Theme::default_dark();
         let original = Style::default()

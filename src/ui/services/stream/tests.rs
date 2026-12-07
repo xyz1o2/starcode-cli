@@ -625,6 +625,305 @@ async fn text_deltas_clear_completed_analysis_and_preserve_repeated_text() {
     );
 }
 
+async fn assert_stream_output_preserves_inserted_entries(output: StreamMessage, task_count: usize) {
+    let mut state = ChatState::test_fixture();
+    state.chat_history.clear();
+    let (tx, _rx) = mpsc::channel(4);
+    for update in [
+        StreamMessage::Start {
+            message_id: 42,
+            kind: StreamStartKind::UserTurn {
+                model: "test".into(),
+            },
+        },
+        StreamMessage::Content {
+            message_id: 42,
+            content: "Before tool".into(),
+        },
+        StreamMessage::ToolCalls {
+            message_id: 42,
+            tool_calls: vec![agent_tool_call()],
+        },
+    ] {
+        handle_stream_update(&mut state, update, &tx).await.unwrap();
+    }
+    let occupied_idx = state.chat_history.len();
+    assert_eq!(state.stream_targets.get(&42), Some(&occupied_idx));
+    assert_eq!(state.chat_history[0].is_streaming, Some(false));
+    if task_count == 0 {
+        // 模拟用户消息占用 ToolCalls 预留给下一段助手输出的位置。
+        state.chat_history.push(ChatEntry::user("Inserted user"));
+    } else {
+        for i in 0..task_count {
+            handle_stream_update(
+                &mut state,
+                StreamMessage::AgentTaskUpdate {
+                    message_id: 42,
+                    originating_tool_call_id: Some("agent-call".into()),
+                    task_id: format!("worker-{i}"),
+                    agent_type: "Explore".into(),
+                    description: "scan".into(),
+                    status: crate::types::AgentTaskStatus::Running,
+                    tool_use_count: 1,
+                    tokens: 12,
+                    is_async: true,
+                    is_resolved: false,
+                    is_error: false,
+                    last_tool_info: Some("Reading config".into()),
+                    name: None,
+                    task_description: None,
+                    duration_ms: None,
+                    new_sub_entries: Vec::new(),
+                    sub_entries_is_snapshot: false,
+                },
+                &tx,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let expected_type = match task_count {
+        0 => ChatEntryType::User,
+        1 => ChatEntryType::AgentTask,
+        _ => ChatEntryType::AgentGroup,
+    };
+    assert_eq!(state.chat_history[occupied_idx].entry_type, expected_type);
+    assert_eq!(state.stream_targets.get(&42), Some(&occupied_idx));
+    let before = state.chat_history.clone();
+    let reasoning = matches!(
+        &output,
+        StreamMessage::ReasoningDelta { .. } | StreamMessage::Thinking { .. }
+    );
+    let assistant_idx = state.chat_history.len();
+    for _ in 0..2 {
+        handle_stream_update(&mut state, output.clone(), &tx)
+            .await
+            .unwrap();
+    }
+    for (idx, prior) in before.iter().enumerate() {
+        let entry = &state.chat_history[idx];
+        assert_eq!(entry.content, prior.content, "{expected_type:?} content");
+        assert_eq!(
+            entry.reasoning_content, prior.reasoning_content,
+            "{expected_type:?} reasoning"
+        );
+        assert_eq!(entry.reasoning_started_at, prior.reasoning_started_at);
+        assert_eq!(entry.is_streaming, prior.is_streaming);
+        assert_eq!(entry.entry_type, prior.entry_type);
+    }
+    assert_eq!(state.chat_history.len(), assistant_idx + 1);
+    assert_eq!(state.stream_targets.get(&42), Some(&assistant_idx));
+    let entry = &state.chat_history[assistant_idx];
+    assert_eq!(entry.entry_type, ChatEntryType::Assistant);
+    assert_eq!(entry.is_streaming, Some(true));
+    assert_eq!(entry.content, if reasoning { "" } else { "AfterAfter" });
+    assert_eq!(
+        entry.reasoning_content.as_deref(),
+        reasoning.then_some("AfterAfter")
+    );
+    assert_eq!(entry.reasoning_started_at.is_some(), reasoning);
+    for task in state.active_agent_tasks.values() {
+        assert_eq!(task.entry_idx, occupied_idx);
+        assert_eq!(task.tool_use_count, 1);
+        assert_eq!(task.tokens, 12);
+    }
+    // 后续正文仍接在同一助手块；Done 必须照常冻结 reasoning 并结束 streaming。
+    handle_stream_update(
+        &mut state,
+        StreamMessage::TextDelta {
+            message_id: 42,
+            content: " tail".into(),
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.chat_history.len(), assistant_idx + 1);
+    assert_eq!(
+        state.chat_history[assistant_idx].content,
+        if reasoning {
+            " tail"
+        } else {
+            "AfterAfter tail"
+        }
+    );
+    state.auto_continue_enabled = false;
+    handle_stream_update(&mut state, StreamMessage::Done { message_id: 42 }, &tx)
+        .await
+        .unwrap();
+    let entry = &state.chat_history[assistant_idx];
+    assert_eq!(entry.is_streaming, Some(false));
+    assert_eq!(entry.reasoning_finished_elapsed_ms.is_some(), reasoning);
+    assert!(state.complete_task_message_ids.contains(&42));
+}
+
+#[tokio::test]
+async fn content_stream_output_preserves_inserted_entries() {
+    for task_count in [1, 2, 0] {
+        assert_stream_output_preserves_inserted_entries(
+            StreamMessage::Content {
+                message_id: 42,
+                content: "After".into(),
+            },
+            task_count,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn text_delta_stream_output_preserves_inserted_entries() {
+    for task_count in [1, 2, 0] {
+        assert_stream_output_preserves_inserted_entries(
+            StreamMessage::TextDelta {
+                message_id: 42,
+                content: "After".into(),
+            },
+            task_count,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn reasoning_delta_stream_output_preserves_inserted_entries() {
+    for task_count in [1, 2, 0] {
+        assert_stream_output_preserves_inserted_entries(
+            StreamMessage::ReasoningDelta {
+                message_id: 42,
+                content: "After".into(),
+            },
+            task_count,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn thinking_stream_output_preserves_inserted_entries() {
+    for task_count in [1, 2, 0] {
+        assert_stream_output_preserves_inserted_entries(
+            StreamMessage::Thinking {
+                message_id: 42,
+                content: "After".into(),
+            },
+            task_count,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn stream_output_only_reuses_last_streaming_assistant() {
+    for output in [
+        StreamMessage::Content {
+            message_id: 42,
+            content: "After".into(),
+        },
+        StreamMessage::TextDelta {
+            message_id: 42,
+            content: "After".into(),
+        },
+        StreamMessage::ReasoningDelta {
+            message_id: 42,
+            content: "After".into(),
+        },
+        StreamMessage::Thinking {
+            message_id: 42,
+            content: "After".into(),
+        },
+    ] {
+        for scenario in [
+            "streaming",
+            "finished",
+            "user_after",
+            "other_target",
+            "missing",
+        ] {
+            let mut state = ChatState::test_fixture();
+            state.chat_history.clear();
+            let (tx, _rx) = mpsc::channel(4);
+            handle_stream_update(
+                &mut state,
+                StreamMessage::Start {
+                    message_id: 42,
+                    kind: StreamStartKind::UserTurn {
+                        model: "test".into(),
+                    },
+                },
+                &tx,
+            )
+            .await
+            .unwrap();
+            if scenario != "missing" {
+                state.chat_history.push(
+                    ChatEntry::assistant("Before")
+                        .with_streaming(scenario != "finished")
+                        .with_reasoning("Prior"),
+                );
+            }
+            match scenario {
+                "user_after" => state.chat_history.push(ChatEntry::user("Inserted user")),
+                "other_target" => {
+                    state.stream_targets.insert(42, 1);
+                }
+                "missing" => {
+                    state.stream_targets.remove(&42);
+                }
+                _ => {}
+            }
+            let before = state.chat_history.clone();
+            let expected_idx = if scenario == "streaming" {
+                0
+            } else {
+                state.chat_history.len()
+            };
+            let reasoning = matches!(
+                &output,
+                StreamMessage::ReasoningDelta { .. } | StreamMessage::Thinking { .. }
+            );
+            for _ in 0..2 {
+                handle_stream_update(&mut state, output.clone(), &tx)
+                    .await
+                    .unwrap();
+            }
+            if scenario == "missing" {
+                assert!(state.chat_history.is_empty());
+                assert!(!state.stream_targets.contains_key(&42));
+                continue;
+            }
+            if scenario != "streaming" {
+                for (entry, prior) in state.chat_history.iter().zip(&before) {
+                    assert_eq!(entry.content, prior.content, "{scenario}");
+                    assert_eq!(
+                        entry.reasoning_content, prior.reasoning_content,
+                        "{scenario}"
+                    );
+                    assert_eq!(entry.is_streaming, prior.is_streaming, "{scenario}");
+                }
+            }
+            assert_eq!(state.stream_targets.get(&42), Some(&expected_idx));
+            assert_eq!(state.chat_history.len(), expected_idx + 1, "{scenario}");
+            let entry = &state.chat_history[expected_idx];
+            assert_eq!(entry.entry_type, ChatEntryType::Assistant);
+            assert_eq!(entry.is_streaming, Some(true));
+            let (expected_content, expected_reasoning) = match (scenario == "streaming", reasoning)
+            {
+                (true, false) => ("BeforeAfterAfter", Some("Prior")),
+                (true, true) => ("Before", Some("PriorAfterAfter")),
+                (false, false) => ("AfterAfter", None),
+                (false, true) => ("", Some("AfterAfter")),
+            };
+            assert_eq!(entry.content, expected_content, "{scenario}");
+            assert_eq!(
+                entry.reasoning_content.as_deref(),
+                expected_reasoning,
+                "{scenario}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn tool_only_response_clears_completed_analysis() {
     let mut state = ChatState::test_fixture();

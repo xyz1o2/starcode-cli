@@ -202,6 +202,9 @@ fn render_agent_header(
         .unwrap_or(&AgentTaskStatus::Running);
     let tool_count = entry.agent_tool_use_count.unwrap_or(0);
     let tokens = entry.agent_tokens.unwrap_or(0);
+    if agent_type == "BashTask" {
+        return render_bash_task_header(description, area_width, transcript, theme);
+    }
     let prefix = if flat { "  " } else { "├─ " };
     let mut spans = task_header_spans(
         description,
@@ -261,6 +264,27 @@ pub(super) fn task_header_spans(
     } else {
         description.split_whitespace().collect::<Vec<_>>().join(" ")
     };
+    if agent_type == "BashTask" && !description.is_empty() {
+        let mut spans = vec![
+            Span::styled(prefix.to_string(), theme.subtle_style()),
+            Span::styled(
+                label.clone(),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("("),
+            Span::raw(description),
+            Span::raw(")"),
+        ];
+        if let Some(name) = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != label)
+        {
+            spans.push(Span::styled(format!(" · {name}"), theme.subtle_style()));
+        }
+        return spans;
+    }
     let title = if description.is_empty() {
         label.clone()
     } else {
@@ -294,6 +318,56 @@ pub(super) fn task_header_spans(
         ));
     }
     spans
+}
+
+/// 后台命令与普通工具头使用同一视觉层级：默认一行摘要，转录保留完整命令。
+/// 续行对齐到左括号后的命令正文，不能把长路径重新顶到聊天区左缘。
+pub(super) fn render_bash_task_header(
+    command: &str,
+    width: u16,
+    transcript: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut spans = task_header_spans(
+        command,
+        None,
+        "BashTask",
+        &AgentTaskStatus::Running,
+        "  ",
+        theme,
+    );
+    if !transcript {
+        if crate::ui::utils::render::line_spans_display_width(&spans) > usize::from(width) {
+            let suffix = if width >= 8 { "...)" } else { "…" };
+            spans = crate::ui::utils::render::truncate_spans_to_width(
+                &spans,
+                usize::from(width).saturating_sub(crate::ui::utils::render::display_width(suffix)),
+            );
+            spans.push(Span::raw(suffix));
+        }
+        return vec![Line::from(spans)];
+    }
+    // 极窄终端先保证能放下正文；有足够宽度时才使用七列悬挂缩进。
+    if width < 12 || spans.len() < 5 {
+        return wrap_task_spans(spans, width);
+    }
+    let body = spans.split_off(3);
+    crate::ui::utils::render::wrap_spans_to_width(body, usize::from(width) - 7)
+        .into_iter()
+        .enumerate()
+        .map(|(row, body)| {
+            let mut prefix = if row == 0 {
+                spans.clone()
+            } else {
+                vec![Span::raw("       ")]
+            };
+            prefix.extend(body);
+            Line::from(prefix)
+        })
+        .collect()
 }
 
 fn wrap_task_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
@@ -683,23 +757,55 @@ mod tests {
     }
 
     #[test]
-    fn bash_command_title_wraps_without_losing_actual_command() {
-        let state = ChatState::test_fixture();
-        let command = "cargo test --workspace --lib --locked -- --test-threads=1";
+    fn bash_command_title_is_compact_and_transcript_keeps_indented_command() {
+        let mut state = ChatState::test_fixture();
+        let command = "bun test '中文  参数' src/features/settings/model-router.test.ts -- --run";
         let mut entry = ChatEntry::agent_task("build", "BashTask").with_agent_description(command);
         entry.agent_is_resolved = Some(true);
-        entry.agent_status = Some(AgentTaskStatus::Completed);
+        entry.agent_status = Some(AgentTaskStatus::Failed);
+        for width in [1, 2, 5, 12, 24, 80] {
+            let blocks = render_agent_task_entry(&state, &entry, width, 0);
+            assert_eq!(blocks[0].len(), 1, "width={width}");
+            assert!(blocks
+                .iter()
+                .flatten()
+                .all(|line| line.width() <= usize::from(width)));
+            let title = crate::ui::utils::text::line_plain_text(&blocks[0][0]);
+            if width >= 12 {
+                assert!(title.starts_with("  Bash("), "{title}");
+            }
+            if width == 24 {
+                assert!(title.ends_with("...)"), "{title}");
+            }
+        }
+        state.is_transcript_mode = true;
         for width in [1, 2, 5, 12, 24, 80] {
             let blocks = render_agent_task_entry(&state, &entry, width, 0);
             assert!(blocks
                 .iter()
                 .flatten()
                 .all(|line| line.width() <= usize::from(width)));
-            let title = blocks[0]
+            let indent = if width >= 12 { "       " } else { "" };
+            let title: String = blocks[0]
                 .iter()
-                .map(crate::ui::utils::text::line_plain_text)
-                .collect::<String>();
-            assert!(title.contains(command), "width={width}: {title}");
+                .enumerate()
+                .map(|(row, line)| {
+                    let text = crate::ui::utils::text::line_plain_text(line);
+                    if row == 0 {
+                        text
+                    } else {
+                        text.strip_prefix(indent).unwrap().to_string()
+                    }
+                })
+                .collect();
+            if width >= 12 {
+                assert_eq!(title, format!("  Bash({command})"));
+                assert!(blocks[0][0]
+                    .spans
+                    .iter()
+                    .any(|span| span.content.starts_with("Bash")
+                        && span.style.fg == Some(state.theme_manager.current().primary)));
+            }
             assert!(title.contains("Bash"));
             assert!(!title.contains("BashTask"));
         }

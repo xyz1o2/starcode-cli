@@ -62,6 +62,22 @@ pub(crate) use model_list::{
     seed_models_from_disk_cache,
 };
 
+/// 只复用该消息指向的末尾流式助手条目；预留位置被占用时改在历史末尾创建。
+/// 未登记的消息仍忽略，避免迟到输出凭空创建条目。
+fn assistant_stream_target(state: &ChatState, message_id: u64) -> Option<usize> {
+    let idx = *state.stream_targets.get(&message_id)?;
+    let can_append = state.chat_history.get(idx).is_some_and(|entry| {
+        entry.entry_type == ChatEntryType::Assistant
+            && idx == state.chat_history.len() - 1
+            && entry.is_streaming == Some(true)
+    });
+    Some(if can_append {
+        idx
+    } else {
+        state.chat_history.len()
+    })
+}
+
 /// 结束 entry 的 streaming 状态，并冻结 thinking 计时器。
 /// 统一处理所有 is_streaming = false 的场景，避免遗漏 reasoning_finished_elapsed_ms。
 pub(crate) fn finalize_entry_streaming(state: &mut ChatState, idx: usize) {
@@ -537,22 +553,8 @@ pub async fn handle_stream_update(
                 state.last_token_time = Some(std::time::Instant::now());
                 clear_stale_retry_status(state);
             }
-            if let Some(&idx0) = state.stream_targets.get(&message_id) {
-                let mut idx = idx0;
-                if idx < state.chat_history.len() {
-                    let current_type = &state.chat_history[idx].entry_type;
-                    let needs_new = *current_type == ChatEntryType::ToolCall
-                        || *current_type == ChatEntryType::ToolResult
-                        || *current_type == ChatEntryType::ToolConfirmation
-                        || (*current_type == ChatEntryType::Assistant
-                            && idx < state.chat_history.len() - 1)
-                        || (*current_type == ChatEntryType::Assistant
-                            && state.chat_history[idx].is_streaming != Some(true));
-                    if needs_new {
-                        idx = state.chat_history.len();
-                        state.stream_targets.insert(message_id, idx);
-                    }
-                }
+            if let Some(idx) = assistant_stream_target(state, message_id) {
+                state.stream_targets.insert(message_id, idx);
                 if idx == state.chat_history.len() {
                     state
                         .chat_history
@@ -594,22 +596,8 @@ pub async fn handle_stream_update(
                 clear_stale_retry_status(state);
                 state.model_wait_started_at = None;
             }
-            if let Some(&idx0) = state.stream_targets.get(&message_id) {
-                let mut idx = idx0;
-                if idx < state.chat_history.len() {
-                    let current_type = &state.chat_history[idx].entry_type;
-                    let needs_new = *current_type == ChatEntryType::ToolCall
-                        || *current_type == ChatEntryType::ToolResult
-                        || *current_type == ChatEntryType::ToolConfirmation
-                        || (*current_type == ChatEntryType::Assistant
-                            && idx < state.chat_history.len() - 1)
-                        || (*current_type == ChatEntryType::Assistant
-                            && state.chat_history[idx].is_streaming != Some(true));
-                    if needs_new {
-                        idx = state.chat_history.len();
-                        state.stream_targets.insert(message_id, idx);
-                    }
-                }
+            if let Some(idx) = assistant_stream_target(state, message_id) {
+                state.stream_targets.insert(message_id, idx);
                 if idx == state.chat_history.len() {
                     state.chat_history.push(
                         ChatEntry::assistant("")
@@ -650,32 +638,8 @@ pub async fn handle_stream_update(
             if state.thinking_started_at.is_none() {
                 state.thinking_started_at = Some(std::time::Instant::now());
             }
-            if let Some(&idx0) = state.stream_targets.get(&message_id) {
-                let mut idx = idx0;
-                let mut should_create_new = false;
-                if idx < state.chat_history.len() {
-                    let current_type = &state.chat_history[idx].entry_type;
-                    if *current_type == ChatEntryType::ToolCall
-                        || *current_type == ChatEntryType::ToolResult
-                        || *current_type == ChatEntryType::ToolConfirmation
-                    {
-                        should_create_new = true;
-                    }
-                    if *current_type == ChatEntryType::Assistant {
-                        if idx < state.chat_history.len() - 1 {
-                            should_create_new = true;
-                        }
-                        if state.chat_history[idx].is_streaming != Some(true) {
-                            should_create_new = true;
-                        }
-                    }
-                } else {
-                    should_create_new = true;
-                }
-                if should_create_new {
-                    idx = state.chat_history.len();
-                    state.stream_targets.insert(message_id, idx);
-                }
+            if let Some(idx) = assistant_stream_target(state, message_id) {
+                state.stream_targets.insert(message_id, idx);
                 if idx == state.chat_history.len() {
                     state.chat_history.push(
                         ChatEntry::assistant("")

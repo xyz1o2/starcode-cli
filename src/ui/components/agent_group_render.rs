@@ -67,7 +67,14 @@ pub fn render_agent_group(
         if bash_only {
             lines = lines
                 .into_iter()
-                .map(|group| group.into_iter().map(simplify_bash_progress_line).collect())
+                .enumerate()
+                .map(|(index, group)| {
+                    if index == 0 {
+                        group
+                    } else {
+                        group.into_iter().map(simplify_bash_progress_line).collect()
+                    }
+                })
                 .collect();
         }
         blocks.extend(lines);
@@ -418,7 +425,17 @@ fn render_agent_progress_lines(
             Line::from(spans)
         })
         .collect();
-    vec![wrap_group_spans(line1_spans, area_width), status_lines]
+    let header = if stat.agent_type == "BashTask" {
+        super::agent_task_render::render_bash_task_header(
+            stat.description.as_deref().unwrap_or(""),
+            area_width,
+            state.is_transcript_mode,
+            theme,
+        )
+    } else {
+        wrap_group_spans(line1_spans, area_width)
+    };
+    vec![header, status_lines]
 }
 
 /// Agent 统计信息（从 AgentTaskInfo 提取）
@@ -736,6 +753,35 @@ mod tests {
         let rejected = text(render_agent_group(&state, &entry, 80));
         assert!(rejected.contains("2 tool uses"));
         assert!(rejected.contains("1.2k tokens"));
+    }
+
+    #[test]
+    fn grouped_bash_title_matches_standalone_compact_and_transcript_layout() {
+        let mut state = ChatState::test_fixture();
+        let command = "bun test '中文  参数' src/features/settings/model-router.test.ts -- --run";
+        let mut info = task("bash", AgentTaskStatus::Completed);
+        info.agent_type = "BashTask".into();
+        info.description = command.into();
+        state.active_agent_tasks.insert("bash".into(), info);
+        let group = ChatEntry::agent_group(vec!["bash".into()]);
+        let entry = ChatEntry::agent_task("bash", "BashTask").with_agent_description(command);
+        for transcript in [false, true] {
+            state.is_transcript_mode = transcript;
+            for width in [1, 2, 5, 12, 24, 80] {
+                let grouped = render_agent_group(&state, &group, width);
+                let standalone = super::super::agent_task_render::render_agent_task_entry(
+                    &state, &entry, width, 0,
+                );
+                assert_eq!(
+                    grouped[1], standalone[0],
+                    "width={width}, transcript={transcript}"
+                );
+                assert!(grouped
+                    .iter()
+                    .flatten()
+                    .all(|line| line.width() <= usize::from(width)));
+            }
+        }
     }
 
     #[test]

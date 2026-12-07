@@ -382,7 +382,8 @@ pub(crate) fn render_tool_entry_blocks(
             boxed_lines.pop();
         }
     }
-    if is_tool_result && expanded {
+    // 单行回执不是详情面板；展开也不应在 Delivered/Done 等短消息后铺满灰色横带。
+    if is_tool_result && expanded && boxed_lines.len() > 1 {
         super::chat_history::apply_expanded_block_background(
             &mut boxed_lines,
             tool_box_width,
