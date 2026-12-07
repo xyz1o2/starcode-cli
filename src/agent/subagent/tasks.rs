@@ -99,13 +99,24 @@ pub(crate) struct SubagentTask {
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
+/// 仅执行器持有消费端；投递必须经过任务表，不能绕过关闭/停止裁决。
+#[derive(Clone, Default)]
+pub(crate) struct SubagentInput {
+    pub(crate) queue:
+        Arc<crate::agent::messaging::AsyncMessageQueue<(u64, crate::types::UserInput)>>,
+    pub(crate) signal: Arc<tokio::sync::Notify>,
+}
+
 #[derive(Default)]
 pub(crate) struct SubagentTasks {
     entries: HashMap<String, SubagentTask>,
+    inputs: HashMap<String, SubagentInput>,
 }
 
 impl SubagentTasks {
     pub fn register(&mut self, task_id: &str, description: String, output_file: PathBuf) {
+        self.inputs
+            .insert(task_id.to_owned(), SubagentInput::default());
         self.entries.insert(
             task_id.to_owned(),
             SubagentTask {
@@ -125,6 +136,7 @@ impl SubagentTasks {
         status: NotificationStatus,
         output_error: Option<String>,
     ) {
+        self.close_input(task_id);
         if let Some(task) = self.entries.get_mut(task_id) {
             // 收尾只能完成一次，晚到的旧通知不能改写已经发布的终态。
             if task.status.is_none() {
@@ -135,6 +147,7 @@ impl SubagentTasks {
     }
 
     pub fn close_control(&mut self, task_id: &str) -> bool {
+        self.close_input(task_id);
         self.entries
             .get_mut(task_id)
             .and_then(|task| task.cancel.take())
@@ -163,6 +176,63 @@ impl SubagentTasks {
         Ok(true)
     }
 
+    pub(crate) fn input_control(&self, task_id: &str) -> Option<SubagentInput> {
+        self.inputs.get(task_id).cloned()
+    }
+
+    /// Ok 只承诺入队。与 EOF 关闭共享任务表锁，不承诺取消/失败后仍能执行。
+    pub(crate) fn send_input(
+        &self,
+        task_id: &str,
+        message_id: u64,
+        input: crate::types::UserInput,
+    ) -> Result<(), String> {
+        let task = self
+            .entries
+            .get(task_id)
+            .ok_or_else(|| format!("Task '{task_id}' not found"))?;
+        if task.status.is_some()
+            || task
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Err(format!("Task '{task_id}' is no longer accepting input"));
+        }
+        let control = self.inputs.get(task_id).ok_or_else(|| {
+            format!("Task '{task_id}' input is closed; resume it with a new task ID")
+        })?;
+        if input.intent != crate::types::InputIntent::Literal {
+            return Err("Running subagents accept literal input only".into());
+        }
+        if input.text.trim().is_empty() && input.images.is_empty() {
+            return Err("Subagent input cannot be empty".into());
+        }
+        control.queue.enqueue((message_id, input))?;
+        control.signal.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn close_input(&mut self, task_id: &str) {
+        self.inputs.remove(task_id);
+    }
+
+    /// EOF 后的唯一裁决点：取走一条晚到输入继续执行，否则原子关闭入口。
+    pub(crate) fn next_input_or_close(
+        &mut self,
+        task_id: &str,
+    ) -> Option<(u64, crate::types::UserInput)> {
+        if let Some(input) = self
+            .inputs
+            .get(task_id)
+            .and_then(|control| control.queue.try_next())
+        {
+            return Some(input);
+        }
+        self.close_input(task_id);
+        None
+    }
+
     pub fn get(&self, task_id: &str) -> Option<SubagentTask> {
         self.entries.get(task_id).cloned()
     }
@@ -172,6 +242,94 @@ impl SubagentTasks {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn subagent_inputs_are_isolated_and_preserve_native_payload() {
+        let mut tasks = SubagentTasks::default();
+        for id in ["first", "second"] {
+            tasks.register(id, "work".into(), PathBuf::from("output.txt"));
+        }
+        let input = crate::types::UserInput {
+            text: "/model !command @file".into(),
+            images: vec![crate::types::ImageAttachment {
+                media_type: "image/png".into(),
+                data: "fixture".into(),
+                width: 1,
+                height: 1,
+            }],
+            ..Default::default()
+        };
+        tasks.send_input("first", 42, input.clone()).unwrap();
+        let control = tasks.input_control("first").unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            control.signal.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(tasks.input_control("second").unwrap().queue.is_empty());
+        assert_eq!(tasks.next_input_or_close("first"), Some((42, input)));
+        assert!(tasks.next_input_or_close("first").is_none());
+        assert!(tasks.send_input("first", 43, "late".into()).is_err());
+    }
+
+    #[test]
+    fn subagent_inputs_reject_invalid_stopped_and_finished_targets() {
+        let mut tasks = SubagentTasks::default();
+        assert!(tasks.send_input("missing", 1, "hello".into()).is_err());
+        tasks.register("active", "work".into(), PathBuf::from("output.txt"));
+        assert!(tasks.send_input("active", 1, "  ".into()).is_err());
+        assert!(tasks
+            .send_input(
+                "active",
+                1,
+                crate::types::UserInput::command_eligible("/model".into())
+            )
+            .is_err());
+        let stop = Arc::new(AtomicBool::new(false));
+        tasks.attach_cancel("active", stop);
+        tasks.request_stop("active").unwrap();
+        assert!(tasks.send_input("active", 1, "hello".into()).is_err());
+        tasks.finish("active", NotificationStatus::Killed, None);
+        assert!(tasks.input_control("active").is_none());
+        assert!(tasks.send_input("active", 1, "hello".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn eof_and_delivery_have_exactly_one_serialized_outcome() {
+        for _ in 0..32 {
+            let tasks: SharedSubagentTasks = Default::default();
+            tasks
+                .lock()
+                .await
+                .register("active", "work".into(), PathBuf::from("output.txt"));
+            let sender = tasks.clone();
+            let closer = tasks.clone();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let sender_barrier = barrier.clone();
+            let (accepted, consumed) = tokio::join!(
+                async move {
+                    sender_barrier.wait().await;
+                    sender
+                        .lock()
+                        .await
+                        .send_input("active", 7, "follow-up".into())
+                },
+                async move {
+                    barrier.wait().await;
+                    closer.lock().await.next_input_or_close("active")
+                }
+            );
+            assert_eq!(accepted.is_ok(), consumed.is_some());
+            if let Some((id, input)) = consumed {
+                assert_eq!(id, 7);
+                assert_eq!(input.text, "follow-up");
+            }
+            let mut tasks = tasks.lock().await;
+            assert!(tasks.next_input_or_close("active").is_none());
+            assert!(tasks.send_input("active", 8, "late".into()).is_err());
+        }
+    }
 
     #[test]
     fn request_stop_distinguishes_missing_uncontrollable_active_and_finished_tasks() {

@@ -63,7 +63,9 @@ pub fn resolve_border_color(state: &ChatState) -> Color {
     if state.vim_enabled && state.vim_state.is_normal_mode() {
         return Color::Green;
     }
-    if state.input_intent == crate::types::InputIntent::Literal {
+    if state.input_intent == crate::types::InputIntent::Literal
+        || state.viewing_agent_task_id.is_some()
+    {
         return base_color;
     }
     if first_line.starts_with('!') {
@@ -155,12 +157,33 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
             .alignment(ratatui::layout::Alignment::Right),
         );
 
+    let block = if let Some(task_id) = state
+        .subagent_input_target
+        .as_ref()
+        .or(state.viewing_agent_task_id.as_ref())
+    {
+        let label = if state.pending_subagent_input.is_some() {
+            i18n::t1("ui.agent.input.pending")
+        } else if state.viewing_agent_task_id.as_ref() != Some(task_id) {
+            i18n::t1("ui.agent.input.target_changed").replace("{task_id}", task_id)
+        } else {
+            i18n::t1("ui.agent.input.target").replace("{task_id}", task_id)
+        };
+        block.title_bottom(Line::from(Span::styled(
+            format!(" {label} "),
+            crate::ui::themes::theme::muted_style(),
+        )))
+    } else {
+        block
+    };
     let inner_area = block.inner(area);
     f.render_widget(block, area);
 
     // 补全和常驻任务面板仍接收正文输入，其余独占上下文不显示主输入光标。
     let context = KeyContext::of(state);
-    let show_cursor = !context.is_exclusive() || context == KeyContext::SuggestionOverlay;
+    let show_cursor = !context.is_exclusive()
+        || context == KeyContext::SuggestionOverlay
+        || state.subagent_input_focused();
 
     // 行内粘贴引用与普通文字共用 textarea 的软换行、滚动和光标布局。
     if is_folded {
@@ -189,7 +212,12 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
 /// 重复，光标不在行尾时会盖住右侧已输入的文字。提示是纯视觉的，不进 textarea，
 /// 因此不改变提交内容、软换行和光标布局。
 fn render_input_ghost_hint(f: &mut Frame<'_>, state: &ChatState, inner_area: Rect) {
-    if !state.command_hints.is_empty() || inner_area.width < 8 || inner_area.height == 0 {
+    if state.viewing_agent_task_id.is_some()
+        || state.subagent_input_target.is_some()
+        || !state.command_hints.is_empty()
+        || inner_area.width < 8
+        || inner_area.height == 0
+    {
         return;
     }
     let lines = state.textarea.lines();
@@ -297,6 +325,35 @@ mod tests {
         state.textarea.insert_str(input);
         state.input_line_count = state.textarea.lines().len();
         state
+    }
+
+    #[test]
+    fn subagent_detail_target_hint_is_read_only_and_prefix_is_not_a_command() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("/model");
+        state.enter_teammate_view("viewed-task");
+        let before = state.prepared_input().unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 3)).unwrap();
+        terminal
+            .draw(|f| render_input(f, &state, f.area()))
+            .unwrap();
+        let drawn = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(
+            drawn.contains(&i18n::t1("ui.agent.input.target").replace("{task_id}", "viewed-task"))
+        );
+        assert_eq!(state.prepared_input().unwrap(), before);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().input_border
+        );
+        assert!(state.pending_subagent_input.is_none());
+        assert!(terminal.backend().cursor_visible());
     }
 
     #[test]

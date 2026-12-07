@@ -448,6 +448,10 @@ impl Agent {
         file_read_tracker: &mut std::collections::HashMap<String, usize>,
         loop_state: &mut LoopState,
     ) {
+        // 整个模型批次只推进一次：不能在内部 Batch/Barrier 段之间提前确认。
+        self.tool_executor
+            .retain_visible_scoped_instructions(messages);
+        self.tool_executor.begin_scoped_instruction_batch();
         if tool_calls.iter().any(|call| {
             matches!(
                 crate::core::tools::constants::resolve_registered_tool_name(&call.function.name),
@@ -871,6 +875,8 @@ impl Agent {
             tool_call.id.clone(),
             tool_msg_content.clone(),
         ));
+        self.tool_executor
+            .record_scoped_instruction_delivery(&result);
 
         if is_edit_tool_name(&tool_call.function.name)
             && tool_msg_content.contains(crate::core::tools::constants::EDIT_FILE_NOT_READ_MARKER)
@@ -1792,6 +1798,105 @@ mod tests {
                 loop_state,
             )
             .await;
+    }
+
+    #[tokio::test]
+    async fn scoped_rules_are_delivered_before_next_model_batch_and_survive_internal_barriers() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("B/.git")).unwrap();
+        std::fs::write(root.path().join("B/CLAUDE.md"), "LOOP_SCOPE_RULE").unwrap();
+        let (mut agent, bus, log) =
+            verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), "passed").await;
+        let registry =
+            std::sync::Arc::new(crate::core::tools::ToolRegistry::new(agent.config.clone()));
+        for name in ["Read", "Write", "Bash"] {
+            registry.register_tool(std::sync::Arc::new(VerificationFakeTool {
+                name,
+                status: "passed",
+                calls: log.clone(),
+            }));
+        }
+        agent.tool_executor = std::sync::Arc::new(crate::agent::tool_executor::ToolExecutor::new(
+            agent.client.clone(),
+            registry,
+            Some(bus),
+            agent.config.clone(),
+        ));
+        agent.tool_executor.configure_scoped_instructions(true);
+        let mut calls = vec![
+            tool_call(1, "Read"),
+            tool_call(2, "Bash"),
+            tool_call(3, "Write"),
+            tool_call(4, "Write"),
+        ];
+        calls[0].function.arguments = serde_json::json!({"file_path":"B/file"}).to_string();
+        calls[1].function.arguments =
+            serde_json::json!({"command":"ignored","dir_path":"B"}).to_string();
+        for call in &mut calls[2..] {
+            call.function.arguments =
+                serde_json::json!({"file_path":"B/file","content":"new"}).to_string();
+        }
+        let mut messages = vec![StarMessage::user("Perform the scoped change.")];
+        let mut verification = tool_helpers::VerificationState::default();
+        let mut loop_state = LoopState::new(20);
+        apply_fake_batch(
+            &mut agent,
+            &mut verification,
+            &mut messages,
+            &calls,
+            true,
+            &mut loop_state,
+        )
+        .await;
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "same model batch must execute nothing, even after an internal barrier"
+        );
+        let delivered = messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .collect::<Vec<_>>();
+        assert_eq!(delivered.len(), 4);
+        for message in delivered {
+            assert!(
+                message
+                    .content
+                    .as_deref()
+                    .unwrap()
+                    .contains("LOOP_SCOPE_RULE"),
+                "llm_content must be delivered, not the display summary"
+            );
+        }
+        apply_fake_batch(
+            &mut agent,
+            &mut verification,
+            &mut messages,
+            &calls,
+            true,
+            &mut loop_state,
+        )
+        .await;
+        assert_eq!(
+            log.lock().unwrap().len(),
+            4,
+            "next model batch acknowledges actually delivered rules"
+        );
+        // 模拟压缩丢失完整工具正文，内存中的确认不能继续生效。
+        messages.retain(|m| m.role != "tool");
+        apply_fake_batch(
+            &mut agent,
+            &mut verification,
+            &mut messages,
+            &calls[..1],
+            true,
+            &mut loop_state,
+        )
+        .await;
+        assert_eq!(log.lock().unwrap().len(), 4);
+        assert!(messages.iter().any(|m| m.role == "tool"
+            && m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("LOOP_SCOPE_RULE"))));
     }
 
     #[tokio::test]

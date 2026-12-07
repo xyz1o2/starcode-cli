@@ -87,6 +87,87 @@ impl StarAgent {
         self.inner.config.runtime_subagent_tasks()
     }
 
+    /// 直接投递完整用户输入；成功仅表示入队，不启动或中断主代理回合。
+    pub async fn send_subagent_input(
+        &self,
+        task_id: &str,
+        message_id: u64,
+        input: crate::types::UserInput,
+    ) -> Result<(), String> {
+        let tasks = self
+            .runtime_subagent_tasks()
+            .ok_or_else(|| "Background task registry unavailable".to_owned())?;
+        let result = tasks.lock().await.send_input(task_id, message_id, input);
+        result
+    }
+
+    /// 从已结束执行的原生快照恢复；返回新的执行 ID，旧 ID 始终保持关闭。
+    pub async fn resume_background_subagent(
+        &self,
+        task_id: &str,
+        input: crate::types::UserInput,
+        description: String,
+    ) -> Result<crate::agent::subagent::runner::AsyncLaunchResult, String> {
+        if input.text.trim().is_empty() && input.images.is_empty() {
+            return Err("Subagent input cannot be empty".into());
+        }
+        let config = self.inner.config.clone();
+        let queue = config
+            .runtime_notification_queue()
+            .ok_or_else(|| "Subagent resume requires a runtime notification queue".to_owned())?;
+        if let Some(tasks) = config.runtime_subagent_tasks() {
+            if tasks
+                .lock()
+                .await
+                .get(task_id)
+                .is_some_and(|task| task.status.is_none())
+            {
+                return Err("Cannot resume a running agent".into());
+            }
+        }
+        let runner = Arc::new(crate::agent::subagent::runner::StarAgentRunner::new(
+            self.client.clone(),
+            config.clone(),
+        ));
+        let mut options = crate::core::agents::AgentToolFullInput {
+            prompt: input.text.clone(),
+            description: description.clone(),
+            resume: Some(task_id.to_owned()),
+            background: Some(true),
+            parent_depth: config.recursion_depth,
+            subagent_type: None,
+            name: None,
+            model: None,
+            effort: None,
+            isolation: None,
+            max_rounds: None,
+        };
+        runner
+            .resolve_resume_type(&mut options)
+            .await
+            .map_err(|error| error.to_string())?;
+        crate::agent::skills::custom::apply_definition_defaults(
+            &mut options,
+            &runner.project_root(),
+        )?;
+        if options.effort.is_none() {
+            options.effort = Some(self.turn_runtime_snapshot.thinking_effort.clone());
+        }
+        let crate::agent::subagent::router::AgentRoute::AsyncAgent { mut request, .. } =
+            crate::agent::subagent::router::route_agent_call(&options, false, false)
+        else {
+            return Err("Subagent resume did not resolve to a background execution".into());
+        };
+        request.parent_tools = config.core_tools().map(<[String]>::to_vec);
+        let request = request.with_user_input(input);
+        let label = request.subagent_type.user_facing_name().to_owned();
+        Ok(
+            crate::agent::subagent::runner::AsyncSubagentRunner::new(runner, queue)
+                .spawn_background(request, None, description, label)
+                .await,
+        )
+    }
+
     /// 请求停止单个后台任务，不影响 lead agent 的当前回合。
     ///
     /// Bash 后台任务与子代理共用控制入口，但走各自的注册表；两者都只发停止请求，

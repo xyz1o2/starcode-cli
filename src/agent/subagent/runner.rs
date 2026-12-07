@@ -379,7 +379,13 @@ impl StarAgentRunner {
                                 panic_loop_before_handoff: self.panic_loop_before_handoff,
                             };
                             isolated
-                                .run_inner(request, sink, stop.clone(), self.config.storage())
+                                .run_inner(
+                                    request,
+                                    sink,
+                                    stop.clone(),
+                                    self.config.storage(),
+                                    tasks,
+                                )
                                 .await
                         }
                         Err(error) => Err(SubAgentError::new(
@@ -402,9 +408,13 @@ impl StarAgentRunner {
                 panic_loop_before_handoff: self.panic_loop_before_handoff,
             };
             configured_runner
-                .run_inner(request, sink, stop.clone(), self.config.storage())
+                .run_inner(request, sink, stop.clone(), self.config.storage(), tasks)
                 .await
         };
+        // 初始化或执行失败也必须关闭原生输入，不能在清理和 hooks 期间继续接收。
+        if let Some(tasks) = tasks {
+            tasks.lock().await.close_input(&identity);
+        }
         // 执行结束即停止收信，不让保存结果或 hook 期间的消息假装仍可处理。
         if let Some(hub) = &self.agent_hub {
             hub.lock().await.close_mailbox(&identity);
@@ -490,6 +500,7 @@ impl StarAgentRunner {
         sink: Option<SubAgentProgressSink>,
         stop: Option<Arc<std::sync::atomic::AtomicBool>>,
         session_storage: &crate::core::config::storage::Storage,
+        tasks: Option<&crate::agent::subagent::tasks::SharedSubagentTasks>,
     ) -> Result<SubAgentResult, SubAgentError> {
         if stop
             .as_ref()
@@ -626,6 +637,12 @@ impl StarAgentRunner {
         if let Some(stop) = stop {
             agent.bind_abort_handle(stop);
         }
+        if let Some(tasks) = tasks {
+            if let Some(control) = tasks.lock().await.input_control(&session_id) {
+                agent.set_steering_queue(control.queue);
+                agent.set_steering_signal(control.signal);
+            }
+        }
 
         let mut tracker = AgentProgressTracker::new(sink);
         let mut final_text = String::new();
@@ -635,57 +652,83 @@ impl StarAgentRunner {
             use crate::types::StreamingChunkType;
             use futures::StreamExt;
 
-            let mut stream = agent
-                .process_user_message_stream(&request.prompt)
-                .await
-                .map_err(|e| {
-                    SubAgentError::new(
-                        SubAgentErrorKind::ExecutionFailed,
-                        format!("SubAgent execution error: {}", e),
-                    )
-                })?;
+            let mut next_input = request
+                .user_input
+                .clone()
+                .unwrap_or_else(|| request.prompt.clone().into());
+            loop {
+                let mut stream =
+                    agent
+                        .process_user_input_stream(next_input)
+                        .await
+                        .map_err(|e| {
+                            SubAgentError::new(
+                                SubAgentErrorKind::ExecutionFailed,
+                                format!("SubAgent execution error: {}", e),
+                            )
+                        })?;
 
-            while let Some(item) = stream.next().await {
-                let chunk = match item {
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        stream_error = Some(error.to_string());
-                        // 继续排空到执行器的结束交接，避免丢弃外层流留下实际循环。
-                        continue;
-                    }
-                };
+                while let Some(item) = stream.next().await {
+                    let chunk = match item {
+                        Ok(chunk) => chunk,
+                        Err(error) => {
+                            stream_error = Some(error.to_string());
+                            // 继续排空到执行器的结束交接，避免丢弃外层流留下实际循环。
+                            continue;
+                        }
+                    };
 
-                match chunk.chunk_type {
-                    StreamingChunkType::ToolCalls => {
-                        for tc in chunk.tool_calls.iter().flatten() {
-                            tracker.on_tool_started(tc);
-                        }
-                    }
-                    StreamingChunkType::ToolResult => {
-                        if let (Some(tc), Some(tr)) = (&chunk.tool_call, &chunk.tool_result) {
-                            tracker.on_tool_finished(tc, tr);
-                        }
-                    }
-                    StreamingChunkType::TokenCount => {
-                        if let Some(tokens) = chunk.token_count {
-                            tracker.on_tokens(tokens);
-                        }
-                    }
-                    StreamingChunkType::Content => {
-                        if let Some(text) = chunk.content.as_ref() {
-                            if !text.trim().is_empty() {
-                                final_text = text.clone();
-                                tracker.on_assistant_text(text.clone());
+                    match chunk.chunk_type {
+                        StreamingChunkType::ToolCalls => {
+                            for tc in chunk.tool_calls.iter().flatten() {
+                                tracker.on_tool_started(tc);
                             }
                         }
+                        StreamingChunkType::ToolResult => {
+                            if let (Some(tc), Some(tr)) = (&chunk.tool_call, &chunk.tool_result) {
+                                tracker.on_tool_finished(tc, tr);
+                            }
+                        }
+                        StreamingChunkType::TokenCount => {
+                            if let Some(tokens) = chunk.token_count {
+                                tracker.on_tokens(tokens);
+                            }
+                        }
+                        StreamingChunkType::Content => {
+                            if let Some(text) = chunk.content.as_ref() {
+                                if !text.trim().is_empty() {
+                                    final_text = text.clone();
+                                    tracker.on_assistant_text(text.clone());
+                                }
+                            }
+                        }
+                        StreamingChunkType::Error => {
+                            stream_error =
+                                Some(chunk.content.unwrap_or_else(|| "Unknown error".to_string()));
+                        }
+                        // TextDelta / ReasoningDelta 是增量文本，子 Agent 的中间思考
+                        // 不回流父级 UI（对标参考实现只回流 progress messages）
+                        _ => {}
                     }
-                    StreamingChunkType::Error => {
-                        stream_error =
-                            Some(chunk.content.unwrap_or_else(|| "Unknown error".to_string()));
-                    }
-                    // TextDelta / ReasoningDelta 是增量文本，子 Agent 的中间思考
-                    // 不回流父级 UI（对标参考实现只回流 progress messages）
-                    _ => {}
+                }
+                // 流完全排空后才可再次借用同一实例；执行错误或停止不得开启新回合。
+                drop(stream);
+                let Some(tasks) = tasks else {
+                    break;
+                };
+                let mut tasks = tasks.lock().await;
+                if stream_error.is_some()
+                    || !agent.turn_context_handed_back()
+                    || agent
+                        .abort_handle()
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    tasks.close_input(&session_id);
+                    break;
+                }
+                match tasks.next_input_or_close(&session_id) {
+                    Some((_, input)) => next_input = input,
+                    None => break,
                 }
             }
             Ok::<(), SubAgentError>(())
@@ -1850,6 +1893,209 @@ mod tests {
             // 测试只清理由本次启动返回的临时输出文件。
             let _ = tokio::fs::remove_file(launch.output_file).await;
         }
+    }
+
+    #[tokio::test]
+    async fn native_subagent_input_and_headless_resume_preserve_images_and_history() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut started = Some(started_tx);
+            let mut release = Some(release_rx);
+            let mut requests = Vec::new();
+            for answer in ["initial answer", "follow-up answer", "resumed answer"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let length = String::from_utf8_lossy(&bytes[..end])
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        if bytes.len() >= end + 4 + length {
+                            requests.push(
+                                serde_json::from_slice::<serde_json::Value>(
+                                    &bytes[end + 4..end + 4 + length],
+                                )
+                                .unwrap(),
+                            );
+                            break;
+                        }
+                    }
+                }
+                if let Some(started) = started.take() {
+                    started.send(()).unwrap();
+                    release.take().unwrap().await.unwrap();
+                }
+                let frame = serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":answer}}]});
+                let body = format!("data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        struct StopServer(tokio::task::AbortHandle);
+        impl Drop for StopServer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _guard = StopServer(server.abort_handle());
+        tokio::time::timeout(std::time::Duration::from_secs(25), async {
+            let mut config = Config::new(crate::core::config::ConfigParameters {
+                target_dir: directory.path().to_owned(),
+                core_tools: Some(Vec::new()),
+                mcp_enabled: Some(false),
+                enable_agents: Some(false),
+                ..Default::default()
+            });
+            config.initialize().await.unwrap();
+            let config = Arc::new(config);
+            let queue = config.runtime_notification_queue().unwrap();
+            let lead = crate::agent::StarAgent::new_with_provider(
+                "local-test-key",
+                Some("native-model".into()),
+                Some(endpoint),
+                None,
+                Some(true),
+                Some(config.clone()),
+                Some("local-test".into()),
+            )
+            .await
+            .unwrap();
+            let runner = AsyncSubagentRunner::new(
+                StarAgentRunner::shared(lead.get_client(), config.clone()),
+                queue.clone(),
+            );
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(1, 1)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let image = crate::types::ImageAttachment::from_bytes(png.get_ref()).unwrap();
+            let input = |text: &str| crate::types::UserInput {
+                text: text.into(),
+                images: vec![image.clone()],
+                ..Default::default()
+            };
+            let launch = runner
+                .spawn_background(
+                    SubAgentRequest::new("initial question")
+                        .with_user_input(input("initial question")),
+                    None,
+                    "native input".into(),
+                    "Agent".into(),
+                )
+                .await;
+            started_rx.await.unwrap();
+            let follow_up = input("/model !literal @file follow-up");
+            lead.send_subagent_input(&launch.agent_id, 72, follow_up.clone())
+                .await
+                .unwrap();
+            assert!(!lead
+                .abort_handle()
+                .load(std::sync::atomic::Ordering::SeqCst));
+            assert!(lead.session_context_snapshot().0.is_empty());
+            release_tx.send(()).unwrap();
+            async fn finished(queue: &Arc<Mutex<NotificationQueue>>) -> TaskNotification {
+                loop {
+                    let notifications = queue.lock().await.drain_for_next_turn();
+                    if !notifications.is_empty() {
+                        assert_eq!(notifications.len(), 1);
+                        return notifications.into_iter().next().unwrap();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+            let result = finished(&queue).await;
+            assert_eq!(result.task_id, launch.agent_id);
+            assert_eq!(result.status, NotificationStatus::Completed);
+            assert_eq!(result.result, "follow-up answer");
+            let original =
+                super::super::session::AgentSession::load(config.storage(), &launch.agent_id)
+                    .await
+                    .unwrap();
+            let follow_messages = original
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.role == "user"
+                        && m.content
+                            .as_deref()
+                            .is_some_and(|t| t.contains(&follow_up.text))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(follow_messages.len(), 1);
+            assert_eq!(follow_messages[0].images, follow_up.images);
+            assert!(lead
+                .send_subagent_input(&launch.agent_id, 73, "late".into())
+                .await
+                .is_err());
+            let path = config
+                .storage()
+                .project_subagent_sessions_dir()
+                .join(format!("{}.json", launch.agent_id));
+            let original_bytes = tokio::fs::read(&path).await.unwrap();
+            let resumed = lead
+                .resume_background_subagent(
+                    &launch.agent_id,
+                    input("native resume"),
+                    "continue".into(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(resumed.agent_id, launch.agent_id);
+            let result = finished(&queue).await;
+            assert_eq!(result.task_id, resumed.agent_id);
+            assert_eq!(result.status, NotificationStatus::Completed);
+            assert_eq!(result.result, "resumed answer");
+            let continued =
+                super::super::session::AgentSession::load(config.storage(), &resumed.agent_id)
+                    .await
+                    .unwrap();
+            assert_eq!(continued.subagent_type, original.subagent_type);
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), original_bytes);
+            let resume_message = continued
+                .messages
+                .iter()
+                .find(|m| {
+                    m.role == "user"
+                        && m.content
+                            .as_deref()
+                            .is_some_and(|t| t.contains("native resume"))
+                })
+                .unwrap();
+            assert_eq!(resume_message.images, vec![image.clone()]);
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 3);
+            for (index, request) in requests.iter().enumerate() {
+                assert_eq!(request["stream"], true);
+                assert_eq!(request["model"], "native-model");
+                let messages = request["messages"].to_string();
+                assert!(messages.contains("initial question"));
+                assert!(messages.contains(&format!("data:image/png;base64,{}", image.data)));
+                if index > 0 {
+                    assert!(messages.contains("initial answer"));
+                    assert!(messages.contains(&follow_up.text));
+                }
+                if index == 2 {
+                    assert!(messages.contains("follow-up answer"));
+                    assert!(messages.contains("native resume"));
+                }
+            }
+        })
+        .await
+        .expect("native input/resume HTTP regression timed out");
     }
 
     #[tokio::test]

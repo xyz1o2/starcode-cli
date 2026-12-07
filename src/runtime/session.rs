@@ -112,6 +112,12 @@ pub async fn handle_streaming_request(
         // Shutdown 是上下文队列的屏障：其后的动作不会执行，必须及时答复而非悬空。
         // 不挡确认、定向停止等安全控制，也不在这里启动新的主回合。
         match request {
+            Some(AgentRequest::SendSubagentInput { response, .. }) => {
+                let _ = response.try_send(Err(
+                    "Cannot send subagent input after Shutdown has been requested.".to_string(),
+                ));
+                return StreamingRequestOutcome::Continue;
+            }
             Some(AgentRequest::SaveSession { response, .. }) => {
                 let _ = response
                     .send(Err(crate::core::i18n::t1("ui.session.restore.worker_busy")))
@@ -157,6 +163,19 @@ pub async fn handle_streaming_request(
             .await;
             // Done 由流的拥有者在排空并交还原生上下文后统一发布。
             StreamingRequestOutcome::Abort
+        }
+        Some(AgentRequest::SendSubagentInput {
+            task_id,
+            message_id,
+            input,
+            response,
+        }) => {
+            let result = match context.subagent_tasks.as_ref() {
+                Some(tasks) => tasks.lock().await.send_input(&task_id, message_id, input),
+                None => Err("Background task registry unavailable".to_string()),
+            };
+            let _ = response.try_send(result);
+            StreamingRequestOutcome::Continue
         }
         Some(AgentRequest::StopBackgroundAgent { task_id }) => {
             let result = match context.subagent_tasks.as_ref() {
@@ -275,10 +294,10 @@ pub async fn handle_streaming_request(
                 Some((provider_id, api_key, base_url, is_openai_compatible, model));
             StreamingRequestOutcome::Continue
         }
-        Some(AgentRequest::UpdateGitStatus(status)) => {
+        Some(AgentRequest::UpdateGitStatus { cwd, status }) => {
             let _ = context
                 .tx
-                .send(StreamMessage::UpdateGitStatus(status))
+                .send(StreamMessage::UpdateGitStatus { cwd, status })
                 .await;
             StreamingRequestOutcome::Continue
         }

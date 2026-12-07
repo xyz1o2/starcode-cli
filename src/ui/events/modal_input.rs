@@ -58,7 +58,8 @@ pub async fn handle_modal_key(
     // input modal is still present in the stack from the async transition that
     // produced the card. Return false here so the main input dispatcher can
     // route the key through KeyContext::ToolConfirmation.
-    if state.is_awaiting_confirmation {
+    if super::key_context::KeyContext::of(state) == super::key_context::KeyContext::ToolConfirmation
+    {
         return Ok(false);
     }
     if state.is_input_modal_open() {

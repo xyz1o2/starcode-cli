@@ -15,11 +15,26 @@ pub async fn handle_request(
     request: AgentRequest,
 ) -> Option<PendingCheckpointAction> {
     match request {
-        AgentRequest::UpdateGitStatus(status) => {
-            let _ = tx.send(StreamMessage::UpdateGitStatus(status)).await;
+        AgentRequest::UpdateGitStatus { cwd, status } => {
+            let _ = tx
+                .send(StreamMessage::UpdateGitStatus { cwd, status })
+                .await;
         }
         AgentRequest::Abort => {
             agent.abort();
+        }
+        AgentRequest::SendSubagentInput {
+            task_id,
+            message_id,
+            input,
+            response,
+        } => {
+            let result = match agent.runtime_subagent_tasks() {
+                Some(tasks) => tasks.lock().await.send_input(&task_id, message_id, input),
+                None => Err("Background task registry unavailable".to_string()),
+            };
+            // 回执仅报告入队结果，调用方未取走回执不能阻塞控制面。
+            let _ = response.try_send(result);
         }
         AgentRequest::StopBackgroundAgent { task_id } => {
             let result = agent.request_stop_background_agent(&task_id).await;
@@ -921,6 +936,111 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn idle_subagent_input_uses_shared_registry_and_preserves_native_payload() {
+        use crate::agent::messaging::AsyncMessageQueue;
+        use crate::core::config::{Config, ConfigParameters};
+        use crate::types::{ImageAttachment, InputIntent, UserInput};
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        for with_registry in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = Config::new(ConfigParameters {
+                target_dir: directory.path().to_owned(),
+                core_tools: Some(Vec::new()),
+                mcp_enabled: Some(false),
+                enable_agents: Some(false),
+                ..Default::default()
+            });
+            config.initialize().await.unwrap();
+            let mut agent = StarAgent::new(
+                "test-api-key",
+                Some("test-model".into()),
+                Some("http://127.0.0.1:9".to_string()),
+                None,
+                None,
+                Some(Arc::new(config)),
+            )
+            .await
+            .unwrap();
+            if !with_registry {
+                // 先正常构造 agent，再模拟控制面服务缺失，避免夹具先在工具装配时 panic。
+                let mut config = (*agent.config).clone();
+                config.runtime_services = None;
+                agent.config = Arc::new(config);
+            }
+            let tasks = agent.runtime_subagent_tasks();
+            let control = if let Some(tasks) = tasks.as_ref() {
+                let mut registry = tasks.lock().await;
+                registry.register("child", "native input".into(), "unused.txt".into());
+                Some(registry.input_control("child").unwrap())
+            } else {
+                None
+            };
+            let parent_queue = Arc::new(AsyncMessageQueue::new());
+            parent_queue.enqueue((99, "parent only".into())).unwrap();
+            let parent_signal = Arc::new(tokio::sync::Notify::new());
+            agent.set_steering_queue(parent_queue.clone());
+            agent.set_steering_signal(parent_signal.clone());
+            let snapshot = agent.session_context_snapshot();
+            let (tx, mut events) = mpsc::channel(1);
+            let input = UserInput {
+                text: "/literal !body @child".into(),
+                intent: InputIntent::Literal,
+                images: vec![ImageAttachment {
+                    media_type: "image/png".into(),
+                    data: "child-image".into(),
+                    width: 2,
+                    height: 3,
+                }],
+            };
+            for task_id in ["child", "missing"] {
+                let (response, mut reply) = mpsc::channel(1);
+                assert!(tokio::time::timeout(
+                    Duration::from_secs(2),
+                    handle_request(
+                        &mut agent,
+                        &tx,
+                        AgentRequest::SendSubagentInput {
+                            task_id: task_id.into(),
+                            message_id: 42,
+                            input: input.clone(),
+                            response,
+                        },
+                    ),
+                )
+                .await
+                .expect("空闲控制面不应等待子代理运行")
+                .is_none());
+                let result = reply.try_recv().expect("必须及时返回入队回执");
+                if with_registry && task_id == "child" {
+                    assert_eq!(result, Ok(()));
+                    let control = control.as_ref().unwrap();
+                    assert_eq!(control.queue.try_next(), Some((42, input.clone())));
+                    assert!(control.queue.try_next().is_none());
+                    assert!(control.signal.notified().now_or_never().is_some());
+                } else {
+                    let error = result.expect_err("无注册表或无效 ID 必须拒绝");
+                    assert!(error.contains(if with_registry {
+                        "not found"
+                    } else {
+                        "unavailable"
+                    }));
+                }
+            }
+            assert_eq!(parent_queue.try_next(), Some((99, "parent only".into())));
+            assert!(parent_queue.try_next().is_none());
+            assert!(parent_signal.notified().now_or_never().is_none());
+            assert!(!agent.abort_handle().load(Ordering::SeqCst));
+            assert_eq!(
+                serde_json::to_value(agent.session_context_snapshot()).unwrap(),
+                serde_json::to_value(snapshot).unwrap(),
+            );
+            assert!(events.try_recv().is_err());
+        }
+    }
 
     #[tokio::test]
     async fn superseded_settings_acknowledgement_emits_no_persistence_event() {

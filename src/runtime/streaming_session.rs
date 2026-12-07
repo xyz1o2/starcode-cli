@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 mod tests {
     use super::*;
     use crate::types::{StreamingChunk, ToolConfirmationOutcome};
+    use futures::FutureExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -84,21 +85,254 @@ mod tests {
 
     type ChunkResult = Result<StreamingChunk, Box<dyn std::error::Error + Send + Sync>>;
 
+    fn native_child_input() -> crate::types::UserInput {
+        crate::types::UserInput {
+            text: "/literal !body @child".into(),
+            intent: crate::types::InputIntent::Literal,
+            images: vec![crate::types::ImageAttachment {
+                media_type: "image/png".into(),
+                data: "child-image".into(),
+                width: 2,
+                height: 3,
+            }],
+        }
+    }
+
+    async fn child_input_fixture() -> (
+        crate::agent::subagent::tasks::SharedSubagentTasks,
+        crate::agent::subagent::tasks::SubagentInput,
+        Arc<AtomicBool>,
+    ) {
+        let tasks = Arc::new(tokio::sync::Mutex::new(
+            crate::agent::subagent::tasks::SubagentTasks::default(),
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let control = {
+            let mut registry = tasks.lock().await;
+            registry.register("child", "native input".into(), "unused.txt".into());
+            registry.attach_cancel("child", cancel.clone());
+            registry.input_control("child").unwrap()
+        };
+        (tasks, control, cancel)
+    }
+
+    #[tokio::test]
+    async fn streaming_subagent_input_preserves_native_payload_without_touching_parent() {
+        let (mut h, requests, mut events) = Harness::new();
+        let (tasks, control, cancel) = child_input_fixture().await;
+        let parent_queue = h.queue.clone();
+        parent_queue.enqueue((99, "parent only".into())).unwrap();
+        let parent_signal = h.signal.clone();
+        let parent_abort = h.abort.clone();
+        let (chunks, stream) = mpsc::channel::<ChunkResult>(2);
+        let driver = tokio::spawn(async move {
+            let mut deferred = std::mem::take(&mut h.deferred);
+            drain_stream(
+                tokio_stream::wrappers::ReceiverStream::new(stream),
+                &mut deferred,
+                &mut h.context(),
+                Some(tasks),
+            )
+            .await
+        });
+        let input = native_child_input();
+        let (response, mut reply) = mpsc::channel(1);
+        // AgentRequest 的 Clone 不应丢失输入或回执通道。
+        requests
+            .send(
+                AgentRequest::SendSubagentInput {
+                    task_id: "child".into(),
+                    message_id: 42,
+                    input: input.clone(),
+                    response,
+                }
+                .clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), reply.recv())
+                .await
+                .expect("运行中应立即回执")
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(control.queue.try_next(), Some((42, input)));
+        assert!(control.queue.try_next().is_none());
+        tokio::time::timeout(Duration::from_secs(2), control.signal.notified())
+            .await
+            .expect("仅唤醒目标子代理");
+        assert_eq!(parent_queue.try_next(), Some((99, "parent only".into())));
+        assert!(parent_queue.try_next().is_none());
+        assert!(parent_signal.notified().now_or_never().is_none());
+        assert!(!parent_abort.load(Ordering::SeqCst));
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert!(events.try_recv().is_err(), "定向输入不产生父会话事件");
+        assert!(!driver.is_finished(), "定向输入不结束父流");
+        drop(chunks);
+        assert!(matches!(
+            driver.await.unwrap(),
+            StreamAttemptResult::Finished(StreamingSessionResult::Completed)
+        ));
+        assert!(matches!(
+            next_event(&mut events).await,
+            StreamMessage::Done { message_id: 7 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_wait_routes_subagent_input_before_backoff_without_parent_steering() {
+        let (mut h, requests, mut events) = Harness::new();
+        let (tasks, control, cancel) = child_input_fixture().await;
+        let parent_queue = h.queue.clone();
+        parent_queue.enqueue((99, "parent only".into())).unwrap();
+        let parent_signal = h.signal.clone();
+        let parent_abort = h.abort.clone();
+        let driver = tokio::spawn(async move {
+            let mut deferred = std::mem::take(&mut h.deferred);
+            wait_for_stream_retry(
+                &mut h.context(),
+                &mut deferred,
+                Some(tasks),
+                crate::llm::error_kind::LlmErrorKind::Network,
+                0,
+                60_000,
+            )
+            .await
+        });
+        let input = native_child_input();
+        let (response, mut reply) = mpsc::channel(1);
+        requests
+            .send(AgentRequest::SendSubagentInput {
+                task_id: "child".into(),
+                message_id: 43,
+                input: input.clone(),
+                response,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), reply.recv())
+                .await
+                .expect("子代理输入不能排在重试退避之后")
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(control.queue.try_next(), Some((43, input)));
+        assert!(control.queue.try_next().is_none());
+        tokio::time::timeout(Duration::from_secs(2), control.signal.notified())
+            .await
+            .expect("重试期间仍唤醒子代理");
+        assert_eq!(parent_queue.try_next(), Some((99, "parent only".into())));
+        assert!(parent_queue.try_next().is_none());
+        assert!(parent_signal.notified().now_or_never().is_none());
+        assert!(!parent_abort.load(Ordering::SeqCst));
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert!(!driver.is_finished(), "子代理输入不跳过父流的退避");
+        requests.send(AgentRequest::Abort).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("父代理 Abort 仍及时生效")
+                .unwrap(),
+            Some(StreamingSessionResult::Completed)
+        ));
+        assert!(parent_abort.load(Ordering::SeqCst));
+        assert!(!cancel.load(Ordering::SeqCst));
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, StreamMessage::Done { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_input_receipt_never_blocks_on_full_or_closed_channel() {
+        let (mut h, _requests, mut events) = Harness::new();
+        let (tasks, control, cancel) = child_input_fixture().await;
+        let mut deferred = std::mem::take(&mut h.deferred);
+        for (message_id, closed) in [(44, false), (45, true)] {
+            let (response, mut reply) = mpsc::channel(1);
+            if closed {
+                reply.close();
+            } else {
+                response.try_send(Err("occupied".into())).unwrap();
+            }
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::runtime::session::handle_streaming_request(
+                    &mut deferred,
+                    Some(AgentRequest::SendSubagentInput {
+                        task_id: "child".into(),
+                        message_id,
+                        input: native_child_input(),
+                        response,
+                    }),
+                    h.context().request_context(Some(tasks.clone())),
+                ),
+            )
+            .await
+            .expect("回执背压不能阻塞输入控制面");
+            assert_eq!(outcome, StreamingRequestOutcome::Continue);
+            assert_eq!(
+                control.queue.try_next(),
+                Some((message_id, native_child_input()))
+            );
+        }
+        assert!(control.queue.try_next().is_none());
+        assert!(h.queue.try_next().is_none());
+        assert!(!h.abort.load(Ordering::SeqCst));
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn subagent_input_reports_missing_registry_unknown_and_stopped_targets() {
+        let (mut h, _requests, mut events) = Harness::new();
+        let (tasks, control, cancel) = child_input_fixture().await;
+        let mut deferred = std::mem::take(&mut h.deferred);
+        for scenario in ["registry", "unknown", "stopped"] {
+            if scenario == "stopped" {
+                assert!(tasks.lock().await.request_stop("child").unwrap());
+            }
+            let (response, mut reply) = mpsc::channel(1);
+            assert_eq!(
+                crate::runtime::session::handle_streaming_request(
+                    &mut deferred,
+                    Some(AgentRequest::SendSubagentInput {
+                        task_id: if scenario == "unknown" {
+                            "missing"
+                        } else {
+                            "child"
+                        }
+                        .into(),
+                        message_id: 46,
+                        input: native_child_input(),
+                        response,
+                    }),
+                    h.context().request_context(if scenario == "registry" {
+                        None
+                    } else {
+                        Some(tasks.clone())
+                    }),
+                )
+                .await,
+                StreamingRequestOutcome::Continue
+            );
+            assert!(matches!(reply.try_recv(), Ok(Err(error)) if !error.is_empty()));
+        }
+        assert!(control.queue.try_next().is_none());
+        assert!(h.queue.try_next().is_none());
+        assert!(!h.abort.load(Ordering::SeqCst));
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(events.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn abort_drains_context_once_and_keeps_targeted_control_responsive() {
         let (mut h, requests, mut events) = Harness::new();
         let abort = h.abort.clone();
         let queue = h.queue.clone();
         let mut replies = h.bus.subscribe();
-        let tasks = Arc::new(tokio::sync::Mutex::new(
-            crate::agent::subagent::tasks::SubagentTasks::default(),
-        ));
-        let child_abort = Arc::new(AtomicBool::new(false));
-        {
-            let mut registry = tasks.lock().await;
-            registry.register("child", "test".into(), "unused.txt".into());
-            registry.attach_cancel("child", child_abort.clone());
-        }
+        let (tasks, control, child_abort) = child_input_fixture().await;
         let (chunks, stream) = mpsc::channel::<ChunkResult>(8);
         let synced = Arc::new(AtomicBool::new(false));
         let sync_marker = synced.clone();
@@ -122,6 +356,28 @@ mod tests {
             !child_abort.load(Ordering::SeqCst),
             "main 取消不能隐式停止子任务"
         );
+        let (response, mut input_reply) = mpsc::channel(1);
+        requests
+            .send(AgentRequest::SendSubagentInput {
+                task_id: "child".into(),
+                message_id: 48,
+                input: native_child_input(),
+                response,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), input_reply.recv())
+                .await
+                .expect("父代理取消后的 drain 仍需及时投递子代理输入")
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(control.queue.try_next(), Some((48, native_child_input())));
+        assert!(control.queue.try_next().is_none());
+        assert!(queue.try_next().is_none());
+        assert!(!child_abort.load(Ordering::SeqCst));
+        assert!(!driver.is_finished());
         requests.send(AgentRequest::Abort).await.unwrap();
         requests
             .send(AgentRequest::StopBackgroundAgent {
@@ -398,6 +654,8 @@ mod tests {
     #[tokio::test]
     async fn shutdown_barrier_rejects_later_context_work_without_dropping_replies() {
         let (mut h, _requests, mut events) = Harness::new();
+        let (tasks, control, cancel) = child_input_fixture().await;
+        h.queue.enqueue((99, "parent only".into())).unwrap();
         let mut deferred = std::mem::take(&mut h.deferred);
         let (response, mut shutdown_reply) = mpsc::channel(1);
         assert_eq!(
@@ -424,6 +682,40 @@ mod tests {
             StreamingRequestOutcome::Continue
         );
         assert!(matches!(subtask_reply.try_recv(), Ok(Err(_))));
+        for full_reply in [false, true] {
+            let (response, mut input_reply) = mpsc::channel(1);
+            if full_reply {
+                response.try_send(Ok(())).unwrap();
+            }
+            assert_eq!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    crate::runtime::session::handle_streaming_request(
+                        &mut deferred,
+                        Some(AgentRequest::SendSubagentInput {
+                            task_id: "child".into(),
+                            message_id: 47,
+                            input: native_child_input(),
+                            response,
+                        }),
+                        h.context().request_context(Some(tasks.clone())),
+                    ),
+                )
+                .await
+                .expect("Shutdown 后必须拒绝输入且不能等待回执容量"),
+                StreamingRequestOutcome::Continue
+            );
+            if !full_reply {
+                assert!(
+                    matches!(input_reply.try_recv(), Ok(Err(error)) if error.contains("Shutdown"))
+                );
+            }
+        }
+        assert!(control.queue.try_next().is_none());
+        assert!(control.signal.notified().now_or_never().is_none());
+        assert_eq!(h.queue.try_next(), Some((99, "parent only".into())));
+        assert!(h.queue.try_next().is_none());
+        assert!(!cancel.load(Ordering::SeqCst));
         let (response, mut save_reply) = mpsc::channel(1);
         crate::runtime::session::handle_streaming_request(
             &mut deferred,

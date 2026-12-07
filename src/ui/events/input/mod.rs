@@ -623,6 +623,16 @@ pub async fn dispatch_global_binding(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match binding {
         GlobalBinding::StashPrompt => {
+            if state.viewing_agent_task_id.is_some()
+                || state.subagent_input_target.is_some()
+                || state.pending_subagent_input.is_some()
+            {
+                state.push_toast(
+                    &crate::core::i18n::t1("ui.agent.input.draft_action_unavailable"),
+                    crate::ui::state::ToastKind::Warning,
+                );
+                return Ok(true);
+            }
             let context = KeyContext::of(state);
             let inline_completion = context == KeyContext::SuggestionOverlay
                 && !state.show_provider_menu
@@ -665,6 +675,16 @@ pub async fn dispatch_global_binding(
             Ok(true)
         }
         GlobalBinding::WithdrawMessage => {
+            if state.viewing_agent_task_id.is_some()
+                || state.subagent_input_target.is_some()
+                || state.pending_subagent_input.is_some()
+            {
+                state.push_toast(
+                    &crate::core::i18n::t1("ui.agent.input.draft_action_unavailable"),
+                    crate::ui::state::ToastKind::Warning,
+                );
+                return Ok(true);
+            }
             if KeyContext::of(state).is_exclusive() {
                 return Ok(false);
             }
@@ -1013,6 +1033,53 @@ pub async fn handle_key_event(
     agent_tx: &mpsc::Sender<AgentRequest>,
     last_key_time: Option<Instant>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let was_pending_subagent_input = state.pending_subagent_input.is_some();
+    crate::ui::app::logic::poll_subagent_input_ack(state);
+    // 回执与 Enter 同帧到达时，本次键仍属于刚提交的子输入，不能落入父审批。
+    if was_pending_subagent_input
+        && key.code == KeyCode::Enter
+        && (state.subagent_input_focused()
+            || matches!(
+                KeyContext::of(state),
+                KeyContext::ToolConfirmation | KeyContext::TextInput | KeyContext::Vim
+            ))
+    {
+        return Ok(());
+    }
+    if state.pending_subagent_input.is_none() && state.textarea.lines().iter().all(String::is_empty)
+    {
+        state.subagent_input_target = None;
+    }
+    // 选择器只独占导航键；开始编辑详情正文后，Enter 应属于输入框。
+    if state.viewing_agent_task_id.is_some()
+        && matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+        )
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        state.bg_agent_selection = None;
+    }
+    if state.subagent_input_focused() {
+        state.input_intent = crate::types::InputIntent::Literal;
+        clear_suggestion_overlays(state);
+        if !state.input.is_empty() && state.subagent_input_target.is_none() {
+            state.subagent_input_target = state.viewing_agent_task_id.clone();
+        }
+    }
+    // 父审批的剪贴板目标由独立服务决定；在详情页明确拒绝，不能误投父审批反馈。
+    if (state.viewing_agent_task_id.is_some() || state.subagent_input_target.is_some())
+        && KeyContext::of(state) == KeyContext::ToolConfirmation
+        && crate::ui::events::keymap::binding_for(&key) == Some(GlobalBinding::Paste)
+    {
+        state.push_toast(
+            &crate::core::i18n::t1("ui.agent.input.approval_paste"),
+            crate::ui::state::ToastKind::Warning,
+        );
+        return Ok(());
+    }
     // Ctrl+C 是跨面板的复制/中断/退出键，必须在搜索、行内确认和 modal 处理前
     // 分发；其他全局键仍保留原优先级，避免改写各自的面板语义。
     if crate::ui::events::keymap::binding_for(&key) == Some(GlobalBinding::CopyOrInterrupt) {
@@ -1121,8 +1188,53 @@ pub async fn handle_key_event(
     match KeyContext::of(state) {
         // 工具审批 / 权限说明 / 权限调试面板
         KeyContext::ToolConfirmation => {
-            handle_tool_approval(state, key, agent_tx).await?;
-            return Ok(());
+            // 退出详情不改变草稿收件人；仍可编辑或清空，但 Enter/Esc 不能回答父审批。
+            let residual_child_draft = state.viewing_agent_task_id.is_none()
+                && (state.subagent_input_target.is_some()
+                    || state.pending_subagent_input.is_some());
+            if residual_child_draft {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                    if let Some(target) = state.subagent_input_target.as_deref() {
+                        state.push_toast(
+                            &crate::core::i18n::t1("ui.agent.input.target_changed")
+                                .replace("{task_id}", target),
+                            crate::ui::state::ToastKind::Warning,
+                        );
+                    }
+                    return Ok(());
+                }
+                state.input_intent = crate::types::InputIntent::Literal;
+                clear_suggestion_overlays(state);
+            }
+            if state.viewing_agent_task_id.is_some() {
+                // Esc 返回主视图；正文、编辑和提交不能成为父审批的选择或反馈。
+                if key.code == KeyCode::Esc {
+                    state.exit_teammate_view();
+                    return Ok(());
+                }
+                if state.bg_agent_selection.is_some() && handle_bg_agent_selector_key(state, key) {
+                    return Ok(());
+                }
+                // 保留显式审批导航与说明操作，但不放行快捷选项或 Enter。
+                let approval_navigation =
+                    matches!(key.code, KeyCode::Tab | KeyCode::Up | KeyCode::Down)
+                        || (matches!(key.code, KeyCode::Char('e' | 'E'))
+                            && key.modifiers.contains(KeyModifiers::CONTROL))
+                        || (matches!(key.code, KeyCode::Char('d' | 'D'))
+                            && key
+                                .modifiers
+                                .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+                if state.subagent_input_focused() && approval_navigation {
+                    handle_tool_approval(state, key, agent_tx).await?;
+                    return Ok(());
+                }
+                if !state.subagent_input_focused() {
+                    return Ok(());
+                }
+            } else if !residual_child_draft {
+                handle_tool_approval(state, key, agent_tx).await?;
+                return Ok(());
+            }
         }
         // 任务面板（常驻面板，不独占键盘）：未命中的组合键继续往下走。
         KeyContext::TaskPanel => {
@@ -1196,7 +1308,10 @@ pub async fn handle_key_event(
     }
 
     // Code block copy: press 'c' when no overlay is active to copy last code block
-    if key.code == KeyCode::Char('c') && key.modifiers.is_empty() {
+    if key.code == KeyCode::Char('c')
+        && key.modifiers.is_empty()
+        && state.viewing_agent_task_id.is_none()
+    {
         if state.input.is_empty() {
             if let Some(ref code) = state.last_code_block_content {
                 // Copy to clipboard（含 OSC 52 兜底）
@@ -1414,6 +1529,30 @@ pub async fn handle_key_event(
                     return Ok(());
                 }
 
+                // 仅人工 Enter 定向；先于父命令、图片限制和 session restore 分流。
+                if state.pending_subagent_input.is_some() {
+                    state.push_toast(
+                        &crate::core::i18n::t1("ui.agent.input.pending"),
+                        crate::ui::state::ToastKind::Info,
+                    );
+                    return Ok(());
+                }
+                if let Some(target) = state.subagent_input_target.as_deref() {
+                    if state.viewing_agent_task_id.as_deref() != Some(target) {
+                        state.push_toast(
+                            &crate::core::i18n::t1("ui.agent.input.target_changed")
+                                .replace("{task_id}", target),
+                            crate::ui::state::ToastKind::Warning,
+                        );
+                        return Ok(());
+                    }
+                }
+                if state.viewing_agent_task_id.is_some() {
+                    if key.kind == crossterm::event::KeyEventKind::Press {
+                        crate::ui::app::logic::submit_subagent_input(state, agent_tx);
+                    }
+                    return Ok(());
+                }
                 if crate::ui::services::session_restore::block_submission(state) {
                     return Ok(());
                 }
@@ -1651,7 +1790,9 @@ pub async fn handle_key_event(
         }
         KeyCode::Char('?') if !state.is_palette_open() && !state.is_input_modal_open() => {
             // ? when input is empty: show help (like Claude Code)
-            if state.textarea.lines().iter().all(|l| l.is_empty()) {
+            if state.viewing_agent_task_id.is_none()
+                && state.textarea.lines().iter().all(|l| l.is_empty())
+            {
                 state.show_help = !state.show_help;
             } else {
                 // Otherwise insert ? normally
@@ -1705,7 +1846,11 @@ pub async fn handle_key_event(
         KeyCode::Up => {
             let cursor_row = state.textarea.cursor().0;
 
-            if cursor_row == 0 && !state.pending_user_messages.is_empty() {
+            if state.viewing_agent_task_id.is_some() || state.subagent_input_target.is_some() {
+                if state.textarea.input(key) {
+                    sync_input_from_textarea(state);
+                }
+            } else if cursor_row == 0 && !state.pending_user_messages.is_empty() {
                 // 队列优先于命令历史（对标 PromptInput 的 handleHistoryUp）：
                 // 光标在首行时 ↑ 先把排队的输入取回来改，而不是翻历史
                 let n = state.pending_user_messages.len();
@@ -1746,7 +1891,13 @@ pub async fn handle_key_event(
             let cursor_row = state.textarea.cursor().0;
             let line_count = state.input_line_count;
 
-            if cursor_row + 1 >= line_count && state.history_index.is_some() {
+            if (state.viewing_agent_task_id.is_some() || state.subagent_input_target.is_some())
+                && state.history_index.is_some()
+            {
+                if state.textarea.input(key) {
+                    sync_input_from_textarea(state);
+                }
+            } else if cursor_row + 1 >= line_count && state.history_index.is_some() {
                 // Command history navigation: Down when cursor is on last line and in history mode
                 let idx = state.history_index.unwrap();
                 if idx == 0 {
@@ -1909,6 +2060,12 @@ pub async fn handle_key_event(
         }
     }
 
+    if state.viewing_agent_task_id.is_some() {
+        clear_suggestion_overlays(state);
+        if !state.input.is_empty() && state.subagent_input_target.is_none() {
+            state.subagent_input_target = state.viewing_agent_task_id.clone();
+        }
+    }
     Ok(())
 }
 
@@ -2103,6 +2260,437 @@ mod tests {
     use super::*;
     use crate::ui::events::clipboard_paste::{insert_image_paste_block, insert_paste_block};
     use crate::ui::state::store::AgentTaskInfo;
+
+    async fn subagent_detail_key(
+        state: &mut ChatState,
+        tx: &mpsc::Sender<AgentRequest>,
+        code: KeyCode,
+    ) {
+        timeout(
+            Duration::from_millis(200),
+            handle_key_event(state, KeyEvent::new(code, KeyModifiers::NONE), tx, None),
+        )
+        .await
+        .expect("详情输入不能等待 worker 回执")
+        .unwrap();
+    }
+
+    fn subagent_detail_image() -> crate::types::ImageAttachment {
+        crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "test-image-content".into(),
+            width: 2,
+            height: 3,
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_enter_preserves_prefixes_images_and_parent_state() {
+        for prefix in ["/model another", "!not-a-shell-command", "@CLAUDE.md"] {
+            let mut state = ChatState::test_fixture();
+            state.is_processing = true;
+            state.is_streaming = true;
+            state.active_message_id = Some(77);
+            state
+                .pending_user_messages
+                .push_back("parent queued".into());
+            state
+                .steered_user_messages
+                .push((78, "parent steering".into()));
+            state.set_user_input(crate::types::UserInput {
+                text: prefix.into(),
+                images: vec![subagent_detail_image()],
+                intent: crate::types::InputIntent::CommandEligible,
+            });
+            let expected_text = state.prepared_input().unwrap().text;
+            let parent_history = format!("{:?}", state.chat_history);
+            let parent_queue = state.pending_user_messages.clone();
+            let parent_steering = state.steered_user_messages.clone();
+            state.enter_teammate_view("viewed-task");
+            state.show_command_hints = true;
+            state.command_hints = vec!["/model - stale hint".into()];
+            let (tx, mut rx) = mpsc::channel(1);
+            subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+            let response = match rx.try_recv().unwrap() {
+                AgentRequest::SendSubagentInput {
+                    task_id,
+                    input,
+                    message_id,
+                    response,
+                } => {
+                    assert_eq!(task_id, "viewed-task");
+                    assert_eq!(message_id, 1);
+                    assert_eq!(input.text, expected_text);
+                    assert_eq!(input.images, vec![subagent_detail_image()]);
+                    assert_eq!(input.intent, crate::types::InputIntent::Literal);
+                    response
+                }
+                other => panic!("错误提交路径：{other:?}"),
+            };
+            assert!(state.pending_subagent_input.is_some());
+            assert!(!state.input.is_empty());
+            subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+            assert!(rx.try_recv().is_err(), "等待回执不能重复提交");
+            response.send(Ok(())).await.unwrap();
+            state.expire_toasts();
+            assert!(state.input.is_empty());
+            assert!(state.pending_subagent_input.is_none());
+            assert_eq!(format!("{:?}", state.chat_history), parent_history);
+            assert_eq!(state.pending_user_messages, parent_queue);
+            assert_eq!(state.steered_user_messages, parent_steering);
+            assert_eq!(state.active_message_id, Some(77));
+            assert!(state.is_processing && state.is_streaming);
+            assert!(state.command_history.is_empty());
+            assert!(!state.is_palette_open());
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_typing_releases_selector_without_changing_viewed_target() {
+        let mut state = ChatState::test_fixture();
+        state.enter_teammate_view("viewed-task");
+        state.bg_agent_selection = Some(99);
+        let (tx, mut rx) = mpsc::channel(2);
+        subagent_detail_key(&mut state, &tx, KeyCode::Char('x')).await;
+        assert_eq!(state.bg_agent_selection, None);
+        subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+        assert!(
+            matches!(rx.try_recv().unwrap(), AgentRequest::SendSubagentInput {
+            task_id, input, ..
+        } if task_id == "viewed-task" && input.text == "x")
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_server_rejection_or_lost_ack_keeps_draft_and_blocks_parent() {
+        for disconnected in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_user_input(crate::types::UserInput {
+                text: "/help".into(),
+                images: vec![subagent_detail_image()],
+                intent: crate::types::InputIntent::CommandEligible,
+            });
+            state.enter_teammate_view("closed-task");
+            let (tx, mut rx) = mpsc::channel(2);
+            subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+            let AgentRequest::SendSubagentInput {
+                response, input, ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("必须定向提交")
+            };
+            if !disconnected {
+                response.send(Err("target closed".into())).await.unwrap();
+            }
+            drop(response);
+            state.exit_teammate_view();
+            state.is_awaiting_confirmation = true;
+            state.pending_tool_call_id = Some("parent-approval".into());
+            state.pending_confirmation_choice = 1;
+            state.expire_toasts();
+            assert_eq!(state.prepared_input().unwrap(), input);
+            assert!(state.pending_subagent_input.is_none());
+            assert!(state
+                .toast_queue
+                .iter()
+                .any(|toast| matches!(toast.kind, crate::ui::state::ToastKind::Error)));
+            subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+            assert!(rx.try_recv().is_err(), "不能退回父代理或批准父工具");
+            assert!(state.is_awaiting_confirmation);
+            assert!(state.pending_user_messages.is_empty());
+            assert!(state.steered_user_messages.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_full_or_closed_request_channel_keeps_draft() {
+        for closed in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("@unchanged");
+            state.enter_teammate_view("task");
+            let (tx, mut rx) = mpsc::channel(1);
+            if closed {
+                rx.close();
+            } else {
+                tx.try_send(AgentRequest::ListModels { force: false })
+                    .unwrap();
+            }
+            subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+            assert_eq!(state.prepared_input().unwrap().text, "@unchanged");
+            assert!(state.pending_subagent_input.is_none());
+            assert_eq!(state.next_message_id, 1);
+            assert!(state.pending_user_messages.is_empty());
+            assert!(state.steered_user_messages.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_text_is_not_parent_approval_or_feedback() {
+        let mut state = ChatState::test_fixture();
+        state.enter_teammate_view("task");
+        state.is_awaiting_confirmation = true;
+        state.pending_tool_call_id = Some("parent-tool".into());
+        state.pending_confirmation_choice = 1;
+        state.confirmation_feedback_mode = true;
+        state.pending_confirmation_feedback = "parent feedback".into();
+        state.ensure_permission_modal();
+        let (tx, mut rx) = mpsc::channel(2);
+        for ch in ['y', '2', 'n'] {
+            subagent_detail_key(&mut state, &tx, KeyCode::Char(ch)).await;
+        }
+        subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+        let AgentRequest::SendSubagentInput {
+            input, response, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("不能批准父工具")
+        };
+        assert_eq!(input.text, "y2n");
+        assert_eq!(state.pending_confirmation_choice, 1);
+        assert_eq!(state.pending_confirmation_feedback, "parent feedback");
+        assert!(state.is_awaiting_confirmation);
+        response.send(Ok(())).await.unwrap();
+        state.exit_teammate_view();
+        subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+        assert!(rx.try_recv().is_err(), "同帧回执与 Enter 不能批准父工具");
+        assert!(state.is_awaiting_confirmation);
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_preserves_approval_navigation_without_submitting() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("child draft");
+        state.enter_teammate_view("task");
+        state.is_awaiting_confirmation = true;
+        state.pending_tool_call_id = Some("parent-tool".into());
+        state.pending_confirmation_choice = 1;
+        state.ensure_permission_modal();
+        let (tx, mut rx) = mpsc::channel(2);
+        subagent_detail_key(&mut state, &tx, KeyCode::Down).await;
+        assert_eq!(state.pending_confirmation_choice, 2);
+        subagent_detail_key(&mut state, &tx, KeyCode::Up).await;
+        assert_eq!(state.pending_confirmation_choice, 1);
+        subagent_detail_key(&mut state, &tx, KeyCode::Tab).await;
+        assert!(state.confirmation_feedback_mode);
+        subagent_detail_key(&mut state, &tx, KeyCode::Tab).await;
+        assert!(!state.confirmation_feedback_mode);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(state.show_permission_explanation);
+        assert_eq!(state.prepared_input().unwrap().text, "child draft");
+        assert!(state.pending_confirmation_feedback.is_empty());
+        assert!(state.is_awaiting_confirmation);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_ack_preserves_new_edits_and_failure_restores_original() {
+        for success in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("original");
+            state.enter_teammate_view("task");
+            let (tx, mut rx) = mpsc::channel(1);
+            subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+            let AgentRequest::SendSubagentInput { response, .. } = rx.try_recv().unwrap() else {
+                panic!("必须定向提交")
+            };
+            state.set_input_text("new draft");
+            response
+                .send(if success {
+                    Ok(())
+                } else {
+                    Err("closed".into())
+                })
+                .await
+                .unwrap();
+            state.expire_toasts();
+            assert_eq!(
+                state.prepared_input().unwrap().text,
+                if success {
+                    "new draft"
+                } else {
+                    "original\nnew draft"
+                }
+            );
+            assert_eq!(state.subagent_input_target.as_deref(), Some("task"));
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_modified_or_paste_enter_never_submits() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("draft");
+        state.enter_teammate_view("task");
+        let (tx, mut rx) = mpsc::channel(1);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.textarea.lines().join("\n"), "draft\n");
+        state.paste_in_progress = true;
+        subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+        state.paste_in_progress = false;
+        state.paste_end_time = Some(Instant::now());
+        subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+        assert!(rx.try_recv().is_err());
+        assert!(state.pending_subagent_input.is_none());
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_residual_draft_never_answers_parent_approval() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("child draft");
+        state.enter_teammate_view("task");
+        state.exit_teammate_view();
+        state.is_awaiting_confirmation = true;
+        state.pending_tool_call_id = Some("parent-tool".into());
+        state.pending_confirmation_choice = 1;
+        state.confirmation_feedback_mode = true;
+        state.pending_confirmation_feedback = "parent feedback".into();
+        state.ensure_permission_modal();
+        let (tx, mut rx) = mpsc::channel(8);
+        for modifiers in [
+            KeyModifiers::NONE,
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+        ] {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, modifiers),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        for code in [KeyCode::Char('1'), KeyCode::Char('y'), KeyCode::Backspace] {
+            subagent_detail_key(&mut state, &tx, code).await;
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(state.is_awaiting_confirmation);
+        assert_eq!(state.pending_confirmation_choice, 1);
+        assert_eq!(state.pending_confirmation_feedback, "parent feedback");
+        assert_eq!(state.prepared_input().unwrap().text, "child draft1");
+        assert_eq!(state.subagent_input_target.as_deref(), Some("task"));
+        for _ in 0.."child draft1".len() {
+            subagent_detail_key(&mut state, &tx, KeyCode::Backspace).await;
+        }
+        subagent_detail_key(&mut state, &tx, KeyCode::Down).await;
+        assert!(state.input.is_empty());
+        assert!(state.subagent_input_target.is_none());
+        assert!(state.is_awaiting_confirmation);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_explicit_modal_owns_keys_even_with_parent_approval() {
+        for residual in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("child draft");
+            state.enter_teammate_view("task");
+            if residual {
+                state.exit_teammate_view();
+            }
+            state.is_awaiting_confirmation = true;
+            state.pending_tool_call_id = Some("parent-tool".into());
+            state.ensure_permission_modal();
+            state.open_palette(PaletteMode::Main);
+            let (tx, mut rx) = mpsc::channel(8);
+            assert_eq!(KeyContext::of(&state), KeyContext::Palette);
+            let query = "no-such-subagent-palette-item-987654321";
+            for ch in query.chars() {
+                subagent_detail_key(&mut state, &tx, KeyCode::Char(ch)).await;
+            }
+            assert_eq!(state.palette_filter, query);
+            assert!(crate::ui::components::palette::palette_display_items(
+                &state.palette_mode,
+                &state,
+                query,
+            )
+            .is_empty());
+            subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+            assert!(state.is_palette_open(), "空搜索结果不能提交父审批");
+            subagent_detail_key(&mut state, &tx, KeyCode::Esc).await;
+            assert!(!state.is_palette_open());
+            assert_eq!(state.viewing_agent_task_id.is_none(), residual);
+            state.push_modal(crate::ui::state::modal::Modal::UsageStats);
+            subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+            assert_eq!(KeyContext::of(&state), KeyContext::ToolConfirmation);
+            assert!(state.is_awaiting_confirmation);
+            assert_eq!(state.prepared_input().unwrap().text, "child draft");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_stash_and_withdraw_preserve_child_and_parent_drafts() {
+        for residual in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("child draft");
+            state.enter_teammate_view("task");
+            if residual {
+                state.exit_teammate_view();
+            }
+            state
+                .pending_user_messages
+                .push_back("parent queued".into());
+            state
+                .steered_user_messages
+                .push((78, "parent steering".into()));
+            let (tx, mut rx) = mpsc::channel(8);
+            for binding in [GlobalBinding::StashPrompt, GlobalBinding::WithdrawMessage] {
+                assert!(dispatch_global_binding(
+                    &mut state,
+                    binding,
+                    KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                    &tx,
+                )
+                .await
+                .unwrap());
+            }
+            assert_eq!(state.prepared_input().unwrap().text, "child draft");
+            assert_eq!(state.subagent_input_target.as_deref(), Some("task"));
+            assert!(state.stashed_prompt.is_none());
+            assert_eq!(state.pending_user_messages.len(), 1);
+            assert_eq!(state.pending_user_messages[0].text, "parent queued");
+            assert_eq!(
+                state.steered_user_messages,
+                vec![(78, "parent steering".into())]
+            );
+            assert!(rx.try_recv().is_err());
+            assert!(state
+                .toast_queue
+                .iter()
+                .all(|toast| !toast.message.contains("ui.agent.input.")));
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_detail_internal_enqueue_still_targets_parent() {
+        let mut state = ChatState::test_fixture();
+        state.current_model = "test-model".into();
+        state.enter_teammate_view("task");
+        let (tx, mut rx) = mpsc::channel(4);
+        crate::ui::app::logic::enqueue_user_message(&mut state, "internal message".into(), &tx)
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap(), AgentRequest::SendMessage { message, .. }
+            if message == "internal message")
+        );
+        assert!(state.pending_subagent_input.is_none());
+    }
 
     #[tokio::test]
     async fn literal_command_prefix_enter_submits_once_without_accepting_stale_hints() {

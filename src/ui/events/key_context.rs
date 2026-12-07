@@ -81,7 +81,10 @@ impl KeyContext {
         // InputModal wins here, ↑/↓/Enter are routed into the hidden textarea and
         // the visible permission choices appear frozen until a mouse click changes
         // focus.
-        if state.is_awaiting_confirmation {
+        if state.is_awaiting_confirmation
+            && (state.is_input_modal_open()
+                || matches!(state.top_modal(), None | Some(Modal::PermissionConfirm)))
+        {
             return KeyContext::ToolConfirmation;
         }
         if state.is_input_modal_open() {

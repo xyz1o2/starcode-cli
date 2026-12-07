@@ -26,6 +26,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use tui_textarea::TextArea;
 
+/// 子代理输入的入队回执；不等待子代理回复，也不占用父会话队列。
+pub(crate) struct PendingSubagentInput {
+    pub task_id: String,
+    pub input: crate::types::UserInput,
+    pub response: tokio::sync::mpsc::Receiver<Result<(), String>>,
+}
+
 pub struct ChatState {
     pub chat_history: Vec<ChatEntry>,
     pub input: String,
@@ -56,6 +63,9 @@ pub struct ChatState {
     pub complete_task_message_ids: HashSet<u64>,
     pub auto_continued_message_ids: HashSet<u64>,
     pub pending_user_messages: VecDeque<crate::types::UserInput>,
+    pub(crate) pending_subagent_input: Option<PendingSubagentInput>,
+    /// 已尝试定向提交的草稿保留原目标；详情自动关闭后不能误投父代理。
+    pub(crate) subagent_input_target: Option<String>,
     /// 普通 `/loop` 的到期快照；独立于用户 steering，空闲时非阻塞派发。
     pub(crate) pending_loop_tasks: crate::runtime::background::LoopTaskQueue,
     pub input_intent: crate::types::InputIntent,
@@ -877,6 +887,8 @@ impl ChatState {
             complete_task_message_ids: HashSet::new(),
             auto_continued_message_ids: HashSet::new(),
             pending_user_messages: VecDeque::new(),
+            pending_subagent_input: None,
+            subagent_input_target: None,
             pending_loop_tasks: Default::default(),
             input_intent: crate::types::InputIntent::CommandEligible,
             stashed_prompt: None,
@@ -1288,11 +1300,13 @@ impl ChatState {
         self.task_panel.check_auto_hide(self.is_processing);
     }
 
-    /// 清掉过期 toast。
+    /// 处理独立入队回执并清掉过期 toast。
     ///
     /// 此前这一步在 `render_toasts` 里：绘制过程中删队列元素，意味着「画没画过」
     /// 会改变状态。现在与任务面板一起挂在事件循环的 1Hz 节拍上。
     pub fn expire_toasts(&mut self) {
+        // 复用事件循环的 1Hz 节拍；父代理忙碌或没有后续按键时也能收回执。
+        crate::ui::app::logic::poll_subagent_input_ack(self);
         let now = std::time::Instant::now();
         self.toast_queue
             .retain(|t| now.duration_since(t.created_at).as_secs() < t.duration_secs);
@@ -1469,6 +1483,24 @@ impl ChatState {
         rows
     }
 
+    /// 详情输入仅让位给显式弹窗、确认和导航焦点；父工具审批不能截走子正文。
+    pub(crate) fn subagent_input_focused(&self) -> bool {
+        self.viewing_agent_task_id.is_some()
+            && matches!(
+                self.top_modal(),
+                None | Some(crate::ui::state::modal::Modal::PermissionConfirm)
+            )
+            && !self.show_help
+            && !self.chat_search.active
+            && !self.show_clear_confirmation
+            && !self.show_paste_confirmation
+            && !self.pending_model_confirmation
+            && !self.show_provider_menu
+            && !self.show_session_menu
+            && self.bg_agent_selection.is_none()
+            && !self.task_panel.is_editing()
+    }
+
     /// 进入某个后台代理的详情视图（对标 `enterTeammateView`）。
     ///
     /// 只改 `viewing_agent_task_id`，**不动** `bg_agent_selection` —— 选择器的焦点要留在
@@ -1477,13 +1509,25 @@ impl ChatState {
         if self.viewing_agent_task_id.as_deref() == Some(task_id) {
             return;
         }
+        // 剪贴板结果属于发起时的输入目标；切换详情后不能沿用旧目标的读取。
+        if self.pending_clipboard_read.take().is_some() {
+            self.paste_in_progress = false;
+            self.paste_end_time = Some(Instant::now());
+        }
         self.viewing_agent_task_id = Some(task_id.to_string());
+        if self.subagent_input_target.is_none() && !self.input.is_empty() {
+            self.subagent_input_target = Some(task_id.to_string());
+        }
         self.clear_cache();
     }
 
     /// 退出详情视图，回到主会话（对标 `exitTeammateView`）。
     pub fn exit_teammate_view(&mut self) {
         if self.viewing_agent_task_id.take().is_some() {
+            if self.pending_clipboard_read.take().is_some() {
+                self.paste_in_progress = false;
+                self.paste_end_time = Some(Instant::now());
+            }
             self.clear_cache();
         }
     }

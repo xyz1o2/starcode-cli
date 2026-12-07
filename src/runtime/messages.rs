@@ -290,7 +290,11 @@ pub enum StreamMessage {
         au2_compressed: bool,
         token_usage: Option<crate::types::StarUsage>,
     },
-    UpdateGitStatus(String),
+    /// 查询目录随结果一起传递，接收端必须丢弃切目录前排队的旧状态。
+    UpdateGitStatus {
+        cwd: std::path::PathBuf,
+        status: String,
+    },
     StatusUpdate {
         message_id: u64,
         status: String,
@@ -376,6 +380,13 @@ pub enum AgentRequest {
     SendUserInput {
         message_id: u64,
         input: crate::types::UserInput,
+    },
+    /// 将原生用户输入送入指定子代理，不触发父代理回合；回执仅表示已入队。
+    SendSubagentInput {
+        task_id: String,
+        message_id: u64,
+        input: crate::types::UserInput,
+        response: tokio::sync::mpsc::Sender<Result<(), String>>,
     },
     /// 撤回尚在 steering 队列里的消息；已进入模型请求的消息不可撤回。
     WithdrawMessage {
@@ -469,7 +480,11 @@ pub enum AgentRequest {
         message_id: u64,
         enrich: bool,
     },
-    UpdateGitStatus(String),
+    /// 查询目录随结果一起传递，接收端必须丢弃切目录前排队的旧状态。
+    UpdateGitStatus {
+        cwd: std::path::PathBuf,
+        status: String,
+    },
     ToolConfirmationResponse {
         tool_calls: Vec<StarToolCall>,
         message_id: u64,

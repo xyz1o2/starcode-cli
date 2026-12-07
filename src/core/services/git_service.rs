@@ -47,34 +47,39 @@ const GIT_POLL_BUDGET: Duration = Duration::from_secs(10);
 /// 超时都留下一个仍在扫整个工作区的 `git status`，而轮询几秒后又启新的。几个
 /// 并存的 `git status` 抢同一块慢 I/O —— 这就是「首次特别慢」不但没修好、还会
 /// 越拖越长、且日志里反复出现 `status --porcelain timed out` 的原因。
-async fn run_git(
+pub(super) async fn run_git(
     cwd: &Path,
     args: &[&str],
     budget: Duration,
 ) -> Result<std::process::Output, String> {
     let mut command = tokio::process::Command::new("git");
     command.args(args).current_dir(cwd).kill_on_drop(true);
+    // 查询必须以 cwd 为准，不继承父进程的仓库/索引/配置重定向。
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
 
     match tokio::time::timeout(budget, command.output()).await {
         Ok(Ok(output)) if output.status.success() => Ok(output),
         Ok(Ok(output)) => {
-            // git 自身退出非零（128 not a git repository 等）：stderr 尾行就是原因。
+            // Git 可能输出多行诊断；末行的 filesystem boundary 提示不包含
+            // 首行的 not-a-repository 原因。保留限长全文，避免普通目录被误记为故障。
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail = stderr
-                .trim_end()
-                .lines()
-                .next_back()
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let diagnostic: String = stderr.trim().chars().take(2048).collect();
             Err(format!(
                 "`git {}` 失败 ({}){}",
                 args.join(" "),
                 output.status.code().unwrap_or(-1),
-                if tail.is_empty() {
+                if diagnostic.is_empty() {
                     String::from("，stderr 为空")
                 } else {
-                    format!(": {tail}")
+                    format!(": {diagnostic}")
                 }
             ))
         }
@@ -105,7 +110,7 @@ fn branch_name(header: &str) -> String {
 
 /// 解析 `git status --porcelain --branch` 的输出。
 ///
-/// 返回 `None` = 「这里不是工作树」，调用方据此停止轮询，而不是上报一个空白分支。
+/// 返回 `None` = 没有可解析的工作树状态，不应上报一个空白分支。
 fn parse_status_output(stdout: &str) -> Option<GitStatus> {
     let mut status = GitStatus::default();
     let mut saw_branch_header = false;
@@ -160,10 +165,9 @@ pub async fn get_git_status<P: AsRef<Path>>(cwd: P) -> Result<Option<GitStatus>,
     )))
 }
 
-/// 失败是否**永久性**的「不是 git 仓库」。这类失败重试没有意义
-/// （比如解压出来的 new-api 目录、`cargo new` 的产物目录），轮询应当停掉，
-/// 而不是以每 60s 一次的节奏永远问下去。其余失败（dubious ownership、网络
-/// 盘抖动……）都值得继续退避重试。
+/// 判别 Git 的「不是仓库」错误，区别于权限、所有权和 I/O 失败。
+/// 名称保持兼容；这里只描述当前查询，不代表未来轮询必须停止。
+/// 普通目录后来可能新建子仓库，也可能通过 `/cd` 进入仓库。
 pub fn is_permanently_not_a_repo(reason: &str) -> bool {
     let r = reason.to_ascii_lowercase();
     r.contains("not a git repository") || r.contains("not in a git repository")
@@ -243,16 +247,9 @@ pub fn get_recent_changes(n: usize) -> Option<String> {
 }
 
 pub async fn detect_repo_root(cwd: &Path) -> Option<PathBuf> {
-    let output = tokio::process::Command::new("git")
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .current_dir(cwd)
-        .output()
+    let output = run_git(cwd, &["rev-parse", "--show-toplevel"], GIT_POLL_BUDGET)
         .await
         .ok()?;
-    if !output.status.success() {
-        return None;
-    }
 
     let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if root.is_empty() {
@@ -509,9 +506,21 @@ mod tests {
         assert!(parse_status_output(" M src/main.rs\n").is_none());
     }
 
-    /// 「不是 git 仓库」必须被识别为**永久失败**（new-api 这类解压目录：
-    /// 重试一万次也是 128），轮询任务据此直接停而不是永远在背后空问。
-    /// 其它失败（dubious ownership、盘抖动）不能误判，依旧按可重试处理。
+    #[tokio::test]
+    async fn non_repository_diagnostic_remains_classifiable_at_filesystem_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let reason = run_git(
+            directory.path(),
+            &["rev-parse", "--show-toplevel"],
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("plain directory is not a repository");
+        assert!(is_permanently_not_a_repo(&reason), "{reason}");
+    }
+
+    /// 非仓库错误必须能识别为正常空状态；其它故障不能误判。
+    /// 这里不决定轮询生命周期：目录以后仍可新建仓库或切换。
     #[test]
     fn permanent_not_a_repo_classification() {
         assert!(is_permanently_not_a_repo(

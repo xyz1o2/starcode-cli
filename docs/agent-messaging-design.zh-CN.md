@@ -210,7 +210,71 @@ tmux·iTerm2 pane）、idle notification 携带结题正文、stuck teammate 被
 | 权限/model 继承 | 大半既有（sub_config clone 带 allowed_tools/policy mode）；缺 org 策略家族降级（非互通缺口） |
 | **Explore 显示/行为对标**（2.0.17 引入 → 2.1.196 后台默认 → 2.1.198 继承模型） | ✅ 本次补齐：路由默认后台（`explorer_defaults_to_background_but_respects_explicit_sync`，CC 2.1.196 语义「检索类一次性可并行，阻塞无收益」+ 显式 background=false 保留同步）；只读工具白名单（`EXPLORER_READONLY_TOOLS` 灌 sub_config.core_tools，注册层 `is_core_tool_enabled` 消费，对标 docs 的 Read/Grep/Glob/只读 Bash）；显示层原本就已对标（`search_read_summary_text` / `render_done_line` / `@name` 优先 / ctrl+o 展开） |
 
-## 9. 明确不做
+## 9. 用户直接输入子代理（原生输入控制面）
+
+### 9.1 依据与边界
+
+父子代理都使用 `StarAgent → process_user_input_stream(UserInput) → run_input_stream`。
+因此用户给子代理发消息不应让父 LLM 转述，也不应包装成 `<agent-message>`：
+后者属于代理间协作邮件，与用户输入的角色、附件和解释资格不同。
+
+2026-12-07 通过 Exa 核验的公开行为依据：
+- [官方 SDK streaming input 文档](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode)：
+  同一会话支持持续发送消息与图片；输入流和输出流分离。
+- [官方 SDK subagents 文档](https://code.claude.com/docs/en/agent-sdk/subagents)：
+  子代理使用独立上下文，恢复针对具体 agent ID。
+- [Tokio Notify 文档](https://docs.rs/tokio/latest/tokio/sync/struct.Notify.html)：
+  `notify_one` 最多保存一个 permit；消息归属必须由队列和锁决定，不能把唤醒次数当消息数。
+
+以上是公开接口行为和并发原语依据，不是 Claude Code 内部源码证据；本地参考目录
+缺失，截图也不足以证明其内部 mailbox 实现。本节是 StarCode 的适配设计，不复制参考代码。
+
+### 9.2 调用链与生命周期
+
+```text
+UI 子代理详情输入 / 无 UI 调用方
+  → task_id + message_id + UserInput
+  → AgentRequest::SendSubagentInput / StarAgent::send_subagent_input
+  → RuntimeServices 共享 SubagentTasks（以真实 execution/task ID 寻址）
+  → 独立 steering queue + Notify
+  → 子 StarAgent 的同一执行循环
+```
+
+- 无 UI 调用方直接使用 `StarAgent::send_subagent_input(task_id, message_id, input)`；
+  显式恢复使用 `StarAgent::resume_background_subagent(task_id, input, description)`。
+  两者都是进程内 API，不另起 CLI 进程，也不需要父 LLM 发起工具调用。
+- 在后台启动返回之前注册输入控制；运行期投递只做短临界区入队，不等待子代理回答。
+- 主代理空闲、流式执行和 retry 等待共用同一投递实现；不改主代理 abort、steering 或
+  deferred 上下文队列。现有 worker 不保证 hooks 等每个 await 期间都即时受理请求。
+- 回执 `Ok(())` 仅表示**已入队**，不是已被模型消费或任务成功；错误必须明确返回。
+- 在 EOF 与结果保存之间，runner 和投递者使用同一把任务表锁裁决：还有输入则使用同一
+  子实例再跑原生输入；确实为空才关闭输入口。这样晚到输入要么续跑，要么被拒绝，不能
+  接收后悄悄遗留在无人消费的队列中。取消、初始化/执行失败也关闭输入口，已接收输入
+  不保证在失败或取消后完成，失败由既有任务终态通知报告。
+- 首阶段运行中 steering 接受 Literal 正文与图片；CommandEligible 明确拒绝，避免
+  现有 steering 消费者忽略 intent 后把命令悄悄降级。详情输入的 `/`、`!`、`@` 均作为
+  子代理普通正文，不触发父会话本地命令、shell 或文件展开。
+- 运行中投递与完成后恢复分开：旧 execution 结束即不可再写。恢复加载原生快照、沿用
+  来源 agent type，以当前 provider/权限/cwd 新建执行，提交完整 `UserInput` 并返回新
+  `AsyncLaunchResult.agent_id`；不复活旧实例、不覆盖旧快照、不暗中将旧 ID 重定向。
+
+### 9.3 UI 与实施范围
+
+复用 `viewing_agent_task_id` 和现有输入框：发送目标取正在查看的任务，不取选择器焦点。
+定向发送不切主 assistant 文本、不追加主 user turn；失效目标明确失败，不回退发送父代理。
+输入框显示目标提示，并非阻塞地轮询入队回执；失败保留草稿和附件，等待期间的新编辑也不丢失。
+退出或自动收起详情后，草稿仍绑定原 task ID，不得发送到父代理或变成父审批的回答；清空或
+重新打开原目标后才能解除收件人冲突。子输入期间禁用父草稿暂存和父消息撤回，保持父队列隔离。
+显式弹窗先处理自己的按键，父审批仍优先于遗留的隐藏输入模态；详情保留审批导航与说明键，
+但正文、数字快捷回答及 Enter 不进入父审批。审批待处理时拒绝子草稿向父反馈的粘贴；切换
+详情会丢弃旧目标的异步剪贴板结果。现有工具进度和任务终态继续以 task ID 回流；本阶段不重做完整的
+逐 token 子代理 transcript，不添加跨进程定向输入协议，也不实现稳定逻辑 ID/generation
+映射或“给已完成任务发送即自动恢复”。后续 UI 若接恢复，应显式切换到返回的新 task ID。
+
+验收覆盖独立队列/附件、未知与关闭目标、停止后拒绝、EOF 投递竞态、运行中控制请求不影响
+主任务、原生恢复输入和详情 Enter 定向提交；本节描述目标契约，验证结果以实际命令为准。
+
+## 10. 明确不做
 
 - 跨机消息不做 A2A 全家桶（Agent Card 签名链 / OAuth2 / webhook push）——
   局域网可信场景用共享密钥 + 回环默认绑定就够；标准演进到需要时再接；

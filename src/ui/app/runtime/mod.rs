@@ -420,7 +420,9 @@ pub async fn run_ui_loop(
                             &pasted_text,
                         ) {
                             // 当前确认卡已接收正文。
-                        } else if state.is_awaiting_confirmation {
+                        } else if crate::ui::events::key_context::KeyContext::of(state)
+                            == crate::ui::events::key_context::KeyContext::ToolConfirmation
+                        {
                             // 确认卡状态尚未就绪时不能把内容写到背后的输入框。
                         } else if crate::ui::services::provider_models::paste(state, &pasted_text) {
                             // 多选页粘贴进入搜索，非文本字段直接忽略。

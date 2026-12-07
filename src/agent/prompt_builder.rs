@@ -36,27 +36,10 @@ fn prompt_cache_enabled() -> bool {
     })
 }
 
-// ── Git 快照缓存 ──
-//
-// 之前每构建一次 system prompt 就 fork 4 个 git 子进程（rev-parse ×2 / status / log），
-// 每条用户消息一次。更要命的是 `git status --short` 的行数在 coding agent 里几乎每次
-// 编辑之后都会变，而它落在 system 消息里 —— 等于每轮都把 prompt 缓存前缀改掉一截，
-// 于是那 4 万多字符的 system prompt 每轮都在按原价重新计费。
-//
-// 这里加一层 TTL 缓存，默认 300 秒，**正好是 Anthropic ephemeral 缓存的存活时间**：
-// 同一个缓存窗口内 git 段落逐字节相同，缓存前缀不会因为「刚改了个文件」而失效；
-// 窗口过期时缓存本来就要重建，那一刻刷新 git 信息不损失任何东西。
-// 用 STAR_PROMPT_GIT_SNAPSHOT_SECS 调整（0 = 关掉缓存，每次都真跑 git）。
+// Git 状态放在 user 侧，每轮刷新；只缓存可选的最近提交，不能把
+// 「A 不是仓库」缓存 300 秒而错过新建的 B/C 或目录切换。
+// STAR_PROMPT_GIT_SNAPSHOT_SECS=0 关闭最近提交缓存。
 const GIT_SNAPSHOT_TTL_SECS: u64 = 300;
-
-/// 一次 git 探测的结果（分支 / 工作区状态 / 最近提交）
-#[derive(Clone, Default)]
-struct GitSnapshot {
-    is_repo: bool,
-    branch: Option<String>,
-    status: Option<String>,
-    recent_commits: Option<String>,
-}
 
 fn git_snapshot_ttl() -> Duration {
     Duration::from_secs(
@@ -67,66 +50,59 @@ fn git_snapshot_ttl() -> Duration {
     )
 }
 
-fn git_snapshot_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, GitSnapshot)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, GitSnapshot)>>> = OnceLock::new();
+type RecentCommitsCache = HashMap<PathBuf, (Instant, Option<String>)>;
+
+fn git_snapshot_cache() -> &'static Mutex<RecentCommitsCache> {
+    static CACHE: OnceLock<Mutex<RecentCommitsCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 真正去跑 git 的那一层（4 个子进程，只在缓存未命中时执行）
-fn probe_git_snapshot(cwd: &Path) -> GitSnapshot {
-    let run = |args: &[&str]| -> Option<String> {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-    };
-
-    let is_repo = run(&["rev-parse", "--is-inside-work-tree"]).is_some();
-    if !is_repo {
-        return GitSnapshot::default();
-    }
-
-    GitSnapshot {
-        is_repo: true,
-        branch: run(&["rev-parse", "--abbrev-ref", "HEAD"]).map(|s| s.trim().to_string()),
-        // 只报「几个文件改了」而不是文件名列表：既省 token，也让这一段在
-        // 同一批改动里更容易保持逐字节稳定。
-        status: run(&["status", "--short"]).map(|s| {
-            let changed = s.lines().filter(|l| !l.trim().is_empty()).count();
-            if changed == 0 {
-                "(clean)".to_string()
-            } else {
-                format!("{} files changed", changed)
-            }
-        }),
-        recent_commits: run(&["log", "--oneline", "-5"]).map(|s| s.trim().to_string()),
-    }
-}
-
-/// 带 TTL 的 git 快照；同一个 cwd 在 TTL 内复用上一次的结果
-fn cached_git_snapshot(cwd: &Path) -> GitSnapshot {
+async fn cached_recent_commits(cwd: &Path) -> Option<String> {
     let ttl = git_snapshot_ttl();
-    if ttl.is_zero() {
-        return probe_git_snapshot(cwd);
-    }
-
-    let key = cwd.to_path_buf();
     if let Ok(cache) = git_snapshot_cache().lock() {
-        if let Some((checked_at, snapshot)) = cache.get(&key) {
+        if let Some((checked_at, commits)) = cache.get(cwd) {
             if checked_at.elapsed() < ttl {
-                return snapshot.clone();
+                return commits.clone();
             }
         }
     }
 
-    let snapshot = probe_git_snapshot(cwd);
-    if let Ok(mut cache) = git_snapshot_cache().lock() {
-        cache.insert(key, (Instant::now(), snapshot.clone()));
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(["log", "--oneline", "-5"])
+        .current_dir(cwd)
+        .kill_on_drop(true);
+    crate::agent::worktree::clear_git_repository_env(&mut command);
+    let output = tokio::time::timeout(Duration::from_secs(2), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    let commits = output
+        .status
+        .success()
+        .then(|| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .chars()
+                .take(1200)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+    if !ttl.is_zero() {
+        if let Ok(mut cache) = git_snapshot_cache().lock() {
+            if cache.len() >= 32 {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(path, _)| path.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(cwd.to_path_buf(), (Instant::now(), commits.clone()));
+        }
     }
-    snapshot
+    commits
 }
 
 // ── System prompt 逃生口（对标 pi 的 SYSTEM.md / APPEND_SYSTEM.md）──
@@ -349,7 +325,35 @@ impl PromptBuilder {
         include_extended_bundle: bool,
         output_style: Option<&str>,
     ) -> Vec<crate::types::StarMessage> {
+        Self::build_cached_system_messages_with_instruction_mode(
+            mode,
+            today,
+            platform,
+            cwd,
+            active_files,
+            project_context_override,
+            is_thinking_model,
+            include_extended_bundle,
+            output_style,
+        )
+        .0
+    }
+
+    /// Return the automatic instruction mode chosen by the same override lookup
+    /// that builds the prompt. Tool execution must not rediscover a different mode.
+    pub(crate) fn build_cached_system_messages_with_instruction_mode(
+        mode: PromptMode,
+        today: &str,
+        platform: &str,
+        cwd: &str,
+        active_files: Option<&[String]>,
+        project_context_override: Option<String>,
+        is_thinking_model: bool,
+        include_extended_bundle: bool,
+        output_style: Option<&str>,
+    ) -> (Vec<crate::types::StarMessage>, bool) {
         let cwd_path = std::path::Path::new(cwd);
+        let automatic_instructions = project_context_override.is_none();
 
         // SYSTEM.md 整体替换：命中就直接返回，连 git / 扩展包 / 项目指令都不用去读。
         if let Some(replacement) =
@@ -357,7 +361,7 @@ impl PromptBuilder {
         {
             let msg = Self::finish_dynamic_message(cwd_path, replacement)
                 .expect("SYSTEM.md override 已在 read_prompt_override 校验非空");
-            return vec![msg];
+            return (vec![msg], false);
         }
 
         let flags = PromptFlags::from_env();
@@ -531,7 +535,7 @@ impl PromptBuilder {
         if let Some(dynamic_msg) = Self::finish_dynamic_message(cwd_path, dynamic_content) {
             msgs.push(dynamic_msg);
         }
-        msgs
+        (msgs, automatic_instructions)
     }
 
     /// 静态块：打 cache_control（缓存按钮），不追加用户覆盖。
@@ -627,17 +631,63 @@ impl PromptBuilder {
     /// 渲染当轮的 git 快照文本（供 [`PromptBuilder::build_turn_context`] 使用）。
     ///
     /// 单独成函数是因为它要读 cwd，而 `build_turn_context` 的其余输入都是纯字符串。
-    pub fn render_git_snapshot(cwd: &Path) -> Option<String> {
-        let git = cached_git_snapshot(cwd);
-        if !git.is_repo {
+    pub async fn render_git_snapshot(cwd: &Path) -> Option<String> {
+        use crate::core::services::git_workspace::{
+            format_workspace_git_status, get_workspace_git_status,
+        };
+
+        let workspace = match get_workspace_git_status(cwd).await {
+            Ok(workspace) => workspace,
+            Err(reason) => return Some(format!("# Git Status\nUnavailable: {reason}")),
+        };
+        if workspace.repositories.is_empty() && workspace.errors.is_empty() && !workspace.truncated
+        {
             return None;
         }
-        let rendered = prompts::env_info::render_dynamic_git_info(
-            git.branch.as_deref(),
-            git.status.as_deref(),
-            git.recent_commits.as_deref(),
-        );
-        (!rendered.trim().is_empty()).then_some(rendered)
+        let mut parts = vec![format!(
+            "# Git Status\n{}",
+            format_workspace_git_status(cwd, &workspace)
+        )];
+        if !workspace.repositories.is_empty() {
+            parts.push("Git repositories are independent. Run Git commands in the named repository (for example, git -C <path> status); never combine their staging or commits.".to_string());
+        }
+        let canonical_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let log_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        for repository in &workspace.repositories {
+            let label = repository
+                .root
+                .strip_prefix(&canonical_cwd)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(&repository.root)
+                .display();
+            let status = &repository.status;
+            let working_tree = if status.has_staged || status.has_modified || status.has_untracked {
+                "has changes"
+            } else {
+                "(clean)"
+            };
+            parts.push(format!(
+                "## Repository: {label}\n  Current branch: {}\n  Working tree: {working_tree}",
+                status.branch
+            ));
+            if let Ok(Some(commits)) =
+                tokio::time::timeout_at(log_deadline, cached_recent_commits(&repository.root)).await
+            {
+                parts.push(format!("  Recent commits:\n{commits}"));
+            }
+        }
+        if workspace.truncated {
+            parts.push("Repository discovery was limited; specify a narrower directory to inspect remaining repositories.".to_string());
+        }
+        for (path, reason) in &workspace.errors {
+            parts.push(format!(
+                "Git status unavailable for {}: {}",
+                path.display(),
+                reason.chars().take(256).collect::<String>()
+            ));
+        }
+        Some(parts.join("\n\n"))
     }
 }
 
@@ -843,6 +893,109 @@ fn maybe_push_key_scenarios(parts: &mut Vec<String>, is_thinking_model: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workspace_snapshot_keeps_sibling_repositories_separate_and_status_fresh() {
+        let parent = tempfile::tempdir().unwrap();
+        for (name, branch) in [("B", "backend"), ("C", "frontend")] {
+            let root = parent.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let mut command = tokio::process::Command::new("git");
+            command.args(["init", "-b", branch]).arg(&root);
+            crate::agent::worktree::clear_git_repository_env(&mut command);
+            assert!(command.output().await.unwrap().status.success());
+        }
+        let first = PromptBuilder::render_git_snapshot(parent.path())
+            .await
+            .unwrap();
+        assert!(first.contains("## Repository: B"), "{first}");
+        assert!(first.contains("## Repository: C"), "{first}");
+        assert!(first.contains("backend"), "{first}");
+        assert!(first.contains("frontend"), "{first}");
+        assert!(first.contains("repositories are independent"), "{first}");
+        std::fs::write(parent.path().join("B/new.txt"), "change").unwrap();
+        let changed = PromptBuilder::render_git_snapshot(parent.path())
+            .await
+            .unwrap();
+        assert!(changed.contains("Working tree: has changes"), "{changed}");
+        let only_b = PromptBuilder::render_git_snapshot(&parent.path().join("B"))
+            .await
+            .unwrap();
+        assert!(only_b.contains("backend"), "{only_b}");
+        assert!(!only_b.contains("frontend"), "{only_b}");
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_for_plain_directory_is_empty() {
+        let parent = tempfile::tempdir().unwrap();
+        assert!(PromptBuilder::render_git_snapshot(parent.path())
+            .await
+            .is_none());
+    }
+
+    #[test]
+    fn instruction_mode_follows_actual_prompt_override_selection() {
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    if let Some(value) = value {
+                        std::env::set_var(name, value);
+                    } else {
+                        std::env::remove_var(name);
+                    }
+                }
+            }
+        }
+        let names = [
+            "STAR_SYSTEM_PROMPT_FILE",
+            "STAR_APPEND_SYSTEM_PROMPT_FILE",
+            "STAR_CONFIG_DIR",
+        ];
+        let _restore = RestoreEnv(
+            names
+                .iter()
+                .map(|&name| (name, std::env::var_os(name)))
+                .collect(),
+        );
+        let project = tempfile::tempdir().unwrap();
+        let global = tempfile::tempdir().unwrap();
+        std::env::remove_var("STAR_SYSTEM_PROMPT_FILE");
+        std::env::remove_var("STAR_APPEND_SYSTEM_PROMPT_FILE");
+        std::env::set_var("STAR_CONFIG_DIR", global.path());
+        std::fs::create_dir(project.path().join(".star")).unwrap();
+        let cwd = project.path().to_string_lossy();
+        let build = |override_context| {
+            PromptBuilder::build_cached_system_messages_with_instruction_mode(
+                PromptMode::Agent,
+                "2026-12-07",
+                "linux",
+                &cwd,
+                None,
+                override_context,
+                false,
+                false,
+                None,
+            )
+        };
+        assert!(build(None).1);
+        let (messages, automatic) = build(Some("explicit rules".into()));
+        assert!(!automatic);
+        assert!(messages.iter().any(|m| m
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("explicit rules")));
+        let system = project.path().join(".star/SYSTEM.md");
+        std::fs::write(&system, "replacement prompt").unwrap();
+        let (messages, automatic) = build(None);
+        assert!(!automatic);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content.as_deref(), Some("replacement prompt"));
+        // An empty/unreadable candidate is not an active override.
+        std::fs::write(system, " \n ").unwrap();
+        assert!(build(None).1);
+    }
 
     #[test]
     fn turn_context_is_none_when_nothing_to_say() {

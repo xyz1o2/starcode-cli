@@ -471,7 +471,7 @@ impl Agent {
             // 见 PromptBuilder::build_turn_context。
             let git_snapshot = crate::agent::prompt_builder::PromptBuilder::render_git_snapshot(
                 &cwd,
-            );
+            ).await;
             // 活跃目标（`/goal` 持久化的）注入当轮上下文：模型不知道目标存在的话，
             // `/goal` 就只是一条本地笔记 —— 设定了目标 agent 也照做自己的。
             // 每轮重读 goals.json（本地小文件 IO），用户刚改的 progress 下一轮
@@ -492,8 +492,8 @@ impl Agent {
             } else {
                 crate::agent::prompt_builder::PromptMode::Agent
             };
-            let cached_system_msgs = tokio::task::spawn_blocking(move || {
-                crate::agent::prompt_builder::PromptBuilder::build_cached_system_messages(
+            let (cached_system_msgs, automatic_instructions) = tokio::task::spawn_blocking(move || {
+                crate::agent::prompt_builder::PromptBuilder::build_cached_system_messages_with_instruction_mode(
                     prompt_mode,
                     &today,
                     std::env::consts::OS,
@@ -505,6 +505,7 @@ impl Agent {
                     output_style_clone.as_deref(),
                 )
             }).await.unwrap_or_default();
+            self.tool_executor.configure_scoped_instructions(automatic_instructions);
 
             // 6. Execution Loop (Orchestrator Role)
             let mut messages = if self.session_messages.is_empty() {

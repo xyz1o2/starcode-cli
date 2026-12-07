@@ -3,6 +3,8 @@ use crate::agent::loop_engineering::StructuredError;
 #[cfg(test)]
 #[path = "tool_executor_auto_edit_tests.rs"]
 mod auto_edit_tests;
+#[path = "tool_executor_scoped_instructions.rs"]
+mod scoped_instructions;
 use crate::core::tools::ToolRegistry;
 use crate::llm::client::StarClient;
 use crate::types::{StarTool, StarToolCall, ToolResult};
@@ -376,6 +378,7 @@ pub struct ToolExecutor {
     confirmation_budget:
         Option<Arc<crate::core::confirmation_bus::confirmation_budget::ConfirmationBudget>>,
     read_only_tool_cache_enabled: bool,
+    scoped_instructions: std::sync::Mutex<scoped_instructions::ScopedInstructionState>,
     cached_tool_definitions: RwLock<Option<(u64, Vec<StarTool>)>>,
     permission_manager: Arc<SessionPermissionManager>,
     agent_parent_context: RwLock<Arc<Vec<crate::types::StarMessage>>>,
@@ -411,6 +414,7 @@ impl ToolExecutor {
             message_bus,
             confirmation_budget: None,
             read_only_tool_cache_enabled: true,
+            scoped_instructions: std::sync::Mutex::new(Default::default()),
             cached_tool_definitions: RwLock::new(None),
             permission_manager,
             query_rewrite_cache: RwLock::new(std::collections::HashMap::new()),
@@ -1038,15 +1042,14 @@ impl ToolExecutor {
                 args: Some(args.clone()),
                 read_only: Some(tool.is_read_only()),
             };
-            let check_future = bus
-                .check_tool_policy_with_context_for(
-                    &policy_call,
-                    None,
-                    self.config.agent_identity.as_deref(),
-                    permission_hit,
-                    self.config.agent_working_dir(),
-                    Some(&tool_context),
-                );
+            let check_future = bus.check_tool_policy_with_context_for(
+                &policy_call,
+                None,
+                self.config.agent_identity.as_deref(),
+                permission_hit,
+                self.config.agent_working_dir(),
+                Some(&tool_context),
+            );
             // 分类等待不计入执行 watchdog，并且必须响应当前回合中断。
             let check = if let Some(signal) = abort_signal {
                 tokio::select! {
@@ -1131,7 +1134,10 @@ impl ToolExecutor {
         //
         // 仍然压得住的有两件事：用户自己写下的 `ask` 规则（语义就是"每次都问我"），
         // 以及敏感文件门闸 —— 会话/持久授权不允许把它降级成"问过一次就放行"。
-        if !policy_requires_confirmation && sensitive_hit.is_none() && !tool.requires_user_interaction() {
+        if !policy_requires_confirmation
+            && sensitive_hit.is_none()
+            && !tool.requires_user_interaction()
+        {
             let permission_hit = self.permission_manager.check_allowed_with_identity(
                 tool_name,
                 args,
@@ -1563,6 +1569,11 @@ impl ToolExecutor {
             if token.is_cancelled() {
                 return Self::error_result("Tool execution cancelled before start.".into());
             }
+        }
+
+        // 在缓存和任何工具副作用前发现规则。规则确认不会替代下面的权限门禁。
+        if let Some(blocked) = self.scoped_instruction_precheck(name, &args) {
+            return blocked;
         }
 
         // --- Cache Logic: Read ---

@@ -219,8 +219,15 @@ fn windows_clipboard_path(path: &str) -> Option<std::path::PathBuf> {
 }
 
 pub(crate) fn clipboard_target(state: &ChatState) -> Option<crate::ui::state::ClipboardTarget> {
+    use crate::ui::events::key_context::KeyContext;
     use crate::ui::state::ClipboardTarget;
-    if state.is_awaiting_confirmation {
+    if KeyContext::of(state) == KeyContext::ToolConfirmation {
+        if state.viewing_agent_task_id.is_some()
+            || state.subagent_input_target.is_some()
+            || state.pending_subagent_input.is_some()
+        {
+            return None;
+        }
         let tool_call_id = state.pending_tool_call_id.clone()?;
         let is_question = state
             .pending_confirmation_entry_idx
@@ -261,6 +268,18 @@ pub(crate) fn clipboard_target(state: &ChatState) -> Option<crate::ui::state::Cl
 /// 确认卡的文本粘贴与 Ctrl+V 共用目标；不把内容漏进背后的主输入框。
 pub(crate) fn paste_confirmation_text(state: &mut ChatState, text: &str) -> bool {
     use crate::ui::state::ClipboardTarget;
+    if crate::ui::events::key_context::KeyContext::of(state)
+        == crate::ui::events::key_context::KeyContext::ToolConfirmation
+        && (state.viewing_agent_task_id.is_some()
+            || state.subagent_input_target.is_some()
+            || state.pending_subagent_input.is_some())
+    {
+        state.push_toast(
+            &crate::core::i18n::t1("ui.agent.input.approval_paste"),
+            crate::ui::state::ToastKind::Warning,
+        );
+        return true;
+    }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     match clipboard_target(state) {
         Some(ClipboardTarget::Question { question_index, .. }) => {
@@ -455,6 +474,55 @@ mod tests {
         state.next_message_id += 1;
         assert!(poll_clipboard_read(&mut state));
         assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn subagent_detail_paste_never_changes_parent_approval() {
+        for residual in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("child draft");
+            state.enter_teammate_view("task");
+            if residual {
+                state.exit_teammate_view();
+            }
+            state.is_awaiting_confirmation = true;
+            state.pending_tool_call_id = Some("parent-tool".into());
+            state.pending_confirmation_feedback = "parent feedback".into();
+            state.ensure_permission_modal();
+            assert!(clipboard_target(&state).is_none());
+            assert!(paste_confirmation_text(&mut state, "must not reach parent"));
+            assert_eq!(state.pending_confirmation_feedback, "parent feedback");
+            assert_eq!(state.prepared_input().unwrap().text, "child draft");
+            state.open_palette(crate::ui::state::PaletteMode::Main);
+            assert!(!paste_confirmation_text(&mut state, "modal text"));
+            assert_eq!(state.pending_confirmation_feedback, "parent feedback");
+        }
+    }
+
+    #[test]
+    fn subagent_detail_switch_discards_pending_clipboard_result() {
+        let mut state = ChatState::test_fixture();
+        ready_clipboard(&mut state, ClipboardPayload::Text("main clipboard".into()));
+        state.enter_teammate_view("task-a");
+        assert!(state.pending_clipboard_read.is_none());
+        assert!(!poll_clipboard_read(&mut state));
+        state.paste_end_time = None;
+        ready_clipboard(
+            &mut state,
+            ClipboardPayload::Text("task-a clipboard".into()),
+        );
+        state.enter_teammate_view("task-b");
+        assert!(state.pending_clipboard_read.is_none());
+        assert!(!poll_clipboard_read(&mut state));
+        ready_clipboard(
+            &mut state,
+            ClipboardPayload::Text("task-b clipboard".into()),
+        );
+        state.exit_teammate_view();
+        assert!(state.pending_clipboard_read.is_none());
+        assert!(!poll_clipboard_read(&mut state));
+        assert!(state.input.is_empty());
+        assert!(!state.paste_in_progress);
     }
 
     #[test]

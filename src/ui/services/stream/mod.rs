@@ -1370,8 +1370,18 @@ pub async fn handle_stream_update(
                 &i18n::t1("ui.status.approval.current").replace("{name}", &mode_name),
             );
         }
-        StreamMessage::UpdateGitStatus(status) => {
-            state.git_status = Some(status);
+        StreamMessage::UpdateGitStatus { cwd, status } => {
+            // 发送前检查不够：旧消息可能在 `/cd` 完成前已入队，消费时再校验。
+            if cwd == *crate::core::utils::paths::current_dir_cached() {
+                let status = status.trim();
+                if status.is_empty() {
+                    state.git_branch = None;
+                    state.git_status = None;
+                } else {
+                    state.git_branch = Some(status.to_string());
+                    state.git_status = Some(status.to_string());
+                }
+            }
         }
         StreamMessage::ToolConfirmationRequest {
             message_id,

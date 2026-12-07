@@ -1,5 +1,66 @@
 //! handle_stream_update 的测试。
 
+#[tokio::test]
+async fn workspace_git_status_updates_display_and_clears_stale_branch() {
+    let mut state = ChatState::test_fixture();
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    let summary = "B:main [*] | C:dev [?]";
+    handle_stream_update(
+        &mut state,
+        StreamMessage::UpdateGitStatus {
+            cwd: crate::core::utils::paths::current_dir_cached().clone(),
+            status: summary.into(),
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.git_branch.as_deref(), Some(summary));
+    assert_eq!(state.git_status.as_deref(), Some(summary));
+    let rendered = crate::ui::components::status_line::build_status_lines(&state, 160)
+        .into_iter()
+        .flat_map(|line| line.spans)
+        .map(|span| span.content.into_owned())
+        .collect::<String>();
+    assert!(rendered.contains(summary), "{rendered}");
+    handle_stream_update(
+        &mut state,
+        StreamMessage::UpdateGitStatus {
+            cwd: crate::core::utils::paths::current_dir_cached().clone(),
+            status: String::new(),
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert!(state.git_branch.is_none());
+    assert!(state.git_status.is_none());
+}
+
+#[tokio::test]
+async fn workspace_git_status_discards_queued_results_from_previous_directory() {
+    let mut state = ChatState::test_fixture();
+    state.git_branch = Some("current".into());
+    state.git_status = Some("current".into());
+    let previous = tempfile::tempdir().unwrap();
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    // 模拟旧目录结果在 /cd 完成后才被 UI 消费；不改进程级 cwd。
+    for status in ["old-branch [*]", ""] {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::UpdateGitStatus {
+                cwd: previous.path().to_path_buf(),
+                status: status.into(),
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.git_branch.as_deref(), Some("current"));
+        assert_eq!(state.git_status.as_deref(), Some("current"));
+    }
+}
+
 fn bash_card_text(state: &ChatState, entry_idx: usize) -> String {
     let entry = &state.chat_history[entry_idx];
     let blocks = if entry.entry_type == ChatEntryType::AgentGroup {

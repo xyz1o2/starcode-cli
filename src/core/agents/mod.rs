@@ -6,6 +6,8 @@ pub use types::*;
 #[derive(Debug, Clone)]
 pub struct SubAgentRequest {
     pub prompt: String,
+    /// 无 UI 调用方的完整首条输入；prompt 保留用于路由和生命周期 hooks。
+    pub user_input: Option<crate::types::UserInput>,
     pub max_rounds: Option<u32>,
     /// 单次调用的模型覆盖；None 或 inherit 继承父级模型及 provider。
     pub model: Option<String>,
@@ -56,6 +58,7 @@ impl SubAgentRequest {
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             prompt: prompt.into(),
+            user_input: None,
             max_rounds: None,
             model: None,
             effort: None,
@@ -70,6 +73,12 @@ impl SubAgentRequest {
             allowed_tools: Vec::new(),
             parent_tools: None,
         }
+    }
+
+    pub fn with_user_input(mut self, input: crate::types::UserInput) -> Self {
+        self.prompt = input.text.clone();
+        self.user_input = Some(input);
+        self
     }
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {

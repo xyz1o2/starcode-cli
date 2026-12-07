@@ -409,6 +409,131 @@ async fn steer_user_message(
     Ok(())
 }
 
+/// 仅供详情页人工 Enter 使用；本地命令和内部调用仍走原来的父会话入口。
+pub(crate) fn submit_subagent_input(state: &mut ChatState, agent_tx: &mpsc::Sender<AgentRequest>) {
+    let Some(task_id) = state.viewing_agent_task_id.clone() else {
+        return;
+    };
+    if state.pending_subagent_input.is_some() {
+        state.push_toast(
+            &i18n::t1("ui.agent.input.pending"),
+            crate::ui::state::ToastKind::Info,
+        );
+        return;
+    }
+    let mut input = match state.prepared_input() {
+        Ok(input) => input,
+        Err(error) => {
+            state.push_toast(&error, crate::ui::state::ToastKind::Error);
+            return;
+        }
+    };
+    if input.text.trim().is_empty() && input.images.is_empty() {
+        return;
+    }
+    input.intent = crate::types::InputIntent::Literal;
+    // 固化图片内容而不是临时路径；失败或等待回执期间仍能完整编辑、重试。
+    state.set_user_input(input.clone());
+    state.subagent_input_target = Some(task_id.clone());
+    let message_id = state.next_message_id;
+    let (response, receiver) = mpsc::channel(1);
+    let request = AgentRequest::SendSubagentInput {
+        task_id: task_id.clone(),
+        message_id,
+        input: input.clone(),
+        response,
+    };
+    match agent_tx.try_send(request) {
+        Ok(()) => {
+            state.next_message_id += 1;
+            state.pending_subagent_input = Some(crate::ui::state::store::PendingSubagentInput {
+                task_id,
+                input,
+                response: receiver,
+            });
+        }
+        Err(error) => {
+            let reason = match error {
+                mpsc::error::TrySendError::Full(_) => i18n::t1("ui.agent.input.queue_full"),
+                mpsc::error::TrySendError::Closed(_) => i18n::t1("ui.agent.input.worker_closed"),
+            };
+            show_subagent_input_error(state, &task_id, &reason);
+        }
+    }
+    crate::ui::services::suggestions::on_input_changed(state);
+}
+
+fn show_subagent_input_error(state: &mut ChatState, task_id: &str, reason: &str) {
+    state.push_toast(
+        &i18n::t1("ui.agent.input.failed")
+            .replace("{task_id}", task_id)
+            .replace("{error}", reason),
+        crate::ui::state::ToastKind::Error,
+    );
+}
+
+/// 非阻塞读取回执；Ok 只说明已入队，不创建父 user turn 或修改父 steering。
+pub(crate) fn poll_subagent_input_ack(state: &mut ChatState) {
+    let Some(pending) = state.pending_subagent_input.as_mut() else {
+        return;
+    };
+    let result = match pending.response.try_recv() {
+        Ok(result) => result,
+        Err(mpsc::error::TryRecvError::Empty) => return,
+        Err(mpsc::error::TryRecvError::Disconnected) => Err(i18n::t1("ui.agent.input.ack_lost")),
+    };
+    let pending = state.pending_subagent_input.take().expect("pending input");
+    match result {
+        Ok(()) => {
+            // 用户等待期间可继续编辑；只有草稿仍是已提交的那一份才清空。
+            if state.prepared_input().as_ref() == Ok(&pending.input) {
+                state.set_input_text("");
+                state.clear_draft();
+                state.subagent_input_target = None;
+                crate::ui::services::suggestions::on_input_changed(state);
+            }
+            state.push_toast(
+                &i18n::t1("ui.agent.input.queued").replace("{task_id}", &pending.task_id),
+                crate::ui::state::ToastKind::Info,
+            );
+        }
+        Err(error) => {
+            // 等待期间可继续编辑；失败时原提交与新草稿都保留，附件不依赖临时路径。
+            if state.prepared_input().as_ref() != Ok(&pending.input) {
+                let mut restored = pending.input;
+                let raw = state.textarea.lines().join("\n");
+                let current = state
+                    .prepared_input()
+                    .unwrap_or_else(|_| crate::types::UserInput {
+                        text: raw,
+                        images: Vec::new(),
+                        intent: crate::types::InputIntent::Literal,
+                    });
+                if !current.text.is_empty() || !current.images.is_empty() {
+                    restored.text.push('\n');
+                    restored.text.push_str(&current.text);
+                    restored.images.extend(current.images);
+                }
+                let segments = state.paste_segments.clone();
+                state.set_user_input(restored);
+                // 无法展开的粘贴引用仍保留其记录，不能静默丢掉用户的新附件。
+                for segment in segments {
+                    if !state
+                        .paste_segments
+                        .iter()
+                        .any(|saved| saved.id == segment.id)
+                    {
+                        state.paste_segments.push(segment);
+                    }
+                }
+            }
+            state.subagent_input_target = Some(pending.task_id.clone());
+            state.save_draft();
+            show_subagent_input_error(state, &pending.task_id, &error);
+        }
+    }
+}
+
 pub async fn enqueue_user_message(
     state: &mut ChatState,
     user_input: String,
