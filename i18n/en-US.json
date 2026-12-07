@@ -101,7 +101,7 @@
   "llm.retry.waiting": "Retry {attempt}/{max} in {seconds}s — {reason}",
   "llm.retry.requesting": "Retrying {attempt}/{max} — {reason}",
   "llm.error.thinking_timeout": "Thinking Timeout",
-  "llm.error.thinking_timeout_hint": "The model stopped producing reasoning without emitting usable text or tool calls, so the stream was abandoned. Long thinking is NOT interrupted — only a stalled stream is. Automatic retries are bounded; try another model or raise STAR_THINKING_ABORT_GRACE_SECS.",
+  "llm.error.thinking_timeout_hint": "No new reasoning content arrived within the configured silence timeout, and no usable text or tool calls were received. The stream was abandoned, but the model may still have been thinking or the provider may have buffered output. Automatic retries are bounded; try again or adjust STAR_THINKING_ABORT_GRACE_SECS and STAR_STREAM_IDLE_SECS. The reasoning silence timeout defaults to the stream idle timeout.",
   "cmd.init.help": "Usage: /init [--dry-run] [guidance]\n       /init --offline [--dry-run]\n\nAnalyze repository files to create or improve existing project guidance.\n--offline  Create only a minimal AGENTS.md, without a model or stack guesses.\n--dry-run  Preview the prompt or offline skeleton; no files are written and no model request is sent.\n--         Treat remaining arguments as guidance.\n-h, --help Show this help.\n\nExample: /init Focus on workspace test commands and runtime entry points",
   "cmd.init.unknown_option": "Unknown /init option: {option}. Use /init --help, or -- before literal guidance.",
   "cmd.init.offline_guidance": "Offline initialization cannot analyze guidance. Use /init [guidance] without --offline.",

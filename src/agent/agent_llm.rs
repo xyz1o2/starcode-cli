@@ -97,6 +97,19 @@ fn chunk_has_model_output(chunk: &serde_json::Value) -> bool {
             })
 }
 
+/// 思考片段可能被上游缓冲，缺少片段不能证明模型停止思考。
+/// 默认沿用流空闲超时，避免正文输出前额外施加更短的隐式截止时间。
+fn thinking_abort_grace(
+    idle_timeout: std::time::Duration,
+    configured_secs: Option<&str>,
+) -> std::time::Duration {
+    configured_secs
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(idle_timeout)
+}
+
 /// LLM 调用的结果
 pub(crate) enum LlmResult {
     Success {
@@ -377,8 +390,8 @@ impl Agent {
         // 思考活动的时间戳。注意两件事：
         //
         // 1. `last_reasoning_at` 记录**最近一次**收到 reasoning 增量的时刻。
-        //    这是判断"模型还在想"的唯一可靠信号 —— 只要它还在吐思考内容，
-        //    就说明流是活的，绝不能中断。
+        //    增量能证明流仍活跃，但缺少增量不能证明模型停止思考：上游可能
+        //    缓冲或省略思考输出，因此默认宽限不能短于常规流空闲超时。
         // 2. 旧代码把"正文为空且没有工具调用"当成卡死证据，但长时间思考期间
         //    这恰恰是**正常状态**（模型还没开始回答）。用错信号 → 合法的深度
         //    思考被当成 runaway loop 杀掉。
@@ -392,14 +405,6 @@ impl Agent {
         let mut first_model_chunk_seen = false;
         // 预算耗尽：停止把 reasoning 转发给 UI / 累积进历史，但**不中断请求**。
         let mut thinking_limit_reached = false;
-        // 静默宽限：预算耗尽后，只有当流在这么长时间内**完全没有 reasoning
-        // 增量**（模型真的卡住或停止思考）时才中断。默认 10s。
-        let thinking_abort_grace = std::time::Duration::from_secs(
-            std::env::var("STAR_THINKING_ABORT_GRACE_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(10),
-        );
         // 流式停滞检测（类似 Claude Code 的 stall detection）：
         // - stall_threshold: 10s 无事件视为一次 stall
         // - idle_timeout: 120s 无事件则终止；保留环境变量覆盖，容纳推理模型首字等待
@@ -411,6 +416,12 @@ impl Agent {
         );
         let idle_timeout = std::time::Duration::from_secs(
             crate::agent::stream_stall::StreamStallConfig::from_env().idle_timeout_secs,
+        );
+        let thinking_abort_grace = thinking_abort_grace(
+            idle_timeout,
+            std::env::var("STAR_THINKING_ABORT_GRACE_SECS")
+                .ok()
+                .as_deref(),
         );
         let mut last_event_at = Instant::now();
         let mut stall_count = 0u32;
@@ -445,11 +456,9 @@ impl Agent {
                     stream_idle_timed_out = true;
                     break;
                 }
-                // 思考静默看门狗：只有当模型**停止产出 reasoning 增量**达到
-                // grace 时才中断。只要它还在吐思考内容，流就是活的 —— 深度
-                // 思考需求不该被当成 runaway loop 杀掉（对标 Claude Code：
-                // 每个事件含 thinking_delta 都无条件 reset idle timer，
-                // 从不因"思考太久"而 abort）。
+                // 思考静默看门狗只限制片段间隔，不限制累计思考时长。
+                // 缺少片段可能只是上游缓冲，默认与 idle_timeout 一致，
+                // 不再因收到过一次 reasoning 就把容忍度降到 10 秒。
                 _ = async {
                     match last_reasoning_at {
                         Some(last) => {
@@ -1350,6 +1359,29 @@ impl Agent {
 mod tests {
     use super::parse_usage;
     use serde_json::json;
+
+    #[test]
+    fn reasoning_silence_ignores_invalid_override() {
+        let idle = std::time::Duration::from_secs(120);
+        for value in ["", "0", "-1", "invalid"] {
+            assert_eq!(super::thinking_abort_grace(idle, Some(value)), idle);
+        }
+    }
+
+    #[test]
+    fn reasoning_silence_keeps_explicit_override() {
+        let idle = std::time::Duration::from_secs(120);
+        let grace = super::thinking_abort_grace(idle, Some("10"));
+        assert_eq!(grace.as_secs(), 10);
+    }
+
+    #[test]
+    fn reasoning_silence_uses_idle_timeout_by_default() {
+        for seconds in [30, 120, 300] {
+            let idle = std::time::Duration::from_secs(seconds);
+            assert_eq!(super::thinking_abort_grace(idle, None), idle);
+        }
+    }
 
     #[test]
     fn phase_accuracy_first_chunk_requires_model_output_not_heartbeats() {

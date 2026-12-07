@@ -1,17 +1,26 @@
+//! 搜索只返回有界摘要；优先结构化 API，HTML 后端按固定顺序受控降级。
+//! 网络请求、重试和可选正文共享取消信号，失败与真实零结果分开报告。
 use crate::core::tools::tools::{
-    BaseDeclarativeTool, Kind, ToolInvocation, ToolLocation, ToolResult as CoreToolResult,
+    BaseDeclarativeTool, Kind, ToolError, ToolInvocation, ToolLocation, ToolResult as CoreToolResult,
 };
-use anyhow::{Context, Result};
-use futures::future::select_all;
+use crate::core::tools::web_fetch::{fetch_page, read_response_limited};
 use once_cell::sync::Lazy;
-use rand::seq::IndexedRandom;
-use reqwest::{Client, ClientBuilder};
+use reqwest::{Client, ClientBuilder, StatusCode};
 use scraper::{Html, Selector};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout, Instant};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+type SearchResponse = Result<Vec<SearchResult>, SearchFailure>;
+type SearchTask<'a> = Pin<Box<dyn Future<Output = SearchResponse> + Send + 'a>>;
+const SEARCH_BUDGET: Duration = Duration::from_secs(35);
+const ENGINE_BUDGET: Duration = Duration::from_secs(8);
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 // Global client + UA pool
 static CLIENT: Lazy<Client> = Lazy::new(|| {
