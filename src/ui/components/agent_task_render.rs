@@ -726,7 +726,25 @@ fn render_sub_entry_verbose(
             true,
         )
     };
-    blocks.into_iter().flatten().collect()
+    // 复用渲染器在极窄窗口可能走不受宽度限制的正文兜底，或追加缩进。
+    // 在转录边界再次折行，保留整行样式与内容，避免后续缓冲写入时截尾。
+    blocks
+        .into_iter()
+        .flatten()
+        .flat_map(|mut line| {
+            if line.width() <= usize::from(area_width) {
+                return vec![line];
+            }
+            wrap_task_spans(std::mem::take(&mut line.spans), area_width)
+                .into_iter()
+                .map(|mut row| {
+                    row.style = line.style;
+                    row.alignment = line.alignment;
+                    row
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// 格式化 token 数量
