@@ -1719,7 +1719,10 @@ mod tests {
             state.is_processing = true;
             state.task_panel.mark_modified();
             tick_visibility(&mut state);
-            assert!(state.task_panel.is_visible, "{status:?} 任务在回合内必须可见");
+            assert!(
+                state.task_panel.is_visible,
+                "{status:?} 任务在回合内必须可见"
+            );
             assert!(state.task_panel.auto_hide_at.is_none());
 
             state.is_processing = false;
@@ -1748,7 +1751,10 @@ mod tests {
         for agent_active in [false, false, true, false] {
             state.is_processing = agent_active;
             tick_visibility(&mut state);
-            assert!(state.task_panel.is_visible, "用户手动打开的清单不能自动收起");
+            assert!(
+                state.task_panel.is_visible,
+                "用户手动打开的清单不能自动收起"
+            );
             assert!(state.task_panel.auto_hide_at.is_none());
         }
     }
@@ -2151,6 +2157,16 @@ mod tests {
         }
     }
 
+    /// 头部标题文案走 i18n（`ui.tasks.header`），断言从键取期望值，
+    /// 避免改文案时测试跟着失效。
+    fn task_header_label(count: usize) -> String {
+        crate::core::i18n::t1("ui.tasks.header").replace("{count}", &count.to_string())
+    }
+
+    fn goals_header_label(count: usize) -> String {
+        crate::core::i18n::t1("ui.tasks.goals_header").replace("{count}", &count.to_string())
+    }
+
     /// 头部计数必须自洽：`N` 等于 done + in_progress + open。
     /// Blocked/Skipped 既不完成也不进行中，归入 open——它们和 pending 一样
     /// 用 ▫ 图标，不计入会让头部数字与实际行数对不上。
@@ -2163,8 +2179,9 @@ mod tests {
 
         let rows = render_rows(&mut panel, 80, false);
         let header = &rows[0];
+        let expected = format!("{} · 0 done · 0 active · 3 open", task_header_label(3));
         assert!(
-            header.contains("Tasks 3 · 0 done · 0 active · 3 open"),
+            header.contains(&expected),
             "头部应把 blocked/skipped 计入 open，实际 {header:?}"
         );
     }
@@ -2182,8 +2199,9 @@ mod tests {
 
         let rows = render_rows(&mut panel, 80, false);
         let header = &rows[0];
+        let expected = format!("{} · 1 done · 0 active · 1 open", task_header_label(2));
         assert!(
-            header.contains("Tasks 2 · 1 done · 0 active · 1 open"),
+            header.contains(&expected),
             "头部只应统计画出来的行，实际 {header:?}"
         );
         assert!(rows.iter().any(|row| row.contains("fresh done")));
@@ -2230,11 +2248,12 @@ mod tests {
             150,
         ));
         let rows = render_rows(&mut panel, 40, false);
-        assert!(rows[0].contains("Goals 2"));
+        assert!(rows[0].contains(&goals_header_label(2)));
         assert!(rows[1].contains("0% stale goal"));
         assert!(rows[2].contains("100% fresh goal"));
         let text = rows.join("\n");
-        for noise in ["", "░", "█", "aaaaaaaa", "bbbbbbbb", "d ·", "Next:"] {
+        // 噪声列表不能放空串：`contains("")` 恒为真，断言会永远失败。
+        for noise in ["░", "█", "aaaaaaaa", "bbbbbbbb", "d ·", "Next:"] {
             assert!(!text.contains(noise), "目标摘要不应包含噪声 {noise:?}");
         }
     }
@@ -2255,8 +2274,8 @@ mod tests {
             .collect();
         assert!(panel.preferred_height() <= 8);
         let rows = render_rows(&mut panel, 40, false);
-        assert!(rows[0].contains("Goals 300 (+297)"));
-        assert!(rows.iter().any(|row| row.contains("Tasks 1")));
+        assert!(rows[0].contains(&format!("{} (+297)", goals_header_label(300))));
+        assert!(rows.iter().any(|row| row.contains(&task_header_label(1))));
         assert!(rows.iter().any(|row| row.contains("only task")));
     }
 
@@ -2271,8 +2290,8 @@ mod tests {
         let rows = render_rows(&mut panel, 40, false);
         assert_eq!(panel.get_selected_task_id(), Some(last_task));
         assert!(panel.list_state.offset() > 0);
-        assert!(rows[0].contains("Goals 3"));
-        assert!(rows[4].contains("Tasks 12"));
+        assert!(rows[0].contains(&goals_header_label(3)));
+        assert!(rows[4].contains(&task_header_label(12)));
         assert!(rows[6].contains("> ▫ extra task 9"));
         assert!(rows[1].contains("Review launch plan"));
         panel.next();
@@ -2307,8 +2326,8 @@ mod tests {
         let output = crate::ui::test_support::capture(26, 4, |f| {
             render_task_panel_mut(f, f.area(), &mut panel, &Theme::default_dark(), 0, false);
         });
-        assert!(output.contains("Goals"));
-        assert!(output.contains("Tasks"));
+        assert!(output.contains(&goals_header_label(3)));
+        assert!(output.contains(&task_header_label(2)));
         assert!(output.contains("Review launch"));
         assert!(output.contains("Running focused"));
         // 不同源点、宽高都走同一实际矩形计算，鼠标/后续组件无需猜测新增标题行。
@@ -2340,7 +2359,7 @@ mod tests {
                 .collect();
             let top = rows
                 .iter()
-                .position(|row| row.contains("Goals 30"))
+                .position(|row| row.contains(&goals_header_label(30)))
                 .unwrap();
             let bottom = rows
                 .iter()
@@ -2350,7 +2369,9 @@ mod tests {
                 .unwrap()
                 .0;
             assert!(bottom - top < 8, "真实面板不能随目标数增高");
-            assert!(rows[top..bottom].iter().any(|row| row.contains("Tasks 2")));
+            assert!(rows[top..bottom]
+                .iter()
+                .any(|row| row.contains(&task_header_label(2))));
             let chat = state.last_chat_area.unwrap();
             assert!(chat.height >= 3, "高度 {height} 的终端必须保留聊天区");
             assert!(chat.bottom() <= top as u16, "聊天命中区不能延伸到面板");
