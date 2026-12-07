@@ -393,6 +393,7 @@ impl ProviderStore {
                 env: None,
                 poor_mode: None,
                 proactive_suggestions: None,
+                subagent_models: None,
             }
         };
 

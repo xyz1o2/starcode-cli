@@ -322,8 +322,8 @@ pub fn wrap_spans_to_width(
 pub fn strip_ansi_codes(s: &str) -> String {
     let regex = ANSI_REGEX.get_or_init(|| {
         Regex::new(concat!(
-            r"\x1b\[[\d;?>=]*[a-zA-Z]", // CSI: ESC [ params* letter
-            r"|\x1b\[[\d;?>=]*",        // Broken CSI: ESC [ params* (no terminator)
+            r"\x1b\[[0-?]*[ -/]*[@-~]", // CSI: parameter, intermediate and final bytes
+            r"|\x1b\[[0-?]*[ -/]*",     // Broken CSI: no final byte
             r"|\x1b\].*?(\x07|\x1b\\)", // OSC: ESC ] ... (BEL or ST)
             r"|\x1b\][^\x07\x1b]*",     // Broken OSC: ESC ] ... (no terminator)
             r"|\x1b[PX^_].*?\x1b\\",    // DCS/SOS/PM/APC ... ST
@@ -355,17 +355,23 @@ pub fn parse_ansi_text(text: &str) -> Vec<Span<'static>> {
             Some('[') => {
                 chars.next(); // consume '['
                 let mut params = String::new();
-                // Consume CSI parameter bytes: digits, ;, ?, >, =
+                // ECMA-48 参数包括冒号（Kitty 按键事件），不能留下 `3u` 等片段。
                 while let Some(&pc) = chars.peek() {
-                    if pc.is_ascii_digit() || matches!(pc, ';' | '?' | '>' | '=') {
+                    if ('0'..='?').contains(&pc) {
                         params.push(chars.next().unwrap());
                     } else {
                         break;
                     }
                 }
-                // Consume terminator
-                if let Some(term) = chars.next() {
-                    if term == 'm' {
+                let mut has_intermediate = false;
+                while chars.peek().is_some_and(|pc| (' '..='/').contains(pc)) {
+                    has_intermediate = true;
+                    chars.next();
+                }
+                // 只消费合法终止字节；不把截断序列后的换行或中文吞掉。
+                if let Some(term) = chars.peek().copied().filter(|pc| ('@'..='~').contains(pc)) {
+                    chars.next();
+                    if term == 'm' && !has_intermediate {
                         // SGR: apply style
                         if params.is_empty() {
                             current_style = Style::default();
@@ -1990,6 +1996,54 @@ mod tests {
             assert!(
                 text.contains("一段很长的新增代码 with ASCII content"),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn csi_keyboard_sequences_are_removed_without_leaking_parameters() {
+        for sequence in [
+            "\x1b[13;5u",
+            "\x1b[57442;1:3u",
+            "\x1b[?25l",
+            "\x1b[1 q",
+            "\x1b[200~",
+            "\x1b[201~",
+        ] {
+            let text = format!("前{sequence}后");
+            assert_eq!(strip_ansi_codes(&text), "前后", "{sequence:?}");
+            let parsed: String = parse_ansi_text(&text)
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(parsed, "前后", "{sequence:?}");
+        }
+        let text = "\x1b[32mTaskList\x1b[13;5u\x1b[57442;1:3u\x1b[0m 3 tasks";
+        assert_eq!(strip_ansi_codes(text), "TaskList 3 tasks");
+        let spans = parse_ansi_text(text);
+        assert_eq!(spans[0].content, "TaskList");
+        assert_eq!(spans[0].style.fg, Some(Color::Green));
+        assert_eq!(
+            spans.iter().map(|s| s.content.as_ref()).collect::<String>(),
+            "TaskList 3 tasks"
+        );
+    }
+
+    #[test]
+    fn partial_csi_preserves_following_newline_and_unicode() {
+        for (input, expected) in [
+            ("before\x1b[57442;1:3", "before"),
+            ("before\x1b[13;\n后", "before\n后"),
+            ("before\x1b[13;后", "before后"),
+            ("plain [13;5u and 中文", "plain [13;5u and 中文"),
+        ] {
+            assert_eq!(strip_ansi_codes(input), expected);
+            assert_eq!(
+                parse_ansi_text(input)
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>(),
+                expected
             );
         }
     }

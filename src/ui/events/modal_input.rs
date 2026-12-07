@@ -135,7 +135,13 @@ async fn handle_palette(
 
     match key.code {
         Esc => {
-            if let Some(prev_mode) = state.palette_history.pop() {
+            if let Some(prev_mode) = state.palette_history.last().cloned() {
+                if !crate::ui::services::subagent_models::prepare_navigation(state, &prev_mode)
+                    .await
+                {
+                    return Ok(true);
+                }
+                state.palette_history.pop();
                 if matches!(prev_mode, crate::ui::state::PaletteMode::Model) {
                     crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
                 }

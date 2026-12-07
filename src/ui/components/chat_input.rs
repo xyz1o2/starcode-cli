@@ -199,21 +199,20 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
             .alignment(ratatui::layout::Alignment::Right),
         );
 
-    let block = if let Some(task_id) = state
-        .subagent_input_target
-        .as_ref()
-        .or(state.viewing_agent_task_id.as_ref())
-    {
-        let label = if state.pending_subagent_input.is_some() {
-            i18n::t1("ui.agent.input.pending")
-        } else if state.viewing_agent_task_id.as_ref() != Some(task_id) {
-            let target = subagent_target_label(state, task_id);
-            i18n::t1("ui.agent.input.target_changed").replace("{task_id}", &target)
-        } else if viewed_subagent_accepts_input(state) {
-            i18n::t1("ui.agent.input.send_hint")
-        } else {
-            i18n::t1("ui.agent.input.read_only_hint")
-        };
+    // 边框只显示需要处理的输入状态；常驻导航提示归会话选择器，不混入输入区。
+    let input_notice = if state.pending_subagent_input.is_some() {
+        Some(i18n::t1("ui.agent.input.pending"))
+    } else {
+        state
+            .subagent_input_target
+            .as_ref()
+            .filter(|task_id| state.viewing_agent_task_id.as_ref() != Some(*task_id))
+            .map(|task_id| {
+                let target = subagent_target_label(state, task_id);
+                i18n::t1("ui.agent.input.target_changed").replace("{task_id}", &target)
+            })
+    };
+    let block = if let Some(label) = input_notice {
         block.title_bottom(Line::from(Span::styled(
             format!(" {label} "),
             crate::ui::themes::theme::muted_style(),
@@ -388,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_detail_target_hint_is_read_only_and_prefix_is_not_a_command() {
+    fn subagent_detail_keeps_border_clean_and_prefix_literal() {
         let mut state = ChatState::test_fixture();
         state.set_input_text("/model");
         state.enter_teammate_view("viewed-task");
@@ -404,7 +403,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(drawn.contains(&i18n::t1("ui.agent.input.read_only_hint")));
+        assert!((0..120).all(|x| terminal.backend().buffer()[(x, 2)].symbol() == "─"));
         assert!(!drawn.contains("viewed-t"));
         assert_eq!(state.prepared_input().unwrap(), before);
         assert_eq!(
@@ -416,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_detail_uses_short_contextual_hints_without_repeating_the_title() {
+    fn subagent_detail_uses_contextual_placeholders_without_border_help() {
         use crate::types::AgentTaskStatus;
         use crate::ui::state::store::AgentTaskInfo;
 
@@ -459,11 +458,6 @@ mod tests {
             } else {
                 i18n::t1("ui.agent.input.read_only_placeholder")
             };
-            let hint = if can_send {
-                i18n::t1("ui.agent.input.send_hint")
-            } else {
-                i18n::t1("ui.agent.input.read_only_hint")
-            };
             let before = state.prepared_input().unwrap();
             for width in [48, 120] {
                 let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
@@ -478,7 +472,10 @@ mod tests {
                     .map(|c| c.symbol())
                     .collect();
                 assert!(drawn.contains(&placeholder), "{drawn}");
-                assert!(drawn.contains(&hint), "{drawn}");
+                assert!(
+                    (0..width).all(|x| terminal.backend().buffer()[(x, 2)].symbol() == "─"),
+                    "input border must not contain navigation help: {drawn}"
+                );
                 assert!(!drawn.contains("A very long"));
                 assert!(!drawn.contains(&i18n::t1("ui.input.placeholder")));
                 assert_eq!(state.prepared_input().unwrap(), before);
@@ -500,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_pending_ack_keeps_draft_and_takes_priority_over_send_hint() {
+    fn subagent_pending_ack_keeps_draft_and_clears_notice_after_ack() {
         let mut state = ChatState::test_fixture();
         state.set_input_text("draft awaiting acknowledgement");
         state.enter_teammate_view("child");
@@ -523,10 +520,16 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(drawn.contains(&i18n::t1("ui.agent.input.pending")));
-        assert!(!drawn.contains(&i18n::t1("ui.agent.input.send_hint")));
         assert!(drawn.contains("draft awaiting acknowledgement"));
         assert_eq!(state.prepared_input().unwrap(), before);
         assert!(state.pending_subagent_input.is_some());
+
+        state.pending_subagent_input = None;
+        terminal
+            .draw(|f| render_input(f, &state, f.area()))
+            .unwrap();
+        assert!((0..120).all(|x| terminal.backend().buffer()[(x, 2)].symbol() == "─"));
+        assert_eq!(state.prepared_input().unwrap(), before);
     }
 
     #[test]

@@ -35,6 +35,7 @@ pub(super) fn get_main_palette_items_for_state(state: Option<&ChatState>) -> Vec
             category: Some(i18n::t1("palette.cat.ai")),
             action: PaletteAction::ShowModelMenu,
         },
+        super::subagent_models::entry(Some(i18n::t1("palette.cat.ai"))),
         PaletteItem {
             id: "provider_menu".to_string(),
             label: i18n::t1("palette.label.providers"),
@@ -329,6 +330,7 @@ pub fn get_agent_palette_items() -> Vec<PaletteItem> {
             category: cat.clone(),
             action: PaletteAction::Navigate(PaletteMode::AgentMode),
         },
+        super::subagent_models::entry(cat.clone()),
         PaletteItem {
             id: "list_tools".to_string(),
             label: i18n::t1("palette.label.list_tools"),
@@ -1366,6 +1368,7 @@ pub fn get_integrations_palette_items() -> Vec<PaletteItem> {
             category: Some("Marketplace".to_string()),
             action: PaletteAction::OpenMarketModal,
         },
+        super::subagent_models::entry(cat.clone()),
         PaletteItem {
             id: "list_tools".to_string(),
             label: "List Tools".to_string(),

@@ -18,6 +18,13 @@ pub enum PaletteMode {
     Help,
     Model,
     AgentMode,
+    /// 子代理默认策略与当前 provider 的模型角色映射，不切换主会话模型。
+    SubagentModels,
+    /// 配置 haiku / sonnet / opus 角色对应的真实模型。
+    SubagentModelRole {
+        provider_id: String,
+        role: String,
+    },
     ThinkingEffort,
     ContextWindow,
     Theme,
@@ -77,6 +84,19 @@ pub enum PaletteAction {
         provider_id: Option<String>,
     },
     SetAgentMode(String),
+    SetSubagentModelDefault {
+        provider_id: String,
+        model: String,
+    },
+    SetSubagentModelRole {
+        provider_id: String,
+        role: String,
+        model: Option<String>,
+    },
+    InputSubagentModelRole {
+        provider_id: String,
+        role: String,
+    },
     SetThinkingEffort(crate::types::ThinkingEffort),
     SetContextWindow(crate::core::context_policy::ContextWindowSelection),
     /// 打开精确 context capacity 的输入框；解析由 ContextWindowSelection 共用实现负责。
@@ -114,6 +134,10 @@ pub enum PaletteAction {
 #[derive(Debug, Clone)]
 pub enum InputContext {
     ContextWindow,
+    SubagentModelRole {
+        provider_id: String,
+        role: String,
+    },
     /// 单面板"新增 provider"表单。数据在 `ChatState::provider_form` 里，
     /// 这里只是 input-modal 走哪种提交逻辑的标记。
     ProviderForm,

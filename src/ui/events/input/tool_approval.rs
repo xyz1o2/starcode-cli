@@ -640,6 +640,40 @@ pub(crate) async fn handle_input_modal(
                             }
                         }
                     }
+                    crate::ui::state::palette::InputContext::SubagentModelRole {
+                        provider_id,
+                        role,
+                    } => {
+                        let model = state.input_modal_value.trim().to_string();
+                        let saved = if model.is_empty() || model.chars().any(char::is_control) {
+                            state.current_status_line =
+                                Some(i18n::t1("palette.subagent.invalid_model"));
+                            false
+                        } else {
+                            crate::ui::services::subagent_models::save(
+                                state,
+                                &provider_id,
+                                crate::ui::services::subagent_models::SettingsEdit::Role {
+                                    role: role.clone(),
+                                    model: Some(model),
+                                },
+                            )
+                            .await
+                        };
+                        if saved {
+                            state.exit_input_modal();
+                        } else {
+                            // 校验/保存失败保持文本与提交上下文，以便修正或重试。
+                            if let Some(message) = state.current_status_line.clone() {
+                                state.input_modal_prompt = message;
+                            }
+                            state.input_context =
+                                Some(crate::ui::state::palette::InputContext::SubagentModelRole {
+                                    provider_id,
+                                    role,
+                                });
+                        }
+                    }
                     crate::ui::state::palette::InputContext::ProviderForm => {
                         // 提交校验失败时 submit 不关模态只设 error。context 被
                         // take 走又没还回来的话，show_input_modal 还开着、

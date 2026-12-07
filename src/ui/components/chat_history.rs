@@ -301,7 +301,7 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
     let mut running_prefix = 0usize;
     for idx in 0..history_len {
         let entry = &state.chat_history[idx];
-        let represented = agent_tool_is_represented(state, entry);
+        let represented = entry_is_hidden(state, entry);
         let is_streaming = entry.is_streaming == Some(true) && !represented;
         let reasoning_len = entry
             .reasoning_content
@@ -554,7 +554,10 @@ pub(crate) fn render_teammate_view(
 
     let wrap_width = area_width.saturating_sub(2) as usize;
     for (idx, sub) in info.sub_entries.iter().enumerate() {
-        if entry_leading_blank_rows(&info.sub_entries, idx) > 0 {
+        if entry_is_hidden(state, sub) {
+            continue;
+        }
+        if entry_leading_blank_rows(state, &info.sub_entries, idx) > 0 {
             lines.push(Line::from(""));
         }
         let blocks = if super::tool_render::is_tool_entry(sub) {
@@ -595,17 +598,22 @@ pub(crate) fn render_teammate_view(
 /// 规则：新工具调用前固定垫一行；同一调用的确认与结果紧随其后。
 /// 其他消息除首条外垫一行，Agent 任务条目之间保持连续。
 pub fn leading_blank_rows(state: &ChatState, entry_idx: usize) -> usize {
-    if agent_tool_is_represented(state, &state.chat_history[entry_idx]) {
+    if entry_is_hidden(state, &state.chat_history[entry_idx]) {
         return 0;
     }
     let Some(previous) = state.chat_history[..entry_idx]
         .iter()
-        .rfind(|entry| !agent_tool_is_represented(state, entry))
+        .rfind(|entry| !entry_is_hidden(state, entry))
     else {
         return 0;
     };
     let current = &state.chat_history[entry_idx];
     entry_pair_blank_rows(current, previous)
+}
+
+fn entry_is_hidden(state: &ChatState, entry: &crate::types::ChatEntry) -> bool {
+    (!state.is_transcript_mode && super::tool_render::is_hidden_task_query(entry))
+        || agent_tool_is_represented(state, entry)
 }
 
 /// 只有具有真实任务身份和实际进度条目的 Agent 调用才被摘要替代。
@@ -636,14 +644,18 @@ fn agent_tool_is_represented(state: &ChatState, entry: &crate::types::ChatEntry)
 }
 
 /// 主聊天、分组工具与队友转录共用同一套间距，不依赖各工具的输出长度或折叠提示。
-fn entry_leading_blank_rows(entries: &[crate::types::ChatEntry], entry_idx: usize) -> usize {
-    let Some(prev_idx) = entry_idx.checked_sub(1) else {
-        return 0;
-    };
+fn entry_leading_blank_rows(
+    state: &ChatState,
+    entries: &[crate::types::ChatEntry],
+    entry_idx: usize,
+) -> usize {
     let Some(entry) = entries.get(entry_idx) else {
         return 0;
     };
-    let Some(prev) = entries.get(prev_idx) else {
+    let Some(prev) = entries[..entry_idx]
+        .iter()
+        .rfind(|entry| !entry_is_hidden(state, entry))
+    else {
         return 0;
     };
     entry_pair_blank_rows(entry, prev)
@@ -710,7 +722,7 @@ pub(crate) fn render_entry_lines(
     area_width: u16,
 ) -> Vec<Line<'static>> {
     let entry = &state.chat_history[entry_idx];
-    if agent_tool_is_represented(state, entry) {
+    if entry_is_hidden(state, entry) {
         return Vec::new();
     }
     let mut entry_lines: Vec<Line<'static>> = Vec::new();
@@ -758,7 +770,10 @@ pub(crate) fn render_entry_lines(
         if let Some(sub_entries) = &entry.collapsed_entries {
             for (idx, sub) in sub_entries.iter().enumerate() {
                 if super::tool_render::is_tool_entry(sub) {
-                    if entry_leading_blank_rows(sub_entries, idx) > 0 {
+                    if entry_is_hidden(state, sub) {
+                        continue;
+                    }
+                    if entry_leading_blank_rows(state, sub_entries, idx) > 0 {
                         blocks.push(vec![Line::from("")]);
                     }
                     blocks.extend(super::tool_render::render_tool_entry_blocks(
@@ -1427,6 +1442,93 @@ mod teammate_view_tests {
             entries.push(result);
         }
         entries
+    }
+
+    #[test]
+    fn hidden_task_queries_leave_no_height_or_spacing_in_main_and_groups() {
+        use crate::types::{ChatEntry, StarToolCall, StarToolCallFunction, ToolResult};
+        for width in [24, 44, 96] {
+            let mut state = ChatState::test_fixture();
+            state.typewriter.enabled = false;
+            let mut entries = vec![ChatEntry::assistant("before")];
+            for name in ["TaskList", "TaskGet"] {
+                let call = StarToolCall {
+                    id: name.into(),
+                    call_type: "function".into(),
+                    function: StarToolCallFunction {
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    },
+                };
+                entries.push(ChatEntry::tool_call("", call.clone()).with_streaming(true));
+                entries.push(ChatEntry::tool_result(
+                    "3 tasks",
+                    call,
+                    ToolResult {
+                        success: true,
+                        output: Some("3 tasks".into()),
+                        error: None,
+                        data: None,
+                        llm_content: None,
+                    },
+                ));
+            }
+            entries.push(ChatEntry::assistant("after"));
+            state.chat_history = entries;
+            let lines = render_chat_lines(&mut state, width);
+            assert_eq!(
+                lines
+                    .iter()
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>(),
+                ["before", "", "after"]
+            );
+            assert_eq!(&state.last_item_heights[1..5], &[0; 4]);
+            assert_eq!(leading_blank_rows(&state, 5), 1);
+            assert!(std::rc::Rc::ptr_eq(
+                &lines,
+                &render_chat_lines(&mut state, width)
+            ));
+            // 保留原始历史，转录中可以恢复查看，而不是从 stream 中删除。
+            state.is_transcript_mode = true;
+            state.clear_cache();
+            let transcript = render_chat_lines(&mut state, width)
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<String>();
+            assert!(transcript.contains("TaskList") && transcript.contains("TaskGet"));
+            state.is_transcript_mode = false;
+            state.chat_history = vec![];
+            let mut group = ChatEntry::new(ChatEntryType::GroupedToolUse, "".into());
+            group.collapsed_entries = Some(state_chat_queries());
+            state.chat_history.push(group);
+            assert!(render_entry_lines(&state, 0, width).is_empty());
+        }
+
+        fn state_chat_queries() -> Vec<ChatEntry> {
+            let call = StarToolCall {
+                id: "query".into(),
+                call_type: "function".into(),
+                function: StarToolCallFunction {
+                    name: "TaskList".into(),
+                    arguments: "{}".into(),
+                },
+            };
+            vec![
+                ChatEntry::tool_call("", call.clone()),
+                ChatEntry::tool_result(
+                    "3 tasks",
+                    call,
+                    ToolResult {
+                        success: true,
+                        output: Some("3 tasks".into()),
+                        error: None,
+                        data: None,
+                        llm_content: None,
+                    },
+                ),
+            ]
+        }
     }
 
     #[test]

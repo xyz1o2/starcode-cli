@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+pub mod model_selection;
 pub mod types;
 pub use types::*;
 
@@ -9,7 +10,7 @@ pub struct SubAgentRequest {
     /// 无 UI 调用方的完整首条输入；prompt 保留用于路由和生命周期 hooks。
     pub user_input: Option<crate::types::UserInput>,
     pub max_rounds: Option<u32>,
-    /// 单次调用的模型覆盖；None 或 inherit 继承父级模型及 provider。
+    /// 单次调用的模型或角色覆盖；None 使用已配置默认策略，inherit 显式继承父模型。
     pub model: Option<String>,
     /// 本次子代理调用使用的思考力度，按逻辑回合冻结。
     pub effort: Option<crate::types::ThinkingEffort>,

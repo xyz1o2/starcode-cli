@@ -566,6 +566,9 @@ fn condense_sub_activities(sub_entries: &[ChatEntry]) -> Vec<SubActivity> {
         .collect();
     let mut items: Vec<SubActivity> = Vec::new();
     for entry in sub_entries {
+        if super::tool_render::is_hidden_task_query(entry) {
+            continue;
+        }
         if entry.entry_type == ChatEntryType::ToolCall
             && entry
                 .tool_call
@@ -1030,6 +1033,33 @@ mod tests {
         assert_eq!(items.len(), 1, "call 条目被跳过，重复活动合并");
         assert_eq!(items[0].repeats, 3);
         assert!(items[0].text.starts_with("Reading "));
+    }
+
+    #[test]
+    fn internal_task_queries_do_not_become_progress_activities() {
+        for name in ["TaskList", "TaskGet"] {
+            let call = progress_tool_call(name, "{}");
+            let mut result = ChatEntry::tool_result(
+                "3 tasks",
+                call.clone(),
+                crate::types::ToolResult {
+                    success: true,
+                    output: Some("3 tasks".into()),
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            );
+            assert!(condense_sub_activities(&[
+                ChatEntry::tool_call("", call.clone()),
+                result.clone()
+            ])
+            .is_empty());
+            result.tool_result.as_mut().unwrap().success = false;
+            let activities = condense_sub_activities(&[ChatEntry::tool_call("", call), result]);
+            assert_eq!(activities.len(), 1);
+            assert!(!activities[0].success);
+        }
     }
 
     #[test]

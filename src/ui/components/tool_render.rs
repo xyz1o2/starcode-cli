@@ -13,6 +13,31 @@ pub(crate) fn is_tool_entry(entry: &crate::types::ChatEntry) -> bool {
         || entry.entry_type == ChatEntryType::ToolConfirmation
 }
 
+/// 只读任务查询属于内部调度；默认隐藏正常调用，但错误、取消和审批不能被吞掉。
+/// 原始条目仍保留在历史中，完整转录可查看。
+pub(crate) fn is_hidden_task_query(entry: &crate::types::ChatEntry) -> bool {
+    matches!(
+        entry.entry_type,
+        ChatEntryType::ToolCall | ChatEntryType::ToolResult
+    ) && entry.tool_call.as_ref().is_some_and(|call| {
+        matches!(
+            crate::core::tools::constants::resolve_registered_tool_name(&call.function.name),
+            "TaskList" | "TaskGet"
+        )
+    }) && !matches!(
+        entry.status,
+        Some(
+            EntryStatus::Error
+                | EntryStatus::SoftError
+                | EntryStatus::Warning
+                | EntryStatus::Cancelled
+        )
+    ) && !entry
+        .tool_result
+        .as_ref()
+        .is_some_and(|result| !result.success)
+}
+
 /// 工具状态统一用圆点表示，只改变颜色，避免终态切换符号造成视觉噪音和宽度跳动。
 pub fn get_tool_status_icon(
     entry: &crate::types::ChatEntry,
@@ -153,6 +178,9 @@ pub(crate) fn render_tool_entry_blocks(
     _next_is_tool: bool,
     _prev_is_confirmation: bool,
 ) -> Vec<Vec<Line<'static>>> {
+    if !state.is_transcript_mode && is_hidden_task_query(entry) {
+        return Vec::new();
+    }
     // 审批卡被提升为顶层模态后，主历史里不再重复画同一张卡。
     // 只隐藏当前正等待裁决的那一张；排队中的卡仍作为上下文留在聊天流里。
     if state.pending_confirmation_entry_idx == Some(entry_idx)
@@ -1733,6 +1761,68 @@ mod tests {
     fn theme() -> Theme {
         // 测试只取色值字段，用内置暗色主题即可
         crate::ui::themes::theme::Theme::default_dark()
+    }
+
+    #[test]
+    fn task_queries_are_quiet_but_failures_and_transcripts_remain_visible() {
+        let mut state = ChatState::test_fixture();
+        for name in ["TaskList", "TaskGet"] {
+            let call = call_for(name, r#"{"limit":12}"#);
+            let entry = crate::types::ChatEntry::tool_call("", call.clone()).with_streaming(true);
+            assert!(is_hidden_task_query(&entry));
+            assert!(
+                render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false).is_empty()
+            );
+            let mut result = crate::types::ChatEntry::tool_result(
+                "3 tasks",
+                call,
+                crate::types::ToolResult {
+                    success: true,
+                    output: Some("3 tasks".into()),
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            );
+            assert!(
+                render_tool_entry_blocks(&state, &result, 1, 80, false, false, false).is_empty()
+            );
+            state.is_transcript_mode = true;
+            assert!(
+                !render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false).is_empty()
+            );
+            assert!(
+                !render_tool_entry_blocks(&state, &result, 1, 80, false, false, false).is_empty()
+            );
+            state.is_transcript_mode = false;
+            for status in [
+                EntryStatus::Error,
+                EntryStatus::SoftError,
+                EntryStatus::Warning,
+                EntryStatus::Cancelled,
+            ] {
+                let mut failed = entry.clone();
+                failed.status = Some(status);
+                assert!(!is_hidden_task_query(&failed));
+                assert!(
+                    !render_tool_entry_blocks(&state, &failed, 0, 80, false, false, false)
+                        .is_empty()
+                );
+            }
+            let failure = result.tool_result.as_mut().unwrap();
+            failure.success = false;
+            failure.error = Some("task store unavailable".into());
+            assert!(!is_hidden_task_query(&result));
+            assert!(
+                !render_tool_entry_blocks(&state, &result, 1, 80, false, false, false).is_empty()
+            );
+            result.entry_type = ChatEntryType::ToolConfirmation;
+            assert!(!is_hidden_task_query(&result));
+        }
+        for name in ["TaskUpdate", "TodoWrite", "mcp__demo__TaskList", "Bash"] {
+            let entry = crate::types::ChatEntry::tool_call("", call_for(name, "{}"));
+            assert!(!is_hidden_task_query(&entry), "{name}");
+        }
     }
 
     /// 三种状态按 CC TaskListV2 渲染：pending ▫、in_progress ▪ + activeForm、

@@ -156,12 +156,15 @@ impl StarAgentRunner {
         request: &SubAgentRequest,
         config: Config,
     ) -> Result<crate::agent::StarAgent, SubAgentError> {
-        let model = request
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"))
-            .unwrap_or(&self.client.model);
+        let settings =
+            crate::core::agents::model_selection::SubagentModelSettings::load_for_provider(
+                self.client.provider_id.as_deref(),
+            )
+            .await
+            .map_err(|error| SubAgentError::new(SubAgentErrorKind::InitializationFailed, error))?;
+        let model = settings
+            .resolve(request.model.as_deref(), &self.client.model)
+            .map_err(|error| SubAgentError::new(SubAgentErrorKind::InitializationFailed, error))?;
         let mut child = crate::agent::StarAgent::new_with_provider(
             &self.client.api_key,
             Some(model.to_owned()),
@@ -1173,13 +1176,38 @@ mod tests {
 
     #[tokio::test]
     async fn child_model_and_refreshed_parent_reach_the_http_request() {
+        use crate::core::agents::model_selection::SubagentModelSettings;
+        use crate::core::config::settings_manager::{set_test_user_settings_path, SettingsManager};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ResetSettingsPath;
+        impl Drop for ResetSettingsPath {
+            fn drop(&mut self) {
+                set_test_user_settings_path(None);
+            }
+        }
+        let settings_dir = tempfile::tempdir().unwrap();
+        set_test_user_settings_path(Some(settings_dir.path().join("user-settings.json")));
+        let _settings_guard = ResetSettingsPath;
+        let manager = SettingsManager::new().unwrap();
+        let mut settings = manager.load_user_settings().await.unwrap();
+        settings.subagent_models = Some(HashMap::from([(
+            "local-test".to_string(),
+            SubagentModelSettings {
+                default_model: "haiku".to_string(),
+                roles: HashMap::from([
+                    ("haiku".to_string(), "cheap-child".to_string()),
+                    ("sonnet".to_string(), "balanced-child".to_string()),
+                ]),
+            },
+        )]));
+        manager.save_user_settings(&settings).await.unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
                 let mut buffer = [0; 4096];
@@ -1256,6 +1284,8 @@ mod tests {
                 (&original, None),
                 (&refreshed, Some("inherit")),
                 (&refreshed, Some("explicit-child")),
+                (&refreshed, Some("haiku")),
+                (&refreshed, Some("sonnet")),
             ] {
                 let mut request = SubAgentRequest::new("inspect");
                 request.model = model.map(str::to_owned);
@@ -1279,7 +1309,13 @@ mod tests {
             .collect();
         assert_eq!(
             models,
-            ["original-parent", "refreshed-parent", "explicit-child"]
+            [
+                "cheap-child",
+                "refreshed-parent",
+                "explicit-child",
+                "cheap-child",
+                "balanced-child"
+            ]
         );
     }
 

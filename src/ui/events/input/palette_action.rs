@@ -3,6 +3,7 @@
 //! 面板条目选中后真正干活的地方：切模型、切 provider、换主题、开关审批模式……
 //!
 use super::*;
+use crate::ui::services::subagent_models::{self, SettingsEdit};
 
 pub(crate) async fn execute_palette_action(
     state: &mut ChatState,
@@ -14,7 +15,12 @@ pub(crate) async fn execute_palette_action(
     }
     match action {
         PaletteAction::Navigate(mode) => {
-            state.palette_history.push(state.palette_mode.clone());
+            if !subagent_models::prepare_navigation(state, &mode).await {
+                return Ok(());
+            }
+            if state.palette_mode != mode {
+                state.palette_history.push(state.palette_mode.clone());
+            }
 
             if matches!(mode, PaletteMode::Model) {
                 crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
@@ -114,6 +120,47 @@ pub(crate) async fn execute_palette_action(
                 state.current_status_line = Some(format!("Switching to model {}…", model));
             }
         }
+        PaletteAction::SetSubagentModelDefault { provider_id, model } => {
+            subagent_models::save(state, &provider_id, SettingsEdit::Default(model)).await;
+        }
+        PaletteAction::SetSubagentModelRole {
+            provider_id,
+            role,
+            model,
+        } => {
+            subagent_models::save(state, &provider_id, SettingsEdit::Role { role, model }).await;
+        }
+        PaletteAction::InputSubagentModelRole { provider_id, role } => {
+            if !subagent_models::guard_provider(state, &provider_id)
+                || !crate::core::agents::model_selection::MODEL_ROLES.contains(&role.as_str())
+            {
+                return Ok(());
+            }
+            state.input_modal_title =
+                crate::core::i18n::t1("palette.subagent.input_title").replace("{role}", &role);
+            state.input_modal_prompt = crate::core::i18n::t1("palette.subagent.input_prompt")
+                .replace("{provider}", &provider_id);
+            state.input_modal_value.clear();
+            state.modal_textarea = tui_textarea::TextArea::default();
+            state
+                .modal_textarea
+                .set_cursor_line_style(ratatui::style::Style::default());
+            state.modal_textarea.set_cursor_style(
+                ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::REVERSED),
+            );
+            if state.subagent_model_settings_provider_id.as_deref() == Some(&provider_id) {
+                if let Some(model) = state.subagent_model_settings.roles.get(&role) {
+                    state.modal_textarea.insert_str(model);
+                }
+            }
+            state.input_context =
+                Some(crate::ui::state::palette::InputContext::SubagentModelRole {
+                    provider_id,
+                    role,
+                });
+            // 保留底层 palette 和历史，Esc 仅取消手输，不保存。
+            state.enter_input_modal();
+        }
         PaletteAction::SetAgentMode(mode) => {
             state.close_palette();
             // 走统一的别名口径（settings `defaultMode` 同源）；面板里既可能发
@@ -175,7 +222,11 @@ pub(crate) async fn execute_palette_action(
             }
         }
         PaletteAction::Back => {
-            if let Some(prev_mode) = state.palette_history.pop() {
+            if let Some(prev_mode) = state.palette_history.last().cloned() {
+                if !subagent_models::prepare_navigation(state, &prev_mode).await {
+                    return Ok(());
+                }
+                state.palette_history.pop();
                 if matches!(prev_mode, PaletteMode::Model) {
                     crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
                 }
@@ -425,4 +476,126 @@ pub(crate) async fn execute_palette_action(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod subagent_tests {
+    use super::*;
+    use crate::ui::state::palette::InputContext;
+
+    fn fixture() -> ChatState {
+        let mut state = ChatState::test_fixture();
+        state.current_provider_id = Some("alpha".into());
+        state.current_model = "parent-model".into();
+        state.subagent_model_settings_provider_id = Some("alpha".into());
+        state
+            .subagent_model_settings
+            .roles
+            .insert("haiku".into(), "saved-small".into());
+        state.open_palette(PaletteMode::SubagentModelRole {
+            provider_id: "alpha".into(),
+            role: "haiku".into(),
+        });
+        state.palette_history.push(PaletteMode::SubagentModels);
+        state
+    }
+
+    async fn open_input(state: &mut ChatState, tx: &mpsc::Sender<AgentRequest>) {
+        execute_palette_action(
+            state,
+            PaletteAction::InputSubagentModelRole {
+                provider_id: "alpha".into(),
+                role: "haiku".into(),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_manual_mapping_keeps_settings_main_model_and_navigation() {
+        let mut state = fixture();
+        let original = state.subagent_model_settings.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        open_input(&mut state, &tx).await;
+        assert_eq!(collect_modal_input(&state.modal_textarea), "saved-small");
+        state.modal_textarea.insert_str("-edited");
+        super::super::tool_approval::handle_input_modal(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(!state.is_input_modal_open());
+        assert!(state.is_palette_open());
+        assert!(state.input_context.is_none());
+        assert_eq!(state.palette_history, vec![PaletteMode::SubagentModels]);
+        assert_eq!(state.subagent_model_settings, original);
+        assert_eq!(state.current_model, "parent-model");
+        assert!(state.requested_runtime_settings.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_manual_mapping_retains_input_for_retry_without_runtime_message() {
+        let mut state = fixture();
+        let original = state.subagent_model_settings.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        open_input(&mut state, &tx).await;
+        state.modal_textarea = tui_textarea::TextArea::default();
+        for _ in 0..2 {
+            super::super::tool_approval::handle_input_modal(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+            )
+            .await
+            .unwrap();
+            assert!(state.is_input_modal_open());
+            assert!(matches!(&state.input_context,
+                Some(InputContext::SubagentModelRole { provider_id, role })
+                    if provider_id == "alpha" && role == "haiku"));
+        }
+        assert_eq!(state.subagent_model_settings, original);
+        assert_eq!(state.current_model, "parent-model");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_change_rejects_stale_mapping_and_default_actions() {
+        let mut state = fixture();
+        let original = state.subagent_model_settings.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        open_input(&mut state, &tx).await;
+        state.current_provider_id = Some("beta".into());
+        super::super::tool_approval::handle_input_modal(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+        )
+        .await
+        .unwrap();
+        for action in [
+            PaletteAction::SetSubagentModelDefault {
+                provider_id: "alpha".into(),
+                model: "opus".into(),
+            },
+            PaletteAction::SetSubagentModelRole {
+                provider_id: "alpha".into(),
+                role: "haiku".into(),
+                model: None,
+            },
+        ] {
+            execute_palette_action(&mut state, action, &tx)
+                .await
+                .unwrap();
+        }
+        assert!(state.is_input_modal_open());
+        assert_eq!(state.subagent_model_settings, original);
+        assert_eq!(state.current_model, "parent-model");
+        assert_eq!(state.current_provider_id.as_deref(), Some("beta"));
+        assert!(rx.try_recv().is_err());
+    }
 }

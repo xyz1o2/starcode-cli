@@ -223,6 +223,7 @@ fn subagent_view_hides_main_progress_and_todo_then_restores_them() {
     let main_chat_height = state.last_chat_height;
 
     state.enter_teammate_view("child");
+    state.bg_agent_selection = None;
     terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
     let child_text: String = terminal
         .backend()
@@ -236,6 +237,13 @@ fn subagent_view_hides_main_progress_and_todo_then_restores_them() {
     assert!(!child_text.contains("MAIN_TODO_SENTINEL"));
     assert!(!child_text.contains("tokens this turn"));
     assert!(child_text.contains("configured-model"));
+    let selector = state.last_bg_selector_area.unwrap();
+    let return_hint = crate::core::i18n::t1("ui.agent.return_hint");
+    assert!(row_text(terminal.backend().buffer(), selector.y).contains(&return_hint));
+    let input = state.last_input_area.unwrap();
+    assert!((0..input.width).all(|x| {
+        terminal.backend().buffer()[(input.x + x, input.bottom() - 1)].symbol() == "─"
+    }));
     assert!(state.last_chat_height > main_chat_height);
     assert!(state.task_panel.is_visible && state.is_processing);
 
@@ -251,6 +259,7 @@ fn subagent_view_hides_main_progress_and_todo_then_restores_them() {
     assert!(restored.contains("MAIN_PROGRESS_SENTINEL"));
     assert!(restored.contains("MAIN_TODO_SENTINEL"));
     assert!(!restored.contains("CHILD_TRANSCRIPT_SENTINEL"));
+    assert!(!restored.contains(&return_hint));
     assert_eq!(state.last_chat_height, main_chat_height);
 }
 

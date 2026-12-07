@@ -7,5 +7,6 @@ pub(crate) mod session_restore;
 pub(crate) mod session_schedules;
 pub(crate) mod status_helpers;
 pub mod stream;
+pub(crate) mod subagent_models;
 pub mod suggestions;
 pub mod worker;

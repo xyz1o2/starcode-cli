@@ -224,6 +224,11 @@ pub struct UserSettings {
     #[serde(alias = "proactiveSuggestions")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proactive_suggestions: Option<bool>,
+
+    /// 按 provider 隔离的子代理模型策略与角色映射，不影响主会话模型。
+    #[serde(alias = "subagentModels", skip_serializing_if = "Option::is_none")]
+    pub subagent_models:
+        Option<HashMap<String, crate::core::agents::model_selection::SubagentModelSettings>>,
 }
 
 /// Sandbox settings for user-level configuration
@@ -328,6 +333,11 @@ pub struct ProjectSettings {
     #[serde(alias = "proactiveSuggestions")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proactive_suggestions: Option<bool>,
+
+    /// 按 provider 隔离的子代理模型策略与角色映射，不影响主会话模型。
+    #[serde(alias = "subagentModels", skip_serializing_if = "Option::is_none")]
+    pub subagent_models:
+        Option<HashMap<String, crate::core::agents::model_selection::SubagentModelSettings>>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -541,6 +551,7 @@ impl SettingsManager {
             env: None,
             poor_mode: None,
             proactive_suggestions: None,
+            subagent_models: None,
         }
     }
 

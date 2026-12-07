@@ -119,8 +119,13 @@ pub fn render_selector_with_limit(
             theme.subtle_style(),
         ));
     }
+    // 导航提示留在会话切换区；选择器持有焦点时 Esc 只退出选择，不能提示返回主会话。
     // 操作提示和统计一样只使用剩余空间，窄窗口先保留名称。
-    let hint = crate::core::i18n::t1("ui.agent.selector_hint");
+    let hint = if !main_active && selected.is_none() {
+        crate::core::i18n::t1("ui.agent.return_hint")
+    } else {
+        crate::core::i18n::t1("ui.agent.selector_hint")
+    };
     lines.push(selector_row(
         main_focused,
         Span::styled(
@@ -439,6 +444,14 @@ mod tests {
         let agent = crate::ui::utils::text::line_plain_text(&lines[1]);
         let label = crate::core::i18n::t1("ui.agent.viewing");
         assert!(!main.contains(&label));
+        assert!(
+            main.contains(&crate::core::i18n::t1("ui.agent.return_hint")),
+            "{main}"
+        );
+        assert!(
+            !main.contains(&crate::core::i18n::t1("ui.agent.selector_hint")),
+            "{main}"
+        );
         assert!(agent.contains(&label), "{agent}");
         assert!(
             agent.contains("●"),
@@ -448,10 +461,33 @@ mod tests {
         info.finished_at = Some(info.started_at + std::time::Duration::from_secs(3));
         let lines = render_selector_with_limit(&state, 100, 2);
         crate::ui::test_support::assert_lines_render!("agent_selector_viewing", 100, 2, &lines);
+
+        state.bg_agent_selection = Some(3);
+        let lines = render_selector_with_limit(&state, 100, 2);
+        let main = crate::ui::utils::text::line_plain_text(&lines[0]);
+        assert!(
+            main.contains(&crate::core::i18n::t1("ui.agent.selector_hint")),
+            "{main}"
+        );
+        assert!(
+            !main.contains(&crate::core::i18n::t1("ui.agent.return_hint")),
+            "{main}"
+        );
+
+        state.bg_agent_selection = None;
         state.viewing_agent_task_id = None;
         let lines = render_selector_with_limit(&state, 100, 2);
         assert_eq!(selector_window_start(&state, 2), 0);
-        assert!(crate::ui::utils::text::line_plain_text(&lines[0]).contains(&label));
+        let main = crate::ui::utils::text::line_plain_text(&lines[0]);
+        assert!(main.contains(&label));
+        assert!(
+            main.contains(&crate::core::i18n::t1("ui.agent.selector_hint")),
+            "{main}"
+        );
+        assert!(
+            !main.contains(&crate::core::i18n::t1("ui.agent.return_hint")),
+            "{main}"
+        );
         assert!(!crate::ui::utils::text::line_plain_text(&lines[1]).contains(&label));
     }
 

@@ -23,6 +23,7 @@
 
 pub mod describe;
 pub mod items;
+mod subagent_models;
 
 use crate::core::config::providers::ALL_PROVIDERS;
 use crate::ui::state::{ChatState, PaletteAction, PaletteItem, PaletteMode};
@@ -30,7 +31,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 use std::collections::HashSet;
@@ -108,6 +109,10 @@ pub fn get_items(mode: &PaletteMode, state: &ChatState) -> Vec<PaletteItem> {
         PaletteMode::ProviderDelete(provider_id) => get_provider_delete_items(provider_id),
         PaletteMode::Memory => get_memory_palette_items(),
         PaletteMode::AgentMode => get_agent_mode_palette_items(),
+        PaletteMode::SubagentModels => subagent_models::settings_items(state),
+        PaletteMode::SubagentModelRole { provider_id, role } => {
+            subagent_models::role_items(state, provider_id, role)
+        }
         PaletteMode::ThinkingEffort => {
             get_thinking_effort_palette_items(&state.thinking_effort, &state.current_model)
         }
@@ -140,7 +145,7 @@ pub fn get_items(mode: &PaletteMode, state: &ChatState) -> Vec<PaletteItem> {
         PaletteMode::Language => get_language_palette_items(),
         PaletteMode::OutputStyle => get_output_style_palette_items(),
         PaletteMode::Git => get_git_palette_items(),
-        _ => vec![],
+        PaletteMode::Mcp => vec![],
     }
 }
 
@@ -176,7 +181,7 @@ pub fn palette_is_grouped(mode: &PaletteMode, query: &str) -> bool {
 /// 大小写不敏感 —— 分类名是 i18n 的结果，页面标题是硬编码的英文，
 /// "Context Window" 与 "Context window" 指的是同一件事。
 fn palette_category_repeats_title(mode: &PaletteMode, category: &str) -> bool {
-    category.eq_ignore_ascii_case(palette_scope(mode, ""))
+    category.eq_ignore_ascii_case(&palette_scope(mode, ""))
 }
 
 /// 这个分类要不要画标题（以及要不要给它的条目缩进）。
@@ -349,9 +354,9 @@ pub fn palette_title(mode: &PaletteMode, query: &str) -> String {
 /// 单独抽出来，是因为"某个分类标题是不是在重复页面标题"这条判断需要它 ——
 /// 主题页的分类叫 "Theme"、页面标题也叫 "Theme"，同一个词在一屏里出现两次
 /// 就是噪音。
-fn palette_scope(mode: &PaletteMode, query: &str) -> &'static str {
+fn palette_scope(mode: &PaletteMode, query: &str) -> String {
     if !query.trim().is_empty() && matches!(mode, PaletteMode::Main) {
-        return "Search all";
+        return "Search all".to_string();
     }
     match mode {
         PaletteMode::Main => "Actions",
@@ -368,6 +373,16 @@ fn palette_scope(mode: &PaletteMode, query: &str) -> &'static str {
         PaletteMode::McpManage => "MCP",
         PaletteMode::Help => "Help",
         PaletteMode::Model => "Models",
+        PaletteMode::SubagentModels => {
+            return crate::core::i18n::t1("palette.subagent.title");
+        }
+        PaletteMode::SubagentModelRole { role, .. } => {
+            return format!(
+                "{} · {}",
+                crate::core::i18n::t1("palette.subagent.role_mappings"),
+                role
+            );
+        }
         PaletteMode::AgentMode => "Approval mode",
         PaletteMode::ThinkingEffort => "Thinking",
         PaletteMode::ContextWindow => "Context window",
@@ -380,6 +395,7 @@ fn palette_scope(mode: &PaletteMode, query: &str) -> &'static str {
         PaletteMode::Language => "Language",
         PaletteMode::OutputStyle => "Output style",
     }
+    .to_string()
 }
 
 /// 搜索框的占位符 —— 说的是**这一页能搜什么**，不是"搜索"两个字。
@@ -418,6 +434,13 @@ fn get_global_search_palette_items(state: &ChatState) -> Vec<PaletteItem> {
             .into_iter()
             .filter(|item| !matches!(item.action, PaletteAction::Navigate(_)))
             .collect(),
+    );
+    push_unique_actionable_items(
+        &mut items,
+        &mut seen,
+        vec![subagent_models::entry(Some(crate::core::i18n::t1(
+            "palette.cat.ai",
+        )))],
     );
     push_unique_actionable_items(&mut items, &mut seen, get_session_palette_items());
     push_unique_actionable_items(&mut items, &mut seen, get_project_palette_items());
@@ -520,6 +543,19 @@ fn palette_action_key(action: &PaletteAction) -> String {
             Some(owner) => format!("model:{}@{}", model, owner),
             None => format!("model:{}", model),
         },
+        PaletteAction::SetSubagentModelDefault { provider_id, model } => {
+            format!("subagent_default:{provider_id}:{model}")
+        }
+        PaletteAction::SetSubagentModelRole {
+            provider_id,
+            role,
+            model,
+        } => {
+            format!("subagent_role:{provider_id}:{role}:{model:?}")
+        }
+        PaletteAction::InputSubagentModelRole { provider_id, role } => {
+            format!("subagent_role_input:{provider_id}:{role}")
+        }
         PaletteAction::SetAgentMode(mode) => format!("agent_mode:{}", mode),
         PaletteAction::SetThinkingEffort(effort) => {
             format!("thinking_effort:{}", effort.as_str())
@@ -565,6 +601,10 @@ fn palette_mode_key(mode: &PaletteMode) -> String {
         PaletteMode::McpManage => "mcp_manage".to_string(),
         PaletteMode::Help => "help".to_string(),
         PaletteMode::Model => "model".to_string(),
+        PaletteMode::SubagentModels => "subagent_models".to_string(),
+        PaletteMode::SubagentModelRole { provider_id, role } => {
+            format!("subagent_role:{provider_id}:{role}")
+        }
         PaletteMode::AgentMode => "agent_mode".to_string(),
         PaletteMode::ThinkingEffort => "thinking_effort".to_string(),
         PaletteMode::ContextWindow => "context_window".to_string(),
@@ -625,18 +665,38 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
 
     // 模型页保留一行不可选的刷新状态，加载与结束时列表位置保持不变。
     let is_model_page = matches!(state.palette_mode, PaletteMode::Model);
+    let is_subagent_page = matches!(
+        state.palette_mode,
+        PaletteMode::SubagentModels | PaletteMode::SubagentModelRole { .. }
+    );
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
         .constraints([
             Constraint::Length(1),
-            Constraint::Length(u16::from(is_model_page)),
+            Constraint::Length(if is_subagent_page {
+                2
+            } else {
+                u16::from(is_model_page)
+            }),
             Constraint::Min(1),
         ])
         .split(area);
     if is_model_page {
         f.render_widget(
             Paragraph::new(model_refresh_status(state)).style(Style::default().fg(inactive_color)),
+            chunks[1],
+        );
+    }
+    if is_subagent_page {
+        let notice = state
+            .subagent_model_notice
+            .clone()
+            .unwrap_or_else(|| crate::core::i18n::t1("palette.subagent.description"));
+        f.render_widget(
+            Paragraph::new(notice)
+                .style(Style::default().fg(inactive_color))
+                .wrap(Wrap { trim: false }),
             chunks[1],
         );
     }
@@ -889,7 +949,12 @@ fn palette_rect(terminal: Rect, mode: &PaletteMode, items: &[PaletteItem]) -> Re
     let width = (content_width + 2) // 左右边框
         .clamp(PALETTE_MIN_WIDTH, PALETTE_MAX_WIDTH)
         .min(usize::from(available_width)) as u16;
-    let height = (rows + 3 + usize::from(matches!(mode, PaletteMode::Model))) // 搜索、状态与边框
+    let status_rows = match mode {
+        PaletteMode::Model => 1,
+        PaletteMode::SubagentModels | PaletteMode::SubagentModelRole { .. } => 2,
+        _ => 0,
+    };
+    let height = (rows + 3 + status_rows) // 搜索、状态与边框
         .min(usize::from(available_height)) as u16;
 
     Rect::new(
@@ -907,6 +972,111 @@ mod tests {
 
     fn ids(items: &[PaletteItem]) -> Vec<&str> {
         items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    #[test]
+    fn subagent_settings_entry_is_available_on_main_agent_and_global_search() {
+        let state = ChatState::test_fixture();
+        for items in [
+            get_items(&PaletteMode::Main, &state),
+            get_items(&PaletteMode::Agent, &state),
+            get_search_items(&PaletteMode::Main, &state, "subagent"),
+        ] {
+            assert!(items.iter().any(|item| matches!(
+                item.action,
+                PaletteAction::Navigate(PaletteMode::SubagentModels)
+            )));
+        }
+    }
+
+    #[test]
+    fn subagent_action_and_mode_keys_include_provider_and_role() {
+        let role_mode = |provider: &str| PaletteMode::SubagentModelRole {
+            provider_id: provider.into(),
+            role: "haiku".into(),
+        };
+        assert_ne!(
+            palette_mode_key(&role_mode("alpha")),
+            palette_mode_key(&role_mode("beta"))
+        );
+        let action = |provider: &str| PaletteAction::SetSubagentModelRole {
+            provider_id: provider.into(),
+            role: "haiku".into(),
+            model: Some("shared-model-name".into()),
+        };
+        assert_ne!(
+            palette_action_key(&action("alpha")),
+            palette_action_key(&action("beta"))
+        );
+        assert!(!palette_title(&PaletteMode::SubagentModels, "")
+            .trim()
+            .is_empty());
+        assert!(!palette_title(&role_mode("alpha"), "").trim().is_empty());
+    }
+
+    #[test]
+    fn subagent_notice_is_visible_without_mutating_model_or_settings() {
+        let mut state = ChatState::test_fixture();
+        state.current_provider_id = Some("alpha".into());
+        state.current_model = "parent-model".into();
+        state.subagent_model_settings_provider_id = Some("alpha".into());
+        state.subagent_model_notice = Some("Save failed; previous values unchanged".into());
+        state.open_palette(PaletteMode::SubagentModels);
+        let original = state.subagent_model_settings.clone();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(96, 28)).unwrap();
+        terminal
+            .draw(|f| render_palette(f, f.area(), &mut state))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..28)
+            .flat_map(|y| (0..96).map(move |x| buffer[(x, y)].symbol()))
+            .collect();
+        assert!(text.contains("Save failed; previous values unchanged"));
+        assert_eq!(state.current_model, "parent-model");
+        assert_eq!(state.subagent_model_settings, original);
+    }
+
+    #[test]
+    fn subagent_locale_keys_exist_in_both_languages() {
+        let english: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../i18n/en-US.json")).unwrap();
+        let chinese: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../i18n/zh-CN.json")).unwrap();
+        let keys = [
+            "title",
+            "description",
+            "default_strategy",
+            "auto",
+            "auto_desc",
+            "inherit_desc",
+            "fixed_desc",
+            "current",
+            "role_mappings",
+            "unmapped",
+            "input",
+            "input_desc",
+            "input_title",
+            "input_prompt",
+            "clear",
+            "clear_desc",
+            "choose_provider",
+            "provider_required",
+            "retry",
+            "load_failed",
+            "save_failed",
+            "saved",
+            "invalid_model",
+        ];
+        for suffix in keys {
+            let key = format!("palette.subagent.{suffix}");
+            for locale in [&english, &chinese] {
+                assert!(
+                    locale[&key].as_str().is_some_and(|text| !text.is_empty()),
+                    "{key}"
+                );
+            }
+        }
     }
 
     #[test]

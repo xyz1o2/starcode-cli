@@ -146,6 +146,12 @@ pub struct ChatState {
     /// 当前模型是否支持 thinking/reasoning 功能（从模型列表中获取）
     pub current_model_supports_thinking: Option<bool>,
     pub current_provider_id: Option<String>,
+    /// 子代理模型页在导航时加载；渲染不访问磁盘。
+    pub subagent_model_settings: crate::core::agents::model_selection::SubagentModelSettings,
+    /// 当前缓存属于哪个 provider；加载失败时不得拿旧缓存生成可保存的条目。
+    pub subagent_model_settings_provider_id: Option<String>,
+    /// 设置页内常驻反馈，空闲时也可见。
+    pub subagent_model_notice: Option<String>,
     /// 最近一个回合是否以错误收场。
     ///
     /// 为什么不靠 `content` 开头是不是 `"Error: "`：
@@ -1079,6 +1085,9 @@ impl ChatState {
             current_model: String::new(),
             current_model_supports_thinking: None,
             current_provider_id: None,
+            subagent_model_settings: Default::default(),
+            subagent_model_settings_provider_id: None,
+            subagent_model_notice: None,
             last_turn_failed: false,
             pending_confirmation: None,
             pending_model_change: None,

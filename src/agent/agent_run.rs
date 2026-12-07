@@ -477,12 +477,28 @@ impl Agent {
             // 每轮重读 goals.json（本地小文件 IO），用户刚改的 progress 下一轮
             // 就能被看到，不值得上缓存。
             let goal_context = Self::render_active_goals(&cwd);
-            let turn_context = crate::agent::prompt_builder::PromptBuilder::build_turn_context(
+            let mut turn_context = crate::agent::prompt_builder::PromptBuilder::build_turn_context(
                 dynamic_ctx.as_deref(),
                 complexity_hint.as_deref(),
                 git_snapshot.as_deref(),
                 goal_context.as_deref(),
             );
+            // 映射只进入当轮上下文，不污染工具 schema / 静态缓存前缀。
+            // 选型由主模型完成；这里不再发起分类器或按 agent 类型猜模型。
+            if all_active_tools.contains("Agent") {
+                match crate::core::agents::model_selection::SubagentModelSettings::load_for_provider(
+                    self.client.provider_id.as_deref(),
+                ).await {
+                    Ok(settings) => {
+                        let context = turn_context.get_or_insert_with(String::new);
+                        context.push_str("\n\n");
+                        context.push_str(&settings.selection_hint());
+                    }
+                    Err(_) => crate::utils::logging::append_debug_log_line(
+                        "[WARN] Subagent model settings unavailable; role mapping was not injected",
+                    ),
+                }
+            }
             // 日期只落在静态断点之后的准静态 system 块，跨日更新不会
             // 击穿工具定义和静态 system 的缓存前缀。
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
