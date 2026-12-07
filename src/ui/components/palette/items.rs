@@ -1368,7 +1368,6 @@ pub fn get_integrations_palette_items() -> Vec<PaletteItem> {
             category: Some("Marketplace".to_string()),
             action: PaletteAction::OpenMarketModal,
         },
-        super::subagent_models::entry(cat.clone()),
         PaletteItem {
             id: "list_tools".to_string(),
             label: "List Tools".to_string(),
