@@ -1083,9 +1083,17 @@ fn render_rich_tool_content(
                     tool_inner_width.max(1),
                 ));
             } else if !text.trim().is_empty() {
-                lines.push(crate::ui::components::common::expand_hint(&i18n::t1(
-                    "ui.tool.skill_expand",
-                )));
+                push_result_preview(&mut lines, text, tool_inner_width);
+                push_collapsed_summary(
+                    &mut lines,
+                    "",
+                    text.lines().count(),
+                    "line",
+                    None,
+                    tool_color,
+                );
+            } else {
+                push_expand_hint(&mut lines);
             }
             return lines;
         }
@@ -1307,28 +1315,15 @@ fn render_rich_tool_content(
                     }
                     // 解析失败则走通用预览
                 }
-                // Bash：折叠态显示首行输出预览 + 总行数。
-                // 此前 Bash 无专属摘要，走通用预览一次铺 8 行命令输出 ——
-                // 输出越长的命令越占满默认视图。失败态不走这里（guard 里
-                // 已限 success），错误正文仍由通用路径刷红。
-                "Bash" => {
+                // Bash 和非加载型 Skill：折叠态显示首行预览 + 总行数。
+                // 失败态不走这里（guard 里已限 success），错误正文保留通用预览。
+                "Bash" | "Skill" => {
                     // 后台任务提示行有专属渲染（Done/Running in background），
                     // 交给通用路径单独处理。
                     if text.contains("Running in the background") {
                         // fall through
                     } else {
-                        if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
-                            let preview = crate::ui::utils::render::truncate_to_display_width(
-                                first.trim(),
-                                tool_inner_width.saturating_sub(2),
-                            );
-                            if !preview.is_empty() {
-                                lines.push(Line::from(Span::styled(
-                                    format!("  {}", preview),
-                                    crate::ui::themes::theme::muted_style(),
-                                )));
-                            }
-                        }
+                        push_result_preview(&mut lines, text, tool_inner_width);
                         let total = text.lines().count();
                         push_collapsed_summary(&mut lines, "", total, "line", None, tool_color);
                         return lines;
@@ -1388,56 +1383,17 @@ fn render_rich_tool_content(
             }
         }
 
-        // MCP 动态工具（mcp__<server>__<tool>）：折叠态给"返回了什么"的
-        // 一行摘要，而不是 JSON pretty dump 的前 8 行 —— 远端返回常见 hundreds
-        // 行的嵌套 JSON，通用预览就是满屏括号。识别 JSON 时给字节量 + 首个
-        // 字符串值预览；不是 JSON（纯文本返回）则维持通用预览。
-        if !expanded && tr.success && name.starts_with("mcp__") && !text.trim().is_empty() {
-            let parsed: Option<serde_json::Value> =
-                serde_json::from_str::<serde_json::Value>(text.trim()).ok();
-            if let Some(json) = parsed {
-                let bytes = text.len();
-                push_collapsed_summary(&mut lines, "Got", bytes, "byte", None, tool_color);
-                let preview_value: Option<String> = if let Some(arr) = json.as_array() {
-                    arr.iter()
-                        .find_map(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .or_else(|| Some(format!("{} items", arr.len())))
-                } else if let Some(o) = json.as_object() {
-                    // 对象结构：首个字符串值，或字段数 —— 优先给人能读懂的正文
-                    o.iter()
-                        .find_map(|(_, v)| v.as_str())
-                        .map(|s| s.to_string())
-                        .or_else(|| {
-                            o.values()
-                                .find_map(|v| {
-                                    if v.is_object() || v.is_array() {
-                                        Some(())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .map(|_| format!("{} fields", o.len()))
-                        })
-                } else {
-                    json.as_str().map(|s| s.to_string())
-                };
-                if let Some(pv) = preview_value {
-                    let preview = crate::ui::utils::render::truncate_to_display_width(
-                        pv.trim(),
-                        tool_inner_width.saturating_sub(2),
-                    );
-                    if !preview.is_empty() {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {}", preview),
-                            crate::ui::themes::theme::muted_style(),
-                        )));
-                    }
-                }
-                push_expand_hint(&mut lines);
-                return lines;
+        // MCP 的 JSON 和纯文本共用紧凑摘要；失败仍走下方错误预览，展开保留原文。
+        if !expanded
+            && tr.success
+            && crate::core::mcp::split_mcp_tool_name(name).is_some()
+            && !text.trim().is_empty()
+        {
+            push_collapsed_summary(&mut lines, "Got", text.len(), "byte", None, tool_color);
+            if let Some(preview) = mcp_result_preview(text) {
+                push_result_preview(&mut lines, &preview, tool_inner_width);
             }
-            // 非 JSON 返回 → fall through 通用预览
+            return lines;
         }
 
         let soft = entry.status == Some(EntryStatus::SoftError);
@@ -1464,6 +1420,54 @@ fn render_rich_tool_content(
     }
 
     lines
+}
+
+/// 成功结果的单行预览：先去控制符，再按显示列截断，不能把换行带进 Line。
+fn push_result_preview(lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
+    let clean = crate::ui::utils::text::sanitize_for_tui(text);
+    if let Some(first) = clean.lines().find(|line| !line.trim().is_empty()) {
+        let preview = crate::ui::utils::render::truncate_to_display_width(
+            first.trim(),
+            width.saturating_sub(2),
+        );
+        if !preview.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  {preview}"),
+                crate::ui::themes::theme::muted_style(),
+            )));
+        }
+    }
+}
+
+/// MCP 结果优先取 content/text 等正文字段，不把协议里的 type 当作摘要。
+/// 只处理已知的正文容器，未知 JSON 用数量概括，完整结构留在展开态。
+fn mcp_result_preview(text: &str) -> Option<String> {
+    fn body(value: &serde_json::Value) -> Option<&str> {
+        match value {
+            serde_json::Value::String(text) => (!text.trim().is_empty()).then_some(text.as_str()),
+            serde_json::Value::Array(items) => items.iter().find_map(body),
+            serde_json::Value::Object(fields) => ["text", "content", "message", "result", "output"]
+                .into_iter()
+                .find_map(|key| fields.get(key).and_then(body)),
+            _ => None,
+        }
+    }
+
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return Some(text.to_string());
+    };
+    if let Some(text) = body(&json) {
+        return Some(text.to_string());
+    }
+    Some(match json {
+        serde_json::Value::Array(items) => {
+            crate::core::tools::ripgrep::plural_count(items.len(), "item")
+        }
+        serde_json::Value::Object(fields) => {
+            crate::core::tools::ripgrep::plural_count(fields.len(), "field")
+        }
+        _ => json.to_string(),
+    })
 }
 
 /// 从 Glob 的输出里数出文件路径条数。
@@ -2158,12 +2162,15 @@ mod tests {
             .join("\n");
         assert!(text.contains("Skill(ui-ux-pro-max)"), "{text}");
         assert!(text.contains(&i18n::t1("ui.tool.skill_loaded")), "{text}");
+        assert!(text.contains("# Design guidance"), "{text}");
+        assert!(text.contains("6 lines"), "{text}");
         for hidden in [
             "args=",
             "Permission required",
             "skill_sandbox",
             "/private",
-            "Design guidance",
+            "Use clear hierarchy",
+            "Tab",
         ] {
             assert!(!text.contains(hidden), "{text}");
         }
@@ -2225,6 +2232,151 @@ mod tests {
                 .join("\n");
             assert!(text.contains("actual fork or error result"), "{text}");
             assert!(!text.contains(&i18n::t1("ui.tool.skill_loaded")), "{text}");
+        }
+    }
+
+    #[test]
+    fn mcp_and_skill_results_stay_compact_until_expanded() {
+        for name in [
+            "mcp__demo__lookup",
+            "mcp__plugin_demo_demo__lookup",
+            "Skill",
+        ] {
+            for width in [32, 80] {
+                let mut state = ChatState::test_fixture();
+                state.chat_history.clear();
+                let output =
+                    "Result overview\nsecond line only on expand\nlast line only on expand";
+                let entry = tool_result_entry(name, output, None);
+                let call = entry.tool_call.clone().unwrap();
+                state
+                    .chat_history
+                    .push(crate::types::ChatEntry::tool_call("", call));
+                state.chat_history.push(entry);
+                assert!(!state.is_tool_expanded(&state.chat_history[1]));
+                let collapsed = super::super::chat_history::render_chat_lines(&mut state, width);
+                let text = collapsed
+                    .iter()
+                    .map(crate::ui::utils::text::line_plain_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("Result overview"), "{name}: {text}");
+                assert!(!text.contains("only on expand"), "{name}: {text}");
+                assert!(!text.contains("Tab"), "{name}: {text}");
+                assert!(
+                    text.contains(if name == "Skill" { "3 lines" } else { "bytes" }),
+                    "{text}"
+                );
+                let body = render_tool_entry_blocks(
+                    &state,
+                    &state.chat_history[1],
+                    1,
+                    width,
+                    false,
+                    false,
+                    false,
+                );
+                assert_eq!(body[0].len(), 2, "{name}");
+                assert!(body[0]
+                    .iter()
+                    .all(|line| line.width() <= usize::from(width)));
+
+                // 使用真实切换入口，覆盖头/身共用状态及两层渲染缓存失效。
+                assert!(state.toggle_tool_expansion(0));
+                assert!(state.is_tool_expanded(&state.chat_history[1]));
+                let expanded = super::super::chat_history::render_chat_lines(&mut state, width);
+                let text = expanded
+                    .iter()
+                    .map(crate::ui::utils::text::line_plain_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("last line only on expand"), "{name}: {text}");
+                assert!(state.toggle_tool_expansion(1));
+                let collapsed_again =
+                    super::super::chat_history::render_chat_lines(&mut state, width);
+                assert_eq!(collapsed_again, collapsed);
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_json_preview_uses_content_not_protocol_fields_or_multiline_spans() {
+        let state = ChatState::test_fixture();
+        let cases = [
+            serde_json::json!([{"type":"text", "text":"\n可读摘要\nexpanded-only-tail"}]),
+            serde_json::json!({"content":[{"type":"text", "text":"\u{1b}[32m可读摘要\u{1b}[0m\nexpanded-only-tail"}]}),
+            serde_json::json!({"message":"可读摘要\nexpanded-only-tail"}),
+            serde_json::json!("可读摘要\nexpanded-only-tail"),
+        ];
+        for json in cases {
+            let output = serde_json::to_string_pretty(&json).unwrap();
+            let entry = tool_result_entry("mcp__demo__lookup", &output, None);
+            for width in [24, 64] {
+                let blocks =
+                    render_tool_entry_blocks(&state, &entry, 0, width, false, false, false);
+                let lines = &blocks[0];
+                let text = lines
+                    .iter()
+                    .map(crate::ui::utils::text::line_plain_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(lines.len(), 2, "{text}");
+                assert!(text.contains("可读摘要"), "{text}");
+                assert!(!text.contains("expanded-only-tail"), "{text}");
+                assert!(!text.contains("type"), "{text}");
+                assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+                assert!(lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .all(|span| !span.content.contains(['\n', '\r', '\u{1b}'])));
+            }
+            let expanded = render_rich_tool_content(
+                &entry,
+                entry.tool_call.as_ref().unwrap(),
+                80,
+                true,
+                false,
+                &theme(),
+            );
+            assert!(expanded
+                .iter()
+                .any(|line| crate::ui::utils::text::line_plain_text(line)
+                    .contains("expanded-only-tail")));
+        }
+        assert_eq!(
+            mcp_result_preview(r#"[{"count":1},{"count":2}]"#).as_deref(),
+            Some("2 items")
+        );
+        assert_eq!(
+            mcp_result_preview(r#"{"count":1}"#).as_deref(),
+            Some("1 field")
+        );
+        assert_eq!(mcp_result_preview("true").as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn mcp_and_skill_failures_and_empty_results_remain_visible() {
+        let state = ChatState::test_fixture();
+        for name in ["mcp__demo__lookup", "Skill"] {
+            let empty = tool_result_entry(name, "", None);
+            let blocks = render_tool_entry_blocks(&state, &empty, 0, 64, false, false, false);
+            assert!(first_line_text(&blocks).contains(&i18n::t1("tool.done")));
+            let mut failed = tool_result_entry(name, "retry details\nmore error context", None);
+            let result = failed.tool_result.as_mut().unwrap();
+            result.success = false;
+            result.error = Some("Service unavailable".into());
+            let blocks = render_tool_entry_blocks(&state, &failed, 0, 64, false, false, false);
+            let text = blocks
+                .iter()
+                .flatten()
+                .map(crate::ui::utils::text::line_plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            for expected in ["Service unavailable", "retry details", "more error context"] {
+                assert!(text.contains(expected), "{name}: {text}");
+            }
+            assert!(!text.contains("Skill loaded"), "{text}");
+            assert!(!text.contains("Got "), "{text}");
         }
     }
 

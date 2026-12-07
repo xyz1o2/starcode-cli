@@ -18,8 +18,10 @@ pub enum PaletteMode {
     Help,
     Model,
     AgentMode,
-    /// 子代理默认策略与当前 provider 的模型角色映射，不切换主会话模型。
+    /// 子代理设置概要，不切换主会话模型。
     SubagentModels,
+    /// 单独选择子代理默认策略，与档位绑定分开。
+    SubagentModelPolicy,
     /// 配置轻量 / 均衡 / 高阶能力档位对应的真实模型。
     SubagentModelRole {
         provider_id: String,

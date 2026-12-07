@@ -60,61 +60,18 @@ pub(super) fn settings_items(state: &ChatState) -> Vec<PaletteItem> {
         });
         return items;
     };
-    let default_category = Some(format!(
-        "{} · {}",
-        i18n::t1("palette.subagent.default_strategy"),
-        provider_id
-    ));
-    let current_policy = canonical_model_role(&state.subagent_model_settings.default_model)
-        .unwrap_or(&state.subagent_model_settings.default_model);
-    for model in ["auto", "inherit"].into_iter().chain(MODEL_ROLES) {
-        let (label, description) = match model {
-            "auto" => (
-                i18n::t1("palette.subagent.auto"),
-                i18n::t1("palette.subagent.auto_desc"),
-            ),
-            "inherit" => (
-                i18n::t1("palette.subagent.inherit"),
-                i18n::t1("palette.subagent.inherit_desc"),
-            ),
-            role => (
-                format!(
-                    "{} {}",
-                    i18n::t1("palette.subagent.fixed"),
-                    role_label(role)
-                ),
-                state
-                    .subagent_model_settings
-                    .role_model(role)
-                    .map(|model| format!("-> {model}"))
-                    .unwrap_or_else(|| i18n::t1("palette.subagent.unmapped")),
-            ),
-        };
-        items.push(PaletteItem {
-            id: format!("subagent_default_{model}"),
-            label: if current_policy == model {
-                format!("{label} *")
-            } else {
-                label
-            },
-            description: if current_policy == model {
-                format!("{} · {}", i18n::t1("palette.subagent.current"), description)
-            } else {
-                description
-            },
-            category: default_category.clone(),
-            action: PaletteAction::SetSubagentModelDefault {
-                provider_id: provider_id.into(),
-                model: model.into(),
-            },
-        });
-    }
+    items.push(PaletteItem {
+        id: "subagent_policy".into(),
+        label: policy_label(&state.subagent_model_settings.default_model),
+        description: policy_description(state, &state.subagent_model_settings.default_model),
+        category: Some(i18n::t1("palette.subagent.default_strategy")),
+        action: PaletteAction::Navigate(PaletteMode::SubagentModelPolicy),
+    });
     for role in MODEL_ROLES {
         items.push(PaletteItem {
             id: format!("subagent_role_{role}"),
-            // 模型 ID 放在主标签内，不因次要描述过长而被整体隐藏。
             label: format!(
-                "{} -> {}",
+                "{}: {}",
                 role_label(role),
                 state
                     .subagent_model_settings
@@ -133,6 +90,59 @@ pub(super) fn settings_items(state: &ChatState) -> Vec<PaletteItem> {
                 provider_id: provider_id.into(),
                 role: role.into(),
             }),
+        });
+    }
+    items
+}
+
+fn policy_label(model: &str) -> String {
+    match canonical_model_role(model).unwrap_or(model) {
+        "auto" => i18n::t1("palette.subagent.auto"),
+        "inherit" => i18n::t1("palette.subagent.inherit"),
+        role => format!(
+            "{} {}",
+            i18n::t1("palette.subagent.fixed"),
+            role_label(role)
+        ),
+    }
+}
+
+fn policy_description(state: &ChatState, model: &str) -> String {
+    match canonical_model_role(model).unwrap_or(model) {
+        "auto" => i18n::t1("palette.subagent.auto_desc"),
+        "inherit" => i18n::t1("palette.subagent.inherit_desc"),
+        role => {
+            if state.subagent_model_settings.role_model(role).is_some() {
+                i18n::t1("palette.subagent.fixed_desc").replace("{role}", &role_label(role))
+            } else {
+                i18n::t1("palette.subagent.unmapped")
+            }
+        }
+    }
+}
+
+pub(super) fn policy_items(state: &ChatState) -> Vec<PaletteItem> {
+    let Some(provider_id) = loaded_provider(state) else {
+        return settings_items(state);
+    };
+    let mut items = vec![back()];
+    let current_policy = canonical_model_role(&state.subagent_model_settings.default_model)
+        .unwrap_or(&state.subagent_model_settings.default_model);
+    for model in ["auto", "inherit"].into_iter().chain(MODEL_ROLES) {
+        let selected = current_policy == model;
+        items.push(PaletteItem {
+            id: format!("subagent_default_{model}"),
+            label: format!(
+                "[{}] {}",
+                if selected { "x" } else { " " },
+                policy_label(model)
+            ),
+            description: policy_description(state, model),
+            category: None,
+            action: PaletteAction::SetSubagentModelDefault {
+                provider_id: provider_id.into(),
+                model: model.into(),
+            },
         });
     }
     items
@@ -192,7 +202,14 @@ pub(super) fn role_items(state: &ChatState, provider_id: &str, role: &str) -> Ve
     for model in candidates(state, provider_id) {
         items.push(PaletteItem {
             id: format!("subagent_role_{role}_{provider_id}_{model}"),
-            label: model.clone(),
+            label: format!(
+                "[{}] {model}",
+                if current == Some(model.as_str()) {
+                    "x"
+                } else {
+                    " "
+                }
+            ),
             description: if current == Some(model.as_str()) {
                 i18n::t1("palette.subagent.current")
             } else {
@@ -209,6 +226,28 @@ pub(super) fn role_items(state: &ChatState, provider_id: &str, role: &str) -> Ve
     items
 }
 
+/// 按终端列宽截断，明确标出省略，完整模型 ID 留给底部详情区。
+pub(super) fn fit_label(label: &str, width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if label.width() <= width {
+        return label.to_string();
+    }
+    let mut result = String::new();
+    let mut used = 0;
+    for ch in label.chars() {
+        let next = ch.width().unwrap_or(0);
+        if used + next > width.saturating_sub(1) {
+            break;
+        }
+        result.push(ch);
+        used += next;
+    }
+    if width > 0 {
+        result.push('…');
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +258,19 @@ mod tests {
         state.subagent_model_settings_provider_id = Some("alpha".into());
         state.current_model = "parent-missing-from-list".into();
         state
+    }
+
+    #[test]
+    fn truncated_labels_respect_unicode_columns() {
+        use unicode_width::UnicodeWidthStr;
+        for width in 0..20 {
+            let label = fit_label("轻量: provider/long-model-id", width);
+            assert!(label.width() <= width);
+            if width > 0 {
+                assert!(label.ends_with('…'));
+            }
+        }
+        assert_eq!(fit_label("model", 5), "model");
     }
 
     #[test]
@@ -253,12 +305,12 @@ mod tests {
     fn policies_and_mappings_never_emit_main_model_actions() {
         let state = fixture();
         let items = settings_items(&state);
-        let policies: Vec<_> = items
-            .iter()
-            .filter_map(|item| match &item.action {
+        let policies: Vec<_> = policy_items(&state)
+            .into_iter()
+            .filter_map(|item| match item.action {
                 PaletteAction::SetSubagentModelDefault { provider_id, model } => {
                     assert_eq!(provider_id, "alpha");
-                    Some(model.as_str())
+                    Some(model)
                 }
                 _ => None,
             })
@@ -287,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn tier_rows_show_ascii_levels_and_models_without_legacy_role_names() {
+    fn overview_separates_policy_from_bindings_and_uses_plain_tier_names() {
         let mut state = fixture();
         state.subagent_model_settings.default_model = "haiku".into();
         state.subagent_model_settings.roles = [
@@ -296,26 +348,48 @@ mod tests {
         ]
         .into();
         let items = settings_items(&state);
-        for (role, meter, model) in [
-            ("light", "[#--]", "small-model"),
-            ("balanced", "[##-]", "middle-model"),
-            ("powerful", "[###]", ""),
+        assert_eq!(items.len(), 5); // 策略、三个档位、返回。
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(
+                    item.action,
+                    PaletteAction::Navigate(PaletteMode::SubagentModelPolicy)
+                ))
+                .count(),
+            1
+        );
+        assert!(items
+            .iter()
+            .all(|item| !matches!(item.action, PaletteAction::SetSubagentModelDefault { .. })));
+        for (role, model) in [
+            ("light", "small-model"),
+            ("balanced", "middle-model"),
+            ("powerful", ""),
         ] {
             let item = items
                 .iter()
                 .find(|item| item.id == format!("subagent_role_{role}"))
                 .unwrap();
-            assert!(item.label.contains(meter));
-            assert!(item.label.contains(" -> "));
+            assert!(item.label.starts_with(&format!("{}: ", role_label(role))));
+            assert!(!item.label.contains('#'));
             assert!(item.label.contains(model));
             assert!(!item.description.starts_with("palette."));
         }
-        assert!(items
+        let policies = policy_items(&state);
+        assert!(policies
             .iter()
             .find(|item| item.id == "subagent_default_light")
             .unwrap()
             .label
-            .ends_with(" *"));
+            .starts_with("[x] "));
+        assert_eq!(
+            policies
+                .iter()
+                .filter(|item| item.label.starts_with("[x] "))
+                .count(),
+            1
+        );
         assert!(items.iter().all(|item| {
             ["haiku", "sonnet", "opus"]
                 .iter()
@@ -323,7 +397,8 @@ mod tests {
         }));
         let mappings = role_items(&state, "alpha", "light");
         assert!(mappings.iter().any(|item| {
-            item.label == "small-model" && item.description == i18n::t1("palette.subagent.current")
+            item.label == "[x] small-model"
+                && item.description == i18n::t1("palette.subagent.current")
         }));
     }
 
@@ -332,12 +407,15 @@ mod tests {
         let mut state = fixture();
         for provider in [None, Some("beta".into())] {
             state.current_provider_id = provider;
-            assert!(settings_items(&state).iter().all(|item| !matches!(
-                item.action,
-                PaletteAction::SetSubagentModelDefault { .. }
-                    | PaletteAction::SetSubagentModelRole { .. }
-                    | PaletteAction::InputSubagentModelRole { .. }
-            )));
+            assert!(settings_items(&state)
+                .into_iter()
+                .chain(policy_items(&state))
+                .all(|item| !matches!(
+                    item.action,
+                    PaletteAction::SetSubagentModelDefault { .. }
+                        | PaletteAction::SetSubagentModelRole { .. }
+                        | PaletteAction::InputSubagentModelRole { .. }
+                )));
         }
     }
 }

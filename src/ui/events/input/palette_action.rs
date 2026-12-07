@@ -30,7 +30,12 @@ pub(crate) async fn execute_palette_action(
             // must reopen the palette, otherwise navigation appears to do nothing.
             state.pop_modal();
             state.palette_mode = mode;
-            state.selected_palette_index = 0;
+            state.selected_palette_index =
+                if matches!(state.palette_mode, PaletteMode::SubagentModelPolicy) {
+                    crate::ui::components::palette::subagent_policy_selection_index(state)
+                } else {
+                    0
+                };
             state.palette_filter.clear();
             if !state.is_palette_open() {
                 state.modal_stack.push(crate::ui::state::Modal::Palette);

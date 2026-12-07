@@ -110,6 +110,7 @@ pub fn get_items(mode: &PaletteMode, state: &ChatState) -> Vec<PaletteItem> {
         PaletteMode::Memory => get_memory_palette_items(),
         PaletteMode::AgentMode => get_agent_mode_palette_items(),
         PaletteMode::SubagentModels => subagent_models::settings_items(state),
+        PaletteMode::SubagentModelPolicy => subagent_models::policy_items(state),
         PaletteMode::SubagentModelRole { provider_id, role } => {
             subagent_models::role_items(state, provider_id, role)
         }
@@ -315,6 +316,23 @@ pub fn model_selection_index(state: &ChatState) -> usize {
         })
 }
 
+/// 策略页打开时聚焦已保存的选项，不改变其显示顺序。
+pub(crate) fn subagent_policy_selection_index(state: &ChatState) -> usize {
+    let current = crate::core::agents::model_selection::canonical_model_role(
+        &state.subagent_model_settings.default_model,
+    )
+    .unwrap_or(&state.subagent_model_settings.default_model);
+    palette_display_items(&PaletteMode::SubagentModelPolicy, state, "")
+        .iter()
+        .position(|item| {
+            matches!(
+                &item.action,
+                PaletteAction::SetSubagentModelDefault { model, .. } if model == current
+            )
+        })
+        .unwrap_or(0)
+}
+
 /// 全局动作在列表里的位置：0/1 置顶，3 置底，2 跟随原有分组。
 ///
 /// 只在模型/Providers 两页置顶刷新项：全局搜索里它只是一个普通结果，抢到
@@ -375,6 +393,9 @@ fn palette_scope(mode: &PaletteMode, query: &str) -> String {
         PaletteMode::Model => "Models",
         PaletteMode::SubagentModels => {
             return crate::core::i18n::t1("palette.subagent.title");
+        }
+        PaletteMode::SubagentModelPolicy => {
+            return crate::core::i18n::t1("palette.subagent.default_strategy");
         }
         PaletteMode::SubagentModelRole { role, .. } => {
             return format!(
@@ -602,6 +623,7 @@ fn palette_mode_key(mode: &PaletteMode) -> String {
         PaletteMode::Help => "help".to_string(),
         PaletteMode::Model => "model".to_string(),
         PaletteMode::SubagentModels => "subagent_models".to_string(),
+        PaletteMode::SubagentModelPolicy => "subagent_policy".to_string(),
         PaletteMode::SubagentModelRole { provider_id, role } => {
             format!("subagent_role:{provider_id}:{role}")
         }
@@ -667,7 +689,9 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     let is_model_page = matches!(state.palette_mode, PaletteMode::Model);
     let is_subagent_page = matches!(
         state.palette_mode,
-        PaletteMode::SubagentModels | PaletteMode::SubagentModelRole { .. }
+        PaletteMode::SubagentModels
+            | PaletteMode::SubagentModelPolicy
+            | PaletteMode::SubagentModelRole { .. }
     );
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -680,6 +704,8 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
                 u16::from(is_model_page)
             }),
             Constraint::Min(1),
+            Constraint::Length(if is_subagent_page { 3 } else { 0 }),
+            Constraint::Length(u16::from(is_subagent_page)),
         ])
         .split(area);
     if is_model_page {
@@ -692,15 +718,44 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
         let notice = state
             .subagent_model_notice
             .clone()
-            .unwrap_or_else(|| crate::core::i18n::t1("palette.subagent.description"));
+            .unwrap_or_else(|| crate::core::i18n::t1("palette.subagent.hint"));
+        let provider = state.current_provider_id.as_deref().unwrap_or("—");
         f.render_widget(
             Paragraph::new(format!(
-                "{notice}\n{}",
-                crate::core::i18n::t1("palette.subagent.legend")
+                "{}\n{notice}",
+                crate::core::i18n::t1("palette.subagent.provider").replace("{provider}", provider)
             ))
             .style(Style::default().fg(inactive_color))
             .wrap(Wrap { trim: false }),
             chunks[1],
+        );
+        let detail = display_items
+            .get(
+                state
+                    .selected_palette_index
+                    .min(display_items.len().saturating_sub(1)),
+            )
+            .map(|item| {
+                // 普通项只展示解释；长模型 ID 才在详情区完整换行。
+                if display_width(&item.label) + INDENT_GROUPED + HIGHLIGHT_SYMBOL_WIDTH
+                    > usize::from(chunks[2].width)
+                {
+                    format!("{}\n{}", item.label, item.description)
+                } else {
+                    item.description.clone()
+                }
+            })
+            .unwrap_or_default();
+        f.render_widget(
+            Paragraph::new(detail)
+                .style(Style::default().fg(inactive_color))
+                .wrap(Wrap { trim: false }),
+            chunks[3],
+        );
+        f.render_widget(
+            Paragraph::new(crate::core::i18n::t1("palette.subagent.keys"))
+                .style(Style::default().fg(subtle_color)),
+            chunks[4],
         );
     }
     let list_area = chunks[2];
@@ -816,7 +871,15 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
             if indented {
                 spans.push(Span::raw(" ".repeat(INDENT_GROUPED)));
             }
-            spans.push(Span::styled(item.label.clone(), label_style));
+            let label = if is_subagent_page {
+                subagent_models::fit_label(
+                    &item.label,
+                    list_width.saturating_sub(INDENT_GROUPED * usize::from(indented)),
+                )
+            } else {
+                item.label.clone()
+            };
+            spans.push(Span::styled(label, label_style));
 
             // 描述要么**完整**显示，要么**整条不显示** —— 不能显示一半。
             //
@@ -825,7 +888,9 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
             let used = INDENT_GROUPED * usize::from(indented)
                 + display_width(item.label.as_str())
                 + DESCRIPTION_GAP;
-            let description_fits = !item.description.is_empty()
+            // 子代理设置页的解释统一放在底部，不与模型 ID 抢占同一行。
+            let description_fits = !is_subagent_page
+                && !item.description.is_empty()
                 && used + display_width(item.description.as_str()) <= list_width;
             if description_fits {
                 spans.push(Span::raw(" ".repeat(DESCRIPTION_GAP)));
@@ -954,7 +1019,9 @@ fn palette_rect(terminal: Rect, mode: &PaletteMode, items: &[PaletteItem]) -> Re
         .min(usize::from(available_width)) as u16;
     let status_rows = match mode {
         PaletteMode::Model => 1,
-        PaletteMode::SubagentModels | PaletteMode::SubagentModelRole { .. } => 2,
+        PaletteMode::SubagentModels
+        | PaletteMode::SubagentModelPolicy
+        | PaletteMode::SubagentModelRole { .. } => 6,
         _ => 0,
     };
     let height = (rows + 3 + status_rows) // 搜索、状态与边框
@@ -1071,12 +1138,17 @@ mod tests {
                 ("powerful", "large-model"),
             ] {
                 let label = format!(
-                    "{} -> {model}",
+                    "{}: {model}",
                     crate::ui::services::subagent_models::role_label(role)
                 );
                 assert!(text.contains(&label), "width={width}: missing {label}");
             }
-            assert!(text.contains(&crate::core::i18n::t1("palette.subagent.legend")));
+            assert!(text.contains(&crate::core::i18n::t1("palette.subagent.role_mappings")));
+            assert!(text.contains("Provider: alpha"));
+            assert!(!text.contains("[#"));
+            for model in ["mini-model", "mid-model", "large-model"] {
+                assert_eq!(text.matches(model).count(), 1, "模型不应在概要页重复出现");
+            }
             for legacy in ["haiku", "sonnet", "opus"] {
                 assert!(
                     !text.contains(legacy),
@@ -1085,6 +1157,91 @@ mod tests {
             }
             assert_eq!(state.current_model, "parent-model");
             assert_eq!(state.subagent_model_settings, original);
+        }
+    }
+
+    fn subagent_fixture() -> ChatState {
+        let mut state = ChatState::test_fixture();
+        state.current_provider_id = Some("local".into());
+        state.subagent_model_settings_provider_id = Some("local".into());
+        state.subagent_model_settings.default_model = "inherit".into();
+        state.subagent_model_settings.roles = [
+            ("light".into(), "aws-quick/smart".into()),
+            ("balanced".into(), "aws-quick/balanced".into()),
+            ("powerful".into(), "aws-quick/advanced".into()),
+        ]
+        .into();
+        state.open_palette(PaletteMode::SubagentModels);
+        state
+    }
+
+    #[test]
+    fn subagent_overview_appearance() {
+        let mut state = subagent_fixture();
+        crate::ui::test_support::assert_render!("subagent_models_overview", 80, 24, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+    }
+
+    #[test]
+    fn subagent_policy_chinese_appearance() {
+        let mut state = subagent_fixture();
+        let project = tempfile::tempdir().unwrap();
+        crate::core::i18n::reload_for_language(crate::core::i18n::UiLanguage::ZhCN, project.path())
+            .unwrap();
+        state.palette_mode = PaletteMode::SubagentModelPolicy;
+        state.selected_palette_index = 1;
+        // 先恢复词典再断言，基线首次生成的 panic 不污染后续测试。
+        let rendered = crate::ui::test_support::capture(64, 24, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+        crate::core::i18n::reset_for_tests();
+        crate::ui::test_support::assert_render_named("subagent_models_policy_zh", &rendered);
+    }
+
+    #[test]
+    fn subagent_policy_initial_focus_tracks_current_and_legacy_tiers() {
+        let mut state = subagent_fixture();
+        for (policy, expected) in [("auto", 0), ("inherit", 1), ("haiku", 2), ("powerful", 4)] {
+            state.subagent_model_settings.default_model = policy.into();
+            assert_eq!(subagent_policy_selection_index(&state), expected);
+        }
+    }
+
+    #[test]
+    fn subagent_details_and_geometry_remain_visible_when_filtering() {
+        let mut state = subagent_fixture();
+        for mode in [
+            PaletteMode::SubagentModels,
+            PaletteMode::SubagentModelPolicy,
+        ] {
+            state.palette_mode = mode;
+            let selected = if matches!(state.palette_mode, PaletteMode::SubagentModelPolicy) {
+                subagent_policy_selection_index(&state)
+            } else {
+                0
+            };
+            state.palette_filter.clear();
+            let settings = state.subagent_model_settings.clone();
+            for (width, height) in [(52, 22), (80, 24)] {
+                state.selected_palette_index = selected;
+                let rendered = crate::ui::test_support::capture(width, height, |f| {
+                    render_palette(f, f.area(), &mut state);
+                });
+                let area = state.palette_area;
+                assert!(rendered.contains("Use the parent model"));
+                assert!(rendered.contains("Esc Back"));
+                state.palette_filter = "no-such-setting".into();
+                state.selected_palette_index = 0;
+                let empty = crate::ui::test_support::capture(width, height, |f| {
+                    render_palette(f, f.area(), &mut state);
+                });
+                assert!(empty.contains("No matches"));
+                assert_eq!(state.palette_area, area);
+                assert_eq!(state.selected_palette_index, 0);
+                assert_eq!(state.subagent_model_settings, settings);
+                state.palette_filter.clear();
+            }
         }
     }
 
@@ -1097,13 +1254,16 @@ mod tests {
         let keys = [
             "title",
             "description",
+            "hint",
             "default_strategy",
-            "legend",
+            "provider",
+            "keys",
             "auto",
             "auto_desc",
             "inherit",
             "inherit_desc",
             "fixed",
+            "fixed_desc",
             "not_bound",
             "tier.light",
             "tier.balanced",

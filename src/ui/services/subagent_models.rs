@@ -14,15 +14,14 @@ pub(crate) fn is_current_provider(state: &ChatState, provider_id: &str) -> bool 
     !provider_id.trim().is_empty() && state.current_provider_id.as_deref() == Some(provider_id)
 }
 
-/// 标尺仅表达用户配置的能力档位，不是实测能力、参数规模或价格。
 pub(crate) fn role_label(role: &str) -> String {
-    let (meter, key) = match canonical_model_role(role) {
-        Some("light") => ("[#--]", "palette.subagent.tier.light"),
-        Some("balanced") => ("[##-]", "palette.subagent.tier.balanced"),
-        Some("powerful") => ("[###]", "palette.subagent.tier.powerful"),
+    let key = match canonical_model_role(role) {
+        Some("light") => "palette.subagent.tier.light",
+        Some("balanced") => "palette.subagent.tier.balanced",
+        Some("powerful") => "palette.subagent.tier.powerful",
         _ => return role.to_string(),
     };
-    format!("{meter} {}", i18n::t1(key))
+    i18n::t1(key)
 }
 
 fn notify(state: &mut ChatState, key: &str) {
@@ -80,7 +79,7 @@ pub(crate) async fn load(state: &mut ChatState) -> bool {
 /// Navigate、Back 与 Esc 共用入口；只有事件处理可读取磁盘。
 pub(crate) async fn prepare_navigation(state: &mut ChatState, mode: &PaletteMode) -> bool {
     match mode {
-        PaletteMode::SubagentModels => {
+        PaletteMode::SubagentModels | PaletteMode::SubagentModelPolicy => {
             load(state).await;
             true
         }

@@ -26,5 +26,7 @@ logs/
 *.snap
 tests/*.snap
 # 本次 UI 渲染基线需要随测试代码版本化。
+!tests/snapshots/ui/subagent_models_overview.snap
+!tests/snapshots/ui/subagent_models_policy_zh.snap
 skills-lock.json
 .claude/
