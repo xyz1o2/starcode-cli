@@ -39,6 +39,22 @@ fn subagent_target_label(state: &ChatState, task_id: &str) -> String {
     crate::ui::utils::render::truncate_to_display_width(&title, 24)
 }
 
+/// 详情仅支持仍在运行的后台任务；终态或失联记录不能承诺 Enter 可发送。
+fn viewed_subagent_accepts_input(state: &ChatState) -> bool {
+    state
+        .viewing_agent_task_id
+        .as_ref()
+        .and_then(|id| state.active_agent_tasks.get(id))
+        .is_some_and(|task| {
+            task.is_async
+                && matches!(
+                    task.status,
+                    crate::types::AgentTaskStatus::Running
+                        | crate::types::AgentTaskStatus::Background
+                )
+        })
+}
+
 fn truncate_for_preview(value: &str, max_chars: usize) -> String {
     if value.is_empty() {
         return i18n::t1("ui.input.empty");
@@ -188,13 +204,15 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
         .as_ref()
         .or(state.viewing_agent_task_id.as_ref())
     {
-        let target = subagent_target_label(state, task_id);
         let label = if state.pending_subagent_input.is_some() {
             i18n::t1("ui.agent.input.pending")
         } else if state.viewing_agent_task_id.as_ref() != Some(task_id) {
+            let target = subagent_target_label(state, task_id);
             i18n::t1("ui.agent.input.target_changed").replace("{task_id}", &target)
+        } else if viewed_subagent_accepts_input(state) {
+            i18n::t1("ui.agent.input.send_hint")
         } else {
-            i18n::t1("ui.agent.input.target").replace("{task_id}", &target)
+            i18n::t1("ui.agent.input.read_only_hint")
         };
         block.title_bottom(Line::from(Span::styled(
             format!(" {label} "),
@@ -222,6 +240,21 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
         }
     } else {
         f.render_widget(&state.textarea, inner_area);
+        // 空输入时覆盖主会话 placeholder，不重建 textarea 或改变输入/撤销历史。
+        if state.viewing_agent_task_id.is_some()
+            && state.textarea.lines().iter().all(String::is_empty)
+        {
+            let placeholder = if viewed_subagent_accepts_input(state) {
+                i18n::t1("ui.agent.input.placeholder")
+            } else {
+                i18n::t1("ui.agent.input.read_only_placeholder")
+            };
+            f.render_widget(Clear, inner_area);
+            f.render_widget(
+                Paragraph::new(placeholder).style(ghost_hint_style()),
+                inner_area,
+            );
+        }
         // 输入库已算好含宽字符和滚动的屏幕坐标，交给终端绘制原生光标。
         // 不向差分缓冲写反色光标块，避免快速删除时在部分终端留下色块。
         if let Some(position) = state.textarea.rendered_cursor_position() {
@@ -371,7 +404,8 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(drawn.contains(&i18n::t1("ui.agent.input.target").replace("{task_id}", "viewed-t")));
+        assert!(drawn.contains(&i18n::t1("ui.agent.input.read_only_hint")));
+        assert!(!drawn.contains("viewed-t"));
         assert_eq!(state.prepared_input().unwrap(), before);
         assert_eq!(
             resolve_border_color(&state),
@@ -379,6 +413,120 @@ mod tests {
         );
         assert!(state.pending_subagent_input.is_none());
         assert!(terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn subagent_detail_uses_short_contextual_hints_without_repeating_the_title() {
+        use crate::types::AgentTaskStatus;
+        use crate::ui::state::store::AgentTaskInfo;
+
+        for (status, is_async, can_send) in [
+            (AgentTaskStatus::Running, true, true),
+            (AgentTaskStatus::Background, true, true),
+            (AgentTaskStatus::Completed, true, false),
+            (AgentTaskStatus::Failed, true, false),
+            (AgentTaskStatus::Killed, true, false),
+            (AgentTaskStatus::Rejected, true, false),
+            (AgentTaskStatus::Running, false, false),
+        ] {
+            let mut state = ChatState::test_fixture();
+            state.active_agent_tasks.insert(
+                "child".into(),
+                AgentTaskInfo {
+                    task_id: "child".into(),
+                    agent_type: "Explore".into(),
+                    description: "A very long repeated subagent title that belongs in the header"
+                        .into(),
+                    status,
+                    tool_use_count: 0,
+                    tokens: 0,
+                    is_async,
+                    is_resolved: false,
+                    is_error: false,
+                    last_tool_info: None,
+                    name: None,
+                    task_description: None,
+                    started_at: std::time::Instant::now(),
+                    finished_at: None,
+                    sub_entries: Vec::new(),
+                    entry_idx: 0,
+                },
+            );
+            state.enter_teammate_view("child");
+            assert_eq!(viewed_subagent_accepts_input(&state), can_send);
+            let placeholder = if can_send {
+                i18n::t1("ui.agent.input.placeholder")
+            } else {
+                i18n::t1("ui.agent.input.read_only_placeholder")
+            };
+            let hint = if can_send {
+                i18n::t1("ui.agent.input.send_hint")
+            } else {
+                i18n::t1("ui.agent.input.read_only_hint")
+            };
+            let before = state.prepared_input().unwrap();
+            for width in [48, 120] {
+                let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+                terminal
+                    .draw(|f| render_input(f, &state, f.area()))
+                    .unwrap();
+                let drawn: String = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(drawn.contains(&placeholder), "{drawn}");
+                assert!(drawn.contains(&hint), "{drawn}");
+                assert!(!drawn.contains("A very long"));
+                assert!(!drawn.contains(&i18n::t1("ui.input.placeholder")));
+                assert_eq!(state.prepared_input().unwrap(), before);
+            }
+            state.exit_teammate_view();
+            let mut terminal = Terminal::new(TestBackend::new(160, 3)).unwrap();
+            terminal
+                .draw(|f| render_input(f, &state, f.area()))
+                .unwrap();
+            let drawn: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(drawn.contains(&i18n::t1("ui.input.placeholder")), "{drawn}");
+        }
+    }
+
+    #[test]
+    fn subagent_pending_ack_keeps_draft_and_takes_priority_over_send_hint() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("draft awaiting acknowledgement");
+        state.enter_teammate_view("child");
+        let before = state.prepared_input().unwrap();
+        let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+        state.pending_subagent_input = Some(crate::ui::state::store::PendingSubagentInput {
+            task_id: "child".into(),
+            input: before.clone(),
+            response: receiver,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(120, 3)).unwrap();
+        terminal
+            .draw(|f| render_input(f, &state, f.area()))
+            .unwrap();
+        let drawn: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(drawn.contains(&i18n::t1("ui.agent.input.pending")));
+        assert!(!drawn.contains(&i18n::t1("ui.agent.input.send_hint")));
+        assert!(drawn.contains("draft awaiting acknowledgement"));
+        assert_eq!(state.prepared_input().unwrap(), before);
+        assert!(state.pending_subagent_input.is_some());
     }
 
     #[test]

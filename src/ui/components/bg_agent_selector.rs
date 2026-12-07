@@ -396,11 +396,11 @@ mod tests {
     }
 
     #[test]
-    fn focus_and_completed_state_keep_title_and_stats_aligned() {
+    fn focus_keeps_active_rows_aligned_and_completed_tasks_leave_selector() {
         let mut state = state_with(1, "检查工具依赖");
         let info = state.active_agent_tasks.get_mut("t0").unwrap();
         info.finished_at = Some(info.started_at + std::time::Duration::from_secs(3));
-        for status in [AgentTaskStatus::Running, AgentTaskStatus::Completed] {
+        for status in [AgentTaskStatus::Running, AgentTaskStatus::Background] {
             state.active_agent_tasks.get_mut("t0").unwrap().status = status;
             for focus in [None, Some(0), Some(1)] {
                 state.bg_agent_selection = focus;
@@ -413,6 +413,10 @@ mod tests {
                 assert!(text.ends_with("3.0s · ↓ 10.9k tokens"), "{text}");
             }
         }
+        state.active_agent_tasks.get_mut("t0").unwrap().status = AgentTaskStatus::Completed;
+        assert!(state.background_agent_rows().is_empty());
+        assert_eq!(selector_height(&state), 0);
+        assert!(state.active_agent_tasks.contains_key("t0"));
     }
 
     #[test]

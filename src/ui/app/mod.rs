@@ -65,9 +65,9 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         crate::ui::components::status_line::build_status_lines(state, viewport.width);
     let footer_h = confirmation_h + input_height + status_lines.len() as u16;
 
-    // Spinner between chat and footer — always reserve space to avoid layout jump
-    // The spinner provides feedback that work is happening
-    let spinner_h = 2u16; // Always reserve 2 lines to prevent layout jumps
+    // 主会话内固定预留进度高度；子代理详情不占用主会话进度的空行。
+    let viewing_main = state.viewing_agent_task_id.is_none();
+    let spinner_h = if viewing_main { 2u16 } else { 0 };
 
     // Token warning: show when context window is getting full
     let token_warning_lines = crate::ui::components::status_line::token_warning_line(state);
@@ -79,7 +79,8 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     // 现在由事件循环的 1Hz 节拍调用 `ChatState::tick_task_panel` 推进。
 
     // Task panel above input (like openclaude's TaskListV2 above PromptInput)
-    let task_panel_visible = state.task_panel.is_visible;
+    // 只隔离呈现，不修改主会话清单的显隐状态，返回时仍保留原面板。
+    let task_panel_visible = viewing_main && state.task_panel.is_visible;
     let task_panel_h = if task_panel_visible {
         state.task_panel.preferred_height()
     } else {

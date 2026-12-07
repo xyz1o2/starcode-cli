@@ -165,6 +165,95 @@ fn scroll_to_bottom_is_clipped_in_narrow_viewports() {
     }
 }
 
+/// 真实绘制入口往返详情时隔离主进度和清单，不能靠改 is_processing/is_visible 藏掉状态。
+#[test]
+fn subagent_view_hides_main_progress_and_todo_then_restores_them() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.current_status_line = Some("MAIN_PROGRESS_SENTINEL".into());
+    state.current_model = "configured-model".into();
+    state.turn_tokens = 8700;
+    state.task_panel.task_manager = crate::core::tasks::manager::TaskManager::new();
+    state.task_panel.active_goals.clear();
+    state
+        .task_panel
+        .task_manager
+        .add_task(crate::core::tasks::models::TaskNode::new(
+            "MAIN_TODO_SENTINEL".into(),
+        ))
+        .unwrap();
+    state.task_panel.is_visible = true;
+    let started_at = std::time::Instant::now();
+    state.active_agent_tasks.insert(
+        "child".into(),
+        crate::ui::state::store::AgentTaskInfo {
+            task_id: "child".into(),
+            agent_type: "Explore".into(),
+            description: "child task".into(),
+            status: crate::types::AgentTaskStatus::Running,
+            tool_use_count: 0,
+            tokens: 0,
+            is_async: true,
+            is_resolved: false,
+            is_error: false,
+            last_tool_info: None,
+            name: None,
+            task_description: None,
+            started_at,
+            finished_at: Some(started_at),
+            sub_entries: vec![crate::types::ChatEntry::assistant(
+                "CHILD_TRANSCRIPT_SENTINEL",
+            )],
+            entry_idx: 0,
+        },
+    );
+    // 光标停在选择器不等于正在查看详情，主进度和 Todo 仍须显示。
+    state.bg_agent_selection = Some(1);
+    let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    let main_text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(main_text.contains("MAIN_PROGRESS_SENTINEL"));
+    assert!(main_text.contains("MAIN_TODO_SENTINEL"));
+    let main_chat_height = state.last_chat_height;
+
+    state.enter_teammate_view("child");
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    let child_text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(child_text.contains("CHILD_TRANSCRIPT_SENTINEL"));
+    assert!(!child_text.contains("MAIN_PROGRESS_SENTINEL"));
+    assert!(!child_text.contains("MAIN_TODO_SENTINEL"));
+    assert!(!child_text.contains("tokens this turn"));
+    assert!(child_text.contains("configured-model"));
+    assert!(state.last_chat_height > main_chat_height);
+    assert!(state.task_panel.is_visible && state.is_processing);
+
+    state.exit_teammate_view();
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    let restored: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(restored.contains("MAIN_PROGRESS_SENTINEL"));
+    assert!(restored.contains("MAIN_TODO_SENTINEL"));
+    assert!(!restored.contains("CHILD_TRANSCRIPT_SENTINEL"));
+    assert_eq!(state.last_chat_height, main_chat_height);
+}
+
 #[test]
 fn background_panel_leaves_no_residue_across_consecutive_frames() {
     let mut state = ChatState::test_fixture();

@@ -84,6 +84,9 @@ fn test_task_agent_usage_render() {
     assert!(!output.is_empty());
     assert!(output.contains("Task Delegation Protocol"));
     assert!(output.contains("keep the main agent's work on distinct paths"));
+    assert!(output.contains("at most two sub-agents active"));
+    assert!(output.contains("Split by deliverable, not by file"));
+    assert!(output.contains("not a fresh account quota"));
 }
 
 #[test]

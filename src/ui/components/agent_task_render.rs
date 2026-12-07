@@ -137,6 +137,47 @@ pub(super) fn has_expandable_entries(entries: &[ChatEntry]) -> bool {
     })
 }
 
+/// 只解析后台通知的固定头部；输出里的同名字段不能覆盖真实退出码。
+pub(super) fn bash_failure_summary(entries: &[ChatEntry]) -> Option<String> {
+    entries.iter().rev().find_map(|entry| {
+        let content = entry.content.strip_prefix("Command: ")?;
+        let (header, output) = content.split_once("\n--- output tail ---\n")?;
+        let (_, code) = header.rsplit_once("\nExit code: ")?;
+        let code = code.trim().parse::<i32>().ok()?;
+        let exit =
+            crate::core::i18n::t1("agent.bash.exit_code").replace("{code}", &code.to_string());
+        let clean = crate::ui::utils::render::strip_ansi_codes(output);
+        let clean: String = clean
+            .chars()
+            .filter(|c| !c.is_control() || c.is_whitespace())
+            .collect();
+        let lines: Vec<_> = clean
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let reason = lines
+            .iter()
+            .copied()
+            .find(|line| {
+                let lower = line.to_lowercase();
+                lower.starts_with("error")
+                    || lower.starts_with("fatal")
+                    || lower.contains("panicked at")
+                    || lower.starts_with("assertion")
+                    || lower.starts_with("test result: failed")
+            })
+            .or_else(|| lines.last().copied())
+            .unwrap_or("(no output)");
+        let reason = if reason == "(no output)" {
+            crate::core::i18n::t1("agent.bash.no_output")
+        } else {
+            reason.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        Some(format!("{exit} — {reason}"))
+    })
+}
+
 /// 原样展示已传入的命令结果尾部；只过滤终端控制字符，不解析 Markdown 或 XML。
 pub(super) fn render_bash_results(
     state: &ChatState,
@@ -468,9 +509,12 @@ fn render_done_line(
 
     let mut lines = wrap_task_spans(spans, area_width);
     if matches!(status, AgentTaskStatus::Failed | AgentTaskStatus::Rejected) {
-        if let Some(reason) = entry
-            .agent_last_tool_info
+        let bash_summary = flat
+            .then(|| bash_failure_summary(entry.agent_sub_entries.as_deref().unwrap_or(&[])))
+            .flatten();
+        if let Some(reason) = bash_summary
             .as_deref()
+            .or(entry.agent_last_tool_info.as_deref())
             .filter(|s| !s.is_empty())
         {
             let prefix = if area_width >= 10 { "      " } else { "" };
@@ -754,6 +798,42 @@ mod tests {
         state.is_transcript_mode = true;
         let transcript = rendered_text(&render_agent_task_entry(&state, &entry, 80, 0));
         assert!(transcript.contains("TAIL-SENTINEL"));
+    }
+
+    #[test]
+    fn bash_failure_uses_notification_exit_code_and_diagnostic_not_output_metadata() {
+        let state = ChatState::test_fixture();
+        let result = ChatEntry::system_message(
+            "Command: cargo test\nsecond command line\nExit code: 7\n--- output tail ---\nrunning 1 test\n\u{1b}[31merror: assertion failed\u{1b}[0m\u{7}\nExit code: 0\nFAILURE-TAIL",
+        );
+        assert_eq!(
+            bash_failure_summary(std::slice::from_ref(&result)).as_deref(),
+            Some("Exit code: 7 — error: assertion failed"),
+        );
+        let mut entry =
+            ChatEntry::agent_task("test", "BashTask").with_agent_description("cargo test");
+        entry.agent_is_resolved = Some(true);
+        entry.agent_status = Some(AgentTaskStatus::Failed);
+        entry.agent_sub_entries = Some(vec![result]);
+        let compact = rendered_text(&render_agent_task_entry(&state, &entry, 120, 0));
+        assert!(
+            compact.contains("Exit code: 7 — error: assertion failed"),
+            "{compact}"
+        );
+        assert!(!compact.contains("FAILURE-TAIL"));
+        assert!(!compact.contains('\u{1b}'));
+        assert!(!compact.contains('\u{7}'));
+        let empty = ChatEntry::system_message(
+            "Command: false\nExit code: 1\n--- output tail ---\n(no output)",
+        );
+        assert_eq!(
+            bash_failure_summary(&[empty]).as_deref(),
+            Some("Exit code: 1 — No output")
+        );
+        assert!(bash_failure_summary(&[ChatEntry::system_message(
+            "Exit code: 99\nnot a notification"
+        )])
+        .is_none());
     }
 
     #[test]

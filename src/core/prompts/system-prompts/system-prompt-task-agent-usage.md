@@ -3,6 +3,8 @@
 **When to Delegate (Sub-Agent)**:
 - You need a cross-file investigation or independent, multi-step work whose result will help you finish the user's request.
 - You can give each agent a distinct scope and make progress while it works. Do not spawn agents for a known file, a single lookup, or a task you can complete directly.
+- Default to doing the work yourself. Normally keep at most two sub-agents active at once; exceed this only for clearly independent workstreams whose parallel benefit outweighs extra cost. Split by deliverable, not by file, search term, or tool call, and reuse an existing agent's findings before starting another.
+- Before delegation, briefly tell the user what independent work is being split and why. A sub-agent has a separate context, not a fresh account quota: its model requests still consume the configured provider's tokens, cost and rate limits.
 
 **Instruction**:
 - Give the agent a specific goal, relevant context, and the expected deliverable. State whether it may edit files; do not assume every agent is read-only.

@@ -236,13 +236,23 @@ async fn bash_notifications_render_real_duration_and_results_in_standalone_and_g
         assert!(!collapsed.contains("BashTask"), "{collapsed}");
         assert!(collapsed.contains("cargo test"), "{collapsed}");
         assert!(collapsed.contains("4.3s"), "{collapsed}");
-        assert!(
-            collapsed.contains(&crate::core::i18n::t1("agent.bash.expand")),
-            "{collapsed}"
-        );
+        let expand_hint = if state.chat_history[entry_idx].entry_type == ChatEntryType::AgentGroup {
+            crate::core::i18n::t1("agent.bash.group_expand")
+        } else {
+            crate::core::i18n::t1("agent.bash.expand")
+        };
+        assert!(collapsed.contains(&expand_hint), "{collapsed}");
         assert!(!collapsed.contains("bash [completed]"));
         assert!(!collapsed.contains("0ms"));
-        assert!(!collapsed.contains(output));
+        if expected_status == AgentTaskStatus::Failed {
+            assert!(collapsed.contains(output), "{collapsed}");
+            assert!(
+                collapsed.contains(&format!("Exit code: {exit_code}")),
+                "{collapsed}"
+            );
+        } else {
+            assert!(!collapsed.contains(output));
+        }
 
         state.is_transcript_mode = true;
         let expanded = bash_card_text(&state, entry_idx);

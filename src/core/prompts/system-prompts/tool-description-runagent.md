@@ -7,6 +7,8 @@ Launch a specialized agent for a distinct, multi-step task. Each agent type has 
 **Use for**: broad cross-file exploration or independent work you can run concurrently.
 **NOT for**: reading a known file, a single symbol lookup, or duplicating work you are already doing.
 
+Prefer direct work and normally keep at most two sub-agents active. Split only by distinct deliverables, not by file or search query; explain the split briefly before launching. Separate child context does not grant extra provider account quota.
+
 **Available agent types** (`subagent_type`):
 - `general_purpose` (default): research and multi-step tasks
 - `explorer`: read-only code search and explanation; defaults to background execution. Specify search breadth ("quick", "medium", or "very thorough") and the paths or relationships to investigate.

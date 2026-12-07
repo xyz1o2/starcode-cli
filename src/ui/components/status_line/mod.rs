@@ -334,6 +334,10 @@ const TOOL_NAME_MAX_CHARS: usize = 30;
 /// 动词是主角（主题强调色 + 流光），括号里全部退到 `secondary`，提示退到
 /// `inactive`。元数据装不下时整组丢弃，绝不切出半个单词。
 pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::text::Line<'static>> {
+    // 这些阶段、重试与审批进度属于主会话，不能冒充当前子代理的活动。
+    if state.viewing_agent_task_id.is_some() {
+        return vec![];
+    }
     if state.pending_session_restore.is_some() && !state.is_awaiting_confirmation {
         return vec![Line::from(Span::styled(
             crate::ui::utils::render::truncate_to_display_width(
@@ -579,6 +583,9 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
 /// Render a token usage warning line above the input area.
 /// 仅在 worker 已确认真实 capacity 后显示上下文占用提醒。
 pub fn token_warning_line(state: &ChatState) -> Vec<ratatui::text::Line<'static>> {
+    if state.viewing_agent_task_id.is_some() {
+        return vec![];
+    }
     // 与压缩主路径同源：self_tuning overlay（/autocompact 写入）> env > 默认开。
     // 此前只读 env，`/autocompact off` 之后状态栏仍显示 auto-compact 开。
     let auto_compact_enabled = crate::agent::context::auto_compact_enabled();
@@ -832,6 +839,7 @@ pub fn status_model(state: &ChatState) -> (String, bool) {
 /// Width-aware: narrow terminals progressively hide less important sections
 /// (Claude Code hides token counts / countdowns below 60 columns).
 fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
+    let viewing_main = state.viewing_agent_task_id.is_none();
     let compact = width < 60;
     let minimal = width < 40;
     let mut spans: Vec<Span> = Vec::new();
@@ -906,7 +914,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     }
 
     // ── 4. Tokens  23.4k in / 5.2k out · 41.1% ────────────────────────
-    if !compact {
+    if !compact && viewing_main {
         spans.push(sep());
         match &state.token_usage {
             Some(usage) if usage.prompt_tokens > 0 || usage.total_tokens > 0 => {
@@ -1025,7 +1033,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     // 有没有在干活"毫无关系的数：用户看到它在跳，就把它当成了回合计时器，于是一
     // 个卡住的回合看起来像"还在运行"，而真正在跑的回合反倒没有任何指示 —— 界面
     // 上唯一在动的东西在说谎。
-    if !compact {
+    if !compact && viewing_main {
         let elapsed_secs = turn_elapsed_secs(state)
             .unwrap_or_else(|| state.session_started_at.elapsed().as_secs());
         let elapsed = format_elapsed(elapsed_secs);
@@ -1050,7 +1058,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     // ── 5b. Provider cache telemetry ────────────────────────────────────────
     // Cache tokens do not share a provider-independent denominator with prompt tokens,
     // so render the raw explicitly-reported values rather than inventing a hit percentage.
-    if !compact {
+    if !compact && viewing_main {
         if let Some(cache_label) = format_cache_telemetry(state.token_usage.as_ref()) {
             spans.push(sep());
             spans.push(Span::styled(
@@ -1132,7 +1140,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     }
 
     // ── 8. Tasks summary (when panel is hidden) ──────────────────────────────
-    if !compact && !state.task_panel.is_visible {
+    if !compact && viewing_main && !state.task_panel.is_visible {
         if let Some(summary) = state.task_panel.get_summary() {
             let task_color = theme.info; // 使用主题的 info 颜色
             spans.push(sep());

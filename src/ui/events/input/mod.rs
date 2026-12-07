@@ -2354,7 +2354,21 @@ mod tests {
             };
             assert_eq!(input.images, expected.images);
             assert_eq!(input.intent, expected.intent);
-            assert_eq!(input.text, expected.text);
+            if prefix.starts_with('@') {
+                // 转交后仍走主会话既有的 @ 展开，缺失引用的诊断会附加到正文。
+                assert!(input
+                    .text
+                    .starts_with(&format!("{}\n\nErrors:\n", expected.text)));
+            } else {
+                assert_eq!(input.text, expected.text);
+            }
+            let sent = state
+                .chat_history
+                .iter()
+                .find(|entry| entry.entry_type == ChatEntryType::User)
+                .unwrap();
+            assert_eq!(sent.content, expected.text);
+            assert!(rx.try_recv().is_err(), "不能额外执行命令或发送第二条消息");
             assert!(!state.is_palette_open());
         }
     }

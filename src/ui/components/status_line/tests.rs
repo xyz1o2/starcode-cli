@@ -45,6 +45,79 @@ use super::spinner::{
 use super::*;
 use crate::ui::themes::ThemeManager;
 
+#[test]
+fn subagent_view_suppresses_all_main_progress_states() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.current_status_line = Some("local request prep".into());
+    state.turn_tokens = 8700;
+    state.active_retry_status = Some("Retry 1/3".into());
+    assert!(!processing_spinner_line(&state, 120).is_empty());
+    state.viewing_agent_task_id = Some("child".into());
+    for awaiting in [false, true] {
+        state.is_awaiting_confirmation = awaiting;
+        assert!(processing_spinner_line(&state, 120).is_empty());
+    }
+    state.is_awaiting_confirmation = false;
+    state.viewing_agent_task_id = None;
+    assert!(!processing_spinner_line(&state, 120).is_empty());
+    assert!(state.is_processing);
+    assert_eq!(state.turn_tokens, 8700);
+}
+
+#[test]
+fn subagent_status_keeps_configuration_but_not_main_session_telemetry() {
+    let mut state = ChatState::test_fixture();
+    state.current_model = "configured-model".into();
+    state.network_offline = true;
+    state.fast_mode = true;
+    state.is_processing = true;
+    state.processing_started_at = Some(std::time::Instant::now());
+    state.total_cost = 12.34;
+    state.token_usage = Some(crate::types::StarUsage {
+        prompt_tokens: 4321,
+        total_tokens: 4321,
+        cache_read_tokens: 1234,
+        cache_telemetry_reported: true,
+        ..Default::default()
+    });
+    state.task_panel.task_manager = crate::core::tasks::manager::TaskManager::new();
+    state
+        .task_panel
+        .task_manager
+        .add_task(crate::core::tasks::models::TaskNode::new(
+            "main todo".into(),
+        ))
+        .unwrap();
+    state.task_panel.is_visible = false;
+    let summary = state.task_panel.get_summary().unwrap();
+    let text = |state: &ChatState| {
+        build_status_lines(state, 200)
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<String>()
+    };
+    let main = text(&state);
+    assert!(
+        main.contains("4.3k") && main.contains("$12.34") && main.contains("Cache last response")
+    );
+    assert!(main.contains(&summary));
+    state.viewing_agent_task_id = Some("child".into());
+    let child = text(&state);
+    for label in ["configured-model", "OFFLINE", "fast", "default"] {
+        assert!(child.contains(label), "{child}");
+    }
+    for label in ["4.3k", "$12.34", "Cache last response", "0s", &summary] {
+        assert!(!child.contains(label), "{child}");
+    }
+    state.pending_model_confirmation = true;
+    assert_eq!(build_status_lines(&state, 200).len(), 2);
+    state.pending_model_confirmation = false;
+    state.viewing_agent_task_id = None;
+    let restored = text(&state);
+    assert!(restored.contains("$12.34") && restored.contains(&summary));
+}
+
 /// 父模块的历史公开入口与子模块必须指向同一个实现，避免再次出现两份动词表。
 #[test]
 fn public_random_verb_paths_share_one_implementation() {
