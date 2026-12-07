@@ -42,6 +42,19 @@ pub struct RenderOutput {
     pub bg_selector_area: Option<Rect>,
 }
 
+fn scroll_to_bottom_area(chat_area: Rect) -> Option<Rect> {
+    if chat_area.width == 0 || chat_area.height == 0 {
+        return None;
+    }
+    let width = chat_area.width.min(18);
+    Some(Rect {
+        x: chat_area.x + chat_area.width.saturating_sub(width + 2),
+        y: chat_area.bottom() - 1,
+        width,
+        height: 1,
+    })
+}
+
 fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect) -> RenderOutput {
     use ratatui::layout::{Constraint, Direction, Layout};
 
@@ -288,22 +301,13 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
 
     // 滚动到底部浮动指示器 — 当用户向上滚动且有新内容时显示
     if state.show_scroll_to_bottom && !state.auto_follow {
-        let indicator_text = ratatui::text::Line::from(ratatui::text::Span::styled(
-            " ↓ New messages ",
-            ratatui::style::Style::default()
-                .fg(ratatui::style::Color::Black)
-                .bg(ratatui::style::Color::Cyan),
-        ));
-        let indicator_width = 18u16;
-        let indicator_x = chat_area.x + chat_area.width.saturating_sub(indicator_width + 2);
-        let indicator_y = chat_area.y + chat_area.height.saturating_sub(1);
-        let indicator_area = ratatui::layout::Rect {
-            x: indicator_x,
-            y: indicator_y,
-            width: indicator_width,
-            height: 1,
-        };
-        if indicator_y >= chat_area.y && indicator_x >= chat_area.x {
+        if let Some(indicator_area) = scroll_to_bottom_area(chat_area) {
+            let indicator_text = ratatui::text::Line::from(ratatui::text::Span::styled(
+                " ↓ New messages ",
+                ratatui::style::Style::default()
+                    .fg(ratatui::style::Color::Black)
+                    .bg(ratatui::style::Color::Cyan),
+            ));
             crate::ui::components::common::render_lines(f, indicator_area, indicator_text);
         }
     }

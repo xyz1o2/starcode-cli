@@ -45,6 +45,9 @@ fn bg_selector_row_at(state: &ChatState, col: u16, row: u16) -> Option<usize> {
         return None;
     }
     let visible_row = row.saturating_sub(area.y) as usize;
+    if area.height == 1 {
+        return Some(crate::ui::components::bg_agent_selector::selector_window_start(state, 1));
+    }
     if visible_row == 0 {
         return Some(0);
     }
@@ -740,6 +743,10 @@ mod tests {
         assert_eq!(state.viewing_agent_task_id.as_deref(), Some("agent-d"));
         state.bg_agent_selection = None;
         assert_eq!(bg_selector_row_at(&state, 10, 21), Some(4));
+        assert_eq!(bg_selector_row_at(&state, 10, 20), Some(0));
+        state.last_bg_selector_area.as_mut().unwrap().height = 1;
+        assert_eq!(bg_selector_row_at(&state, 10, 20), Some(4));
+        state.bg_agent_selection = Some(0);
         assert_eq!(bg_selector_row_at(&state, 10, 20), Some(0));
     }
 

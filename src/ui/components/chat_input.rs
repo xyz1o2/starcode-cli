@@ -13,6 +13,32 @@ use crate::ui::state::{ChatState, PasteKind};
 const MAX_RENDER_LINES: usize = 100;
 const FOLDED_PREVIEW_MAX_CHARS: usize = 72;
 
+/// 输入边框优先显示任务名，不让完整 UUID 挤掉恢复快捷键。
+fn subagent_target_label(state: &ChatState, task_id: &str) -> String {
+    let task = state.active_agent_tasks.get(task_id);
+    let title = task
+        .and_then(|task| {
+            [
+                Some(task.description.as_str()),
+                task.name.as_deref(),
+                task.task_description.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|label| !label.trim().is_empty())
+        })
+        .map(|label| label.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| {
+            task_id
+                .strip_prefix("agent-")
+                .unwrap_or(task_id)
+                .chars()
+                .take(8)
+                .collect()
+        });
+    crate::ui::utils::render::truncate_to_display_width(&title, 24)
+}
+
 fn truncate_for_preview(value: &str, max_chars: usize) -> String {
     if value.is_empty() {
         return i18n::t1("ui.input.empty");
@@ -162,12 +188,13 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
         .as_ref()
         .or(state.viewing_agent_task_id.as_ref())
     {
+        let target = subagent_target_label(state, task_id);
         let label = if state.pending_subagent_input.is_some() {
             i18n::t1("ui.agent.input.pending")
         } else if state.viewing_agent_task_id.as_ref() != Some(task_id) {
-            i18n::t1("ui.agent.input.target_changed").replace("{task_id}", task_id)
+            i18n::t1("ui.agent.input.target_changed").replace("{task_id}", &target)
         } else {
-            i18n::t1("ui.agent.input.target").replace("{task_id}", task_id)
+            i18n::t1("ui.agent.input.target").replace("{task_id}", &target)
         };
         block.title_bottom(Line::from(Span::styled(
             format!(" {label} "),
@@ -344,9 +371,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(
-            drawn.contains(&i18n::t1("ui.agent.input.target").replace("{task_id}", "viewed-task"))
-        );
+        assert!(drawn.contains(&i18n::t1("ui.agent.input.target").replace("{task_id}", "viewed-t")));
         assert_eq!(state.prepared_input().unwrap(), before);
         assert_eq!(
             resolve_border_color(&state),
@@ -354,6 +379,30 @@ mod tests {
         );
         assert!(state.pending_subagent_input.is_none());
         assert!(terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn orphan_draft_shows_recovery_before_a_compact_task_id() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("kept draft");
+        let id = "agent-45c6d5ab-d493-46bf-b951-6699ec426b3e";
+        state.subagent_input_target = Some(id.into());
+        assert_eq!(subagent_target_label(&state, id), "45c6d5ab");
+        let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
+        terminal
+            .draw(|f| render_input(f, &state, f.area()))
+            .unwrap();
+        let drawn: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(drawn.contains("Ctrl+G"), "{drawn}");
+        assert!(!drawn.contains(id));
+        assert_eq!(state.subagent_input_target.as_deref(), Some(id));
+        assert_eq!(state.input, "kept draft");
     }
 
     #[test]

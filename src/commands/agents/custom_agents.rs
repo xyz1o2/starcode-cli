@@ -58,9 +58,11 @@ pub(super) async fn list_agents_in(ctx: CommandContext<'_>, cwd: &Path) -> Comma
             } else {
                 "unknown"
             };
+            let model = crate::core::i18n::t1("cmd.agents.model")
+                .replace("{model}", def.model.as_deref().unwrap_or("inherit"));
             lines.push(format!(
-                "- `{}` ({}) [{}] -> {}",
-                def.id, def.name, scope, def.description
+                "- `{}` ({}) [{}] · {} -> {}",
+                def.id, def.name, scope, model, def.description
             ));
         }
     }
@@ -68,10 +70,10 @@ pub(super) async fn list_agents_in(ctx: CommandContext<'_>, cwd: &Path) -> Comma
     lines.push("".to_string());
     lines.push("Examples:".to_string());
     lines.push("- `/agents create reviewer --description \"PR review quality gate\" --tools Read,Grep --aliases review,qa`".to_string());
-    lines.push(
-        "- `/agents edit reviewer --description \"Rust + tests review\" --model gpt-5`".to_string(),
-    );
+    lines.push("- `/agents edit reviewer --model <model-id>`".to_string());
+    lines.push("- `/agents edit reviewer --clear-model`".to_string());
     lines.push("- `/agents delete reviewer`".to_string());
+    lines.push(crate::core::i18n::t1("cmd.agents.model_help"));
 
     ctx.state.chat_history.push(
         crate::types::ChatEntry::assistant(lines.join(
@@ -901,6 +903,48 @@ mod tests {
         assert!(out.contains("- reviewer.md"), "{out}");
         assert!(out.contains("## Resolved Registry"), "{out}");
         assert!(out.contains("/agents create reviewer"), "{out}");
+        assert!(
+            out.contains(&crate::core::i18n::t1("cmd.agents.model").replace("{model}", "inherit")),
+            "{out}"
+        );
+        assert!(out.contains("/agents edit reviewer --clear-model"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn listing_shows_the_configured_model_without_changing_the_main_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, tx) = harness();
+        state.current_model = "parent-model".into();
+        let mut args = create_args("cheap-reviewer");
+        args.model = Some("provider-small-model".into());
+        create_agent_in(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            args,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        list_agents_in(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        let out = last(&state);
+        assert!(
+            out.contains(
+                &crate::core::i18n::t1("cmd.agents.model")
+                    .replace("{model}", "provider-small-model")
+            ),
+            "{out}"
+        );
+        assert_eq!(state.current_model, "parent-model");
     }
 
     #[tokio::test]

@@ -622,6 +622,40 @@ pub async fn dispatch_global_binding(
     agent_tx: &mpsc::Sender<AgentRequest>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match binding {
+        GlobalBinding::DraftToMain => {
+            // 只转交正在编辑的正文，不把弹窗或父审批反馈当作草稿。
+            let context = KeyContext::of(state);
+            if context.is_dialog() && context != KeyContext::ToolConfirmation {
+                return Ok(false);
+            }
+            if state.subagent_input_target.is_none() && state.viewing_agent_task_id.is_none() {
+                return Ok(false);
+            }
+            if state.pending_subagent_input.is_some() {
+                state.push_toast(
+                    &crate::core::i18n::t1("ui.agent.input.pending"),
+                    crate::ui::state::ToastKind::Info,
+                );
+                return Ok(true);
+            }
+            // 保留 textarea、粘贴和附件；转交不等于发送，也不恢复命令执行资格。
+            state.exit_teammate_view();
+            state.pending_clipboard_read = None;
+            state.paste_in_progress = false;
+            state.paste_end_time = None;
+            state.subagent_input_target = None;
+            state.bg_agent_selection = None;
+            state.history_index = None;
+            state.history_input_snapshot = None;
+            state.input_intent = crate::types::InputIntent::Literal;
+            clear_suggestion_overlays(state);
+            state.save_draft();
+            state.push_toast(
+                &crate::core::i18n::t1("ui.agent.input.moved_to_main"),
+                crate::ui::state::ToastKind::Info,
+            );
+            return Ok(true);
+        }
         GlobalBinding::StashPrompt => {
             if state.viewing_agent_task_id.is_some()
                 || state.subagent_input_target.is_some()
@@ -1050,8 +1084,8 @@ pub async fn handle_key_event(
     {
         state.subagent_input_target = None;
     }
-    // 选择器只独占导航键；开始编辑详情正文后，Enter 应属于输入框。
-    if state.viewing_agent_task_id.is_some()
+    // 选择器只独占导航键；主会话与详情中开始编辑后，Enter 都应属于输入框。
+    if state.bg_agent_selection.is_some()
         && matches!(
             key.code,
             KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
@@ -2282,6 +2316,97 @@ mod tests {
             width: 2,
             height: 3,
         }
+    }
+
+    #[tokio::test]
+    async fn draft_to_main_preserves_content_and_requires_a_separate_enter() {
+        for prefix in ["/help", "!not-a-command", "@not-a-file"] {
+            let mut state = ChatState::test_fixture();
+            state.current_model = "test-model".into();
+            state.set_user_input(crate::types::UserInput {
+                text: prefix.into(),
+                images: vec![subagent_detail_image()],
+                intent: crate::types::InputIntent::Literal,
+            });
+            state.enter_teammate_view("old-task");
+            state.exit_teammate_view();
+            state.bg_agent_selection = Some(0);
+            let expected = state.prepared_input().unwrap();
+            let raw = state.textarea.lines().to_vec();
+            let (tx, mut rx) = mpsc::channel(8);
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(rx.try_recv().is_err(), "转交草稿不能自动发送");
+            assert!(state.viewing_agent_task_id.is_none());
+            assert!(state.subagent_input_target.is_none());
+            assert!(state.bg_agent_selection.is_none());
+            assert_eq!(state.textarea.lines(), raw);
+            assert_eq!(state.prepared_input().unwrap(), expected);
+            subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+            let AgentRequest::SendUserInput { input, .. } = rx.try_recv().unwrap() else {
+                panic!("转交后的附件消息必须走主会话输入协议");
+            };
+            assert_eq!(input.images, expected.images);
+            assert_eq!(input.intent, expected.intent);
+            assert_eq!(input.text, expected.text);
+            assert!(!state.is_palette_open());
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_to_main_cannot_redirect_pending_delivery_or_edit_a_modal() {
+        for modal in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("child draft");
+            state.enter_teammate_view("old-task");
+            let (tx, mut rx) = mpsc::channel(8);
+            let (_response, receiver) = mpsc::channel(1);
+            if modal {
+                state.enter_input_modal();
+            } else {
+                state.pending_subagent_input =
+                    Some(crate::ui::state::store::PendingSubagentInput {
+                        task_id: "old-task".into(),
+                        input: state.prepared_input().unwrap(),
+                        response: receiver,
+                    });
+            }
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.viewing_agent_task_id.as_deref(), Some("old-task"));
+            assert_eq!(state.subagent_input_target.as_deref(), Some("old-task"));
+            assert_eq!(state.input, "child draft");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn main_selector_typing_releases_navigation_and_enter_sends() {
+        let mut state = ChatState::test_fixture();
+        state.current_model = "test-model".into();
+        state
+            .active_agent_tasks
+            .insert("task".into(), bg_task("task"));
+        state.bg_agent_selection = Some(0);
+        let (tx, mut rx) = mpsc::channel(8);
+        subagent_detail_key(&mut state, &tx, KeyCode::Char('x')).await;
+        assert!(state.bg_agent_selection.is_none());
+        subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
+        assert!(
+            matches!(rx.try_recv().unwrap(), AgentRequest::SendMessage { message, .. } if message == "x")
+        );
     }
 
     #[tokio::test]
@@ -3970,7 +4095,10 @@ mod tests {
         use crate::ui::events::keymap::GLOBAL_BINDINGS;
 
         for entry in GLOBAL_BINDINGS {
-            let mut state = ChatState::new();
+            let mut state = ChatState::test_fixture();
+            if entry.binding == GlobalBinding::DraftToMain {
+                state.subagent_input_target = Some("draft-task".into());
+            }
             let (tx, _rx) = mpsc::channel(16);
             let handled = dispatch_global_binding(
                 &mut state,

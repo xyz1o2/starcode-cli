@@ -468,6 +468,10 @@ pub async fn run_ui_loop(
                         }
                         needs_redraw = true;
                     }
+                    Event::Resize(_, _) => {
+                        // 下一次 Terminal::draw 会自动 resize 并重算布局，无需每帧 clear。
+                        needs_redraw = true;
+                    }
                     _ => {}
                 }
             }

@@ -71,6 +71,13 @@ pub fn render_selector_with_limit(
     if max_height == 0 {
         return Vec::new();
     }
+    // 仅剩一行时优先保留焦点／正在查看的代理，不能只画没有焦点的 main。
+    if max_height == 1 && selector_window_start(state, 1) > 0 {
+        return render_selector_with_limit(state, area_width, 2)
+            .into_iter()
+            .skip(1)
+            .collect();
+    }
     let visible_count = max_height.saturating_sub(1) as usize;
     let start = selector_window_start(state, max_height);
     let rows = all_rows
@@ -328,6 +335,22 @@ mod tests {
         );
         assert_eq!(selector_height_with_limit(&state, 0), 0);
         assert!(render_selector_with_limit(&state, 80, 0).is_empty());
+    }
+
+    #[test]
+    fn single_row_keeps_agent_focus_visible_without_mutating_state() {
+        let mut state = state_with(3, "研究任务");
+        for selected in 1..=3 {
+            state.bg_agent_selection = Some(selected);
+            let lines = render_selector_with_limit(&state, 80, 1);
+            assert_eq!(lines.len(), 1);
+            assert!(crate::ui::utils::text::line_plain_text(&lines[0]).starts_with("› ● 研究任务"));
+            assert_eq!(state.bg_agent_selection, Some(selected));
+        }
+        state.bg_agent_selection = Some(0);
+        let lines = render_selector_with_limit(&state, 80, 1);
+        assert!(crate::ui::utils::text::line_plain_text(&lines[0])
+            .contains(&crate::core::i18n::t1("ui.agent.main_conversation")));
     }
 
     /// 回归：中文描述 + 任意窄宽度都不能 panic（字节切片实现在这里必崩）

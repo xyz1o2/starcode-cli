@@ -149,7 +149,7 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model ID on the current provider. Omit or use inherit to keep the parent model; this does not switch providers."
+                    "description": "Optional model ID on the current provider. Omit to use the custom agent's configured model, otherwise the parent model. Use inherit explicitly to keep the parent model. This does not switch providers or trim context."
                 },
                 "resume": {
                     "type": "string",

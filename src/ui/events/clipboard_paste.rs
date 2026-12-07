@@ -382,7 +382,57 @@ pub(crate) fn poll_clipboard_read(state: &mut ChatState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::state::{ClipboardPayload, PendingClipboardRead};
+    use crate::runtime::messages::AgentRequest;
+    use crate::ui::events::input::handle_key_event;
+    use crate::ui::state::{AgentTaskInfo, ClipboardPayload, PendingClipboardRead};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    fn selector_paste_fixture() -> ChatState {
+        let mut state = ChatState::test_fixture();
+        state.current_model = "test-model".into();
+        for (index, task_id) in ["task-a", "task-b"].into_iter().enumerate() {
+            state.active_agent_tasks.insert(
+                task_id.into(),
+                AgentTaskInfo {
+                    task_id: task_id.into(),
+                    agent_type: "Explore".into(),
+                    description: task_id.into(),
+                    status: crate::types::AgentTaskStatus::Running,
+                    tool_use_count: 0,
+                    tokens: 0,
+                    is_async: true,
+                    is_resolved: false,
+                    is_error: false,
+                    last_tool_info: None,
+                    name: None,
+                    task_description: None,
+                    started_at: state.session_started_at + Duration::from_millis(index as u64),
+                    finished_at: None,
+                    sub_entries: Vec::new(),
+                    entry_idx: 0,
+                },
+            );
+        }
+        state.bg_agent_selection = Some(1);
+        state
+    }
+
+    async fn clipboard_key(
+        state: &mut ChatState,
+        tx: &mpsc::Sender<AgentRequest>,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) {
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            handle_key_event(state, KeyEvent::new(code, modifiers), tx, None),
+        )
+        .await
+        .expect("粘贴和选择器按键不能等待 worker")
+        .unwrap();
+    }
 
     fn ready_clipboard(state: &mut ChatState, payload: ClipboardPayload) {
         let target = clipboard_target(state).expect("input target");
@@ -523,6 +573,253 @@ mod tests {
         assert!(!poll_clipboard_read(&mut state));
         assert!(state.input.is_empty());
         assert!(!state.paste_in_progress);
+    }
+
+    #[tokio::test]
+    async fn completed_selector_paste_keeps_subagent_recipient_after_leaving_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("attachment.txt");
+        fs::write(&file_path, "attachment").unwrap();
+        let image_path = dir.path().join("image.png");
+        image::DynamicImage::new_rgb8(1, 1)
+            .save(&image_path)
+            .unwrap();
+
+        for asynchronous in [false, true] {
+            for selected in [0, 1, 2] {
+                for payload in [
+                    ClipboardPayload::Text("/model another".into()),
+                    ClipboardPayload::Text("!not-a-shell-command".into()),
+                    ClipboardPayload::Text("@CLAUDE.md".into()),
+                    ClipboardPayload::Text("task-a clipboard\n".repeat(60)),
+                    ClipboardPayload::Text(file_path.to_string_lossy().into_owned()),
+                    ClipboardPayload::Image(image_path.to_string_lossy().into_owned(), 1, 1),
+                ] {
+                    let mut state = selector_paste_fixture();
+                    state.is_processing = true;
+                    state.is_streaming = true;
+                    state.active_message_id = Some(77);
+                    let parent_history = format!("{:?}", state.chat_history);
+                    let (tx, mut rx) = mpsc::channel(8);
+                    clipboard_key(&mut state, &tx, KeyCode::Enter, KeyModifiers::NONE).await;
+                    assert_eq!(state.viewing_agent_task_id.as_deref(), Some("task-a"));
+                    assert_eq!(state.bg_agent_selection, Some(1));
+                    if selected != 1 {
+                        let code = if selected == 0 {
+                            KeyCode::Up
+                        } else {
+                            KeyCode::Down
+                        };
+                        clipboard_key(&mut state, &tx, code, KeyModifiers::NONE).await;
+                    }
+                    assert!(state.subagent_input_target.is_none());
+                    let expected = match &payload {
+                        ClipboardPayload::Text(text) => crate::types::UserInput {
+                            text: text.clone(),
+                            images: Vec::new(),
+                            intent: crate::types::InputIntent::Literal,
+                        },
+                        ClipboardPayload::Image(path, ..) => crate::types::UserInput {
+                            text: "[Image]".into(),
+                            images: vec![crate::types::ImageAttachment::from_path(
+                                std::path::Path::new(path),
+                            )
+                            .unwrap()],
+                            intent: crate::types::InputIntent::Literal,
+                        },
+                    };
+                    if asynchronous {
+                        // 注入读取结果，真实 Ctrl+V 复用待读取项，不访问系统剪贴板。
+                        ready_clipboard(&mut state, payload);
+                        clipboard_key(&mut state, &tx, KeyCode::Char('v'), KeyModifiers::CONTROL)
+                            .await;
+                        assert!(state.paste_in_progress);
+                        assert!(state.input.is_empty());
+                        assert!(poll_clipboard_read(&mut state));
+                    } else {
+                        // Event::Paste 的文本/文件走 insert*；空文本触发的图片仍异步读取。
+                        match payload {
+                            ClipboardPayload::Text(text) => {
+                                if let Some(paths) = detect_file_paths(&text) {
+                                    insert_file_paste_block(&mut state, paths);
+                                } else {
+                                    insert_paste_block(&mut state, text);
+                                }
+                            }
+                            ClipboardPayload::Image(path, width, height) => {
+                                insert_image_paste_block(&mut state, path, width, height);
+                            }
+                        }
+                        sync_input_from_textarea(&mut state);
+                    }
+                    assert!(state.pending_clipboard_read.is_none());
+                    assert!(!state.paste_in_progress);
+                    assert!(state.bg_agent_selection.is_none());
+                    assert_eq!(state.subagent_input_target.as_deref(), Some("task-a"));
+                    assert_eq!(state.prepared_input().unwrap(), expected);
+
+                    // 再次聚焦选择器导航到 main，不能用直接退出视图代替。
+                    state.bg_agent_selection = Some(selected);
+                    for _ in 0..selected {
+                        clipboard_key(&mut state, &tx, KeyCode::Up, KeyModifiers::NONE).await;
+                    }
+                    clipboard_key(&mut state, &tx, KeyCode::Enter, KeyModifiers::NONE).await;
+                    assert!(state.viewing_agent_task_id.is_none());
+                    assert_eq!(state.bg_agent_selection, Some(0));
+                    clipboard_key(&mut state, &tx, KeyCode::Esc, KeyModifiers::NONE).await;
+                    assert!(state.bg_agent_selection.is_none());
+                    // 越过粘贴保护窗口，确保阻止发送的是收件人绑定而非时间门。
+                    state.paste_end_time =
+                        Some(Instant::now() - Duration::from_millis(PASTE_ENTER_GUARD_MS + 1));
+                    clipboard_key(&mut state, &tx, KeyCode::Enter, KeyModifiers::NONE).await;
+                    assert!(rx.try_recv().is_err(), "不能提交父消息或父 steering");
+                    assert!(state.pending_subagent_input.is_none());
+                    assert_eq!(state.subagent_input_target.as_deref(), Some("task-a"));
+                    assert_eq!(state.prepared_input().unwrap(), expected);
+                    assert_eq!(format!("{:?}", state.chat_history), parent_history);
+                    assert!(state.pending_user_messages.is_empty());
+                    assert!(state.steered_user_messages.is_empty());
+                    assert!(state.command_history.is_empty());
+                    assert!(state.is_processing && state.is_streaming);
+                    assert_eq!(state.active_message_id, Some(77));
+                    assert_eq!(state.next_message_id, 1);
+                    assert!(!state.is_palette_open());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn insert_pastes_preserve_existing_recipient_and_main_image_intent() {
+        for existing in [false, true] {
+            for kind in ["text", "files", "image"] {
+                let mut state = selector_paste_fixture();
+                if existing {
+                    state.set_input_text("existing draft");
+                    state.subagent_input_target = Some("original-task".into());
+                    state.enter_teammate_view("task-a");
+                }
+                match kind {
+                    "text" => insert_paste_block_confirmed(&mut state, "/model another".into()),
+                    "files" => {
+                        insert_file_paste_block(&mut state, vec!["/tmp/attachment.txt".into()])
+                    }
+                    "image" => insert_image_paste_block(&mut state, "/tmp/image.png".into(), 1, 1),
+                    _ => unreachable!(),
+                }
+                assert!(state.bg_agent_selection.is_none());
+                assert_eq!(
+                    state.subagent_input_target.as_deref(),
+                    existing.then_some("original-task")
+                );
+                assert_eq!(
+                    state.input_intent,
+                    if existing || kind != "image" {
+                        crate::types::InputIntent::Literal
+                    } else {
+                        crate::types::InputIntent::CommandEligible
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selector_clipboard_result_does_not_claim_modal_or_parent_approval() {
+        for context in ["palette", "input-modal", "approval"] {
+            for payload in [
+                ClipboardPayload::Text("child clipboard".into()),
+                ClipboardPayload::Image("/tmp/image.png".into(), 1, 1),
+            ] {
+                let mut state = selector_paste_fixture();
+                state.enter_teammate_view("task-a");
+                ready_clipboard(&mut state, payload);
+                match context {
+                    "palette" => state.open_palette(crate::ui::state::PaletteMode::Main),
+                    "input-modal" => state.enter_input_modal(),
+                    "approval" => {
+                        state.is_awaiting_confirmation = true;
+                        state.pending_tool_call_id = Some("parent-tool".into());
+                        state.ensure_permission_modal();
+                    }
+                    _ => unreachable!(),
+                }
+                state.pending_confirmation_feedback = "parent feedback".into();
+                assert!(clipboard_target(&state).is_none());
+                assert!(poll_clipboard_read(&mut state));
+                assert!(state.pending_clipboard_read.is_none());
+                assert!(state.input.is_empty());
+                assert!(state.paste_segments.is_empty());
+                assert!(state.subagent_input_target.is_none());
+                assert_eq!(
+                    state.input_intent,
+                    crate::types::InputIntent::CommandEligible
+                );
+                assert_eq!(state.pending_confirmation_feedback, "parent feedback");
+                assert_eq!(collect_modal_input(&state.modal_textarea), "");
+                assert!(state.palette_filter.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn parent_approval_clipboard_keeps_text_target_and_image_prompt_semantics() {
+        for payload in [
+            ClipboardPayload::Text(" feedback".into()),
+            ClipboardPayload::Image("/tmp/image.png".into(), 1, 1),
+        ] {
+            let mut state = selector_paste_fixture();
+            state.is_awaiting_confirmation = true;
+            state.pending_tool_call_id = Some("parent-tool".into());
+            state.pending_confirmation_feedback = "parent".into();
+            state.ensure_permission_modal();
+            let is_text = matches!(&payload, ClipboardPayload::Text(_));
+            ready_clipboard(&mut state, payload);
+            assert!(poll_clipboard_read(&mut state));
+            assert!(state.subagent_input_target.is_none());
+            assert!(state.viewing_agent_task_id.is_none());
+            assert_eq!(state.bg_agent_selection, Some(1));
+            assert_eq!(
+                state.input_intent,
+                crate::types::InputIntent::CommandEligible
+            );
+            assert_eq!(state.input, if is_text { "" } else { "[Image #0]" });
+            assert_eq!(
+                state.pending_confirmation_feedback,
+                if is_text { "parent feedback" } else { "parent" }
+            );
+            assert!(state.is_awaiting_confirmation);
+        }
+    }
+
+    #[test]
+    fn empty_selector_paste_does_not_bind_subagent_recipient() {
+        for failed in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.enter_teammate_view("task-a");
+            state.bg_agent_selection = Some(0);
+            insert_paste_block(&mut state, String::new());
+            assert!(state.subagent_input_target.is_none());
+            ready_clipboard(&mut state, ClipboardPayload::Text(" \r\n\t".into()));
+            if failed {
+                let pending = state.pending_clipboard_read.take().unwrap();
+                let (tx, result) = tokio::sync::oneshot::channel();
+                assert!(tx.send(Err("clipboard unavailable".into())).is_ok());
+                state.pending_clipboard_read = Some(PendingClipboardRead {
+                    target: pending.target,
+                    result,
+                });
+            }
+
+            assert!(poll_clipboard_read(&mut state));
+            assert!(state.input.is_empty());
+            assert!(state.paste_segments.is_empty());
+            assert!(state.subagent_input_target.is_none());
+            assert_eq!(
+                state.input_intent,
+                crate::types::InputIntent::CommandEligible
+            );
+        }
     }
 
     #[test]
@@ -701,6 +998,26 @@ pub(crate) fn restore_image_attachments(
     sync_input_from_textarea(state);
 }
 
+/// 在实际插入正文时固定草稿收件人，供异步剪贴板与括号粘贴共用。
+fn bind_pasted_prompt_target(state: &mut ChatState) {
+    if !matches!(
+        clipboard_target(state),
+        Some(crate::ui::state::ClipboardTarget::Prompt { .. })
+    ) {
+        // 显式弹窗或父审批拥有目标时，不因背后仍显示子代理而改绑草稿。
+        return;
+    }
+    if state.subagent_input_target.is_none() {
+        // 选择器的焦点行只是导航位置；收件人来自正在查看的详情，而非 selection。
+        state.subagent_input_target = state.viewing_agent_task_id.clone();
+    }
+    if state.subagent_input_target.is_some() {
+        state.input_intent = crate::types::InputIntent::Literal;
+    }
+    // 粘贴正文与开始打字一样，结束选择器导航；下一次 Enter 属于输入框。
+    state.bg_agent_selection = None;
+}
+
 /// 创建图片粘贴块（始终创建，无行数限制）
 pub(crate) fn insert_image_paste_block(
     state: &mut ChatState,
@@ -708,6 +1025,7 @@ pub(crate) fn insert_image_paste_block(
     width: u32,
     height: u32,
 ) {
+    bind_pasted_prompt_target(state);
     let content = format!("![Image]({})", path);
     let id = state.paste_segments.len();
     let placeholder = crate::ui::state::format_image_paste_ref(id);
@@ -735,6 +1053,9 @@ pub(crate) fn insert_image_paste_block(
 
 /// 创建文件路径粘贴块
 pub(crate) fn insert_file_paste_block(state: &mut ChatState, paths: Vec<String>) {
+    if !paths.is_empty() {
+        bind_pasted_prompt_target(state);
+    }
     state.input_intent = crate::types::InputIntent::Literal;
     let content = paths.join("\n");
     let id = state.paste_segments.len();
@@ -854,6 +1175,7 @@ pub(crate) fn insert_paste_block(state: &mut ChatState, text: String) {
     let line_count = normalized.lines().count();
 
     if !normalized.is_empty() {
+        bind_pasted_prompt_target(state);
         state.input_intent = crate::types::InputIntent::Literal;
     }
     let is_large = line_count >= crate::ui::state::INPUT_FOLD_MIN_LINES
