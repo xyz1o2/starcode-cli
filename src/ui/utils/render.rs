@@ -1099,9 +1099,20 @@ fn diff_language(path: &str) -> &'static str {
 }
 
 pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'static>> {
+    let (mut metadata, mut body) = build_diff_block_parts(diff_content, wrap_width);
+    metadata.append(&mut body);
+    metadata
+}
+
+/// 将文件路径和 hunk 位置与源代码行分离，便于调用方将定位信息放在变更摘要之前。
+pub fn build_diff_block_parts(
+    diff_content: &str,
+    wrap_width: usize,
+) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
+    let mut metadata_lines = Vec::new();
     let mut lines = Vec::new();
     if wrap_width == 0 {
-        return lines;
+        return (metadata_lines, lines);
     }
 
     // 文件语言随行保存，后续文件不能改变前一个文件的高亮。
@@ -1266,7 +1277,7 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
             "No changes detected.",
             crate::ui::themes::theme::muted_style(),
         )));
-        return lines;
+        return (metadata_lines, lines);
     }
 
     use crate::utils::markdown_parser::highlight_code_line;
@@ -1292,7 +1303,7 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
             } else {
                 crate::ui::themes::theme::muted_style()
             };
-            lines.extend(
+            metadata_lines.extend(
                 wrap_spans_to_width(
                     vec![Span::styled(
                         format!("{}{content}", " ".repeat(indent), content = line.content),
@@ -1490,7 +1501,7 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
         )]));
     }
 
-    lines
+    (metadata_lines, lines)
 }
 
 /// Diff 统计信息

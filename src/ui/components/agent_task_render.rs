@@ -244,7 +244,7 @@ fn render_agent_header(
     let tool_count = entry.agent_tool_use_count.unwrap_or(0);
     let tokens = entry.agent_tokens.unwrap_or(0);
     if agent_type == "BashTask" {
-        return render_bash_task_header(description, area_width, transcript, theme);
+        return render_bash_task_header(description, status, area_width, transcript, theme);
     }
     let prefix = if flat { "  " } else { "├─ " };
     let mut spans = task_header_spans(
@@ -365,6 +365,7 @@ pub(super) fn task_header_spans(
 /// 续行对齐到左括号后的命令正文，不能把长路径重新顶到聊天区左缘。
 pub(super) fn render_bash_task_header(
     command: &str,
+    status: &AgentTaskStatus,
     width: u16,
     transcript: bool,
     theme: &Theme,
@@ -372,14 +373,15 @@ pub(super) fn render_bash_task_header(
     if width == 0 {
         return Vec::new();
     }
-    let mut spans = task_header_spans(
-        command,
-        None,
-        "BashTask",
-        &AgentTaskStatus::Running,
-        "  ",
-        theme,
-    );
+    let mut spans = task_header_spans(command, None, "BashTask", status, "● ", theme);
+    // 后台命令是独立工具块，不能用空白缩进伪装成上一条查询的续行。
+    let color = match status {
+        AgentTaskStatus::Completed => theme.tool_success,
+        AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.tool_error,
+        AgentTaskStatus::Killed => theme.inactive,
+        _ => theme.primary,
+    };
+    spans[0].style = Style::default().fg(color).add_modifier(Modifier::BOLD);
     if !transcript {
         if crate::ui::utils::render::line_spans_display_width(&spans) > usize::from(width) {
             let suffix = if width >= 8 { "...)" } else { "…" };
@@ -524,7 +526,7 @@ fn render_done_line(
             } else {
                 crate::ui::utils::text::truncate_display(
                     &reason.split_whitespace().collect::<Vec<_>>().join(" "),
-                    width.min(120),
+                    width,
                 )
             };
             let rows = wrap_task_spans(
@@ -936,7 +938,11 @@ mod tests {
                 .all(|line| line.width() <= usize::from(width)));
             let title = crate::ui::utils::text::line_plain_text(&blocks[0][0]);
             if width >= 12 {
-                assert!(title.starts_with("  Bash("), "{title}");
+                assert!(title.starts_with("● Bash("), "{title}");
+                assert_eq!(
+                    blocks[0][0].spans[0].style.fg,
+                    Some(state.theme_manager.current().tool_error)
+                );
             }
             if width == 24 {
                 assert!(title.ends_with("...)"), "{title}");
@@ -963,7 +969,7 @@ mod tests {
                 })
                 .collect();
             if width >= 12 {
-                assert_eq!(title, format!("  Bash({command})"));
+                assert_eq!(title, format!("● Bash({command})"));
                 assert!(blocks[0][0]
                     .spans
                     .iter()

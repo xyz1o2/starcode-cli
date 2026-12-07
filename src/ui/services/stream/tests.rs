@@ -486,6 +486,137 @@ async fn bash_launch_result_after_terminal_notification_stays_linked_to_task() {
     );
 }
 
+#[test]
+fn bash_output_queries_share_the_task_card_without_hiding_errors_or_transcripts() {
+    let notify = |state: &mut ChatState, task_id: &str| {
+        handle_agent_task_update(
+            state,
+            AgentTaskUpdateArgs {
+                task_id: task_id.into(),
+                agent_type: "BashTask".into(),
+                description: "cargo test".into(),
+                status: crate::types::AgentTaskStatus::Failed,
+                tool_use_count: 0,
+                tokens: 0,
+                duration_ms: Some(4321),
+                is_async: true,
+                is_resolved: true,
+                is_error: true,
+                last_tool_info: None,
+                name: None,
+                task_description: None,
+                new_sub_entries: Vec::new(),
+                sub_entries_is_snapshot: false,
+            },
+        );
+    };
+    for tool_name in ["BashTaskOutput", "TaskOutput"] {
+        for notification_first in [false, true] {
+            for grouped in [false, true] {
+                for success in [false, true] {
+                    let mut state = ChatState::test_fixture();
+                    state.chat_history.clear();
+                    if grouped {
+                        notify(&mut state, "bash-sibling");
+                    }
+                    if notification_first {
+                        notify(&mut state, "bash-target");
+                    }
+                    let call = StarToolCall {
+                        id: "output-query-call".into(),
+                        call_type: "function".into(),
+                        function: StarToolCallFunction {
+                            name: tool_name.into(),
+                            arguments: r#"{"task_id":"bash-target","block":true}"#.into(),
+                        },
+                    };
+                    let call_idx = state.chat_history.len();
+                    state
+                        .chat_history
+                        .push(ChatEntry::tool_call("", call.clone()).with_streaming(true));
+                    // 等待中的查询不是成功回执，即使已有任务卡也不能提前吞掉。
+                    assert!(!crate::ui::components::chat_history::render_entry_lines(
+                        &state, call_idx, 80,
+                    )
+                    .is_empty());
+                    handle_tool_result_message(
+                        &mut state,
+                        42,
+                        call.clone(),
+                        ToolResult {
+                            success,
+                            output: Some("QUERY-OUTPUT".into()),
+                            error: (!success).then(|| "QUERY-ERROR".into()),
+                            data: None,
+                            llm_content: None,
+                        },
+                    );
+                    let result_idx = call_idx + 1;
+                    let following_idx = state.chat_history.len();
+                    state
+                        .chat_history
+                        .push(ChatEntry::assistant("FOLLOWING-TEXT"));
+                    let _ = crate::ui::components::chat_history::render_chat_lines(&mut state, 80);
+                    if !notification_first {
+                        assert!(state.last_item_heights[call_idx] > 0);
+                        assert!(state.last_item_heights[result_idx] > 0);
+                        state.streaming_height_floor.insert(call_idx, 12);
+                        state.last_rendered_stream_key.insert(call_idx, (0, 0, 0));
+                        notify(&mut state, "bash-target");
+                        for idx in [call_idx, result_idx, following_idx] {
+                            assert!(!state.rendered_cache.contains_key(&idx));
+                            assert!(state.virtual_list.is_dirty(idx));
+                        }
+                        assert!(!state.streaming_height_floor.contains_key(&call_idx));
+                        assert!(!state.last_rendered_stream_key.contains_key(&call_idx));
+                    }
+                    let task_idx = state.active_agent_tasks["bash-target"].entry_idx;
+                    assert_eq!(
+                        state.chat_history[task_idx].entry_type,
+                        if grouped {
+                            ChatEntryType::AgentGroup
+                        } else {
+                            ChatEntryType::AgentTask
+                        },
+                    );
+                    let _ = crate::ui::components::chat_history::render_chat_lines(&mut state, 80);
+                    for idx in [call_idx, result_idx] {
+                        assert_eq!(state.last_item_heights[idx] == 0, success);
+                        // 查询的调用 ID 不冒充来源 Bash 调用，也不改变其原始身份。
+                        assert_eq!(state.chat_history[idx].agent_task_id, None);
+                        assert_eq!(
+                            state.chat_history[idx].tool_call.as_ref().unwrap().id,
+                            call.id
+                        );
+                    }
+                    assert!(state.last_item_heights[following_idx] > 0);
+                    let count = state.chat_history.len();
+                    notify(&mut state, "bash-target");
+                    assert_eq!(state.chat_history.len(), count);
+                    state.is_transcript_mode = true;
+                    state.clear_cache();
+                    let text: String =
+                        crate::ui::components::chat_history::render_chat_lines(&mut state, 80)
+                            .iter()
+                            .flat_map(|line| &line.spans)
+                            .map(|span| span.content.as_ref())
+                            .collect();
+                    assert!(text.contains(tool_name), "{text}");
+                    assert!(
+                        text.contains(if success {
+                            "QUERY-OUTPUT"
+                        } else {
+                            "QUERY-ERROR"
+                        }),
+                        "{text}"
+                    );
+                    assert!(text.contains("FOLLOWING-TEXT"), "{text}");
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn bash_terminal_without_duration_or_results_does_not_invent_zero_ms_or_expand_hint() {
     use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload, StreamingChunk};

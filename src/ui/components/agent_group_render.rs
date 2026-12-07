@@ -167,7 +167,7 @@ fn render_compact_bash_progress(
             let prefix = if area_width >= 8 { "    " } else { "" };
             let summary = crate::ui::utils::text::truncate_display(
                 &summary.split_whitespace().collect::<Vec<_>>().join(" "),
-                width.saturating_sub(prefix.len()).min(120),
+                width.saturating_sub(prefix.len()),
             );
             blocks.push(vec![Line::from(Span::styled(
                 format!("{prefix}{summary}"),
@@ -518,6 +518,7 @@ fn render_agent_progress_lines(
     let header = if stat.agent_type == "BashTask" {
         super::agent_task_render::render_bash_task_header(
             stat.description.as_deref().unwrap_or(""),
+            &stat.status,
             area_width,
             state.is_transcript_mode,
             theme,
@@ -854,7 +855,8 @@ mod tests {
         info.description = command.into();
         state.active_agent_tasks.insert("bash".into(), info);
         let group = ChatEntry::agent_group(vec!["bash".into()]);
-        let entry = ChatEntry::agent_task("bash", "BashTask").with_agent_description(command);
+        let mut entry = ChatEntry::agent_task("bash", "BashTask").with_agent_description(command);
+        entry.agent_status = Some(AgentTaskStatus::Completed);
         for transcript in [false, true] {
             state.is_transcript_mode = transcript;
             for width in [1, 2, 5, 12, 24, 80] {

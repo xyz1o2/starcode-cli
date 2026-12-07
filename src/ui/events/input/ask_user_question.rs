@@ -53,13 +53,13 @@ pub(super) async fn handle_ask_user_question_input(
         // "Other" text input mode
         match key.code {
             KeyCode::Esc => {
-                let _ = agent_tx
+                agent_tx
                     .send(AgentRequest::ConfirmTool {
                         tool_call_id: tool_call_id.to_string(),
                         outcome: crate::types::ToolConfirmationOutcome::Cancel,
                         feedback: None,
                     })
-                    .await;
+                    .await?;
                 state.clear_pending_confirmation();
             }
             KeyCode::Tab => {
@@ -107,13 +107,13 @@ pub(super) async fn handle_ask_user_question_input(
 
         match key.code {
             KeyCode::Esc => {
-                let _ = agent_tx
+                agent_tx
                     .send(AgentRequest::ConfirmTool {
                         tool_call_id: tool_call_id.to_string(),
                         outcome: crate::types::ToolConfirmationOutcome::Cancel,
                         feedback: None,
                     })
-                    .await;
+                    .await?;
                 state.clear_pending_confirmation();
             }
             KeyCode::Up | KeyCode::Char('k') => {

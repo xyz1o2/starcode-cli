@@ -16,6 +16,15 @@ pub fn get_spinner_frame(tick: u64) -> &'static str {
     SPINNER_FRAMES[idx as usize]
 }
 
+/// 思考块标题前的动态标记。
+///
+/// 这些字符都占一列，因此动画不会改变聊天布局；完成后仍回到静态的 `∴`。
+pub fn get_thinking_marker_frame(tick: u64) -> &'static str {
+    const FRAMES: &[&str] = &["∴", "∵", "⋮", "⁙", "⋮", "∵"];
+    let idx = (tick / SPINNER_TICKS_PER_FRAME) % FRAMES.len() as u64;
+    FRAMES[idx as usize]
+}
+
 /// 获取 ASCII spinner 帧
 pub fn get_ascii_spinner_frame(tick: u64) -> &'static str {
     let idx = (tick as usize) % ASCII_SPINNER_FRAMES.len();

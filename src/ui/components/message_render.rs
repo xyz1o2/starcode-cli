@@ -149,11 +149,18 @@ pub(crate) fn render_non_tool_entry_blocks(
                             ),
                         }
                     };
+                    let thinking_marker = if is_streaming_now && !cancelling {
+                        crate::ui::components::common::spinner::get_thinking_marker_frame(
+                            state.animation_tick,
+                        )
+                    } else {
+                        "∴"
+                    };
 
                     if is_expanded {
                         // 展开态：头部（不重复展开提示）
                         let mut header = vec![Line::from(vec![
-                            Span::styled("∴ ", label_style),
+                            Span::styled(format!("{} ", thinking_marker), label_style),
                             Span::styled(header_text, label_style),
                         ])];
                         super::chat_history::apply_expanded_block_background(
@@ -308,7 +315,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                         // 新策略：折叠 + 进行中时显示简短占位符（不带展开提示），
                         // 折叠 + 已完成时显示完整标题（带展开提示）。
                         let header_spans = vec![
-                            Span::styled("∴ ", label_style),
+                            Span::styled(format!("{} ", thinking_marker), label_style),
                             Span::styled(header_text.clone(), label_style),
                             Span::styled(
                                 format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
@@ -328,7 +335,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                         // 结构恒定 → 只有标签文案变化（"Thinking…" → "Thought for
                         // 14s"，+6 列），绝大多数终端不会因此折行。
                         let header_spans = vec![
-                            Span::styled("∴ ", label_style),
+                            Span::styled(format!("{} ", thinking_marker), label_style),
                             Span::styled(header_text, label_style),
                             Span::styled(
                                 format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),

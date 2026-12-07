@@ -627,7 +627,40 @@ fn agent_tool_is_represented(state: &ChatState, entry: &crate::types::ChatEntry)
     {
         return false;
     }
-    let Some(task_id) = entry.agent_task_id.as_ref() else {
+    // 输出查询不是新的命令；仅在查询成功且已有同一 Bash 任务卡片时去掉查询壳。
+    // 不把参数里的 task_id 写成来源调用身份，查询失败仍须保留自己的工具块。
+    let query_task_id = entry.tool_call.as_ref().and_then(|call| {
+        if !matches!(
+            crate::core::tools::constants::resolve_registered_tool_name(&call.function.name),
+            "BashTaskOutput" | "TaskOutput"
+        ) || (entry.entry_type == ChatEntryType::ToolCall
+            && entry.status != Some(crate::types::EntryStatus::Success))
+            || matches!(
+                entry.status,
+                Some(
+                    crate::types::EntryStatus::Error
+                        | crate::types::EntryStatus::SoftError
+                        | crate::types::EntryStatus::Warning
+                        | crate::types::EntryStatus::Cancelled
+                )
+            )
+            || (entry.entry_type == ChatEntryType::ToolResult
+                && !entry
+                    .tool_result
+                    .as_ref()
+                    .is_some_and(|result| result.success))
+        {
+            return None;
+        }
+        let args: serde_json::Value = serde_json::from_str(&call.function.arguments).ok()?;
+        let task_id = args.get("task_id")?.as_str()?;
+        state
+            .active_agent_tasks
+            .get(task_id)
+            .filter(|info| info.agent_type == "BashTask")
+            .map(|_| task_id.to_string())
+    });
+    let Some(task_id) = query_task_id.as_ref().or(entry.agent_task_id.as_ref()) else {
         return false;
     };
     state.active_agent_tasks.get(task_id).is_some_and(|info| {

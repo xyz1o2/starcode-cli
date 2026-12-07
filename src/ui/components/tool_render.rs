@@ -1026,6 +1026,10 @@ fn render_rich_tool_content(
             let stats = crate::ui::utils::render::calculate_diff_stats(diff_content);
             let added = stats.additions;
             let removed = stats.deletions;
+            // 文件路径及 hunk 行号是摘要信息，放在增删统计和代码正文之前。
+            let (metadata, body) =
+                crate::ui::utils::render::build_diff_block_parts(diff_content, tool_inner_width);
+            lines.extend(metadata);
             // 摘要行（对标 FileEditToolUpdatedMessage）
             lines.push(Line::from(vec![
                 Span::raw("Added "),
@@ -1043,10 +1047,7 @@ fn render_rich_tool_content(
                 Span::raw(" lines"),
             ]));
             // 完整 diff 内容
-            lines.extend(crate::ui::utils::render::build_diff_block(
-                diff_content,
-                tool_inner_width,
-            ));
+            lines.extend(body);
             return lines;
         }
 

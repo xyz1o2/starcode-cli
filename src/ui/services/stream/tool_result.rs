@@ -166,8 +166,9 @@ pub(super) fn handle_tool_result_message(
         _ => None,
     }
     .and_then(|id| id.as_str())
-    .filter(|id| !id.is_empty());
-    if let Some(task_id) = linked_task_id {
+    .filter(|id| !id.is_empty())
+    .map(str::to_owned);
+    if let Some(task_id) = linked_task_id.as_deref() {
         agent_task::bind_agent_tool_call(state, &tool_call.id, task_id);
     }
 
@@ -185,6 +186,9 @@ pub(super) fn handle_tool_result_message(
             }
         }
     }
+    // 通知可能已经绑定来源调用；迟到的结果即使没有 data.task_id 也继承同一身份。
+    let linked_task_id = linked_task_id
+        .or_else(|| found.and_then(|idx| state.chat_history[idx].agent_task_id.clone()));
     let elapsed = elapsed_ms.map(|ms| format_elapsed_for_tool(ms));
     let elapsed_for_status = elapsed.clone();
     let raw_out = tool_result.display_output();
@@ -277,7 +281,7 @@ pub(super) fn handle_tool_result_message(
         entry.tool_elapsed_ms = elapsed_ms;
         state.chat_history.push(entry);
     }
-    if let Some(task_id) = linked_task_id {
+    if let Some(task_id) = linked_task_id.as_deref() {
         agent_task::bind_agent_tool_call(state, &tool_call.id, task_id);
     }
     // 状态更新：Done 或 Error
