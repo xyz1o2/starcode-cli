@@ -130,16 +130,15 @@ fn drain_steering_messages(
     };
     let mut injected = 0usize;
     while let Some((steer_id, input)) = queue.try_next() {
-        let steer_text = input.text.trim();
-        if steer_text.is_empty() && input.images.is_empty() {
+        if input.text.trim().is_empty() && input.images.is_empty() {
             continue;
         }
         crate::utils::logging::append_debug_log_line(&format!(
             "[AGENT] Steering message injected (id={}): {}",
             steer_id,
-            steer_text.chars().take(120).collect::<String>()
+            input.text.chars().take(120).collect::<String>()
         ));
-        let mut message = StarMessage::user(steer_text.to_string());
+        let mut message = StarMessage::user(input.text);
         message.images = input.images;
         messages.push(message);
         injected += 1;
@@ -1593,8 +1592,75 @@ mod tests {
             .unwrap();
         let mut messages = Vec::new();
         assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 1);
+        assert_eq!(messages[0].content.as_deref(), Some(""));
         assert_eq!(messages[0].images, vec![image]);
         assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 0);
+    }
+
+    #[test]
+    fn steering_preserves_text_whitespace() {
+        for text in [
+            "    first-line indentation\n  next line",
+            "\n\n正文\n\n",
+            "\n    indented code\n  trailing spaces  \n\t",
+        ] {
+            let queue = Arc::new(crate::agent::messaging::AsyncMessageQueue::new());
+            queue.enqueue((1, text.into())).unwrap();
+            let mut messages = Vec::new();
+            assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 1);
+            assert_eq!(messages[0].content.as_deref(), Some(text));
+            assert!(queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn steering_preserves_image_body_and_whitespace_only_image_body() {
+        let image = crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "fixture".into(),
+            width: 1,
+            height: 1,
+        };
+        for text in ["", "\n\n  图片正文  \n\n", "\n  图片正文  \n\t", " \n\t "] {
+            let queue = Arc::new(crate::agent::messaging::AsyncMessageQueue::new());
+            queue
+                .enqueue((
+                    1,
+                    crate::types::UserInput {
+                        text: text.into(),
+                        images: vec![image.clone()],
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            let mut messages = Vec::new();
+            assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 1);
+            assert_eq!(messages[0].content.as_deref(), Some(text));
+            assert_eq!(messages[0].images, vec![image.clone()]);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].role, "user");
+            assert!(queue.is_empty());
+            assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 0);
+        }
+    }
+
+    #[test]
+    fn steering_ignores_whitespace_only_input_and_releases_capacity() {
+        let queue = Arc::new(crate::agent::messaging::AsyncMessageQueue::with_bounds(
+            1,
+            4,
+            |(_, input): &(u64, crate::types::UserInput)| input.text.len(),
+        ));
+        let mut messages = Vec::new();
+        for text in ["", " ", " \n\t ", "\r\n\t", "\u{2003}"] {
+            queue.enqueue((1, text.into())).unwrap();
+            assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 0);
+            assert!(messages.is_empty());
+            assert!(queue.is_empty());
+        }
+        queue.enqueue((2, "body".into())).unwrap();
+        assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 1);
+        assert_eq!(messages[0].content.as_deref(), Some("body"));
     }
 
     #[test]

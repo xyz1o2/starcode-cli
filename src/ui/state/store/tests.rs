@@ -119,6 +119,247 @@ fn restore_draft_appends_after_what_was_already_typed() {
     assert_eq!(state.input, "the draft\ntyped during loading");
 }
 
+/// 草稿测试不受 STAR_DRAFT_FILE 或本机 history 的影响。
+fn draft_test_state() -> ChatState {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut state = ChatState::test_fixture();
+    state.draft_path = Some(std::env::temp_dir().join(format!(
+        "starcode-target-draft-{}-{}.json",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )));
+    state
+}
+
+#[test]
+fn restore_legacy_user_input_draft_preserves_text_intent_and_images() {
+    let mut state = draft_test_state();
+    let path = state.draft_path.clone().unwrap();
+    let input = crate::types::UserInput {
+        text: "old draft [Image]".into(),
+        intent: crate::types::InputIntent::Literal,
+        images: vec![crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "saved image bytes".into(),
+            width: 1,
+            height: 1,
+        }],
+    };
+    std::fs::write(&path, serde_json::to_string(&input).unwrap()).unwrap();
+
+    state.restore_draft();
+
+    assert_eq!(state.prepared_input().unwrap(), input);
+    assert_eq!(state.input_draft_target(), None);
+    assert!(!path.exists());
+
+    // 更早的 UserInput 没有 intent/images 字段，同样能恢复且只能作为正文。
+    std::fs::write(&path, r#"{"text":"/old command"}"#).unwrap();
+    state.set_input_text("");
+    state.restore_draft();
+    assert_eq!(state.input, "/old command");
+    assert_eq!(state.input_intent, crate::types::InputIntent::Literal);
+}
+
+#[test]
+fn subagent_draft_round_trip_keeps_target_without_runtime_ack() {
+    let mut state = draft_test_state();
+    let path = state.draft_path.clone().unwrap();
+    state.set_input_text("/not a parent command");
+    state.subagent_input_target = Some("child".into());
+    let (_response, receiver) = tokio::sync::mpsc::channel(1);
+    state.pending_subagent_input = Some(PendingSubagentInput {
+        task_id: "child".into(),
+        input: state.prepared_input().unwrap(),
+        response: receiver,
+    });
+    state.save_draft();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["subagent_input_target"], "child");
+    assert_eq!(saved["intent"], "literal");
+    assert!(saved.get("pending_subagent_input").is_none());
+    assert!(saved.get("response").is_none());
+
+    let mut restarted = draft_test_state();
+    restarted.draft_path = Some(path.clone());
+    restarted.restore_draft();
+
+    assert_eq!(restarted.input, "/not a parent command");
+    assert_eq!(restarted.input_draft_target(), Some("child"));
+    assert_eq!(restarted.input_intent, crate::types::InputIntent::Literal);
+    assert!(restarted.pending_subagent_input.is_none());
+    // Enter 的现有守卫要求草稿目标 == 详情目标；重启没有该详情时只能拒绝，不能走父入口。
+    assert!(restarted.viewing_agent_task_id.is_none());
+    assert_ne!(
+        restarted.input_draft_target(),
+        restarted.viewing_agent_task_id.as_deref()
+    );
+    assert!(!restarted.restore_input_draft_target_view());
+    assert_eq!(restarted.input_draft_target(), Some("child"));
+    restarted.exit_teammate_view();
+    assert_eq!(restarted.input_draft_target(), Some("child"));
+    assert!(!path.exists());
+
+    // 再退出一次仍保留目标，不能因本次恢复已消费磁盘文件而丢路由。
+    restarted.save_draft();
+    let saved: PersistedInputDraft =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved.subagent_input_target.as_deref(), Some("child"));
+    assert!(restarted.discard_input_draft());
+}
+
+#[test]
+fn draft_save_uses_view_target_before_submission_and_prefers_existing_binding() {
+    let mut state = draft_test_state();
+    let path = state.draft_path.clone().unwrap();
+    state.enter_teammate_view("viewed-child");
+    state.set_input_text("new child draft");
+    assert!(state.subagent_input_target.is_none());
+    state.save_draft();
+    let saved: PersistedInputDraft =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved.subagent_input_target.as_deref(), Some("viewed-child"));
+
+    state.subagent_input_target = Some("original-child".into());
+    state.save_draft();
+    let saved: PersistedInputDraft =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved.subagent_input_target.as_deref(),
+        Some("original-child")
+    );
+    assert!(state.discard_input_draft());
+}
+
+#[test]
+fn targeted_restore_forces_literal_and_merges_only_the_same_recipient() {
+    let mut state = draft_test_state();
+    let path = state.draft_path.clone().unwrap();
+    std::fs::write(
+        &path,
+        r#"{"text":"/saved","intent":"command_eligible","subagent_input_target":"child"}"#,
+    )
+    .unwrap();
+    state.set_input_text("typed during loading");
+    state.subagent_input_target = Some("child".into());
+    state.restore_draft();
+
+    assert_eq!(state.input, "/saved\ntyped during loading");
+    assert_eq!(state.input_draft_target(), Some("child"));
+    assert_eq!(
+        state.prepared_input().unwrap().intent,
+        crate::types::InputIntent::Literal
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn conflicting_recipients_keep_both_drafts_and_protect_the_recoverable_file() {
+    for (saved_target, current_target) in [
+        (Some("child-a"), None),
+        (None, Some("child-b")),
+        (Some("child-a"), Some("child-b")),
+    ] {
+        let mut state = draft_test_state();
+        let path = state.draft_path.clone().unwrap();
+        let saved = PersistedInputDraft {
+            input: "saved draft".into(),
+            subagent_input_target: saved_target.map(str::to_string),
+        };
+        let text = serde_json::to_string(&saved).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        state.set_input_text("current draft");
+        state.subagent_input_target = current_target.map(str::to_string);
+        let current = state.prepared_input().unwrap();
+
+        state.restore_draft();
+
+        assert_eq!(state.prepared_input().unwrap(), current);
+        assert_eq!(state.input_draft_target(), current_target);
+        assert!(state.draft_restore_blocked);
+        assert_eq!(state.toast_queue.len(), 1);
+        assert!(matches!(
+            state.toast_queue.back().unwrap().kind,
+            ToastKind::Warning
+        ));
+        state.save_draft();
+        state.clear_draft();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // 用户显式清空当前输入后可重试恢复；原文件在重试前不能被顺带删除。
+        assert!(state.discard_input_draft());
+        assert!(state.input.is_empty());
+        assert!(state.input_draft_target().is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        state.restore_draft();
+        assert_eq!(state.input, "saved draft");
+        assert_eq!(state.input_draft_target(), saved_target);
+        assert!(!state.draft_restore_blocked);
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn malformed_targeted_draft_is_preserved_not_restored_as_parent_text() {
+    let mut state = draft_test_state();
+    let path = state.draft_path.clone().unwrap();
+    let text = r#"{"text":"child draft","subagent_input_target":17}"#;
+    std::fs::write(&path, text).unwrap();
+
+    state.restore_draft();
+    state.save_draft();
+    state.clear_draft();
+
+    assert!(state.input.is_empty());
+    assert!(state.draft_restore_blocked);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn draft_target_view_requires_live_target_and_discard_releases_only_unsent_draft() {
+    let mut state = draft_test_state();
+    let path = state.draft_path.clone().unwrap();
+    state.set_input_text("child draft");
+    state.subagent_input_target = Some("child".into());
+    state.bg_agent_selection = Some(0);
+    state
+        .active_agent_tasks
+        .insert("child".into(), bg_task("child", true, 0));
+    state.save_draft();
+
+    assert!(state.restore_input_draft_target_view());
+    assert_eq!(state.viewing_agent_task_id.as_deref(), Some("child"));
+    assert_eq!(state.bg_agent_selection, None);
+    assert_eq!(state.input_intent, crate::types::InputIntent::Literal);
+    state.active_agent_tasks.get_mut("child").unwrap().status =
+        crate::types::AgentTaskStatus::Completed;
+    state.exit_teammate_view();
+    assert!(!state.restore_input_draft_target_view());
+    assert!(state.viewing_agent_task_id.is_none());
+    assert_eq!(state.input_draft_target(), Some("child"));
+
+    let (_response, receiver) = tokio::sync::mpsc::channel(1);
+    state.pending_subagent_input = Some(PendingSubagentInput {
+        task_id: "child".into(),
+        input: state.prepared_input().unwrap(),
+        response: receiver,
+    });
+    assert!(!state.discard_input_draft());
+    assert_eq!(state.input, "child draft");
+    assert!(path.exists());
+    state.pending_subagent_input = None;
+    assert!(state.discard_input_draft());
+    assert_eq!(state.input, "");
+    assert_eq!(state.input_line_count, 1);
+    assert!(state.input_draft_target().is_none());
+    assert!(!path.exists());
+    state.save_draft();
+    assert!(!path.exists());
+}
+
 /// 列表年龄要按"拉取时刻"算，而不是"收到消息的时刻"：会话开着两小时后再看，
 /// 一份两小时前从磁盘缓存读出来的列表不能显示成"刚拉的"。
 #[test]

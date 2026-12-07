@@ -33,6 +33,15 @@ pub(crate) struct PendingSubagentInput {
     pub response: tokio::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+/// 磁盘草稿只保存正文和收件人；运行时入队回执绝不能跨进程恢复。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedInputDraft {
+    #[serde(flatten)]
+    input: crate::types::UserInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent_input_target: Option<String>,
+}
+
 pub struct ChatState {
     pub chat_history: Vec<ChatEntry>,
     pub input: String,
@@ -560,6 +569,8 @@ pub struct ChatState {
     pub toast_queue: VecDeque<Toast>,
     pub send_animation_since: Option<Instant>,
     pub draft_path: Option<std::path::PathBuf>,
+    /// 恢复冲突/失败时保护原文件，后续自动保存与发送清理都不能覆盖它。
+    draft_restore_blocked: bool,
     pub request_clear_screen: bool,
     pub show_paste_confirmation: bool,
     pub pending_paste: Option<String>,
@@ -741,17 +752,59 @@ impl ChatState {
         }
     }
 
-    /// Save current input draft to file
+    /// 输入草稿绑定的子收件人；不随详情视图切换或目标消失而回退到父代理。
+    pub fn input_draft_target(&self) -> Option<&str> {
+        self.subagent_input_target.as_deref()
+    }
+
+    /// 显式回到草稿收件人的详情。目标不在可用后台任务中时保留绑定并返回 false。
+    pub fn restore_input_draft_target_view(&mut self) -> bool {
+        let Some(task_id) = self.subagent_input_target.clone() else {
+            return false;
+        };
+        let available = self.active_agent_tasks.get(&task_id).is_some_and(|task| {
+            task.is_async
+                && matches!(
+                    task.status,
+                    crate::types::AgentTaskStatus::Running
+                        | crate::types::AgentTaskStatus::Background
+                )
+        });
+        if !available {
+            return false;
+        }
+        self.enter_teammate_view(&task_id);
+        self.bg_agent_selection = None;
+        self.input_intent = crate::types::InputIntent::Literal;
+        true
+    }
+
+    /// Save current input draft to file. 被拒绝合并的磁盘草稿必须留待用户恢复。
     pub fn save_draft(&self) {
+        if self.draft_restore_blocked {
+            return;
+        }
         if let Some(ref path) = self.draft_path {
-            let Ok(input) = self.prepared_input() else {
+            let Ok(mut input) = self.prepared_input() else {
                 return;
             };
             if !input.text.trim().is_empty() || !input.images.is_empty() {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if let Ok(text) = serde_json::to_string(&input) {
+                let target = self
+                    .subagent_input_target
+                    .as_ref()
+                    .or(self.viewing_agent_task_id.as_ref())
+                    .cloned();
+                if target.is_some() {
+                    input.intent = crate::types::InputIntent::Literal;
+                }
+                let draft = PersistedInputDraft {
+                    input,
+                    subagent_input_target: target,
+                };
+                if let Ok(text) = serde_json::to_string(&draft) {
                     let _ = std::fs::write(path, text);
                 }
             } else {
@@ -760,35 +813,111 @@ impl ChatState {
         }
     }
 
-    /// Restore draft from file
+    /// Restore draft from file.
     ///
-    /// 草稿排在前，输入框里已有的内容（初始化等待期间敲的字）接在后面 ——
-    /// 规则和 `restore_queued_messages_to_input` 一致：先敲的内容不能被后恢复的内容覆盖。
-    /// 草稿文件取完即删，不会连续两次启动都恢复同一段。
+    /// 同一收件人的草稿排在前，初始化期间敲的内容接在后面；不同收件人绝不合并。
+    /// 成功恢复后才删文件，冲突/失败则保护原文件免遭自动保存或发送清理覆盖。
     pub fn restore_draft(&mut self) {
-        let Some(path) = self.draft_path.as_ref() else {
+        let Some(path) = self.draft_path.clone() else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.draft_restore_blocked = false;
+                return;
+            }
+            Err(_) => {
+                self.block_draft_restore("ui.agent.input.draft_restore_failed");
+                return;
+            }
         };
         if text.trim().is_empty() {
-            let _ = std::fs::remove_file(path);
+            if std::fs::remove_file(&path).is_err() {
+                self.block_draft_restore("ui.agent.input.draft_restore_failed");
+            } else {
+                self.draft_restore_blocked = false;
+            }
             return;
         }
-        let _ = std::fs::remove_file(path);
+        let draft = match serde_json::from_str::<PersistedInputDraft>(&text) {
+            Ok(draft) => draft,
+            // 旧版还支持纯文本。带收件人标记却无法解析的数据不能变成父正文。
+            Err(_) if text.contains("\"subagent_input_target\"") => {
+                self.block_draft_restore("ui.agent.input.draft_restore_failed");
+                return;
+            }
+            Err(_) => PersistedInputDraft {
+                input: text.into(),
+                subagent_input_target: None,
+            },
+        };
+        let mut restored = draft.input;
+        if draft.subagent_input_target.is_some() {
+            restored.intent = crate::types::InputIntent::Literal;
+        }
+        let current = match self.prepared_input() {
+            Ok(current) => current,
+            Err(_) => {
+                self.block_draft_restore("ui.agent.input.draft_restore_failed");
+                return;
+            }
+        };
+        if !current.text.is_empty() || !current.images.is_empty() {
+            let current_target = self
+                .subagent_input_target
+                .as_ref()
+                .or(self.viewing_agent_task_id.as_ref());
+            if current_target != draft.subagent_input_target.as_ref() {
+                self.block_draft_restore("ui.agent.input.draft_target_conflict");
+                return;
+            }
+            restored.text.push('\n');
+            restored.text.push_str(&current.text);
+            restored.images.extend(current.images);
+            restored.intent = crate::types::InputIntent::Literal;
+        }
+        if std::fs::remove_file(&path).is_err() {
+            self.block_draft_restore("ui.agent.input.draft_restore_failed");
+            return;
+        }
+        self.draft_restore_blocked = false;
+        self.subagent_input_target = draft.subagent_input_target;
+        self.set_user_input(restored);
+    }
 
-        let mut restored =
-            serde_json::from_str::<crate::types::UserInput>(&text).unwrap_or_else(|_| text.into());
-        if let Ok(current) = self.prepared_input() {
-            if !current.text.is_empty() || !current.images.is_empty() {
-                restored.text.push('\n');
-                restored.text.push_str(&current.text);
-                restored.images.extend(current.images);
-                restored.intent = crate::types::InputIntent::Literal;
+    fn block_draft_restore(&mut self, message_key: &str) {
+        self.draft_restore_blocked = true;
+        self.push_toast(&crate::core::i18n::t1(message_key), ToastKind::Warning);
+    }
+
+    /// 显式丢弃当前输入；正在等待发送回执时拒绝，以免旧回执复活/清除新草稿。
+    /// 恢复冲突时只清空输入框，原磁盘草稿仍保留，可随后调用 restore_draft 重试。
+    pub fn discard_input_draft(&mut self) -> bool {
+        if self.pending_subagent_input.is_some() {
+            return false;
+        }
+        if !self.draft_restore_blocked {
+            if let Some(path) = &self.draft_path {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        self.block_draft_restore("ui.agent.input.draft_restore_failed");
+                        return false;
+                    }
+                }
             }
         }
-        self.set_user_input(restored);
+        if self.pending_clipboard_read.take().is_some() {
+            self.paste_in_progress = false;
+            self.paste_end_time = Some(Instant::now());
+        }
+        self.set_input_text("");
+        self.subagent_input_target = None;
+        self.history_index = None;
+        self.history_input_snapshot = None;
+        true
     }
 
     /// 把输入框整体重设为 `text`（重建 textarea，同步 `input` 与行数计数器）。
@@ -837,6 +966,9 @@ impl ChatState {
 
     /// Clear saved draft
     pub fn clear_draft(&self) {
+        if self.draft_restore_blocked {
+            return;
+        }
         if let Some(ref path) = self.draft_path {
             let _ = std::fs::remove_file(path);
         }
@@ -1146,6 +1278,7 @@ impl ChatState {
             toast_queue: VecDeque::new(),
             send_animation_since: None,
             draft_path: resolve_draft_path(),
+            draft_restore_blocked: false,
             request_clear_screen: false,
             show_paste_confirmation: false,
             pending_paste: None,
