@@ -836,13 +836,17 @@ impl ChatState {
                 return;
             }
             Err(_) => {
-                self.block_draft_restore("ui.agent.input.draft_restore_failed");
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_restore_failed",
+                ));
                 return;
             }
         };
         if text.trim().is_empty() {
             if std::fs::remove_file(&path).is_err() {
-                self.block_draft_restore("ui.agent.input.draft_restore_failed");
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_restore_failed",
+                ));
             } else {
                 self.draft_restore_blocked = false;
             }
@@ -852,7 +856,9 @@ impl ChatState {
             Ok(draft) => draft,
             // 旧版还支持纯文本。带收件人标记却无法解析的数据不能变成父正文。
             Err(_) if text.contains("\"subagent_input_target\"") => {
-                self.block_draft_restore("ui.agent.input.draft_restore_failed");
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_restore_failed",
+                ));
                 return;
             }
             Err(_) => PersistedInputDraft {
@@ -867,7 +873,9 @@ impl ChatState {
         let current = match self.prepared_input() {
             Ok(current) => current,
             Err(_) => {
-                self.block_draft_restore("ui.agent.input.draft_restore_failed");
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_restore_failed",
+                ));
                 return;
             }
         };
@@ -877,7 +885,9 @@ impl ChatState {
                 .as_ref()
                 .or(self.viewing_agent_task_id.as_ref());
             if current_target != draft.subagent_input_target.as_ref() {
-                self.block_draft_restore("ui.agent.input.draft_target_conflict");
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_target_conflict",
+                ));
                 return;
             }
             restored.text.push('\n');
@@ -886,17 +896,21 @@ impl ChatState {
             restored.intent = crate::types::InputIntent::Literal;
         }
         if std::fs::remove_file(&path).is_err() {
-            self.block_draft_restore("ui.agent.input.draft_restore_failed");
+            self.block_draft_restore(&crate::core::i18n::t1(
+                "ui.agent.input.draft_restore_failed",
+            ));
             return;
         }
-        self.draft_restore_blocked = false;
+        // 图片恢复会同步输入并触发自动保存，不能重新创建已消费的磁盘草稿。
+        self.draft_restore_blocked = true;
         self.subagent_input_target = draft.subagent_input_target;
         self.set_user_input(restored);
+        self.draft_restore_blocked = false;
     }
 
-    fn block_draft_restore(&mut self, message_key: &str) {
+    fn block_draft_restore(&mut self, message: &str) {
         self.draft_restore_blocked = true;
-        self.push_toast(&crate::core::i18n::t1(message_key), ToastKind::Warning);
+        self.push_toast(message, ToastKind::Warning);
     }
 
     /// 显式丢弃当前输入；正在等待发送回执时拒绝，以免旧回执复活/清除新草稿。
@@ -911,7 +925,9 @@ impl ChatState {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(_) => {
-                        self.block_draft_restore("ui.agent.input.draft_restore_failed");
+                        self.block_draft_restore(&crate::core::i18n::t1(
+                            "ui.agent.input.draft_restore_failed",
+                        ));
                         return false;
                     }
                 }
