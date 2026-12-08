@@ -161,6 +161,9 @@ pub struct ChatEntry {
     /// on completed thinking blocks while new blocks are still streaming.
     #[serde(skip)]
     pub reasoning_finished_elapsed_ms: Option<u128>,
+    /// 思考结束时保留最后显示的动画帧；历史恢复时使用默认静态标记。
+    #[serde(skip)]
+    pub reasoning_finished_marker: Option<String>,
     /// 思考块**开始**的时刻，用于流式期间的实时计时（"Thinking 5s…"）。
     ///
     /// 为什么不能用 `reasoning_finished_elapsed_ms`：那是结束时刻冻结的值，
@@ -264,6 +267,7 @@ impl ChatEntry {
             confirmation_correlation_id: None,
             reasoning_content: None,
             reasoning_finished_elapsed_ms: None,
+            reasoning_finished_marker: None,
             reasoning_started_at: None,
             is_welcome: false,
             // 新增字段
@@ -1568,7 +1572,12 @@ pub struct AskUserQuestionItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     pub options: Vec<AskUserQuestionOption>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        rename = "multiSelect",
+        alias = "multi_select",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub multi_select: bool,
 }
 

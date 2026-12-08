@@ -48,9 +48,9 @@ fn text(lines: &[ratatui::text::Line<'_>]) -> String {
         .join("\n")
 }
 
-/// 复现管道测试命令：完整动作独立展示，超时诊断仅在展开时出现。
+/// 复现管道测试命令：完整动作与实际超时原因默认可见，展开不重复原因。
 #[tokio::test]
-async fn bash_warning_keeps_command_and_moves_auto_diagnostic_to_details() {
+async fn bash_warning_keeps_command_and_actual_auto_diagnostic_visible_once() {
     let state = crate::ui::state::ChatState::test_fixture();
     let command = "go test ./server ./db ./agent ./config -count=1 2>&1 | tail -30";
     let mut req = request(
@@ -84,7 +84,8 @@ async fn bash_warning_keeps_command_and_moves_auto_diagnostic_to_details() {
         );
         let rendered = text(&lines);
         assert!(rendered.starts_with(&i18n::t1("ui.confirm.title.bash")));
-        assert!(!rendered.contains("AI classifier"));
+        let compact: String = rendered.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert_eq!(compact.matches("AIclassifiertimedoutafter2s").count(), 1);
         assert!(!rendered.contains("Complex Command"));
         let reconstructed: String = lines
             .iter()
@@ -111,9 +112,95 @@ async fn bash_warning_keeps_command_and_moves_auto_diagnostic_to_details() {
         "",
         theme,
     ));
-    assert!(expanded.contains("AI classifier timed out after 2s"));
+    assert_eq!(
+        expanded.matches("AI classifier timed out after 2s").count(),
+        1
+    );
     let lines = build_confirmation_card_block(&confirmation, 80, 1, false, false, false, "", theme);
     crate::assert_lines_render!("bash_confirmation_action_first", 80, 18, &lines);
+}
+
+#[tokio::test]
+async fn cancellation_response_relays_exact_correlation_without_assuming_turn_ownership() {
+    use crate::core::confirmation_bus::types::ToolConfirmationResponse;
+    use crate::types::ToolConfirmationOutcome;
+    let (tx, mut rx) = mpsc::channel(1);
+    for message_id in [7, 0] {
+        for outcome in [
+            ToolConfirmationOutcome::Cancel,
+            ToolConfirmationOutcome::ProceedOnce,
+        ] {
+            let approved = outcome == ToolConfirmationOutcome::ProceedOnce;
+            relay_confirmation_bus_message(
+                &tx,
+                message_id,
+                Message::ToolConfirmationResponse(ToolConfirmationResponse::from_user_decision(
+                    "child-correlation".into(),
+                    outcome,
+                    None,
+                )),
+            )
+            .await;
+            if approved {
+                assert!(rx.try_recv().is_err(), "用户批准不能被转发成取消");
+            } else {
+                let StreamMessage::Trace {
+                    message_id: forwarded,
+                    event,
+                    payload,
+                } = rx.try_recv().unwrap()
+                else {
+                    panic!("expected cancellation trace");
+                };
+                assert_eq!(forwarded, message_id);
+                assert_eq!(event, "tool_confirmation_cancelled");
+                assert_eq!(
+                    payload,
+                    serde_json::json!({"correlation_id": "child-correlation"})
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn classifier_ask_and_unavailable_reasons_are_visible_once_for_all_permission_cards() {
+    let state = crate::ui::state::ChatState::test_fixture();
+    for diagnostic in [
+        "AI classifier requires approval: destructive action",
+        "AI classifier unavailable: request timed out after 2s",
+    ] {
+        for name in ["Bash", "PluginAction"] {
+            let reason = i18n::t1("ui.confirm.auto_reason").replace("{reason}", diagnostic);
+            let mut req = request(name, serde_json::json!({"command": "review action"}));
+            req.presentation.auto_fallback = true;
+            req.reason = Some(reason.clone());
+            // 非 Bash 正文可能已经带同一行原因；Bash 警告也可能等于原因。
+            req.prompt = Some(format!("{reason}\nReview the action"));
+            req.presentation.tool_warning = Some(reason.clone());
+            let confirmation = relay(req).await;
+            for expanded in [false, true] {
+                let rendered = text(&build_confirmation_card_block(
+                    &confirmation,
+                    120,
+                    1,
+                    expanded,
+                    false,
+                    false,
+                    "",
+                    state.theme_manager.current(),
+                ));
+                assert_eq!(
+                    rendered.matches(diagnostic).count(),
+                    1,
+                    "{name}: {rendered}"
+                );
+                for choice in ["1. ", "2. ", "3. ", "4. "] {
+                    assert!(rendered.contains(choice), "真实原因不能代替用户选择");
+                }
+            }
+        }
+    }
 }
 
 /// 显式规则的原因仍默认可见，不因为文案包含 Auto 前缀就被当作诊断隐藏。
@@ -235,6 +322,29 @@ async fn ask_user_question_keeps_its_dedicated_confirmation_type() {
     assert_eq!(questions[0].question, "Choose a target");
     assert!(questions[0].multi_select);
     assert_eq!(questions[0].options.len(), 2);
+}
+
+/// 畸形旧总线载荷只能留下拒绝记录，不能降级为可批准的通用权限卡。
+#[tokio::test]
+async fn invalid_ask_user_question_is_resolved_as_rejected() {
+    let confirmation = relay(request(
+        "AskUserQuestion",
+        serde_json::json!({"questions": []}),
+    ))
+    .await;
+    assert!(matches!(
+        confirmation.operation_type,
+        ConfirmationType::AskUserQuestion
+    ));
+    assert_eq!(
+        confirmation.outcome_state,
+        crate::types::ConfirmationOutcomeState::Rejected
+    );
+    assert!(confirmation
+        .outcome
+        .as_deref()
+        .unwrap()
+        .contains("1-4 questions"));
 }
 
 /// 旧会话和旧总线请求没有展示字段时仍能读取，未知来源不隐藏原始原因。

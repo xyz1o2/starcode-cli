@@ -537,9 +537,28 @@ pub fn build_confirmation_card_block(
         }
     }
 
+    let reason = confirmation
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    let reason_in_details = reason.is_some_and(|reason| match &confirmation.details {
+        ConfirmationDetails::Generic { title, prompt } => {
+            title.trim() == reason || prompt.lines().any(|line| line.trim() == reason)
+        }
+        _ => false,
+    });
     // 工具警告与自动审批原因可以同时存在，安全提示默认可见而非藏到详情。
     if matches!(confirmation.operation_type, ConfirmationType::ShellCommand) {
-        if let Some(warning) = confirmation.presentation.tool_warning.as_deref() {
+        if let Some(warning) = confirmation
+            .presentation
+            .tool_warning
+            .as_deref()
+            .filter(|warning| {
+                // 完全相同的原因稍后统一显示；独立的安全警告不能被 Auto 信息吞掉。
+                Some(warning.trim()) != reason
+            })
+        {
             for wrapped in
                 crate::ui::utils::text::wrap_detail(warning, wrap_width.saturating_sub(2).max(1))
             {
@@ -551,20 +570,11 @@ pub fn build_confirmation_card_block(
         }
     }
 
-    // 来源通过展示元数据传递，不解析中英文诊断；显式 ask、敏感路径仍原样可见。
-    if let Some(reason) = confirmation
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let summary = if confirmation.presentation.auto_fallback {
-            i18n::t1("ui.confirm.auto_fallback")
-        } else {
-            reason.to_string()
-        };
+    // Ask 与 Unavailable 的真实原因必须默认可见；不把分类结果都改称“需要确认”。
+    // 正文已完整显示同一行时不重复，展开说明区也不再抄写第二遍。
+    if let Some(reason) = reason.filter(|_| !reason_in_details) {
         for wrapped in
-            crate::ui::utils::text::wrap_detail(&summary, wrap_width.saturating_sub(2).max(1))
+            crate::ui::utils::text::wrap_detail(reason, wrap_width.saturating_sub(2).max(1))
         {
             lines.push(Line::from(Span::styled(
                 format!("  {wrapped}"),
@@ -665,20 +675,6 @@ pub fn build_confirmation_card_block(
     // ── Explanation section (Ctrl+E) ──
     if show_explanation {
         lines.push(Line::from(""));
-        if let Some(reason) = confirmation
-            .reason
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            for wrapped in
-                crate::ui::utils::text::wrap_detail(reason, wrap_width.saturating_sub(2).max(1))
-            {
-                lines.push(Line::from(Span::styled(
-                    format!("  {wrapped}"),
-                    Style::default().fg(palette.secondary),
-                )));
-            }
-        }
         lines.push(Line::from(Span::styled(
             i18n::t1("ui.confirm.explain.title"),
             Style::default()

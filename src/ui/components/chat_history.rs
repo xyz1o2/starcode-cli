@@ -89,6 +89,16 @@ pub struct DocumentCache {
     pub lines: std::rc::Rc<Vec<Line<'static>>>,
 }
 
+impl DocumentCache {
+    pub(crate) fn thinking_marker(&self, entry_idx: usize) -> Option<&'static str> {
+        self.key
+            .thinking_markers
+            .iter()
+            .find(|(idx, _)| *idx == entry_idx)
+            .map(|(_, marker)| *marker)
+    }
+}
+
 /// 判断“这份文档还能不能复用”的指纹。
 ///
 /// 覆盖所有会改变渲染结果、但**不一定**经过 `mark_dirty` 的输入：
@@ -123,6 +133,7 @@ pub struct DocumentKey {
     selection: Option<crate::ui::selection::SelectionRange>,
     typewriter: Vec<(usize, usize)>,
     tool_status_colors: Vec<(usize, Color)>,
+    thinking_markers: Vec<(usize, &'static str)>,
 }
 
 fn fnv_mix(mut hash: u64, value: u64) -> u64 {
@@ -204,6 +215,26 @@ impl DocumentKey {
                             entry,
                             state.theme_manager.current(),
                         ),
+                    )
+                })
+                .collect(),
+            thinking_markers: state
+                .chat_history
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.entry_type == ChatEntryType::Assistant
+                        && entry.is_streaming == Some(true)
+                        && !entry_is_hidden(state, entry)
+                        && entry
+                            .reasoning_content
+                            .as_deref()
+                            .is_some_and(|text| !text.trim().is_empty() && text.trim() != "empty")
+                })
+                .map(|(idx, _)| {
+                    (
+                        idx,
+                        super::common::spinner::get_thinking_marker_frame(state.animation_tick),
                     )
                 })
                 .collect(),
@@ -332,7 +363,22 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
                         state.theme_manager.current(),
                     ))
             });
+        // 只在标记换帧时刷新这条思考块；无新 token 也要穿过两层缓存。
+        let thinking_marker_changed = is_streaming
+            && entry.entry_type == ChatEntryType::Assistant
+            && entry
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty() && text.trim() != "empty")
+            && state
+                .document_cache
+                .as_ref()
+                .and_then(|cache| cache.thinking_marker(idx))
+                != Some(super::common::spinner::get_thinking_marker_frame(
+                    state.animation_tick,
+                ));
         let stale = tool_status_changed
+            || thinking_marker_changed
             || state.virtual_list.is_dirty(idx)
             || !state.rendered_cache.contains_key(&idx)
             || if has_live_text {
@@ -1049,6 +1095,88 @@ mod typewriter_cache_tests {
             state.animation_tick += 100;
             let reused = render_chat_lines(&mut state, width);
             assert!(std::rc::Rc::ptr_eq(&done, &reused), "终态不再消耗动画重绘");
+        }
+    }
+
+    #[test]
+    fn thinking_marker_animates_then_freezes_without_a_completion_jump() {
+        use crate::types::ChatEntry;
+        use crate::ui::components::common::spinner::get_thinking_marker_frame;
+        use crate::ui::services::stream::finalize_entry_streaming;
+
+        let marker_of = |lines: &[Line<'_>]| {
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find_map(|span| span.content.chars().next())
+                .unwrap()
+        };
+        for width in [24, 44, 96] {
+            for expanded in [false, true] {
+                for tick in [0, 3, 6, 9, 12, 15] {
+                    let mut state = ChatState::test_fixture();
+                    state.typewriter.enabled = false;
+                    state.chat_history = vec![ChatEntry::assistant("")
+                        .with_reasoning("Checking the implementation")
+                        .with_streaming(true)];
+                    state.chat_history[0].reasoning_started_at =
+                        Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+                    if expanded {
+                        state.expanded_thinking_indices.insert(0);
+                    }
+                    state.animation_tick = tick;
+                    let first = render_chat_lines(&mut state, width);
+                    let height = state.last_item_heights.clone();
+                    assert_eq!(
+                        marker_of(&first).to_string(),
+                        get_thinking_marker_frame(tick)
+                    );
+                    state.animation_tick += 1;
+                    let unchanged = render_chat_lines(&mut state, width);
+                    assert!(std::rc::Rc::ptr_eq(&first, &unchanged));
+
+                    // 没有新 token 也必须同时穿过文档缓存和条目缓存换帧。
+                    state.animation_tick = tick + 3;
+                    let animated = render_chat_lines(&mut state, width);
+                    let last_marker = marker_of(&animated);
+                    assert_ne!(marker_of(&first), last_marker);
+                    assert_eq!(last_marker.to_string(), get_thinking_marker_frame(tick + 3));
+                    assert_eq!(state.last_item_heights, height);
+                    let area = Rect::new(0, 0, width, animated.len() as u16);
+                    let mut buffer = ratatui::buffer::Buffer::empty(area);
+                    crate::ui::utils::render::write_lines_to_buffer(
+                        &mut buffer,
+                        area,
+                        &animated,
+                        0,
+                    );
+                    assert_eq!(buffer[(0, 0)].symbol(), last_marker.to_string());
+
+                    // 事件循环已推进时钟但尚未绘制：冻结的是屏幕上一帧，
+                    // 不能借完成态之名再偷偷换一次字形。
+                    state.animation_tick = tick + 6;
+                    finalize_entry_streaming(&mut state, 0);
+                    let finished = render_chat_lines(&mut state, width);
+                    assert_eq!(marker_of(&finished), last_marker);
+                    let text: String = finished
+                        .iter()
+                        .flat_map(|line| &line.spans)
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    assert!(text.contains("Thought for"), "{text}");
+                    state.animation_tick += 100;
+                    finalize_entry_streaming(&mut state, 0);
+                    let repeated = render_chat_lines(&mut state, width);
+                    assert_eq!(marker_of(&repeated), last_marker);
+                    let reused = render_chat_lines(&mut state, width);
+                    assert!(std::rc::Rc::ptr_eq(&repeated, &reused));
+
+                    // 缓存清空或窗口缩放后也不能退回固定的 ∴。
+                    state.animation_tick += 100;
+                    let resized = render_chat_lines(&mut state, width + 1);
+                    assert_eq!(marker_of(&resized), last_marker);
+                }
+            }
         }
     }
 

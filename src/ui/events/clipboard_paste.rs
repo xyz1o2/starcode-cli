@@ -283,19 +283,22 @@ pub(crate) fn paste_confirmation_text(state: &mut ChatState, text: &str) -> bool
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     match clipboard_target(state) {
         Some(ClipboardTarget::Question { question_index, .. }) => {
-            let other_idx = state
+            let question = state
                 .pending_confirmation_entry_idx
                 .and_then(|idx| state.chat_history.get(idx))
                 .and_then(|entry| entry.confirmation.as_ref())
                 .and_then(|confirmation| match &confirmation.details {
                     crate::types::ConfirmationDetails::AskUserQuestion { questions } => questions
                         .get(question_index)
-                        .map(|question| question.options.len()),
+                        .map(|question| (question.options.len(), question.question.clone())),
                     _ => None,
                 });
-            let Some(other_idx) = other_idx else {
-                return false;
+            let Some((other_idx, question_text)) = question else {
+                // 检查页没有输入目标，仍消费粘贴，不能泄漏到背后的主输入框。
+                return true;
             };
+            state.pending_question_answers.retain(|answer| answer.question != question_text);
+            state.pending_question_scroll = 0;
             state.pending_confirmation_choice = other_idx;
             state.pending_question_other_focused = true;
             state.pending_other_input.push_str(&normalized);
@@ -866,10 +869,18 @@ mod tests {
         state.pending_tool_call_id = Some("question-1".into());
         state.pending_confirmation_entry_idx = Some(idx);
         state.pending_confirmation_choice = 0;
+        state.pending_question_answers.push(crate::types::AskUserAnswer {
+            question: "Choose".into(), selected: vec!["Default".into()], text_input: None,
+        });
 
         assert!(paste_confirmation_text(&mut state, "custom\r\nanswer"));
         assert_eq!(state.pending_confirmation_choice, 1);
         assert!(state.pending_question_other_focused);
+        assert_eq!(state.pending_other_input, "custom\nanswer");
+        assert!(state.pending_question_answers.is_empty());
+        assert!(state.input.is_empty());
+        state.pending_question_index = 1; // review
+        assert!(paste_confirmation_text(&mut state, "not a question"));
         assert_eq!(state.pending_other_input, "custom\nanswer");
         assert!(state.input.is_empty());
     }

@@ -154,7 +154,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                             state.animation_tick,
                         )
                     } else {
-                        "∴"
+                        entry.reasoning_finished_marker.as_deref().unwrap_or("∴")
                     };
 
                     if is_expanded {

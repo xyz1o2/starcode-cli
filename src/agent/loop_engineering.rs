@@ -656,6 +656,21 @@ impl RecoveryManager {
         }
     }
 
+    /// Provider 错误预算只覆盖连续失败；一次成功响应后不能继续消耗旧请求的预算。
+    /// 工具失败及其历史必须保留，避免成功读文件掩盖反复失败的编辑。
+    pub(crate) fn reset_llm_retries(&mut self) {
+        self.retry_counts.retain(|bucket, _| {
+            matches!(
+                bucket,
+                RetryBucket::ToolFailure(_)
+                    | RetryBucket::CompilationError
+                    | RetryBucket::TestFailure
+            )
+        });
+        self.current_provider_index = 0;
+        self.failed_strategies.clear();
+    }
+
     pub fn handle_error(
         &mut self,
         error: &AgentError,
@@ -1111,6 +1126,43 @@ fn analyze_test_failure(error_msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_provider_request_resets_only_provider_recovery_budgets() {
+        let mut manager = RecoveryManager::new(vec!["backup".into()]);
+        let tool = RetryBucket::ToolFailure("Edit".into());
+        for bucket in [
+            RetryBucket::Llm(crate::llm::error_kind::LlmErrorKind::StreamTimeout),
+            RetryBucket::PromptTooLong,
+            RetryBucket::MaxOutputTokens,
+            RetryBucket::RateLimit,
+            RetryBucket::Streaming,
+            tool.clone(),
+            RetryBucket::CompilationError,
+            RetryBucket::TestFailure,
+        ] {
+            manager.retry_counts.insert(bucket, 3);
+        }
+        manager.current_provider_index = 1;
+        manager.record_failed_strategy(RecoveryFailure::RateLimit, FailedStrategy::ProviderSwitch);
+        manager
+            .known_tool_failures
+            .insert("Edit".into(), vec!["missing text".into()]);
+        manager.reset_llm_retries();
+        assert_eq!(manager.retry_counts.len(), 3);
+        assert_eq!(manager.retry_counts.get(&tool), Some(&3));
+        assert_eq!(
+            manager.retry_counts.get(&RetryBucket::CompilationError),
+            Some(&3)
+        );
+        assert_eq!(
+            manager.retry_counts.get(&RetryBucket::TestFailure),
+            Some(&3)
+        );
+        assert_eq!(manager.current_provider_index, 0);
+        assert!(manager.failed_strategies.is_empty());
+        assert_eq!(manager.known_tool_failures["Edit"], vec!["missing text"]);
+    }
 
     /// 恢复策略失败记录必须类型化，且真正被后续查询命中。
     #[test]

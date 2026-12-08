@@ -154,6 +154,9 @@ impl Agent {
         recovery_manager: &mut RecoveryManager,
         loop_state: &mut LoopState,
     ) -> LlmResult {
+        if self.is_aborted() {
+            return LlmResult::Error(AgentEvent::Done);
+        }
         let prepare_started_at = Instant::now();
         self.emit_event(AgentEvent::Trace {
             event: "model_request_preparing".to_string(),
@@ -882,6 +885,9 @@ impl Agent {
 
         // 成功响应：重置回退状态，使下一次失败从首选项重新开始
         self.model_fallback.reset();
+        if !was_truncated {
+            recovery_manager.reset_llm_retries();
+        }
 
         LlmResult::Success {
             content: current_content,
@@ -914,6 +920,10 @@ impl Agent {
         context_window: usize,
     ) -> LlmResult {
         use crate::llm::error_kind::{diagnose, retry_after_secs, LlmErrorKind};
+
+        if self.is_aborted() {
+            return LlmResult::Error(AgentEvent::Done);
+        }
 
         let recovery_context = RecoveryContext {
             current_tokens: estimated_tokens,
@@ -961,12 +971,16 @@ impl Agent {
                 | LlmErrorKind::Overloaded
                 | LlmErrorKind::Unknown
         ) {
-            // 退避预算用尽后保留已知错误原因，不再落入未知断流的第二套重试。
+            // 先退避重试，再有限地尝试用户配置的备用模型；没有备用项时
+            // 保留原始错误，不落入未知断流的第二套重试，也不压缩历史。
             if let Some(result) = self
                 .backoff_retry(&err_str, kind, recovery_manager, current_turn)
                 .await
             {
                 return result;
+            }
+            if self.try_configured_model_fallback(&err_str) {
+                return LlmResult::Retry;
             }
             return LlmResult::Error(AgentEvent::Error(diagnose(&err_str)));
         }
@@ -1045,55 +1059,10 @@ impl Agent {
                 crate::utils::logging::append_debug_log_line(
                     "[RECOVERY] Switching provider and retry",
                 );
-                // 优先使用环境变量中配置的单个后备模型/端点（保持原有行为）
-                let fallback_model = std::env::var("STAR_FALLBACK_MODEL").ok();
-                let fallback_url = std::env::var("STAR_FALLBACK_BASE_URL").ok();
-                if let Some(ref alt_model) = fallback_model {
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[RECOVERY] Switching to STAR_FALLBACK_MODEL: {} -> {}",
-                        self.client.model, alt_model
-                    ));
-                    self.client.set_model(alt_model);
-                    self.emit_fallback_event(&err_str, alt_model, None);
-                } else if let Some(ref url) = fallback_url {
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[RECOVERY] Switching to STAR_FALLBACK_BASE_URL: {}",
-                        url
-                    ));
-                    self.client.set_base_url(url);
-                    self.emit_fallback_event(&err_str, &self.client.model, Some(url));
-                } else if self.model_fallback.is_fallback_eligible_error(&err_str) {
-                    // 列表式回退配置（STAR_FALLBACK_MODELS / STAR_FALLBACK_BASE_URLS）：
-                    // 由 ModelFallbackManager 统一管理回退顺序与重试上限。
-                    let original_model = self.client.model.clone();
-                    match self.model_fallback.try_fallback(&original_model) {
-                        crate::agent::model_fallback::FallbackDecision::Fallback {
-                            model,
-                            base_url,
-                            reason,
-                        } => {
-                            crate::utils::logging::append_debug_log_line(&format!(
-                                "[MODEL_FALLBACK] Applying: {}",
-                                reason
-                            ));
-                            if let Some(ref url) = base_url {
-                                self.client.set_base_url(url);
-                            } else {
-                                self.client.set_model(&model);
-                            }
-                            self.emit_fallback_event(&err_str, &model, base_url.as_deref());
-                        }
-                        crate::agent::model_fallback::FallbackDecision::NoFallback { reason } => {
-                            crate::utils::logging::append_debug_log_line(&format!(
-                                "[MODEL_FALLBACK] No fallback: {}",
-                                reason
-                            ));
-                            self.fallback_cooldown(&err_str).await;
-                        }
-                    }
-                } else {
-                    // 错误不可回退（如认证失败）：冷却等待后重试
-                    self.fallback_cooldown(&err_str).await;
+                if !self.try_configured_model_fallback(&err_str)
+                    && !self.fallback_cooldown(&err_str).await
+                {
+                    return LlmResult::Error(AgentEvent::Done);
                 }
                 LlmResult::Retry
             }
@@ -1134,6 +1103,9 @@ impl Agent {
             }
             RecoveryAction::Continue => LlmResult::Error(AgentEvent::Error(diagnose(&err_str))),
             RecoveryAction::CircuitBreakerCooldown(duration) => {
+                if self.try_configured_model_fallback(&err_str) {
+                    return LlmResult::Retry;
+                }
                 // 服务端说等多久就等多久（429 常带 Retry-After），只在它比
                 // 本地阶梯更长时采纳 —— 更短的值往往会立刻再撞一次限流。
                 let duration = match server_delay {
@@ -1144,33 +1116,19 @@ impl Agent {
                     "[RECOVERY] Circuit breaker cooldown: {:?} (server hint: {:?})",
                     duration, server_delay,
                 ));
-                // Send periodic heartbeats during cooldown so the UI's STALL
-                // watchdog doesn't clear is_processing (30s threshold).
-                // Also gives the user visible feedback that the agent is alive.
-                let heartbeat_interval = std::time::Duration::from_secs(5);
-                let mut remaining = duration;
-                while remaining > std::time::Duration::ZERO {
-                    if self.is_aborted() {
-                        return LlmResult::Error(AgentEvent::Error(
-                            "Cancelled during rate-limit cooldown.".to_string(),
+                let completed = self
+                    .wait_for_recovery(duration, |remaining| {
+                        self.emit_retry_status(&format!(
+                            "Rate limit hit — retrying in {}s",
+                            remaining.as_secs_f64().ceil(),
                         ));
-                    }
-                    let wait = remaining.min(heartbeat_interval);
-                    self.emit_event(crate::agent::messaging::AgentEvent::Trace {
-                        event: "agent_status".to_string(),
-                        payload: serde_json::json!({
-                            "status": "retrying",
-                            "phase": "rate_limit_cooldown",
-                            "message": format!(
-                                "Rate limit hit — retrying in {}s",
-                                remaining.as_secs(),
-                            ),
-                        }),
-                    });
-                    tokio::time::sleep(wait).await;
-                    remaining = remaining.saturating_sub(wait);
+                    })
+                    .await;
+                if completed {
+                    LlmResult::Retry
+                } else {
+                    LlmResult::Error(AgentEvent::Done)
                 }
-                LlmResult::Retry
             }
             RecoveryAction::FallbackToSimplerTool {
                 original_tool,
@@ -1208,6 +1166,56 @@ impl Agent {
         }
     }
 
+    /// 所有可恢复 provider 错误共用有界的配置回退链，不猜测模型或端点。
+    fn try_configured_model_fallback(&mut self, err_str: &str) -> bool {
+        if self.is_aborted() || !self.model_fallback.is_fallback_eligible_error(err_str) {
+            return false;
+        }
+        loop {
+            match self.model_fallback.try_fallback(&self.client.model) {
+                crate::agent::model_fallback::FallbackDecision::Fallback {
+                    model,
+                    base_url,
+                    ..
+                } => {
+                    if let Some(ref url) = base_url {
+                        if url == &self.client.base_url {
+                            continue;
+                        }
+                        self.client.set_base_url(url);
+                    } else {
+                        self.client.set_model(&model);
+                    }
+                    self.emit_fallback_event(err_str, &model, base_url.as_deref());
+                    return true;
+                }
+                crate::agent::model_fallback::FallbackDecision::NoFallback { .. } => return false,
+            }
+        }
+    }
+
+    /// 退避、限流和回退冷却统一监听 token；仅有 flag 的调用方仍按秒检查。
+    async fn wait_for_recovery(
+        &self,
+        duration: std::time::Duration,
+        on_tick: impl FnMut(std::time::Duration),
+    ) -> bool {
+        if self.is_aborted() {
+            return false;
+        }
+        let completed = tokio::select! {
+            biased;
+            _ = async {
+                match &self.abort_token {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => false,
+            completed = retry::wait_interruptible(duration, self.abort_flag.as_deref(), on_tick) => completed,
+        };
+        completed && !self.is_aborted()
+    }
+
     /// 回退生效时通过 Trace 事件通知 UI（对标 Claude Code 显示 fallback 提示）。
     /// 仅报告，不影响回退本身的成功与否。
     fn emit_fallback_event(&self, original_error: &str, model: &str, base_url: Option<&str>) {
@@ -1239,7 +1247,7 @@ impl Agent {
     /// 2. **不尊重 `Retry-After`** —— 服务端说等 30 秒就等 30 秒，比本地猜的准；
     ///    等少了会立刻再撞一次限流，等多了纯属浪费。这个文件里的
     ///    `CircuitBreakerCooldown` 分支已经这么做了（取 `max`），这里没跟上。
-    async fn fallback_cooldown(&self, err_str: &str) {
+    async fn fallback_cooldown(&self, err_str: &str) -> bool {
         let wait_secs = std::env::var("STAR_RATE_LIMIT_RETRY_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1254,29 +1262,25 @@ impl Agent {
             wait_secs
         ));
 
-        // 分片睡眠，每秒检查一次 abort —— 用户随时能打断等待。
-        let mut remaining = std::time::Duration::from_secs(wait_secs);
-        let tick = std::time::Duration::from_secs(1);
-        while !remaining.is_zero() {
-            if self.is_aborted() {
-                crate::utils::logging::append_debug_log_line(
-                    "[RECOVERY] Cancelled during rate-limit cooldown",
-                );
-                return;
-            }
-            let step = remaining.min(tick);
-            tokio::time::sleep(step).await;
-            remaining -= step;
-        }
+        self.wait_for_recovery(std::time::Duration::from_secs(wait_secs), |remaining| {
+            self.emit_retry_status(&format!(
+                "Rate limit hit — retrying in {}s",
+                remaining.as_secs_f64().ceil(),
+            ));
+        })
+        .await
     }
 
     /// 用户是否按了中断。退避等待可能长达数十秒，期间必须能被打断，
     /// 否则 Ctrl+C 之后 UI 已经收手了，这里还在傻等。
     fn is_aborted(&self) -> bool {
-        self.abort_flag
+        self.abort_token
             .as_ref()
-            .map(|f| f.load(std::sync::atomic::Ordering::SeqCst))
-            .unwrap_or(false)
+            .is_some_and(|token| token.is_cancelled())
+            || self
+                .abort_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// 把一句状态送到状态栏（走 `agent_status` Trace，`ui/services/stream.rs`
@@ -1335,19 +1339,13 @@ impl Agent {
             delay_ms,
         ));
 
-        let abort_flag = self.abort_flag.clone();
-        let completed = retry::wait_interruptible(
-            std::time::Duration::from_millis(delay_ms),
-            abort_flag.as_deref(),
-            |remaining| {
+        let completed = self
+            .wait_for_recovery(std::time::Duration::from_millis(delay_ms), |remaining| {
                 self.emit_retry_status(&retry::waiting_status(kind, attempt, remaining));
-            },
-        )
-        .await;
+            })
+            .await;
         if !completed {
-            return Some(LlmResult::Error(AgentEvent::Error(
-                "Cancelled while waiting to retry.".to_string(),
-            )));
+            return Some(LlmResult::Error(AgentEvent::Done));
         }
 
         self.emit_retry_status(&retry::retrying_status(kind, attempt));
@@ -1359,6 +1357,229 @@ impl Agent {
 mod tests {
     use super::parse_usage;
     use serde_json::json;
+
+    async fn recovery_test_agent() -> (super::Agent, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = crate::core::config::Config::new(crate::core::config::ConfigParameters {
+            target_dir: directory.path().to_owned(),
+            cwd: directory.path().to_owned(),
+            core_tools: Some(Vec::new()),
+            mcp_enabled: Some(false),
+            enable_agents: Some(false),
+            ..Default::default()
+        });
+        config.initialize().await.unwrap();
+        let client = crate::llm::client::StarClient::new(
+            "local-key",
+            Some("primary".into()),
+            Some("http://127.0.0.1:9/v1".into()),
+            Some(true),
+            Some("local-test".into()),
+        );
+        (
+            super::Agent::new(client, std::sync::Arc::new(config)),
+            directory,
+        )
+    }
+
+    #[tokio::test]
+    async fn exhausted_stream_retries_use_only_configured_bounded_fallbacks() {
+        use crate::agent::loop_engineering::{LoopState, RecoveryManager, RetryBucket};
+        use crate::agent::model_fallback::{ModelFallbackConfig, ModelFallbackManager};
+        use crate::llm::error_kind::LlmErrorKind;
+        let (mut agent, _directory) = recovery_test_agent().await;
+        for error in [
+            "Stream idle timeout after 120.0s without a provider event",
+            "Thinking timeout after 120.0s without usable content",
+            "error decoding response body",
+        ] {
+            agent.client.set_model("primary");
+            agent.model_fallback = ModelFallbackManager::with_config(ModelFallbackConfig {
+                fallback_models: vec!["primary".into(), "backup".into()],
+                ..Default::default()
+            });
+            let mut recovery = RecoveryManager::new(Vec::new());
+            recovery.retry_counts.insert(
+                RetryBucket::Llm(LlmErrorKind::classify(error)),
+                crate::llm::retry::max_attempts(),
+            );
+            let mut state = LoopState::new(20);
+            let mut messages = vec![crate::types::StarMessage::user("Keep existing work")];
+            let result = agent
+                .handle_llm_error(
+                    error.into(),
+                    &mut messages,
+                    &mut recovery,
+                    &mut state,
+                    1,
+                    100,
+                    8000,
+                )
+                .await;
+            assert!(matches!(result, super::LlmResult::Retry));
+            assert_eq!(agent.client.model, "backup");
+            let result = agent
+                .handle_llm_error(
+                    error.into(),
+                    &mut messages,
+                    &mut recovery,
+                    &mut state,
+                    2,
+                    100,
+                    8000,
+                )
+                .await;
+            assert!(
+                matches!(result, super::LlmResult::Error(crate::agent::messaging::AgentEvent::Error(ref text)) if text.contains(error))
+            );
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].content.as_deref(), Some("Keep existing work"));
+            assert!(!recovery.retry_counts.contains_key(&RetryBucket::Streaming));
+        }
+        agent.model_fallback = ModelFallbackManager::with_config(ModelFallbackConfig {
+            fallback_models: vec!["must-not-use".into()],
+            ..Default::default()
+        });
+        let mut recovery = RecoveryManager::new(Vec::new());
+        let result = agent
+            .handle_llm_error(
+                "401 Unauthorized".into(),
+                &mut vec![],
+                &mut recovery,
+                &mut LoopState::new(20),
+                1,
+                0,
+                8000,
+            )
+            .await;
+        assert!(matches!(result, super::LlmResult::Error(_)));
+        assert_eq!(agent.model_fallback.get_status().retry_count, 0);
+    }
+
+    #[tokio::test]
+    async fn completed_provider_stream_resets_retries_but_truncation_does_not() {
+        use crate::agent::loop_engineering::{LoopState, RecoveryManager, RetryBucket};
+        use crate::agent::tool_routing::ToolSelection;
+        use crate::llm::error_kind::LlmErrorKind;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut agent, _directory) = recovery_test_agent().await;
+        for finish in ["stop", "length"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            agent
+                .client
+                .set_base_url(&format!("http://{}/v1", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0, "request closed before its body arrived");
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let length = String::from_utf8_lossy(&request[..end])
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let chunk = json!({
+                    "id": "recovery-test", "object": "chat.completion.chunk", "model": "primary",
+                    "choices": [{"index": 0, "delta": {"content": "Recovered"}, "finish_reason": finish}]
+                });
+                let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let selection = ToolSelection {
+                tools: vec![],
+                selected_names: Default::default(),
+                rationale: String::new(),
+                total_tools: 0,
+            };
+            let bucket = RetryBucket::Llm(LlmErrorKind::StreamTimeout);
+            let tool_bucket = RetryBucket::ToolFailure("Edit".into());
+            let mut recovery = RecoveryManager::new(vec![]);
+            recovery.retry_counts.insert(bucket.clone(), 3);
+            recovery.retry_counts.insert(tool_bucket.clone(), 2);
+            let mut messages = vec![crate::types::StarMessage::user("hello")];
+            let mut request_messages = messages.clone();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                agent.call_llm(
+                    "hello",
+                    &mut messages,
+                    &mut request_messages,
+                    &selection,
+                    1,
+                    &mut recovery,
+                    &mut LoopState::new(20),
+                ),
+            )
+            .await
+            .expect("local provider stream must complete");
+            server.await.unwrap();
+            assert!(
+                matches!(result, super::LlmResult::Success { ref content, was_truncated, .. }
+                if content == "Recovered" && was_truncated == (finish == "length"))
+            );
+            assert_eq!(
+                recovery.retry_counts.get(&bucket).copied(),
+                (finish == "length").then_some(3)
+            );
+            assert_eq!(recovery.retry_counts.get(&tool_bucket), Some(&2));
+        }
+    }
+
+    #[tokio::test]
+    async fn token_cancellation_interrupts_retry_and_cooldown_without_false_errors() {
+        use crate::agent::loop_engineering::{LoopState, RecoveryManager};
+        use crate::agent::messaging::AgentEvent;
+        let (mut agent, _directory) = recovery_test_agent().await;
+        // Token may be cancelled independently of the flag (e.g. child task shutdown).
+        agent.abort_flag = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
+        let token = tokio_util::sync::CancellationToken::new();
+        agent.abort_token = Some(token.clone());
+        let wait = agent.wait_for_recovery(std::time::Duration::from_secs(60), |_| {});
+        let cancel = async {
+            tokio::task::yield_now().await;
+            token.cancel();
+        };
+        let (completed, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(wait, cancel)
+        })
+        .await
+        .expect("token must wake a recovery wait immediately");
+        assert!(!completed);
+        assert!(!agent.fallback_cooldown("429 retry-after: 60").await);
+        for error in ["Stream idle timeout after 120.0s", "429 rate limit"] {
+            let result = agent
+                .handle_llm_error(
+                    error.into(),
+                    &mut vec![],
+                    &mut RecoveryManager::new(Vec::new()),
+                    &mut LoopState::new(20),
+                    1,
+                    0,
+                    8000,
+                )
+                .await;
+            assert!(matches!(result, super::LlmResult::Error(AgentEvent::Done)));
+        }
+    }
 
     #[test]
     fn reasoning_silence_ignores_invalid_override() {

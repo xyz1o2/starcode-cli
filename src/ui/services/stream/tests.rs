@@ -3973,6 +3973,399 @@ async fn approved_multi_edit_history_shows_target_without_once_receipt() {
     crate::assert_lines_render!("approved_multi_edit_targets", 92, 6, &lines);
 }
 
+#[tokio::test]
+async fn confirmation_rejected_question_releases_waiter_once_without_stealing_focus() {
+    use crate::types::{ConfirmationDetails, ConfirmationOutcomeState, ConfirmationType};
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolConfirmationRequest {
+            message_id: 1,
+            tool_call_id: "valid-approval".into(),
+            originating_tool_call_id: None,
+            confirmation: shell_confirmation("Requires approval"),
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    let active_idx = state.pending_confirmation_entry_idx;
+    state.pending_confirmation_feedback = "keep this draft".into();
+    let mut confirmation = shell_confirmation("Invalid question");
+    confirmation.tool_name = "AskUserQuestion".into();
+    confirmation.operation_type = ConfirmationType::AskUserQuestion;
+    confirmation.details = ConfirmationDetails::AskUserQuestion { questions: vec![] };
+    confirmation.outcome = Some("Invalid AskUserQuestion: expected 1-4 questions".into());
+    confirmation.outcome_state = ConfirmationOutcomeState::Rejected;
+    for _ in 0..2 {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::ToolConfirmationRequest {
+                message_id: 0,
+                tool_call_id: "invalid-question".into(),
+                originating_tool_call_id: Some("child-question".into()),
+                confirmation: confirmation.clone(),
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(matches!(rx.try_recv().unwrap(), AgentRequest::ConfirmTool {
+        tool_call_id, outcome: crate::types::ToolConfirmationOutcome::Cancel, feedback: Some(reason),
+    } if tool_call_id == "invalid-question" && reason.contains("1-4 questions")));
+    assert!(rx.try_recv().is_err(), "重复失败卡不能重复答复 waiter");
+    assert!(state.is_awaiting_confirmation);
+    assert_eq!(
+        state.pending_tool_call_id.as_deref(),
+        Some("valid-approval")
+    );
+    assert_eq!(state.pending_confirmation_entry_idx, active_idx);
+    assert_eq!(state.chat_list_state.selected(), active_idx);
+    assert_eq!(state.pending_confirmation_feedback, "keep this draft");
+    assert!(state.pending_confirmation_queue.is_empty());
+    state.cancel_confirmation_by_correlation_id("invalid-question", "cancelled");
+    let rejected_entries: Vec<_> = state
+        .chat_history
+        .iter()
+        .filter(|entry| entry.confirmation_correlation_id.as_deref() == Some("invalid-question"))
+        .collect();
+    assert_eq!(rejected_entries.len(), 2);
+    for entry in rejected_entries {
+        let rejected = entry.confirmation.as_ref().unwrap();
+        assert_eq!(rejected.outcome_state, ConfirmationOutcomeState::Rejected);
+        assert_eq!(rejected.outcome, confirmation.outcome);
+    }
+    let active = state.chat_history[active_idx.unwrap()]
+        .confirmation
+        .as_ref()
+        .unwrap();
+    assert_eq!(active.outcome_state, ConfirmationOutcomeState::Pending);
+    assert!(active.outcome.is_none());
+}
+
+#[tokio::test]
+async fn confirmation_terminal_cleanup_is_scoped_and_idempotent() {
+    use crate::types::ConfirmationOutcomeState as Outcome;
+    for failed in [false, true] {
+        for background_first in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.approval_mode = crate::types::ApprovalMode::Auto;
+            let (tx, mut rx) = mpsc::channel(16);
+            handle_stream_update(
+                &mut state,
+                StreamMessage::Start {
+                    message_id: 81,
+                    kind: StreamStartKind::Operation,
+                },
+                &tx,
+            )
+            .await
+            .unwrap();
+            handle_stream_update(
+                &mut state,
+                StreamMessage::ToolCalls {
+                    message_id: 81,
+                    tool_calls: ["main-1", "main-2"]
+                        .into_iter()
+                        .map(|id| StarToolCall {
+                            id: id.to_string(),
+                            ..agent_tool_call()
+                        })
+                        .collect(),
+                },
+                &tx,
+            )
+            .await
+            .unwrap();
+            state
+                .tool_call_message_ids
+                .insert("other-tool".to_string(), 82);
+            let mut requests = vec![
+                ("corr-main-1", Some("main-1"), 81),
+                ("corr-main-2", Some("main-2"), 81),
+                // 共享 bus 给后台卡也附带主 message_id，不能据此取消。
+                ("corr-background", Some("background-tool"), 81),
+                ("corr-unknown", None, 81),
+                ("corr-other-message", Some("other-tool"), 82),
+            ];
+            if background_first {
+                requests.rotate_right(3);
+            }
+            for (corr, origin, message_id) in requests {
+                handle_stream_update(
+                    &mut state,
+                    StreamMessage::ToolConfirmationRequest {
+                        message_id,
+                        tool_call_id: corr.to_string(),
+                        originating_tool_call_id: origin.map(str::to_string),
+                        confirmation: shell_confirmation("MCP still requires explicit approval"),
+                    },
+                    &tx,
+                )
+                .await
+                .unwrap();
+            }
+            state.pending_confirmation_feedback = "keep background draft".to_string();
+            let terminal = if failed {
+                StreamMessage::Error {
+                    message_id: 81,
+                    error: "StreamTimeout".to_string(),
+                }
+            } else {
+                StreamMessage::Done { message_id: 81 }
+            };
+            handle_stream_update(&mut state, terminal, &tx)
+                .await
+                .unwrap();
+            let mut cancelled = Vec::new();
+            while let Ok(request) = rx.try_recv() {
+                let AgentRequest::ConfirmTool {
+                    tool_call_id,
+                    outcome,
+                    ..
+                } = request
+                else {
+                    panic!("terminal cleanup must only send a rejection");
+                };
+                assert!(matches!(
+                    outcome,
+                    crate::types::ToolConfirmationOutcome::Cancel
+                ));
+                cancelled.push(tool_call_id);
+            }
+            cancelled.sort();
+            assert_eq!(cancelled, ["corr-main-1", "corr-main-2"]);
+            for entry in state
+                .chat_history
+                .iter()
+                .filter(|entry| entry.confirmation.is_some())
+            {
+                let confirmation = entry.confirmation.as_ref().unwrap();
+                let corr = entry.confirmation_correlation_id.as_deref().unwrap();
+                if corr.starts_with("corr-main") {
+                    assert_eq!(confirmation.outcome_state, Outcome::Cancelled);
+                    assert!(confirmation.outcome.is_some());
+                } else {
+                    assert!(matches!(
+                        confirmation.outcome_state,
+                        Outcome::Pending | Outcome::Queued
+                    ));
+                }
+            }
+            assert!(state.is_awaiting_confirmation);
+            assert_eq!(
+                state.pending_tool_call_id.as_deref(),
+                Some("corr-background")
+            );
+            assert_eq!(state.pending_confirmation_queue.len(), 2);
+            if background_first {
+                assert_eq!(state.pending_confirmation_feedback, "keep background draft");
+            }
+            let history_len = state.chat_history.len();
+            for update in [
+                StreamMessage::Done { message_id: 81 },
+                StreamMessage::Error {
+                    message_id: 81,
+                    error: "duplicate".to_string(),
+                },
+            ] {
+                handle_stream_update(&mut state, update, &tx).await.unwrap();
+            }
+            assert_eq!(state.chat_history.len(), history_len);
+            assert_eq!(
+                state.pending_tool_call_id.as_deref(),
+                Some("corr-background")
+            );
+            assert_eq!(state.pending_confirmation_queue.len(), 2);
+            assert_eq!(state.last_turn_failed, failed);
+            assert!(
+                rx.try_recv().is_err(),
+                "duplicate terminal cannot issue more decisions"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn confirmation_terminal_cleanup_releases_current_card_and_keeps_history_terminal() {
+    use crate::types::ConfirmationOutcomeState as Outcome;
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    state
+        .tool_call_message_ids
+        .insert("main-tool".to_string(), 91);
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolConfirmationRequest {
+            message_id: 91,
+            tool_call_id: "corr-main".to_string(),
+            originating_tool_call_id: Some("main-tool".to_string()),
+            confirmation: shell_confirmation("requires explicit approval"),
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    let idx = state.pending_confirmation_entry_idx.unwrap();
+    handle_stream_update(&mut state, StreamMessage::Done { message_id: 91 }, &tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.chat_history[idx]
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .outcome_state,
+        Outcome::Cancelled
+    );
+    assert!(!state.is_awaiting_confirmation);
+    assert!(state.pending_tool_call_id.is_none());
+    assert!(state.pending_message_id.is_none());
+    assert!(state.pending_confirmation_entry_idx.is_none());
+    assert!(!state
+        .modal_stack
+        .iter()
+        .any(|modal| matches!(modal, crate::ui::state::modal::Modal::PermissionConfirm)));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentRequest::ConfirmTool {
+            outcome: crate::types::ToolConfirmationOutcome::Cancel,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn confirmation_cancel_trace_is_correlation_scoped_and_late_requests_stay_cancelled() {
+    use crate::types::ConfirmationOutcomeState as Outcome;
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    for corr in ["active", "queued", "next"] {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::ToolConfirmationRequest {
+                message_id: 1,
+                tool_call_id: corr.to_string(),
+                originating_tool_call_id: None,
+                confirmation: shell_confirmation("requires approval"),
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+    }
+    for corr in ["queued", "queued", "active", "late"] {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::Trace {
+                message_id: 999, // 通知不依赖主流 message_id，只按 correlation 对应。
+                event: "tool_confirmation_cancelled".to_string(),
+                payload: serde_json::json!({"correlation_id": corr}),
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(state.pending_tool_call_id.as_deref(), Some("next"));
+    assert!(state.pending_confirmation_queue.is_empty());
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolConfirmationRequest {
+            message_id: 1,
+            tool_call_id: "late".to_string(),
+            originating_tool_call_id: None,
+            confirmation: shell_confirmation("already cancelled"),
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state
+            .chat_history
+            .last()
+            .unwrap()
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .outcome_state,
+        Outcome::Cancelled
+    );
+    assert_eq!(state.pending_tool_call_id.as_deref(), Some("next"));
+    assert_eq!(
+        state.chat_list_state.selected(),
+        state.pending_confirmation_entry_idx
+    );
+    assert!(state.pending_confirmation_queue.is_empty());
+    assert!(
+        rx.try_recv().is_err(),
+        "backend cancellation cannot become a new approval"
+    );
+    // 已有用户裁决不能被迟到取消重写。
+    let idx = state.pending_confirmation_entry_idx.unwrap();
+    let confirmation = state.chat_history[idx].confirmation.as_mut().unwrap();
+    confirmation.outcome = Some("Allowed once".to_string());
+    confirmation.outcome_state = Outcome::AllowedOnce;
+    state.clear_pending_confirmation();
+    state.cancel_confirmation_by_correlation_id("next", "late cancel");
+    assert_eq!(
+        state.chat_history[idx]
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .outcome_state,
+        Outcome::AllowedOnce
+    );
+}
+
+#[tokio::test]
+async fn confirmation_late_request_needs_tool_evidence_not_terminal_message_id() {
+    use crate::types::ConfirmationOutcomeState as Outcome;
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    state.complete_task_message_ids.insert(100);
+    state
+        .tool_call_message_ids
+        .insert("finished-main".to_string(), 100);
+    for (corr, origin) in [
+        ("late-main", "finished-main"),
+        ("background", "unknown-background"),
+    ] {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::ToolConfirmationRequest {
+                message_id: 100,
+                tool_call_id: corr.to_string(),
+                originating_tool_call_id: Some(origin.to_string()),
+                confirmation: shell_confirmation("still fail closed"),
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+    }
+    let confirmation_state = |correlation_id| {
+        state
+            .chat_history
+            .iter()
+            .find(|entry| entry.confirmation_correlation_id.as_deref() == Some(correlation_id))
+            .and_then(|entry| entry.confirmation.as_ref())
+            .unwrap()
+            .outcome_state
+            .clone()
+    };
+    assert_eq!(confirmation_state("late-main"), Outcome::Cancelled);
+    assert_eq!(state.pending_tool_call_id.as_deref(), Some("background"));
+    assert_eq!(confirmation_state("background"), Outcome::Pending);
+    assert!(
+        matches!(rx.try_recv().unwrap(), AgentRequest::ConfirmTool { tool_call_id, outcome: crate::types::ToolConfirmationOutcome::Cancel, .. } if tool_call_id == "late-main")
+    );
+    assert!(rx.try_recv().is_err());
+}
+
 fn shell_confirmation(command: &str) -> crate::types::ToolConfirmation {
     crate::types::ToolConfirmation {
         tool_name: "Bash".to_string(),
@@ -5302,13 +5695,8 @@ async fn phase_accuracy_empty_agent_status_does_not_advance_activity() {
     );
 }
 
-/// 回合以 `Done` 收尾时，没人回答的确认卡必须一起作废。
-///
-/// 现场表现：确认卡挂起期间回合被收尾（压缩、checkpoint、后台任务等路径的
-/// `Done`），`is_awaiting_confirmation` 仍然为真。此后每一次按键都被确认上下文
-/// 吞掉 —— 输入框打不了字、也删不掉；排队中的消息因为
-/// `dequeue_pending_user_input` 拒绝出队而永远发不出去。错误路径早已清理，
-/// 这里补齐正常收尾那条。
+/// 回合以 `Done` 收尾时，有本轮主工具归属证据的未答确认必须作废。
+/// 后台确认可能沿用主 message_id，不能仅凭该字段清理。
 #[tokio::test]
 async fn done_releases_an_unanswered_confirmation_and_restores_typing() {
     use crate::runtime::messages::StreamStartKind;
@@ -5321,6 +5709,19 @@ async fn done_releases_an_unanswered_confirmation_and_restores_typing() {
             kind: StreamStartKind::UserTurn {
                 model: "test-model".to_string(),
             },
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolCalls {
+            message_id: 7,
+            tool_calls: vec![StarToolCall {
+                id: "call-stuck".to_string(),
+                ..agent_tool_call()
+            }],
         },
         &tx,
     )
@@ -5362,7 +5763,12 @@ async fn done_releases_an_unanswered_confirmation_and_restores_typing() {
         .unwrap();
     }
     assert_eq!(state.input, "abc");
-    // 字符进的是输入框，不是被当成对那张卡的裁决发给了 worker。
+    // 终态只向 worker 发送一次精确拒绝；普通字符不能成为卡片裁决。
+    assert!(matches!(rx.try_recv().unwrap(), AgentRequest::ConfirmTool {
+        tool_call_id,
+        outcome: crate::types::ToolConfirmationOutcome::Cancel,
+        ..
+    } if tool_call_id == "corr-stuck"));
     assert!(rx.try_recv().is_err());
 }
 

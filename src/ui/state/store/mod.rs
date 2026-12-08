@@ -89,6 +89,8 @@ pub struct ChatState {
     // ==========================================
     pub tool_started_at: HashMap<String, Instant>,
     pub tool_call_args_cache: HashMap<String, String>,
+    /// 仅主流工具事件可证明回合归属；共享总线转发的 message_id 不是请求身份。
+    pub tool_call_message_ids: HashMap<String, u64>,
     pub tool_call_transcript_written: HashSet<String>,
     pub transcript_enabled: bool,
     pub transcript_path: Option<std::path::PathBuf>,
@@ -295,8 +297,12 @@ pub struct ChatState {
     /// 当前正在回答第几个问题（0-based）。一次 AskUserQuestion 调用可以带
     /// 多个问题，UI 一次只展示一个，答完一题自动推进（对标 Claude Code）。
     pub pending_question_index: usize,
-    /// 已经回答过的各题答案，全部答完时整包提交为 `UserAnswers`。
+    /// 已确认的各题答案，提交检查后整包发送为 `UserAnswers`。
     pub pending_question_answers: Vec<crate::types::AskUserAnswer>,
+    /// 每题的光标、勾选、自由输入和输入焦点草稿，切题时保存。
+    pub pending_question_drafts: Vec<(usize, Vec<usize>, String, bool)>,
+    /// 问答正文的滚动偏移，导航和操作提示固定显示。
+    pub pending_question_scroll: usize,
     pub last_confirmation_message_id: Option<u64>,
     /// 对标 Claude Code: Tab 切换到反馈输入模式
     pub confirmation_feedback_mode: bool,
@@ -304,6 +310,8 @@ pub struct ChatState {
     pub pending_confirmation_feedback: String,
     /// 同时到达、还没轮到回答的确认请求（先进后出：刚被顶下去的那张先答）。
     pub pending_confirmation_queue: VecDeque<QueuedConfirmation>,
+    /// 已作废 correlation 的墓碑，防止迟到/重复请求重新变成可批准卡。
+    pub cancelled_confirmation_ids: HashSet<String>,
     // ============================================
     // ============ 文本选择和复制功能 ============
     pub text_selection: TextSelection,
@@ -1057,6 +1065,7 @@ impl ChatState {
             // ==========================================
             tool_started_at: HashMap::new(),
             tool_call_args_cache: HashMap::new(),
+            tool_call_message_ids: HashMap::new(),
             tool_call_transcript_written: HashSet::new(),
             transcript_enabled: transcript_enabled && transcript_path.is_some(),
             transcript_path,
@@ -1164,9 +1173,12 @@ impl ChatState {
             pending_question_other_focused: false,
             pending_question_index: 0,
             pending_question_answers: Vec::new(),
+            pending_question_drafts: Vec::new(),
+            pending_question_scroll: 0,
             confirmation_feedback_mode: false,
             pending_confirmation_feedback: String::new(),
             pending_confirmation_queue: VecDeque::new(),
+            cancelled_confirmation_ids: HashSet::new(),
             last_confirmation_message_id: None,
             text_selection: TextSelection::new(),
             chat_search: ChatSearchState::default(),

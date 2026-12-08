@@ -81,6 +81,15 @@ fn assistant_stream_target(state: &ChatState, message_id: u64) -> Option<usize> 
 /// 结束 entry 的 streaming 状态，并冻结 thinking 计时器。
 /// 统一处理所有 is_streaming = false 的场景，避免遗漏 reasoning_finished_elapsed_ms。
 pub(crate) fn finalize_entry_streaming(state: &mut ChatState, idx: usize) {
+    // animation_tick 可能已推进但尚未绘制；从上一份文档取帧，才能停在用户
+    // 最后真正看到的字形上，而不是在完成瞬间额外跳一帧。
+    let marker = state
+        .document_cache
+        .as_ref()
+        .and_then(|cache| cache.thinking_marker(idx))
+        .unwrap_or_else(|| {
+            crate::ui::components::common::spinner::get_thinking_marker_frame(state.animation_tick)
+        });
     let mut had_reasoning = false;
     if let Some(entry) = state.chat_history.get_mut(idx) {
         entry.is_streaming = Some(false);
@@ -97,6 +106,9 @@ pub(crate) fn finalize_entry_streaming(state: &mut ChatState, idx: usize) {
             .reasoning_content
             .as_deref()
             .is_some_and(|text| !text.trim().is_empty());
+        if has_reasoning && entry.reasoning_finished_marker.is_none() {
+            entry.reasoning_finished_marker = Some(marker.to_string());
+        }
         if has_reasoning && entry.reasoning_finished_elapsed_ms.is_none() {
             let elapsed = entry
                 .reasoning_started_at
@@ -723,6 +735,18 @@ pub async fn handle_stream_update(
                 return Ok(());
             }
             match event.as_str() {
+                "tool_confirmation_cancelled" => {
+                    if let Some(correlation_id) = payload
+                        .get("correlation_id")
+                        .and_then(|value| value.as_str())
+                        .filter(|id| !id.is_empty())
+                    {
+                        state.cancel_confirmation_by_correlation_id(
+                            correlation_id,
+                            &i18n::t1("ui.confirm.cancelled_tool_done"),
+                        );
+                    }
+                }
                 "model_request_preparing" => {
                     state.model_wait_started_at = None;
                     emit_status_text(state, message_id, &i18n::t1("ui.status.model_prepare"));
@@ -897,6 +921,10 @@ pub async fn handle_stream_update(
             // 2. Append tool calls with individual transition messages
             // This creates: thinking → explain1 → tool1 → explain2 → tool2 → ...
             for tc in tool_calls.iter().cloned() {
+                // 只有主流真实工具事件可证明归属；共享 bus 附带的 message_id 不可用。
+                state
+                    .tool_call_message_ids
+                    .insert(tc.id.clone(), message_id);
                 // Skip if this tool call already exists (e.g., re-emitted after confirmation)
                 let existing_idx = state.chat_history.iter().position(|e| {
                     e.entry_type == ChatEntryType::ToolCall
@@ -1396,6 +1424,57 @@ pub async fn handle_stream_update(
             originating_tool_call_id,
             confirmation,
         } => {
+            let mut confirmation = confirmation;
+            // 旧式/外部畸形提问在 bridge 中已拒绝；历史失败卡不是用户答复，
+            // 还必须通知真实 waiter 收手，否则它会永远等一个不可操作的请求。
+            if matches!(
+                confirmation.operation_type,
+                crate::types::ConfirmationType::AskUserQuestion
+            ) && confirmation.outcome_state == crate::types::ConfirmationOutcomeState::Rejected
+                && state
+                    .cancelled_confirmation_ids
+                    .insert(tool_call_id.clone())
+            {
+                let _ = agent_tx
+                    .send(AgentRequest::ConfirmTool {
+                        tool_call_id: tool_call_id.clone(),
+                        outcome: crate::types::ToolConfirmationOutcome::Cancel,
+                        feedback: confirmation.outcome.clone(),
+                    })
+                    .await;
+            }
+            if confirmation.outcome.is_none() {
+                let already_cancelled = state.cancelled_confirmation_ids.contains(&tool_call_id);
+                let tool_finished = originating_tool_call_id.as_deref().is_some_and(|origin| {
+                    state
+                        .tool_call_message_ids
+                        .get(origin)
+                        .is_some_and(|id| state.complete_task_message_ids.contains(id))
+                        || state.chat_history.iter().any(|entry| {
+                            entry.entry_type == ChatEntryType::ToolResult
+                                && entry
+                                    .tool_call
+                                    .as_ref()
+                                    .is_some_and(|call| call.id == origin)
+                        })
+                });
+                if already_cancelled || tool_finished {
+                    confirmation.outcome = Some(i18n::t1("ui.confirm.cancelled_tool_done"));
+                    confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Cancelled;
+                    state
+                        .cancelled_confirmation_ids
+                        .insert(tool_call_id.clone());
+                    if !already_cancelled {
+                        let _ = agent_tx
+                            .send(AgentRequest::ConfirmTool {
+                                tool_call_id: tool_call_id.clone(),
+                                outcome: crate::types::ToolConfirmationOutcome::Cancel,
+                                feedback: None,
+                            })
+                            .await;
+                    }
+                }
+            }
             let awaiting = confirmation.outcome.is_none();
             let is_ask = matches!(
                 confirmation.operation_type,
@@ -1457,7 +1536,7 @@ pub async fn handle_stream_update(
             }
 
             // 仅 active 卡接收焦点，排队请求不能抢走用户正在阅读的视口。
-            if !has_active_confirmation {
+            if !has_active_confirmation && (awaiting || !state.is_awaiting_confirmation) {
                 state.chat_list_state.select(Some(idx));
             }
             if state.auto_follow {
@@ -1754,15 +1833,8 @@ async fn handle_done_message(
         }
     }
     settle_response_cost(state, message_id, assistant_idx);
+    cancel_terminal_confirmations(state, agent_tx, message_id).await;
     finish_terminal_stream(state, message_id, cancelling_graceful);
-    // 回合已终结，仍挂着的那张确认卡不会再有人回答。用户真要批准时，
-    // `submit_permission_choice` 早已清掉等待态；此刻还为真只说明门禁被
-    // 回合收尾（压缩、checkpoint、后台任务等路径的 `Done`）带走了。
-    // 不清的话按键全被确认上下文吞掉、排队输入也永远不出队 —— 与错误
-    // 路径（`handle_error_message`）里同一个坑。
-    if !cancelling_graceful {
-        state.clear_pending_confirmation();
-    }
     if !cancelling_graceful {
         state.current_status_line = Some("Done".to_string());
     }
@@ -1783,11 +1855,27 @@ async fn handle_done_message(
     dequeue_pending_user_input(state, agent_tx).await
 }
 
+/// 共享总线也承载仍有效的后台审批；只拒绝有主工具归属证据的等待项。
+async fn cancel_terminal_confirmations(
+    state: &mut ChatState,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+    message_id: u64,
+) {
+    let ids =
+        state.cancel_confirmations_for_message(message_id, &i18n::t1("ui.confirm.cancelled_turn"));
+    for tool_call_id in ids {
+        let _ = agent_tx
+            .send(AgentRequest::ConfirmTool {
+                tool_call_id,
+                outcome: crate::types::ToolConfirmationOutcome::Cancel,
+                feedback: None,
+            })
+            .await;
+    }
+}
+
 /// 终态状态仅允许结算一次；错误和完成路径共享清理逻辑。
 fn finish_terminal_stream(state: &mut ChatState, message_id: u64, cancelling_graceful: bool) {
-    // 回合结束（正常 Done 或错误）后，排队中的确认请求不可能再被回答；
-    // 留着它们只会让下一轮收到新请求时把它们当成有效队列项。
-    state.discard_pending_confirmation_queue(&i18n::t1("ui.confirm.cancelled_turn"));
     state.active_retry_status = None;
     state.is_processing = false;
     state.current_tool_name = None;
@@ -1920,14 +2008,10 @@ async fn handle_error_message(
         .push(ChatEntry::assistant(format_error(error.trim())).with_streaming(false));
     let error_idx = state.chat_history.len() - 1;
     settle_response_cost(state, message_id, Some(error_idx));
+    cancel_terminal_confirmations(state, agent_tx, message_id).await;
     finish_terminal_stream(state, message_id, cancelling_graceful);
     // Esc 重发的判据。见 `ChatState::last_turn_failed`。
     state.last_turn_failed = true;
-    // 错误可能正好落在一个待确认的工具上。不清掉 `is_awaiting_confirmation` 的
-    // 话，`enqueue_user_message` 会一直往 `pending_user_messages` 里排队，而
-    // `dequeue_pending_user_input` 又拒绝出队 —— 之后每一条消息都被静默吞掉。
-    state.clear_pending_confirmation();
-
     append_transcript_event(
         state,
         "error",

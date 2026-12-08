@@ -6784,6 +6784,89 @@ mod tests {
         );
     }
 
+    /// 真实提问工具必须经过 pass_gate/bus/callback；Auto 或会话 grant 都不是答案。
+    #[tokio::test]
+    async fn ask_user_question_reaches_bus_despite_auto_and_session_approval() {
+        use crate::core::config::ConfigParameters;
+        use crate::core::policy::{ApprovalMode, PolicyEngine, PolicyEngineConfig};
+        use crate::core::tools::ask_user_question::AskUserQuestionTool;
+        use crate::types::{AskUserAnswer, ToolConfirmationOutcome};
+
+        for mode in [ApprovalMode::Auto, ApprovalMode::Default, ApprovalMode::BypassPermissions] {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::create_dir(temp.path().join(".star")).unwrap();
+            let config = Arc::new(Config::new(ConfigParameters {
+                target_dir: temp.path().to_path_buf(),
+                cwd: temp.path().to_path_buf(),
+                ..Default::default()
+            }));
+            let bus = Arc::new(MessageBus::new(
+                PolicyEngine::new(PolicyEngineConfig {
+                    approval_mode: Some(mode),
+                    ..Default::default()
+                }),
+                false,
+            ));
+            let registry = Arc::new(ToolRegistry::new(config.clone()));
+            registry.register_tool(Arc::new(AskUserQuestionTool::new(config.clone(), bus.clone())));
+            let executor = ToolExecutor::new(
+                StarClient::new("", None, None, None, None),
+                registry,
+                Some(bus.clone()),
+                config,
+            );
+            executor.permission_manager.allow_tool_session_with_identity("AskUserQuestion", None);
+            let mut requests = bus.subscribe();
+            let responder_bus = bus.clone();
+            let responder = async move {
+                let mut count = 0;
+                for outcome in [
+                    ToolConfirmationOutcome::UserAnswers { answers: vec![AskUserAnswer {
+                        question: "Pick".into(), selected: vec!["A".into()], text_input: None,
+                    }] },
+                    ToolConfirmationOutcome::ProceedOnce,
+                    ToolConfirmationOutcome::AllowSession,
+                ] {
+                    let request = loop {
+                        if let Message::ToolConfirmationRequest(request) = requests.recv().await.unwrap() {
+                            break request;
+                        }
+                    };
+                    assert_eq!(request.tool_call.name, "AskUserQuestion");
+                    assert_eq!(request.originating_tool_call_id.as_deref(), Some("ask-gate"));
+                    responder_bus.publish(Message::ToolConfirmationResponse(
+                        ToolConfirmationResponse::from_user_decision(request.correlation_id, outcome, None)
+                    )).await.unwrap();
+                    count += 1;
+                }
+                count
+            };
+            let caller = async {
+                for expects_success in [true, false, false] {
+                    let result = executor.execute(&StarToolCall {
+                        id: "ask-gate".into(), call_type: "function".into(),
+                        function: crate::types::StarToolCallFunction {
+                            name: "AskUserQuestion".into(),
+                            arguments: json!({"questions": [{"question": "Pick", "options": [{"label": "A"}]}]}).to_string(),
+                        },
+                    }, None, None).await;
+                    assert_eq!(result.success, expects_success, "{:?}", result.error);
+                    if expects_success {
+                        assert!(result.llm_content.unwrap().contains("\"Pick\"=\"A\""));
+                    } else {
+                        assert!(result.error.unwrap().contains("interaction not completed"));
+                    }
+                }
+            };
+            // 测试限时只防测试挂死；生产门控仍无用户答题超时。
+            let (_, count) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(caller, responder)
+            }).await.expect("every call must reach the confirmation bus and receive its callback");
+            assert_eq!(count, 3);
+            assert_eq!(bus.auto_classifier_stats().await.total_classifications, 0);
+        }
+    }
+
     /// 中断这一轮必须让等待立刻收手：用户不想等了，剩下的就不该继续挂着。
     #[tokio::test]
     async fn interrupting_the_turn_unblocks_the_gate_and_skips_the_tool() {
