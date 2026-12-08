@@ -72,6 +72,18 @@ pub enum InputIntent {
     CommandEligible,
 }
 
+impl InputIntent {
+    /// 粘贴不能授予命令资格，但可保留插入点前已有的显式 Shell 前缀。
+    pub(crate) fn after_text_paste(self, prefix: &str) -> Self {
+        let prefix = prefix.trim_start();
+        if self == Self::CommandEligible && prefix.starts_with('!') && !prefix.starts_with("![") {
+            Self::CommandEligible
+        } else {
+            Self::Literal
+        }
+    }
+}
+
 /// 普通输入与 steering 共用的数据包，文字分类不会读取图片字节。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserInput {

@@ -475,6 +475,179 @@ mod tests {
     }
 
     #[test]
+    fn shell_prefix_preserves_intent_when_pasting_command() {
+        for prefix in ["!", "! ", "!!", "  !! ", "\n ! ", "!echo "] {
+            for text in [
+                "echo shell-paste".to_string(),
+                "echo shell-paste\n".repeat(60),
+            ] {
+                for asynchronous in [false, true] {
+                    let mut state = ChatState::test_fixture();
+                    state.set_input_text(prefix);
+                    if asynchronous {
+                        ready_clipboard(&mut state, ClipboardPayload::Text(text.clone()));
+                        assert!(poll_clipboard_read(&mut state));
+                    } else {
+                        insert_paste_block(&mut state, text.clone());
+                        sync_input_from_textarea(&mut state);
+                    }
+                    let prepared = state.prepared_input().unwrap();
+                    assert_eq!(prepared.text, format!("{prefix}{text}"));
+                    assert_eq!(prepared.intent, crate::types::InputIntent::CommandEligible);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shell_prefix_preserves_intent_when_pasting_file_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attachment.txt");
+        fs::write(&path, "attachment").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        for asynchronous in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("!cat ");
+            if asynchronous {
+                ready_clipboard(&mut state, ClipboardPayload::Text(path.clone()));
+                assert!(poll_clipboard_read(&mut state));
+            } else {
+                insert_file_paste_block(&mut state, vec![path.clone()]);
+                sync_input_from_textarea(&mut state);
+            }
+            let prepared = state.prepared_input().unwrap();
+            assert_eq!(prepared.text, format!("!cat {path}"));
+            assert_eq!(prepared.intent, crate::types::InputIntent::CommandEligible);
+        }
+    }
+
+    #[test]
+    fn paste_preserves_only_shell_prefix_before_insertion_or_selection() {
+        use crate::types::InputIntent::{CommandEligible, Literal};
+        use tui_textarea::CursorMove;
+
+        for (text, intent, cursor, selection_end, expected) in [
+            ("!echo old", CommandEligible, (0, 0), None, Literal),
+            ("!echo old", CommandEligible, (0, 0), Some((0, 1)), Literal),
+            (" !echo old", CommandEligible, (0, 0), Some((0, 2)), Literal),
+            (
+                "!echo old",
+                CommandEligible,
+                (0, 1),
+                Some((0, 9)),
+                CommandEligible,
+            ),
+            (
+                "!echo old",
+                CommandEligible,
+                (0, 9),
+                Some((0, 1)),
+                CommandEligible,
+            ),
+            ("!echo old", Literal, (0, 9), None, Literal),
+            ("/help ", CommandEligible, (0, 6), None, Literal),
+            ("![image]", CommandEligible, (0, 8), None, Literal),
+            ("正文", CommandEligible, (0, 2), None, Literal),
+            ("", CommandEligible, (0, 0), None, Literal),
+        ] {
+            for files in [false, true] {
+                let mut state = ChatState::test_fixture();
+                state.set_user_input(crate::types::UserInput {
+                    text: text.into(),
+                    intent,
+                    images: Vec::new(),
+                });
+                state
+                    .textarea
+                    .move_cursor(CursorMove::Jump(cursor.0, cursor.1));
+                if let Some(end) = selection_end {
+                    state.textarea.start_selection();
+                    state.textarea.move_cursor(CursorMove::Jump(end.0, end.1));
+                }
+                if files {
+                    insert_file_paste_block(&mut state, vec!["/tmp/attachment.txt".into()]);
+                } else {
+                    insert_paste_block(&mut state, "!echo pasted".into());
+                }
+                sync_input_from_textarea(&mut state);
+                assert_eq!(state.prepared_input().unwrap().intent, expected, "text={text:?}, cursor={cursor:?}, selection_end={selection_end:?}, files={files}");
+            }
+        }
+    }
+
+    #[test]
+    fn shell_paste_in_subagent_detail_remains_literal() {
+        let mut state = selector_paste_fixture();
+        state.set_input_text("!");
+        state.enter_teammate_view("task-a");
+        insert_paste_block(&mut state, "echo child-input".into());
+        sync_input_from_textarea(&mut state);
+        assert_eq!(state.subagent_input_target.as_deref(), Some("task-a"));
+        let prepared = state.prepared_input().unwrap();
+        assert_eq!(prepared.text, "!echo child-input");
+        assert_eq!(prepared.intent, crate::types::InputIntent::Literal);
+    }
+
+    #[tokio::test]
+    async fn typed_shell_prefix_with_paste_executes_locally_on_enter() {
+        let _project = crate::ui::test_support::TestProject::new();
+        for prefix in ["!", "!!"] {
+            for asynchronous in [false, true] {
+                let mut state = ChatState::test_fixture();
+                state.approval_mode = crate::types::ApprovalMode::Default;
+                state.chat_history.clear();
+                let (tx, mut rx) = mpsc::channel(8);
+                for c in prefix.chars() {
+                    handle_key_event(
+                        &mut state,
+                        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                        &tx,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                }
+                let command = "echo shell-paste-executed";
+                if asynchronous {
+                    ready_clipboard(&mut state, ClipboardPayload::Text(command.into()));
+                    assert!(poll_clipboard_read(&mut state));
+                } else {
+                    insert_paste_block(&mut state, command.into());
+                    sync_input_from_textarea(&mut state);
+                }
+                state.paste_end_time =
+                    Some(Instant::now() - Duration::from_millis(PASTE_ENTER_GUARD_MS + 1));
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    handle_key_event(
+                        &mut state,
+                        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                        &tx,
+                        None,
+                    ),
+                )
+                .await
+                .expect("local echo must finish")
+                .unwrap();
+                assert!(state.input.is_empty());
+                assert!(state.pending_user_messages.is_empty());
+                assert_eq!(
+                    state.chat_history.last().unwrap().content.trim(),
+                    "shell-paste-executed"
+                );
+                if prefix == "!" {
+                    assert!(matches!(rx.try_recv().unwrap(), AgentRequest::AppendContext { content }
+                        if content.contains("shell-paste-executed")));
+                }
+                assert!(
+                    rx.try_recv().is_err(),
+                    "Shell input must not be sent to the model"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mixed_inline_pastes_prepare_without_added_newlines() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("image.png");
@@ -1062,12 +1235,28 @@ pub(crate) fn insert_image_paste_block(
     );
 }
 
+/// 只检查插入点（或选区起点）之前的内容，不能让粘贴替换前缀后获得执行资格。
+fn update_text_paste_intent(state: &mut ChatState) {
+    let (row, col) = state
+        .textarea
+        .selection_range()
+        .map(|(start, _)| start)
+        .unwrap_or_else(|| state.textarea.cursor());
+    let lines = state.textarea.lines();
+    let mut prefix = lines[..row].join("\n");
+    if row > 0 {
+        prefix.push('\n');
+    }
+    prefix.extend(lines[row].chars().take(col));
+    state.input_intent = state.input_intent.after_text_paste(&prefix);
+}
+
 /// 创建文件路径粘贴块
 pub(crate) fn insert_file_paste_block(state: &mut ChatState, paths: Vec<String>) {
     if !paths.is_empty() {
         bind_pasted_prompt_target(state);
     }
-    state.input_intent = crate::types::InputIntent::Literal;
+    update_text_paste_intent(state);
     let content = paths.join("\n");
     let id = state.paste_segments.len();
     let placeholder = crate::ui::state::format_files_paste_ref(id);
@@ -1187,7 +1376,7 @@ pub(crate) fn insert_paste_block(state: &mut ChatState, text: String) {
 
     if !normalized.is_empty() {
         bind_pasted_prompt_target(state);
-        state.input_intent = crate::types::InputIntent::Literal;
+        update_text_paste_intent(state);
     }
     let is_large = line_count >= crate::ui::state::INPUT_FOLD_MIN_LINES
         || normalized.len() >= PASTE_CHAR_THRESHOLD;
