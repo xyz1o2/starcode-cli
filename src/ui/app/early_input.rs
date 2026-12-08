@@ -271,11 +271,10 @@ mod tests {
         for prefix in ["!", "!! ", " \n!echo "] {
             let buffer = Arc::new(Mutex::new(UserInput::command_eligible(String::new())));
             for c in prefix.chars() {
-                assert!(handle_key(
-                    &buffer,
-                    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
-                )
-                .is_continue());
+                assert!(
+                    handle_key(&buffer, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                        .is_continue()
+                );
             }
             handle_paste(&buffer, "echo startup\r\nnext\u{2028}line");
             let input = buffer.lock().unwrap();

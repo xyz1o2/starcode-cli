@@ -93,47 +93,9 @@ pub(crate) fn build_compaction_summary(removed: &[StarMessage]) -> Option<String
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(8000);
 
-    // 提取关键信息
-    let mut key_files: Vec<String> = Vec::new();
-    let mut key_decisions: Vec<String> = Vec::new();
     let mut tool_calls_summary: Vec<String> = Vec::new();
 
     for m in removed.iter() {
-        if let Some(c) = m.content.as_deref() {
-            // 提取文件路径（src/、path/、./等开头的路径）
-            for line in c.lines() {
-                let trimmed = line.trim();
-                if (trimmed.contains("src/")
-                    || trimmed.contains("path/")
-                    || trimmed.starts_with("./"))
-                    && (trimmed.ends_with(".rs")
-                        || trimmed.ends_with(".ts")
-                        || trimmed.ends_with(".js")
-                        || trimmed.ends_with(".py")
-                        || trimmed.ends_with(".md")
-                        || trimmed.ends_with(".toml"))
-                {
-                    let file_path = trimmed.split_whitespace().next().unwrap_or(trimmed);
-                    if !key_files.contains(&file_path.to_string()) && key_files.len() < 20 {
-                        key_files.push(file_path.to_string());
-                    }
-                }
-                // 提取关键决策
-                if (trimmed.contains("决定")
-                    || trimmed.contains("选择")
-                    || trimmed.contains("方案")
-                    || trimmed.contains("问题")
-                    || trimmed.contains("修复")
-                    || trimmed.contains("修改"))
-                    && trimmed.len() > 10
-                    && trimmed.len() < 200
-                {
-                    if !key_decisions.contains(&trimmed.to_string()) && key_decisions.len() < 10 {
-                        key_decisions.push(trimmed.to_string());
-                    }
-                }
-            }
-        }
         // 统计工具调用
         if m.role.as_str() == "assistant" {
             if let Some(tcs) = &m.tool_calls {
@@ -149,30 +111,13 @@ pub(crate) fn build_compaction_summary(removed: &[StarMessage]) -> Option<String
 
     let mut lines: Vec<String> = Vec::new();
 
-    // 添加关键信息摘要
-    if !key_files.is_empty() {
-        lines.push("## 涉及文件".to_string());
-        for f in key_files.iter().take(15) {
-            lines.push(format!("- {}", f));
-        }
-        lines.push("".to_string());
-    }
-
-    if !key_decisions.is_empty() {
-        lines.push("## 关键决策/操作".to_string());
-        for d in key_decisions.iter().take(8) {
-            lines.push(format!("- {}", d));
-        }
-        lines.push("".to_string());
-    }
-
     if !tool_calls_summary.is_empty() {
         lines.push(format!("## 使用工具: {}", tool_calls_summary.join(", ")));
         lines.push("".to_string());
     }
 
     // 添加消息摘要
-    lines.push("## 对话摘要".to_string());
+    lines.push("".to_string());
     for m in removed.iter().take(max_msgs) {
         let role = m.role.as_str();
         let mut body = String::new();
@@ -488,12 +433,7 @@ pub(crate) fn trim_context_if_needed(messages: &mut Vec<StarMessage>) -> Option<
 
     Some((
         format!(
-            "[上下文已压缩] 压缩 {} 条旧消息为摘要 | 估算大小: {} → {} 字符 (减少 {:.1}%) | 保留最近 {} 条",
-            removed_count,
-            before_chars,
-            after_chars,
-            (before_chars.saturating_sub(after_chars) as f64 / before_chars as f64 * 100.0),
-            keep_last
+            "Context compacted: removed {removed_count} messages, {before_chars} → {after_chars} chars; kept the last {keep_last} messages.",
         ),
         true,
     ))

@@ -205,11 +205,6 @@ impl Agent {
             let t = self.config.max_session_turns();
             (if t <= 0 { 200 } else { t }) as i32
         };
-        let mut codebase_search_attempted = false;
-        let mut navigator_skill_attempted = false;
-        let mut analyzer_skill_attempted = false;
-        let mut editor_skill_attempted = false;
-        let mut project_map_attempted = false;
         let skip_verification =
             crate::agent::policies::automation::should_skip_verification(routing_input);
         let mut verification_required = crate::agent::tool_helpers::VerificationState::default();
@@ -236,17 +231,6 @@ impl Agent {
         if self.config.subagent_type == Some(crate::core::agents::SubagentType::Explorer) {
             loop_state.configure_explorer_budget();
         }
-
-        // Handle prefetch logic
-        self.handle_prefetch(
-            routing_input,
-            messages,
-            all_active_tools,
-            history_len,
-            &mut project_map_attempted,
-            &mut codebase_search_attempted,
-        )
-        .await;
 
         // Main loop
         while current_turn < max_turns && loop_state.should_continue() {
@@ -388,14 +372,8 @@ impl Agent {
                     routing_input,
                     messages,
                     all_tools,
-                    all_active_tools,
                     shortlist_profile,
                     current_turn,
-                    &mut codebase_search_attempted,
-                    &mut navigator_skill_attempted,
-                    &mut analyzer_skill_attempted,
-                    &mut editor_skill_attempted,
-                    &mut project_map_attempted,
                     skip_verification,
                     &mut verification_required,
                     tool_loop_repeat_threshold,
@@ -571,126 +549,6 @@ impl Agent {
             LlmResult::Retry => "final summary could not complete within the turn budget",
         };
         TurnResult::Error(AgentEvent::Error(format!("Max turns reached; {detail}")))
-    }
-
-    // 处理预取逻辑
-    pub(crate) async fn handle_prefetch(
-        &mut self,
-        user_input: &str,
-        messages: &mut Vec<StarMessage>,
-        all_active_tools: &HashSet<String>,
-        history_len: usize,
-        project_map_attempted: &mut bool,
-        codebase_search_attempted: &mut bool,
-    ) {
-        use crate::agent::tool_routing::{
-            build_codebase_search_tool_call_for_query, build_project_map_tool_call,
-            extract_search_keywords, rewrite_search_query, should_prefetch_codebase_search,
-            should_prefetch_project_map,
-        };
-
-        if should_prefetch_project_map(user_input, all_active_tools, history_len) {
-            *project_map_attempted = true;
-            let project_map_tool_call = build_project_map_tool_call(user_input, 0);
-
-            crate::utils::logging::append_debug_log_line(
-                "[ACE_PREFETCH] first-turn overview request detected; prefetching project_map before the first model call",
-            );
-
-            messages.push(StarMessage::assistant_with_tool_calls(vec![
-                project_map_tool_call.clone(),
-            ]));
-
-            match hooks::run_pre_tool_hooks(user_input, &project_map_tool_call).await {
-                Ok(()) => {
-                    let result = self.execute_single_tool(&project_map_tool_call).await;
-                    hooks::run_post_tool_hooks(user_input, &project_map_tool_call, &result).await;
-                    messages.push(StarMessage::tool(
-                        project_map_tool_call.id.clone(),
-                        crate::agent::tool_helpers::llm_facing_content(&result),
-                    ));
-                }
-                Err(reason) => {
-                    let blocked_result = ToolResult {
-                        success: false,
-                        output: None,
-                        error: Some(reason),
-                        data: None,
-                        llm_content: None,
-                    };
-                    messages.push(StarMessage::tool(
-                        project_map_tool_call.id.clone(),
-                        blocked_result.error.unwrap_or_default(),
-                    ));
-                }
-            }
-        } else if should_prefetch_codebase_search(
-            user_input,
-            all_active_tools,
-            history_len,
-            Some(self.config.target_dir().as_path()),
-        ) {
-            // 中文需求必须先改写成"代码侧"的检索词：词法引擎的索引里全是英文
-            // 标识符，把「然后 后停 停来」原样塞进 query 命中不了任何 token。
-            // 改写失败（超时/模型抽风）就回退规则压缩，绝不拖住首轮。
-            let query = rewrite_search_query(&self.client, user_input)
-                .await
-                .unwrap_or_else(|| extract_search_keywords(user_input));
-            // 闸门兜底：改写失败 → query 还是中文。索引里没有中文 token 时，
-            // 这一发必然零命中 —— 与其在工具里空转，不如根本不触发。
-            if !crate::agent::tool_routing::language_gate_allows(
-                &query,
-                Some(self.config.target_dir().as_path()),
-            ) {
-                crate::utils::logging::append_debug_log_line(
-                    "[ACE_PREFETCH] CodebaseSearch skipped — language gate (query is CJK-only, index has no CJK tokens)",
-                );
-                return;
-            }
-            let codebase_tool_call = build_codebase_search_tool_call_for_query(&query, 0, false);
-
-            crate::utils::logging::append_debug_log_line(
-                "[ACE_PREFETCH] first-turn conceptual query detected; prefetching codebase_search before the first model call",
-            );
-
-            messages.push(StarMessage::assistant_with_tool_calls(vec![
-                codebase_tool_call.clone(),
-            ]));
-
-            match hooks::run_pre_tool_hooks(user_input, &codebase_tool_call).await {
-                Ok(()) => {
-                    let result = self.execute_single_tool(&codebase_tool_call).await;
-                    hooks::run_post_tool_hooks(user_input, &codebase_tool_call, &result).await;
-                    // 闸门**按结果置位**，不按"调用过"置位。
-                    //
-                    // 预取发生在首轮模型请求之前 —— 那时索引几乎必然还在构建，
-                    // 于是工具回的是 Warming（"稍后重跑"）。按"调用过"置位的话，
-                    // 闸门被这一次**什么都没搜到**的调用永久关上，
-                    // 工具自己给的"再试一次"建议被自家 flag 当场否掉。
-                    // 这正是 `tool_helpers::tool_result_is_usable` 存在的原因，
-                    // 也是自动触发路径（`handle_auto_triggers`）已经用上的口径。
-                    *codebase_search_attempted =
-                        crate::agent::tool_helpers::tool_result_is_usable(&result);
-                    messages.push(StarMessage::tool(
-                        codebase_tool_call.id.clone(),
-                        crate::agent::tool_helpers::llm_facing_content(&result),
-                    ));
-                }
-                Err(reason) => {
-                    let blocked_result = ToolResult {
-                        success: false,
-                        output: None,
-                        error: Some(reason),
-                        data: None,
-                        llm_content: None,
-                    };
-                    messages.push(StarMessage::tool(
-                        codebase_tool_call.id.clone(),
-                        blocked_result.error.unwrap_or_default(),
-                    ));
-                }
-            }
-        }
     }
 
     // 执行单个工具（带进度报告）
@@ -1000,14 +858,8 @@ impl Agent {
         routing_input: &str,
         messages: &mut Vec<StarMessage>,
         all_tools: &[crate::types::StarTool],
-        all_active_tools: &HashSet<String>,
         shortlist_profile: &str,
         current_turn: i32,
-        codebase_search_attempted: &mut bool,
-        navigator_skill_attempted: &mut bool,
-        analyzer_skill_attempted: &mut bool,
-        editor_skill_attempted: &mut bool,
-        project_map_attempted: &mut bool,
         skip_verification: bool,
         verification_required: &mut crate::agent::tool_helpers::VerificationState,
         tool_loop_repeat_threshold: usize,
@@ -1226,7 +1078,6 @@ impl Agent {
                 let result = self
                     .process_llm_response(
                         user_input,
-                        routing_input,
                         messages,
                         content,
                         reasoning,
@@ -1235,12 +1086,6 @@ impl Agent {
                         content_streamed,
                         reasoning_streamed,
                         current_turn,
-                        all_active_tools,
-                        codebase_search_attempted,
-                        navigator_skill_attempted,
-                        analyzer_skill_attempted,
-                        editor_skill_attempted,
-                        project_map_attempted,
                         skip_verification,
                         verification_required,
                         tool_loop_repeat_threshold,

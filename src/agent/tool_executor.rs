@@ -6792,7 +6792,11 @@ mod tests {
         use crate::core::tools::ask_user_question::AskUserQuestionTool;
         use crate::types::{AskUserAnswer, ToolConfirmationOutcome};
 
-        for mode in [ApprovalMode::Auto, ApprovalMode::Default, ApprovalMode::BypassPermissions] {
+        for mode in [
+            ApprovalMode::Auto,
+            ApprovalMode::Default,
+            ApprovalMode::BypassPermissions,
+        ] {
             let temp = tempfile::tempdir().unwrap();
             std::fs::create_dir(temp.path().join(".star")).unwrap();
             let config = Arc::new(Config::new(ConfigParameters {
@@ -6808,35 +6812,56 @@ mod tests {
                 false,
             ));
             let registry = Arc::new(ToolRegistry::new(config.clone()));
-            registry.register_tool(Arc::new(AskUserQuestionTool::new(config.clone(), bus.clone())));
+            registry.register_tool(Arc::new(AskUserQuestionTool::new(
+                config.clone(),
+                bus.clone(),
+            )));
             let executor = ToolExecutor::new(
                 StarClient::new("", None, None, None, None),
                 registry,
                 Some(bus.clone()),
                 config,
             );
-            executor.permission_manager.allow_tool_session_with_identity("AskUserQuestion", None);
+            executor
+                .permission_manager
+                .allow_tool_session_with_identity("AskUserQuestion", None);
             let mut requests = bus.subscribe();
             let responder_bus = bus.clone();
             let responder = async move {
                 let mut count = 0;
                 for outcome in [
-                    ToolConfirmationOutcome::UserAnswers { answers: vec![AskUserAnswer {
-                        question: "Pick".into(), selected: vec!["A".into()], text_input: None,
-                    }] },
+                    ToolConfirmationOutcome::UserAnswers {
+                        answers: vec![AskUserAnswer {
+                            question: "Pick".into(),
+                            selected: vec!["A".into()],
+                            text_input: None,
+                        }],
+                    },
                     ToolConfirmationOutcome::ProceedOnce,
                     ToolConfirmationOutcome::AllowSession,
                 ] {
                     let request = loop {
-                        if let Message::ToolConfirmationRequest(request) = requests.recv().await.unwrap() {
+                        if let Message::ToolConfirmationRequest(request) =
+                            requests.recv().await.unwrap()
+                        {
                             break request;
                         }
                     };
                     assert_eq!(request.tool_call.name, "AskUserQuestion");
-                    assert_eq!(request.originating_tool_call_id.as_deref(), Some("ask-gate"));
-                    responder_bus.publish(Message::ToolConfirmationResponse(
-                        ToolConfirmationResponse::from_user_decision(request.correlation_id, outcome, None)
-                    )).await.unwrap();
+                    assert_eq!(
+                        request.originating_tool_call_id.as_deref(),
+                        Some("ask-gate")
+                    );
+                    responder_bus
+                        .publish(Message::ToolConfirmationResponse(
+                            ToolConfirmationResponse::from_user_decision(
+                                request.correlation_id,
+                                outcome,
+                                None,
+                            ),
+                        ))
+                        .await
+                        .unwrap();
                     count += 1;
                 }
                 count
@@ -6861,7 +6886,9 @@ mod tests {
             // 测试限时只防测试挂死；生产门控仍无用户答题超时。
             let (_, count) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 tokio::join!(caller, responder)
-            }).await.expect("every call must reach the confirmation bus and receive its callback");
+            })
+            .await
+            .expect("every call must reach the confirmation bus and receive its callback");
             assert_eq!(count, 3);
             assert_eq!(bus.auto_classifier_stats().await.total_classifications, 0);
         }

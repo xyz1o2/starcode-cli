@@ -3,11 +3,8 @@ use crate::agent::agent_loop::TurnResult;
 use crate::agent::loop_engineering::{LoopState, LoopStrategy, StructuredError, ToolCallBudget};
 use crate::agent::nudges;
 use crate::agent::tool_routing::{
-    build_analyzer_skill_tool_call, build_editor_skill_tool_call, build_json_fallback_prompt,
-    build_navigator_skill_tool_call, build_project_map_tool_call, build_repo_map_tool_call,
-    build_tool_loop_signature, detect_tool_loop, has_action_intent, is_edit_tool_name,
-    is_read_only_tool_name, json_fallback_extract_tool_call, resolved_read_only_turn_limit,
-    select_best_auto_trigger, AutoTriggerKind,
+    build_tool_loop_signature, detect_tool_loop, is_edit_tool_name, is_read_only_tool_name,
+    json_fallback_enabled, json_fallback_extract_tool_call, resolved_read_only_turn_limit,
 };
 use crate::agent::{hooks, reflection, tool_helpers};
 use crate::core::i18n;
@@ -42,7 +39,6 @@ impl Agent {
     pub(crate) async fn process_llm_response(
         &mut self,
         user_input: &str,
-        routing_input: &str,
         messages: &mut Vec<StarMessage>,
         content: String,
         reasoning: String,
@@ -51,12 +47,6 @@ impl Agent {
         content_streamed: bool,
         reasoning_streamed: bool,
         current_turn: i32,
-        all_active_tools: &HashSet<String>,
-        codebase_search_attempted: &mut bool,
-        navigator_skill_attempted: &mut bool,
-        analyzer_skill_attempted: &mut bool,
-        editor_skill_attempted: &mut bool,
-        project_map_attempted: &mut bool,
         skip_verification: bool,
         verification_required: &mut tool_helpers::VerificationState,
         tool_loop_repeat_threshold: usize,
@@ -89,6 +79,15 @@ impl Agent {
                 token_usage: Some(usage.clone()),
             });
         }
+
+        // JSON 协议兼容仅转换模型明确返回的对象，随后复用正常的预算、hook 和权限链。
+        let tool_calls = if tool_calls.is_empty() && json_fallback_enabled() {
+            json_fallback_extract_tool_call(&content, turn_active_tools)
+                .into_iter()
+                .collect()
+        } else {
+            tool_calls
+        };
 
         // Check for tool loop
         if !tool_calls.is_empty() {
@@ -145,35 +144,6 @@ impl Agent {
 
         // Check if we have tool calls to execute
         if !tool_calls.is_empty() {
-            // Track which tools were attempted
-            if tool_calls.iter().any(|tc| {
-                crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
-                    == "CodebaseSearch"
-            }) {
-                *codebase_search_attempted = true;
-            }
-            if tool_calls.iter().any(|tc| {
-                crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
-                    == "ProjectMap"
-            }) {
-                *project_map_attempted = true;
-            }
-            if tool_calls.iter().any(|tc| {
-                crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
-                    == "Skill"
-                    && tc.function.arguments.contains("\"navigator\"")
-            }) {
-                *navigator_skill_attempted = true;
-            }
-            if tool_calls.iter().any(|tc| {
-                crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
-                    == "Skill"
-                    && (tc.function.arguments.contains("\"analyzer\"")
-                        || tc.function.arguments.contains("\"task_type\":\"analyze\""))
-            }) {
-                *analyzer_skill_attempted = true;
-            }
-
             // 工具前补发尚未交付的内容。正文保留 headless 的 Message 契约，
             // 推理则在 UI 直连或 headless 增量已发送后跳过整段重放。
             if !content.is_empty() && !content_streamed {
@@ -282,39 +252,10 @@ impl Agent {
                 messages.push(StarMessage::system(nudges::NUDGE_THINKING_ONLY.to_string()));
                 return TurnResult::Continue;
             }
-            // No tool calls - check for auto-triggers
-            let trigger_result = self
-                .handle_auto_triggers(
-                    user_input,
-                    routing_input,
-                    messages,
-                    content_trimmed,
-                    all_active_tools,
-                    current_turn,
-                    codebase_search_attempted,
-                    navigator_skill_attempted,
-                    analyzer_skill_attempted,
-                    editor_skill_attempted,
-                    project_map_attempted,
-                    turn_active_tools,
-                    skip_verification,
-                    verification_required,
-                    loop_state,
-                )
-                .await;
-
-            // Auto-trigger executed a tool → model produced useful output,
-            // reset the consecutive-empty counter. Only reset on Continue
-            // (auto-trigger fired), NOT on Done (text-only — let the guards
-            // accumulate nudge_interventions to eventually stop the loop).
-            if matches!(trigger_result, TurnResult::Continue) {
-                *nudge_interventions = 0;
-            }
-
             // Conclusion guard: if the agent is about to finish (Done) but
             // the last assistant message has no meaningful content, inject a
             // request for a conclusion/summary so the user sees a result.
-            if matches!(trigger_result, TurnResult::Done) && content_trimmed.len() < 20 {
+            if content_trimmed.len() < 20 {
                 let already_asked_conclusion = messages
                     .last()
                     .map(|m| {
@@ -352,86 +293,8 @@ impl Agent {
                 }
             }
 
-            // Action nudge guard: if the model returned text but no tool calls
-            // and the user's request looks like a real coding task, inject a nudge.
-            // Heuristics:
-            // - Any input with action intent (EN or CJK keywords) → likely a task
-            // - Short input without action keywords → likely a question, don't nudge
-            //
-            // 短输入豁免（<30 字符不 nudge）曾按**长度**一刀切，但中文任务往往
-            // 就五六个字（"修复登录 bug"）—— `has_action_intent` 补上中文动词后
-            // 判据改成"有没有行动词"，长度只决定**没有**行动词时的兜底。
-            if matches!(trigger_result, TurnResult::Done) && routing_input.chars().count() > 5 {
-                let input_len = routing_input.chars().count();
-                let looks_like_task = if input_len > 50 {
-                    // Long input: nudge if it has any action intent
-                    has_action_intent(routing_input)
-                } else if has_action_intent(routing_input) {
-                    // Short/medium input with action keywords: still a task.
-                    // （中文任务短，长度不能当"是提问"的证据。）
-                    true
-                } else {
-                    // Short input without any action keyword: likely a question.
-                    input_len > 30 && has_action_intent(routing_input)
-                };
-
-                if looks_like_task {
-                    // Check if the last message is already a nudge to avoid duplicates
-                    let already_nudged = messages
-                        .last()
-                        .map(|m| {
-                            m.role == "system"
-                                && m.content
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .starts_with("You responded with a text explanation")
-                        })
-                        .unwrap_or(false);
-                    // 刚做完一轮工具调用就来 text-only → 这是**收尾报告**，不是
-                    // 拒绝行动。nudge 它只会逼出「好的，我继续……」式的空转循环
-                    // （本次事故：子代理在 turn 30-54 间被 action nudge 反复拖着
-                    // 跑，token 烧到 84k+）。
-                    let after_tool_results = follows_tool_results(messages);
-                    if after_tool_results {
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[AGENT] turn {} text-only response follows tool results — treating as final report, not nudging",
-                            current_turn,
-                        ));
-                        // 不重置计数器：工具调用那轮（line 174）已经归零过，
-                        // 这里再归零等于让「工具 → 文本」交替模式永远撞不到
-                        // nudge 上限。
-                        return TurnResult::Done;
-                    }
-                    if already_nudged || *nudge_interventions >= max_nudge_interventions {
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[AGENT] turn {} text-only nudge already present or limit reached — Done",
-                            current_turn,
-                        ));
-                        return TurnResult::Done;
-                    }
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[AGENT] turn {} produced text-only response with no tool calls — injecting action nudge",
-                        current_turn,
-                    ));
-                    *nudge_interventions += 1;
-                    messages.push(StarMessage::system(
-                        nudges::NUDGE_ACTION_REQUIRED.to_string(),
-                    ));
-                    return TurnResult::Continue;
-                }
-            }
-
-            // 走到这里说明模型这一轮只给了文字、没有工具调用。
-            //
-            // **不重置 nudge 计数器。** 计数器的语义是「连续多少轮没产出
-            // 工具调用」，唯一的归零点是本函数 line 174（本轮有工具调用）。
-            // 早先这里无条件归零，让「几个工具调用 → 一段长文本」的交替模式
-            // 每轮把计数器清零，nudge 上限对那种空转永久失效（本次事故：
-            // 一个子代理被 action nudge 拖到 turn 50+，token 烧到 84k+）。
-            //
-            // 连续空转会累积到上限（默认 3）并停下来 —— 那正是上限存在的意义。
-
-            trigger_result
+            // 有正文且没有工具调用即为终稿，不按自然语言动词重新开启工具循环。
+            TurnResult::Done
         }
     }
 

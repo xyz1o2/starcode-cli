@@ -145,9 +145,7 @@ fn subagent_status_keeps_configuration_but_not_main_session_telemetry() {
             .collect::<String>()
     };
     let main = text(&state);
-    assert!(
-        main.contains("4.3k") && main.contains("$12.34") && main.contains("◈")
-    );
+    assert!(main.contains("4.3k") && main.contains("$12.34") && main.contains("◈"));
     assert!(main.contains(&summary));
     state.viewing_agent_task_id = Some("child".into());
     let child = text(&state);

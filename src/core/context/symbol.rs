@@ -111,11 +111,9 @@ const MAX_CALL_NAME_DEPTH: usize = 4;
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// 按扩展名选择 Tree-sitter 语言。
+/// 按扩展名选择 Tree-sitter 语言，是分块、符号概览、StarLens 与调用图的共享入口。
 ///
-/// 调用图的内存构建（`codebase_search::build_call_graph`）与持久化同步
-/// （`call_graph_db::sync`）共用这一处白名单：任何一边单独扩语言，都会让
-/// "内存构建"和"库加载"看到不同的符号集。
+/// 内存调用图与持久化同步也共用这一处映射，避免支持的语言集合漂移。
 pub fn language_for_file(ext: &str) -> Option<Language> {
     match ext {
         "rs" => Some(tree_sitter_rust::LANGUAGE.into()),

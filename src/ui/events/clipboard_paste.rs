@@ -297,7 +297,9 @@ pub(crate) fn paste_confirmation_text(state: &mut ChatState, text: &str) -> bool
                 // 检查页没有输入目标，仍消费粘贴，不能泄漏到背后的主输入框。
                 return true;
             };
-            state.pending_question_answers.retain(|answer| answer.question != question_text);
+            state
+                .pending_question_answers
+                .retain(|answer| answer.question != question_text);
             state.pending_question_scroll = 0;
             state.pending_confirmation_choice = other_idx;
             state.pending_question_other_focused = true;
@@ -636,8 +638,10 @@ mod tests {
                     "shell-paste-executed"
                 );
                 if prefix == "!" {
-                    assert!(matches!(rx.try_recv().unwrap(), AgentRequest::AppendContext { content }
-                        if content.contains("shell-paste-executed")));
+                    assert!(
+                        matches!(rx.try_recv().unwrap(), AgentRequest::AppendContext { content }
+                        if content.contains("shell-paste-executed"))
+                    );
                 }
                 assert!(
                     rx.try_recv().is_err(),
@@ -1042,9 +1046,13 @@ mod tests {
         state.pending_tool_call_id = Some("question-1".into());
         state.pending_confirmation_entry_idx = Some(idx);
         state.pending_confirmation_choice = 0;
-        state.pending_question_answers.push(crate::types::AskUserAnswer {
-            question: "Choose".into(), selected: vec!["Default".into()], text_input: None,
-        });
+        state
+            .pending_question_answers
+            .push(crate::types::AskUserAnswer {
+                question: "Choose".into(),
+                selected: vec!["Default".into()],
+                text_input: None,
+            });
 
         assert!(paste_confirmation_text(&mut state, "custom\r\nanswer"));
         assert_eq!(state.pending_confirmation_choice, 1);

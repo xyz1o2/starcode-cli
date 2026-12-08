@@ -50,7 +50,9 @@ pub struct AskUserQuestionTool;
 pub(crate) fn parse_ask_user_questions(
     mut params: serde_json::Value,
 ) -> Result<Vec<AskUserQuestionItem>, Box<dyn std::error::Error + Send + Sync>> {
-    let object = params.as_object_mut().ok_or("AskUserQuestion parameters must be an object")?;
+    let object = params
+        .as_object_mut()
+        .ok_or("AskUserQuestion parameters must be an object")?;
     let mut raw = if let Some(questions) = object.remove("questions") {
         match questions {
             serde_json::Value::String(raw) => serde_json::from_str(&raw)?,
@@ -64,8 +66,12 @@ pub(crate) fn parse_ask_user_questions(
         return Err("AskUserQuestion requires 1-4 questions".into());
     }
     for item in items {
-        let item = item.as_object_mut().ok_or("each question must be an object")?;
-        let options = item.entry("options").or_insert_with(|| serde_json::json!([]));
+        let item = item
+            .as_object_mut()
+            .ok_or("each question must be an object")?;
+        let options = item
+            .entry("options")
+            .or_insert_with(|| serde_json::json!([]));
         if let Some(raw) = options.as_str() {
             let raw = raw.trim();
             *options = if raw.starts_with('[') || raw.starts_with('{') {
@@ -74,10 +80,14 @@ pub(crate) fn parse_ask_user_questions(
             } else if raw.is_empty() {
                 serde_json::json!([])
             } else {
-                serde_json::Value::Array(raw.split(',').map(|label| {
-                    let label = label.trim().trim_matches('"').trim();
-                    serde_json::json!({"label": label, "description": label})
-                }).collect())
+                serde_json::Value::Array(
+                    raw.split(',')
+                        .map(|label| {
+                            let label = label.trim().trim_matches('"').trim();
+                            serde_json::json!({"label": label, "description": label})
+                        })
+                        .collect(),
+                )
             };
         }
         // 兼容旧 bridge 接受的 label 数组，但不把无效对象静默转成空选项。
@@ -115,7 +125,9 @@ fn validate_user_answers(
     }
     let mut seen = HashSet::new();
     for answer in answers {
-        let question = questions.iter().find(|q| q.question == answer.question)
+        let question = questions
+            .iter()
+            .find(|q| q.question == answer.question)
             .ok_or("answer refers to an unknown question")?;
         if !seen.insert(answer.question.as_str()) {
             return Err("duplicate question in answers".into());
@@ -133,7 +145,10 @@ fn validate_user_answers(
             }
         }
         if answer.selected.is_empty()
-            && answer.text_input.as_deref().is_none_or(|text| text.trim().is_empty())
+            && answer
+                .text_input
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty())
         {
             return Err("answer must include a selection or non-empty custom text".into());
         }
@@ -291,7 +306,9 @@ impl AskUserQuestionInvocation {
             for (i, option) in question.options.iter().enumerate() {
                 prompt.push_str(&format!(
                     "  {}. **{}** — {}\n",
-                    i + 1, option.label, option.description
+                    i + 1,
+                    option.label,
+                    option.description
                 ));
             }
             if question.multi_select {
@@ -307,7 +324,10 @@ impl AskUserQuestionInvocation {
             return format!("Questions ({})", self.questions.len());
         }
         let question = &self.questions[0];
-        let title = question.header.as_deref().filter(|h| !h.trim().is_empty())
+        let title = question
+            .header
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
             .unwrap_or(&question.question);
         crate::utils::string_utils::truncate_with_ellipsis(title, 60)
     }
@@ -372,9 +392,13 @@ impl ToolInvocation for AskUserQuestionInvocation {
         >,
     > {
         Box::pin(async move {
-            let stored = self.outcome.lock().map_err(|e| {
-                Box::new(std::io::Error::other(e.to_string())) as Box<dyn std::error::Error>
-            })?.clone();
+            let stored = self
+                .outcome
+                .lock()
+                .map_err(|e| {
+                    Box::new(std::io::Error::other(e.to_string())) as Box<dyn std::error::Error>
+                })?
+                .clone();
             let answers = match stored {
                 Some(ToolConfirmationOutcome::UserAnswers { answers }) => answers,
                 Some(ToolConfirmationOutcome::UserAnswer { answers, text_input }) => {
@@ -409,9 +433,17 @@ impl ToolInvocation for AskUserQuestionInvocation {
                 return Ok(interaction_error("INVALID_USER_ANSWERS", reason));
             }
             // 即使客户端乱序提交，也按原提问顺序返回。
-            let ordered: Vec<_> = self.questions.iter().map(|question| {
-                answers.iter().find(|answer| answer.question == question.question).unwrap().clone()
-            }).collect();
+            let ordered: Vec<_> = self
+                .questions
+                .iter()
+                .map(|question| {
+                    answers
+                        .iter()
+                        .find(|answer| answer.question == question.question)
+                        .unwrap()
+                        .clone()
+                })
+                .collect();
             let (llm_content, display) = format_user_answers(&ordered);
             Ok(ToolResult {
                 llm_content: Some(llm_content),
@@ -456,13 +488,17 @@ mod tests {
             "question": "Keep or discard?",
             "options": [{"label": "Keep"}],
             "multiSelect": true
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(questions.len(), 1);
         assert_eq!(questions[0].question, "Keep or discard?");
         assert!(questions[0].multi_select);
         assert_eq!(questions[0].options.len(), 1);
-        assert!(parse_ask_user_questions(serde_json::json!({"question": "Free text"}))
-            .unwrap()[0].options.is_empty());
+        assert!(
+            parse_ask_user_questions(serde_json::json!({"question": "Free text"})).unwrap()[0]
+                .options
+                .is_empty()
+        );
     }
 
     #[test]
@@ -473,7 +509,8 @@ mod tests {
                 {"question": "First", "options": [{"label": "A"}]},
                 {"question": "Second", "options": [{"label": "B"}]}
             ]
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(questions.len(), 2);
         assert_eq!(questions[0].question, "First");
         assert_eq!(questions[1].question, "Second");
@@ -486,7 +523,8 @@ mod tests {
              "options": "[{\"label\":\"A\",\"description\":\"first\",\"preview\":\"# A\"},{\"label\":\"B\"}]"},
             {"question": "Pick two", "multi_select": true, "options": "C, D"}
         ]).to_string();
-        let questions = parse_ask_user_questions(serde_json::json!({"questions": questions_json})).unwrap();
+        let questions =
+            parse_ask_user_questions(serde_json::json!({"questions": questions_json})).unwrap();
         assert_eq!(questions.len(), 2);
         assert_eq!(questions[0].header.as_deref(), Some("Target"));
         assert!(questions[0].multi_select);
@@ -495,7 +533,8 @@ mod tests {
         assert_eq!(questions[1].options[1].label, "D");
         let legacy = parse_ask_user_questions(serde_json::json!({
             "question": "Legacy", "multi_select": true, "options": "A, B"
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(legacy[0].multi_select);
         assert_eq!(legacy[0].options[1].label, "B");
     }
@@ -538,9 +577,15 @@ mod tests {
             assert!(parse_ask_user_questions(raw.clone()).is_err(), "{raw}");
             assert!(AskUserQuestionTool.create_invocation(raw).is_err());
         }
-        let four = (0..4).map(|i| serde_json::json!({"question": format!("Question {i}")}))
+        let four = (0..4)
+            .map(|i| serde_json::json!({"question": format!("Question {i}")}))
             .collect::<Vec<_>>();
-        assert_eq!(parse_ask_user_questions(serde_json::json!({"questions": four})).unwrap().len(), 4);
+        assert_eq!(
+            parse_ask_user_questions(serde_json::json!({"questions": four}))
+                .unwrap()
+                .len(),
+            4
+        );
     }
 
     fn invocation(raw: serde_json::Value) -> Box<dyn ToolInvocation> {
@@ -560,7 +605,12 @@ mod tests {
         let tool = AskUserQuestionTool;
         assert!(tool.requires_invocation_confirmation());
         assert!(tool.requires_user_interaction());
-        assert!(tool.parameter_schema()["properties"]["questions"]["items"]["properties"]["options"]["items"]["properties"].get("preview").is_some());
+        assert!(
+            tool.parameter_schema()["properties"]["questions"]["items"]["properties"]["options"]
+                ["items"]["properties"]
+                .get("preview")
+                .is_some()
+        );
         let single = invocation(serde_json::json!({"questions": [
             {"question": "Actual", "header": "Actual header", "multiSelect": true, "options": ["A"]}
         ]}));
@@ -582,7 +632,8 @@ mod tests {
 
     #[tokio::test]
     async fn missing_or_approval_only_outcomes_are_interaction_errors() {
-        for outcome in [None,
+        for outcome in [
+            None,
             Some(ToolConfirmationOutcome::ProceedOnce),
             Some(ToolConfirmationOutcome::AllowSession),
             Some(ToolConfirmationOutcome::ProceedAlways),
@@ -594,7 +645,10 @@ mod tests {
                 (details.on_confirm)(outcome, None);
             }
             let result = call.execute(None, None).await.unwrap();
-            assert_eq!(result.error.unwrap().error_type, "INTERACTION_NOT_COMPLETED");
+            assert_eq!(
+                result.error.unwrap().error_type,
+                "INTERACTION_NOT_COMPLETED"
+            );
             assert!(!result.output.contains("User did not respond"));
         }
     }
@@ -604,13 +658,20 @@ mod tests {
         let questions = parse_ask_user_questions(serde_json::json!({"questions": [
             {"question": "First", "options": ["A", "B"]},
             {"question": "Second", "multiSelect": true, "options": ["C", "D"]}
-        ]})).unwrap();
+        ]}))
+        .unwrap();
         let a = answer("First", &["A"], None);
         let b = answer("Second", &["C", "D"], Some("context"));
         assert!(validate_user_answers(&questions, &[b.clone(), a.clone()]).is_ok());
-        assert!(validate_user_answers(&questions, &[answer("First", &[], Some("custom")), b.clone()]).is_ok());
+        assert!(validate_user_answers(
+            &questions,
+            &[answer("First", &[], Some("custom")), b.clone()]
+        )
+        .is_ok());
         for answers in [
-            vec![], vec![a.clone()], vec![a.clone(), a.clone()],
+            vec![],
+            vec![a.clone()],
+            vec![a.clone(), a.clone()],
             vec![a.clone(), b.clone(), b.clone()],
             vec![answer("Unknown", &["A"], None), b.clone()],
             vec![answer("First", &["C"], None), b.clone()],
@@ -620,14 +681,18 @@ mod tests {
         ] {
             let call = AskUserQuestionInvocation {
                 questions: questions.clone(),
-                outcome: Arc::new(Mutex::new(Some(ToolConfirmationOutcome::UserAnswers { answers }))),
+                outcome: Arc::new(Mutex::new(Some(ToolConfirmationOutcome::UserAnswers {
+                    answers,
+                }))),
             };
             let result = call.execute(None, None).await.unwrap();
             assert_eq!(result.error.unwrap().error_type, "INVALID_USER_ANSWERS");
         }
         let call = AskUserQuestionInvocation {
             questions,
-            outcome: Arc::new(Mutex::new(Some(ToolConfirmationOutcome::UserAnswers { answers: vec![b, a] }))),
+            outcome: Arc::new(Mutex::new(Some(ToolConfirmationOutcome::UserAnswers {
+                answers: vec![b, a],
+            }))),
         };
         let result = call.execute(None, None).await.unwrap();
         assert!(result.error.is_none());
@@ -637,19 +702,37 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_user_answer_is_single_question_only_and_cancel_is_explicit() {
-        let outcome = ToolConfirmationOutcome::UserAnswer { answers: vec!["A".into()], text_input: None };
+        let outcome = ToolConfirmationOutcome::UserAnswer {
+            answers: vec!["A".into()],
+            text_input: None,
+        };
         for (raw, valid) in [
-            (serde_json::json!({"question": "Single", "options": ["A"]}), true),
-            (serde_json::json!({"questions": [{"question": "First", "options": ["A"]}, {"question": "Second"}]}), false),
+            (
+                serde_json::json!({"question": "Single", "options": ["A"]}),
+                true,
+            ),
+            (
+                serde_json::json!({"questions": [{"question": "First", "options": ["A"]}, {"question": "Second"}]}),
+                false,
+            ),
         ] {
             let call = invocation(raw);
             let details = call.should_confirm_execute(None).await.unwrap().unwrap();
             (details.on_confirm)(outcome.clone(), None);
-            assert_eq!(call.execute(None, None).await.unwrap().error.is_none(), valid);
+            assert_eq!(
+                call.execute(None, None).await.unwrap().error.is_none(),
+                valid
+            );
         }
         let call = invocation(serde_json::json!({"question": "Free text"}));
         let details = call.should_confirm_execute(None).await.unwrap().unwrap();
-        (details.on_confirm)(ToolConfirmationOutcome::UserAnswer { answers: vec![], text_input: Some("custom".into()) }, None);
+        (details.on_confirm)(
+            ToolConfirmationOutcome::UserAnswer {
+                answers: vec![],
+                text_input: Some("custom".into()),
+            },
+            None,
+        );
         assert!(call.execute(None, None).await.unwrap().error.is_none());
         (details.on_confirm)(ToolConfirmationOutcome::Cancel, None);
         let result = call.execute(None, None).await.unwrap();

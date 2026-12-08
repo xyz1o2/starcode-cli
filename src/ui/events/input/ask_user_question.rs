@@ -120,10 +120,14 @@ pub(super) async fn handle_ask_user_question_input(
             return Ok(());
         }
         KeyCode::Tab | KeyCode::BackTab => {
-            let backwards = key.code == KeyCode::BackTab
-                || key.modifiers.contains(KeyModifiers::SHIFT);
+            let backwards =
+                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
             let target = if backwards {
-                if index == 0 { count } else { index - 1 }
+                if index == 0 {
+                    count
+                } else {
+                    index - 1
+                }
             } else {
                 (index + 1) % (count + 1)
             };
@@ -132,7 +136,11 @@ pub(super) async fn handle_ask_user_question_input(
         }
         KeyCode::Left | KeyCode::Right if !state.pending_question_other_focused => {
             let target = if key.code == KeyCode::Left {
-                if index == 0 { count } else { index - 1 }
+                if index == 0 {
+                    count
+                } else {
+                    index - 1
+                }
             } else {
                 (index + 1) % (count + 1)
             };
@@ -166,7 +174,9 @@ pub(super) async fn handle_ask_user_question_input(
             }
             KeyCode::Char(ch)
                 if !ch.is_control()
-                    && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 state.pending_other_input.push(ch);
                 answer_changed(state, &question.question);
@@ -191,7 +201,8 @@ pub(super) async fn handle_ask_user_question_input(
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            state.pending_confirmation_choice = (state.pending_confirmation_choice + 1) % (other + 1);
+            state.pending_confirmation_choice =
+                (state.pending_confirmation_choice + 1) % (other + 1);
             if question.multi_select {
                 state.pending_question_scroll = 0;
                 invalidate_cache(state);
@@ -267,7 +278,7 @@ async fn submit_current_question(
     let text_input = ((question.multi_select
         || state.pending_confirmation_choice == question.options.len())
         && !state.pending_other_input.trim().is_empty())
-        .then(|| state.pending_other_input.trim().to_string());
+    .then(|| state.pending_other_input.trim().to_string());
     if selected.is_empty() && text_input.is_none() {
         return Ok(());
     }
@@ -317,7 +328,10 @@ async fn submit_answers(
         let Some(answer) = state.pending_question_answers.iter().find(|answer| {
             answer.question == question.question
                 && (!answer.selected.is_empty()
-                    || answer.text_input.as_ref().is_some_and(|text| !text.trim().is_empty()))
+                    || answer
+                        .text_input
+                        .as_ref()
+                        .is_some_and(|text| !text.trim().is_empty()))
         }) else {
             go_to_question(state, index, questions.len());
             return Ok(());
@@ -342,7 +356,11 @@ async fn submit_answers(
             feedback: None,
         })
         .await?;
-    set_outcome(state, summary, crate::types::ConfirmationOutcomeState::Answered);
+    set_outcome(
+        state,
+        summary,
+        crate::types::ConfirmationOutcomeState::Answered,
+    );
     state.clear_pending_confirmation();
     Ok(())
 }
@@ -362,17 +380,27 @@ mod tests {
                 tool_name: "AskUserQuestion".into(),
                 operation_type: crate::types::ConfirmationType::AskUserQuestion,
                 details: ConfirmationDetails::AskUserQuestion {
-                    questions: multi.iter().enumerate().map(|(index, &multi_select)| {
-                        AskUserQuestionItem {
+                    questions: multi
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &multi_select)| AskUserQuestionItem {
                             question: format!("Question {index}"),
                             header: Some(format!("Q{}", index + 1)),
                             options: vec![
-                                crate::types::AskUserQuestionOption { label: "A".into(), description: "First".into(), preview: None },
-                                crate::types::AskUserQuestionOption { label: "B".into(), description: "Second".into(), preview: None },
+                                crate::types::AskUserQuestionOption {
+                                    label: "A".into(),
+                                    description: "First".into(),
+                                    preview: None,
+                                },
+                                crate::types::AskUserQuestionOption {
+                                    label: "B".into(),
+                                    description: "Second".into(),
+                                    preview: None,
+                                },
                             ],
                             multi_select,
-                        }
-                    }).collect(),
+                        })
+                        .collect(),
                 },
                 is_dangerous: false,
                 outcome: None,
@@ -384,14 +412,18 @@ mod tests {
     }
 
     async fn press(state: &mut ChatState, tx: &mpsc::Sender<AgentRequest>, code: KeyCode) {
-        handle_key_event(state, KeyEvent::new(code, KeyModifiers::NONE), tx, None).await.unwrap();
+        handle_key_event(state, KeyEvent::new(code, KeyModifiers::NONE), tx, None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn ask_user_question_navigation_preserves_per_question_drafts_and_mode() {
         let mut state = ChatState::test_fixture();
         let (tx, mut rx) = mpsc::channel(8);
-        handle_stream_update(&mut state, request("a", &[true, false]), &tx).await.unwrap();
+        handle_stream_update(&mut state, request("a", &[true, false]), &tx)
+            .await
+            .unwrap();
         let mode = state.approval_mode.clone();
         press(&mut state, &tx, KeyCode::Char(' ')).await;
         press(&mut state, &tx, KeyCode::Char('3')).await;
@@ -413,7 +445,9 @@ mod tests {
     async fn ask_user_question_review_rejects_missing_answers_and_replaces_edits() {
         let mut state = ChatState::test_fixture();
         let (tx, mut rx) = mpsc::channel(8);
-        handle_stream_update(&mut state, request("a", &[false, false]), &tx).await.unwrap();
+        handle_stream_update(&mut state, request("a", &[false, false]), &tx)
+            .await
+            .unwrap();
         press(&mut state, &tx, KeyCode::Tab).await;
         press(&mut state, &tx, KeyCode::Enter).await; // Q2 -> review, Q1 unanswered
         assert_eq!(state.pending_question_index, 2);
@@ -426,7 +460,14 @@ mod tests {
         assert_eq!(state.pending_question_answers.len(), 2);
         press(&mut state, &tx, KeyCode::Tab).await;
         press(&mut state, &tx, KeyCode::Enter).await;
-        let AgentRequest::ConfirmTool { tool_call_id, outcome: crate::types::ToolConfirmationOutcome::UserAnswers { answers }, .. } = rx.try_recv().unwrap() else { panic!("expected answers"); };
+        let AgentRequest::ConfirmTool {
+            tool_call_id,
+            outcome: crate::types::ToolConfirmationOutcome::UserAnswers { answers },
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected answers");
+        };
         assert_eq!(tool_call_id, "corr-a");
         assert_eq!(answers.len(), 2);
         assert_eq!(answers[0].question, "Question 0");
@@ -439,7 +480,9 @@ mod tests {
     async fn ask_user_question_multiselect_requires_review_and_nonempty_answer() {
         let mut state = ChatState::test_fixture();
         let (tx, mut rx) = mpsc::channel(8);
-        handle_stream_update(&mut state, request("a", &[true]), &tx).await.unwrap();
+        handle_stream_update(&mut state, request("a", &[true]), &tx)
+            .await
+            .unwrap();
         press(&mut state, &tx, KeyCode::Enter).await;
         assert_eq!(state.pending_question_index, 0);
         press(&mut state, &tx, KeyCode::Char('2')).await;
@@ -450,7 +493,13 @@ mod tests {
         assert_eq!(state.pending_question_index, 1);
         assert!(rx.try_recv().is_err());
         press(&mut state, &tx, KeyCode::Enter).await;
-        let AgentRequest::ConfirmTool { outcome: crate::types::ToolConfirmationOutcome::UserAnswers { answers }, .. } = rx.try_recv().unwrap() else { panic!("expected answers"); };
+        let AgentRequest::ConfirmTool {
+            outcome: crate::types::ToolConfirmationOutcome::UserAnswers { answers },
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected answers");
+        };
         assert_eq!(answers[0].selected, vec!["A", "B"]);
     }
 
@@ -458,12 +507,20 @@ mod tests {
     async fn ask_user_question_single_select_does_not_send_stale_other_text() {
         let mut state = ChatState::test_fixture();
         let (tx, mut rx) = mpsc::channel(8);
-        handle_stream_update(&mut state, request("a", &[false]), &tx).await.unwrap();
+        handle_stream_update(&mut state, request("a", &[false]), &tx)
+            .await
+            .unwrap();
         press(&mut state, &tx, KeyCode::Char('3')).await;
         press(&mut state, &tx, KeyCode::Char('x')).await;
         press(&mut state, &tx, KeyCode::Up).await;
         press(&mut state, &tx, KeyCode::Char('2')).await;
-        let AgentRequest::ConfirmTool { outcome: crate::types::ToolConfirmationOutcome::UserAnswers { answers }, .. } = rx.try_recv().unwrap() else { panic!("expected answers"); };
+        let AgentRequest::ConfirmTool {
+            outcome: crate::types::ToolConfirmationOutcome::UserAnswers { answers },
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected answers");
+        };
         assert_eq!(answers[0].selected, vec!["B"]);
         assert_eq!(answers[0].text_input, None);
     }
@@ -472,18 +529,40 @@ mod tests {
     async fn ask_user_question_failed_submit_and_cancel_preserve_card_for_retry() {
         let mut state = ChatState::test_fixture();
         let (tx, rx) = mpsc::channel(8);
-        handle_stream_update(&mut state, request("a", &[false]), &tx).await.unwrap();
+        handle_stream_update(&mut state, request("a", &[false]), &tx)
+            .await
+            .unwrap();
         drop(rx);
         for code in [KeyCode::Enter, KeyCode::Esc] {
-            assert!(handle_key_event(&mut state, KeyEvent::new(code, KeyModifiers::NONE), &tx, None).await.is_err());
+            assert!(handle_key_event(
+                &mut state,
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &tx,
+                None
+            )
+            .await
+            .is_err());
             assert!(state.is_awaiting_confirmation);
             assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-a"));
-            assert!(state.chat_history[state.pending_confirmation_entry_idx.unwrap()].confirmation.as_ref().unwrap().outcome.is_none());
+            assert!(
+                state.chat_history[state.pending_confirmation_entry_idx.unwrap()]
+                    .confirmation
+                    .as_ref()
+                    .unwrap()
+                    .outcome
+                    .is_none()
+            );
             assert_eq!(state.pending_question_answers.len(), 1);
         }
         let (retry_tx, mut retry_rx) = mpsc::channel(1);
         press(&mut state, &retry_tx, KeyCode::Enter).await;
-        assert!(matches!(retry_rx.try_recv().unwrap(), AgentRequest::ConfirmTool { outcome: crate::types::ToolConfirmationOutcome::UserAnswers { .. }, .. }));
+        assert!(matches!(
+            retry_rx.try_recv().unwrap(),
+            AgentRequest::ConfirmTool {
+                outcome: crate::types::ToolConfirmationOutcome::UserAnswers { .. },
+                ..
+            }
+        ));
         assert!(!state.is_awaiting_confirmation);
     }
 
@@ -491,14 +570,24 @@ mod tests {
     async fn ask_user_question_cancel_resets_drafts_before_next_queued_question() {
         let mut state = ChatState::test_fixture();
         let (tx, mut rx) = mpsc::channel(8);
-        handle_stream_update(&mut state, request("a", &[false, false]), &tx).await.unwrap();
+        handle_stream_update(&mut state, request("a", &[false, false]), &tx)
+            .await
+            .unwrap();
         press(&mut state, &tx, KeyCode::Char('3')).await;
         press(&mut state, &tx, KeyCode::Char('x')).await;
         press(&mut state, &tx, KeyCode::Tab).await;
         press(&mut state, &tx, KeyCode::PageDown).await;
-        handle_stream_update(&mut state, request("b", &[false]), &tx).await.unwrap();
+        handle_stream_update(&mut state, request("b", &[false]), &tx)
+            .await
+            .unwrap();
         press(&mut state, &tx, KeyCode::Esc).await;
-        assert!(matches!(rx.try_recv().unwrap(), AgentRequest::ConfirmTool { outcome: crate::types::ToolConfirmationOutcome::Cancel, .. }));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AgentRequest::ConfirmTool {
+                outcome: crate::types::ToolConfirmationOutcome::Cancel,
+                ..
+            }
+        ));
         assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-b"));
         assert!(state.pending_question_drafts.is_empty());
         assert!(state.pending_other_input.is_empty());

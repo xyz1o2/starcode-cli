@@ -12,28 +12,11 @@
 //  5. Fall back to SmartChunker on any parse failure
 
 use super::chunking::{CodeChunk, SmartChunker};
+use super::symbol::language_for_file;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use tree_sitter::{Language, Node, Parser, Tree};
-
-// ── Language registry ─────────────────────────────────────────────────────────
-
-/// Map file extension to the corresponding tree-sitter Language.
-fn language_for_ext(ext: &str) -> Option<Language> {
-    match ext {
-        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
-        "py" | "pyi" => Some(tree_sitter_python::LANGUAGE.into()),
-        "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
-        "ts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        "go" => Some(tree_sitter_go::LANGUAGE.into()),
-        "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
-        "cpp" | "hpp" | "cc" | "cxx" | "hxx" => Some(tree_sitter_cpp::LANGUAGE.into()),
-        "java" => Some(tree_sitter_java::LANGUAGE.into()),
-        _ => None,
-    }
-}
 
 // ── Parser pool ───────────────────────────────────────────────────────────────
 //
@@ -46,12 +29,15 @@ static PARSER_POOL: Lazy<Mutex<HashMap<String, Parser>>> = Lazy::new(|| Mutex::n
 
 /// Execute `f` with a pooled parser for the given file extension.
 /// The parser is created on first use per language and reused thereafter.
-fn with_pooled_parser<T>(ext: &str, f: impl FnOnce(&mut Parser) -> T) -> Option<T> {
-    let _language = language_for_ext(ext)?;
+fn with_pooled_parser<T>(
+    ext: &str,
+    language: &Language,
+    f: impl FnOnce(&mut Parser) -> T,
+) -> Option<T> {
     let mut pool = PARSER_POOL.lock();
     if !pool.contains_key(ext) {
         let mut parser = Parser::new();
-        parser.set_language(&language_for_ext(ext).unwrap()).ok()?;
+        parser.set_language(language).ok()?;
         pool.insert(ext.to_string(), parser);
     }
     let parser = pool.get_mut(ext)?;
@@ -64,7 +50,6 @@ fn with_pooled_parser<T>(ext: &str, f: impl FnOnce(&mut Parser) -> T) -> Option<
 /// structs, etc.  Everything else (imports, comments, module-level expressions)
 /// is collected as preamble or attached to the nearest definition.
 const DEFINITION_KINDS: &[&str] = &[
-    // Rust
     "function_item",
     "struct_item",
     "enum_item",
@@ -75,41 +60,28 @@ const DEFINITION_KINDS: &[&str] = &[
     "static_item",
     "type_item",
     "macro_definition",
-    // Python
     "function_definition",
     "class_definition",
-    // JavaScript
     "function_declaration",
     "class_declaration",
     "method_definition",
     "generator_function_declaration",
-    "lexical_declaration", // const/let at module level
-    // TypeScript
+    "lexical_declaration",
     "interface_declaration",
     "type_alias_declaration",
     "enum_declaration",
     "export_statement",
-    // Go
-    "function_declaration",
     "type_declaration",
     "method_declaration",
     "const_declaration",
     "var_declaration",
-    // C
-    "function_definition",
     "struct_specifier",
     "enum_specifier",
     "union_specifier",
     "type_definition",
-    // C++
     "namespace_definition",
     "template_declaration",
     "linkage_specification",
-    // Java
-    "class_declaration",
-    "interface_declaration",
-    "enum_declaration",
-    "method_declaration",
     "constructor_declaration",
     "field_declaration",
 ];
@@ -130,7 +102,7 @@ const TREE_SITTER_THREAD_STACK: usize = 8 * 1024 * 1024; // 8 MiB
 const TREE_SITTER_THREAD_STACK: usize = 2 * 1024 * 1024; // 2 MiB — enough in release
 
 /// Try to chunk `content` using tree-sitter for the given file extension.
-/// Falls back to `SmartChunker` when tree-sitter is unavailable for the language
+/// Falls back to the heuristic/text-only path when tree-sitter is unavailable for the language
 /// or parsing fails (including stack overflow in debug builds or Rust-level panics).
 ///
 /// Defense-in-depth:
@@ -140,8 +112,8 @@ const TREE_SITTER_THREAD_STACK: usize = 2 * 1024 * 1024; // 2 MiB — enough in 
 ///      assertions cannot be caught and will kill the process.
 ///   3. Fallback to heuristic SmartChunker on any failure path.
 pub fn chunk_with_tree_sitter(content: &str, file_ext: &str) -> Vec<CodeChunk> {
-    let Some(language) = language_for_ext(file_ext) else {
-        return SmartChunker::chunk(content, file_ext);
+    let Some(language) = language_for_file(file_ext) else {
+        return SmartChunker::chunk_fallback(content, file_ext);
     };
 
     // 空内容（或纯空白）必须在这里直接返回 —— 不能交给 tree-sitter。
@@ -161,7 +133,7 @@ pub fn chunk_with_tree_sitter(content: &str, file_ext: &str) -> Vec<CodeChunk> {
         .spawn(move || {
             // catch_unwind to survive Rust-level panics from tree-sitter bindings
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                parse_and_chunk(&content_owned, &file_ext_owned, language)
+                parse_and_chunk(&content_owned, &file_ext_owned, &language)
             }))
             .ok()
             .flatten()
@@ -170,15 +142,15 @@ pub fn chunk_with_tree_sitter(content: &str, file_ext: &str) -> Vec<CodeChunk> {
         .and_then(|handle| handle.join().ok())
         .flatten();
 
-    result.unwrap_or_else(|| SmartChunker::chunk(content, file_ext))
+    result.unwrap_or_else(|| SmartChunker::chunk_fallback(content, file_ext))
 }
 
 /// Parse content and produce chunks — runs on the dedicated tree-sitter thread.
 ///
 /// Uses the pooled parser (parking_lot::Mutex) to reuse Parser objects across
 /// files for the same language, avoiding repeated Parser::new() + set_language().
-fn parse_and_chunk(content: &str, file_ext: &str, _language: Language) -> Option<Vec<CodeChunk>> {
-    let tree = with_pooled_parser(file_ext, |parser| parser.parse(content, None))??;
+fn parse_and_chunk(content: &str, file_ext: &str, language: &Language) -> Option<Vec<CodeChunk>> {
+    let tree = with_pooled_parser(file_ext, language, |parser| parser.parse(content, None))??;
 
     let chunks = chunk_from_tree(content, &tree);
 
@@ -211,8 +183,8 @@ fn chunk_from_tree(source: &str, tree: &Tree) -> Vec<CodeChunk> {
     let mut i = 0;
     while i < named_children.len() {
         let node = named_children[i];
-        let node_start_line = byte_to_line(source, node.start_byte());
-        let node_end_line = byte_to_line(source, node.end_byte());
+        let node_start_line = node.start_position().row + 1;
+        let node_end_line = node.end_position().row + 1;
 
         // If there are pending lines before this node, flush or merge
         if !pending_lines.is_empty() {
@@ -283,7 +255,7 @@ fn chunk_from_tree(source: &str, tree: &Tree) -> Vec<CodeChunk> {
             chunks.push(CodeChunk {
                 content,
                 start_line: pending_start,
-                end_line: lines.len(),
+                end_line: lines.len().saturating_sub(1),
                 context_header: None,
             });
         }
@@ -294,8 +266,8 @@ fn chunk_from_tree(source: &str, tree: &Tree) -> Vec<CodeChunk> {
 
 /// Sub-chunk a large definition by its inner definition children.
 fn sub_chunk_definition<'a>(source: &'a str, node: Node<'a>, lines: &[&'a str]) -> Vec<CodeChunk> {
-    let node_start_line = byte_to_line(source, node.start_byte());
-    let node_end_line = byte_to_line(source, node.end_byte());
+    let node_start_line = node.start_position().row + 1;
+    let node_end_line = node.end_position().row + 1;
 
     let inner_defs: Vec<Node<'a>> = node
         .named_children(&mut node.walk())
@@ -318,8 +290,8 @@ fn sub_chunk_definition<'a>(source: &'a str, node: Node<'a>, lines: &[&'a str]) 
     let mut cursor_line = node_start_line;
 
     for inner in &inner_defs {
-        let inner_start = byte_to_line(source, inner.start_byte());
-        let inner_end = byte_to_line(source, inner.end_byte());
+        let inner_start = inner.start_position().row + 1;
+        let inner_end = inner.end_position().row + 1;
 
         // Lines between cursor and this inner definition become preamble
         if inner_start > cursor_line {
@@ -335,26 +307,14 @@ fn sub_chunk_definition<'a>(source: &'a str, node: Node<'a>, lines: &[&'a str]) 
             }
         }
 
-        let inner_lines = inner_end - inner_start + 1;
         let def_text = lines_in_range(lines, inner_start, inner_end);
         let header = definition_header(*inner, source);
-
-        if inner_lines > MAX_CHUNK_LINES {
-            // Very large inner definition — just emit it
-            chunks.push(CodeChunk {
-                content: def_text.join("\n"),
-                start_line: inner_start,
-                end_line: inner_end,
-                context_header: header,
-            });
-        } else {
-            chunks.push(CodeChunk {
-                content: def_text.join("\n"),
-                start_line: inner_start,
-                end_line: inner_end,
-                context_header: header,
-            });
-        }
+        chunks.push(CodeChunk {
+            content: def_text.join("\n"),
+            start_line: inner_start,
+            end_line: inner_end,
+            context_header: header,
+        });
 
         cursor_line = inner_end + 1;
     }
@@ -384,12 +344,6 @@ fn source_lines(source: &str) -> Vec<&str> {
     // Ensure 1-based indexing works: prepend a dummy line 0
     lines.insert(0, "");
     lines
-}
-
-/// Convert a byte offset into a 1-based line number.
-fn byte_to_line(source: &str, byte_offset: usize) -> usize {
-    let prefix = &source[..byte_offset.min(source.len())];
-    prefix.lines().count().max(1)
 }
 
 /// Extract lines from the source lines array (1-based, inclusive range).
@@ -427,4 +381,50 @@ fn trivial_chunks(source: &str) -> Vec<CodeChunk> {
         end_line: lines.len().max(1),
         context_header: None,
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definitions_keep_separate_chunks_and_correct_lines() {
+        let source = "fn first() {}\n\nfn second() {\n    first();\n}\n";
+        let chunks = chunk_with_tree_sitter(source, "rs");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!((chunks[0].start_line, chunks[0].end_line), (1, 1));
+        assert_eq!(chunks[0].content, "fn first() {}");
+        assert_eq!(chunks[0].context_header.as_deref(), Some("fn first() {}"));
+        assert_eq!((chunks[1].start_line, chunks[1].end_line), (3, 5));
+        assert_eq!(chunks[1].content, "fn second() {\n    first();\n}");
+    }
+
+    #[test]
+    fn trailing_non_definition_chunk_stays_within_source_lines() {
+        let source = "fn first() {}\n// trailing comment\n";
+        let chunks = chunk_with_tree_sitter(source, "rs");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!((chunks[1].start_line, chunks[1].end_line), (2, 2));
+        assert_eq!(chunks[1].content, "// trailing comment");
+    }
+
+    #[test]
+    fn unsupported_language_falls_back_without_recursion() {
+        let source = "first line\nsecond line";
+        for ext in ["txt", "unknown"] {
+            let direct = chunk_with_tree_sitter(source, ext);
+            let smart = SmartChunker::chunk(source, ext);
+            assert!(!direct.is_empty());
+            assert_eq!(direct.len(), smart.len());
+            assert_eq!(direct[0].content, source);
+            assert_eq!(smart[0].content, source);
+        }
+    }
+
+    #[test]
+    fn whitespace_input_produces_no_chunks() {
+        for ext in ["rs", "txt", "unknown"] {
+            assert!(chunk_with_tree_sitter(" \n\t", ext).is_empty());
+        }
+    }
 }

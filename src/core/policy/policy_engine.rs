@@ -205,7 +205,8 @@ impl PolicyEngine {
             tool_name,
             args.clone(),
             transcript,
-        ).with_tool_context(tool_context.cloned());
+        )
+        .with_tool_context(tool_context.cloned());
 
         let started = std::time::Instant::now();
         let verdict = classifier.classify(&request).await;
@@ -218,8 +219,14 @@ impl PolicyEngine {
             thinking: None,
             model: "auto-classifier".to_string(),
             latency_ms,
-            fallback: matches!(verdict, crate::core::auto_mode::service::AutoVerdict::Unavailable { .. }),
-            unavailable: matches!(verdict, crate::core::auto_mode::service::AutoVerdict::Unavailable { .. }),
+            fallback: matches!(
+                verdict,
+                crate::core::auto_mode::service::AutoVerdict::Unavailable { .. }
+            ),
+            unavailable: matches!(
+                verdict,
+                crate::core::auto_mode::service::AutoVerdict::Unavailable { .. }
+            ),
             transcript_too_long: false,
         };
         self.auto_counter.record(&result, latency_ms);
@@ -567,7 +574,15 @@ impl PolicyEngine {
         permission: crate::core::permissions::PermissionHit,
         working_dir: Option<&std::path::Path>,
     ) -> CheckResult {
-        self.check_with_tool_context_for(tool_call, server_name, policy_identity, permission, working_dir, None).await
+        self.check_with_tool_context_for(
+            tool_call,
+            server_name,
+            policy_identity,
+            permission,
+            working_dir,
+            None,
+        )
+        .await
     }
 
     /// 工具上下文由真实 invocation 提供，不混入规则匹配及远端参数。
@@ -640,7 +655,7 @@ impl PolicyEngine {
                     rule: None,
                     explicit_rule: true,
                     ask_reason: None,
-                auto_check_failed: false,
+                    auto_check_failed: false,
                 };
             }
         }
@@ -690,8 +705,10 @@ impl PolicyEngine {
         }
 
         // 交互要求只能收紧，不能由通用 grant、分类器或 bypass 代替用户决定。
-        if tool_context.and_then(|context| context.get("requires_user_interaction"))
-            .and_then(serde_json::Value::as_bool) == Some(true)
+        if tool_context
+            .and_then(|context| context.get("requires_user_interaction"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
         {
             return CheckResult {
                 decision: self.apply_non_interactive_mode(PolicyDecision::AskUser),
@@ -726,7 +743,7 @@ impl PolicyEngine {
                     rule: Some(rule.clone()),
                     explicit_rule: true,
                     ask_reason: None,
-                auto_check_failed: false,
+                    auto_check_failed: false,
                 };
             }
         }
@@ -850,7 +867,9 @@ impl PolicyEngine {
             };
             // Ask、超时及不可用都必须询问，不能被 default_decision: Allow 降级。
             let ask_reason = match &verdict {
-                Some(AutoVerdict::Ask { reason } | AutoVerdict::Unavailable { reason }) => Some(reason.clone()),
+                Some(AutoVerdict::Ask { reason } | AutoVerdict::Unavailable { reason }) => {
+                    Some(reason.clone())
+                }
                 None if stage == EvaluationStage::Complete => {
                     Some("AI classifier is not configured — asking the user instead".to_string())
                 }
@@ -864,7 +883,7 @@ impl PolicyEngine {
                 _ if auto_check_failed && self.non_interactive => PolicyDecision::DenyWithReason(
                     crate::core::i18n::t1("ui.confirm.auto_unchecked")
                         .replace("{tool}", &tool_call.name)
-                        .replace("{reason}", ask_reason.as_deref().unwrap_or_default())
+                        .replace("{reason}", ask_reason.as_deref().unwrap_or_default()),
                 ),
                 _ => self.apply_non_interactive_mode(PolicyDecision::AskUser),
             };
@@ -882,7 +901,7 @@ impl PolicyEngine {
             rule: None,
             explicit_rule: false,
             ask_reason: None,
-                auto_check_failed: false,
+            auto_check_failed: false,
         }
     }
 

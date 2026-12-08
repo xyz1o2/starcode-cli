@@ -40,14 +40,19 @@ impl MessageBus {
     }
 
     pub fn unchecked_action_count(&self) -> u64 {
-        self.unchecked_actions.load(std::sync::atomic::Ordering::SeqCst)
+        self.unchecked_actions
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn record_unchecked_action(&self, result: &crate::core::policy::CheckResult) {
         if result.auto_check_failed
-            && matches!(result.decision, PolicyDecision::Deny | PolicyDecision::DenyWithReason(_))
+            && matches!(
+                result.decision,
+                PolicyDecision::Deny | PolicyDecision::DenyWithReason(_)
+            )
         {
-            self.unchecked_actions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.unchecked_actions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -151,7 +156,9 @@ impl MessageBus {
         policy_identity: Option<&str>,
     ) -> crate::core::policy::CheckResult {
         let policy_engine = self.policy_engine.read().await;
-        let result = policy_engine.check_for(tool_call, server_name, policy_identity).await;
+        let result = policy_engine
+            .check_for(tool_call, server_name, policy_identity)
+            .await;
         self.record_unchecked_action(&result);
         result
     }
@@ -165,7 +172,15 @@ impl MessageBus {
         permission: crate::core::permissions::PermissionHit,
         working_dir: &std::path::Path,
     ) -> crate::core::policy::CheckResult {
-        self.check_tool_policy_with_context_for(tool_call, server_name, policy_identity, permission, working_dir, None).await
+        self.check_tool_policy_with_context_for(
+            tool_call,
+            server_name,
+            policy_identity,
+            permission,
+            working_dir,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn check_tool_policy_with_context_for(
@@ -177,9 +192,19 @@ impl MessageBus {
         working_dir: &std::path::Path,
         tool_context: Option<&serde_json::Value>,
     ) -> crate::core::policy::CheckResult {
-        let result = self.policy_engine.read().await.check_with_tool_context_for(
-            tool_call, server_name, policy_identity, permission, Some(working_dir), tool_context,
-        ).await;
+        let result = self
+            .policy_engine
+            .read()
+            .await
+            .check_with_tool_context_for(
+                tool_call,
+                server_name,
+                policy_identity,
+                permission,
+                Some(working_dir),
+                tool_context,
+            )
+            .await;
         self.record_unchecked_action(&result);
         result
     }
