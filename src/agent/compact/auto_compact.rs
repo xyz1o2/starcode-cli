@@ -77,17 +77,7 @@ impl AutoCompactStrategy {
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let summary_prompt = crate::core::prompts::summary::summary_prompt();
 
-        let mut history_text = String::new();
-        for msg in messages {
-            let role = &msg.role;
-            let content = msg.content.as_deref().unwrap_or("[No Content]");
-            let tool_info = if let Some(calls) = &msg.tool_calls {
-                format!(" [Tool Calls: {}]", calls.len())
-            } else {
-                String::new()
-            };
-            history_text.push_str(&format!("\n{}: {}{}\n", role, content, tool_info));
-        }
+        let history_text = crate::core::prompts::summary::render_summary_history(messages);
 
         let prompt_message = StarMessage::user(format!(
             "{}\n\n## Conversation History:\n{}",

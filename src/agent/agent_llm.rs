@@ -9,6 +9,20 @@ use crate::llm::retry;
 use crate::types::{StarMessage, StarToolCall, StarUsage};
 use std::time::Instant;
 
+/// 根据当前待发送消息判断压力，零窗口视为未知配置，不触发比例提醒。
+fn context_pressure_tokens(
+    messages: &[StarMessage],
+    tool_schema_tokens: usize,
+    context_window: usize,
+) -> Option<usize> {
+    if context_window == 0 {
+        return None;
+    }
+    let total = crate::agent::compact::token_counter::count_tokens(messages)
+        .saturating_add(tool_schema_tokens);
+    (total > (context_window as f64 * 0.90) as usize).then_some(total)
+}
+
 fn parse_usage(usage: &serde_json::Map<String, serde_json::Value>) -> Option<StarUsage> {
     let prompt_tokens = usage
         .get("prompt_tokens")
@@ -165,15 +179,7 @@ impl Agent {
         let verbose_debug_logging = crate::utils::logging::is_verbose_debug_logging_enabled();
 
         // Token 用量预估日志
-        let estimated_tokens: usize = request_messages
-            .iter()
-            .map(|m| {
-                let content_len = m.content.as_ref().map(|c| c.len()).unwrap_or(0);
-                let reasoning_len = m.reasoning_content.as_ref().map(|r| r.len()).unwrap_or(0);
-                let tool_call_len = m.tool_calls.as_ref().map(|tc| tc.len() * 80).unwrap_or(0);
-                (content_len + reasoning_len) / 4 + tool_call_len
-            })
-            .sum();
+        let estimated_tokens = crate::agent::compact::token_counter::count_tokens(request_messages);
         let tool_schema_json_len: usize = turn_tool_selection
             .tools
             .iter()
@@ -270,19 +276,14 @@ impl Agent {
             }
         }
 
-        // Make the actual LLM call — take ownership of request_messages
-        // to avoid a full Vec clone (hundreds of KB on hot path)
+        // 压缩可能改变待发送消息，提醒及后续恢复诊断不能复用压缩前估算。
+        let estimated_tokens = crate::agent::compact::token_counter::count_tokens(request_messages);
+        let pressure_tokens =
+            context_pressure_tokens(request_messages, tool_schema_tokens, context_window);
         let msgs = std::mem::take(request_messages);
 
-        // ── Token Budget Nudge ──
-        // When the estimated token count exceeds 90% of the context window,
-        // inject a system message telling the model to wrap up its work.
-        // This prevents the agent from being abruptly cut off when the
-        // context window is exhausted. Mirrors Claude Code's cost-tracker
-        // nudge that fires at $5+ spend.
-        let nudge_threshold = (context_window as f64 * 0.90) as usize;
-        let total_est = estimated_tokens + tool_schema_tokens;
-        let msgs = if total_est > nudge_threshold {
+        // 上下文压力不是任务期限，也不扩大用户的修改授权。
+        let msgs = if let Some(total_est) = pressure_tokens {
             let pct = ((total_est as f64 / context_window as f64) * 100.0) as u32;
             crate::utils::logging::append_debug_log_line(&format!(
                 "[TOKEN_BUDGET] {pct}% of context window used (~{est}/{max} tokens) — injecting budget nudge",
@@ -1355,8 +1356,31 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_usage;
+    use super::{context_pressure_tokens, parse_usage};
+    use crate::types::StarMessage;
     use serde_json::json;
+
+    #[test]
+    fn context_pressure_uses_current_messages_after_compression() {
+        let original = vec![StarMessage::user("x".repeat(4000))];
+        let compressed = vec![StarMessage::user("Short continuation state")];
+        assert!(context_pressure_tokens(&original, 0, 1000).is_some());
+        assert!(context_pressure_tokens(&compressed, 0, 1000).is_none());
+        assert!(context_pressure_tokens(&compressed, 950, 1000).is_some());
+        assert!(context_pressure_tokens(&original, 0, 0).is_none());
+    }
+
+    #[test]
+    fn context_pressure_threshold_counts_schema_and_handles_small_windows() {
+        assert_eq!(context_pressure_tokens(&[], 900, 1000), None);
+        assert_eq!(context_pressure_tokens(&[], 901, 1000), Some(901));
+        assert_eq!(context_pressure_tokens(&[], 0, 1), None);
+        assert_eq!(context_pressure_tokens(&[], 1, 1), Some(1));
+        assert_eq!(
+            context_pressure_tokens(&[], usize::MAX, 1000),
+            Some(usize::MAX)
+        );
+    }
 
     async fn recovery_test_agent() -> (super::Agent, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();

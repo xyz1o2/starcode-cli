@@ -18,10 +18,10 @@ For several known small text files that need the same reading options, use `Read
 
 **Rules**:
 - Paths must be absolute, not relative
-- By default, it reads up to 2000 lines starting at the beginning of the file
+- Without `limit`, reads from the beginning (or `offset`) within the default output budget; the response indicates any truncation
 - Results are returned using cat -n format, with line numbers starting at 1
 - Handles images (PNG, JPG, GIF, WEBP, SVG, BMP) and PDFs as well as text
 - Jupyter notebooks (`.ipynb`) have a dedicated tool: `NotebookRead` — a long-tail tool, not in the declared list; discover it via `ToolSearch` (`select:NotebookRead`) if you need it
 - This tool reads files, not directories — use `LS` for a directory listing
 - To jump to a grep match: line numbers are 1-based but `offset` is 0-based, so pass `offset = line - 11` with `limit: 60` to start ~10 lines before the match
-- Avoid tiny slices — read 60-100 lines for context
+- Small text files may be read in full. For large files or known locations, use `offset` and `limit` for a relevant range with enough surrounding context rather than tiny slices

@@ -192,7 +192,9 @@ pub fn render_workflow_markdown() -> String {
          most relevant regions across the codebase, call `{ranked}` in default lexical mode: it ranks and fuses matches\n   \
          so you get the important files, not every hit. For exact string/symbol/regex content\n   \
          matches, use `{exact}`. For callers/callees or impact, use `{structure}` with mode=structure and query=known symbol. For file names use `{by_name}`.\n\
-         2. **Read** — `{read}` the relevant range; use `{read_batch}` for several known small text files with the same options. Then edit in the same response.\n\
+         2. **Read** — `{read}` the relevant range; use `{read_batch}` for several known small text files with the same options.\n   \
+         Wait for the `{read}` or `{read_batch}` results before preparing edits that depend on them.\n   \
+         Batch only independent operations; never batch a read with an edit that depends on its unseen result.\n\
          3. **Edit** — `{edit_one}` for one change; `{edit_many}` when changes are coupled across sites.\n\
          4. **Verify** — read project instructions and build/test/lint configuration, choose commands relevant to the changed scope, and run them via `{command}`.\n   \
          Do not assume a language or impose a check-before-test order. Report commands, actual exit codes, scope, and checks not run; never invent a pass for unavailable, unfinished, or unexecuted checks.\n"
@@ -242,6 +244,22 @@ mod tests {
         for tool in ["CodebaseSearch", "Grep", "Glob", "Read"] {
             assert!(wf.contains(tool), "Workflow 段点名了 {tool}：\n{wf}");
         }
+    }
+
+    #[test]
+    fn workflow_waits_for_reads_and_batches_only_independent_operations() {
+        let workflow = render_workflow_markdown();
+        for expected in [
+            "Wait for the `Read` or `ReadManyFiles` results before preparing edits that depend on them",
+            "Batch only independent operations",
+            "never batch a read with an edit that depends on its unseen result",
+        ] {
+            assert!(
+                workflow.contains(expected),
+                "Workflow 缺少依赖顺序约束 {expected}: {workflow}"
+            );
+        }
+        assert!(!workflow.contains("Then edit in the same response"));
     }
 
     #[test]
