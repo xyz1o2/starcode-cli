@@ -18,7 +18,7 @@ impl Default for StreamStallConfig {
         Self {
             enabled: true,
             stall_threshold_secs: 10,
-            idle_timeout_secs: 120,
+            idle_timeout_secs: 300,
             max_stall_count: 3,
         }
     }
@@ -209,7 +209,7 @@ mod tests {
             detector.should_abort(),
             StallDecision::Abort { .. }
         ));
-        detector.last_event_at = now - Duration::from_secs(121);
+        detector.last_event_at = now - Duration::from_secs(301);
         assert!(matches!(
             detector.should_abort(),
             StallDecision::Abort { .. }

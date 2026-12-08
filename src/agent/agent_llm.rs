@@ -411,7 +411,7 @@ impl Agent {
         let mut thinking_limit_reached = false;
         // 流式停滞检测（类似 Claude Code 的 stall detection）：
         // - stall_threshold: 10s 无事件视为一次 stall
-        // - idle_timeout: 120s 无事件则终止；保留环境变量覆盖，容纳推理模型首字等待
+        // - idle_timeout: 300s 无事件则终止；保留环境变量覆盖，容纳推理模型首字等待
         let stall_threshold = std::time::Duration::from_secs(
             std::env::var("STAR_STREAM_STALL_SECS")
                 .ok()
