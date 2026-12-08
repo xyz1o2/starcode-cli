@@ -146,7 +146,7 @@ fn subagent_status_keeps_configuration_but_not_main_session_telemetry() {
     };
     let main = text(&state);
     assert!(
-        main.contains("4.3k") && main.contains("$12.34") && main.contains("Cache last response")
+        main.contains("4.3k") && main.contains("$12.34") && main.contains("◈")
     );
     assert!(main.contains(&summary));
     state.viewing_agent_task_id = Some("child".into());
@@ -154,7 +154,7 @@ fn subagent_status_keeps_configuration_but_not_main_session_telemetry() {
     for label in ["configured-model", "OFFLINE", "fast", "default"] {
         assert!(child.contains(label), "{child}");
     }
-    for label in ["4.3k", "$12.34", "Cache last response", "0s", &summary] {
+    for label in ["4.3k", "$12.34", "◈", "0s", &summary] {
         assert!(!child.contains(label), "{child}");
     }
     state.pending_model_confirmation = true;
@@ -671,7 +671,7 @@ fn cache_telemetry_shows_raw_counts_and_a_cross_provider_hit_rate() {
     };
     assert_eq!(
         format_cache_telemetry(Some(&read_only)).as_deref(),
-        Some("Cache last response: read 12.3k")
+        Some("◈ read 12.3k")
     );
 
     let write_only = crate::types::StarUsage {
@@ -681,7 +681,7 @@ fn cache_telemetry_shows_raw_counts_and_a_cross_provider_hit_rate() {
     };
     assert_eq!(
         format_cache_telemetry(Some(&write_only)).as_deref(),
-        Some("Cache last response: write 100")
+        Some("◈ write 100")
     );
     assert!(format_cache_telemetry(None).is_none());
     assert!(format_cache_telemetry(Some(&crate::types::StarUsage::default())).is_none());
@@ -702,7 +702,7 @@ fn cache_hit_rate_uses_input_side_denominator_for_openai_semantics() {
     assert!((rate - 90.0).abs() < 0.1, "got {rate}");
     assert_eq!(
         format_cache_telemetry(Some(&usage)).as_deref(),
-        Some("Cache last response: read 9.0k · 90%")
+        Some("◈ read 9.0k · 90%")
     );
 }
 
