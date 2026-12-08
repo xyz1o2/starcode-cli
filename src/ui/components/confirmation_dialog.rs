@@ -453,13 +453,13 @@ pub fn build_confirmation_card_block(
                         )));
                         for diff_line in diff.lines().take(20) {
                             let color = if diff_line.starts_with('+') {
-                                Color::Green
+                                theme.diff_added
                             } else if diff_line.starts_with('-') {
-                                Color::Red
+                                theme.diff_removed
                             } else if diff_line.starts_with("@@") {
-                                Color::Cyan
+                                theme.info
                             } else {
-                                Color::Gray
+                                theme.code_fg
                             };
                             lines.push(Line::from(Span::styled(
                                 format!(

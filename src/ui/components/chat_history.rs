@@ -129,7 +129,7 @@ pub struct DocumentKey {
     show_permission_explanation: bool,
     show_permission_debug: bool,
     confirmation_outcome_fingerprint: u64,
-    theme: String,
+    theme: crate::ui::themes::Theme,
     selection: Option<crate::ui::selection::SelectionRange>,
     typewriter: Vec<(usize, usize)>,
     tool_status_colors: Vec<(usize, Color)>,
@@ -199,7 +199,7 @@ impl DocumentKey {
                 .and_then(|confirmation| confirmation.outcome.as_deref())
                 .map(fnv_text)
                 .unwrap_or(0),
-            theme: state.theme_manager.current().name.clone(),
+            theme: state.theme_manager.current().clone(),
             selection: crate::ui::selection::SelectionRange::resolve(&state.text_selection),
             typewriter,
             tool_status_colors: state
@@ -256,6 +256,16 @@ pub fn render_chat_lines(
     state: &mut ChatState,
     area_width: u16,
 ) -> std::rc::Rc<Vec<Line<'static>>> {
+    let theme = state.theme_manager.current().clone();
+    let _theme_scope = crate::ui::themes::ThemeManager::enter_theme(&theme);
+    // 外层文档失效后，内层静态条目也必须重着色；主题名相同不代表调色板相同。
+    if state.rendered_theme.as_ref() != Some(&theme) {
+        state.rendered_cache.clear();
+        state.last_rendered_stream_key.clear();
+        state.document_cache = None;
+        state.virtual_list.mark_all_dirty();
+        state.rendered_theme = Some(theme);
+    }
     // 后台代理详情视图不缓存：它的行数少，且内容来自 `active_agent_tasks`
     // （带每秒变化的耗时），放进按 `chat_history` 尺寸分配的缓存里只会互相污染。
     if state.viewing_agent_task_id.is_some() {
@@ -800,6 +810,7 @@ pub(crate) fn render_entry_lines(
     entry_idx: usize,
     area_width: u16,
 ) -> Vec<Line<'static>> {
+    let _theme_scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let entry = &state.chat_history[entry_idx];
     if entry_is_hidden(state, entry) {
         return Vec::new();
@@ -1178,6 +1189,58 @@ mod typewriter_cache_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn same_named_palette_changes_refresh_both_chat_caches() {
+        use ratatui::style::Color;
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        state.chat_history = vec![
+            crate::types::ChatEntry::assistant("# Heading\n\nBody `code`").with_streaming(false),
+        ];
+        let first = render_chat_lines(&mut state, 60);
+        let reused = render_chat_lines(&mut state, 60);
+        assert!(std::rc::Rc::ptr_eq(&first, &reused));
+        let original_name = state.theme_manager.current().name.clone();
+        let theme = state.theme_manager.current_mut();
+        theme.primary = Color::Rgb(12, 34, 56);
+        theme.code_fg = Color::Indexed(146);
+        theme.code_bg = Color::Indexed(147);
+        assert_eq!(theme.name, original_name);
+        let expected_primary = theme.primary;
+        let expected_code = theme.code_fg;
+        let refreshed = render_chat_lines(&mut state, 60);
+        assert!(!std::rc::Rc::ptr_eq(&first, &refreshed));
+        assert_ne!(*first, *refreshed);
+        assert_eq!(*refreshed, render_entry_lines(&state, 0, 60));
+        assert!(refreshed
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(
+                |span| span.content.contains("Heading") && span.style.fg == Some(expected_primary)
+            ));
+        assert!(refreshed
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| span.content.contains("code") && span.style.fg == Some(expected_code)));
+        let reused = render_chat_lines(&mut state, 60);
+        assert!(std::rc::Rc::ptr_eq(&refreshed, &reused));
+    }
+
+    #[tokio::test]
+    async fn changing_theme_keeps_pending_typewriter_progress() {
+        let mut state = finishing_answer(44).await;
+        let shown = state.typewriter.shown(0);
+        let old = render_chat_lines(&mut state, 44);
+        assert!(state.set_theme("light"));
+        let refreshed = render_chat_lines(&mut state, 44);
+        assert_eq!(state.typewriter.shown(0), shown);
+        assert!(state.typewriter.has_pending_reveal(&state.chat_history));
+        assert!(!std::rc::Rc::ptr_eq(&old, &refreshed));
+        assert_eq!(*refreshed, render_entry_lines(&state, 0, 44));
+        let text = |lines: &[Line<'_>]| lines.iter().map(Line::to_string).collect::<Vec<_>>();
+        assert_eq!(text(&old), text(&refreshed));
     }
 
     #[test]

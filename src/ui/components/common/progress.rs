@@ -18,8 +18,9 @@ impl Default for ProgressBarConfig {
             filled_char: '█',
             empty_char: '░',
             show_percentage: true,
-            color: Color::Blue,
-            background_color: Color::DarkGray,
+            // 默认进度色/底色取当前主题（primary / inactive）。
+            color: crate::ui::themes::theme::ThemeManager::current_theme().primary,
+            background_color: crate::ui::themes::theme::ThemeManager::current_theme().inactive,
         }
     }
 }
@@ -61,7 +62,10 @@ pub fn render_labeled_progress_bar(label: &str, progress: f32, width: usize) -> 
     let bar = render_simple_progress_bar(progress, width);
 
     Line::from(vec![
-        Span::styled(format!("{}: ", label), Style::default().fg(Color::White)),
+        Span::styled(
+            format!("{}: ", label),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().foreground),
+        ),
         bar,
     ])
 }
@@ -88,12 +92,13 @@ pub fn render_step_progress(current: usize, total: usize, label: &str) -> Line<'
         0.0
     };
 
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     Line::from(vec![
         Span::styled(
             format!("[{}/{}] ", current, total),
-            Style::default().fg(Color::Blue),
+            Style::default().fg(theme.primary),
         ),
-        Span::styled(label.to_string(), Style::default().fg(Color::White)),
+        Span::styled(label.to_string(), Style::default().fg(theme.foreground)),
         Span::styled(
             format!(" ({}%)", (progress * 100.0).round() as u32),
             crate::ui::themes::theme::muted_style(),
@@ -149,7 +154,7 @@ pub fn render_circular_progress(
     let line = Line::from(vec![
         Span::styled(
             filled_char.to_string().repeat(filled),
-            Style::default().fg(Color::Green),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().success),
         ),
         Span::styled(
             empty_char.to_string().repeat(empty),

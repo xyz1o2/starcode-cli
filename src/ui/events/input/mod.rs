@@ -907,7 +907,7 @@ pub async fn dispatch_global_binding(
 
 /// Alt+Shift+T：切到下一个主题（`CycleTheme` 与大写-T 兜底共用）。
 fn next_theme(state: &mut ChatState) {
-    state.theme_manager.next_theme();
+    state.next_theme();
     let theme_name = state.theme_manager.current().name.clone();
     state.current_status_line = Some(format!("Theme: {}", theme_name));
 }
@@ -1728,7 +1728,7 @@ pub async fn handle_key_event(
                 match closed {
                     crate::ui::state::modal::Modal::ThemePicker { prev_theme } => {
                         if let Some(prev) = prev_theme {
-                            state.theme_manager.set_theme(&prev);
+                            state.set_theme(&prev);
                         }
                     }
                     _ => {}

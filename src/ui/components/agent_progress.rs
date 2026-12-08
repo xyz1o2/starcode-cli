@@ -59,6 +59,7 @@ pub fn render_agent_progress_line(
     _theme_color: Color,
     _description_color: Option<Color>,
 ) -> Line<'static> {
+    let theme = crate::ui::themes::ThemeManager::current_theme();
     let tree_char = if is_last { "└─" } else { "├─" };
     let is_backgrounded = progress.is_async && progress.is_resolved;
 
@@ -95,7 +96,7 @@ pub fn render_agent_progress_line(
         spans.push(Span::styled(
             display_name.to_string(),
             Style::default()
-                .fg(Color::White)
+                .fg(theme.foreground)
                 .add_modifier(Modifier::BOLD),
         ));
 
@@ -109,7 +110,7 @@ pub fn render_agent_progress_line(
         spans.push(Span::styled(
             progress.agent_type.clone(),
             Style::default()
-                .fg(Color::White)
+                .fg(theme.foreground)
                 .add_modifier(Modifier::BOLD),
         ));
 
@@ -124,12 +125,12 @@ pub fn render_agent_progress_line(
     // 状态文本
     let status_color = if progress.is_resolved {
         if progress.is_error {
-            Color::Red
+            theme.error
         } else {
-            Color::Green
+            theme.success
         }
     } else {
-        Color::Yellow
+        theme.warning
     };
 
     spans.push(Span::styled(

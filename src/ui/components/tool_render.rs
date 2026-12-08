@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use crate::core::i18n;
 use crate::types::{ChatEntryType, EntryStatus};
 use crate::ui::state::ChatState;
-use crate::ui::themes::theme::Theme;
+use crate::ui::themes::theme::{Theme, ThemeManager};
 use crate::ui::utils::format::shorten_path_for_display;
 
 pub(crate) fn is_tool_entry(entry: &crate::types::ChatEntry) -> bool {
@@ -193,6 +193,7 @@ pub(crate) fn render_tool_entry_blocks(
     }
 
     let theme = state.theme_manager.current();
+    let _theme_scope = ThemeManager::enter_theme(theme);
     let mut blocks = Vec::new();
     let is_tool_result = entry.entry_type == ChatEntryType::ToolResult;
     let tool_box_width = area_width as usize;
@@ -247,7 +248,7 @@ pub(crate) fn render_tool_entry_blocks(
         } else {
             vec![Line::from(Span::styled(
                 "Error: confirmation data missing",
-                Style::default().fg(Color::Red),
+                Style::default().fg(theme.tool_error),
             ))]
         }
     } else if entry.entry_type == ChatEntryType::ToolCall {
@@ -939,6 +940,7 @@ fn render_rich_tool_content(
     _prev_is_confirmation: bool,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
+    let _theme_scope = ThemeManager::enter_theme(theme);
     // 解析到注册名：大小写漂移在入口一次性纠正，下面的 arm 只写注册名。
     //
     // UI 拿到的是模型原样发出的 tool_call（`agent_tool_process::emit_tool_started`），
@@ -1036,13 +1038,15 @@ fn render_rich_tool_content(
                 Span::styled(
                     format!("{}", added),
                     Style::default()
-                        .fg(Color::Green)
+                        .fg(theme.diff_added)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" lines, removed "),
                 Span::styled(
                     format!("{}", removed),
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.diff_removed)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" lines"),
             ]));
@@ -1702,8 +1706,8 @@ fn render_tool_result_text(
         return;
     }
 
-    // 展开态：完整内容
-    let result_text = crate::ui::utils::text::sanitize_for_tui(text);
+    // 展开态保留合法 ANSI 样式，由下游解析为 Span；过滤其他终端控制指令。
+    let result_text = crate::ui::utils::text::sanitize_tool_output(text);
     if result_text.trim().is_empty() {
         return;
     }
@@ -1713,7 +1717,7 @@ fn render_tool_result_text(
         let error_style = if soft {
             crate::ui::themes::theme::muted_style()
         } else {
-            Style::default().fg(Color::Red)
+            Style::default().fg(ThemeManager::current_theme().tool_error)
         };
         for line in result_text.lines() {
             // 错误输出同样保留 ANSI 颜色，无色部分补红色（对标 OutputLine isError）
@@ -1726,10 +1730,7 @@ fn render_tool_result_text(
                 };
                 for mut row in rows {
                     for span in row.iter_mut() {
-                        if span.style == Style::default() {
-                            let content = span.content.clone();
-                            *span = Span::styled(content, error_style);
-                        }
+                        span.style = error_style.patch(span.style);
                     }
                     lines.push(Line::from(row));
                 }
@@ -1919,6 +1920,71 @@ mod tests {
                 arguments: args.to_string(),
             },
         }
+    }
+
+    #[test]
+    fn tool_entry_uses_state_theme_for_body_diff_and_errors() {
+        let mut state = ChatState::test_fixture();
+        let mut theme = Theme::default_light();
+        theme.tool_fg = Color::Rgb(13, 24, 35);
+        theme.tool_error = Color::Rgb(46, 57, 68);
+        theme.diff_added = Color::Rgb(79, 80, 91);
+        theme.diff_removed = Color::Rgb(92, 83, 74);
+        theme.diff_added_dimmed = Color::Rgb(210, 220, 230);
+        theme.diff_removed_dimmed = Color::Rgb(230, 220, 210);
+        *state.theme_manager.current_mut() = theme.clone();
+        state.expanded_tool_call_ids.insert("c3".into());
+        // 外层主题故意不同，直接工具入口必须优先使用 state 的主题并恢复作用域。
+        let outer = Theme::default_dark();
+        ThemeManager::with_theme(&outer, || {
+            let entry = tool_result_entry("Bash", "plain output", None);
+            let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
+            assert_eq!(blocks[0][0].spans[1].style.fg, Some(theme.tool_fg));
+
+            let entry = tool_result_entry(
+                "Edit",
+                "",
+                Some(serde_json::json!({
+                    "diff": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old text\n+new text\n"
+                })),
+            );
+            let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
+            let summary = blocks[0]
+                .iter()
+                .find(|line| line.to_string().contains("Added "))
+                .unwrap();
+            assert_eq!(summary.spans[2].style.fg, Some(theme.diff_added));
+            assert_eq!(summary.spans[4].style.fg, Some(theme.diff_removed));
+            for (text, foreground, background) in [
+                ("old text", theme.diff_removed, theme.diff_removed_dimmed),
+                ("new text", theme.diff_added, theme.diff_added_dimmed),
+            ] {
+                let line = blocks[0]
+                    .iter()
+                    .find(|line| line.to_string().contains(text))
+                    .unwrap();
+                assert_eq!(line.spans[3].style.fg, Some(foreground));
+                assert_eq!(line.spans[3].style.bg, Some(background));
+            }
+
+            let mut failed =
+                tool_result_entry("Bash", "\x1b[1mfailed\x1b[0m \x1b[32mgreen\x1b[0m", None);
+            failed.tool_result.as_mut().unwrap().success = false;
+            let blocks = render_tool_entry_blocks(&state, &failed, 0, 80, false, false, false);
+            let spans = &blocks[0][0].spans;
+            assert_eq!(spans[1].style.fg, Some(theme.tool_error));
+            assert!(spans[1].style.add_modifier.contains(Modifier::BOLD));
+            assert_eq!(spans[3].style.fg, Some(Color::Green));
+            failed.status = Some(EntryStatus::SoftError);
+            let blocks = render_tool_entry_blocks(&state, &failed, 0, 80, false, false, false);
+            assert_eq!(blocks[0][0].spans[1].style.fg, Some(theme.subtle));
+
+            let missing =
+                crate::types::ChatEntry::new(ChatEntryType::ToolConfirmation, String::new());
+            let blocks = render_tool_entry_blocks(&state, &missing, 0, 80, false, false, false);
+            assert_eq!(blocks[0][0].spans[0].style.fg, Some(theme.tool_error));
+            assert_eq!(*ThemeManager::current_theme(), outer);
+        });
     }
 
     fn batch_read_display_fixture(failed: usize) -> ChatState {

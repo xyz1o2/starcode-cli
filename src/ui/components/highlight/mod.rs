@@ -12,6 +12,8 @@
 /// - Theme picker
 /// - Usage statistics
 /// - Export functionality
+use crate::ui::themes::ThemeManager;
+use ratatui::style::Color;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -27,22 +29,51 @@ pub mod session;
 pub mod stats;
 pub mod theme_picker;
 
-/// ANSI color codes for syntax highlighting (256-color palette)
+/// 应用生成 ANSI 时复用主题色；外部输出的 ANSI 不经过此映射。
 mod colors {
-    pub const KEYWORD: &str = "\x1b[38;5;141m"; // Purple
-    pub const STRING: &str = "\x1b[38;5;214m"; // Orange
-    pub const NUMBER: &str = "\x1b[38;5;141m"; // Purple
-    pub const COMMENT: &str = "\x1b[38;5;245m"; // Gray
-    pub const FUNCTION: &str = "\x1b[38;5;75m"; // Blue
-    pub const TYPE: &str = "\x1b[38;5;79m"; // Cyan
-    pub const VARIABLE: &str = "\x1b[38;5;253m"; // Light gray
-    pub const OPERATOR: &str = "\x1b[38;5;255m"; // White
-    pub const PUNCTUATION: &str = "\x1b[38;5;245m"; // Gray
-    pub const CONSTANT: &str = "\x1b[38;5;141m"; // Purple
-    pub const PROPERTY: &str = "\x1b[38;5;75m"; // Blue
-    pub const TAG: &str = "\x1b[38;5;75m"; // Blue
-    pub const ATTRIBUTE: &str = "\x1b[38;5;79m"; // Cyan
+    use ratatui::style::Color;
+
     pub const RESET: &str = "\x1b[0m";
+
+    pub fn foreground(color: Color) -> String {
+        sgr_color(color, false)
+    }
+
+    pub fn background(color: Color) -> String {
+        sgr_color(color, true)
+    }
+
+    fn sgr_color(color: Color, background: bool) -> String {
+        let extended = if background { 48 } else { 38 };
+        let index = match color {
+            Color::Reset => return format!("\x1b[{}m", if background { 49 } else { 39 }),
+            Color::Rgb(r, g, b) => return format!("\x1b[{extended};2;{r};{g};{b}m"),
+            Color::Indexed(index) => return format!("\x1b[{extended};5;{index}m"),
+            Color::Black => 0,
+            Color::Red => 1,
+            Color::Green => 2,
+            Color::Yellow => 3,
+            Color::Blue => 4,
+            Color::Magenta => 5,
+            Color::Cyan => 6,
+            Color::Gray => 7,
+            Color::DarkGray => 8,
+            Color::LightRed => 9,
+            Color::LightGreen => 10,
+            Color::LightYellow => 11,
+            Color::LightBlue => 12,
+            Color::LightMagenta => 13,
+            Color::LightCyan => 14,
+            Color::White => 15,
+        };
+        let base = if background { 40 } else { 30 };
+        let code = if index < 8 {
+            base + index
+        } else {
+            base + 60 + index - 8
+        };
+        format!("\x1b[{code}m")
+    }
 }
 
 /// Token type for syntax highlighting
@@ -65,22 +96,19 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
-    pub fn ansi_code(&self) -> &'static str {
+    pub fn ansi_code(&self) -> String {
+        colors::foreground(self.color())
+    }
+
+    fn color(&self) -> Color {
+        let theme = ThemeManager::current_theme();
         match self {
-            TokenKind::Keyword => colors::KEYWORD,
-            TokenKind::String => colors::STRING,
-            TokenKind::Number => colors::NUMBER,
-            TokenKind::Comment => colors::COMMENT,
-            TokenKind::Function => colors::FUNCTION,
-            TokenKind::Type => colors::TYPE,
-            TokenKind::Variable => colors::VARIABLE,
-            TokenKind::Operator => colors::OPERATOR,
-            TokenKind::Punctuation => colors::PUNCTUATION,
-            TokenKind::Constant => colors::CONSTANT,
-            TokenKind::Property => colors::PROPERTY,
-            TokenKind::Tag => colors::TAG,
-            TokenKind::Attribute => colors::ATTRIBUTE,
-            TokenKind::Plain => "",
+            TokenKind::Keyword | TokenKind::Number | TokenKind::Constant => theme.keyword,
+            TokenKind::String => theme.string,
+            TokenKind::Comment | TokenKind::Punctuation => theme.comment,
+            TokenKind::Function | TokenKind::Property | TokenKind::Tag => theme.function,
+            TokenKind::Type | TokenKind::Attribute => theme.secondary,
+            TokenKind::Variable | TokenKind::Operator | TokenKind::Plain => theme.code_fg,
         }
     }
 }
@@ -344,11 +372,20 @@ impl SyntaxHighlighter {
 
     /// Highlight a single line of code
     pub fn highlight_line(&self, line: &str, language: &str) -> String {
-        if language == "unknown" || language == "markdown" {
+        // 外部 ANSI 原样保留，避免把转义参数再次当作源码 token 着色。
+        if language == "unknown" || language == "markdown" || line.contains('\x1b') {
             return line.to_string();
         }
 
+        let theme = ThemeManager::current_theme();
+        let base = format!(
+            "{}{}",
+            colors::foreground(theme.code_fg),
+            colors::background(theme.code_bg)
+        );
+        let reset = format!("{}{base}", colors::RESET);
         let mut result = String::with_capacity(line.len() * 2);
+        result.push_str(&base);
         let mut chars = line.char_indices().peekable();
         let keywords = self.keywords.get(language);
 
@@ -360,13 +397,13 @@ impl SyntaxHighlighter {
                     .map(|s| s.starts_with('/'))
                     .unwrap_or(false) =>
                 {
-                    result.push_str(TokenKind::Comment.ansi_code());
+                    result.push_str(&TokenKind::Comment.ansi_code());
                     result.push_str(&line[i..]);
                     result.push_str(colors::RESET);
                     return result;
                 }
                 '#' if language == "python" || language == "ruby" || language == "shell" => {
-                    result.push_str(TokenKind::Comment.ansi_code());
+                    result.push_str(&TokenKind::Comment.ansi_code());
                     result.push_str(&line[i..]);
                     result.push_str(colors::RESET);
                     return result;
@@ -374,7 +411,7 @@ impl SyntaxHighlighter {
                 // Strings
                 '"' | '\'' | '`' => {
                     let quote = ch;
-                    result.push_str(TokenKind::String.ansi_code());
+                    result.push_str(&TokenKind::String.ansi_code());
                     result.push(ch);
                     while let Some((_, c)) = chars.next() {
                         result.push(c);
@@ -386,11 +423,11 @@ impl SyntaxHighlighter {
                             break;
                         }
                     }
-                    result.push_str(colors::RESET);
+                    result.push_str(&reset);
                 }
                 // Numbers
                 '0'..='9' => {
-                    result.push_str(TokenKind::Number.ansi_code());
+                    result.push_str(&TokenKind::Number.ansi_code());
                     result.push(ch);
                     while let Some(&(_, next)) = chars.peek() {
                         if next.is_ascii_digit()
@@ -405,7 +442,7 @@ impl SyntaxHighlighter {
                             break;
                         }
                     }
-                    result.push_str(colors::RESET);
+                    result.push_str(&reset);
                 }
                 // Identifiers and keywords
                 'a'..='z' | 'A'..='Z' | '_' => {
@@ -432,21 +469,21 @@ impl SyntaxHighlighter {
                     } else {
                         TokenKind::Plain
                     };
-                    result.push_str(kind.ansi_code());
+                    result.push_str(&kind.ansi_code());
                     result.push_str(word);
-                    result.push_str(colors::RESET);
+                    result.push_str(&reset);
                 }
                 // Operators
                 '+' | '-' | '*' | '/' | '=' | '!' | '<' | '>' | '&' | '|' | '^' | '%' | '~' => {
-                    result.push_str(TokenKind::Operator.ansi_code());
+                    result.push_str(&TokenKind::Operator.ansi_code());
                     result.push(ch);
-                    result.push_str(colors::RESET);
+                    result.push_str(&reset);
                 }
                 // Punctuation
                 '(' | ')' | '[' | ']' | '{' | '}' | ';' | ':' | ',' | '.' => {
-                    result.push_str(TokenKind::Punctuation.ansi_code());
+                    result.push_str(&TokenKind::Punctuation.ansi_code());
                     result.push(ch);
-                    result.push_str(colors::RESET);
+                    result.push_str(&reset);
                 }
                 // Default
                 _ => {
@@ -455,6 +492,7 @@ impl SyntaxHighlighter {
             }
         }
 
+        result.push_str(colors::RESET);
         result
     }
 
@@ -482,4 +520,77 @@ pub fn highlight_code(code: &str, language: &str) -> String {
 /// Detect language from filename
 pub fn detect_language(filename: &str) -> &'static str {
     get_highlighter().detect_language(filename)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::themes::Theme;
+    use crate::ui::utils::render::parse_ansi_text;
+
+    #[test]
+    fn generated_ansi_uses_custom_palette_and_restores_code_colors() {
+        let mut theme = Theme::default_light();
+        theme.keyword = Color::Rgb(12, 34, 56);
+        theme.string = Color::Indexed(145);
+        theme.comment = Color::Rgb(34, 56, 78);
+        theme.function = Color::Indexed(146);
+        theme.secondary = Color::Rgb(56, 78, 90);
+        theme.code_fg = Color::Indexed(147);
+        theme.code_bg = Color::Reset;
+        ThemeManager::with_theme(&theme, || {
+            for (kind, color) in [
+                (TokenKind::Keyword, theme.keyword),
+                (TokenKind::Number, theme.keyword),
+                (TokenKind::Constant, theme.keyword),
+                (TokenKind::String, theme.string),
+                (TokenKind::Comment, theme.comment),
+                (TokenKind::Punctuation, theme.comment),
+                (TokenKind::Function, theme.function),
+                (TokenKind::Property, theme.function),
+                (TokenKind::Tag, theme.function),
+                (TokenKind::Type, theme.secondary),
+                (TokenKind::Attribute, theme.secondary),
+                (TokenKind::Variable, theme.code_fg),
+                (TokenKind::Operator, theme.code_fg),
+                (TokenKind::Plain, theme.code_fg),
+            ] {
+                let spans = parse_ansi_text(&format!("{}token", kind.ansi_code()));
+                assert_eq!(spans[0].style.fg, Some(color), "{kind:?}");
+            }
+            let code = "let Value = \"text\"; // note";
+            let ansi = get_highlighter().highlight_line(code, "rust");
+            let spans = parse_ansi_text(&ansi);
+            assert_eq!(
+                spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>(),
+                code
+            );
+            assert!(spans
+                .iter()
+                .all(|span| span.style.bg == Some(theme.code_bg)));
+            for (token, color) in [
+                ("let", theme.keyword),
+                ("Value", theme.secondary),
+                ("text", theme.string),
+                ("note", theme.comment),
+            ] {
+                assert!(spans
+                    .iter()
+                    .any(|span| span.content.contains(token) && span.style.fg == Some(color)));
+            }
+        });
+    }
+
+    #[test]
+    fn external_ansi_remains_unchanged() {
+        let mut theme = Theme::default_light();
+        theme.keyword = Color::Rgb(17, 19, 23);
+        ThemeManager::with_theme(&theme, || {
+            let external = "\x1b[31mlet external = 1;\x1b[0m";
+            assert_eq!(get_highlighter().highlight_line(external, "rust"), external);
+        });
+    }
 }

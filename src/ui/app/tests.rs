@@ -149,7 +149,7 @@ fn scroll_to_bottom_is_clipped_in_narrow_viewports() {
         let buffer = terminal.backend().buffer();
         assert_eq!(
             buffer[(indicator.x, indicator.y)].bg,
-            ratatui::style::Color::Cyan
+            state.theme_manager.current().selection_bg
         );
         for y in 0..buffer.area.height {
             for x in 0..width {

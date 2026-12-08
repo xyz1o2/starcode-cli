@@ -45,12 +45,9 @@ pub(crate) fn approval_mode_span(
         ),
         ApprovalMode::AcceptEdits => (
             format!("⏵⏵ accept-edits"),
-            Style::default().fg(Color::LightGreen),
+            Style::default().fg(theme.success),
         ),
-        ApprovalMode::Plan => (
-            format!("⏸ plan"),
-            Style::default().fg(Color::Rgb(0, 102, 102)),
-        ),
+        ApprovalMode::Plan => (format!("⏸ plan"), Style::default().fg(theme.info)),
         ApprovalMode::BypassPermissions => (
             // 对标 Claude Code 的状态栏文案。
             format!("⏵⏵ bypass permissions on"),
@@ -375,6 +372,7 @@ const TOOL_NAME_MAX_CHARS: usize = 30;
 /// 动词是主角（主题强调色 + 流光），括号里全部退到 `secondary`，提示退到
 /// `inactive`。元数据装不下时整组丢弃，绝不切出半个单词。
 pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::text::Line<'static>> {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     // 这些阶段、重试与审批进度属于主会话，不能冒充当前子代理的活动。
     if state.viewing_agent_task_id.is_some() {
         return vec![];

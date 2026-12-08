@@ -213,7 +213,7 @@ pub(crate) fn handle_theme_picker_key(state: &mut ChatState, key: KeyEvent) -> b
                 .get(state.selected_theme_index)
                 .map(|t| t.name.clone())
                 .unwrap_or_default();
-            if state.theme_manager.set_theme(&name) {
+            if state.set_theme(&name) {
                 state.current_status_line = Some(format!("Theme: {}", name));
             }
             state.pop_modal();
@@ -225,7 +225,7 @@ pub(crate) fn handle_theme_picker_key(state: &mut ChatState, key: KeyEvent) -> b
                 state.pop_modal()
             {
                 if let Some(prev) = prev_theme {
-                    state.theme_manager.set_theme(&prev);
+                    state.set_theme(&prev);
                 }
             }
             return true;
@@ -235,7 +235,7 @@ pub(crate) fn handle_theme_picker_key(state: &mut ChatState, key: KeyEvent) -> b
     // 实时预览：光标移动即切换主题
     if prev_index != state.selected_theme_index {
         if let Some(t) = themes.get(state.selected_theme_index) {
-            state.theme_manager.set_theme(&t.name);
+            state.set_theme(&t.name);
         }
     }
     true

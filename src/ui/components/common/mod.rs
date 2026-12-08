@@ -50,6 +50,8 @@ pub fn render_action_buttons(
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut spans = Vec::new();
+    // 无状态入口：取当前绘制作用域主题。
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
 
     for (i, (key, label)) in actions.iter().enumerate() {
         if i > 0 {
@@ -58,12 +60,13 @@ pub fn render_action_buttons(
 
         let is_selected = i == selected;
         let style = if is_selected {
+            // 选中按钮：selection_bg + foreground，不固定黑白蓝。
             Style::default()
-                .fg(Color::White)
-                .bg(Color::Blue)
+                .fg(theme.foreground)
+                .bg(theme.selection_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            theme.subtle_style()
         };
 
         spans.push(Span::styled(format!(" {} ", key), style));
@@ -72,10 +75,10 @@ pub fn render_action_buttons(
             label.to_string(),
             if is_selected {
                 Style::default()
-                    .fg(Color::White)
+                    .fg(theme.foreground)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
+                theme.subtle_style()
             },
         ));
     }
@@ -86,12 +89,14 @@ pub fn render_action_buttons(
 
 /// 渲染状态图标
 pub fn render_status_icon(status: &str) -> Span<'static> {
+    // 状态语义：success/error/warning/info 分别取主题对应字段，保持区分。
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     match status {
-        "success" => Span::styled("", Style::default().fg(Color::Green)),
-        "error" => Span::styled("", Style::default().fg(Color::Red)),
-        "warning" => Span::styled("", Style::default().fg(Color::Yellow)),
-        "info" | "ℹ" => Span::styled("ℹ", Style::default().fg(Color::Blue)),
-        "loading" | "●" => Span::styled("●", Style::default().fg(Color::Blue)),
+        "success" => Span::styled("", Style::default().fg(theme.success)),
+        "error" => Span::styled("", Style::default().fg(theme.error)),
+        "warning" => Span::styled("", Style::default().fg(theme.warning)),
+        "info" | "ℹ" => Span::styled("ℹ", Style::default().fg(theme.info)),
+        "loading" | "●" => Span::styled("●", Style::default().fg(theme.info)),
         "pending" | "○" => Span::styled("○", crate::ui::themes::theme::muted_style()),
         _ => Span::styled("·", crate::ui::themes::theme::muted_style()),
     }
@@ -99,10 +104,11 @@ pub fn render_status_icon(status: &str) -> Span<'static> {
 
 /// 渲染标签
 pub fn render_label(text: &str, color: Color) -> Span<'static> {
+    // 前景取主题 background，保证在任意调用方给定的底色上与主题反差一致。
     Span::styled(
         format!(" {} ", text),
         Style::default()
-            .fg(Color::White)
+            .fg(crate::ui::themes::theme::ThemeManager::current_theme().background)
             .bg(color)
             .add_modifier(Modifier::BOLD),
     )

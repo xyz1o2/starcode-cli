@@ -96,23 +96,24 @@ pub fn render_theme_picker(f: &mut Frame, state: &ThemePickerState, area: Rect) 
 }
 
 fn render_title(f: &mut Frame, state: &ThemePickerState, area: Rect) {
+    let palette = crate::ui::themes::ThemeManager::current_theme();
     let block = Block::default()
         .title("Theme Picker")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Magenta));
+        .border_style(Style::default().fg(palette.secondary));
 
     let paragraph = Paragraph::new(vec![
         Line::from(vec![
             Span::styled(
                 "Select a theme: ",
                 Style::default()
-                    .fg(Color::Magenta)
+                    .fg(palette.secondary)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 state.current_theme.as_deref().unwrap_or("None"),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(palette.primary),
             ),
         ]),
         Line::from(Span::styled(
@@ -126,6 +127,7 @@ fn render_title(f: &mut Frame, state: &ThemePickerState, area: Rect) {
 }
 
 fn render_theme_list(f: &mut Frame, state: &ThemePickerState, area: Rect) {
+    let palette = crate::ui::themes::ThemeManager::current_theme();
     let items: Vec<ListItem> = state
         .themes
         .iter()
@@ -137,12 +139,13 @@ fn render_theme_list(f: &mut Frame, state: &ThemePickerState, area: Rect) {
 
             let style = if is_selected {
                 Style::default()
-                    .fg(Color::Green)
+                    .fg(palette.foreground)
+                    .bg(palette.selection_bg)
                     .add_modifier(Modifier::BOLD)
             } else if is_current {
-                Style::default().fg(Color::Yellow)
+                Style::default().fg(palette.primary)
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(palette.foreground)
             };
 
             let prefix = if is_selected { "> " } else { "  " };
@@ -175,7 +178,8 @@ fn render_theme_list(f: &mut Frame, state: &ThemePickerState, area: Rect) {
         )
         .highlight_style(
             Style::default()
-                .fg(Color::Green)
+                .fg(palette.foreground)
+                .bg(palette.selection_bg)
                 .add_modifier(Modifier::BOLD),
         );
 
@@ -186,6 +190,7 @@ fn render_theme_list(f: &mut Frame, state: &ThemePickerState, area: Rect) {
 }
 
 fn render_footer(f: &mut Frame, state: &ThemePickerState, area: Rect) {
+    let palette = crate::ui::themes::ThemeManager::current_theme();
     let mut lines = Vec::new();
 
     if let Some(theme) = state.get_selected_theme() {
@@ -193,10 +198,13 @@ fn render_footer(f: &mut Frame, state: &ThemePickerState, area: Rect) {
             Span::styled(
                 "Description: ",
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(palette.info)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(theme.description.clone(), Style::default().fg(Color::White)),
+            Span::styled(
+                theme.description.clone(),
+                Style::default().fg(palette.foreground),
+            ),
         ]));
 
         // 显示主题颜色预览
@@ -204,7 +212,7 @@ fn render_footer(f: &mut Frame, state: &ThemePickerState, area: Rect) {
             Span::styled(
                 "Preview: ",
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(palette.info)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled("■", Style::default().fg(theme.background)),
@@ -246,78 +254,17 @@ pub fn handle_theme_picker_input(state: &mut ThemePickerState, key: char) -> Opt
 
 /// 创建默认主题列表
 pub fn create_default_themes() -> Vec<ThemeInfo> {
-    vec![
-        ThemeInfo {
-            id: "dark".to_string(),
-            name: "Dark".to_string(),
-            description: "Default dark theme, easy on the eyes".to_string(),
-            background: Color::Black,
-            foreground: Color::White,
-            accent: Color::Cyan,
-            is_dark: true,
-        },
-        ThemeInfo {
-            id: "light".to_string(),
-            name: "Light".to_string(),
-            description: "Clean light theme for bright environments".to_string(),
-            background: Color::White,
-            foreground: Color::Black,
-            accent: Color::Blue,
-            is_dark: false,
-        },
-        ThemeInfo {
-            id: "monokai".to_string(),
-            name: "Monokai".to_string(),
-            description: "Classic Monokai color scheme".to_string(),
-            background: Color::Rgb(39, 40, 34),
-            foreground: Color::Rgb(248, 248, 242),
-            accent: Color::Rgb(166, 226, 46),
-            is_dark: true,
-        },
-        ThemeInfo {
-            id: "solarized-dark".to_string(),
-            name: "Solarized Dark".to_string(),
-            description: "Solarized dark theme, low contrast".to_string(),
-            background: Color::Rgb(0, 43, 54),
-            foreground: Color::Rgb(131, 148, 150),
-            accent: Color::Rgb(38, 139, 210),
-            is_dark: true,
-        },
-        ThemeInfo {
-            id: "solarized-light".to_string(),
-            name: "Solarized Light".to_string(),
-            description: "Solarized light theme, easy to read".to_string(),
-            background: Color::Rgb(253, 246, 227),
-            foreground: Color::Rgb(101, 123, 131),
-            accent: Color::Rgb(38, 139, 210),
-            is_dark: false,
-        },
-        ThemeInfo {
-            id: "dracula".to_string(),
-            name: "Dracula".to_string(),
-            description: "Popular Dracula color scheme".to_string(),
-            background: Color::Rgb(40, 42, 54),
-            foreground: Color::Rgb(248, 248, 242),
-            accent: Color::Rgb(189, 147, 249),
-            is_dark: true,
-        },
-        ThemeInfo {
-            id: "nord".to_string(),
-            name: "Nord".to_string(),
-            description: "Arctic, north-bluish color palette".to_string(),
-            background: Color::Rgb(46, 52, 64),
-            foreground: Color::Rgb(216, 222, 233),
-            accent: Color::Rgb(136, 192, 208),
-            is_dark: true,
-        },
-        ThemeInfo {
-            id: "gruvbox-dark".to_string(),
-            name: "Gruvbox Dark".to_string(),
-            description: "Retro groove dark theme".to_string(),
-            background: Color::Rgb(29, 32, 33),
-            foreground: Color::Rgb(235, 219, 178),
-            accent: Color::Rgb(214, 153, 67),
-            is_dark: true,
-        },
-    ]
+    crate::ui::themes::ThemeManager::new()
+        .themes()
+        .iter()
+        .map(|theme| ThemeInfo {
+            id: theme.name.clone(),
+            name: theme.name.clone(),
+            description: format!("{} color scheme", theme.name),
+            background: theme.background,
+            foreground: theme.foreground,
+            accent: theme.primary,
+            is_dark: !matches!(theme.name.as_str(), "light" | "solarized-light"),
+        })
+        .collect()
 }

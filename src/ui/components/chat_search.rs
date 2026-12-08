@@ -9,7 +9,7 @@
 
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
@@ -35,33 +35,34 @@ pub fn render_chat_search_bar(f: &mut Frame, state: &ChatState, area: Rect) {
     if area.height == 0 {
         return;
     }
+    let theme = state.theme_manager.current();
     let search = &state.chat_search;
     let mut spans = vec![Span::styled(
         " / ",
         Style::default()
-            .fg(Color::Cyan)
+            .fg(theme.primary)
             .add_modifier(Modifier::BOLD),
     )];
 
     spans.push(Span::styled(
         search.query.clone(),
-        Style::default().fg(Color::White),
+        Style::default().fg(theme.foreground),
     ));
     // 光标：插在 query 的 cursor 位置，宽度按显示宽度算（CJK 占两列）
     spans.push(Span::styled(
         "▏",
         Style::default()
-            .fg(Color::Cyan)
+            .fg(theme.primary)
             .add_modifier(Modifier::SLOW_BLINK),
     ));
 
     if !search.query.is_empty() {
         let (label, color) = if search.matches.is_empty() {
-            (i18n::t1("ui.search.no_match"), Color::Red)
+            (i18n::t1("ui.search.no_match"), theme.error)
         } else {
             (
                 format!("{}/{}", search.selected + 1, search.matches.len()),
-                Color::DarkGray,
+                theme.subtle,
             )
         };
         spans.push(Span::raw("  "));
@@ -99,11 +100,11 @@ pub fn highlight_current_match(
     }
 
     let target_y = area.y + row as u16;
-    let theme = crate::ui::themes::theme::Theme::default_dark();
+    let theme = crate::ui::themes::ThemeManager::current_theme();
     let styled: Vec<Span<'static>> = line
         .spans
         .iter()
-        .map(|s| s.style.bg(Color::Indexed(58)).fg(theme.background))
+        .map(|s| s.style.bg(theme.selection_bg).fg(theme.foreground))
         .zip(line.spans.iter().map(|s| s.content.clone()))
         .map(|(style, content)| Span::styled(content, style))
         .collect();
@@ -120,7 +121,7 @@ pub fn highlight_current_match(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+    use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 
     fn render_match(scroll: usize, match_row: usize) -> Buffer {
         let lines: Vec<Line<'static>> = (0..6)
@@ -151,7 +152,10 @@ mod tests {
         let buffer = render_match(3, 4);
         assert_eq!(row_text(&buffer, 1).trim_end(), "document row 3");
         assert_eq!(row_text(&buffer, 2).trim_end(), "document row 4");
-        assert_eq!(buffer[(2, 2)].bg, Color::Indexed(58));
+        assert_eq!(
+            buffer[(2, 2)].bg,
+            crate::ui::themes::ThemeManager::current_theme().selection_bg
+        );
         assert_eq!(buffer[(2, 1)].bg, Color::Reset);
     }
 
@@ -159,7 +163,23 @@ mod tests {
     fn first_visible_search_match_uses_the_absolute_document_row() {
         let buffer = render_match(3, 3);
         assert_eq!(row_text(&buffer, 1).trim_end(), "document row 3");
-        assert_eq!(buffer[(2, 1)].bg, Color::Indexed(58));
+        assert_eq!(
+            buffer[(2, 1)].bg,
+            crate::ui::themes::ThemeManager::current_theme().selection_bg
+        );
+    }
+
+    #[test]
+    fn search_highlight_uses_custom_theme_without_changing_text() {
+        let mut theme = crate::ui::themes::Theme::default_light();
+        theme.foreground = Color::Rgb(12, 34, 56);
+        theme.selection_bg = Color::Indexed(145);
+        crate::ui::themes::ThemeManager::with_theme(&theme, || {
+            let buffer = render_match(3, 4);
+            assert_eq!(row_text(&buffer, 2).trim_end(), "document row 4");
+            assert_eq!(buffer[(2, 2)].fg, theme.foreground);
+            assert_eq!(buffer[(2, 2)].bg, theme.selection_bg);
+        });
     }
 
     #[test]

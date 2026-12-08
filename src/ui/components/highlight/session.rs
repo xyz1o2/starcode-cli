@@ -1,7 +1,7 @@
 /// Session management — enhanced session list with preview and metadata.
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
     Frame,
@@ -29,6 +29,9 @@ pub fn render_session_list(f: &mut Frame, sessions: &[SessionEntry], selected: u
 
     f.render_widget(Clear, area);
 
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+
     // Session list
     let items: Vec<ListItem> = sessions
         .iter()
@@ -36,7 +39,7 @@ pub fn render_session_list(f: &mut Frame, sessions: &[SessionEntry], selected: u
             let line = Line::from(vec![
                 Span::styled(
                     format!("{:<20}", truncate(&s.title, 20)),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(theme.foreground),
                 ),
                 Span::styled(
                     format!(" {} msgs", s.message_count),
@@ -52,11 +55,12 @@ pub fn render_session_list(f: &mut Frame, sessions: &[SessionEntry], selected: u
             Block::default()
                 .title(" Sessions ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(theme.border)),
         )
         .highlight_style(
             Style::default()
-                .bg(Color::Rgb(40, 40, 60))
+                .bg(theme.selection_bg)
+                .fg(theme.foreground)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▶ ");
@@ -75,7 +79,7 @@ pub fn render_session_list(f: &mut Frame, sessions: &[SessionEntry], selected: u
             Block::default()
                 .title(" Preview ")
                 .borders(Borders::ALL)
-                .border_style(crate::ui::themes::theme::muted_style()),
+                .border_style(Style::default().fg(theme.border)),
         )
         .style(crate::ui::themes::theme::muted_style())
         .wrap(ratatui::widgets::Wrap { trim: true });

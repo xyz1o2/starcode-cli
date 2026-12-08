@@ -57,6 +57,7 @@ fn scroll_to_bottom_area(chat_area: Rect) -> Option<Rect> {
 
 fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect) -> RenderOutput {
     use ratatui::layout::{Constraint, Direction, Layout};
+    let theme = state.theme_manager.current().clone();
 
     let confirmation_h = u16::from(state.show_clear_confirmation || state.show_paste_confirmation);
     let input_height = crate::ui::components::chat_input::calc_input_height(state, viewport.width)
@@ -306,8 +307,8 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             let indicator_text = ratatui::text::Line::from(ratatui::text::Span::styled(
                 " ↓ New messages ",
                 ratatui::style::Style::default()
-                    .fg(ratatui::style::Color::Black)
-                    .bg(ratatui::style::Color::Cyan),
+                    .fg(theme.foreground)
+                    .bg(theme.selection_bg),
             ));
             crate::ui::components::common::render_lines(f, indicator_area, indicator_text);
         }
@@ -316,13 +317,10 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     // /clear 确认对话框 — 内联显示在输入框上方
     if state.show_clear_confirmation {
         let confirm_text = ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                " ",
-                ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
-            ),
+            ratatui::text::Span::styled(" ", ratatui::style::Style::default().fg(theme.warning)),
             ratatui::text::Span::styled(
                 crate::core::i18n::t1("ui.clear.confirm"),
-                ratatui::style::Style::default().fg(ratatui::style::Color::White),
+                ratatui::style::Style::default().fg(theme.foreground),
             ),
         ]);
         f.render_widget(
@@ -339,13 +337,10 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             .map(|t| t.lines().count())
             .unwrap_or(0);
         let paste_confirm_text = ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                " ",
-                ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
-            ),
+            ratatui::text::Span::styled(" ", ratatui::style::Style::default().fg(theme.warning)),
             ratatui::text::Span::styled(
                 crate::core::i18n::t1("ui.paste.confirm").replace("{0}", &line_count.to_string()),
-                ratatui::style::Style::default().fg(ratatui::style::Color::White),
+                ratatui::style::Style::default().fg(theme.foreground),
             ),
         ]);
         f.render_widget(
@@ -364,6 +359,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
 }
 
 pub fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
+    let _theme_scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     // 注意：**不要**在这里自增 `animation_tick`。
     //
     // 此前 draw_ui 每次调用都 `animation_tick += 1`，导致帧与帧之间 buffer 必然不同，
@@ -516,16 +512,17 @@ fn render_toasts(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
         return;
     }
 
+    let theme = state.theme_manager.current();
     let area = f.area();
     let max_width = 40u16;
     let mut y = area.y + 1; // Start 1 row from top
 
     for toast in state.toast_queue.iter().take(5) {
         let (icon, color) = match toast.kind {
-            ToastKind::Info => ("ℹ", ratatui::style::Color::Cyan),
-            ToastKind::Success => ("", ratatui::style::Color::Green),
-            ToastKind::Warning => ("", ratatui::style::Color::Yellow),
-            ToastKind::Error => ("", ratatui::style::Color::Red),
+            ToastKind::Info => ("ℹ", theme.info),
+            ToastKind::Success => ("", theme.success),
+            ToastKind::Warning => ("", theme.warning),
+            ToastKind::Error => ("", theme.error),
         };
         let text = format!(" {} {} ", icon, toast.message);
         let width = text.len().min(max_width as usize) as u16;

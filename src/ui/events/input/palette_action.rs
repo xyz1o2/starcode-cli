@@ -213,7 +213,7 @@ pub(crate) async fn execute_palette_action(
         }
         PaletteAction::SetTheme(theme_name) => {
             state.close_palette();
-            if state.theme_manager.set_theme(&theme_name) {
+            if state.set_theme(&theme_name) {
                 state.current_status_line = Some(format!("Theme: {}", theme_name));
                 // Persist to user settings
                 tokio::spawn(async move {

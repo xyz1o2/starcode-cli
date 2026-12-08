@@ -61,19 +61,26 @@ pub fn render_spinner_with_text(tick: u64, text: &str, color: Color) -> Span<'st
 
 /// 渲染加载 spinner
 pub fn render_loading_spinner(tick: u64) -> Span<'static> {
-    render_spinner(tick, Color::Blue)
+    render_spinner(
+        tick,
+        crate::ui::themes::theme::ThemeManager::current_theme().info,
+    )
 }
 
 /// 渲染处理中 spinner — Claude Code 风格随机动词
 pub fn render_processing_spinner(tick: u64) -> Span<'static> {
     let verb = crate::ui::components::status_line::random_spinner_verb();
-    render_spinner_with_text(tick, &format!("{}...", verb), Color::Rgb(215, 119, 87))
+    // 原固定赤陶色改为主题 primary（活动指示语义）。
+    let color = crate::ui::themes::theme::ThemeManager::current_theme().primary;
+    render_spinner_with_text(tick, &format!("{}...", verb), color)
 }
 
 /// 渲染思考中 spinner — Claude Code 风格赤陶色
 pub fn render_thinking_spinner(tick: u64) -> Span<'static> {
     let verb = crate::ui::components::status_line::random_spinner_verb();
-    render_spinner_with_text(tick, &format!("{}...", verb), Color::Rgb(215, 119, 87))
+    // 思考中使用 thinking_fg，与思考块配色一致。
+    let color = crate::ui::themes::theme::ThemeManager::current_theme().thinking_fg;
+    render_spinner_with_text(tick, &format!("{}...", verb), color)
 }
 
 /// 渲染带 shimmer 效果的文本

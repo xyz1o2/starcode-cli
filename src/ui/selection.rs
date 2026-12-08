@@ -25,7 +25,7 @@
 //! let text = crate::ui::selection::entry_text(state, entry_idx);
 //! ```
 
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Modifier;
 use ratatui::text::Line;
 
 use crate::ui::state::store::TextSelection;
@@ -198,6 +198,7 @@ pub fn entry_text(state: &ChatState, entry_idx: usize) -> Option<String> {
 /// `lines` 是**某一个条目**的渲染行；`entry_idx` 是这个条目在 `chat_history`
 /// 里的下标。
 pub fn apply_highlight(lines: &mut [Line<'_>], range: &SelectionRange, entry_idx: usize) {
+    let theme = crate::ui::themes::ThemeManager::current_theme();
     let (start_entry, end_entry) = (range.start.0, range.end.0);
     if entry_idx < start_entry || entry_idx > end_entry {
         return;
@@ -278,8 +279,8 @@ pub fn apply_highlight(lines: &mut [Line<'_>], range: &SelectionRange, entry_idx
                     new_spans.push(ratatui::text::Span::styled(
                         selected,
                         span.style
-                            .bg(Color::Blue)
-                            .fg(Color::White)
+                            .bg(theme.selection_bg)
+                            .fg(theme.foreground)
                             .add_modifier(Modifier::BOLD),
                     ));
                 }
@@ -470,7 +471,10 @@ mod tests {
         assert_eq!(lines[0].spans.len(), 3, "实际：{:?}", lines[0].spans);
         let selected = &lines[0].spans[1];
         assert_eq!(selected.content.as_ref(), "cde");
-        assert!(selected.style.bg.is_some_and(|c| c == Color::Blue));
+        assert_eq!(
+            selected.style.bg,
+            Some(crate::ui::themes::ThemeManager::current_theme().selection_bg)
+        );
     }
 
     /// 高亮只作用在选区内的字符上。
@@ -488,6 +492,9 @@ mod tests {
         assert_eq!(text, "abcdef");
         // 前三个字符被拆成高亮段，后三个保持原样。
         assert_eq!(lines[0].spans.len(), 2);
-        assert!(lines[0].spans[0].style.bg.is_some_and(|c| c == Color::Blue));
+        assert_eq!(
+            lines[0].spans[0].style.bg,
+            Some(crate::ui::themes::ThemeManager::current_theme().selection_bg)
+        );
     }
 }

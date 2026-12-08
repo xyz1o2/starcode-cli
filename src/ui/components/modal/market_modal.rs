@@ -6,7 +6,7 @@ use crate::core::extensions::types::ExtensionType;
 use crate::ui::state::modal::MarketTab;
 use crate::ui::state::{ChatState, Modal};
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 
@@ -15,6 +15,7 @@ pub fn render_market_modal(
     area: ratatui::prelude::Rect,
     state: &ChatState,
 ) {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let Some(Modal::Market { tab }) = state.top_modal() else {
         return;
     };
@@ -25,7 +26,8 @@ pub fn render_market_modal(
         area,
         &ModalSpec {
             title: " Extension Marketplace ".to_string(),
-            accent: Color::Magenta,
+            // 强调色跟随主题 secondary，不再固定品红。
+            accent: crate::ui::themes::theme::ThemeManager::current_theme().secondary,
             ..ModalSpec::default()
         },
     );
@@ -51,7 +53,7 @@ pub fn render_market_modal(
             Span::styled(
                 format!("  {} '{}'? ", verb, confirm.name),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(crate::ui::themes::theme::ThemeManager::current_theme().warning)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -102,8 +104,8 @@ fn tabs_line(active: MarketTab) -> Line<'static> {
             spans.push(Span::styled(
                 format!(" [{}] ", label),
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(crate::ui::themes::ThemeManager::current_theme().foreground)
+                    .bg(crate::ui::themes::ThemeManager::current_theme().selection_bg)
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
@@ -130,6 +132,7 @@ fn entry_rows(
     installed: std::collections::HashSet<String>,
     enabled_of: impl Fn(&str) -> Option<bool>,
 ) -> Vec<Line<'static>> {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let mut lines = Vec::new();
 
     if state.market_loading {
@@ -153,7 +156,7 @@ fn entry_rows(
         };
         lines.push(Line::from(Span::styled(
             query_disp,
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().warning),
         )));
     }
 
@@ -192,11 +195,19 @@ fn entry_rows(
         let mut spans = vec![Span::raw(" ")];
 
         match enabled_of(&entry.name) {
-            Some(true) => spans.push(Span::styled("●", Style::default().fg(Color::Green))),
+            Some(true) => spans.push(Span::styled(
+                "●",
+                Style::default()
+                    .fg(crate::ui::themes::theme::ThemeManager::current_theme().success),
+            )),
             Some(false) => spans.push(Span::styled("○", crate::ui::themes::theme::muted_style())),
             None => {
                 if installed.contains(&entry.name) {
-                    spans.push(Span::styled("", Style::default().fg(Color::Green)));
+                    spans.push(Span::styled(
+                        "",
+                        Style::default()
+                            .fg(crate::ui::themes::theme::ThemeManager::current_theme().success),
+                    ));
                 } else {
                     spans.push(Span::styled(" ", Style::default()));
                 }
@@ -215,7 +226,7 @@ fn entry_rows(
             if selected {
                 style
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().subtle)
             },
         ));
         spans.push(Span::styled(
@@ -233,7 +244,7 @@ fn entry_rows(
             if selected {
                 style
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().subtle)
             },
         ));
         lines.push(Line::from(spans));
@@ -274,7 +285,11 @@ fn sources_lines(_state: &ChatState) -> Vec<Line<'static>> {
                 "  Marketplace dir:  ",
                 crate::ui::themes::theme::muted_style(),
             ),
-            Span::styled(dir.display().to_string(), Style::default().fg(Color::White)),
+            Span::styled(
+                dir.display().to_string(),
+                Style::default()
+                    .fg(crate::ui::themes::theme::ThemeManager::current_theme().foreground),
+            ),
         ]),
         Line::from(vec![
             Span::styled(
@@ -283,7 +298,8 @@ fn sources_lines(_state: &ChatState) -> Vec<Line<'static>> {
             ),
             Span::styled(
                 index.entries.len().to_string(),
-                Style::default().fg(Color::White),
+                Style::default()
+                    .fg(crate::ui::themes::theme::ThemeManager::current_theme().foreground),
             ),
         ]),
         Line::from(vec![
@@ -291,12 +307,16 @@ fn sources_lines(_state: &ChatState) -> Vec<Line<'static>> {
                 "  Updated at:       ",
                 crate::ui::themes::theme::muted_style(),
             ),
-            Span::styled(index.updated_at.clone(), Style::default().fg(Color::White)),
+            Span::styled(
+                index.updated_at.clone(),
+                Style::default()
+                    .fg(crate::ui::themes::theme::ThemeManager::current_theme().foreground),
+            ),
         ]),
         Line::from(""),
         Line::from(Span::styled(
             "  Install from Browse tab; registry lives under the same directory.",
-            Style::default().fg(Color::Gray),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().subtle),
         )),
         Line::from(Span::styled(
             format!(

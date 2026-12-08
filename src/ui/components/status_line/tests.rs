@@ -802,6 +802,7 @@ fn input_context_tokens_falls_back_when_total_omits_input() {
 fn warmup_actually_moves_the_spinner_in_a_real_theme() {
     let manager = ThemeManager::new();
     let theme = manager.current();
+    let _scope = ThemeManager::enter_theme(theme);
 
     // 冷态与暖态必须可区分。暖态取 40 秒静默（满格）。
     let cold = spinner_color(theme.primary, 0.0, 0.0, 0);
@@ -810,7 +811,7 @@ fn warmup_actually_moves_the_spinner_in_a_real_theme() {
         cold, warm,
         "spinner 必须真的从基色走到琥珀；两者相同说明变暖通道断了"
     );
-    assert_eq!(warm, Color::Rgb(222, 160, 40));
+    assert_eq!(warm, theme.warning);
 }
 
 /// 回归：`current_status_line` 里的**通知**不该出现在活动 spinner 行上。
@@ -1051,8 +1052,10 @@ fn spinner_line_carries_one_interrupt_hint_in_one_wording() {
 #[test]
 fn a_slow_turn_warms_to_amber_and_never_to_red() {
     let base = Color::Rgb(10, 10, 10);
-    const WARM: Color = Color::Rgb(222, 160, 40);
-    const STALLED: Color = Color::Rgb(171, 43, 63);
+    let theme = crate::ui::themes::Theme::monokai();
+    let _scope = ThemeManager::enter_theme(&theme);
+    let warm = theme.warning;
+    let stalled = theme.error;
 
     // 未到阈值：保持主题色。
     assert_eq!(
@@ -1069,7 +1072,7 @@ fn a_slow_turn_warms_to_amber_and_never_to_red() {
         0,
     );
     assert!(warming > 0.9, "40 秒静默应接近满格，实际 {warming}");
-    assert_eq!(spinner_color(base, warming, 0.0, 0), WARM);
+    assert_eq!(spinner_color(base, warming, 0.0, 0), warm);
 
     // 静默 5 分钟依然是琥珀，不是红：变暖强度会饱和，不会继续往红走。
     let long_wait = warmup_intensity(
@@ -1077,8 +1080,8 @@ fn a_slow_turn_warms_to_amber_and_never_to_red() {
         0,
     );
     assert!(long_wait > 0.9, "变暖强度应饱和：{long_wait}");
-    assert_eq!(spinner_color(base, long_wait, 0.0, 0), WARM);
-    assert_ne!(spinner_color(base, long_wait, 0.0, 0), STALLED);
+    assert_eq!(spinner_color(base, long_wait, 0.0, 0), warm);
+    assert_ne!(spinner_color(base, long_wait, 0.0, 0), stalled);
 
     // 文字 span 完全不参与变暖，只在工具真报警时偏红。
     assert_eq!(text_color(base, 0.0), base);
@@ -1086,7 +1089,7 @@ fn a_slow_turn_warms_to_amber_and_never_to_red() {
     let alarmed_text = text_color(base, 1.0);
     assert_ne!(alarmed_text, base, "工具报警时文字也应当偏红");
     assert_ne!(
-        alarmed_text, STALLED,
+        alarmed_text, stalled,
         "文字只跟着偏移 70%，不与 spinner 字形一样染满红 —— 整行全红会盖掉动词本身"
     );
 }
@@ -1095,7 +1098,8 @@ fn a_slow_turn_warms_to_amber_and_never_to_red() {
 #[test]
 fn explicit_alarm_color_remains_available_to_spinner_helper() {
     let base = Color::Rgb(10, 10, 10);
-    const STALLED: Color = Color::Rgb(171, 43, 63);
+    let theme = crate::ui::themes::Theme::monokai();
+    let _scope = ThemeManager::enter_theme(&theme);
 
     let running = tool_stall_intensity(
         Some(std::time::Instant::now() - std::time::Duration::from_secs(5)),
@@ -1112,7 +1116,7 @@ fn explicit_alarm_color_remains_available_to_spinner_helper() {
         "120 秒未结束的工具应满格报警，实际 {overdue}"
     );
     // 工具报警优先于变暖：正在跑一个四分钟的构建恰恰最该让人知道它在占资源。
-    assert_eq!(spinner_color(base, 1.0, overdue, 0), STALLED);
+    assert_eq!(spinner_color(base, 1.0, overdue, 0), theme.error);
 }
 
 /// 慢工具不等于执行失败：真实行构建只让字形变暖，不把文字、时钟和 token 染红。
@@ -1149,7 +1153,7 @@ fn elapsed_tool_wait_does_not_color_processing_row_as_error() {
                     theme.primary_shimmer,
                     theme.secondary,
                     theme.inactive,
-                    Color::DarkGray,
+                    theme.subtle,
                 ]
                 .contains(&color),
                 "unexpected wait color: {color:?}"

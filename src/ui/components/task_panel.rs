@@ -9,7 +9,7 @@ use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState},
     Frame,
@@ -255,7 +255,10 @@ impl TaskPanel {
                         .borders(Borders::ALL)
                         .border_type(BorderType::Rounded)
                         .title(title)
-                        .border_style(Style::default().fg(Color::Yellow)),
+                        .border_style(
+                            Style::default()
+                                .fg(crate::ui::themes::ThemeManager::current_theme().input_border),
+                        ),
                 );
                 self.edit_input.set_cursor_line_style(Style::default());
             }
@@ -1238,7 +1241,24 @@ pub fn render_task_panel_mut(
         };
 
         f.render_widget(Clear, popup_area);
-        f.render_widget(&panel.edit_input, popup_area);
+        // 只更新临时绘制副本，切主题后编辑框也立即换色。
+        let mut edit_input = panel.edit_input.clone();
+        let title = match panel.edit_mode {
+            EditMode::Title => " Edit Task Title ",
+            EditMode::Description => " Edit Task Description (Ctrl+Enter to save) ",
+        };
+        edit_input.set_block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(title)
+                .border_style(Style::default().fg(theme.input_border)),
+        );
+        edit_input.set_style(Style::default().fg(theme.input_fg).bg(theme.input_bg));
+        edit_input.set_cursor_style(Style::default().fg(theme.input_bg).bg(theme.input_fg));
+        edit_input
+            .set_selection_style(Style::default().fg(theme.foreground).bg(theme.selection_bg));
+        f.render_widget(&edit_input, popup_area);
     }
 }
 

@@ -22,8 +22,9 @@ impl Default for DialogConfig {
             title: String::new(),
             width: 60,
             height: 20,
-            border_color: Color::DarkGray,
-            title_color: Color::Cyan,
+            // 默认边框/标题色取当前主题（border / primary）。
+            border_color: crate::ui::themes::theme::ThemeManager::current_theme().border,
+            title_color: crate::ui::themes::theme::ThemeManager::current_theme().primary,
             show_close_hint: true,
         }
     }
@@ -85,12 +86,13 @@ pub fn render_confirmation_dialog(
     area: Rect,
 ) {
     let mut content = Vec::new();
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
 
     // 消息
     content.push(Line::from(""));
     content.push(Line::from(Span::styled(
         message.to_string(),
-        Style::default().fg(Color::White),
+        Style::default().fg(theme.foreground),
     )));
     content.push(Line::from(""));
 
@@ -99,16 +101,17 @@ pub fn render_confirmation_dialog(
         let is_selected = i == selected;
         let style = if is_selected {
             Style::default()
-                .fg(Color::White)
+                .fg(theme.foreground)
+                .bg(theme.selection_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            theme.subtle_style()
         };
 
         content.push(Line::from(vec![
             Span::styled(
                 if is_selected { "" } else { "  " },
-                Style::default().fg(Color::Blue),
+                Style::default().fg(theme.primary),
             ),
             Span::styled(format!("{}. ", key), style),
             Span::styled(label.to_string(), style),
@@ -126,8 +129,8 @@ pub fn render_confirmation_dialog(
         title: title.to_string(),
         width: 50,
         height: (content.len() as u16) + 2,
-        border_color: Color::DarkGray,
-        title_color: Color::Cyan,
+        border_color: theme.border,
+        title_color: theme.primary,
         show_close_hint: false,
     };
 
@@ -144,20 +147,21 @@ pub fn render_input_dialog(
     area: Rect,
 ) {
     let mut content = Vec::new();
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
 
     // 提示
     content.push(Line::from(""));
     content.push(Line::from(Span::styled(
         prompt.to_string(),
-        Style::default().fg(Color::White),
+        Style::default().fg(theme.foreground),
     )));
     content.push(Line::from(""));
 
-    // 输入框
+    // 输入框：提示符用 primary，输入文本与光标用 input_fg
     let input_line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(Color::Blue)),
-        Span::styled(input.to_string(), Style::default().fg(Color::White)),
-        Span::styled("▌", Style::default().fg(Color::White)),
+        Span::styled("> ", Style::default().fg(theme.primary)),
+        Span::styled(input.to_string(), Style::default().fg(theme.input_fg)),
+        Span::styled("▌", Style::default().fg(theme.input_fg)),
     ]);
     content.push(input_line);
 
@@ -172,8 +176,8 @@ pub fn render_input_dialog(
         title: title.to_string(),
         width: 60,
         height: 8,
-        border_color: Color::DarkGray,
-        title_color: Color::Cyan,
+        border_color: theme.input_border,
+        title_color: theme.primary,
         show_close_hint: false,
     };
 

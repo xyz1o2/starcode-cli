@@ -87,23 +87,23 @@ pub fn resolve_border_color(state: &ChatState) -> Color {
         .unwrap_or("");
     let base_color = match state.approval_mode {
         crate::types::ApprovalMode::Default => theme.input_border,
-        crate::types::ApprovalMode::AcceptEdits => Color::LightGreen,
-        crate::types::ApprovalMode::Plan => Color::Cyan,
-        crate::types::ApprovalMode::BypassPermissions => Color::Red,
+        crate::types::ApprovalMode::AcceptEdits => theme.success,
+        crate::types::ApprovalMode::Plan => theme.info,
+        crate::types::ApprovalMode::BypassPermissions => theme.error,
         // 与 bypass 同属「注意：会被拒」的警示色，但深一档 —— 不是"全部放行"
         // 而是"其余一律拒"。
-        crate::types::ApprovalMode::DontAsk => Color::LightRed,
-        crate::types::ApprovalMode::Auto => Color::Green,
+        crate::types::ApprovalMode::DontAsk => theme.warning,
+        crate::types::ApprovalMode::Auto => theme.success,
     };
     // Send animation: brief cyan flash when message is sent
     if let Some(since) = state.send_animation_since {
         if since.elapsed() < std::time::Duration::from_millis(300) {
-            return Color::Cyan;
+            return theme.primary;
         }
     }
     // Vim mode override: green border in Normal mode
     if state.vim_enabled && state.vim_state.is_normal_mode() {
-        return Color::Green;
+        return theme.success;
     }
     if state.input_intent == crate::types::InputIntent::Literal
         || state.viewing_agent_task_id.is_some()
@@ -114,10 +114,10 @@ pub fn resolve_border_color(state: &ChatState) -> Color {
         if state.approval_mode == crate::types::ApprovalMode::Plan {
             base_color // Plan mode keeps cyan even with !
         } else {
-            Color::Magenta
+            theme.secondary
         }
     } else if first_line.starts_with('/') {
-        Color::Blue
+        theme.primary
     } else {
         base_color
     }
@@ -165,6 +165,7 @@ pub fn calc_input_height(state: &mut ChatState, width: u16) -> u16 {
 /// Render the input box with proper Block borders.
 /// Uses textarea widget for proper cursor handling.
 pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
+    let _theme_scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     // Clear the area first, then overwrite with terminal's default background
     f.render_widget(Clear, area);
     // Use a block with no background to let terminal's own color show through
@@ -349,7 +350,7 @@ fn build_folded_lines(state: &ChatState, total_lines: usize) -> Vec<Line<'static
             Span::styled(
                 i18n::t1("ui.input.paste_folded")
                     .replace("{lines}", &total_lines.saturating_sub(1).to_string()),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(state.theme_manager.current().warning),
             ),
             Span::styled(
                 " (Alt+P 展开)".to_string(),
@@ -697,19 +698,28 @@ mod tests {
     #[test]
     fn test_border_color_plan() {
         let state = make_state(ApprovalMode::Plan, "");
-        assert_eq!(resolve_border_color(&state), Color::Cyan);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().info
+        );
     }
 
     #[test]
     fn test_border_color_bypass_permissions() {
         let state = make_state(ApprovalMode::BypassPermissions, "");
-        assert_eq!(resolve_border_color(&state), Color::Red);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().error
+        );
     }
 
     #[test]
     fn test_border_color_bash() {
         let state = make_state(ApprovalMode::Default, "!ls");
-        assert_eq!(resolve_border_color(&state), Color::Magenta);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().secondary
+        );
     }
 
     #[test]
@@ -727,7 +737,42 @@ mod tests {
     #[test]
     fn test_border_color_command() {
         let state = make_state(ApprovalMode::Default, "/help");
-        assert_eq!(resolve_border_color(&state), Color::Blue);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().primary
+        );
+    }
+
+    #[test]
+    fn input_modes_follow_custom_semantic_colors() {
+        let mut state = make_state(ApprovalMode::Default, "");
+        let theme = state.theme_manager.current_mut();
+        theme.input_border = Color::Indexed(120);
+        theme.success = Color::Indexed(121);
+        theme.info = Color::Indexed(122);
+        theme.error = Color::Indexed(123);
+        theme.warning = Color::Indexed(124);
+        theme.secondary = Color::Indexed(125);
+        theme.primary = Color::Indexed(126);
+        let theme = theme.clone();
+        for (mode, color) in [
+            (ApprovalMode::Default, theme.input_border),
+            (ApprovalMode::AcceptEdits, theme.success),
+            (ApprovalMode::Plan, theme.info),
+            (ApprovalMode::BypassPermissions, theme.error),
+            (ApprovalMode::DontAsk, theme.warning),
+            (ApprovalMode::Auto, theme.success),
+        ] {
+            state.approval_mode = mode;
+            assert_eq!(resolve_border_color(&state), color);
+        }
+        state.approval_mode = ApprovalMode::Default;
+        state.set_input_text("!command");
+        assert_eq!(resolve_border_color(&state), theme.secondary);
+        state.set_input_text("/help");
+        assert_eq!(resolve_border_color(&state), theme.primary);
+        state.send_animation_since = Some(std::time::Instant::now());
+        assert_eq!(resolve_border_color(&state), theme.primary);
     }
 
     #[test]

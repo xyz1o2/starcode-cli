@@ -1,5 +1,5 @@
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 
@@ -18,6 +18,7 @@ pub fn render_collapsed_group(
     entry: &ChatEntry,
     area_width: usize,
 ) -> Vec<Line<'static>> {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let is_expanded = entry.is_collapsed == Some(false);
 
     if is_expanded {
@@ -31,7 +32,7 @@ pub fn render_collapsed_group(
 
 /// 渲染折叠状态的摘要
 fn render_collapsed_summary(
-    _state: &ChatState,
+    state: &ChatState,
     entry: &ChatEntry,
     _area_width: usize,
 ) -> Vec<Line<'static>> {
@@ -68,7 +69,10 @@ fn render_collapsed_summary(
             crate::ui::themes::theme::muted_style().add_modifier(Modifier::BOLD),
         ),
         // 摘要文本
-        Span::styled(summary_text, Style::default().fg(Color::Gray)),
+        Span::styled(
+            summary_text,
+            Style::default().fg(state.theme_manager.current().foreground),
+        ),
         // 状态指示器
         if !status_indicators.is_empty() {
             Span::styled(
@@ -93,7 +97,7 @@ fn render_collapsed_summary(
             Span::styled("  ", Style::default()),
             Span::styled(
                 format!("{} error(s) occurred", errors),
-                Style::default().fg(Color::Red),
+                Style::default().fg(state.theme_manager.current().error),
             ),
         ]));
     }
@@ -160,7 +164,7 @@ fn render_sub_entry(state: &ChatState, entry: &ChatEntry, width: usize) -> Vec<L
 
 /// 渲染工具调用子条目
 fn render_tool_call_sub_entry(
-    _state: &ChatState,
+    state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -169,11 +173,14 @@ fn render_tool_call_sub_entry(
     if let Some(tc) = &entry.tool_call {
         // 工具名称
         lines.push(Line::from(vec![
-            Span::styled("● ", Style::default().fg(Color::Blue)),
+            Span::styled(
+                "● ",
+                Style::default().fg(state.theme_manager.current().primary),
+            ),
             Span::styled(
                 tc.function.name.clone(),
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(state.theme_manager.current().tool_fg)
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
@@ -194,7 +201,7 @@ fn render_tool_call_sub_entry(
 
 /// 渲染工具结果子条目
 fn render_tool_result_sub_entry(
-    _state: &ChatState,
+    state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -202,12 +209,12 @@ fn render_tool_result_sub_entry(
 
     let (icon, color) = if let Some(tr) = &entry.tool_result {
         if tr.success {
-            ("⎿", Color::Green)
+            ("⎿", state.theme_manager.current().tool_success)
         } else {
-            ("⎿", Color::Red)
+            ("⎿", state.theme_manager.current().tool_error)
         }
     } else {
-        ("⎿", Color::Yellow)
+        ("⎿", state.theme_manager.current().warning)
     };
 
     // 结果内容预览
@@ -216,7 +223,10 @@ fn render_tool_result_sub_entry(
     lines.push(Line::from(vec![
         Span::styled(icon, Style::default().fg(color)),
         Span::styled(" ", Style::default()),
-        Span::styled(content_preview, Style::default().fg(Color::White)),
+        Span::styled(
+            content_preview,
+            Style::default().fg(state.theme_manager.current().foreground),
+        ),
     ]));
 
     lines
@@ -224,7 +234,7 @@ fn render_tool_result_sub_entry(
 
 /// 渲染助手消息子条目
 fn render_assistant_sub_entry(
-    _state: &ChatState,
+    state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -235,8 +245,14 @@ fn render_assistant_sub_entry(
         crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("", Style::default().fg(Color::Blue)),
-            Span::styled(content_preview, Style::default().fg(Color::White)),
+            Span::styled(
+                "",
+                Style::default().fg(state.theme_manager.current().primary),
+            ),
+            Span::styled(
+                content_preview,
+                Style::default().fg(state.theme_manager.current().foreground),
+            ),
         ]));
     }
 
@@ -244,11 +260,7 @@ fn render_assistant_sub_entry(
 }
 
 /// 渲染用户消息子条目
-fn render_user_sub_entry(
-    _state: &ChatState,
-    entry: &ChatEntry,
-    width: usize,
-) -> Vec<Line<'static>> {
+fn render_user_sub_entry(state: &ChatState, entry: &ChatEntry, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
     // 用户消息预览
@@ -256,8 +268,14 @@ fn render_user_sub_entry(
         crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("", Style::default().fg(Color::Blue)),
-            Span::styled(content_preview, Style::default().fg(Color::White)),
+            Span::styled(
+                "",
+                Style::default().fg(state.theme_manager.current().primary),
+            ),
+            Span::styled(
+                content_preview,
+                Style::default().fg(state.theme_manager.current().foreground),
+            ),
         ]));
     }
 
@@ -266,7 +284,7 @@ fn render_user_sub_entry(
 
 /// 渲染通用子条目
 fn render_generic_sub_entry(
-    _state: &ChatState,
+    state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -277,7 +295,10 @@ fn render_generic_sub_entry(
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default()),
-            Span::styled(content_preview, Style::default().fg(Color::White)),
+            Span::styled(
+                content_preview,
+                Style::default().fg(state.theme_manager.current().foreground),
+            ),
         ]));
     }
 

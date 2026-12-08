@@ -15,8 +15,9 @@ pub(crate) fn render_non_tool_entry_blocks(
     wrap_width: usize,
     _is_sub_transcript: bool,
 ) -> Vec<Vec<Line<'static>>> {
-    let mut blocks = Vec::new();
     let theme = state.theme_manager.current();
+    let _theme_scope = crate::ui::themes::ThemeManager::enter_theme(theme);
+    let mut blocks = Vec::new();
     let is_status_line = |s: &str| {
         let t = s.trim();
         crate::core::i18n::status_prefixes()
@@ -701,6 +702,23 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
+
+    #[test]
+    fn direct_message_render_uses_state_theme_and_restores_outer_scope() {
+        let mut state = ChatState::test_fixture();
+        let mut theme = crate::ui::themes::Theme::default_light();
+        theme.user_fg = Color::Rgb(31, 47, 63);
+        theme.user_message_bg = Color::Rgb(220, 221, 222);
+        *state.theme_manager.current_mut() = theme.clone();
+        let outer = crate::ui::themes::Theme::default_dark();
+        crate::ui::themes::ThemeManager::with_theme(&outer, || {
+            let entry = crate::types::ChatEntry::user("message");
+            let blocks = render_non_tool_entry_blocks(&state, &entry, usize::MAX, 44, false);
+            assert_eq!(blocks[0][0].spans[1].style.fg, Some(theme.user_fg));
+            assert_eq!(blocks[0][0].spans[1].style.bg, Some(theme.user_message_bg));
+            assert_eq!(*crate::ui::themes::ThemeManager::current_theme(), outer);
+        });
+    }
 
     #[test]
     fn sent_image_metadata_is_visible() {

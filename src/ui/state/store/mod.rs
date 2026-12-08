@@ -341,6 +341,8 @@ pub struct ChatState {
     /// Virtual-scrolling list with per-entry dirty tracking (tuie-inspired).
     pub virtual_list: VirtualList,
     pub last_terminal_width: u16,
+    /// 条目缓存使用的完整调色板，独立于可能被提前清空的文档缓存。
+    pub(crate) rendered_theme: Option<crate::ui::themes::Theme>,
     /// 流式条目的“显示指纹”：(reasoning 字符数, content 字符数, 打字机已揭示字符数)。
     ///
     /// 第三项是打字机效果的关键：内容不再增长、但还在逐字揭示时，前两项不变 ——
@@ -990,6 +992,7 @@ impl ChatState {
             textarea.insert_str(text);
         }
         self.textarea = textarea;
+        self.sync_theme_styles();
         self.input = text.to_string();
         self.input_line_count = text.lines().count().max(1);
         self.input_folded = false;
@@ -1035,7 +1038,7 @@ impl ChatState {
             ..ChatEntry::new(crate::types::ChatEntryType::Assistant, String::new())
         };
 
-        Self {
+        let mut state = Self {
             chat_history: vec![welcome_entry],
             input: String::new(),
             input_line_count: 1, // textarea always has at least 1 line [""]
@@ -1193,6 +1196,7 @@ impl ChatState {
             rendered_cache: HashMap::new(),
             virtual_list: VirtualList::new(),
             last_terminal_width: 0,
+            rendered_theme: None,
             last_rendered_stream_key: HashMap::new(),
             document_cache: None,
             typewriter: crate::ui::state::typewriter::TypewriterState::new(),
@@ -1329,7 +1333,9 @@ impl ChatState {
             bg_agent_selection: None,
             is_transcript_mode: false,
             // ========================================
-        }
+        };
+        state.sync_theme_styles();
+        state
     }
 
     /// 分配单调 UI revision，并记录请求意图；active 值必须等 worker acknowledgement。
@@ -1436,6 +1442,33 @@ impl ChatState {
             }
         }
         self.requested_runtime_settings = requested;
+    }
+
+    /// 主题更新属于状态更新阶段，不在绘制期间重设输入控件。
+    pub(crate) fn sync_theme_styles(&mut self) {
+        use ratatui::style::Style;
+        let theme = self.theme_manager.current();
+        for textarea in [&mut self.textarea, &mut self.modal_textarea] {
+            textarea.set_style(Style::default().fg(theme.input_fg).bg(theme.input_bg));
+            textarea
+                .set_selection_style(Style::default().fg(theme.foreground).bg(theme.selection_bg));
+            textarea.set_placeholder_style(theme.subtle_style());
+        }
+        self.modal_textarea
+            .set_block(crate::ui::state::modal::modal_textarea_block(theme));
+    }
+
+    pub(crate) fn set_theme(&mut self, name: &str) -> bool {
+        if !self.theme_manager.set_theme(name) {
+            return false;
+        }
+        self.sync_theme_styles();
+        true
+    }
+
+    pub(crate) fn next_theme(&mut self) {
+        self.theme_manager.next_theme();
+        self.sync_theme_styles();
     }
 
     pub fn clear_cache(&mut self) {

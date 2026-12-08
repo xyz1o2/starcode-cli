@@ -331,15 +331,14 @@ pub(super) fn spinner_color(
     stall: f64,
     animation_tick: u64,
 ) -> Color {
-    const WARM_COLOR: Color = Color::Rgb(222, 160, 40);
-    const STALLED_COLOR: Color = Color::Rgb(171, 43, 63); // ERROR_RED from Claude Code
+    let theme = crate::ui::themes::ThemeManager::current_theme();
 
     // 顺序即优先级：工具报警压过变暖。反过来会让"正在跑一个 4 分钟的构建"显示成
     // 琥珀安抚色，而那个构建恰恰是最该让人知道它在占着资源的情况。
     if stall > 0.0 {
-        lerp_color(base_color, STALLED_COLOR, stall)
+        lerp_color(base_color, theme.error, stall)
     } else if warmup > 0.0 {
-        lerp_color(base_color, WARM_COLOR, warmup)
+        lerp_color(base_color, theme.warning, warmup)
     } else {
         pulse_color(base_color, animation_tick, 3)
     }
@@ -351,7 +350,11 @@ pub(super) fn spinner_color(
 /// 反而削弱了 spinner 本身的信号强度。
 pub(super) fn text_color(normal: Color, stall: f64) -> Color {
     if stall > 0.0 {
-        lerp_color(normal, Color::Rgb(171, 43, 63), stall * 0.7)
+        lerp_color(
+            normal,
+            crate::ui::themes::ThemeManager::current_theme().error,
+            stall * 0.7,
+        )
     } else {
         normal
     }

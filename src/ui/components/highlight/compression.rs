@@ -1,7 +1,7 @@
 /// Compression visualization — shows context compression status.
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
     Frame,
@@ -43,6 +43,8 @@ fn format_tokens(n: u32) -> String {
 
 /// Render compression status
 pub fn render_compression_status(f: &mut Frame, state: &CompressionState, area: Rect) {
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     let lines = if state.is_compressed {
         vec![
             Line::from(vec![
@@ -50,7 +52,7 @@ pub fn render_compression_status(f: &mut Frame, state: &CompressionState, area: 
                 Span::styled(
                     "Active",
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme.warning)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]),
@@ -58,42 +60,42 @@ pub fn render_compression_status(f: &mut Frame, state: &CompressionState, area: 
                 Span::styled("  Turn: ", crate::ui::themes::theme::muted_style()),
                 Span::styled(
                     format!("{}", state.turn_number),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(theme.foreground),
                 ),
             ]),
             Line::from(vec![
                 Span::styled("  Original: ", crate::ui::themes::theme::muted_style()),
                 Span::styled(
                     format_tokens(state.original_tokens),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(theme.error),
                 ),
             ]),
             Line::from(vec![
                 Span::styled("  Compressed: ", crate::ui::themes::theme::muted_style()),
                 Span::styled(
                     format_tokens(state.compressed_tokens),
-                    Style::default().fg(Color::Green),
+                    Style::default().fg(theme.success),
                 ),
             ]),
             Line::from(vec![
                 Span::styled("  Reduction: ", crate::ui::themes::theme::muted_style()),
                 Span::styled(
                     format!("{:.1}%", (1.0 - state.compression_ratio) * 100.0),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(theme.info),
                 ),
             ]),
         ]
     } else {
         vec![Line::from(vec![
             Span::styled("  Compression: ", crate::ui::themes::theme::muted_style()),
-            Span::styled("Not needed", Style::default().fg(Color::Green)),
+            Span::styled("Not needed", Style::default().fg(theme.success)),
         ])]
     };
 
     let block = Block::default()
         .title(" Context Compression ")
         .borders(Borders::ALL)
-        .border_style(crate::ui::themes::theme::muted_style());
+        .border_style(Style::default().fg(theme.border));
 
     f.render_widget(Paragraph::new(lines).block(block), area);
 }

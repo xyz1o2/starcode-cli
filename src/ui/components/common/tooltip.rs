@@ -1,4 +1,4 @@
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::ui::themes::theme::Theme;
@@ -104,32 +104,37 @@ pub fn render_help_text(text: &str) -> Line<'static> {
 
 /// 渲染错误提示
 pub fn render_error_tooltip(text: &str) -> Vec<Line<'static>> {
+    // 状态底色取主题 error，前景取主题 background 保证反差。
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     vec![Line::from(Span::styled(
         format!(" {} ", text),
-        Style::default().fg(Color::White).bg(Color::Red),
+        Style::default().fg(theme.background).bg(theme.error),
     ))]
 }
 
 /// 渲染成功提示
 pub fn render_success_tooltip(text: &str) -> Vec<Line<'static>> {
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     vec![Line::from(Span::styled(
         format!(" {} ", text),
-        Style::default().fg(Color::White).bg(Color::Green),
+        Style::default().fg(theme.background).bg(theme.success),
     ))]
 }
 
 /// 渲染警告提示
 pub fn render_warning_tooltip(text: &str) -> Vec<Line<'static>> {
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     vec![Line::from(Span::styled(
         format!(" {} ", text),
-        Style::default().fg(Color::Black).bg(Color::Yellow),
+        Style::default().fg(theme.background).bg(theme.warning),
     ))]
 }
 
 /// 渲染信息提示
 pub fn render_info_tooltip(text: &str) -> Vec<Line<'static>> {
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     vec![Line::from(Span::styled(
         format!(" ℹ {} ", text),
-        Style::default().fg(Color::White).bg(Color::Blue),
+        Style::default().fg(theme.background).bg(theme.info),
     ))]
 }

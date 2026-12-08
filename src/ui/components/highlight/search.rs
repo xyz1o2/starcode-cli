@@ -7,7 +7,7 @@
 /// - Keyboard navigation
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
@@ -474,7 +474,7 @@ mod tests {
             ("K", "K", vec!["K"]),
             ("İneedle", "needle", vec!["needle"]),
             ("a.b axb A.B ", "a.b", vec!["a.b", "A.B"]),
-            ("", "", vec![""]),
+            ("", "", vec![]),
             ("text", "", vec![]),
             ("text", "absent", vec![]),
             ("", "needle", vec![]),
@@ -484,7 +484,7 @@ mod tests {
             assert_eq!(restored, text);
             let highlighted: Vec<&str> = spans
                 .iter()
-                .filter(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+                .filter(|span| span.style.bg.is_some())
                 .map(|span| span.content.as_ref())
                 .collect();
             assert_eq!(highlighted, expected_matches);
@@ -519,12 +519,12 @@ mod tests {
     }
 }
 
-/// 高亮文本中的 query 匹配（对标 CCB highlightMatch — inverse video）。
-///
-/// 返回 Vec<Span>，匹配部分用 REVERSED 样式高亮。
+/// 高亮文本中的 query 匹配，普通文字和命中均使用主题语义色。
 pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
+    let theme = crate::ui::themes::ThemeManager::current_theme();
+    let base = Style::default().fg(theme.foreground);
     if query.is_empty() || text.is_empty() {
-        return vec![Span::raw(text.to_string())];
+        return vec![Span::styled(text.to_string(), base)];
     }
 
     // 与搜索后端一样做字面量、大小写不敏感匹配；偏移始终来自原文，
@@ -533,7 +533,7 @@ pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
         .case_insensitive(true)
         .build()
     else {
-        return vec![Span::raw(text.to_string())];
+        return vec![Span::styled(text.to_string(), base)];
     };
     let mut spans = Vec::new();
     let mut last_end = 0;
@@ -541,22 +541,24 @@ pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
     for matched in pattern.find_iter(text) {
         // 匹配前的普通文本
         if matched.start() > last_end {
-            spans.push(Span::raw(text[last_end..matched.start()].to_string()));
+            spans.push(Span::styled(
+                text[last_end..matched.start()].to_string(),
+                base,
+            ));
         }
-        // 匹配部分 — inverse video 高亮
         spans.push(Span::styled(
             matched.as_str().to_string(),
-            Style::default().add_modifier(Modifier::REVERSED),
+            base.bg(theme.selection_bg),
         ));
         last_end = matched.end();
     }
     // 剩余普通文本
     if last_end < text.len() {
-        spans.push(Span::raw(text[last_end..].to_string()));
+        spans.push(Span::styled(text[last_end..].to_string(), base));
     }
 
     if spans.is_empty() {
-        vec![Span::raw(text.to_string())]
+        vec![Span::styled(text.to_string(), base)]
     } else {
         spans
     }
@@ -572,7 +574,9 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     f.render_widget(Clear, area);
 
     // Pane 分割线（对标 CCB Pane Divider）
-    fuzzy_picker::render_pane_divider(f, area, Color::Cyan);
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+    fuzzy_picker::render_pane_divider(f, area, theme.border);
 
     // 计算布局（对标 CCB FuzzyPicker 布局）
     let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 140, 5);
@@ -590,7 +594,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     let results_block = Block::default()
         .title(format!(" Results ({}) ", match_label))
         .borders(Borders::ALL)
-        .border_style(crate::ui::themes::theme::muted_style());
+        .border_style(Style::default().fg(theme.border));
 
     if state.results.is_empty() {
         let empty_msg = if state.is_searching {
@@ -614,11 +618,11 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
                 let path_display = truncate_path_middle(&result.file, 40);
                 spans.push(Span::styled(
                     format!("{}:", path_display),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.warning),
                 ));
                 spans.push(Span::styled(
                     format!("{} ", result.line_number),
-                    Style::default().fg(Color::Green),
+                    Style::default().fg(theme.success),
                 ));
                 spans.extend(highlight_query_matches(result.content.trim_start(), &query));
                 Line::from(spans)
@@ -631,7 +635,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
         vec![
             Line::from(vec![Span::styled(
                 format!("{}:{}", result.file, result.line_number),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(theme.info),
             )]),
             Line::from(highlight_query_matches(
                 result.content.trim_start(),
@@ -644,7 +648,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     let preview = Paragraph::new(preview_lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(crate::ui::themes::theme::muted_style()),
+            .border_style(Style::default().fg(theme.border)),
     );
     f.render_widget(preview, areas.preview);
 
