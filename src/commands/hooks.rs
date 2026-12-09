@@ -371,12 +371,14 @@ mod tests {
     #[tokio::test]
     async fn run_reports_failing_hooks_instead_of_hiding_them() {
         let dir = tempfile::tempdir().unwrap();
-        run_in(
-            dir.path(),
-            add("boom", "Stop", "sh -c 'echo bad >&2; exit 3'"),
-        )
-        .await
-        .unwrap();
+        let failing = if cfg!(windows) {
+            "echo bad 1>&2 & exit 3"
+        } else {
+            "sh -c 'echo bad >&2; exit 3'"
+        };
+        run_in(dir.path(), add("boom", "Stop", failing))
+            .await
+            .unwrap();
 
         let out = run_in(
             dir.path(),
