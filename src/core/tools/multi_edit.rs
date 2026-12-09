@@ -28,6 +28,18 @@ pub struct SingleFileEdit {
     pub new_string: String,
 }
 
+/// 按首次出现的顺序提取目标路径，供审批卡和调用行共用。
+pub(crate) fn multi_edit_target_paths(args: &serde_json::Value) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    args.get("edits")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|edit| edit.get("file_path")?.as_str())
+        .filter(|path| !path.trim().is_empty() && seen.insert(*path))
+        .collect()
+}
+
 pub struct MultiEditToolInvocation {
     config: Arc<crate::core::config::Config>,
     params: MultiEditToolParams,
@@ -60,7 +72,7 @@ impl ToolInvocation for MultiEditToolInvocation {
             .edits
             .iter()
             .map(|edit| {
-                let path = self.config.target_dir().join(&edit.file_path);
+                let path = self.config.agent_working_dir().join(&edit.file_path);
                 ToolLocation {
                     path,
                     location_type: crate::core::tools::tools::LocationType::Write,
@@ -109,7 +121,7 @@ impl ToolInvocation for MultiEditToolInvocation {
                     let mut unread: Vec<&str> = Vec::new();
                     let mut seen_unread: HashSet<String> = HashSet::new();
                     for edit in &params.edits {
-                        let path = config.target_dir().join(&edit.file_path);
+                        let path = config.agent_working_dir().join(&edit.file_path);
                         // 键必须和写入端（`read_file::record_file_read`、`Glob` 的
                         // 浏览登记）用同一个函数算。这里原来自己 canonicalize 一次、
                         // 失败就退回未规范化的原路径，于是 `src/../lib.rs` 这类路径
@@ -163,7 +175,7 @@ impl ToolInvocation for MultiEditToolInvocation {
 
             // 1. Read and Validate Phase
             for edit in &params.edits {
-                let path = config.target_dir().join(&edit.file_path);
+                let path = config.agent_working_dir().join(&edit.file_path);
 
                 // Read file if not already read
                 if !file_contents.contains_key(&path) {
@@ -218,7 +230,7 @@ impl ToolInvocation for MultiEditToolInvocation {
             let mut working_contents = file_contents.clone();
 
             for edit in &params.edits {
-                let path = config.target_dir().join(&edit.file_path);
+                let path = config.agent_working_dir().join(&edit.file_path);
                 // Important: Use working_contents here to pick up changes from previous edits in the same sequence!
                 // Wait, if we edit file1 twice, the second edit should run against the output of the first edit.
                 let current_content = working_contents.get(&path).unwrap();
@@ -274,7 +286,7 @@ impl ToolInvocation for MultiEditToolInvocation {
                 let is_target = params
                     .edits
                     .iter()
-                    .any(|e| config.target_dir().join(&e.file_path) == *path);
+                    .any(|e| config.agent_working_dir().join(&e.file_path) == *path);
                 if is_target && path.exists() {
                     // File-history checkpoint: snapshot before overwrite.
                     // track_edit is best-effort — failures must not block.
@@ -331,7 +343,7 @@ impl ToolInvocation for MultiEditToolInvocation {
                 let is_target = params
                     .edits
                     .iter()
-                    .any(|e| config.target_dir().join(&e.file_path) == path);
+                    .any(|e| config.agent_working_dir().join(&e.file_path) == path);
                 if is_target {
                     if let Some(parent) = path.parent() {
                         if let Err(e) = tokio::fs::create_dir_all(parent).await {
@@ -417,6 +429,33 @@ impl ToolInvocation for MultiEditToolInvocation {
                 .await;
             }
 
+            // ── 写后 diff：让结果块能逐文件显示改了什么 ──
+            // 和 Edit 一样把 `data.diff` 交给 UI：折叠态显示增删统计，展开看
+            // unified diff。比较必须在写入后读盘，且两边都归一成 LF，否则
+            // CRLF 文件的每一行都会被算成「删掉再新增」。
+            let mut diffs: Vec<String> = Vec::new();
+            for path in &modified_files {
+                let Some(original) = backup_map.get(path) else {
+                    continue;
+                };
+                let Ok(written) =
+                    crate::core::utils::file_utils::read_file_with_encoding_async(path).await
+                else {
+                    continue;
+                };
+                let relative = path
+                    .strip_prefix(config.agent_working_dir())
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
+                diffs.push(crate::core::tools::edit::build_edit_diff(
+                    &relative,
+                    &crate::core::tools::edit::normalize_line_endings(original),
+                    &written,
+                ));
+            }
+            let diff_output = diffs.join("");
+
             let file_names: Vec<String> = modified_files
                 .iter()
                 .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
@@ -433,7 +472,10 @@ impl ToolInvocation for MultiEditToolInvocation {
                 return_display: Some(msg.clone()),
                 output: msg,
                 error: None,
-                data: Some(json!({ "modified_files": file_names })),
+                data: Some(json!({
+                    "modified_files": file_names,
+                    "diff": diff_output,
+                })),
             })
         })
     }
@@ -534,14 +576,14 @@ mod tests {
     }
 
     impl Harness {
-        async fn new(tag: &str) -> Self {
+        async fn new(_tag: &str) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut params = crate::core::config::ConfigParameters::default();
             params.model = "test-model".to_string();
             params.core_tools = Some(Vec::new());
             params.mcp_enabled = Some(false);
             params.enable_agents = Some(false);
-            // 必须是 `target_dir` 而不是 `cwd`：所有工具都用 `config.target_dir()`
+            // 必须是 `target_dir` 而不是 `cwd`：所有工具都用 `config.agent_working_dir()`
             // 解析相对路径，`cwd` 是另一个字段，设了它 target_dir 仍然是真实仓库目录。
             params.target_dir = dir.path().to_path_buf();
             let mut config = crate::core::config::Config::new(params);
@@ -550,7 +592,7 @@ mod tests {
                 .await
                 .expect("test config must initialize");
             assert_eq!(
-                config.target_dir(),
+                config.agent_working_dir(),
                 dir.path(),
                 "harness 必须把 target_dir 指到临时目录，否则工具会在真实仓库里读写"
             );
@@ -650,6 +692,19 @@ mod tests {
         assert!(
             output.contains("a.rs") || output.contains("1 file"),
             "结果里应当说明改了什么：{output:?}"
+        );
+
+        let diff = result
+            .data
+            .as_ref()
+            .and_then(|d| d.get("diff"))
+            .and_then(|d| d.as_str())
+            .expect("成功结果必须带逐文件 diff，否则 UI 只能显示文件名");
+        assert!(
+            diff.contains("@@ -1 +1 @@")
+                && diff.contains("-fn a() {}")
+                && diff.contains("+fn a() { todo!() }"),
+            "diff 必须说明这个文件具体改了什么：{diff:?}"
         );
     }
 

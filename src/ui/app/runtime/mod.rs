@@ -69,7 +69,7 @@ fn terminal_owned_by_ui_loop() -> bool {
 /// 此前写死 30s —— 那是**模型出首 token 的正常等待量级**，不是"agent 死了"的
 /// 量级：agent 侧自己的下限就是 `STAR_LLM_TIMEOUT`（默认 120s）的整段请求，
 /// 首轮还要叠上冷缓存与���下文重建。于是每逢一个慢回合，UI 在第 30 秒就把
-/// `is_processing` 清掉、spinner 停转、并写下 "✓ Done (timeout)" —— 而 agent
+/// `is_processing` 清掉、spinner 停转、并写下 "Done (timeout)" —— 而 agent
 /// 还在干活。用户看到的就是"计时器还在走、界面上什么都没有"，等第一个 chunk
 /// 到达时所有内容又整块冒出来。
 ///
@@ -100,8 +100,6 @@ mod input;
 mod key;
 
 use anchor::*;
-use ansi::*;
-use input::*;
 use key::*;
 
 #[cfg(test)]
@@ -168,7 +166,13 @@ fn draw_frame_atomically(
         out.flush()?;
     }
 
-    let drawn = terminal.draw(|f| super::draw_ui(f, state));
+    let drawn = (|| {
+        if state.request_clear_screen {
+            clear_without_cursor_query(terminal)?;
+            state.request_clear_screen = false;
+        }
+        terminal.draw(|f| super::draw_ui(f, state)).map(|_| ())
+    })();
 
     if enabled {
         let mut out = std::io::stdout();
@@ -176,7 +180,47 @@ fn draw_frame_atomically(
         out.flush()?;
     }
 
-    drawn.map(|_| ())
+    drawn
+}
+
+/// 清屏后把差分基线切换为空屏，不读取会与键盘线程竞争的终端光标回复。
+fn clear_without_cursor_query<B: ratatui::backend::Backend>(
+    terminal: &mut RatatuiTerminal<B>,
+) -> Result<(), B::Error> {
+    terminal.backend_mut().clear()?;
+    terminal.get_frame().buffer_mut().reset();
+    terminal.swap_buffers();
+    Ok(())
+}
+
+fn should_draw_ui(
+    dirty: bool,
+    key_events: usize,
+    animating: bool,
+    elapsed: Duration,
+    frame: Duration,
+) -> bool {
+    dirty && (key_events > 0 || !animating || elapsed >= frame)
+}
+
+enum UiWakeup {
+    Tick,
+    Key(Option<crossterm::event::Event>),
+    Stream(Option<StreamMessage>),
+}
+
+async fn wait_for_ui_activity(
+    keys: &mut mpsc::Receiver<crossterm::event::Event>,
+    stream: &mut mpsc::Receiver<StreamMessage>,
+    wait: Duration,
+    key_closed: bool,
+    stream_closed: bool,
+) -> UiWakeup {
+    tokio::select! {
+        _ = tokio::time::sleep(wait) => UiWakeup::Tick,
+        event = keys.recv(), if !key_closed => UiWakeup::Key(event),
+        message = stream.recv(), if !stream_closed => UiWakeup::Stream(message),
+    }
 }
 
 #[allow(unused_assignments)]
@@ -186,9 +230,7 @@ pub async fn run_ui_loop(
     agent_tx: mpsc::Sender<AgentRequest>,
     mut rx: mpsc::Receiver<StreamMessage>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut last_key: Option<(KeyCode, KeyModifiers, Instant)> = None;
     let mut last_processed_key_time: Option<Instant> = None;
-    let mut last_paste_time: Option<Instant> = None;
 
     // Initialize Watchdog (check every 1s, alert after 5s)
     let watchdog = Watchdog::default();
@@ -206,21 +248,17 @@ pub async fn run_ui_loop(
             crate::utils::logging::append_debug_log_line(
                 "[KEY_THREAD] Started (crossterm + use-dev-tty)",
             );
-            let mut ev_count: u64 = 0;
             loop {
                 match crossterm::event::read() {
-                    Ok(ev) => {
-                        ev_count += 1;
-                        match key_tx.blocking_send(ev) {
-                            Ok(()) => {}
-                            Err(_) => {
-                                crate::utils::logging::append_debug_log_line(
-                                    "[KEY_THREAD] send FAILED (receiver dropped)",
-                                );
-                                break;
-                            }
+                    Ok(ev) => match key_tx.blocking_send(ev) {
+                        Ok(()) => {}
+                        Err(_) => {
+                            crate::utils::logging::append_debug_log_line(
+                                "[KEY_THREAD] send FAILED (receiver dropped)",
+                            );
+                            break;
                         }
-                    }
+                    },
                     Err(e) => {
                         crate::utils::logging::append_debug_log_line(&format!(
                             "[KEY_THREAD] read error: {}",
@@ -260,6 +298,7 @@ pub async fn run_ui_loop(
     // 键盘通道一旦关闭，`recv()` 会立刻返回 None —— 必须置位改走定时轮询，
     // 否则循环变成满载自旋。见循环末尾的等待逻辑。
     let mut key_channel_closed = false;
+    let mut stream_channel_closed = false;
 
     // `/loop` 与 `/remote` 的轮询通道。I/O 在独立任务里做（见
     // `runtime::background::spawn_schedule_pollers`），事件循环只在收到结果时回写
@@ -279,7 +318,6 @@ pub async fn run_ui_loop(
         response: mail_result_tx.clone(),
     });
     let mut agent_mail_wakeup: Option<crate::agent::messaging::MailWakeupSignal> = None;
-    let mut agent_mail_peers: Vec<String> = Vec::new();
     // Trigger async MCP server initialization — loads .star/mcp.json,
     // connects to servers, and registers tools in the background.
     let _ = agent_tx.try_send(AgentRequest::McpRefresh);
@@ -310,7 +348,8 @@ pub async fn run_ui_loop(
         const MAX_KEY_EVENTS_PER_TICK: usize = 64;
         let mut key_event_count = 0;
         loop {
-            if key_event_count >= MAX_KEY_EVENTS_PER_TICK {
+            // 用户已确认退出时不再等待恢复回执；收尾阶段会跳过不匹配的快照。
+            if state.should_exit || key_event_count >= MAX_KEY_EVENTS_PER_TICK {
                 break;
             }
             // 先取尾部 async 等待时已经收到的事件，再取键盘线程新投递的。
@@ -329,12 +368,15 @@ pub async fn run_ui_loop(
             };
             {
                 key_event_count += 1;
-                let ev_type = std::mem::discriminant(&ev);
                 match ev {
                     Event::Key(key) => {
                         if key.kind != KeyEventKind::Release {
                             let (norm_code, norm_mods) = normalize_key(key.code, key.modifiers);
-                            let norm_key = crossterm::event::KeyEvent::new(norm_code, norm_mods);
+                            let norm_key = crossterm::event::KeyEvent {
+                                code: norm_code,
+                                modifiers: norm_mods,
+                                ..key
+                            };
                             crate::ui::events::input::handle_key_event(
                                 state,
                                 norm_key,
@@ -368,11 +410,17 @@ pub async fn run_ui_loop(
                         state.paste_in_progress = true;
                         state.paste_end_time = Some(Instant::now());
 
-                        // Route paste to the correct target:
-                        // 1. Input modal (provider key/base URL) → modal_textarea
-                        // 2. Palette filter → palette_filter
-                        // 3. Main input → main textarea
-                        if state.is_input_modal_open() {
+                        // 与按键路由一致：当前确认卡优先于背后的输入模态。
+                        if crate::ui::events::clipboard_paste::paste_confirmation_text(
+                            state,
+                            &pasted_text,
+                        ) {
+                            // 当前确认卡已接收正文。
+                        } else if state.is_awaiting_confirmation {
+                            // 确认卡状态尚未就绪时不能把内容写到背后的输入框。
+                        } else if crate::ui::services::provider_models::paste(state, &pasted_text) {
+                            // 多选页粘贴进入搜索，非文本字段直接忽略。
+                        } else if state.is_input_modal_open() {
                             let normalized = pasted_text.replace("\r\n", "\n").replace('\r', "\n");
                             state.modal_textarea.insert_str(&normalized);
                             state.input_modal_value =
@@ -386,11 +434,22 @@ pub async fn run_ui_loop(
                                 }
                             }
                             state.selected_palette_index = 0;
-                        } else {
-                            // Bracketed paste already carries the text content —
-                            // skip image clipboard check (which can hang on WSL2/SSH).
-                            // Image paste is handled by the Ctrl+V path instead.
-                            if let Some(file_paths) = detect_file_paths(&pasted_text) {
+                        } else if matches!(
+                            crate::ui::events::clipboard_paste::clipboard_target(state),
+                            Some(crate::ui::state::ClipboardTarget::Prompt { .. })
+                        ) {
+                            // Bracketed paste 模式下 Ctrl+V 发出的是 Event::Paste，
+                            // 不会到达 handle_paste 的 Key 分支。剪贴板只有图片时
+                            // 这个事件携带空文本，必须在这里补发图片读取，否则
+                            // 图片永远进不来。
+                            //
+                            // 有文本时保持原样直接插入：读图片在 WSL2/SSH 上可能
+                            // 挂起，文本粘贴不该为此付代价。
+                            if pasted_text.trim().is_empty()
+                                && crate::ui::events::input::start_clipboard_read(state)
+                            {
+                                // 图片读取已异步发起，结果由 poll_clipboard_read 处理。
+                            } else if let Some(file_paths) = detect_file_paths(&pasted_text) {
                                 insert_file_paste_block(state, file_paths);
                             } else {
                                 insert_paste_block(state, pasted_text);
@@ -406,6 +465,17 @@ pub async fn run_ui_loop(
                     _ => {}
                 }
             }
+        }
+
+        if crate::ui::services::plugin_commands::poll(state) {
+            needs_redraw = true;
+        }
+        if crate::ui::services::session_list::poll(state).await {
+            needs_redraw = true;
+        }
+        if !state.should_exit && crate::ui::services::session_restore::poll(state, &agent_tx).await
+        {
+            needs_redraw = true;
         }
 
         // Local Quick Open searches never await the modal key handler. Drain their
@@ -443,13 +513,12 @@ pub async fn run_ui_loop(
             // The ctrl_c handler in the select below will catch it.
         }
 
-        // Check and clear paste flag (delay a short time to ensure terminal has processed all characters and trailing enter)
-        if state.paste_in_progress {
-            if let Some(end_time) = state.paste_end_time {
-                if end_time.elapsed() > Duration::from_millis(350) {
-                    state.paste_in_progress = false;
-                }
-            }
+        if crate::ui::events::clipboard_paste::poll_clipboard_read(state) {
+            needs_redraw = true;
+        }
+
+        if crate::ui::services::suggestions::expire_paste_guard(state) {
+            needs_redraw = true;
         }
 
         // 取消宽限期到期后的收尾（1.5s）。**这是业务状态机，不在渲染里做** ——
@@ -465,6 +534,7 @@ pub async fn run_ui_loop(
                 .unwrap_or(false)
         {
             state.is_streaming = false;
+            state.active_retry_status = None;
             state.is_processing = false;
             state.cancelling_since = None;
             state.current_tool_name = None;
@@ -486,10 +556,8 @@ pub async fn run_ui_loop(
             crate::ui::components::interrupted::push_interrupted_notice(state, partial_kept);
             // 中断后排队中的确认请求也失效了，必须先清队列再清当前卡，
             // 否则 clear 会把一张没人在等的卡重新激活。
-            state.discard_pending_confirmation_queue(&crate::core::i18n::t(
+            state.discard_pending_confirmation_queue(&crate::core::i18n::t1(
                 "ui.confirm.cancelled_interrupt",
-                "已取消 · 回合被中断",
-                "Cancelled — the turn was interrupted",
             ));
             // Clear confirmation state to unblock queued messages
             state.clear_pending_confirmation();
@@ -515,17 +583,16 @@ pub async fn run_ui_loop(
                 "[STALL] no stream activity for {}s, releasing the UI spinner",
                 stall_secs
             ));
+            state.active_retry_status = None;
             state.is_processing = false;
             state.is_streaming = false;
             state.current_tool_name = None;
             state.end_thinking();
-            // 不能写 "✓ Done"：走到这里只说明 UI 没等到信号，agent 是否还在跑
+            // 不能写 "Done"：走到这里只说明 UI 没等到信号，agent 是否还在跑
             // 并不知道。谎报完成正是"界面上什么都不剩"的最后一环。
-            let zh = format!("⚠ 已静默 {stall_secs}s，回合可能卡住（Esc 可中断）");
-            let en = format!(
-                "⚠ No stream activity for {stall_secs}s — the turn may be stuck (Esc to interrupt)"
+            state.current_status_line = Some(
+                crate::core::i18n::t1("ui.status.stalled").replace("{0}", &stall_secs.to_string()),
             );
-            state.current_status_line = Some(crate::core::i18n::t("ui.status.stalled", &zh, &en));
         }
 
         // 后台轮询结果：`/loop` 与 `/remote` 的 I/O 跑在独立任务里（见
@@ -533,11 +600,18 @@ pub async fn run_ui_loop(
         //
         // 此前是两个各带 500ms 超时的 `await` 直接写在循环里，每秒各一次：慢盘/
         // 网络盘上循环会整个停在超时里，键盘线程投递的事件要等它返回才被处理。
-        while let Ok(event) = bg_events_rx.try_recv() {
+        while !state.should_exit && state.pending_session_restore.is_none() {
+            let Ok(event) = bg_events_rx.try_recv() else {
+                break;
+            };
             if crate::runtime::background::apply_background_event(state, &agent_tx, event).await {
                 needs_redraw = true;
             }
         }
+
+        needs_redraw |= crate::ui::services::provider_models::poll(state);
+        needs_redraw |= crate::ui::services::session_schedules::poll(state, &agent_tx);
+        needs_redraw |= crate::runtime::background::poll_loop_tasks(state, &agent_tx);
 
         // Only draw if needed or enough time passed.
         // Adaptive framerate during streaming: faster when content changes rapidly.
@@ -594,17 +668,6 @@ pub async fn run_ui_loop(
             needs_redraw = true;
         }
 
-        if needs_redraw {
-            // Ctrl+L clear screen request
-            if state.request_clear_screen {
-                terminal.clear()?;
-                state.request_clear_screen = false;
-            }
-            draw_frame_atomically(terminal, state)?;
-            last_draw = Instant::now();
-            needs_redraw = false;
-        }
-
         // ── Non-blocking stream message processing ──
         // Process stream messages in batches with a time budget to prevent
         // blocking keyboard input. Each batch has a max duration of 8ms.
@@ -625,12 +688,14 @@ pub async fn run_ui_loop(
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    stream_channel_closed = true;
                     crate::utils::logging::append_debug_log_line("[STREAM] channel disconnected");
                     // Show error to user when worker disconnects unexpectedly
                     if state.is_streaming || state.is_processing {
                         state.current_status_line =
                             Some("Worker disconnected — press Enter to retry".to_string());
                         state.is_streaming = false;
+                        state.active_retry_status = None;
                         state.is_processing = false;
                         state.end_thinking();
                         needs_redraw = true;
@@ -638,6 +703,17 @@ pub async fn run_ui_loop(
                     break;
                 }
             }
+        }
+
+        // worker 退出以后后台发送者可能仍持有流的 Sender。先处理缓冲中的确认，
+        // 只有真正收不到确认时才保留旧会话并报告失败。
+        if state.pending_session_restore.is_some()
+            && (stream_channel_closed || (agent_tx.is_closed() && rx.is_empty()))
+        {
+            needs_redraw |= crate::ui::services::session_restore::worker_disconnected(state);
+        }
+        if state.should_exit {
+            break Ok(());
         }
 
         // Update streaming message rate
@@ -650,35 +726,59 @@ pub async fn run_ui_loop(
             }
         }
 
+        // 先处理流消息再绘制，避免已收到的正文多等一轮。
+        if should_draw_ui(
+            needs_redraw,
+            key_event_count,
+            is_animating(state),
+            last_draw.elapsed(),
+            framerate,
+        ) {
+            draw_frame_atomically(terminal, state)?;
+            last_draw = Instant::now();
+            needs_redraw = false;
+        }
+
         // ── 等待下一次输入 / 下一帧 ──
         //
         // 空闲且无动画时改为**阻塞等输入事件**，而不是睡一个帧预算再空转一轮 ——
         // 后者配合「恒为真的重绘门」等于 30Hz 满载轮询。
         // 有动画时仍按帧预算节流，让 spinner 保持目标帧率。
-        let wait = if animating {
+        let wait = if needs_redraw || is_animating(state) {
             framerate.saturating_sub(last_draw.elapsed())
         } else {
             PERIODIC_TICK_INTERVAL.saturating_sub(last_periodic_tick.elapsed())
         };
         if !wait.is_zero() {
-            if key_channel_closed {
-                // 键盘线程已死：recv() 会立刻返回 None，不睡就是满载自旋。
-                // 这里继续轮询，好让上面的 key_thread_alive 检查把
-                // 「Input thread crashed」提示显示出来，让用户自己决定何时退出。
-                tokio::time::sleep(wait).await;
-            } else {
-                match tokio::time::timeout(wait, key_rx.recv()).await {
-                    // 期间有输入：存下来，下一轮开头处理。
-                    Ok(Some(ev)) => pending_key_events.push_back(ev),
-                    // 通道关闭（键盘线程死了）：不退出，退回定时轮询，
-                    // 否则下面每轮 recv() 立刻返回 None 会变成满载自旋。
-                    Ok(None) => {
-                        crate::utils::logging::append_debug_log_line(
-                            "[KEY_RX] channel closed, falling back to timed polling",
-                        );
-                        key_channel_closed = true;
+            match wait_for_ui_activity(
+                &mut key_rx,
+                &mut rx,
+                wait,
+                key_channel_closed,
+                stream_channel_closed,
+            )
+            .await
+            {
+                UiWakeup::Tick => {}
+                UiWakeup::Key(Some(event)) => pending_key_events.push_back(event),
+                UiWakeup::Key(None) => key_channel_closed = true,
+                UiWakeup::Stream(Some(message)) => {
+                    crate::ui::services::stream::handle_stream_update(state, message, &agent_tx)
+                        .await?;
+                    stream_msg_count += 1;
+                    needs_redraw = true;
+                }
+                UiWakeup::Stream(None) => {
+                    stream_channel_closed = true;
+                    if state.is_streaming || state.is_processing {
+                        state.current_status_line =
+                            Some("Worker disconnected — press Enter to retry".to_string());
+                        state.is_streaming = false;
+                        state.active_retry_status = None;
+                        state.is_processing = false;
+                        state.end_thinking();
+                        needs_redraw = true;
                     }
-                    Err(_) => {} // 超时，正常到期
                 }
             }
         }
@@ -705,10 +805,14 @@ pub async fn run_ui_loop(
                     }
                 }
                 agent_mail_wakeup = Some(result.wakeup);
-                agent_mail_peers = result.peers;
             }
         }
-        if let Some(ref signal) = agent_mail_wakeup {
+        if let Some(signal) = agent_mail_wakeup.as_ref().filter(|_| {
+            !state.should_exit
+                && state.pending_session_restore.is_none()
+                && !state.is_processing
+                && state.pending_user_messages.is_empty()
+        }) {
             let woke =
                 tokio::time::timeout(std::time::Duration::from_millis(0), signal.wait_mail())
                     .await
@@ -766,6 +870,10 @@ fn init_terminal() -> Result<
     // This handles the case where a previous session crashed without cleanup.
     let _ = disable_raw_mode();
     let _ = execute!(stdout(), LeaveAlternateScreen);
+    // 键盘增强协议栈是**终端侧全局状态**：上一次会话若在推栈后崩溃没弹，用户
+    // 的 shell 会继续收到 CSI-u 编码的按键（回车/方向键全部失效）。这里无条件
+    // 弹一次，栈空时终端忽略该序列。
+    crate::ui::utils::term_recovery::pop_keyboard_enhancement();
 
     // Reset terminal state: disable bracketed paste, switch to main screen, show cursor
     let _ = crossterm::execute!(stdout(), crossterm::event::DisableBracketedPaste);
@@ -787,7 +895,17 @@ fn init_terminal() -> Result<
 
     // Stage 3: Enter alternate screen, enable bracketed paste and mouse capture
     execute!(stdout(), EnterAlternateScreen)?;
+    // 保存原始标题到终端标题栈，设置为 "StarCode"；cleanup_terminal() 里弹栈恢复。
+    // xterm 系标题栈序列（Windows Terminal / iTerm2 / Alacritty / 多数 Linux 终端均支持）；
+    // 不支持的终端会静默忽略这两条转义序列，不影响其余初始化。
+    let _ = stdout().write_all(b"\x1b[22;0t");
+    let _ = crossterm::execute!(stdout(), crossterm::terminal::SetTitle("StarCode"));
     let _ = crossterm::execute!(stdout(), crossterm::event::EnableBracketedPaste);
+    // kitty 键盘协议：Esc 不再需要 crossterm 靠超时判定（立即到达），Shift+Enter /
+    // Ctrl+Enter 变成可区分的组合键。必须在 raw mode 与 alternate screen 就位之后
+    // 推 —— 之前推的话，这期间的按键会以未解析的 CSI-u 形态漏进来。
+    // `STARCODE_KITTY_KEYS=0` 可关；cleanup_terminal 负责弹栈。
+    crate::ui::utils::term_recovery::push_keyboard_enhancement();
     // 默认启用鼠标捕获：滚轮以真实鼠标事件到达，直接滚动聊天区，
     // 不再经终端转成 Up/Down 箭头键污染输入历史。
     //
@@ -873,13 +991,34 @@ fn sync_textarea(state: &mut ChatState, text: &str) {
     state.set_input_text(text);
 }
 
+/// 捕获线程停止后的最终快照才是完整输入，不能依赖上一次定时预览。
+fn restore_startup_input(
+    state: &mut ChatState,
+    initial_message: &str,
+    early_input: &crate::types::UserInput,
+) {
+    if !initial_message.is_empty() {
+        sync_textarea(state, initial_message);
+    } else {
+        state.set_user_input(early_input.clone());
+        state.restore_draft();
+    }
+}
+
 /// Robust terminal cleanup — safe to call multiple times.
 /// Handles partial initialization states (e.g. raw mode enabled but alt screen not entered).
 pub(crate) fn cleanup_terminal() {
     use std::io::Write;
     // Best-effort: ignore individual errors since we're cleaning up
+    // 从标题栈弹出，恢复 init_terminal() 进入前保存的原始标题。
+    // 本函数可能被多次调用（见上方文档注释）；多弹一次标题栈在主流终端上是
+    // 无害的 no-op（栈空时忽略），不会抛错也不会显示错误标题。
+    let _ = std::io::stdout().write_all(b"\x1b[23;0t");
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+    // 弹键盘增强协议栈。必须在这里（panic hook 也走这条路）：漏弹一次，用户
+    // 回到的 shell 就再也认不出回车和方向键。无条件执行，栈空时终端忽略。
+    crate::ui::utils::term_recovery::pop_keyboard_enhancement();
     let _ = std::io::stdout().write_all(b"\x1b[?25h"); // show cursor
     let _ = std::io::stdout().write_all(b"\x1b[0m"); // reset attributes
     let _ = std::io::stdout().flush();
@@ -958,11 +1097,12 @@ pub async fn run_app(
     initial_history: Vec<crate::types::ChatEntry>,
     initial_usage: Option<crate::types::StarUsage>,
     initial_session_id: Option<String>,
+    poor_startup: crate::core::poor::PoorStartup,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::ui::services::worker::agent_worker;
     use crossterm::execute;
     use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
-    use std::io::{stdout, Write};
+    use std::io::stdout;
 
     // ── panic hook 必须在进 alternate screen 之前装好 ──
     //
@@ -980,7 +1120,7 @@ pub async fn run_app(
         Err(e) => {
             let _ = disable_raw_mode();
             let _ = execute!(stdout(), LeaveAlternateScreen);
-            eprintln!("❌ Terminal initialization failed: {}", e);
+            eprintln!("Terminal initialization failed: {}", e);
             eprintln!("   This usually means the terminal does not support DSR queries.");
             eprintln!("   Try using a modern terminal (iTerm2, Windows Terminal, Alacritty).");
             std::process::exit(1);
@@ -995,15 +1135,11 @@ pub async fn run_app(
     // 初始化进度改为走状态行，而不是另起一个页面。
     let mut state = ChatState::new();
     state.auto_follow = true;
+    // `/poor` 与主动建议的持久化状态在**这里**落地，而不是 `ChatState::new()`
+    // 里读磁盘：new() 读真实配置会让快照基线依赖运行机器。
+    state.apply_poor_startup(poor_startup);
     state.virtual_list.mark_all_dirty();
-    state.current_status_line = Some(
-        crate::core::i18n::t(
-            "ui.init.loading",
-            "正在加载配置和工具…",
-            "Loading configuration and tools…",
-        )
-        .to_string(),
-    );
+    state.current_status_line = Some(crate::core::i18n::t1("ui.init.loading").to_string());
     terminal.draw(|f| super::draw_ui(f, &mut state))?;
 
     // ── 启动早期输入捕获 ──
@@ -1011,7 +1147,7 @@ pub async fn run_app(
 
     // ── 等待后台初始化完成（同时响应键盘输入和 Ctrl+C）──
     let mut init_rx = init_rx;
-    let mut last_preview = String::new();
+    let mut last_preview = crate::types::UserInput::command_eligible(String::new());
     let early_input_text;
     let (agent, config) = loop {
         tokio::select! {
@@ -1024,13 +1160,13 @@ pub async fn run_app(
                     Ok(Err(e)) => {
                         super::early_input::stop_capturing();
                         cleanup_terminal();
-                        eprintln!("❌ {}", e);
+                        eprintln!("{}", e);
                         std::process::exit(1);
                     }
                     Err(_) => {
                         super::early_input::stop_capturing();
                         cleanup_terminal();
-                        eprintln!("❌ Init task crashed");
+                        eprintln!("Init task crashed");
                         std::process::exit(1);
                     }
                 }
@@ -1044,7 +1180,7 @@ pub async fn run_app(
                 let preview = super::early_input::peek_early_input();
                 if preview != last_preview {
                     // 把早期输入镜像进真正的输入框，用户看到的就是自己在主界面里打字
-                    sync_textarea(&mut state, &preview);
+                    state.set_user_input(preview.clone());
                     last_preview = preview;
                 }
                 terminal.draw(|f| super::draw_ui(f, &mut state))?;
@@ -1091,11 +1227,7 @@ pub async fn run_app(
     //
     // `--message` 指定的内容是用户显式给的，优先；没有它时恢复草稿，
     // 草稿在前、初始化期间敲的早期输入接在后面（见 `restore_draft`）。
-    if !initial_message.is_empty() {
-        sync_textarea(&mut state, &initial_message);
-    } else {
-        state.restore_draft();
-    }
+    restore_startup_input(&mut state, &initial_message, &early_input_text);
 
     // Worker owns the canonical protocol transcript. Retain both its lifecycle sender and
     // join handle so exit persistence and SessionEnd complete before restoring the terminal.
@@ -1127,16 +1259,15 @@ pub async fn run_app(
     // Run UI loop
     let res = run_ui_loop(&mut terminal, &mut state, agent_tx, ui_rx).await;
 
-    // Ordered worker requests save the canonical native context before the worker runs its sole
-    // SessionEnd epilogue. Even a save error still waits for shutdown acknowledgement.
-    let saved_session_id = persist_session_on_exit(&config, &state, &lifecycle_tx).await;
+    // 正常路径按序保存原生上下文并执行 SessionEnd；退出专属总预算覆盖入队、
+    // 回执与 join，避免 worker 失联时永远无法恢复终端，不影响运行中的审批等待。
+    let saved_session_id = finish_worker_on_exit(
+        persist_session_on_exit(&config, &state, &lifecycle_tx),
+        worker_handle,
+        Duration::from_secs(10),
+    )
+    .await;
     drop(lifecycle_tx);
-    if let Err(error) = worker_handle.await {
-        crate::utils::logging::append_debug_log_line(&format!(
-            "[Worker] Agent worker task failed during shutdown: {}",
-            error
-        ));
-    }
 
     // Cleanup
     #[cfg(windows)]

@@ -18,7 +18,7 @@ pub use progress::WorkflowProgress;
 pub use registry::WorkflowRegistry;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// 工作流定义
@@ -305,14 +305,14 @@ impl WorkflowManager {
     }
 }
 
-fn evaluate_condition(condition: &str, context: &WorkflowContext) -> bool {
+fn evaluate_condition(condition: &str, _context: &WorkflowContext) -> bool {
     // 简单条件评估
     !condition.is_empty()
 }
 
 async fn execute_step(
     step: &WorkflowStep,
-    context: &mut WorkflowContext,
+    _context: &mut WorkflowContext,
 ) -> Result<String, String> {
     match step.step_type {
         StepType::Shell => {

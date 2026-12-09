@@ -144,45 +144,30 @@ impl StructuredError {
     }
 
     fn extract_code_context(output: &str, error: &str) -> Option<CodeContext> {
-        let patterns = [
-            r#"at (\S+):(\d+)"#,
-            r#"(\S+):(\d+):\d+"#,
-            r#"in (\S+) line (\d+)"#,
-            r#"(\S+)\((\d+),"#,
-        ];
+        static PATTERNS: std::sync::LazyLock<[regex::Regex; 4]> = std::sync::LazyLock::new(|| {
+            [
+                regex::Regex::new(r#"at (\S+):(\d+)"#).expect("valid code context pattern"),
+                regex::Regex::new(r#"(\S+):(\d+):\d+"#).expect("valid code context pattern"),
+                regex::Regex::new(r#"in (\S+) line (\d+)"#).expect("valid code context pattern"),
+                regex::Regex::new(r#"(\S+)\((\d+),"#).expect("valid code context pattern"),
+            ]
+        });
 
-        for pattern in &patterns {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                if let Some(cap) = re.captures(error) {
-                    let file = cap.get(1)?.as_str().to_string();
-                    let line = cap.get(2)?.as_str().parse().unwrap_or(0);
+        for (text, error_line) in [(error, error), (output, output)] {
+            for re in PATTERNS.iter() {
+                let Some(cap) = re.captures(text) else {
+                    continue;
+                };
+                let file = cap.get(1)?.as_str().to_string();
+                let line = cap.get(2)?.as_str().parse().ok()?;
 
-                    return Some(CodeContext {
-                        file,
-                        line,
-                        column: 0,
-                        surrounding_code: String::new(),
-                        error_line: error.lines().next().unwrap_or("").to_string(),
-                    });
-                }
-            }
-        }
-
-        // Try to extract from output as well
-        for pattern in &patterns {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                if let Some(cap) = re.captures(output) {
-                    let file = cap.get(1)?.as_str().to_string();
-                    let line = cap.get(2)?.as_str().parse().unwrap_or(0);
-
-                    return Some(CodeContext {
-                        file,
-                        line,
-                        column: 0,
-                        surrounding_code: String::new(),
-                        error_line: output.lines().next().unwrap_or("").to_string(),
-                    });
-                }
+                return Some(CodeContext {
+                    file,
+                    line,
+                    column: 0,
+                    surrounding_code: String::new(),
+                    error_line: error_line.lines().next().unwrap_or("").to_string(),
+                });
             }
         }
 
@@ -275,8 +260,8 @@ impl AttemptHistory {
         let mut summary = String::from("Recent attempts:\n");
         for (i, attempt) in self.attempts.iter().rev().take(5).enumerate() {
             let status = match &attempt.result {
-                AttemptResult::Success => "✓",
-                AttemptResult::Failure(_) => "✗",
+                AttemptResult::Success => "",
+                AttemptResult::Failure(_) => "",
                 AttemptResult::Partial(_) => "~",
             };
             summary.push_str(&format!(
@@ -303,9 +288,8 @@ impl AttemptHistory {
             .collect();
 
         if recent_failures.len() >= 3 {
-            summary.push_str(
-                "\n⚠️ Multiple consecutive failures detected. Try a different approach.\n",
-            );
+            summary
+                .push_str("\nMultiple consecutive failures detected. Try a different approach.\n");
         }
 
         summary
@@ -426,6 +410,13 @@ pub enum LoopStrategy {
     BreakAndReport,
 }
 
+/// 循环预算的停止原因；正常轮次耗尽不能误报为连续失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopBudgetStop {
+    MaxTurns,
+    ConsecutiveFailures,
+}
+
 impl LoopState {
     pub fn new(max_turns: usize) -> Self {
         Self {
@@ -448,9 +439,25 @@ impl LoopState {
         self.budget.reset_turn();
     }
 
-    /// Check if we should continue
+    /// 明确区分失败预算与正常轮次预算，同时触达时优先保留失败原因。
+    pub(crate) fn budget_stop(&self) -> Option<LoopBudgetStop> {
+        if self.consecutive_failures >= self.max_consecutive_failures {
+            Some(LoopBudgetStop::ConsecutiveFailures)
+        } else if self.turn >= self.max_turns {
+            Some(LoopBudgetStop::MaxTurns)
+        } else {
+            None
+        }
+    }
+
+    /// 当前轮已经计入预算，最后一个可用轮次留给子代理交回已有成果。
+    pub(crate) fn is_final_turn(&self) -> bool {
+        self.max_turns > 0 && self.turn == self.max_turns
+    }
+
+    /// 检查是否还有可运行预算。
     pub fn should_continue(&self) -> bool {
-        self.turn < self.max_turns && self.consecutive_failures < self.max_consecutive_failures
+        self.budget_stop().is_none()
     }
 
     /// Record a success
@@ -539,26 +546,63 @@ impl LoopState {
         match &self.strategy {
             LoopStrategy::Normal => {}
             LoopStrategy::RetryWithDifferentArgs => {
-                summary.push_str("\n💡 Strategy: Try a different approach or arguments.\n");
+                summary.push_str("\nStrategy: Try a different approach or arguments.\n");
             }
             LoopStrategy::FallbackToSimplerTool => {
-                summary.push_str("\n💡 Strategy: Fall back to a simpler tool.\n");
+                summary.push_str("\nStrategy: Fall back to a simpler tool.\n");
             }
             LoopStrategy::BreakAndReport => {
-                summary.push_str("\n⚠️ Strategy: Break loop and report issue to user.\n");
+                summary.push_str("\nStrategy: Break loop and report issue to user.\n");
             }
         }
 
         summary
     }
 }
+/// 恢复流程的重试计数器桶。此前所有桶都靠 `"llm_backoff:RateLimit"` / `"tool_failure:Bash"`
+/// 这类拼出来的字符串区分，拼错或改名都不会被编译器发现；这里改成枚举，
+/// 让每个桶在定义处就列清楚。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RetryBucket {
+    Llm(crate::llm::error_kind::LlmErrorKind),
+    PromptTooLong,
+    MaxOutputTokens,
+    RateLimit,
+    Streaming,
+    ToolFailure(String),
+    CompilationError,
+    TestFailure,
+}
+
 pub struct RecoveryManager {
-    pub retry_counts: HashMap<String, u32>,
+    pub retry_counts: HashMap<RetryBucket, u32>,
     pub max_retries: u32,
     pub fallback_providers: Vec<String>,
     pub current_provider_index: usize,
-    /// 记录失败的恢复策略，避免重复尝试
-    pub failed_strategies: HashMap<String, Vec<String>>,
+    /// 记录已证明无效的恢复策略，避免重复尝试。
+    pub failed_strategies: HashMap<RecoveryFailure, Vec<FailedStrategy>>,
+    /// 工具失败历史（按工具名聚合的原始错误文本），与恢复策略无关。
+    pub known_tool_failures: HashMap<String, Vec<String>>,
+}
+
+/// 恢复策略失效的归因域。
+///
+/// 以前这里拿错误文案当 key（`"prompt_too_long"` / `"max_output_tokens"`），
+/// 和协议码没有任何关系：provider 换个说法就查不到，拼错也不会报错。
+/// 现在由 [`crate::llm::error_kind::LlmErrorKind`] 的分类结果决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecoveryFailure {
+    ContextOverflow,
+    OutputLimit,
+    RateLimit,
+}
+
+/// 已证明无效的恢复策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedStrategy {
+    Compact,
+    OutputEscalation,
+    ProviderSwitch,
 }
 
 pub enum RecoveryAction {
@@ -593,6 +637,7 @@ impl RecoveryManager {
             fallback_providers,
             current_provider_index: 0,
             failed_strategies: HashMap::new(),
+            known_tool_failures: HashMap::new(),
         }
     }
 
@@ -628,19 +673,22 @@ impl RecoveryManager {
     fn handle_prompt_too_long(&mut self, _context: &RecoveryContext) -> RecoveryAction {
         let count = self
             .retry_counts
-            .get("prompt_too_long")
+            .get(&RetryBucket::PromptTooLong)
             .copied()
             .unwrap_or(0);
 
         // 智能学习：如果某种策略已失败 2+ 次，跳过它
-        let compact_failed = self.is_strategy_known_failed("prompt_too_long", "compact");
+        let compact_failed = self
+            .is_strategy_known_failed(RecoveryFailure::ContextOverflow, FailedStrategy::Compact);
 
         if count == 0 {
-            self.retry_counts.insert("prompt_too_long".to_string(), 1);
+            self.retry_counts.insert(RetryBucket::PromptTooLong, 1);
             return RecoveryAction::CompactAndRetry;
         }
         if count == 1 {
-            self.retry_counts.insert("prompt_too_long".to_string(), 2);
+            self.retry_counts.insert(RetryBucket::PromptTooLong, 2);
+            // 又撞上同样的错误 → 上一轮压缩没有真正解决容量问题。
+            self.record_failed_strategy(RecoveryFailure::ContextOverflow, FailedStrategy::Compact);
             if compact_failed {
                 // 压缩已无效，直接停止
                 return RecoveryAction::StopWithError(
@@ -651,20 +699,20 @@ impl RecoveryManager {
             return RecoveryAction::CompactAndRetry;
         }
 
-        self.record_failed_strategy("prompt_too_long", "multiple_compact_attempts");
+        self.record_failed_strategy(RecoveryFailure::ContextOverflow, FailedStrategy::Compact);
         RecoveryAction::StopWithError("Context too long after compression".to_string())
     }
 
     fn handle_max_output_tokens(&mut self, _context: &RecoveryContext) -> RecoveryAction {
         let count = self
             .retry_counts
-            .get("max_output_tokens")
+            .get(&RetryBucket::MaxOutputTokens)
             .copied()
             .unwrap_or(0);
 
         if count < 3 {
             self.retry_counts
-                .insert("max_output_tokens".to_string(), count + 1);
+                .insert(RetryBucket::MaxOutputTokens, count + 1);
 
             if count == 0 {
                 return RecoveryAction::EscalateOutputTokens;
@@ -683,21 +731,35 @@ impl RecoveryManager {
             );
         }
 
-        self.record_failed_strategy("max_output_tokens", "escalation_exhausted");
+        self.record_failed_strategy(
+            RecoveryFailure::OutputLimit,
+            FailedStrategy::OutputEscalation,
+        );
         RecoveryAction::StopWithError("Max output tokens exceeded".to_string())
     }
 
     fn handle_rate_limit(&mut self, _context: &RecoveryContext) -> RecoveryAction {
-        let count = self.retry_counts.get("rate_limit").copied().unwrap_or(0);
+        let count = self
+            .retry_counts
+            .get(&RetryBucket::RateLimit)
+            .copied()
+            .unwrap_or(0);
 
         // 学习驱动：如果之前 provider 切换失败过，跳过直接 cooldown
-        let switch_failed = self.is_strategy_known_failed("rate_limit", "provider_switch");
+        let switch_failed = self
+            .is_strategy_known_failed(RecoveryFailure::RateLimit, FailedStrategy::ProviderSwitch);
+
+        // 至少切过一次、且已经用完全部后备 provider —— 这个策略才算失败。
+        if self.current_provider_index > 0
+            && self.current_provider_index >= self.fallback_providers.len()
+        {
+            self.record_failed_strategy(RecoveryFailure::RateLimit, FailedStrategy::ProviderSwitch);
+        }
 
         if !switch_failed && self.current_provider_index < self.fallback_providers.len() {
             let _provider = self.fallback_providers[self.current_provider_index].clone();
             self.current_provider_index += 1;
-            self.retry_counts
-                .insert("rate_limit".to_string(), count + 1);
+            self.retry_counts.insert(RetryBucket::RateLimit, count + 1);
             return RecoveryAction::SwitchProviderAndRetry;
         }
 
@@ -708,8 +770,7 @@ impl RecoveryManager {
             );
         }
 
-        self.retry_counts
-            .insert("rate_limit".to_string(), count + 1);
+        self.retry_counts.insert(RetryBucket::RateLimit, count + 1);
         // Exponential backoff instead of a fixed 60s: 30s → 60s → 90s.
         // A fixed 60s makes the UI appear frozen with zero feedback.
         let backoff_secs = 30 * (count + 1) as u64;
@@ -723,10 +784,14 @@ impl RecoveryManager {
     /// 协议级失败。为一个不明原因的断流去压缩上下文，代价是永久丢历史，
     /// 而收益（万一真是长度问题）已经由 `PromptTooLong` 那条路覆盖了。
     fn handle_streaming_error(&mut self, _context: &RecoveryContext) -> RecoveryAction {
-        let count = self.retry_counts.get("streaming").copied().unwrap_or(0);
+        let count = self
+            .retry_counts
+            .get(&RetryBucket::Streaming)
+            .copied()
+            .unwrap_or(0);
 
         if count < 2 {
-            self.retry_counts.insert("streaming".to_string(), count + 1);
+            self.retry_counts.insert(RetryBucket::Streaming, count + 1);
             // 让模型知道上一轮是断流而不是它答错了，否则它会把不完整的
             // 回答当成已完成，接着往下走。
             return RecoveryAction::InjectRecoveryMessage(
@@ -773,11 +838,11 @@ impl RecoveryManager {
         error_msg: &str,
         _context: &RecoveryContext,
     ) -> RecoveryAction {
-        let key = format!("tool_failure:{}", tool_name);
+        let key = RetryBucket::ToolFailure(tool_name.to_string());
         let count = self.retry_counts.get(&key).copied().unwrap_or(0);
 
         // 检查是否已知此工具的失败模式
-        if let Some(failures) = self.failed_strategies.get(tool_name) {
+        if let Some(failures) = self.known_tool_failures.get(tool_name) {
             if failures.contains(&error_msg.to_string()) {
                 // 已知失败，建议替代方案
                 if let Some(alternative) = suggest_alternative_tool(tool_name) {
@@ -799,7 +864,10 @@ impl RecoveryManager {
         }
 
         // 记录失败
-        self.record_failed_strategy(tool_name, error_msg);
+        self.known_tool_failures
+            .entry(tool_name.to_string())
+            .or_insert_with(Vec::new)
+            .push(error_msg.to_string());
 
         // 尝试回退到更简单的工具
         if let Some(alternative) = suggest_alternative_tool(tool_name) {
@@ -820,13 +888,13 @@ impl RecoveryManager {
     ) -> RecoveryAction {
         let count = self
             .retry_counts
-            .get("compilation_error")
+            .get(&RetryBucket::CompilationError)
             .copied()
             .unwrap_or(0);
 
         if count < 3 {
             self.retry_counts
-                .insert("compilation_error".to_string(), count + 1);
+                .insert(RetryBucket::CompilationError, count + 1);
 
             // 提供具体的修复建议
             let suggestion = analyze_compilation_error(error_msg);
@@ -844,11 +912,15 @@ impl RecoveryManager {
         error_msg: &str,
         _context: &RecoveryContext,
     ) -> RecoveryAction {
-        let count = self.retry_counts.get("test_failure").copied().unwrap_or(0);
+        let count = self
+            .retry_counts
+            .get(&RetryBucket::TestFailure)
+            .copied()
+            .unwrap_or(0);
 
         if count < 2 {
             self.retry_counts
-                .insert("test_failure".to_string(), count + 1);
+                .insert(RetryBucket::TestFailure, count + 1);
 
             // 分析测试失败原因
             let suggestion = analyze_test_failure(error_msg);
@@ -861,20 +933,19 @@ impl RecoveryManager {
         ))
     }
 
-    /// 记录失败的恢复策略
-    fn record_failed_strategy(&mut self, context: &str, error: &str) {
+    /// 记录一个已证明无效的恢复策略。
+    fn record_failed_strategy(&mut self, context: RecoveryFailure, strategy: FailedStrategy) {
         self.failed_strategies
-            .entry(context.to_string())
+            .entry(context)
             .or_insert_with(Vec::new)
-            .push(error.to_string());
+            .push(strategy);
     }
 
-    /// 检查策略是否已被证明失败（避免重复尝试无效策略）
-    fn is_strategy_known_failed(&self, context: &str, strategy: &str) -> bool {
+    /// 检查策略是否已被证明失败（避免重复尝试无效策略）。
+    fn is_strategy_known_failed(&self, context: RecoveryFailure, strategy: FailedStrategy) -> bool {
         self.failed_strategies
-            .get(context)
-            .map(|failures| failures.iter().any(|f| f == strategy))
-            .unwrap_or(false)
+            .get(&context)
+            .is_some_and(|failures| failures.contains(&strategy))
     }
 }
 
@@ -1025,6 +1096,65 @@ fn analyze_test_failure(error_msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 恢复策略失败记录必须类型化，且真正被后续查询命中。
+    #[test]
+    fn repeated_compaction_failure_is_recorded_and_observed() {
+        let ctx = RecoveryContext {
+            current_tokens: 10_000,
+            max_tokens: 8_000,
+            current_output_tokens: 100,
+            max_output_tokens: 4_096,
+            turn_count: 1,
+            messages_since_last_compact: 0,
+            last_tool_used: None,
+            last_tool_error: None,
+        };
+        let mut manager = RecoveryManager::new(Vec::new());
+        assert!(matches!(
+            manager.handle_error(&AgentError::PromptTooLong, &ctx),
+            RecoveryAction::CompactAndRetry
+        ));
+        assert!(matches!(
+            manager.handle_error(&AgentError::PromptTooLong, &ctx),
+            RecoveryAction::CompactAndRetry
+        ));
+        // 第三次：前两次压缩都没解决，策略已记录，必须停下。
+        assert!(matches!(
+            manager.handle_error(&AgentError::PromptTooLong, &ctx),
+            RecoveryAction::StopWithError(_)
+        ));
+        assert!(manager
+            .is_strategy_known_failed(RecoveryFailure::ContextOverflow, FailedStrategy::Compact));
+    }
+
+    #[test]
+    fn budget_stop_distinguishes_turn_limit_from_failures() {
+        for limit in [1, 24, 28] {
+            let mut state = LoopState::new(limit);
+            for _ in 0..limit {
+                assert!(state.should_continue());
+                state.next_turn();
+            }
+            assert!(state.is_final_turn());
+            assert!(!state.should_continue());
+            assert_eq!(state.budget_stop(), Some(LoopBudgetStop::MaxTurns));
+            assert_eq!(state.consecutive_failures, 0);
+            state.consecutive_failures = state.max_consecutive_failures;
+            assert_eq!(
+                state.budget_stop(),
+                Some(LoopBudgetStop::ConsecutiveFailures)
+            );
+        }
+        let mut state = LoopState::new(24);
+        state.consecutive_failures = state.max_consecutive_failures;
+        assert!(!state.is_final_turn());
+        assert_eq!(
+            state.budget_stop(),
+            Some(LoopBudgetStop::ConsecutiveFailures)
+        );
+        assert!(!LoopState::new(0).is_final_turn());
+    }
 
     /// `HTTP error: 404 Not Found` 曾被判成 NotFound，于是建议模型"用 glob/search 找到
     /// 正确的文件路径" —— 对 URL 抓取毫无意义，还正好把它推回搜索循环。

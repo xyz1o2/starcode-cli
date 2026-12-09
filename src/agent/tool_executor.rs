@@ -1,4 +1,8 @@
 use crate::agent::loop_engineering::StructuredError;
+
+#[cfg(test)]
+#[path = "tool_executor_auto_edit_tests.rs"]
+mod auto_edit_tests;
 use crate::core::tools::ToolRegistry;
 use crate::llm::client::StarClient;
 use crate::types::{StarTool, StarToolCall, ToolResult};
@@ -8,8 +12,8 @@ use std::sync::Arc;
 
 use crate::core::config::Config;
 use crate::core::confirmation_bus::types::{
-    Message, MessageBusType, ToolConfirmationRequest, ToolConfirmationResponse, ToolFinished,
-    ToolPolicyRejection, ToolStarted,
+    Message, MessageBusType, ToolApprovalRecorded, ToolConfirmationRequest,
+    ToolConfirmationResponse, ToolFinished, ToolPolicyRejection, ToolStarted,
 };
 use crate::core::confirmation_bus::MessageBus;
 use crate::core::permissions::{PermissionHit, SessionPermissionManager};
@@ -31,6 +35,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 默认值给得很宽（30 分钟）：工具大多自带更紧的时限（Shell 有
 /// `STAR_SHELL_TIMEOUT` 和不活动超时），这里只接"内置工具集体失联"这种情况。
 const DEFAULT_TOOL_WATCHDOG_SECS: u64 = 1800;
+
+/// `Agent` 工具参数里携带「调用方深度」的键名。
+///
+/// 由执行器（`ToolExecutor::normalize_agent_args`）**覆盖写入** —— 模型
+/// 自带的同名键一律无效。键名带下划线前缀表示它是内部字段，不在
+/// `AgentTool` 的参数 schema 里。
+pub(crate) const AGENT_PARENT_DEPTH_KEY: &str = "_parent_depth";
 
 fn tool_watchdog() -> std::time::Duration {
     let secs = std::env::var("STAR_TOOL_WATCHDOG_SECS")
@@ -78,9 +89,9 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// 结果是日志里这种自相矛盾的序列：
 /// ```text
-/// 🔔 Edit (source=tool, granted=false)   ← 第一次
-/// 🔐 Permission Granted: Allowing tool Edit for session
-/// 🔔 Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
+/// Edit (source=tool, granted=false)   ← 第一次
+/// Permission Granted: Allowing tool Edit for session
+/// Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
 /// ```
 ///
 /// 修法：工具层与策略层**共用同一张卡**。工具层有话说就用它的（信息更具体，
@@ -98,6 +109,76 @@ fn should_run_invocation_confirmation(
 enum Gate {
     Open,
     Closed(String),
+}
+
+struct InvocationCommandApproval<'a> {
+    executor: &'a ToolExecutor,
+    originating_tool_call_id: &'a str,
+}
+
+#[async_trait::async_trait]
+impl crate::core::tools::tools::CommandApproval for InvocationCommandApproval<'_> {
+    async fn approve_command(
+        &self,
+        command: &str,
+        cwd: &std::path::Path,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<crate::core::tools::tools::ApprovedCommand, String> {
+        if !self.executor.subagent_tool_allowed("Bash") {
+            return Err("Bash is not allowed for this agent".into());
+        }
+        if self
+            .executor
+            .config
+            .agent_working_dir
+            .as_ref()
+            .is_some_and(|root| !cwd.starts_with(root))
+        {
+            return Err("Working directory escapes the isolated agent worktree".into());
+        }
+        let bus = self
+            .executor
+            .message_bus
+            .as_ref()
+            .ok_or("Skill command approval requires the confirmation bus")?;
+        // Skill 本轮的通用 grant 不能为模板命令绕开 Plan。
+        if bus.approval_mode().await == crate::core::policy::types::ApprovalMode::Plan {
+            return Err("Skill commands are not allowed in Plan mode".into());
+        }
+        if signal.is_some_and(|signal| signal.is_cancelled()) {
+            return Err("Skill command approval cancelled".into());
+        }
+        let tool = self
+            .executor
+            .tool_registry
+            .get_tool("Bash")
+            .ok_or("Skill command approval requires the Bash tool")?;
+        let args = serde_json::json!({"command": command, "dir_path": cwd});
+        let invocation = tool
+            .create_invocation(args.clone())
+            .map_err(|error| error.to_string())?;
+        let identity = tool.permission_cache_identity();
+        match self
+            .executor
+            .pass_gate(GateInput {
+                tool_name: "Bash",
+                args: &args,
+                tool: tool.as_ref(),
+                invocation: invocation.as_ref(),
+                permission_identity: identity.as_deref(),
+                requires_invocation_confirmation: tool.requires_invocation_confirmation(),
+                originating_tool_call_id: self.originating_tool_call_id,
+                abort_signal: signal,
+            })
+            .await
+        {
+            Gate::Open => Ok(crate::core::tools::tools::ApprovedCommand::new(
+                command.to_owned(),
+                cwd.to_owned(),
+            )),
+            Gate::Closed(reason) => Err(reason),
+        }
+    }
 }
 
 /// [`ToolExecutor::pass_gate`] 的入参。参数多到不适合逐个传递，
@@ -155,14 +236,21 @@ fn policy_confirmation_details(
         prompt: format!(
             "`{}` matches an `ask` rule in your permission settings.{}",
             tool_name,
-            confirmation_summary(args)
+            confirmation_summary(tool_name, args)
         ),
         on_confirm: std::sync::Arc::new(|_, _feedback| {}),
     }
 }
 
 /// 确认卡片里附带的命令或路径摘要。
-fn confirmation_summary(args: &serde_json::Value) -> String {
+fn confirmation_summary(tool_name: &str, args: &serde_json::Value) -> String {
+    if tool_name.eq_ignore_ascii_case("MultiEdit") {
+        let paths = crate::core::tools::multi_edit::multi_edit_target_paths(args);
+        if paths.is_empty() {
+            return String::new();
+        }
+        return format!("\n\n{}", paths.join("\n"));
+    }
     args.get("command")
         .and_then(|v| v.as_str())
         .or_else(|| args.get("file_path").and_then(|v| v.as_str()))
@@ -170,11 +258,55 @@ fn confirmation_summary(args: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
+/// 消息授权需要完整收件人和正文；不能只给一张泛用的工具名卡片。
+fn message_confirmation_details(
+    tool_name: &str,
+    args: &serde_json::Value,
+    mut details: crate::core::tools::tools::ToolCallConfirmationDetails,
+) -> crate::core::tools::tools::ToolCallConfirmationDetails {
+    if !tool_name.eq_ignore_ascii_case("SendMessage") {
+        return details;
+    }
+    let target = if args.get("message_type").and_then(|v| v.as_str()) == Some("broadcast") {
+        "*"
+    } else {
+        args.get("target_agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<missing>")
+    };
+    let summary = args
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("<missing>");
+    let message = args
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("<missing>");
+    details.prompt = format!(
+        "{}\nTo: {}\nSummary: {}\nMessage:\n{}",
+        details.prompt, target, summary, message
+    );
+    details
+}
+
 /// 没有命中任何规则、只是兜底 `AskUser` 时的确认卡片。
 ///
 /// 与 `policy_confirmation_details` 的区别只在文案：这里**没有** ask 规则命中，
 /// 说"matches an `ask` rule in your permission settings"是凭空捏造的 —— 用户会去
 /// settings 里找一条根本不存在的规则。兜底弹框是保守行为，不是用户配置的结果。
+fn auto_confirmation_details(
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> crate::core::tools::tools::ToolCallConfirmationDetails {
+    let mut details = default_confirmation_details(tool_name, args);
+    details.prompt = format!(
+        "{}{}",
+        crate::core::i18n::t1("ui.confirm.auto_fallback"),
+        confirmation_summary(tool_name, args)
+    );
+    details
+}
+
 fn default_confirmation_details(
     tool_name: &str,
     args: &serde_json::Value,
@@ -185,7 +317,7 @@ fn default_confirmation_details(
         prompt: format!(
             "`{}` needs approval before it can run. No allow rule covers it yet.{}",
             tool_name,
-            confirmation_summary(args)
+            confirmation_summary(tool_name, args)
         ),
         on_confirm: std::sync::Arc::new(|_, _feedback| {}),
     }
@@ -209,7 +341,7 @@ fn sensitive_confirmation_details(
              session/persistent approvals do not cover credentials and keys.{}",
             tool_name,
             hit,
-            confirmation_summary(args)
+            confirmation_summary(tool_name, args)
         ),
         on_confirm: std::sync::Arc::new(|_, _feedback| {}),
     }
@@ -241,8 +373,14 @@ pub struct ToolExecutor {
     /// executor，跨轮不复用（不同轮的上下文可能给出更好的译法）。
     query_rewrite_cache: RwLock<std::collections::HashMap<String, String>>,
     message_bus: Option<Arc<MessageBus>>,
+    confirmation_budget:
+        Option<Arc<crate::core::confirmation_bus::confirmation_budget::ConfirmationBudget>>,
+    read_only_tool_cache_enabled: bool,
     cached_tool_definitions: RwLock<Option<(u64, Vec<StarTool>)>>,
     permission_manager: Arc<SessionPermissionManager>,
+    agent_parent_context: RwLock<Arc<Vec<crate::types::StarMessage>>>,
+    agent_parent_client: RwLock<StarClient>,
+    agent_parent_thinking_effort: RwLock<crate::types::ThinkingEffort>,
 }
 
 impl ToolExecutor {
@@ -266,14 +404,85 @@ impl ToolExecutor {
         };
 
         Self {
+            agent_parent_client: RwLock::new(client.clone()),
             client,
             tool_registry,
             config,
             message_bus,
+            confirmation_budget: None,
+            read_only_tool_cache_enabled: true,
             cached_tool_definitions: RwLock::new(None),
             permission_manager,
             query_rewrite_cache: RwLock::new(std::collections::HashMap::new()),
+            agent_parent_context: RwLock::new(Arc::new(Vec::new())),
+            agent_parent_thinking_effort: RwLock::new(crate::types::ThinkingEffort::default()),
         }
+    }
+
+    /// 动态编排观察确认等待；不改变调用者身份、审批或普通工具 watchdog。
+    pub(crate) fn set_confirmation_budget(
+        &mut self,
+        budget: Arc<crate::core::confirmation_bus::confirmation_budget::ConfirmationBudget>,
+    ) {
+        self.confirmation_budget = Some(budget);
+    }
+
+    /// 动态普通工具不得命中或写入跨执行调用缓存。
+    pub(crate) fn disable_read_only_tool_cache(&mut self) {
+        self.read_only_tool_cache_enabled = false;
+    }
+
+    /// 每个执行器只存自己的历史快照；当前仍未完成的工具批次不进入 fork。
+    pub(crate) fn set_agent_parent_context(&self, messages: &[crate::types::StarMessage]) {
+        let end = messages
+            .last()
+            .filter(|m| {
+                m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+            })
+            .map_or(messages.len(), |_| messages.len().saturating_sub(1));
+        if let Ok(mut context) = self.agent_parent_context.write() {
+            *context = Arc::new(messages[..end].to_vec());
+        }
+    }
+
+    pub(crate) fn set_agent_parent_client(&self, client: &StarClient) {
+        if let Ok(mut snapshot) = self.agent_parent_client.write() {
+            *snapshot = client.clone();
+        }
+    }
+
+    pub(crate) fn set_agent_parent_thinking_effort(&self, effort: crate::types::ThinkingEffort) {
+        if let Ok(mut snapshot) = self.agent_parent_thinking_effort.write() {
+            *snapshot = effort;
+        }
+    }
+
+    fn attach_agent_parent_context(
+        &self,
+        invocation: &mut dyn crate::core::tools::tools::ToolInvocation,
+    ) {
+        if let Ok(context) = self.agent_parent_context.read() {
+            invocation.set_agent_parent_context(context.clone());
+        }
+        if let Ok(client) = self.agent_parent_client.read() {
+            invocation.set_agent_parent_client(&client);
+        }
+        if let Ok(effort) = self.agent_parent_thinking_effort.read() {
+            invocation.set_agent_parent_thinking_effort(effort.clone());
+        }
+    }
+
+    /// 子代理的显式工具集合必须在 schema 与执行入口使用相同判据。
+    fn subagent_tool_allowed(&self, name: &str) -> bool {
+        self.config.recursion_depth == 0
+            || (!self
+                .config
+                .exclude_tools()
+                .is_some_and(|tools| tools.iter().any(|tool| tool.eq_ignore_ascii_case(name)))
+                && self
+                    .config
+                    .core_tools()
+                    .is_none_or(|tools| tools.iter().any(|tool| tool.eq_ignore_ascii_case(name))))
     }
 
     pub fn get_tool_definitions(&self) -> Vec<StarTool> {
@@ -336,6 +545,8 @@ impl ToolExecutor {
 
         // MCP management tools are injected here so the agent can always orchestrate MCP safely.
         tools.extend(mcp_management_tools());
+        // 子代理共享注册表；注册时的白名单不足以隔离父级已注册的工具。
+        tools.retain(|tool| self.subagent_tool_allowed(&tool.function.name));
 
         let compacted = tools
             .into_iter()
@@ -371,16 +582,43 @@ impl ToolExecutor {
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
     ) -> ToolResult {
+        self.execute_with_origin(tool_call, update_output, abort_signal, false)
+            .await
+    }
+
+    /// 仅本地用户技能入口可设置来源；门禁和预审批仍走普通执行链。
+    pub(crate) async fn execute_user_skill(
+        &self,
+        tool_call: &StarToolCall,
+        abort_signal: Option<tokio_util::sync::CancellationToken>,
+    ) -> ToolResult {
+        if tool_call.function.name != "Skill" {
+            return Self::error_result(
+                crate::core::i18n::t1("tool.skill.invalid_user_entry").into(),
+            );
+        }
+        self.execute_with_origin(tool_call, None, abort_signal, true)
+            .await
+    }
+
+    async fn execute_with_origin(
+        &self,
+        tool_call: &StarToolCall,
+        update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        abort_signal: Option<tokio_util::sync::CancellationToken>,
+        user_invoked: bool,
+    ) -> ToolResult {
         let guarded = std::panic::AssertUnwindSafe(self.execute_inner(
             tool_call,
             update_output,
             abort_signal,
+            user_invoked,
         ));
 
         match futures::FutureExt::catch_unwind(guarded).await {
             Ok(result) => {
                 if result.success {
-                    Self::mark_edited_file_dirty(tool_call);
+                    self.mark_edited_file_dirty(tool_call);
                 }
                 result
             }
@@ -425,7 +663,7 @@ impl ToolExecutor {
 
     /// 编辑类工具成功执行后，把目标文件标记为脏 —— 后台索引协调器
     /// （`context::watcher`）会在防抖窗口后做增量重建，语义搜索保持新鲜。
-    fn mark_edited_file_dirty(tool_call: &StarToolCall) {
+    fn mark_edited_file_dirty(&self, tool_call: &StarToolCall) {
         // 走统一归一：覆盖 Edit/multi_edit/smart_edit/Write/NotebookEdit 及其别名
         if !crate::core::tools::constants::is_edit_tool_name(&tool_call.function.name) {
             return;
@@ -434,10 +672,28 @@ impl ToolExecutor {
         else {
             return;
         };
-        let Some(file_path) = args.get("file_path").and_then(|v| v.as_str()) else {
-            return;
-        };
-        crate::core::context::watcher::mark_files_dirty(std::iter::once(file_path.to_string()));
+        let mut paths = Vec::new();
+        for field in ["file_path", "notebook_path", "path"] {
+            if let Some(path) = args.get(field).and_then(|value| value.as_str()) {
+                paths.push(path.to_string());
+            }
+        }
+        if let Some(edits) = args.get("edits").and_then(|value| value.as_array()) {
+            paths.extend(
+                edits
+                    .iter()
+                    .filter_map(|edit| edit.get("file_path").and_then(|value| value.as_str()))
+                    .map(str::to_string),
+            );
+        }
+        if !paths.is_empty() {
+            let root = self.config.agent_working_dir();
+            if let Err(error) = crate::core::context::watcher::mark_files_dirty(root, paths) {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[Context] edit invalidation failed: {error}"
+                ));
+            }
+        }
     }
 
     /// 给工具的执行加一道兜底时限，超时后转成一条普通的工具错误。
@@ -448,6 +704,7 @@ impl ToolExecutor {
     /// 真正的原因 —— 没人点同意 —— 被彻底吞掉。
     async fn with_watchdog<F>(
         tool_name: &str,
+        managed_budget: bool,
         exec: F,
     ) -> Result<crate::core::tools::tools::ToolResult, Box<dyn std::error::Error>>
     where
@@ -455,6 +712,9 @@ impl ToolExecutor {
             Output = Result<crate::core::tools::tools::ToolResult, Box<dyn std::error::Error>>,
         >,
     {
+        if managed_budget {
+            return exec.await;
+        }
         let limit = tool_watchdog();
         match tokio::time::timeout(limit, exec).await {
             Ok(result) => result,
@@ -476,22 +736,29 @@ impl ToolExecutor {
         }
     }
 
-    /// 门禁：这次工具调用能不能往下走。
-    ///
-    /// 只有两种结局，**没有第三种**。尤其没有"等太久了就当拒绝"：等待时长由
-    /// 用户决定，不由计时器决定（真正的等待在 [`MessageBus::await_tool_decision`]，
-    /// 它没有超时）。
-    ///
-    /// registry 之外的工具（MCP 管理工具 / `mcp__<server>__<tool>` 动态工具）
-    /// 的门禁 —— 与 [`Self::pass_gate`] 平级，但走的是轻量路径：没有工具实体
-    /// （`should_confirm_execute` / `permission_cache_identity` 都拿不到），
-    /// 只做「策略 verdict + 用户确认」两步。
-    ///
-    /// 之前这两个分支完全不设门 —— `McpRestartServer`（重开 server 连接）和
-    /// 任意远端 `mcp__` 工具都是一声不吭直接执行的。管理工具里多数是
-    /// 只读（列表/读资源），靠 `is_tool_read_only` 的硬编码名单放行；剩下的
-    /// （Restart / 动态工具）每次都问。会话授权（「本会话允许」）对动态工具
-    /// 按签名记录 —— 用户对同一个 server+tool 点过「总是允许」后就不再重复问。
+    /// 同一授权身份先完成决策和授权写入，后续调用再读缓存；锁不覆盖工具执行。
+    /// 等锁与等用户确认一样没有超时，但必须响应当前回合的中断。
+    async fn lock_approval(
+        &self,
+        tool_name: &str,
+        identity: Option<&str>,
+        abort_signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, crate::core::confirmation_bus::DecisionWaitError>
+    {
+        let lock = self.permission_manager.approval_lock(tool_name, identity);
+        let Some(token) = abort_signal else {
+            return Ok(lock.lock_owned().await);
+        };
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(crate::core::confirmation_bus::DecisionWaitError::Aborted),
+            guard = lock.lock_owned() => Ok(guard),
+        }
+    }
+
+    /// 注册表外工具的门禁：策略检查、用户确认及授权写入。
+    /// 没有工具实体可做逐次检查；会话/持久授权按完整工具名隔离。
+    /// 确认等待没有超时，只有批准、拒绝或中断等明确结局。
     async fn pass_gate_registryless(
         &self,
         tool_name: &str,
@@ -508,20 +775,32 @@ impl ToolExecutor {
             return Gate::Open;
         };
 
+        let _approval_guard = match self.lock_approval(tool_name, None, abort_signal).await {
+            Ok(guard) => guard,
+            Err(error) => return Gate::Closed(error.to_string()),
+        };
         let mut requires_prompt = false;
+        let mut policy_requires_confirmation = false;
         let mut approved = false;
 
+        let permission_hit = self
+            .permission_manager
+            .check_allowed_with_identity(tool_name, args, None);
         let check = bus
-            .check_tool_policy(
+            .check_tool_policy_with_permission_for(
                 &FunctionCall {
                     name: tool_name.to_string(),
                     args: Some(args.clone()),
                     read_only: Some(read_only),
                 },
                 None,
+                self.config.agent_identity.as_deref(),
+                permission_hit,
+                self.config.agent_working_dir(),
             )
             .await;
 
+        let auto_ask_reason = check.ask_reason;
         match check.decision {
             PolicyDecision::Deny | PolicyDecision::DenyWithReason(_) => {
                 let reason = match check.decision {
@@ -544,23 +823,17 @@ impl ToolExecutor {
                 return Gate::Closed(format!("Tool execution denied: {}", reason));
             }
             PolicyDecision::Allow => approved = true,
-            PolicyDecision::AskUser => requires_prompt = true,
+            PolicyDecision::AskUser => {
+                requires_prompt = true;
+                policy_requires_confirmation = check.explicit_rule;
+            }
         }
 
-        // 敏感文件门闸对 MCP 工具不适用（args 里没有本地路径），跳过。
-        //
-        // 会话/持久授权读回：registryless 工具没有 identity，按工具名记。
-        if !requires_prompt {
-            let permission_hit = self
-                .permission_manager
-                .check_allowed_with_identity(tool_name, args, None);
-            if permission_hit != PermissionHit::None {
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "✅ Permission: Allowing {} without prompt (registryless gate)",
-                    tool_name
-                ));
-                approved = true;
-            }
+        // 授权已交由统一策略入口消费，不能再用兜底 AskUser 阻止读回。
+        if approved && permission_hit != PermissionHit::None {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "Permission: Allowing {tool_name} without prompt (registryless grant)"
+            ));
         }
 
         if approved {
@@ -571,11 +844,25 @@ impl ToolExecutor {
             return Gate::Open;
         }
 
-        // 用户确认卡片：默认兜底文案（没有规则可指）。
-        let details = default_confirmation_details(tool_name, args);
+        let card_source = if policy_requires_confirmation {
+            "ask_rule"
+        } else {
+            "fallback_default"
+        };
+        let details = message_confirmation_details(
+            tool_name,
+            args,
+            if policy_requires_confirmation {
+                policy_confirmation_details(tool_name, args)
+            } else if auto_ask_reason.is_some() {
+                auto_confirmation_details(tool_name, args)
+            } else {
+                default_confirmation_details(tool_name, args)
+            },
+        );
         crate::utils::logging::append_debug_log_line(&format!(
-            "🔔 Asking for approval: {} (source=fallback_default, registryless)",
-            tool_name
+            "Asking for approval: {} (source={}, registryless)",
+            tool_name, card_source
         ));
 
         crate::agent::hooks::run_permission_request_hook(
@@ -587,7 +874,7 @@ impl ToolExecutor {
                     arguments: args.to_string(),
                 },
             },
-            "fallback_default",
+            card_source,
         )
         .await;
 
@@ -598,25 +885,39 @@ impl ToolExecutor {
                 args: Some(args.clone()),
                 read_only: Some(read_only),
             },
+            policy_identity: self.config.agent_identity.clone(),
             correlation_id: String::new(),
             server_name: None,
             title: Some(details.title),
             prompt: Some(details.prompt),
-            reason: Some(
-                "No allow rule covers this tool — asking per the conservative fallback".to_string(),
-            ),
+            presentation: crate::types::ConfirmationPresentation {
+                auto_fallback: auto_ask_reason.is_some(),
+                tool_warning: None,
+            },
+            reason: auto_ask_reason
+                .map(|reason| {
+                    crate::core::i18n::t1("ui.confirm.auto_reason").replace("{reason}", &reason)
+                })
+                .or_else(|| build_prompt_reason(card_source, requires_prompt, None)),
             originating_tool_call_id: Some(originating_tool_call_id.to_string()),
         };
 
         let on_confirm = details.on_confirm.clone();
-        let response = match bus.await_tool_decision(request, abort_signal).await {
+        let response = match bus
+            .await_tool_decision_with_budget(
+                request,
+                abort_signal,
+                self.confirmation_budget.as_ref(),
+            )
+            .await
+        {
             Ok(response) => response,
             Err(e) => return Gate::Closed(e.to_string()),
         };
 
         if !response.confirmed {
             crate::utils::logging::append_debug_log_line(&format!(
-                "🚫 Approval declined for {} (registryless gate)",
+                "Approval declined for {} (registryless gate)",
                 tool_name
             ));
             return Gate::Closed(format!(
@@ -633,20 +934,31 @@ impl ToolExecutor {
             .clone()
             .unwrap_or(crate::types::ToolConfirmationOutcome::ProceedOnce);
         on_confirm(requested_outcome.clone(), response.feedback.clone());
-        match requested_outcome {
+        let persist_result = match requested_outcome {
             crate::types::ToolConfirmationOutcome::AllowSession => {
                 self.permission_manager
                     .allow_tool_session_with_identity(tool_name, None);
+                None
             }
             crate::types::ToolConfirmationOutcome::ProceedAlways => {
                 self.permission_manager
                     .allow_action_with_identity(tool_name, args, None);
+                None
             }
-            crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave => {
+            crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave => Some(
                 self.permission_manager
-                    .allow_tool_persisted_with_identity(tool_name, None);
-            }
-            _ => {}
+                    .allow_tool_persisted_with_identity(tool_name, None),
+            ),
+            _ => None,
+        };
+        if let Some(result) = persist_result {
+            Self::publish_approval_recorded(
+                &bus,
+                &response.correlation_id,
+                Some(originating_tool_call_id.to_string()),
+                result,
+            )
+            .await;
         }
         Gate::Open
     }
@@ -683,6 +995,16 @@ impl ToolExecutor {
             abort_signal,
         } = input;
 
+        // 必须在读取 grant 和 Auto 分类前取锁，并持有到 record_approval 完成。
+        // 否则并发调用会在用户按 2/3 之前全部生成确认卡，旧卡不会消费新授权。
+        let _approval_guard = match self
+            .lock_approval(tool_name, permission_identity, abort_signal)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(error) => return Gate::Closed(error.to_string()),
+        };
+
         // 策略引擎要求弹窗时（`ask` 规则命中），必须真的走到用户面前。
         // 工具自己的 `should_confirm_execute` 返回 `Ok(None)` 只表示
         // "这个工具没有额外顾虑"，不能用来否决一条显式的 `ask` 规则。
@@ -696,21 +1018,28 @@ impl ToolExecutor {
         let mut requires_prompt = false;
         let mut policy_requires_confirmation = false;
         let mut approved = false;
-        // 卡片是谁要求弹的，只用于面包屑。
-        let mut card_source = "unknown";
+        let mut auto_ask_reason = None;
 
+        let permission_hit = self.permission_manager.check_allowed_with_identity(
+            tool_name,
+            args,
+            permission_identity,
+        );
         if let Some(bus) = &self.message_bus {
             let check = bus
-                .check_tool_policy(
+                .check_tool_policy_with_permission_for(
                     &FunctionCall {
                         name: tool_name.to_string(),
                         args: Some(args.clone()),
                         // 工具自己声明的只读性质 —— 策略引擎看不到工具注册表，
-                        // 只能由这里告知（`RepoMap` / `CodeGraph` 这类纯读工具
+                        // 只能由这里告知（`RepoMap` / `CodebaseSearch` 这类纯读工具
                         // 靠它免确认，不必进硬编码名单）。
                         read_only: Some(tool.is_read_only()),
                     },
                     None,
+                    self.config.agent_identity.as_deref(),
+                    permission_hit,
+                    self.config.agent_working_dir(),
                 )
                 .await;
 
@@ -752,6 +1081,7 @@ impl ToolExecutor {
                 PolicyDecision::Allow => approved = true,
                 PolicyDecision::AskUser => {
                     requires_prompt = true;
+                    auto_ask_reason = check.ask_reason;
                     if check.explicit_rule {
                         policy_requires_confirmation = true;
                     }
@@ -801,7 +1131,7 @@ impl ToolExecutor {
                     PermissionHit::None => "none",
                 };
                 crate::utils::logging::append_debug_log_line(&format!(
-                    "✅ Permission: Allowing {} without prompt (source={})",
+                    "Permission: Allowing {} without prompt (source={})",
                     tool_name, source
                 ));
                 approved = true;
@@ -815,9 +1145,9 @@ impl ToolExecutor {
         // 以前这里在 `approved` 为真时仍然会弹（只要工具声明了
         // `requires_invocation_confirmation`），于是日志里出现自相矛盾的序列：
         // ```text
-        // 🔔 Edit (source=tool, granted=false)   ← 第一次问
-        // 🔐 Permission Granted: Allowing tool Edit for session
-        // 🔔 Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
+        // Edit (source=tool, granted=false)   ← 第一次问
+        // Permission Granted: Allowing tool Edit for session
+        // Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
         // ```
         // 用户点一次「允许本会话」却还是每次被问 —— 这正是「权限老是弹窗」
         // 的一半原因。
@@ -848,9 +1178,9 @@ impl ToolExecutor {
         // 就是「这个工具能不能用」—— 用户已经就这个工具给过会话授权，
         // 再问一遍是纯粹的噪音。现场（ARTEX 日志）：
         // ```text
-        // 🔔 Edit (source=tool, granted=false)   ← 第一次
-        // 🔐 Permission Granted: Allowing tool Edit for session
-        // 🔔 Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
+        // Edit (source=tool, granted=false)   ← 第一次
+        // Permission Granted: Allowing tool Edit for session
+        // Edit (source=tool, granted=true)    ← 授权刚生效，又问一次
         // ```
         if approved && tool_has_own_card && !requires_invocation_confirmation {
             return Gate::Open;
@@ -865,11 +1195,9 @@ impl ToolExecutor {
             return Gate::Open;
         };
 
-        let details = match should_confirm {
-            Ok(Some(details)) => {
-                card_source = "tool";
-                details
-            }
+        // 卡片来源与详情由同一分支生成，避免无效的默认来源。
+        let (card_source, details) = match should_confirm {
+            Ok(Some(details)) => ("tool", details),
             // 工具自己没话说。兜底卡片只在**没有人授权过**的时候才需要：一旦策略
             // 放行、或用户已经给过会话/持久授权，就不该再弹。
             //
@@ -879,19 +1207,25 @@ impl ToolExecutor {
                 // 敏感文件卡片优先于 ask 规则/兜底：它解释的是"你点过的允许
                 // 为什么这次不算数"，语义最特殊，文案最要紧，别被兜底话术盖掉。
                 if let Some(hit) = &sensitive_hit {
-                    card_source = "sensitive_file";
-                    sensitive_confirmation_details(tool_name, args, hit)
+                    (
+                        "sensitive_file",
+                        sensitive_confirmation_details(tool_name, args, hit),
+                    )
                 } else if policy_requires_confirmation {
-                    card_source = "ask_rule";
-                    policy_confirmation_details(tool_name, args)
+                    ("ask_rule", policy_confirmation_details(tool_name, args))
+                } else if auto_ask_reason.is_some() {
+                    ("auto_fallback", auto_confirmation_details(tool_name, args))
                 } else {
-                    card_source = "fallback_default";
-                    default_confirmation_details(tool_name, args)
+                    (
+                        "fallback_default",
+                        default_confirmation_details(tool_name, args),
+                    )
                 }
             }
             Ok(None) => return Gate::Open,
             Err(e) => return Gate::Closed(e.to_string()),
         };
+        let details = message_confirmation_details(tool_name, args, details);
         let on_confirm = details.on_confirm.clone();
 
         // 每次弹框都留一条面包屑。
@@ -902,7 +1236,7 @@ impl ToolExecutor {
         // 说明第二次到底是谁要求弹的。卡片来源（工具自己 / ask 规则 / 兜底）正是
         // 判断依据，缺了它就只能靠猜。
         crate::utils::logging::append_debug_log_line(&format!(
-            "🔔 Asking for approval: {} (source={}, granted={}, policy_ask={}, explicit_rule={}, sensitive={})",
+            "Asking for approval: {} (source={}, granted={}, policy_ask={}, explicit_rule={}, sensitive={})",
             tool_name,
             card_source,
             approved,
@@ -933,28 +1267,47 @@ impl ToolExecutor {
                 args: Some(args.clone()),
                 read_only: None,
             },
+            policy_identity: self.config.agent_identity.clone(),
             // correlation_id 由 bus 在发出去之前填。
             correlation_id: String::new(),
             server_name: None,
             title: Some(details.title),
+            presentation: crate::types::ConfirmationPresentation {
+                auto_fallback: auto_ask_reason.is_some()
+                    && build_prompt_reason(card_source, requires_prompt, sensitive_hit).is_none(),
+                tool_warning: (card_source == "tool").then(|| details.prompt.clone()),
+            },
             prompt: Some(details.prompt),
             // 「这次为什么要问」——来源在下面填。工具自带的卡（source=tool）
             // 自己的 prompt 已经解释过了，不再重复一行。
-            reason: build_prompt_reason(card_source, requires_prompt, sensitive_hit),
+            reason: build_prompt_reason(card_source, requires_prompt, sensitive_hit).or_else(
+                || {
+                    auto_ask_reason.map(|reason| {
+                        crate::core::i18n::t1("ui.confirm.auto_reason").replace("{reason}", &reason)
+                    })
+                },
+            ),
             // UI 手上只有模型侧的 tool_call.id，靠它把"这张卡"和稍后到达的
             // ToolResult 对上；不上的话卡片收不到自己那次调用的结局。
             originating_tool_call_id: Some(originating_tool_call_id.to_string()),
         };
 
         // 唯一的等待点。没有超时：用户没回答就一直等，用户中断就立刻收手。
-        let response = match bus.await_tool_decision(request, abort_signal).await {
+        let response = match bus
+            .await_tool_decision_with_budget(
+                request,
+                abort_signal,
+                self.confirmation_budget.as_ref(),
+            )
+            .await
+        {
             Ok(response) => response,
             Err(e) => return Gate::Closed(e.to_string()),
         };
 
         if !response.confirmed {
             crate::utils::logging::append_debug_log_line(&format!(
-                "🚫 Approval declined for {} (source={})",
+                "Approval declined for {} (source={})",
                 tool_name, card_source
             ));
             // 用户明确拒绝（含 ESC 取消）。这是一次决定，不是错误、更不是超时。
@@ -965,14 +1318,22 @@ impl ToolExecutor {
             ));
         }
 
-        self.record_approval(
+        if let Some(result) = self.record_approval(
             tool,
             tool_name,
             args,
             permission_identity,
             &response,
             &on_confirm,
-        );
+        ) {
+            Self::publish_approval_recorded(
+                &bus,
+                &response.correlation_id,
+                Some(originating_tool_call_id.to_string()),
+                result,
+            )
+            .await;
+        }
         Gate::Open
     }
 
@@ -987,7 +1348,7 @@ impl ToolExecutor {
         on_confirm: &Arc<
             dyn Fn(crate::types::ToolConfirmationOutcome, Option<String>) + Send + Sync,
         >,
-    ) {
+    ) -> Option<std::io::Result<()>> {
         let requested_outcome = response
             .outcome
             .clone()
@@ -995,7 +1356,7 @@ impl ToolExecutor {
         let outcome = tool.normalize_confirmation_outcome(requested_outcome.clone());
         if outcome != requested_outcome {
             crate::utils::logging::append_debug_log_line(&format!(
-                "🔐 Permission outcome normalized for {}: {:?} -> {:?}",
+                "Permission outcome normalized for {}: {:?} -> {:?}",
                 tool_name, requested_outcome, outcome
             ));
         }
@@ -1006,6 +1367,10 @@ impl ToolExecutor {
         // 注意 on_confirm 已在上面照常调用 —— 这次调用本身是放行的，
         // 钉住的只是「授权缓存」。
         let sensitive_gated = crate::agent::sensitive_paths::guard_hit(tool_name, args).is_some();
+        let requested_persist = matches!(
+            requested_outcome,
+            crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave
+        );
 
         match outcome {
             crate::types::ToolConfirmationOutcome::AllowSession
@@ -1014,17 +1379,24 @@ impl ToolExecutor {
                 if sensitive_gated =>
             {
                 crate::utils::logging::append_debug_log_line(&format!(
-                    "🔐 Permission NOT stored: {} touched a sensitive file — approval is one-shot, it will ask again next time",
+                    "Permission NOT stored: {} touched a sensitive file — approval is one-shot, it will ask again next time",
                     tool_name
                 ));
+                requested_persist.then(|| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "persistent permission is disabled for sensitive files",
+                    ))
+                })
             }
             crate::types::ToolConfirmationOutcome::AllowSession => {
                 self.permission_manager
                     .allow_tool_session_with_identity(tool_name, permission_identity);
                 crate::utils::logging::append_debug_log_line(&format!(
-                    "🔐 Permission Granted: Allowing tool {} for session",
+                    "Permission Granted: Allowing tool {} for session",
                     tool_name
                 ));
+                None
             }
             crate::types::ToolConfirmationOutcome::ProceedAlways => {
                 self.permission_manager.allow_action_with_identity(
@@ -1033,20 +1405,51 @@ impl ToolExecutor {
                     permission_identity,
                 );
                 crate::utils::logging::append_debug_log_line(&format!(
-                    "🔐 Permission Granted: Allowing {} for session (signature)",
+                    "Permission Granted: Allowing {} for session (signature)",
                     tool_name
                 ));
+                None
             }
             crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave => {
-                self.permission_manager
+                let result = self
+                    .permission_manager
                     .allow_tool_persisted_with_identity(tool_name, permission_identity);
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "🔐 Permission Granted: Persisted allow for tool {}",
-                    tool_name
-                ));
+                if result.is_ok() {
+                    crate::utils::logging::append_debug_log_line(&format!(
+                        "Permission Granted: Persisted allow for tool {}",
+                        tool_name
+                    ));
+                }
+                Some(result)
             }
-            _ => {}
+            _ if requested_persist => Some(Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "tool does not support persistent permission",
+            ))),
+            _ => None,
         }
+    }
+
+    async fn publish_approval_recorded(
+        bus: &MessageBus,
+        correlation_id: &str,
+        originating_tool_call_id: Option<String>,
+        result: std::io::Result<()>,
+    ) {
+        let (persisted, error) = match result {
+            Ok(()) => (true, None),
+            Err(error) => (false, Some(error.to_string())),
+        };
+        let _ = bus
+            .publish(Message::ToolApprovalRecorded(ToolApprovalRecorded {
+                message_type: MessageBusType::ToolApprovalRecorded,
+                correlation_id: correlation_id.to_string(),
+                originating_tool_call_id,
+                persisted,
+                requested_persist: true,
+                error,
+            }))
+            .await;
     }
 
     /// 策略拒绝也要让 UI 画得出来：只回一条给模型的错误，界面上看不出是规则拦的。
@@ -1068,10 +1471,20 @@ impl ToolExecutor {
         tool_call: &StarToolCall,
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
+        user_invoked: bool,
     ) -> ToolResult {
         let original_tool_name = tool_call.function.name.as_str();
         let resolved_tool_name = Self::canonical_tool_name(original_tool_name);
         let name = resolved_tool_name.as_str();
+        if !self.subagent_tool_allowed(name) {
+            return Self::error_result(
+                format!(
+                    "Tool `{name}` is unavailable for this sub-agent. Complete the assigned task \
+                     directly using its allowed tools; do not delegate or retry this tool."
+                )
+                .into(),
+            );
+        }
         if self.config.recursion_depth > 0 && name == "Skill" {
             return Self::error_result(
                 "Skill tool is disabled for sub-agents to prevent recursion."
@@ -1089,51 +1502,39 @@ impl ToolExecutor {
         //
         // 现在的语义：
         // - 空串/空白 → `{}`（无参工具的合法形态，各家 provider 都这么发）
-        // - `null` / 字面量 `"null"` → `{}`（LLM 偶发）
+        // - JSON `null` → `{}`；字符串 `"null"` 不属于对象，拒绝执行。
         // - 非空但解析失败 / 解出来不是对象 → 直接报错，指明"参数不完整且
         //   未执行"，这和流式执行器 `streaming_executor::is_call_complete`
         //   对残缺调用的判定（不进执行队列）是同一个闸门的两面。
+        // - 若第一层解出字符串，只接受其中再解析为对象的单层编码形式。
         let raw_args = tool_call.function.arguments.trim();
-        let mut args: Value = if raw_args.is_empty() {
-            Value::Object(serde_json::Map::new())
-        } else {
-            match serde_json::from_str::<Value>(raw_args) {
-                Ok(value @ Value::Object(_)) => value,
-                Ok(Value::Null) => Value::Object(serde_json::Map::new()),
-                Ok(_) | Err(_) => {
-                    let preview: String = raw_args.chars().take(120).collect();
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[TOOL_ARGS] refusing to execute `{}`: arguments are not valid JSON \
-                         ({} bytes) — likely a truncated/interrupted stream. preview: {}",
+        let args: Value = match Self::parse_tool_arguments(raw_args) {
+            Ok(args) => args,
+            Err(()) => {
+                let preview: String = raw_args.chars().take(120).collect();
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[TOOL_ARGS] refusing to execute `{}`: arguments are not valid JSON \
+                     ({} bytes) — likely a truncated/interrupted stream. preview: {}",
+                    tool_call.function.name,
+                    raw_args.len(),
+                    preview
+                ));
+                return ToolResult {
+                    success: false,
+                    output: None,
+                    error: Some(format!(
+                        "Tool `{}` was not executed: its arguments could not be parsed as \
+                         JSON ({} bytes). The tool call was most likely truncated by an \
+                         interrupted stream. Do not retry the same call — re-emit the full \
+                         tool call with complete arguments.",
                         tool_call.function.name,
-                        raw_args.len(),
-                        preview
-                    ));
-                    return ToolResult {
-                        success: false,
-                        output: None,
-                        error: Some(format!(
-                            "Tool `{}` was not executed: its arguments could not be parsed as \
-                             JSON ({} bytes). The tool call was most likely truncated by an \
-                             interrupted stream. Do not retry the same call — re-emit the full \
-                             tool call with complete arguments.",
-                            tool_call.function.name,
-                            raw_args.len()
-                        )),
-                        data: None,
-                        llm_content: None,
-                    };
-                }
+                        raw_args.len()
+                    )),
+                    data: None,
+                    llm_content: None,
+                };
             }
         };
-        // 部分 OpenAI-compatible 提供方把整段 arguments 再套一层 JSON 字符串
-        // （`"arguments": "{\"todos\": […]}"`）。第一层 from_str 会把它解成
-        // `Value::String`，原样下发的话每个工具都收到一个字符串，报
-        // `invalid type: string, expected struct …`——模型重试多少次都一样。
-        // 工具入参的顶层一律是对象，所以只剥「字符串化的 JSON 对象」这一层，
-        // 且必须是合法 JSON；剥不动的原样下发，交给各工具的严格解析报错
-        // （`tasks.rs` 的 strictObject 约定保持不变）。
-        args = Self::unwrap_stringified_args(args);
         let args = self
             .normalize_tool_args(original_tool_name, name, args)
             .await;
@@ -1148,8 +1549,10 @@ impl ToolExecutor {
         // --- Cache Logic: Read ---
         let is_readonly = self.is_tool_read_only(name);
         let global_state = self.tool_registry.get_config().runtime_global_state();
-        let cache_key = if is_readonly {
-            Some(format!("{}:{}", name, args.to_string()))
+        let cache_key = if is_readonly && self.read_only_tool_cache_enabled {
+            let root = self.config.agent_working_dir();
+            let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            Some(serde_json::json!([root, name, args]).to_string())
         } else {
             None
         };
@@ -1165,7 +1568,7 @@ impl ToolExecutor {
                     let age_ms = now.saturating_sub(cached.timestamp);
                     if age_ms < Self::CACHE_TTL_MS {
                         crate::utils::logging::append_debug_log_line(&format!(
-                            "🚀 Cache Hit: {} (age: {}ms)",
+                            "Cache Hit: {} (age: {}ms)",
                             name, age_ms
                         ));
 
@@ -1175,17 +1578,6 @@ impl ToolExecutor {
                                     message_type: MessageBusType::ToolStarted,
                                     tool_call_id: tool_call.id.clone(),
                                     tool_name: name.to_string(),
-                                }))
-                                .await;
-                        }
-
-                        if let Some(bus) = &self.message_bus {
-                            let _ = bus
-                                .publish(Message::ToolFinished(ToolFinished {
-                                    message_type: MessageBusType::ToolFinished,
-                                    tool_call_id: tool_call.id.clone(),
-                                    tool_name: name.to_string(),
-                                    success: cached.result.success,
                                 }))
                                 .await;
                         }
@@ -1200,9 +1592,57 @@ impl ToolExecutor {
                         // 先 clone 再释放读锁：`rerecord_read_paths` 自己也要拿锁。
                         let cached_result = cached.result.clone();
                         drop(cache);
-                        self.rerecord_read_paths(name, &args).await;
-
-                        return cached_result;
+                        // 缓存只省执行，不能让新规则或当前代理的审批约束失效。
+                        let gate = if let Some(tool) = self.tool_registry.get_tool(name) {
+                            match tool.create_invocation(args.clone()) {
+                                Ok(mut invocation) => {
+                                    invocation.set_agent_parent_identity(
+                                        self.config.agent_identity.clone(),
+                                    );
+                                    self.pass_gate(GateInput {
+                                        tool_name: name,
+                                        args: &args,
+                                        tool: tool.as_ref(),
+                                        invocation: invocation.as_ref(),
+                                        permission_identity: tool
+                                            .permission_cache_identity()
+                                            .as_deref(),
+                                        requires_invocation_confirmation: tool
+                                            .requires_invocation_confirmation(),
+                                        originating_tool_call_id: &tool_call.id,
+                                        abort_signal: abort_signal.as_ref(),
+                                    })
+                                    .await
+                                }
+                                Err(error) => return Self::error_result(error),
+                            }
+                        } else {
+                            self.pass_gate_registryless(
+                                name,
+                                &args,
+                                &tool_call.id,
+                                abort_signal.as_ref(),
+                            )
+                            .await
+                        };
+                        let result = match gate {
+                            Gate::Closed(reason) => Self::error_result(reason.into()),
+                            Gate::Open => {
+                                self.rerecord_read_paths(name, &args).await;
+                                cached_result
+                            }
+                        };
+                        if let Some(bus) = &self.message_bus {
+                            let _ = bus
+                                .publish(Message::ToolFinished(ToolFinished {
+                                    message_type: MessageBusType::ToolFinished,
+                                    tool_call_id: tool_call.id.clone(),
+                                    tool_name: name.to_string(),
+                                    success: result.success,
+                                }))
+                                .await;
+                        }
+                        return result;
                     }
                     // else: stale — don't use, fall through to re-execute
                 }
@@ -1227,7 +1667,13 @@ impl ToolExecutor {
             let permission_identity = tool.permission_cache_identity();
             let requires_invocation_confirmation = tool.requires_invocation_confirmation();
             match tool.create_invocation(args.clone()) {
-                Ok(invocation) => {
+                Ok(mut invocation) => {
+                    invocation.set_originating_tool_call(tool_call);
+                    invocation.set_user_invoked(user_invoked);
+                    invocation.set_agent_parent_identity(self.config.agent_identity.clone());
+                    if matches!(name, "Agent" | "Skill" | "WorkflowTool") {
+                        self.attach_agent_parent_context(invocation.as_mut());
+                    }
                     // 门禁先行：没批准就一步都不许往下走。
                     match self
                         .pass_gate(GateInput {
@@ -1246,11 +1692,26 @@ impl ToolExecutor {
                         Gate::Closed(reason) => return Self::error_result(reason.into()),
                     }
 
+                    invocation.set_agent_parent_config(&self.config);
+                    if let Err(reason) = invocation
+                        .preflight(
+                            &InvocationCommandApproval {
+                                executor: self,
+                                originating_tool_call_id: &tool_call.id,
+                            },
+                            abort_signal.as_ref(),
+                        )
+                        .await
+                    {
+                        return Self::error_result(reason.into());
+                    }
+
                     {
                         // First execution. The watchdog wraps **only** the tool run:
                         // it bounds a hung tool, not the time a human spends deciding.
                         let first_result = match Self::with_watchdog(
                             name,
+                            invocation.manages_execution_budget(),
                             invocation.execute(abort_signal.as_ref(), update_output.clone()),
                         )
                         .await
@@ -1295,12 +1756,20 @@ impl ToolExecutor {
                                                 structured.to_json_value(),
                                             );
                                         }
+                                        let mut display = structured.format_display();
+                                        let details = output.trim_end();
+                                        if !details.trim().is_empty()
+                                            && details.trim() != err.trim()
+                                        {
+                                            display.push('\n');
+                                            display.push_str(details);
+                                        }
                                         ToolResult {
                                             success: false,
-                                            output: Some(structured.format_display()),
+                                            output: Some(display),
                                             error: error_msg,
                                             data: Some(data),
-                                            llm_content: None,
+                                            llm_content,
                                         }
                                     } else {
                                         ToolResult {
@@ -1331,7 +1800,7 @@ impl ToolExecutor {
                                 {
                                     if should_retry.as_bool().unwrap_or(false) {
                                         crate::utils::logging::append_debug_log_line(
-                                             &format!("🔄 Sandbox restriction detected, retrying without sandbox for {}", name)
+                                             &format!("Sandbox restriction detected, retrying without sandbox for {}", name)
                                          );
 
                                         // Re-execute with sandbox disabled
@@ -1354,6 +1823,7 @@ impl ToolExecutor {
                                             {
                                                 match Self::with_watchdog(
                                                     name,
+                                                    retry_invocation.manages_execution_budget(),
                                                     retry_invocation.execute(
                                                         abort_signal.as_ref(),
                                                         update_output,
@@ -1415,33 +1885,35 @@ impl ToolExecutor {
 
         // --- Cache Logic: Write/Invalidate ---
         if let Some(state) = &global_state {
-            if let Some(key) = cache_key {
-                // Is read-only, save result if successful
-                if result.success {
-                    let mut cache = state.tool_cache.write().await;
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis();
-                    cache.insert(
-                        key,
-                        CachedToolResult {
-                            result: result.clone(),
-                            timestamp: now,
-                        },
-                    );
-                    // Evict oldest entries if over limit
-                    if cache.len() > Self::MAX_CACHE_ENTRIES {
-                        let to_remove: usize = cache.len() - Self::MAX_CACHE_ENTRIES;
-                        let mut entries: Vec<_> = cache.iter().collect();
-                        entries.sort_by_key(|(_, v)| v.timestamp);
-                        let keys_to_remove: Vec<String> = entries
-                            .into_iter()
-                            .take(to_remove)
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for k in &keys_to_remove {
-                            cache.remove(k);
+            if is_readonly {
+                if let Some(key) = cache_key {
+                    // Is read-only, save result if successful
+                    if result.success {
+                        let mut cache = state.tool_cache.write().await;
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis();
+                        cache.insert(
+                            key,
+                            CachedToolResult {
+                                result: result.clone(),
+                                timestamp: now,
+                            },
+                        );
+                        // Evict oldest entries if over limit
+                        if cache.len() > Self::MAX_CACHE_ENTRIES {
+                            let to_remove: usize = cache.len() - Self::MAX_CACHE_ENTRIES;
+                            let mut entries: Vec<_> = cache.iter().collect();
+                            entries.sort_by_key(|(_, v)| v.timestamp);
+                            let keys_to_remove: Vec<String> = entries
+                                .into_iter()
+                                .take(to_remove)
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for k in &keys_to_remove {
+                                cache.remove(k);
+                            }
                         }
                     }
                 }
@@ -1451,7 +1923,7 @@ impl ToolExecutor {
                 if !cache.is_empty() {
                     cache.clear();
                     crate::utils::logging::append_debug_log_line(
-                        "🧹 Cache invalidated due to write operation",
+                        "Cache invalidated due to write operation",
                     );
                 }
             }
@@ -1588,18 +2060,20 @@ impl ToolExecutor {
         crate::core::tools::constants::canonical_tool_name(name)
     }
 
-    /// 剥掉「字符串化的 JSON」一层外壳（见上面的调用点注释）。
-    ///
-    /// 只剥一层、且只在解出来是对象时收手：工具入参顶层永远是对象，解出数字/
-    /// 布尔/裸串说明模型发的本来就不是参数对象，那种情况留给严格解析去报错。
-    fn unwrap_stringified_args(args: Value) -> Value {
-        let Value::String(s) = args else {
-            return args;
-        };
-        match serde_json::from_str::<Value>(&s) {
-            Ok(inner) if inner.is_object() => inner,
-            // 字符串里装的还是字符串（套了两层）或别的——不再猜，原样退回。
-            _ => Value::String(s),
+    /// 解析工具参数并接受最多一层字符串化 JSON 对象。
+    fn parse_tool_arguments(raw_args: &str) -> Result<Value, ()> {
+        if raw_args.is_empty() {
+            return Ok(Value::Object(serde_json::Map::new()));
+        }
+        let value = serde_json::from_str::<Value>(raw_args).map_err(|_| ())?;
+        match value {
+            Value::Object(_) => Ok(value),
+            Value::Null => Ok(Value::Object(serde_json::Map::new())),
+            Value::String(s) => match serde_json::from_str::<Value>(&s) {
+                Ok(inner @ Value::Object(_)) => Ok(inner),
+                _ => Err(()),
+            },
+            _ => Err(()),
         }
     }
 
@@ -1615,6 +2089,12 @@ impl ToolExecutor {
         canonical_name: &str,
         args: Value,
     ) -> Value {
+        // MCP 工具的 schema 由远端服务端定义，参数键和值都必须按协议原样
+        // 透传（例如 Context7 的 `libraryName`，以及数字样的库名）。内建工具的
+        // Rust 参数结构才走下面的本地归一化。
+        if original_name.starts_with("mcp__") {
+            return args;
+        }
         // 先把 camelCase 参数名转为 snake_case：后面两步（schema 保护集、
         // 字符串→数字）都以 canonical 键名为准，顺序不能倒。
         let args = Self::camel_to_snake_keys(args);
@@ -1629,7 +2109,7 @@ impl ToolExecutor {
             "MultiEdit" => Self::normalize_multi_edit_args(args),
             "Grep" => Self::normalize_search_args(original_name, args),
             "Read" => Self::normalize_read_file_args(args),
-            "Agent" => Self::normalize_agent_args(args),
+            "Agent" => Self::normalize_agent_args(args, self.config.recursion_depth),
             _ => args,
         };
         match canonical_name {
@@ -1750,7 +2230,24 @@ impl ToolExecutor {
     /// `subagent_type` 的大小写/连字符别名全部交给 `SubagentType::from_name`
     /// —— 枚举自己是身份的唯一事实来源，这里不再维护别名表；未识别的值
     /// 原样放行（自定义 agent 名交给下游注册表解析）。
-    fn normalize_agent_args(mut args: Value) -> Value {
+    ///
+    /// 同时**注入调用方的递归深度**（`_parent_depth`）。
+    ///
+    /// # 为什么深度要由执行器注入
+    ///
+    /// `AgentTool` 装在**共享的** `ToolRegistry` 里，它持有的 runner 与
+    /// config 是**父级**的 —— 子代理再调 `Agent` 时，从注册表拿到的仍是
+    /// 父级那份。于是「子代理里再派生一层」算出来的深度与真实调用链
+    /// 对不上，链式派生收不住。
+    ///
+    /// 真正知道「我是第几层」的是**执行这次调用的那个 agent** ——
+    /// 也就是持有本 `ToolExecutor` 的那个，它的 `config.recursion_depth`
+    /// 就是它自己的深度。所以在参数归一这一层把深度带下去，
+    /// 每一级都从真实调用链数。
+    ///
+    /// 键名带下划线前缀：模型**看不到**它（不在 schema 里），也不会自己
+    /// 伪造 —— 值每次都由执行器覆盖写入。
+    fn normalize_agent_args(mut args: Value, parent_depth: usize) -> Value {
         let Some(obj) = args.as_object_mut() else {
             return args;
         };
@@ -1765,6 +2262,11 @@ impl ToolExecutor {
             obj.insert("subagent_type".to_string(), Value::String(normalized));
             obj.remove("subagentType");
         }
+        // 总是覆盖：模型可能自己带了一个 `_parent_depth` 进来，那不能算数。
+        obj.insert(
+            AGENT_PARENT_DEPTH_KEY.to_string(),
+            Value::from(parent_depth),
+        );
         args
     }
 
@@ -1957,21 +2459,8 @@ impl ToolExecutor {
             obj.insert("regex".to_string(), Value::Bool(true));
         }
 
-        if obj.get("include_pattern").is_none() {
-            let legacy_path = Self::first_string_arg(obj, &["path", "dir_path"]);
-            let legacy_file_pattern =
-                Self::first_string_arg(obj, &["file_pattern", "include", "Glob"]);
-            if let Some(include_pattern) = Self::build_legacy_search_include_pattern(
-                legacy_path.as_deref(),
-                legacy_file_pattern.as_deref(),
-            ) {
-                obj.insert(
-                    "include_pattern".to_string(),
-                    Value::String(include_pattern),
-                );
-            }
-        }
-
+        // path 已由 Grep 实现解析成 walker 根，不能再按进程 cwd 生成 include。
+        // 旧 include/file_pattern 参数也交给工具按同一个绑定根处理。
         args
     }
 
@@ -2001,60 +2490,6 @@ impl ToolExecutor {
         })
     }
 
-    fn build_legacy_search_include_pattern(
-        legacy_path: Option<&str>,
-        legacy_file_pattern: Option<&str>,
-    ) -> Option<String> {
-        let normalized_path = legacy_path
-            .map(str::trim)
-            .filter(|value| !value.is_empty() && *value != ".")
-            .map(Self::normalize_search_scope);
-        let normalized_file_pattern = legacy_file_pattern
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.replace('\\', "/"));
-
-        match (normalized_path, normalized_file_pattern) {
-            (None, None) => None,
-            (None, Some(pattern)) => Some(pattern),
-            (Some(path), None) => {
-                if Self::looks_like_glob(&path) || std::path::Path::new(&path).extension().is_some()
-                {
-                    Some(path)
-                } else {
-                    Some(format!("{}/**", path.trim_end_matches('/')))
-                }
-            }
-            (Some(path), Some(pattern)) => {
-                let path = path.trim_end_matches('/');
-                let pattern = pattern.trim_start_matches('/');
-                if Self::looks_like_glob(pattern) && pattern.starts_with(path) {
-                    Some(pattern.to_string())
-                } else if pattern.contains('/') {
-                    Some(format!("{}/{}", path, pattern))
-                } else {
-                    Some(format!("{}/**/{}", path, pattern))
-                }
-            }
-        }
-    }
-
-    fn normalize_search_scope(raw: &str) -> String {
-        let path = std::path::Path::new(raw);
-        if path.is_absolute() {
-            let cwd = crate::core::utils::paths::current_dir_cached();
-            if let Ok(relative) = path.strip_prefix(cwd) {
-                return relative.to_string_lossy().replace('\\', "/");
-            }
-        }
-
-        raw.trim_start_matches("./").replace('\\', "/")
-    }
-
-    fn looks_like_glob(value: &str) -> bool {
-        value.contains('*') || value.contains('?') || value.contains('[') || value.contains('{')
-    }
-
     /// 获取最大工具并发数（从环境变量读取，默认10）
     fn max_tool_concurrency() -> usize {
         std::env::var("STAR_MAX_TOOL_CONCURRENCY")
@@ -2064,12 +2499,62 @@ impl ToolExecutor {
             .max(1) // 至少1个并发
     }
 
+    /// 工具批次执行策略：`sequence` 按模型给出的顺序逐个执行；其他值保持
+    /// 现有的只读分组并行 / 写工具串行行为。
+    fn is_sequence_execution() -> bool {
+        matches!(
+            std::env::var("STAR_TOOL_EXECUTION_MODE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "sequence" | "serial" | "sequential"
+        )
+    }
+
+    /// 串行模式下前一条失败后是否中止后续工具；默认中止，便于依赖顺序和
+    /// 确定性回放。设为 `continue` 则失败后继续执行剩余工具。
+    fn sequence_abort_on_failure() -> bool {
+        std::env::var("STAR_SEQUENCE_ON_FAILURE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+            != "continue"
+    }
+
     pub async fn execute_batch(
         &self,
         tool_calls: Vec<StarToolCall>,
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
     ) -> Vec<ToolResult> {
+        if Self::is_sequence_execution() {
+            let abort_on_failure = Self::sequence_abort_on_failure();
+            let mut results = Vec::with_capacity(tool_calls.len());
+            let mut aborted = false;
+            for call in tool_calls {
+                if aborted {
+                    results.push(crate::types::ToolResult {
+                        success: false,
+                        output: None,
+                        error: Some("skipped: earlier tool failed in sequence mode".to_string()),
+                        data: None,
+                        llm_content: None,
+                    });
+                    continue;
+                }
+                let result = self
+                    .execute(&call, update_output.clone(), abort_signal.clone())
+                    .await;
+                if abort_on_failure && !result.success {
+                    aborted = true;
+                }
+                results.push(result);
+            }
+            return results;
+        }
+
         let mut tool_calls_with_index: Vec<(usize, StarToolCall)> =
             tool_calls.into_iter().enumerate().collect();
         let mut groups: Vec<Vec<(usize, StarToolCall)>> = Vec::new();
@@ -3014,16 +3499,62 @@ async fn execute_mcp_dynamic_tool(
         args.clone()
     };
 
-    match mcp_manager.call_tool(&server, &tool, arg_payload).await {
-        Ok(value) => ToolResult {
-            success: true,
-            output: Some(
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
-            ),
-            error: None,
-            data: Some(value),
-            llm_content: None,
-        },
+    let handle = match mcp_manager
+        .call_tool_cancellable(&server, &tool, arg_payload)
+        .await
+    {
+        Ok(handle) => handle,
+        Err(e) => {
+            return ToolResult {
+                success: false,
+                output: None,
+                error: Some(e.to_string()),
+                data: None,
+                llm_content: None,
+            }
+        }
+    };
+
+    let request_id = handle.id();
+    let task_id = format!("mcp:{}:{}", server, request_id);
+    let owner = config.run_identity(task_id.clone(), None);
+    if let Some(registry) = config.runtime_run_registry() {
+        registry.register(owner.clone(), crate::core::run_identity::RunKind::Mcp);
+    }
+    if let Some(requests) = config.runtime_mcp_requests() {
+        requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(task_id.clone(), (server.clone(), request_id));
+    }
+
+    let result = handle.wait().await;
+
+    if let Some(requests) = config.runtime_mcp_requests() {
+        requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&task_id);
+    }
+    if let Some(registry) = config.runtime_run_registry() {
+        registry.forget(&task_id, &owner);
+    }
+
+    match result {
+        Ok(value) => {
+            let output = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+            let is_error = value
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            ToolResult {
+                success: !is_error,
+                output: if is_error { None } else { Some(output.clone()) },
+                error: if is_error { Some(output) } else { None },
+                data: Some(value),
+                llm_content: None,
+            }
+        }
         Err(e) => ToolResult {
             success: false,
             output: None,
@@ -3039,14 +3570,92 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 搜索范围只相对代理工作目录解析，不能再按进程 cwd 推导一层 include。
+    #[tokio::test]
+    async fn grep_scopes_are_resolved_against_the_agent_working_directory() {
+        use crate::core::config::ConfigParameters;
+        use crate::core::state::GlobalState;
+        use crate::tools::SearchTool;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worktree");
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("src/needle.rs"), "scoped_needle expected_scope\n").unwrap();
+        std::fs::write(root.join("other/needle.rs"), "scoped_needle wrong_scope\n").unwrap();
+        let config = Arc::new(Config::new(ConfigParameters {
+            target_dir: root.clone(),
+            cwd: root.clone(),
+            ..Default::default()
+        }));
+        let state = Arc::new(GlobalState::new());
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(SearchTool::new_with_base_dir(
+            state.clone(),
+            root.clone(),
+        )));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            None,
+            config,
+        );
+        let cases = [
+            json!({"path": "src"}),
+            json!({"path": root.join("src")}),
+            json!({"path": "src/nested/.."}),
+            json!({"path": root.join("src/needle.rs")}),
+            json!({"dir_path": "src", "include": "*.rs"}),
+            json!({"path": "src", "include_pattern": "src/*.rs"}),
+        ];
+        for (index, mut args) in cases.into_iter().enumerate() {
+            args["pattern"] = json!("scoped_needle");
+            let call = StarToolCall {
+                id: format!("grep-scope-{index}"),
+                call_type: "function".into(),
+                function: crate::types::StarToolCallFunction {
+                    name: "Grep".into(),
+                    arguments: args.to_string(),
+                },
+            };
+            let result = executor.execute(&call, None, None).await;
+            assert!(result.success, "{args}: {:?}", result.error);
+            let output = result.display_output();
+            assert!(output.contains("expected_scope"), "{args}: {output}");
+            assert!(!output.contains("wrong_scope"), "{args}: {output}");
+        }
+        let key = crate::core::utils::paths::read_state_key(&root.join("src/needle.rs"));
+        assert!(state.read_file_state.read().await.contains_key(&key));
+    }
+
+    #[test]
+    fn multi_edit_confirmation_lists_each_target_without_replacement_text() {
+        let args = json!({"edits": [
+            {"file_path": "src/main.rs", "old_string": "first", "new_string": "second"},
+            {"file_path": "src/lib.rs", "old_string": "old", "new_string": "new"},
+            {"file_path": "src/main.rs", "old_string": "third", "new_string": "fourth"}
+        ]});
+        for details in [
+            default_confirmation_details("MultiEdit", &args),
+            policy_confirmation_details("MultiEdit", &args),
+            sensitive_confirmation_details("MultiEdit", &args, ".env"),
+        ] {
+            let (_, paths) = details.prompt.split_once("\n\n").expect("target summary");
+            assert_eq!(paths, "src/main.rs\nsrc/lib.rs");
+        }
+    }
+
     /// `subagent_type` 的 camelCase 与别名写法统一归一到 slug；
     /// 未识别的自定义名原样透传（架构上归一收敛在 SubagentType::from_name）。
     #[test]
     fn subagent_type_aliases_normalize_to_slugs() {
-        let out = ToolExecutor::normalize_agent_args(json!({
-            "subagentType": "GeneralPurpose",
-            "prompt": "p"
-        }));
+        let out = ToolExecutor::normalize_agent_args(
+            json!({
+                "subagentType": "GeneralPurpose",
+                "prompt": "p"
+            }),
+            0,
+        );
         assert_eq!(
             out["subagent_type"],
             json!("general_purpose"),
@@ -3054,15 +3663,40 @@ mod tests {
         );
         assert!(out.get("subagentType").is_none(), "旧键必须被清掉");
 
-        let out = ToolExecutor::normalize_agent_args(json!({ "subagent_type": "reviewer" }));
+        let out = ToolExecutor::normalize_agent_args(json!({ "subagent_type": "reviewer" }), 0);
         assert_eq!(out["subagent_type"], json!("code_reviewer"));
 
-        let out = ToolExecutor::normalize_agent_args(json!({ "subagent_type": "my_team_agent" }));
+        let out =
+            ToolExecutor::normalize_agent_args(json!({ "subagent_type": "my_team_agent" }), 0);
         assert_eq!(
             out["subagent_type"],
             json!("my_team_agent"),
             "自定义 agent 名必须原样放行"
         );
+    }
+
+    #[test]
+    fn agent_depth_is_overwritten_and_survives_request_routing() {
+        let normalized = ToolExecutor::normalize_agent_args(
+            json!({
+                "description": "inspect handlers",
+                "prompt": "Inspect handlers",
+                "subagent_type": "explorer",
+                "_parent_depth": 0,
+                "parent_depth": 0
+            }),
+            2,
+        );
+        let params: crate::core::tools::agent_tool::AgentToolParams =
+            serde_json::from_value(normalized).unwrap();
+        let input: crate::core::agents::AgentToolFullInput = params.into();
+        let route = crate::agent::subagent::router::route_agent_call(&input, false, false);
+        match route {
+            crate::agent::subagent::router::AgentRoute::AsyncAgent { request, .. } => {
+                assert_eq!(request.parent_depth, 2);
+            }
+            other => panic!("expected async explorer, got {other:?}"),
+        }
     }
 
     /// 静音 panic hook 跑一段代码：被捕获的 panic 不该往测试输出里打噪音。
@@ -3152,6 +3786,361 @@ mod tests {
         }
     }
 
+    /// 从真实 Skill 文件经执行器、子代理循环到 HTTP，核对覆盖与继承的作用域。
+    #[tokio::test]
+    async fn forked_skills_use_calling_agent_settings_at_the_http_boundary() {
+        use crate::agent::subagent::{
+            notification::{NotificationQueue, NotificationStatus},
+            runner::{AsyncSubagentRunner, StarAgentRunner},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _effort_guard =
+            crate::llm::thinking::TestEffortGuard::new(&crate::types::ThinkingEffort::Max);
+        let directory = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "inherit_foreground",
+                "background: false\nmodel: inherit",
+                "gpt-5-current",
+                Some("low"),
+            ),
+            (
+                "off_foreground",
+                "background: false\neffort: off\nmodel: gpt-5-child-off",
+                "gpt-5-child-off",
+                None,
+            ),
+            (
+                "high_background",
+                "background: true\neffort: high\nmodel: gpt-5-child-high",
+                "gpt-5-child-high",
+                Some("high"),
+            ),
+            (
+                "inherit_background",
+                "background: true",
+                "gpt-5-current",
+                Some("low"),
+            ),
+            (
+                "high_concurrent",
+                "background: false\neffort: high",
+                "gpt-5-current",
+                Some("high"),
+            ),
+            (
+                "low_concurrent",
+                "background: false\neffort: low",
+                "gpt-5-current",
+                Some("low"),
+            ),
+        ];
+        for (name, metadata, _, _) in cases {
+            let path = directory.path().join(".star/skills").join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("SKILL.md"), format!(
+                "---\nname: {name}\ndescription: local regression\ncontext: fork\narguments:\n  - issue\n{metadata}\n---\ninspect {name} $issue\n"
+            )).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut handlers = tokio::task::JoinSet::new();
+            for _ in 0..6 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                handlers.spawn(async move {
+                    let mut bytes = Vec::new();
+                    let mut buf = [0; 4096];
+                    let request = loop {
+                        let count = socket.read(&mut buf).await.unwrap();
+                        assert!(count > 0);
+                        bytes.extend_from_slice(&buf[..count]);
+                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let length = String::from_utf8_lossy(&bytes[..end]).lines().find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            }).unwrap();
+                            if bytes.len() >= end + 4 + length {
+                                break serde_json::from_slice::<Value>(&bytes[end + 4..end + 4 + length]).unwrap();
+                            }
+                        }
+                    };
+                    let body = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fork answer\"}}]}\n\ndata: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    request
+                });
+            }
+            let mut requests = Vec::new();
+            while let Some(request) = handlers.join_next().await {
+                requests.push(request.unwrap());
+            }
+            requests
+        });
+        struct StopServer(tokio::task::AbortHandle);
+        impl Drop for StopServer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _server_guard = StopServer(server.abort_handle());
+        tokio::time::timeout(std::time::Duration::from_secs(40), async {
+            let mut config = Config::new(crate::core::config::ConfigParameters {
+                target_dir: directory.path().to_owned(),
+                core_tools: Some(Vec::new()),
+                mcp_enabled: Some(false),
+                enable_agents: Some(false),
+                ..Default::default()
+            });
+            config.initialize().await.unwrap();
+            #[cfg(unix)]
+            crate::agent::hooks::install_subagent_hook_recorder(directory.path()).await;
+            let config = Arc::new(config);
+            let stale = StarClient::new(
+                "local-key",
+                Some("stale-model".into()),
+                Some("http://127.0.0.1:1/v1".into()),
+                Some(true),
+                Some("local-test".into()),
+            );
+            let current = StarClient::new(
+                "local-key",
+                Some("gpt-5-current".into()),
+                Some(endpoint),
+                Some(true),
+                Some("local-test".into()),
+            );
+            let queue = Arc::new(tokio::sync::Mutex::new(NotificationQueue::new()));
+            let runner = Arc::new(AsyncSubagentRunner::new(
+                StarAgentRunner::shared(stale.clone(), config.clone()),
+                queue.clone(),
+            ));
+            let cell = crate::agent::model_switch::new_cell();
+            let skill = crate::agent::tools::skill::SkillTool::new(stale.clone(), config.clone())
+                .with_async_runner(runner)
+                .with_model_switch_cell(cell.clone());
+            let registry = Arc::new(ToolRegistry::new(config.clone()));
+            registry.register_tool(Arc::new(skill));
+            let bus = config.runtime_message_bus().unwrap();
+            bus.set_approval_mode(crate::core::policy::types::ApprovalMode::BypassPermissions)
+                .await;
+            let executor = ToolExecutor::new(stale, registry, Some(bus), config);
+            executor.set_agent_parent_client(&current);
+            executor.set_agent_parent_thinking_effort(crate::types::ThinkingEffort::Low);
+            executor.set_agent_parent_context(&[crate::types::StarMessage::user(
+                "private parent history",
+            )]);
+            let call = |name: &str| StarToolCall {
+                id: name.into(),
+                call_type: "function".into(),
+                function: crate::types::StarToolCallFunction {
+                    name: "Skill".into(),
+                    arguments: json!({"skill": name, "args": ["issue-42"]}).to_string(),
+                },
+            };
+            for (name, metadata, _, _) in &cases[..4] {
+                let result = executor.execute(&call(name), None, None).await;
+                assert!(result.success, "{name}: {result:?}");
+                if metadata.contains("background: true") {
+                    let id = result.data.unwrap()["agent_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    loop {
+                        if let Some(notification) =
+                            queue.lock().await.drain_for_next_turn().into_iter().next()
+                        {
+                            assert_eq!(notification.task_id, id);
+                            assert_eq!(
+                                notification.status,
+                                NotificationStatus::Completed,
+                                "{}",
+                                notification.result
+                            );
+                            assert_eq!(notification.result, "fork answer");
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    assert_eq!(result.output.as_deref(), Some("fork answer"));
+                }
+            }
+            let high = call("high_concurrent");
+            let low = call("low_concurrent");
+            let (high, low) = tokio::join!(
+                executor.execute(&high, None, None),
+                executor.execute(&low, None, None)
+            );
+            assert!(high.success, "{high:?}");
+            assert!(low.success, "{low:?}");
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), cases.len());
+            for (name, _, model, effort) in cases {
+                let request = requests
+                    .iter()
+                    .find(|request| {
+                        request["messages"]
+                            .to_string()
+                            .contains(&format!("inspect {name} issue-42"))
+                    })
+                    .unwrap_or_else(|| panic!("missing expanded prompt for {name}: {requests:?}"));
+                assert_eq!(request["model"], model);
+                assert_eq!(
+                    request.get("reasoning_effort").and_then(Value::as_str),
+                    effort,
+                    "{name}: {request}"
+                );
+                assert!(!request["messages"]
+                    .to_string()
+                    .contains("private parent history"));
+            }
+            assert_eq!(
+                *executor.agent_parent_thinking_effort.read().unwrap(),
+                crate::types::ThinkingEffort::Low
+            );
+            assert_eq!(
+                executor.agent_parent_client.read().unwrap().model,
+                "gpt-5-current"
+            );
+            assert_eq!(
+                crate::llm::thinking::current_effort(),
+                crate::types::ThinkingEffort::Max
+            );
+            assert!(crate::agent::model_switch::take(&cell).await.is_none());
+            #[cfg(unix)]
+            {
+                let log = std::fs::read_to_string(directory.path().join("lifecycle.log")).unwrap();
+                let mut events = std::collections::HashMap::<String, Vec<String>>::new();
+                for line in log.lines() {
+                    let fields = line.splitn(4, '\t').collect::<Vec<_>>();
+                    let details: Value = serde_json::from_str(fields[3]).unwrap();
+                    let id = details["agent_id"].as_str().unwrap();
+                    assert!(!id.is_empty());
+                    if fields[0] == "SubagentStop" {
+                        assert_eq!(fields[2], "true");
+                    }
+                    events
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push(fields[0].to_owned());
+                }
+                assert_eq!(events.len(), cases.len());
+                for events in events.values() {
+                    assert_eq!(events, &["SubagentStart", "SubagentStop"]);
+                }
+            }
+        })
+        .await
+        .expect("forked Skill HTTP regression must finish");
+    }
+
+    #[test]
+    fn fork_context_excludes_unfinished_batch_and_keeps_completed_tool_messages() {
+        let config = Arc::new(Config::new(crate::core::config::ConfigParameters::default()));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            Arc::new(ToolRegistry::new(config.clone())),
+            None,
+            config,
+        );
+        let mut completed = crate::types::StarMessage::assistant("read auth");
+        completed.tool_calls = Some(vec![crate::types::StarToolCall {
+            id: "read-1".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Read".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let mut current = crate::types::StarMessage::assistant("launch branches");
+        current.tool_calls = Some(vec![crate::types::StarToolCall {
+            id: "agent-1".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Agent".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let mut history = vec![
+            crate::types::StarMessage::user("inspect auth"),
+            completed,
+            crate::types::StarMessage::tool("read-1", "x".repeat(1200)),
+        ];
+        let expected = serde_json::to_value(&history).unwrap();
+        history.push(current);
+        executor.set_agent_parent_context(&history);
+        assert_eq!(
+            serde_json::to_value(executor.agent_parent_context.read().unwrap().as_ref()).unwrap(),
+            expected
+        );
+        executor.set_agent_parent_context(&[]);
+        assert!(executor.agent_parent_context.read().unwrap().is_empty());
+    }
+
+    /// 子代理复用父注册表时，白名单外工具既不能被发现，也不能绕过 schema 执行。
+    #[tokio::test]
+    async fn explorer_allowlist_filters_shared_registry_and_execution() {
+        use crate::core::config::ConfigParameters;
+        use crate::types::StarToolCallFunction;
+
+        let registry =
+            crate::core::config::runtime_bootstrap::build_two_layer_registry_for_tests().await;
+        assert!(registry.get_tool("Agent").is_some());
+        assert!(registry.get_tool("Write").is_some());
+        registry.register_tool(Arc::new(TwoChannelTool));
+        let mut child = Config::new(ConfigParameters::default());
+        child.recursion_depth = 1;
+        child.core_tools = Some(
+            crate::agent::subagent::runner::EXPLORER_READONLY_TOOLS
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+        );
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry.clone(),
+            None,
+            Arc::new(child),
+        );
+        assert!(executor.subagent_tool_allowed("read"));
+        for name in [
+            "Agent",
+            "WorkflowTool",
+            "Skill",
+            "Bash",
+            "Write",
+            "two_channel",
+        ] {
+            assert!(!executor.subagent_tool_allowed(name));
+            let result = executor
+                .execute(
+                    &StarToolCall {
+                        id: format!("blocked-{name}"),
+                        call_type: "function".into(),
+                        function: StarToolCallFunction {
+                            name: name.into(),
+                            arguments: "{}".into(),
+                        },
+                    },
+                    None,
+                    None,
+                )
+                .await;
+            assert!(!result.success);
+            assert!(result
+                .error
+                .unwrap()
+                .contains("unavailable for this sub-agent"));
+        }
+        assert!(executor
+            .get_tool_definitions()
+            .iter()
+            .all(|tool| { executor.subagent_tool_allowed(&tool.function.name) }));
+        assert!(registry.get_tool("two_channel").is_some());
+    }
+
     /// 回归：工具的 `llm_content` 曾经被整个丢掉 —— executor 只取
     /// `return_display`，于是模型收到的是 "Found 1 tool(s)"，工具名和 schema
     /// 全不在里面。`ToolSearch` 靠这条通道把发现结果交给模型，通道一断，
@@ -3195,6 +4184,142 @@ mod tests {
             Some("the full body the model needs"),
             "llm_content 必须在 executor 里被保留下来"
         );
+    }
+
+    /// 同名相对参数不能复用其他工作树的结果，命中缓存仍须执行当前权限门。
+    #[tokio::test]
+    async fn readonly_cache_is_scoped_to_the_working_directory_and_current_policy() {
+        use crate::core::config::{ConfigParameters, RuntimeServices};
+        use crate::core::state::GlobalState;
+        use crate::core::tools::read_file::ReadFileTool;
+
+        let temp = tempfile::tempdir().expect("temporary project");
+        let bus = Arc::new(MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let state = Arc::new(GlobalState::new());
+        let mut executors = Vec::new();
+        for (name, body) in [("parent", "parent content"), ("child", "child content")] {
+            let root = temp.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("shared.txt"), body).unwrap();
+            let mut config = Config::new(ConfigParameters {
+                target_dir: root.clone(),
+                cwd: root,
+                ..Default::default()
+            });
+            config.install_runtime_services(RuntimeServices::new(
+                None,
+                bus.clone(),
+                None,
+                state.clone(),
+            ));
+            let config = Arc::new(config);
+            let registry = Arc::new(ToolRegistry::new(config.clone()));
+            registry.register_tool(Arc::new(ReadFileTool::new(
+                config.clone(),
+                bus.clone(),
+                state.clone(),
+            )));
+            executors.push(ToolExecutor::new(
+                StarClient::new("", None, None, None, None),
+                registry,
+                Some(bus.clone()),
+                config,
+            ));
+        }
+        let call = StarToolCall {
+            id: "cached-read".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Read".into(),
+                arguments: json!({"file_path": "shared.txt"}).to_string(),
+            },
+        };
+        for (executor, expected, other) in [
+            (&executors[0], "parent content", "child content"),
+            (&executors[1], "child content", "parent content"),
+        ] {
+            let result = executor.execute(&call, None, None).await;
+            assert!(result.success, "{:?}", result.error);
+            let output = result.display_output();
+            assert!(output.contains(expected), "{output}");
+            assert!(!output.contains(other), "{output}");
+        }
+        assert_eq!(state.tool_cache.read().await.len(), 2);
+        bus.apply_turn_tool_policy(&[], &["Read".into()]).await;
+        let denied = executors[1].execute(&call, None, None).await;
+        assert!(
+            !denied.success,
+            "cached content must not bypass a new denial"
+        );
+        assert!(!denied.display_output().contains("child content"));
+    }
+
+    /// 真实 Bash 经审批执行失败后，界面和模型各自保留完整诊断。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_bash_failure_preserves_both_output_channels() {
+        use crate::core::config::ConfigParameters;
+        use crate::core::tools::shell::ShellTool;
+
+        let temp = tempfile::tempdir().expect("create temporary directory");
+        let config = Arc::new(Config::new(ConfigParameters {
+            target_dir: temp.path().to_path_buf(),
+            cwd: temp.path().to_path_buf(),
+            ..Default::default()
+        }));
+        let bus = Arc::new(MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(ShellTool::new(config.clone(), None)));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            Some(bus.clone()),
+            config,
+        );
+        let responder = tokio::spawn(watch_for_confirmation(
+            bus,
+            crate::types::ToolConfirmationOutcome::ProceedOnce,
+        ));
+        let call = StarToolCall {
+            id: "approved-bash-failure".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Bash".into(),
+                arguments: json!({
+                    "command": "printf 'fixture stdout\\n' && printf 'fixture stderr\\n' >&2 && false"
+                })
+                .to_string(),
+            },
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (result, response) = tokio::join!(executor.execute(&call, None, None), responder);
+            (result, response.expect("approval response task"))
+        })
+        .await
+        .expect("the test must exercise the approval and execution path");
+
+        assert!(!result.success);
+        assert_eq!(result.error.as_deref(), Some("Exit code: 1"));
+        let display = result.display_output();
+        assert!(display.contains("[Runtime] Exit code: 1"), "{display}");
+        assert!(
+            display.lines().any(|line| line == "fixture stdout"),
+            "{display}"
+        );
+        assert!(
+            display.lines().any(|line| line == "fixture stderr"),
+            "{display}"
+        );
+        let model = result.llm_content.as_deref().expect("Bash model output");
+        assert!(model.contains("Output: fixture stdout"), "{model}");
+        assert!(model.contains("Error: fixture stderr"), "{model}");
+        assert!(model.contains("Exit Code: 1"), "{model}");
     }
 
     /// 回归：`CodebaseSearch` 的中文 query 必须在**工具入口**被归一。
@@ -3276,6 +4401,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mcp_tool_arguments_preserve_remote_payload_without_rewriting_or_filling_fields() {
+        use crate::core::config::ConfigParameters;
+
+        let temp = tempfile::tempdir().expect("create temporary directory");
+        let mut params = ConfigParameters::default();
+        params.target_dir = temp.path().to_path_buf();
+        params.cwd = temp.path().to_path_buf();
+        let config = Arc::new(Config::new(params));
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            None,
+            config,
+        );
+
+        let args = json!({
+            "libraryName": "react",
+            "nestedOptions": {"includeBeta": true},
+            "version": "18",
+        });
+        let normalized = executor
+            .normalize_tool_args(
+                "mcp__context7__resolve-library-id",
+                "mcp__context7__resolve-library-id",
+                args,
+            )
+            .await;
+
+        assert_eq!(normalized["libraryName"], "react");
+        assert!(normalized.get("library_name").is_none());
+        assert_eq!(normalized["nestedOptions"]["includeBeta"], true);
+        assert_eq!(normalized["version"], "18");
+        assert_eq!(normalized.as_object().map(|object| object.len()), Some(3));
+    }
+
     #[test]
     fn panic_messages_are_extracted_from_both_payload_shapes() {
         // `panic!("literal")` → &str
@@ -3318,68 +4480,168 @@ mod tests {
         assert!(should_run_invocation_confirmation(true, true));
     }
 
-    /// 回归：部分 OpenAI-compatible 提供方把整段 arguments 套一层 JSON 字符串。
-    /// 不剥的话每个工具都收到 `Value::String`，TodoWrite 报
-    /// `invalid type: string, expected struct TodoWriteParams`，模型重试无效。
+    #[tokio::test]
+    async fn mcp_executor_preserves_tool_errors_and_never_replays_calls() {
+        use crate::core::config::{ConfigParameters, RuntimeServices};
+        use crate::core::mcp::test_support::{McpFixture, ToolReply};
+        use crate::core::mcp::MCPManager;
+        use crate::core::state::GlobalState;
+        use crate::types::StarToolCallFunction;
+
+        for is_error in [true, false] {
+            let remote_result = if is_error {
+                json!({
+                    "isError": true,
+                    "content": [{"type": "text", "text": "remote fixture diagnostic"}],
+                    "_meta": {"requestTag": "keep-original"}
+                })
+            } else {
+                json!({
+                    "isError": false,
+                    "content": [{"type": "text", "text": "remote fixture result"}],
+                    "_meta": {"requestTag": "keep-original"}
+                })
+            };
+            let fixture = McpFixture::start(ToolReply::Result(remote_result.clone())).await;
+            let manager = Arc::new(MCPManager::new());
+            manager
+                .add_server(fixture.config.clone())
+                .await
+                .expect("register fixture");
+            let temp = tempfile::tempdir().expect("temporary MCP project");
+            let mut config = Config::new(ConfigParameters {
+                target_dir: temp.path().to_path_buf(),
+                cwd: temp.path().to_path_buf(),
+                ..Default::default()
+            });
+            let bus = Arc::new(MessageBus::new(
+                crate::core::policy::PolicyEngine::new(Default::default()),
+                false,
+            ));
+            bus.set_approval_mode(crate::core::policy::types::ApprovalMode::BypassPermissions)
+                .await;
+            config.install_runtime_services(RuntimeServices::new(
+                None,
+                bus.clone(),
+                Some(manager),
+                Arc::new(GlobalState::new()),
+            ));
+            let config = Arc::new(config);
+            let registry = Arc::new(ToolRegistry::new(config.clone()));
+            let executor = ToolExecutor::new(
+                StarClient::new("", None, None, None, None),
+                registry,
+                Some(bus),
+                config,
+            );
+            let arguments = json!({
+                "libraryName": "react", "nestedOptions": {"includeBeta": true}, "version": "18"
+            });
+            let call = StarToolCall {
+                id: "mcp-regression".into(),
+                call_type: "function".into(),
+                function: StarToolCallFunction {
+                    name: "mcp__local-regression__inspect".into(),
+                    arguments: arguments.to_string(),
+                },
+            };
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                executor.execute(&call, None, None),
+            )
+            .await
+            .expect("MCP executor fixture timed out");
+            let diagnostics = fixture.diagnostics().await;
+            assert_eq!(
+                result.success, !is_error,
+                "result={result:?}; {diagnostics}"
+            );
+            assert_eq!(
+                result.data.as_ref(),
+                Some(&remote_result),
+                "result={result:?}; {diagnostics}"
+            );
+            let rendered = if is_error {
+                assert!(result.output.is_none());
+                result.error.as_deref().expect("remote tool error retained")
+            } else {
+                assert!(result.error.is_none());
+                result
+                    .output
+                    .as_deref()
+                    .expect("remote tool output retained")
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(rendered).expect("retained JSON result"),
+                remote_result
+            );
+            let requests = fixture.requests().await;
+            let calls: Vec<_> = requests
+                .iter()
+                .filter(|v| v["method"] == "tools/call")
+                .collect();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["params"]["arguments"], arguments);
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|v| v["method"] == "initialize")
+                    .count(),
+                1
+            );
+            fixture.shutdown().await;
+        }
+    }
+
+    /// 回归：真实执行入口解析 provider arguments 时可解一层对象字符串，拒绝其他形态。
     #[test]
-    fn stringified_json_args_are_unwrapped_to_object() {
-        // `"arguments": "{\"todos\": [{…}]}"` → 第一层 from_str 得到 String
-        let inner = r#"{"todos":[{"content":"Run tests","status":"in_progress","activeForm":"Running tests"}]}"#;
-        let args = ToolExecutor::unwrap_stringified_args(Value::String(inner.to_string()));
-        assert!(
-            args.is_object(),
-            "stringified JSON object must be unwrapped"
+    fn tool_argument_parser_unwraps_one_object_string_and_rejects_other_values() {
+        let raw_object = r#"{"libraryName":"react"}"#;
+        let encoded_object = serde_json::to_string(raw_object).expect("encode object string");
+        assert_eq!(
+            ToolExecutor::parse_tool_arguments(&encoded_object).unwrap(),
+            json!({"libraryName": "react"})
         );
-        assert!(args["todos"][0]["activeForm"].as_str() == Some("Running tests"));
+        for raw in ["", "null", "{}"] {
+            assert_eq!(
+                ToolExecutor::parse_tool_arguments(raw),
+                Ok(json!({})),
+                "raw={raw:?}"
+            );
+        }
+        for raw in [
+            "[]",
+            "[1,2]",
+            "123",
+            "true",
+            r#""null""#,
+            r#""[1,2]""#,
+            r#""123""#,
+        ] {
+            assert!(
+                ToolExecutor::parse_tool_arguments(raw).is_err(),
+                "non-object arguments must not become an empty object: {raw:?}"
+            );
+        }
+        let double_encoded = serde_json::to_string(&encoded_object).expect("encode twice");
+        assert!(ToolExecutor::parse_tool_arguments(&double_encoded).is_err());
+        assert!(ToolExecutor::parse_tool_arguments(r#"{"missing": "#).is_err());
     }
 
-    /// 只剥一层：套了两层字符串的不再往下猜，保持原样交给严格解析。
+    /// 真实入口的解码链必须接受一层字符串化对象，并拒绝二层编码。
     #[test]
-    fn double_stringified_args_left_alone() {
-        // 一个 JSON 字符串，里面又装了一个 JSON 字符串
-        let doubly = r#""{\"todos\":[]}"#;
-        let args = ToolExecutor::unwrap_stringified_args(Value::String(doubly.to_string()));
-        assert!(args.is_string(), "do not unwrap past one layer");
-    }
-
-    /// 字符串里装的不是对象（数字/裸串/数组）——工具入参顶层永远是对象，
-    /// 解不出对象就原样退回，由各工具的严格解析报错。
-    #[test]
-    fn non_object_stringified_args_left_alone() {
-        let args = ToolExecutor::unwrap_stringified_args(Value::String("123".to_string()));
-        assert!(args.is_string());
-        let args =
-            ToolExecutor::unwrap_stringified_args(Value::String("just some text".to_string()));
-        assert!(args.is_string());
-        let args = ToolExecutor::unwrap_stringified_args(Value::String("[1, 2]".to_string()));
-        assert!(args.is_string());
-    }
-
-    /// 对象/数组/裸值径直通过，不做任何变形。
-    #[test]
-    fn already_decoded_args_pass_through() {
-        let obj = json!({ "todos": [] });
-        assert_eq!(ToolExecutor::unwrap_stringified_args(obj.clone()), obj);
-        assert_eq!(ToolExecutor::unwrap_stringified_args(json!(42)), json!(42));
-    }
-
-    /// 端到端：`execute()` 的完整解码链（from_str → null→{} → 剥字符串壳 → 工具严格解析）
-    /// 对"字符串化的 arguments"必须走通，否则 TodoWrite 永远报 invalid type: string。
-    #[test]
-    fn decode_chain_parses_stringified_todo_write_payload() {
+    fn decode_chain_accepts_stringified_todo_write_payload() {
         use crate::core::tools::tasks::parse_todo_write_params;
 
-        // 提供方发来的是 `{"todos": [{…}]}` 的**字符串字面量**
-        let raw = r#"{"todos":[{"content":"Run tests","status":"in_progress","activeForm":"Running tests"}]}"#;
-        let mut args = serde_json::from_str::<Value>(raw).expect("outer parse");
-        if args.is_null() {
-            args = Value::Object(serde_json::Map::new());
-        }
-        args = ToolExecutor::unwrap_stringified_args(args);
-
-        let parsed = parse_todo_write_params(&args).expect("TodoWrite must accept unwrapped args");
+        let object = r#"{"todos":[{"content":"Run tests","status":"in_progress","activeForm":"Running tests"}]}"#;
+        let encoded = serde_json::to_string(object).expect("encode object");
+        let args = ToolExecutor::parse_tool_arguments(&encoded).expect("parse encoded object");
+        let parsed = parse_todo_write_params(&args).expect("TodoWrite accepts decoded object");
         assert_eq!(parsed.todos.len(), 1);
         assert_eq!(parsed.todos[0].content, "Run tests");
+
+        let double_encoded = serde_json::to_string(&encoded).expect("encode twice");
+        assert!(ToolExecutor::parse_tool_arguments(&double_encoded).is_err());
     }
 
     type ObservedConfirmation =
@@ -4113,6 +5375,412 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_registryless_classifies_once_and_reports_the_actual_persistence_result() {
+        use crate::core::auto_mode::service::{mock_classifier, AutoVerdict};
+        use crate::core::config::ConfigParameters;
+        use crate::core::policy::{PolicyEngine, PolicyEngineConfig};
+        use crate::types::ToolConfirmationOutcome;
+        crate::core::i18n::reset_for_tests();
+        for fail_write in [false, true] {
+            let temp = tempfile::tempdir().expect("test directory");
+            let config = Arc::new(Config::new(ConfigParameters {
+                target_dir: temp.path().to_path_buf(),
+                cwd: temp.path().to_path_buf(),
+                ..Default::default()
+            }));
+            let mut policy = PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(crate::core::policy::types::ApprovalMode::Auto),
+                ..Default::default()
+            });
+            policy.set_auto_classifier(
+                mock_classifier(vec![AutoVerdict::Ask {
+                    reason: "AI classifier timed out after 2s".into(),
+                }]),
+                None,
+            );
+            let bus = Arc::new(MessageBus::new(policy, false));
+            let registry = Arc::new(ToolRegistry::new(config.clone()));
+            let mut executor = ToolExecutor::new(
+                StarClient::new("", None, None, None, None),
+                registry,
+                Some(bus.clone()),
+                config,
+            );
+            let parent = temp.path().join("grant-parent");
+            if fail_write {
+                std::fs::write(&parent, "not a directory").expect("block grant directory");
+            }
+            executor.permission_manager = Arc::new(SessionPermissionManager::with_persistence(
+                parent.join("permission_grants.json"),
+            ));
+            let mut rx = bus.subscribe();
+            let response_bus = bus.clone();
+            let responder = tokio::spawn(async move {
+                let mut correlation_id = None;
+                while let Ok(message) = rx.recv().await {
+                    match message {
+                        Message::ToolConfirmationRequest(request) => {
+                            assert!(
+                                request
+                                    .reason
+                                    .as_deref()
+                                    .unwrap()
+                                    .contains("timed out after 2s"),
+                                "unexpected approval reason: {:?}",
+                                request.reason,
+                            );
+                            assert!(request.presentation.auto_fallback);
+                            assert!(!request.prompt.as_deref().unwrap().contains("timed out"));
+                            assert!(!request.prompt.as_deref().unwrap().contains("No allow rule"));
+                            correlation_id = Some(request.correlation_id.clone());
+                            response_bus
+                                .publish(Message::ToolConfirmationResponse(
+                                    ToolConfirmationResponse::from_user_decision(
+                                        request.correlation_id,
+                                        ToolConfirmationOutcome::ProceedAlwaysAndSave,
+                                        None,
+                                    ),
+                                ))
+                                .await
+                                .expect("approval response");
+                        }
+                        Message::ToolApprovalRecorded(receipt) => {
+                            assert_eq!(Some(&receipt.correlation_id), correlation_id.as_ref());
+                            return receipt;
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("approval receipt was not published");
+            });
+            let gate = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                executor.pass_gate_registryless(
+                    "mcp__fixture__write",
+                    &json!({"value":1}),
+                    "origin-write",
+                    None,
+                ),
+            )
+            .await
+            .expect("gate resolves");
+            assert!(
+                matches!(gate, Gate::Open),
+                "write failure must not revoke this approval"
+            );
+            let receipt = tokio::time::timeout(std::time::Duration::from_secs(5), responder)
+                .await
+                .expect("receipt arrives")
+                .expect("responder succeeds");
+            assert_eq!(receipt.persisted, !fail_write);
+            assert_eq!(receipt.error.is_some(), fail_write);
+            assert_eq!(
+                receipt.originating_tool_call_id.as_deref(),
+                Some("origin-write")
+            );
+            assert_eq!(
+                bus.auto_classifier_stats().await.total_classifications,
+                1,
+                "publishing the request must not run a second classification"
+            );
+            assert_eq!(
+                executor
+                    .permission_manager
+                    .check_allowed("mcp__fixture__write", &json!({"value":2})),
+                if fail_write {
+                    PermissionHit::None
+                } else {
+                    PermissionHit::ToolPersisted
+                }
+            );
+        }
+    }
+
+    /// 并发门禁必须在前一张卡写入授权后重查，不能提前排队多张同工具确认。
+    #[tokio::test]
+    async fn auto_concurrent_gates_reuse_session_and_persisted_grants() {
+        use crate::core::auto_mode::service::{mock_classifier, AutoVerdict};
+        use crate::core::config::{ConfigParameters, RuntimeServices};
+        use crate::core::policy::{PolicyEngine, PolicyEngineConfig};
+        use crate::core::state::GlobalState;
+        use crate::core::tools::tools::BaseDeclarativeTool;
+        use crate::types::ToolConfirmationOutcome;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for registered in [false, true] {
+            for (outcome, explicit_ask, expected) in [
+                (ToolConfirmationOutcome::AllowSession, false, 1),
+                (ToolConfirmationOutcome::ProceedAlwaysAndSave, false, 1),
+                (ToolConfirmationOutcome::ProceedOnce, false, 3),
+                (ToolConfirmationOutcome::AllowSession, true, 3),
+                (ToolConfirmationOutcome::ProceedAlwaysAndSave, true, 3),
+            ] {
+                let temp = tempfile::tempdir().expect("test directory");
+                let mut config = Config::new(ConfigParameters {
+                    target_dir: temp.path().to_path_buf(),
+                    cwd: temp.path().to_path_buf(),
+                    ..Default::default()
+                });
+                let mut policy = PolicyEngine::new(PolicyEngineConfig {
+                    approval_mode: Some(crate::core::policy::types::ApprovalMode::Auto),
+                    ..Default::default()
+                });
+                policy.set_auto_classifier(
+                    mock_classifier(vec![
+                        AutoVerdict::Ask {
+                            reason: "test classifier asks".into(),
+                        };
+                        3
+                    ]),
+                    None,
+                );
+                if explicit_ask {
+                    use crate::core::policy::settings_rules::{
+                        PermissionRuleSpec, SettingsPermissions,
+                    };
+                    let name = if registered {
+                        "ReconfirmingTool"
+                    } else {
+                        "mcp__fixture__write"
+                    };
+                    let mut permissions = SettingsPermissions::default();
+                    permissions
+                        .ask
+                        .push(PermissionRuleSpec::parse(name).unwrap());
+                    policy.set_settings_permissions(permissions);
+                }
+                let bus = Arc::new(MessageBus::new(policy, false));
+                config.install_runtime_services(RuntimeServices::new(
+                    None,
+                    bus.clone(),
+                    None,
+                    Arc::new(GlobalState::new()),
+                ));
+                let config = Arc::new(config);
+                let registry = Arc::new(ToolRegistry::new(config.clone()));
+                // 模拟跨回合/子代理重建执行器，门禁锁必须跟随共享授权管理器。
+                let executors: Vec<_> = (0..2)
+                    .map(|_| {
+                        ToolExecutor::new(
+                            StarClient::new("", None, None, None, None),
+                            registry.clone(),
+                            Some(bus.clone()),
+                            config.clone(),
+                        )
+                    })
+                    .collect();
+                assert!(Arc::ptr_eq(
+                    &executors[0].permission_manager,
+                    &executors[1].permission_manager,
+                ));
+                let prompts = Arc::new(AtomicUsize::new(0));
+                let observed = prompts.clone();
+                let mut rx = bus.subscribe();
+                let response_bus = bus.clone();
+                let selected = outcome.clone();
+                let responder = tokio::spawn(async move {
+                    while let Ok(message) = rx.recv().await {
+                        if let Message::ToolConfirmationRequest(request) = message {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            // 让其他并发调用进入门禁，稳定重现授权写入前就排队的情况。
+                            tokio::task::yield_now().await;
+                            response_bus
+                                .publish(Message::ToolConfirmationResponse(
+                                    ToolConfirmationResponse::from_user_decision(
+                                        request.correlation_id,
+                                        selected.clone(),
+                                        None,
+                                    ),
+                                ))
+                                .await
+                                .expect("approval response");
+                        }
+                    }
+                });
+                let tool = ReconfirmingTool {
+                    runs: Arc::new(AtomicUsize::new(0)),
+                };
+                let gate = |n: usize| {
+                    let executor = &executors[n % executors.len()];
+                    let tool = &tool;
+                    async move {
+                        let args = json!({"value": n});
+                        let id = format!("concurrent-{n}");
+                        if registered {
+                            let invocation = tool.create_invocation(args.clone()).unwrap();
+                            executor
+                                .pass_gate(GateInput {
+                                    tool_name: tool.name(),
+                                    args: &args,
+                                    tool,
+                                    invocation: invocation.as_ref(),
+                                    permission_identity: None,
+                                    requires_invocation_confirmation: true,
+                                    originating_tool_call_id: &id,
+                                    abort_signal: None,
+                                })
+                                .await
+                        } else {
+                            executor
+                                .pass_gate_registryless("mcp__fixture__write", &args, &id, None)
+                                .await
+                        }
+                    }
+                };
+                let results = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    futures::future::join_all((0..3).map(gate)),
+                )
+                .await
+                .expect("all gates resolve");
+                responder.abort();
+                assert!(results.iter().all(|gate| matches!(gate, Gate::Open)));
+                assert_eq!(
+                    prompts.load(Ordering::SeqCst),
+                    expected,
+                    "registered={registered}, outcome={outcome:?}, explicit_ask={explicit_ask}"
+                );
+                assert_eq!(
+                    bus.auto_classifier_stats().await.total_classifications,
+                    if explicit_ask { 0 } else { expected as u64 },
+                    "a cached grant must precede Auto classification"
+                );
+            }
+        }
+    }
+
+    /// 等待前一个门禁时也要响应中断，且不能拦住其他工具的门禁。
+    #[tokio::test]
+    async fn queued_approval_is_cancellable_and_does_not_block_other_tools() {
+        let (executor, bus, _) = counting_gate();
+        let mut messages = bus.subscribe();
+        let held = executor
+            .lock_approval("mcp__fixture__write", None, None)
+            .await
+            .unwrap();
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            executor.lock_approval("mcp__fixture__other", None, None),
+        )
+        .await
+        .expect("unrelated tools must not wait")
+        .unwrap();
+        drop(other);
+        let token = tokio_util::sync::CancellationToken::new();
+        let args = json!({"value": 1});
+        let waiting =
+            executor.pass_gate_registryless("mcp__fixture__write", &args, "queued", Some(&token));
+        let interrupt = async {
+            tokio::task::yield_now().await;
+            token.cancel();
+        };
+        let (gate, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(waiting, interrupt)
+        })
+        .await
+        .expect("interrupt must release the queued gate");
+        assert!(matches!(gate, Gate::Closed(_)));
+        assert!(matches!(
+            messages.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn registryless_grants_are_read_back_and_always_survives_recreation() {
+        use crate::core::config::ConfigParameters;
+        use crate::core::policy::PolicyEngine;
+        use crate::types::ToolConfirmationOutcome;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for outcome in [
+            ToolConfirmationOutcome::AllowSession,
+            ToolConfirmationOutcome::ProceedAlwaysAndSave,
+        ] {
+            let temp = tempfile::tempdir().expect("test directory");
+            let mut params = ConfigParameters::default();
+            params.target_dir = temp.path().to_path_buf();
+            params.cwd = temp.path().to_path_buf();
+            let config = Arc::new(Config::new(params));
+            let bus = Arc::new(MessageBus::new(
+                PolicyEngine::new(Default::default()),
+                false,
+            ));
+            let registry = Arc::new(ToolRegistry::new(config.clone()));
+            let executor = ToolExecutor::new(
+                StarClient::new("", None, None, None, None),
+                registry.clone(),
+                Some(bus.clone()),
+                config.clone(),
+            );
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let observed = prompts.clone();
+            let mut rx = bus.subscribe();
+            let response_bus = bus.clone();
+            let selected = outcome.clone();
+            let responder = tokio::spawn(async move {
+                while let Ok(message) = rx.recv().await {
+                    if let Message::ToolConfirmationRequest(request) = message {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        response_bus
+                            .publish(Message::ToolConfirmationResponse(
+                                ToolConfirmationResponse::from_user_decision(
+                                    request.correlation_id,
+                                    selected.clone(),
+                                    None,
+                                ),
+                            ))
+                            .await
+                            .expect("approval response");
+                    }
+                }
+            });
+            for n in 0..2 {
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    executor.pass_gate_registryless(
+                        "mcp__fixture__search",
+                        &json!({"query":n}),
+                        "fixture",
+                        None,
+                    ),
+                )
+                .await
+                .expect("gate must resolve");
+                assert!(matches!(result, Gate::Open));
+            }
+            assert_eq!(
+                prompts.load(Ordering::SeqCst),
+                1,
+                "grant must cover the next call"
+            );
+            if outcome == ToolConfirmationOutcome::ProceedAlwaysAndSave {
+                let recreated = ToolExecutor::new(
+                    StarClient::new("", None, None, None, None),
+                    registry,
+                    Some(bus.clone()),
+                    config,
+                );
+                let result = recreated
+                    .pass_gate_registryless(
+                        "mcp__fixture__search",
+                        &json!({"query":3}),
+                        "fresh",
+                        None,
+                    )
+                    .await;
+                assert!(matches!(result, Gate::Open));
+                assert_eq!(
+                    prompts.load(Ordering::SeqCst),
+                    1,
+                    "persisted grant must reload"
+                );
+            }
+            responder.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn ask_rule_forces_a_prompt_even_when_the_tool_asks_for_nothing() {
         use crate::core::config::ConfigParameters;
         use crate::core::policy::settings_rules::{PermissionRuleSpec, SettingsPermissions};
@@ -4281,7 +5949,6 @@ mod tests {
         use crate::core::policy::PolicyEngine;
         use crate::types::StarToolCallFunction;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
 
         let temp = tempfile::tempdir().expect("create temporary directory");
         let mut params = ConfigParameters::default();
@@ -4907,6 +6574,33 @@ mod tests {
             error.contains("declined"),
             "报错要说明是用户拒绝了，而不是笼统的失败：{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn task_cancellation_ends_pending_approval_without_running_the_tool() {
+        let (executor, bus, runs) = counting_gate();
+        let mut receiver = bus.subscribe();
+        let token = tokio_util::sync::CancellationToken::new();
+        let cancel = token.clone();
+        let canceller = tokio::spawn(async move {
+            while let Ok(message) = receiver.recv().await {
+                if let Message::ToolConfirmationRequest(_) = message {
+                    cancel.cancel();
+                    return;
+                }
+            }
+            panic!("confirmation bus closed before request");
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            executor.execute(&counting_call(), None, Some(token)),
+        )
+        .await
+        .expect("task cancellation must release approval wait");
+        canceller.await.unwrap();
+        assert!(!result.success);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!result.error.unwrap_or_default().contains("timed out"));
     }
 
     /// 用户批准之后照常执行 —— 门禁没有把路堵死。

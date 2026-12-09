@@ -3,8 +3,6 @@
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::run;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// `~/.star/teams` 下的 mailbox 目录
@@ -209,7 +207,7 @@ pub(crate) async fn deliver_mailbox_message(
     let mut out = String::new();
     if !ok.is_empty() {
         out.push_str(&format!(
-            "📮 Delivered to `{}/{}` ({} char{}).\n",
+            "Delivered to `{}/{}` ({} char{}).\n",
             team,
             ok.join("`, `"),
             body.len(),
@@ -217,7 +215,7 @@ pub(crate) async fn deliver_mailbox_message(
         ));
     }
     for f in &failed {
-        out.push_str(&format!("⚠️ {}\n", f));
+        out.push_str(&format!("{}\n", f));
     }
     push_msg(ctx, out);
 }
@@ -256,7 +254,7 @@ pub async fn claim_main(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
             push_msg(
                 &mut ctx,
                 format!(
-                    "✅ This process (pid {}) already holds main for `{}`.",
+                    "This process (pid {}) already holds main for `{}`.",
                     me, team
                 ),
             );
@@ -267,7 +265,7 @@ pub async fn claim_main(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
             push_msg(
                 &mut ctx,
                 format!(
-                    "🔒 main for `{}` is held by a live process (pid {}, cwd `{}`).\n\n\
+                    "main for `{}` is held by a live process (pid {}, cwd `{}`).\n\n\
                      Run `/claim-main {} --force` to take over, or `/bridge-kick` it first.",
                     team, pid, cwd, team
                 ),
@@ -290,10 +288,7 @@ pub(crate) fn write_claim(
     let path = claim_file(team);
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            push_msg(
-                ctx,
-                format!("⚠️ Cannot create `{}`: {}", parent.display(), e),
-            );
+            push_msg(ctx, format!("Cannot create `{}`: {}", parent.display(), e));
             return;
         }
     }
@@ -316,7 +311,7 @@ pub(crate) fn write_claim(
     {
         Ok(()) => {
             let mut out = format!(
-                "👑 Claimed **main** for team `{}` (pid {}).\n\n- claim file: `{}`\n- working tree: `{}` on `{}`\n",
+                "Claimed **main** for team `{}` (pid {}).\n\n- claim file: `{}`\n- working tree: `{}` on `{}`\n",
                 team,
                 pid,
                 path.display(),
@@ -330,7 +325,7 @@ pub(crate) fn write_claim(
             out.push_str("\nPeers addressed as `main` in `/send` now resolve to this instance.\n");
             push_msg(ctx, out);
         }
-        Err(e) => push_msg(ctx, format!("⚠️ Failed to write claim: {}", e)),
+        Err(e) => push_msg(ctx, format!("Failed to write claim: {}", e)),
     }
 }
 
@@ -353,14 +348,14 @@ pub async fn bridge_kick(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
                 let pid = prev.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 if pid != 0 && pid_alive(pid) && pid != std::process::id() {
                     format!(
-                        "🔒 pid {} is still alive — kick it first (`/bridge-kick <agent>`) \
+                        "pid {} is still alive — kick it first (`/bridge-kick <agent>`) \
                          or use `/claim-main {} --force`.",
                         pid, team
                     )
                 } else {
                     match std::fs::remove_file(claim_file(&team)) {
-                        Ok(()) => format!("🔓 Released main claim for `{}` (pid {}).", team, pid),
-                        Err(e) => format!("⚠️ {}", e),
+                        Ok(()) => format!("Released main claim for `{}` (pid {}).", team, pid),
+                        Err(e) => format!("{}", e),
                     }
                 }
             }
@@ -400,10 +395,10 @@ pub async fn bridge_kick(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
     };
     let out = match MailboxManager::new().send_message(&team, &agent, msg) {
         Ok(()) => format!(
-            "🔌 Sent ShutdownRequest to `{}/{}`.\n\nThe peer disconnects on its next mailbox poll.",
+            "Sent ShutdownRequest to `{}/{}`.\n\nThe peer disconnects on its next mailbox poll.",
             team, agent
         ),
-        Err(e) => format!("⚠️ Failed to kick `{}/{}`: {}", team, agent, e),
+        Err(e) => format!("Failed to kick `{}/{}`: {}", team, agent, e),
     };
     push_msg(&mut ctx, out);
     Ok(())

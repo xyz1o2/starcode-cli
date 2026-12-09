@@ -210,7 +210,7 @@ fn calculate_streaks(daily_activity: &[DailyActivity]) -> StreakInfo {
     let mut temp_streak = 0;
     let mut temp_start = None;
 
-    for (i, day) in daily_activity.iter().enumerate() {
+    for (_i, day) in daily_activity.iter().enumerate() {
         if day.message_count > 0 {
             if temp_streak == 0 {
                 temp_start = Some(day.date.clone());

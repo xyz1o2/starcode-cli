@@ -18,18 +18,15 @@ pub async fn deep_link(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         "register" => {
             let mut handler = crate::core::deep_link::DeepLinkHandler::new();
             match handler.register() {
-                Ok(()) => push_msg(
-                    &mut ctx,
-                    "✅ Deep link handler registered for cc:// protocol",
-                ),
-                Err(e) => push_msg(&mut ctx, format!("❌ Failed to register: {}", e)),
+                Ok(()) => push_msg(&mut ctx, "Deep link handler registered for cc:// protocol"),
+                Err(e) => push_msg(&mut ctx, format!("Failed to register: {}", e)),
             }
         }
         "unregister" => {
             let mut handler = crate::core::deep_link::DeepLinkHandler::new();
             match handler.unregister() {
-                Ok(()) => push_msg(&mut ctx, "✅ Deep link handler unregistered"),
-                Err(e) => push_msg(&mut ctx, format!("❌ Failed to unregister: {}", e)),
+                Ok(()) => push_msg(&mut ctx, "Deep link handler unregistered"),
+                Err(e) => push_msg(&mut ctx, format!("Failed to unregister: {}", e)),
             }
         }
         "parse" => {
@@ -39,18 +36,18 @@ pub async fn deep_link(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
                 Some(action) => {
                     let msg = match &action {
                         crate::core::deep_link::DeepLinkAction::OpenFile(f) => {
-                            format!("📁 Open File: {}", f)
+                            format!("Open File: {}", f)
                         }
                         crate::core::deep_link::DeepLinkAction::ResumeSession(id) => {
-                            format!("🔄 Resume Session: {}", id)
+                            format!("Resume Session: {}", id)
                         }
                         crate::core::deep_link::DeepLinkAction::RunCommand(cmd) => {
-                            format!("▶️ Run Command: {}", cmd)
+                            format!("▶Run Command: {}", cmd)
                         }
                     };
                     push_msg(&mut ctx, msg);
                 }
-                None => push_msg(&mut ctx, format!("❌ Invalid deep link: {}", url)),
+                None => push_msg(&mut ctx, format!("Invalid deep link: {}", url)),
             }
         }
         "test" => {
@@ -60,7 +57,7 @@ pub async fn deep_link(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
                 "cc://session/abc123",
                 "cc://run/cargo test",
             ];
-            let mut output = String::from("🔗 Deep Link Test Results:\n\n");
+            let mut output = String::from("Deep Link Test Results:\n\n");
             for url in test_urls {
                 let result = handler.parse_url(url);
                 output.push_str(&format!(
@@ -79,7 +76,7 @@ pub async fn deep_link(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
             push_msg(
                 &mut ctx,
                 format!(
-                    "🔗 Deep Link Status\n\nProtocol: {}://\nRegistered: {}\n\nCommands:\n  /deep-link register   - Register protocol handler\n  /deep-link unregister - Unregister protocol handler\n  /deep-link parse <url> - Parse a deep link URL\n  /deep-link test        - Test deep link parsing",
+                    "Deep Link Status\n\nProtocol: {}://\nRegistered: {}\n\nCommands:\n  /deep-link register   - Register protocol handler\n  /deep-link unregister - Unregister protocol handler\n  /deep-link parse <url> - Parse a deep link URL\n  /deep-link test        - Test deep link parsing",
                     handler.protocol, handler.registered
                 ),
             );
@@ -110,18 +107,18 @@ pub async fn teleport(mut ctx: CommandContext<'_>, args: Vec<String>) -> Command
             match manager.connect(&endpoint, &name).await {
                 Ok(id) => push_msg(
                     &mut ctx,
-                    format!("✅ Connected to {}\nSession ID: {}", endpoint, id),
+                    format!("Connected to {}\nSession ID: {}", endpoint, id),
                 ),
-                Err(e) => push_msg(&mut ctx, format!("❌ Connection failed: {}", e)),
+                Err(e) => push_msg(&mut ctx, format!("Connection failed: {}", e)),
             }
         }
         "list" => {
             let manager = crate::core::teleport::TeleportManager::new();
             let sessions = manager.list_sessions();
             if sessions.is_empty() {
-                push_msg(&mut ctx, "📡 No active teleport sessions");
+                push_msg(&mut ctx, "No active teleport sessions");
             } else {
-                let mut output = String::from("📡 Teleport Sessions:\n\n");
+                let mut output = String::from("Teleport Sessions:\n\n");
                 for session in sessions {
                     output.push_str(&format!(
                         "  {} - {} ({:?})\n",
@@ -134,7 +131,7 @@ pub async fn teleport(mut ctx: CommandContext<'_>, args: Vec<String>) -> Command
         _ => {
             push_msg(
                 &mut ctx,
-                "📡 Teleport - Remote Session Manager\n\nCommands:\n  /teleport connect <endpoint> [name] - Connect to remote\n  /teleport list                       - List sessions\n  /teleport disconnect <id>            - Disconnect session\n  /teleport send <id> <message>        - Send message",
+                "Teleport - Remote Session Manager\n\nCommands:\n  /teleport connect <endpoint> [name] - Connect to remote\n  /teleport list                       - List sessions\n  /teleport disconnect <id>            - Disconnect session\n  /teleport send <id> <message>        - Send message",
             );
         }
     }
@@ -172,11 +169,11 @@ pub(crate) async fn wiki_in(
             let manager = crate::core::wiki::WikiManager::new(&wiki_path.to_string_lossy());
             let results = manager.search(&query);
             if results.is_empty() {
-                push_msg(&mut ctx, format!("📚 No wiki pages found for: {}", query));
+                push_msg(&mut ctx, format!("No wiki pages found for: {}", query));
             } else {
-                let mut output = format!("📚 Wiki search results for '{}':\n\n", query);
+                let mut output = format!("Wiki search results for '{}':\n\n", query);
                 for page in results {
-                    output.push_str(&format!("  📄 {} ({})\n", page.title, page.id));
+                    output.push_str(&format!("  {} ({})\n", page.title, page.id));
                 }
                 push_msg(&mut ctx, output);
             }
@@ -193,7 +190,7 @@ pub(crate) async fn wiki_in(
             let page = manager.create_page(&title, "", vec![]);
             push_msg(
                 &mut ctx,
-                format!("✅ Created wiki page: {} ({})", page.title, page.id),
+                format!("Created wiki page: {} ({})", page.title, page.id),
             );
         }
         _ => {
@@ -201,12 +198,12 @@ pub(crate) async fn wiki_in(
             if manager.pages.is_empty() {
                 push_msg(
                     &mut ctx,
-                    "📚 No wiki pages found\n\nCreate one with: /wiki create <title>",
+                    "No wiki pages found\n\nCreate one with: /wiki create <title>",
                 );
             } else {
-                let mut output = String::from("📚 Wiki Pages:\n\n");
+                let mut output = String::from("Wiki Pages:\n\n");
                 for page in &manager.pages {
-                    output.push_str(&format!("  📄 {} ({})\n", page.title, page.id));
+                    output.push_str(&format!("  {} ({})\n", page.title, page.id));
                 }
                 push_msg(&mut ctx, output);
             }
@@ -224,20 +221,20 @@ pub async fn buddy(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
 
     match sub.as_str() {
         "enable" | "on" => {
-            push_msg(&mut ctx, "🤖 Buddy mode enabled!\n\nHello! I'm your coding buddy. Let's build something great together!");
+            push_msg(&mut ctx, "Buddy mode enabled!\n\nHello! I'm your coding buddy. Let's build something great together!");
         }
         "disable" | "off" => {
-            push_msg(&mut ctx, "🤖 Buddy mode disabled");
+            push_msg(&mut ctx, "Buddy mode disabled");
         }
         "encourage" => {
             let messages = vec![
-                "You're doing amazing! Every line of code is a step forward. 💪",
-                "Keep going! You're making great progress! 🚀",
+                "You're doing amazing! Every line of code is a step forward. ",
+                "Keep going! You're making great progress! ",
                 "That's the spirit! You've got this! ⭐",
-                "Don't give up! The best code comes from persistence! 🎯",
+                "Don't give up! The best code comes from persistence! ",
             ];
             let idx = (chrono::Utc::now().timestamp() as usize) % messages.len();
-            push_msg(&mut ctx, format!("🤖 {}", messages[idx]));
+            push_msg(&mut ctx, format!("{}", messages[idx]));
         }
         "celebrate" => {
             let achievement = rest.join(" ");
@@ -246,17 +243,14 @@ pub async fn buddy(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
             } else {
                 push_msg(
                     &mut ctx,
-                    format!(
-                        "🎉 Incredible work on {}! You should be proud!",
-                        achievement
-                    ),
+                    format!("Incredible work on {}! You should be proud!", achievement),
                 );
             }
         }
         _ => {
             push_msg(
                 &mut ctx,
-                "🤖 Buddy Mode - Your Coding Companion\n\nCommands:\n  /buddy enable     - Enable buddy mode\n  /buddy disable    - Disable buddy mode\n  /buddy encourage  - Get encouragement\n  /buddy celebrate <achievement> - Celebrate an achievement",
+                "Buddy Mode - Your Coding Companion\n\nCommands:\n  /buddy enable     - Enable buddy mode\n  /buddy disable    - Disable buddy mode\n  /buddy encourage  - Get encouragement\n  /buddy celebrate <achievement> - Celebrate an achievement",
             );
         }
     }
@@ -339,7 +333,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let created = run_wiki(dir.path(), &["create", "Build", "Guide"]).await;
         assert!(
-            created.contains("✅ Created wiki page: Build Guide"),
+            created.contains("Created wiki page: Build Guide"),
             "{created}"
         );
 
@@ -402,7 +396,7 @@ mod tests {
         run_wiki(dir.path(), &["create", "Alpha"]).await;
 
         let out = run_wiki(dir.path(), &["list"]).await;
-        assert!(out.starts_with("📚 Wiki Pages:"), "{out}");
+        assert!(out.starts_with("Wiki Pages:"), "{out}");
         let alpha = out.find("Alpha").expect("Alpha listed");
         let zebra = out.find("Zebra").expect("Zebra listed");
         assert!(alpha < zebra, "pages are sorted by title:\n{out}");
@@ -424,9 +418,9 @@ mod tests {
     #[tokio::test]
     async fn deep_link_parse_recognizes_each_action_kind() {
         let cases = [
-            ("cc://open/src/main.rs", "📁 Open File: src/main.rs"),
-            ("cc://session/abc123", "🔄 Resume Session: abc123"),
-            ("cc://run/cargo", "▶️ Run Command: cargo"),
+            ("cc://open/src/main.rs", "Open File: src/main.rs"),
+            ("cc://session/abc123", "Resume Session: abc123"),
+            ("cc://run/cargo", "▶Run Command: cargo"),
         ];
         for (url, expected) in cases {
             let mut h = Harness::new();
@@ -511,8 +505,8 @@ mod tests {
         let mut h = Harness::new();
         buddy(h.ctx(), args(&["encourage"])).await.unwrap();
         let out = h.last();
-        assert!(out.starts_with("🤖 "), "{out}");
-        assert!(out.len() > "🤖 ".len(), "{out}");
+        assert!(out.starts_with(""), "{out}");
+        assert!(out.len() > "".len(), "{out}");
     }
 
     #[tokio::test]

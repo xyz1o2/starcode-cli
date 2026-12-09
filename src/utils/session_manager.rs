@@ -1,10 +1,12 @@
 use crate::core::utils::paths::current_project_star_dir;
-use crate::types::{ChatEntry, ChatEntryType, StarMessage, StarToolCall, StarUsage};
+use crate::types::{ChatEntry, ChatEntryType, StarMessage, StarUsage};
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+mod legacy_restore;
+use legacy_restore::reconstruct_legacy_agent_messages;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -40,6 +42,10 @@ fn latest_session_marker_path() -> Result<PathBuf, Box<dyn Error + Send + Sync>>
 
 /// Session IDs become part of a filesystem path, so keep them as portable filename atoms.
 fn session_path(id: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    session_path_in(&sessions_dir()?, id)
+}
+
+fn session_path_in(dir: &Path, id: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let valid = !id.is_empty()
         && id.len() <= 128
         && id
@@ -53,7 +59,7 @@ fn session_path(id: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         .into());
     }
 
-    Ok(sessions_dir()?.join(format!("{}.json", id)))
+    Ok(dir.join(format!("{}.json", id)))
 }
 
 pub async fn list_sessions() -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
@@ -78,14 +84,19 @@ pub async fn list_sessions() -> Result<Vec<String>, Box<dyn Error + Send + Sync>
 }
 
 pub async fn list_session_summaries() -> Result<Vec<SessionSummary>, Box<dyn Error + Send + Sync>> {
-    let dir = sessions_dir()?;
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
+    list_session_summaries_in(&sessions_dir()?).await
+}
 
-    let latest_id = read_latest_session_id().await.ok().flatten();
+pub(crate) async fn list_session_summaries_in(
+    dir: &Path,
+) -> Result<Vec<SessionSummary>, Box<dyn Error + Send + Sync>> {
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let latest_id = read_latest_session_id_in(dir).await.ok().flatten();
     let mut summaries = Vec::new();
-    let mut rd = tokio::fs::read_dir(&dir).await?;
     while let Some(ent) = rd.next_entry().await? {
         let path = ent.path();
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -97,6 +108,14 @@ pub async fn list_session_summaries() -> Result<Vec<SessionSummary>, Box<dyn Err
         let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
+        if session_path_in(dir, id).is_err()
+            || !ent
+                .file_type()
+                .await
+                .is_ok_and(|file_type| file_type.is_file())
+        {
+            continue;
+        }
         let content = match tokio::fs::read_to_string(&path).await {
             Ok(content) => content,
             Err(_) => continue,
@@ -173,106 +192,27 @@ pub fn agent_messages_for_restore(session: &Session) -> Vec<StarMessage> {
         .unwrap_or_else(|| reconstruct_legacy_agent_messages(&session.chat_history))
 }
 
-fn reconstruct_legacy_agent_messages(history: &[ChatEntry]) -> Vec<StarMessage> {
-    let mut messages = Vec::new();
-    let mut known_tool_call_ids = HashSet::new();
-
-    for entry in history {
-        if entry.is_welcome || entry.is_streaming == Some(true) {
-            continue;
-        }
-
-        match entry.entry_type {
-            ChatEntryType::User if !entry.content.trim().is_empty() => {
-                messages.push(StarMessage::user(entry.content.clone()));
-            }
-            ChatEntryType::User => {}
-            ChatEntryType::Assistant => {
-                let tool_calls = entry
-                    .tool_calls
-                    .as_ref()
-                    .map(|calls| valid_tool_calls(calls))
-                    .unwrap_or_default();
-                let has_content = !entry.content.trim().is_empty();
-                let has_reasoning = entry
-                    .reasoning_content
-                    .as_ref()
-                    .is_some_and(|reasoning| !reasoning.trim().is_empty());
-
-                if has_content || has_reasoning || !tool_calls.is_empty() {
-                    let mut message = StarMessage::assistant(entry.content.clone());
-                    if has_reasoning {
-                        message = message.with_reasoning(
-                            entry.reasoning_content.clone().expect("checked above"),
-                        );
-                    }
-                    if !tool_calls.is_empty() {
-                        known_tool_call_ids.extend(tool_calls.iter().map(|call| call.id.clone()));
-                        message = message.with_tool_calls(tool_calls);
-                    }
-                    messages.push(message);
-                }
-            }
-            ChatEntryType::ToolCall => {
-                let tool_call = entry
-                    .tool_call
-                    .as_ref()
-                    .filter(|call| valid_tool_call(call))
-                    .cloned();
-                if let Some(tool_call) = tool_call {
-                    known_tool_call_ids.insert(tool_call.id.clone());
-                    messages.push(StarMessage::assistant_with_tool_calls(vec![tool_call]));
-                }
-            }
-            ChatEntryType::ToolResult => {
-                let Some(tool_call_id) = entry
-                    .tool_call
-                    .as_ref()
-                    .map(|call| call.id.as_str())
-                    .filter(|id| known_tool_call_ids.contains(*id))
-                else {
-                    continue;
-                };
-                let output = entry
-                    .tool_result
-                    .as_ref()
-                    .and_then(|result| result.output.as_deref().or(result.error.as_deref()))
-                    .filter(|output| !output.trim().is_empty());
-                if let Some(output) = output {
-                    messages.push(StarMessage::tool(tool_call_id, output));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    messages
-}
-
-fn valid_tool_calls(calls: &[StarToolCall]) -> Vec<StarToolCall> {
-    calls
-        .iter()
-        .filter(|call| valid_tool_call(call))
-        .cloned()
-        .collect()
-}
-
-fn valid_tool_call(call: &StarToolCall) -> bool {
-    !call.id.trim().is_empty()
-        && !call.function.name.trim().is_empty()
-        && serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_ok()
-}
-
 pub async fn load_session(id: &str) -> Result<Session, Box<dyn Error + Send + Sync>> {
-    let p = session_path(id)?;
+    load_session_in(&sessions_dir()?, id).await
+}
 
-    if !p.exists() {
-        return Err(format!("Session '{}' not found", id).into());
+pub(crate) async fn load_session_in(
+    dir: &Path,
+    id: &str,
+) -> Result<Session, Box<dyn Error + Send + Sync>> {
+    let path = session_path_in(dir, id)?;
+    match tokio::fs::metadata(&path).await {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(format!("Session '{}' is not a regular file", id).into())
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("Session '{}' not found", id).into())
+        }
+        Err(error) => return Err(error.into()),
     }
-
-    let content = tokio::fs::read_to_string(&p).await?;
-    let session: Session = serde_json::from_str(&content)?;
-    Ok(session)
+    let content = tokio::fs::read_to_string(path).await?;
+    Ok(serde_json::from_str(&content)?)
 }
 
 pub async fn load_latest_session() -> Result<Session, Box<dyn Error + Send + Sync>> {
@@ -292,18 +232,55 @@ pub async fn delete_session(id: &str) -> Result<(), Box<dyn Error + Send + Sync>
 }
 
 pub async fn read_latest_session_id() -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-    let marker_path = latest_session_marker_path()?;
-    if !marker_path.exists() {
-        return Ok(None);
-    }
+    read_latest_session_id_in(&sessions_dir()?).await
+}
 
-    let id = tokio::fs::read_to_string(&marker_path).await?;
+pub(crate) async fn read_latest_session_id_in(
+    dir: &Path,
+) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+    let id = match tokio::fs::read_to_string(dir.join(".latest")).await {
+        Ok(id) => id,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let id = id.trim();
     if id.is_empty() {
         return Ok(None);
     }
 
-    Ok(Some(id.to_string()))
+    let target = session_path_in(dir, id)?;
+    match tokio::fs::metadata(target).await {
+        Ok(_) => return Ok(Some(id.to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // 删除会话可能留下悬空指针；仅隐式恢复回退，显式 ID 仍由 load_session 报错。
+    let mut newest: Option<(i64, String)> = None;
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(candidate) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if session_path_in(dir, candidate).is_err() || !entry.file_type().await?.is_file() {
+            continue;
+        }
+        let content = match tokio::fs::read_to_string(&path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let session: Session = serde_json::from_str(&content)?;
+        let candidate = (session.created_at, candidate.to_string());
+        if newest.as_ref().is_none_or(|current| candidate > *current) {
+            newest = Some(candidate);
+        }
+    }
+    Ok(newest.map(|(_, id)| id))
 }
 
 fn summarize_session(id: &str, session: &Session, is_latest: bool) -> SessionSummary {
@@ -384,7 +361,7 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{StarToolCallFunction, ToolResult};
+    use crate::types::{StarToolCall, StarToolCallFunction, ToolResult};
 
     fn tool_call(id: &str, name: &str, arguments: &str) -> StarToolCall {
         StarToolCall {
@@ -395,6 +372,133 @@ mod tests {
                 arguments: arguments.to_string(),
             },
         }
+    }
+
+    struct SessionTestProject {
+        original_dir: PathBuf,
+        _directory: tempfile::TempDir,
+    }
+
+    impl SessionTestProject {
+        fn new() -> Self {
+            let original_dir = std::env::current_dir().expect("读取原工作目录");
+            let directory = tempfile::tempdir().expect("创建隔离会话目录");
+            std::fs::create_dir(directory.path().join(".star")).expect("隔离项目存储");
+            // 会话存储读取缓存 cwd，必须使用正式切目录入口同步并清理路径缓存。
+            crate::core::utils::paths::set_current_dir(directory.path()).expect("进入隔离项目");
+            Self {
+                original_dir,
+                _directory: directory,
+            }
+        }
+    }
+
+    impl Drop for SessionTestProject {
+        fn drop(&mut self) {
+            crate::core::utils::paths::set_current_dir(&self.original_dir)
+                .expect("恢复工作目录及缓存");
+        }
+    }
+
+    async fn save_fixture_session(id: &str, created_at: i64) {
+        save_session_record(&Session {
+            id: id.to_string(),
+            created_at,
+            chat_history: vec![ChatEntry::user(id)],
+            agent_messages: None,
+            pending_local_context: None,
+            last_usage: None,
+        })
+        .await
+        .expect("保存隔离会话");
+    }
+
+    #[tokio::test]
+    async fn deleting_latest_session_keeps_implicit_resume_available() {
+        let _project = SessionTestProject::new();
+        save_fixture_session("oldest", 10).await;
+        save_fixture_session("remaining", 20).await;
+        save_fixture_session("deleted", 30).await;
+        delete_session("deleted").await.unwrap();
+
+        assert_eq!(
+            read_latest_session_id().await.unwrap().as_deref(),
+            Some("remaining")
+        );
+        assert_eq!(load_latest_session().await.unwrap().id, "remaining");
+        assert!(
+            load_session("deleted").await.is_err(),
+            "显式恢复不能偷换会话"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_last_session_leaves_no_implicit_resume_target() {
+        let _project = SessionTestProject::new();
+        save_fixture_session("only", 10).await;
+        delete_session("only").await.unwrap();
+        assert_eq!(read_latest_session_id().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn latest_session_keeps_existing_marker_authoritative() {
+        let _project = SessionTestProject::new();
+        save_fixture_session("newer-timestamp", 100).await;
+        save_fixture_session("chosen", 1).await;
+        delete_session("newer-timestamp").await.unwrap();
+        assert_eq!(
+            read_latest_session_id().await.unwrap().as_deref(),
+            Some("chosen")
+        );
+        std::fs::write(session_path("chosen").unwrap(), "{broken").unwrap();
+        assert_eq!(
+            read_latest_session_id().await.unwrap().as_deref(),
+            Some("chosen")
+        );
+        assert!(
+            load_latest_session().await.is_err(),
+            "原指针损坏必须暴露错误"
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_session_fallback_preserves_errors_and_canonical_filename() {
+        let _project = SessionTestProject::new();
+        save_fixture_session("canonical", 10).await;
+        save_fixture_session("deleted", 20).await;
+        delete_session("deleted").await.unwrap();
+        let path = session_path("canonical").unwrap();
+        let mut session: Session =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        session.id = "untrusted-embedded-id".to_string();
+        std::fs::write(&path, serde_json::to_string(&session).unwrap()).unwrap();
+        assert_eq!(
+            read_latest_session_id().await.unwrap().as_deref(),
+            Some("canonical")
+        );
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(
+            read_latest_session_id().await.is_err(),
+            "回退扫描不得吞掉损坏存档"
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_session_empty_missing_invalid_and_unreadable_markers_stay_distinct() {
+        let _project = SessionTestProject::new();
+        assert_eq!(read_latest_session_id().await.unwrap(), None);
+        save_fixture_session("saved", 1).await;
+        let marker = latest_session_marker_path().unwrap();
+        std::fs::write(&marker, " \n").unwrap();
+        assert_eq!(read_latest_session_id().await.unwrap(), None);
+        std::fs::write(&marker, "../outside").unwrap();
+        assert!(read_latest_session_id().await.is_err());
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert!(
+            read_latest_session_id().await.is_err(),
+            "标记读取 I/O 错误不得隐藏"
+        );
     }
 
     #[test]
@@ -511,6 +615,57 @@ mod tests {
         };
 
         assert!(agent_messages_for_restore(&session).is_empty());
+    }
+
+    #[test]
+    fn legacy_reconstruction_keeps_embedded_tool_calls_images_and_result_fallback_order() {
+        let first = tool_call("call_whitespace", "Read", "[]");
+        let second = tool_call("call_error", "Read", r#""any-json-value""#);
+        let image = crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "AA==".into(),
+            width: 1,
+            height: 1,
+        };
+        let mut image_entry = ChatEntry::user("  ");
+        image_entry.images.push(image.clone());
+        let history = vec![
+            image_entry,
+            ChatEntry::assistant_with_tool_calls(vec![first.clone(), second.clone()]),
+            ChatEntry::tool_result(
+                "whitespace output takes precedence over error",
+                first,
+                ToolResult {
+                    success: false,
+                    output: Some("  \n".to_string()),
+                    error: Some("must not replace selected output".to_string()),
+                    data: None,
+                    llm_content: Some("not used for restored tool output".to_string()),
+                },
+            ),
+            ChatEntry::tool_result(
+                "fallback to error only when output is absent",
+                second,
+                ToolResult {
+                    success: false,
+                    output: None,
+                    error: Some("restored error".to_string()),
+                    data: None,
+                    llm_content: None,
+                },
+            ),
+        ];
+
+        let messages = reconstruct_legacy_agent_messages(&history);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content.as_deref(), Some("  "));
+        assert_eq!(messages[0].images, vec![image]);
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].tool_calls.as_ref().unwrap().len(), 2);
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_error"));
+        assert_eq!(messages[2].content.as_deref(), Some("restored error"));
     }
 
     #[test]

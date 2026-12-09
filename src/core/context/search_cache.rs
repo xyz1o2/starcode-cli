@@ -1,7 +1,7 @@
 // ── Search Engine Cache Manager ──────────────────────────────────────────────
 //
 // Replaces the global static Mutex caches that were in codebase_search.
-// Uses parking_lot::RwLock (no poisoning) + LRU eviction for bounded memory.
+// Uses parking_lot::RwLock (no poisoning) + true LRU eviction for bounded memory.
 //
 // Architecture decision: caches are owned by ContextEngine and passed to
 // semantic search functions via Arc. When None (standalone/test), caching
@@ -10,9 +10,9 @@
 use super::search_engine::SearchEngine;
 use lru::LruCache;
 use parking_lot::RwLock;
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -24,9 +24,12 @@ pub struct CachedSearchEngine {
 }
 
 /// Maximum number of cached search engines (one per project + budget profile).
-const MAX_CACHED_ENGINES: usize = 3;
+///
+/// 之前是 3，且淘汰是随机的：多项目/多 profile 切换时热点引擎会被无辜踢出，
+/// 下一次检索只能全量重建。改成 LRU + 6 个槽位后热点常驻。
+const MAX_CACHED_ENGINES: usize = 6;
 /// Maximum number of cached query results.
-const MAX_CACHED_QUERIES: usize = 64;
+const MAX_CACHED_QUERIES: usize = 256;
 
 /// 引擎的轻量元信息（不克隆整个引擎），供状态展示与预算核算。
 #[derive(Debug, Clone, Copy)]
@@ -63,9 +66,13 @@ pub enum PatchOutcome {
 /// correct behaviour for caches where data can always be rebuilt.
 pub struct SearchEngineCacheManager {
     /// Cached pre-built SearchEngines, keyed by (canonical_project_root, budget_profile_key).
-    engine_cache: RwLock<HashMap<(PathBuf, String), CachedSearchEngine>>,
+    ///
+    /// 必须是真正的 LRU：`get_engine` 命中会把条目提到队首，热点项目不会被
+    /// 随机淘汰。原先的 HashMap + `iter().next()` 淘汰等同于随机丢弃。
+    engine_cache: RwLock<LruCache<(PathBuf, String), CachedSearchEngine>>,
     /// LRU query result cache, keyed by (canonical_root, query, index_mtime).
     query_cache: RwLock<LruCache<(PathBuf, String, Option<SystemTime>), String>>,
+    revision: AtomicU64,
 }
 
 /// 进程级共享的搜索引擎缓存。
@@ -125,7 +132,10 @@ pub fn shared_root_identifier_vocabulary(root: &Path, limit: usize) -> Option<Ve
 impl SearchEngineCacheManager {
     pub fn new() -> Self {
         Self {
-            engine_cache: RwLock::new(HashMap::new()),
+            engine_cache: RwLock::new(LruCache::new(
+                NonZeroUsize::new(MAX_CACHED_ENGINES).unwrap(),
+            )),
+            revision: AtomicU64::new(0),
             query_cache: RwLock::new(LruCache::new(
                 NonZeroUsize::new(MAX_CACHED_QUERIES).unwrap(),
             )),
@@ -138,7 +148,9 @@ impl SearchEngineCacheManager {
         key: &(PathBuf, String),
         current_mtime: Option<SystemTime>,
     ) -> Option<SearchEngine> {
-        let cache = self.engine_cache.read();
+        // LruCache::get 需要 &mut，命中即提到最近使用端。搜索结果重建成本很高，
+        // 这里的写锁代价远小于一次全量索引。
+        let mut cache = self.engine_cache.write();
         cache.get(key).and_then(|cached| {
             if cached.index_mtime == current_mtime && current_mtime.is_some() {
                 Some(cached.engine.clone())
@@ -156,14 +168,14 @@ impl SearchEngineCacheManager {
     ) -> Option<(SearchEngine, Option<SystemTime>)> {
         let cache = self.engine_cache.read();
         cache
-            .get(key)
+            .peek(key)
             .map(|cached| (cached.engine.clone(), cached.index_mtime))
     }
 
     /// 引擎的元信息快照（不克隆引擎本体）。
     pub fn engine_meta(&self, key: &(PathBuf, String)) -> Option<EngineMeta> {
         let cache = self.engine_cache.read();
-        cache.get(key).map(|cached| EngineMeta {
+        cache.peek(key).map(|cached| EngineMeta {
             doc_count: cached.engine.doc_count(),
             total_bytes: cached.engine.total_bytes(),
             index_mtime: cached.index_mtime,
@@ -255,28 +267,86 @@ impl SearchEngineCacheManager {
     where
         F: FnOnce(&mut SearchEngine) -> bool,
     {
-        let mut cache = self.engine_cache.write();
-        let Some(cached) = cache.get_mut(key) else {
-            return PatchOutcome::Missing;
+        // 补丁只修改私有副本；回调 panic 时不留下部分更新的共享引擎。
+        let (mut cached, revision) = {
+            let cache = self.engine_cache.read();
+            let Some(cached) = cache.peek(key) else {
+                return PatchOutcome::Missing;
+            };
+            if cached.index_mtime != expected_mtime {
+                return PatchOutcome::Stale;
+            }
+            (cached.clone(), self.revision())
         };
-        if cached.index_mtime != expected_mtime {
+        let _changed = f(&mut cached.engine);
+        let mut cache = self.engine_cache.write();
+        if self.revision() != revision {
             return PatchOutcome::Stale;
         }
-        let _changed = f(&mut cached.engine);
         cached.index_mtime = new_mtime;
+        cache.put(key.clone(), cached);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.clear_root_queries(&key.0);
         PatchOutcome::Applied
     }
 
     /// Store a search engine in the cache. Evicts oldest entry if at capacity.
     pub fn put_engine(&self, key: (PathBuf, String), cached: CachedSearchEngine) {
         let mut cache = self.engine_cache.write();
-        if cache.len() >= MAX_CACHED_ENGINES && !cache.contains_key(&key) {
-            // Evict a random entry (simple FIFO via drain)
-            if let Some(oldest_key) = cache.iter().next().map(|(k, _)| k.clone()) {
-                cache.remove(&oldest_key);
+        // LruCache 自己负责淘汰最久未用的条目，不再手工随机丢一个。
+        cache.put(key.clone(), cached);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.clear_root_queries(&key.0);
+    }
+
+    fn clear_root_queries(&self, root: &Path) {
+        let mut queries = self.query_cache.write();
+        let keys: Vec<_> = queries
+            .iter()
+            .filter(|(key, _)| key.0 == root)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            queries.pop(&key);
+        }
+    }
+
+    /// 编辑发生后立即失效结果和引擎令牌，不等 index.json 写盘。
+    pub fn invalidate_root(&self, root: &Path) {
+        let mut engines = self.engine_cache.write();
+        for ((path, _), cached) in engines.iter_mut() {
+            if path == root {
+                cached.index_mtime = None;
             }
         }
-        cache.insert(key, cached);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.clear_root_queries(root);
+    }
+
+    /// 根注销时释放其引擎及结果，不影响其他根。
+    pub fn remove_root(&self, root: &Path) {
+        let mut engines = self.engine_cache.write();
+        engines.retain(|(path, _), _| path != root);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.clear_root_queries(root);
+    }
+
+    /// 查询计算期间若发生失效，禁止把旧结果重新塞回缓存。
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// 仅发布基于同一缓存修订计算出的查询。
+    pub fn put_query_if_revision(
+        &self,
+        key: (PathBuf, String, Option<SystemTime>),
+        output: String,
+        revision: u64,
+    ) {
+        let mut queries = self.query_cache.write();
+        if self.revision() == revision {
+            queries.put(key, output);
+        }
     }
 
     /// Look up a cached query result.
@@ -475,6 +545,94 @@ mod tests {
 
     /// mtime 为 None（index.json 从未写过）时 `get_engine` 不应命中 ——
     /// 没有令牌就没有并发校验，此时必须回退全量重建。
+    #[test]
+    fn root_invalidation_removes_same_query_and_engine_for_only_that_root() {
+        let cache = SearchEngineCacheManager::new();
+        let root_a = PathBuf::from("/project/a");
+        let root_b = PathBuf::from("/project/b");
+        let t0 = SystemTime::now();
+        for root in [&root_a, &root_b] {
+            let key = (root.clone(), "engine".to_string());
+            cache.put_engine(
+                key,
+                CachedSearchEngine {
+                    engine: test_engine(&["src.rs"]),
+                    index_mtime: Some(t0),
+                },
+            );
+            cache.put_query(
+                (root.clone(), "same query".into(), Some(t0)),
+                format!("{} old", root.display()),
+            );
+        }
+
+        cache.invalidate_root(&root_a);
+
+        assert_eq!(
+            cache.get_query(&(root_a.clone(), "same query".into(), Some(t0))),
+            None
+        );
+        assert!(cache
+            .get_engine(&(root_a, "engine".into()), Some(t0))
+            .is_none());
+        assert_eq!(
+            cache
+                .get_query(&(root_b.clone(), "same query".into(), Some(t0)))
+                .as_deref(),
+            Some("/project/b old")
+        );
+        assert!(cache
+            .get_engine(&(root_b, "engine".into()), Some(t0))
+            .is_some());
+    }
+
+    #[test]
+    fn query_computed_before_invalidation_cannot_be_published_afterward() {
+        let cache = SearchEngineCacheManager::new();
+        let root = PathBuf::from("/project/revision");
+        let revision = cache.revision();
+        cache.invalidate_root(&root);
+        cache.put_query_if_revision((root.clone(), "q".into(), None), "old".into(), revision);
+        assert_eq!(cache.get_query(&(root, "q".into(), None)), None);
+    }
+
+    /// 热点引擎不能被随机淘汰：引擎缓存必须是真正的 LRU。
+    #[test]
+    fn engine_cache_evicts_least_recently_used_not_hot_entries() {
+        let cache = SearchEngineCacheManager::new();
+        let mtime = Some(SystemTime::now());
+
+        for i in 0..MAX_CACHED_ENGINES {
+            cache.put_engine(
+                key(&format!("/proj/{i}")),
+                CachedSearchEngine {
+                    engine: test_engine(&["a.rs"]),
+                    index_mtime: mtime,
+                },
+            );
+        }
+
+        // 0 号刚被访问，成为最近使用项。
+        assert!(cache.get_engine(&key("/proj/0"), mtime).is_some());
+
+        // 再插入一项触发淘汰：被淘汰的应当是最久未用的 1 号，而不是 0 号。
+        cache.put_engine(
+            key(&format!("/proj/{}", MAX_CACHED_ENGINES)),
+            CachedSearchEngine {
+                engine: test_engine(&["a.rs"]),
+                index_mtime: mtime,
+            },
+        );
+        assert!(
+            cache.get_engine(&key("/proj/0"), mtime).is_some(),
+            "最近访问的引擎必须留在缓存里"
+        );
+        assert!(
+            cache.get_engine(&key("/proj/1"), mtime).is_none(),
+            "最久未用的引擎应当被淘汰"
+        );
+    }
+
     #[test]
     fn engine_without_mtime_never_hits() {
         let cache = SearchEngineCacheManager::new();

@@ -1,12 +1,9 @@
 use ratatui::{
-    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, Paragraph, Wrap},
-    Frame,
 };
 
-use crate::types::{ChatEntry, ChatEntryType, EntryStatus};
+use crate::types::{ChatEntry, ChatEntryType};
 use crate::ui::state::ChatState;
 
 /// 折叠组的最大预览行数
@@ -22,8 +19,6 @@ pub fn render_collapsed_group(
     area_width: usize,
 ) -> Vec<Line<'static>> {
     let is_expanded = entry.is_collapsed == Some(false);
-    let entries = entry.collapsed_entries.as_ref();
-    let summary = entry.collapse_summary.as_ref();
 
     if is_expanded {
         // 展开状态：渲染所有子条目
@@ -36,9 +31,9 @@ pub fn render_collapsed_group(
 
 /// 渲染折叠状态的摘要
 fn render_collapsed_summary(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
-    area_width: usize,
+    _area_width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let entries = entry.collapsed_entries.as_ref();
@@ -49,7 +44,7 @@ fn render_collapsed_summary(
 
     // 获取摘要文本
     let summary_text = summary
-        .map(|s| truncate_str(s, MAX_SUMMARY_LENGTH))
+        .map(|s| crate::ui::utils::text::truncate_display(s, MAX_SUMMARY_LENGTH))
         .unwrap_or_else(|| {
             // 自动生成摘要
             if let Some(entries) = entries {
@@ -97,7 +92,7 @@ fn render_collapsed_summary(
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default()),
             Span::styled(
-                format!("⚠ {} error(s) occurred", errors),
+                format!("{} error(s) occurred", errors),
                 Style::default().fg(Color::Red),
             ),
         ]));
@@ -130,7 +125,7 @@ fn render_expanded_group(
             // 为每个子条目添加缩进
             let sub_lines = render_sub_entry(state, sub_entry, area_width.saturating_sub(2));
 
-            for (j, line) in sub_lines.into_iter().enumerate() {
+            for line in sub_lines {
                 let mut indented_spans = vec![Span::styled("  ", Style::default())];
                 indented_spans.extend(line.spans);
                 lines.push(Line::from(indented_spans));
@@ -165,7 +160,7 @@ fn render_sub_entry(state: &ChatState, entry: &ChatEntry, width: usize) -> Vec<L
 
 /// 渲染工具调用子条目
 fn render_tool_call_sub_entry(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -184,7 +179,10 @@ fn render_tool_call_sub_entry(
         ]));
 
         // 参数预览
-        let args_preview = truncate_str(&tc.function.arguments, width.saturating_sub(4));
+        let args_preview = crate::ui::utils::text::truncate_display(
+            &tc.function.arguments,
+            width.saturating_sub(4),
+        );
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default()),
             Span::styled(args_preview, crate::ui::themes::theme::muted_style()),
@@ -196,7 +194,7 @@ fn render_tool_call_sub_entry(
 
 /// 渲染工具结果子条目
 fn render_tool_result_sub_entry(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -213,7 +211,8 @@ fn render_tool_result_sub_entry(
     };
 
     // 结果内容预览
-    let content_preview = truncate_str(&entry.content, width.saturating_sub(4));
+    let content_preview =
+        crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     lines.push(Line::from(vec![
         Span::styled(icon, Style::default().fg(color)),
         Span::styled(" ", Style::default()),
@@ -225,17 +224,18 @@ fn render_tool_result_sub_entry(
 
 /// 渲染助手消息子条目
 fn render_assistant_sub_entry(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
     // 助手消息预览
-    let content_preview = truncate_str(&entry.content, width.saturating_sub(4));
+    let content_preview =
+        crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("✦ ", Style::default().fg(Color::Blue)),
+            Span::styled("", Style::default().fg(Color::Blue)),
             Span::styled(content_preview, Style::default().fg(Color::White)),
         ]));
     }
@@ -244,14 +244,19 @@ fn render_assistant_sub_entry(
 }
 
 /// 渲染用户消息子条目
-fn render_user_sub_entry(state: &ChatState, entry: &ChatEntry, width: usize) -> Vec<Line<'static>> {
+fn render_user_sub_entry(
+    _state: &ChatState,
+    entry: &ChatEntry,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
     // 用户消息预览
-    let content_preview = truncate_str(&entry.content, width.saturating_sub(4));
+    let content_preview =
+        crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(Color::Blue)),
+            Span::styled("", Style::default().fg(Color::Blue)),
             Span::styled(content_preview, Style::default().fg(Color::White)),
         ]));
     }
@@ -261,13 +266,14 @@ fn render_user_sub_entry(state: &ChatState, entry: &ChatEntry, width: usize) -> 
 
 /// 渲染通用子条目
 fn render_generic_sub_entry(
-    state: &ChatState,
+    _state: &ChatState,
     entry: &ChatEntry,
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
-    let content_preview = truncate_str(&entry.content, width.saturating_sub(4));
+    let content_preview =
+        crate::ui::utils::text::truncate_display(&entry.content, width.saturating_sub(4));
     if !content_preview.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default()),
@@ -339,22 +345,14 @@ fn build_status_indicators(tool_calls: usize, errors: usize, successes: usize) -
     }
 
     if successes > 0 {
-        indicators.push(format!("{} ✓", successes));
+        indicators.push(format!("{} ", successes));
     }
 
     if errors > 0 {
-        indicators.push(format!("{} ✗", errors));
+        indicators.push(format!("{} ", errors));
     }
 
     indicators.join(" · ")
-}
-
-/// 截断字符串
-///
-/// 以前是字节切片 `&s[..n]`，切点落在多字节字符中间直接 panic；现在统一走
-/// 显示宽度口径（`utils::text::truncate_display`）。
-fn truncate_str(s: &str, max_len: usize) -> String {
-    crate::ui::utils::text::truncate_display(s, max_len)
 }
 
 /// 折叠组的切换逻辑

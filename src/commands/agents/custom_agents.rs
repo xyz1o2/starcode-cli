@@ -313,7 +313,7 @@ pub(super) async fn create_agent_in(
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
 
     let msg = format!(
-        "✅ Agent 已创建
+        "Agent 已创建
 
 - id: `{}`
 - scope: `{}`
@@ -449,7 +449,7 @@ pub(super) async fn edit_agent_in(
     }
 
     let msg = format!(
-        "✅ Agent 已更新
+        "Agent 已更新
 
 - id: `{}`
 - scope: `{}`
@@ -482,9 +482,9 @@ pub(super) async fn delete_agent_in(
     let storage = crate::core::config::storage::Storage::new(cwd.to_path_buf());
     let Some((path, scope)) = resolve_agent_path(&storage, &name, user) else {
         let msg = if user {
-            format!("⚠️ 未找到 user scope agent `{}`", name)
+            format!("未找到 user scope agent `{}`", name)
         } else {
-            format!("⚠️ 未找到 agent `{}` (checked project + user scopes)", name)
+            format!("未找到 agent `{}` (checked project + user scopes)", name)
         };
         ctx.state
             .chat_history
@@ -497,7 +497,7 @@ pub(super) async fn delete_agent_in(
         .map_err(|e| format!("failed to remove {}: {}", path.display(), e))?;
 
     let msg = format!(
-        "✅ 已删除 agent `{}` from {} scope
+        "已删除 agent `{}` from {} scope
 - path: `{}`",
         name,
         agent_scope_label(scope),
@@ -562,7 +562,7 @@ pub(super) async fn add_agent_in(
         .map_err(|e| format!("failed to write agent file: {}", e))?;
 
     let msg = format!(
-        "✅ Agent 已添加
+        "Agent 已添加
 
 - name: `{}`
 - path: `{}`",
@@ -598,9 +598,9 @@ pub(super) async fn remove_agent_in(
     }
 
     let msg = if removed {
-        format!("✅ 已删除 agent `{}`", name)
+        format!("已删除 agent `{}`", name)
     } else {
-        format!("⚠️ 未找到 agent `{}` (仅检查项目级 .star/agents)", name)
+        format!("未找到 agent `{}` (仅检查项目级 .star/agents)", name)
     };
 
     ctx.state
@@ -731,7 +731,7 @@ mod tests {
         assert!(content.contains("PR review quality gate"), "{content}");
 
         let out = last(&state);
-        assert!(out.contains("✅ Agent 已创建"), "{out}");
+        assert!(out.contains("Agent 已创建"), "{out}");
         assert!(out.contains("- id: `reviewer`"), "{out}");
         assert!(out.contains("- scope: `project`"), "{out}");
         assert!(out.contains(&path.display().to_string()), "{out}");
@@ -960,7 +960,7 @@ mod tests {
         assert!(!content.contains("old description"), "{content}");
         assert!(content.contains("claude-sonnet-5-5"), "{content}");
         assert!(content.contains("Read"), "tools must survive: {content}");
-        assert!(last(&state).contains("✅ Agent 已更新"));
+        assert!(last(&state).contains("Agent 已更新"));
     }
 
     #[tokio::test]
@@ -1182,7 +1182,7 @@ mod tests {
 
         assert!(!agents_dir(dir.path()).join("reviewer.md").exists());
         let out = last(&state);
-        assert!(out.contains("✅ 已删除 agent `reviewer`"), "{out}");
+        assert!(out.contains("已删除 agent `reviewer`"), "{out}");
         assert!(out.contains("from project scope"), "{out}");
     }
 
@@ -1313,7 +1313,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(last(&state).contains("✅ 已删除 agent `reviewer`"));
+        assert!(last(&state).contains("已删除 agent `reviewer`"));
         assert!(!agents_dir(dir.path()).join("reviewer.md").exists());
 
         remove_agent_in(

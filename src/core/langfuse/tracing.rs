@@ -3,7 +3,7 @@ use super::convert::{ErrorEvent, EventConverter, LlmCall, ToolCall};
 use super::sanitize::DataSanitizer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 /// Trace状态
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,7 +269,7 @@ impl TraceManager {
         let span_id = uuid::Uuid::new_v4().to_string();
 
         // 清理输入数据
-        let sanitized_input = self.sanitizer.sanitize_value(converted.input);
+        let _sanitized_input = self.sanitizer.sanitize_value(converted.input);
         let sanitized_output = converted.output.map(|o| self.sanitizer.sanitize_value(o));
 
         self.client

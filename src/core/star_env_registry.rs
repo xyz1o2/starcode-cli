@@ -33,13 +33,24 @@ pub const DOCUMENTED_STAR_ENVS: &[&str] = &[
     "STAR_LOG_ENABLED",
     "STAR_LOG_DIR",
     "STAR_PROMPT_DIR",
+    "STAR_RUNTIME_SUPERVISOR",
+    "STAR_RUNTIME_SUPERVISOR_PHASE",
+    "STAR_RUNTIME_SUPERVISOR_STRATEGY",
     "STAR_TOOL_TIMEOUT_SECS",
     // AgentMail 局域网互通（docs/agent-messaging-design.zh-CN.md §7）
     "STAR_AGENT_MAIL_ENABLED",
     "STAR_AGENT_MAIL_HOST",
     "STAR_AGENT_MAIL_KEY",
     "STAR_AGENT_MAIL_PORT",
+    "STAR_AGENT_MAIL_NAME",
     "STAR_AGENT_PEERS",
+    // AgentMail 自动发现（agent/messaging/discovery.rs）
+    "STAR_AGENT_DISCOVERY",
+    "STAR_AGENT_DISCOVERY_ADDR",
+    "STAR_AGENT_DISCOVERY_FORWARD",
+    "STAR_AGENT_DISCOVERY_IFACE",
+    "STAR_AGENT_DISCOVERY_INTERVAL",
+    "STAR_AGENT_DISCOVERY_UNICAST",
     // 自调参防护（core/self_tuning）
     "STAR_SELFTUNING_LOCKED",
     "STAR_SELFTUNING_MAX_SETS",
@@ -158,6 +169,58 @@ mod tests {
             ghost.is_empty(),
             "CLAUDE.md 提到但代码无消费点的 STAR_*: {:?}。更新文档或恢复实现。",
             ghost
+        );
+    }
+
+    /// 对账 3：人读版 `.star_env_registry.py` 与 Rust 文档级清单必须一致。
+    /// 两份清单手工维护，缺少这条测试时任何一侧漂移都不会被 CI 发现。
+    #[test]
+    fn documented_python_registry_matches_rust_list() {
+        let Ok(py) = std::fs::read_to_string(".star_env_registry.py") else {
+            return;
+        };
+        let mut documented = std::collections::HashSet::new();
+        let mut in_list = false;
+        for line in py.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("DOCUMENTED = [") {
+                in_list = true;
+                continue;
+            }
+            if in_list && trimmed.starts_with(']') {
+                break;
+            }
+            if !in_list {
+                continue;
+            }
+            if let Some(name) = trimmed
+                .strip_prefix('"')
+                .and_then(|rest| rest.split('"').next())
+            {
+                if name.starts_with("STAR_") {
+                    documented.insert(name.to_string());
+                }
+            }
+        }
+        assert!(
+            !documented.is_empty(),
+            "无法从 .star_env_registry.py 解析 DOCUMENTED 列表"
+        );
+        let missing: Vec<&str> = DOCUMENTED_STAR_ENVS
+            .iter()
+            .copied()
+            .filter(|name| !documented.contains(*name))
+            .collect();
+        let extra: Vec<&str> = documented
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !DOCUMENTED_STAR_ENVS.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "STAR_* 注册表漂移：Rust 缺失={:?}，Python 额外={:?}",
+            missing,
+            extra
         );
     }
 }

@@ -130,7 +130,7 @@ pub fn recover_missing_tool_results(state: &mut ChatState, message_id: u64, reas
             llm_content: None,
         });
         state.chat_history[i].is_streaming = Some(false);
-        // 中断的工具结果同样是软失败：回合还在收尾，不提级红 ✗
+        // 中断的工具结果同样是软失败：回合还在收尾，不提级红
         // （回合走到 Error 时由 handle_error_message 统一提级）。
         state.chat_history[i].status = Some(EntryStatus::SoftError);
 
@@ -184,7 +184,7 @@ pub fn save_tool_output(tool_call: &crate::types::StarToolCall, output: &str) ->
 }
 
 /// 流式期间可安全立即执行的命令（纯 UI / 只读查询）。
-/// 会替换会话（/resume /clear）、与 agent 交互（/compress /review）、
+/// 会替换会话（/resume /clear）、与 agent 交互（/compact /review）、
 /// 或做破坏性操作（/session delete /restore）的命令不在此列，仍排队等待。
 fn is_streaming_safe_command(input: &str) -> bool {
     let Some(rest) = input.strip_prefix('/') else {
@@ -238,12 +238,12 @@ fn truncate_local_command_output(output: &str) -> String {
 
 /// 运行中输入的内容是不是一条「需求」。
 ///
-/// `/command`、`#memory`、`!shell` 都有各自的处理路径（开面板 / 改会话 / 直接跑
+/// `/command`、`!shell` 都有各自的处理路径（开面板 / 改会话 / 直接跑
 /// 命令），不能当需求插进对话。`![` 是 markdown 图片语法，与 `!shell` 无关，
 /// 按需求处理。
 fn is_plain_requirement(input: &str) -> bool {
     let trimmed = input.trim_start();
-    if trimmed.starts_with('/') || trimmed.starts_with('#') {
+    if trimmed.starts_with('/') {
         return false;
     }
     !(trimmed.starts_with('!') && !trimmed.starts_with("!["))
@@ -264,6 +264,8 @@ fn is_plain_requirement(input: &str) -> bool {
 async fn steer_user_message(
     state: &mut ChatState,
     user_input: String,
+    images: Vec<crate::types::ImageAttachment>,
+    intent: crate::types::InputIntent,
     agent_tx: &mpsc::Sender<AgentRequest>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // `@file` 引用与普通发送走同一套处理：插进对话的必须是展开后的正文。
@@ -302,7 +304,10 @@ async fn steer_user_message(
     }
 
     // 用户输入照常显示在聊天区。
-    state.chat_history.push(ChatEntry::user(user_input.clone()));
+    let mut entry = ChatEntry::user(user_input.clone());
+    entry.images = images.clone();
+    entry.input_intent = intent;
+    state.chat_history.push(entry);
 
     // 助手那条要么被切走（后半另起一条继续流），要么本来就不存在/是悬空的 ——
     // 两种情况都得把流的落点挪到用户消息**之后**，否则下一段助手内容会被追加
@@ -333,6 +338,23 @@ async fn steer_user_message(
     let message_id = state.next_message_id;
     state.next_message_id += 1;
 
+    if let Some(entry) = state
+        .chat_history
+        .iter_mut()
+        .rev()
+        .find(|entry| entry.entry_type == ChatEntryType::User && entry.content == user_input)
+    {
+        entry.group_id = Some(format!("user-message:{message_id}"));
+    }
+    state.steered_user_messages.push((
+        message_id,
+        crate::types::UserInput {
+            text: user_input.clone(),
+            images: images.clone(),
+            intent,
+        },
+    ));
+
     append_transcript_event(
         state,
         "user",
@@ -348,18 +370,41 @@ async fn steer_user_message(
     ));
 
     // 发出：runtime 在回合进行中会把它收进 steering 队列，agent 在下一轮开始时消费。
-    let _ = agent_tx
-        .send(AgentRequest::SendMessage {
+    let request = if images.is_empty() {
+        AgentRequest::SendMessage {
             message_id,
             message: final_message,
-        })
-        .await;
+        }
+    } else {
+        AgentRequest::SendUserInput {
+            message_id,
+            input: crate::types::UserInput {
+                text: final_message,
+                images,
+                intent,
+            },
+        }
+    };
+    if let Err(error) = agent_tx.send(request).await {
+        let images = match error.0 {
+            AgentRequest::SendUserInput { input, .. } => input.images,
+            _ => Vec::new(),
+        };
+        state.set_user_input(crate::types::UserInput {
+            text: user_input,
+            images,
+            intent,
+        });
+        state.is_processing = false;
+        state.is_streaming = false;
+        return Err("Agent worker channel closed".into());
+    }
 
-    state.current_status_line = Some(crate::core::i18n::t(
-        "ui.status.steered",
-        "已插入当前回合",
-        "Added to the running turn",
-    ));
+    // 提交回执是一次性反馈，不覆盖当前真正的运行阶段（例如正在执行的 Bash）。
+    state.push_toast(
+        &i18n::t1("ui.status.steered"),
+        crate::ui::state::store::ToastKind::Info,
+    );
 
     Ok(())
 }
@@ -369,6 +414,67 @@ pub async fn enqueue_user_message(
     user_input: String,
     agent_tx: &mpsc::Sender<AgentRequest>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    enqueue_user_input(
+        state,
+        crate::types::UserInput::command_eligible(user_input),
+        agent_tx,
+    )
+    .await
+}
+
+/// 保留内置命令优先级，未命中时将命令名与实参交给插件回退分发。
+fn parse_submitted_slash_command(input: &str) -> Option<(String, Vec<String>)> {
+    if let Some(parsed) = crate::commands::system::parse_command(input) {
+        let args = crate::commands::system::parsed_command_args(&parsed);
+        return Some((parsed.path[0].clone(), args));
+    }
+
+    let without_slash = input.trim().strip_prefix('/')?.trim();
+    let name_end = without_slash
+        .find(char::is_whitespace)
+        .unwrap_or(without_slash.len());
+    let name = &without_slash[..name_end];
+    if name.is_empty() {
+        return None;
+    }
+    // 直接解析原始尾部；重新拼接单词会丢失引号内的连续空白。
+    let args = crate::commands::system::split_command_args(&without_slash[name_end..]);
+    Some((name.to_string(), args))
+}
+
+pub async fn enqueue_user_input(
+    state: &mut ChatState,
+    input: crate::types::UserInput,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if crate::ui::services::session_restore::block_submission(state) {
+        state.pending_user_messages.push_back(input);
+        return Ok(());
+    }
+    let crate::types::UserInput {
+        text: user_input,
+        images,
+        intent,
+    } = input;
+    let commands_allowed = intent == crate::types::InputIntent::CommandEligible;
+    // 附件消息不可走命令分流或在离线时进入 steering；重试入口同样需要保护。
+    if !images.is_empty()
+        && (state.network_offline
+            || crate::core::offline::is_offline()
+            || state.current_model.trim().is_empty()
+            || (commands_allowed && user_input.trim_start().starts_with(['/', '!'])))
+    {
+        state.set_user_input(crate::types::UserInput {
+            text: user_input,
+            images,
+            intent,
+        });
+        state.push_toast(
+            &i18n::t1("ui.image.send_unavailable"),
+            crate::ui::state::ToastKind::Warning,
+        );
+        return Ok(());
+    }
     // Ensure we jump back to latest messages when user submits input.
     state.auto_follow = true;
 
@@ -380,18 +486,23 @@ pub async fn enqueue_user_message(
 
     // Save to command history (deduplicate consecutive entries)
     let trimmed = user_input.trim().to_string();
+    let history_input = crate::types::UserInput {
+        text: trimmed.clone(),
+        images: images.clone(),
+        intent,
+    };
     if !trimmed.is_empty() {
         let is_duplicate = state
             .command_history
             .front()
-            .map(|last| last == &trimmed)
+            .map(|last| last == &history_input)
             .unwrap_or(false);
         if !is_duplicate {
-            state.command_history.push_front(trimmed.clone());
+            state.command_history.push_front(history_input);
             if state.command_history.len() > 100 {
                 state.command_history.pop_back();
             }
-            crate::core::config::history_store::save_history(&state.command_history);
+            state.save_input_history();
         }
     }
     // Reset history navigation state
@@ -405,16 +516,23 @@ pub async fn enqueue_user_message(
     // 需求是个例外：它插进当前这一轮（模型下一次调用就能看到），不用等本轮
     // 跑完 —— 工具在等审批时用户补充的说明，正是要赶在下一轮之前送达的。
     if state.pending_confirmation_entry_idx.is_some() {
-        if is_plain_requirement(&user_input) {
-            return steer_user_message(state, user_input, agent_tx).await;
+        if !commands_allowed || is_plain_requirement(&user_input) {
+            return steer_user_message(state, user_input, images, intent, agent_tx).await;
         }
-        state.pending_user_messages.push_back(user_input);
+        state
+            .pending_user_messages
+            .push_back(crate::types::UserInput {
+                text: user_input,
+                images,
+                intent,
+            });
         return Ok(());
     }
 
     // 流式期间的"安全命令"直接执行，不进等待队列：
     // 仅限纯 UI / 只读查询类命令；会改动会话状态或与 agent 交互的命令仍排队
-    let is_safe_command_during_stream = is_streaming_safe_command(user_input.trim());
+    let is_safe_command_during_stream =
+        commands_allowed && is_streaming_safe_command(user_input.trim());
 
     // 「真正在流式中」= is_streaming && 不在取消宽限期内。
     // 取消宽限期里 is_streaming 仍是 true（用于 UI 动画平滑收尾），但不应拦住用户输入。
@@ -426,60 +544,25 @@ pub async fn enqueue_user_message(
 
     if (state.is_processing || actually_streaming) && !is_safe_command_during_stream {
         // 需求插进当前这一轮（模型下一次调用就能看到），不用等本轮跑完。
-        // 命令类（/ # !）仍排队 —— 它们各有各的处理路径，不是需求。
-        if is_plain_requirement(&user_input) {
-            return steer_user_message(state, user_input, agent_tx).await;
+        // 命令类（/ !）仍排队 —— 它们各有各的处理路径，不是需求。
+        if !commands_allowed || is_plain_requirement(&user_input) {
+            return steer_user_message(state, user_input, images, intent, agent_tx).await;
         }
-        state.pending_user_messages.push_back(user_input);
+        state
+            .pending_user_messages
+            .push_back(crate::types::UserInput {
+                text: user_input,
+                images,
+                intent,
+            });
         return Ok(());
     }
 
-    // Check for # shortcut (Memory)
-    if user_input.trim().starts_with('#') {
-        let content = user_input.trim()[1..].trim();
-        if !content.is_empty() {
-            if let Some(parsed) = crate::commands::system::parse_command("/memory add") {
-                // Keep the tagged text opaque: `#foo/bar` is memory content,
-                // not a command path or a quoted argument.
-                let mut args_vec = crate::commands::system::parsed_command_args(&parsed);
-                args_vec.push(content.to_string());
-
-                // Show the command in history as user message (preserving original input)
-                state.chat_history.push(ChatEntry::user(user_input.clone()));
-
-                let ctx = crate::commands::execution::CommandContext { state, agent_tx };
-
-                match crate::commands::handle_command(&parsed.path[0], args_vec, ctx).await {
-                    Ok(_) => return Ok(()),
-                    Err(e) => {
-                        state.chat_history.push(ChatEntry {
-                            is_streaming: Some(false),
-                            ..ChatEntry::assistant(format!("Command Error: {}", e))
-                        });
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-
     // Check for slash command
-    if user_input.trim().starts_with('/') {
-        let (command_name, args_vec) =
-            if let Some(parsed) = crate::commands::system::parse_command(&user_input) {
-                let args_vec = crate::commands::system::parsed_command_args(&parsed);
-                (parsed.path[0].clone(), args_vec)
-            } else {
-                let without_slash = user_input.trim()[1..].trim();
-                let parts = without_slash
-                    .split_whitespace()
-                    .map(|part| part.to_string())
-                    .collect::<Vec<_>>();
-                if parts.is_empty() {
-                    return Ok(());
-                }
-                (parts[0].clone(), parts[1..].to_vec())
-            };
+    if commands_allowed && user_input.trim().starts_with('/') {
+        let Some((command_name, args_vec)) = parse_submitted_slash_command(&user_input) else {
+            return Ok(());
+        };
 
         // Show the command in history as user message
         state.chat_history.push(ChatEntry::user(user_input.clone()));
@@ -503,11 +586,14 @@ pub async fn enqueue_user_message(
     //
     // `!cmd`  → 本地执行，并把输出追加进模型上下文（对标 Claude Code）
     // `!!cmd` → 本地执行，输出只给人看，不进上下文
-    if user_input.trim().starts_with('!') && !user_input.trim().starts_with("![") {
+    if commands_allowed
+        && user_input.trim().starts_with('!')
+        && !user_input.trim().starts_with("![")
+    {
         if state.approval_mode == crate::types::ApprovalMode::Plan {
             state.chat_history.push(ChatEntry {
                  is_streaming: Some(false),
-                 ..ChatEntry::assistant("⚠️ Plan Mode is active. Direct shell execution is disabled in this mode to prevent accidental changes. Please switch to Default mode (Shift+Tab) to execute commands.")
+                 ..ChatEntry::assistant("Plan Mode is active. Direct shell execution is disabled in this mode to prevent accidental changes. Please switch to Default mode (Shift+Tab) to execute commands.")
              });
             return Ok(());
         }
@@ -599,7 +685,7 @@ pub async fn enqueue_user_message(
         }
     }
 
-    // 离线模式：拒绝发送真正的消息（/、#、! 前缀在上方已分流，能走到这里的是普通消息）。
+    // 离线模式：拒绝发送真正的消息（/、! 前缀在上方已分流，能走到这里的是普通消息）。
     // 调用方在 enqueue 之前就清空了输入框（input.rs 的 reset_main_textarea），所以这里
     // 把文本放回去，用户 /network off 之后可以直接重发，不用重新打一遍。
     if state.network_offline || crate::core::offline::is_offline() {
@@ -607,7 +693,11 @@ pub async fn enqueue_user_message(
             "Offline mode is ON — message not sent. Use /network off to go back online.",
             crate::ui::state::store::ToastKind::Warning,
         );
-        state.textarea.insert_str(&user_input);
+        state.set_user_input(crate::types::UserInput {
+            text: user_input,
+            images,
+            intent,
+        });
         return Ok(());
     }
 
@@ -637,23 +727,19 @@ pub async fn enqueue_user_message(
         if !was_already_open {
             state.chat_history.push(ChatEntry {
                 is_streaming: Some(false),
-                ..ChatEntry::assistant(
-                    &i18n::t(
-                        "ui.provider.no_model_selected",
-                        "当前 Provider 尚未选择模型。请先选择该 Provider 的模型后再发送消息。",
-                        "No model selected for the current provider. Please select a model before sending a message.",
-                    ),
-                )
+                ..ChatEntry::assistant(&i18n::t1("ui.provider.no_model_selected"))
             });
         }
-        state.current_status_line = Some(i18n::t(
-            "ui.provider.no_model_selected.status",
-            "请先选择当前 Provider 的模型",
-            "Please select a model for the current provider",
-        ));
+        state.current_status_line = Some(i18n::t1("ui.provider.no_model_selected.status"));
         // 清掉失败标志：这条消息不可能成功，`last_turn_failed` 再留着只会让 Esc
         // 继续无意义地重发（每次都撞回这里）。
         state.last_turn_failed = false;
+        state.active_retry_status = None;
+        state.set_user_input(crate::types::UserInput {
+            text: user_input,
+            images,
+            intent,
+        });
         return Ok(());
     }
 
@@ -696,8 +782,11 @@ pub async fn enqueue_user_message(
 
     let user_entry_idx = state.chat_history.len();
 
-    // 显示用户原始输入
-    state.chat_history.push(ChatEntry::user(user_input.clone()));
+    // 显示用户原始输入，并随历史保存附件。
+    let mut entry = ChatEntry::user(user_input.clone());
+    entry.images = images.clone();
+    entry.input_intent = intent;
+    state.chat_history.push(entry);
 
     // 如果有文件内容，显示已读取的文件
     if !processed.file_contents.is_empty() {
@@ -737,16 +826,16 @@ pub async fn enqueue_user_message(
         let content = if items.len() == 1 {
             format!(
                 "{} 1 {}: {}",
-                crate::core::i18n::t("status.read_files", "状态：已读取", "Read"),
-                crate::core::i18n::t("status.file", "个文件", "file"),
+                crate::core::i18n::t1("status.read_files"),
+                crate::core::i18n::t1("status.file"),
                 items[0]
             )
         } else {
             let mut s = format!(
                 "{} {} {}:",
-                crate::core::i18n::t("status.read_files", "状态：已读取", "Read"),
+                crate::core::i18n::t1("status.read_files"),
                 items.len(),
-                crate::core::i18n::t("status.files", "个文件", "files")
+                crate::core::i18n::t1("status.files")
             );
             for it in &items {
                 s.push_str("\n  ");
@@ -793,6 +882,7 @@ pub async fn enqueue_user_message(
 
     // 新回合真的发出去了，之前那次失败不再是"当前状态"。
     state.last_turn_failed = false;
+    state.active_retry_status = None;
 
     let response_idx = state.chat_history.len() - 1;
     state.stream_targets.insert(message_id, response_idx);
@@ -818,12 +908,35 @@ pub async fn enqueue_user_message(
     ));
 
     // 发送处理后的消息（包含文件内容）给 Agent
-    let _ = agent_tx
-        .send(AgentRequest::SendMessage {
+    let request = if images.is_empty() {
+        AgentRequest::SendMessage {
             message_id,
             message: final_message,
-        })
-        .await;
+        }
+    } else {
+        AgentRequest::SendUserInput {
+            message_id,
+            input: crate::types::UserInput {
+                text: final_message,
+                images,
+                intent,
+            },
+        }
+    };
+    if let Err(error) = agent_tx.send(request).await {
+        let images = match error.0 {
+            AgentRequest::SendUserInput { input, .. } => input.images,
+            _ => Vec::new(),
+        };
+        state.set_user_input(crate::types::UserInput {
+            text: user_input,
+            images,
+            intent,
+        });
+        state.is_processing = false;
+        state.is_streaming = false;
+        return Err("Agent worker channel closed".into());
+    }
     Ok(())
 }
 
@@ -839,7 +952,7 @@ mod no_model_guard_tests {
     /// 面板已经开着、且上一条就是这条提示时，必须安静下来：不开第二次、不推第二条。
     #[tokio::test]
     async fn the_no_model_guard_does_not_repeat_itself() {
-        let mut state = crate::ui::state::ChatState::new();
+        let mut state = crate::ui::state::ChatState::test_fixture();
         state.current_provider_id = Some("apinex".to_string());
         state.current_model = String::new();
         state.last_turn_failed = true;
@@ -881,7 +994,7 @@ mod no_model_guard_tests {
     /// 选了模型时不受影响 —— 保护只针对"必然失败"这一种情况。
     #[tokio::test]
     async fn the_no_model_guard_does_not_fire_when_a_model_is_selected() {
-        let mut state = crate::ui::state::ChatState::new();
+        let mut state = crate::ui::state::ChatState::test_fixture();
         state.current_provider_id = Some("apinex".to_string());
         state.current_model = "free/deepseek-v4.1-flash".to_string();
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -904,6 +1017,160 @@ mod steering_tests {
     use crate::types::ChatEntryType;
     use crate::ui::state::ChatState;
 
+    #[tokio::test]
+    async fn markdown_hash_messages_never_write_memory_or_queue_as_commands() {
+        let project = crate::ui::test_support::TestProject::new();
+        let memory = project.path().join(".star/memory.md");
+        std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+        let sentinel = "existing memory\n";
+        std::fs::write(&memory, sentinel).unwrap();
+        for text in ["# 标题\n\n正文", "## 标题", "#foo", " \n # 标题", "#"] {
+            for phase in 0..3 {
+                let mut state = ChatState::test_fixture();
+                state.chat_history.clear();
+                state.draft_path = None;
+                state.current_model = "test-model".into();
+                state.command_history.push_front(text.trim().into());
+                state.next_message_id = 8;
+                if phase > 0 {
+                    state.is_processing = true;
+                    state.is_streaming = true;
+                    state.active_message_id = Some(7);
+                }
+                if phase == 2 {
+                    state.is_awaiting_confirmation = true;
+                    state.pending_confirmation_entry_idx = Some(0);
+                    state.pending_tool_call_id = Some("approval-7".into());
+                    state.chat_history.push(crate::types::ChatEntry::new(
+                        ChatEntryType::ToolConfirmation,
+                        String::new(),
+                    ));
+                }
+                let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+                super::enqueue_user_message(&mut state, text.into(), &tx)
+                    .await
+                    .expect("submit Markdown");
+                assert!(
+                    matches!(rx.try_recv().expect("Markdown must reach the agent"),
+                    crate::runtime::messages::AgentRequest::SendMessage { message_id: 8, message }
+                        if message == text),
+                    "phase {phase}, text {text:?}"
+                );
+                assert!(rx.try_recv().is_err(), "only one agent request");
+                assert!(state.pending_user_messages.is_empty());
+                assert_eq!(std::fs::read_to_string(&memory).unwrap(), sentinel);
+                if phase == 2 {
+                    assert!(state.is_awaiting_confirmation);
+                    assert_eq!(state.pending_tool_call_id.as_deref(), Some("approval-7"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn markdown_hash_with_image_preserves_the_attachment() {
+        let project = crate::ui::test_support::TestProject::new();
+        let mut state = ChatState::test_fixture();
+        state.draft_path = None;
+        state.current_model = "test-model".into();
+        let text = "# 图片任务\n请分析附件";
+        state.command_history.push_front(text.into());
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image = crate::types::ImageAttachment::from_bytes(png.get_ref()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        super::enqueue_user_input(
+            &mut state,
+            crate::types::UserInput {
+                text: text.into(),
+                images: vec![image.clone()],
+                intent: crate::types::InputIntent::Literal,
+            },
+            &tx,
+        )
+        .await
+        .expect("submit Markdown with image");
+        assert!(matches!(rx.try_recv().expect("image must reach the agent"),
+            crate::runtime::messages::AgentRequest::SendUserInput { input, .. }
+                if input.text == text && input.images == vec![image]));
+        assert!(rx.try_recv().is_err());
+        assert!(!project.path().join(".star/memory.md").exists());
+    }
+
+    #[tokio::test]
+    async fn explicit_memory_add_still_appends_without_sending_to_the_agent() {
+        let project = crate::ui::test_support::TestProject::new();
+        let memory = project.path().join(".star/memory.md");
+        std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+        std::fs::write(&memory, "existing memory\n").unwrap();
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        state.draft_path = None;
+        let command = "/memory add explicit new memory";
+        state.command_history.push_front(command.into());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        super::enqueue_user_message(&mut state, command.into(), &tx)
+            .await
+            .expect("explicit memory command");
+        let saved = std::fs::read_to_string(memory).unwrap();
+        assert!(saved.starts_with("existing memory\n"));
+        assert!(saved.contains("explicit new memory"));
+        assert!(rx.try_recv().is_err(), "memory command must stay local");
+        assert!(state
+            .chat_history
+            .iter()
+            .any(|entry| entry.content.contains("Saved in")));
+    }
+
+    /// 审批等待期间的补充需求仍进入当前回合，不会被当成批准或排到下一回合。
+    #[tokio::test]
+    async fn steering_during_approval_keeps_the_pending_decision() {
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        state.is_processing = true;
+        state.is_streaming = true;
+        state.active_message_id = Some(7);
+        state.next_message_id = 8;
+        state.is_awaiting_confirmation = true;
+        state.pending_confirmation_entry_idx = Some(0);
+        state.pending_tool_call_id = Some("approval-7".into());
+        state.current_status_line = Some("Running Bash".into());
+        state.chat_history.push(crate::types::ChatEntry::new(
+            ChatEntryType::ToolConfirmation,
+            String::new(),
+        ));
+        state.stream_targets.insert(7, state.chat_history.len());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        // 命中历史去重，避免此回归写入开发者的全局命令历史。
+        state
+            .command_history
+            .push_front("只分析，不要改文件".into());
+        super::enqueue_user_message(&mut state, "只分析，不要改文件".into(), &tx)
+            .await
+            .expect("steering should succeed");
+        assert!(matches!(rx.try_recv().expect("message sent"),
+            crate::runtime::messages::AgentRequest::SendMessage { message_id: 8, message }
+                if message.contains("只分析，不要改文件")));
+        assert!(rx.try_recv().is_err(), "steering must not send approval");
+        assert!(state.is_awaiting_confirmation);
+        assert_eq!(state.pending_tool_call_id.as_deref(), Some("approval-7"));
+        assert!(state.pending_user_messages.is_empty());
+        assert_eq!(state.current_status_line.as_deref(), Some("Running Bash"));
+        let toast = state
+            .toast_queue
+            .back()
+            .expect("steering confirmation toast");
+        assert_eq!(toast.message, crate::core::i18n::t1("ui.status.steered"));
+        assert!(matches!(
+            toast.kind,
+            crate::ui::state::store::ToastKind::Info
+        ));
+        assert_eq!(state.chat_history[1].entry_type, ChatEntryType::User);
+        assert_eq!(state.stream_targets.get(&7), Some(&2));
+    }
+
     /// 运行中插入的需求会把助手正在写的那段输出切成两半：前半在用户消息之前，
     /// 后半在之后。**代码块不能被劈开** —— 前半的 ``` 没闭合时，渲染会把后面
     /// 整段（含用户那条消息）当成代码，消息就"插到 markdown 里面"了。
@@ -923,9 +1190,15 @@ mod steering_tests {
         state.stream_targets.insert(7, assistant_idx);
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        super::steer_user_message(&mut state, "顺便补个测试".to_string(), &tx)
-            .await
-            .expect("steering should succeed");
+        super::steer_user_message(
+            &mut state,
+            "顺便补个测试".to_string(),
+            Vec::new(),
+            crate::types::InputIntent::CommandEligible,
+            &tx,
+        )
+        .await
+        .expect("steering should succeed");
 
         // 顺序：助手前半 / 用户消息 / 助手后半
         assert_eq!(
@@ -988,9 +1261,15 @@ mod steering_tests {
         state.stream_targets.insert(3, assistant_idx);
 
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        super::steer_user_message(&mut state, "补充".to_string(), &tx)
-            .await
-            .expect("steering should succeed");
+        super::steer_user_message(
+            &mut state,
+            "补充".to_string(),
+            Vec::new(),
+            crate::types::InputIntent::CommandEligible,
+            &tx,
+        )
+        .await
+        .expect("steering should succeed");
 
         assert_eq!(state.chat_history.len(), assistant_idx + 3);
         assert_eq!(
@@ -1020,9 +1299,15 @@ mod steering_tests {
         state.rendered_cache.clear();
 
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        super::steer_user_message(&mut state, "顺便补个测试".to_string(), &tx)
-            .await
-            .expect("steering should succeed");
+        super::steer_user_message(
+            &mut state,
+            "顺便补个测试".to_string(),
+            Vec::new(),
+            crate::types::InputIntent::CommandEligible,
+            &tx,
+        )
+        .await
+        .expect("steering should succeed");
         state.rendered_cache.clear();
 
         let lines = crate::ui::components::chat_history::render_chat_lines(&mut state, 80);
@@ -1187,9 +1472,15 @@ mod steering_tests {
         );
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        super::steer_user_message(&mut state, "顺便补个测试".to_string(), &tx)
-            .await
-            .expect("steering should not panic");
+        super::steer_user_message(
+            &mut state,
+            "顺便补个测试".to_string(),
+            Vec::new(),
+            crate::types::InputIntent::CommandEligible,
+            &tx,
+        )
+        .await
+        .expect("steering should not panic");
 
         // 需求照常显示，也照常发出去
         assert!(state
@@ -1214,7 +1505,83 @@ mod steering_tests {
 
 #[cfg(test)]
 mod local_command_tests {
-    use super::truncate_local_command_output;
+    use super::{parse_submitted_slash_command, truncate_local_command_output};
+
+    #[test]
+    fn plugin_slash_arguments_preserve_quoted_and_empty_values() {
+        assert_eq!(
+            parse_submitted_slash_command(r#"/fixture-check --path "a b" """#),
+            Some((
+                "fixture-check".to_string(),
+                vec!["--path".to_string(), "a b".to_string(), String::new()],
+            ))
+        );
+    }
+
+    #[test]
+    fn plugin_slash_arguments_keep_original_spacing_and_literals() {
+        for (input, expected) in [
+            (
+                r#"/fixture-check "two  words" 'single quoted'"#,
+                vec!["two  words", "single quoted"],
+            ),
+            (
+                r#" /fixture-check   C:\work\file.rs  don't 用户的路径 "#,
+                vec![r"C:\work\file.rs", "don't", "用户的路径"],
+            ),
+            ("/fixture-check\t\"a\tb\"\n''", vec!["a\tb", ""]),
+            (
+                r#"/fixture-check output="two words" "unclosed"#,
+                vec!["output=two words", "\"unclosed"],
+            ),
+        ] {
+            let (name, args) = parse_submitted_slash_command(input).expect("非空插件命令");
+            assert_eq!(name, "fixture-check", "{input:?}");
+            assert_eq!(args, expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn slash_submission_preserves_command_names_and_empty_input() {
+        for input in ["", " / \t", "plain text"] {
+            assert_eq!(parse_submitted_slash_command(input), None, "{input:?}");
+        }
+        for input in ["/fixture-check", "  /fixture-check \t", "/ fixture-check"] {
+            assert_eq!(
+                parse_submitted_slash_command(input),
+                Some(("fixture-check".to_string(), Vec::new())),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            parse_submitted_slash_command(r#"/fixture-"check --path "a b""#),
+            Some((
+                "fixture-\"check".to_string(),
+                vec!["--path".to_string(), "a b".to_string()]
+            ))
+        );
+    }
+
+    #[test]
+    fn slash_submission_keeps_builtin_alias_subcommand_and_prefix_resolution() {
+        for input in [
+            r#"/memory add "fact  with  spaces" """#,
+            "/?",
+            "/resum sample-session",
+            "/plugin commands fixture",
+        ] {
+            let parsed =
+                crate::commands::system::parse_command(input).expect("现有内置命令解析应命中");
+            assert_eq!(
+                parse_submitted_slash_command(input),
+                Some((
+                    parsed.path[0].clone(),
+                    crate::commands::system::parsed_command_args(&parsed)
+                )),
+                "{input:?}"
+            );
+        }
+    }
 
     #[test]
     fn short_output_passes_through_untouched() {

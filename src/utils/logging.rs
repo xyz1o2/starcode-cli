@@ -384,21 +384,21 @@ pub fn generate_task_id() -> String {
 
 /// 记录任务启动
 pub fn log_task_start(task_id: &str, description: &str) {
-    let msg = format!("🚀 TASK START [{}]: {}", task_id, description);
+    let msg = format!("TASK START [{}]: {}", task_id, description);
     append_debug_log_line(&msg);
 }
 
 /// 记录任务完成
 pub fn log_task_end(task_id: &str, success: bool) {
-    let status = if success { "✓ SUCCESS" } else { "✗ FAILED" };
-    let msg = format!("🏁 TASK END [{}]: {}", task_id, status);
+    let status = if success { "SUCCESS" } else { "FAILED" };
+    let msg = format!("TASK END [{}]: {}", task_id, status);
     append_debug_log_line(&msg);
 }
 
 /// 记录 LLM 请求
 pub fn log_llm_request(model: &str, msg_count: usize, tool_count: usize) {
     let msg = format!(
-        "🤖 LLM REQUEST: {} ({} messages, {} tools)",
+        "LLM REQUEST: {} ({} messages, {} tools)",
         model, msg_count, tool_count
     );
     append_debug_log_line(&msg);
@@ -407,7 +407,7 @@ pub fn log_llm_request(model: &str, msg_count: usize, tool_count: usize) {
 /// 记录 LLM 响应
 pub fn log_llm_response(finish_reason: &str, tokens: usize) {
     let msg = format!(
-        "🤖 LLM RESPONSE: finish_reason={}, {} tokens",
+        "LLM RESPONSE: finish_reason={}, {} tokens",
         finish_reason, tokens
     );
     append_debug_log_line(&msg);
@@ -418,13 +418,13 @@ pub fn log_tool_call(tool_name: &str, args: &str) {
     // 按字符截断：参数里带中文（搜索词、写入内容）时字节切片会 panic —— 而这行日志
     // 每次工具调用都会走。
     let preview = crate::utils::string_utils::truncate_with_ellipsis(args, 100);
-    let msg = format!("🔧 TOOL CALL: {} | {}", tool_name, preview);
+    let msg = format!("TOOL CALL: {} | {}", tool_name, preview);
     append_debug_log_line(&msg);
 }
 
 /// 记录工具执行结果
 pub fn log_tool_result(tool_name: &str, success: bool, output_len: usize) {
-    let status = if success { "✓" } else { "✗" };
+    let status = if success { "" } else { "" };
     let msg = format!(
         "{} TOOL RESULT [{}]: {} bytes",
         status, tool_name, output_len
@@ -434,12 +434,12 @@ pub fn log_tool_result(tool_name: &str, success: bool, output_len: usize) {
 
 /// 记录循环检测
 pub fn log_loop_detection(loop_type: &str, iteration: u32) {
-    let msg = format!("🔄 LOOP DETECTION: {} (iter {})", loop_type, iteration);
+    let msg = format!("LOOP DETECTION: {} (iter {})", loop_type, iteration);
     append_debug_log_line(&msg);
 }
 
 /// 记录阶段进展
 pub fn log_phase(phase: &str, status: &str) {
-    let msg = format!("📍 [{}] {}", phase, status);
+    let msg = format!("[{}] {}", phase, status);
     append_debug_log_line(&msg);
 }

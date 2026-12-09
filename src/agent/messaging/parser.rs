@@ -59,7 +59,7 @@ impl StreamInputParser {
                                 break; // Receiver dropped
                             }
                         } else {
-                            eprintln!("⚠️ Received invalid message type or role: {:?}", msg);
+                            eprintln!("Received invalid message type or role: {:?}", msg);
                         }
                     }
                     Err(_e) => {

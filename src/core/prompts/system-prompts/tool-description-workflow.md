@@ -2,9 +2,17 @@
 name: 'Tool Description: Workflow'
 description: Execute predefined workflows
 -->
-Run workflow scripts from `.star/workflows/`. JSON (multi-step) or `.sh`.
+Run approved workflows from `.star/workflows/`: JSON, `.sh`, or JavaScript (.js). JavaScript requires Node.js and provides the agent, tool, parallel, pipeline, phase, and log APIs plus input args. Calls use the caller's real ToolExecutor permission gate. The Node VM is a control-flow environment, not a security sandbox; do not place credentials or other sensitive values in workflow args or script output.
 
-**Use for**: standardized automation, repeatable processes.
-**NOT for**: workflow doesn't exist, simple commands more efficient.
+**Use for**: standardized automation and repeatable processes.
+**NOT for**: workflows that do not exist or simple tasks that a single supported tool can perform more directly.
 
-**Params**: `workflow` (name), `params` (key-value, injected as `WF_` env vars)
+**Params**: exactly one of workflow or inline JavaScript script; optional args, resume_from_run_id, max_concurrency (1–16), and timeout_secs (1–1800, default 300). Legacy `.sh`/JSON workflows keep their existing behavior; both use params as WF_ environment variables with uppercased keys.
+
+In JavaScript, the tool(name, params, {label}) API calls a registered tool by its exact, case-sensitive name, with parameters checked against that tool's JSON Schema and the caller's tool scope. A label is required and unique across both tool() and agent() calls in one run. A run accepts at most 64 calls. The returned value has {output, data}; it is available to the script only and is not automatically added to the parent conversation. Only tools whose registered implementation declares itself read-only may run concurrently. Writing or unclassified tools are serialized. Nested orchestration, interactive tools, Bash, and tools whose work can outlive the workflow are not available through tool() in this version. Background execution flags are rejected.
+
+JavaScript files resolve from the inherited project root and each run is stored under `.star/workflows/runs/<run-id>/` with private source/args files and an atomically published journal. The active execution budget pauses while a human is answering a permission prompt for a direct tool() call dispatched by the workflow bridge; this does not currently cover prompts raised inside an agent() subagent. Cancellation stops new dispatch, is passed to active tool calls, and waits for dispatched calls to finish cleanup before returning. Intermediate tool results are not cached. Successful `agent()` results retain the existing matching-call replay behavior. Ordinary tool calls with possible side effects—including pending or failed calls—are recorded in the journal, and any such journal blocks resume, even if the script or inputs changed. Read-only ordinary tools run again after resume. Treat the private run directory as sensitive project data.
+
+Protocol messages are limited to 4 MiB, intermediate values to 1 MiB, final values to 512 KiB, and error text to 4 KiB. Oversized values are stored as private artifacts and returned with a truncation marker, original byte count, and artifact path. A script must await every `agent()` and `tool()` call before returning. Requesting execution is not proof of success: report the actual tool result.
+
+JSON takes precedence over `.sh`. JSON must contain a non-empty steps array whose entries have non-empty command strings and optional name fields. All steps are validated before execution. The first failing step stops the workflow and reports its name, exit code, and stderr. Legacy shell workflows use their existing cancellation and process cleanup behavior.

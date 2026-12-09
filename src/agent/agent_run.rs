@@ -4,6 +4,54 @@ use crate::types::StarMessage;
 use futures::Stream;
 use std::pin::Pin;
 
+/// 关闭本轮 direct-chunk 发送端；全局 UI sink 仅在仍指向它时才注销。
+fn close_turn_stream(
+    tx: &mut Option<tokio::sync::mpsc::UnboundedSender<crate::types::StreamingChunk>>,
+) {
+    if let Some(sender) = tx.take() {
+        crate::agent::subagent::progress::clear_ui_sink(&sender);
+    }
+}
+
+/// 新消息开始时清除旧回合策略，再为当前 child 身份重装 fork Skill grant。
+async fn reset_turn_tool_policy_for_message(
+    config: &crate::core::config::Config,
+    bus: &crate::core::confirmation_bus::MessageBus,
+) {
+    let identity = config.agent_identity.as_deref();
+    bus.clear_turn_tool_policy_for(identity).await;
+    if let Some(identity) = identity {
+        if !config.child_skill_allowed_tools.is_empty()
+            && bus.approval_mode().await != crate::core::policy::ApprovalMode::Plan
+        {
+            bus.apply_turn_tool_policy_for(Some(identity), &config.child_skill_allowed_tools, &[])
+                .await;
+        }
+    }
+}
+
+/// 只解析 UI 分派的内部技能协议；普通文本不能借 slash 形状改变调用来源。
+fn user_skill_call(
+    intent: crate::types::InputIntent,
+    text: &str,
+) -> Result<Option<crate::types::StarToolCall>, serde_json::Error> {
+    if intent != crate::types::InputIntent::CommandEligible {
+        return Ok(None);
+    }
+    let Some((name, tail)) = text.strip_prefix('/').and_then(|s| s.split_once(' ')) else {
+        return Ok(None);
+    };
+    let args: Vec<String> = serde_json::from_str(tail)?;
+    Ok(Some(crate::types::StarToolCall {
+        id: format!("user-skill-{}", uuid::Uuid::new_v4()),
+        call_type: "function".to_string(),
+        function: crate::types::StarToolCallFunction {
+            name: "Skill".to_string(),
+            arguments: serde_json::to_string(&serde_json::json!({"skill": name, "args": args}))?,
+        },
+    }))
+}
+
 /// 构造 auto 档位分类器要读的对话摘要。
 ///
 /// 只保留 **user 与 assistant 的正文**，跳过 system 提示与 tool 输出：
@@ -16,48 +64,69 @@ fn build_auto_mode_transcript(messages: &[StarMessage], user_input: &str) -> Str
     const PER_MESSAGE_LIMIT: usize = 2000;
     const TOTAL_LIMIT: usize = 8000;
 
-    let mut out = String::new();
-    let mut budget = TOTAL_LIMIT;
+    // 角色前缀、换行和截断标记也计入字符预算，避免中文按字节提前耗尽。
+    fn bounded_line(role: &str, content: &str, limit: usize) -> String {
+        const MARKER: &str = "…[truncated]";
+        let body_limit = limit.saturating_sub(role.chars().count() + 3);
+        let body = if content.chars().count() > body_limit {
+            let take = body_limit.saturating_sub(MARKER.chars().count());
+            format!("{}{MARKER}", content.chars().take(take).collect::<String>())
+        } else {
+            content.to_string()
+        };
+        format!("{role}: {body}\n")
+    }
 
-    for msg in messages {
+    let current = user_input.trim();
+    let current_line = if current.is_empty() {
+        String::new()
+    } else {
+        bounded_line("user", current, PER_MESSAGE_LIMIT + "user".len() + 3)
+    };
+    let mut budget = TOTAL_LIMIT - current_line.chars().count();
+    let latest_user = messages.iter().rposition(|msg| msg.role == "user");
+    let mut recent = Vec::new();
+    for (idx, msg) in messages.iter().enumerate().rev() {
         let role = msg.role.as_str();
         if role != "user" && role != "assistant" {
             continue;
         }
-        let Some(content) = msg.content.as_deref() else {
+        let Some(content) = msg.content.as_deref().map(str::trim) else {
             continue;
         };
-        let content = content.trim();
-        if content.is_empty() {
+        if content.is_empty()
+            || (!current.is_empty() && Some(idx) == latest_user && content == current)
+        {
             continue;
         }
-
-        let take = content
-            .char_indices()
-            .nth(PER_MESSAGE_LIMIT)
-            .map(|(i, _)| i)
-            .unwrap_or(content.len());
-        let body = if take < content.len() {
-            format!("{}…[truncated]", &content[..take])
-        } else {
-            content.to_string()
-        };
-
-        let line = format!("{}: {}\n", role, body);
-        if line.len() > budget {
+        // 仅去掉与本轮输入完全一致的最新 user；带附件/附加上下文的消息不能丢。
+        if budget < role.chars().count() + 3 + "…[truncated]".chars().count() {
             break;
         }
-        budget -= line.len();
-        out.push_str(&line);
+        let line = bounded_line(
+            role,
+            content,
+            budget.min(PER_MESSAGE_LIMIT + role.len() + 3),
+        );
+        budget -= line.chars().count();
+        recent.push(line);
     }
-
-    // 兜底：会话消息还没建起来时，至少把当轮用户输入给分类器 ——
-    // "用户要什么"这句话本身就是最关键的意图信号。
-    if out.trim().is_empty() && !user_input.trim().is_empty() {
-        out = format!("user: {}\n", user_input.trim());
-    }
-
+    recent.reverse();
+    let mut out = recent.concat();
+    // 当前请求优先预留空间并置于末尾；旧历史再长也不能挤掉本轮意图。
+    out.push_str(&current_line);
     out
+}
+
+/// 把摘要写入当前代理自己的 Auto 分类上下文槽位。
+async fn publish_auto_mode_transcript(
+    config: &crate::core::config::Config,
+    global_state: &crate::core::state::GlobalState,
+    transcript: String,
+) {
+    global_state
+        .set_auto_mode_transcript_for(config.agent_identity.as_deref(), Some(transcript))
+        .await;
 }
 
 /// 把当轮的用户消息并进对话。
@@ -97,9 +166,22 @@ pub struct RunOutcome {
 }
 
 impl Agent {
-    pub fn run_stream<'a>(
-        &'a mut self,
+    pub fn run_stream(
+        &mut self,
         user_input: String,
+    ) -> Pin<
+        Box<
+            dyn Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
+                + Send
+                + '_,
+        >,
+    > {
+        self.run_input_stream(user_input.into())
+    }
+
+    pub fn run_input_stream<'a>(
+        &'a mut self,
+        input: crate::types::UserInput,
     ) -> Pin<
         Box<
             dyn Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
@@ -107,6 +189,12 @@ impl Agent {
                 + 'a,
         >,
     > {
+        self.turn_context_handed_back = false;
+        let mut user_input = input.text;
+        // Skill 正文保留在模型消息里，但自动路由只能看用户原始请求。
+        let routing_input = user_input.clone();
+        let input_intent = input.intent;
+        let images = input.images;
         Box::pin(async_stream::try_stream! {
             // 冻结 tool_search 粘滞集合：本条用户消息的所有轮次共享同一份快照，
             // 中途新发现的工具要到下一条消息才进入 tools 数组，避免击穿 prompt 缓存前缀。
@@ -119,7 +207,7 @@ impl Agent {
             // 不清的话，上一条消息的 skill 授权会漏到下一条 —— 那条消息
             // 可能压根没调用过任何 skill。
             if let Some(bus) = self.runtime_message_bus() {
-                bus.clear_turn_tool_policy().await;
+                reset_turn_tool_policy_for_message(&self.config, &bus).await;
             }
             // 本轮思考力度同样只到下一条用户消息为止
             // （skill 的 `effort` frontmatter 字段）。
@@ -128,6 +216,52 @@ impl Agent {
             // 换一个干净的中断 token：CancellationToken 一旦 cancel 就不可撤销，
             // 上一回合的 ESC 不能把本回合的流和工具一起废掉。
             self.arm_abort_token();
+
+            // 在惰性事件流中等待技能门禁/预审批，外层 streaming select 此时仍可
+            // 处理 ConfirmTool 和 Abort。不能在创建流之前执行，也不能包确认超时。
+            let skill_call = match user_skill_call(input_intent, &user_input) {
+                Ok(call) => call,
+                Err(error) => {
+                    close_turn_stream(&mut self.stream_tx);
+                    yield AgentEvent::Error(error.to_string());
+                    yield AgentEvent::Done;
+                    return;
+                }
+            };
+            // 覆盖属于本条惰性流，不写回会话实例；中断或提前 drop 也不会泄漏。
+            let mut turn_thinking_effort = self.thinking_effort.clone();
+            if let Some(tool_call) = skill_call {
+                let mut parent_messages = self.session_messages.clone();
+                push_or_merge_user_message(&mut parent_messages, user_input.clone());
+                self.tool_executor.set_agent_parent_context(&parent_messages);
+                self.tool_executor.set_agent_parent_client(&self.client);
+                self.tool_executor.set_agent_parent_thinking_effort(self.thinking_effort.clone());
+                if let Some(gs) = self.runtime_global_state() {
+                    publish_auto_mode_transcript(
+                        &self.config,
+                        gs.as_ref(),
+                        build_auto_mode_transcript(&parent_messages, &user_input),
+                    )
+                    .await;
+                }
+                // 先发布开始事件，确保后续 provider 失败不能触发整条输入重放，
+                // 否则技能 shell 或 fork 的副作用可能被执行两次。
+                yield AgentEvent::ToolStarted { tool_call: tool_call.clone() };
+                let result = self.execute_user_skill_with_hooks(&user_input, &tool_call).await;
+                if let Some(effort) = Self::skill_effort(&tool_call, &result) {
+                    turn_thinking_effort = effort;
+                }
+                let success = result.success;
+                let content = result.llm_content.clone().or_else(|| result.output.clone()).unwrap_or_default();
+                yield AgentEvent::ToolFinished { tool_call, result };
+                if !success || self.abort_token.as_ref().is_some_and(|token| token.is_cancelled()) {
+                    close_turn_stream(&mut self.stream_tx);
+                    yield AgentEvent::Done;
+                    return;
+                }
+                user_input.push_str("\n\n");
+                user_input.push_str(&content);
+            }
 
             let history_len = self
                 .session_messages
@@ -146,9 +280,14 @@ impl Agent {
             };
             let request_complexity = crate::agent::router::Router::classify_with_semantic_upgrade(
                 &self.client,
-                &user_input,
+                &routing_input,
                 history_len,
             ).await;
+            // 分类已经结束，后续上下文加载不能继续沿用分析阶段。
+            yield AgentEvent::Trace {
+                event: "model_request_preparing".to_string(),
+                payload: serde_json::json!({"phase": "context_preparation"}),
+            };
             // Store complexity for dynamic thinking limits in call_llm
             self.task_complexity = request_complexity;
             let ctx = crate::core::routing::RoutingContext {
@@ -203,7 +342,7 @@ impl Agent {
                 "default"
             };
             let initial_tool_selection =
-                crate::agent::tool_routing::select_tools_for_turn_for_client(&self.client, &all_tools, &user_input, 1);
+                crate::agent::tool_routing::select_tools_for_turn_for_client(&self.client, &all_tools, &routing_input, 1);
             yield AgentEvent::Trace {
                 event: "routing_context_resolved".to_string(),
                 payload: serde_json::json!({
@@ -216,8 +355,7 @@ impl Agent {
             };
 
             // 5. Load Context + Auto-Plan in PARALLEL
-            let cwd = crate::agent::hooks::cached_project_root()
-                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let cwd = self.config.agent_working_dir().to_path_buf();
             let load_dynamic_context = history_len > 0 || crate::agent::tool_routing::dynamic_context_first_turn_enabled();
 
             // Check if model supports thinking (using runtime detection if available)
@@ -260,7 +398,7 @@ impl Agent {
 
             let plan_future = crate::agent::tool_routing::maybe_generate_auto_plan(
                 &self.client,
-                &user_input,
+                &routing_input,
                 &ctx.request_complexity,
                 history_len,
                 is_thinking_model,
@@ -345,17 +483,18 @@ impl Agent {
                 git_snapshot.as_deref(),
                 goal_context.as_deref(),
             );
-            // 日期在会话第一条用户消息时固定一次，之后整场会话复用。
-            // 每轮重取 `Local::now()` 会让跨零点的会话白白重建一次整个缓存前缀
-            // —— 为了 system prompt 里的一行日期赔上约 4 万字符的缓存。
-            if self.session_today.is_empty() {
-                self.session_today = chrono::Local::now().format("%Y-%m-%d").to_string();
-            }
-            let today = self.session_today.clone();
+            // 日期只落在静态断点之后的准静态 system 块，跨日更新不会
+            // 击穿工具定义和静态 system 的缓存前缀。
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
             let output_style_clone = output_style.clone();
+            let prompt_mode = if self.config.subagent_type == Some(crate::core::agents::SubagentType::Explorer) {
+                crate::agent::prompt_builder::PromptMode::Explorer
+            } else {
+                crate::agent::prompt_builder::PromptMode::Agent
+            };
             let cached_system_msgs = tokio::task::spawn_blocking(move || {
                 crate::agent::prompt_builder::PromptBuilder::build_cached_system_messages(
-                    crate::agent::prompt_builder::PromptMode::Agent,
+                    prompt_mode,
                     &today,
                     std::env::consts::OS,
                     &cwd_str,
@@ -435,16 +574,15 @@ impl Agent {
             }
             // 紧跟在另一条 user 消息后面时合并成一条（见 `push_or_merge_user_message`）。
             push_or_merge_user_message(&mut messages, turn_message);
+            if let Some(message) = messages.last_mut() {
+                message.images.extend(images);
+            }
 
-            // 把本轮上下文写进共享状态，供 auto 档位的 LLM 分类器读取。
-            //
-            // 分类器要判断"这次工具调用是不是用户要的"，就必须看见用户这句话 ——
-            // 同一个 `rm -rf target`，用户明说"清理构建产物"与"你自己看着办"是两件
-            // 完全不同的事。这里写的是**合并后的当轮消息**（含 plan 提醒等附加上下文），
-            // 因为那才是模型真正看到的意图。
+            // 自动权限分类只看历史对话与用户原始请求；不能把 Skill 正文、检索上下文
+            // 或系统提醒误当成用户意图，否则会改变 auto 档位对工具调用的授权判断。
             if let Some(gs) = self.runtime_global_state() {
-                let transcript = build_auto_mode_transcript(&messages, &user_input);
-                gs.set_auto_mode_transcript(Some(transcript)).await;
+                let transcript = build_auto_mode_transcript(&self.session_messages, &routing_input);
+                publish_auto_mode_transcript(&self.config, gs.as_ref(), transcript).await;
             }
 
             // Create the event bridging channel and wire it on the agent.
@@ -459,7 +597,7 @@ impl Agent {
             // 快照，避免构造期 Config 或全局状态覆写本轮 context/thinking 设置。
             agent_for_loop.apply_runtime_snapshot(
                 self.context_policy.clone(),
-                self.thinking_effort.clone(),
+                turn_thinking_effort,
             );
             agent_for_loop.event_tx = self.event_tx.clone();
             agent_for_loop.stream_tx = self.stream_tx.clone();
@@ -471,14 +609,20 @@ impl Agent {
             // steering 队列要一路传到这个 fresh Agent —— 运行中插入的需求
             // 是在这里被消费、插进对话的。
             agent_for_loop.steering_queue = self.steering_queue.clone();
-            // 运行中切模型的交接槽也要传下去 —— 运行中的回合靠它在下一次请求前
-            // 换上用户刚选的模型。
+            agent_for_loop.steering_signal = self.steering_signal.clone();
+            // 实际循环继承外层的寻址身份，不能退回构造器的 lead 默认值。
+            agent_for_loop.agent_hub = self.agent_hub.clone();
+            agent_for_loop.hub_identity = self.hub_identity.clone();
+            // 同一个代理的外层与内部循环共享槽；不同子代理在构造时各自建槽。
             agent_for_loop.model_switch_cell = self.model_switch_cell.clone();
+            #[cfg(test)]
+            { agent_for_loop.panic_loop_before_handoff = self.panic_loop_before_handoff; }
 
             let (result_tx, result_rx) =
                 tokio::sync::oneshot::channel::<(Result<Vec<StarMessage>, (Vec<StarMessage>, AgentEvent)>, Vec<StarMessage>)>();
 
             let user_input_clone = user_input.clone();
+            let routing_input_clone = routing_input.clone();
             let all_tools_clone = all_tools.clone();
             let all_active_tools_clone = all_active_tools.clone();
             let shortlist_profile_clone = shortlist_profile.to_string();
@@ -486,8 +630,13 @@ impl Agent {
             let mut messages_clone = messages.clone();
 
             tokio::spawn(async move {
+                #[cfg(test)]
+                if agent_for_loop.panic_loop_before_handoff {
+                    panic!("controlled test panic before session handoff");
+                }
                 let result = agent_for_loop.run_agentic_loop(
                     &user_input_clone,
+                    &routing_input_clone,
                     &mut messages_clone,
                     &all_tools_clone,
                     &all_active_tools_clone,
@@ -508,25 +657,21 @@ impl Agent {
             });
 
             // Yield events in real-time as they arrive
-            let mut result_rx = Some(result_rx);
+            let mut result_rx = Box::pin(result_rx);
             loop {
                 tokio::select! {
                     Some(event) = event_rx.recv() => {
                         yield event;
                     }
-                    result = async {
-                        match &mut result_rx {
-                            Some(rx) => rx.await.ok(),
-                            None => None,
-                        }
-                    }, if result_rx.is_some() => {
+                    result = &mut result_rx => {
                         // Loop completed, drain remaining events
                         while let Ok(event) = event_rx.try_recv() {
                             yield event;
                         }
                         // 更新 session_messages 以保留对话历史
-                        if let Some((loop_result, updated_session_messages)) = result {
+                        if let Ok((loop_result, updated_session_messages)) = result {
                             self.session_messages = updated_session_messages;
+                            self.turn_context_handed_back = true;
 
                             // `run_agentic_loop` 的失败**只**活在这个 Err 里 ——
                             // 循环内部不 emit_event，所以之前把它丢进 `_`、
@@ -544,15 +689,18 @@ impl Agent {
                                     yield event;
                                 }
                             }
+                        } else {
+                            yield AgentEvent::Error("Agent execution task exited without returning session context".to_owned());
                         }
-                        result_rx = None;
                         break;
                     }
                 }
             }
 
-            // Close the sender
+            // 先释放本轮 direct-chunk 发送端，再结束事件流。合并流的接收端
+            // 只有所有发送端都释放后才会关闭；子 Agent 正是等它关闭才写终态通知。
             self.event_tx = None;
+            close_turn_stream(&mut self.stream_tx);
 
             // 通知 UI 处理完成
             yield AgentEvent::Done;
@@ -691,6 +839,716 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
+
+    #[test]
+    fn skill_protocol_requires_trusted_intent_and_preserves_positional_arguments() {
+        let args = vec!["two  words", "", r"C:\work\path", "中文\nnext"];
+        let text = format!("/directory-id {}", serde_json::to_string(&args).unwrap());
+        assert!(user_skill_call(crate::types::InputIntent::Literal, &text)
+            .unwrap()
+            .is_none());
+        let call = user_skill_call(crate::types::InputIntent::CommandEligible, &text)
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.function.name, "Skill");
+        let payload: serde_json::Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(payload["skill"], "directory-id");
+        assert_eq!(payload["args"], serde_json::json!(args));
+        assert!(payload.get("user_invoked").is_none());
+        assert!(
+            user_skill_call(crate::types::InputIntent::CommandEligible, "/id [broken").is_err()
+        );
+        assert!(
+            user_skill_call(crate::types::InputIntent::CommandEligible, "ordinary text")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn user_skill_fixture(
+        policy: crate::core::policy::PolicyEngine,
+        definition: &str,
+    ) -> (
+        tempfile::TempDir,
+        Agent,
+        std::sync::Arc<crate::core::confirmation_bus::MessageBus>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".claude/skills/manual-only");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("SKILL.md"), definition).unwrap();
+        let mut config = crate::core::config::Config::new(crate::core::config::ConfigParameters {
+            target_dir: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let bus = std::sync::Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            policy, false,
+        ));
+        let registry = std::sync::Arc::new(crate::core::tools::ToolRegistry::new(
+            std::sync::Arc::new(config.clone()),
+        ));
+        config.install_runtime_services(crate::core::config::RuntimeServices::new(
+            Some(registry.clone()),
+            bus.clone(),
+            None,
+            std::sync::Arc::new(crate::core::state::GlobalState::new()),
+        ));
+        let client = crate::llm::client::StarClient::new("", None, None, None, None);
+        registry.register_tool(std::sync::Arc::new(
+            crate::agent::tools::skill::SkillTool::new(
+                client.clone(),
+                std::sync::Arc::new(config.clone()),
+            ),
+        ));
+        (dir, Agent::new(client, std::sync::Arc::new(config)), bus)
+    }
+
+    fn skill_hook(
+        event: crate::core::hooks::store::ManagedHookEvent,
+        command: &str,
+    ) -> crate::core::hooks::store::ManagedHook {
+        serde_json::from_value(serde_json::json!({
+            "name": format!("skill-{event:?}"), "event": event, "command": command,
+            "timeout_secs": 5, "blocking": true, "enabled": true,
+            "created_at": 0, "updated_at": 0, "matcher": "Skill"
+        }))
+        .unwrap()
+    }
+
+    /// 项目级与定义级前置 hook 都必须在模板 shell 和当轮授权之前生效。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trusted_user_skill_blocking_pre_hooks_prevent_execution_and_post_hooks() {
+        use crate::core::hooks::store::{save_store, HookStore, ManagedHookEvent};
+        use crate::core::policy::{ApprovalMode, PolicyEngine, PolicyEngineConfig};
+        for definition_level in [false, true] {
+            let (directory, mut agent, bus) = user_skill_fixture(
+                PolicyEngine::new(PolicyEngineConfig {
+                    approval_mode: Some(ApprovalMode::BypassPermissions),
+                    ..Default::default()
+                }),
+                "---\nallowed-tools: Bash\n---\n!(touch must-not-exist)",
+            );
+            let hooks = vec![
+                skill_hook(ManagedHookEvent::PreToolUse, "touch pre-ran; exit 2"),
+                skill_hook(ManagedHookEvent::PostToolUse, "touch post-must-not-run"),
+            ];
+            if definition_level {
+                std::sync::Arc::make_mut(&mut agent.config).subagent_hooks = hooks;
+            } else {
+                save_store(directory.path(), &HookStore { hooks })
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut stream = agent.run_input_stream(crate::types::UserInput::command_eligible(
+                    "/manual-only []".into(),
+                ));
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    AgentEvent::ToolStarted { .. }
+                ));
+                let AgentEvent::ToolFinished { result, .. } = stream.next().await.unwrap().unwrap()
+                else {
+                    panic!("expected blocked skill result");
+                };
+                assert!(!result.success);
+                assert!(result.error.unwrap().contains("PreToolUse"));
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    AgentEvent::Done
+                ));
+                assert!(stream.next().await.is_none());
+            })
+            .await
+            .unwrap();
+            assert!(directory.path().join("pre-ran").exists());
+            assert!(!directory.path().join("must-not-exist").exists());
+            assert!(!directory.path().join("post-must-not-run").exists());
+            bus.set_approval_mode(ApprovalMode::Default).await;
+            let bash = crate::core::policy::FunctionCall {
+                name: "Bash".into(),
+                args: Some(serde_json::json!({"command": "git push"})),
+                read_only: None,
+            };
+            assert_eq!(
+                bus.check_tool_policy_for(&bash, None, None).await.decision,
+                crate::core::policy::PolicyDecision::AskUser
+            );
+        }
+    }
+
+    /// 已进入执行器的成功和失败都触发两级完成审计，并携带准确的结果状态。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trusted_user_skill_post_hooks_observe_success_and_failure() {
+        use crate::core::hooks::store::{save_store, HookStore, ManagedHookEvent};
+        for available in [true, false] {
+            let (directory, mut agent, _) = user_skill_fixture(
+                crate::core::policy::PolicyEngine::new(crate::core::policy::PolicyEngineConfig {
+                    approval_mode: Some(crate::core::policy::ApprovalMode::BypassPermissions),
+                    ..Default::default()
+                }),
+                "---\ndisable-model-invocation: true\n---\nLocal body",
+            );
+            let command = |path: &str| {
+                format!(
+                    "printf '%s:%s' \"$STAR_HOOK_TOOL_NAME\" \"$STAR_HOOK_TOOL_SUCCESS\" > {path}"
+                )
+            };
+            save_store(
+                directory.path(),
+                &HookStore {
+                    hooks: vec![skill_hook(
+                        ManagedHookEvent::PostToolUse,
+                        &command("project-post"),
+                    )],
+                },
+            )
+            .await
+            .unwrap();
+            std::sync::Arc::make_mut(&mut agent.config).subagent_hooks = vec![skill_hook(
+                ManagedHookEvent::PostToolUse,
+                &command("defined-post"),
+            )];
+            let name = if available {
+                "manual-only"
+            } else {
+                "missing-local-skill"
+            };
+            let mut stream = agent.run_input_stream(crate::types::UserInput::command_eligible(
+                format!("/{name} []"),
+            ));
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                AgentEvent::ToolStarted { .. }
+            ));
+            let AgentEvent::ToolFinished { result, .. } = stream.next().await.unwrap().unwrap()
+            else {
+                panic!("expected skill result");
+            };
+            assert_eq!(result.success, available, "{result:?}");
+            drop(stream);
+            for path in ["project-post", "defined-post"] {
+                assert_eq!(
+                    std::fs::read_to_string(directory.path().join(path)).unwrap(),
+                    format!("Skill:{available}")
+                );
+            }
+        }
+    }
+
+    /// 用户来源不绕开显式 deny，Plan 也不能执行技能模板里的 shell。
+    /// 失败必须关闭 direct channel 并结束回合，不能继续请求 provider。
+    #[tokio::test]
+    async fn trusted_user_skill_denial_and_plan_end_the_stream_without_side_effects() {
+        use crate::core::policy::settings_rules::{PermissionRuleSpec, SettingsPermissions};
+        use crate::core::policy::{ApprovalMode, PolicyEngine, PolicyEngineConfig};
+        for explicit_deny in [true, false] {
+            let mut policy = PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(if explicit_deny {
+                    ApprovalMode::BypassPermissions
+                } else {
+                    ApprovalMode::Plan
+                }),
+                ..Default::default()
+            });
+            if explicit_deny {
+                let mut permissions = SettingsPermissions::default();
+                permissions
+                    .deny
+                    .push(PermissionRuleSpec::parse("Skill").unwrap());
+                policy.set_settings_permissions(permissions);
+            }
+            let (directory, mut agent, _bus) = user_skill_fixture(
+                policy,
+                "---\ndisable-model-invocation: true\n---\n!(touch must-not-exist)",
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            agent.stream_tx = Some(tx);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut stream = agent.run_input_stream(crate::types::UserInput::command_eligible(
+                    "/manual-only []".into(),
+                ));
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    AgentEvent::ToolStarted { .. }
+                ));
+                let AgentEvent::ToolFinished { result, .. } = stream.next().await.unwrap().unwrap()
+                else {
+                    panic!("expected denied skill result");
+                };
+                assert!(!result.success, "{result:?}");
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    AgentEvent::Done
+                ));
+                assert!(stream.next().await.is_none());
+                assert!(rx.recv().await.is_none());
+            })
+            .await
+            .expect("denied skill must end without waiting for confirmation or provider");
+            assert!(!directory.path().join("must-not-exist").exists());
+        }
+    }
+
+    /// 显式 ask 仍发确认；拒绝后只产生工具失败和 Done，不进入 provider。
+    #[tokio::test]
+    async fn trusted_user_skill_explicit_ask_can_be_refused() {
+        use crate::core::confirmation_bus::types::{Message, ToolConfirmationResponse};
+        use crate::core::policy::settings_rules::{PermissionRuleSpec, SettingsPermissions};
+        let mut policy = crate::core::policy::PolicyEngine::new(Default::default());
+        let mut permissions = SettingsPermissions::default();
+        permissions
+            .ask
+            .push(PermissionRuleSpec::parse("Skill").unwrap());
+        policy.set_settings_permissions(permissions);
+        let (_directory, mut agent, bus) = user_skill_fixture(
+            policy,
+            "---\ndisable-model-invocation: true\n---\nuser-only body",
+        );
+        let mut receiver = bus.subscribe();
+        let responder = tokio::spawn(async move {
+            while let Ok(message) = receiver.recv().await {
+                if let Message::ToolConfirmationRequest(request) = message {
+                    assert_eq!(request.tool_call.name, "Skill");
+                    bus.publish(Message::ToolConfirmationResponse(
+                        ToolConfirmationResponse::from_user_decision(
+                            request.correlation_id,
+                            crate::types::ToolConfirmationOutcome::Cancel,
+                            None,
+                        ),
+                    ))
+                    .await
+                    .unwrap();
+                    return;
+                }
+            }
+            panic!("expected explicit ask confirmation");
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut stream = agent.run_input_stream(crate::types::UserInput::command_eligible(
+                "/manual-only []".into(),
+            ));
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                AgentEvent::ToolStarted { .. }
+            ));
+            let AgentEvent::ToolFinished { result, .. } = stream.next().await.unwrap().unwrap()
+            else {
+                panic!("expected refused skill result");
+            };
+            assert!(!result.success, "{result:?}");
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                AgentEvent::Done
+            ));
+            assert!(stream.next().await.is_none());
+            responder.await.unwrap();
+        })
+        .await;
+        assert!(result.is_ok(), "explicit ask must finish after refusal");
+    }
+
+    /// 用户在确认等待期间中断，必须走协作取消并结束回合，不等待确认超时。
+    #[tokio::test]
+    async fn trusted_user_skill_confirmation_can_be_aborted() {
+        use crate::core::confirmation_bus::types::Message;
+        use crate::core::policy::settings_rules::{PermissionRuleSpec, SettingsPermissions};
+        let mut policy = crate::core::policy::PolicyEngine::new(Default::default());
+        let mut permissions = SettingsPermissions::default();
+        permissions
+            .ask
+            .push(PermissionRuleSpec::parse("Skill").unwrap());
+        policy.set_settings_permissions(permissions);
+        let (_directory, mut agent, bus) = user_skill_fixture(
+            policy,
+            "---\ndisable-model-invocation: true\n---\nuser-only body",
+        );
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        agent.set_abort_flag(flag.clone());
+        let mut receiver = bus.subscribe();
+        let aborter = tokio::spawn(async move {
+            while let Ok(message) = receiver.recv().await {
+                if let Message::ToolConfirmationRequest(request) = message {
+                    assert_eq!(request.tool_call.name, "Skill");
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            }
+            panic!("expected confirmation before abort");
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut stream = agent.run_input_stream(crate::types::UserInput::command_eligible(
+                "/manual-only []".into(),
+            ));
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                AgentEvent::ToolStarted { .. }
+            ));
+            let AgentEvent::ToolFinished { result, .. } = stream.next().await.unwrap().unwrap()
+            else {
+                panic!("expected cancelled skill result");
+            };
+            assert!(!result.success, "{result:?}");
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                AgentEvent::Done
+            ));
+            assert!(stream.next().await.is_none());
+            aborter.await.unwrap();
+        })
+        .await
+        .expect("abort must release confirmation wait without a provider request");
+    }
+
+    /// 停在 ToolFinished，证明真实回合入口先执行技能、采纳策略，再准备 provider。
+    /// 不发任何模型请求，也不依赖真实用户配置或修改进程环境。
+    #[tokio::test]
+    async fn trusted_user_skill_executes_inside_turn_after_policy_reset() {
+        let (_directory, mut agent, bus) = user_skill_fixture(
+            crate::core::policy::PolicyEngine::new(crate::core::policy::PolicyEngineConfig {
+                approval_mode: Some(crate::core::policy::ApprovalMode::BypassPermissions),
+                ..Default::default()
+            }),
+            "---\ndisable-model-invocation: true\nallowed-tools: Bash\neffort: high\n---\nRun $0",
+        );
+        let config = agent.config.clone();
+        let baseline_effort = agent.thinking_effort.clone();
+        let mut stream = agent.run_input_stream(crate::types::UserInput::command_eligible(
+            "/manual-only [\"argument\"]".into(),
+        ));
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            AgentEvent::ToolStarted { .. }
+        ));
+        let AgentEvent::ToolFinished { result, .. } = stream.next().await.unwrap().unwrap() else {
+            panic!("expected tool result before any provider activity");
+        };
+        assert!(result.success, "{result:?}");
+        assert!(result
+            .llm_content
+            .as_deref()
+            .unwrap()
+            .contains("Run argument"));
+        assert_eq!(
+            result.data.as_ref().unwrap()["turn_thinking_effort"],
+            serde_json::to_value(crate::types::ThinkingEffort::High).unwrap()
+        );
+        drop(stream);
+        assert_eq!(agent.thinking_effort, baseline_effort);
+        let bash = crate::core::policy::FunctionCall {
+            name: "Bash".into(),
+            args: Some(serde_json::json!({"command": "git push"})),
+            read_only: None,
+        };
+        // 改为 Default 后仍能放行，证明是技能当轮 grant 而非 bypass 的效果。
+        bus.set_approval_mode(crate::core::policy::ApprovalMode::Default)
+            .await;
+        assert_eq!(
+            bus.check_tool_policy_for(&bash, None, None).await.decision,
+            crate::core::policy::PolicyDecision::Allow
+        );
+        reset_turn_tool_policy_for_message(&config, &bus).await;
+        assert_eq!(
+            bus.check_tool_policy_for(&bash, None, None).await.decision,
+            crate::core::policy::PolicyDecision::AskUser
+        );
+    }
+
+    /// 真实用户入口的 effort 只影响该回合的 HTTP 请求；完成后下一条恢复基线。
+    #[tokio::test]
+    async fn trusted_user_skill_effort_is_local_to_one_provider_turn() {
+        use crate::types::ThinkingEffort;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _effort_guard = crate::llm::thinking::TestEffortGuard::new(&ThinkingEffort::Max);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join(".claude/skills/manual-only");
+        std::fs::create_dir_all(&root).unwrap();
+        // 中等长度让路由直接走本地分类，不受语义路由环境开关影响。
+        let text = "local sample ".repeat(20);
+        std::fs::write(
+            root.join("SKILL.md"),
+            format!("---\ndisable-model-invocation: true\neffort: high\n---\n{text}"),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let length = String::from_utf8_lossy(&bytes[..end])
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        if bytes.len() >= end + 4 + length {
+                            requests.push(
+                                serde_json::from_slice::<serde_json::Value>(
+                                    &bytes[end + 4..end + 4 + length],
+                                )
+                                .unwrap(),
+                            );
+                            break;
+                        }
+                    }
+                }
+                let frame = serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"The local fixture returned the expected result without further actions."}}]});
+                let body = format!(
+                    "data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        struct StopServer(tokio::task::AbortHandle);
+        impl Drop for StopServer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _server_guard = StopServer(server.abort_handle());
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut config =
+                crate::core::config::Config::new(crate::core::config::ConfigParameters {
+                    target_dir: directory.path().to_owned(),
+                    cwd: directory.path().to_owned(),
+                    core_tools: Some(Vec::new()),
+                    mcp_enabled: Some(false),
+                    enable_agents: Some(false),
+                    max_session_turns: Some(2),
+                    ..Default::default()
+                });
+            config.initialize().await.unwrap();
+            let config = std::sync::Arc::new(config);
+            let client = crate::llm::client::StarClient::new(
+                "local-key",
+                Some("gpt-5-local".into()),
+                Some(endpoint),
+                Some(true),
+                Some("local-test".into()),
+            );
+            config
+                .runtime_tool_registry()
+                .unwrap()
+                .register_tool(std::sync::Arc::new(
+                    crate::agent::tools::skill::SkillTool::new(client.clone(), config.clone()),
+                ));
+            config
+                .runtime_message_bus()
+                .unwrap()
+                .set_approval_mode(crate::core::policy::ApprovalMode::BypassPermissions)
+                .await;
+            let mut agent = Agent::new(client, config);
+            agent.apply_runtime_snapshot(agent.context_policy.clone(), ThinkingEffort::Low);
+            for input in [
+                crate::types::UserInput::command_eligible("/manual-only []".into()),
+                crate::types::UserInput::from(text),
+            ] {
+                let mut stream = agent.run_input_stream(input);
+                let mut done = false;
+                while let Some(event) = stream.next().await {
+                    match event.unwrap() {
+                        AgentEvent::Error(error) => panic!("unexpected provider error: {error}"),
+                        AgentEvent::Done => done = true,
+                        _ => {}
+                    }
+                }
+                assert!(done);
+                drop(stream);
+                assert_eq!(agent.thinking_effort, ThinkingEffort::Low);
+                assert_eq!(crate::llm::thinking::current_effort(), ThinkingEffort::Max);
+            }
+            let requests = server.await.unwrap();
+            assert_eq!(requests[0]["reasoning_effort"], "high");
+            assert_eq!(requests[1]["reasoning_effort"], "low");
+            assert!(requests[0]["messages"]
+                .to_string()
+                .contains("skill_sandbox"));
+        })
+        .await
+        .expect("user skill effort regression must finish using only the local server");
+    }
+
+    #[tokio::test]
+    async fn child_skill_grants_are_reinstalled_after_reset_and_stay_scoped() {
+        let config =
+            crate::core::config::Config::new(crate::core::config::ConfigParameters::default());
+        let mut config = config;
+        config.agent_identity = Some("child-a".into());
+        config.child_skill_allowed_tools = vec!["Bash".into()];
+        let bus = crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::PolicyEngine::new(crate::core::policy::PolicyEngineConfig {
+                approval_mode: Some(crate::core::policy::ApprovalMode::Default),
+                ..Default::default()
+            }),
+            false,
+        );
+        bus.apply_turn_tool_policy_for(Some("child-a"), &["WebFetch".into()], &[])
+            .await;
+
+        reset_turn_tool_policy_for_message(&config, &bus).await;
+
+        let bash = crate::core::policy::FunctionCall {
+            name: "Bash".into(),
+            args: Some(serde_json::json!({"command": "git push"})),
+            read_only: None,
+        };
+        let bash_check = bus
+            .check_tool_policy_for(&bash, None, Some("child-a"))
+            .await;
+        assert_eq!(
+            bash_check.decision,
+            crate::core::policy::PolicyDecision::Allow
+        );
+        assert_eq!(
+            bus.check_tool_policy_for(&bash, None, None).await.decision,
+            crate::core::policy::PolicyDecision::AskUser,
+            "child grants must not authorize the lead"
+        );
+        assert_eq!(
+            bus.check_tool_policy_for(&bash, None, Some("sibling"))
+                .await
+                .decision,
+            crate::core::policy::PolicyDecision::AskUser,
+            "child grants must not authorize a sibling"
+        );
+        let previous_grant = crate::core::policy::FunctionCall {
+            name: "WebFetch".into(),
+            args: None,
+            read_only: None,
+        };
+        assert_eq!(
+            bus.check_tool_policy_for(&previous_grant, None, Some("child-a"))
+                .await
+                .decision,
+            crate::core::policy::PolicyDecision::AskUser,
+            "the previous turn's child grant must be cleared"
+        );
+    }
+
+    #[tokio::test]
+    async fn child_skill_grants_do_not_override_plan_mode() {
+        let mut config =
+            crate::core::config::Config::new(crate::core::config::ConfigParameters::default());
+        config.agent_identity = Some("child-plan".into());
+        config.child_skill_allowed_tools = vec!["Bash".into()];
+        let bus = crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::PolicyEngine::new(crate::core::policy::PolicyEngineConfig {
+                approval_mode: Some(crate::core::policy::ApprovalMode::Plan),
+                ..Default::default()
+            }),
+            false,
+        );
+
+        reset_turn_tool_policy_for_message(&config, &bus).await;
+
+        let bash = crate::core::policy::FunctionCall {
+            name: "Bash".into(),
+            args: Some(serde_json::json!({"command": "git push"})),
+            read_only: None,
+        };
+        assert_eq!(
+            bus.check_tool_policy_for(&bash, None, Some("child-plan"))
+                .await
+                .decision,
+            crate::core::policy::PolicyDecision::Deny
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_turn_closes_direct_stream_after_last_sender() {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn_sender = Some(sender.clone());
+        crate::agent::subagent::progress::set_ui_sink(sender);
+
+        // 活跃工具循环在回合结束前也可能持有一个发送端克隆。
+        let tool_sender = turn_sender.as_ref().unwrap().clone();
+        close_turn_stream(&mut turn_sender);
+        drop(tool_sender);
+
+        let mut stream = tokio_stream::wrappers::UnboundedReceiverStream::new(receiver);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+                .await
+                .expect("回合收尾后 direct stream 应关闭")
+                .is_none()
+        );
+    }
+
+    /// 生产发布入口必须使用配置身份，多个子代理不能覆盖主代理或彼此的摘要。
+    #[tokio::test]
+    async fn auto_transcript_publication_uses_current_agent_identity() {
+        let global_state = crate::core::state::GlobalState::new();
+        let main = crate::core::config::Config::new(Default::default());
+        let mut child_a = main.clone();
+        child_a.agent_identity = Some("child-a".into());
+        let mut child_b = main.clone();
+        child_b.agent_identity = Some("child-b".into());
+
+        tokio::join!(
+            publish_auto_mode_transcript(
+                &main,
+                &global_state,
+                build_auto_mode_transcript(&[], "main request"),
+            ),
+            publish_auto_mode_transcript(
+                &child_a,
+                &global_state,
+                build_auto_mode_transcript(&[], "child a request"),
+            ),
+            publish_auto_mode_transcript(
+                &child_b,
+                &global_state,
+                build_auto_mode_transcript(&[], "child b request"),
+            ),
+        );
+        for (identity, expected) in [
+            (None, "user: main request\n"),
+            (Some("child-a"), "user: child a request\n"),
+            (Some("child-b"), "user: child b request\n"),
+        ] {
+            assert_eq!(
+                global_state
+                    .auto_mode_transcript_for(identity)
+                    .await
+                    .as_deref(),
+                Some(expected),
+            );
+        }
+        publish_auto_mode_transcript(&child_a, &global_state, "updated child a".into()).await;
+        assert_eq!(
+            global_state.auto_mode_transcript_for(None).await.as_deref(),
+            Some("user: main request\n"),
+        );
+        assert_eq!(
+            global_state
+                .auto_mode_transcript_for(Some("child-b"))
+                .await
+                .as_deref(),
+            Some("user: child b request\n"),
+        );
+        assert_eq!(
+            global_state
+                .auto_mode_transcript_for(Some("child-a"))
+                .await
+                .as_deref(),
+            Some("updated child a"),
+        );
+    }
 
     /// transcript 只留 user/assistant 正文 —— system 提示与 tool 输出不进，
     /// 它们对"用户想要什么"没有增量信息，纯烧 token。
@@ -723,6 +1581,34 @@ mod tests {
     fn an_empty_session_falls_back_to_the_turn_input() {
         let transcript = build_auto_mode_transcript(&[], "删掉 target 目录");
         assert!(transcript.contains("删掉 target 目录"), "{transcript}");
+    }
+
+    #[test]
+    fn long_history_keeps_the_current_request() {
+        let mut messages = vec![StarMessage::user("old request".repeat(1000))];
+        for _ in 0..10 {
+            messages.push(StarMessage::assistant("历史内容".repeat(1000)));
+        }
+        messages.push(StarMessage::assistant("recent context"));
+        messages.push(StarMessage::user("edit queue"));
+        let text = build_auto_mode_transcript(&messages, "edit queue");
+        assert!(text.ends_with("user: edit queue\n"));
+        assert_eq!(text.matches("edit queue").count(), 1);
+        assert!(text.contains("recent context"));
+        assert!(!text.contains("old request"));
+        assert!(text.chars().count() <= 8000);
+        assert!(text.chars().count() > 6000);
+    }
+
+    #[test]
+    fn current_request_is_bounded_and_attached_context_is_kept() {
+        let text = build_auto_mode_transcript(&[], &"中".repeat(10_000));
+        assert!(text.contains("[truncated]"));
+        assert!(text.chars().count() <= 2007);
+        let messages = vec![StarMessage::user("request\nattached context")];
+        let text = build_auto_mode_transcript(&messages, "request");
+        assert!(text.contains("attached context"));
+        assert!(text.ends_with("user: request\n"));
     }
 
     /// 超长正文必须截断 —— 分类器上下文不能无限膨胀。

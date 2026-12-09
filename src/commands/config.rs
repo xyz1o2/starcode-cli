@@ -58,7 +58,7 @@ pub async fn config(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     }
 }
 
-fn reply(mut ctx: CommandContext<'_>, message: String) -> CommandResult {
+fn reply(ctx: CommandContext<'_>, message: String) -> CommandResult {
     ctx.state
         .chat_history
         .push(ChatEntry::assistant(message).with_streaming(false));
@@ -154,7 +154,7 @@ pub(crate) fn apply_config_value(
         }
         "thinking" => {
             let normalized = normalize_thinking(value).ok_or_else(|| {
-                "Invalid thinking effort. Supported: off, low, medium, high, xhigh, max."
+                "Invalid thinking effort. Supported: auto, off, low, medium, high, xhigh, max."
                     .to_string()
             })?;
             settings.thinking_effort = Some(normalized.to_string());
@@ -272,7 +272,7 @@ fn runtime_context_from_applied(
         .map(crate::core::context_policy::ContextWindowSelection::Fixed)
 }
 
-pub(crate) async fn set_from_args(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub(crate) async fn set_from_args(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     // `extended::config_set` calls this with the already-stripped argument list;
     // accepting a leading `set` too keeps both entry points honest.
     let args = if args.first().map(|s| s.as_str()) == Some("set") {
@@ -295,7 +295,7 @@ pub(crate) async fn set_from_args(mut ctx: CommandContext<'_>, args: Vec<String>
     for (key, value) in assignments {
         match apply_config_value(&mut settings, &key, &value) {
             Ok(applied_value) => applied.push(applied_value),
-            Err(message) => return reply(ctx, format!("❌ {}\n\n{}", message, CONFIG_USAGE)),
+            Err(message) => return reply(ctx, format!("{}\n\n{}", message, CONFIG_USAGE)),
         }
     }
 
@@ -368,19 +368,19 @@ pub(crate) async fn set_from_args(mut ctx: CommandContext<'_>, args: Vec<String>
         }
     }
 
-    let mut lines = vec!["✅ Configuration updated:".to_string()];
+    let mut lines = vec!["Configuration updated:".to_string()];
     lines.extend(
         applied
             .iter()
             .map(|(key, value)| format!("- {}: {}", key, value)),
     );
     for note in runtime_notes {
-        lines.push(format!("⚠️ {}", note));
+        lines.push(format!("{}", note));
     }
     reply(ctx, lines.join("\n"))
 }
 
-async fn show_value(mut ctx: CommandContext<'_>, key: &str) -> CommandResult {
+async fn show_value(ctx: CommandContext<'_>, key: &str) -> CommandResult {
     let settings_manager = get_settings_manager().await.map_err(|e| e.to_string())?;
     let settings = settings_manager
         .load_user_settings()
@@ -442,7 +442,7 @@ fn render_config_value(settings: &UserSettings, key: &str) -> String {
     }
 }
 
-pub(crate) async fn reset_preferences(mut ctx: CommandContext<'_>) -> CommandResult {
+pub(crate) async fn reset_preferences(ctx: CommandContext<'_>) -> CommandResult {
     let settings_manager = get_settings_manager().await.map_err(|e| e.to_string())?;
     let mut settings = settings_manager
         .load_user_settings()
@@ -465,7 +465,7 @@ pub(crate) async fn reset_preferences(mut ctx: CommandContext<'_>) -> CommandRes
 
     reply(
         ctx,
-        "✅ Configuration preferences reset to defaults.\n\
+        "Configuration preferences reset to defaults.\n\
          Credentials, providers, and project settings were left untouched."
             .to_string(),
     )
@@ -481,6 +481,10 @@ pub(crate) fn reset_preferences_in_place(settings: &mut UserSettings) {
     settings.output_style = None;
     settings.context_window = None;
     settings.sandbox = None;
+    // `/poor` 与主动建议也是偏好：reset 之后回到默认（poor 关、建议开）。
+    // 留着它们的话，"reset preferences" 复位了一半 —— 下次启动仍然 poor。
+    settings.poor_mode = None;
+    settings.proactive_suggestions = None;
 }
 
 /// Serialize settings with every credential-looking field replaced. `/config
@@ -521,7 +525,7 @@ fn redact_secrets(value: &mut serde_json::Value) {
     }
 }
 
-async fn export_snapshot(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+async fn export_snapshot(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let settings_manager = get_settings_manager().await.map_err(|e| e.to_string())?;
     let settings = settings_manager
         .load_user_settings()
@@ -548,30 +552,27 @@ async fn export_snapshot(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
     reply(
         ctx,
         format!(
-            "✅ Wrote a redacted configuration snapshot to `{}`.\n\
+            "Wrote a redacted configuration snapshot to `{}`.\n\
              API keys are replaced with [redacted].",
             path.display()
         ),
     )
 }
 
-pub(crate) async fn import_snapshot(
-    mut ctx: CommandContext<'_>,
-    args: Vec<String>,
-) -> CommandResult {
+pub(crate) async fn import_snapshot(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let Some(path) = args.first() else {
         return reply(ctx, "Usage: /config import <path>".to_string());
     };
     let content = match tokio::fs::read_to_string(path).await {
         Ok(content) => content,
-        Err(error) => return reply(ctx, format!("❌ Cannot read `{}`: {}", path, error)),
+        Err(error) => return reply(ctx, format!("Cannot read `{}`: {}", path, error)),
     };
     let imported: UserSettings = match serde_json::from_str(&content) {
         Ok(settings) => settings,
         Err(error) => {
             return reply(
                 ctx,
-                format!("❌ `{}` is not a valid config snapshot: {}", path, error),
+                format!("`{}` is not a valid config snapshot: {}", path, error),
             )
         }
     };
@@ -595,7 +596,7 @@ pub(crate) async fn import_snapshot(
     reply(
         ctx,
         format!(
-            "✅ Imported {} preference(s) from `{}`: {}\n\
+            "Imported {} preference(s) from `{}`: {}\n\
              Credentials and provider definitions were not imported.",
             changed.len(),
             path,
@@ -637,6 +638,14 @@ pub(crate) fn merge_preferences(
         destination.sandbox = source.sandbox.clone();
         changed.push("sandbox");
     }
+    if source.poor_mode.is_some() {
+        destination.poor_mode = source.poor_mode;
+        changed.push("poor_mode");
+    }
+    if source.proactive_suggestions.is_some() {
+        destination.proactive_suggestions = source.proactive_suggestions;
+        changed.push("proactive_suggestions");
+    }
     changed
 }
 
@@ -659,11 +668,7 @@ pub async fn settings(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
         ) {
             if let Some(raw_lang) = args.get(1) {
                 let Some(normalized) = i18n::normalize_language_setting(raw_lang) else {
-                    let msg = i18n::t(
-                        "cmd.settings.lang.invalid",
-                        "❌ 语言无效。支持: auto | en | zh-CN",
-                        "❌ Invalid language. Supported: auto | en | zh-CN",
-                    );
+                    let msg = i18n::t1("cmd.settings.lang.invalid");
                     ctx.state
                         .chat_history
                         .push(ChatEntry::assistant(msg).with_streaming(false));
@@ -682,11 +687,7 @@ pub async fn settings(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
                     .textarea
                     .set_placeholder_text(crate::ui::utils::text::input_placeholder_text());
 
-                let template = i18n::t(
-                    "cmd.settings.lang.set",
-                    "✅ 界面语言已设置为 {lang}（生效: {resolved}）",
-                    "✅ UI language set to {lang} (effective: {resolved})",
-                );
+                let template = i18n::t1("cmd.settings.lang.set");
                 let content = template
                     .replace("{lang}", normalized)
                     .replace("{resolved}", resolved.as_code());
@@ -741,11 +742,7 @@ async fn show_settings_help(
     ]);
     let active_provider = describe_active_provider(&provider_config);
 
-    let template = i18n::t(
-        "cmd.settings.help",
-        "设置概览：\n- 当前模型: {model}\n- 当前 Provider: {provider}\n- 审批模式: {approval}\n- 已配置 Provider 数: {configured}\n- 界面语言: {current}\n- 生效语言: {resolved}\n\n配置文件：\n- 用户: {user_path}\n- 项目: {project_path}\n- 系统: {system_path}\n\n常用入口：\n- Ctrl+P: 打开命令面板\n- Providers: Ctrl+P -> Providers\n- Model: Ctrl+P -> Model\n- 语言: /settings lang <auto|en|zh-CN>\n- 诊断: /doctor",
-        "Settings Overview:\n- Current model: {model}\n- Active provider: {provider}\n- Approval mode: {approval}\n- Configured providers: {configured}\n- UI language: {current}\n- Effective language: {resolved}\n\nConfig files:\n- User: {user_path}\n- Project: {project_path}\n- System: {system_path}\n\nQuick actions:\n- Ctrl+P: open command palette\n- Providers: Ctrl+P -> Providers\n- Model: Ctrl+P -> Model\n- Language: /settings lang <auto|en|zh-CN>\n- Diagnostics: /doctor",
-    );
+    let template = i18n::t1("cmd.settings.help");
     let content = template
         .replace("{model}", current_model)
         .replace("{provider}", &active_provider)
@@ -829,13 +826,9 @@ pub async fn lang(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
             .map_err(|e| e.to_string())?;
         let current = settings.ui_language.as_deref().unwrap_or("auto");
         let resolved = i18n::resolve_ui_language(settings.ui_language.as_deref());
-        let msg = i18n::t(
-            "cmd.settings.lang.current",
-            "当前界面语言: {lang}（生效: {resolved}）\n用法: /lang <auto|en|zh-CN>",
-            "Current UI language: {lang} (effective: {resolved})\nUsage: /lang <auto|en|zh-CN>",
-        )
-        .replace("{lang}", current)
-        .replace("{resolved}", resolved.as_code());
+        let msg = i18n::t1("cmd.settings.lang.current")
+            .replace("{lang}", current)
+            .replace("{resolved}", resolved.as_code());
         ctx.state
             .chat_history
             .push(ChatEntry::assistant(msg).with_streaming(false));
@@ -848,7 +841,7 @@ pub async fn lang(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     settings(ctx, fwd).await
 }
 
-pub async fn theme(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub async fn theme(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if args.is_empty() {
         // 打开交互式主题选择器（↑↓ 实时预览 / Enter 应用 / Esc 取消恢复）
         let themes = crate::ui::components::highlight::theme_picker::available_themes();
@@ -1118,6 +1111,8 @@ mod tests {
         };
         settings.default_model = Some("model".to_string());
         settings.ui_language = Some("zh-CN".to_string());
+        settings.poor_mode = Some(true);
+        settings.proactive_suggestions = Some(false);
 
         reset_preferences_in_place(&mut settings);
 
@@ -1126,6 +1121,8 @@ mod tests {
         assert!(settings.providers.is_some());
         assert!(settings.default_model.is_none());
         assert!(settings.ui_language.is_none());
+        assert!(settings.poor_mode.is_none());
+        assert!(settings.proactive_suggestions.is_none());
     }
 
     #[test]
@@ -1141,6 +1138,8 @@ mod tests {
             default_model: Some("imported-model".to_string()),
             ui_language: Some("en".to_string()),
             output_style: Some("concise".to_string()),
+            poor_mode: Some(false),
+            proactive_suggestions: Some(false),
             ..UserSettings::default()
         };
 
@@ -1148,12 +1147,20 @@ mod tests {
 
         assert_eq!(
             changed,
-            vec!["model", "lang", "output-style"],
+            vec![
+                "model",
+                "lang",
+                "output-style",
+                "poor_mode",
+                "proactive_suggestions"
+            ],
             "only present preference fields are reported"
         );
         assert_eq!(destination.default_model.as_deref(), Some("imported-model"));
         assert_eq!(destination.ui_language.as_deref(), Some("en"));
         assert_eq!(destination.output_style.as_deref(), Some("concise"));
+        assert_eq!(destination.poor_mode, Some(false));
+        assert_eq!(destination.proactive_suggestions, Some(false));
         assert_eq!(
             destination.api_key.as_deref(),
             Some("local-key"),

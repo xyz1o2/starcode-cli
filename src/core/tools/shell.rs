@@ -1,3 +1,6 @@
+use crate::core::tools::runtime_supervisor::{
+    RunCapabilities, RunSnapshot, SamplePhase, ShadowSession, SupervisorMode, Workload,
+};
 use crate::core::tools::tools::{
     BaseDeclarativeTool, Kind, ToolInvocation, ToolLocation, ToolResult,
 };
@@ -14,6 +17,208 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, BufReader};
+
+/// 已批准命令的前台执行接口；不进行审批，也不自动转后台。
+pub(crate) async fn run_controlled_command(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<String, String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (command, cwd, timeout, signal);
+        return Err(
+            "Controlled Skill processes require process-tree supervision on this platform".into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        if signal.is_some_and(|signal| signal.is_cancelled()) {
+            return Err("Skill command cancelled before start".into());
+        }
+        let execution = async {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg(command)
+                .current_dir(cwd)
+                .process_group(0)
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            ShellToolInvocation::apply_non_interactive_env(&mut cmd);
+            crate::agent::worktree::clear_git_repository_env(&mut cmd);
+            let mut child = cmd
+                .spawn()
+                .map_err(|error| format!("Skill command spawn failed: {error}"))?;
+            let group =
+                ControlledProcessGroup(child.id().ok_or("Skill command has no process id")?);
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or("Skill command stdout unavailable")?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or("Skill command stderr unavailable")?;
+            let wait = async {
+                let status = child.wait().await;
+                // 宿主 shell 退出不代表后代退出；先终止同组后代，再等管道 EOF。
+                group.terminate();
+                status
+            };
+            let (status, stdout, stderr) = tokio::try_join!(
+                wait,
+                drain_controlled_output(stdout),
+                drain_controlled_output(stderr)
+            )
+            .map_err(|error| format!("Skill command I/O failed: {error}"))?;
+            let mut output = String::from_utf8_lossy(&stdout).into_owned();
+            if !stderr.is_empty() {
+                output.push_str("\n[stderr]\n");
+                output.push_str(&String::from_utf8_lossy(&stderr));
+            }
+            if !status.success() {
+                return Err(format!("Skill command exited with {status}: {output}"));
+            }
+            Ok(output)
+        };
+        tokio::select! {
+            biased;
+            _ = async {
+                match signal {
+                    Some(signal) => signal.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => Err("Skill command cancelled".into()),
+            result = tokio::time::timeout(timeout, execution) => {
+                result.map_err(|_| format!("Skill command timed out after {timeout:?}"))?
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod controlled_skill_process_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stdout_and_stderr_are_drained_concurrently_with_a_budget() {
+        let dir = tempfile::tempdir().expect("process fixture");
+        let output = run_controlled_command(
+            "i=0; while [ $i -lt 12000 ]; do printf 'stdout-line\\n'; printf 'stderr-line\\n' >&2; i=$((i + 1)); done",
+            dir.path(), Duration::from_secs(10), None,
+        ).await.expect("both pipes should drain without blocking");
+        assert!(output.contains("stdout-line"));
+        assert!(output.contains("stderr-line"));
+        assert!(
+            output.len() <= 2 * 32 * 1024 + 10,
+            "output budget: {}",
+            output.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_covers_a_quiet_process_and_cancels_descendants() {
+        let dir = tempfile::tempdir().expect("process fixture");
+        let error = run_controlled_command(
+            "(sleep 0.4; touch escaped) & wait",
+            dir.path(),
+            Duration::from_millis(50),
+            None,
+        )
+        .await
+        .expect_err("quiet command must time out");
+        assert!(error.contains("timed out"), "{error}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!dir.path().join("escaped").exists());
+    }
+
+    #[tokio::test]
+    async fn shell_exit_closes_descendant_pipes_without_waiting_for_timeout() {
+        let dir = tempfile::tempdir().expect("process fixture");
+        let output = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_controlled_command(
+                "sleep 30 & printf parent-finished",
+                dir.path(),
+                Duration::from_secs(10),
+                None,
+            ),
+        )
+        .await
+        .expect("inherited pipes must not keep the command alive")
+        .expect("parent command should succeed");
+        assert_eq!(output, "parent-finished");
+    }
+
+    #[tokio::test]
+    async fn cancellation_reclaims_the_process_group() {
+        let dir = tempfile::tempdir().expect("process fixture");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let execution = run_controlled_command(
+            "touch started; (sleep 0.4; touch escaped) & wait",
+            dir.path(),
+            Duration::from_secs(10),
+            Some(&cancel),
+        );
+        tokio::pin!(execution);
+        tokio::select! {
+            result = &mut execution => panic!("command unexpectedly finished: {result:?}"),
+            _ = async {
+                while !dir.path().join("started").exists() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        cancel.cancel();
+        let error = execution.await.expect_err("cancelled command must fail");
+        assert!(error.contains("cancelled"), "{error}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!dir.path().join("escaped").exists());
+    }
+}
+
+#[cfg(unix)]
+struct ControlledProcessGroup(u32);
+
+#[cfg(unix)]
+impl ControlledProcessGroup {
+    fn terminate(&self) {
+        if let Ok(pid) = i32::try_from(self.0) {
+            // SAFETY: pid 来自当前调用独立进程组的直接子进程；负值只寻址该组。
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ControlledProcessGroup {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+#[cfg(unix)]
+async fn drain_controlled_output(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+) -> std::io::Result<Vec<u8>> {
+    // 两条管道分别保留 32 KiB，超额仍持续排空，避免反压和无界内存。
+    const PIPE_BUDGET: usize = 32 * 1024;
+    let mut output = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let read = stream.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(output);
+        }
+        let keep = read.min(PIPE_BUDGET.saturating_sub(output.len()));
+        output.extend_from_slice(&buffer[..keep]);
+    }
+}
 
 pub const OUTPUT_UPDATE_INTERVAL_MS: u64 = 1000;
 const EXTERNAL_DIR_SIGNATURE_PREFIX: &str = "__external_dir__:";
@@ -81,6 +286,7 @@ pub struct ShellToolInvocation {
     config: Arc<crate::core::config::Config>,
     params: ShellToolParams,
     client: Option<StarClient>,
+    originating_tool_call_id: Option<String>,
 }
 
 impl ShellToolInvocation {
@@ -95,6 +301,7 @@ impl ShellToolInvocation {
             config,
             params,
             client,
+            originating_tool_call_id: None,
         }
     }
 
@@ -537,7 +744,7 @@ impl BaseDeclarativeTool for ShellTool {
                 },
                 "run_in_background": {
                     "type": "boolean",
-                    "description": "Set to true to run this command in the background. The tool result returns a task id (bash-xxxxxxxx); poll progress with TaskOutput and stop it with KillShell."
+                    "description": "Set to true to run this command in the background. The tool result returns a task id (bash-xxxxxxxx); poll progress with BashTaskOutput and stop it with KillShell."
                 }
             },
             "required": ["command"]
@@ -616,7 +823,7 @@ fn check_dangerous_patterns(
         if command.contains(dangerous) {
             return Some(crate::core::tools::tools::ToolCallConfirmationDetails {
                 confirmation_type: crate::core::tools::tools::ConfirmationType::Danger,
-                title: "⛔ CRITICAL: Dangerous Command Detected".to_string(),
+                title: "CRITICAL: Dangerous Command Detected".to_string(),
                 prompt: format!("The command '{}' contains a pattern explicitly blocked for safety ('{}'). Execution is highly discouraged.", command, dangerous),
                 on_confirm: std::sync::Arc::new(|_, _feedback| {}),
             });
@@ -702,11 +909,9 @@ fn check_dangerous_operators(
     if dangerous_ops.iter().any(|op| command.contains(op)) {
         return Some(crate::core::tools::tools::ToolCallConfirmationDetails {
             confirmation_type: crate::core::tools::tools::ConfirmationType::Warning,
-            title: "Complex Command".to_string(),
-            prompt: format!(
-                "The command contains shell operators/chaining. Review carefully: {}",
-                command
-            ),
+            title: crate::core::i18n::t1("ui.confirm.shell_operators.title"),
+            // 完整命令由结构化参数独立展示，提示只解释需要注意的操作类型。
+            prompt: crate::core::i18n::t1("ui.confirm.shell_operators.warning"),
             on_confirm: std::sync::Arc::new(|_, _feedback| {}),
         });
     }
@@ -714,6 +919,14 @@ fn check_dangerous_operators(
 }
 
 impl ToolInvocation for ShellToolInvocation {
+    fn set_originating_tool_call(&mut self, call: &crate::types::StarToolCall) {
+        self.originating_tool_call_id = Some(call.id.clone());
+    }
+
+    fn set_agent_parent_client(&mut self, client: &StarClient) {
+        self.client = Some(client.clone());
+    }
+
     fn get_description(&self) -> String {
         let mut description = self.params.command.clone();
 
@@ -760,9 +973,9 @@ impl ToolInvocation for ShellToolInvocation {
         let config = self.config.clone();
         let params = self.params.clone();
         let path = if let Some(dir) = &params.dir_path {
-            resolve_tool_path(config.target_dir(), dir)
+            resolve_tool_path(config.agent_working_dir(), dir)
         } else {
-            config.target_dir().to_path_buf()
+            config.agent_working_dir().to_path_buf()
         };
         let client = self.client.clone();
 
@@ -808,7 +1021,7 @@ impl ToolInvocation for ShellToolInvocation {
                                     if content.contains("command_injection_detected") {
                                         return Ok(Some(crate::core::tools::tools::ToolCallConfirmationDetails {
                                          confirmation_type: crate::core::tools::tools::ConfirmationType::Danger,
-                                         title: "⚠️ Security Alert: Command Injection Detected".to_string(),
+                                         title: "Security Alert: Command Injection Detected".to_string(),
                                          prompt: format!("The security system detected a potential command injection risk in the command:\n\n`{}`\n\nThis command attempts to execute code beyond the detected prefix. Proceed with extreme caution.", command),
                                          on_confirm: std::sync::Arc::new(|_, _feedback| {}),
                                      }));
@@ -822,7 +1035,7 @@ impl ToolInvocation for ShellToolInvocation {
 
             // 3.5 External Path Check (Opencode-style)
             let external_paths =
-                Self::external_paths_in_command(command, &path, config.target_dir());
+                Self::external_paths_in_command(command, &path, config.agent_working_dir());
             if !external_paths.is_empty() {
                 let persist_path = config.storage().project_permission_grants_path();
                 let persisted = Self::load_permission_signatures(&persist_path);
@@ -945,11 +1158,35 @@ impl ToolInvocation for ShellToolInvocation {
                 + '_,
         >,
     > {
+        self.execute_with_supervisor(
+            signal,
+            update_output,
+            ShadowSession::new(SupervisorMode::from_env(), self.client.clone()),
+        )
+    }
+}
+
+impl ShellToolInvocation {
+    /// 实际执行与影子采样共用生命周期；测试可注入 judge，不改进程环境。
+    fn execute_with_supervisor(
+        &self,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+        update_output: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
+        mut supervisor: ShadowSession,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
+                + Send
+                + '_,
+        >,
+    > {
         let config = self.config.clone();
         let params = self.params.clone();
         let original_command = self.params.command.clone();
+        let originating_tool_call_id = self.originating_tool_call_id.clone();
         let signal = signal.cloned();
         Box::pin(async move {
+            let result = async {
             if let Some(signal) = &signal {
                 if signal.is_cancelled() {
                     return Ok(ToolResult {
@@ -975,11 +1212,18 @@ impl ToolInvocation for ShellToolInvocation {
                 stripped_command.clone()
             };
 
+            let base_dir = config
+                .agent_working_dir
+                .as_deref()
+                .unwrap_or(config.target_dir());
             let cwd = if let Some(dir_path) = &params.dir_path {
-                resolve_tool_path(config.target_dir(), dir_path)
+                resolve_tool_path(base_dir, dir_path)
             } else {
-                config.target_dir().clone()
+                base_dir.to_path_buf()
             };
+            if config.agent_working_dir.is_some() && !cwd.starts_with(base_dir) {
+                return Err("Working directory escapes the isolated agent worktree".into());
+            }
 
             let mut cmd = if cfg!(windows) {
                 let mut c = tokio::process::Command::new("powershell.exe");
@@ -999,6 +1243,9 @@ impl ToolInvocation for ShellToolInvocation {
             };
 
             cmd.current_dir(&cwd);
+            if config.agent_working_dir.is_some() {
+                crate::agent::worktree::clear_git_repository_env(&mut cmd);
+            }
             cmd.kill_on_drop(true);
             // Unix 下让每条命令独立成组：超时转后台 / KillShell 时可以整组发信
             // 号（pgid == child pid），命令自己起的子进程一起收掉。
@@ -1009,6 +1256,7 @@ impl ToolInvocation for ShellToolInvocation {
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
 
+            let started_at = Instant::now();
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(e) => {
@@ -1036,9 +1284,12 @@ impl ToolInvocation for ShellToolInvocation {
             let mut stdout_output = String::new();
             let mut stderr_output = String::new();
 
-            let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+            let (tx, rx) = tokio::sync::mpsc::channel(100);
             let tx_out = tx.clone();
             let tx_err = tx.clone();
+            let output_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let stdout_bytes = output_bytes.clone();
+            let stderr_bytes = output_bytes.clone();
 
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
@@ -1047,6 +1298,7 @@ impl ToolInvocation for ShellToolInvocation {
                     if n == 0 {
                         break;
                     }
+                    stdout_bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     // We force UTF-8 via $OutputEncoding on Windows PowerShell,
                     // so always decode as UTF-8 with lossy fallback.
                     let s = String::from_utf8_lossy(&buf[..n]).to_string();
@@ -1061,6 +1313,7 @@ impl ToolInvocation for ShellToolInvocation {
                     if n == 0 {
                         break;
                     }
+                    stderr_bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     let s = String::from_utf8_lossy(&buf[..n]).to_string();
                     let _ = tx_err.send((false, s)).await;
                 }
@@ -1080,7 +1333,7 @@ impl ToolInvocation for ShellToolInvocation {
                     .await
                     .take()
                     .expect("foreground owns child in slot");
-                let handle = crate::core::tools::bash_tasks::attach_new(
+                let handle = crate::core::tools::bash_tasks::attach_new_with_origin(
                     &config,
                     original_command.clone(),
                     params.description.clone(),
@@ -1089,9 +1342,11 @@ impl ToolInvocation for ShellToolInvocation {
                     rx.clone(),
                     String::new(),
                     String::new(),
+                    started_at,
+                    originating_tool_call_id.clone(),
                 );
                 let msg = format!(
-                    "Command running in background (task id: {}). Full output will be written to {}. Poll progress with TaskOutput (task_id: '{}') and stop it with KillShell.",
+                    "Command running in background (task id: {}). Full output will be written to {}. Poll progress with BashTaskOutput (task_id: '{}') and stop it with KillShell.",
                     handle.id,
                     handle.output_path.display(),
                     handle.id
@@ -1113,7 +1368,6 @@ impl ToolInvocation for ShellToolInvocation {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or_else(|| config.shell_tool_inactivity_timeout());
-            let started_at = Instant::now();
             let mut last_output_at = Instant::now();
             let mut output_channel_closed = false;
             let mut status: Option<std::process::ExitStatus> = None;
@@ -1121,8 +1375,32 @@ impl ToolInvocation for ShellToolInvocation {
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let _ = poll.tick().await;
 
+            let workload = Workload::from_shell(&original_command);
+            let snapshot = |phase, idle_ms| RunSnapshot {
+                phase,
+                workload,
+                capabilities: RunCapabilities {
+                    background: true,
+                    may_have_side_effects: true,
+                },
+                elapsed_ms: started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                idle_ms,
+                output_bytes: output_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            };
+            supervisor.sample(snapshot(SamplePhase::Started, 0));
+
             loop {
+                if status.is_none() {
+                    supervisor.sample(snapshot(
+                        SamplePhase::Running,
+                        last_output_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    ));
+                }
+                let judge_pending = supervisor.has_pending();
                 tokio::select! {
+                    assessment = supervisor.next(), if judge_pending => {
+                        supervisor.record(assessment);
+                    }
                     chunk = async { rx.lock().await.recv().await }, if !output_channel_closed => {
                         match chunk {
                             Some((is_stdout, s)) => {
@@ -1146,8 +1424,7 @@ impl ToolInvocation for ShellToolInvocation {
                         if let Some(signal) = &signal {
                             if signal.is_cancelled() {
                                 if let Some(c) = child_slot.lock().await.as_mut() {
-                                    let _ = c.kill().await;
-                                    let _ = c.wait().await;
+                                    crate::core::tools::bash_tasks::terminate_process_tree(c).await;
                                 }
                                 return Ok(ToolResult {
                                     llm_content: Some("Command was cancelled by user.".to_string()),
@@ -1174,7 +1451,7 @@ impl ToolInvocation for ShellToolInvocation {
                         {
                             // 对标 CC：总时长超时不杀进程，转后台让出主线程，
                             // 由 bash_tasks watcher 继续治理并回报完成通知。
-                            let handle = crate::core::tools::bash_tasks::attach_running(
+                            let handle = crate::core::tools::bash_tasks::attach_running_with_origin(
                                 &config,
                                 original_command.clone(),
                                 params.description.clone(),
@@ -1183,9 +1460,11 @@ impl ToolInvocation for ShellToolInvocation {
                                 rx.clone(),
                                 stdout_output.clone(),
                                 stderr_output.clone(),
+                                started_at,
+                                originating_tool_call_id.clone(),
                             );
                             let msg = format!(
-                                "Command timed out after {}s and was moved to the background instead of being killed.\nTask id: {}\nFull output file: {}\nIt keeps running and will report back when done; poll with TaskOutput (task_id: '{}'), stop it with KillShell.",
+                                "Command timed out after {}s and was moved to the background instead of being killed.\nTask id: {}\nFull output file: {}\nIt keeps running and will report back when done; poll with BashTaskOutput (task_id: '{}'), stop it with KillShell.",
                                 shell_timeout_secs,
                                 handle.id,
                                 handle.output_path.display(),
@@ -1208,8 +1487,7 @@ impl ToolInvocation for ShellToolInvocation {
                             && status.is_none()
                         {
                             if let Some(c) = child_slot.lock().await.as_mut() {
-                                let _ = c.kill().await;
-                                let _ = c.wait().await;
+                                crate::core::tools::bash_tasks::terminate_process_tree(c).await;
                             }
                             return Ok(ToolResult {
                                 llm_content: Some(format!(
@@ -1264,6 +1542,11 @@ impl ToolInvocation for ShellToolInvocation {
                 &stderr_output,
                 status,
             ))
+            }.await;
+            result.map(|mut result| {
+                supervisor.annotate(&mut result);
+                result
+            })
         })
     }
 }
@@ -1310,10 +1593,9 @@ impl ShellToolInvocation {
 
         // 失败时把 stderr 和退出码一起带上。
         //
-        // executor 用 `return_display.unwrap_or(output)` 得到**同一个**字符串，既发给
-        // 模型也给 UI（`llm_content` 根本没人读，见 agent/tool_executor.rs）。所以
-        // 只放 stdout 的话，一个同时写了两个流的失败命令，模型看到的是"输出正常"，
-        // 只能靠重跑去猜哪里错了。
+        // `return_display` 面向 UI，`llm_content` 面向模型，失败时两条通道都必须保留
+        // stdout、stderr 和退出码。只放 stdout 的话，一个同时写了两个流的失败命令，
+        // 模型看到的是"输出正常"，只能靠重跑去猜哪里错了。
         let return_display = if !stdout_output.is_empty() {
             if status.success() {
                 stdout_output.to_string()
@@ -1380,5 +1662,274 @@ impl ShellToolInvocation {
             },
             data: None,
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runtime_shadow_tests {
+    use super::*;
+    use crate::agent::subagent::notification::{NotificationQueue, NotificationStatus};
+    use crate::core::config::{Config, ConfigParameters, RuntimeServices};
+    use crate::core::tools::runtime_supervisor::{JudgeFailure, Recommendation, RuntimeJudge};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture {
+        _directory: tempfile::TempDir,
+        invocation: ShellToolInvocation,
+        queue: Arc<tokio::sync::Mutex<NotificationQueue>>,
+    }
+
+    impl Fixture {
+        fn new(command: &str, background: bool) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = Config::new(ConfigParameters {
+                target_dir: directory.path().to_owned(),
+                ..Default::default()
+            });
+            let queue = Arc::new(tokio::sync::Mutex::new(NotificationQueue::new()));
+            let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+                crate::core::policy::policy_engine::PolicyEngine::new(Default::default()),
+                false,
+            ));
+            config.install_runtime_services(
+                RuntimeServices::new(
+                    None,
+                    bus,
+                    None,
+                    Arc::new(crate::core::state::GlobalState::new()),
+                )
+                .with_notification_queue(queue.clone()),
+            );
+            let invocation = ShellToolInvocation::new(
+                Arc::new(config),
+                ShellToolParams {
+                    command: command.into(),
+                    description: None,
+                    dir_path: None,
+                    dangerously_disable_sandbox: false,
+                    run_in_background: Some(background),
+                },
+                None,
+                None,
+                None,
+            );
+            Self {
+                _directory: directory,
+                invocation,
+                queue,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Probe {
+        calls: AtomicUsize,
+        drops: AtomicUsize,
+    }
+
+    struct Judge {
+        probe: Arc<Probe>,
+        hang: bool,
+    }
+
+    struct AssessmentGuard(Arc<Probe>);
+
+    impl Drop for AssessmentGuard {
+        fn drop(&mut self) {
+            self.0.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeJudge for Judge {
+        async fn assess(&self, _: &RunSnapshot) -> Result<Recommendation, JudgeFailure> {
+            self.probe.calls.fetch_add(1, Ordering::SeqCst);
+            let _guard = AssessmentGuard(self.probe.clone());
+            if self.hang {
+                std::future::pending().await
+            } else {
+                Ok(Recommendation::Background)
+            }
+        }
+    }
+
+    fn session(mode: SupervisorMode, hang: bool, prime: bool) -> (ShadowSession, Arc<Probe>) {
+        let probe = Arc::new(Probe::default());
+        let judge = Arc::new(Judge {
+            probe: probe.clone(),
+            hang,
+        });
+        let mut session = ShadowSession::with_judge(mode, Some(judge));
+        if prime {
+            // 预置采样仅用于验证真实 Bash 循环的生命周期，不执行真正的构建或安装。
+            session.sample(RunSnapshot {
+                phase: SamplePhase::Started,
+                workload: Workload::Build,
+                capabilities: RunCapabilities {
+                    background: true,
+                    may_have_side_effects: true,
+                },
+                elapsed_ms: 0,
+                idle_ms: 0,
+                output_bytes: 0,
+            });
+        }
+        (session, probe)
+    }
+
+    #[tokio::test]
+    async fn background_advice_preserves_foreground_output_and_failure() {
+        let fixture = Fixture::new(
+            "printf 'stdout-marker'; printf 'stderr-marker' >&2; exit 7",
+            false,
+        );
+        let (session, probe) = session(SupervisorMode::Shadow, false, true);
+        let result = fixture
+            .invocation
+            .execute_with_supervisor(None, None, session)
+            .await
+            .unwrap();
+        assert_eq!(result.output, "stdout-marker");
+        let content = result.llm_content.as_deref().unwrap();
+        for expected in ["stdout-marker", "stderr-marker", "Exit Code: 7"] {
+            assert!(content.contains(expected));
+        }
+        let display = result.return_display.as_deref().unwrap();
+        assert!(display.contains("stdout-marker"));
+        assert!(display.contains("stderr-marker"));
+        let error = result.error.as_ref().unwrap();
+        assert_eq!(error.error_type, "execution_error");
+        assert_eq!(error.message, "Exit code: 7");
+        let data = result.data.unwrap();
+        assert!(data.get("task_id").is_none());
+        let metadata = &data["runtime_supervisor"];
+        assert_eq!(metadata["applied"], false);
+        assert_eq!(metadata["assessments"][0]["recommendation"], "background");
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+        assert!(fixture.queue.lock().await.drain_for_next_turn().is_empty());
+    }
+
+    #[tokio::test]
+    async fn short_command_drops_a_pending_judge_without_waiting_for_its_budget() {
+        let fixture = Fixture::new("printf 'short-command'", false);
+        let (session, probe) = session(SupervisorMode::Shadow, true, true);
+        let result = tokio::time::timeout(
+            Duration::from_millis(1500),
+            fixture
+                .invocation
+                .execute_with_supervisor(None, None, session),
+        )
+        .await
+        .expect("short command must not wait for the two-second judge budget")
+        .unwrap();
+        assert_eq!(result.output, "short-command");
+        assert!(result.error.is_none());
+        let metadata = &result.data.as_ref().unwrap()["runtime_supervisor"];
+        assert_eq!(metadata["unfinished"], true);
+        assert_eq!(metadata["assessments"], serde_json::json!([]));
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn off_and_missing_client_preserve_results_without_judge_requests() {
+        let fixture = Fixture::new("printf 'unchanged'", false);
+        let (off, probe) = session(SupervisorMode::Off, false, false);
+        let baseline = fixture
+            .invocation
+            .execute_with_supervisor(None, None, off)
+            .await
+            .unwrap();
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+        assert!(baseline.data.is_none());
+        let result = fixture
+            .invocation
+            .execute_with_supervisor(None, None, ShadowSession::new(SupervisorMode::Shadow, None))
+            .await
+            .unwrap();
+        assert_eq!(result.output, baseline.output);
+        assert_eq!(result.llm_content, baseline.llm_content);
+        assert_eq!(result.return_display, baseline.return_display);
+        assert!(result.error.is_none());
+        let metadata = &result.data.as_ref().unwrap()["runtime_supervisor"];
+        assert_eq!(metadata["available"], false);
+        assert_eq!(metadata["attempts"], 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_not_blocked_by_a_pending_judge() {
+        // exec 替换 shell，取消 fixture 不产生需要额外回收的后代进程。
+        let fixture = Fixture::new("printf 'ready'; exec sleep 30", false);
+        let signal = tokio_util::sync::CancellationToken::new();
+        let cancel = signal.clone();
+        let callback = Arc::new(move |_: String| cancel.cancel());
+        let (session, probe) = session(SupervisorMode::Shadow, true, true);
+        let result = tokio::time::timeout(
+            Duration::from_millis(1500),
+            fixture
+                .invocation
+                .execute_with_supervisor(Some(&signal), Some(callback), session),
+        )
+        .await
+        .expect("cancellation must not wait for the judge budget")
+        .unwrap();
+        assert!(signal.is_cancelled());
+        assert_eq!(result.output, "Command cancelled by user.");
+        assert!(result.error.is_none());
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+        assert!(result.data.as_ref().unwrap().get("task_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_background_skips_judge_and_keeps_origin_in_completion() {
+        let mut fixture = Fixture::new("printf 'background-output'; exit 7", true);
+        let call = crate::types::StarToolCall {
+            id: "shadow-bash-origin".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Bash".into(),
+                arguments: "{}".into(),
+            },
+        };
+        fixture.invocation.set_originating_tool_call(&call);
+        let (session, probe) = session(SupervisorMode::Shadow, false, false);
+        let result = fixture
+            .invocation
+            .execute_with_supervisor(None, None, session)
+            .await
+            .unwrap();
+        let data = result.data.as_ref().unwrap();
+        assert_eq!(data["runtime_supervisor"]["attempts"], 0);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+        let task_id = data["task_id"].as_str().unwrap();
+        let handle = crate::core::tools::bash_tasks::lookup_bash_task(task_id).unwrap();
+        assert_eq!(
+            handle.originating_tool_call_id.as_deref(),
+            Some(call.id.as_str())
+        );
+        let notifications = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notifications = fixture.queue.lock().await.drain_for_next_turn();
+                if !notifications.is_empty() {
+                    break notifications;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background task must finish and enqueue its notification");
+        assert!(!handle.is_running());
+        assert_eq!(handle.exit_code(), Some(7));
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].task_id, task_id);
+        assert_eq!(
+            notifications[0].tool_use_id.as_deref(),
+            Some(call.id.as_str())
+        );
+        assert_eq!(notifications[0].status, NotificationStatus::Failed);
+        assert!(notifications[0].result.contains("background-output"));
+        assert!(notifications[0].result.contains("Exit code: 7"));
     }
 }

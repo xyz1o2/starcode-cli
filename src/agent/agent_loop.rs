@@ -1,6 +1,6 @@
 use crate::agent::agent_core::Agent;
 use crate::agent::agent_llm::LlmResult;
-use crate::agent::loop_engineering::{LoopState, RecoveryManager};
+use crate::agent::loop_engineering::{LoopBudgetStop, LoopState, RecoveryManager};
 use crate::agent::messaging::AgentEvent;
 use crate::agent::nudges;
 use crate::agent::tool_routing::{
@@ -122,16 +122,16 @@ fn release_stale_tool_results_in(messages: &mut Vec<StarMessage>) -> (usize, usi
 /// 队列里的每条消息只会被取走一次（`try_next`），所以同一条不会既被当前这轮
 /// 消费、又被下一轮重复消费。
 fn drain_steering_messages(
-    queue: Option<&Arc<crate::agent::messaging::AsyncMessageQueue<(u64, String)>>>,
+    queue: Option<&Arc<crate::agent::messaging::AsyncMessageQueue<(u64, crate::types::UserInput)>>>,
     messages: &mut Vec<StarMessage>,
 ) -> usize {
     let Some(queue) = queue else {
         return 0;
     };
     let mut injected = 0usize;
-    while let Some((steer_id, steer_text)) = queue.try_next() {
-        let steer_text = steer_text.trim();
-        if steer_text.is_empty() {
+    while let Some((steer_id, input)) = queue.try_next() {
+        let steer_text = input.text.trim();
+        if steer_text.is_empty() && input.images.is_empty() {
             continue;
         }
         crate::utils::logging::append_debug_log_line(&format!(
@@ -139,7 +139,9 @@ fn drain_steering_messages(
             steer_id,
             steer_text.chars().take(120).collect::<String>()
         ));
-        messages.push(StarMessage::user(steer_text.to_string()));
+        let mut message = StarMessage::user(steer_text.to_string());
+        message.images = input.images;
+        messages.push(message);
         injected += 1;
     }
     injected
@@ -191,12 +193,13 @@ impl Agent {
     pub(crate) async fn run_agentic_loop(
         &mut self,
         user_input: &str,
+        routing_input: &str,
         messages: &mut Vec<StarMessage>,
         all_tools: &[crate::types::StarTool],
         all_active_tools: &HashSet<String>,
         shortlist_profile: &str,
         history_len: usize,
-        initial_tool_selection: &ToolSelection,
+        _initial_tool_selection: &ToolSelection,
     ) -> LoopResult {
         let mut current_turn = 0i32;
         let max_turns = {
@@ -209,8 +212,8 @@ impl Agent {
         let mut editor_skill_attempted = false;
         let mut project_map_attempted = false;
         let skip_verification =
-            crate::agent::policies::automation::should_skip_verification(user_input);
-        let mut verification_required = false;
+            crate::agent::policies::automation::should_skip_verification(routing_input);
+        let mut verification_required = crate::agent::tool_helpers::VerificationState::default();
         let tool_loop_repeat_threshold = resolved_tool_loop_repeat_threshold();
         let mut tool_signature_history: VecDeque<String> = VecDeque::new();
         let mut tool_loop_interventions = 0usize;
@@ -234,7 +237,7 @@ impl Agent {
 
         // Handle prefetch logic
         self.handle_prefetch(
-            user_input,
+            routing_input,
             messages,
             all_active_tools,
             history_len,
@@ -291,10 +294,10 @@ impl Agent {
                     // 实时推送到 UI，让用户立刻看到后台子 Agent 的完成情况
                     let status_str = match notification.status {
                         crate::agent::subagent::notification::NotificationStatus::Completed => {
-                            "✓ Done"
+                            "Done"
                         }
                         crate::agent::subagent::notification::NotificationStatus::Failed => {
-                            "✗ Failed"
+                            "Failed"
                         }
                         crate::agent::subagent::notification::NotificationStatus::Killed => {
                             "⏹ Killed"
@@ -308,37 +311,16 @@ impl Agent {
                         note.clone(),
                     ));
 
-                    // 发送 AgentTaskUpdate 让 UI 更新对应的 AgentTask 条目
-                    let agent_status = match notification.status {
-                        crate::agent::subagent::notification::NotificationStatus::Completed => {
-                            crate::types::AgentTaskStatus::Completed
-                        }
-                        crate::agent::subagent::notification::NotificationStatus::Failed
-                        | crate::agent::subagent::notification::NotificationStatus::Killed => {
-                            crate::types::AgentTaskStatus::Failed
-                        }
-                    };
-                    // 类型标签跟着通知走，不再硬编码 "general-purpose"
-                    let agent_type = notification
-                        .agent_type
-                        .clone()
-                        .unwrap_or_else(|| "Agent".to_string());
+                    // 发送 AgentTaskUpdate 让 UI 更新对应的 AgentTask 条目。
+                    // notification.ui_payload() 不归本文件修改，这里补齐统一身份：
+                    // tool_use_id/run_id 会从 payload 经 StreamingChunk 透传到 UI，
+                    // 由 stream 层回绑到原 BashTask/Agent/Mcp 工具调用记录。
+                    let payload = notification
+                        .ui_payload()
+                        .with_originating_tool_call_id(notification.tool_use_id.clone())
+                        .with_run_id(notification.run_id.clone());
                     self.emit_direct_chunk(crate::types::StreamingChunk::agent_task_update(
-                        crate::types::AgentTaskUpdatePayload::new(
-                            &notification.task_id,
-                            agent_type,
-                        )
-                        .with_description(&notification.summary)
-                        .with_status(agent_status)
-                        .with_stats(
-                            notification.usage.tool_uses as u32,
-                            notification.usage.total_tokens as u32,
-                        )
-                        .with_async(true)
-                        .with_last_tool_info(Some(status_str.to_string()))
-                        .with_name(notification.name.clone())
-                        .with_task_description(Some(notification.summary.clone()))
-                        .with_sub_entries(notification.entries.clone()),
+                        payload,
                     ));
 
                     crate::utils::logging::append_debug_log_line(&format!(
@@ -401,6 +383,7 @@ impl Agent {
             let turn_result = self
                 .execute_turn(
                     user_input,
+                    routing_input,
                     messages,
                     all_tools,
                     all_active_tools,
@@ -450,6 +433,70 @@ impl Agent {
                     {
                         continue;
                     }
+                    // 后台 SubAgent 还在跑时不能收工（对标 CC 2.1.196：派出的
+                    // 后台任务完成时会通知，主循环必须活着等通知）。模型说 Done
+                    // 只代表它此刻没别的事可做 —— `<task-notification>` 只在
+                    // run_agentic_loop 每轮 turn 开头注入（drain_for_next_turn），
+                    // 循环退出后队列里的终态通知永久无人消费，用户就永远等不到
+                    // 汇总（本次事故：主 agent turn 2 即退出，3 个后台 Explore
+                    // 的结果烂在队列里）。
+                    //
+                    // 两个动作：
+                    // 1. 有就绪通知 → continue 直接进入下一轮注入；
+                    // 2. 都还在跑 → 等待第一个终态（abort / 全部返回 / 超时兜底
+                    //    醒来），醒来后也 continue —— 终态已在队列里，下一轮
+                    //    开头的 drain 会注入并让模型汇总。
+                    if self.has_ready_subagent_notifications().await {
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "[AGENT] turn done but {} background subagent notification(s) pending; continuing to consume (turn={})",
+                            self.pending_subagent_notification_count().await,
+                            current_turn,
+                        ));
+                        continue;
+                    }
+                    if self.has_inflight_subagents().await {
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "[AGENT] turn done but background subagent(s) still running; waiting for completion (turn={})",
+                            current_turn,
+                        ));
+                        // 明确告诉用户在等什么 —— 否则这段等待在界面上就是
+                        // 「卡壳」：spinner 在转但没有任何新输出（本次事故的
+                        // 用户观感）。
+                        self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(
+                            "Waiting for background subagent(s) to finish…".to_string(),
+                        ));
+                        match self.wait_for_background_subagents().await {
+                            crate::agent::agent_core::BackgroundWaitOutcome::GotNotifications
+                            | crate::agent::agent_core::BackgroundWaitOutcome::GotInput => {
+                                // 下一轮边界统一注入结果或新输入，等待层不消费消息。
+                                continue;
+                            }
+                            crate::agent::agent_core::BackgroundWaitOutcome::Aborted => {
+                                return Err((messages.clone(), AgentEvent::Done));
+                            }
+                            crate::agent::agent_core::BackgroundWaitOutcome::TimedOut => {
+                                // 等不到就没有可汇总的东西 —— 收工。
+                                //
+                                // **必须在这里收工**：继续下一轮的话，模型看到
+                                // 没变化的对话又会 Done，in-flight 条目还在，
+                                // 于是又等、又超时、又 continue —— 死循环。
+                                crate::utils::logging::append_agent_log_line(&format!(
+                                    "[AGENT] background subagent wait gave up; finishing without their results (turn={})",
+                                    current_turn,
+                                ));
+                                self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(
+                                    "Background subagent(s) did not report back in time; finishing without their results.".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    // 子任务收尾与投递共用路由锁：有信则续跑，无信则原子关闭寻址。
+                    // lead 保持常驻，由同一个到信信号唤醒下一个用户回合。
+                    if let (Some(hub), Some(identity)) = (&self.agent_hub, &self.hub_identity) {
+                        if !hub.lock().await.close_if_idle(identity) {
+                            continue;
+                        }
+                    }
                     crate::utils::logging::append_debug_log_line(&format!(
                         "[AGENT] Loop exited: {} (turn={})",
                         StopReason::Completed,
@@ -464,26 +511,64 @@ impl Agent {
         }
 
         // Max turns reached or loop stopped
-        let stop_reason = if !loop_state.should_continue() {
-            StopReason::LoopStateStopped
-        } else {
-            StopReason::MaxTurns
+        let stop_reason = match loop_state.budget_stop() {
+            Some(LoopBudgetStop::ConsecutiveFailures) => StopReason::ConsecutiveFailures,
+            _ => StopReason::MaxTurns,
         };
         crate::utils::logging::append_debug_log_line(&format!(
             "[AGENT] Loop exited: {} (turn={}, consecutive_failures={})",
             stop_reason, current_turn, loop_state.consecutive_failures,
         ));
-        if !loop_state.should_continue() {
-            Err((
-                messages.clone(),
-                AgentEvent::Error(format!("Loop stopped: {}", loop_state.format_status())),
-            ))
-        } else {
-            Err((
-                messages.clone(),
-                AgentEvent::Error("Max turns reached".to_string()),
-            ))
-        }
+        Err((
+            messages.clone(),
+            AgentEvent::Error(format!("{stop_reason}: {}", loop_state.format_status())),
+        ))
+    }
+
+    /// 保存可靠的末轮正文，但始终保留限额错误；意外工具调用绝不执行或伪造结果。
+    fn finish_budget_summary(
+        &mut self,
+        messages: &mut Vec<StarMessage>,
+        result: LlmResult,
+    ) -> TurnResult {
+        let detail = match result {
+            LlmResult::Success {
+                content,
+                tool_calls,
+                usage,
+                content_streamed,
+                reasoning_streamed,
+                was_truncated,
+                ..
+            } => {
+                self.last_content_streamed = content_streamed;
+                self.last_reasoning_streamed = reasoning_streamed;
+                self.emit_event(AgentEvent::StatsUpdate { token_usage: usage });
+                if !tool_calls.is_empty() {
+                    "final summary requested unavailable tools"
+                } else if content.trim().is_empty() {
+                    "final summary returned no text"
+                } else {
+                    messages.push(StarMessage::new("assistant", Some(content.clone())));
+                    if !content_streamed {
+                        self.emit_event(AgentEvent::Message(content));
+                    }
+                    if was_truncated {
+                        "partial final summary retained (output truncated)"
+                    } else {
+                        "partial final summary retained"
+                    }
+                }
+            }
+            LlmResult::Error(AgentEvent::Done) => return TurnResult::Error(AgentEvent::Done),
+            LlmResult::Error(event) => {
+                return TurnResult::Error(AgentEvent::Error(format!(
+                    "Max turns reached; final summary failed: {event:?}"
+                )));
+            }
+            LlmResult::Retry => "final summary could not complete within the turn budget",
+        };
+        TurnResult::Error(AgentEvent::Error(format!("Max turns reached; {detail}")))
     }
 
     // 处理预取逻辑
@@ -889,7 +974,7 @@ impl Agent {
             // 通知 UI：auto-compact 发生（对标 Claude Code 的实时提示）。
             // 只有真正的上下文摘要压缩才打扰用户 —— tool_output_compact /
             // micro_compact / snip_compact 是每轮可能跑的例行裁剪，每轮弹一条
-            // 「✓ Context compacted」是噪声（Claude Code 对微压缩也不出提示）。
+            // 「Context compacted」是噪声（Claude Code 对微压缩也不出提示）。
             if compression_result.decision == "auto_compact" {
                 self.emit_event(crate::agent::messaging::AgentEvent::Trace {
                     event: "auto_compact".to_string(),
@@ -910,6 +995,7 @@ impl Agent {
     pub(crate) async fn execute_turn(
         &mut self,
         user_input: &str,
+        routing_input: &str,
         messages: &mut Vec<StarMessage>,
         all_tools: &[crate::types::StarTool],
         all_active_tools: &HashSet<String>,
@@ -921,7 +1007,7 @@ impl Agent {
         editor_skill_attempted: &mut bool,
         project_map_attempted: &mut bool,
         skip_verification: bool,
-        verification_required: &mut bool,
+        verification_required: &mut crate::agent::tool_helpers::VerificationState,
         tool_loop_repeat_threshold: usize,
         tool_signature_history: &mut VecDeque<String>,
         tool_loop_interventions: &mut usize,
@@ -930,7 +1016,7 @@ impl Agent {
         file_read_tracker: &mut std::collections::HashMap<String, usize>,
         recovery_manager: &mut RecoveryManager,
         loop_state: &mut LoopState,
-        history_len: usize,
+        _history_len: usize,
     ) -> TurnResult {
         // 运行中切模型：用户在 agent 还在跑的时候换了模型，这个改动落在
         // **下一次请求**上（Claude Code / OpenCode 的做法），不是等整轮结束。
@@ -952,8 +1038,20 @@ impl Agent {
             return TurnResult::Error(AgentEvent::Error(reason));
         }
 
-        let turn_tool_selection =
-            select_tools_for_turn_for_client(&self.client, all_tools, user_input, current_turn);
+        // 只在子代理的既有预算内预留末轮；主会话的完成语义保持不变。
+        // 单轮调用没有可留给后续总结的轮次，保留原有执行与限额语义。
+        let final_summary_turn =
+            self.config.subagent_type.is_some() && current_turn > 1 && loop_state.is_final_turn();
+        let turn_tool_selection = if final_summary_turn {
+            ToolSelection {
+                tools: Vec::new(),
+                selected_names: HashSet::new(),
+                rationale: "Reserved final summary turn".to_string(),
+                total_tools: all_tools.len(),
+            }
+        } else {
+            select_tools_for_turn_for_client(&self.client, all_tools, routing_input, current_turn)
+        };
 
         if !turn_tool_selection.tools.is_empty()
             && crate::core::config::models::is_deepseek_reasoner_model(
@@ -965,6 +1063,29 @@ impl Agent {
         }
 
         let turn_active_tools = turn_tool_selection.selected_names.clone();
+        if !final_summary_turn {
+            self.settle_pending_verification(
+                user_input,
+                messages,
+                &turn_active_tools,
+                current_turn,
+                verification_required,
+                skip_verification,
+                loop_state,
+            )
+            .await;
+        }
+        if self
+            .abort_token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+            || self
+                .abort_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return TurnResult::Continue;
+        }
         crate::utils::logging::append_debug_log_line(&format!(
             "[TOOL_ROUTER] turn={} profile={} shortlist={}/{} rationale={}",
             current_turn,
@@ -979,6 +1100,11 @@ impl Agent {
         // The repair and normalize steps are applied to ensure consistency,
         // but we keep the original messages untouched for cache prefix stability.
         let mut request_messages = messages.clone();
+        if final_summary_turn {
+            request_messages.push(StarMessage::system(
+                "This is the final turn within your existing turn budget. No tools or further turns are available. Return a concise handoff using only evidence already collected: findings, relevant file paths, uncertainties, and unfinished work. Do not request tools or claim unfinished work is complete. The run will remain marked as turn-limit exceeded.".to_string(),
+            ));
+        }
         // build_tool_selection_system_message 目前返回空串；空 system 消息会白占一条
         // 消息槽并干扰前缀缓存，因此只在非空时追加。
         let tool_selection_note =
@@ -1041,6 +1167,11 @@ impl Agent {
             }
         ));
 
+        // 总结轮不能进入自动工具、nudge 或 token 续写路径，也不能伪装正常完成。
+        if final_summary_turn {
+            return self.finish_budget_summary(messages, llm_result);
+        }
+
         match llm_result {
             LlmResult::Success {
                 content,
@@ -1102,6 +1233,7 @@ impl Agent {
                 let result = self
                     .process_llm_response(
                         user_input,
+                        routing_input,
                         messages,
                         content,
                         reasoning,
@@ -1221,6 +1353,86 @@ impl std::fmt::Display for StopReason {
 mod tests {
     use super::*;
     use crate::types::{StarToolCall, StarToolCallFunction};
+
+    async fn budget_summary_test_agent() -> (Agent, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = crate::core::config::Config::new(crate::core::config::ConfigParameters {
+            target_dir: directory.path().to_owned(),
+            core_tools: Some(Vec::new()),
+            mcp_enabled: Some(false),
+            enable_agents: Some(false),
+            ..Default::default()
+        });
+        config.initialize().await.unwrap();
+        let client = crate::llm::client::StarClient::new("", None, None, None, None);
+        (Agent::new(client, Arc::new(config)), directory)
+    }
+
+    #[tokio::test]
+    async fn budget_summary_retains_text_without_success_or_continuation() {
+        let (mut agent, _directory) = budget_summary_test_agent().await;
+        for truncated in [false, true] {
+            let mut messages = vec![StarMessage::user("inspect")];
+            let result = agent.finish_budget_summary(
+                &mut messages,
+                LlmResult::Success {
+                    content: "Findings in auth.rs; further checks unfinished".into(),
+                    reasoning: "private reasoning".into(),
+                    tool_calls: vec![],
+                    usage: None,
+                    content_streamed: true,
+                    reasoning_streamed: true,
+                    was_truncated: truncated,
+                },
+            );
+            assert!(
+                matches!(result, TurnResult::Error(AgentEvent::Error(ref error)) if error.contains("Max turns reached"))
+            );
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[1].role, "assistant");
+            assert_eq!(
+                messages[1].content.as_deref(),
+                Some("Findings in auth.rs; further checks unfinished")
+            );
+            assert!(messages[1].tool_calls.as_ref().is_none_or(Vec::is_empty));
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_summary_rejects_tool_calls_empty_text_and_retry() {
+        let (mut agent, _directory) = budget_summary_test_agent().await;
+        let call = assistant_call("must-not-execute", "Write")
+            .tool_calls
+            .unwrap();
+        for (content, tool_calls) in [("", vec![]), ("progress only", call)] {
+            let mut messages = vec![StarMessage::user("inspect")];
+            let result = agent.finish_budget_summary(
+                &mut messages,
+                LlmResult::Success {
+                    content: content.into(),
+                    reasoning: String::new(),
+                    tool_calls,
+                    usage: None,
+                    content_streamed: false,
+                    reasoning_streamed: false,
+                    was_truncated: false,
+                },
+            );
+            assert!(matches!(result, TurnResult::Error(_)));
+            assert_eq!(messages.len(), 1);
+        }
+        for result in [
+            LlmResult::Retry,
+            LlmResult::Error(AgentEvent::Error("provider failed".into())),
+        ] {
+            let mut messages = vec![StarMessage::user("inspect")];
+            assert!(matches!(
+                agent.finish_budget_summary(&mut messages, result),
+                TurnResult::Error(_)
+            ));
+            assert_eq!(messages.len(), 1);
+        }
+    }
 
     /// 唤醒重试四象限（cab 对标 CC：stuck teammate 被 SendMessage 即唤醒重试）。
     #[tokio::test]
@@ -1368,11 +1580,39 @@ mod tests {
     /// 运行中插入的需求必须进对话 —— 这是「会话运行中我输入需求，它不追加进去」
     /// 的正解：它不是排到本轮结束才发，而是下一轮就出现在请求里。
     #[test]
+    fn image_attachment_steering_keeps_image_only_messages() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image = crate::types::ImageAttachment::from_bytes(png.get_ref()).unwrap();
+        let queue = Arc::new(crate::agent::messaging::AsyncMessageQueue::new());
+        queue
+            .enqueue((
+                1,
+                crate::types::UserInput {
+                    text: String::new(),
+                    images: vec![image.clone()],
+                    intent: crate::types::InputIntent::Literal,
+                },
+            ))
+            .unwrap();
+        let mut messages = Vec::new();
+        assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 1);
+        assert_eq!(messages[0].images, vec![image]);
+        assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 0);
+    }
+
+    #[test]
     fn steering_messages_are_injected_into_the_conversation() {
         let queue = Arc::new(crate::agent::messaging::AsyncMessageQueue::new());
-        queue.enqueue((1, "顺便把测试也改了".to_string())).unwrap();
-        queue.enqueue((2, "   ".to_string())).unwrap();
-        queue.enqueue((3, "还有 README".to_string())).unwrap();
+        queue
+            .enqueue((1, "顺便把测试也改了".to_string().into()))
+            .unwrap();
+        queue.enqueue((2, "   ".to_string().into())).unwrap();
+        queue
+            .enqueue((3, "还有 README".to_string().into()))
+            .unwrap();
 
         let mut messages = vec![StarMessage::user("最初的需求".to_string())];
         let injected = drain_steering_messages(Some(&queue), &mut messages);
@@ -1388,7 +1628,7 @@ mod tests {
     #[test]
     fn steering_messages_are_consumed_only_once() {
         let queue = Arc::new(crate::agent::messaging::AsyncMessageQueue::new());
-        queue.enqueue((1, "只应插一次".to_string())).unwrap();
+        queue.enqueue((1, "只应插一次".to_string().into())).unwrap();
 
         let mut first = Vec::new();
         assert_eq!(drain_steering_messages(Some(&queue), &mut first), 1);

@@ -2,32 +2,69 @@
 //!
 //! 本文件只管**调度与渲染**：按 PaletteMode 挑条目、过滤、画框。
 //! 条目本身在 [items]，条目描述在 [describe]。
+//!
+//! # 视觉方向：它是一个终端输入区，不是一个网页弹窗
+//!
+//! 面板此前照着"模态弹窗"的样式做：圆角双层边框、emoji 图标、四种角色各配
+//! 一种颜色、每一行都加粗。五个角色五种颜色意味着**没有重点**；双层边框让
+//! 搜索框和外框看起来像两个控件叠在一起；等粗的每一行则让层级消失。
+//!
+//! 现在按**终端自己的语法**重做：
+//!
+//! - **层级用缩进**表达，不��颜色。分组标题顶格，分组内的条目缩进 2 列 ——
+//!   终端里没有别的东西用缩进表达层级，这一处独占它（见 `INDENT_GROUPED`）。
+//! - **只有一处有颜色**：当前选中行（主题的 `selection_bg`）。其余全是同一支
+//!   灰阶，靠字重和颜色深浅分层。
+//! - **一个边框**。外框即是搜索框的边框，不再套第二层。
+//! - **字重只在一处用**：选中项（`BOLD`）。普通项不加粗 —— 12 行全粗等于
+//!   12 行都没粗。
+//! - **没有 emoji**。`⟳` `＋` `⏳` `●` 这些符号被去掉：其中 `⏳` 是宽字符
+//!   （占两列），`＋` `●` `←` 是歧义宽度，在不同终端里对齐各不相同。
 
 pub mod describe;
 pub mod items;
 
-use crate::core::config::providers::{get_provider_by_id, ALL_PROVIDERS};
-use crate::core::i18n;
+use crate::core::config::providers::ALL_PROVIDERS;
 use crate::ui::state::{ChatState, PaletteAction, PaletteItem, PaletteMode};
-use crate::ui::utils::status::{
-    approval_mode_label, current_model_id, current_provider_display, current_provider_id,
-    status_summary,
-};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph},
     Frame,
 };
 use std::collections::HashSet;
+use unicode_width::UnicodeWidthStr;
 
-use describe::*;
 pub use items::*;
 
 /// 命令面板（Ctrl+P）占屏比例。宽度刻意压得比常见弹窗窄。
 const PALETTE_WIDTH_PERCENT: u16 = 58;
-const PALETTE_HEIGHT_PERCENT: u16 = 60;
+/// 高度比例。
+///
+/// 60% 在 34 行终端上只留 11 行可用，Main 页的 21 个条目加 5 个分组标题要
+/// 26 行 —— 一半多在屏幕外。收到 72% 后同样终端有 19 行可用，滚动一圈就能
+/// 看完，比"打开面板先滚半屏"好。
+const PALETTE_HEIGHT_PERCENT: u16 = 72;
+
+/// 分组内条目的缩进列数。
+///
+/// 缩进是这个面板唯一的层级手段：分组标题顶格，它下面的条目缩进两列。
+/// 散项（刷新、加 provider、返回）不缩进 —— 它们不属于任何分组。
+const INDENT_GROUPED: usize = 2;
+
+/// 描述与标题之间的间隔列数。
+///
+/// 两列：一个空格会让描述看起来像标题的一部分（"Status Not set"），四列以上
+/// 在 58% 宽的面板里会把描述挤到换行。
+const DESCRIPTION_GAP: usize = 2;
+
+/// 选中标记占的列数。
+///
+/// `List::highlight_symbol` 的宽度会从每一行的可用宽度里扣掉 —— 所以算
+/// "这一行还剩几列" 时必须把它算进去，否则会以为放得下、实际被右边界切掉
+/// 最后一个词（"Config paths, languag"）。
+const HIGHLIGHT_SYMBOL_WIDTH: usize = 2;
 
 pub fn palette_item_matches_query(item: &PaletteItem, query_lower: &str) -> bool {
     if query_lower.is_empty() {
@@ -57,7 +94,10 @@ pub fn get_items(mode: &PaletteMode, state: &ChatState) -> Vec<PaletteItem> {
         // 过滤词由 `state.palette_filter` 提供（`get_items` 没有 query 参数，
         // 所以这里只出全部条目，真正的过滤统一在 `get_search_items` /
         // `palette_item_matches_query` 里做，和其它模式完全一致）。
-        PaletteMode::Command => crate::commands::system::command_palette_items("/"),
+        PaletteMode::Command => crate::commands::system::command_palette_items_with_plugins(
+            "/",
+            state.plugin_commands.candidates(),
+        ),
         PaletteMode::Session => get_session_palette_items(),
         PaletteMode::System => get_system_palette_items(),
         PaletteMode::Agent => get_agent_palette_items(),
@@ -121,9 +161,38 @@ pub fn get_search_items(mode: &PaletteMode, state: &ChatState, query: &str) -> V
     }
 }
 
-/// 面板是否按分类分组渲染（标题只服务于带 `category` 的条目；置顶/置底项平铺）。
+/// 面板这一页是否按分类分组渲染。
+///
+/// # 搜索时一律平铺
+///
+/// 全局搜索的结果来自十几个来源（模型、provider、命令、会话……），按来源分组
+/// 会把一份**排名列表**切成一堆碎片 —— 搜索要的是排序，不是归类。所以只要
+/// 过滤词非空，这一页就平铺：没有分组标题，也没有缩进。
 pub fn palette_is_grouped(mode: &PaletteMode, query: &str) -> bool {
-    !query.trim().is_empty() || matches!(mode, PaletteMode::Model)
+    let _ = mode;
+    query.trim().is_empty()
+}
+
+/// 一个分类标题是不是**在重复页面标题**。
+///
+/// 主题页的分类叫 "Theme"、页面标题也是 "Theme"；语言页、上下文页同理。
+/// 同一个词在一屏里出现两次，用户得读两遍才知道它不是两件事。
+///
+/// 大小写不敏感 —— 分类名是 i18n 的结果，页面标题是硬编码的英文，
+/// "Context Window" 与 "Context window" 指的是同一件事。
+fn palette_category_repeats_title(mode: &PaletteMode, category: &str) -> bool {
+    category.eq_ignore_ascii_case(palette_scope(mode, ""))
+}
+
+/// 这个分类要不要画标题（以及要不要给它的条目缩进）。
+///
+/// 缩进的意义是"这一行属于上面那个组"。没有标题就没有组，也就没有缩进 ——
+/// 两件事必须一起决定，否则会出现"缩进了却找不到组标题"的悬空缩进。
+///
+/// 唯一的例外是"分类名与页面标题相同"：页面标题已经在说"这是主题页"，
+/// 再画一个 "Theme" 标题只是把同一个词念两遍。
+pub fn palette_category_has_header(mode: &PaletteMode, query: &str, category: &str) -> bool {
+    palette_is_grouped(mode, query) && !palette_category_repeats_title(mode, category)
 }
 
 /// 面板里**真正画出来的顺序**，也是 `selected_palette_index` 唯一该解释的顺序。
@@ -176,7 +245,35 @@ pub fn palette_display_items(
     }
     pinned_top.sort_by_key(|item| palette_pin_rank(item, mode));
 
+    // 模型页：当前正在用的模型置顶 —— 排在刷新入口之后、其它分组之前。
+    //
+    // 用户打开模型面板第一眼要回答的是"我现在在用哪个"，而不是在一屏
+    // provider 分组里翻找那个名字。
+    if matches!(mode, PaletteMode::Model) {
+        if let Some(pos) = rest
+            .iter()
+            .position(|item| palette_item_is_current_model(item, &state.current_model))
+        {
+            let mut current = rest.remove(pos);
+            // 置顶项顶格显示，不带分组标题。
+            //
+            // 它**不能**消费掉后面那个分组的标题：渲染器靠"分类是否变化"决定
+            // 画不画标题，置顶项若还带着 "OpenAI"，真正的 OpenAI 分组就会
+            // 不再画标题，而 "OpenAI" 这个字却留在 Anthropic 的模型上。
+            current.category = None;
+            pinned_top.push(current);
+        }
+    }
+
     let mut ordered = pinned_top;
+    // 分不分组：**只有**渲染器也会画标题时才重排。
+    //
+    // 两边各算一套就是当初那个 bug 的温床 —— 渲染按 A 排序、Enter 按 B 解释
+    // 同一个下标。这里用的 `palette_is_grouped` 与渲染器共用。
+    //
+    // 注意"某个分类的标题被抑制"（分类名与页面标题相同）不影响**重排**：
+    // 重排只是让同分类的条目挨在一起，标题画不画是渲染时逐个分类决定的。
+    // 于是主题页虽然不画 "Theme" 标题，条目仍然是连着的一整块。
     if palette_is_grouped(mode, query) {
         let mut groups: Vec<(String, Vec<PaletteItem>)> = Vec::new();
         let mut loose: Vec<PaletteItem> = Vec::new();
@@ -197,6 +294,20 @@ pub fn palette_display_items(
         }
         ordered.extend(loose);
     } else {
+        // 搜索时是平铺的：没有分组标题，provider 信息不能跟着消失。
+        //
+        // 分组视图里 provider 写在**分组标题**上（条目描述里已省掉，避免同一个
+        // 词念两遍）；平铺时没有标题，就把 provider 补回描述 —— 否则搜索结果
+        // 里只剩一串模型名，用户无从判断哪个属于哪家 provider。
+        if matches!(mode, PaletteMode::Model) {
+            for item in rest.iter_mut() {
+                if item.description.is_empty() {
+                    if let Some(category) = &item.category {
+                        item.description = category.clone();
+                    }
+                }
+            }
+        }
         ordered.extend(rest);
     }
 
@@ -239,53 +350,87 @@ fn palette_pin_rank(item: &PaletteItem, mode: &PaletteMode) -> u8 {
     }
 }
 
-pub fn palette_title(mode: &PaletteMode, query: &str) -> String {
-    let scope = if !query.trim().is_empty() && matches!(mode, PaletteMode::Main) {
-        "Search All"
-    } else {
-        match mode {
-            PaletteMode::Main => "Actions",
-            PaletteMode::Command => "Commands",
-            PaletteMode::Provider => "Providers",
-            PaletteMode::Session => "Session",
-            PaletteMode::System => "Settings",
-            PaletteMode::Agent => "Agent",
-            PaletteMode::Memory => "Memory",
-            PaletteMode::Git => "Git",
-            PaletteMode::Mcp => "MCP",
-            PaletteMode::Project => "Project",
-            PaletteMode::Integrations => "Integrations",
-            PaletteMode::McpManage => "MCP",
-            PaletteMode::Help => "Help",
-            PaletteMode::Model => "Models",
-            PaletteMode::AgentMode => "Agent Mode",
-            PaletteMode::ThinkingEffort => "Thinking",
-            PaletteMode::ContextWindow => "Context Window",
-            PaletteMode::Theme => "Theme",
-            PaletteMode::ProviderPopular => "Popular Providers",
-            PaletteMode::ProviderOther => "Regional Providers",
-            PaletteMode::ProviderLocal => "Local Providers",
-            PaletteMode::ProviderOptions(_) => "Provider Setup",
-            PaletteMode::ProviderDelete(_) => "Remove Provider",
-            PaletteMode::Language => "Language",
-            PaletteMode::OutputStyle => "Output Style",
-        }
-    };
-
-    format!(" {} (Ctrl+P) ", scope)
+/// 这个条目是不是"当前正在用的模型"。
+///
+/// 模型页用它做两件事：把当前模型置顶、给它单独的强调色。两处必须用
+/// **同一个**判据 —— 否则会出现"排在最上面却没颜色"或者"有颜色却不在
+/// 最上面"这种自相矛盾的面板。
+fn palette_item_is_current_model(item: &PaletteItem, current_model: &str) -> bool {
+    matches!(
+        &item.action,
+        PaletteAction::SetModel { model, .. } if model.as_str() == current_model
+    )
 }
 
+/// 面板标题。
+///
+/// 标题只说**这是哪一页**，不重复"按 Ctrl+P 打开"—— 面板已经开着了，
+/// 把入口键写进标题既占地方，又承诺了一个不总成立的按键（Esc 只在有
+/// 历史时才回退，无历史时是关闭面板）。
+pub fn palette_title(mode: &PaletteMode, query: &str) -> String {
+    format!(" {} ", palette_scope(mode, query))
+}
+
+/// 这一页的**名字**（标题栏里那一行）。
+///
+/// 单独抽出来，是因为"某个分类标题是不是在重复页面标题"这条判断需要它 ——
+/// 主题页的分类叫 "Theme"、页面标题也叫 "Theme"，同一个词在一屏里出现两次
+/// 就是噪音。
+fn palette_scope(mode: &PaletteMode, query: &str) -> &'static str {
+    if !query.trim().is_empty() && matches!(mode, PaletteMode::Main) {
+        return "Search all";
+    }
+    match mode {
+        PaletteMode::Main => "Actions",
+        PaletteMode::Command => "Commands",
+        PaletteMode::Provider => "Providers",
+        PaletteMode::Session => "Session",
+        PaletteMode::System => "Settings",
+        PaletteMode::Agent => "Agent",
+        PaletteMode::Memory => "Memory",
+        PaletteMode::Git => "Git",
+        PaletteMode::Mcp => "MCP",
+        PaletteMode::Project => "Project",
+        PaletteMode::Integrations => "Integrations",
+        PaletteMode::McpManage => "MCP",
+        PaletteMode::Help => "Help",
+        PaletteMode::Model => "Models",
+        PaletteMode::AgentMode => "Approval mode",
+        PaletteMode::ThinkingEffort => "Thinking",
+        PaletteMode::ContextWindow => "Context window",
+        PaletteMode::Theme => "Theme",
+        PaletteMode::ProviderPopular => "Popular providers",
+        PaletteMode::ProviderOther => "Regional providers",
+        PaletteMode::ProviderLocal => "Local providers",
+        PaletteMode::ProviderOptions(_) => "Provider setup",
+        PaletteMode::ProviderDelete(_) => "Remove provider",
+        PaletteMode::Language => "Language",
+        PaletteMode::OutputStyle => "Output style",
+    }
+}
+
+/// 搜索框的占位符 —— 说的是**这一页能搜什么**，不是"搜索"两个字。
+///
+/// 此前 Main 页写的是 "Search actions, models, providers"，但 Main 页空输入时
+/// 显示的是全部动作（不是搜索结果），标题写着 "Actions"、占位符写着 "Search…"，
+/// 两句话描述的是两种不同状态，读者得先猜面板现在是哪种。
 pub fn palette_placeholder(mode: &PaletteMode) -> &'static str {
     match mode {
-        PaletteMode::Main => "Search actions, models, providers",
-        PaletteMode::Command => "Search commands",
-        PaletteMode::Provider => "Search providers by name or endpoint type",
-        PaletteMode::Model => "Search models",
-        PaletteMode::Language => "Select UI language",
-        PaletteMode::System => "Search settings, language, diagnostics",
-        PaletteMode::Memory => "Search memory actions",
-        PaletteMode::Session => "Search session actions",
-        _ => "Search commands",
+        PaletteMode::Main => "Filter actions",
+        PaletteMode::Command => "Filter commands",
+        PaletteMode::Provider => "Filter providers",
+        PaletteMode::Model => "Filter models",
+        PaletteMode::Language => "Filter languages",
+        PaletteMode::System => "Filter settings",
+        PaletteMode::Memory => "Filter memory actions",
+        PaletteMode::Session => "Filter session actions",
+        PaletteMode::Theme => "Filter themes",
+        PaletteMode::AgentMode => "Filter modes",
+        PaletteMode::ThinkingEffort => "Filter levels",
+        PaletteMode::ContextWindow => "Filter sizes",
+        PaletteMode::OutputStyle => "Filter styles",
+        PaletteMode::Help => "Filter commands",
+        _ => "Filter",
     }
 }
 
@@ -321,7 +466,9 @@ fn get_global_search_palette_items(state: &ChatState) -> Vec<PaletteItem> {
             get_model_palette_items(
                 &state.available_models,
                 &state.current_model,
-                state.awaiting_models,
+                // 与 Model 页同口径：走带 15s 死线的 `models_loading()`，
+                // 裸标志在 worker 回复丢失时会永远停在 true。
+                state.models_loading(),
                 &state.model_provider_map,
                 state.models_list_age_secs(),
             ),
@@ -349,7 +496,7 @@ fn get_all_provider_search_items(configured: &[String]) -> Vec<PaletteItem> {
     {
         provider_items.push(PaletteItem {
             id: format!("provider_{}", id),
-            label: format!("{} ✓", id),
+            label: id.clone(),
             description: "Custom provider".to_string(),
             category: Some("Custom".to_string()),
             action: PaletteAction::Navigate(PaletteMode::ProviderOptions(id.clone())),
@@ -472,71 +619,82 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     // 所以颜色在这里逐个拷出来（`Color` 是 Copy），别把借用带过可变访问。
     let theme = state.theme_manager.current();
     let border_color = theme.border;
-    let primary_color = theme.primary;
     let inactive_color = theme.inactive;
     let foreground_color = theme.foreground;
-    let info_color = theme.info;
-    let success_color = theme.success;
+    let subtle_color = theme.subtle;
     let selection_bg = theme.selection_bg;
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .title(palette_title(&state.palette_mode, &state.palette_filter))
-        .title_style(Style::default().fg(primary_color));
+    // 当前模型的强调色。同样的理由拷出来：`theme` 借用着 `state`，而渲染
+    // 循环里还要读 `state.current_model`。
+    let success_color = theme.success;
 
     // 70% 太宽：行内 label + description 拉得过开，视觉上压住整个会话区。
     // 收到 58% 后两侧留白足够，最长的描述行（删除 provider 的那句）在 120 列
     // 终端上正好放得下。
     let area = centered_rect(PALETTE_WIDTH_PERCENT, PALETTE_HEIGHT_PERCENT, area);
     f.render_widget(Clear, area);
+
+    // **一个边框**。此前外框套着内框（内框是"Search"），两条同色 hairline 相距
+    // 一列，看起来像两个控件叠在一起 —— 而实际只有一个输入框。
+    // 现在外框同时承担两件事：它的上边框就是搜索行的位置。
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .title(palette_title(&state.palette_mode, &state.palette_filter))
+        .title_style(Style::default().fg(inactive_color));
     f.render_widget(block, area);
 
+    // 外框之内：标题行（搜索）1 行 + 列表。列表至少留 1 行。
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
-        .constraints([Constraint::Length(3), Constraint::Min(1)].as_ref())
+        .constraints([Constraint::Length(1), Constraint::Min(1)].as_ref())
         .split(area);
 
     let query = state.palette_filter.trim();
-    let query_lower = query.to_lowercase();
     let is_empty = query.is_empty();
 
-    let placeholder = palette_placeholder(&state.palette_mode);
+    // 搜索行：空输入时显示这一页能搜什么，有输入时显示输入本身。
+    // 末尾画一个**真实的光标**（反显块）—— 此前搜索框是一个纯 `Paragraph`，
+    // 输完字看不见插入点在哪，得靠数字符猜。
     let input_text = if is_empty {
-        placeholder
+        palette_placeholder(&state.palette_mode).to_string()
     } else {
-        state.palette_filter.as_str()
+        state.palette_filter.clone()
     };
     let input_style = if is_empty {
-        Style::default().fg(inactive_color)
+        Style::default().fg(subtle_color)
     } else {
         Style::default().fg(foreground_color)
     };
 
-    let input = Paragraph::new(Line::from(vec![
-        Span::raw(" "),
-        Span::styled(input_text.to_string(), input_style),
-    ]))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(border_color))
-            .title(" Search ")
-            .title_style(Style::default().fg(primary_color)),
-    );
-    f.render_widget(input, chunks[0]);
+    let mut input_spans = vec![Span::styled(input_text, input_style)];
+    // 光标画在文字末尾。空输入时光标落在占位符之后（占位符是提示，不是内容，
+    // 但光标得有地方待着，否则这一行看起来不像能输入）。
+    input_spans.push(Span::styled(
+        " ",
+        Style::default()
+            .fg(foreground_color)
+            .add_modifier(Modifier::REVERSED),
+    ));
+    f.render_widget(Paragraph::new(Line::from(input_spans)), chunks[0]);
 
     // 顺序只在 `palette_display_items` 里定义一次（见它的文档注释）。这里和
     // `handle_palette` 用的是同一个 vec，所以高亮画在第 `selected_palette_index`
     // 项上、按 Enter 触发的也是第 `selected_palette_index` 项。
     let display_items = palette_display_items(&state.palette_mode, state, query);
+    // 当前模型 id 拷出来：`theme` 借用着 `state`，渲染循环里不能再读 state。
+    let current_model = state.current_model.clone();
 
     let mut list_items: Vec<ListItem> = Vec::new();
+    // 列表区的可用列数 —— 决定一行里还塞不塞得下描述。
+    // 选中标记（`highlight_symbol`）占掉的开头几列也要扣掉。
+    let list_width = (chunks[1].width as usize).saturating_sub(HIGHLIGHT_SYMBOL_WIDTH);
     // `display_items[i]` 对应 `list_items` 里的哪一行（标题行不占位）。
     let mut row_of_item: Vec<usize> = Vec::with_capacity(display_items.len());
+    // 反向映射：列表第几行对应第几个条目。鼠标点选用 —— 分组标题行不占位，
+    // 所以「第 3 行」不等于「第 3 个条目」。
+    let mut item_of_row: Vec<usize> = Vec::with_capacity(display_items.len());
     // 已经发过标题的分组名。置顶/置底的散项可能夹在分组之间，所以不能再用
     // "见过散项就再也不画标题"的老逻辑 —— 只按分类是否变化来决定。
     let mut last_header: Option<String> = None;
@@ -545,91 +703,155 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
         // 空列表只出一条**不可选**的提示。模型面板加载中时说明原因，而不是
         // 摆一条 action=Back 的"加载中"菜单项让人去选。
         let hint = if matches!(state.palette_mode, PaletteMode::Model) && state.awaiting_models {
-            "⏳ Loading models… (Esc to close)"
+            "Loading models..."
         } else {
-            "No results"
+            "No matches"
         };
         list_items.push(ListItem::new(Line::from(Span::styled(
             hint,
-            Style::default().fg(inactive_color),
+            Style::default().fg(subtle_color),
         ))));
     } else {
-        for item in &display_items {
-            let indented = item.category.is_some();
+        for (item_index, item) in display_items.iter().enumerate() {
+            // 每个分类**各自**判定要不要画标题。整页一个开关是不行的：主题页
+            // 的分类叫 "Theme"、页面标题也叫 "Theme"，同一个词画两遍就是噪音；
+            // 而模型页的 "Anthropic" 是有信息量的，必须画。
+            //
+            // 缩进跟着**分类**走，不是跟着"这次是不是首次出现"走。
+            //
+            // 这两者必须分开：同一个分类里的第二条（比如 "AI" 组下的 Model 和
+            // Providers）不会再画一次标题，但**必须**和第一条一样缩进 ——
+            // 否则分组里的第一行缩进、后面几行顶格，读起来像是它们不属于
+            // 那个组。
+            let mut indented = false;
             if let Some(category) = &item.category {
+                // 这个分类**要不要**标题，是分类的属性，与"是不是第一条"无关。
+                let wants_header =
+                    palette_category_has_header(&state.palette_mode, query, category.as_str());
+                indented = wants_header;
                 if last_header.as_deref() != Some(category.as_str()) {
-                    list_items.push(ListItem::new(Line::from(Span::styled(
-                        category.clone(),
-                        Style::default()
-                            .fg(primary_color)
-                            .add_modifier(Modifier::BOLD),
-                    ))));
+                    if wants_header {
+                        // 分组标题：顶格、灰、不加粗。
+                        //
+                        // 此前这里用的是主题的 `primary`（青色）——那让面板上出现了
+                        // **两种**强调色：青色标题 + 底色高亮。两个都亮 = 都不亮，
+                        // 选中行反而被青色标题压过去。
+                        //
+                        // 现在标题与描述同属一支灰，标题靠**顶格**和条目靠**缩进**
+                        // 区分：颜色只标"次要信息"，唯一的强调色留给选中行。
+                        list_items.push(ListItem::new(Line::from(Span::styled(
+                            category.clone(),
+                            Style::default().fg(inactive_color),
+                        ))));
+                    }
                     last_header = Some(category.clone());
                 }
             }
+            // 散项（刷新模型列表、Add New Provider、返回）：顶格 —— 它们不属于
+            // 任何分组。
 
-            // 三类全局动作各给一个颜色，不再和普通条目糊成一片：
-            // 刷新（第一项）用主色，Add New Provider 用成功色，返回用信息色。
-            let is_back = matches!(item.action, PaletteAction::Back);
-            let is_add_provider = matches!(item.action, PaletteAction::OpenProviderForm);
-            let is_refresh = matches!(item.action, PaletteAction::RefreshModels);
-            let label_style = if is_back {
-                Style::default().fg(info_color).add_modifier(Modifier::BOLD)
-            } else if is_add_provider {
+            // 标签不加粗：层级靠缩进和颜色，不靠字重。此前每一行都是 BOLD，
+            // 12 行全粗等于 12 行都没粗，反而没有重点。
+            //
+            // 例外是**当前正在用的模型**：它用 success 色标出来，用户一眼
+            // 知道在用哪个。焦点行另有底色，两者叠在一起也不会互相吃掉。
+            let label_style = if palette_item_is_current_model(item, &current_model) {
                 Style::default()
                     .fg(success_color)
                     .add_modifier(Modifier::BOLD)
-            } else if is_refresh {
-                Style::default()
-                    .fg(primary_color)
-                    .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().add_modifier(Modifier::BOLD)
+                Style::default().fg(foreground_color)
             };
 
             let mut spans = Vec::new();
             if indented {
-                spans.push(Span::raw("  "));
+                spans.push(Span::raw(" ".repeat(INDENT_GROUPED)));
             }
             spans.push(Span::styled(item.label.clone(), label_style));
-            if !item.description.is_empty() {
-                spans.push(Span::raw("  "));
+
+            // 描述要么**完整**显示，要么**整条不显示** —— 不能显示一半。
+            //
+            // 80 列终端上，面板内部只有 44 列可用；标签 + 缩进 + 间隔占掉
+            // 二十几列，剩下的放不下 "On · no terminal text selection" 这种
+            // 描述。此前是让 ratatui 去切，结果是 "Config paths, languag" ——
+            // 半个单词悬在那儿，读起来像 bug 而不是像省略。
+            //
+            // 放不下就不显示描述：标签本身已经能认出这是什么，次要信息在窄屏
+            // 上让位给标签。宽终端上（120 列以上）描述照常全显示。
+            let used = INDENT_GROUPED * usize::from(indented)
+                + display_width(item.label.as_str())
+                + DESCRIPTION_GAP;
+            let description_fits = !item.description.is_empty()
+                && used + display_width(item.description.as_str()) <= list_width;
+            if description_fits {
+                spans.push(Span::raw(" ".repeat(DESCRIPTION_GAP)));
                 spans.push(Span::styled(
                     item.description.clone(),
                     Style::default().fg(inactive_color),
                 ));
             }
             // 返回项的按键提示：Esc 与选中它完全等价，写出来才"功能性"。
-            if is_back {
-                spans.push(Span::raw("  "));
+            // 画成一枚 keycap（反显的小块）而不是普通文字 —— 它是键，不是标签。
+            if matches!(item.action, PaletteAction::Back) {
+                spans.push(Span::raw(" ".repeat(DESCRIPTION_GAP)));
                 spans.push(Span::styled(
-                    "Esc",
-                    Style::default().fg(info_color).add_modifier(Modifier::BOLD),
+                    " Esc ",
+                    Style::default()
+                        .fg(foreground_color)
+                        .bg(subtle_color)
+                        .add_modifier(Modifier::BOLD),
                 ));
             }
 
             list_items.push(ListItem::new(Line::from(spans)));
             row_of_item.push(list_items.len() - 1);
+            item_of_row.push(item_index);
         }
     }
 
     let mut list_state = ListState::default();
     if !row_of_item.is_empty() {
-        if state.selected_palette_index >= row_of_item.len() {
-            state.selected_palette_index = row_of_item.len() - 1;
-        }
-        list_state.select(Some(row_of_item[state.selected_palette_index]));
+        // 越界时**就地钳一下**，但不写回状态。
+        //
+        // 渲染路径只许写两类状态：布局记忆与记忆化。选中下标是**业务状态** ——
+        // 它由按键处理维护。渲染时改它，等于让"画什么"反过来决定"现在选中了
+        // 什么"：过滤词一变，条目数一少，渲染就把下标改小，用户再按 Enter
+        // 触发的是另一个条目。
+        //
+        // 钳位本身是必要的（否则 `row_of_item[...]` 会 panic），但它只影响这一帧
+        // 画哪一个高亮 —— 下一次按键会把状态带回合法范围。
+        let selected = state.selected_palette_index.min(row_of_item.len() - 1);
+        list_state.select(Some(row_of_item[selected]));
     }
 
+    // 面板里**唯一**有底色的一处：当前选中行。其余全是同一支灰阶。
     let list = List::new(list_items)
         .highlight_style(
             Style::default()
                 .bg(selection_bg)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("> ");
+        // 高亮符号缩进两列，与分组内的条目对齐 —— 缩进是这个面板的层级语言，
+        // 选中标记也得说同一种。
+        .highlight_symbol("  ");
 
     f.render_stateful_widget(list, chunks[1], &mut list_state);
+
+    // 列表可视行数写回状态，供 PageUp/PageDown 按**实际行数**翻页。
+    // 此前固定跳 10 行：34 行终端上跳过头，60 行终端上跳不满。
+    state.palette_visible_rows = chunks[1].height as usize;
+    // 命中测试用的几何与行号映射。鼠标滚轮与点选靠它们落在面板而不是
+    // 穿过去落到聊天区（见 `events::mouse`）。
+    state.palette_area = Some(chunks[1]);
+    state.palette_row_to_item = item_of_row;
+}
+
+/// 一段文本在终端里占几列。
+///
+/// 用显示宽度而不是字节数或字符数：中文是双宽字符，按字符数算会以为
+/// "终端无法原生选区" 占 8 列，实际占 16 列 —— 判断"放不放得下"就判错了。
+fn display_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -663,6 +885,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::providers::get_provider_by_id;
 
     fn ids(items: &[PaletteItem]) -> Vec<&str> {
         items.iter().map(|i| i.label.as_str()).collect()
@@ -734,10 +957,35 @@ mod tests {
             "刷新入口不该被提升成一级分组标题"
         );
 
-        // 关键断言：下标 0 在渲染时是刷新入口，Enter 也必须是它；模型从下标 1 起。
+        // 关键断言：下标 0 在渲染时是刷新入口，Enter 也必须是它。
+        assert_eq!(
+            display.first().map(|i| i.id.as_str()),
+            Some("refresh_models"),
+            "渲染序里刷新入口必须在第一项，实际：{:?}",
+            display.first().map(|i| i.label.clone())
+        );
         assert!(
-            display[1..].iter().all(|i| i.category.is_some()),
-            "刷新入口之后应当全是分组模型"
+            display.first().map(|i| i.category.is_none()) == Some(true),
+            "刷新入口不该被提升成一级分组标题"
+        );
+
+        // 当前正在用的模型紧跟刷新入口置顶：用户打开面板第一眼要看到
+        // "我现在在用哪个"，而不是在一屏 provider 分组里翻那个名字。
+        assert_eq!(
+            display.get(1).map(|i| i.label.as_str()),
+            Some("opencode-zen/longcat-2.5-preview-free"),
+            "当前模型应当紧跟刷新入口置顶，实际：{:?}",
+            display.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+        assert!(
+            display.get(1).map(|i| i.category.is_none()) == Some(true),
+            "置顶的当前模型被提出了分组 —— 否则它的分组标题会标到别的组的模型上"
+        );
+
+        // 其余才是分组模型。
+        assert!(
+            display[2..].iter().all(|i| i.category.is_some()),
+            "刷新入口与置顶的当前模型之后应当全是分组模型"
         );
         let raw_models: Vec<&str> = raw
             .iter()
@@ -750,7 +998,12 @@ mod tests {
             .map(|i| i.label.as_str())
             .collect();
         assert_eq!(
-            raw_models, display_models,
+            display_models,
+            raw_models
+                .iter()
+                .copied()
+                .filter(|label| *label != "opencode-zen/longcat-2.5-preview-free")
+                .collect::<Vec<_>>(),
             "分组模型之间的相对顺序不能被重排改变"
         );
     }
@@ -782,6 +1035,68 @@ mod tests {
             display[1..].iter().all(|i| i.category.is_some()),
             "只有刷新入口可以没有分组，其余都该在某个 provider 分组下"
         );
+    }
+
+    /// Main 页的分类标题不得在同一屏里出现两次。
+    ///
+    /// 回归点：Main 页的条目是**按声明顺序**排的，不是按分类聚拢的 ——
+    /// `output_style`（Settings）排在列表末尾，`log_selector`（Workspace）也
+    /// 排在后面。于是渲染器若"分类变了就画一次标题"，同屏就会出现第二个
+    /// "Settings" 和第二个 "Workspace"。用户会以为面板里有两组同名设置。
+    ///
+    /// 现在 Main 页的条目先按分类聚拢（`palette_display_items` 重排），每个
+    /// 分类只画一次标题。
+    #[test]
+    fn main_page_never_repeats_a_category_header() {
+        let state = crate::ui::state::ChatState::test_fixture();
+        let display = palette_display_items(&PaletteMode::Main, &state, "");
+
+        // 每个分类的条目在列表里必须是**连续**的一段 —— 不连续就意味着渲染时
+        // 会出现第二个同名标题。
+        let mut seen: Vec<&str> = Vec::new();
+        for item in &display {
+            let Some(category) = item.category.as_deref() else {
+                continue;
+            };
+            if seen.last() != Some(&category) {
+                assert!(
+                    !seen.contains(&category),
+                    "分类 {:?} 在列表里断成了两段 —— 渲染时会出现两个同名标题",
+                    category
+                );
+                seen.push(category);
+            }
+        }
+    }
+
+    /// 分类名与页面标题相同时，那个标题不画。
+    ///
+    /// 主题页的分类叫 "Theme"、页面标题也叫 "Theme"。同一个词在一屏里出现
+    /// 两次，用户得读两遍才知道它不是两件事。
+    #[test]
+    fn a_category_that_repeats_the_page_title_gets_no_header() {
+        assert!(
+            !palette_category_has_header(&PaletteMode::Theme, "", "Theme"),
+            "主题页不该再画一个 Theme 标题"
+        );
+        assert!(
+            palette_category_has_header(&PaletteMode::Theme, "", "Dark"),
+            "别的分类照常画标题"
+        );
+        assert!(
+            palette_category_has_header(&PaletteMode::Model, "", "Anthropic"),
+            "模型页的 Anthropic 是有信息量的，必须画"
+        );
+    }
+
+    /// 搜索时一律平铺：不分组、不缩进。
+    ///
+    /// 全局搜索的结果来自十几个来源，按来源分组会把一份排名列表切成碎片 ——
+    /// 搜索要的是排序，不是归类。
+    #[test]
+    fn a_filtered_palette_is_flat() {
+        assert!(!palette_is_grouped(&PaletteMode::Main, "claude"));
+        assert!(palette_is_grouped(&PaletteMode::Main, ""));
     }
 
     /// Providers 页的顺序：刷新第一、Add New Provider 第二、返回压底。
@@ -867,7 +1182,7 @@ mod tests {
 
     /// 模型面板不该凭空造出 "Other" / "Manual" 之类的分组层级。
     ///
-    /// 回归点：`← Back`、`Enter model name...`、`Fetch model list from API`
+    /// 回归点：`Back`、`Enter model name...`、`Fetch model list from API`
     /// 三项原本要么被兜底进 "Other" 组、要么被塞进 "Manual" 组，于是用户找一个
     /// 模型时得先穿过两个与模型无关的分组标题。现在只剩刷新入口且它 `category: None`，
     /// 渲染时平铺、不带标题，模型分组直接顶上来。
@@ -988,15 +1303,22 @@ mod tests {
             .iter()
             .find(|i| i.label.starts_with("no-key"))
             .expect("no-key 应在列表中");
+        // 标记写在**描述**里，不在 label 里：label 是名字，混进状态符号
+        // （`` / ``）之后就没法直接拿它去 grep 配置了。
         assert!(
-            flagged.label.contains("no API key"),
+            flagged.description.contains("no API key"),
             "必须被标出缺密钥：{}",
-            flagged.label
+            flagged.description
         );
         assert!(
             flagged.description.contains("requests will fail"),
             "说明行要说清后果：{}",
             flagged.description
+        );
+        assert!(
+            !flagged.label.contains("no API key"),
+            "label 只放名字，不放状态：{}",
+            flagged.label
         );
 
         let ok = items
@@ -1004,9 +1326,9 @@ mod tests {
             .find(|i| i.label.starts_with("has-key"))
             .expect("has-key 应在列表中");
         assert!(
-            !ok.label.contains("no API key"),
+            !ok.description.contains("no API key"),
             "有密钥的 provider 不该被误标：{}",
-            ok.label
+            ok.description
         );
     }
 
@@ -1016,7 +1338,7 @@ mod tests {
         let configured = vec!["a".to_string(), "b".to_string()];
         let items = get_provider_palette_items(&configured, &[]);
         assert!(
-            items.iter().all(|i| !i.label.contains("no API key")),
+            items.iter().all(|i| !i.description.contains("no API key")),
             "凭证状态未知时不能瞎标"
         );
     }
@@ -1120,11 +1442,13 @@ mod tests {
 
         // 两个能力等级的面板完全一致
         assert_eq!(binary_labels, granular_labels);
-        // 刻度固定为 Off → Low → Medium → High → Xhigh → Max，没有 “On”
+        // 刻度固定为 Off → Auto → Low → Medium → High → Xhigh → Max，没有 “On”。
+        // label 是「符号 + 档位名」；"当前"不在 label 里（写进描述）。
         assert_eq!(
             binary_labels,
             vec![
-                "◌ Off  (current)",
+                "◌ Off",
+                "◎ Auto",
                 "○ Low",
                 "◐ Medium",
                 "● High",
@@ -1176,7 +1500,7 @@ mod tests {
         );
 
         // 空闲时保留刷新入口，且它不参与 provider 分组（分组标题只服务于模型本身）
-        assert_eq!(labels[0], "⟳ Fetch model list from API", "{labels:?}");
+        assert_eq!(labels[0], "Fetch model list from API", "{labels:?}");
         assert!(
             items[0].category.is_none(),
             "刷新入口不应被提升成一级分组标题"
@@ -1191,9 +1515,13 @@ mod tests {
         );
     }
 
-    /// 加载中：既不产出刷新项、也不产出占位项，返回空列表让渲染层画不可选提示。
+    /// 加载中、空列表：刷新行仍在（描述显示加载状态），没有其它占位项。
+    ///
+    /// 回归点：此前加载中连刷新行都撤掉，渲染层只在**空列表**时画一条
+    /// "Loading models..." 提示 —— 非空列表刷新时刷新行消失、列表上移一格、
+    /// 响应到达后跳回来，第一项闪一下。
     #[test]
-    fn loading_yields_no_items_at_all() {
+    fn loading_keeps_the_refresh_row_and_yields_nothing_else() {
         let items = get_model_palette_items(
             &[],
             "claude-opus-5",
@@ -1201,10 +1529,12 @@ mod tests {
             &std::collections::HashMap::new(),
             None,
         );
+        assert_eq!(items.len(), 1, "加载中只留刷新行：{:?}", ids(&items));
+        assert_eq!(items[0].id, "refresh_models");
         assert!(
-            items.is_empty(),
-            "加载中不该有任何可选项（此前是「正在加载」的菜单项）：{:?}",
-            ids(&items)
+            items[0].description.contains("Fetching"),
+            "加载状态写在描述里：{}",
+            items[0].description
         );
     }
 
@@ -1231,28 +1561,42 @@ mod tests {
         );
     }
 
-    /// 加载中不再有刷新项 —— 状态不该伪装成可点的东西。
+    /// 加载中列表不跳：刷新行留在原位，只换描述 —— 列表形状不变，就不会闪。
     ///
-    /// 回归点：此前这条会把刷新项的 label 换成 "⟳ Fetching model list..."，用户
-    /// 能选中一条"正在拉取"的菜单项，回车只是再触发一次请求。
+    /// 回归点：此前加载中把刷新行整行撤掉（也曾经把 label 换成
+    /// "⟳ Fetching model list..."），行数/行序一变，整个列表在眼前跳动。
     #[test]
-    fn loading_removes_the_refresh_item_instead_of_relabelling_it() {
-        let items = get_model_palette_items(
+    fn loading_does_not_remove_or_relabel_the_refresh_row() {
+        let idle = get_model_palette_items(
+            &["a".to_string()],
+            "a",
+            false,
+            &std::collections::HashMap::new(),
+            None,
+        );
+        let loading = get_model_palette_items(
             &["a".to_string()],
             "a",
             true,
             &std::collections::HashMap::new(),
             None,
         );
-        assert!(
-            !items.iter().any(|i| i.id == "refresh_models"),
-            "加载中不该有可选的刷新项：{:?}",
-            ids(&items)
+        assert_eq!(
+            idle.len(),
+            loading.len(),
+            "加载前后行数必须一致，否则列表跳动：{:?} vs {:?}",
+            ids(&idle),
+            ids(&loading)
         );
+        let refresh = loading
+            .iter()
+            .find(|i| i.id == "refresh_models")
+            .expect("刷新行必须始终存在");
+        assert_eq!(refresh.label, "Fetch model list from API", "label 不变");
         assert!(
-            items.iter().all(|i| !i.label.contains("Fetching")),
-            "没有任何条目该显示加载文案：{:?}",
-            ids(&items)
+            refresh.description.contains("Fetching"),
+            "加载状态只写在描述里：{}",
+            refresh.description
         );
     }
 
@@ -1352,5 +1696,29 @@ mod tests {
             &[],
         );
         assert!(matches!(item.action, PaletteAction::EditProvider(_)));
+    }
+
+    /// 面板的**样子**基线。
+    ///
+    /// 逻辑断言管不了"长什么样"：层级靠缩进、颜色只有一处强调、字重只用在
+    /// 选中行 —— 这些都是渲染出来才看得见的。而官方的
+    /// `assert_snapshot!(terminal.backend())` 只序列化字符，颜色不进基线
+    /// （ratatui#1402），一次"把分组标题改成青色"的重构会静默通过。
+    /// 本仓库的基线把每个 cell 的 fg/bg/modifier 都编码进去（见
+    /// `ui::test_support::snapshot`），所以改颜色即改基线。
+    ///
+    /// 终端尺寸取 80x24 —— 最小、最常见的那一档。窄终端上描述被截断、
+    /// 列表要滚动，那正是最该被盯住的场景。
+    #[test]
+    fn palette_main_page_appearance() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.palette_mode = PaletteMode::Main;
+        state.modal_stack.push(crate::ui::state::Modal::Palette);
+
+        crate::ui::test_support::assert_render!("palette_main", 80, 24, |f| {
+            // 区域先取出来：`f` 已经是可变借用，再调 `f.area()` 会撞上借用检查。
+            let area = f.area();
+            render_palette(f, area, &mut state);
+        });
     }
 }

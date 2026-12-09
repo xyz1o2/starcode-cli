@@ -1,13 +1,16 @@
+mod chat_stream_compat;
 pub mod client;
 pub mod error_kind;
 pub mod message_pipeline;
 mod mock;
 mod openai_compatible;
 pub mod prompt_cache_ext;
+pub mod protocol_error;
 pub mod providers;
 pub mod retry;
 pub mod rig_adapter;
 pub mod thinking;
+mod vision_bridge;
 
 pub use crate::core::config::models::ModelInfo;
 pub use error_kind::{diagnose, mentions_status_code, retry_after_secs, LlmErrorKind};
@@ -15,14 +18,13 @@ pub use mock::MockClient;
 pub use openai_compatible::OpenAiCompatibleClient;
 pub use providers::{BedrockProvider, GeminiProvider, GrokProvider, VertexProvider};
 
-use crate::types::{StarMessage, StarResponse, StarTool, StarToolCall, StarUsage};
+use crate::types::{StarMessage, StarResponse, StarTool, StarToolCall, StarUsage, ThinkingEffort};
 use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
 use std::pin::Pin;
-use std::time::Duration;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // ─────────────────────────────────────────────────────────────────────
@@ -143,7 +145,11 @@ pub const USER_AGENT: &str = concat!("starcode-cli/", env!("CARGO_PKG_VERSION"))
 /// Forces HTTP/1.1 (SSE over HTTP/2 is unreliable on many LLM APIs)
 /// and enables gzip/brotli decompression.
 pub fn build_http_client(timeout_secs: u64, connect_timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    // 库测试只访问本机模拟服务；环境代理会继续持有上游连接，破坏取消断言。
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder
         .http1_only()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .connect_timeout(std::time::Duration::from_secs(connect_timeout_secs))
@@ -414,6 +420,31 @@ pub fn create_client(config: LlmConfig) -> Box<dyn LlmClient> {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlmRequestOptions {
+    /// 本次 provider 请求使用的冻结思考力度。
+    pub thinking_effort: Option<ThinkingEffort>,
+}
+
+impl LlmRequestOptions {
+    /// 这次请求真正使用的思考力度。
+    ///
+    /// - `Some(effort)`：调用方**显式**指定（含 `Off`），原样使用。
+    ///   显式 Off 不能重新继承全局档位；能否关闭服务端推理由 provider 方言决定。
+    /// - `None`：调用方没指定 → 在**此刻**解析一次全局档位
+    ///   （本轮 > 会话 > `STAR_THINKING_EFFORT` > `Off`）。
+    ///
+    /// 调用方应当**只解析一次**并把结果带过整条链（流式请求 + 它的非流式
+    /// fallback）。否则中途改了会话档位，同一次回答的两次请求会带不同的档位，
+    /// 用户看到的思考深度与实际请求不一致。
+    pub fn resolve_thinking_effort(&self) -> ThinkingEffort {
+        match self.thinking_effort.as_ref() {
+            Some(effort) => effort.clone(),
+            None => thinking::current_effort(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait LlmClient: Send + Sync + std::fmt::Debug {
     async fn chat_completion(
@@ -422,6 +453,15 @@ pub trait LlmClient: Send + Sync + std::fmt::Debug {
         tools: Option<Vec<StarTool>>,
     ) -> Result<StarResponse, Box<dyn Error + Send + Sync>>;
 
+    async fn chat_completion_with_options(
+        &self,
+        messages: Vec<StarMessage>,
+        tools: Option<Vec<StarTool>>,
+        _options: &LlmRequestOptions,
+    ) -> Result<StarResponse, Box<dyn Error + Send + Sync>> {
+        self.chat_completion(messages, tools).await
+    }
+
     async fn chat_stream_events(
         &self,
         _messages: Vec<StarMessage>,
@@ -429,6 +469,16 @@ pub trait LlmClient: Send + Sync + std::fmt::Debug {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, LlmError>> + Send + Sync>>, LlmError>
     {
         Err(LlmError::NotImplemented("chat_stream_events".to_string()))
+    }
+
+    async fn chat_stream_events_with_options(
+        &self,
+        messages: Vec<StarMessage>,
+        tools: Option<Vec<StarTool>>,
+        _options: &LlmRequestOptions,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, LlmError>> + Send + Sync>>, LlmError>
+    {
+        self.chat_stream_events(messages, tools).await
     }
 
     fn get_model_info(&self) -> Option<ModelInfo>;

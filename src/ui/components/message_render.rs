@@ -1,16 +1,8 @@
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::types::ChatEntryType;
 use crate::ui::state::ChatState;
-use crate::ui::themes::theme::Theme;
-
-/// thinking 展开态正文的最大折行宽度（显示列）。
-///
-/// 此前正文按 `终端宽 - 2` 折行，宽屏下一行能拉到 200+ 列：眼睛从行首扫到行尾
-/// 的距离超出单行可读范围，读一段话要来回横跳，整块读不下去。封顶后宽屏上正文
-/// 稳定在 ~100 列，右侧留白；终端本身比它窄时仍按终端宽折行，窄窗口行为不变。
-const MAX_CONTENT_WIDTH: usize = 100;
 
 /// 渲染非工具条目（assistant / user）的文本块。
 ///
@@ -21,7 +13,7 @@ pub(crate) fn render_non_tool_entry_blocks(
     entry: &crate::types::ChatEntry,
     entry_idx: usize,
     wrap_width: usize,
-    is_sub_transcript: bool,
+    _is_sub_transcript: bool,
 ) -> Vec<Vec<Line<'static>>> {
     let mut blocks = Vec::new();
     let theme = state.theme_manager.current();
@@ -121,23 +113,12 @@ pub(crate) fn render_non_tool_entry_blocks(
                         n => format!(" · ~{} tokens", n),
                     };
                     let header_text = if cancelling {
-                        format!(
-                            "{}…",
-                            crate::core::i18n::t(
-                                "ui.thinking.cancelling",
-                                "Canceling",
-                                "Canceling"
-                            )
-                        )
+                        format!("{}…", crate::core::i18n::t1("ui.thinking.cancelling"))
                     } else {
                         match entry.reasoning_finished_elapsed_ms {
                             Some(ms) => format!(
                                 "{} {}{}",
-                                crate::core::i18n::t(
-                                    "ui.thinking.thought_for",
-                                    "思考了",
-                                    "Thought for"
-                                ),
+                                crate::core::i18n::t1("ui.thinking.thought_for"),
                                 format_thinking_duration(ms),
                                 token_suffix,
                             ),
@@ -148,11 +129,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                             // 一轮里有多个思考块时，用回合起点会让每个块都显示
                             // 同一个"从回合开始算"的时间。
                             None if is_streaming_now => {
-                                let label = crate::core::i18n::t(
-                                    "ui.thinking.in_progress",
-                                    "思考中",
-                                    "Thinking",
-                                );
+                                let label = crate::core::i18n::t1("ui.thinking.in_progress");
                                 match entry.reasoning_started_at {
                                     Some(started) => format!(
                                         "{} {}{}…",
@@ -167,7 +144,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                             // 用过去态，别让它永远停在 "Thinking"。
                             None => format!(
                                 "{}{}",
-                                crate::core::i18n::t("ui.thinking.past", "思考过", "Thought"),
+                                crate::core::i18n::t1("ui.thinking.past"),
                                 token_suffix,
                             ),
                         }
@@ -175,18 +152,23 @@ pub(crate) fn render_non_tool_entry_blocks(
 
                     if is_expanded {
                         // 展开态：头部（不重复展开提示）
-                        blocks.push(vec![Line::from(vec![
+                        let mut header = vec![Line::from(vec![
                             Span::styled("∴ ", label_style),
                             Span::styled(header_text, label_style),
-                        ])]);
+                        ])];
+                        super::chat_history::apply_expanded_block_background(
+                            &mut header,
+                            wrap_width.saturating_add(2),
+                            theme.thinking_bg,
+                            theme,
+                        );
+                        blocks.push(header);
 
                         // 内容：dim 色 + 缩进 2 列，逐行渲染不走 markdown 段落排版。
                         //
-                        // 宽度上限：正文折行宽度此前直接吃满终端宽（`wrap_width` =
-                        // 终端宽 - 2），宽屏下一行能拉到 200+ 列，眼睛扫不到行尾，
-                        // 整块读不下去。这里封顶 `MAX_CONTENT_WIDTH`：终端比它窄时
-                        // 仍按终端宽折行，所以窄窗口行为不变，只是宽屏不再无限拉长。
-                        let content_width = wrap_width.min(MAX_CONTENT_WIDTH).saturating_sub(2);
+                        // 宽度：按终端宽折行（对标 CC，2026-11-13 取消 100 列封顶
+                        // —— 封顶让宽屏上内容钉死在左边、右侧大片留白）。
+                        let content_width = wrap_width.saturating_sub(2);
 
                         // 折行续行比首行多缩进 `HANGING_INDENT` 列：续行此前与源新行
                         // 前缀完全相同（都是 2 空格），长行折行后看不出哪里是断点，
@@ -308,6 +290,12 @@ pub(crate) fn render_non_tool_entry_blocks(
                             ));
                             thinking_lines.push(Line::from(spans));
                         }
+                        super::chat_history::apply_expanded_block_background(
+                            &mut thinking_lines,
+                            wrap_width.saturating_add(2),
+                            theme.thinking_bg,
+                            theme,
+                        );
                         blocks.push(thinking_lines);
                     } else if !is_streaming_now && !cancelling {
                         // 折叠态 + 已完成：这一块唯一的形态 —— 一条记录。
@@ -323,14 +311,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                             Span::styled("∴ ", label_style),
                             Span::styled(header_text.clone(), label_style),
                             Span::styled(
-                                format!(
-                                    " {}",
-                                    crate::core::i18n::t(
-                                        "ui.thinking.expand_hint",
-                                        "(ctrl+o 展开思考)",
-                                        "(ctrl+o to expand)",
-                                    )
-                                ),
+                                format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
                                 theme.subtle_style(),
                             ),
                         ];
@@ -350,14 +331,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                             Span::styled("∴ ", label_style),
                             Span::styled(header_text, label_style),
                             Span::styled(
-                                format!(
-                                    " {}",
-                                    crate::core::i18n::t(
-                                        "ui.thinking.expand_hint",
-                                        "(ctrl+o 展开思考)",
-                                        "(ctrl+o to expand)",
-                                    )
-                                ),
+                                format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
                                 theme.subtle_style(),
                             ),
                         ];
@@ -403,7 +377,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                 // 续行比首行多缩进 2 列：折行后看不出哪里是断点，错误全文读起来
                 // 会像一长条没有换行的面条（与 thinking 展开态同一个理由）。
                 const STATUS_HANGING_INDENT: &str = "  ";
-                let first_width = wrap_width.min(MAX_CONTENT_WIDTH);
+                let first_width = wrap_width;
                 // 续行要多让出缩进的宽度，否则加上缩进后会超出 `first_width`
                 let rest_width = first_width
                     .saturating_sub(STATUS_HANGING_INDENT.len())
@@ -424,12 +398,10 @@ pub(crate) fn render_non_tool_entry_blocks(
                 // 折行宽度流式与完成必须**同一个值**。旧实现流式预留 1 列光标位
                 // （完成态没有光标就不预留），流结束的瞬间整段按新宽度重新折行，
                 // 用户看到的就是"回复一完成文字全跳一下"。
-                // 现在一律预留 1 列 + 与 thinking 展开态共用 MAX_CONTENT_WIDTH 封顶：
+                // 现在一律预留 1 列：
                 // - 打字机的 ▌ 追加在折行之后，预留让任何一帧都不超宽；
-                // - 完成后这 1 列只是留白，肉眼无感，换流→完成零重排；
-                // - 宽屏下正文与 thinking 展开块同一个宽度，块间不再一个 200 列
-                //   一个 ~98 列。
-                let body_width = wrap_width.min(MAX_CONTENT_WIDTH).saturating_sub(1);
+                // - 完成后这 1 列只是留白，肉眼无感，换流→完成零重排。
+                let body_width = wrap_width.saturating_sub(1);
                 let mut lines = crate::ui::utils::render::build_assistant_body_block(
                     &display_content,
                     is_streaming_now,
@@ -468,7 +440,29 @@ pub(crate) fn render_non_tool_entry_blocks(
         ChatEntryType::User => {
             const USER_PREFIX: &str = "> ";
             let user_prefix = Span::styled(USER_PREFIX, Style::default().fg(theme.user_fg));
-            let display_content = crate::ui::utils::text::sanitize_for_tui(&entry.content);
+            let mut display_content = crate::ui::utils::text::sanitize_for_tui(&entry.content);
+            for (index, image) in entry.images.iter().enumerate() {
+                let label = format!(
+                    "[{} #{} · {} · {}×{}]",
+                    crate::core::i18n::t1("ui.image.label"),
+                    index + 1,
+                    image
+                        .media_type
+                        .strip_prefix("image/")
+                        .unwrap_or(&image.media_type)
+                        .to_uppercase(),
+                    image.width,
+                    image.height
+                );
+                if display_content.contains("[Image]") {
+                    display_content = display_content.replacen("[Image]", &label, 1);
+                } else {
+                    if !display_content.is_empty() {
+                        display_content.push('\n');
+                    }
+                    display_content.push_str(&label);
+                }
+            }
             // "> " 是折行之后才加到首行上的，所以正文必须按 wrap_width - 2 折行，
             // 否则首行固定超出 2 列被右边界截掉；续行同样缩进 2 列，
             // 多行输入才会整块对齐在提示符右侧
@@ -699,6 +693,24 @@ fn estimate_reasoning_tokens(text: &str) -> u32 {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    #[test]
+    fn sent_image_metadata_is_visible() {
+        let state = ChatState::test_fixture();
+        let mut entry = crate::types::ChatEntry::user("[Image]\n看看这是什么");
+        entry.images.push(crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "hidden-base64".into(),
+            width: 686,
+            height: 411,
+        });
+        let lines: Vec<_> = render_non_tool_entry_blocks(&state, &entry, usize::MAX, 44, false)
+            .into_iter()
+            .flatten()
+            .collect();
+        crate::ui::test_support::assert_lines_render!("sent_image_metadata", 44, 4, &lines);
+    }
 
     #[test]
     fn thinking_label_has_no_black_bg() {
@@ -779,7 +791,7 @@ mod tests {
             rendered.len() > 1,
             "这么长的错误只渲染成一行，说明根本没折行：{rendered:?}"
         );
-        let cap = wrap_width.min(MAX_CONTENT_WIDTH);
+        let cap = wrap_width;
         for line in &rendered {
             let width = crate::ui::utils::render::display_width(line);
             assert!(
@@ -900,7 +912,7 @@ mod tests {
     /// 且不在块首/块尾留下悬空行。
     #[test]
     fn thinking_lines_keep_paragraph_breaks_without_extra_padding() {
-        let mut state = crate::ui::state::ChatState::new();
+        let mut state = ChatState::test_fixture();
         let mut entry = crate::types::ChatEntry::assistant("");
         entry.reasoning_content =
             Some("先分析用户的问题\n\n拆解成三个子任务\n\n\n\n逐个检查边界情况\n\n".to_string());
@@ -920,6 +932,8 @@ mod tests {
             })
             .collect();
 
+        // 背板填充不属于正文；保留源缩进，只去掉右侧用于铺底的空格。
+        let rendered: Vec<_> = rendered.iter().map(|line| line.trim_end()).collect();
         // 三行各一行、段间恰好一个空行；连续空行折叠，尾部空行不留
         assert_eq!(
             rendered,
@@ -940,7 +954,7 @@ mod tests {
     /// 看不出哪里是断点，结构化思考内容会变成同一列的「面条文本」。
     #[test]
     fn thinking_lines_preserve_indentation_across_wrapping() {
-        let mut state = crate::ui::state::ChatState::new();
+        let mut state = ChatState::test_fixture();
         let mut entry = crate::types::ChatEntry::assistant("");
         entry.reasoning_content = Some("root\n  nested item\n    deeper value".to_string());
         state.chat_history.push(entry);
@@ -958,6 +972,7 @@ mod tests {
             })
             .collect();
 
+        let rendered: Vec<_> = rendered.iter().map(|line| line.trim_end()).collect();
         assert_eq!(
             rendered,
             vec![
@@ -972,14 +987,16 @@ mod tests {
         );
     }
 
-    /// 宽终端上正文不得无限拉长：此前折行宽度直接吃满 `终端宽 - 2`，200 列宽屏
-    /// 里一行能拉到 200+，眼睛扫不到行尾。折行宽度必须封顶 `MAX_CONTENT_WIDTH`，
-    /// 且任何一行的显示宽度都不许超出该上限（含围栏边框）。
+    /// 宽终端上正文**用满给定宽度**（对标 CC，2026-11-13 取消 100 列封顶）。
+    ///
+    /// 回归：此前折行宽度封顶 `MAX_CONTENT_WIDTH`（100 列），宽屏上内容钉死在
+    /// 左边 ~100 列、右侧大片留白 —— 用户报告的「显示总在左边」就是它。现在
+    /// 任何一行都不许超过**传入的** wrap_width（含围栏边框），即按终端宽折行。
     #[test]
-    fn thinking_body_width_is_capped_on_wide_terminals() {
+    fn thinking_body_fills_the_given_width_on_wide_terminals() {
         let long = "word ".repeat(80);
         let render_at = |w: usize| -> Vec<(String, usize)> {
-            let mut state = crate::ui::state::ChatState::new();
+            let mut state = ChatState::test_fixture();
             let mut entry = crate::types::ChatEntry::assistant("");
             entry.reasoning_content = Some(format!("{}\n```\n{}\n```", long.trim(), long.trim()));
             state.chat_history.push(entry);
@@ -990,23 +1007,34 @@ mod tests {
                 .flatten()
                 .map(|l| {
                     let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-                    let width = crate::ui::utils::render::line_spans_display_width(&l.spans);
+                    // 测量正文折行，不把额外两列背板留白算作内容。
+                    let width = crate::ui::utils::render::display_width(text.trim_end());
                     (text, width)
                 })
                 .collect()
         };
 
-        let cap = MAX_CONTENT_WIDTH;
-        for w in [cap + 40, cap * 3] {
-            for (text, width) in render_at(w) {
+        // 宽终端：行宽可以逼近传入宽度，且绝不超出（超出=被右边界截断）
+        for w in [140usize, 200] {
+            let rendered = render_at(w);
+            assert!(
+                rendered.iter().any(|(_, width)| *width > 100),
+                "wrap_width={w}: 宽屏正文必须真的用到 >100 列（这正是本次修复要恢复的）: {:?}",
+                rendered
+                    .iter()
+                    .map(|(t, _)| t.as_str())
+                    .take(4)
+                    .collect::<Vec<_>>()
+            );
+            for (text, width) in rendered {
                 assert!(
-                    width <= cap,
-                    "wrap_width={w}: line exceeds cap ({width} > {cap}): {text:?}"
+                    width <= w,
+                    "wrap_width={w}: line exceeds width ({width} > {w}): {text:?}"
                 );
             }
         }
 
-        // 窄终端行为不变：仍按终端宽折行，不因为封顶而提前换行
+        // 窄终端行为不变：仍按终端宽折行
         let narrow = render_at(40);
         assert!(
             narrow.iter().any(|(_, width)| *width > 20),
@@ -1018,7 +1046,7 @@ mod tests {
     /// `##` 标题去标记后加粗，``` 围栏代码段要真正渲染（边框 + 高亮）。
     #[test]
     fn thinking_inline_markdown_renders_styled_not_literal() {
-        let mut state = crate::ui::state::ChatState::new();
+        let mut state = ChatState::test_fixture();
         let mut entry = crate::types::ChatEntry::assistant("");
         entry.reasoning_content = Some(
             "## 分析重点\n先查 **缓存失效** 的问题\n再看 `retry` 逻辑\n```bash\necho hi\n```"
@@ -1040,7 +1068,7 @@ mod tests {
                 (text, has_bold)
             })
             .collect();
-        let texts: Vec<&str> = rendered.iter().map(|(t, _)| t.as_str()).collect();
+        let texts: Vec<&str> = rendered.iter().map(|(t, _)| t.trim_end()).collect();
 
         // 无任何字面 markdown 标记残留（围栏边框 ┌/└ 不是标记）
         for t in &texts {
@@ -1288,7 +1316,7 @@ mod tests {
     /// "Thought for 1s"（finalize 无时钟基准时的旧 bug）。
     #[test]
     fn restored_history_thinking_blocks_stay_visible_without_bogus_duration() {
-        let mut state = crate::ui::state::ChatState::new();
+        let mut state = ChatState::test_fixture();
         let mut entry = crate::types::ChatEntry::assistant("");
         entry.reasoning_content = Some("restored reasoning content here".to_string());
         // 模拟 serde 恢复：耗时尚未冻结
@@ -1399,7 +1427,7 @@ mod tests {
     /// 跑一会儿消失、重启读回后又出现"，用户无法预期。窗口已移除。
     #[test]
     fn completed_thinking_label_stays_visible_for_the_rest_of_the_session() {
-        let mut state = crate::ui::state::ChatState::new();
+        let mut state = ChatState::test_fixture();
         let mut entry = crate::types::ChatEntry::assistant("");
         entry.reasoning_content = Some("reasoning that outlives the old grace window".to_string());
         entry.reasoning_finished_elapsed_ms = Some(3_000);
@@ -1428,11 +1456,11 @@ mod tests {
         assert!(header.contains("(ctrl+o to expand)"), "{:?}", header);
     }
 
-    /// 回归：流式与完成态的折行宽度必须一致，且都封顶 MAX_CONTENT_WIDTH。
+    /// 回归：流式与完成态的折行宽度必须一致（同一宽度，流→完成零重排）。
     ///
     /// 旧实现流式预留 1 列光标位、完成态不预留，流结束的瞬间整段按新宽度
     /// 重新折行 —— 用户看到的就是"回复一完成文字全跳一下"。现在两个状态
-    /// 同一个 `wrap_width.min(MAX_CONTENT_WIDTH) - 1`，流→完成零重排。
+    /// 同一个 `wrap_width - 1`。
     ///
     /// 验证口径：对一段跨多行的长正文，分别以 (流式宽度, 完成宽度) 两种
     /// 旧宽度组合、以及新统一宽度渲染，断言新宽度下两种状态折出的行数
@@ -1465,14 +1493,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // 旧实现的宽度组合：流式 -1、完成 0 —— 行数不同即跳动的形状
+        // 两种状态统一使用相同宽度，直接断言逐行一致（去掉光标 ▌）。
         let wrap = 80usize;
-        let old_stream = rendered(true, wrap);
-        let old_final = rendered(false, wrap.saturating_sub(1));
-        // 用旧宽度组合复现就必须让两个调用点各走各的宽度，而这里统一走
-        // 同一函数；直接断言**新统一宽度**下流式与完成逐行一致（去掉光标 ▌）。
-        let stream_now = rendered(true, wrap.min(MAX_CONTENT_WIDTH));
-        let final_now = rendered(false, wrap.min(MAX_CONTENT_WIDTH));
+        let stream_now = rendered(true, wrap);
+        let final_now = rendered(false, wrap);
 
         let strip_cursor = |mut lines: Vec<String>| {
             if let Some(last) = lines.last_mut() {

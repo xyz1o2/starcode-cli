@@ -1,6 +1,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::core::i18n;
 use crate::types::{ChatEntryType, EntryStatus};
 use crate::ui::state::ChatState;
 use crate::ui::themes::theme::Theme;
@@ -12,43 +13,27 @@ pub(crate) fn is_tool_entry(entry: &crate::types::ChatEntry) -> bool {
         || entry.entry_type == ChatEntryType::ToolConfirmation
 }
 
-/// 工具状态图标
+/// 工具状态统一用圆点表示，只改变颜色，避免终态切换符号造成视觉噪音和宽度跳动。
 pub fn get_tool_status_icon(
     entry: &crate::types::ChatEntry,
     theme: &Theme,
 ) -> (&'static str, Color) {
-    match &entry.status {
-        Some(EntryStatus::Success) => ("✓", theme.tool_success),
-        Some(EntryStatus::Error) => ("✗", theme.tool_error),
-        // 软失败：回合里非终结的工具报错 —— 灰化 ✗，不抢视觉焦点
-        Some(EntryStatus::SoftError) => ("✗", theme.subtle),
-        Some(EntryStatus::Warning) => ("⚠", theme.warning),
-        Some(EntryStatus::Cancelled) => ("⊘", theme.inactive),
-        Some(EntryStatus::InProgress) => ("●", theme.primary),
-        Some(EntryStatus::Pending) => ("○", theme.inactive), // 排队中 — dim
-        _ => {
-            // 根据条目类型和结果判断状态
-            if entry.entry_type == ChatEntryType::ToolResult {
-                if let Some(tr) = &entry.tool_result {
-                    if tr.success {
-                        ("✓", theme.tool_success)
-                    } else {
-                        ("✗", theme.tool_error)
-                    }
-                } else {
-                    ("⎿", theme.warning)
-                }
-            } else if entry.entry_type == ChatEntryType::ToolCall {
-                if entry.is_streaming == Some(true) {
-                    ("⎿", theme.primary)
-                } else {
-                    ("⎿", theme.primary)
-                }
-            } else {
-                ("", theme.foreground)
-            }
-        }
-    }
+    let color = match entry.status {
+        Some(EntryStatus::Success) => theme.tool_success,
+        Some(EntryStatus::Error) => theme.tool_error,
+        // 非终结的工具报错保持弱化，不抢占整个回合的视觉焦点。
+        Some(EntryStatus::SoftError) => theme.subtle,
+        Some(EntryStatus::Warning) => theme.warning,
+        Some(EntryStatus::Cancelled | EntryStatus::Pending) => theme.inactive,
+        Some(EntryStatus::InProgress) => theme.primary,
+        _ => match entry.tool_result.as_ref() {
+            Some(result) if result.success => theme.tool_success,
+            Some(_) => theme.tool_error,
+            None if entry.is_streaming == Some(true) => theme.primary,
+            None => theme.inactive,
+        },
+    };
+    ("●", color)
 }
 
 /// 工具名称颜色 — 使用热粉色边框色
@@ -74,11 +59,27 @@ pub fn get_tool_name_color(entry: &crate::types::ChatEntry, theme: &Theme) -> Co
     }
 }
 
+/// 工具运行灯按实际运行时间闪烁，不依赖事件循环处理了多少轮。
+fn tool_status_blink_visible_for(elapsed: std::time::Duration) -> bool {
+    (elapsed.as_millis() / 600) % 2 == 0
+}
+
+fn tool_status_blink_visible(state: &ChatState, entry: &crate::types::ChatEntry) -> bool {
+    let started_at = entry
+        .tool_call
+        .as_ref()
+        .and_then(|call| state.tool_started_at.get(&call.id));
+    started_at
+        .map(|started| tool_status_blink_visible_for(started.elapsed()))
+        // 旧会话若残留了 streaming 标记但没有运行时钟，保留原有显示回退。
+        .unwrap_or_else(|| (state.animation_tick / 18) % 2 == 0)
+}
+
 pub(crate) const MAX_CONFIRMATION_CARD_WRAP_WIDTH: usize = 96;
 
 /// 工具结果预览最大行数（类似 codex 的 TOOL_CALL_MAX_LINES=5，这里更宽松一些）
 /// 折叠态下所有工具输出统一截断到此行数
-pub(crate) const TOOL_RESULT_PREVIEW_LINES: usize = 8;
+pub(crate) const TOOL_RESULT_PREVIEW_LINES: usize = 12;
 
 pub(crate) fn confirmation_card_wrap_width(area_width: u16) -> usize {
     (area_width as usize)
@@ -106,12 +107,23 @@ fn apply_preview_limit(lines: &mut Vec<Line<'static>>, max_lines: usize, theme: 
 pub(crate) fn render_tool_entry_blocks(
     state: &ChatState,
     entry: &crate::types::ChatEntry,
-    _entry_idx: usize,
+    entry_idx: usize,
     area_width: u16,
     _prev_is_tool: bool,
     _next_is_tool: bool,
     _prev_is_confirmation: bool,
 ) -> Vec<Vec<Line<'static>>> {
+    // 审批卡被提升为顶层模态后，主历史里不再重复画同一张卡。
+    // 只隐藏当前正等待裁决的那一张；排队中的卡仍作为上下文留在聊天流里。
+    if state.pending_confirmation_entry_idx == Some(entry_idx)
+        && state
+            .modal_stack
+            .iter()
+            .any(|m| matches!(m, crate::ui::state::modal::Modal::PermissionConfirm))
+    {
+        return Vec::new();
+    }
+
     let theme = state.theme_manager.current();
     let mut blocks = Vec::new();
     let is_tool_result = entry.entry_type == ChatEntryType::ToolResult;
@@ -168,7 +180,7 @@ pub(crate) fn render_tool_entry_blocks(
             let (args_str, _extra_info) = build_tool_argument_display(tc, state.ui_verbose);
             let tool_name = crate::ui::utils::format::tool_display_name(tc.function.name.as_str());
 
-            // 构建完整行：工具名(参数)；参数为空时不带括号（如 TodoWrite → "Update Todos"）
+            // 构建完整行：工具名(参数)；参数为空时只显示注册名（如 TodoWrite）。
             let full_line = if args_str.trim().is_empty() {
                 tool_name.clone()
             } else {
@@ -242,18 +254,15 @@ pub(crate) fn render_tool_entry_blocks(
     let mut boxed_lines = Vec::new();
     let is_streaming = entry.is_streaming == Some(true);
     let cancelling = state.cancelling_since.is_some() && is_streaming;
-    // 使用 600ms 间隔闪烁，和 Claude Code 一致
-    // animation_tick 每帧递增（约 30fps），600ms ≈ 18 帧
-    let blink_visible = (state.animation_tick / 18) % 2 == 0;
+    // 活动灯使用工具自身的启动时刻计时，不受并行流消息数量影响。
+    let blink_visible = tool_status_blink_visible(state, entry);
 
     // ToolCall: ● (闪烁) + ToolName (args)
     // ToolResult: 无标记，直接显示结果内容
     if entry.entry_type == ChatEntryType::ToolCall {
         // ToolCall 行：圆点 + 工具名称 + 参数
-        // 注意：闪烁通过颜色明暗切换实现，字符恒为 ●。
-        // 不能用空格替代 ● —— CJK 终端下 ● 是双宽、空格是单宽，
-        // 交替会导致整行文字左右移动（所有工具行都会抖动）。
-        let marker = if cancelling { "⊘" } else { "●" };
+        // 运行态和终态始终使用同一个圆点，闪烁也只切换颜色，不能改变字符宽度。
+        let (marker, status_color) = get_tool_status_icon(entry, theme);
         let marker_color = if cancelling {
             theme.warning
         } else if is_streaming {
@@ -263,7 +272,7 @@ pub(crate) fn render_tool_entry_blocks(
                 theme.inactive // 闪烁"灭"态：暗色圆点，宽度不变
             }
         } else {
-            theme.tool_success // 完成后用绿色
+            status_color
         };
 
         // 第一行：圆点 + 工具信息（在 content_lines 中已经渲染好了）
@@ -320,6 +329,32 @@ pub(crate) fn render_tool_entry_blocks(
         }
     }
 
+    if is_tool_result {
+        // 输出内部的空行保留；块边缘留白交给聊天布局统一管理，不能随工具输出而变化。
+        let first = boxed_lines
+            .iter()
+            .position(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| !span.content.trim().is_empty())
+            })
+            .unwrap_or(boxed_lines.len());
+        boxed_lines.drain(..first);
+        while boxed_lines
+            .last()
+            .is_some_and(|line| line.spans.iter().all(|span| span.content.trim().is_empty()))
+        {
+            boxed_lines.pop();
+        }
+    }
+    if is_tool_result && expanded {
+        super::chat_history::apply_expanded_block_background(
+            &mut boxed_lines,
+            tool_box_width,
+            theme.tool_bg,
+            theme,
+        );
+    }
     if !boxed_lines.is_empty() {
         blocks.push(boxed_lines);
     }
@@ -489,6 +524,8 @@ fn build_tool_argument_display(
     let mut extra_info: Vec<String> = Vec::new();
 
     let mut summary = match name {
+        // 技能正文和参数不是调用标题；保留调用 ID，避免内部数组摘要抢占整行。
+        "Skill" => get_str(&["skill"]).unwrap_or_default(),
         "EnterPlanMode" => {
             let reason = get_str(&["reason"]).unwrap_or_else(|| "No reason provided".to_string());
             extra_info.push(reason);
@@ -526,11 +563,7 @@ fn build_tool_argument_display(
                 .unwrap_or_else(|| "(no path provided)".to_string())
         }
         "MultiEdit" => {
-            // 与 Write 同款问题：edits 数组会被倾倒成 "[N items]"，路径反而看不见。
-            // collapsed 说明交给结果块的 "Added N lines, removed M lines"。
-            let path = get_str(&["path", "file_path", "target_file"])
-                .map(|p| shorten(&p))
-                .unwrap_or_else(|| "(no path provided)".to_string());
+            let paths = crate::core::tools::multi_edit::multi_edit_target_paths(&args);
             if let Some(n) = obj
                 .get("edits")
                 .and_then(|v| v.as_array())
@@ -539,7 +572,13 @@ fn build_tool_argument_display(
             {
                 extra_info.push(format!("{} edits", n));
             }
-            path
+            match paths.as_slice() {
+                [] => String::new(),
+                [path] => shorten(path),
+                [first, rest @ ..] => crate::core::i18n::t1("ui.tool.multi_edit_targets")
+                    .replace("{count}", &rest.len().to_string())
+                    .replace("{path}", &shorten(first)),
+            }
         }
         "Bash" => {
             let cmd = get_str(&["command", "CommandLine"]).unwrap_or_default();
@@ -555,8 +594,8 @@ fn build_tool_argument_display(
             let path = get_str(&["path", "target_file", "file_path"])
                 .map(|p| shorten(&p))
                 .unwrap_or_else(|| "(no path provided)".to_string());
-            if let Some(rep) = obj.get("replace_all").and_then(|x| x.as_bool()) {
-                extra_info.push(format!("replace_all: {}", rep));
+            if obj.get("replace_all").and_then(|x| x.as_bool()) == Some(true) {
+                extra_info.push("replace_all: true".to_string());
             }
             path
         }
@@ -606,11 +645,6 @@ fn build_tool_argument_display(
             }
             summary
         }
-        // CodeGraph（explore 形态）仍是"按符号查"：直显符号名，
-        // 不显示 `symbol=` 键名。depth / max_symbols 是内部预算，不占摘要。
-        "CodeGraph" => get_str(&["symbol"])
-            .map(|symbol| truncate_chars_with_ellipsis(&symbol, 40))
-            .unwrap_or_default(),
         // MCP：`mcp__<server>__<tool>`，参数结构由外部 server 决定。
         // 参数的风格千奇百怪，但"这行在调什么"的答案几乎总是同一类键
         // （query/url/path/tool_name），识别得出来就直显值 + 内容摘要进
@@ -650,7 +684,7 @@ fn build_tool_argument_display(
 }
 
 /// TodoWrite 结果块：把 args 里的 todos 渲染成清单（对标 Claude Code TaskListV2::TaskItem）。
-/// completed `✔` + 删除线暗色；in_progress `▪` 高亮加粗（优先显示 activeForm）；
+/// completed `` + 删除线暗色；in_progress `▪` 高亮加粗（优先显示 activeForm）；
 /// pending `▫` 默认色。args 解析不出条目时返回空，由调用方回退到通用渲染。
 fn render_todo_checklist(
     tc: &crate::types::StarToolCall,
@@ -677,7 +711,7 @@ fn render_todo_checklist(
 
         let (icon, icon_style, text_style) = match status {
             "completed" => (
-                "✔",
+                "",
                 Style::default().fg(theme.success),
                 Style::default()
                     .fg(theme.inactive)
@@ -806,16 +840,10 @@ fn render_rich_tool_content(
         // 编辑工具：始终显示摘要行 + 完整 diff
         if has_diff {
             let diff_content = diff_str.unwrap();
-            // 计算新增/删除行数
-            let mut added = 0usize;
-            let mut removed = 0usize;
-            for line in diff_content.lines() {
-                if line.starts_with('+') && !line.starts_with("+++") {
-                    added += 1;
-                } else if line.starts_with('-') && !line.starts_with("---") {
-                    removed += 1;
-                }
-            }
+            // 与 diff 解析使用相同的 hunk 边界，正文中的 ---/+++ 也属于改动。
+            let stats = crate::ui::utils::render::calculate_diff_stats(diff_content);
+            let added = stats.additions;
+            let removed = stats.deletions;
             // 摘要行（对标 FileEditToolUpdatedMessage）
             lines.push(Line::from(vec![
                 Span::raw("Added "),
@@ -841,11 +869,35 @@ fn render_rich_tool_content(
         }
 
         // 非 diff 工具：根据工具类型决定折叠态显示方式
-        let text = if tr.success {
-            tr.output.as_deref().unwrap_or("")
-        } else {
-            tr.error.as_deref().unwrap_or("")
-        };
+        let display_output = tr.display_output();
+        let text = display_output.as_ref();
+
+        // 仅目录技能带加载标记。fork、custom agent 以及失败结果仍走原有结果路径。
+        if tr.success
+            && crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
+                == "Skill"
+            && tr
+                .data
+                .as_ref()
+                .and_then(|data| data.get("loaded_skill"))
+                .and_then(|name| name.as_str())
+                .is_some()
+        {
+            lines.push(Line::from(i18n::t1("ui.tool.skill_loaded")));
+            if expanded {
+                let body = crate::ui::utils::text::sanitize_for_tui(text);
+                lines.extend(crate::ui::utils::render::build_assistant_body_block(
+                    &body,
+                    false,
+                    tool_inner_width.max(1),
+                ));
+            } else if !text.trim().is_empty() {
+                lines.push(crate::ui::components::common::expand_hint(&i18n::t1(
+                    "ui.tool.skill_expand",
+                )));
+            }
+            return lines;
+        }
 
         // ===== 查看类工具：折叠态只显示摘要行 =====
         if !expanded && !text.trim().is_empty() && tr.success {
@@ -887,7 +939,7 @@ fn render_rich_tool_content(
                     let (count, files) = summarise_grep_output(text);
                     if count == 0 {
                         lines.push(Line::from(Span::styled(
-                            crate::core::i18n::t("tool.no_matches", "没有匹配", "No matches"),
+                            crate::core::i18n::t1("tool.no_matches"),
                             crate::ui::themes::theme::muted_dim_style(),
                         )));
                         push_expand_hint(&mut lines);
@@ -920,7 +972,7 @@ fn render_rich_tool_content(
                         .unwrap_or_else(|| count_glob_paths_in_output(text));
                     if file_count == 0 {
                         lines.push(Line::from(Span::styled(
-                            crate::core::i18n::t("tool.no_files", "没有文件", "No files"),
+                            crate::core::i18n::t1("tool.no_files"),
                             crate::ui::themes::theme::muted_dim_style(),
                         )));
                         push_expand_hint(&mut lines);
@@ -942,7 +994,7 @@ fn render_rich_tool_content(
                         // 空目录：输出是一行 "Directory '...' is empty"。
                         None if is_empty_directory_notice(text) => {
                             lines.push(Line::from(Span::styled(
-                                crate::core::i18n::t("tool.empty_dir", "空目录", "Empty"),
+                                crate::core::i18n::t1("tool.empty_dir"),
                                 crate::ui::themes::theme::muted_dim_style(),
                             )));
                             push_expand_hint(&mut lines);
@@ -956,8 +1008,20 @@ fn render_rich_tool_content(
                 // 输出头部是索引元数据（query/root/统计），直接预览前 8 行
                 // 会让用户看到一堆统计而看不到任何代码命中。
                 "CodebaseSearch" => {
-                    // "File: <path>" 行即一个命中
-                    let hits = text.lines().filter(|l| l.starts_with("File: ")).count();
+                    // 折叠摘要必须和正文里的命中数一致。正文预览可能被截断在
+                    // 头部之后，只数 "File: " 行会把有结果的查询渲染成 0；
+                    // 先读 "Ranked results for ... — N file(s):" 里的权威计数，
+                    // 取不到再退回数行。
+                    let hits = text
+                        .lines()
+                        .find_map(|line| {
+                            let tail = line.strip_prefix("Ranked results for ")?;
+                            let tail = tail.split_once("— ")?.1;
+                            tail.split_whitespace().next()?.parse::<usize>().ok()
+                        })
+                        .unwrap_or_else(|| {
+                            text.lines().filter(|l| l.starts_with("File: ")).count()
+                        });
                     // 索引未就绪时输出是"still building"——渲染成 `0 ranked results`
                     // 会让人以为是"搜了但没有"，实际是"还没建好"。这两件事必须
                     // 在界面上就分得开（现场：连续两个 0，看不出哪里不对）。
@@ -1316,7 +1380,7 @@ fn summarise_grep_output(text: &str) -> (usize, Option<usize>) {
     (body, None)
 }
 
-/// 折叠态摘要行的统一构造：`<label> <count> <unit>[ <extra>]` + `(Tab to expand)`。
+/// 折叠态摘要行的统一构造：`<label> <count> <unit>[ <extra>]`。
 ///
 /// `render_rich_tool_content` 里 Read / Grep / Glob / LS / CodebaseSearch /
 /// ProjectMap / WebFetch 各写一份同样的三四行 `lines.push(...)`，样式和提示文案
@@ -1349,15 +1413,9 @@ fn push_collapsed_summary(
     push_expand_hint(lines);
 }
 
-/// 折叠态的「按 Tab 展开」提示 —— 所有工具共用这一份措辞与样式。
-///
-/// thinking / 子代理块用的是 **Ctrl+O**（见 `events/input.rs`），与此处的 Tab 是
-/// 两套真实按键；措辞与样式共用 `common::expand_hint`，按键由调用方给。
-fn push_expand_hint(lines: &mut Vec<Line<'static>>) {
-    lines.push(crate::ui::components::common::expand_hint(
-        "  (Tab to expand)",
-    ));
-}
+/// 展开提示已移除：Tab 依然可以展开折叠结果，但不再为每个工具块重复输出提示行。
+/// 保留集中空实现，避免调用点散落判断；若以后要恢复提示，只改这一处。
+fn push_expand_hint(_lines: &mut Vec<Line<'static>>) {}
 
 /// ToolResult 文本渲染的公共函数（折叠态：第一行预览 + 行数；展开态：完整内容）
 /// `soft` = 软失败（回合未因它终结）：错误正文不刷红，灰化呈现
@@ -1374,7 +1432,7 @@ fn render_tool_result_text(
     // ===== Bash 无输出时显示 Done =====
     if success && text.trim().is_empty() && !expanded {
         lines.push(Line::from(Span::styled(
-            crate::core::i18n::t("tool.done", "Done", "Done"),
+            crate::core::i18n::t1("tool.done"),
             crate::ui::themes::theme::muted_dim_style(),
         )));
         return;
@@ -1421,11 +1479,11 @@ fn render_tool_result_text(
                 shown += 1;
             }
         }
-        // 折叠提示行（内容更多时给出明确指引）
+        // 折叠提示行（内容更多时只标省略，不再反复提醒按键）
         if total > shown.max(1) {
             let hidden = total.saturating_sub(shown);
             lines.push(Line::from(Span::styled(
-                format!("... +{} lines  (press Tab to expand)", hidden),
+                format!("... +{} lines", hidden),
                 crate::ui::themes::theme::muted_dim_style(),
             )));
         }
@@ -1499,7 +1557,7 @@ mod tests {
     }
 
     /// 三种状态按 CC TaskListV2 渲染：pending ▫、in_progress ▪ + activeForm、
-    /// completed ✔ + 删除线
+    /// completed + 删除线
     #[test]
     fn todo_checklist_renders_cc_styling() {
         let tc = todo_call(
@@ -1520,8 +1578,8 @@ mod tests {
         assert_eq!(lines[1].spans[1].content, "▪ ");
         assert_eq!(lines[1].spans[2].content, "跑回测中");
 
-        // completed：✔ + 删除线
-        assert_eq!(lines[2].spans[1].content, "✔ ");
+        // completed：+ 删除线
+        assert_eq!(lines[2].spans[1].content, "");
         assert!(lines[2].spans[2]
             .style
             .add_modifier
@@ -1557,6 +1615,158 @@ mod tests {
                 name: name.to_string(),
                 arguments: args.to_string(),
             },
+        }
+    }
+
+    #[test]
+    fn snapshot_edit_diff_file_location_and_header_like_content() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        let call = call_for("Edit", r#"{"file_path":"notes.md"}"#);
+        state
+            .chat_history
+            .push(crate::types::ChatEntry::tool_call("", call.clone()));
+        state.chat_history.push(crate::types::ChatEntry::tool_result("", call, crate::types::ToolResult {
+            success: true,
+            output: None,
+            error: None,
+            data: Some(serde_json::json!({"diff": "--- a/notes.md\n+++ b/notes.md\n@@ -1,2 +1,2 @@\n--- old heading\n+++ new heading\n tail\n"})),
+            llm_content: None,
+        }));
+        let lines = super::super::chat_history::render_chat_lines(&mut state, 64);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Added 1 lines, removed 1 lines"), "{text}");
+        assert!(text.contains("notes.md"), "{text}");
+        assert!(text.contains("Lines 1–2"), "{text}");
+        assert!(text.contains("-- old heading"), "{text}");
+        assert!(text.contains("++ new heading"), "{text}");
+        assert!(!text.contains("@@"), "{text}");
+        assert_lines_render!("edit_diff_file_location", 64, 10, &lines);
+    }
+
+    fn skill_display_fixture() -> ChatState {
+        use crate::types::{
+            ChatEntry, ChatEntryType, ConfirmationDetails, ConfirmationType, ToolConfirmation,
+        };
+        let mut state = ChatState::test_fixture();
+        // 只拍本次工具交互，避免欢迎页与本机工作目录占据快照。
+        state.chat_history.clear();
+        let call = call_for(
+            "Skill",
+            r#"{"skill":"ui-ux-pro-max","args":["design a page"]}"#,
+        );
+        state
+            .chat_history
+            .push(ChatEntry::tool_call("", call.clone()));
+        let mut approval = ChatEntry::new(ChatEntryType::ToolConfirmation, String::new());
+        approval.tool_call = Some(call.clone());
+        approval.confirmation = Some(ToolConfirmation {
+            tool_name: "Skill".into(),
+            operation_type: ConfirmationType::Generic,
+            details: ConfirmationDetails::Generic {
+                title: "Permission required: Skill".into(),
+                prompt: "Load skill".into(),
+            },
+            is_dangerous: false,
+            outcome: Some(i18n::t1("ui.confirm.outcome.persisted")),
+            outcome_state: crate::types::ConfirmationOutcomeState::Persisted,
+            reason: None,
+            presentation: Default::default(),
+        });
+        state.chat_history.push(approval);
+        state.chat_history.push(ChatEntry::tool_result("", call, crate::types::ToolResult {
+            success: true,
+            output: Some("# Design guidance\n\nUse **clear hierarchy**.\n\n- Check contrast\n- Keep focus visible".into()),
+            error: None,
+            data: Some(serde_json::json!({"loaded_skill": "ui-ux-pro-max"})),
+            llm_content: Some("<skill_sandbox name=\"ui-ux-pro-max\" source=\"/private/SKILL.md\">complete model content</skill_sandbox>".into()),
+        }));
+        state
+    }
+
+    #[test]
+    fn snapshot_skill_loaded_collapsed() {
+        let mut state = skill_display_fixture();
+        let lines = super::super::chat_history::render_chat_lines(&mut state, 64);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Skill(ui-ux-pro-max)"), "{text}");
+        assert!(text.contains(&i18n::t1("ui.tool.skill_loaded")), "{text}");
+        for hidden in [
+            "args=",
+            "Permission required",
+            "skill_sandbox",
+            "/private",
+            "Design guidance",
+        ] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        assert_lines_render!("skill_loaded_collapsed", 64, 7, &lines);
+    }
+
+    #[test]
+    fn snapshot_skill_loaded_expanded() {
+        let mut state = skill_display_fixture();
+        state.expanded_tool_call_ids.insert("t1".into());
+        let lines = super::super::chat_history::render_chat_lines(&mut state, 44);
+        let text = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Design guidance"), "{text}");
+        assert!(text.contains("clear hierarchy"), "{text}");
+        assert!(text.contains("Keep focus visible"), "{text}");
+        assert!(!text.contains("**"), "{text}");
+        assert!(!text.contains("skill_sandbox"), "{text}");
+        let theme = state.theme_manager.current();
+        let background = if theme.tool_bg == Color::Reset {
+            theme.user_message_bg
+        } else {
+            theme.tool_bg
+        };
+        assert_ne!(background, Color::Reset);
+        assert!(lines.iter().any(|line| line
+            .spans
+            .iter()
+            .any(|span| span.style.bg == Some(background))));
+        assert_lines_render!("skill_loaded_expanded", 44, 16, &lines);
+    }
+
+    #[test]
+    fn skill_results_without_loading_metadata_keep_actual_output() {
+        let _state = ChatState::test_fixture();
+        for success in [true, false] {
+            let mut entry = tool_result_entry("Skill", "actual fork or error result", None);
+            entry.tool_result.as_mut().unwrap().success = success;
+            // 即使存在标记，执行失败仍然必须展示错误，不能伪装成加载成功。
+            if !success {
+                entry.tool_result.as_mut().unwrap().data =
+                    Some(serde_json::json!({"loaded_skill":"fixture"}));
+            }
+            let lines = render_rich_tool_content(
+                &entry,
+                entry.tool_call.as_ref().unwrap(),
+                40,
+                false,
+                false,
+                &theme(),
+            );
+            let text = lines
+                .iter()
+                .map(crate::ui::utils::text::line_plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("actual fork or error result"), "{text}");
+            assert!(!text.contains(&i18n::t1("ui.tool.skill_loaded")), "{text}");
         }
     }
 
@@ -1634,20 +1844,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn false_replace_all_is_not_shown_as_a_tool_argument() {
+        let make_args = |replace_all| {
+            serde_json::json!({
+                "file_path": "src/lib.rs",
+                "replace_all": replace_all,
+            })
+            .to_string()
+        };
+        let (summary, extra) =
+            build_tool_argument_display(&call_for("Edit", &make_args(false)), false);
+        assert_eq!(summary, "src/lib.rs");
+        assert!(extra.is_empty());
+
+        let (_, extra) = build_tool_argument_display(&call_for("Edit", &make_args(true)), false);
+        assert_eq!(extra, ["replace_all: true"]);
+    }
+
     /// MultiEdit 同款回归：edits 数组不该占掉调用行，路径 + 编辑数分开交代。
     #[test]
     fn multi_edit_call_line_shows_path_and_edit_count() {
-        let args =
-            r#"{"edits":[{"old":"a","new":"b"},{"old":"c","new":"d"}],"file_path":"src/main.rs"}"#;
-        let (summary, extra) = build_tool_argument_display(&call_for("MultiEdit", args), false);
-        assert!(
-            summary.contains("main.rs"),
-            "调用行摘要必须包含路径，实际 {summary:?}"
+        let args = serde_json::json!({"edits": [
+            {"file_path": "src/main.rs", "old_string": "a", "new_string": "b"},
+            {"file_path": "src/main.rs", "old_string": "c", "new_string": "d"},
+        ]});
+        let (summary, extra) =
+            build_tool_argument_display(&call_for("MultiEdit", &args.to_string()), false);
+        assert_eq!(summary, "src/main.rs");
+        assert_eq!(extra, ["2 edits"]);
+
+        let mut args = args;
+        args["edits"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "file_path": "src/lib.rs", "old_string": "e", "new_string": "f"
+            }));
+        let (summary, extra) =
+            build_tool_argument_display(&call_for("MultiEdit", &args.to_string()), false);
+        assert_eq!(
+            summary,
+            crate::core::i18n::t1("ui.tool.multi_edit_targets")
+                .replace("{count}", "1")
+                .replace("{path}", "src/main.rs")
         );
-        assert!(
-            extra.iter().any(|e| e.contains("2 edits")),
-            "edits 数量进 extra_info，实际 {extra:?}"
-        );
+        assert_eq!(extra, ["3 edits"]);
     }
 
     /// 回归：CodebaseSearch 折叠态以前预览输出头部，那是索引元数据
@@ -1697,6 +1939,45 @@ mod tests {
         assert!(body.contains("src/auth.rs"), "top file missing: {body:?}");
         // 元数据头不应出现在折叠态（新格式已不再生成，老会话里的旧缓存行也要挡住）
         assert!(!body.contains("RRF fusion"), "metadata leaked: {body:?}");
+    }
+
+    /// 回归：正文预览可能被截断在头部之后，折叠摘要仍要从头部读命中数，
+    /// 不能因为看不到 `File:` 行就显示 0。
+    #[test]
+    fn codebase_search_collapsed_reads_count_from_header_when_body_is_truncated() {
+        let output = "Ranked results for 'auth flow' — 3 file(s):\n\n";
+        let entry = crate::types::ChatEntry::tool_result(
+            "",
+            crate::types::StarToolCall {
+                id: "c1".to_string(),
+                call_type: "function".to_string(),
+                function: crate::types::StarToolCallFunction {
+                    name: "CodebaseSearch".to_string(),
+                    arguments: r#"{"query":"auth flow"}"#.to_string(),
+                },
+            },
+            crate::types::ToolResult {
+                success: true,
+                output: Some(output.to_string()),
+                error: None,
+                data: None,
+                llm_content: None,
+            },
+        );
+
+        let lines = render_rich_tool_content(
+            &entry,
+            entry.tool_call.as_ref().unwrap(),
+            80,
+            false,
+            false,
+            &theme(),
+        );
+        let body: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref().to_string()))
+            .collect();
+        assert!(body.contains("3 ranked results"), "got: {body:?}");
     }
 
     /// 索引未就绪时不能渲染成 `0 ranked results`。
@@ -1788,30 +2069,6 @@ mod tests {
         assert!(
             retry.contains("retry"),
             "补跑必须标出来，否则与首查长得一模一样：{retry:?}"
-        );
-    }
-
-    /// CodeGraph 摘要直显符号名（`CodeGraph(auth_handler)`），不显示键名；
-    /// depth / max_symbols 是查询预算，不进摘要。
-    #[test]
-    fn code_graph_shows_the_symbol_without_key_names() {
-        let call = |args: &str| crate::types::StarToolCall {
-            id: "c1".to_string(),
-            call_type: "function".to_string(),
-            function: crate::types::StarToolCallFunction {
-                name: "CodeGraph".to_string(),
-                arguments: args.to_string(),
-            },
-        };
-
-        let (summary, extra) =
-            build_tool_argument_display(&call(r#"{"symbol":"auth_handler","depth":3}"#), false);
-
-        assert_eq!(summary, "auth_handler", "摘要应直显符号名：{summary:?}");
-        assert!(!summary.contains("symbol="), "不该显示键名：{summary:?}");
-        assert!(
-            extra.iter().all(|line| !line.contains("depth")),
-            "depth 不该占用摘要：{extra:?}"
         );
     }
 
@@ -1994,7 +2251,7 @@ mod tests {
         let entry = tool_call_entry("LS", &args);
 
         let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
-        assert_eq!(first_line_text(&blocks), "● ls(.)");
+        assert_eq!(first_line_text(&blocks), "● LS(.)");
     }
 
     #[test]
@@ -2006,7 +2263,7 @@ mod tests {
         let entry = tool_call_entry("LS", &args);
 
         let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
-        assert_eq!(first_line_text(&blocks), "● ls(src)");
+        assert_eq!(first_line_text(&blocks), "● LS(src)");
     }
 
     /// 回归：参数摘要为空时渲染行仍硬写 "(" ")"，
@@ -2018,7 +2275,132 @@ mod tests {
         let entry = tool_call_entry("TodoWrite", r#"{"todos":[]}"#);
 
         let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
-        assert_eq!(first_line_text(&blocks), "● Update Todos");
+        assert_eq!(first_line_text(&blocks), "● TodoWrite");
+    }
+
+    #[test]
+    fn tool_status_blink_uses_elapsed_time_instead_of_loop_ticks() {
+        use std::time::{Duration, Instant};
+
+        assert!(tool_status_blink_visible_for(Duration::ZERO));
+        assert!(tool_status_blink_visible_for(Duration::from_millis(599)));
+        assert!(!tool_status_blink_visible_for(Duration::from_millis(600)));
+        assert!(!tool_status_blink_visible_for(Duration::from_millis(1199)));
+        assert!(tool_status_blink_visible_for(Duration::from_millis(1200)));
+
+        let mut state = ChatState::test_fixture();
+        let mut entry = tool_call_entry("Bash", r#"{"command":"sleep 1"}"#);
+        entry.is_streaming = Some(true);
+        state.animation_tick = 18; // 与刚启动工具的实际阶段相反。
+        state.tool_started_at.insert("t1".into(), Instant::now());
+        let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
+        assert_eq!(
+            blocks[0][0].spans[0].style.fg,
+            Some(state.theme_manager.current().primary)
+        );
+
+        state.animation_tick = 0;
+        state
+            .tool_started_at
+            .insert("t1".into(), Instant::now() - Duration::from_millis(700));
+        let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
+        assert_eq!(
+            blocks[0][0].spans[0].style.fg,
+            Some(state.theme_manager.current().inactive)
+        );
+    }
+
+    #[test]
+    fn multi_edit_name_uses_the_registered_spelling_without_an_inserted_space() {
+        let state = ChatState::test_fixture();
+        let entry = tool_call_entry(
+            "MultiEdit",
+            r#"{"edits":[{"file_path":"src/lib.rs","old_string":"a","new_string":"b"}]}"#,
+        );
+        let blocks = render_tool_entry_blocks(&state, &entry, 0, 80, false, false, false);
+        assert!(first_line_text(&blocks).starts_with("● MultiEdit("));
+    }
+
+    /// 状态只改变圆点颜色，失败、取消和排队都不能切换成另一种符号。
+    #[test]
+    fn tool_status_uses_a_dot_for_every_state() {
+        let mut state = ChatState::test_fixture();
+        let theme = state.theme_manager.current().clone();
+        for (status, color) in [
+            (EntryStatus::Success, theme.tool_success),
+            (EntryStatus::Error, theme.tool_error),
+            (EntryStatus::SoftError, theme.subtle),
+            (EntryStatus::Warning, theme.warning),
+            (EntryStatus::Cancelled, theme.inactive),
+            (EntryStatus::Pending, theme.inactive),
+            (EntryStatus::InProgress, theme.primary),
+        ] {
+            let mut entry = tool_call_entry("Bash", r#"{"command":"false"}"#);
+            entry.status = Some(status);
+            assert_eq!(get_tool_status_icon(&entry, &theme), ("●", color));
+            let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
+            assert!(first_line_text(&blocks).starts_with("● Bash("));
+            assert_eq!(blocks[0][0].spans[0].style.fg, Some(color));
+        }
+        let mut entry = tool_call_entry("Bash", r#"{"command":"sleep 1"}"#);
+        entry.is_streaming = Some(true);
+        for (tick, color) in [(0, theme.primary), (18, theme.inactive)] {
+            state.animation_tick = tick;
+            let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
+            assert_eq!(blocks[0][0].spans[0].content, "● ");
+            assert_eq!(blocks[0][0].spans[0].style.fg, Some(color));
+        }
+        state.cancelling_since = Some(std::time::Instant::now());
+        let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
+        assert_eq!(blocks[0][0].spans[0].content, "● ");
+        assert_eq!(blocks[0][0].spans[0].style.fg, Some(theme.warning));
+    }
+
+    /// 输出块只清理边缘留白，不吞掉正文内部有意义的空行。
+    #[test]
+    fn tool_result_trims_edge_spacing_but_keeps_internal_blank_lines() {
+        let state = ChatState::test_fixture();
+        let entry = crate::types::ChatEntry::new(
+            ChatEntryType::ToolResult,
+            "\n\nfirst\n\nsecond\n\n".into(),
+        );
+        let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
+        let lines = &blocks[0];
+        let texts: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let texts: Vec<_> = texts.iter().map(|line| line.trim_end()).collect();
+        assert_eq!(texts, ["  ⎿  first", "", "     second"]);
+        assert!(lines.iter().all(|line| line.width() == 72));
+    }
+
+    #[test]
+    fn snapshot_tool_status_dots() {
+        let state = ChatState::test_fixture();
+        let mut lines = Vec::new();
+        for status in [
+            EntryStatus::Success,
+            EntryStatus::Error,
+            EntryStatus::SoftError,
+            EntryStatus::Warning,
+            EntryStatus::Cancelled,
+            EntryStatus::Pending,
+        ] {
+            let mut entry = tool_call_entry("Bash", r#"{"command":"cargo check"}"#);
+            entry.status = Some(status);
+            lines.extend(
+                render_tool_entry_blocks(&state, &entry, 0, 44, false, false, false)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        assert_lines_render!("tool_status_dots", 44, 6, &lines);
     }
 
     // ── 渲染快照 ────────────────────────────────────────────────────────────
@@ -2027,7 +2409,7 @@ mod tests {
     // 整个 UI 里样式最密的地方（状态图标色、工具名按状态取色、缩进、截断、删除
     // 线），最适合当快照的样板：改任何一处样式都会变成一条 diff。
 
-    /// TodoWrite 三种状态：▫ / ▪ / ✔ 三种符号、三种颜色，completed 带删除线。
+    /// TodoWrite 三种状态：▫ / ▪ / 三种符号、三种颜色，completed 带删除线。
     /// 宽度压到 52 是为了把 CJK 截断也一起钉进基线。
     #[test]
     fn snapshot_todo_checklist_states() {
@@ -2047,10 +2429,11 @@ mod tests {
     fn snapshot_tool_call_entry() {
         let mut state = ChatState::test_fixture();
         state.ui_verbose = false;
-        let entry = tool_call_entry(
+        let mut entry = tool_call_entry(
             "Bash",
             r#"{"command":"cargo test --lib","description":"跑单元测试"}"#,
         );
+        entry.status = Some(EntryStatus::Success);
 
         let blocks = render_tool_entry_blocks(&state, &entry, 0, 72, false, false, false);
         let flat: Vec<Line> = blocks.iter().flat_map(|b| b.iter()).cloned().collect();
@@ -2138,6 +2521,7 @@ mod tests {
     /// 权威来源是 `data` 里的文件路径列表。
     #[test]
     fn glob_summary_of_an_empty_result_is_not_one_file() {
+        let _state = ChatState::test_fixture();
         let entry = tool_result_entry(
             "Glob",
             "No files found matching pattern \"**/*.svg\" within /tmp/test_svg",
@@ -2218,12 +2602,12 @@ mod tests {
     /// LS 的摘要读末行 "Total: N items"，不能把表头和分割线算成条目。
     #[test]
     fn ls_summary_reads_the_total_items_line() {
-        let output = "📁 Directory Listing: /tmp\n\
+        let output = "Directory Listing: /tmp\n\
                       --------------------------------------------------\n\
                       Type  | Size       | Modified            | Name\n\
                      ------+------------+---------------------+------\n\
-                      📄 | 12         | 2026-01-01 00:00:00  | a.txt\n\
-                      📂 | -          | 2026-01-01 00:00:00  | sub\n\
+                      dir   | -          | 2026-01-01 00:00:00 | sub\n\
+                      file  | 12 B       | 2026-01-01 00:00:00 | a.txt\n\
                       --------------------------------------------------\n\
                       Total: 2 items";
         assert_eq!(parse_ls_total_items(output), Some(2));
@@ -2234,11 +2618,11 @@ mod tests {
     #[test]
     fn ls_summary_of_an_empty_directory_is_empty() {
         assert_eq!(
-            parse_ls_total_items("📁 Directory '/tmp/empty' is empty (or all files filtered out)"),
+            parse_ls_total_items("Directory '/tmp/empty' is empty (or all files filtered out)"),
             None
         );
         assert!(is_empty_directory_notice(
-            "📁 Directory '/tmp/empty' is empty (or all files filtered out)"
+            "Directory '/tmp/empty' is empty (or all files filtered out)"
         ));
     }
 }

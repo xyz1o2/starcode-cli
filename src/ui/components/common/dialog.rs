@@ -107,7 +107,7 @@ pub fn render_confirmation_dialog(
 
         content.push(Line::from(vec![
             Span::styled(
-                if is_selected { "❯ " } else { "  " },
+                if is_selected { "" } else { "  " },
                 Style::default().fg(Color::Blue),
             ),
             Span::styled(format!("{}. ", key), style),
@@ -140,7 +140,7 @@ pub fn render_input_dialog(
     title: &str,
     prompt: &str,
     input: &str,
-    cursor_pos: usize,
+    _cursor_pos: usize,
     area: Rect,
 ) {
     let mut content = Vec::new();

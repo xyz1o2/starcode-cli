@@ -72,6 +72,10 @@ impl MessageBus {
         policy_engine.set_approval_mode(mode);
     }
 
+    pub async fn approval_mode(&self) -> crate::core::policy::types::ApprovalMode {
+        self.policy_engine.read().await.get_approval_mode()
+    }
+
     /// 装上 auto 档位的 LLM 分类器。
     ///
     /// 必须在 `PolicyEngine` 建好**之后**调用 —— 分类器要读同一份对话上下文
@@ -83,6 +87,16 @@ impl MessageBus {
     ) {
         let mut policy_engine = self.policy_engine.write().await;
         policy_engine.set_auto_classifier(classifier, transcript_provider);
+    }
+
+    /// 装上身份感知的上下文来源；分类时使用当前调用的 policy identity。
+    pub async fn set_auto_classifier_for(
+        &self,
+        classifier: std::sync::Arc<dyn crate::core::auto_mode::service::AutoModeClassifier>,
+        transcript_provider: Option<crate::core::policy::AutoTranscriptProvider>,
+    ) {
+        let mut policy_engine = self.policy_engine.write().await;
+        policy_engine.set_auto_classifier_for(classifier, transcript_provider);
     }
 
     /// auto 分类器统计（诊断用）。
@@ -111,22 +125,70 @@ impl MessageBus {
         tool_call: &crate::core::policy::FunctionCall,
         server_name: Option<&str>,
     ) -> crate::core::policy::CheckResult {
+        self.check_tool_policy_for(tool_call, server_name, None)
+            .await
+    }
+
+    pub async fn check_tool_policy_for(
+        &self,
+        tool_call: &crate::core::policy::FunctionCall,
+        server_name: Option<&str>,
+        policy_identity: Option<&str>,
+    ) -> crate::core::policy::CheckResult {
         let policy_engine = self.policy_engine.read().await;
-        policy_engine.check(tool_call, server_name).await
+        policy_engine
+            .check_for(tool_call, server_name, policy_identity)
+            .await
+    }
+
+    /// 同一策略入口消费已有授权；显式规则与模式限制仍优先。
+    pub(crate) async fn check_tool_policy_with_permission_for(
+        &self,
+        tool_call: &crate::core::policy::FunctionCall,
+        server_name: Option<&str>,
+        policy_identity: Option<&str>,
+        permission: crate::core::permissions::PermissionHit,
+        working_dir: &std::path::Path,
+    ) -> crate::core::policy::CheckResult {
+        self.policy_engine
+            .read()
+            .await
+            .check_with_permission_in_dir_for(
+                tool_call,
+                server_name,
+                policy_identity,
+                permission,
+                Some(working_dir),
+            )
+            .await
     }
 
     /// 应用 skill 的本轮工具策略（`allowed-tools` / `disallowed-tools`）。
     ///
     /// 只到下一条用户消息为止 —— 由 [`Self::clear_turn_tool_policy`] 清掉。
     pub async fn apply_turn_tool_policy(&self, allowed: &[String], disallowed: &[String]) {
-        let mut policy_engine = self.policy_engine.write().await;
-        policy_engine.apply_turn_tool_policy(allowed, disallowed);
+        self.apply_turn_tool_policy_for(None, allowed, disallowed)
+            .await;
     }
 
-    /// 清空本轮的工具策略（下一条用户消息开始时调用）。
-    pub async fn clear_turn_tool_policy(&self) {
+    pub async fn apply_turn_tool_policy_for(
+        &self,
+        identity: Option<&str>,
+        allowed: &[String],
+        disallowed: &[String],
+    ) {
         let mut policy_engine = self.policy_engine.write().await;
-        policy_engine.clear_turn_grants();
+        policy_engine.apply_turn_tool_policy_for(identity, allowed, disallowed);
+    }
+
+    /// 清空本轮的 lead 工具策略（下一条用户消息开始时调用）。
+    pub async fn clear_turn_tool_policy(&self) {
+        self.clear_turn_tool_policy_for(None).await;
+    }
+
+    pub async fn clear_turn_tool_policy_for(&self, identity: Option<&str>) {
+        let mut policy_engine = self.policy_engine.write().await;
+        policy_engine.clear_turn_grants_for(identity);
     }
 
     /// 现在有没有人能够回答确认卡片。
@@ -175,7 +237,11 @@ impl MessageBus {
                     read_only: None,
                 };
                 let check_result = policy_engine
-                    .check(&tool_call, req.server_name.as_deref())
+                    .recheck_local_for(
+                        &tool_call,
+                        req.server_name.as_deref(),
+                        req.policy_identity.as_deref(),
+                    )
                     .await;
 
                 match check_result.decision {
@@ -344,6 +410,7 @@ impl MessageBus {
         &self,
         request: Message,
         abort: Option<&tokio_util::sync::CancellationToken>,
+        budget: Option<&Arc<super::confirmation_budget::ConfirmationBudget>>,
     ) -> Result<TResponse, DecisionWaitError> {
         let correlation_id = Uuid::new_v4().to_string();
         let mut rx = self.subscribe();
@@ -368,6 +435,8 @@ impl MessageBus {
             return Err(DecisionWaitError::NotPublished);
         }
 
+        // 策略复核与发布完成后才暂停；guard 随等待 future 销毁，取消也不会漏恢复。
+        let _confirmation_wait = budget.map(|budget| budget.waiting());
         let wait = async {
             loop {
                 match rx.recv().await {
@@ -411,7 +480,18 @@ impl MessageBus {
         request: ToolConfirmationRequest,
         abort: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<ToolConfirmationResponse, DecisionWaitError> {
-        self.await_tool_decision_inner::<ToolConfirmationResponse>(request.into(), abort)
+        self.await_tool_decision_inner::<ToolConfirmationResponse>(request.into(), abort, None)
+            .await
+    }
+
+    /// 编排专用计时观察，不改变确认结果或权限策略。
+    pub(crate) async fn await_tool_decision_with_budget(
+        &self,
+        request: ToolConfirmationRequest,
+        abort: Option<&tokio_util::sync::CancellationToken>,
+        budget: Option<&Arc<super::confirmation_budget::ConfirmationBudget>>,
+    ) -> Result<ToolConfirmationResponse, DecisionWaitError> {
+        self.await_tool_decision_inner::<ToolConfirmationResponse>(request.into(), abort, budget)
             .await
     }
 }
@@ -460,6 +540,149 @@ impl std::error::Error for DecisionWaitError {}
 mod tests {
     use super::*;
     use crate::core::policy::types::PolicyEngineConfig;
+
+    #[tokio::test]
+    async fn auto_classifier_provider_uses_call_identity_and_respects_explicit_rules() {
+        use crate::core::auto_mode::service::{mock_classifier, AutoVerdict};
+        use crate::core::policy::{
+            ApprovalMode, FunctionCall, PermissionRuleSpec, SettingsPermissions,
+        };
+
+        let bus = MessageBus::new(
+            PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(ApprovalMode::Auto),
+                ..Default::default()
+            }),
+            false,
+        );
+        let identities = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = identities.clone();
+        bus.set_auto_classifier_for(
+            mock_classifier(vec![AutoVerdict::Ask {
+                reason: "unsure".into(),
+            }]),
+            Some(Arc::new(move |identity| {
+                recorded.lock().unwrap().push(identity.map(str::to_owned));
+                String::new()
+            })),
+        )
+        .await;
+        let tool_call = FunctionCall {
+            name: "Write".into(),
+            args: Some(serde_json::json!({"file_path": "src/example.rs"})),
+            read_only: None,
+        };
+        let (main, child_a, child_b) = tokio::join!(
+            bus.check_tool_policy(&tool_call, None),
+            bus.check_tool_policy_for(&tool_call, None, Some("child-a")),
+            bus.check_tool_policy_for(&tool_call, None, Some("child-b")),
+        );
+        for result in [main, child_a, child_b] {
+            assert_eq!(result.decision, PolicyDecision::AskUser);
+        }
+        let mut actual = identities.lock().unwrap().clone();
+        actual.sort();
+        assert_eq!(
+            actual,
+            vec![None, Some("child-a".into()), Some("child-b".into())]
+        );
+
+        bus.allow_tool_for_session("Write".into()).await;
+        for deny in [false, true] {
+            let rule = PermissionRuleSpec::parse("Write").unwrap();
+            bus.policy_engine
+                .write()
+                .await
+                .set_settings_permissions(if deny {
+                    SettingsPermissions {
+                        deny: vec![rule],
+                        ..Default::default()
+                    }
+                } else {
+                    SettingsPermissions {
+                        ask: vec![rule],
+                        ..Default::default()
+                    }
+                });
+            for identity in [None, Some("child-a"), Some("child-b")] {
+                let result = bus.check_tool_policy_for(&tool_call, None, identity).await;
+                assert!(result.explicit_rule);
+                if deny {
+                    assert!(matches!(result.decision, PolicyDecision::DenyWithReason(_)));
+                } else {
+                    assert_eq!(result.decision, PolicyDecision::AskUser);
+                }
+            }
+        }
+        assert_eq!(identities.lock().unwrap().len(), 3);
+        assert_eq!(bus.auto_classifier_stats().await.total_classifications, 3);
+    }
+
+    #[tokio::test]
+    async fn confirmation_recheck_preserves_scoped_policy_identity() {
+        let bus = MessageBus::new(PolicyEngine::new(PolicyEngineConfig::default()), false);
+        bus.apply_turn_tool_policy_for(None, &["WebFetch".into()], &["Write".into()])
+            .await;
+        bus.apply_turn_tool_policy_for(Some("child-a"), &["Bash".into()], &["WebFetch".into()])
+            .await;
+        for (identity, tool, denied) in [
+            (None, "WebFetch", false),
+            (Some("child-a"), "WebFetch", true),
+            (Some("child-b"), "WebFetch", false),
+            (None, "Write", true),
+            (Some("child-a"), "Write", false),
+            (Some("child-a"), "Bash", false),
+            (Some("child-b"), "Bash", false),
+        ] {
+            let request = ToolConfirmationRequest {
+                message_type: MessageBusType::ToolConfirmationRequest,
+                tool_call: crate::core::policy::FunctionCall {
+                    name: tool.into(),
+                    args: None,
+                    read_only: None,
+                },
+                policy_identity: identity.map(str::to_owned),
+                correlation_id: uuid::Uuid::new_v4().to_string(),
+                server_name: None,
+                title: None,
+                prompt: None,
+                reason: None,
+                presentation: Default::default(),
+                originating_tool_call_id: None,
+            };
+            let wire = serde_json::to_value(&request).unwrap();
+            if identity.is_none() {
+                assert!(wire.get("policy_identity").is_none());
+            }
+            let decoded: ToolConfirmationRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded.policy_identity.as_deref(), identity);
+            let mut rx = bus.subscribe();
+            bus.publish(Message::ToolConfirmationRequest(decoded))
+                .await
+                .unwrap();
+            if denied {
+                assert!(matches!(
+                    rx.try_recv().unwrap(),
+                    Message::ToolPolicyRejection(_)
+                ));
+                let Message::ToolConfirmationResponse(response) = rx.try_recv().unwrap() else {
+                    panic!("denial must resolve the matching confirmation");
+                };
+                assert!(!response.confirmed);
+                assert_eq!(response.correlation_id, request.correlation_id);
+            } else {
+                let Message::ToolConfirmationRequest(forwarded) = rx.try_recv().unwrap() else {
+                    panic!("published requests must still reach the user even when allowed");
+                };
+                assert_eq!(forwarded.policy_identity.as_deref(), identity);
+                assert_eq!(forwarded.correlation_id, request.correlation_id);
+            }
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        }
+    }
 
     /// 造一条 headless 语境的总线：策略层是 non_interactive（没有人能按键）。
     fn headless_bus() -> MessageBus {

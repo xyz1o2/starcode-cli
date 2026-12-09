@@ -2,7 +2,9 @@
 //!
 //! 这些东西只回答这一帧画什么颜色、什么字，不碰版面布局。
 
-use super::*;
+use crate::ui::state::ChatState;
+use ratatui::style::Color;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// spinner 字形：会转的十帧 braille。
 ///
@@ -293,7 +295,7 @@ pub(super) fn warmup_intensity(
     (progress + pulse).clamp(0.0, 1.0)
 }
 
-/// Interpolate between two colors based on factor (0.0 = a, 1.0 = b)
+/// 按 0.0–1.0 的比例插值两个颜色；非 RGB 颜色保持原有的目标色回退。
 pub(super) fn lerp_color(a: Color, b: Color, factor: f64) -> Color {
     let factor = factor.clamp(0.0, 1.0);
     match (a, b) {
@@ -325,23 +327,6 @@ pub(super) fn pulse_color(base: Color, tick: u64, speed: u64) -> Color {
         ),
         _ => base,
     }
-}
-
-/// Build a progress bar string for long operations (shows elapsed / expected)
-pub(super) fn progress_bar_str(tick: u64, width: usize) -> String {
-    let pos = (tick as usize / 2) % (width * 2);
-    let actual_pos = if pos >= width { width * 2 - pos } else { pos };
-    let mut bar = String::with_capacity(width);
-    for i in 0..width {
-        if i == actual_pos {
-            bar.push('█');
-        } else if i == actual_pos.saturating_sub(1) || i == actual_pos + 1 {
-            bar.push('▓');
-        } else {
-            bar.push('░');
-        }
-    }
-    bar
 }
 
 /// 返回仍在执行的工具中最后开始的时间，作为工具状态的权威来源。
@@ -405,8 +390,7 @@ pub(super) const SHIMMER_GAP_COLUMNS: i64 = 20;
 /// （`glimmerSpeed`，50ms 时钟下每 4 帧走一列）。
 pub(super) const SHIMMER_TICKS_PER_COLUMN: u64 = 4;
 
-/// Render a shimmer effect on a text string.
-/// Returns a vector of (text, is_shimmer) segments.
+/// 将文本切成流光片段，每段标记是否高亮。
 ///
 /// 对标 Claude Code 的 GlimmerMessage：高亮是一条 3 列宽的窄光带，从右向左
 /// 扫过文字，扫出去之后停一会儿再从右边进来。

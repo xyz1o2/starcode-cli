@@ -1,9 +1,7 @@
 use super::team_definitions::{
     generate_team_run_id, resolve_team_agents, team_agent_catalog, team_run_mode_label,
 };
-use super::team_definitions::{
-    normalize_agent_name, parse_team_run_mode, TeamAgentDef, TeamMemberWorkspace,
-};
+use super::team_definitions::{parse_team_run_mode, TeamAgentDef, TeamMemberWorkspace};
 use super::team_presets::TeamRuntimeInfo;
 use super::*;
 
@@ -1094,7 +1092,7 @@ pub(super) async fn run_agent_team(
     lines.push("## Members".to_string());
 
     for item in &final_round_outcomes {
-        let status = if item.result.success { "✅" } else { "❌" };
+        let status = if item.result.success { "" } else { "" };
         lines.push(format!(
             "### {} `{}` (`{}`) [round={} {}ms]",
             status, item.member_name, item.member_internal_id, item.round, item.duration_ms

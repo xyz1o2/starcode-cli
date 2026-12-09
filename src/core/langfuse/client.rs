@@ -301,12 +301,12 @@ impl LangfuseClient {
 
         // 实际发送到Langfuse API
         // 注意：这里简化了实现，实际应该使用异步HTTP请求
-        if let (Some(public_key), Some(secret_key)) =
+        if let (Some(_public_key), Some(_secret_key)) =
             (&self.config.public_key, &self.config.secret_key)
         {
             let url = format!("{}/api/public/ingestion", self.config.api_endpoint);
 
-            let payload = serde_json::json!({
+            let _payload = serde_json::json!({
                 "batch": events
             });
 

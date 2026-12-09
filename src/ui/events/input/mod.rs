@@ -5,9 +5,9 @@
 //!
 //! - [provider_form] —— provider 配置表单
 //! - [palette_action] —— 命令面板动作执行
-//! - [sk_user_question] —— 问答工具的交互输入
+//! - [sk_user_question] —— 问答工具的交互输入
 //! - [chat_search] —— 会话内搜索
-//! - [g_agent] —— 后台代理选择器 / 各类模态框按键
+//! - [g_agent] —— 后台代理选择器 / 各类模态框按键
 //! - [	ool_approval] —— 工具调用审批
 
 mod ask_user_question;
@@ -20,7 +20,6 @@ mod tool_approval;
 use ask_user_question::*;
 use bg_agent::*;
 use chat_search::*;
-use palette_action::*;
 use provider_form::*;
 use tool_approval::*;
 
@@ -33,11 +32,9 @@ pub(crate) use bg_agent::{
 pub(crate) use palette_action::execute_palette_action;
 pub(crate) use tool_approval::{handle_input_modal, handle_task_panel_key};
 
-pub(crate) use super::clipboard_paste::push_cursor_off_sentinel_pub;
 use super::clipboard_paste::{
-    collect_modal_input, detect_file_paths, insert_file_paste_block, insert_image_paste_block,
-    insert_paste_block, maybe_auto_fold_input, normalize_modal_api_key, normalize_modal_base_url,
-    push_cursor_off_sentinel, reset_main_textarea, save_clipboard_image, sync_input_from_textarea,
+    collect_modal_input, normalize_modal_api_key, normalize_modal_base_url, reset_main_textarea,
+    save_clipboard_image, sync_input_from_textarea,
 };
 use super::clipboard_paste::{PASTE_ENTER_GUARD_MS, RAPID_PASTE_KEY_INTERVAL_MS};
 use arboard::Clipboard;
@@ -53,12 +50,6 @@ use crate::ui::events::key_context::KeyContext;
 use crate::ui::events::keymap::GlobalBinding;
 use crate::ui::state::palette::{PaletteAction, PaletteMode};
 use crate::ui::state::ChatState;
-
-/// Result from clipboard operations (to avoid blocking async runtime)
-enum ClipboardResult {
-    Image(String, u32, u32),
-    Text(String),
-}
 
 /// 尝试从剪贴板读取图片并保存到 .star/images/，返回 (相对路径, 宽, 高)
 
@@ -116,14 +107,45 @@ pub(crate) fn restore_queued_messages_to_input(state: &mut ChatState) -> bool {
     if state.pending_user_messages.is_empty() {
         return false;
     }
-    let mut parts: Vec<String> = state.pending_user_messages.drain(..).collect();
-    if !state.input.trim().is_empty() {
-        parts.push(state.input.clone());
+    let mut inputs: Vec<_> = state.pending_user_messages.drain(..).collect();
+    // 取回队列会把当前输入重组为新草稿，不能让旧历史导航状态在下一次
+    // ↓ 时把这个新内容覆盖回历史进入前的快照。
+    state.history_index = None;
+    state.history_input_snapshot = None;
+    // 图片路径可能已经失效；即使展开失败，也必须把当前草稿和它的
+    // paste segment 原样保住，不能因为取回队列而静默丢掉附件引用。
+    let current_raw = state.textarea.lines().join("\n");
+    let current_segments = state.paste_segments.clone();
+    let current = state
+        .prepared_input()
+        .unwrap_or_else(|_| crate::types::UserInput {
+            text: current_raw.clone(),
+            images: Vec::new(),
+            intent: state.input_intent,
+        });
+    if !current.text.is_empty() || !current.images.is_empty() {
+        inputs.push(current);
     }
-    let text = parts.join("\n");
-    reset_main_textarea(state);
-    state.textarea.insert_str(&text);
-    sync_input_from_textarea(state);
+    let intent = if inputs.len() == 1 {
+        inputs[0].intent
+    } else {
+        crate::types::InputIntent::Literal
+    };
+    let text = inputs
+        .iter()
+        .map(|input| input.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let images = inputs.into_iter().flat_map(|input| input.images).collect();
+    state.set_user_input(crate::types::UserInput {
+        text,
+        images,
+        intent,
+    });
+    if !current_segments.is_empty() && state.paste_segments.is_empty() {
+        state.paste_segments = current_segments;
+        sync_input_from_textarea(state);
+    }
     crate::ui::services::suggestions::on_input_changed(state);
     true
 }
@@ -173,21 +195,6 @@ fn open_provider_selection_menu(
     state.quick_menu_origin_palette = origin_palette;
     // open_provider_menu 内部保证与 session 菜单互斥
     state.open_provider_menu();
-}
-
-fn open_session_selection_menu(
-    state: &mut ChatState,
-    origin_palette: bool,
-    sessions: Vec<crate::utils::session_manager::SessionSummary>,
-) {
-    clear_suggestion_overlays(state);
-    state.close_palette();
-    state.exit_input_modal();
-    state.quick_menu_back = None;
-    state.quick_menu_origin_palette = origin_palette;
-    state.available_sessions = sessions;
-    state.open_session_menu();
-    state.selected_session_index = 0;
 }
 
 fn navigate_back_from_quick_menu(state: &mut ChatState) {
@@ -419,14 +426,8 @@ async fn handle_suggestion_overlay(
         return Ok(false);
     };
     match action {
-        UiAction::SelectPrev => {
-            crate::ui::services::suggestions::handle_up(state);
-            Ok(true)
-        }
-        UiAction::SelectNext => {
-            crate::ui::services::suggestions::handle_down(state);
-            Ok(true)
-        }
+        UiAction::SelectPrev => Ok(crate::ui::services::suggestions::handle_up(state)),
+        UiAction::SelectNext => Ok(crate::ui::services::suggestions::handle_down(state)),
         UiAction::AcceptSuggestion => {
             if !crate::ui::services::suggestions::handle_enter(state) {
                 return Ok(false);
@@ -479,6 +480,7 @@ async fn handle_inline_confirm(
                     };
                 state.pending_clear_name = None;
                 state.active_session_id = None;
+                state.session_schedules.change_session();
                 state.current_session_title = None;
                 state.chat_history.clear();
                 // 会话已重置，上下文读数必须一起归零：否则新会话首轮会顶着一个
@@ -493,12 +495,7 @@ async fn handle_inline_confirm(
                     .await;
                 state.current_status_line = Some(match saved {
                     Some(id) => format!("Conversation cleared. Previous saved as `{}`.", id),
-                    None => crate::core::i18n::t(
-                        "ui.status.cleared",
-                        "对话已清除",
-                        "Conversation cleared",
-                    )
-                    .to_string(),
+                    None => crate::core::i18n::t1("ui.status.cleared").to_string(),
                 });
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -625,9 +622,80 @@ pub async fn dispatch_global_binding(
     agent_tx: &mpsc::Sender<AgentRequest>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match binding {
+        GlobalBinding::StashPrompt => {
+            let context = KeyContext::of(state);
+            let inline_completion = context == KeyContext::SuggestionOverlay
+                && !state.show_provider_menu
+                && !state.show_session_menu;
+            if !matches!(context, KeyContext::TextInput | KeyContext::Vim) && !inline_completion {
+                return Ok(true);
+            }
+            let has_input = state.textarea.lines().iter().any(|line| !line.is_empty())
+                || !state.paste_segments.is_empty();
+            if !has_input && state.stashed_prompt.is_none() {
+                return Ok(true);
+            }
+            let previous = state.stashed_prompt.take();
+            let had_stash = previous.is_some();
+            let current = has_input.then(|| crate::ui::state::StashedPrompt {
+                textarea: std::mem::take(&mut state.textarea),
+                paste_segments: std::mem::take(&mut state.paste_segments),
+                intent: state.input_intent,
+                folded: state.input_folded,
+            });
+            reset_main_textarea(state);
+            if let Some(previous) = previous {
+                state.textarea = previous.textarea;
+                state.paste_segments = previous.paste_segments;
+                state.input_intent = previous.intent;
+                state.input_folded = previous.folded;
+            }
+            sync_input_from_textarea(state);
+            state.stashed_prompt = current;
+            state.history_index = None;
+            state.history_input_snapshot = None;
+            crate::ui::services::suggestions::on_input_changed(state);
+            state.save_draft();
+            let message = match (has_input, had_stash) {
+                (true, false) => crate::core::i18n::t1("ui.stash.saved"),
+                (true, true) => crate::core::i18n::t1("ui.stash.swapped"),
+                _ => crate::core::i18n::t1("ui.stash.restored"),
+            };
+            state.push_toast(&message, crate::ui::state::ToastKind::Info);
+            Ok(true)
+        }
+        GlobalBinding::WithdrawMessage => {
+            if KeyContext::of(state).is_exclusive() {
+                return Ok(false);
+            }
+            if restore_queued_messages_to_input(state) {
+                return Ok(true);
+            }
+            state.steered_user_messages.retain(|(id, _)| {
+                let tag = format!("user-message:{id}");
+                state.chat_history.iter().any(|entry| {
+                    entry.entry_type == ChatEntryType::User
+                        && entry.group_id.as_deref() == Some(tag.as_str())
+                })
+            });
+            if let Some((message_id, _)) = state.steered_user_messages.last() {
+                agent_tx
+                    .send(AgentRequest::WithdrawMessage {
+                        message_id: *message_id,
+                    })
+                    .await?;
+            } else {
+                let message = crate::core::i18n::t1("ui.withdraw.unavailable");
+                state.push_toast(&message, crate::ui::state::store::ToastKind::Info);
+            }
+            Ok(true)
+        }
         // 已经在 `handle_key_event` 开头处理过（要抢在行内确认之前），这里只是
         // 保证注册表里每个绑定都有唯一实现。
         GlobalBinding::TogglePlanMode => {
+            if state.is_awaiting_confirmation || state.is_input_modal_open() {
+                return Ok(false);
+            }
             cycle_approval_mode(state, agent_tx).await;
             Ok(true)
         }
@@ -828,6 +896,7 @@ async fn cycle_thinking_effort(
 /// 返回 None 时会静默继续往下走，用户想复制结果把正在输出的内容 Abort 掉了。
 async fn copy_selection_or_interrupt(state: &mut ChatState, agent_tx: &mpsc::Sender<AgentRequest>) {
     if state.text_selection.has_selection() {
+        state.last_ctrl_c = None;
         // 复制走 `ui::selection::copy_selection` —— 和鼠标松开同一个入口，
         // 系统剪贴板优先、失败自动退回 OSC 52（SSH/WSL 下 arboard 写的是远端
         // 剪贴板，那条环境里能用的正是 OSC 52）。
@@ -848,11 +917,61 @@ async fn copy_selection_or_interrupt(state: &mut ChatState, agent_tx: &mpsc::Sen
         return;
     }
 
+    let now = Instant::now();
+    let within_double_press = state
+        .last_ctrl_c
+        .is_some_and(|previous| now.duration_since(previous) <= Duration::from_millis(1500));
+    if within_double_press {
+        state.last_ctrl_c = None;
+        state.should_exit = true;
+        return;
+    }
+    state.last_ctrl_c = Some(now);
+
+    // 查看子代理时，Ctrl+C 先向当前代理发送定向停止请求并回到主会话；它不应
+    // 错误地取消 lead turn。下一次 Ctrl+C 仍可按双击语义退出整个 TUI。
+    if let Some(task_id) = state.viewing_agent_task_id.clone() {
+        let stop_task = state.active_agent_tasks.get(&task_id).is_some_and(|info| {
+            info.is_async
+                && matches!(
+                    info.status,
+                    crate::types::AgentTaskStatus::Running
+                        | crate::types::AgentTaskStatus::Background
+                )
+        });
+        if stop_task {
+            match agent_tx.try_send(AgentRequest::StopBackgroundAgent {
+                task_id: task_id.clone(),
+            }) {
+                Ok(()) => {
+                    // 不阻塞键盘事件等待 worker；实际取消结果由后续流消息反馈。
+                    let message =
+                        crate::core::i18n::t1("agent.stop.queued").replace("{task}", &task_id);
+                    state.push_toast(&message, crate::ui::state::store::ToastKind::Info);
+                }
+                Err(error) => {
+                    let message = crate::core::i18n::t1("agent.stop.queue_failed")
+                        .replace("{task}", &task_id)
+                        .replace("{error}", &error.to_string());
+                    state.push_toast(&message, crate::ui::state::store::ToastKind::Error);
+                }
+            }
+        } else {
+            state.push_toast(
+                &crate::core::i18n::t1("agent.returned_main"),
+                crate::ui::state::store::ToastKind::Info,
+            );
+        }
+        state.exit_teammate_view();
+        state.auto_follow = true;
+        return;
+    }
+
     // 流输出"僵住"：取消宽限期已过但 is_streaming 没复位（例如 Done 落在宽限窗口里）。
     let cancelling_stale = state.is_streaming
         && state
             .cancelling_since
-            .map(|t| t.elapsed() > Duration::from_millis(1500))
+            .map(|started| started.elapsed() > Duration::from_millis(1500))
             .unwrap_or(false);
     if cancelling_stale {
         state.is_streaming = false;
@@ -861,31 +980,31 @@ async fn copy_selection_or_interrupt(state: &mut ChatState, agent_tx: &mpsc::Sen
     }
 
     if state.is_streaming || state.is_processing {
-        // Cancel streaming; first Ctrl+C resets the double-press timer
-        let _ = agent_tx.send(AgentRequest::Abort).await;
-        state.current_status_line = Some("Cancelling...".to_string());
-        state.is_processing = false;
-        state.last_ctrl_c = None;
-        state.cancelling_since = Some(Instant::now());
+        // try_send 避免满队列把键盘事件循环卡死。失败时保留真实运行状态，
+        // 用户仍可再按 Ctrl+C 退出，而不能伪报“已取消”。
+        match agent_tx.try_send(AgentRequest::Abort) {
+            Ok(()) => {
+                state.current_status_line = Some(crate::core::i18n::t1("ui.thinking.cancelling"));
+                state.active_retry_status = None;
+                state.is_processing = false;
+                state.cancelling_since = Some(now);
+            }
+            Err(error) => {
+                state.current_status_line = Some(
+                    crate::core::i18n::t1("ui.status.interrupt_failed")
+                        .replace("{error}", &error.to_string()),
+                );
+            }
+        }
         return;
     }
-
-    // Double-press detection: two Ctrl+C within 1.5 s exits
-    let now = Instant::now();
-    if let Some(prev) = state.last_ctrl_c {
-        if now.duration_since(prev) <= Duration::from_millis(1500) {
-            state.should_exit = true;
-            return;
-        }
-    }
-    state.last_ctrl_c = Some(now);
 
     if !state.input.is_empty() {
         // First press: clear input
         reset_main_textarea(state);
         crate::ui::services::suggestions::on_input_changed(state);
     }
-    state.current_status_line = Some("Press Ctrl+C again to exit".to_string());
+    state.current_status_line = Some(crate::core::i18n::t1("ui.status.ctrl_c_exit"));
 }
 
 pub async fn handle_key_event(
@@ -894,6 +1013,25 @@ pub async fn handle_key_event(
     agent_tx: &mpsc::Sender<AgentRequest>,
     last_key_time: Option<Instant>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Ctrl+C 是跨面板的复制/中断/退出键，必须在搜索、行内确认和 modal 处理前
+    // 分发；其他全局键仍保留原优先级，避免改写各自的面板语义。
+    if crate::ui::events::keymap::binding_for(&key) == Some(GlobalBinding::CopyOrInterrupt) {
+        // 长按产生的 Repeat 不是第二次主动按下，不能触发退出。
+        if key.kind != crossterm::event::KeyEventKind::Press {
+            return Ok(());
+        }
+        dispatch_global_binding(state, GlobalBinding::CopyOrInterrupt, key, agent_tx).await?;
+        return Ok(());
+    }
+    if key.kind == crossterm::event::KeyEventKind::Press {
+        // 提示要求连续两次 Ctrl+C；中间发生其他按键时重新开始计次。
+        state.last_ctrl_c = None;
+    }
+
+    // 确认卡的粘贴先于旧模态处理，避免隐藏的输入模态截走图片。
+    if KeyContext::of(state) == KeyContext::ToolConfirmation && handle_paste(state, key).await? {
+        return Ok(());
+    }
     // ── Unified modal stack takes priority over everything else ──
     // Palette / MCP / Market modals consume keys first; Esc pops one level.
     if super::modal_input::handle_modal_key(state, key, agent_tx).await? {
@@ -1027,6 +1165,21 @@ pub async fn handle_key_event(
                 KeyCode::Esc => state.show_help = false,
                 KeyCode::F(1) => state.show_help = false,
                 KeyCode::Char('?') => state.show_help = false,
+                KeyCode::Up => state.help_scroll = state.help_scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::PageDown | KeyCode::End => {
+                    let height = state.last_help_terminal_height;
+                    let max = crate::ui::components::help_popup::max_help_scroll(
+                        height,
+                        state.last_terminal_width,
+                    );
+                    state.help_scroll = match key.code {
+                        KeyCode::End => max,
+                        KeyCode::PageDown => state.help_scroll.saturating_add(10).min(max),
+                        _ => state.help_scroll.saturating_add(1).min(max),
+                    };
+                }
+                KeyCode::PageUp => state.help_scroll = state.help_scroll.saturating_sub(10),
+                KeyCode::Home => state.help_scroll = 0,
                 _ => {}
             }
             return Ok(());
@@ -1049,11 +1202,7 @@ pub async fn handle_key_event(
                 // Copy to clipboard（含 OSC 52 兜底）
                 match crate::ui::utils::clipboard::copy_to_clipboard(code) {
                     Ok(()) => state.push_toast(
-                        &crate::core::i18n::t(
-                            "ui.status.copied_code_block",
-                            "已复制代码块到剪贴板",
-                            "Code block copied to clipboard",
-                        ),
+                        &crate::core::i18n::t1("ui.status.copied_code_block"),
                         crate::ui::state::store::ToastKind::Success,
                     ),
                     Err(e) => {
@@ -1249,9 +1398,15 @@ pub async fn handle_key_event(
             }
 
             if !state.show_help {
-                // Check for Alt+Enter or Ctrl+Enter for newline
+                // 修饰键 + Enter = 换行（不发送）。
+                //
+                // Shift+Enter 依赖 kitty 键盘协议（见
+                // `term_recovery::push_keyboard_enhancement`）：legacy 编码下终端把
+                // Shift+Enter 发成普通 Enter，所以不支持该协议的终端上这一项不会
+                // 生效，行为与从前一致。Alt/Ctrl+Enter 是原有的两条路径，不受影响。
                 if key.modifiers.contains(KeyModifiers::ALT)
                     || key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::SHIFT)
                 {
                     state.textarea.insert_newline();
                     sync_input_from_textarea(state);
@@ -1259,12 +1414,31 @@ pub async fn handle_key_event(
                     return Ok(());
                 }
 
+                if crate::ui::services::session_restore::block_submission(state) {
+                    return Ok(());
+                }
                 let raw_input = state.textarea.lines().join("\n");
                 let input =
                     crate::ui::state::expand_paste_segments(&raw_input, &state.paste_segments);
 
+                let commands_allowed =
+                    state.input_intent == crate::types::InputIntent::CommandEligible;
                 let trimmed_raw = raw_input.trim();
-                if trimmed_raw == "/model" || trimmed_raw == "/models" {
+                let has_images = state.paste_segments.iter().any(|segment| {
+                    matches!(
+                        segment.kind,
+                        crate::ui::state::PasteKind::Image { .. }
+                            | crate::ui::state::PasteKind::AttachedImage(_)
+                    ) && raw_input.contains(&crate::ui::state::format_image_paste_ref(segment.id))
+                });
+                if commands_allowed && has_images && trimmed_raw.starts_with(['/', '!']) {
+                    state.push_toast(
+                        &crate::core::i18n::t1("ui.image.send_unavailable"),
+                        crate::ui::state::ToastKind::Warning,
+                    );
+                    return Ok(());
+                }
+                if commands_allowed && (trimmed_raw == "/model" || trimmed_raw == "/models") {
                     reset_main_textarea(state);
 
                     if state.available_models.is_empty() {
@@ -1295,7 +1469,10 @@ pub async fn handle_key_event(
                     return Ok(());
                 }
 
-                if let Some(model_name) = trimmed_raw.strip_prefix("/model ") {
+                if let Some(model_name) = trimmed_raw
+                    .strip_prefix("/model ")
+                    .filter(|_| commands_allowed)
+                {
                     let model_name = model_name.trim();
                     if !model_name.is_empty() {
                         reset_main_textarea(state);
@@ -1307,14 +1484,7 @@ pub async fn handle_key_event(
                         let note = if known {
                             String::new()
                         } else {
-                            format!(
-                                " {}",
-                                crate::core::i18n::t(
-                                    "ui.model.not_in_list",
-                                    "(不在已获取的模型列表中，仍按自定义名称使用)",
-                                    "(not in fetched model list; using as custom name)",
-                                )
-                            )
+                            format!(" {}", crate::core::i18n::t1("ui.model.not_in_list"))
                         };
                         if request_runtime_model_change(
                             state,
@@ -1335,12 +1505,32 @@ pub async fn handle_key_event(
                 }
 
                 if !input.trim().is_empty() {
+                    let prepared = match state.prepared_input() {
+                        Ok(input) => input,
+                        Err(error) => {
+                            state.push_toast(&error, crate::ui::state::store::ToastKind::Error);
+                            return Ok(());
+                        }
+                    };
+                    if !prepared.images.is_empty()
+                        && (state.network_offline
+                            || crate::core::offline::is_offline()
+                            || state.current_model.trim().is_empty()
+                            || (commands_allowed
+                                && prepared.text.trim_start().starts_with(['/', '!'])))
+                    {
+                        state.push_toast(
+                            &crate::core::i18n::t1("ui.image.send_unavailable"),
+                            crate::ui::state::store::ToastKind::Warning,
+                        );
+                        return Ok(());
+                    }
                     // Important: Clear textarea BEFORE enqueueing message to prevent UI glitch
                     // where Enter keeps triggering and input remains.
                     reset_main_textarea(state);
                     crate::ui::services::suggestions::on_input_changed(state);
 
-                    crate::ui::app::logic::enqueue_user_message(state, input, agent_tx).await?;
+                    crate::ui::app::logic::enqueue_user_input(state, prepared, agent_tx).await?;
                 } else {
                     // Clear empty input if any (e.g. just newlines)
                     reset_main_textarea(state);
@@ -1351,20 +1541,24 @@ pub async fn handle_key_event(
             }
         }
         KeyCode::Esc => {
+            // 选择器可能在一轮刚开始时仍然打开。Esc 先关选择器，不中断模型回合。
+            if state.show_session_menu {
+                navigate_back_from_quick_menu(state);
+                return Ok(());
+            }
+            // 详情页的 Esc 先返回主会话，不能被运行中的取消分支抢走。
+            if state.viewing_agent_task_id.is_some() {
+                state.exit_teammate_view();
+                return Ok(());
+            }
+
             // Handle Streaming Cancellation
             if state.is_streaming || state.is_processing {
                 let _ = agent_tx.send(AgentRequest::Abort).await;
                 state.current_status_line = Some("Cancelling...".to_string());
+                state.active_retry_status = None;
                 state.is_processing = false;
                 state.cancelling_since = Some(Instant::now());
-                return Ok(());
-            }
-
-            // 正在看某个后台代理的详情 → Esc 先回主会话（对标详情视图顶部那句
-            // "Esc to return"）。选择器自己的 Esc 在 handle_bg_agent_selector_key 里
-            // 已经被消费掉，走不到这儿。
-            if state.viewing_agent_task_id.is_some() {
-                state.exit_teammate_view();
                 return Ok(());
             }
 
@@ -1451,16 +1645,13 @@ pub async fn handle_key_event(
                     .map(|t| now.duration_since(t) <= Duration::from_millis(1000))
                     .unwrap_or(false);
                 if double {
-                    let input = state.input.trim().to_string();
-                    let is_dup = state
-                        .command_history
-                        .front()
-                        .map(|l| l == &input)
-                        .unwrap_or(false);
-                    if !is_dup {
-                        state.command_history.push_front(input);
-                        state.command_history.truncate(100);
-                        crate::core::config::history_store::save_history(&state.command_history);
+                    if let Ok(input) = state.prepared_input() {
+                        let is_dup = state.command_history.front() == Some(&input);
+                        if !is_dup {
+                            state.command_history.push_front(input);
+                            state.command_history.truncate(100);
+                            state.save_input_history();
+                        }
                     }
                     reset_main_textarea(state);
                     crate::ui::services::suggestions::on_input_changed(state);
@@ -1484,7 +1675,6 @@ pub async fn handle_key_event(
                 state.show_help = !state.show_help;
             } else {
                 // Otherwise insert ? normally
-                push_cursor_off_sentinel(state);
                 state.textarea.input(key);
                 sync_input_from_textarea(state);
             }
@@ -1534,34 +1724,8 @@ pub async fn handle_key_event(
         }
         KeyCode::Up => {
             let cursor_row = state.textarea.cursor().0;
-            let input_is_empty = state.input.trim().is_empty();
 
-            // 鼠标滚轮检测：连续 Up/Down 事件间隔 < 50ms 视为滚轮
-            let now = Instant::now();
-            let is_mouse_scroll = if let Some(pending_time) = state.pending_scroll_time {
-                let elapsed = now.duration_since(pending_time).as_millis();
-                if elapsed < 50 {
-                    // 第二个事件快速到达，确认是鼠标滚轮
-                    state.pending_scroll_direction = None;
-                    state.pending_scroll_time = None;
-                    true
-                } else {
-                    // 超时，第一个事件是键盘按键，执行历史导航
-                    state.pending_scroll_direction = None;
-                    state.pending_scroll_time = None;
-                    false
-                }
-            } else {
-                // 第一个事件，缓存为 pending
-                state.pending_scroll_direction = Some(-1); // -1 = Up
-                state.pending_scroll_time = Some(now);
-                false
-            };
-
-            if is_mouse_scroll {
-                // 鼠标滚轮：滚动聊天而非导航历史
-                crate::ui::state::scroll_chat(state, -3);
-            } else if cursor_row == 0 && !state.pending_user_messages.is_empty() {
+            if cursor_row == 0 && !state.pending_user_messages.is_empty() {
                 // 队列优先于命令历史（对标 PromptInput 的 handleHistoryUp）：
                 // 光标在首行时 ↑ 先把排队的输入取回来改，而不是翻历史
                 let n = state.pending_user_messages.len();
@@ -1571,23 +1735,24 @@ pub async fn handle_key_event(
                     n,
                     if n == 1 { "" } else { "s" }
                 ));
-            } else if cursor_row == 0 && (input_is_empty || state.history_index.is_some()) {
-                // Command history navigation: Up when cursor is on first line and input is
-                // empty or already in history mode
+            } else if cursor_row == 0 {
+                // 首行继续向上进入历史；先保留完整草稿，向下退出时恢复正文和附件。
                 if !state.command_history.is_empty() {
                     let idx = match state.history_index {
                         Some(i) => i.saturating_add(1),
                         None => {
-                            state.history_input_snapshot = Some(state.input.clone());
+                            let Ok(snapshot) = state.prepared_input() else {
+                                // 附件或粘贴内容无法还原时，不能覆盖尚未保存的草稿。
+                                return Ok(());
+                            };
+                            state.history_input_snapshot = Some(snapshot);
                             0
                         }
                     };
                     if idx < state.command_history.len() {
                         state.history_index = Some(idx);
                         let hist_entry = state.command_history[idx].clone();
-                        state.textarea.select_all();
-                        state.textarea.delete_str(state.input.len());
-                        state.textarea.insert_str(&hist_entry);
+                        state.set_user_input(hist_entry);
                         sync_input_from_textarea(state);
                         crate::ui::services::suggestions::on_input_changed(state);
                     }
@@ -1601,49 +1766,20 @@ pub async fn handle_key_event(
             let cursor_row = state.textarea.cursor().0;
             let line_count = state.input_line_count;
 
-            // 鼠标滚轮检测：连续 Up/Down 事件间隔 < 50ms 视为滚轮
-            let now = Instant::now();
-            let is_mouse_scroll = if let Some(pending_time) = state.pending_scroll_time {
-                let elapsed = now.duration_since(pending_time).as_millis();
-                if elapsed < 50 {
-                    // 第二个事件快速到达，确认是鼠标滚轮
-                    state.pending_scroll_direction = None;
-                    state.pending_scroll_time = None;
-                    true
-                } else {
-                    // 超时，第一个事件是键盘按键，执行历史导航
-                    state.pending_scroll_direction = None;
-                    state.pending_scroll_time = None;
-                    false
-                }
-            } else {
-                // 第一个事件，缓存为 pending
-                state.pending_scroll_direction = Some(1); // 1 = Down
-                state.pending_scroll_time = Some(now);
-                false
-            };
-
-            if is_mouse_scroll {
-                // 鼠标滚轮：滚动聊天而非导航历史
-                crate::ui::state::scroll_chat(state, 3);
-            } else if cursor_row + 1 >= line_count && state.history_index.is_some() {
+            if cursor_row + 1 >= line_count && state.history_index.is_some() {
                 // Command history navigation: Down when cursor is on last line and in history mode
                 let idx = state.history_index.unwrap();
                 if idx == 0 {
                     state.history_index = None;
                     let snapshot = state.history_input_snapshot.take().unwrap_or_default();
-                    state.textarea.select_all();
-                    state.textarea.delete_str(state.input.len());
-                    state.textarea.insert_str(&snapshot);
+                    state.set_user_input(snapshot);
                     sync_input_from_textarea(state);
                     crate::ui::services::suggestions::on_input_changed(state);
                 } else {
                     let new_idx = idx.saturating_sub(1);
                     state.history_index = Some(new_idx);
                     let hist_entry = state.command_history[new_idx].clone();
-                    state.textarea.select_all();
-                    state.textarea.delete_str(state.input.len());
-                    state.textarea.insert_str(&hist_entry);
+                    state.set_user_input(hist_entry);
                     sync_input_from_textarea(state);
                     crate::ui::services::suggestions::on_input_changed(state);
                 }
@@ -1702,7 +1838,8 @@ pub async fn handle_key_event(
             // Ctrl+U: Delete from cursor to beginning of line (Unix readline)
             let (row, col) = state.textarea.cursor();
             if let Some(line) = state.textarea.lines().get(row) {
-                push_kill(state, line[..col.min(line.len())].to_string());
+                let killed = line.chars().take(col).collect::<String>();
+                push_kill(state, killed);
             }
             state.textarea.delete_line_by_head();
             sync_input_from_textarea(state);
@@ -1712,7 +1849,8 @@ pub async fn handle_key_event(
             // Ctrl+K: Delete from cursor to end of line (Unix readline)
             let (row, col) = state.textarea.cursor();
             if let Some(line) = state.textarea.lines().get(row) {
-                push_kill(state, line[col.min(line.len())..].to_string());
+                let killed = line.chars().skip(col).collect::<String>();
+                push_kill(state, killed);
             }
             state.textarea.delete_line_by_end();
             sync_input_from_textarea(state);
@@ -1723,52 +1861,37 @@ pub async fn handle_key_event(
             let (row, col) = state.textarea.cursor();
             let line_owned = state.textarea.lines().get(row).cloned();
             if let Some(line) = line_owned {
-                let line = line.as_str();
-                let before = &line[..col.min(line.len())];
-                let trimmed = before.trim_end();
-                let new_col = if trimmed.is_empty() {
+                let chars: Vec<char> = line.chars().collect();
+                let cursor = col.min(chars.len());
+                let before = &chars[..cursor];
+                let trimmed_len = before
+                    .iter()
+                    .rposition(|ch| !ch.is_whitespace())
+                    .map_or(0, |idx| idx + 1);
+                let new_col = if trimmed_len == 0 {
                     0
                 } else {
-                    // Find last word boundary: skip trailing spaces, then skip word chars
-                    let bytes = trimmed.as_bytes();
-                    let mut i = bytes.len() - 1;
-                    // Skip current char if it's a word boundary
-                    if !trimmed.is_char_boundary(i) {
-                        i -= 1;
-                    }
-                    let last_char = trimmed[i..].chars().next().unwrap_or(' ');
-                    if last_char.is_alphanumeric() || last_char == '_' {
-                        // Skip word chars backward
-                        while i > 0 && {
-                            let c = trimmed[..i].chars().last().unwrap_or(' ');
-                            c.is_alphanumeric() || c == '_'
-                        } {
-                            i -= 1;
+                    let last_is_word =
+                        before[trimmed_len - 1].is_alphanumeric() || before[trimmed_len - 1] == '_';
+                    let mut start = trimmed_len - 1;
+                    while start > 0 {
+                        let previous = before[start - 1];
+                        if (previous.is_alphanumeric() || previous == '_') != last_is_word {
+                            break;
                         }
-                    } else {
-                        // Skip non-word chars backward
-                        while i > 0 && {
-                            let c = trimmed[..i].chars().last().unwrap_or(' ');
-                            !c.is_alphanumeric() && c != '_'
-                        } {
-                            i -= 1;
-                        }
+                        start -= 1;
                     }
-                    i
+                    start
                 };
-                // Rebuild line: keep chars before new_col, skip chars from new_col to col
-                let killed = line[new_col..col.min(line.len())].to_string();
+                let killed: String = chars[new_col..cursor].iter().collect();
                 push_kill(state, killed);
-                let mut new_line = String::new();
-                new_line.push_str(&line[..new_col]);
-                if col < line.len() {
-                    new_line.push_str(&line[col..]);
-                }
-                // Delete the entire line and reinsert
+                let new_line: String = chars[..new_col]
+                    .iter()
+                    .chain(chars[cursor..].iter())
+                    .collect();
                 state.textarea.move_cursor(tui_textarea::CursorMove::Head);
                 state.textarea.delete_line_by_end();
                 state.textarea.insert_str(&new_line);
-                // Move cursor to new_col
                 state.textarea.move_cursor(tui_textarea::CursorMove::Head);
                 for _ in 0..new_col {
                     state
@@ -1781,7 +1904,6 @@ pub async fn handle_key_event(
         }
         _ => {
             if !state.show_help {
-                push_cursor_off_sentinel(state);
                 let mut handled = state.textarea.input(key);
                 // Fallback: if textarea.input() didn't handle a regular Char, insert it directly
                 if !handled {
@@ -1810,63 +1932,51 @@ pub async fn handle_key_event(
     Ok(())
 }
 
+/// 启动剪贴板异步读取（图片优先，回落文本）。
+///
+/// bracketed-paste 模式下 Ctrl+V 产生的是 `Event::Paste` 而不是 Key 事件，
+/// 因此图片读取必须也能从文本粘贴路径发起；返回 false 表示当前上下文没有
+/// 可粘贴目标，true 表示已发起读取或已有读取在进行。
+pub(crate) fn start_clipboard_read(state: &mut ChatState) -> bool {
+    let Some(target) = super::clipboard_paste::clipboard_target(state) else {
+        return false;
+    };
+    if state.pending_clipboard_read.is_some() {
+        return true;
+    }
+    let (tx, result) = tokio::sync::oneshot::channel();
+    state.pending_clipboard_read = Some(crate::ui::state::PendingClipboardRead { target, result });
+    state.paste_in_progress = true;
+    state.paste_end_time = None;
+    tokio::spawn(async move {
+        use crate::ui::state::ClipboardPayload;
+        let read = tokio::task::spawn_blocking(|| {
+            if let Some((path, width, height)) = save_clipboard_image() {
+                return Ok(ClipboardPayload::Image(path, width, height));
+            }
+            Clipboard::new()
+                .and_then(|mut clipboard| clipboard.get_text())
+                .map(ClipboardPayload::Text)
+                .map_err(|error| error.to_string())
+        });
+        let value = match timeout(Duration::from_secs(15), read).await {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("Clipboard read timed out".to_string()),
+        };
+        let _ = tx.send(value);
+    });
+    true
+}
+
 async fn handle_paste(
     state: &mut ChatState,
     key: KeyEvent,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    if !key.modifiers.contains(KeyModifiers::CONTROL) || key.code != KeyCode::Char('v') {
+    if crate::ui::events::keymap::binding_for(&key) != Some(GlobalBinding::Paste) {
         return Ok(false);
     }
-
-    state.paste_in_progress = true;
-    state.paste_end_time = Some(Instant::now());
-
-    // Timeout prevents hangs on WSL2/SSH where clipboard access may block indefinitely
-    const CLIPBOARD_TIMEOUT_MS: u64 = 500;
-    let clipboard_result = timeout(
-        Duration::from_millis(CLIPBOARD_TIMEOUT_MS),
-        tokio::task::spawn_blocking(|| {
-            if let Some((path, w, h)) = save_clipboard_image() {
-                return Ok(ClipboardResult::Image(path, w, h));
-            }
-            if let Ok(mut clipboard) = Clipboard::new() {
-                if let Ok(text) = clipboard.get_text() {
-                    return Ok(ClipboardResult::Text(text));
-                }
-            }
-            Err("Clipboard empty".to_string())
-        }),
-    )
-    .await;
-
-    match clipboard_result {
-        Ok(Ok(Ok(ClipboardResult::Image(path, w, h)))) => {
-            insert_image_paste_block(state, path, w, h);
-            sync_input_from_textarea(state);
-            crate::ui::services::suggestions::on_input_changed(state);
-        }
-        Ok(Ok(Ok(ClipboardResult::Text(text)))) => {
-            if let Some(file_paths) = detect_file_paths(&text) {
-                insert_file_paste_block(state, file_paths);
-            } else {
-                insert_paste_block(state, text);
-                if state.paste_segments.is_empty() {
-                    maybe_auto_fold_input(state);
-                }
-            }
-            sync_input_from_textarea(state);
-            crate::ui::services::suggestions::on_input_changed(state);
-        }
-        Err(_) => {
-            // Timeout — clipboard access hung (common on WSL2/SSH)
-            crate::utils::logging::append_debug_log_line(
-                "[PASTE] Clipboard read timed out, ignoring Ctrl+V",
-            );
-            return Ok(false);
-        }
-        _ => return Ok(false),
-    }
-    Ok(true)
+    Ok(start_clipboard_read(state))
 }
 
 /// 测试用的入口：暴露"视口下那一块工具"的查找结果。
@@ -2011,7 +2121,793 @@ fn apply_vim_motion(state: &mut ChatState, motion: &crate::ui::vim::motions::Mot
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::events::clipboard_paste::{insert_image_paste_block, insert_paste_block};
     use crate::ui::state::store::AgentTaskInfo;
+
+    #[tokio::test]
+    async fn literal_command_prefix_enter_submits_once_without_accepting_stale_hints() {
+        let _project = crate::ui::test_support::TestProject::new();
+        for text in ["/resum", "/help", "!printf literal-only"] {
+            for stale_hints in [false, true] {
+                let mut state = ChatState::test_fixture();
+                // 即使正文资格保护回归，错误分流也只能拒绝，不能在测试中执行 shell。
+                state.approval_mode = crate::types::ApprovalMode::Plan;
+                state.chat_history.clear();
+                state.draft_path = None;
+                state.current_model = "test-model".into();
+                state.set_user_input(text.into());
+                crate::ui::services::suggestions::on_input_changed(&mut state);
+                if stale_hints {
+                    state.show_command_hints = true;
+                    state.command_hints = vec!["/resume - Resume a session".into()];
+                    state.plugin_commands.inline_selection_lost = true;
+                }
+                let (tx, mut rx) = mpsc::channel(8);
+                handle_key_event(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .expect("submit literal prefix");
+                match rx
+                    .try_recv()
+                    .expect("first Enter must submit literal input")
+                {
+                    AgentRequest::SendMessage { message, .. } => assert_eq!(message, text),
+                    AgentRequest::SendUserInput { input, .. } => {
+                        assert_eq!(input.text, text);
+                        assert_eq!(input.intent, crate::types::InputIntent::Literal);
+                    }
+                    other => panic!("unexpected literal submission request: {other:?}"),
+                }
+                assert!(
+                    rx.try_recv().is_err(),
+                    "one Enter must send exactly one request"
+                );
+                assert!(state.input.is_empty());
+                assert!(state.pending_user_messages.is_empty());
+                assert!(!state.show_session_menu);
+                assert!(!state.is_palette_open());
+                assert!(!state.show_command_hints);
+                assert!(state.command_hints.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shift_enter_inserts_newline_instead_of_sending() {
+        let _project = crate::ui::test_support::TestProject::new();
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        state.draft_path = None;
+        state.current_model = "test-model".into();
+        state.set_user_input("first".into());
+        let (tx, mut rx) = mpsc::channel(8);
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &tx,
+            None,
+        )
+        .await
+        .expect("shift+enter must not error");
+
+        assert!(rx.try_recv().is_err(), "Shift+Enter must not send anything");
+        assert!(
+            state.pending_user_messages.is_empty(),
+            "Shift+Enter must not queue a message"
+        );
+        assert_eq!(
+            state.textarea.lines().join("\n"),
+            "first\n",
+            "Shift+Enter must append a newline"
+        );
+
+        // 同一份输入再按普通 Enter 仍然发送 —— 新增修饰键不能改变原有行为。
+        state.set_user_input("second".into());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .expect("plain enter must submit");
+        match rx.try_recv().expect("plain Enter must send") {
+            AgentRequest::SendMessage { message, .. } => assert_eq!(message, "second"),
+            AgentRequest::SendUserInput { input, .. } => assert_eq!(input.text, "second"),
+            other => panic!("unexpected submission request: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn argument_help_enter_submits_original_command_and_arrows_reach_history() {
+        let _project = crate::ui::test_support::TestProject::new();
+        for text in [
+            "/loop ",
+            "/loop 分析项目",
+            "/goal ",
+            "/goal 分析项目",
+            "/chat sa",
+        ] {
+            let mut state = ChatState::test_fixture();
+            state.is_processing = true;
+            state.set_input_text(text);
+            crate::ui::services::suggestions::on_input_changed(&mut state);
+            let (tx, mut rx) = mpsc::channel(8);
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(state.input.is_empty(), "first Enter must submit: {text}");
+            let queued = state.pending_user_messages.pop_front().unwrap();
+            assert_eq!(queued.text, text);
+            assert_eq!(queued.intent, crate::types::InputIntent::CommandEligible);
+            assert!(state.pending_user_messages.is_empty());
+            assert!(rx.try_recv().is_err());
+        }
+
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("/model ");
+        state.available_models = vec!["fixture-model".into()];
+        crate::ui::services::suggestions::on_input_changed(&mut state);
+        let (tx, _rx) = mpsc::channel(8);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(state.input.is_empty());
+        assert!(state.is_palette_open());
+        assert_eq!(state.palette_mode, PaletteMode::Model);
+
+        let mut state = ChatState::test_fixture();
+        state.command_history.push_front("earlier prompt".into());
+        state.set_input_text("/loop ");
+        crate::ui::services::suggestions::on_input_changed(&mut state);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.input, "earlier prompt");
+    }
+
+    #[tokio::test]
+    async fn pasted_markdown_hash_is_sent_in_full_instead_of_saved_as_memory() {
+        let project = crate::ui::test_support::TestProject::new();
+        let text = std::iter::once("# 粘贴的任务要求".to_string())
+            .chain((1..53).map(|i| format!("第 {i:02} 行：{}", "保留完整正文与缩进 ".repeat(6))))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for with_image in [false, true] {
+            for collapsed in [false, true] {
+                let mut state = ChatState::test_fixture();
+                state.chat_history.clear();
+                state.draft_path = None;
+                state.current_model = "test-model".into();
+                if collapsed {
+                    super::super::clipboard_paste::insert_paste_block_confirmed(
+                        &mut state,
+                        text.clone(),
+                    );
+                    assert_eq!(state.paste_segments.len(), 1);
+                } else {
+                    state.textarea.insert_str("# 短标题\n正文");
+                }
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::new_rgb8(1, 1)
+                    .write_to(&mut png, image::ImageFormat::Png)
+                    .unwrap();
+                let image = crate::types::ImageAttachment::from_bytes(png.get_ref()).unwrap();
+                if with_image {
+                    let id = state.paste_segments.len();
+                    state.paste_segments.push(crate::ui::state::PasteSegment {
+                        id,
+                        content: "[Image]".into(),
+                        line_count: 1,
+                        kind: crate::ui::state::PasteKind::AttachedImage(image.clone()),
+                    });
+                    state
+                        .textarea
+                        .insert_str(&crate::ui::state::format_image_paste_ref(id));
+                }
+                sync_input_from_textarea(&mut state);
+                let raw = state.textarea.lines().join("\n");
+                let expected = crate::ui::state::prepare_user_input(&raw, &state.paste_segments)
+                    .expect("prepare test input");
+                state
+                    .command_history
+                    .push_front(crate::types::UserInput::from(expected.text.trim()));
+                let (tx, mut rx) = mpsc::channel(8);
+                handle_key_event(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .expect("submit pasted Markdown");
+                match rx.try_recv().expect("pasted Markdown must reach the agent") {
+                    AgentRequest::SendMessage { message, .. } if !with_image => {
+                        assert_eq!(message, expected.text);
+                    }
+                    AgentRequest::SendUserInput { input, .. } if with_image => {
+                        assert_eq!(input.text, expected.text);
+                        assert_eq!(input.images, vec![image]);
+                    }
+                    other => panic!("unexpected Markdown request: {other:?}"),
+                }
+                assert!(rx.try_recv().is_err());
+                assert!(state.pending_user_messages.is_empty());
+                assert!(!project.path().join(".star/memory.md").exists());
+                assert!(!state
+                    .chat_history
+                    .iter()
+                    .any(|entry| entry.content.contains("Saved in")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn command_palette_fills_textarea_and_clears_stale_completion() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("existing prompt");
+        state.open_palette(PaletteMode::Command);
+        state.palette_filter = "/resume".into();
+        let (tx, mut rx) = mpsc::channel(4);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.input, "/resume ");
+        assert_eq!(state.textarea.lines().join("\n"), state.input);
+        assert!(!state.is_palette_open());
+        assert!(state.command_hints.is_empty());
+        assert!(rx.try_recv().is_err(), "filling a command is not execution");
+    }
+
+    #[tokio::test]
+    async fn dynamic_plugin_completion_accepts_real_enter_and_tab_without_execution() {
+        for key in [KeyCode::Enter, KeyCode::Tab] {
+            let mut state = ChatState::test_fixture();
+            let (tx, mut rx) = mpsc::channel(16);
+            state.plugin_commands.seed_for_tests(vec![
+                crate::commands::system::PluginCommandCandidate {
+                    name: "fixture-check".into(),
+                    description: "Inspect local metadata".into(),
+                },
+            ]);
+            state.set_input_text("/fixture-c");
+            crate::ui::services::suggestions::on_input_changed(&mut state);
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(key, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.input.trim(), "/fixture-check");
+            assert_eq!(state.textarea.lines().join("\n"), state.input);
+            assert!(state.command_hints.is_empty());
+            assert!(
+                rx.try_recv().is_err(),
+                "completion must not invoke the agent"
+            );
+            assert!(
+                !crate::ui::services::suggestions::handle_enter(&mut state),
+                "a second Enter must fall through to normal command dispatch"
+            );
+            state.set_input_text("/fixture-check --path \"a b\"");
+            crate::ui::services::suggestions::on_input_changed(&mut state);
+            assert!(!crate::ui::services::suggestions::handle_tab(&mut state));
+            assert_eq!(state.input, "/fixture-check --path \"a b\"");
+        }
+    }
+
+    /// 用真实按键覆盖清空后的同步和命令补全，不直接给 input 赋期望值。
+    #[tokio::test]
+    async fn slash_completion_recovers_after_deleting_long_input() {
+        for (after_paste, panel_visible, use_tab) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let mut state = ChatState::test_fixture();
+            state.task_panel.is_visible = panel_visible;
+            let (tx, _rx) = mpsc::channel(16);
+            if after_paste {
+                state.paste_in_progress = true;
+                state.paste_end_time = Some(Instant::now());
+            }
+            let text = "长文本abcdefghijklmnopqrstuvwx".repeat(3);
+            for ch in text.chars() {
+                handle_key_event(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            for _ in text.chars() {
+                handle_key_event(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            assert!(state.input.is_empty());
+            assert_eq!(state.textarea.lines(), [""]);
+            assert_eq!(
+                crate::ui::components::chat_input::calc_input_height(&mut state, 20),
+                3
+            );
+            if after_paste {
+                state.paste_end_time = Some(Instant::now());
+            }
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            if after_paste {
+                assert!(!state.show_command_hints);
+                assert!(!crate::ui::services::suggestions::expire_paste_guard(
+                    &mut state
+                ));
+                state.paste_end_time = Some(Instant::now() - Duration::from_secs(1));
+                assert!(crate::ui::services::suggestions::expire_paste_guard(
+                    &mut state
+                ));
+                assert!(!state.paste_in_progress);
+            }
+            assert_eq!(state.input, "/");
+            assert!(state.show_command_hints);
+            assert!(!state.command_hints.is_empty());
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.selected_hint, 1);
+            let chosen = state.command_hints[1]
+                .split(" - ")
+                .next()
+                .unwrap()
+                .to_owned();
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(
+                    if use_tab {
+                        KeyCode::Tab
+                    } else {
+                        KeyCode::Enter
+                    },
+                    KeyModifiers::NONE,
+                ),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.input.trim(), chosen);
+            assert_eq!(state.input, state.textarea.lines().join("\n"));
+            assert_eq!(
+                state.textarea.wrap_mode(),
+                tui_textarea::WrapMode::WordOrGlyph
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn task_editing_keeps_keys_when_prompt_suggestions_exist() {
+        let mut state = ChatState::test_fixture();
+        state.task_panel.is_visible = true;
+        state.task_panel.editing_task_id = Some("task-test".into());
+        state.task_panel.edit_input.insert_str("task");
+        state.set_input_text("/");
+        crate::ui::services::suggestions::on_input_changed(&mut state);
+        let (tx, _rx) = mpsc::channel(16);
+        for code in [KeyCode::Char('x'), KeyCode::Left, KeyCode::Char('y')] {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.task_panel.edit_input.lines(), ["taskyx"]);
+        assert_eq!(state.input, "/");
+        assert_eq!(state.selected_hint, 0);
+    }
+
+    #[tokio::test]
+    async fn inline_paste_typing_and_deleting_do_not_jump_rows() {
+        for image in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("前后\n第二行");
+            state.textarea.move_cursor(tui_textarea::CursorMove::Top);
+            state.textarea.move_cursor(tui_textarea::CursorMove::Head);
+            state
+                .textarea
+                .move_cursor(tui_textarea::CursorMove::Forward);
+            if image {
+                insert_image_paste_block(&mut state, "/tmp/edit-only.png".into(), 1, 1);
+            } else {
+                insert_paste_block(&mut state, "粘贴正文\n".repeat(60));
+            }
+            sync_input_from_textarea(&mut state);
+            let reference = if image {
+                crate::ui::state::format_image_paste_ref(0)
+            } else {
+                crate::ui::state::format_text_paste_ref(0, 60)
+            };
+            let (tx, mut rx) = mpsc::channel(16);
+            for (key, expected) in [
+                (KeyCode::Char('续'), format!("前{reference}续后\n第二行")),
+                (KeyCode::Char('?'), format!("前{reference}续?后\n第二行")),
+                (KeyCode::Backspace, format!("前{reference}续后\n第二行")),
+                (KeyCode::Left, format!("前{reference}续后\n第二行")),
+                (KeyCode::Delete, format!("前{reference}后\n第二行")),
+                (KeyCode::Right, format!("前{reference}后\n第二行")),
+                (KeyCode::Backspace, format!("前{reference}\n第二行")),
+            ] {
+                handle_key_event(
+                    &mut state,
+                    KeyEvent::new(key, KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(state.input, expected, "image={image}, key={key:?}");
+                assert_eq!(state.textarea.cursor().0, 0);
+                assert_eq!(state.input_line_count, 2);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    /// 删除引用不能让已失效的粘贴记录继续隐藏编辑器和原生光标。
+    #[tokio::test]
+    async fn deleting_paste_reference_restores_wrapped_editor() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = mpsc::channel(16);
+        insert_paste_block(&mut state, "pasted text ".repeat(300));
+        sync_input_from_textarea(&mut state);
+        assert_eq!(state.paste_segments.len(), 1);
+        while !state.input.is_empty() {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.paste_segments.len(), 1);
+        for ch in "abcdefghijklmnopqrstuvwx".chars() {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let height = crate::ui::components::chat_input::calc_input_height(&mut state, 12);
+        assert!(height > 3);
+        let mut terminal = Terminal::new(TestBackend::new(12, height)).unwrap();
+        terminal
+            .draw(|f| crate::ui::components::chat_input::render_input(f, &state, f.area()))
+            .unwrap();
+        assert!(terminal.backend().cursor_visible());
+        assert!(state.textarea.rendered_cursor_position().unwrap().y > 1);
+    }
+
+    #[tokio::test]
+    async fn help_navigation_reaches_the_end_without_editing_input() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("draft");
+        state.show_help = true;
+        state.last_help_terminal_height = 24;
+        state.last_terminal_width = 100;
+        let (tx, _rx) = mpsc::channel(16);
+        let max = crate::ui::components::help_popup::max_help_scroll(24, 100);
+        assert!(max > 0);
+        for (key, expected) in [(KeyCode::End, max), (KeyCode::Home, 0)] {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(key, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.help_scroll, expected);
+            assert!(state.show_help);
+            assert_eq!(state.input, "draft");
+        }
+    }
+
+    #[tokio::test]
+    async fn shift_tab_does_not_approve_a_pending_tool() {
+        let mut state = ChatState::test_fixture();
+        state.is_awaiting_confirmation = true;
+        state.pending_tool_call_id = Some("approval-regression".into());
+        state.pending_confirmation_choice = 1;
+        let mode = state.approval_mode.clone();
+        let (tx, mut rx) = mpsc::channel(16);
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(rx.try_recv().is_err());
+        assert!(state.is_awaiting_confirmation);
+        assert_eq!(
+            state.pending_tool_call_id.as_deref(),
+            Some("approval-regression")
+        );
+        assert_eq!(state.approval_mode, mode);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AgentRequest::ConfirmTool {
+                outcome: crate::types::ToolConfirmationOutcome::ProceedOnce,
+                ..
+            }
+        ));
+        assert!(!state.is_awaiting_confirmation);
+    }
+
+    #[tokio::test]
+    async fn rapid_arrow_keys_navigate_history_without_scrolling_chat() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("");
+        state.command_history = [
+            crate::types::UserInput::from("newest"),
+            crate::types::UserInput::from("older"),
+            crate::types::UserInput::from("oldest"),
+        ]
+        .into();
+        state.history_index = None;
+        let scroll_before = (state.scroll, state.scroll_velocity);
+        let (tx, _rx) = mpsc::channel(16);
+        for (key, expected) in [
+            (KeyCode::Up, "newest"),
+            (KeyCode::Up, "older"),
+            (KeyCode::Up, "oldest"),
+            (KeyCode::Down, "older"),
+            (KeyCode::Down, "newest"),
+            (KeyCode::Down, ""),
+        ] {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(key, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.input, expected);
+            assert_eq!((state.scroll, state.scroll_velocity), scroll_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn history_navigation_restores_nonempty_multiline_draft() {
+        let mut state = ChatState::test_fixture();
+        let draft = "first draft line\nsecond draft line";
+        state.set_input_text(draft);
+        state.textarea.move_cursor(tui_textarea::CursorMove::Top);
+        state.command_history = [crate::types::UserInput::from("previous question")].into();
+        let scroll_before = (state.scroll, state.scroll_velocity);
+        let (tx, mut rx) = mpsc::channel(16);
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.input, "previous question",
+            "必须确实进入历史，而非原地上下移动"
+        );
+        assert_eq!(state.history_index, Some(0));
+        assert_eq!(state.textarea.lines().join("\n"), "previous question");
+        assert_eq!(state.input_line_count, 1);
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.input, draft);
+        assert_eq!(state.textarea.lines().join("\n"), draft);
+        assert_eq!(state.input_line_count, 2);
+        assert_eq!(state.history_index, None);
+        assert_eq!((state.scroll, state.scroll_velocity), scroll_before);
+        assert!(rx.try_recv().is_err(), "历史浏览不得提交消息");
+    }
+
+    #[tokio::test]
+    async fn history_navigation_restores_literal_draft_and_image() {
+        let mut state = ChatState::test_fixture();
+        state.set_user_input(crate::types::UserInput {
+            text: "/keep this literal [Image]".into(),
+            intent: crate::types::InputIntent::Literal,
+            images: vec![crate::types::ImageAttachment {
+                media_type: "image/png".into(),
+                data: "Zml4dHVyZQ==".into(),
+                width: 1,
+                height: 1,
+            }],
+        });
+        let before = state.prepared_input().unwrap();
+        state.command_history = [crate::types::UserInput::from("previous question")].into();
+        let (tx, mut rx) = mpsc::channel(16);
+        for (key, expected) in [
+            (KeyCode::Up, "previous question"),
+            (KeyCode::Down, before.text.as_str()),
+        ] {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(key, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.prepared_input().unwrap().text, expected);
+        }
+        let restored = state.prepared_input().unwrap();
+        assert_eq!(restored.intent, before.intent);
+        assert_eq!(restored.images.len(), 1);
+        assert_eq!(restored.images[0].data, before.images[0].data);
+        assert_eq!(state.paste_segments.len(), 1);
+        assert!(state.history_input_snapshot.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn history_up_keeps_multiline_cursor_motion_and_empty_history_safe() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("first draft line\nsecond draft line");
+        state.command_history = [crate::types::UserInput::from("previous question")].into();
+        assert_eq!(state.textarea.cursor().0, 1);
+        let (tx, _rx) = mpsc::channel(16);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.textarea.cursor().0, 0);
+        assert_eq!(state.input, "first draft line\nsecond draft line");
+        assert_eq!(state.history_index, None);
+        state.command_history.clear();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.input, "first draft line\nsecond draft line");
+        assert!(state.history_input_snapshot.is_none());
+    }
+
+    #[test]
+    fn task_panel_does_not_consume_clipboard_fallback_key() {
+        let mut state = ChatState::test_fixture();
+        state.task_panel.is_visible = true;
+        let key = KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert!(!handle_task_panel_key(&mut state, key));
+        assert_eq!(
+            crate::ui::events::keymap::binding_for(&key),
+            Some(GlobalBinding::Paste)
+        );
+    }
+
+    #[test]
+    fn restoring_structured_input_replaces_image_markers_without_duplicates() {
+        let mut state = ChatState::test_fixture();
+        let image = crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "aGVsbG8=".into(),
+            width: 1,
+            height: 1,
+        };
+        state.set_user_input(crate::types::UserInput {
+            text: "look at [Image] please".into(),
+            intent: crate::types::InputIntent::Literal,
+            images: vec![image],
+        });
+
+        assert_eq!(state.paste_segments.len(), 1);
+        assert_eq!(state.input, "look at [Image #0] please");
+        let prepared = state.prepared_input().expect("restored attachment");
+        assert_eq!(prepared.images.len(), 1);
+        assert_eq!(prepared.text, "look at [Image] please");
+    }
+
+    #[test]
+    fn restoring_queued_messages_preserves_image_draft() {
+        let mut state = ChatState::test_fixture();
+        insert_image_paste_block(&mut state, "/tmp/draft-image.png".into(), 10, 10);
+        sync_input_from_textarea(&mut state);
+        state
+            .pending_user_messages
+            .push_back(crate::types::UserInput::from("queued requirement"));
+
+        assert!(restore_queued_messages_to_input(&mut state));
+        assert!(state.input.starts_with("queued requirement\n"));
+        assert_eq!(state.paste_segments.len(), 1);
+        let expanded = crate::ui::state::expand_paste_segments(&state.input, &state.paste_segments);
+        assert!(expanded.contains("![Image](/tmp/draft-image.png)"));
+        assert!(state.pending_user_messages.is_empty());
+    }
 
     /// **帮助浮层必须能被 ESC 关掉。**
     ///
@@ -2067,6 +2963,267 @@ mod tests {
         .unwrap();
 
         assert!(!state.show_help, "F1 必须关掉帮助浮层");
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_repeat_does_not_count_as_second_press() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = mpsc::channel(4);
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        let mut repeat = key;
+        repeat.kind = crossterm::event::KeyEventKind::Repeat;
+        handle_key_event(&mut state, repeat, &tx, None)
+            .await
+            .unwrap();
+        assert!(!state.should_exit);
+    }
+
+    #[tokio::test]
+    async fn another_key_breaks_the_double_ctrl_c_sequence() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = mpsc::channel(4);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, ctrl_c, &tx, None)
+            .await
+            .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        handle_key_event(&mut state, ctrl_c, &tx, None)
+            .await
+            .unwrap();
+        assert!(!state.should_exit);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_expired_window_and_closed_worker_do_not_fake_cancellation() {
+        let mut state = ChatState::test_fixture();
+        state.last_ctrl_c = Some(Instant::now() - Duration::from_secs(2));
+        state.is_processing = true;
+        state.is_streaming = true;
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert!(!state.should_exit);
+        assert!(state.is_processing);
+        assert!(state.cancelling_since.is_none());
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert!(state.should_exit);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_twice_during_cancellation_requests_abort_once_then_exits() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(4);
+        state.is_streaming = true;
+        state.is_processing = true;
+
+        for _ in 0..2 {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        assert!(state.should_exit, "第二次 Ctrl+C 应退出，而非再次取消");
+        assert!(matches!(rx.try_recv(), Ok(AgentRequest::Abort)));
+        assert!(rx.try_recv().is_err(), "同一回合只应发送一次 Abort");
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_copy_failure_clears_exit_window_without_aborting() {
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        state.is_processing = true;
+        state.last_ctrl_c = Some(Instant::now());
+        state.text_selection.start = Some((0, 0));
+        state.text_selection.end = Some((0, 1));
+        state.text_selection.start_entry_idx = Some(99);
+        state.text_selection.end_entry_idx = Some(99);
+        let (tx, mut rx) = mpsc::channel(4);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!state.should_exit);
+        assert!(state.last_ctrl_c.is_none());
+        assert!(state.text_selection.has_selection());
+        assert!(state.is_processing);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_done_preserves_exit_window_and_unsubmitted_draft() {
+        let mut state = ChatState::test_fixture();
+        state.is_processing = true;
+        state.is_streaming = true;
+        state.set_input_text("unfinished draft");
+        state.paste_segments.push(crate::ui::state::PasteSegment {
+            id: 0,
+            content: "pasted text".into(),
+            line_count: 1,
+            kind: crate::ui::state::PasteKind::Text,
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(AgentRequest::Abort)));
+        crate::ui::services::stream::handle_stream_update(
+            &mut state,
+            crate::runtime::messages::StreamMessage::Done { message_id: 1 },
+            &tx,
+        )
+        .await
+        .unwrap();
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert!(state.should_exit);
+        assert_eq!(state.input, "unfinished draft");
+        assert_eq!(state.paste_segments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_in_background_agent_view_requests_its_stop_and_returns_to_main() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(4);
+        crate::ui::services::stream::handle_stream_update(
+            &mut state,
+            crate::runtime::messages::StreamMessage::AgentTaskUpdate {
+                message_id: 1,
+                originating_tool_call_id: None,
+                duration_ms: None,
+                task_id: "bg-task".into(),
+                agent_type: "Explore".into(),
+                description: "inspect".into(),
+                status: crate::types::AgentTaskStatus::Running,
+                tool_use_count: 0,
+                tokens: 0,
+                is_async: true,
+                is_resolved: false,
+                is_error: false,
+                last_tool_info: None,
+                name: None,
+                task_description: None,
+                new_sub_entries: Vec::new(),
+                sub_entries_is_snapshot: false,
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+        state.enter_teammate_view("bg-task");
+
+        let responder = tokio::spawn(async move {
+            if let Some(AgentRequest::StopBackgroundAgent { task_id }) = rx.recv().await {
+                assert_eq!(task_id, "bg-task");
+            } else {
+                panic!("Ctrl+C should send a targeted background-task stop");
+            }
+        });
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+
+        assert!(state.viewing_agent_task_id.is_none());
+        assert!(state.auto_follow);
+        assert!(
+            state.last_ctrl_c.is_some(),
+            "the return press starts the exit window"
+        );
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_when_agent_queue_is_full_stays_responsive_and_can_still_exit() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(AgentRequest::McpRefresh)
+            .expect("fill the request queue");
+        state.is_streaming = true;
+        state.is_processing = true;
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            state.is_processing,
+            "failed enqueue must not fake cancellation"
+        );
+        assert!(state.cancelling_since.is_none());
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(state.should_exit, "the second press must remain responsive");
+        assert!(matches!(rx.try_recv(), Ok(AgentRequest::McpRefresh)));
+        assert!(
+            rx.try_recv().is_err(),
+            "no duplicate Abort should be queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_double_press_is_not_swallowed_by_search_or_inline_confirmations() {
+        for context in [
+            "chat_search",
+            "clear_confirmation",
+            "paste_confirmation",
+            "model_confirmation",
+            "tool_confirmation",
+            "palette",
+        ] {
+            let mut state = ChatState::test_fixture();
+            match context {
+                "chat_search" => state.chat_search.active = true,
+                "clear_confirmation" => state.show_clear_confirmation = true,
+                "paste_confirmation" => state.show_paste_confirmation = true,
+                "model_confirmation" => state.pending_model_confirmation = true,
+                "tool_confirmation" => state.is_awaiting_confirmation = true,
+                "palette" => state.push_modal(crate::ui::state::modal::Modal::Palette),
+                _ => unreachable!(),
+            }
+            let (tx, _rx) = mpsc::channel(4);
+            for _ in 0..2 {
+                handle_key_event(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                    &tx,
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            assert!(state.should_exit, "Ctrl+C must remain global in {context}");
+        }
     }
 
     /// 取消流式输出的宽限期内，用户输入新需求不应被排队。
@@ -3199,6 +4356,28 @@ mod tests {
         assert_eq!(state.viewing_agent_task_id.as_deref(), Some("a"));
     }
 
+    #[tokio::test]
+    async fn escape_from_running_agent_detail_returns_without_aborting() {
+        let mut state = ChatState::test_fixture();
+        state.active_agent_tasks.insert("a".into(), bg_task("a"));
+        state.viewing_agent_task_id = Some("a".into());
+        state.is_processing = true;
+        state.is_streaming = true;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(state.viewing_agent_task_id.is_none());
+        assert!(state.is_processing);
+        assert!(state.is_streaming);
+        assert!(rx.try_recv().is_err(), "returning must not send Abort");
+    }
+
     /// 没有后台代理时选择器不该抢键，并顺手把残留焦点清掉。
     #[test]
     fn selector_yields_when_no_background_agents() {
@@ -3245,17 +4424,18 @@ mod tests {
     /// （Model 的值就是这时候存走的），否则填了也白填。
     #[tokio::test]
     async fn provider_form_saves_field_value_when_moving_on() {
-        let mut state = ChatState::new();
+        let mut state = ChatState::test_fixture();
         open_provider_form(&mut state, None).await;
         switch_provider_form_field(&mut state, true); // → Name
         state.modal_textarea.insert_str("My Provider");
         switch_provider_form_field(&mut state, true); // → Base URL
         assert_eq!(state.provider_form.values[1], "My Provider");
 
-        // 直接站到 Model 上填值，然后进操作行
+        // Models 只接受勾选，共享 textarea 中的残留不能覆盖选择。
         state.provider_form.active_field = 4;
+        state.provider_form.toggle_model("gpt-5");
         state.modal_textarea = TextArea::default();
-        state.modal_textarea.insert_str("gpt-5");
+        state.modal_textarea.insert_str("must-not-be-saved");
         switch_provider_form_field(&mut state, true);
         assert!(state.provider_form.on_actions);
         assert_eq!(state.provider_form.values[4], "gpt-5");
@@ -3355,18 +4535,306 @@ mod tests {
             Some(&crate::ui::state::modal::Modal::LogSelector)
         );
         assert_eq!(
-            state.pending_user_messages.iter().collect::<Vec<_>>(),
-            vec![&"/chat resume saved-session".to_string()]
+            state
+                .pending_user_messages
+                .iter()
+                .map(|input| input.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/chat resume saved-session"]
         );
         assert!(agent_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn readline_kill_keys_use_character_columns_for_unicode_text() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("你abc好");
+        let (tx, _rx) = mpsc::channel(16);
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.input, "abc好");
+
+        state.set_input_text("你abc好");
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.input, "你");
+
+        state.set_input_text("甲 乙");
+        for _ in 0..4 {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.input, "甲 ");
+    }
+
+    #[tokio::test]
+    async fn recalling_queue_exits_history_without_losing_recalled_input() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("original draft");
+        state.command_history = [crate::types::UserInput::from("previous question")].into();
+        let (tx, mut rx) = mpsc::channel(16);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.input, "previous question");
+        assert_eq!(state.history_index, Some(0));
+
+        state
+            .pending_user_messages
+            .push_back(crate::types::UserInput::from("queued"));
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.input, "queued\nprevious question");
+        assert!(state.pending_user_messages.is_empty());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.input, "queued\nprevious question",
+            "Down 不得用旧历史草稿覆盖取回的队列"
+        );
+        assert_eq!(state.textarea.lines().join("\n"), state.input);
+        assert_eq!(state.input_line_count, 2);
+        assert!(state.history_index.is_none());
+        assert!(state.history_input_snapshot.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_stashes_and_restores_the_prompt_without_submitting() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("first draft line\nsecond draft line");
+        state.textarea.move_cursor(tui_textarea::CursorMove::Back);
+        let cursor = state.textarea.cursor();
+        let (tx, mut rx) = mpsc::channel(16);
+        let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert_eq!(state.input, "", "Ctrl+S 应暂存而不是忽略当前草稿");
+        assert_eq!(state.textarea.lines().join("\n"), "");
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert_eq!(state.input, "first draft line\nsecond draft line");
+        assert_eq!(state.textarea.cursor(), cursor);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_swaps_drafts_and_preserves_literal_image_input() {
+        let mut state = ChatState::test_fixture();
+        state.set_user_input(crate::types::UserInput {
+            text: "/literal [Image]".into(),
+            intent: crate::types::InputIntent::Literal,
+            images: vec![crate::types::ImageAttachment {
+                media_type: "image/png".into(),
+                data: "fixture-image-data".into(),
+                width: 1,
+                height: 1,
+            }],
+        });
+        let before = state.prepared_input().unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert!(state.paste_segments.is_empty());
+        state.set_input_text("temporary question");
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        let restored = state.prepared_input().unwrap();
+        assert_eq!(restored.text, before.text);
+        assert_eq!(restored.intent, before.intent);
+        assert_eq!(restored.images[0].data, before.images[0].data);
+        assert_eq!(state.paste_segments.len(), 1);
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert_eq!(state.input, "temporary question");
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert_eq!(state.prepared_input().unwrap().text, before.text);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_does_not_stash_through_modal_or_confirmation() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        for mode in 0..4 {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text("private draft");
+            match mode {
+                0 => state.open_palette(PaletteMode::Main),
+                1 => {
+                    state.show_help = true;
+                }
+                2 => {
+                    state.is_awaiting_confirmation = true;
+                }
+                _ => {
+                    state.show_paste_confirmation = true;
+                }
+            }
+            handle_key_event(&mut state, key, &tx, None).await.unwrap();
+            assert_eq!(state.input, "private draft", "context {mode}");
+            assert!(state.stashed_prompt.is_none());
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_handles_empty_prompt_and_exits_history_on_stash() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(16);
+        let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert!(state.stashed_prompt.is_none());
+        assert!(state.toast_queue.is_empty());
+        state.set_input_text("/resum");
+        crate::ui::services::suggestions::on_input_changed(&mut state);
+        assert!(state.show_command_hints);
+        state.history_index = Some(0);
+        state.history_input_snapshot = Some(crate::types::UserInput::from("old draft"));
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert!(state.input.is_empty());
+        assert!(!state.show_command_hints);
+        assert!(state.history_index.is_none());
+        assert!(state.history_input_snapshot.is_none());
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert_eq!(state.input, "/resum");
+        assert!(state.show_command_hints);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_keeps_unreadable_image_reference_and_cancels_late_clipboard() {
+        let mut state = ChatState::test_fixture();
+        insert_image_paste_block(&mut state, "/missing/stashed-image.png".into(), 10, 10);
+        state.input_intent = crate::types::InputIntent::Literal;
+        sync_input_from_textarea(&mut state);
+        let before = state.input.clone();
+        let (sender, result) = tokio::sync::oneshot::channel();
+        state.pending_clipboard_read = Some(crate::ui::state::PendingClipboardRead {
+            target: crate::ui::state::ClipboardTarget::Prompt {
+                session_id: state.active_session_id.clone(),
+                session_started_at: state.session_started_at,
+                next_message_id: state.next_message_id,
+            },
+            result,
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert!(state.input.is_empty());
+        assert!(state.pending_clipboard_read.is_none());
+        assert!(sender
+            .send(Ok(crate::ui::state::ClipboardPayload::Text("late".into())))
+            .is_err());
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert_eq!(state.input, before);
+        assert_eq!(state.paste_segments.len(), 1);
+        assert_eq!(state.input_intent, crate::types::InputIntent::Literal);
+        assert!(
+            state.prepared_input().is_err(),
+            "失效附件仍由发送校验，暂存不得删除引用"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_restores_editor_undo_history() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("draft");
+        state.textarea.insert_str(" changed");
+        sync_input_from_textarea(&mut state);
+        let (tx, _rx) = mpsc::channel(16);
+        let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        assert_eq!(state.input, "draft changed");
+        assert!(state.textarea.undo());
+        sync_input_from_textarea(&mut state);
+        assert_eq!(state.input, "draft");
     }
 
     /// 排队的输入按入队顺序拼回输入框，队列随之清空。
     #[test]
     fn restoring_the_queue_joins_messages_in_order() {
         let mut state = ChatState::new();
-        state.pending_user_messages.push_back("first".to_string());
-        state.pending_user_messages.push_back("second".to_string());
+        state
+            .pending_user_messages
+            .push_back(crate::types::UserInput::from("first"));
+        state
+            .pending_user_messages
+            .push_back(crate::types::UserInput::from("second"));
 
         assert!(restore_queued_messages_to_input(&mut state));
         assert_eq!(state.input, "first\nsecond");
@@ -3377,7 +4845,9 @@ mod tests {
     #[test]
     fn restoring_the_queue_keeps_the_half_typed_draft() {
         let mut state = ChatState::new();
-        state.pending_user_messages.push_back("queued".to_string());
+        state
+            .pending_user_messages
+            .push_back(crate::types::UserInput::from("queued"));
         state.textarea.insert_str("half typed");
         sync_input_from_textarea(&mut state);
 

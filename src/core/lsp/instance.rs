@@ -57,11 +57,12 @@ impl LspServerInstance {
         self.state = ServerState::Starting;
         self.started_at = Some(chrono::Utc::now().timestamp());
 
-        // TODO: 实际启动LSP服务器进程
-        // 这里简化处理，直接设置为运行状态
-        self.state = ServerState::Running;
-
-        Ok(())
+        self.state = ServerState::Error(
+            "LSP server process spawn is not implemented".to_string(),
+        );
+        return Err(LspInstanceError::StartFailed(
+            "LSP server process spawn is not implemented".to_string(),
+        ));
     }
 
     /// 停止服务器

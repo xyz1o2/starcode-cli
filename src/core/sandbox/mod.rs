@@ -1,6 +1,6 @@
 //! Sandbox module for command execution isolation
 //!
-//! # ⚠️ 未接线 —— 模块完整，但没有任何调用方
+//! # 未接线 —— 模块完整，但没有任何调用方
 //!
 //! 本模块实现了完整的隔离运行时（bubblewrap / Seatbelt / WSL2 / OpenSandbox
 //! 四条平台路径 + 代理 + 资源限制），**但**：
@@ -137,7 +137,7 @@ impl SandboxManager {
         #[cfg(target_os = "linux")]
         {
             vec![
-                "📦 Linux sandbox requires bubblewrap".to_string(),
+                "Linux sandbox requires bubblewrap".to_string(),
                 "".to_string(),
                 "Installation commands:".to_string(),
                 "  sudo apt install bubblewrap  # Debian/Ubuntu".to_string(),
@@ -148,7 +148,7 @@ impl SandboxManager {
         #[cfg(target_os = "macos")]
         {
             vec![
-                "📦 macOS sandbox uses the built-in sandbox-exec".to_string(),
+                "macOS sandbox uses the built-in sandbox-exec".to_string(),
                 "".to_string(),
                 "No additional installation required, system is already supported.".to_string(),
             ]
@@ -156,7 +156,7 @@ impl SandboxManager {
         #[cfg(target_os = "windows")]
         {
             vec![
-                "📦 Windows sandbox requires WSL2 (Windows Subsystem for Linux)".to_string(),
+                "Windows sandbox requires WSL2 (Windows Subsystem for Linux)".to_string(),
                 "".to_string(),
                 "WSL2 provides a complete Linux kernel with bubblewrap isolation support."
                     .to_string(),

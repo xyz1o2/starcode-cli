@@ -55,6 +55,11 @@ pub enum Modal {
     InputModal,
     /// 状态模态（provider/session 选择）
     StatusModal,
+    /// 工具权限确认 / AskUserQuestion 的顶层模态层。
+    ///
+    /// 状态仍由 `pending_confirmation_*` 持有；这个变体只负责让顶层渲染画覆盖层、
+    /// 让模态系统知道它是独占窗口。行内确认卡在它打开时隐藏。
+    PermissionConfirm,
 }
 
 /// Tabs for the plugin manager modal (mirrors Claude Code PluginSettings).
@@ -250,6 +255,9 @@ impl ChatState {
 
     pub fn pop_modal(&mut self) -> Option<Modal> {
         let modal = self.modal_stack.pop();
+        if matches!(modal, Some(Modal::LogSelector)) {
+            crate::ui::services::session_list::cancel_browser(self);
+        }
         if matches!(modal, Some(Modal::GlobalSearch)) {
             self.global_search_state.cancel_active_request();
         }
@@ -284,6 +292,7 @@ impl ChatState {
     }
 
     pub fn close_all_modals(&mut self) {
+        crate::ui::services::session_list::cancel_browser(self);
         if self
             .modal_stack
             .iter()
@@ -308,6 +317,41 @@ impl ChatState {
         !self.modal_stack.is_empty()
     }
 
+    /// 把当前工具审批提升为顶层模态。
+    ///
+    /// 状态真相源仍是 `pending_confirmation_*`；这里只维护覆盖层的存在性，
+    /// 并让行内卡片的缓存失效，避免旧帧把同一张卡再画一遍。
+    pub fn ensure_permission_modal(&mut self) {
+        if !self
+            .modal_stack
+            .iter()
+            .any(|m| matches!(m, Modal::PermissionConfirm))
+        {
+            self.modal_stack.push(Modal::PermissionConfirm);
+        }
+        if let Some(idx) = self.pending_confirmation_entry_idx {
+            self.rendered_cache.remove(&idx);
+            self.virtual_list.mark_dirty(idx);
+        }
+    }
+
+    /// 撤销权限确认覆盖层。用 `retain` 而不是 `pop`：审批期间用户仍可能打开
+    /// 别的浮层，`PermissionConfirm` 未必恰好在栈顶。
+    pub fn close_permission_modal(&mut self) {
+        if self
+            .modal_stack
+            .iter()
+            .any(|m| matches!(m, Modal::PermissionConfirm))
+        {
+            if let Some(idx) = self.pending_confirmation_entry_idx {
+                self.rendered_cache.remove(&idx);
+                self.virtual_list.mark_dirty(idx);
+            }
+            self.modal_stack
+                .retain(|m| !matches!(m, Modal::PermissionConfirm));
+        }
+    }
+
     // ---- palette (replaces the old `show_palette: bool`) ----
 
     pub fn is_palette_open(&self) -> bool {
@@ -315,16 +359,28 @@ impl ChatState {
     }
 
     /// Close any open palette instance.
+    ///
+    /// **同时清空导航历史。** 历史记的是"面板从哪一页走进来的"，面板一关，
+    /// 那个"来处"就不存在了 —— 留着它，下次打开面板时按 Esc 会跳回上一次
+    /// 停留的子页（模型页、provider 选项页……），而不是关闭面板。
+    ///
+    /// 真实症状：用户从 Providers 进去看模型，然后 Esc 关掉面板（历史里
+    /// 残留着 Main → Providers → Model），再按 Ctrl+P 打开 Main 页，敲一个
+    /// Esc —— 面板没关，反而跳进了模型页。
     pub fn close_palette(&mut self) {
         self.modal_stack.retain(|m| !matches!(m, Modal::Palette));
+        self.palette_history.clear();
     }
 
-    /// (Re)open the palette at `mode`: resets items/filter/selection.
+    /// (Re)open the palette at `mode`: resets filter/selection.
+    ///
+    /// 条目**不在这里缓存** —— 真正的来源是每次现算的
+    /// `palette::palette_display_items`（它要随过滤词、provider 列表、模型列表
+    /// 变化而变）。曾经这里存一份 `palette_items` 快照，但那份快照只写不读，
+    /// 与现算的结果常年不一致。
     pub fn open_palette(&mut self, mode: PaletteMode) {
         self.close_palette();
-        let items = crate::ui::components::palette::get_items(&mode, self);
         self.palette_mode = mode;
-        self.palette_items = items;
         self.selected_palette_index = 0;
         self.palette_filter.clear();
         self.input_modal_value.clear();
@@ -334,9 +390,7 @@ impl ChatState {
     /// Navigate within the open palette: push current mode onto history.
     pub fn push_palette_mode(&mut self, mode: PaletteMode) {
         self.palette_history.push(self.palette_mode.clone());
-        let items = crate::ui::components::palette::get_items(&mode, self);
         self.palette_mode = mode;
-        self.palette_items = items;
         self.selected_palette_index = 0;
         self.palette_filter.clear();
     }
@@ -542,7 +596,7 @@ impl ChatState {
     /// 直接置位会留下「两个同时 true」的非法状态，此后 ↑/↓/Enter 该听谁的只能靠
     /// `command_suggestions` 里一份没有文档的优先级顺序来裁决。
     pub fn open_provider_menu(&mut self) {
-        self.show_session_menu = false;
+        self.close_quick_menus();
         self.show_provider_menu = true;
         self.selected_provider_index = 0;
     }
@@ -555,6 +609,7 @@ impl ChatState {
 
     /// 关闭两个快捷菜单。
     pub fn close_quick_menus(&mut self) {
+        crate::ui::services::session_list::cancel_quick_menu(self);
         self.show_provider_menu = false;
         self.show_session_menu = false;
     }
@@ -1063,5 +1118,48 @@ mod tests {
 
         state.pop_modal();
         assert!(state.modal_stack.is_empty());
+    }
+
+    /// 关掉面板必须**清掉导航历史**。
+    ///
+    /// 回归点：历史记的是"从哪一页走进来的"，面板一关那个来处就没了。留着它，
+    /// 下次打开面板按 Esc 会跳回上一次停留的子页，而不是关闭面板 ——
+    /// 用户看到的是「按 Esc 面板没关，反而进了模型页」。
+    #[test]
+    fn closing_the_palette_forgets_where_it_came_from() {
+        let mut state = ChatState::new();
+        state.open_palette(PaletteMode::Main);
+        state.push_palette_mode(PaletteMode::Provider);
+        state.push_palette_mode(PaletteMode::ProviderOptions("openai".to_string()));
+        assert_eq!(state.palette_history.len(), 2);
+
+        state.close_palette();
+
+        assert!(
+            state.palette_history.is_empty(),
+            "面板关掉后不该还留着来路：{:?}",
+            state.palette_history
+        );
+    }
+
+    /// 面板内**回退一层**不该清掉整条历史。
+    ///
+    /// Back / Esc 在有历史时是"退回上一页"，历史还要留着让用户能再退回来。
+    /// 只有真正关闭面板（历史空了）才清。
+    #[test]
+    fn going_back_one_page_keeps_the_rest_of_the_history() {
+        let mut state = ChatState::new();
+        state.open_palette(PaletteMode::Main);
+        state.push_palette_mode(PaletteMode::Provider);
+        state.push_palette_mode(PaletteMode::Model);
+        assert_eq!(state.palette_history.len(), 2);
+
+        state.palette_history.pop();
+
+        assert_eq!(
+            state.palette_history.len(),
+            1,
+            "退一层只弹掉一层，剩下那层还得留着"
+        );
     }
 }

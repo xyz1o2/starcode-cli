@@ -64,8 +64,8 @@ fn calculate_usage_percentage(used: u64, total: u64) -> f64 {
 /// 
 /// 输出格式：
 /// - Normal: "Memory: 45.2MB (22.5%)"
-/// - Warning: "⚠ Memory: 1.2GB (60.0%)"
-/// - Critical: "✗ Memory: 1.8GB (90.0%)"
+/// - Warning: "Memory: 1.2GB (60.0%)"
+/// - Critical: "Memory: 1.8GB (90.0%)"
 pub fn render_memory_usage_indicator(usage: &MemoryUsage) -> Option<Line<'static>> {
     // 只在警告或危险状态显示
     if usage.status == MemoryStatus::Normal {
@@ -76,8 +76,8 @@ pub fn render_memory_usage_indicator(usage: &MemoryUsage) -> Option<Line<'static
     let formatted_size = format_file_size(usage.heap_used);
     
     let (icon, color) = match usage.status {
-        MemoryStatus::Warning => ("⚠", Color::Yellow),
-        MemoryStatus::Critical => ("✗", Color::Red),
+        MemoryStatus::Warning => ("", Color::Yellow),
+        MemoryStatus::Critical => ("", Color::Red),
         MemoryStatus::Normal => ("", Color::White),
     };
     
@@ -110,8 +110,8 @@ pub fn render_memory_usage_compact(usage: &MemoryUsage) -> Option<String> {
     let formatted_size = format_file_size(usage.heap_used);
     
     let icon = match usage.status {
-        MemoryStatus::Warning => "⚠",
-        MemoryStatus::Critical => "✗",
+        MemoryStatus::Warning => "",
+        MemoryStatus::Critical => "",
         MemoryStatus::Normal => "",
     };
     

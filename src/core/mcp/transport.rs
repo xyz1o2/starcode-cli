@@ -13,14 +13,19 @@ use tokio::sync::Mutex;
 pub trait Transport: Send + Sync {
     async fn start(&self) -> Result<(), McpError>;
     async fn send(&self, message: Value) -> Result<(), McpError>;
+    /// 独立控制发送路径。默认复用普通发送；stdio 的发送只短暂占用外层状态锁，
+    /// 取到写入端Arc后立即释放外层锁，因此等待响应时取消通知仍能被写出。
+    async fn send_control(&self, message: Value) -> Result<(), McpError> {
+        self.send(message).await
+    }
     async fn receive(&self) -> Result<Option<Value>, McpError>;
     async fn close(&self) -> Result<(), McpError>;
 }
 
 struct StdioTransportState {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    reader: Option<BufReader<ChildStdout>>,
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+    reader: Option<Arc<Mutex<BufReader<ChildStdout>>>>,
 }
 
 pub struct StdioTransport {
@@ -100,19 +105,22 @@ impl Transport for StdioTransport {
         }
 
         state.child = Some(child);
-        state.stdin = Some(stdin);
-        state.reader = Some(reader);
+        state.stdin = Some(Arc::new(Mutex::new(stdin)));
+        state.reader = Some(Arc::new(Mutex::new(reader)));
 
         Ok(())
     }
 
     async fn send(&self, message: Value) -> Result<(), McpError> {
-        let mut state = self.state.lock().await;
-        let stdin = state.stdin.as_mut().ok_or("Not connected")?;
+        let stdin = {
+            let state = self.state.lock().await;
+            state.stdin.clone().ok_or("Not connected")?
+        };
 
         let mut json_str = serde_json::to_string(&message)?;
         json_str.push('\n');
 
+        let mut stdin = stdin.lock().await;
         stdin.write_all(json_str.as_bytes()).await?;
         stdin.flush().await?;
 
@@ -120,11 +128,13 @@ impl Transport for StdioTransport {
     }
 
     async fn receive(&self) -> Result<Option<Value>, McpError> {
-        let mut state = self.state.lock().await;
-        let reader = state.reader.as_mut().ok_or("Not connected")?;
+        let reader = {
+            let state = self.state.lock().await;
+            state.reader.clone().ok_or("Not connected")?
+        };
 
         let mut line = String::new();
-        let bytes_read = reader.read_line(&mut line).await?;
+        let bytes_read = reader.lock().await.read_line(&mut line).await?;
 
         if bytes_read == 0 {
             return Ok(None); // EOF
@@ -364,13 +374,31 @@ impl StreamableHttpTransport {
             for (k, v) in hdrs {
                 let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
                     .map_err(|e| format!("Invalid header name {}: {}", k, e))?;
-                let val = reqwest::header::HeaderValue::from_str(v)
+                let mut val = reqwest::header::HeaderValue::from_str(v)
                     .map_err(|e| format!("Invalid header value for {}: {}", k, e))?;
+                val.set_sensitive(true);
                 headers.insert(name, val);
             }
         }
-        let client = reqwest::Client::builder()
+        let mut client = reqwest::Client::builder();
+        if !headers.is_empty() {
+            // 任意自定义头都可能携带凭据，不能随跨源跳转发送。
+            let limit = reqwest::redirect::Policy::default();
+            client = client.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|origin| origin.origin() != attempt.url().origin())
+                {
+                    attempt.stop()
+                } else {
+                    limit.redirect(attempt)
+                }
+            }));
+        }
+        let client = client
             .default_headers(headers)
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
         Ok(Self {
@@ -480,9 +508,7 @@ impl Transport for StreamableHttpTransport {
             return Err(self.handle_401_response(&resp).await);
         }
 
-        if !resp.status().is_success() && resp.status().as_u16() != 202 {
-            return Err(format!("HTTP POST failed with status: {}", resp.status()).into());
-        }
+        let status = resp.status();
 
         if let Some(sid_val) = resp.headers().get("Mcp-Session-Id") {
             if let Ok(sid_str) = sid_val.to_str() {
@@ -518,17 +544,115 @@ impl Transport for StreamableHttpTransport {
             }
         }
 
+        if !status.is_success() && status.as_u16() != 202 {
+            return Err(format!("HTTP POST failed with status: {}", status).into());
+        }
+
         Ok(())
     }
 
     async fn receive(&self) -> Result<Option<Value>, McpError> {
-        let mut buf = self.buffer.lock().await;
-        Ok(buf.pop_front())
+        loop {
+            let message = self.buffer.lock().await.pop_front();
+            if let Some(message) = message {
+                return Ok(Some(message));
+            }
+            // HTTP 请求是逐次 POST：没有后台推送时缓冲区为空是正常的，
+            // 不能把它当作连接关闭，否则读取任务会永久退出。
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     async fn close(&self) -> Result<(), McpError> {
         *self.session_id.lock().await = None;
         self.buffer.lock().await.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn stdio_control_send_is_not_blocked_by_pending_receive() {
+        let config: TransportConfig = serde_json::from_value(serde_json::json!({
+            "type": "stdio",
+            "command": "sh",
+            "args": ["-c", "while IFS= read -r line; do printf '%s\\n' \"$line\"; done"]
+        }))
+        .unwrap();
+        let transport = StdioTransport::new(&config).unwrap();
+        transport.start().await.unwrap();
+
+        let receive_transport = StdioTransport {
+            config: transport.config.clone(),
+            state: transport.state.clone(),
+        };
+        let receiver = tokio::spawn(async move { receive_transport.receive().await });
+
+        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(2), transport.send_control(serde_json::json!({"method": "notifications/cancelled", "params": {"requestId": 7}})))
+            .await
+            .expect("control send must complete while receive is pending")
+            .expect("control send should succeed");
+
+        let received = tokio::time::timeout(Duration::from_secs(2), receiver)
+            .await
+            .expect("receive should complete after control send")
+            .expect("receiver task should not panic")
+            .expect("receive should return a value");
+        let value = received.expect("receive should yield a JSON message");
+        assert_eq!(value["method"], "notifications/cancelled");
+        assert_eq!(value["params"]["requestId"], 7);
+        transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_headers_reach_the_configured_origin_but_not_a_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = other.local_addr().unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "type": "http", "url": url, "headers": {"X-Fixture": "fixture-value"}
+        }))
+        .unwrap();
+        let transport = StreamableHttpTransport::new(&config).unwrap();
+        let origin = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut found = false;
+            loop {
+                let mut line = String::new();
+                assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("X-Fixture") {
+                        assert_eq!(value.trim(), "fixture-value");
+                        found = true;
+                    }
+                }
+            }
+            assert!(found);
+            socket.get_mut().write_all(format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{redirect}/mcp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+        };
+        let request = async {
+            let error = transport.send(serde_json::json!({})).await.unwrap_err();
+            assert!(error.to_string().contains("307"));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = async { tokio::join!(origin, request); } => {},
+                connection = other.accept() => panic!("cross-origin redirect followed: {}", connection.is_ok()),
+            }
+        }).await.expect("HTTP fixture timed out");
     }
 }

@@ -3,8 +3,6 @@
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::on_off;
 use crate::commands::parity::core::push_msg;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// 载入**所有来源**的 SKILL.md（项目 / 全局 / 扩展安装）。
@@ -215,7 +213,7 @@ pub async fn skill_store(mut ctx: CommandContext<'_>, args: &[String]) -> Comman
                     &mut ctx,
                     format!(
                         "{} **{}** ({}) — {}\n\nReload with `/reload-plugins`.",
-                        if r.success { "✓" } else { "✗" },
+                        if r.success { "" } else { "" },
                         r.name,
                         r.extension_type,
                         r.message
@@ -237,7 +235,7 @@ pub async fn skill_store(mut ctx: CommandContext<'_>, args: &[String]) -> Comman
                     &mut ctx,
                     format!(
                         "{} **{}** — {}",
-                        if r.success { "✓" } else { "✗" },
+                        if r.success { "" } else { "" },
                         r.name,
                         r.message
                     ),
@@ -330,7 +328,7 @@ pub(crate) fn render_store_entries(
             e.extension_type,
             e.version,
             if registry.is_installed(&e.name) {
-                "✓"
+                ""
             } else {
                 "-"
             },

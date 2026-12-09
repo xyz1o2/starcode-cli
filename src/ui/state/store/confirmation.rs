@@ -19,6 +19,7 @@ impl ChatState {
         // 排队时把 outcome 写成占位文案，现在要恢复成可回答的选项列表。
         if let Some(confirmation) = self.chat_history[queued.entry_idx].confirmation.as_mut() {
             confirmation.outcome = None;
+            confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Pending;
         }
         self.chat_history[queued.entry_idx].is_streaming = Some(false);
         self.rendered_cache.remove(&queued.entry_idx);
@@ -38,6 +39,8 @@ impl ChatState {
         self.pending_question_index = 0;
         self.pending_question_answers.clear();
         self.chat_list_state.select(Some(queued.entry_idx));
+        self.auto_follow = true;
+        self.ensure_permission_modal();
         true
     }
 
@@ -50,9 +53,8 @@ impl ChatState {
         for item in queued {
             if let Some(entry) = self.chat_history.get_mut(item.entry_idx) {
                 if let Some(confirmation) = entry.confirmation.as_mut() {
-                    if confirmation.outcome.is_none() {
-                        confirmation.outcome = Some(reason.to_string());
-                    }
+                    confirmation.outcome = Some(reason.to_string());
+                    confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Cancelled;
                 }
             }
             self.rendered_cache.remove(&item.entry_idx);
@@ -74,13 +76,9 @@ impl ChatState {
         for idx in removed {
             if let Some(entry) = self.chat_history.get_mut(idx) {
                 if let Some(confirmation) = entry.confirmation.as_mut() {
-                    if confirmation.outcome.is_none() {
-                        confirmation.outcome = Some(crate::core::i18n::t(
-                            "ui.confirm.cancelled_turn",
-                            "已取消 · 对应工具已有结果",
-                            "Cancelled — the tool already finished",
-                        ));
-                    }
+                    confirmation.outcome =
+                        Some(crate::core::i18n::t1("ui.confirm.cancelled_tool_done"));
+                    confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Cancelled;
                 }
             }
             self.rendered_cache.remove(&idx);
@@ -90,6 +88,7 @@ impl ChatState {
 
     /// 当前这张卡处理完了，接上下一张排队的卡。
     pub fn clear_pending_confirmation(&mut self) {
+        self.close_permission_modal();
         self.is_awaiting_confirmation = false;
         self.pending_tool_call_id = None;
         self.pending_confirmation_originating_id = None;
@@ -101,6 +100,8 @@ impl ChatState {
         self.pending_question_selections.clear();
         self.pending_question_index = 0;
         self.pending_question_answers.clear();
-        self.activate_next_queued_confirmation();
+        if !self.activate_next_queued_confirmation() {
+            self.auto_follow = true;
+        }
     }
 }

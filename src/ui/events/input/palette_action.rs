@@ -9,6 +9,9 @@ pub(crate) async fn execute_palette_action(
     action: PaletteAction,
     agent_tx: &mpsc::Sender<AgentRequest>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if crate::ui::services::session_restore::block_submission(state) {
+        return Ok(());
+    }
     match action {
         PaletteAction::Navigate(mode) => {
             state.palette_history.push(state.palette_mode.clone());
@@ -31,9 +34,7 @@ pub(crate) async fn execute_palette_action(
             // Entering from the settings modal (ShowStatus closes the palette)
             // must reopen the palette, otherwise navigation appears to do nothing.
             state.pop_modal();
-            let items = crate::ui::components::palette::get_items(&mode, state);
             state.palette_mode = mode;
-            state.palette_items = items;
             state.selected_palette_index = 0;
             state.palette_filter.clear();
             if !state.is_palette_open() {
@@ -79,10 +80,6 @@ pub(crate) async fn execute_palette_action(
             } else {
                 state.palette_mode = crate::ui::state::palette::PaletteMode::Model;
             }
-            state.palette_items = crate::ui::components::palette::get_items(
-                &crate::ui::state::palette::PaletteMode::Model,
-                state,
-            );
             state.selected_palette_index =
                 crate::ui::components::palette::model_selection_index(state);
             let _ = agent_tx
@@ -101,10 +98,8 @@ pub(crate) async fn execute_palette_action(
             state.open_market_modal().await;
         }
         PaletteAction::ShowSessionMenu => {
-            let sessions = crate::utils::session_manager::list_session_summaries()
-                .await
-                .unwrap_or_default();
-            open_session_selection_menu(state, true, sessions);
+            use crate::ui::services::session_list::{self, Target};
+            session_list::start(state, Target::QuickMenu { from_palette: true });
         }
         PaletteAction::SetModel { model, provider_id } => {
             // If conversation has history, preserve the existing confirmation gate. Only the
@@ -133,11 +128,8 @@ pub(crate) async fn execute_palette_action(
                 state.pending_model_confirmation = true;
                 // 提示本体由状态栏那一行常驻渲染（见 status_line::build_status_lines）——
                 // 只写进 `current_status_line` 的话，空闲状态下它根本不显示。
-                state.current_status_line = Some(crate::core::i18n::t(
-                    "ui.model.confirm_switch",
-                    &format!("切换模型到 {}? (y/n)", model),
-                    &format!("Switch model to {}? (y/n)", model),
-                ));
+                state.current_status_line =
+                    Some(crate::core::i18n::t1("ui.model.confirm_switch").replace("{0}", &model));
                 return Ok(());
             }
 
@@ -214,7 +206,6 @@ pub(crate) async fn execute_palette_action(
         PaletteAction::Back => {
             if let Some(prev_mode) = state.palette_history.pop() {
                 state.palette_mode = prev_mode.clone();
-                state.palette_items = crate::ui::components::palette::get_items(&prev_mode, state);
                 state.selected_palette_index = 0;
                 state.palette_filter.clear();
             } else {
@@ -230,7 +221,8 @@ pub(crate) async fn execute_palette_action(
         }
         PaletteAction::TypeCommand(cmd) => {
             state.close_palette();
-            state.input = cmd;
+            state.set_input_text(&cmd);
+            crate::ui::services::suggestions::on_input_changed(state);
         }
         PaletteAction::SelectProvider(provider_id) => {
             state.available_models.clear();
@@ -308,13 +300,9 @@ pub(crate) async fn execute_palette_action(
                 0,
                 &format!(
                     "{} {}，{}",
-                    crate::core::i18n::t("provider.selected", "已选择", "Selected"),
+                    crate::core::i18n::t1("provider.selected"),
                     provider_id,
-                    crate::core::i18n::t(
-                        "provider.next_select_model",
-                        "接下来选择模型",
-                        "now select a model"
-                    )
+                    crate::core::i18n::t1("provider.next_select_model")
                 ),
             );
             // 先用磁盘缓存把面板填上：这个 provider 以前拉过的话，一按就是完整列表，
@@ -373,26 +361,8 @@ pub(crate) async fn execute_palette_action(
             crate::ui::app::logic::emit_status_text(state, 0, &format!("Output style: {}", style));
         }
         PaletteAction::ShowLogSelector => {
-            state.close_palette();
-            state.open_log_selector();
-            state.log_selector_state.begin_loading();
-
-            match crate::utils::session_manager::list_session_summaries().await {
-                Ok(sessions) => {
-                    state
-                        .log_selector_state
-                        .set_sessions(sessions.into_iter().map(Into::into).collect());
-                }
-                Err(error) => {
-                    let error = error.to_string();
-                    state.log_selector_state.set_load_error(error.clone());
-                    crate::ui::app::logic::emit_status_text(
-                        state,
-                        0,
-                        &format!("Could not load saved sessions: {}", error),
-                    );
-                }
-            }
+            use crate::ui::services::session_list::{self, Target};
+            session_list::start(state, Target::Browser);
         }
         PaletteAction::ShowContextViz => {
             state.close_palette();
@@ -451,11 +421,7 @@ pub(crate) async fn execute_palette_action(
         PaletteAction::CreatePr => {
             state.close_palette();
             // Send a message to the agent to create a PR
-            let msg = crate::core::i18n::t(
-                "ui.pr.create_request",
-                "请帮我创建一个 Pull Request。使用 `gh pr create` 命令，自动填充标题和描述。",
-                "Please help me create a Pull Request. Use `gh pr create` command with auto-filled title and description.",
-            ).to_string();
+            let msg = crate::core::i18n::t1("ui.pr.create_request").to_string();
             let message_id = state.next_message_id;
             state.next_message_id += 1;
             state.chat_history.push(crate::types::ChatEntry::new(
@@ -475,20 +441,14 @@ pub(crate) async fn execute_palette_action(
             crate::ui::app::logic::emit_status_text(
                 state,
                 0,
-                &crate::core::i18n::t(
-                    "ui.status.colorblind",
-                    &format!(
-                        "色盲模式: {}",
-                        if state.colorblind_mode {
-                            "开启"
-                        } else {
-                            "关闭"
-                        }
-                    ),
-                    &format!(
-                        "Colorblind mode: {}",
-                        if state.colorblind_mode { "ON" } else { "OFF" }
-                    ),
+                &format!(
+                    "{}: {}",
+                    crate::core::i18n::t1("ui.status.colorblind"),
+                    crate::core::i18n::t1(if state.colorblind_mode {
+                        "ui.status.colorblind.on"
+                    } else {
+                        "ui.status.colorblind.off"
+                    })
                 ),
             );
         }

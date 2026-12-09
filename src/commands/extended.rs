@@ -309,24 +309,12 @@ pub async fn session_list(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Co
     Ok(())
 }
 
-pub async fn session_resume(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
-    let session_id = args.first().cloned().unwrap_or_default();
-    if session_id.is_empty() {
-        // 无 id：打开交互式会话选择菜单（与 /resume 一致），而不是打印用法
-        let sessions = crate::utils::session_manager::list_session_summaries()
-            .await
-            .unwrap_or_default();
-        if sessions.is_empty() {
-            ctx.state.current_status_line = Some("No saved sessions yet.".to_string());
-            return Ok(());
-        }
-        ctx.state.close_palette();
-        ctx.state.open_session_menu();
-        ctx.state.available_sessions = sessions;
-        ctx.state.selected_session_index = 0;
-        return Ok(());
-    }
-    // 带 id：委托给真正能恢复会话的 /resume 路径（session_manager 后端）
+pub async fn session_resume(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+    let args = if args.first().is_some_and(String::is_empty) {
+        Vec::new()
+    } else {
+        args
+    };
     crate::commands::chat::resume_cmd(ctx, args).await
 }
 
@@ -518,21 +506,24 @@ pub async fn agent_delete(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
 
 // ── Workflow Commands ─────────────────────────────────────────────
 
-pub async fn workflow_list(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
-    push_msg(
-        &mut ctx,
-        "Workflow definitions:\nUse /workflows to list project workflow files.",
-    );
-    Ok(())
+pub async fn workflow_list(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+    crate::commands::compat::workflows(ctx, args).await
 }
 
 pub async fn workflow_run(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let name = args.first().cloned().unwrap_or_default();
-    if name.is_empty() {
-        push_msg(&mut ctx, "Usage: /workflow run <name>");
+    if name.is_empty() || args.len() != 1 {
+        push_msg(&mut ctx, crate::core::i18n::t1("workflow.run.usage"));
         return Ok(());
     }
-    push_msg(&mut ctx, format!("Run workflow: {}", name));
+    crate::core::tools::workflow::validate_workflow_name(&name)?;
+    let message_id = ctx.state.next_message_id;
+    ctx.state.next_message_id += 1;
+    let input = serde_json::json!({"workflow": name});
+    ctx.agent_tx.send(AgentRequest::SendMessage {
+        message_id,
+        message: format!("Execute the named project shell workflow through WorkflowTool using these JSON arguments: {input}. Report the actual tool result; do not claim success before execution."),
+    }).await.map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -542,13 +533,14 @@ pub async fn workflow_create(mut ctx: CommandContext<'_>, args: Vec<String>) -> 
         push_msg(&mut ctx, "Usage: /workflow create <name>");
         return Ok(());
     }
-    push_msg(
-        &mut ctx,
-        format!(
-            "Create workflow: {}\nCreate a .star/workflows/{}.md file.",
-            name, name
-        ),
-    );
+    crate::core::tools::workflow::validate_workflow_name(&name)?;
+    let request = serde_json::json!({"workflow": name, "requirements": args[1..].join(" ")});
+    let message_id = ctx.state.next_message_id;
+    ctx.state.next_message_id += 1;
+    ctx.agent_tx.send(AgentRequest::SendMessage {
+        message_id,
+        message: format!("Create a project shell workflow for this request: {request}. Resolve the workflows directory using the nearest project .star directory, as WorkflowTool does. Inspect existing files first, preserve existing work, and create a valid <name>.json with non-empty steps containing command strings, or <name>.sh. Use normal file tools and their approval flow. Do not execute the workflow unless requested. Report actual changes."),
+    }).await.map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -558,7 +550,14 @@ pub async fn workflow_edit(mut ctx: CommandContext<'_>, args: Vec<String>) -> Co
         push_msg(&mut ctx, "Usage: /workflow edit <name>");
         return Ok(());
     }
-    push_msg(&mut ctx, format!("Edit workflow: {}", name));
+    crate::core::tools::workflow::validate_workflow_name(&name)?;
+    let request = serde_json::json!({"workflow": name, "requirements": args[1..].join(" ")});
+    let message_id = ctx.state.next_message_id;
+    ctx.state.next_message_id += 1;
+    ctx.agent_tx.send(AgentRequest::SendMessage {
+        message_id,
+        message: format!("Inspect and edit the existing project shell workflow for this request: {request}. Resolve the nearest project .star/workflows directory as WorkflowTool does, checking <name>.json before <name>.sh. Read before editing and preserve unrelated changes. If requirements are absent, inspect the definition and ask what should change before writing. Use normal file tools and their approval flow. Do not execute it unless requested. Report actual changes."),
+    }).await.map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -860,13 +859,12 @@ pub async fn suggestions_cmd(mut ctx: CommandContext<'_>, args: Vec<String>) -> 
             ctx.state.proactive_suggestions.clear_all();
             push_msg(&mut ctx, "All suggestions cleared.".to_string());
         }
-        "on" => {
-            ctx.state.proactive_suggestions.enabled = true;
-            push_msg(&mut ctx, "Proactive suggestions enabled.".to_string());
-        }
-        "off" => {
-            ctx.state.proactive_suggestions.enabled = false;
-            push_msg(&mut ctx, "Proactive suggestions disabled.".to_string());
+        "on" | "off" => {
+            // 走 `/proactive` 的同一条路径：只改 `enabled` 会让**用户偏好**
+            // 与有效值分叉 —— 用户用 `/suggestions off` 关掉的建议，会被
+            // 一次 `/poor on` + `/poor off` 悄悄打开。偏好与有效值必须
+            // 在同一个地方合成。
+            return crate::commands::parity::proactive(ctx, args).await;
         }
         _ => {
             push_msg(
@@ -1010,9 +1008,9 @@ pub async fn notifications_cmd(mut ctx: CommandContext<'_>, args: Vec<String>) -
                 for n in unread.iter().take(20) {
                     let icon = match n.notification_type {
                         crate::core::notifications::NotificationType::Info => "ℹ",
-                        crate::core::notifications::NotificationType::Success => "✓",
-                        crate::core::notifications::NotificationType::Warning => "⚠",
-                        crate::core::notifications::NotificationType::Error => "✗",
+                        crate::core::notifications::NotificationType::Success => "",
+                        crate::core::notifications::NotificationType::Warning => "",
+                        crate::core::notifications::NotificationType::Error => "",
                     };
                     let time = chrono::DateTime::from_timestamp(n.timestamp, 0)
                         .map(|dt| dt.format("%H:%M:%S").to_string())
@@ -1031,9 +1029,9 @@ pub async fn notifications_cmd(mut ctx: CommandContext<'_>, args: Vec<String>) -
                 for n in all.iter().rev().take(30) {
                     let _icon = match n.notification_type {
                         crate::core::notifications::NotificationType::Info => "ℹ",
-                        crate::core::notifications::NotificationType::Success => "✓",
-                        crate::core::notifications::NotificationType::Warning => "⚠",
-                        crate::core::notifications::NotificationType::Error => "✗",
+                        crate::core::notifications::NotificationType::Success => "",
+                        crate::core::notifications::NotificationType::Warning => "",
+                        crate::core::notifications::NotificationType::Error => "",
                     };
                     let read_marker = if n.read { " " } else { "!" };
                     let time = chrono::DateTime::from_timestamp(n.timestamp, 0)
@@ -1354,7 +1352,7 @@ pub async fn rewind(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
         if snapshots.is_empty() {
             push_msg(
                 &mut ctx,
-                "⚠️ No file-history snapshots found.\n\n\
+                "No file-history snapshots found.\n\n\
                  Snapshots are created automatically when write_file / edit / multi_edit modify files. \
                  Try writing a file first.",
             );
@@ -1366,7 +1364,7 @@ pub async fn rewind(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
         let start = snapshots.len().saturating_sub(display_count);
         let recent = &snapshots[start..];
 
-        let mut lines = String::from("📋 File-history snapshots (newest last):\n\n");
+        let mut lines = String::from("File-history snapshots (newest last):\n\n");
         lines
             .push_str("  id                            | time              | tool       | files\n");
         lines
@@ -1418,7 +1416,7 @@ pub async fn rewind(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
         push_msg(
             &mut ctx,
             format!(
-                "⚠️ Snapshot '{}' not found. Run /rewind (no args) to list available snapshots.",
+                "Snapshot '{}' not found. Run /rewind (no args) to list available snapshots.",
                 target
             ),
         );
@@ -1441,7 +1439,7 @@ pub async fn rewind(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
 
     push_msg(
         &mut ctx,
-        format!("✅ Rewound to snapshot: {}\n\n{}", target, summary),
+        format!("Rewound to snapshot: {}\n\n{}", target, summary),
     );
 
     Ok(())
@@ -1502,7 +1500,7 @@ pub fn add_working_dir_to_state(
 
     state.extra_working_dirs.push(canonical.clone());
     Ok(format!(
-        "✅ Added working directory: {}\n\nExtra working directories: {}. \
+        "Added working directory: {}\n\nExtra working directories: {}. \
          Files under it are now accessible via @ mentions.",
         canonical.display(),
         state.extra_working_dirs.len()
@@ -1534,7 +1532,7 @@ pub async fn add_dir(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     let path = args.join(" ");
     match add_working_dir_to_state(ctx.state, &path) {
         Ok(msg) => push_msg(&mut ctx, msg),
-        Err(e) => push_msg(&mut ctx, format!("❌ {}", e)),
+        Err(e) => push_msg(&mut ctx, format!("{}", e)),
     }
     Ok(())
 }
@@ -1603,7 +1601,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     if ctx.state.is_processing || ctx.state.is_streaming {
         push_msg(
             &mut ctx,
-            "❌ Cannot change the working directory while a turn is running. Wait for the reply to finish, then run `/cd` again.",
+            "Cannot change the working directory while a turn is running. Wait for the reply to finish, then run `/cd` again.",
         );
         return Ok(());
     }
@@ -1612,7 +1610,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     let target = match resolve_cd_target(&args.join(" "), &base) {
         Ok(target) => target,
         Err(error) => {
-            push_msg(&mut ctx, format!("❌ {}", error));
+            push_msg(&mut ctx, format!("{}", error));
             return Ok(());
         }
     };
@@ -1638,7 +1636,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     {
         push_msg(
             &mut ctx,
-            "❌ Agent worker is unavailable; the working directory was not changed.",
+            "Agent worker is unavailable; the working directory was not changed.",
         );
         return Ok(());
     }
@@ -1646,6 +1644,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     match response_rx.recv().await {
         Some(Ok(())) => {
             let released_session = ctx.state.active_session_id.take();
+            ctx.state.session_schedules.change_session();
             ctx.state.current_session_title = None;
             // The status-line poller follows the live root, but clear the old
             // project's values immediately so the next frame cannot show them.
@@ -1653,7 +1652,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
             ctx.state.git_status = None;
 
             let mut message = format!(
-                "✅ Session moved to `{}`.\n\nThe conversation is unchanged. Sessions, memory, skills and the context index now resolve from this directory and refresh on the next turn.",
+                "Session moved to `{}`.\n\nThe conversation is unchanged. Sessions, memory, skills and the context index now resolve from this directory and refresh on the next turn.",
                 target.display()
             );
             if let Some(id) = released_session {
@@ -1665,15 +1664,12 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
             push_msg(&mut ctx, message);
         }
         Some(Err(error)) => {
-            push_msg(
-                &mut ctx,
-                format!("❌ Could not change directory: {}", error),
-            );
+            push_msg(&mut ctx, format!("Could not change directory: {}", error));
         }
         None => {
             push_msg(
                 &mut ctx,
-                "❌ Agent worker dropped the directory-change request.",
+                "Agent worker dropped the directory-change request.",
             );
         }
     }
@@ -1738,7 +1734,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
     if ctx.state.is_processing || ctx.state.is_streaming {
         push_msg(
             &mut ctx,
-            "❌ Cannot branch while a turn is running. Wait for the reply to finish, then run `/branch` again.",
+            "Cannot branch while a turn is running. Wait for the reply to finish, then run `/branch` again.",
         );
         return Ok(());
     }
@@ -1790,7 +1786,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
         push_msg(
             &mut ctx,
             format!(
-                "❌ Could not save the original conversation before branching: {}. Nothing changed.",
+                "Could not save the original conversation before branching: {}. Nothing changed.",
                 error
             ),
         );
@@ -1814,7 +1810,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
         push_msg(
             &mut ctx,
             format!(
-                "❌ Original saved as `{}`, but the branch could not be saved: {}. The session was not switched.",
+                "Original saved as `{}`, but the branch could not be saved: {}. The session was not switched.",
                 original_id, error
             ),
         );
@@ -1822,11 +1818,12 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
     }
 
     ctx.state.active_session_id = Some(branch_id.clone());
+    ctx.state.session_schedules.change_session();
     ctx.state.current_session_title = Some(branch_id.clone());
     push_msg(
         &mut ctx,
         format!(
-            "🌿 Branched conversation as `{}` ({} messages).\n\n\
+            "Branched conversation as `{}` ({} messages).\n\n\
              Original preserved as `{}`.\n\
              Future snapshots go to the branch. Return with `/resume {}`.",
             branch_id,
@@ -1881,7 +1878,7 @@ pub async fn list_agents(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
                     .replace('\n', " ")
                     .replace('|', "\\|");
                 let status = if task.is_error {
-                    format!("{:?} ⚠", task.status)
+                    format!("{:?} ", task.status)
                 } else {
                     format!("{:?}", task.status)
                 };
@@ -1919,15 +1916,17 @@ pub async fn effort(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
     let level = args[0].to_lowercase();
     let effort = match level.as_str() {
         "off" | "none" | "disable" | "disabled" => crate::types::ThinkingEffort::Off,
+        "auto" => crate::types::ThinkingEffort::Auto,
         "low" => crate::types::ThinkingEffort::Low,
-        "medium" | "auto" => crate::types::ThinkingEffort::Medium,
+        "medium" => crate::types::ThinkingEffort::Medium,
         "high" => crate::types::ThinkingEffort::High,
-        "xhigh" | "max" | "ultra" | "ultrathink" => crate::types::ThinkingEffort::Xhigh,
+        "xhigh" | "ultra" | "ultrathink" => crate::types::ThinkingEffort::Xhigh,
+        "max" => crate::types::ThinkingEffort::Max,
         other => {
             push_msg(
                 &mut ctx,
                 format!(
-                    "❌ Unknown effort level: {}. Usage: /effort [off|low|medium|high|xhigh]",
+                    "Unknown effort level: {}. Usage: /effort [auto|off|low|medium|high|xhigh|max]",
                     other
                 ),
             );
@@ -1958,7 +1957,7 @@ pub async fn effort(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
     ) {
         // 模型压根没有思考开关时说清楚，否则用户以为设了没生效
         msg.push_str(
-            "\n\n⚠️ The current model has no thinking mode — this takes effect \
+            "\n\nThe current model has no thinking mode — this takes effect \
              after you switch to one that does.",
         );
     }
@@ -2061,7 +2060,7 @@ pub async fn fast(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
         other => {
             push_msg(
                 &mut ctx,
-                format!("❌ Unknown action: {}. Usage: /fast [on|off]", other),
+                format!("Unknown action: {}. Usage: /fast [on|off]", other),
             );
             return Ok(());
         }
@@ -2165,6 +2164,89 @@ pub async fn fast(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
 mod runtime_settings_tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn workflow_run_dispatches_a_request_and_rejects_directory_names() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let (agent_tx, mut agent_rx) = mpsc::channel(1);
+        let expected_id = state.next_message_id;
+        workflow_run(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            vec!["build-check".into()],
+        )
+        .await
+        .unwrap();
+        let AgentRequest::SendMessage {
+            message_id,
+            message,
+        } = agent_rx.try_recv().unwrap()
+        else {
+            panic!("expected workflow execution request");
+        };
+        assert_eq!(message_id, expected_id);
+        assert!(
+            message.contains("WorkflowTool") && message.contains(r#"{"workflow":"build-check"}"#)
+        );
+        let next_id = state.next_message_id;
+        assert!(workflow_run(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx
+            },
+            vec!["../outside".into()]
+        )
+        .await
+        .is_err());
+        assert_eq!(state.next_message_id, next_id);
+        assert!(agent_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn workflow_commands_dispatch_edits_and_reject_extra_run_arguments() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(4);
+        let next_id = state.next_message_id;
+        workflow_run(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec!["build".into(), "ignored".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.next_message_id, next_id);
+        assert!(rx.try_recv().is_err());
+        workflow_create(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec!["build".into(), "run checks".into()],
+        )
+        .await
+        .unwrap();
+        workflow_edit(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec!["build".into(), "add lint".into()],
+        )
+        .await
+        .unwrap();
+        for expected in ["run checks", "add lint"] {
+            let AgentRequest::SendMessage { message, .. } = rx.try_recv().unwrap() else {
+                panic!("expected agent request");
+            };
+            assert!(message.contains(expected));
+            assert!(message.contains(".json") && message.contains(".sh"));
+            assert!(!message.contains(".md"));
+        }
+    }
 
     #[tokio::test]
     async fn effort_queues_a_persistent_request_without_changing_active_state() {
@@ -2374,7 +2456,7 @@ pub async fn fork(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
     {
         Ok(()) => {
             let mut msg = format!(
-                "🍴 Forked session saved as `{}` ({} messages).\n\n\
+                "Forked session saved as `{}` ({} messages).\n\n\
                  The fork preserves the conversation up to this point. \
                  Resume it later with `/chat resume {}`.",
                 fork_id,
@@ -2399,7 +2481,7 @@ pub async fn fork(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
             }
             push_msg(&mut ctx, msg);
         }
-        Err(e) => push_msg(&mut ctx, format!("❌ Fork failed: {}", e)),
+        Err(e) => push_msg(&mut ctx, format!("Fork failed: {}", e)),
     }
     Ok(())
 }
@@ -2451,7 +2533,7 @@ pub async fn subtask(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     {
         push_msg(
             &mut ctx,
-            "❌ Subtask could not reach the agent worker. Is the session still running?",
+            "Subtask could not reach the agent worker. Is the session still running?",
         );
         return Ok(());
     }
@@ -2460,13 +2542,13 @@ pub async fn subtask(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         match tokio::time::timeout(std::time::Duration::from_secs(5), response_rx.recv()).await {
             Ok(Some(Ok(launch))) => launch,
             Ok(Some(Err(error))) => {
-                push_msg(&mut ctx, format!("❌ Subtask failed to start: {}", error));
+                push_msg(&mut ctx, format!("Subtask failed to start: {}", error));
                 return Ok(());
             }
             Ok(None) => {
                 push_msg(
                     &mut ctx,
-                    "❌ Subtask failed to start: the agent worker closed the response channel.",
+                    "Subtask failed to start: the agent worker closed the response channel.",
                 );
                 return Ok(());
             }

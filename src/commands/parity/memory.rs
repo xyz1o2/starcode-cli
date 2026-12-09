@@ -6,8 +6,6 @@ use crate::commands::parity::core::on_off;
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::star_dir;
 use crate::commands::parity::team_mail::now_ms;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// 项目级分类记忆库根目录：`.star/memory/`
@@ -29,7 +27,7 @@ pub async fn local_memory(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
     let mut mgr = match classified_manager() {
         Ok(m) => m,
         Err(e) => {
-            push_msg(&mut ctx, format!("⚠️ {}", e));
+            push_msg(&mut ctx, format!("{}", e));
             return Ok(());
         }
     };
@@ -115,9 +113,9 @@ pub(crate) fn add_local_memory(
     match mgr.store(memory) {
         Ok(()) => {
             let _ = mgr.save_index();
-            format!("🧠 Stored [{}] **{}** (`{}`).", mem_type, title, id)
+            format!("Stored [{}] **{}** (`{}`).", mem_type, title, id)
         }
-        Err(e) => format!("⚠️ {}", e),
+        Err(e) => format!("{}", e),
     }
 }
 
@@ -336,7 +334,7 @@ pub async fn local_vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
             }
             if plaintext {
                 s.push_str(
-                    "\n⚠️ Values are stored unencrypted on this platform. Prefer env vars or a \
+                    "\nValues are stored unencrypted on this platform. Prefer env vars or a \
                      system keychain for production secrets.\n",
                 );
             }
@@ -344,8 +342,8 @@ pub async fn local_vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
         }
         "set" | "put" => match (args.get(1), args.get(2)) {
             (Some(k), Some(v)) => match mgr.store(k, v) {
-                Ok(()) => format!("🔐 Stored `{}` in the local vault.", k),
-                Err(e) => format!("⚠️ {}", e),
+                Ok(()) => format!("Stored `{}` in the local vault.", k),
+                Err(e) => format!("{}", e),
             },
             _ => "Usage: `/local-vault set <key> <value>`".to_string(),
         },
@@ -355,14 +353,14 @@ pub async fn local_vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
                 // Vault 条目一律按机密处理，只回报长度而不回显明文
                 Ok(Some(v)) => format!("`{}` = <set, {} chars>", k, v.chars().count()),
                 Ok(None) => format!("`{}` is not in the vault.", k),
-                Err(e) => format!("⚠️ {}", e),
+                Err(e) => format!("{}", e),
             },
         },
         "rm" | "delete" => match args.get(1) {
             None => "Usage: `/local-vault rm <key>`".to_string(),
             Some(k) => match mgr.delete(k) {
-                Ok(()) => format!("🗑 Removed `{}`.", k),
-                Err(e) => format!("⚠️ {}", e),
+                Ok(()) => format!("Removed `{}`.", k),
+                Err(e) => format!("{}", e),
             },
         },
         _ => "Usage: `/local-vault [list|set <k> <v>|get <k>|rm <k>]`".to_string(),
@@ -379,8 +377,8 @@ pub async fn vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
             None => "No remote settings endpoint configured. Set one with `/vault endpoint <url>`."
                 .to_string(),
             Some(url) => match ctx.state.remote_settings.sync().await {
-                Ok(()) => format!("🔄 Synced remote settings from `{}`.", url),
-                Err(e) => format!("⚠️ {}", e),
+                Ok(()) => format!("Synced remote settings from `{}`.", url),
+                Err(e) => format!("{}", e),
             },
         };
         push_msg(&mut ctx, out);
@@ -392,10 +390,7 @@ pub async fn vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
             None => "Usage: `/vault endpoint <url>`".to_string(),
             Some(url) => {
                 ctx.state.remote_settings.set_endpoint(url);
-                format!(
-                    "✅ Remote settings endpoint set to `{}` (this session).",
-                    url
-                )
+                format!("Remote settings endpoint set to `{}` (this session).", url)
             }
         };
         push_msg(&mut ctx, out);

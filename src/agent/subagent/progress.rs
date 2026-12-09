@@ -10,6 +10,7 @@
 //! - `utils/agentContext.ts` 的 AsyncLocalStorage → [`ui_sink`]（进程级单活跃会话）
 
 use crate::types::{ChatEntry, StreamingChunk};
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -31,6 +32,18 @@ fn ui_sink() -> &'static RwLock<Option<UnboundedSender<StreamingChunk>>> {
 pub fn set_ui_sink(tx: UnboundedSender<StreamingChunk>) {
     if let Ok(mut slot) = ui_sink().write() {
         *slot = Some(tx);
+    }
+}
+
+/// 只注销本轮注册的发送端；较新的回合可能已经替换了全局槽位。
+pub fn clear_ui_sink(tx: &UnboundedSender<StreamingChunk>) {
+    if let Ok(mut slot) = ui_sink().write() {
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.same_channel(tx))
+        {
+            *slot = None;
+        }
     }
 }
 
@@ -122,7 +135,7 @@ pub fn classify_tool(tool_name: &str) -> ToolKindHint {
 
 /// 连续 search/read/repl 操作的聚合文案（对标 `getSearchReadSummaryText`）
 ///
-/// 例：`Searched 5 files, read 3 files…`
+/// 计数来自工具结果次数，不代表命中文件数或不同文件数。
 pub fn search_read_summary_text(
     search_count: u32,
     read_count: u32,
@@ -130,34 +143,36 @@ pub fn search_read_summary_text(
     repl_count: u32,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if search_count > 0 {
-        parts.push(format!(
-            "Searched {} {}",
+    use crate::core::i18n::t1;
+    for (count, label) in [
+        (
             search_count,
-            if search_count == 1 { "file" } else { "files" }
-        ));
-    }
-    if read_count > 0 {
-        let verb = if parts.is_empty() { "Read" } else { "read" };
-        parts.push(format!(
-            "{} {} {}",
-            verb,
+            if search_count == 1 {
+                t1("agent.progress.search_count")
+            } else {
+                t1("agent.progress.searches_count")
+            },
+        ),
+        (
             read_count,
-            if read_count == 1 { "file" } else { "files" }
-        ));
-    }
-    if repl_count > 0 {
-        let verb = if parts.is_empty() { "Ran" } else { "ran" };
-        parts.push(format!(
-            "{} {} {}",
-            verb,
+            if read_count == 1 {
+                t1("agent.progress.read_count")
+            } else {
+                t1("agent.progress.reads_count")
+            },
+        ),
+        (
             repl_count,
             if repl_count == 1 {
-                "snippet"
+                t1("agent.progress.snippet_count")
             } else {
-                "snippets"
-            }
-        ));
+                t1("agent.progress.snippets_count")
+            },
+        ),
+    ] {
+        if count > 0 {
+            parts.push(label.replace("{count}", &count.to_string()));
+        }
     }
     if parts.is_empty() {
         return String::new();
@@ -188,13 +203,42 @@ pub fn user_facing_tool_name(tool_name: &str) -> String {
 ///
 /// 返回 `None` 表示该工具没有可展示的摘要，只显示工具名。
 pub fn tool_use_summary(tool_name: &str, arguments: &str) -> Option<String> {
+    let tool_name = crate::core::tools::constants::resolve_registered_tool_name(tool_name);
     let parsed: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let obj = parsed.as_object()?;
+    let value = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            obj.get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    };
+    // 使用真实 schema 的字段，搜索同时保留查询与范围，Bash 优先保留实际命令。
+    if classify_tool(tool_name) == ToolKindHint::Search {
+        let query = value(&["pattern", "query", "Query", "Pattern"]);
+        let path = value(&["dir_path", "path", "SearchPath", "SearchDirectory"]);
+        return match (query, path) {
+            (Some(query), Some(path)) => Some(
+                crate::core::i18n::t1("agent.progress.search_target")
+                    .replace("{query}", &first_line(query))
+                    .replace("{path}", &shorten_path(path)),
+            ),
+            (Some(query), None) => Some(first_line(query)),
+            (None, Some(path)) => Some(shorten_path(path)),
+            _ => None,
+        };
+    }
+    if tool_name == "Bash" {
+        return value(&["command", "CommandLine"]).map(first_line);
+    }
 
     // 按优先级挑选最有信息量的字段
-    const KEYS: [&str; 10] = [
+    const KEYS: [&str; 12] = [
         "file_path",
         "path",
+        "directory",
+        "dir_path",
         "pattern",
         "query",
         "command",
@@ -211,7 +255,10 @@ pub fn tool_use_summary(tool_name: &str, arguments: &str) -> Option<String> {
                 continue;
             }
             // 路径类只保留末段，避免占满一行
-            let display = if matches!(key, "file_path" | "path" | "notebook_path") {
+            let display = if matches!(
+                key,
+                "file_path" | "path" | "notebook_path" | "directory" | "dir_path"
+            ) {
                 shorten_path(trimmed)
             } else {
                 first_line(trimmed)
@@ -235,12 +282,29 @@ fn shorten_path(path: &str) -> String {
     segments[segments.len() - 2..].join("/")
 }
 
-/// 组合出 `ToolName: summary` 形式的一行状态（对标 `extractLastToolInfo` 尾部逻辑）
+/// 默认活动使用动作语义；只改变进度文案，转录中的原始调用名和参数保持不变。
 pub fn describe_tool_use(tool_name: &str, arguments: &str) -> String {
+    use crate::core::i18n::t1;
     let display_name = user_facing_tool_name(tool_name);
-    match tool_use_summary(tool_name, arguments) {
-        Some(summary) if !summary.is_empty() => format!("{}: {}", display_name, summary),
-        _ => display_name,
+    let action = match classify_tool(tool_name) {
+        ToolKindHint::Search => Some(t1("agent.progress.searching")),
+        ToolKindHint::Read => Some(t1("agent.progress.reading")),
+        _ => match display_name.as_str() {
+            "Bash" => Some(t1("agent.progress.running")),
+            "Write" => Some(t1("agent.progress.writing")),
+            "Edit" | "MultiEdit" | "SmartEdit" => Some(t1("agent.progress.editing")),
+            "LS" => Some(t1("agent.progress.listing")),
+            _ => None,
+        },
+    };
+    let summary = tool_use_summary(tool_name, arguments).unwrap_or_default();
+    if let Some(action) = action {
+        return action.replace("{target}", &summary).trim().to_string();
+    }
+    if summary.is_empty() {
+        display_name
+    } else {
+        format!("{display_name}: {summary}")
     }
 }
 
@@ -265,6 +329,11 @@ pub struct AgentProgressTracker {
     last_tool_desc: Option<String>,
     /// tool_call_id → (tool_name, arguments)，用于结果到达时还原摘要
     pending: std::collections::HashMap<String, (String, String)>,
+    /// 已接收的开始/结束事件。直接 chunk 与 AgentEvent 是两条传输路径，
+    /// 同一工具可能从两条路径各抵达一次；按调用 ID 做幂等，避免子代理
+    /// 的进度列表把一个实际调用显示成两次。
+    started_ids: HashSet<String>,
+    finished_ids: HashSet<String>,
     /// 全部子条目（用于最终 SubAgentResult.entries）
     entries: Vec<ChatEntry>,
 }
@@ -280,6 +349,8 @@ impl AgentProgressTracker {
             trailing_repl: 0,
             last_tool_desc: None,
             pending: std::collections::HashMap::new(),
+            started_ids: HashSet::new(),
+            finished_ids: HashSet::new(),
             entries: Vec::new(),
         }
     }
@@ -296,8 +367,20 @@ impl AgentProgressTracker {
         self.entries
     }
 
+    /// 最近一次已回流的助手正文，用于避免终态结论重复入列。
+    pub fn last_assistant_text(&self) -> Option<&str> {
+        self.entries.iter().rev().find_map(|entry| {
+            matches!(entry.entry_type, crate::types::ChatEntryType::Assistant)
+                .then_some(entry.content.as_str())
+        })
+    }
+
     /// 最近状态文案：尾部连续 search/read 达到 2 次以上时折叠为聚合文案
     pub fn last_tool_info(&self) -> Option<String> {
+        // 新工具正在执行时优先回答当前动作，不让上一批累计统计覆盖它。
+        if !self.pending.is_empty() {
+            return self.last_tool_desc.clone();
+        }
         let grouped = self.trailing_search + self.trailing_read + self.trailing_repl;
         if grouped >= 2 {
             let text = search_read_summary_text(
@@ -315,6 +398,11 @@ impl AgentProgressTracker {
 
     /// 记录一次工具调用开始
     pub fn on_tool_started(&mut self, tool_call: &crate::types::StarToolCall) {
+        // 工具事件同时经过 direct chunk 和 AgentEvent 两条路径；同一 ID
+        // 的第二次开始通知只是传输层重复，不应再创建一条活动。
+        if !self.started_ids.insert(tool_call.id.clone()) {
+            return;
+        }
         let name = tool_call.function.name.clone();
         let args = tool_call.function.arguments.clone();
         self.last_tool_desc = Some(describe_tool_use(&name, &args));
@@ -331,7 +419,11 @@ impl AgentProgressTracker {
         tool_call: &crate::types::StarToolCall,
         result: &crate::types::ToolResult,
     ) {
-        // 与参考实现一致：统计口径是 tool_result
+        // 与参考实现一致：统计口径是 tool_result。direct chunk 和 AgentEvent
+        // 都可能送到这里；按 ID 幂等，防止重复计数和重复结果行。
+        if !self.finished_ids.insert(tool_call.id.clone()) {
+            return;
+        }
         self.tool_use_count = self.tool_use_count.saturating_add(1);
 
         let (name, args) = self.pending.remove(&tool_call.id).unwrap_or_else(|| {
@@ -400,13 +492,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summary_text_matches_reference_phrasing() {
+    fn summary_text_counts_operations_not_files() {
+        crate::core::i18n::reset_for_tests();
         assert_eq!(
             search_read_summary_text(5, 3, true, 0),
-            "Searched 5 files, read 3 files…"
+            "5 searches, 3 reads…"
         );
-        assert_eq!(search_read_summary_text(1, 0, false, 0), "Searched 1 file");
-        assert_eq!(search_read_summary_text(0, 2, false, 0), "Read 2 files");
+        assert_eq!(search_read_summary_text(1, 0, false, 0), "1 search");
+        assert_eq!(search_read_summary_text(0, 2, false, 0), "2 reads");
         assert_eq!(search_read_summary_text(0, 0, true, 0), "");
     }
 
@@ -418,7 +511,62 @@ mod tests {
 
     #[test]
     fn describe_falls_back_to_name_without_args() {
-        assert_eq!(describe_tool_use("Bash", "not json"), "Bash");
+        crate::core::i18n::reset_for_tests();
+        assert_eq!(describe_tool_use("Bash", "not json"), "Running");
+    }
+
+    #[test]
+    fn activity_uses_real_search_scope_read_path_and_bash_command() {
+        crate::core::i18n::reset_for_tests();
+        for (name, args, expected) in [
+            (
+                "Grep",
+                r#"{"pattern":"TODO","dir_path":"src/ui"}"#,
+                "Searching TODO in src/ui",
+            ),
+            (
+                "CodebaseSearch",
+                r#"{"query":"routing","path":"src/agent"}"#,
+                "Searching routing in src/agent",
+            ),
+            (
+                "Read",
+                r#"{"file_path":"/workspace/src/main.rs"}"#,
+                "Reading src/main.rs",
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test --lib --locked","description":"Check code"}"#,
+                "Running cargo test --lib --locked",
+            ),
+        ] {
+            assert_eq!(describe_tool_use(name, args), expected);
+        }
+    }
+
+    #[test]
+    fn semantic_progress_does_not_rename_transcript_tool_calls() {
+        crate::core::i18n::reset_for_tests();
+        let mut tracker = AgentProgressTracker::new(None);
+        let call = crate::types::StarToolCall {
+            id: "grep-original".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Grep".into(),
+                arguments: r#"{"pattern":"TODO","dir_path":"src/ui"}"#.into(),
+            },
+        };
+        tracker.on_tool_started(&call);
+        assert_eq!(
+            tracker.last_tool_info().as_deref(),
+            Some("Searching TODO in src/ui")
+        );
+        let entries = tracker.into_entries();
+        assert_eq!(entries[0].tool_call.as_ref().unwrap().function.name, "Grep");
+        assert_eq!(
+            entries[0].tool_call.as_ref().unwrap().function.arguments,
+            call.function.arguments
+        );
     }
 
     #[test]
@@ -430,7 +578,66 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_transport_events_are_idempotent_by_tool_call_id() {
+        let mut t = AgentProgressTracker::new(None);
+        let call = crate::types::StarToolCall {
+            id: "same-call".to_string(),
+            call_type: "function".to_string(),
+            function: crate::types::StarToolCallFunction {
+                name: "Read".to_string(),
+                arguments: r#"{"file_path":"src/lib.rs"}"#.to_string(),
+            },
+        };
+        let result = crate::types::ToolResult {
+            success: true,
+            output: Some("ok".to_string()),
+            error: None,
+            data: None,
+            llm_content: None,
+        };
+
+        // direct StreamingChunk 与 AgentEvent 各回调一次，但实际只有一次工具调用。
+        t.on_tool_started(&call);
+        t.on_tool_started(&call);
+        t.on_tool_finished(&call, &result);
+        t.on_tool_finished(&call, &result);
+
+        assert_eq!(t.tool_use_count(), 1);
+        assert_eq!(t.entries.len(), 2, "同一调用只能有一对开始/结果条目");
+    }
+
+    #[test]
+    fn distinct_same_name_calls_are_not_deduplicated_when_finishing_in_reverse() {
+        let mut tracker = AgentProgressTracker::new(None);
+        let call = |id: &str| crate::types::StarToolCall {
+            id: id.into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Read".into(),
+                arguments: r#"{"file_path":"same.rs"}"#.into(),
+            },
+        };
+        let result = crate::types::ToolResult {
+            success: true,
+            output: Some("same content".into()),
+            error: None,
+            data: None,
+            llm_content: None,
+        };
+        let a = call("a");
+        let b = call("b");
+        tracker.on_tool_started(&a);
+        tracker.on_tool_started(&b);
+        tracker.on_tool_finished(&b, &result);
+        tracker.on_tool_finished(&a, &result);
+        tracker.on_tool_finished(&a, &result);
+        assert_eq!(tracker.tool_use_count(), 2);
+        assert_eq!(tracker.entries.len(), 4);
+    }
+
+    #[test]
     fn trailing_search_reads_collapse_into_summary() {
+        crate::core::i18n::reset_for_tests();
         let mut t = AgentProgressTracker::new(None);
         let call = |id: &str, name: &str| crate::types::StarToolCall {
             id: id.to_string(),
@@ -449,14 +656,11 @@ mod tests {
         };
         t.on_tool_finished(&call("1", "Grep"), &ok);
         t.on_tool_finished(&call("2", "Read"), &ok);
-        assert_eq!(
-            t.last_tool_info().as_deref(),
-            Some("Searched 1 file, read 1 file…")
-        );
+        assert_eq!(t.last_tool_info().as_deref(), Some("1 search, 1 read…"));
 
         // 非 search/read 工具打断聚合窗口
         t.on_tool_finished(&call("3", "Bash"), &ok);
-        assert_eq!(t.last_tool_info().as_deref(), Some("Bash"));
+        assert_eq!(t.last_tool_info().as_deref(), Some("Running"));
         assert_eq!(t.tool_use_count(), 3);
     }
 }

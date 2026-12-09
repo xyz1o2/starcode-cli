@@ -26,38 +26,58 @@ pub fn render_agent_task_entry(
     area_width: u16,
     _entry_idx: usize,
 ) -> Vec<Vec<Line<'static>>> {
+    if area_width == 0 {
+        return Vec::new();
+    }
     let mut blocks = Vec::new();
     let is_transcript = state.is_transcript_mode;
     let theme = state.theme_manager.current();
 
+    let is_bash = entry.agent_type.as_deref() == Some("BashTask");
+
     // ── 1. 头部汇总行 ──
-    let header = render_agent_header(entry, area_width, theme);
+    let header = render_agent_header(entry, area_width, theme, is_bash, is_transcript);
     blocks.push(header);
 
     // ── 2. 子消息列表 ──
     let sub_entries = entry.agent_sub_entries.as_deref().unwrap_or(&[]);
     let is_resolved = entry.agent_is_resolved.unwrap_or(false);
     let is_async = entry.agent_is_async.unwrap_or(false);
-
     if is_transcript {
-        // Verbose/Transcript 模式：显示全部子消息
-        let sub_lines = render_sub_entries_verbose(state, sub_entries, area_width);
+        // 展开后仍保留终态摘要，空结果也不会使状态行消失。
+        if is_resolved {
+            blocks.push(render_done_line(state, entry, area_width, is_bash));
+        }
+        let sub_lines = if is_bash {
+            render_bash_results(state, sub_entries, area_width)
+        } else {
+            render_sub_entries_verbose(state, sub_entries, area_width)
+        };
         if !sub_lines.is_empty() {
             blocks.extend(sub_lines);
         }
     } else if is_resolved {
         // 已完成：精简一行 "Done"（含耗时）
-        blocks.push(render_done_line(state, entry));
+        blocks.push(render_done_line(state, entry, area_width, is_bash));
     } else if sub_entries.is_empty() {
         // 初始化中
-        blocks.push(vec![Line::from(Span::styled(
-            "      Initializing…",
-            Style::default().fg(theme.inactive),
-        ))]);
+        blocks.push(wrap_task_spans(
+            vec![Span::styled(
+                format!(
+                    "      {}",
+                    entry
+                        .agent_last_tool_info
+                        .clone()
+                        .unwrap_or_else(|| crate::core::i18n::t1("agent.initializing"))
+                ),
+                theme.subtle_style(),
+            )],
+            area_width,
+        ));
     } else {
         // 分组模式：先把子条目折叠成“工具活动”行，再取尾部 N 条 + "+N more"。
-        // ToolCall 条目不占进度行（结果行会给出同一活动的描述，保留会把
-        // "+N more" 按 call+result 双倍计数）；连续相同的活动合并为 ×N。
+        // 未完成调用保留当前动作；已有结果的调用由结果行承接，避免
+        // "+N more" 按 call+result 双倍计数；连续相同的活动合并为 ×N。
         let activities = condense_sub_activities(sub_entries);
         let hidden_count = activities
             .len()
@@ -67,38 +87,113 @@ pub fn render_agent_task_entry(
             .saturating_sub(MAX_PROGRESS_MESSAGES_TO_SHOW);
 
         for item in &activities[start..] {
-            blocks.push(render_activity_line(state, item, area_width));
+            blocks.push(render_activity_line(state, item, area_width, is_bash));
         }
 
         if hidden_count > 0 {
-            blocks.push(vec![Line::from(Span::styled(
-                format!(
-                    "      +{} more tool {}",
-                    hidden_count,
-                    if hidden_count == 1 { "use" } else { "uses" }
-                ),
-                Style::default().fg(theme.inactive),
-            ))]);
+            blocks.push(wrap_task_spans(
+                vec![Span::styled(
+                    format!(
+                        "      +{} more tool {}",
+                        hidden_count,
+                        if hidden_count == 1 { "use" } else { "uses" }
+                    ),
+                    Style::default().fg(theme.inactive),
+                )],
+                area_width,
+            ));
         }
     }
 
     // ── 3. 尾部提示 ──
-    if !is_transcript && !is_async {
+    if !is_transcript && (!is_async || is_resolved) && has_expandable_entries(sub_entries) {
         // 与工具块的展开提示共用 `common::expand_hint`（样式一处，措辞各自给）。
         // 子代理块用的是 Ctrl+O，与工具块的 Tab 不是同一个按键。
-        blocks.push(vec![crate::ui::components::common::expand_hint(
-            "      (ctrl+o to expand)",
-        )]);
+        blocks.push(
+            crate::ui::utils::render::wrap_spans_to_width(
+                vec![Span::styled(
+                    if is_bash {
+                        crate::core::i18n::t1("agent.bash.expand")
+                    } else {
+                        crate::core::i18n::t1("agent.group.expand")
+                    },
+                    theme.subtle_style(),
+                )],
+                usize::from(area_width).max(1),
+            )
+            .into_iter()
+            .map(Line::from)
+            .collect(),
+        );
     }
 
     blocks
 }
 
+/// 判断是否存在可展开的实际内容，避免空卡承诺有结果。
+pub(super) fn has_expandable_entries(entries: &[ChatEntry]) -> bool {
+    entries.iter().any(|entry| {
+        !entry.content.trim().is_empty() || entry.tool_call.is_some() || entry.tool_result.is_some()
+    })
+}
+
+/// 原样展示已传入的命令结果尾部；只过滤终端控制字符，不解析 Markdown 或 XML。
+pub(super) fn render_bash_results(
+    state: &ChatState,
+    entries: &[ChatEntry],
+    area_width: u16,
+) -> Vec<Vec<Line<'static>>> {
+    use crate::ui::utils::render::{strip_ansi_codes, wrap_char_ranges};
+
+    if area_width == 0 {
+        return Vec::new();
+    }
+    let prefix = if area_width >= 8 { "    " } else { "" };
+    let width = usize::from(area_width).saturating_sub(prefix.len()).max(1);
+    let style = state.theme_manager.current().subtle_style();
+    let mut blocks = Vec::new();
+    for entry in entries {
+        let clean = strip_ansi_codes(&entry.content)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\t', "    ");
+        let clean: String = clean
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .collect();
+        if clean.trim().is_empty() {
+            continue;
+        }
+        // 按源行分别折行，保留空行以及结果尾部，不再套用普通子消息的行数上限。
+        for source_line in clean.split('\n') {
+            let chars: Vec<char> = source_line.chars().collect();
+            let ranges = if chars.is_empty() {
+                vec![(0, 0)]
+            } else {
+                wrap_char_ranges(&chars, width, width)
+            };
+            for (start, end) in ranges {
+                let text: String = chars[start..end].iter().collect();
+                blocks.push(vec![Line::from(Span::styled(
+                    format!("{prefix}{text}"),
+                    style,
+                ))]);
+            }
+        }
+    }
+    blocks
+}
+
 /// 渲染 Agent 头部汇总行
 ///
-/// 对标 Claude Code 的 AgentProgressLine 第一行格式:
-/// `├─ AgentType (description) · N tool uses · Nk tokens`
-fn render_agent_header(entry: &ChatEntry, area_width: u16, theme: &Theme) -> Vec<Line<'static>> {
+/// 任务描述为主标题，类型与自定义名字退为次级元信息；统计仅在转录中显示。
+fn render_agent_header(
+    entry: &ChatEntry,
+    area_width: u16,
+    theme: &Theme,
+    flat: bool,
+    transcript: bool,
+) -> Vec<Line<'static>> {
     let agent_type = entry.agent_type.as_deref().unwrap_or("agent");
     let description = entry.agent_description.as_deref().unwrap_or("");
     let status = entry
@@ -107,37 +202,18 @@ fn render_agent_header(entry: &ChatEntry, area_width: u16, theme: &Theme) -> Vec
         .unwrap_or(&AgentTaskStatus::Running);
     let tool_count = entry.agent_tool_use_count.unwrap_or(0);
     let tokens = entry.agent_tokens.unwrap_or(0);
-    // teammate 的 `@name` 优先于类型名显示（对标 renderGroupedAgentToolUse）
-    let display_name = entry.agent_name.as_deref().unwrap_or(agent_type);
+    let prefix = if flat { "  " } else { "├─ " };
+    let mut spans = task_header_spans(
+        description,
+        entry.agent_name.as_deref(),
+        agent_type,
+        status,
+        prefix,
+        theme,
+    );
 
-    let mut spans = Vec::new();
-
-    // 树形字符（单 Agent 用 ├─）
-    spans.push(Span::styled("├─ ", Style::default().fg(theme.inactive)));
-
-    // Agent 类型（粗体，带颜色）
-    let type_color = match status {
-        AgentTaskStatus::Running => theme.warning,
-        AgentTaskStatus::Completed => theme.success,
-        AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.error,
-        AgentTaskStatus::Background => theme.inactive,
-    };
-    spans.push(Span::styled(
-        display_name.to_string(),
-        Style::default().fg(type_color).add_modifier(Modifier::BOLD),
-    ));
-
-    // 描述（灰色括号）
-    if !description.is_empty() {
-        let max_desc_width = (area_width as usize).saturating_sub(40);
-        spans.push(Span::styled(
-            format!(" ({})", truncate_str(description, max_desc_width)),
-            Style::default().fg(theme.inactive),
-        ));
-    }
-
-    // 统计信息：工具使用次数 + Token 使用量
-    if tool_count > 0 || tokens > 0 {
+    // 默认卡先回答任务是什么；诊断统计只在完整转录中展开。
+    if transcript && (tool_count > 0 || tokens > 0) {
         spans.push(Span::styled(
             " · ".to_string(),
             Style::default().fg(theme.inactive),
@@ -166,14 +242,80 @@ fn render_agent_header(entry: &ChatEntry, area_width: u16, theme: &Theme) -> Vec
         }
     }
 
-    vec![Line::from(spans)]
+    wrap_task_spans(spans, area_width)
+}
+
+/// 独立卡与组内卡共用任务优先的标题层级，不给统计预留挤占任务的列宽。
+pub(super) fn task_header_spans(
+    description: &str,
+    name: Option<&str>,
+    agent_type: &str,
+    status: &AgentTaskStatus,
+    prefix: &str,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let label = crate::ui::utils::format::agent_task_display_name(agent_type);
+    let description = if agent_type == "BashTask" {
+        // 命令参数中的连续空格可能有语义，不能像普通任务描述那样全部压缩。
+        description.lines().collect::<Vec<_>>().join(" ")
+    } else {
+        description.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let title = if description.is_empty() {
+        label.clone()
+    } else {
+        description
+    };
+    let color = match status {
+        AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.error,
+        AgentTaskStatus::Killed => theme.inactive,
+        _ => theme.foreground,
+    };
+    let mut spans = vec![
+        Span::styled(prefix.to_string(), theme.subtle_style()),
+        Span::styled(
+            title.clone(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let mut metadata = Vec::new();
+    if label != title {
+        metadata.push(label.clone());
+    }
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        if name != label && name != title {
+            metadata.push(name.to_string());
+        }
+    }
+    if !metadata.is_empty() {
+        spans.push(Span::styled(
+            format!(" · {}", metadata.join(" · ")),
+            theme.subtle_style(),
+        ));
+    }
+    spans
+}
+
+fn wrap_task_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    crate::ui::utils::render::wrap_spans_to_width(spans, usize::from(width))
+        .into_iter()
+        .map(Line::from)
+        .collect()
 }
 
 /// 渲染完成行
 ///
 /// 对标 Claude Code 的 Done 格式:
 /// `│  ⎿  Done (N tool uses · Nk tokens · Xs)`
-fn render_done_line(state: &ChatState, entry: &ChatEntry) -> Vec<Line<'static>> {
+fn render_done_line(
+    state: &ChatState,
+    entry: &ChatEntry,
+    area_width: u16,
+    flat: bool,
+) -> Vec<Line<'static>> {
     let theme = state.theme_manager.current();
     let tool_count = entry.agent_tool_use_count.unwrap_or(0);
     let tokens = entry.agent_tokens.unwrap_or(0);
@@ -184,57 +326,50 @@ fn render_done_line(state: &ChatState, entry: &ChatEntry) -> Vec<Line<'static>> 
 
     let (icon, color, label) = match status {
         // 用户拒绝授权（对标 renderToolUseRejectedMessage）
-        AgentTaskStatus::Rejected => (
-            "✗",
-            theme.error,
-            crate::core::i18n::t("agent.rejected", "Rejected", "Rejected"),
-        ),
-        AgentTaskStatus::Failed => (
-            "✗",
-            theme.error,
-            crate::core::i18n::t("agent.failed", "Failed", "Failed"),
-        ),
+        AgentTaskStatus::Rejected => ("●", theme.error, crate::core::i18n::t1("agent.rejected")),
+        AgentTaskStatus::Failed => ("●", theme.error, crate::core::i18n::t1("agent.failed")),
+        AgentTaskStatus::Killed => ("●", theme.inactive, crate::core::i18n::t1("agent.killed")),
         // 后台 agent 已交回控制权，不算"完成"
         AgentTaskStatus::Background => (
             "●",
             theme.inactive,
-            crate::core::i18n::t(
-                "agent.background",
-                "Running in the background",
-                "Running in the background",
-            ),
+            crate::core::i18n::t1("agent.background"),
         ),
-        _ if entry.agent_is_error.unwrap_or(false) => (
-            "✗",
-            theme.error,
-            crate::core::i18n::t("agent.failed", "Failed", "Failed"),
-        ),
-        _ => (
-            "✓",
-            theme.success,
-            crate::core::i18n::t("agent.done", "Done", "Done"),
-        ),
+        _ if entry.agent_is_error.unwrap_or(false) => {
+            ("●", theme.error, crate::core::i18n::t1("agent.failed"))
+        }
+        _ => ("●", theme.success, crate::core::i18n::t1("agent.done")),
     };
 
     let mut spans = vec![
-        // 树形前缀
-        Span::styled("│  ", Style::default().fg(theme.inactive)),
+        // 树形前缀；BashTask 压平成缩进，并去掉 ⎿ 后重复的 ●
+        Span::styled(
+            if flat { "  " } else { "│  " },
+            Style::default().fg(theme.inactive),
+        ),
         Span::styled("⎿  ", Style::default().fg(theme.inactive)),
         // 状态图标和标签
-        Span::styled(format!("{} ", icon), Style::default().fg(color)),
+        Span::styled(
+            if flat {
+                String::new()
+            } else {
+                format!("{} ", icon)
+            },
+            Style::default().fg(color),
+        ),
         Span::styled(label.to_string(), Style::default().fg(color)),
     ];
 
-    // 统计信息
+    // 工具与 token 统计在转录中可查；默认终态只留下状态和耗时。
     let mut stats = Vec::new();
-    if tool_count > 0 {
+    if state.is_transcript_mode && tool_count > 0 {
         stats.push(format!(
             "{} tool {}",
             tool_count,
             if tool_count == 1 { "use" } else { "uses" }
         ));
     }
-    if tokens > 0 {
+    if state.is_transcript_mode && tokens > 0 {
         stats.push(format_tokens(tokens));
     }
     // 耗时取 AgentTaskInfo 的冻结值，完成后不再增长
@@ -243,7 +378,10 @@ fn render_done_line(state: &ChatState, entry: &ChatEntry) -> Vec<Line<'static>> 
         .as_ref()
         .and_then(|id| state.active_agent_tasks.get(id))
     {
-        stats.push(super::agent_group_render::format_duration(info.elapsed()));
+        let elapsed = info.elapsed();
+        if !elapsed.is_zero() {
+            stats.push(super::agent_group_render::format_duration(elapsed));
+        }
     }
     if !stats.is_empty() {
         spans.push(Span::styled(" (", Style::default().fg(theme.inactive)));
@@ -254,7 +392,35 @@ fn render_done_line(state: &ChatState, entry: &ChatEntry) -> Vec<Line<'static>> 
         spans.push(Span::styled(")", Style::default().fg(theme.inactive)));
     }
 
-    vec![Line::from(spans)]
+    let mut lines = wrap_task_spans(spans, area_width);
+    if matches!(status, AgentTaskStatus::Failed | AgentTaskStatus::Rejected) {
+        if let Some(reason) = entry
+            .agent_last_tool_info
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            let prefix = if area_width >= 10 { "      " } else { "" };
+            let width = usize::from(area_width).saturating_sub(prefix.len()).max(1);
+            let summary = if state.is_transcript_mode {
+                reason.to_string()
+            } else {
+                crate::ui::utils::text::truncate_display(
+                    &reason.split_whitespace().collect::<Vec<_>>().join(" "),
+                    width.min(120),
+                )
+            };
+            let rows = wrap_task_spans(
+                vec![Span::styled(summary, Style::default().fg(color))],
+                width as u16,
+            );
+            for row in rows {
+                let mut spans = vec![Span::styled(prefix, theme.subtle_style())];
+                spans.extend(row.spans);
+                lines.push(Line::from(spans));
+            }
+        }
+    }
+    lines
 }
 
 /// 折叠后的工具活动行（分组进度条目）
@@ -266,17 +432,32 @@ struct SubActivity {
 }
 
 /// 把子条目折叠成活动列表（对标参考实现：进度行只描述“做了什么”，不倾倒结果内容）：
-/// - ToolCall 条目跳过 —— 结果行携带同一活动的描述，保留会把 "+N more" 双倍计数
-/// - ToolResult → `describe_tool_use` 的 "Read: b.txt" 式活动文案
+/// - ToolCall 只在尚无结果时显示 —— 结果到达后由结果行承接，避免双倍计数
+/// - ToolResult → `describe_tool_use` 的动作语义活动文案
 /// - Assistant → 首行文本
 /// - 连续相同的活动合并为一行，计 `repeats`
 fn condense_sub_activities(sub_entries: &[ChatEntry]) -> Vec<SubActivity> {
     use crate::types::ChatEntryType;
 
+    // 尚无结果的调用也展示当前动作；已有结果的调用只算一次活动。
+    let finished_ids: std::collections::HashSet<&str> = sub_entries
+        .iter()
+        .filter(|entry| entry.entry_type == ChatEntryType::ToolResult)
+        .filter_map(|entry| entry.tool_call.as_ref().map(|call| call.id.as_str()))
+        .filter(|id| !id.is_empty())
+        .collect();
     let mut items: Vec<SubActivity> = Vec::new();
     for entry in sub_entries {
+        if entry.entry_type == ChatEntryType::ToolCall
+            && entry
+                .tool_call
+                .as_ref()
+                .is_some_and(|call| finished_ids.contains(call.id.as_str()))
+        {
+            continue;
+        }
         let text: String = match entry.entry_type {
-            ChatEntryType::ToolResult => entry
+            ChatEntryType::ToolCall | ChatEntryType::ToolResult => entry
                 .tool_call
                 .as_ref()
                 .map(|tc| {
@@ -319,24 +500,44 @@ fn first_line_of(s: &str) -> String {
     s.lines().next().unwrap_or("").trim().to_string()
 }
 
-/// 渲染一条活动行：`│  ⎿  Read: b.txt ×3`
+/// 渲染一条活动行：`│  ⎿  Reading b.txt ×3`
 fn render_activity_line(
     state: &ChatState,
     item: &SubActivity,
     area_width: u16,
+    flat: bool,
 ) -> Vec<Line<'static>> {
     let theme = state.theme_manager.current();
-    let inner_width = (area_width as usize).saturating_sub(8); // 缩进 + 树形符
+    let prefix = if flat { "  ⎿  " } else { "│  ⎿  " };
+    let mut prefix_width = 0usize;
+    let mut visible_prefix = String::new();
+    for ch in prefix.chars() {
+        let char_width = crate::ui::utils::render::char_display_width(ch);
+        if prefix_width + char_width > area_width as usize {
+            break;
+        }
+        visible_prefix.push(ch);
+        prefix_width += char_width;
+    }
 
     let suffix = if item.repeats > 1 {
         format!(" ×{}", item.repeats)
     } else {
         String::new()
     };
-    let budget = inner_width
-        .saturating_sub(2)
-        .saturating_sub(suffix.chars().count());
-    let text = format!("{}{}", truncate_str(&item.text, budget), suffix);
+    let remaining = (area_width as usize).saturating_sub(prefix_width);
+    let suffix_width = crate::ui::utils::render::display_width(&suffix);
+    let suffix = if suffix_width <= remaining {
+        suffix
+    } else {
+        String::new()
+    };
+    let text_budget = remaining.saturating_sub(crate::ui::utils::render::display_width(&suffix));
+    let text = if text_budget < 3 {
+        String::new()
+    } else {
+        crate::ui::utils::text::truncate_display(&item.text, text_budget)
+    };
 
     let color = if item.is_assistant {
         theme.foreground
@@ -347,25 +548,26 @@ fn render_activity_line(
     };
 
     vec![Line::from(vec![
-        Span::styled("│  ", Style::default().fg(theme.inactive)),
-        Span::styled("⎿  ", Style::default().fg(theme.inactive)),
-        Span::styled(text, Style::default().fg(color)),
+        Span::styled(visible_prefix, Style::default().fg(theme.inactive)),
+        Span::styled(format!("{}{}", text, suffix), Style::default().fg(color)),
     ])]
 }
 
 /// Transcript 模式下渲染完整子消息列表
 ///
-/// 直接使用 tool_render / message_render 的完整渲染，无截断
-fn render_sub_entries_verbose(
+/// 工具原文按源行折行，助手文本保留 Markdown 样式，不附加预览行数上限。
+pub(super) fn render_sub_entries_verbose(
     state: &ChatState,
     sub_entries: &[ChatEntry],
     area_width: u16,
 ) -> Vec<Vec<Line<'static>>> {
+    if area_width == 0 {
+        return Vec::new();
+    }
     let mut all_blocks = Vec::new();
-    let inner_width = area_width.saturating_sub(4); // 缩进
 
     for sub in sub_entries {
-        let lines = render_sub_entry_verbose(state, sub, inner_width);
+        let lines = render_sub_entry_verbose(state, sub, area_width);
         if !lines.is_empty() {
             all_blocks.push(lines);
         }
@@ -374,125 +576,36 @@ fn render_sub_entries_verbose(
     all_blocks
 }
 
-/// Transcript 模式下单个子条目的完整渲染
+/// Transcript 模式复用后台详情页的消息/工具渲染器，避免同一子条目因入口不同而变形。
 fn render_sub_entry_verbose(
     state: &ChatState,
     entry: &ChatEntry,
     area_width: u16,
 ) -> Vec<Line<'static>> {
-    use crate::types::ChatEntryType;
-
-    let theme = state.theme_manager.current();
-    let inner_width = (area_width as usize).saturating_sub(4);
-
-    match entry.entry_type {
-        ChatEntryType::ToolCall => {
-            let tool_name = entry
-                .tool_call
-                .as_ref()
-                .map(|tc| tc.function.name.as_str())
-                .unwrap_or("unknown");
-            let args = entry
-                .tool_call
-                .as_ref()
-                .map(|tc| tc.function.arguments.as_str())
-                .unwrap_or("{}");
-
-            let mut lines = vec![Line::from(vec![
-                Span::styled("  ● ", Style::default().fg(theme.info)),
-                Span::styled(
-                    tool_name.to_string(),
-                    Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
-                ),
-            ])];
-
-            // 参数预览（最多显示 3 行）
-            let args_lines: Vec<&str> = args.lines().take(3).collect();
-            for arg_line in args_lines {
-                let truncated = truncate_str(arg_line, inner_width.saturating_sub(4));
-                lines.push(Line::from(vec![
-                    Span::styled("    ", Style::default()),
-                    Span::styled(truncated, Style::default().fg(theme.inactive)),
-                ]));
-            }
-            if args.lines().count() > 3 {
-                lines.push(Line::from(Span::styled(
-                    format!("    ... ({} more lines)", args.lines().count() - 3),
-                    Style::default().fg(theme.inactive),
-                )));
-            }
-
-            lines
-        }
-        ChatEntryType::ToolResult => {
-            let success = entry
-                .tool_result
-                .as_ref()
-                .map(|tr| tr.success)
-                .unwrap_or(true);
-            let icon_color = if success { theme.success } else { theme.error };
-            let content = &entry.content;
-
-            let mut lines = Vec::new();
-            for (i, line) in content.lines().take(10).enumerate() {
-                let truncated = truncate_str(line, inner_width.saturating_sub(4));
-                if i == 0 {
-                    lines.push(Line::from(vec![
-                        Span::styled("  ⎿ ", Style::default().fg(icon_color)),
-                        Span::styled(truncated, Style::default().fg(theme.foreground)),
-                    ]));
-                } else {
-                    lines.push(Line::from(vec![
-                        Span::styled("    ", Style::default()),
-                        Span::styled(truncated, Style::default().fg(theme.foreground)),
-                    ]));
-                }
-            }
-            if content.lines().count() > 10 {
-                lines.push(Line::from(Span::styled(
-                    format!("    ... ({} more lines)", content.lines().count() - 10),
-                    Style::default().fg(theme.inactive),
-                )));
-            }
-            lines
-        }
-        ChatEntryType::Assistant => {
-            // 使用 markdown 解析器渲染内容（支持表格、代码块等）
-            let content = &entry.content;
-            if content.trim().is_empty() {
-                return Vec::new();
-            }
-
-            let blocks = crate::utils::markdown_parser::parse_markdown_content(content);
-            let md_lines =
-                crate::utils::markdown_parser::render_content_blocks(&blocks, Some(inner_width));
-
-            // 添加缩进前缀
-            let mut lines = Vec::new();
-            for md_line in md_lines.into_iter().take(50) {
-                // 最多显示 50 行
-                let mut prefixed_spans =
-                    vec![Span::styled("  ✦ ", Style::default().fg(theme.agent_blue))];
-                // 将原始 spans 添加缩进
-                for span in md_line.spans {
-                    prefixed_spans.push(span);
-                }
-                lines.push(Line::from(prefixed_spans));
-            }
-            lines
-        }
-        _ => {
-            let content = truncate_str(&entry.content, inner_width.saturating_sub(4));
-            if content.is_empty() {
-                Vec::new()
-            } else {
-                vec![Line::from(vec![
-                    Span::styled("    ", Style::default()),
-                    Span::styled(content, Style::default().fg(theme.foreground)),
-                ])]
-            }
-        }
+    if area_width == 0 {
+        return Vec::new();
     }
+
+    let blocks = if super::tool_render::is_tool_entry(entry) {
+        super::tool_render::render_tool_entry_blocks(
+            state,
+            entry,
+            usize::MAX,
+            area_width,
+            false,
+            false,
+            false,
+        )
+    } else {
+        super::message_render::render_non_tool_entry_blocks(
+            state,
+            entry,
+            usize::MAX,
+            area_width.saturating_sub(2) as usize,
+            true,
+        )
+    };
+    blocks.into_iter().flatten().collect()
 }
 
 /// 格式化 token 数量
@@ -507,38 +620,193 @@ fn format_tokens(count: u32) -> String {
     format!("{} tokens", scaled)
 }
 
-/// 截断字符串到 `max_len` 个终端显示单元。
-///
-/// 原实现是 `&s[..max_len]` 这类**字节**切片。子代理的 description 与工具参数都由
-/// 模型生成，中文/emoji 一律会把切点落在多字节字符中间，直接 panic 掉整个 TUI。
-/// 现在统一走 CJK 宽度感知的公共实现，顺带修正宽字符的对齐。
-fn truncate_str(s: &str, max_len: usize) -> String {
-    crate::ui::utils::text::truncate_display(s, max_len)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rendered_text(blocks: &[Vec<Line<'static>>]) -> String {
+        blocks
+            .iter()
+            .flatten()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn task_title_is_primary_and_usage_is_available_in_transcript() {
+        let mut state = ChatState::test_fixture();
+        let mut entry = ChatEntry::agent_task("inspect", "Explore")
+            .with_agent_description("Locate input handlers")
+            .with_agent_name(Some("ui-review".into()));
+        entry.agent_tool_use_count = Some(12);
+        entry.agent_tokens = Some(2300);
+        let blocks = render_agent_task_entry(&state, &entry, 80, 0);
+        let text = rendered_text(&blocks);
+        assert!(text.starts_with("├─ Locate input handlers · Explore · ui-review"));
+        assert!(!text.contains("tool uses"));
+        assert!(!text.contains("tokens"));
+        assert!(blocks[0][0].spans[1]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(!blocks[0][0].spans[2]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        state.is_transcript_mode = true;
+        let text = rendered_text(&render_agent_task_entry(&state, &entry, 80, 0));
+        assert!(text.contains("12 tool uses"));
+        assert!(text.contains("2.3k tokens"));
+    }
+
+    #[test]
+    fn failed_task_card_keeps_error_compact_but_transcript_preserves_details() {
+        let mut state = ChatState::test_fixture();
+        let reason = format!(
+            "Max turns reached: {} TAIL-SENTINEL",
+            "partial result ".repeat(40)
+        );
+        let mut entry = ChatEntry::agent_task("inspect", "Explore")
+            .with_agent_description("Locate input handlers");
+        entry.agent_is_resolved = Some(true);
+        entry.agent_status = Some(AgentTaskStatus::Failed);
+        entry.agent_is_error = Some(true);
+        entry.agent_last_tool_info = Some(reason.clone());
+
+        let compact = rendered_text(&render_agent_task_entry(&state, &entry, 80, 0));
+        assert!(!compact.contains("TAIL-SENTINEL"));
+
+        state.is_transcript_mode = true;
+        let transcript = rendered_text(&render_agent_task_entry(&state, &entry, 80, 0));
+        assert!(transcript.contains("TAIL-SENTINEL"));
+    }
+
+    #[test]
+    fn bash_command_title_wraps_without_losing_actual_command() {
+        let state = ChatState::test_fixture();
+        let command = "cargo test --workspace --lib --locked -- --test-threads=1";
+        let mut entry = ChatEntry::agent_task("build", "BashTask").with_agent_description(command);
+        entry.agent_is_resolved = Some(true);
+        entry.agent_status = Some(AgentTaskStatus::Completed);
+        for width in [1, 2, 5, 12, 24, 80] {
+            let blocks = render_agent_task_entry(&state, &entry, width, 0);
+            assert!(blocks
+                .iter()
+                .flatten()
+                .all(|line| line.width() <= usize::from(width)));
+            let title = blocks[0]
+                .iter()
+                .map(crate::ui::utils::text::line_plain_text)
+                .collect::<String>();
+            assert!(title.contains(command), "width={width}: {title}");
+            assert!(title.contains("Bash"));
+            assert!(!title.contains("BashTask"));
+        }
+        assert!(render_agent_task_entry(&state, &entry, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn task_first_header_snapshot() {
+        let state = ChatState::test_fixture();
+        let entry = ChatEntry::agent_task("inspect", "Explore")
+            .with_agent_description("Locate input handlers")
+            .with_agent_name(Some("ui-review".into()));
+        let lines = render_agent_header(&entry, 64, state.theme_manager.current(), false, false);
+        crate::ui::test_support::assert_lines_render!(
+            "agent_task_task_first_header",
+            64,
+            2,
+            &lines
+        );
+    }
+
+    #[test]
+    fn bash_results_keep_raw_markup_blank_lines_and_long_tail_at_narrow_widths() {
+        let state = ChatState::test_fixture();
+        let raw = format!(
+            "\u{1b}[31mRED\u{1b}[0m\r\n\t<thinking>literal</thinking>\n\n{}\nTAIL-END\u{7}",
+            "中文-output-".repeat(2048)
+        );
+        let entries = vec![ChatEntry::system_message(&raw)];
+        assert!(render_bash_results(&state, &entries, 0).is_empty());
+        for width in [1, 2, 3, 7, 8, 12, 40, 120] {
+            let blocks = render_bash_results(&state, &entries, width);
+            let mut joined = String::new();
+            let prefix = if width >= 8 { "    " } else { "" };
+            let mut blank_lines = 0;
+            for line in blocks.iter().flatten() {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let body = text.strip_prefix(prefix).unwrap();
+                if body.is_empty() {
+                    blank_lines += 1;
+                }
+                joined.push_str(body);
+                // 一列容不下一个双宽字符，但仍须保留字符且不可死循环。
+                let actual = crate::ui::utils::render::line_spans_display_width(&line.spans);
+                assert!(actual <= usize::from(width).max(2), "width={width}: {text}");
+            }
+            assert!(joined.contains("<thinking>literal</thinking>"));
+            assert!(joined.ends_with("TAIL-END"));
+            assert_eq!(joined.matches("中文-output-").count(), 2048);
+            assert!(blank_lines >= 1);
+            assert!(!joined.contains('\u{1b}'));
+            assert!(!joined.contains('\u{7}'));
+        }
+    }
 
     /// 回归：中文描述 + 任意窄宽度都不能 panic（原字节切片实现必崩）
     #[test]
     fn truncate_str_survives_multibyte_at_every_width() {
         let cjk = "研究 src/hooks 目录下的组件实现";
         for width in 0..=cjk.len() + 4 {
-            let out = truncate_str(cjk, width);
+            let out = crate::ui::utils::text::truncate_display(cjk, width);
             // 只要不 panic 即通过；顺带确认输出仍是合法 UTF-8 的前缀语义
             assert!(out.chars().count() <= cjk.chars().count() + 3);
         }
-        let emoji = "✅ done 🎉🎉🎉";
+        let emoji = "done ";
         for width in 0..=emoji.len() + 4 {
-            let _ = truncate_str(emoji, width);
+            let _ = crate::ui::utils::text::truncate_display(emoji, width);
         }
     }
 
     #[test]
     fn truncate_str_keeps_short_input_intact() {
-        assert_eq!(truncate_str("abc", 10), "abc");
-        assert_eq!(truncate_str("中文", 10), "中文");
+        assert_eq!(crate::ui::utils::text::truncate_display("abc", 10), "abc");
+        assert_eq!(crate::ui::utils::text::truncate_display("中文", 10), "中文");
+    }
+
+    #[test]
+    fn activity_line_respects_terminal_column_width_with_cjk() {
+        let state = ChatState::test_fixture();
+        let item = SubActivity {
+            text: "读取中文配置文件并验证输出".to_string(),
+            success: true,
+            is_assistant: false,
+            repeats: 3,
+        };
+        for width in 1..=24 {
+            let lines = render_activity_line(&state, &item, width, true);
+            assert_eq!(lines.len(), 1);
+            let actual = crate::ui::utils::render::line_spans_display_width(&lines[0].spans);
+            assert!(actual <= width as usize, "width={width}, actual={actual}");
+        }
+
+        let normal = render_activity_line(&state, &item, 80, true);
+        let normal_text: String = normal[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(normal_text.contains("⎿"), "prefix missing: {normal_text}");
+        assert!(
+            normal_text.contains("读取中文配置文件"),
+            "text missing: {normal_text}"
+        );
+        assert!(
+            normal_text.contains("×3"),
+            "repeat count missing: {normal_text}"
+        );
     }
 
     fn progress_tool_call(name: &str, args: &str) -> crate::types::StarToolCall {
@@ -555,6 +823,7 @@ mod tests {
     /// 同一工具连读三次 → 一行活动 ×3；ToolCall 条目不产生活动行
     #[test]
     fn condense_merges_duplicates_and_skips_tool_calls() {
+        crate::core::i18n::reset_for_tests();
         let tc = progress_tool_call("Read", r#"{"file_path":"/a/b.txt"}"#);
         let mut subs = Vec::new();
         subs.push(ChatEntry::tool_call(String::new(), tc.clone()));
@@ -574,12 +843,113 @@ mod tests {
         let items = condense_sub_activities(&subs);
         assert_eq!(items.len(), 1, "call 条目被跳过，重复活动合并");
         assert_eq!(items[0].repeats, 3);
-        assert!(items[0].text.starts_with("Read:"));
+        assert!(items[0].text.starts_with("Reading "));
+    }
+
+    #[test]
+    fn unfinished_tool_call_shows_current_action_without_raw_tool_name() {
+        crate::core::i18n::reset_for_tests();
+        let call = progress_tool_call("Grep", r#"{"pattern":"TODO","dir_path":"src/ui"}"#);
+        let items = condense_sub_activities(&[ChatEntry::tool_call(String::new(), call)]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "Searching TODO in src/ui");
+    }
+
+    #[test]
+    fn transcript_preserves_long_tool_arguments_results_and_assistant_tail() {
+        let state = ChatState::test_fixture();
+        let args = format!(
+            "{{\n{}\n\"tail\":\"ARGUMENT_END\"\n}}",
+            "\"key\":123,\n".repeat(5)
+        );
+        let call = progress_tool_call("Grep", &args);
+        let output = format!("{}RESULT_END", "result detail\n".repeat(15));
+        let entries = vec![
+            ChatEntry::tool_call(String::new(), call.clone()),
+            ChatEntry::tool_result(
+                &output,
+                call,
+                crate::types::ToolResult {
+                    success: true,
+                    output: Some(output.clone()),
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            ),
+            ChatEntry::assistant(format!("{}ASSISTANT_END", "paragraph\n\n".repeat(60))),
+        ];
+        assert!(render_sub_entries_verbose(&state, &entries, 0).is_empty());
+        for width in [1, 2, 5, 7, 8, 12, 24, 80] {
+            let blocks = render_sub_entries_verbose(&state, &entries, width);
+            assert!(blocks
+                .iter()
+                .flatten()
+                .all(|line| line.width() <= usize::from(width)));
+            for (block, tail) in blocks
+                .iter()
+                .zip(["ARGUMENT_END", "RESULT_END", "ASSISTANT_END"])
+            {
+                let joined = block
+                    .iter()
+                    .map(crate::ui::utils::text::line_plain_text)
+                    .collect::<String>();
+                // 每行缩进可能切开标记，比较时只移除布局空格。
+                assert!(
+                    joined.replace(' ', "").contains(tail),
+                    "width={width}: missing {tail}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anonymous_result_does_not_hide_unfinished_anonymous_call() {
+        let mut call = progress_tool_call("Read", r#"{"file_path":"source.rs"}"#);
+        call.id.clear();
+        let result = ChatEntry::tool_result(
+            "out",
+            call.clone(),
+            crate::types::ToolResult {
+                success: true,
+                output: Some("out".into()),
+                error: None,
+                data: None,
+                llm_content: None,
+            },
+        );
+        let items = condense_sub_activities(&[result, ChatEntry::tool_call(String::new(), call)]);
+        assert_eq!(items.iter().map(|item| item.repeats).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn hidden_activity_hint_fits_narrow_widths() {
+        let state = ChatState::test_fixture();
+        let mut entry = ChatEntry::agent_task("inspect", "Explore");
+        entry.agent_sub_entries = Some(
+            (0..5)
+                .map(|i| ChatEntry::assistant(format!("activity {i}")))
+                .collect(),
+        );
+        for width in [1, 2, 5, 12, 24, 80] {
+            let blocks = render_agent_task_entry(&state, &entry, width, 0);
+            assert!(blocks
+                .iter()
+                .flatten()
+                .all(|line| line.width() <= usize::from(width)));
+            let text = blocks
+                .iter()
+                .flatten()
+                .map(crate::ui::utils::text::line_plain_text)
+                .collect::<String>();
+            assert!(text.contains("+2 more tool uses"));
+        }
     }
 
     /// 不同活动不合并，失败结果标记 success=false
     #[test]
     fn condense_keeps_distinct_activities() {
+        crate::core::i18n::reset_for_tests();
         let mut subs = Vec::new();
         for (name, args, ok) in [
             ("Read", r#"{"file_path":"/a/b.txt"}"#, true),
@@ -601,8 +971,8 @@ mod tests {
         }
         let items = condense_sub_activities(&subs);
         assert_eq!(items.len(), 3);
-        assert!(items[0].text.starts_with("Read:"));
-        assert!(items[1].text.starts_with("Bash:"));
+        assert!(items[0].text.starts_with("Reading "));
+        assert!(items[1].text.starts_with("Running "));
         assert!(!items[2].success);
     }
 }

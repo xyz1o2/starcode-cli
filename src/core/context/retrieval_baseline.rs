@@ -17,7 +17,7 @@ use super::chunking::CodeChunk;
 use super::search_engine::SearchEngine;
 
 /// 构造一条 chunk。
-fn chunk(path: &str, header: &str, content: &str, start_line: usize) -> CodeChunk {
+fn chunk(_path: &str, header: &str, content: &str, start_line: usize) -> CodeChunk {
     CodeChunk {
         content: content.to_string(),
         start_line,

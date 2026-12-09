@@ -68,10 +68,8 @@ pub(super) async fn prefill_form_from_provider_with(
         settings.as_ref().and_then(|s| s.base_url.clone()),
     )
     .unwrap_or_default();
-    // 预填整个候选列表（默认项在最前，见 `ProviderSettings::candidate_models`），
-    // 逗号分隔进一个字段 —— 用户能一眼看出"这家配了哪几个模型"，也能直接改。
-    // 只读 `selected_model` 的话，配了多个模型的用户打开编辑框只会看到一个，
-    // 剩下的悄悄"消失"了。
+    // 完整候选列表预选，默认项仍放在最前；模型字段内部沿用既有序列化格式，
+    // 但界面不再提供自由文本编辑。
     let model = settings
         .as_ref()
         .map(|s| s.candidate_models())
@@ -152,7 +150,7 @@ pub(super) fn switch_provider_form_field(state: &mut ChatState, forward: bool) {
 /// 把当前 textarea 的内容存回 `values[active]`。Type 字段（下标 0）不是文本，
 /// textarea 里的东西不该覆盖它，直接跳过。
 pub(super) fn save_active_field_to_form(state: &mut ChatState) {
-    if state.provider_form.active_field == 0 {
+    if state.provider_form.on_actions || matches!(state.provider_form.active_field, 0 | 4) {
         return;
     }
     let value = collect_modal_input(&state.modal_textarea);
@@ -161,7 +159,62 @@ pub(super) fn save_active_field_to_form(state: &mut ChatState) {
         .values
         .get_mut(state.provider_form.active_field)
     {
+        let changed = *slot != value;
         *slot = value;
+        if changed && matches!(state.provider_form.active_field, 2 | 3) {
+            let selected = state.provider_form.selected_models();
+            state.provider_form.model_picker.invalidate(&selected);
+        }
+    }
+}
+
+/// 模型多选键盘分发；字符仅用于搜索，不写入原模型字段或共享 textarea。
+pub(super) fn handle_provider_model_picker(state: &mut ChatState, key: KeyEvent) {
+    use crate::ui::services::provider_models;
+    let picker = &mut state.provider_form.model_picker;
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter => picker.open = false,
+        KeyCode::Up => picker.move_cursor(-1),
+        KeyCode::Down => picker.move_cursor(1),
+        KeyCode::PageUp => picker.move_cursor(-(picker.page_size.max(1) as isize)),
+        KeyCode::PageDown => picker.move_cursor(picker.page_size.max(1) as isize),
+        KeyCode::Home => picker.cursor = 0,
+        KeyCode::End => picker.cursor = picker.visible_indices().len().saturating_sub(1),
+        KeyCode::Tab | KeyCode::BackTab => {
+            picker.sort_by_name = !picker.sort_by_name;
+            picker.cursor = 0;
+        }
+        KeyCode::F(5) => provider_models::refresh(state),
+        KeyCode::Char(' ') => {
+            if let Some(&index) = picker.visible_indices().get(picker.cursor) {
+                let model = picker.models[index].clone();
+                state.provider_form.toggle_model(&model);
+            }
+        }
+        KeyCode::Backspace => {
+            picker.query.pop();
+            picker.cursor = 0;
+        }
+        KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if let Ok(mut clipboard) = Clipboard::new() {
+                if let Ok(text) = clipboard.get_text() {
+                    provider_models::paste(state, &text);
+                }
+            }
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            picker.query.clear();
+            picker.cursor = 0;
+        }
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            picker.query.push(c);
+            picker.cursor = 0;
+        }
+        _ => {}
     }
 }
 
@@ -170,6 +223,7 @@ pub(super) fn save_active_field_to_form(state: &mut ChatState) {
 /// 底层若还压着别的模态（如 Plugins 弹窗），只关输入框留在那里；否则回到
 /// 打开表单前的 palette / quick menu。
 pub(super) fn cancel_provider_form(state: &mut ChatState) {
+    state.provider_form.model_picker = Default::default();
     state.input_context = None;
     state.exit_input_modal();
     if !state.is_modal_open() {
@@ -210,7 +264,7 @@ pub(super) async fn submit_provider_form(
         Some(id) => id,
         None => {
             let base_id = crate::core::config::provider_store::derive_provider_id(&name, &base_url);
-            store.resolve_unique_provider_id(&base_id).await
+            store.resolve_unique_provider_id(&base_id).await?
         }
     };
 
@@ -218,11 +272,7 @@ pub(super) async fn submit_provider_form(
     // 传 None 会把已存的 key 抹掉，所以这里把存着的 key 读出来原样写回。
     let mut api_key = normalize_modal_api_key(form.api_key());
     if api_key.is_empty() && is_editing {
-        api_key = store
-            .get_api_key(&provider_id)
-            .await
-            .unwrap_or(None)
-            .unwrap_or_default();
+        api_key = store.get_api_key(&provider_id).await?.unwrap_or_default();
     }
 
     // 模型字段是多值的：先取出解析后的名字列表，`add_custom_provider` 只拿首项当
@@ -390,6 +440,83 @@ pub(super) async fn submit_provider_form(
     Ok(true)
 }
 
+#[cfg(test)]
+mod model_picker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn provider_models_field_opens_picker_and_never_accepts_raw_names() {
+        let mut state = ChatState::test_fixture();
+        open_provider_form(&mut state, None).await;
+        state.provider_form.active_field = 4;
+        state.provider_form.model_picker.loaded = true;
+        state.provider_form.model_picker.models = vec!["zeta".into(), "alpha".into()];
+        let (tx, mut rx) = mpsc::channel(4);
+        for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Char('a')] {
+            handle_input_modal(&mut state, KeyEvent::new(code, KeyModifiers::NONE), &tx)
+                .await
+                .unwrap();
+        }
+        assert!(state.provider_form.model_picker.open);
+        assert_eq!(state.provider_form.model_picker.query, "a");
+        assert!(state.provider_form.model().is_empty());
+        handle_provider_model_picker(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert_eq!(state.provider_form.model(), "zeta");
+        handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        handle_provider_model_picker(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert_eq!(state.provider_form.selected_models(), ["zeta", "alpha"]);
+        handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!state.provider_form.model_picker.open);
+        assert!(state.is_input_modal_open());
+        assert!(
+            rx.try_recv().is_err(),
+            "discovery must not update the active provider"
+        );
+        save_active_field_to_form(&mut state);
+        assert_eq!(state.provider_form.model(), "zeta, alpha");
+    }
+
+    #[test]
+    fn provider_models_search_paging_and_empty_toggle_are_safe() {
+        let mut state = ChatState::test_fixture();
+        state.provider_form.model_picker.models =
+            (0..1000).map(|i| format!("model-{i:04}")).collect();
+        state.provider_form.model_picker.page_size = 10;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        handle_provider_model_picker(&mut state, key(KeyCode::PageDown));
+        assert_eq!(state.provider_form.model_picker.cursor, 10);
+        handle_provider_model_picker(&mut state, key(KeyCode::End));
+        assert_eq!(state.provider_form.model_picker.cursor, 999);
+        handle_provider_model_picker(&mut state, key(KeyCode::Char('无')));
+        handle_provider_model_picker(&mut state, key(KeyCode::Char(' ')));
+        assert!(state.provider_form.model().is_empty());
+        handle_provider_model_picker(&mut state, key(KeyCode::Backspace));
+        handle_provider_model_picker(&mut state, key(KeyCode::Home));
+        assert_eq!(state.provider_form.model_picker.cursor, 0);
+    }
+
+    #[test]
+    fn provider_models_endpoint_edit_discards_pending_discovery_but_keeps_checks() {
+        let mut state = ChatState::test_fixture();
+        state.provider_form.active_field = 2;
+        state.provider_form.values[4] = "saved".into();
+        state.modal_textarea.insert_str("http://new-endpoint/v1");
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        state.provider_form.model_picker.pending = Some(rx);
+        save_active_field_to_form(&mut state);
+        assert!(tx.send(Some(Ok(vec!["stale".into()]))).is_err());
+        assert_eq!(state.provider_form.model(), "saved");
+        assert_eq!(state.provider_form.model_picker.models, ["saved"]);
+        assert!(!state.provider_form.model_picker.loaded);
+    }
+}
+
 /// 把一个 provider id 记进 UI 的已配置列表，已存在就提到最前（新的在前）。
 pub(super) fn register_configured_provider(state: &mut ChatState, provider_id: &str) {
     state.configured_providers.retain(|id| id != provider_id);
@@ -470,7 +597,7 @@ pub(super) async fn clear_provider_key(
         })
         .await;
 
-    // Provider 菜单上那枚"⚠ no API key"标记是现算的，重新拉一次名单让它更新。
+    // Provider 菜单上那枚"no API key"标记是现算的，重新拉一次名单让它更新。
     let _ = agent_tx.send(AgentRequest::LoadConfiguredProviders).await;
 
     crate::utils::logging::append_debug_log_line(&format!(
@@ -480,20 +607,7 @@ pub(super) async fn clear_provider_key(
     crate::ui::app::logic::emit_status_text(
         state,
         0,
-        &format!(
-            "{}",
-            crate::core::i18n::t(
-                "provider.key_cleared",
-                &format!(
-                    "已清空 '{}' 保存的 API Key（环境变量仍可能生效）",
-                    provider_id
-                ),
-                &format!(
-                    "Cleared the stored API key for '{}' (environment variables still apply)",
-                    provider_id
-                ),
-            )
-        ),
+        &crate::core::i18n::t1("provider.key_cleared").replace("{0}", provider_id),
     );
 }
 

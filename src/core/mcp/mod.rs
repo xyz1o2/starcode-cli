@@ -4,9 +4,13 @@ pub mod context_server;
 pub mod manager;
 pub mod oauth_provider;
 pub mod oauth_utils;
+pub mod request;
 pub mod server;
 pub mod transport;
 pub mod types;
+
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use config::{
     load_effective_mcp_config, load_effective_mcp_servers, load_project_mcp_config,

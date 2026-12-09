@@ -30,6 +30,27 @@ pub fn truncate_display(text: &str, max_width: usize) -> String {
     crate::ui::utils::render::truncate_to_display_width(text, max_width)
 }
 
+/// 按终端列宽折行，保留段落和空行；超窄视口仍保留完整宽字符。
+pub fn wrap_detail(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        let mut used = 0;
+        for ch in paragraph.chars() {
+            let ch_width = crate::ui::utils::render::char_display_width(ch);
+            if !current.is_empty() && used + ch_width > width {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(ch);
+            used += ch_width;
+        }
+        lines.push(current);
+    }
+    lines
+}
+
 /// 一行渲染结果里的纯文本（去掉所有样式）。
 pub fn line_plain_text(line: &ratatui::text::Line<'_>) -> String {
     line.spans
@@ -115,7 +136,7 @@ pub fn strip_tool_running_prefix(s: &str) -> String {
 }
 
 pub fn input_placeholder_text() -> String {
-    crate::core::i18n::t("ui.input.placeholder", "询问 Star…", "Ask Star…")
+    crate::core::i18n::t1("ui.input.placeholder")
 }
 
 pub fn strip_system_reminder_blocks_inplace(s: &mut String) {
@@ -186,11 +207,8 @@ pub fn sanitize_for_tui(input: &str) -> String {
                 prev_was_cr = false;
                 last_was_newline = false;
             }
-            // 零宽空格和其他不可见的空白字符转换为普通空格
-            // 这样 split_whitespace() 能正确分割，避免单词挤在一起
+            // 普通不可见空白统一为空格；连接符必须保留，否则会拆散 emoji 和文字字形。
             '\u{200B}' | // Zero-width space
-            '\u{200C}' | // Zero-width non-joiner
-            '\u{200D}' | // Zero-width joiner
             '\u{FEFF}' | // Zero-width no-break space (BOM)
             '\u{00A0}' | // Non-breaking space
             '\u{202F}' | // Narrow no-break space
@@ -213,10 +231,49 @@ pub fn sanitize_for_tui(input: &str) -> String {
         }
     }
 
-    strip_system_reminder_blocks_inplace(&mut out);
-    strip_dsml_blocks_inplace(&mut out);
-    strip_xml_tags_inplace(&mut out);
-    out
+    strip_internal_markup_outside_code(&out)
+}
+
+/// 内部提示和工具协议只从普通正文中清理，代码示例必须保留原文。
+///
+/// 使用 Markdown 解析器的源偏移识别代码范围，覆盖缩进代码、嵌套围栏、
+/// 尚未闭合的流式围栏和行内代码，避免手写围栏判断与实际解析结果不一致。
+fn strip_internal_markup_outside_code(text: &str) -> String {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+
+    let mut result = String::with_capacity(text.len());
+    let mut copied_until = 0;
+    let mut code_start = None;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        let protected = match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                code_start = Some(range.start);
+                None
+            }
+            Event::End(TagEnd::CodeBlock) => code_start.take().map(|start| start..range.end),
+            Event::Code(_) => Some(range),
+            _ => None,
+        };
+        if let Some(range) = protected {
+            let mut prose = text[copied_until..range.start].to_owned();
+            strip_system_reminder_blocks_inplace(&mut prose);
+            strip_dsml_blocks_inplace(&mut prose);
+            strip_xml_tags_inplace(&mut prose);
+            result.push_str(&prose);
+            result.push_str(&text[range.clone()]);
+            copied_until = range.end;
+        }
+    }
+    let mut prose = text[copied_until..].to_owned();
+    strip_system_reminder_blocks_inplace(&mut prose);
+    strip_dsml_blocks_inplace(&mut prose);
+    strip_xml_tags_inplace(&mut prose);
+    result.push_str(&prose);
+    result
 }
 
 /// Strip XML/HTML tags that LLMs sometimes generate in thinking content.
@@ -224,8 +281,6 @@ pub fn sanitize_for_tui(input: &str) -> String {
 /// being displayed as raw text in the UI.
 fn strip_xml_tags_inplace(s: &mut String) {
     let mut result = String::with_capacity(s.len());
-    let mut in_tag = false;
-    let mut tag_start = 0;
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
 
@@ -242,8 +297,6 @@ fn strip_xml_tags_inplace(s: &mut String) {
                 || remaining.starts_with("<tool")
                 || remaining.starts_with("<system")
             {
-                in_tag = true;
-                tag_start = i;
                 // Skip to end of tag
                 while i < chars.len() && chars[i] != '>' {
                     i += 1;
@@ -251,7 +304,6 @@ fn strip_xml_tags_inplace(s: &mut String) {
                 if i < chars.len() {
                     i += 1; // Skip '>'
                 }
-                in_tag = false;
                 continue;
             }
         }
@@ -307,9 +359,9 @@ pub fn inject_elapsed_into_tool_first_line(content: String, elapsed: Option<Stri
     };
     if let Some(pos) = content.find('\n') {
         let (first, rest) = content.split_at(pos);
-        // Star CLI 风格：✓ tool_name 或 × tool_name
-        let updated = if first.starts_with("✓ ") {
-            first.replacen("✓ ", &format!("✓({}) ", e), 1)
+        // Star CLI 风格：tool_name 或 × tool_name
+        let updated = if first.starts_with("") {
+            first.replacen("", &format!("({}) ", e), 1)
         } else if first.starts_with("× ") {
             first.replacen("× ", &format!("×({}) ", e), 1)
         } else {
@@ -318,8 +370,8 @@ pub fn inject_elapsed_into_tool_first_line(content: String, elapsed: Option<Stri
         let mut out = updated;
         out.push_str(rest);
         out
-    } else if content.starts_with("✓ ") {
-        content.replacen("✓ ", &format!("✓({}) ", e), 1)
+    } else if content.starts_with("") {
+        content.replacen("", &format!("({}) ", e), 1)
     } else if content.starts_with("× ") {
         content.replacen("× ", &format!("×({}) ", e), 1)
     } else {
@@ -490,6 +542,13 @@ pub fn find_last_split_point(s: &str, max_chars: usize) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn detail_wrap_preserves_cjk_and_blank_lines() {
+        let lines = wrap_detail("错误原因\n\ntail", 4);
+        assert_eq!(lines, vec!["错误", "原因", "", "tail"]);
+        assert_eq!(wrap_detail("中", 0), vec!["中"]);
+    }
+
     /// 截断不能切碎宽字符，也不能 panic。
     ///
     /// 回归：以前每个组件自己写一份 `truncate_str`，其中两处是**字节切片**
@@ -500,7 +559,8 @@ mod tests {
         let cjk = "研究 src/hooks 目录下的组件实现";
         for width in 0..=40 {
             let out = truncate_display(cjk, width);
-            let kept = out.trim_end_matches("...");
+            // 极窄宽度下用 1 列的 `…`，宽一点则是 `...`；两种省略号都要剥掉。
+            let kept = out.trim_end_matches("...").trim_end_matches('…');
             assert!(cjk.starts_with(kept), "宽度 {width}：{out}");
         }
     }
@@ -521,5 +581,53 @@ mod tests {
     #[test]
     fn truncate_display_keeps_short_input_intact() {
         assert_eq!(truncate_display("abc", 10), "abc");
+    }
+
+    #[test]
+    fn sanitize_preserves_html_svg_and_inline_code() {
+        let samples = [
+            "```html\n<div><span>中文</span></div>\n```",
+            "```svg\n<svg><text>图</text></svg>\n```",
+            "~~~xml\n<tool>example</tool>\n~~~",
+            "```html\n<div>streaming</div>",
+            "    <div>indented</div>\n",
+            "inline `</div>` example",
+        ];
+        for sample in samples {
+            assert_eq!(sanitize_for_tui(sample), sample);
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_joiners_and_diagram_spacing() {
+        let diagram = "```text\n┌───────┐\n│👩‍💻   │\n└───────┘\n```";
+        assert_eq!(sanitize_for_tui(diagram), diagram);
+        assert_eq!(
+            sanitize_for_tui("e\u{301} a\u{200c}b"),
+            "e\u{301} a\u{200c}b"
+        );
+    }
+
+    #[test]
+    fn sanitize_removes_internal_markup_but_keeps_neighboring_code() {
+        let open = format!("<{}>", "system-reminder");
+        let close = format!("</{}>", "system-reminder");
+        let raw = format!("{open}\nhidden\n{close}\n\n```html\n<div>visible</div>\n```\n");
+        let out = sanitize_for_tui(&raw);
+        assert!(!out.contains("hidden"));
+        assert!(out.contains("<div>visible</div>"));
+    }
+
+    /// harness 注入的 system-reminder 块不能漏到 UI 文本里。
+    #[test]
+    fn sanitize_for_tui_strips_system_reminder_blocks() {
+        let open = format!("<{}>", "system-reminder");
+        let close = format!("</{}>", "system-reminder");
+        let raw = format!("before\n{open}\nHidden harness prompt\n{close}\nafter");
+        let out = sanitize_for_tui(&raw);
+        assert!(!out.contains("Hidden harness prompt"));
+        assert!(!out.contains("system-reminder"));
+        assert!(out.contains("before"));
+        assert!(out.contains("after"));
     }
 }

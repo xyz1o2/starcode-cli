@@ -1,5 +1,6 @@
 pub mod modal;
 pub mod palette;
+pub mod provider_models;
 pub mod store;
 pub mod typewriter;
 pub use modal::*;

@@ -3,7 +3,6 @@
 /// 对标claude-code-main的src/services/acp/
 /// Agent客户端协议实现
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// ACP消息类型
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -501,7 +501,7 @@ impl CompactManager {
             );
 
             // 尝试压缩到目标token数以下
-            let target_tokens = self.config.target_tokens;
+            let _target_tokens = self.config.target_tokens;
             let compact_result = self.compact(messages);
 
             if compact_result.was_compacted {

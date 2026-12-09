@@ -91,7 +91,7 @@ async fn handle_commit_and_push(
         key
     } else {
         eprintln!(
-            "❌ Error: API key required. Set STAR_API_KEY environment variable, use --api-key flag, or set \"apiKey\" field in ~/.star/user-settings.json"
+            "Error: API key required. Set STAR_API_KEY environment variable, use --api-key flag, or set \"apiKey\" field in ~/.star/user-settings.json"
         );
         std::process::exit(1);
     };
@@ -141,7 +141,7 @@ async fn handle_commit_and_push(
         Some(url) => url,
         None => {
             eprintln!(
-                "❌ Error: Base URL required. Set STAR_BASE_URL environment variable, use --base-url flag, or set \"baseUrl\" field in ~/.star/user-settings.json"
+                "Error: Base URL required. Set STAR_BASE_URL environment variable, use --base-url flag, or set \"baseUrl\" field in ~/.star/user-settings.json"
             );
             std::process::exit(1);
         }
@@ -275,7 +275,7 @@ async fn handle_commit_and_push(
     .await
     .map_err(|e| e as Box<dyn std::error::Error>)?;
 
-    println!("🤖 Processing commit and push...\n");
+    println!("Processing commit and push...\n");
     println!("> /commit-and-push\n");
 
     // Use agent to check git status
@@ -297,11 +297,11 @@ async fn handle_commit_and_push(
     }
 
     if !has_changes {
-        println!("❌ No changes to commit. Working directory is clean.");
+        println!("No changes to commit. Working directory is clean.");
         std::process::exit(1);
     }
 
-    println!("✅ git status: Changes detected");
+    println!("git status: Changes detected");
 
     // Stage all changes
     let add_prompt = "Stage all changes with: git add .";
@@ -309,7 +309,7 @@ async fn handle_commit_and_push(
         .process_user_message(add_prompt)
         .await
         .map_err(|e| e as Box<dyn std::error::Error>)?;
-    println!("✅ git add: Changes staged");
+    println!("git add: Changes staged");
 
     // Get diff for commit message generation
     let diff_prompt = "Show the staged changes with: git diff --cached";
@@ -332,7 +332,7 @@ async fn handle_commit_and_push(
         diff_content
     );
 
-    println!("🤖 Generating commit message...");
+    println!("Generating commit message...");
 
     let chat_entries = agent
         .process_user_message(&commit_prompt)
@@ -349,13 +349,13 @@ async fn handle_commit_and_push(
     }
 
     if commit_message.is_empty() {
-        println!("❌ Failed to generate commit message");
+        println!("Failed to generate commit message");
         std::process::exit(1);
     }
 
     // Clean the commit message
     let clean_commit_message = commit_message.trim_matches(|c| c == '"' || c == '\'');
-    println!("✅ Generated commit message: \"{}\"", clean_commit_message);
+    println!("Generated commit message: \"{}\"", clean_commit_message);
 
     // Execute the commit
     let commit_command = format!("git commit -m {}", shell_single_quote(clean_commit_message));
@@ -371,13 +371,13 @@ async fn handle_commit_and_push(
             && !tool_result_failed(&entry.content)
         {
             commit_success = true;
-            println!("✅ git commit: Commit created successfully");
+            println!("git commit: Commit created successfully");
             break;
         }
     }
 
     if !commit_success {
-        println!("❌ git commit: Failed to create commit");
+        println!("git commit: Failed to create commit");
         std::process::exit(1);
     }
 
@@ -394,13 +394,13 @@ async fn handle_commit_and_push(
             && !tool_result_failed(&entry.content)
         {
             push_success = true;
-            println!("✅ git push: Push successful");
+            println!("git push: Push successful");
             break;
         }
     }
 
     if !push_success {
-        println!("❌ git push: Push failed");
+        println!("git push: Push failed");
         std::process::exit(1);
     }
 

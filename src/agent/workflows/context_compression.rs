@@ -400,9 +400,7 @@ impl ContextCompressor {
                 .await
             {
                 summary_text = generated_summary;
-                crate::utils::logging::append_debug_log_line(
-                    "✅ Forced AU2 Compression successful.",
-                );
+                crate::utils::logging::append_debug_log_line("Forced AU2 Compression successful.");
             }
         }
 
@@ -492,7 +490,7 @@ impl ContextCompressor {
 
         // ============ 执行压缩逻辑 ============
         crate::utils::logging::append_debug_log_line(&format!(
-            "⚠️ Context token usage {} exceeds threshold {}. Triggering compression.",
+            "Context token usage {} exceeds threshold {}. Triggering compression.",
             total_tokens, threshold
         ));
 
@@ -514,7 +512,7 @@ impl ContextCompressor {
 
         if changed_l1 && tokens_l1 < threshold {
             crate::utils::logging::append_debug_log_line(
-                "✅ Level 1 compression (truncation) successful.",
+                "Level 1 compression (truncation) successful.",
             );
             return Ok(CompressionResult {
                 messages: messages_l1,
@@ -562,11 +560,11 @@ impl ContextCompressor {
             {
                 summary_text = generated_summary;
                 crate::utils::logging::append_debug_log_line(
-                    "✅ Level 2 compression (AU2) successful.",
+                    "Level 2 compression (AU2) successful.",
                 );
             } else {
                 crate::utils::logging::append_debug_log_line(
-                    "❌ Level 2 compression LLM call failed. Using placeholder.",
+                    "Level 2 compression LLM call failed. Using placeholder.",
                 );
             }
         }
@@ -591,7 +589,7 @@ impl ContextCompressor {
         // fall back to Level 1 simple truncation which is guaranteed to reduce
         if new_total_tokens >= total_tokens {
             crate::utils::logging::append_debug_log_line(&format!(
-                "⚠️ Level 2 compression INEFFECTIVE: new={} >= old={}. Falling back to Level 1.",
+                "Level 2 compression INEFFECTIVE: new={} >= old={}. Falling back to Level 1.",
                 new_total_tokens, total_tokens
             ));
             return Ok(CompressionResult {

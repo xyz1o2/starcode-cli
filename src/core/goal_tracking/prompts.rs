@@ -25,7 +25,7 @@ impl GoalPrompts {
         if !goal.milestones.is_empty() {
             prompt.push_str("\n### Milestones\n");
             for milestone in &goal.milestones {
-                let status = if milestone.completed { "✓" } else { "○" };
+                let status = if milestone.completed { "" } else { "○" };
                 prompt.push_str(&format!("- {} {}\n", status, milestone.title));
             }
         }

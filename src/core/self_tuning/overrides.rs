@@ -399,6 +399,23 @@ struct PersistedOverrides {
 ///  home 目录。
 pub const ENV_PATH_OVERRIDE: &str = "STAR_SELFTUNING_PATH";
 
+/// 生成一个只归当前测试进程使用的持久化路径。
+///
+/// 固定文件名会撞上此前以其他用户身份留下的 root 属主文件，测试 runner
+/// 因此拿到 `Permission denied`。带上进程号和纳秒时间戳后，每次运行都是
+/// 全新文件，既不依赖调用者清理 `/tmp`，也不会读写别的测试的文件。
+#[cfg(test)]
+pub(crate) fn test_persistence_path(label: &str) -> std::path::PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "starcode-{label}-test-{}-{stamp}.json",
+        std::process::id()
+    ))
+}
+
 fn persisted_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var(ENV_PATH_OVERRIDE) {
         if !path.trim().is_empty() {
@@ -476,10 +493,7 @@ mod tests {
         let held = SERIAL
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::env::set_var(
-            ENV_PATH_OVERRIDE,
-            std::env::temp_dir().join("starcode-self-tuning-test.json"),
-        );
+        std::env::set_var(ENV_PATH_OVERRIDE, test_persistence_path("self-tuning"));
         reset(None).expect("clear overrides");
         reset_budget_for_test();
         held

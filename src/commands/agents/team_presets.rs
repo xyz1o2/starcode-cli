@@ -1,7 +1,4 @@
-use super::team_definitions::{
-    find_team_agent, normalize_agent_name, parse_team_run_mode, resolve_team_agents,
-    team_agent_catalog, team_run_mode_label,
-};
+use super::team_definitions::{resolve_team_agents, team_agent_catalog, team_run_mode_label};
 use super::*;
 
 pub(super) async fn save_team_preset(
@@ -85,7 +82,7 @@ pub(super) async fn save_team_preset_in(
     save_team_preset_store(&path, &store).await?;
 
     let msg = format!(
-        "✅ Team preset 已保存
+        "Team preset 已保存
 
 - name: `{}`
 - scope: `{}`
@@ -221,7 +218,7 @@ pub(super) async fn remove_team_preset_in(
 
     if store.teams.len() == before {
         let msg = format!(
-            "⚠️ 未找到 team preset `{}` in {} scope",
+            "未找到 team preset `{}` in {} scope",
             preset_name,
             scope_label(scope)
         );
@@ -233,7 +230,7 @@ pub(super) async fn remove_team_preset_in(
 
     save_team_preset_store(&path, &store).await?;
     let msg = format!(
-        "✅ 已删除 team preset `{}` from {} scope",
+        "已删除 team preset `{}` from {} scope",
         preset_name,
         scope_label(scope)
     );
@@ -373,7 +370,7 @@ mod tests {
         );
 
         let out = last(&state);
-        assert!(out.contains("✅ Team preset 已保存"), "{out}");
+        assert!(out.contains("Team preset 已保存"), "{out}");
         assert!(out.contains("`rust-refactor`"), "{out}");
         assert!(out.contains("scope: `project`"), "{out}");
     }
@@ -733,7 +730,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(stored_names(dir.path()).await, vec!["keep".to_string()]);
-        assert!(last(&state).contains("✅ 已删除 team preset `drop` from project scope"));
+        assert!(last(&state).contains("已删除 team preset `drop` from project scope"));
     }
 
     /// 删不存在的预设不是错误 —— 用户想的是「确保它没了」。
@@ -753,7 +750,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(last(&state).contains("⚠️ 未找到 team preset `ghost` in project scope"));
+        assert!(last(&state).contains("未找到 team preset `ghost` in project scope"));
     }
 
     #[tokio::test]

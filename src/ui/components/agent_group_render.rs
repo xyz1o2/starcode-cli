@@ -4,11 +4,12 @@
 /// - 头部汇总行：全部完成/异步/运行中
 /// - 每个 Agent 两行进度：AgentProgressLine 风格
 /// - 嵌套抑制：内部消息不显示展开提示
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::types::{AgentTaskStatus, ChatEntry, ChatEntryType};
+use crate::types::{AgentTaskStatus, ChatEntry};
 use crate::ui::state::ChatState;
+use crate::ui::themes::theme::Theme;
 
 /// 渲染多个 Agent 并发任务组
 ///
@@ -27,6 +28,9 @@ pub fn render_agent_group(
     entry: &ChatEntry,
     area_width: u16,
 ) -> Vec<Vec<Line<'static>>> {
+    if area_width == 0 {
+        return Vec::new();
+    }
     let mut blocks = Vec::new();
     let task_ids = entry.agent_task_ids.as_deref().unwrap_or(&[]);
 
@@ -39,37 +43,118 @@ pub fn render_agent_group(
 
     if agent_stats.is_empty() {
         // 没有找到 Agent 信息，显示基础汇总
-        blocks.push(render_empty_group_header(task_ids.len()));
+        blocks.push(wrap_group_spans(
+            vec![Span::styled(
+                crate::core::i18n::t1("agent.initializing"),
+                state.theme_manager.current().subtle_style(),
+            )],
+            area_width,
+        ));
         return blocks;
     }
 
     // ── 1. 头部汇总行 ──
-    let header = render_group_header(&agent_stats, area_width);
+    let header = render_group_header(&agent_stats, state.theme_manager.current(), area_width);
     blocks.push(header);
 
     // ── 2. 每个 Agent 两行进度 ──
+    let bash_only = agent_stats.iter().all(|stat| stat.agent_type == "BashTask");
     for (i, stat) in agent_stats.iter().enumerate() {
         let is_last = i == agent_stats.len() - 1;
-        let lines = render_agent_progress_lines(state, stat, is_last, area_width);
+        let mut lines = render_agent_progress_lines(state, stat, is_last, area_width);
+        // BashTask 的工具结果行已经给出终态，再画 ├─/│ ⎿ 树形层级就像从左边缘
+        // 凭空长出树枝。压平成统一缩进，并去掉 ⎿ 后重复的 ●。
+        if bash_only {
+            lines = lines
+                .into_iter()
+                .map(|group| group.into_iter().map(simplify_bash_progress_line).collect())
+                .collect();
+        }
         blocks.extend(lines);
+        if state.is_transcript_mode {
+            if let Some(info) = state.active_agent_tasks.get(&stat.task_id) {
+                if stat.agent_type == "BashTask" {
+                    blocks.extend(super::agent_task_render::render_bash_results(
+                        state,
+                        &info.sub_entries,
+                        area_width,
+                    ));
+                } else {
+                    blocks.extend(super::agent_task_render::render_sub_entries_verbose(
+                        state,
+                        &info.sub_entries,
+                        area_width,
+                    ));
+                }
+            }
+        }
     }
 
+    let has_results = task_ids.iter().any(|id| {
+        state
+            .active_agent_tasks
+            .get(id)
+            .is_some_and(|info| super::agent_task_render::has_expandable_entries(&info.sub_entries))
+    });
+    if !state.is_transcript_mode && (!bash_only || has_results) {
+        blocks.push(wrap_group_spans(
+            vec![Span::styled(
+                if bash_only {
+                    crate::core::i18n::t1("agent.bash.expand")
+                } else {
+                    crate::core::i18n::t1("agent.group.expand")
+                },
+                state.theme_manager.current().subtle_style(),
+            )],
+            area_width,
+        ));
+    }
     blocks
+}
+
+/// 把 BashTask 进度行的树形前缀压平，避免与工具结果前缀叠出两层层级。
+fn simplify_bash_progress_line(line: Line<'static>) -> Line<'static> {
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .into_iter()
+        .map(|span| {
+            let mut content = span.content.to_string();
+            // 四种前缀互斥，只替换一次，避免先改写再匹配时正文的空格被二次吃掉
+            if let Some(rest) = content
+                .strip_prefix("├─ ")
+                .or_else(|| content.strip_prefix("└─ "))
+                .or_else(|| content.strip_prefix("│  "))
+                .or_else(|| content.strip_prefix("   "))
+            {
+                content = format!("  {rest}");
+            }
+            // `│  ⎿  ● Done` / `   ⎿  ● Done` → `  ⎿  Done`
+            content = content.replace("⎿  ● ", "⎿  ");
+            if let Some(rest) = content.strip_prefix("● ") {
+                content = rest.to_string();
+            }
+            Span::styled(content, span.style)
+        })
+        .collect();
+    Line::from(spans)
 }
 
 /// 渲染组头部汇总行
 ///
 /// 格式取决于 Agent 状态：
-/// - 全部完成: `✓ 3 agents finished`
-/// - 全部异步: `● 3 background agents launched (↓ manage)`
-/// - 部分运行: `● Running 3 agents…`
-fn render_group_header(stats: &[AgentStat], area_width: u16) -> Vec<Line<'static>> {
+/// - 有后台/前台任务未结束：`● Running 2 of 3 agents…`
+/// - 全部进入终态：成功用完成标记，失败与停止分别汇总，停止不计作成功。
+fn render_group_header(stats: &[AgentStat], theme: &Theme, area_width: u16) -> Vec<Line<'static>> {
     let total = stats.len();
     let running = stats
         .iter()
-        .filter(|s| s.status == AgentTaskStatus::Running)
+        .filter(|s| {
+            matches!(
+                s.status,
+                AgentTaskStatus::Running | AgentTaskStatus::Background
+            )
+        })
         .count();
-    // Rejected 与 Failed 同归"未成功"，头部统一计入 failed 计数
     let failed = stats
         .iter()
         .filter(|s| {
@@ -79,83 +164,104 @@ fn render_group_header(stats: &[AgentStat], area_width: u16) -> Vec<Line<'static
             )
         })
         .count();
-    let all_async = stats.iter().all(|s| s.is_async && s.is_resolved);
-    let all_complete = running == 0;
 
-    let mut spans = Vec::new();
-
-    if all_complete {
-        // 全部完成
-        if all_async {
-            spans.push(Span::styled("● ", crate::ui::themes::theme::muted_style()));
-            spans.push(Span::styled(
-                total.to_string(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                " background agents launched ",
-                crate::ui::themes::theme::muted_style(),
-            ));
-            spans.push(Span::styled(
-                "(↓ manage)",
-                crate::ui::themes::theme::muted_style(),
-            ));
-        } else {
-            let icon = if failed > 0 { "⚠" } else { "✓" };
-            let color = if failed > 0 {
-                Color::Yellow
-            } else {
-                Color::Green
-            };
-            spans.push(Span::styled(
-                format!("{} ", icon),
-                Style::default().fg(color),
-            ));
-            spans.push(Span::styled(
-                total.to_string(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                " agents finished",
-                crate::ui::themes::theme::muted_style(),
-            ));
-            if failed > 0 {
-                spans.push(Span::styled(
-                    format!(" ({} failed)", failed),
-                    Style::default().fg(Color::Red),
-                ));
-            }
-        }
+    let stopped = stats
+        .iter()
+        .filter(|s| matches!(s.status, AgentTaskStatus::Killed))
+        .count();
+    let shell_tasks = stats.iter().all(|stat| stat.agent_type == "BashTask");
+    let finished_label = if shell_tasks {
+        crate::core::i18n::t1("agent.group.tasks_finished")
     } else {
-        // 有正在运行的
-        spans.push(Span::styled("● ", Style::default().fg(Color::Yellow)));
-        spans.push(Span::styled(
-            format!(
-                "Running {} agent{}…",
-                total,
-                if total == 1 { "" } else { "s" }
-            ),
-            crate::ui::themes::theme::muted_style(),
-        ));
+        crate::core::i18n::t1("agent.group.finished")
+    };
+    let (icon, color, label) = if running > 0 {
+        (
+            "●",
+            theme.warning,
+            (if shell_tasks {
+                crate::core::i18n::t1("agent.group.tasks_running")
+            } else {
+                crate::core::i18n::t1("agent.group.running")
+            })
+            .replace("{running}", &running.to_string())
+            .replace("{total}", &total.to_string()),
+        )
+    } else if failed > 0 {
+        (
+            "●",
+            theme.error,
+            finished_label.replace("{total}", &total.to_string()),
+        )
+    } else if stopped == total {
+        (
+            "●",
+            theme.inactive,
+            (if shell_tasks {
+                crate::core::i18n::t1("agent.group.tasks_stopped")
+            } else {
+                crate::core::i18n::t1("agent.group.stopped_all")
+            })
+            .replace("{total}", &total.to_string()),
+        )
+    } else if stopped > 0 {
+        (
+            "●",
+            theme.inactive,
+            finished_label.replace("{total}", &total.to_string()),
+        )
+    } else {
+        (
+            "●",
+            theme.success,
+            (if shell_tasks {
+                crate::core::i18n::t1("agent.group.tasks_completed")
+            } else {
+                crate::core::i18n::t1("agent.group.completed")
+            })
+            .replace("{total}", &total.to_string()),
+        )
+    };
+    let mut spans = vec![
+        Span::styled(format!("{icon} "), Style::default().fg(color)),
+        Span::styled(label, Style::default().fg(theme.foreground)),
+    ];
+    if failed > 0 || (stopped > 0 && stopped < total) {
+        spans.push(Span::styled(" (", theme.subtle_style()));
+        if failed > 0 {
+            spans.push(Span::styled(
+                crate::core::i18n::t1("agent.group.failed").replace("{count}", &failed.to_string()),
+                Style::default().fg(theme.error),
+            ));
+        }
+        if stopped > 0 {
+            if failed > 0 {
+                spans.push(Span::styled(", ", theme.subtle_style()));
+            }
+            spans.push(Span::styled(
+                crate::core::i18n::t1("agent.group.stopped")
+                    .replace("{count}", &stopped.to_string()),
+                Style::default().fg(theme.inactive),
+            ));
+        }
+        spans.push(Span::styled(")", theme.subtle_style()));
     }
 
-    vec![Line::from(spans)]
+    crate::ui::utils::render::wrap_spans_to_width(spans, usize::from(area_width).max(1))
+        .into_iter()
+        .map(Line::from)
+        .collect()
 }
 
-/// 渲染空组头部（找不到 Agent 信息时）
-fn render_empty_group_header(count: usize) -> Vec<Line<'static>> {
-    vec![Line::from(Span::styled(
-        format!(
-            "● {} agent{} launched",
-            count,
-            if count == 1 { "" } else { "s" }
-        ),
-        crate::ui::themes::theme::muted_style(),
-    ))]
+/// 所有组内行都在进入聊天缓存前完成按列折行。
+fn wrap_group_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    crate::ui::utils::render::wrap_spans_to_width(spans, usize::from(width))
+        .into_iter()
+        .map(Line::from)
+        .collect()
 }
 
 /// 渲染单个 Agent 进度行（两行）
@@ -164,90 +270,34 @@ fn render_empty_group_header(count: usize) -> Vec<Line<'static>> {
 /// 第一行: `├─ AgentType (description) · N tool uses · Nk tokens`
 /// 第二行: `│  ⎿  Initializing… / LastToolInfo / Done`
 fn render_agent_progress_lines(
-    _state: &ChatState,
+    state: &ChatState,
     stat: &AgentStat,
     is_last: bool,
     area_width: u16,
 ) -> Vec<Vec<Line<'static>>> {
+    let theme = state.theme_manager.current();
     let tree_char = if is_last { "└─" } else { "├─" };
-    let is_backgrounded = stat.is_async && stat.is_resolved;
-
-    // ── 第一行：Agent 类型 + 描述 + 统计 ──
-    let mut line1_spans = Vec::new();
-
-    // 树形连接符
-    line1_spans.push(Span::styled(
-        format!("{} ", tree_char),
-        crate::ui::themes::theme::muted_style(),
-    ));
-
-    // Agent 类型（粗体，带颜色）
-    let type_color = match stat.status {
-        AgentTaskStatus::Running => Color::Yellow,
-        AgentTaskStatus::Completed => Color::Green,
-        AgentTaskStatus::Failed | AgentTaskStatus::Rejected => Color::Red,
-        AgentTaskStatus::Background => Color::DarkGray,
-    };
-    let display_name = stat.name.as_deref().unwrap_or(&stat.agent_type);
-    line1_spans.push(Span::styled(
-        display_name.to_string(),
-        Style::default().fg(type_color).add_modifier(Modifier::BOLD),
-    ));
-
-    // 描述（灰色括号）
-    if let Some(desc) = &stat.description {
-        // 按显示宽度截断：以前是字节切片 `&desc[..n]`，切点落在多字节字符
-        // 中间直接 panic（中文描述必踩），而且 `len()` 是字节数不是列数。
-        let max_desc_width = (area_width as usize).saturating_sub(40);
-        let truncated = if crate::ui::utils::render::display_width(desc) > max_desc_width {
-            format!(
-                " ({})",
-                crate::ui::utils::text::truncate_display(desc, max_desc_width)
-            )
-        } else {
-            format!(" ({})", desc)
-        };
-        line1_spans.push(Span::styled(
-            truncated,
-            crate::ui::themes::theme::muted_style(),
-        ));
-    }
-
-    // 统计信息（非 backgrounded 时显示）
-    if !is_backgrounded {
-        if stat.tool_use_count > 0 || stat.tokens.unwrap_or(0) > 0 {
+    // 独立与分组使用同一标题层级；统计在转录模式下提供。
+    let mut line1_spans = super::agent_task_render::task_header_spans(
+        stat.description.as_deref().unwrap_or(""),
+        stat.name.as_deref(),
+        &stat.agent_type,
+        &stat.status,
+        &format!("{tree_char} "),
+        theme,
+    );
+    if state.is_transcript_mode
+        && matches!(
+            stat.status,
+            AgentTaskStatus::Running | AgentTaskStatus::Background | AgentTaskStatus::Rejected
+        )
+    {
+        let usage = task_usage(stat);
+        if !usage.is_empty() {
             line1_spans.push(Span::styled(
-                " · ".to_string(),
-                crate::ui::themes::theme::muted_style(),
+                format!(" · {}", usage.join(" · ")),
+                theme.subtle_style(),
             ));
-            if stat.tool_use_count > 0 {
-                line1_spans.push(Span::styled(
-                    format!(
-                        "{} tool {}",
-                        stat.tool_use_count,
-                        if stat.tool_use_count == 1 {
-                            "use"
-                        } else {
-                            "uses"
-                        }
-                    ),
-                    crate::ui::themes::theme::muted_style(),
-                ));
-            }
-            if let Some(tokens) = stat.tokens {
-                if tokens > 0 {
-                    if stat.tool_use_count > 0 {
-                        line1_spans.push(Span::styled(
-                            " · ".to_string(),
-                            crate::ui::themes::theme::muted_style(),
-                        ));
-                    }
-                    line1_spans.push(Span::styled(
-                        format_tokens(tokens),
-                        crate::ui::themes::theme::muted_style(),
-                    ));
-                }
-            }
         }
     }
 
@@ -256,65 +306,124 @@ fn render_agent_progress_lines(
 
     // 树形前缀（├─ 变成 │，└─ 变成空格）
     let prefix = if is_last { "   " } else { "│  " };
-    line2_spans.push(Span::styled(
-        prefix.to_string(),
-        crate::ui::themes::theme::muted_style(),
-    ));
-    line2_spans.push(Span::styled(
-        "⎿  ".to_string(),
-        crate::ui::themes::theme::muted_style(),
-    ));
+    line2_spans.push(Span::styled(prefix.to_string(), theme.subtle_style()));
+    line2_spans.push(Span::styled("⎿  ".to_string(), theme.subtle_style()));
 
     // 状态文本
-    let (status_text, status_color) = if is_backgrounded {
-        let text = stat
-            .task_description
-            .as_deref()
-            .unwrap_or("Running in the background");
-        (text.to_string(), Color::DarkGray)
-    } else {
-        match stat.status {
-            AgentTaskStatus::Running => {
-                let text = stat.last_tool_info.as_deref().unwrap_or("Initializing…");
-                (text.to_string(), Color::Yellow)
-            }
-            AgentTaskStatus::Completed => (
-                with_elapsed(&crate::core::i18n::t("agent.done", "Done", "Done"), stat),
-                Color::Green,
+    let (status_text, status_color) = match stat.status {
+        AgentTaskStatus::Running => {
+            let text = stat
+                .last_tool_info
+                .clone()
+                .unwrap_or_else(|| crate::core::i18n::t1("agent.initializing"));
+            (text, theme.warning)
+        }
+        AgentTaskStatus::Completed => (
+            with_elapsed(
+                &crate::core::i18n::t1("agent.done"),
+                stat,
+                state.is_transcript_mode,
             ),
-            AgentTaskStatus::Failed => (
-                with_elapsed(
-                    &crate::core::i18n::t("agent.failed", "Failed", "Failed"),
-                    stat,
-                ),
-                Color::Red,
+            theme.success,
+        ),
+        AgentTaskStatus::Failed => {
+            let status = with_elapsed(
+                &crate::core::i18n::t1("agent.failed"),
+                stat,
+                state.is_transcript_mode,
+            );
+            let reason = stat.last_tool_info.as_deref().unwrap_or("");
+            let text = if reason.is_empty() {
+                status
+            } else {
+                format!("{} — {}", status, reason)
+            };
+            (text, theme.error)
+        }
+        // 用户拒绝授权（对标 renderToolUseRejectedMessage）
+        AgentTaskStatus::Rejected => {
+            let reason = stat.last_tool_info.as_deref().unwrap_or("");
+            let label = crate::core::i18n::t1("agent.rejected");
+            let text = if reason.is_empty() {
+                label
+            } else {
+                format!("{label} — {reason}")
+            };
+            (text, theme.error)
+        }
+        AgentTaskStatus::Killed => (
+            with_elapsed(
+                &crate::core::i18n::t1("agent.killed"),
+                stat,
+                state.is_transcript_mode,
             ),
-            // 用户拒绝授权（对标 renderToolUseRejectedMessage）
-            AgentTaskStatus::Rejected => {
-                let reason = stat.last_tool_info.as_deref().unwrap_or("");
-                let text = if reason.is_empty() {
-                    "Rejected".to_string()
-                } else {
-                    format!("Rejected — {}", reason)
-                };
-                (text, Color::Red)
-            }
-            AgentTaskStatus::Background => {
-                let text = stat
-                    .task_description
-                    .as_deref()
-                    .unwrap_or("Running in the background");
-                (text.to_string(), Color::DarkGray)
-            }
+            theme.inactive,
+        ),
+        AgentTaskStatus::Background => {
+            let text = stat
+                .last_tool_info
+                .clone()
+                .or_else(|| stat.task_description.clone())
+                .unwrap_or_else(|| crate::core::i18n::t1("agent.background"));
+            (text, theme.warning)
         }
     };
-    line2_spans.push(Span::styled(status_text, Style::default().fg(status_color)));
-
-    vec![vec![Line::from(line1_spans)], vec![Line::from(line2_spans)]]
+    // 完整转录保留诊断原文；默认视图最多两行摘要，不重复铺满错误堆栈。
+    let width = usize::from(area_width);
+    let indent_width = if width >= 10 { 6 } else { 0 };
+    if indent_width == 0 {
+        line2_spans.clear();
+    }
+    let available = width.saturating_sub(indent_width).max(1);
+    let compact;
+    let status_text = if state.is_transcript_mode {
+        status_text.as_str()
+    } else {
+        compact = crate::ui::utils::text::truncate_display(
+            &status_text.split_whitespace().collect::<Vec<_>>().join(" "),
+            available.saturating_mul(2),
+        );
+        compact.as_str()
+    };
+    let mut status_rows = wrap_group_spans(
+        vec![Span::styled(
+            status_text.to_string(),
+            Style::default().fg(status_color),
+        )],
+        available.min(u16::MAX as usize) as u16,
+    );
+    if !state.is_transcript_mode && status_rows.len() > 2 {
+        status_rows.truncate(2);
+        // 以实际折行数限高；极窄屏也不能被三字符省略号挤出第三行。
+        let last = &mut status_rows[1];
+        last.spans = crate::ui::utils::render::truncate_spans_to_width(
+            &last.spans,
+            available.saturating_sub(1),
+        );
+        last.spans
+            .push(Span::styled("…", Style::default().fg(status_color)));
+    }
+    let status_lines = status_rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let mut spans = if index == 0 {
+                line2_spans.clone()
+            } else if indent_width > 0 {
+                vec![Span::styled(format!("{prefix}   "), theme.subtle_style())]
+            } else {
+                Vec::new()
+            };
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect();
+    vec![wrap_group_spans(line1_spans, area_width), status_lines]
 }
 
 /// Agent 统计信息（从 AgentTaskInfo 提取）
 struct AgentStat {
+    task_id: String,
     agent_type: String,
     description: Option<String>,
     name: Option<String>,
@@ -322,9 +431,6 @@ struct AgentStat {
     status: AgentTaskStatus,
     tool_use_count: u32,
     tokens: Option<u32>,
-    is_resolved: bool,
-    is_error: bool,
-    is_async: bool,
     last_tool_info: Option<String>,
     elapsed: std::time::Duration,
 }
@@ -332,6 +438,7 @@ struct AgentStat {
 impl AgentStat {
     fn from_info(info: &crate::ui::state::AgentTaskInfo, _area_width: u16) -> Self {
         Self {
+            task_id: info.task_id.clone(),
             agent_type: info.agent_type.clone(),
             description: Some(info.description.clone()),
             name: info.name.clone(),
@@ -339,9 +446,6 @@ impl AgentStat {
             status: info.status.clone(),
             tool_use_count: info.tool_use_count,
             tokens: Some(info.tokens),
-            is_resolved: info.is_resolved,
-            is_error: info.is_error,
-            is_async: info.is_async,
             last_tool_info: info.last_tool_info.clone(),
             elapsed: info.elapsed(),
         }
@@ -349,7 +453,7 @@ impl AgentStat {
 }
 
 /// `Done (12 tool uses · 10.2k tokens · 8.4s)`（对标参考实现的完成态括号）
-fn with_elapsed(label: &str, stat: &AgentStat) -> String {
+fn task_usage(stat: &AgentStat) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     if stat.tool_use_count > 0 {
         parts.push(format!(
@@ -365,8 +469,23 @@ fn with_elapsed(label: &str, stat: &AgentStat) -> String {
     if let Some(tokens) = stat.tokens.filter(|t| *t > 0) {
         parts.push(format_tokens(tokens));
     }
-    parts.push(format_duration(stat.elapsed));
-    format!("{} ({})", label, parts.join(" · "))
+    parts
+}
+
+fn with_elapsed(label: &str, stat: &AgentStat, transcript: bool) -> String {
+    let mut parts = if transcript {
+        task_usage(stat)
+    } else {
+        Vec::new()
+    };
+    if !stat.elapsed.is_zero() {
+        parts.push(format_duration(stat.elapsed));
+    }
+    if parts.is_empty() {
+        label.to_string()
+    } else {
+        format!("{} ({})", label, parts.join(" · "))
+    }
 }
 
 /// 耗时文案：`820ms` / `8.4s` / `2m5s`
@@ -391,4 +510,270 @@ fn format_tokens(count: u32) -> String {
         count.to_string()
     };
     format!("{} tokens", scaled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::state::AgentTaskInfo;
+    use std::time::Instant;
+
+    fn task(id: &str, status: AgentTaskStatus) -> AgentTaskInfo {
+        AgentTaskInfo {
+            task_id: id.to_string(),
+            agent_type: "Explore".to_string(),
+            description: format!("Research {id}"),
+            status,
+            tool_use_count: 2,
+            tokens: 1200,
+            is_async: true,
+            is_resolved: true,
+            is_error: false,
+            last_tool_info: Some("Read: source.rs".to_string()),
+            name: None,
+            task_description: Some("Exploring sources".to_string()),
+            started_at: Instant::now(),
+            finished_at: None,
+            sub_entries: Vec::new(),
+            entry_idx: 0,
+        }
+    }
+
+    fn text(blocks: Vec<Vec<Line<'static>>>) -> String {
+        blocks
+            .iter()
+            .flat_map(|block| block.iter())
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn background_counts_as_running_and_keeps_usage_in_transcript() {
+        crate::core::i18n::reset_for_tests();
+        let background = AgentStat::from_info(&task("a", AgentTaskStatus::Background), 80);
+        let finished = AgentStat::from_info(&task("b", AgentTaskStatus::Completed), 80);
+        let header = text(vec![render_group_header(
+            &[background],
+            &Theme::default_dark(),
+            80,
+        )]);
+        assert!(header.contains("Running 1 of 1 agents"), "{header}");
+
+        let mut state = ChatState::test_fixture();
+        let lines = text(render_agent_progress_lines(&state, &finished, true, 80));
+        assert!(lines.contains("Done"), "{lines}");
+        assert!(!lines.contains("Exploring sources"), "{lines}");
+        let background = AgentStat::from_info(&task("a", AgentTaskStatus::Background), 80);
+        let lines = text(render_agent_progress_lines(&state, &background, true, 80));
+        assert!(lines.contains("Read: source.rs"), "{lines}");
+        assert!(!lines.contains("2 tool uses"), "{lines}");
+        assert!(!lines.contains("1.2k tokens"), "{lines}");
+        state.is_transcript_mode = true;
+        let lines = text(render_agent_progress_lines(&state, &background, true, 80));
+        assert!(lines.contains("2 tool uses"), "{lines}");
+        assert!(lines.contains("1.2k tokens"), "{lines}");
+    }
+
+    #[test]
+    fn mixed_and_terminal_groups_report_correct_status() {
+        use AgentTaskStatus::*;
+        crate::core::i18n::reset_for_tests();
+        for theme in [Theme::default_dark(), Theme::default_light()] {
+            let cases = [
+                (
+                    vec![Completed, Completed],
+                    "● 2 agents completed",
+                    theme.success,
+                ),
+                (vec![Killed, Killed], "● 2 agents stopped", theme.inactive),
+                (
+                    vec![Killed, Completed],
+                    "● 2 agents finished (1 stopped)",
+                    theme.inactive,
+                ),
+                (
+                    vec![Completed, Failed, Rejected],
+                    "● 3 agents finished (2 failed)",
+                    theme.error,
+                ),
+                (
+                    vec![Failed, Killed, Completed],
+                    "● 3 agents finished (1 failed, 1 stopped)",
+                    theme.error,
+                ),
+                (
+                    vec![Background, Failed, Killed],
+                    "● Running 1 of 3 agents… (1 failed, 1 stopped)",
+                    theme.warning,
+                ),
+            ];
+            for (statuses, expected, icon_color) in cases {
+                let stats: Vec<_> = statuses
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, status)| AgentStat::from_info(&task(&i.to_string(), status), 80))
+                    .collect();
+                let lines = render_group_header(&stats, &theme, 80);
+                assert_eq!(text(vec![lines.clone()]), expected);
+                assert_eq!(lines[0].spans[0].style.fg, Some(icon_color));
+                let wrapped = render_group_header(&stats, &theme, 1);
+                assert!(wrapped.iter().all(|line| line.width() <= 1));
+                let wrapped = render_group_header(&stats, &theme, 2);
+                assert!(wrapped.len() > 1);
+                assert!(wrapped.iter().all(|line| line.width() <= 2));
+                assert!(wrapped
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .all(|span| { span.style.fg.is_some() }));
+            }
+        }
+    }
+
+    #[test]
+    fn progress_rows_fit_narrow_cjk_and_keep_full_diagnostics_in_transcript() {
+        let mut state = ChatState::test_fixture();
+        let mut info = task("a", AgentTaskStatus::Failed);
+        info.description = "清点未实现标记及运行时缺口".repeat(3);
+        info.last_tool_info = Some(format!(
+            "Turn limit reached: {} END_OF_DIAGNOSTIC",
+            "detail ".repeat(80)
+        ));
+        let stat = AgentStat::from_info(&info, 80);
+        for width in [1, 2, 5, 9, 10, 24, 80] {
+            let blocks = render_agent_progress_lines(&state, &stat, false, width);
+            assert!(blocks
+                .iter()
+                .flatten()
+                .all(|line| line.width() <= usize::from(width)));
+            assert!(blocks[1].len() <= 2);
+        }
+        let compact = text(render_agent_progress_lines(&state, &stat, true, 80));
+        assert_eq!(compact.matches("2 tool uses").count(), 0);
+        assert!(!compact.contains("END_OF_DIAGNOSTIC"));
+        state.is_transcript_mode = true;
+        let full = text(render_agent_progress_lines(&state, &stat, true, 80));
+        assert!(full.contains("END_OF_DIAGNOSTIC"));
+    }
+
+    #[test]
+    fn grouped_and_standalone_headers_share_task_first_hierarchy() {
+        let state = ChatState::test_fixture();
+        let mut info = task("inspect", AgentTaskStatus::Running);
+        info.description = "Locate input handlers".into();
+        info.name = Some("ui-review".into());
+        let stat = AgentStat::from_info(&info, 80);
+        let entry = ChatEntry::agent_task("inspect", "Explore")
+            .with_agent_description(&info.description)
+            .with_agent_name(info.name.clone());
+        let grouped = render_agent_progress_lines(&state, &stat, false, 80);
+        let standalone =
+            super::super::agent_task_render::render_agent_task_entry(&state, &entry, 80, 0);
+        assert_eq!(grouped[0], standalone[0]);
+        let title = text(vec![grouped[0].clone()]);
+        assert!(title.starts_with("├─ Locate input handlers · Explore · ui-review"));
+        assert!(!title.contains("tool uses"));
+        assert!(!title.contains("tokens"));
+    }
+
+    #[test]
+    fn grouped_transcript_keeps_original_tool_name_and_arguments() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = ChatState::test_fixture();
+        let mut info = task("inspect", AgentTaskStatus::Running);
+        let call = crate::types::StarToolCall {
+            id: "grep-original".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Grep".into(),
+                arguments: r#"{"pattern":"TODO","dir_path":"src/ui"}"#.into(),
+            },
+        };
+        info.last_tool_info = Some(crate::agent::subagent::progress::describe_tool_use(
+            &call.function.name,
+            &call.function.arguments,
+        ));
+        info.sub_entries = vec![
+            ChatEntry::tool_call(String::new(), call.clone()),
+            ChatEntry::tool_result(
+                format!("{}GROUP_RESULT_END", "result detail\n".repeat(15)),
+                call,
+                crate::types::ToolResult {
+                    success: true,
+                    output: None,
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            ),
+            ChatEntry::assistant(format!("{}GROUP_ASSISTANT_END", "paragraph\n\n".repeat(60))),
+        ];
+        state.active_agent_tasks.insert("inspect".into(), info);
+        let entry = ChatEntry::agent_group(vec!["inspect".into()]);
+        let compact = text(render_agent_group(&state, &entry, 80));
+        assert!(compact.contains("Searching TODO in src/ui"));
+        assert!(!compact.contains("Grep"));
+        state.is_transcript_mode = true;
+        let expanded = text(render_agent_group(&state, &entry, 80));
+        assert!(expanded.contains("Grep"));
+        assert!(expanded.contains(r#""pattern":"TODO""#));
+        assert!(expanded.contains("GROUP_RESULT_END"));
+        assert!(expanded.contains("GROUP_ASSISTANT_END"));
+        assert!(expanded.contains("2 tool uses"));
+        assert!(expanded.contains("1.2k tokens"));
+        for width in [1, 2, 5, 8, 24] {
+            assert!(render_agent_group(&state, &entry, width)
+                .iter()
+                .flatten()
+                .all(|line| line.width() <= usize::from(width)));
+        }
+        state.active_agent_tasks.get_mut("inspect").unwrap().status = AgentTaskStatus::Rejected;
+        let rejected = text(render_agent_group(&state, &entry, 80));
+        assert!(rejected.contains("2 tool uses"));
+        assert!(rejected.contains("1.2k tokens"));
+    }
+
+    #[test]
+    fn bash_tasks_are_not_labeled_agents() {
+        crate::core::i18n::reset_for_tests();
+        let mut info = task("bash", AgentTaskStatus::Completed);
+        info.agent_type = "BashTask".into();
+        let stats = [AgentStat::from_info(&info, 80)];
+        let header = text(vec![render_group_header(
+            &stats,
+            &Theme::default_dark(),
+            80,
+        )]);
+        assert!(header.contains("background tasks completed"), "{header}");
+        assert!(!header.contains("agents"));
+    }
+
+    #[test]
+    fn mixed_group_header_wraps_with_status_colors() {
+        let state = ChatState::test_fixture();
+        let ids = ["running", "failed", "stopped"];
+        let mut state = state;
+        for (id, status) in ids.iter().zip([
+            AgentTaskStatus::Background,
+            AgentTaskStatus::Failed,
+            AgentTaskStatus::Killed,
+        ]) {
+            state
+                .active_agent_tasks
+                .insert((*id).to_string(), task(id, status));
+        }
+        let entry = ChatEntry::agent_group(ids.into_iter().map(str::to_string).collect());
+        let blocks = render_agent_group(&state, &entry, 24);
+        crate::ui::test_support::assert_lines_render!(
+            "agent_group_mixed_header",
+            24,
+            3,
+            &blocks[0]
+        );
+    }
 }

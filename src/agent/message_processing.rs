@@ -139,10 +139,10 @@ pub(crate) fn normalize_messages_for_llm(messages: &mut Vec<StarMessage>, suppor
                 continue;
             }
             if has_tool_calls {
-                m.content = Some("🔧 Executing tool...".to_string());
+                m.content = Some("Executing tool...".to_string());
             } else if m.role == "assistant" {
                 // 助理消息空内容但可能有 reasoning_content，留空让思考块渲染即可。
-                // 不再显示 "💭 Thinking..." 避免歧义。
+                // 不再显示 "Thinking..." 避免歧义。
                 m.content = Some(String::new());
             } else {
                 // Claude Code 风格：使用随机动词而非固定的 "Processing..."
@@ -194,21 +194,21 @@ pub(crate) fn repair_tool_message_sequence(messages: &mut Vec<StarMessage>) {
         //
         // 旧实现每逢分界都打两行：先「检测到 N 个未响应的工具」（N 实际上是
         // 本段全部 tool call 数，措辞就是错的），再给每个工具打一行
-        // 「✓ 已有响应」。行数随会话历史线性膨胀：实测一个 5.7 分钟、多轮
-        // 工具调用的会话里 100 检测行 + 100 ✓行，占整份日志 37%。
+        // 「已有响应」。行数随会话历史线性膨胀：实测一个 5.7 分钟、多轮
+        // 工具调用的会话里 100 检测行 + 100 行，占整份日志 37%。
         // 真正异常（确实有 id 缺响应）时才打点：一行汇总 + 每个缺失 id 一行。
         if missing.is_empty() {
             return;
         }
         crate::utils::logging::append_debug_log_line(&format!(
-            "🔧 [工具序列管理] 补齐 tool 响应: {}/{} 缺失，注入合成 tool 消息（其余 {} 个已有响应）",
+            "[工具序列管理] 补齐 tool 响应: {}/{} 缺失，注入合成 tool 消息（其余 {} 个已有响应）",
             missing.len(),
             pending_ids.len(),
             pending_ids.len() - missing.len()
         ));
         for id in missing {
             crate::utils::logging::append_debug_log_line(&format!(
-                "  ⚠️  Tool {} missing response, adding synthetic tool message",
+                "   Tool {} missing response, adding synthetic tool message",
                 id
             ));
             out.push(StarMessage::tool(id.clone(), "[System] Tool call did not return a result. It may have been interrupted, timed out, or encountered an error. Please retry or check tool parameters."));
@@ -399,7 +399,7 @@ mod tests {
 
     /// 全部 tool call 都已有响应时，序列补齐必须**零改动、零注入** ——
     /// 日志同理（常态完全静默）。旧版本会在这里打「检测到 N 个未响应的工具」
-    /// + 每个工具一行 ✓，把单会话日志吃掉 37%。
+    /// + 每个工具一行 ，把单会话日志吃掉 37%。
     #[test]
     fn repair_tool_sequence_is_silent_passthrough_when_all_responded() {
         let mut messages = vec![

@@ -2,12 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 use tokio::fs;
 
 use crate::core::config::storage::Storage;
-use sha2::{Digest, Sha256};
 
 const SHELL_EXEC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -27,14 +25,24 @@ pub struct SkillArgument {
 ///
 /// | frontmatter | 用户可调 | 模型可自动调 |
 /// |---|---|---|
-/// | （默认） | ✓ | ✓ |
-/// | `disable-model-invocation: true` | ✓ | ✗ |
-/// | `user-invocable: false` | ✗ | ✓ |
+/// | （默认） | | |
+/// | `disable-model-invocation: true` | | |
+/// | `user-invocable: false` | | |
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillMetadata {
     pub name: String,
     pub description: String,
     pub when_to_use: Option<String>,
+    /// 自定义代理工具白名单；None 表示继承父级。
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub memory: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    /// 自定义代理限定的执行 hooks，不进入全局项目 hooks 配置。
+    #[serde(skip)]
+    pub hooks: Vec<crate::core::hooks::store::ManagedHook>,
     /// 本轮免确认放行的工具（调用 skill 的那一轮有效，下条消息即清）。
     pub allowed_tools: Vec<String>,
     /// 本轮从可用池移除的工具。
@@ -57,6 +65,9 @@ pub struct SkillMetadata {
     /// 用户不可显式调用（仅模型可用）。
     pub user_invocable: bool,
     pub version: Option<String>,
+    /// SPDX 许可表达式或许可证名（官方 SKILL.md frontmatter `license`）。
+    /// 纯元数据，不参与行为；serde 默认忽略未知字段，所以旧缓存/旧文件不受影响。
+    pub license: Option<String>,
 }
 
 impl SkillMetadata {
@@ -100,6 +111,10 @@ impl Default for SkillMetadata {
             name: String::new(),
             description: String::new(),
             when_to_use: None,
+            tools: None,
+            memory: None,
+            max_turns: None,
+            hooks: Vec::new(),
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             argument_hint: None,
@@ -115,6 +130,7 @@ impl Default for SkillMetadata {
             disable_model_invocation: false,
             user_invocable: true,
             version: None,
+            license: None,
         }
     }
 }
@@ -171,38 +187,42 @@ impl SkillLoader {
     pub async fn load_skill_from_github(
         repo_url: &str,
         path_in_repo: Option<&str>,
-    ) -> Option<SkillDefinition> {
-        let hash = crate::core::utils::paths::sha256_hex(repo_url.as_bytes());
-
+        approval: &dyn crate::core::tools::tools::CommandApproval,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<SkillDefinition>, String> {
         let cache_base = Storage::global_star_dir().join("skills_cache");
+        Self::load_git_skill_at(repo_url, path_in_repo, &cache_base, approval, signal).await
+    }
+
+    async fn load_git_skill_at(
+        repo_url: &str,
+        path_in_repo: Option<&str>,
+        cache_base: &Path,
+        approval: &dyn crate::core::tools::tools::CommandApproval,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<SkillDefinition>, String> {
+        let hash = crate::core::utils::paths::sha256_hex(repo_url.as_bytes());
         let cache_dir = cache_base.join(&hash);
 
-        if std::fs::create_dir_all(&cache_base).is_err() {
-            return None;
-        }
-
-        if cache_dir.exists() {
-            let _ = Command::new("git")
-                .current_dir(&cache_dir)
-                .args(&["pull"])
-                .status();
+        let (command, cwd) = if cache_dir.exists() {
+            ("git pull --ff-only".to_owned(), cache_dir.clone())
         } else {
-            let status = Command::new("git")
-                .args(&[
-                    "clone",
-                    "--depth",
-                    "1",
-                    repo_url,
-                    cache_dir.to_str().unwrap(),
-                ])
-                .status()
-                .ok()?;
-
-            if !status.success() {
-                let _ = std::fs::remove_dir_all(&cache_dir);
-                return None;
-            }
-        }
+            (
+                format!(
+                    "git clone --depth 1 -- {} {}",
+                    shell_quote(repo_url),
+                    shell_quote(&cache_dir.to_string_lossy())
+                ),
+                cache_base.to_path_buf(),
+            )
+        };
+        let approved = approval.approve_command(&command, &cwd, signal).await?;
+        fs::create_dir_all(&cache_base)
+            .await
+            .map_err(|error| error.to_string())?;
+        approved
+            .execute(std::time::Duration::from_secs(60), signal)
+            .await?;
 
         let mut skill_path = cache_dir.clone();
         if let Some(p) = path_in_repo {
@@ -213,7 +233,7 @@ impl SkillLoader {
             skill_path.push("SKILL.md");
         }
 
-        Self::load_skill_from_file(&skill_path).await
+        Ok(Self::load_skill_from_file(&skill_path).await)
     }
 
     pub async fn load_skill_from_file(path: &Path) -> Option<SkillDefinition> {
@@ -279,6 +299,11 @@ impl SkillLoader {
 
                 // Check if this key starts a YAML array (next lines are indented items)
                 if value.is_empty() {
+                    if key == "hooks" {
+                        i += 1;
+                        meta.hooks = parse_custom_hooks(&lines, &mut i);
+                        continue;
+                    }
                     // Collect indented array items
                     let mut items = Vec::new();
                     i += 1;
@@ -309,8 +334,11 @@ impl SkillLoader {
 
                     match key.as_str() {
                         "allowed-tools" | "allowed_tools" => meta.allowed_tools = items,
-                        "disallowed-tools" | "disallowed_tools" => meta.disallowed_tools = items,
+                        "disallowed-tools" | "disallowed_tools" | "disallowedTools" => {
+                            meta.disallowed_tools = items
+                        }
                         "paths" => meta.paths = items,
+                        "tools" | "tool" => meta.tools = Some(items),
                         "arguments" => {
                             // Parse structured arguments from collected items
                             // Each item might be "name: value" or we parse them as argument blocks
@@ -336,6 +364,8 @@ impl SkillLoader {
                     "when_to_use" | "when-to-use" => meta.when_to_use = Some(cleaned),
                     "argument_hint" | "argument-hint" => meta.argument_hint = Some(cleaned),
                     "model" => meta.model = Some(cleaned),
+                    "memory" => meta.memory = Some(cleaned),
+                    "maxTurns" | "max-turns" => meta.max_turns = cleaned.parse().ok(),
                     "context" => meta.context = Some(cleaned),
                     "effort" => meta.effort = Some(cleaned),
                     "agent" => meta.agent = Some(cleaned),
@@ -351,11 +381,15 @@ impl SkillLoader {
                         meta.user_invocable = !is_falsy(&cleaned);
                     }
                     "version" => meta.version = Some(cleaned),
+                    "license" => meta.license = Some(cleaned),
                     "allowed-tools" | "allowed_tools" => {
                         // Inline array like: allowed-tools: Bash, Read, Write
                         meta.allowed_tools = parse_inline_csv(&cleaned);
                     }
-                    "disallowed-tools" | "disallowed_tools" => {
+                    "tools" | "tool" => {
+                        meta.tools = Some(parse_inline_csv(&cleaned));
+                    }
+                    "disallowed-tools" | "disallowed_tools" | "disallowedTools" => {
                         meta.disallowed_tools = parse_inline_csv(&cleaned);
                     }
                     "paths" => {
@@ -498,38 +532,163 @@ impl SkillLoader {
         body
     }
 
-    /// 按 frontmatter 的 `arguments` 声明做参数替换。
-    ///
-    /// CC 的约定：`arguments: [issue, branch]` 时 `$issue` 是第 1 个位置参数、
-    /// `$branch` 是第 2 个；`$ARGUMENTS` 是全部参数的原始串。
-    /// 位置参数从 skill 工具的 `args` 里按顺序取。
-    ///
-    /// 声明了参数但调用方没给值 → 占位符**原样留着**（比替换成空串好：
-    /// 模型看得见「这里缺一个参数」，而不是拿到一段缺了信息的指令）。
+    /// 目录技能使用零基位置参数：`$0` / `$ARGUMENTS[0]`、具名参数和 `$ARGUMENTS`。
+    /// 单次扫描原模板，参数值不会再次被当作占位符解释；不改变 custom agent 的旧替换接口。
+    /// 没有占位符时附加参数，避免普通技能正文吞掉用户传入的任务。
     pub fn substitute_skill_arguments(
         body: &str,
         declarations: &[SkillArgument],
         positional: &[String],
     ) -> String {
-        if declarations.is_empty() {
-            return body.to_string();
+        let all = positional.join(" ");
+        let mut result = String::with_capacity(body.len() + all.len());
+        let mut rest = body;
+        let mut substituted = false;
+        while let Some(start) = rest.find('$') {
+            result.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let indexed = after.strip_prefix("ARGUMENTS[").and_then(|tail| {
+                let end = tail.find(']')?;
+                let digits = &tail[..end];
+                (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                    .then_some((digits, "ARGUMENTS[".len() + end + 1))
+            });
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            let shorthand = (digits > 0
+                && !after[digits..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+            .then_some((&after[..digits], digits));
+            if let Some((digits, consumed)) = indexed.or(shorthand) {
+                if let Some(value) = digits.parse::<usize>().ok().and_then(|i| positional.get(i)) {
+                    result.push_str(value);
+                }
+                rest = &after[consumed..];
+                substituted = true;
+                continue;
+            }
+            if let Some(tail) = after.strip_prefix("ARGUMENTS") {
+                result.push_str(&all);
+                rest = tail;
+                substituted = true;
+                continue;
+            }
+            let named = declarations
+                .iter()
+                .enumerate()
+                .find_map(|(index, declaration)| {
+                    let name = &declaration.name;
+                    if name.is_empty() || name.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let braced = format!("{{{name}}}");
+                    if after.starts_with(&braced) {
+                        return Some((index, braced.len()));
+                    }
+                    let tail = after.strip_prefix(name)?;
+                    (!tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '['))
+                        .then_some((index, name.len()))
+                });
+            if let Some((index, consumed)) = named {
+                if let Some(value) = positional.get(index) {
+                    result.push_str(value);
+                }
+                rest = &after[consumed..];
+                substituted = true;
+                continue;
+            }
+            result.push('$');
+            rest = after;
         }
+        result.push_str(rest);
+        if !substituted && !all.is_empty() {
+            result.push_str("\n\nARGUMENTS: ");
+            result.push_str(&all);
+        }
+        result
+    }
+}
 
-        let mut named: HashMap<String, String> = HashMap::new();
-        for (idx, decl) in declarations.iter().enumerate() {
-            if let Some(value) = positional.get(idx) {
-                named.insert(decl.name.clone(), value.clone());
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// 只从原始模板识别执行块；执行结果与用户参数都不会再次参与识别。
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedSkillPrompt {
+    body: String,
+    commands: Vec<(
+        std::ops::Range<usize>,
+        crate::core::tools::tools::ApprovedCommand,
+    )>,
+}
+
+impl PreparedSkillPrompt {
+    pub(crate) async fn prepare(
+        skill: &SkillDefinition,
+        cwd: &Path,
+        approval: &dyn crate::core::tools::tools::CommandApproval,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Self, String> {
+        let mut commands = Vec::new();
+        if skill
+            .metadata
+            .shell
+            .as_deref()
+            .is_none_or(|shell| shell.trim() != "0")
+        {
+            let mut offset = 0;
+            while let Some(start) = skill.body[offset..].find("!(") {
+                let start = offset + start;
+                let after = start + 2;
+                if let Some(end) = find_matching_paren(&skill.body[after..]) {
+                    let command = &skill.body[after..after + end];
+                    let command = if skill
+                        .metadata
+                        .shell
+                        .as_deref()
+                        .is_some_and(|shell| shell.eq_ignore_ascii_case("powershell"))
+                    {
+                        format!("powershell -NoProfile -Command {}", shell_quote(command))
+                    } else {
+                        command.to_owned()
+                    };
+                    let approved = approval.approve_command(&command, cwd, signal).await?;
+                    offset = after + end + 1;
+                    commands.push((start..offset, approved));
+                } else {
+                    offset = after;
+                }
             }
         }
+        Ok(Self {
+            body: skill.body.clone(),
+            commands,
+        })
+    }
 
-        let mut result = Self::substitute_parameters(body, positional, &named);
-
-        // `$ARGUMENTS` = 全部位置参数的原始串（CC 的约定）。
-        if result.contains("$ARGUMENTS") {
-            result = result.replace("$ARGUMENTS", &positional.join(" "));
+    pub(crate) async fn render(
+        &self,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<String, String> {
+        // 限制整个模板注入的命令输出；模板自己的正文不占用子进程配额。
+        const COMMAND_OUTPUT_BUDGET: usize = 128 * 1024;
+        let mut remaining = COMMAND_OUTPUT_BUDGET;
+        let mut output = String::new();
+        let mut offset = 0;
+        for (range, command) in &self.commands {
+            output.push_str(&self.body[offset..range.start]);
+            let captured = command.execute(SHELL_EXEC_TIMEOUT, signal).await?;
+            let keep = captured.floor_char_boundary(remaining.min(captured.len()));
+            output.push_str(&captured[..keep]);
+            if keep < captured.len() && remaining > 0 {
+                output.push_str("\n[Skill command output truncated]\n");
+                remaining = 0;
+            } else {
+                remaining -= keep;
+            }
+            offset = range.end;
         }
-
-        result
+        output.push_str(&self.body[offset..]);
+        Ok(output)
     }
 }
 
@@ -668,6 +827,92 @@ fn find_matching_paren(s: &str) -> Option<usize> {
 
 /// Parse argument items from YAML block.
 /// Supports both simple list items and structured blocks.
+fn parse_custom_hooks(
+    lines: &[&str],
+    index: &mut usize,
+) -> Vec<crate::core::hooks::store::ManagedHook> {
+    use crate::core::hooks::store::{ManagedHook, ManagedHookEvent};
+    let mut hooks = Vec::new();
+    while *index < lines.len() {
+        let line = lines[*index];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            *index += 1;
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if indent == 0 {
+            break;
+        }
+        let Some(rest) = trimmed.strip_prefix("- ") else {
+            *index += 1;
+            continue;
+        };
+        let item_indent = indent;
+        let mut fields = HashMap::new();
+        if let Some((key, value)) = rest.split_once(':') {
+            fields.insert(
+                key.trim().to_owned(),
+                value.trim().trim_matches(['"', '\'']).to_owned(),
+            );
+        }
+        *index += 1;
+        // 只有比列表项更深的缩进才属于当前 hook；相同缩进的下一项
+        // 必须留给外层循环，否则两个 hook 会被合并成一个。
+        while *index < lines.len() {
+            let nested = lines[*index];
+            let nested_trimmed = nested.trim();
+            if nested_trimmed.is_empty() {
+                *index += 1;
+                continue;
+            }
+            let nested_indent = nested.len() - nested.trim_start_matches([' ', '\t']).len();
+            if nested_indent <= item_indent {
+                break;
+            }
+            if let Some((key, value)) = nested_trimmed.split_once(':') {
+                fields.insert(
+                    key.trim().to_owned(),
+                    value.trim().trim_matches(['"', '\'']).to_owned(),
+                );
+            }
+            *index += 1;
+        }
+        let event = fields
+            .get("event")
+            .and_then(|value| ManagedHookEvent::parse(value));
+        let command = fields
+            .get("command")
+            .filter(|value| !value.trim().is_empty());
+        if let (Some(event), Some(command)) = (event, command) {
+            hooks.push(ManagedHook {
+                name: format!("definition:{}", event.as_str()),
+                event,
+                command: command.clone(),
+                timeout_secs: fields
+                    .get("timeout")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(600),
+                blocking: fields
+                    .get("blocking")
+                    .is_some_and(|value| matches!(value.as_str(), "true" | "yes" | "1")),
+                enabled: true,
+                created_at: 0,
+                updated_at: 0,
+                source: Some("custom-agent-definition".into()),
+                working_dir: None,
+                matcher: fields.get("matcher").cloned(),
+                once: false,
+                status_message: fields
+                    .get("statusMessage")
+                    .or_else(|| fields.get("status-message"))
+                    .cloned(),
+            });
+        }
+    }
+    hooks
+}
+
 fn parse_argument_items(_lines: &[&str], _pos: &mut usize, items: &[String]) -> Vec<SkillArgument> {
     let mut args = Vec::new();
 
@@ -753,6 +998,167 @@ mod tests {
         let content = format!("---\n{yaml}\n---\n\nbody\n");
         let (meta, _) = SkillLoader::parse_frontmatter(&content);
         meta
+    }
+
+    struct ApproveFixture;
+
+    #[async_trait::async_trait]
+    impl crate::core::tools::tools::CommandApproval for ApproveFixture {
+        async fn approve_command(
+            &self,
+            command: &str,
+            cwd: &Path,
+            _signal: Option<&tokio_util::sync::CancellationToken>,
+        ) -> Result<crate::core::tools::tools::ApprovedCommand, String> {
+            Ok(crate::core::tools::tools::ApprovedCommand::new(
+                command.to_owned(),
+                cwd.to_owned(),
+            ))
+        }
+    }
+
+    struct DenyFixture;
+
+    #[async_trait::async_trait]
+    impl crate::core::tools::tools::CommandApproval for DenyFixture {
+        async fn approve_command(
+            &self,
+            _command: &str,
+            _cwd: &Path,
+            _signal: Option<&tokio_util::sync::CancellationToken>,
+        ) -> Result<crate::core::tools::tools::ApprovedCommand, String> {
+            Err("fixture denied".into())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_git_loader_uses_only_an_approved_local_fixture() {
+        let directory = tempfile::tempdir().expect("git fixture");
+        let repo = directory.path().join("source");
+        fs::create_dir_all(&repo).await.expect("fixture directory");
+        fs::write(
+            repo.join("SKILL.md"),
+            "---\nname: local-git-fixture\n---\nfixture body",
+        )
+        .await
+        .expect("fixture skill");
+        let initialized = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&repo)
+            .status()
+            .expect("git init");
+        assert!(initialized.success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "SKILL.md"])
+            .status()
+            .expect("git add")
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture"
+            ])
+            .status()
+            .expect("git fixture commit")
+            .success());
+        let cache = directory.path().join("cache");
+        let denied = SkillLoader::load_git_skill_at(
+            &repo.to_string_lossy(),
+            None,
+            &cache,
+            &DenyFixture,
+            None,
+        )
+        .await
+        .expect_err("denial must stop before git");
+        assert_eq!(denied, "fixture denied");
+        assert!(!cache.exists());
+        let skill = SkillLoader::load_git_skill_at(
+            &repo.to_string_lossy(),
+            None,
+            &cache,
+            &ApproveFixture,
+            None,
+        )
+        .await
+        .expect("approved local clone")
+        .expect("fixture skill loads");
+        assert_eq!(skill.name, "local-git-fixture");
+        assert!(skill.body.contains("fixture body"));
+        assert!(SkillLoader::load_git_skill_at(
+            &repo.to_string_lossy(),
+            None,
+            &cache,
+            &ApproveFixture,
+            None,
+        )
+        .await
+        .expect("approved local pull")
+        .is_some());
+    }
+
+    struct ApproveEcho;
+
+    #[async_trait::async_trait]
+    impl crate::core::tools::tools::CommandApproval for ApproveEcho {
+        async fn approve_command(
+            &self,
+            command: &str,
+            cwd: &Path,
+            _signal: Option<&tokio_util::sync::CancellationToken>,
+        ) -> Result<crate::core::tools::tools::ApprovedCommand, String> {
+            assert_eq!(command, "$ARGUMENTS");
+            Ok(crate::core::tools::tools::ApprovedCommand::new(
+                "printf approved".to_owned(),
+                cwd.to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_arguments_cannot_create_new_shell_blocks() {
+        let (mut metadata, body) = SkillLoader::parse_frontmatter(
+            "---\nname: injection\n---\nbefore !($ARGUMENTS) after $value",
+        );
+        metadata.arguments = vec![SkillArgument {
+            name: "value".to_owned(),
+            description: String::new(),
+            required: true,
+            default: None,
+        }];
+        let skill = SkillDefinition {
+            name: "injection".to_owned(),
+            description: String::new(),
+            location: "fixture".to_owned(),
+            body,
+            disabled: false,
+            version: None,
+            metadata,
+        };
+        let prepared = PreparedSkillPrompt::prepare(&skill, Path::new("."), &ApproveEcho, None)
+            .await
+            .expect("template command should be prepared");
+        let rendered = prepared
+            .render(None)
+            .await
+            .expect("approved command should run");
+        let substituted = SkillLoader::substitute_skill_arguments(
+            &rendered,
+            &skill.metadata.arguments,
+            &["$(printf injected)".to_owned()],
+        );
+        assert_eq!(substituted, "before approved after $(printf injected)");
     }
 
     /// 布尔值按 Claude Code 的口径：`true/false/yes/no/on/off/1/0`，任意大小写。
@@ -842,6 +1248,9 @@ mod tests {
         let meta = meta_of("disallowed-tools: AskUserQuestion");
         assert_eq!(meta.disallowed_tools, vec!["AskUserQuestion"]);
 
+        let meta = meta_of("disallowedTools: Bash Read");
+        assert_eq!(meta.disallowed_tools, vec!["Bash", "Read"]);
+
         let meta = meta_of("disallowed-tools:\n  - AskUserQuestion\n  - WebFetch");
         assert_eq!(meta.disallowed_tools, vec!["AskUserQuestion", "WebFetch"]);
     }
@@ -876,7 +1285,39 @@ mod tests {
         assert_eq!(meta.shell.as_deref(), Some("powershell"));
     }
 
-    /// 参数替换：`$name` / `$1` / `$ARGUMENTS`。
+    #[test]
+    fn custom_agent_fields_and_hooks_are_parsed_without_shell_execution() {
+        let meta = meta_of("tools: Read, Grep\ndisallowedTools: Bash\nmemory: project\nmaxTurns: 9\nhooks:\n  - event: PreToolUse\n    command: printf ok\n    blocking: true\n  - event: PostToolUse\n    command: printf done\n");
+        assert_eq!(
+            meta.tools.as_deref(),
+            Some(["Read".to_string(), "Grep".to_string()].as_slice())
+        );
+        assert_eq!(meta.disallowed_tools, vec!["Bash"]);
+        assert_eq!(meta.memory.as_deref(), Some("project"));
+        assert_eq!(meta.max_turns, Some(9));
+        assert_eq!(meta.hooks.len(), 2);
+        assert_eq!(
+            meta.hooks[0].event,
+            crate::core::hooks::store::ManagedHookEvent::PreToolUse
+        );
+        assert!(meta.hooks[0].blocking);
+        assert_eq!(
+            meta.hooks[1].event,
+            crate::core::hooks::store::ManagedHookEvent::PostToolUse
+        );
+    }
+
+    /// 官方 SKILL.md frontmatter 的 `license` 字段（纯元数据）。
+    #[test]
+    fn license_frontmatter_is_captured() {
+        let meta = meta_of("name: s\nlicense: MIT\n");
+        assert_eq!(meta.license.as_deref(), Some("MIT"));
+        // 没写时不报错，回落 None（serde 对 Option 字段缺省即 None）。
+        let meta = meta_of("name: s\n");
+        assert_eq!(meta.license, None);
+    }
+
+    /// 参数替换：具名参数、零基索引和全部参数。
     #[test]
     fn arguments_are_substituted_by_position() {
         let declarations = vec![
@@ -894,7 +1335,7 @@ mod tests {
             },
         ];
 
-        let body = "fix $issue on $branch ($1 / $2) all=[$ARGUMENTS]";
+        let body = "fix $issue on $branch ($0 / $1) indexed=[$ARGUMENTS[1]] all=[$ARGUMENTS]";
         let out = SkillLoader::substitute_skill_arguments(
             body,
             &declarations,
@@ -902,15 +1343,13 @@ mod tests {
         );
         assert!(out.contains("fix 42 on main"), "{out}");
         assert!(out.contains("(42 / main)"), "{out}");
+        assert!(out.contains("indexed=[main]"), "{out}");
         assert!(out.contains("all=[42 main]"), "{out}");
     }
 
-    /// 声明了参数但没给值 → 占位符原样留着。
-    ///
-    /// 替换成空串会让模型拿到一段缺了信息的指令还以为参数就是空的；
-    /// 留着 `$issue` 它就知道缺了一个。
+    /// 与参考规则一致：缺失位置对应空串，未知 shell 变量保持原样。
     #[test]
-    fn a_missing_argument_leaves_the_placeholder() {
+    fn a_missing_argument_is_empty() {
         let declarations = vec![SkillArgument {
             name: "issue".to_string(),
             description: String::new(),
@@ -918,14 +1357,34 @@ mod tests {
             default: None,
         }];
         let out = SkillLoader::substitute_skill_arguments("fix $issue now", &declarations, &[]);
-        assert!(out.contains("$issue"), "缺参数时占位符必须留着：{out}");
+        assert_eq!(out, "fix  now");
     }
 
-    /// 没有 `arguments` 声明 → 正文原样（不做任何替换）。
     #[test]
-    fn no_declarations_means_no_substitution() {
-        let out = SkillLoader::substitute_skill_arguments("keep $1 as is", &[], &["x".to_string()]);
-        assert_eq!(out, "keep $1 as is");
+    fn undeclared_indexed_arguments_are_zero_based_and_values_are_not_reparsed() {
+        let args = vec![
+            "$1 中文".to_string(),
+            "".to_string(),
+            r"C:\work\path".to_string(),
+        ];
+        let out = SkillLoader::substitute_skill_arguments(
+            "$0|$1|$ARGUMENTS[2]|$99|$0suffix|$PATH",
+            &[],
+            &args,
+        );
+        assert_eq!(out, "$1 中文||C:\\work\\path||$0suffix|$PATH");
+        assert_eq!(
+            SkillLoader::substitute_skill_arguments("task", &[], &args),
+            "task\n\nARGUMENTS: $1 中文  C:\\work\\path"
+        );
+        assert_eq!(
+            SkillLoader::substitute_skill_arguments("$ARGUMENTS", &[], &args),
+            "$1 中文  C:\\work\\path"
+        );
+        assert_eq!(
+            SkillLoader::substitute_skill_arguments("task", &[], &[]),
+            "task"
+        );
     }
 
     /// `shell: 0` → `!cmd` 块**不执行**，原样留在正文里。

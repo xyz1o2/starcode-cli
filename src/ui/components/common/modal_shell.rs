@@ -13,8 +13,6 @@ use ratatui::{
     Frame,
 };
 
-use crate::ui::themes::theme::Theme;
-
 /// Geometry spec for a modal shell.
 pub struct ModalSpec {
     pub percent_x: u16,
@@ -65,8 +63,12 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 pub fn modal_shell(f: &mut Frame<'_>, area: Rect, spec: &ModalSpec) -> Rect {
     let area = match spec.size {
         Some((width, height)) => {
-            let width = width.min(area.width.saturating_sub(2)).max(4);
-            let height = height.min(area.height.saturating_sub(2)).max(3);
+            let width = width
+                .min(area.width.saturating_sub(2).max(4))
+                .min(area.width);
+            let height = height
+                .min(area.height.saturating_sub(2).max(3))
+                .min(area.height);
             Rect {
                 x: area.x + area.width.saturating_sub(width) / 2,
                 y: area.y + area.height.saturating_sub(height) / 2,
@@ -87,16 +89,10 @@ pub fn modal_shell(f: &mut Frame<'_>, area: Rect, spec: &ModalSpec) -> Rect {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(spec.accent));
 
+    let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
-
-    let inner = area;
-    Rect {
-        x: inner.x.saturating_add(1),
-        y: inner.y.saturating_add(1),
-        width: inner.width.saturating_sub(2),
-        height: inner.height.saturating_sub(2),
-    }
+    inner
 }
 
 /// Reserve the last row of `inner` for the footer and return the body area.
@@ -156,7 +152,7 @@ pub fn status_spans(connected: bool, disabled: bool) -> Vec<Span<'static>> {
     if connected {
         return vec![Span::styled("●", Style::default().fg(theme.success))];
     }
-    vec![Span::styled("✗", Style::default().fg(theme.error))]
+    vec![Span::styled("", Style::default().fg(theme.error))]
 }
 
 /// Build highlight/normal styles for row `index` given `selected`.
@@ -181,4 +177,32 @@ pub fn render_body(f: &mut Frame<'_>, body: Rect, lines: Vec<Line<'static>>) {
     }
     let paragraph = ratatui::widgets::Paragraph::new(lines);
     f.render_widget(paragraph, body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_support::capture;
+
+    #[test]
+    fn fixed_modal_shell_stays_within_tiny_and_offset_areas() {
+        for width in 0..10 {
+            for height in 0..10 {
+                capture(16, 16, |f| {
+                    let area = Rect::new(2, 3, width, height);
+                    let inner = modal_shell(
+                        f,
+                        area,
+                        &ModalSpec {
+                            size: Some((76, 21)),
+                            ..ModalSpec::default()
+                        },
+                    );
+                    assert!(inner.x >= area.x && inner.y >= area.y);
+                    assert!(inner.right() <= area.right());
+                    assert!(inner.bottom() <= area.bottom());
+                });
+            }
+        }
+    }
 }

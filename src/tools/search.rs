@@ -1,3 +1,8 @@
+/// Grep 的唯一执行实现：绑定代理工作目录，共享扫描、兼容过滤及 read-state 登记。
+mod filters;
+
+use self::filters::{empty_matches_message, PostFilters};
+use crate::core::config::{trusted_folders::TrustedFolders, Config};
 use crate::core::state::{GlobalState, ReadFileState};
 use crate::core::tools::ripgrep::{
     display_path, empty_result_tail, format_grep_hits, plural_count, GrepHit, ScanStats,
@@ -17,8 +22,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct SearchTool {
-    current_directory: String,
+    current_directory: PathBuf,
     global_state: Arc<GlobalState>,
+    trusted_folders: Option<TrustedFolders>,
 }
 
 impl SearchTool {
@@ -26,21 +32,27 @@ impl SearchTool {
         Self::new_with_base_dir(global_state, std::env::current_dir().unwrap_or_default())
     }
 
-    /// Runtime construction must pass the configured project root. Falling back to
-    /// `current_dir()` makes `Grep(path=".")` search the process cwd instead of the
-    /// workspace the agent is operating on (especially visible in WSL/IDE launches).
+    /// 显式绑定工作目录，避免 WSL、IDE 或工作树中的搜索退回进程 cwd。
     pub fn new_with_base_dir(global_state: Arc<GlobalState>, base_dir: PathBuf) -> Self {
         Self {
-            current_directory: base_dir.to_string_lossy().to_string(),
+            current_directory: base_dir,
             global_state,
+            trusted_folders: None,
         }
     }
 
+    /// 正常装配与缺名兜底共用此入口，路径和目录信任配置不能分叉。
+    pub(crate) fn new_with_config(global_state: Arc<GlobalState>, config: &Config) -> Self {
+        let mut tool =
+            Self::new_with_base_dir(global_state, config.agent_working_dir().to_path_buf());
+        if config.folder_trust() {
+            tool.trusted_folders = config.trusted_folders().cloned();
+        }
+        tool
+    }
+
     fn base_dir(&self) -> String {
-        let raw_base_dir = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| self.current_directory.clone());
-        normalize_existing_search_dir(&raw_base_dir)
+        normalize_existing_search_dir(&self.current_directory.to_string_lossy())
     }
 
     pub async fn search(
@@ -59,11 +71,47 @@ impl SearchTool {
         exclude_files: Option<Vec<String>>,
         include_hidden: Option<bool>,
     ) -> Result<ToolResult, Box<dyn std::error::Error>> {
+        self.search_with_filters(
+            query,
+            search_type,
+            path,
+            output_mode,
+            include_pattern,
+            exclude_pattern,
+            case_sensitive,
+            whole_word,
+            regex,
+            max_results,
+            file_types,
+            exclude_files,
+            include_hidden,
+            &PostFilters::default(),
+        )
+        .await
+    }
+
+    async fn search_with_filters(
+        &self,
+        query: &str,
+        search_type: Option<String>,
+        path: Option<String>,
+        output_mode: Option<String>,
+        include_pattern: Option<String>,
+        exclude_pattern: Option<String>,
+        case_sensitive: Option<bool>,
+        whole_word: Option<bool>,
+        regex: Option<bool>,
+        max_results: Option<u32>,
+        file_types: Option<Vec<String>>,
+        exclude_files: Option<Vec<String>>,
+        include_hidden: Option<bool>,
+        filters: &PostFilters,
+    ) -> Result<ToolResult, Box<dyn std::error::Error>> {
         let output_mode = output_mode.unwrap_or_else(|| "content".to_string());
         // 默认只做一件事：`@` 开头明显是在找文件，否则只搜内容。
         //
         // 以前默认 `"both"` —— 一次纯内容搜索也会顺带跑一遍文件名搜索，再把最多
-        // 20 行文件路径贴进上下文（"📂 Matched Files" 那一节）。对"这个词在哪
+        // 20 行文件路径贴进上下文（"Matched Files" 那一节）。对"这个词在哪
         // 用过"这类问题，那一节基本没有信息量，纯粹烧 token。要文件名列表就显式
         // 传 `search_type` 或 `output_mode: "files_with_matches"`。
         let search_type = search_type.unwrap_or_else(|| {
@@ -74,25 +122,8 @@ impl SearchTool {
             }
         });
         let base_dir = self.resolve_search_base_dir(path.as_deref());
-        // If the caller supplied a file path instead of a directory, scope the search to
-        // that file's parent directory and constrain include_pattern to the filename.
-        let (base_dir, include_pattern) = {
-            let p = Path::new(&base_dir);
-            if p.is_file() {
-                let parent = p
-                    .parent()
-                    .map(|d| d.to_string_lossy().to_string())
-                    .unwrap_or_else(|| self.base_dir());
-                let filename = p
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                (parent, Some(filename))
-            } else {
-                (base_dir, include_pattern)
-            }
-        };
-        if !Path::new(&base_dir).is_dir() {
+        // walker 本身支持单文件根；不要扩成父目录再用文件名过滤，否则会误搜同名文件。
+        if !Path::new(&base_dir).is_dir() && !Path::new(&base_dir).is_file() {
             return Ok(ToolResult {
                 success: false,
                 output: None,
@@ -158,7 +189,8 @@ impl SearchTool {
                 .await;
 
             let text_results = match text_results {
-                Ok((hits, scan_stats)) => {
+                Ok((mut hits, scan_stats)) => {
+                    filters.apply(&mut hits);
                     text_scan_stats = Some(scan_stats);
                     hits
                 }
@@ -231,15 +263,25 @@ impl SearchTool {
             let mut output = format!("No results found for \"{}\"", query);
             // 文本通道真跑过才接统计口径尾串 —— 纯文件名搜索没有这套统计。
             if let Some(stats) = &text_scan_stats {
-                output.push_str("\n\n");
-                output.push_str(&empty_result_tail(
-                    stats,
-                    query,
-                    Path::new(&base_dir),
-                    include_pattern.as_deref(),
-                    file_types.as_deref(),
-                    case_sensitive.unwrap_or(false),
-                ));
+                if filters.is_active() {
+                    output = empty_matches_message(
+                        query,
+                        stats,
+                        Path::new(&base_dir),
+                        include_pattern.as_deref(),
+                        case_sensitive.unwrap_or(false),
+                    );
+                } else {
+                    output.push_str("\n\n");
+                    output.push_str(&empty_result_tail(
+                        stats,
+                        query,
+                        Path::new(&base_dir),
+                        include_pattern.as_deref(),
+                        file_types.as_deref(),
+                        case_sensitive.unwrap_or(false),
+                    ));
+                }
             }
             if let Some(note) = &pattern_note {
                 output = format!("{}\n{}", note, output);
@@ -296,14 +338,9 @@ impl SearchTool {
             file_types: file_types.cloned(),
             exclude_patterns: None,
             include_patterns: include_pattern.map(|p| vec![p.to_string()]),
-            // `include_pattern` 由 `tool_executor::normalize_search_args` 生成，
-            // 而 `normalize_search_scope` 会把绝对路径剥成相对 cwd —— 所以这个
-            // glob 是相对 **cwd** 写的，不是相对 `base_dir`。
-            //
-            // `path` 已经被 `resolve_search_base_dir` 用来把 walker 的根收窄成
-            // `<cwd>/src` 了；两个基再不一致，`Grep(pattern, path="src")` 会一个
-            // 文件都匹配不上（结果恒为空，且不报错）。
-            include_base: Some(crate::core::utils::paths::current_dir_cached().clone()),
+            // 项目内的 include 相对绑定根；显式搜索项目外路径时相对该搜索根。
+            // path 只决定 walker 范围，不再由执行器重复折成 include。
+            include_base: Some(self.include_base(Path::new(base_dir))),
             include_hidden,
             max_file_size: Some(2 * 1024 * 1024),
         };
@@ -334,15 +371,56 @@ impl SearchTool {
             return self.base_dir();
         };
 
-        let candidate = normalize_input_path(raw_path);
-        if candidate.is_absolute() {
-            return candidate.to_string_lossy().to_string();
-        }
-
-        Path::new(&self.base_dir())
-            .join(candidate)
+        crate::core::utils::paths::resolve_tool_path(Path::new(&self.base_dir()), raw_path)
             .to_string_lossy()
             .to_string()
+    }
+
+    fn include_base(&self, search_path: &Path) -> PathBuf {
+        let root = PathBuf::from(self.base_dir());
+        if search_path.starts_with(&root) {
+            root
+        } else if search_path.is_file() {
+            search_path.parent().unwrap_or(search_path).to_path_buf()
+        } else {
+            search_path.to_path_buf()
+        }
+    }
+
+    /// 旧 include/file_pattern 相对显式搜索目录；标准 include_pattern 仍相对绑定根。
+    fn resolve_include_pattern(&self, params: &serde_json::Value) -> Option<String> {
+        if let Some(pattern) = params.get("include_pattern") {
+            return pattern.as_str().map(str::to_string);
+        }
+        let pattern = ["file_pattern", "include", "Glob", "glob"]
+            .into_iter()
+            .find_map(|key| {
+                params[key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })?
+            .replace('\\', "/");
+        let path = self.resolve_search_base_dir(search_path_arg(params));
+        let path = Path::new(&path);
+        let include_base = self.include_base(path);
+        let directory = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        let prefix = directory
+            .strip_prefix(&include_base)
+            .unwrap_or(directory)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if prefix.is_empty() || pattern.starts_with(&format!("{prefix}/")) {
+            Some(pattern)
+        } else if pattern.contains('/') {
+            Some(format!("{prefix}/{}", pattern.trim_start_matches('/')))
+        } else {
+            Some(format!("{prefix}/**/{pattern}"))
+        }
     }
 
     async fn find_files_by_pattern(
@@ -372,7 +450,7 @@ impl SearchTool {
 
         for entry in crate::utils::file_walk::walk(root, &opts).flatten() {
             let file_path = entry.path();
-            if file_path == root {
+            if file_path == root && !root.is_file() {
                 continue;
             }
             let file_name = entry.file_name().to_string_lossy().to_string();
@@ -426,7 +504,7 @@ impl SearchTool {
             return format!("No results found for \"{}\"", query);
         }
 
-        let base_dir = PathBuf::from(crate::core::utils::paths::current_dir_cached().clone());
+        let base_dir = PathBuf::from(self.base_dir());
         let mut output = String::new();
 
         let file_results: Vec<&UnifiedSearchResult> =
@@ -473,7 +551,7 @@ impl SearchTool {
             return format!("No matches found for \"{}\"", query);
         }
 
-        let base_dir = PathBuf::from(crate::core::utils::paths::current_dir_cached().clone());
+        let base_dir = PathBuf::from(self.base_dir());
         let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
         for r in &text_results {
             *counts.entry(r.file.as_str()).or_default() += 1;
@@ -504,7 +582,7 @@ impl SearchTool {
             return format!("No files with matches found for \"{}\"", query);
         }
 
-        let base_dir = PathBuf::from(crate::core::utils::paths::current_dir_cached().clone());
+        let base_dir = PathBuf::from(self.base_dir());
         let mut output = format!("{} with matches:\n", plural_count(files.len(), "file"));
         for file in files {
             output.push_str(&format!("{}\n", display_path(&file, &base_dir)));
@@ -541,6 +619,14 @@ fn describe_pattern_error(pattern: &str, error: &str) -> String {
             .push_str("\n  Fix the regex syntax, or switch to a literal search (`regex: false`).");
     }
     message
+}
+
+/// 位置展示、目录信任检查与实际搜索必须使用相同的参数优先级。
+fn search_path_arg(params: &serde_json::Value) -> Option<&str> {
+    params
+        .get("path")
+        .or_else(|| params.get("dir_path"))
+        .and_then(|value| value.as_str())
 }
 
 fn normalize_input_path(raw_path: &str) -> PathBuf {
@@ -612,6 +698,204 @@ mod tests {
 
     fn tool() -> SearchTool {
         SearchTool::new(Arc::new(GlobalState::new()))
+    }
+
+    #[test]
+    fn explicit_base_dir_is_used_when_no_search_path_is_given() {
+        let tool = SearchTool::new_with_base_dir(
+            Arc::new(GlobalState::new()),
+            PathBuf::from("/tmp/subagent-worktree"),
+        );
+
+        assert_eq!(tool.base_dir(), "/tmp/subagent-worktree");
+        assert_eq!(tool.resolve_search_base_dir(None), "/tmp/subagent-worktree");
+    }
+
+    /// 单文件范围不能退化成文件名 glob，否则同名的后代文件也会被搜索。
+    #[tokio::test]
+    async fn an_explicit_file_does_not_search_same_named_descendants() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src/nested")).unwrap();
+        let source = temp.path().join("src/needle.rs");
+        std::fs::write(&source, "needle exact_file\n").unwrap();
+        std::fs::write(
+            temp.path().join("src/nested/needle.rs"),
+            "needle wrong_file\n",
+        )
+        .unwrap();
+        let state = Arc::new(GlobalState::new());
+        let tool = SearchTool::new_with_base_dir(state.clone(), temp.path().to_path_buf());
+        let invocation = tool
+            .create_invocation(serde_json::json!({
+                "pattern": "needle",
+                "path": "src/needle.rs",
+                "regex": false
+            }))
+            .unwrap();
+        let result = invocation.execute(None, None).await.unwrap();
+        assert!(result.output.contains("exact_file"), "{}", result.output);
+        assert!(!result.output.contains("wrong_file"), "{}", result.output);
+        let read_state = state.read_file_state.read().await;
+        assert_eq!(read_state.len(), 1);
+        assert!(read_state.contains_key(&crate::core::utils::paths::read_state_key(&source)));
+    }
+
+    /// 兼容别名与项目外范围也必须以显式搜索目录为基准，而非进程 cwd。
+    #[tokio::test]
+    async fn legacy_includes_and_external_scopes_use_the_bound_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(temp.path().join("external/nested")).unwrap();
+        std::fs::write(
+            root.join("src/nested/needle.rs"),
+            "needle expected_source\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/nested/notes.txt"),
+            "needle wrong_extension\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("external/nested/needle.rs"),
+            "needle external_source\n",
+        )
+        .unwrap();
+        let tool = SearchTool::new_with_base_dir(Arc::new(GlobalState::new()), root);
+        for params in [
+            serde_json::json!({"dir_path": "src", "include": "nested/*.rs"}),
+            serde_json::json!({"path": "src", "file_pattern": "*.rs"}),
+            serde_json::json!({"path": "src", "Glob": "src/nested/*.rs"}),
+            serde_json::json!({"path": "src/./nested/..", "include": "nested/*.rs"}),
+            serde_json::json!({"path": "../external", "include_pattern": "nested/*.rs"}),
+            serde_json::json!({"path": temp.path().join("external"), "include": "nested/*.rs"}),
+        ] {
+            let mut params = params;
+            params["query"] = serde_json::json!("needle");
+            let invocation = tool.create_invocation(params.clone()).unwrap();
+            let result = invocation.execute(None, None).await.unwrap();
+            assert!(result.error.is_none(), "{params}: {:?}", result.error);
+            assert!(
+                result.output.contains("_source"),
+                "{params}: {}",
+                result.output
+            );
+            assert!(
+                !result.output.contains("wrong_extension"),
+                "{params}: {}",
+                result.output
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_post_filters_keep_their_empty_result_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("lib.rs"), "// needle\nlet needle = 1;\n").unwrap();
+        std::fs::write(temp.path().join("notes.txt"), "needle\n").unwrap();
+        let tool =
+            SearchTool::new_with_base_dir(Arc::new(GlobalState::new()), temp.path().to_path_buf());
+        let invocation = tool
+            .create_invocation(serde_json::json!({
+                "pattern": "needle",
+                "exclude_comments": true,
+                "exclude_patterns": ["*.txt"],
+                "output_mode": "count"
+            }))
+            .unwrap();
+        let result = invocation.execute(None, None).await.unwrap();
+        assert!(result.output.contains("1 match"), "{}", result.output);
+        assert!(result.output.contains("lib.rs: 1"), "{}", result.output);
+        assert!(!result.output.contains("notes.txt"), "{}", result.output);
+
+        let invocation = tool
+            .create_invocation(serde_json::json!({
+                "pattern": "needle",
+                "exclude_patterns": ["*.rs", "*.txt"]
+            }))
+            .unwrap();
+        let result = invocation.execute(None, None).await.unwrap();
+        assert!(
+            result
+                .output
+                .contains("matched 3 lines before post-filtering"),
+            "{}",
+            result.output
+        );
+        assert!(!result.output.contains("[scope]"), "{}", result.output);
+    }
+
+    /// 目录信任确认使用与搜索相同的已解析路径，保存时只信任目标目录。
+    #[tokio::test]
+    async fn folder_trust_uses_the_resolved_search_scope() {
+        use crate::core::config::trusted_folders::TrustLevel;
+        use crate::core::config::ConfigParameters;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let source = root.join("src/needle.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "needle\n").unwrap();
+        let trusted_folders = TrustedFolders::new_for_test(temp.path().join("trust.json")).unwrap();
+        let mut config = Config::new(ConfigParameters {
+            target_dir: root,
+            folder_trust: Some(true),
+            ..Default::default()
+        });
+        config.trusted_folders_manager = Some(trusted_folders.clone());
+        let tool = SearchTool::new_with_config(Arc::new(GlobalState::new()), &config);
+        let invocation = tool
+            .create_invocation(serde_json::json!({
+                "pattern": "needle",
+                "dir_path": "src/nested/../needle.rs"
+            }))
+            .unwrap();
+        let locations = invocation.tool_locations();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].path, source);
+        let confirmation = invocation
+            .should_confirm_execute(None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmation.title, "Untrusted Folder");
+        assert!(confirmation.prompt.contains(source.to_str().unwrap()));
+        (confirmation.on_confirm)(
+            crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave,
+            None,
+        );
+        assert!(invocation
+            .should_confirm_execute(None)
+            .await
+            .unwrap()
+            .is_none());
+        let expected = crate::core::utils::paths::normalize_path(source.parent().unwrap());
+        assert_eq!(trusted_folders.config_for_test().config.len(), 1);
+        assert_eq!(
+            trusted_folders
+                .config_for_test()
+                .config
+                .get(expected.to_str().unwrap()),
+            Some(&TrustLevel::TrustFolder)
+        );
+    }
+
+    /// 取消的调用不能执行扫描或登记 read state。
+    #[tokio::test]
+    async fn cancelled_search_does_not_mark_files_as_read() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("lib.rs"), "needle\n").unwrap();
+        let state = Arc::new(GlobalState::new());
+        let tool = SearchTool::new_with_base_dir(state.clone(), temp.path().to_path_buf());
+        let invocation = tool
+            .create_invocation(serde_json::json!({"pattern": "needle"}))
+            .unwrap();
+        let signal = tokio_util::sync::CancellationToken::new();
+        signal.cancel();
+        let result = invocation.execute(Some(&signal), None).await.unwrap();
+        assert!(result.output.contains("cancelled"), "{}", result.output);
+        assert!(state.read_file_state.read().await.is_empty());
     }
 
     /// 回归：每行显示的是**命中行的原文**，不是 pattern。
@@ -798,7 +1082,10 @@ impl ToolInvocation for SearchToolInvocation {
 
     fn tool_locations(&self) -> Vec<ToolLocation> {
         vec![ToolLocation {
-            path: std::path::PathBuf::from("."),
+            path: PathBuf::from(
+                self.tool
+                    .resolve_search_base_dir(search_path_arg(&self.params)),
+            ),
             location_type: crate::core::tools::tools::LocationType::Read,
         }]
     }
@@ -817,12 +1104,45 @@ impl ToolInvocation for SearchToolInvocation {
                 + '_,
         >,
     > {
-        Box::pin(async move { Ok(None) })
+        let trusted_folders = self.tool.trusted_folders.clone();
+        let path = PathBuf::from(
+            self.tool
+                .resolve_search_base_dir(search_path_arg(&self.params)),
+        );
+        Box::pin(async move {
+            let Some(trusted_folders) = trusted_folders else {
+                return Ok(None);
+            };
+            if trusted_folders.is_path_trusted(&path).unwrap_or(false) {
+                return Ok(None);
+            }
+            Ok(Some(ToolCallConfirmationDetails {
+                confirmation_type: crate::core::tools::tools::ConfirmationType::Warning,
+                title: "Untrusted Folder".to_string(),
+                prompt: format!(
+                    "Security: Path {:?} is not in a trusted folder. Do you want to proceed?",
+                    path
+                ),
+                on_confirm: Arc::new(move |outcome, _feedback| {
+                    if let crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave = outcome {
+                        let directory = if path.is_file() {
+                            path.parent().unwrap_or(&path)
+                        } else {
+                            &path
+                        };
+                        let _ = trusted_folders.set_trust_level(
+                            directory,
+                            crate::core::config::trusted_folders::TrustLevel::TrustFolder,
+                        );
+                    }
+                }),
+            }))
+        })
     }
 
     fn execute(
         &self,
-        _signal: Option<&tokio_util::sync::CancellationToken>,
+        signal: Option<&tokio_util::sync::CancellationToken>,
         _update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
     ) -> Pin<Box<dyn Future<Output = Result<CoreToolResult, Box<dyn std::error::Error>>> + Send + '_>>
     {
@@ -830,16 +1150,23 @@ impl ToolInvocation for SearchToolInvocation {
         let query = self.query.clone();
         let params = self.params.clone();
         let global_state = self.global_state.clone();
+        let signal = signal.cloned();
 
         Box::pin(async move {
+            if signal.as_ref().is_some_and(|signal| signal.is_cancelled()) {
+                let message = "Command was cancelled by user before it could start.".to_string();
+                return Ok(CoreToolResult {
+                    llm_content: Some(message.clone()),
+                    return_display: Some(message.clone()),
+                    output: message,
+                    error: None,
+                    data: None,
+                });
+            }
             let search_type = params["search_type"].as_str().map(|s| s.to_string());
-            let path = params
-                .get("path")
-                .or_else(|| params.get("dir_path"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+            let path = search_path_arg(&params).map(str::to_string);
             let output_mode = params["output_mode"].as_str().map(|s| s.to_string());
-            let include_pattern = params["include_pattern"].as_str().map(|s| s.to_string());
+            let include_pattern = tool.resolve_include_pattern(&params);
             let exclude_pattern = params["exclude_pattern"].as_str().map(|s| s.to_string());
             let case_sensitive = params["case_sensitive"].as_bool();
             let whole_word = params["whole_word"].as_bool();
@@ -860,8 +1187,20 @@ impl ToolInvocation for SearchToolInvocation {
             // 搜索根：结果路径以它为基准，下面补全相对结果时要用同一个根。
             let search_base_dir = tool.resolve_search_base_dir(path.as_deref());
 
+            let filters = PostFilters {
+                exclude_patterns: params["exclude_patterns"]
+                    .as_array()
+                    .map(|patterns| {
+                        patterns
+                            .iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                exclude_comments: params["exclude_comments"].as_bool().unwrap_or(false),
+            };
             let result = tool
-                .search(
+                .search_with_filters(
                     &query,
                     search_type,
                     path,
@@ -875,6 +1214,7 @@ impl ToolInvocation for SearchToolInvocation {
                     file_types,
                     exclude_files,
                     include_hidden,
+                    &filters,
                 )
                 .await?;
 

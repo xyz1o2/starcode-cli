@@ -3,7 +3,6 @@ use crate::core::tools::tools::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 #[derive(Clone, Default)]
 pub struct RemoteTriggerTool;

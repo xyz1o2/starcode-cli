@@ -1,6 +1,6 @@
 //! Hook 事件与配置的**类型定义**。
 //!
-//! # ⚠️ 这个模块没有接线 —— 真正生效的是 `store.rs`
+//! # 这个模块没有接线 —— 真正生效的是 `store.rs`
 //!
 //! 本文件定义了 `HookEvent`（15 个 Claude Code 事件名）、`HookDefinition`、
 //! `HookType`、`HookDecision` 等类型。它们**只被同目录下的 `async_hooks` /

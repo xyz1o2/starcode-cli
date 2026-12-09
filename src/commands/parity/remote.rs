@@ -5,9 +5,6 @@ use crate::commands::parity::core::on_off;
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::redact;
 use crate::commands::parity::core::run;
-use crate::commands::parity::core::star_dir;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// 收集本机可用于配对的 LAN 地址
@@ -119,6 +116,99 @@ pub async fn agent_mail(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
         return Ok(());
     }
 
+    if sub == "discover" {
+        // 发现目录：UDP 组播信标看到的对端（只看，不投递）。
+        let dcfg = crate::agent::messaging::discovery::DiscoveryConfig::from_env();
+        let dir = crate::agent::messaging::discovery::shared_peer_directory();
+        let peers = dir.lock().list();
+        let mut out = String::from("## AgentMail LAN discovery\n\n");
+        out.push_str(&format!(
+            "- beacon: **{}** (every {}s, instance name `{}`)\n",
+            if dcfg.enabled { "enabled" } else { "disabled" },
+            dcfg.interval_secs,
+            dcfg.instance_name,
+        ));
+        if !dcfg.enabled {
+            out.push_str("  - enable with `STAR_AGENT_DISCOVERY=1`\n");
+        }
+        match dcfg.group {
+            Some(group) => out.push_str(&format!(
+                "- multicast group: `{}:{}` (TTL {}, from `STAR_AGENT_DISCOVERY_ADDR`)\n",
+                group, dcfg.port, dcfg.ttl
+            )),
+            None => out.push_str(&format!(
+                "- multicast group: **unset** — no default address; set \
+                 `STAR_AGENT_DISCOVERY_ADDR=<group>[:<port>]` for your network, or use \
+                 `STAR_AGENT_DISCOVERY_UNICAST` (port `{}`)\n",
+                dcfg.port
+            )),
+        }
+        let ifaces = crate::agent::messaging::discovery::local_ipv4_interfaces();
+        out.push_str(&format!(
+            "- NICs: {}{}\n",
+            if ifaces.is_empty() {
+                "(none enumerated — kernel default route)".to_string()
+            } else {
+                ifaces
+                    .iter()
+                    .map(|ip| format!("`{ip}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            match dcfg.iface {
+                Some(ip) => format!(" — pinned to `{ip}` by STAR_AGENT_DISCOVERY_IFACE"),
+                None => String::new(),
+            }
+        ));
+        if !dcfg.unicast_targets.is_empty() {
+            out.push_str(&format!(
+                "- unicast targets: {}\n",
+                dcfg.unicast_targets
+                    .iter()
+                    .map(|t| format!("`{t}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        out.push_str(&format!(
+            "- outbound to discovered peers: **{}**\n",
+            if dcfg.forward_to_discovered {
+                "allowed"
+            } else {
+                "blocked (opt-in via STAR_AGENT_DISCOVERY_FORWARD=1)"
+            }
+        ));
+        if peers.is_empty() {
+            out.push_str(
+                "\nNo peers seen yet. Beacons are sent every interval; peers appear after \
+                 the first exchange (or immediately when a new instance answers).\n",
+            );
+        } else {
+            out.push_str(&format!("\n### Peers seen ({})\n\n", peers.len()));
+            for p in peers.iter() {
+                out.push_str(&format!(
+                    "- `{}` (id `{}`) — base `{}`, auth `{}`, from `{}`, agents: {}\n",
+                    p.name,
+                    p.instance_id,
+                    p.base_url.as_deref().unwrap_or("(not reachable)"),
+                    if p.auth.is_empty() { "?" } else { &p.auth },
+                    p.source,
+                    if p.agents.is_empty() {
+                        "(none declared)".to_string()
+                    } else {
+                        p.agents.join(", ")
+                    },
+                ));
+            }
+            out.push_str(
+                "\nAddress one with `SendMessage target_agent=\"name@<peer>\"` \
+                 (peer = instance name / id / host / IP).\n",
+            );
+        }
+        push_msg(&mut ctx, out);
+        return Ok(());
+    }
+
     if sub == "probe" {
         // 探测模式：逐对端拉 well-known 卡片（3s 超时/对端）。
         let client = PeerMailClient::from_env();
@@ -136,13 +226,13 @@ pub async fn agent_mail(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
         for card in cards {
             match card.status {
                 Ok(()) => out.push_str(&format!(
-                    "- ✅ `{}` — agent-mail v{}, inbox `{}`, auth `{}`\n",
+                    "- `{}` — agent-mail v{}, inbox `{}`, auth `{}`\n",
                     card.base_url,
                     card.version.unwrap_or(0),
                     card.inbox_path.as_deref().unwrap_or("?"),
                     card.auth.as_deref().unwrap_or("?"),
                 )),
-                Err(reason) => out.push_str(&format!("- ❌ `{}` — {}\n", card.base_url, reason)),
+                Err(reason) => out.push_str(&format!("- `{}` — {}\n", card.base_url, reason)),
             }
         }
         push_msg(&mut ctx, out);
@@ -186,10 +276,23 @@ pub async fn agent_mail(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
                 .join(", "),
         ));
     }
+    {
+        let dcfg = crate::agent::messaging::discovery::DiscoveryConfig::from_env();
+        let seen = crate::agent::messaging::discovery::shared_peer_directory()
+            .lock()
+            .len();
+        out.push_str(&format!(
+            "- LAN discovery: **{}** ({} peer(s) seen) — `/agent-mail discover` for details\n",
+            if dcfg.enabled { "enabled" } else { "disabled" },
+            seen,
+        ));
+    }
     out.push_str(
         "\n### Semantics\n\n\
          - in-process agents (lead / workers / forks) exchange messages through the \
            internal hub; `SendMessage target_agent=\"lead\"` is the reply path\n\
+         - `target_agent=\"*all\"` broadcasts to local agents AND LAN peers; \
+           `target_agent=\"name@peer\"` targets one machine (unknown peer = explicit error)\n\
          - unknown targets error explicitly (no dead-letter files)\n\
          - remote messages land in the local mailbox and are consumed at the start \
            of the agent's next turn; an idle lead is woken by the mail signal\n",
@@ -249,7 +352,8 @@ pub async fn desktop(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Command
 
 /// 项目级 goal 存储（`.star/goals.json`），比默认的 `~/.starcode/goals.json` 更贴合仓库
 pub(crate) fn goal_manager() -> Result<crate::core::goal_tracking::GoalManager, String> {
-    let path = star_dir()?.join("goals.json");
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let path = crate::core::goal_tracking::persistence::project_goals_path(&cwd);
     let mut mgr =
         crate::core::goal_tracking::GoalManager::new(Some(path.to_string_lossy().as_ref()));
     mgr.load()?;
@@ -285,9 +389,9 @@ pub(crate) fn goal_status_icon(status: &crate::core::goal_tracking::GoalStatus) 
     use crate::core::goal_tracking::GoalStatus as S;
     match status {
         S::InProgress => "▶",
-        S::Completed => "✅",
+        S::Completed => "",
         S::Paused => "⏸",
-        S::Cancelled => "✖",
+        S::Cancelled => "",
     }
 }
 

@@ -83,6 +83,7 @@ fn test_task_agent_usage_render() {
     let output = task_agent_usage::render();
     assert!(!output.is_empty());
     assert!(output.contains("Task Delegation Protocol"));
+    assert!(output.contains("keep the main agent's work on distinct paths"));
 }
 
 #[test]

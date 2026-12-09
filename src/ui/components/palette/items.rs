@@ -13,10 +13,6 @@ use crate::core::config::providers::{
 };
 use crate::core::i18n;
 use crate::ui::state::{ChatState, PaletteAction, PaletteItem, PaletteMode};
-use crate::ui::utils::status::{
-    approval_mode_label, current_model_id, current_provider_display, current_provider_id,
-    status_summary,
-};
 use std::collections::HashSet;
 
 pub fn get_main_palette_items() -> Vec<PaletteItem> {
@@ -27,335 +23,213 @@ pub(super) fn get_main_palette_items_for_state(state: Option<&ChatState>) -> Vec
     vec![
         PaletteItem {
             id: "status_overview".to_string(),
-            label: i18n::t("palette.label.status", "Status", "Status"),
+            label: i18n::t1("palette.label.status"),
             description: status_overview_description(state),
-            category: Some(i18n::t("palette.cat.overview", "Overview", "Overview")),
+            category: Some(i18n::t1("palette.cat.overview")),
             action: PaletteAction::ShowStatus,
         },
         PaletteItem {
             id: "switch_model".to_string(),
-            label: i18n::t("palette.label.model", "Model", "Model"),
+            label: i18n::t1("palette.label.model"),
             description: model_summary_description(state),
-            category: Some(i18n::t("palette.cat.ai", "AI", "AI")),
+            category: Some(i18n::t1("palette.cat.ai")),
             action: PaletteAction::ShowModelMenu,
         },
         PaletteItem {
             id: "provider_menu".to_string(),
-            label: i18n::t("palette.label.providers", "Providers", "Providers"),
+            label: i18n::t1("palette.label.providers"),
             description: provider_summary_description(state),
-            category: Some(i18n::t("palette.cat.ai", "AI", "AI")),
+            category: Some(i18n::t1("palette.cat.ai")),
             action: PaletteAction::Navigate(PaletteMode::Provider),
         },
         PaletteItem {
             id: "settings_overview".to_string(),
-            label: i18n::t(
-                "palette.label.settings_overview",
-                "Settings Overview",
-                "Settings Overview",
-            ),
-            description: i18n::t(
-                "palette.desc.settings_overview",
-                "Config files, language and provider paths",
-                "Config files, language and provider paths",
-            ),
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+            label: i18n::t1("palette.label.settings_overview"),
+            description: i18n::t1("palette.desc.settings_overview"),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::ExecuteCommand("/settings".to_string()),
         },
         PaletteItem {
             id: "approval_mode".to_string(),
-            label: i18n::t(
-                "palette.label.approval_mode",
-                "Approval Mode",
-                "Approval Mode",
-            ),
+            label: i18n::t1("palette.label.approval_mode"),
             description: approval_mode_description(state),
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::Navigate(PaletteMode::AgentMode),
         },
         PaletteItem {
             id: "thinking_effort".to_string(),
-            label: i18n::t("palette.label.thinking_effort", "Thinking", "Thinking"),
+            label: i18n::t1("palette.label.thinking_effort"),
             description: thinking_effort_description(state),
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::Navigate(PaletteMode::ThinkingEffort),
         },
         PaletteItem {
             id: "theme".to_string(),
-            label: i18n::t("palette.label.theme", "Theme", "Theme"),
+            label: i18n::t1("palette.label.theme"),
             description: theme_description(state),
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::Navigate(PaletteMode::Theme),
         },
         PaletteItem {
             id: "vim_mode".to_string(),
-            label: i18n::t("palette.label.vim_mode", "Vim Mode", "Vim Mode"),
-            description: if state.map_or(false, |s| s.vim_enabled) {
-                i18n::t(
-                    "palette.desc.vim_on",
-                    "Enabled — toggle off",
-                    "Enabled — toggle off",
-                )
+            label: i18n::t1("palette.label.vim_mode"),
+            // 开关类条目只说**当前是什么状态**。此前写 "Enabled — toggle off"
+            // / "Disabled — toggle on"：破折号从句是模板，而且"回车会翻转它"
+            // 本来就是这类条目的定义，说出来是废话。
+            description: if state.is_some_and(|s| s.vim_enabled) {
+                i18n::t1("palette.desc.vim_on")
             } else {
-                i18n::t(
-                    "palette.desc.vim_off",
-                    "Disabled — toggle on",
-                    "Disabled — toggle on",
-                )
-            },
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+                i18n::t1("palette.desc.vim_off")
+            }
+            .to_string(),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::ToggleVimMode,
         },
         PaletteItem {
             id: "mouse_capture".to_string(),
-            label: i18n::t(
-                "palette.label.mouse_capture",
-                "Mouse Capture",
-                "Mouse Capture",
-            ),
+            label: i18n::t1("palette.label.mouse_capture"),
+            // 这一条必须说清**代价**（捕获开着就没法用终端原生选区），
+            // 但要塞进 58% 宽的面板 —— 80 列终端上内部只有 44 列可用，
+            // 标签加描述超过 40 列就放不下了。短句是唯一出路。
             description: match state.map(|s| s.mouse_capture_enabled) {
-                Some(true) => i18n::t(
-                    "palette.desc.mouse_on",
-                    "On — wheel scrolls directly; terminal text selection is off",
-                    "On — wheel scrolls directly; terminal text selection is off",
-                )
-                .to_string(),
-                Some(false) => i18n::t(
-                    "palette.desc.mouse_off",
-                    "Off — terminal selection works; wheel arrives as arrow keys",
-                    "Off — terminal selection works; wheel arrives as arrow keys",
-                )
-                .to_string(),
+                Some(true) => i18n::t1("palette.desc.mouse_on"),
+                Some(false) => i18n::t1("palette.desc.mouse_off"),
                 None => String::new(),
             },
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::ToggleMouseCapture,
         },
         PaletteItem {
             id: "ui_verbose".to_string(),
             label: "Verbose UI".to_string(),
-            description: if state.map_or(false, |s| s.ui_verbose) {
-                "Enabled — full paths, untruncated commands".to_string()
+            description: if state.is_some_and(|s| s.ui_verbose) {
+                "On · full paths".to_string()
             } else {
-                "Disabled — toggle to show full details".to_string()
+                "Off".to_string()
             },
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::ToggleUiVerbose,
         },
         PaletteItem {
             id: "colorblind_mode".to_string(),
-            label: i18n::t(
-                "palette.label.colorblind",
-                "Colorblind Mode",
-                "Colorblind Mode",
-            ),
-            description: if state.map_or(false, |s| s.colorblind_mode) {
-                i18n::t(
-                    "palette.desc.colorblind_on",
-                    "Enabled — toggle off",
-                    "Enabled — toggle off",
-                )
+            label: i18n::t1("palette.label.colorblind"),
+            description: if state.is_some_and(|s| s.colorblind_mode) {
+                i18n::t1("palette.desc.colorblind_on")
             } else {
-                i18n::t(
-                    "palette.desc.colorblind_off",
-                    "Disabled — add shape indicators",
-                    "Disabled — add shape indicators",
-                )
-            },
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+                i18n::t1("palette.desc.colorblind_off")
+            }
+            .to_string(),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::ToggleColorblindMode,
         },
         PaletteItem {
             id: "system_doctor".to_string(),
-            label: i18n::t(
-                "palette.label.system_doctor",
-                "System Doctor",
-                "System Doctor",
-            ),
-            description: i18n::t(
-                "palette.desc.system_doctor",
-                "Run diagnostics",
-                "Run diagnostics",
-            ),
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+            label: i18n::t1("palette.label.system_doctor"),
+            description: i18n::t1("palette.desc.system_doctor"),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::ExecuteCommand("/doctor".to_string()),
         },
         PaletteItem {
             id: "session_menu".to_string(),
-            label: i18n::t("palette.label.sessions", "Sessions", "Sessions"),
-            description: i18n::t(
-                "palette.desc.sessions",
-                "New, switch, save and delete sessions",
-                "New, switch, save and delete sessions",
-            ),
-            category: Some(i18n::t("palette.cat.workspace", "Workspace", "Workspace")),
+            label: i18n::t1("palette.label.sessions"),
+            description: i18n::t1("palette.desc.sessions"),
+            category: Some(i18n::t1("palette.cat.workspace")),
             action: PaletteAction::Navigate(PaletteMode::Session),
         },
         PaletteItem {
             id: "project_menu".to_string(),
-            label: i18n::t("palette.label.project", "Project", "Project"),
-            description: i18n::t(
-                "palette.desc.project",
-                "Init, Restore, Git Status",
-                "Init, Restore, Git Status",
-            ),
-            category: Some(i18n::t("palette.cat.workspace", "Workspace", "Workspace")),
+            label: i18n::t1("palette.label.project"),
+            description: i18n::t1("palette.desc.project"),
+            category: Some(i18n::t1("palette.cat.workspace")),
             action: PaletteAction::Navigate(PaletteMode::Project),
         },
         PaletteItem {
             id: "integrations_menu".to_string(),
-            label: i18n::t("palette.label.integrations", "Integrations", "Integrations"),
-            description: i18n::t(
-                "palette.desc.integrations",
-                "MCP Servers, Tools",
-                "MCP Servers, Tools",
-            ),
-            category: Some(i18n::t("palette.cat.workspace", "Workspace", "Workspace")),
+            label: i18n::t1("palette.label.integrations"),
+            description: i18n::t1("palette.desc.integrations"),
+            category: Some(i18n::t1("palette.cat.workspace")),
             action: PaletteAction::Navigate(PaletteMode::Integrations),
         },
         PaletteItem {
             id: "memory_menu".to_string(),
-            label: i18n::t("palette.label.memory", "Memory", "Memory"),
-            description: i18n::t(
-                "palette.desc.memory",
-                "Show, add, refresh",
-                "Show, add, refresh",
-            ),
-            category: Some(i18n::t("palette.cat.workspace", "Workspace", "Workspace")),
+            label: i18n::t1("palette.label.memory"),
+            description: i18n::t1("palette.desc.memory"),
+            category: Some(i18n::t1("palette.cat.workspace")),
             action: PaletteAction::Navigate(PaletteMode::Memory),
         },
         PaletteItem {
             id: "help_menu".to_string(),
-            label: i18n::t("palette.label.help", "Help", "Help"),
-            description: i18n::t(
-                "palette.desc.help",
-                "Shortcuts and common commands",
-                "Shortcuts and common commands",
-            ),
-            category: Some(i18n::t("palette.cat.support", "Support", "Support")),
+            label: i18n::t1("palette.label.help"),
+            description: i18n::t1("palette.desc.help"),
+            category: Some(i18n::t1("palette.cat.support")),
             action: PaletteAction::Navigate(PaletteMode::Help),
         },
         PaletteItem {
             id: "context_viz".to_string(),
-            label: i18n::t("palette.label.context", "Context Window", "Context Window"),
-            description: i18n::t(
-                "palette.desc.context",
-                "View token usage breakdown",
-                "View token usage breakdown",
-            ),
-            category: Some(i18n::t(
-                "palette.cat.diagnostics",
-                "Diagnostics",
-                "Diagnostics",
-            )),
+            label: i18n::t1("palette.label.context"),
+            description: i18n::t1("palette.desc.context"),
+            category: Some(i18n::t1("palette.cat.diagnostics")),
             action: PaletteAction::ShowContextViz,
         },
         PaletteItem {
             id: "output_style".to_string(),
-            label: i18n::t("palette.label.output_style", "Output Style", "Output Style"),
-            description: i18n::t(
-                "palette.desc.output_style",
-                "Change response formatting style",
-                "Change response formatting style",
-            ),
-            category: Some(i18n::t("palette.cat.settings", "Settings", "Settings")),
+            label: i18n::t1("palette.label.output_style"),
+            description: i18n::t1("palette.desc.output_style"),
+            category: Some(i18n::t1("palette.cat.settings")),
             action: PaletteAction::Navigate(PaletteMode::OutputStyle),
         },
         PaletteItem {
             id: "log_selector".to_string(),
-            label: i18n::t(
-                "palette.label.log_selector",
-                "Session Browser",
-                "Session Browser",
-            ),
-            description: i18n::t(
-                "palette.desc.log_selector",
-                "Browse and resume past sessions",
-                "Browse and resume past sessions",
-            ),
-            category: Some(i18n::t("palette.cat.workspace", "Workspace", "Workspace")),
+            label: i18n::t1("palette.label.log_selector"),
+            description: i18n::t1("palette.desc.log_selector"),
+            category: Some(i18n::t1("palette.cat.workspace")),
             action: PaletteAction::ShowLogSelector,
         },
     ]
 }
 
 pub fn get_session_palette_items() -> Vec<PaletteItem> {
-    let cat = Some(i18n::t("palette.cat.session", "Session", "Session"));
+    let cat = Some(i18n::t1("palette.cat.session"));
     vec![
         PaletteItem {
             id: "back".to_string(),
-            label: i18n::t("palette.back.label", "← Back", "← 返回"),
-            description: i18n::t(
-                "palette.back.desc.main",
-                "Return to main menu",
-                "Return to main menu",
-            ),
+            label: i18n::t1("palette.back.label"),
+            description: i18n::t1("palette.back.desc.main"),
             category: None,
             action: PaletteAction::Back,
         },
         PaletteItem {
             id: "new_session".to_string(),
-            label: i18n::t("palette.label.new_session", "New Session", "New Session"),
-            description: i18n::t(
-                "palette.desc.new_session",
-                "Start a new session",
-                "Start a new session",
-            ),
+            label: i18n::t1("palette.label.new_session"),
+            description: i18n::t1("palette.desc.new_session"),
             category: cat.clone(),
             action: PaletteAction::ExecuteCommand("/clear".to_string()),
         },
         PaletteItem {
             id: "switch_session".to_string(),
-            label: i18n::t(
-                "palette.label.switch_session",
-                "Switch Session",
-                "Switch Session",
-            ),
-            description: i18n::t(
-                "palette.desc.switch_session",
-                "Browse and resume a saved session",
-                "Browse and resume a saved session",
-            ),
+            label: i18n::t1("palette.label.switch_session"),
+            description: i18n::t1("palette.desc.switch_session"),
             category: cat.clone(),
             action: PaletteAction::ShowSessionMenu,
         },
         PaletteItem {
             id: "save_session".to_string(),
-            label: i18n::t("palette.label.save_session", "Save Session", "Save Session"),
-            description: i18n::t(
-                "palette.desc.save_session",
-                "Save checkpoint (/chat save)",
-                "Save checkpoint (/chat save)",
-            ),
+            label: i18n::t1("palette.label.save_session"),
+            description: i18n::t1("palette.desc.save_session"),
             category: cat.clone(),
             action: PaletteAction::TypeCommand("/chat save ".to_string()),
         },
         PaletteItem {
             id: "delete_session".to_string(),
-            label: i18n::t(
-                "palette.label.delete_session",
-                "Delete Session",
-                "Delete Session",
-            ),
-            description: i18n::t(
-                "palette.desc.delete_session",
-                "Delete a saved session",
-                "Delete a saved session",
-            ),
+            label: i18n::t1("palette.label.delete_session"),
+            description: i18n::t1("palette.desc.delete_session"),
             category: cat.clone(),
             action: PaletteAction::TypeCommand("/chat delete ".to_string()),
         },
         PaletteItem {
             id: "resume_latest".to_string(),
-            label: i18n::t(
-                "palette.label.resume_latest",
-                "Resume Latest",
-                "Resume Latest",
-            ),
-            description: i18n::t(
-                "palette.desc.resume_latest",
-                "Restore the most recent saved session",
-                "Restore the most recent saved session",
-            ),
+            label: i18n::t1("palette.label.resume_latest"),
+            description: i18n::t1("palette.desc.resume_latest"),
             category: cat,
             action: PaletteAction::ExecuteCommand("/resume".to_string()),
         },
@@ -363,81 +237,45 @@ pub fn get_session_palette_items() -> Vec<PaletteItem> {
 }
 
 pub fn get_system_palette_items() -> Vec<PaletteItem> {
-    let cat_settings = Some(i18n::t("palette.cat.settings", "Settings", "Settings"));
-    let cat_diag = Some(i18n::t(
-        "palette.cat.diagnostics",
-        "Diagnostics",
-        "Diagnostics",
-    ));
+    let cat_settings = Some(i18n::t1("palette.cat.settings"));
+    let cat_diag = Some(i18n::t1("palette.cat.diagnostics"));
     vec![
         PaletteItem {
             id: "back".to_string(),
-            label: i18n::t("palette.back.label", "← Back", "← 返回"),
-            description: i18n::t(
-                "palette.back.desc.main",
-                "Return to main menu",
-                "Return to main menu",
-            ),
+            label: i18n::t1("palette.back.label"),
+            description: i18n::t1("palette.back.desc.main"),
             category: None,
             action: PaletteAction::Back,
         },
         PaletteItem {
             id: "settings_help".to_string(),
-            label: i18n::t(
-                "palette.label.settings_overview",
-                "Settings Overview",
-                "Settings Overview",
-            ),
-            description: i18n::t(
-                "palette.desc.settings_show",
-                "Show current model, provider and config paths",
-                "Show current model, provider and config paths",
-            ),
+            label: i18n::t1("palette.label.settings_overview"),
+            description: i18n::t1("palette.desc.settings_show"),
             category: cat_settings.clone(),
             action: PaletteAction::ExecuteCommand("/settings".to_string()),
         },
         PaletteItem {
             id: "approval_mode".to_string(),
-            label: i18n::t(
-                "palette.label.approval_mode",
-                "Approval Mode",
-                "Approval Mode",
-            ),
-            description: i18n::t(
-                "palette.desc.approval_mode",
-                "Switch Auto, Default, Plan or Bypass permissions",
-                "Switch Auto, Default, Plan or Bypass permissions",
-            ),
+            label: i18n::t1("palette.label.approval_mode"),
+            description: i18n::t1("palette.desc.approval_mode"),
             category: cat_settings.clone(),
             action: PaletteAction::Navigate(PaletteMode::AgentMode),
         },
         PaletteItem {
             id: "system_doctor".to_string(),
-            label: i18n::t(
-                "palette.label.system_doctor",
-                "System Doctor",
-                "System Doctor",
-            ),
-            description: i18n::t(
-                "palette.desc.system_doctor_run",
-                "Run system diagnostics (/doctor)",
-                "Run system diagnostics (/doctor)",
-            ),
+            label: i18n::t1("palette.label.system_doctor"),
+            description: i18n::t1("palette.desc.system_doctor_run"),
             category: cat_diag,
             action: PaletteAction::ExecuteCommand("/doctor".to_string()),
         },
         PaletteItem {
             id: "language_settings".to_string(),
-            label: i18n::t("palette.label.ui_language", "UI Language", "UI Language"),
+            label: i18n::t1("palette.label.ui_language"),
             description: format!(
                 "{}: {} — {}",
-                i18n::t("palette.desc.lang_current", "Current", "Current"),
+                i18n::t1("palette.desc.lang_current"),
                 i18n::current_language().as_code(),
-                i18n::t(
-                    "palette.desc.lang_switch",
-                    "Switch interface language",
-                    "Switch interface language"
-                ),
+                i18n::t1("palette.desc.lang_switch"),
             ),
             category: cat_settings,
             action: PaletteAction::Navigate(PaletteMode::Language),
@@ -449,12 +287,8 @@ pub fn get_language_palette_items() -> Vec<PaletteItem> {
     let current = i18n::current_language();
     let mut items = vec![PaletteItem {
         id: "back".to_string(),
-        label: i18n::t("palette.back.label", "← Back", "← 返回"),
-        description: i18n::t(
-            "palette.back.desc.settings",
-            "Return to settings",
-            "Return to settings",
-        ),
+        label: i18n::t1("palette.back.label"),
+        description: i18n::t1("palette.back.desc.settings"),
         category: None,
         action: PaletteAction::Back,
     }];
@@ -464,14 +298,13 @@ pub fn get_language_palette_items() -> Vec<PaletteItem> {
         let active = resolved == current;
         items.push(PaletteItem {
             id: format!("lang_{}", code),
-            label: format!("{}{}", if active { "✓ " } else { "  " }, label),
-            description: format!(
-                "{} {} ({})",
-                i18n::t("palette.desc.lang_to", "Switch to", "Switch to"),
-                label,
-                code
-            ),
-            category: Some(i18n::t("palette.cat.language", "Language", "Language")),
+            label: label.to_string(),
+            description: if active {
+                format!("Current · {}", code)
+            } else {
+                format!("Switch to {}", code)
+            },
+            category: Some(i18n::t1("palette.cat.language")),
             action: PaletteAction::ExecuteCommand(format!("/lang {}", code)),
         });
     }
@@ -480,49 +313,33 @@ pub fn get_language_palette_items() -> Vec<PaletteItem> {
 }
 
 pub fn get_agent_palette_items() -> Vec<PaletteItem> {
-    let cat = Some(i18n::t("palette.cat.agent", "Agent", "Agent"));
+    let cat = Some(i18n::t1("palette.cat.agent"));
     vec![
         PaletteItem {
             id: "back".to_string(),
-            label: i18n::t("palette.back.label", "← Back", "← 返回"),
-            description: i18n::t(
-                "palette.back.desc.main",
-                "Return to main menu",
-                "Return to main menu",
-            ),
+            label: i18n::t1("palette.back.label"),
+            description: i18n::t1("palette.back.desc.main"),
             category: None,
             action: PaletteAction::Back,
         },
         PaletteItem {
             id: "agent_mode".to_string(),
-            label: i18n::t("palette.label.agent_mode", "Agent Mode", "Agent Mode"),
-            description: i18n::t(
-                "palette.desc.agent_mode",
-                "Switch agent mode (Plan/Auto/Bypass)",
-                "Switch agent mode (Plan/Auto/Bypass)",
-            ),
+            label: i18n::t1("palette.label.agent_mode"),
+            description: i18n::t1("palette.desc.agent_mode"),
             category: cat.clone(),
             action: PaletteAction::Navigate(PaletteMode::AgentMode),
         },
         PaletteItem {
             id: "list_tools".to_string(),
-            label: i18n::t("palette.label.list_tools", "List Tools", "List Tools"),
-            description: i18n::t(
-                "palette.desc.list_tools",
-                "Show available tools",
-                "Show available tools",
-            ),
+            label: i18n::t1("palette.label.list_tools"),
+            description: i18n::t1("palette.desc.list_tools"),
             category: cat.clone(),
             action: PaletteAction::ExecuteCommand("/tools".to_string()),
         },
         PaletteItem {
             id: "mcp_status".to_string(),
-            label: i18n::t("palette.label.mcp_status", "MCP Status", "MCP Status"),
-            description: i18n::t(
-                "palette.desc.mcp_status",
-                "Check MCP server status",
-                "Check MCP server status",
-            ),
+            label: i18n::t1("palette.label.mcp_status"),
+            description: i18n::t1("palette.desc.mcp_status"),
             category: cat,
             action: PaletteAction::ExecuteCommand("/mcp status".to_string()),
         },
@@ -530,53 +347,33 @@ pub fn get_agent_palette_items() -> Vec<PaletteItem> {
 }
 
 pub fn get_memory_palette_items() -> Vec<PaletteItem> {
-    let cat = Some(i18n::t("palette.cat.memory", "Memory", "Memory"));
+    let cat = Some(i18n::t1("palette.cat.memory"));
     vec![
         PaletteItem {
             id: "back".to_string(),
-            label: i18n::t("palette.back.label", "← Back", "← 返回"),
-            description: i18n::t(
-                "palette.back.desc.prev",
-                "Return to previous menu",
-                "Return to previous menu",
-            ),
+            label: i18n::t1("palette.back.label"),
+            description: i18n::t1("palette.back.desc.prev"),
             category: None,
             action: PaletteAction::Back,
         },
         PaletteItem {
             id: "memory_stats".to_string(),
-            label: i18n::t("palette.label.show_memory", "Show Memory", "Show Memory"),
-            description: i18n::t(
-                "palette.desc.show_memory",
-                "Open current project memory",
-                "Open current project memory",
-            ),
+            label: i18n::t1("palette.label.show_memory"),
+            description: i18n::t1("palette.desc.show_memory"),
             category: cat.clone(),
             action: PaletteAction::ExecuteCommand("/memory show".to_string()),
         },
         PaletteItem {
             id: "compact_memory".to_string(),
-            label: i18n::t("palette.label.add_memory", "Add Memory", "Add Memory"),
-            description: i18n::t(
-                "palette.desc.add_memory",
-                "Append a new memory entry",
-                "Append a new memory entry",
-            ),
+            label: i18n::t1("palette.label.add_memory"),
+            description: i18n::t1("palette.desc.add_memory"),
             category: cat.clone(),
             action: PaletteAction::TypeCommand("/memory add ".to_string()),
         },
         PaletteItem {
             id: "clear_memory".to_string(),
-            label: i18n::t(
-                "palette.label.refresh_memory",
-                "Refresh Memory",
-                "Refresh Memory",
-            ),
-            description: i18n::t(
-                "palette.desc.refresh_memory",
-                "Reload memory from file",
-                "Reload memory from file",
-            ),
+            label: i18n::t1("palette.label.refresh_memory"),
+            description: i18n::t1("palette.desc.refresh_memory"),
             category: cat,
             action: PaletteAction::ExecuteCommand("/memory refresh".to_string()),
         },
@@ -584,64 +381,40 @@ pub fn get_memory_palette_items() -> Vec<PaletteItem> {
 }
 
 pub fn get_agent_mode_palette_items() -> Vec<PaletteItem> {
-    let cat = Some(i18n::t("palette.cat.mode", "Mode", "Mode"));
+    let cat = Some(i18n::t1("palette.cat.mode"));
     vec![
         PaletteItem {
             id: "back".to_string(),
-            label: i18n::t("palette.back.label", "← Back", "← 返回"),
-            description: i18n::t(
-                "palette.back.desc.prev",
-                "Return to previous menu",
-                "Return to previous menu",
-            ),
+            label: i18n::t1("palette.back.label"),
+            description: i18n::t1("palette.back.desc.prev"),
             category: None,
             action: PaletteAction::Back,
         },
         PaletteItem {
             id: "mode_default".to_string(),
-            label: i18n::t("palette.label.mode_auto", "Auto", "Auto"),
-            description: i18n::t(
-                "palette.desc.mode_auto",
-                "Ask for confirmation on risky actions",
-                "Ask for confirmation on risky actions",
-            ),
+            label: i18n::t1("palette.label.mode_auto"),
+            description: i18n::t1("palette.desc.mode_auto"),
             category: cat.clone(),
             action: PaletteAction::SetAgentMode("default".to_string()),
         },
         PaletteItem {
             id: "mode_plan".to_string(),
-            label: i18n::t("palette.label.mode_plan", "Plan Mode", "Plan Mode"),
-            description: i18n::t(
-                "palette.desc.mode_plan",
-                "Research first, avoid write actions",
-                "Research first, avoid write actions",
-            ),
+            label: i18n::t1("palette.label.mode_plan"),
+            description: i18n::t1("palette.desc.mode_plan"),
             category: cat.clone(),
             action: PaletteAction::SetAgentMode("plan".to_string()),
         },
         PaletteItem {
             id: "mode_bypass".to_string(),
-            label: i18n::t("palette.label.mode_bypass", "Bypass mode", "Bypass mode"),
-            description: i18n::t(
-                "palette.desc.mode_bypass",
-                "Auto-approve all actions (dangerous)",
-                "Auto-approve all actions (dangerous)",
-            ),
+            label: i18n::t1("palette.label.mode_bypass"),
+            description: i18n::t1("palette.desc.mode_bypass"),
             category: cat.clone(),
             action: PaletteAction::SetAgentMode("bypassPermissions".to_string()),
         },
         PaletteItem {
             id: "mode_dont_ask".to_string(),
-            label: i18n::t(
-                "palette.label.mode_dont_ask",
-                "Don't ask mode",
-                "Don't ask 模式",
-            ),
-            description: i18n::t(
-                "palette.desc.mode_dont_ask",
-                "Never prompt; denied instead (CI/headless)",
-                "永不弹确认，会弹的直接拒（CI/headless）",
-            ),
+            label: i18n::t1("palette.label.mode_dont_ask"),
+            description: i18n::t1("palette.desc.mode_dont_ask"),
             category: cat,
             action: PaletteAction::SetAgentMode("dontAsk".to_string()),
         },
@@ -652,30 +425,27 @@ pub fn get_thinking_effort_palette_items(
     current: &crate::types::ThinkingEffort,
     model_name: &str,
 ) -> Vec<PaletteItem> {
-    let cat = Some(i18n::t("palette.cat.thinking", "Thinking", "Thinking"));
+    let cat = Some(i18n::t1("palette.cat.thinking"));
     let cap = crate::core::config::models::thinking_capability(model_name);
 
     let current_id = match current {
         crate::types::ThinkingEffort::Off => "thinking_off",
+        crate::types::ThinkingEffort::Auto => "thinking_auto",
         crate::types::ThinkingEffort::Low => "thinking_low",
         crate::types::ThinkingEffort::Medium => "thinking_medium",
         crate::types::ThinkingEffort::High => "thinking_high",
         crate::types::ThinkingEffort::Xhigh => "thinking_xhigh",
         crate::types::ThinkingEffort::Max => "thinking_max",
     };
-    // 选中标记不能再用 "●" —— 那正是 High 档的符号，`High ●` 读起来像两个东西。
     // 档位前缀直接用状态栏那套符号，用户在面板里选一次就认得状态栏上那一格了。
-    let check = |id: &str| if id == current_id { "  (current)" } else { "" };
+    // 不用 "●" 当选中标记 —— 那正是 High 档的符号，`High ●` 读起来像两个东西；
+    // "当前"写在描述里。
     let sym = |e: &crate::types::ThinkingEffort| e.symbol();
 
     let mut items = vec![PaletteItem {
         id: "back".to_string(),
-        label: i18n::t("palette.back.label", "← Back", "← 返回"),
-        description: i18n::t(
-            "palette.desc.back.main",
-            "Return to previous menu",
-            "Return to previous menu",
-        ),
+        label: i18n::t1("palette.back.label"),
+        description: i18n::t1("palette.back.desc.prev"),
         category: None,
         action: PaletteAction::Back,
     }];
@@ -683,16 +453,12 @@ pub fn get_thinking_effort_palette_items(
     // Always show Off
     items.push(PaletteItem {
         id: "thinking_off".to_string(),
-        label: format!(
-            "{} Off{}",
-            sym(&crate::types::ThinkingEffort::Off),
-            check("thinking_off")
-        ),
-        description: i18n::t(
-            "palette.desc.thinking_off",
-            "Disable thinking/reasoning",
-            "Disable thinking/reasoning",
-        ),
+        label: format!("{} Off", sym(&crate::types::ThinkingEffort::Off)),
+        description: if current_id == "thinking_off" {
+            "Current level".to_string()
+        } else {
+            i18n::t1("palette.desc.thinking_off").to_string()
+        },
         category: cat.clone(),
         action: PaletteAction::SetThinkingEffort(crate::types::ThinkingEffort::Off),
     });
@@ -706,42 +472,46 @@ pub fn get_thinking_effort_palette_items(
     if !matches!(cap, crate::core::config::models::ThinkingCapability::None) {
         let levels = [
             (
+                "thinking_auto",
+                crate::types::ThinkingEffort::Auto,
+                "palette.desc.thinking_auto",
+            ),
+            (
                 "thinking_low",
                 crate::types::ThinkingEffort::Low,
                 "palette.desc.thinking_low",
-                "Light thinking for simple tasks",
             ),
             (
                 "thinking_medium",
                 crate::types::ThinkingEffort::Medium,
                 "palette.desc.thinking_medium",
-                "Balanced thinking (recommended)",
             ),
             (
                 "thinking_high",
                 crate::types::ThinkingEffort::High,
                 "palette.desc.thinking_high",
-                "Deep thinking for complex tasks",
             ),
             (
                 "thinking_xhigh",
                 crate::types::ThinkingEffort::Xhigh,
                 "palette.desc.thinking_xhigh",
-                "Extended thinking (falls back to High on models without xhigh support)",
             ),
             (
                 "thinking_max",
                 crate::types::ThinkingEffort::Max,
                 "palette.desc.thinking_max",
-                "Max thinking (sent verbatim only when the provider declares it; clamps otherwise)",
             ),
         ];
-        for (id, effort, key, fallback) in levels {
+        for (id, effort, key) in levels {
             let name = effort.display_name();
             items.push(PaletteItem {
                 id: id.to_string(),
-                label: format!("{} {}{}", sym(&effort), name, check(id)),
-                description: i18n::t(key, fallback, fallback),
+                label: format!("{} {}", sym(&effort), name),
+                description: if id == current_id {
+                    i18n::t1("palette.desc.thinking_current")
+                } else {
+                    i18n::t1(key)
+                },
                 category: cat.clone(),
                 action: PaletteAction::SetThinkingEffort(effort),
             });
@@ -750,16 +520,8 @@ pub fn get_thinking_effort_palette_items(
         // No thinking support — show info only
         items.push(PaletteItem {
             id: "thinking_unavailable".to_string(),
-            label: i18n::t(
-                "palette.thinking.unavailable",
-                "Not supported by this model",
-                "Not supported by this model",
-            ),
-            description: i18n::t(
-                "palette.desc.thinking_unavailable",
-                "Current model does not support thinking/reasoning",
-                "Current model does not support thinking/reasoning",
-            ),
+            label: i18n::t1("palette.thinking.unavailable"),
+            description: i18n::t1("palette.desc.thinking_unavailable"),
             category: cat,
             action: PaletteAction::SetThinkingEffort(crate::types::ThinkingEffort::Off),
         });
@@ -771,11 +533,7 @@ pub fn get_thinking_effort_palette_items(
 pub fn get_context_window_palette_items(
     current: crate::core::context_policy::ContextWindowSelection,
 ) -> Vec<PaletteItem> {
-    let cat = Some(i18n::t(
-        "palette.cat.context_window",
-        "Context Window",
-        "Context Window",
-    ));
+    let cat = Some(i18n::t1("palette.cat.context_window"));
     let presets = [
         (
             "ctx_auto",
@@ -818,31 +576,25 @@ pub fn get_context_window_palette_items(
         .find(|(_, selection, _)| *selection == current)
         .map(|(id, _, _)| *id)
         .unwrap_or("ctx_custom");
-    let check = |id: &str| if id == current_id { " ●" } else { "" };
     let mut items = vec![PaletteItem {
         id: "back".to_string(),
-        label: i18n::t("palette.back.label", "← Back", "← 返回"),
-        description: i18n::t(
-            "palette.desc.back.main",
-            "Return to previous menu",
-            "Return to previous menu",
-        ),
+        label: i18n::t1("palette.back.label"),
+        description: i18n::t1("palette.back.desc.prev"),
         category: None,
         action: PaletteAction::Back,
     }];
     for (id, selection, label) in presets {
+        let is_current = id == current_id;
         items.push(PaletteItem {
             id: id.to_string(),
-            label: format!("{}{}", label, check(id)),
-            description: if matches!(
+            label: label.to_string(),
+            description: if is_current {
+                "Current setting".to_string()
+            } else if matches!(
                 selection,
                 crate::core::context_policy::ContextWindowSelection::Auto
             ) {
-                i18n::t(
-                    "palette.desc.ctx_auto",
-                    "Use model's default context window",
-                    "Use model's default context window",
-                )
+                i18n::t1("palette.desc.ctx_auto")
             } else {
                 format!("Set context window to {}", label)
             },
@@ -851,18 +603,14 @@ pub fn get_context_window_palette_items(
         });
     }
     let custom_label = if current_id == "ctx_custom" {
-        format!("Custom: {} ●", current.display())
+        format!("Custom: {}", current.display())
     } else {
-        "Custom...".to_string()
+        "Custom".to_string()
     };
     items.push(PaletteItem {
         id: "ctx_custom".to_string(),
         label: custom_label,
-        description: i18n::t(
-            "palette.desc.ctx_custom",
-            "Enter a custom context window size (e.g. 128k, 1M)",
-            "Enter a custom context window size (e.g. 128k, 1M)",
-        ),
+        description: i18n::t1("palette.desc.ctx_custom"),
         category: cat,
         action: PaletteAction::InputContextWindow,
     });
@@ -870,28 +618,29 @@ pub fn get_context_window_palette_items(
 }
 
 pub fn get_theme_palette_items(state: &ChatState) -> Vec<PaletteItem> {
-    let cat = Some(i18n::t("palette.cat.theme", "Theme", "Theme"));
+    let cat = Some(i18n::t1("palette.cat.theme"));
     let current_name = &state.theme_manager.current().name;
-    let check = |name: &str| if name == current_name { " ●" } else { "" };
 
     let mut items = vec![PaletteItem {
         id: "back".to_string(),
-        label: i18n::t("palette.back.label", "← Back", "← 返回"),
-        description: i18n::t(
-            "palette.desc.back.main",
-            "Return to previous menu",
-            "Return to previous menu",
-        ),
+        label: i18n::t1("palette.back.label"),
+        description: i18n::t1("palette.back.desc.prev"),
         category: None,
         action: PaletteAction::Back,
     }];
 
     for theme_name in state.theme_manager.list_themes() {
         let display_name = theme_name.to_string();
+        let is_current = theme_name == current_name;
         items.push(PaletteItem {
             id: format!("theme_{}", theme_name),
-            label: format!("{}{}", display_name, check(theme_name)),
-            description: format!("Switch to {} theme", display_name),
+            label: display_name.clone(),
+            // "当前用的是哪个"是**状态**，写在描述里；label 保持是纯名字。
+            description: if is_current {
+                "Current theme".to_string()
+            } else {
+                format!("Switch to {}", display_name)
+            },
             category: cat.clone(),
             action: PaletteAction::SetTheme(theme_name.to_string()),
         });
@@ -914,8 +663,8 @@ pub fn get_provider_palette_items(
     // 归进 "Custom" 分组（那会让它跑到所有内置 provider 后面去）。
     items.push(PaletteItem {
         id: "add_provider".to_string(),
-        label: "＋ Add New Provider".to_string(),
-        description: "Create a custom OpenAI/Anthropic compatible endpoint".to_string(),
+        label: "Add New Provider".to_string(),
+        description: "Custom OpenAI or Anthropic endpoint".to_string(),
         category: None,
         action: PaletteAction::OpenProviderForm,
     });
@@ -923,12 +672,8 @@ pub fn get_provider_palette_items(
     // 导航项仍然保留，但由 `palette_display_items` 固定排到最后。
     items.push(PaletteItem {
         id: "back".to_string(),
-        label: i18n::t("palette.back.label", "← Back", "← 返回"),
-        description: i18n::t(
-            "palette.desc.back.main",
-            "Return to main menu",
-            "Return to main menu",
-        ),
+        label: i18n::t1("palette.back.label"),
+        description: i18n::t1("palette.back.desc.main"),
         category: None,
         action: PaletteAction::Back,
     });
@@ -956,28 +701,39 @@ pub fn get_provider_palette_items(
         let has_key = !keyless_providers.contains(id);
         items.push(PaletteItem {
             id: format!("provider_{}", id),
-            label: if has_key {
-                format!("{} ✓", id)
-            } else {
-                format!("{} ✓ ⚠ no API key", id)
-            },
+            // 状态写在描述里，不写进 label：label 是名字（`` 混在名字里，
+            // 用户没法直接拿它去 grep 配置），描述才是状态该待的地方。
+            label: id.clone(),
             description: if has_key {
-                "Custom provider — configure or remove".to_string()
+                "Custom provider".to_string()
             } else {
-                "Custom provider — no API key set, requests will fail until one is added"
-                    .to_string()
+                "Custom provider · no API key, requests will fail".to_string()
             },
             category: Some("Custom".to_string()),
             action: PaletteAction::Navigate(PaletteMode::ProviderOptions(id.clone())),
         });
     }
 
-    // Built-in providers
-    for provider in ALL_PROVIDERS
-        .iter()
-        .filter(|provider| !provider_row_is_hidden(provider.id))
-    {
-        items.push(build_provider_item_flat(provider, configured));
+    // 内建 provider 按**类别**分组，而不是 14 行平铺。
+    //
+    // 平铺时用户要在 "Alibaba (DashScope / Qwen)" "ByteDance (Ark / Doubao)"
+    // "SiliconFlow" "Together AI" 之间横向扫，而真正常用的两三家埋在中间。
+    // 分组之后，缩进 + 组名就是层级：扫一眼组名就知道哪几行是同一类。
+    //
+    // 组名用 `build_provider_item` 里那套（Popular / Regional / Local）——
+    // 同一份措辞，命令浮层（`get_provider_quick_items`）也用它。
+    for (category, category_label) in [
+        (ProviderCategory::Popular, "Popular"),
+        (ProviderCategory::Chinese, "Regional"),
+        (ProviderCategory::Local, "Local"),
+    ] {
+        for provider in ALL_PROVIDERS
+            .iter()
+            .filter(|p| p.category == category)
+            .filter(|p| !provider_row_is_hidden(p.id))
+        {
+            items.push(build_provider_item(provider, category_label, configured));
+        }
     }
 
     items
@@ -1001,11 +757,7 @@ pub(super) fn build_provider_item_flat(
     let is_configured = configured.iter().any(|id| id == provider.id);
     let uses_manual_base_url = provider_requires_manual_base_url(provider.id);
 
-    let label = if is_configured {
-        format!("{} ✓", provider.name)
-    } else {
-        provider.name.to_string()
-    };
+    let label = provider.name.to_string();
 
     let action = if is_configured || uses_manual_base_url {
         // 已配置的走选项页（Use / Edit / 删除都在那）；需要先填 URL 的本地端点
@@ -1016,10 +768,34 @@ pub(super) fn build_provider_item_flat(
         PaletteAction::EditProvider(provider.id.to_string())
     };
 
+    // 这条路径只被全局搜索用（`get_all_provider_search_items`）。搜索结果一行
+    // 只有名字的话，用户分不清"这个 provider 干什么的"和"配好了没"——
+    // 描述里给一句话的定位。
+    //
+    // 措辞与 `build_provider_item`（Providers 页）保持一致：同一件事在两处
+    // 说得不一样，用户会以为是两回事。
+    let description = if is_configured {
+        if provider.requires_api_key {
+            format!(
+                "{} · ready, review or replace the key",
+                provider.description
+            )
+        } else {
+            format!("{} · ready, review or choose a model", provider.description)
+        }
+    } else if uses_manual_base_url {
+        format!(
+            "{} · custom endpoint, URL first then key",
+            provider.description
+        )
+    } else {
+        format!("{} · paste the API key", provider.description)
+    };
+
     PaletteItem {
         id: format!("provider_{}", provider.id),
         label,
-        description: String::new(),
+        description,
         category: None,
         action,
     }
@@ -1044,12 +820,8 @@ pub(super) fn get_provider_category_items(
 ) -> Vec<PaletteItem> {
     let mut items = vec![PaletteItem {
         id: "back".to_string(),
-        label: i18n::t("palette.back.label", "← Back", "← 返回"),
-        description: i18n::t(
-            "palette.back.desc.providers",
-            "Return to providers",
-            "Return to providers",
-        ),
+        label: i18n::t1("palette.back.label"),
+        description: i18n::t1("palette.back.desc.providers"),
         category: None,
         action: PaletteAction::Back,
     }];
@@ -1070,7 +842,7 @@ pub fn get_provider_options_items(provider_id: &str, configured: &[String]) -> V
     let metadata = get_provider_by_id(provider_id);
     let mut items = vec![PaletteItem {
         id: "back".to_string(),
-        label: "← Back".to_string(),
+        label: "Back".to_string(),
         description: "Return to list".to_string(),
         category: None,
         action: PaletteAction::Back,
@@ -1162,7 +934,7 @@ pub fn get_provider_delete_items(provider_id: &str) -> Vec<PaletteItem> {
     vec![
         PaletteItem {
             id: "back".to_string(),
-            label: "← Back".to_string(),
+            label: "Back".to_string(),
             description: "Keep this provider".to_string(),
             category: None,
             action: PaletteAction::Back,
@@ -1185,47 +957,48 @@ pub(super) fn build_provider_item(
 ) -> PaletteItem {
     let is_configured = configured.iter().any(|id| id == provider.id);
     let uses_manual_base_url = provider_requires_manual_base_url(provider.id);
-    let label = if is_configured {
-        format!("{} ✓", provider.name)
-    } else {
-        provider.name.to_string()
-    };
+    let label = provider.name.to_string();
 
+    // 描述只说**状态**与**下一步**，不写成破折号从句。
+    //
+    // 此前这里是 `"<描述> - ready, review settings or replace API key"` 这样的
+    // 一长串：前半句是 provider 自己的介绍，后半句是半句祈使句，两头都不完整，
+    // 在 58% 宽的面板里还容易被截断成半句话。
+    //
+    // 现在拆开：`provider.description`（它自己的话）留在前面，后面只跟一个
+    // 逗号分隔的状态短语 —— 读起来是两个完整的信息，不是半句话。
     let description = if uses_manual_base_url {
         if is_configured {
             if provider.requires_api_key {
                 format!(
-                    "{} - ready, endpoint and API key configurable",
+                    "{} · ready, endpoint and key configurable",
                     provider.description
                 )
             } else {
-                format!("{} - ready, endpoint configurable", provider.description)
+                format!("{} · ready, endpoint configurable", provider.description)
             }
         } else if provider.requires_api_key {
             format!(
-                "{} - custom endpoint, URL first then API key",
+                "{} · custom endpoint, URL first then key",
                 provider.description
             )
         } else {
             format!(
-                "{} - local endpoint, set URL then choose model",
+                "{} · local endpoint, set URL then model",
                 provider.description
             )
         }
     } else if is_configured {
         if provider.requires_api_key {
             format!(
-                "{} - ready, review settings or replace API key",
+                "{} · ready, review or replace the key",
                 provider.description
             )
         } else {
-            format!(
-                "{} - ready, review settings or choose model",
-                provider.description
-            )
+            format!("{} · ready, review or choose a model", provider.description)
         }
     } else {
-        format!("{} - paste API key only", provider.description)
+        format!("{} · paste the API key", provider.description)
     };
 
     let action = if uses_manual_base_url || is_configured {
@@ -1274,27 +1047,31 @@ pub(crate) fn format_cache_age(age_secs: Option<u64>) -> Option<String> {
     })
 }
 
-/// 显式刷新（不在加载中时才作为可选项出现）。
+/// 显式刷新（面板第一行的全局动作）。
 ///
-/// **加载中不产生任何行**：此前这一行会把 label 换成 "⟳ Fetching model list..."、
-/// 另有一条 action 为 `Back` 的 "⏳ Loading models..." 占位 —— 两条状态伪装成菜单项，
-/// 用户能选中一个"正在加载"的条目，回车却只是后退。状态不该占用选择位，见
-/// `render_palette` 里那条不可选的提示行。
+/// **加载中该行仍在**，只是描述换成状态文案。曾经加载中整行消失 —— 列表
+/// 瞬间上移一格、响应到达后再跳回来，第一项在眼前闪一下；非空列表时
+/// `render_palette` 又只给空列表画 "Loading models..." 提示，这个状态变化
+/// 完全无处安放，唯一可见的效果就是那一下闪动。
+///
+/// 它仍然是一个真实可选项：加载中选中它等于再发一次刷新请求（幂等），不是
+/// 伪装成菜单项的状态 —— 那种「回车只是后退」的死条目才是该禁止的。
 pub(super) fn push_model_refresh_option(
     items: &mut Vec<PaletteItem>,
     is_loading: bool,
     cache_age_secs: Option<u64>,
 ) {
-    if is_loading {
-        return;
-    }
-    let hint = match format_cache_age(cache_age_secs) {
-        Some(age) => format!("List cached {} · queries every configured provider", age),
-        None => "Queries every configured provider (can take a few seconds)".to_string(),
+    let hint = if is_loading {
+        "Fetching…".to_string()
+    } else {
+        match format_cache_age(cache_age_secs) {
+            Some(age) => format!("Cached {} · queries every provider", age),
+            None => "Queries every provider".to_string(),
+        }
     };
     items.push(PaletteItem {
         id: "refresh_models".to_string(),
-        label: "⟳ Fetch model list from API".to_string(),
+        label: "Fetch model list from API".to_string(),
         description: hint,
         category: None,
         action: PaletteAction::RefreshModels,
@@ -1323,12 +1100,12 @@ pub fn get_model_palette_items(
     push_model_refresh_option(&mut items, is_loading, cache_age_secs);
 
     if models.is_empty() {
-        // 加载中：返回空列表，由 `render_palette` 画一条不可选的 "Loading models…"。
+        // 加载中：返回空列表，由 `render_palette` 画一条不可选的 "Loading models..."。
         if !is_loading && !current.is_empty() {
             items.push(PaletteItem {
                 id: format!("model_{}", current),
-                label: format!("{} (current)", current),
-                description: "Using configured model".to_string(),
+                label: current.to_string(),
+                description: "Current model".to_string(),
                 category: Some("Models".to_string()),
                 action: PaletteAction::SetModel {
                     model: current.to_string(),
@@ -1366,11 +1143,7 @@ pub fn get_model_palette_items(
             if !emitted.insert((provider.clone(), (*model).clone())) {
                 continue;
             }
-            let label = if model.as_str() == current {
-                format!("{} (Current)", model)
-            } else {
-                model.to_string()
-            };
+            let is_current = model.as_str() == current;
 
             items.push(PaletteItem {
                 // 身份是 (provider, model) 这一对，不是光模型名 —— 两个 provider
@@ -1380,8 +1153,19 @@ pub fn get_model_palette_items(
                     Some(owner) => format!("model_{}@{}", model, owner),
                     None => format!("model_{}", model),
                 },
-                label,
-                description: format!("Provider: {}", provider_label),
+                // label 是纯模型名；"当前在用"写在描述里。
+                label: model.to_string(),
+                // 描述里**不再重复 provider**：面板已经按 provider 分组，
+                // 分组标题（"Anthropic"、"OpenAI"…）就在条目上方，再写一遍
+                // "Provider: OpenAI" 是把同一个词念两次。
+                //
+                // 当前模型只留 "Current" —— 它靠这个描述 + 颜色（渲染层用
+                // success 色标出）被认出来。
+                description: if is_current {
+                    i18n::t1("palette.desc.current_model")
+                } else {
+                    String::new()
+                },
                 category: Some(provider_label.clone()),
                 action: PaletteAction::SetModel {
                     model: model.to_string(),
@@ -1508,7 +1292,7 @@ pub fn get_project_palette_items() -> Vec<PaletteItem> {
     vec![
         PaletteItem {
             id: "back".to_string(),
-            label: "← Back".to_string(),
+            label: "Back".to_string(),
             description: "Return to main menu".to_string(),
             category: None,
             action: PaletteAction::Back,
@@ -1543,12 +1327,8 @@ pub fn get_project_palette_items() -> Vec<PaletteItem> {
         },
         PaletteItem {
             id: "git_operations".to_string(),
-            label: i18n::t("palette.label.git_ops", "Git Operations", "Git Operations"),
-            description: i18n::t(
-                "palette.desc.git_ops",
-                "Status, Diff, Create PR, Log",
-                "Status, Diff, Create PR, Log",
-            ),
+            label: i18n::t1("palette.label.git_ops"),
+            description: i18n::t1("palette.desc.git_ops"),
             category: Some("Project".to_string()),
             action: PaletteAction::Navigate(PaletteMode::Git),
         },
@@ -1559,7 +1339,7 @@ pub fn get_integrations_palette_items() -> Vec<PaletteItem> {
     vec![
         PaletteItem {
             id: "back".to_string(),
-            label: "← Back".to_string(),
+            label: "Back".to_string(),
             description: "Return to main menu".to_string(),
             category: None,
             action: PaletteAction::Back,
@@ -1599,7 +1379,7 @@ pub fn get_mcp_manage_palette_items() -> Vec<PaletteItem> {
     vec![
         PaletteItem {
             id: "back".to_string(),
-            label: "← Back".to_string(),
+            label: "Back".to_string(),
             description: "Return to Integrations".to_string(),
             category: None,
             action: PaletteAction::Back,
@@ -1667,11 +1447,13 @@ pub fn get_help_palette_items() -> Vec<PaletteItem> {
         } else {
             format!(" (alias: {})", cmd.alt_names.join(", "))
         };
+        // 子命令单独一段。此前拼进描述里的是 `" — subcommands: a, b"` —— 破折号
+        // 从句，读起来像半句话，而且在窄面板里第一个子命令名就被截断了。
         let subs = if cmd.sub_commands.is_empty() {
             String::new()
         } else {
             format!(
-                " — subcommands: {}",
+                " · subcommands: {}",
                 cmd.sub_commands
                     .iter()
                     .map(|s| s.name)
@@ -1682,7 +1464,12 @@ pub fn get_help_palette_items() -> Vec<PaletteItem> {
         items.push(PaletteItem {
             id: format!("cmd_{}", cmd.name),
             label: format!("/{}", cmd.name),
-            description: format!("{}{}{}", cmd.description, aliases, subs),
+            description: format!(
+                "{}{}{}",
+                crate::commands::system::command_description(cmd),
+                aliases,
+                subs
+            ),
             category: Some(cmd.category.to_string()),
             action: PaletteAction::TypeCommand(format!("/{} ", cmd.name)),
         });
@@ -1695,34 +1482,22 @@ pub(super) fn get_output_style_palette_items() -> Vec<PaletteItem> {
     vec![
         PaletteItem {
             id: "style_default".to_string(),
-            label: i18n::t("palette.output_style.default", "Default", "Default"),
-            description: i18n::t(
-                "palette.output_style.default_desc",
-                "Standard output formatting",
-                "Standard output formatting",
-            ),
+            label: i18n::t1("palette.output_style.default"),
+            description: i18n::t1("palette.output_style.default_desc"),
             category: None,
             action: PaletteAction::SetOutputStyle("default".to_string()),
         },
         PaletteItem {
             id: "style_concise".to_string(),
-            label: i18n::t("palette.output_style.concise", "Concise", "Concise"),
-            description: i18n::t(
-                "palette.output_style.concise_desc",
-                "Minimal output, fewer explanations",
-                "Minimal output, fewer explanations",
-            ),
+            label: i18n::t1("palette.output_style.concise"),
+            description: i18n::t1("palette.output_style.concise_desc"),
             category: None,
             action: PaletteAction::SetOutputStyle("concise".to_string()),
         },
         PaletteItem {
             id: "style_verbose".to_string(),
-            label: i18n::t("palette.output_style.verbose", "Verbose", "Verbose"),
-            description: i18n::t(
-                "palette.output_style.verbose_desc",
-                "Detailed output with full explanations",
-                "Detailed output with full explanations",
-            ),
+            label: i18n::t1("palette.output_style.verbose"),
+            description: i18n::t1("palette.output_style.verbose_desc"),
             category: None,
             action: PaletteAction::SetOutputStyle("verbose".to_string()),
         },
@@ -1733,45 +1508,29 @@ pub(super) fn get_git_palette_items() -> Vec<PaletteItem> {
     vec![
         PaletteItem {
             id: "git_status".to_string(),
-            label: i18n::t("palette.git.status", "Git Status", "Git Status"),
-            description: i18n::t(
-                "palette.git.status_desc",
-                "Show current git status",
-                "Show current git status",
-            ),
+            label: i18n::t1("palette.git.status"),
+            description: i18n::t1("palette.git.status_desc"),
             category: None,
             action: PaletteAction::ExecuteCommand("/git status".to_string()),
         },
         PaletteItem {
             id: "git_diff".to_string(),
-            label: i18n::t("palette.git.diff", "Git Diff", "Git Diff"),
-            description: i18n::t(
-                "palette.git.diff_desc",
-                "Show staged and unstaged changes",
-                "Show staged and unstaged changes",
-            ),
+            label: i18n::t1("palette.git.diff"),
+            description: i18n::t1("palette.git.diff_desc"),
             category: None,
             action: PaletteAction::ExecuteCommand("/git diff".to_string()),
         },
         PaletteItem {
             id: "create_pr".to_string(),
-            label: i18n::t("palette.git.create_pr", "Create PR", "Create PR"),
-            description: i18n::t(
-                "palette.git.create_pr_desc",
-                "Create a pull request with AI assistance",
-                "Create a pull request with AI assistance",
-            ),
+            label: i18n::t1("palette.git.create_pr"),
+            description: i18n::t1("palette.git.create_pr_desc"),
             category: None,
             action: PaletteAction::CreatePr,
         },
         PaletteItem {
             id: "git_log".to_string(),
-            label: i18n::t("palette.git.log", "Git Log", "Git Log"),
-            description: i18n::t(
-                "palette.git.log_desc",
-                "Show recent commit history",
-                "Show recent commit history",
-            ),
+            label: i18n::t1("palette.git.log"),
+            description: i18n::t1("palette.git.log_desc"),
             category: None,
             action: PaletteAction::ExecuteCommand("/git log".to_string()),
         },

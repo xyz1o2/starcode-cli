@@ -398,19 +398,19 @@ impl ContextMatcher {
         if score.score > RECOMMEND_STRONG {
             score
                 .recommendations
-                .push("✅ Strongly recommended context".to_string());
+                .push("Strongly recommended context".to_string());
         } else if score.score > RECOMMEND_GOOD {
             score
                 .recommendations
-                .push("⚡ Recommended context".to_string());
+                .push("Recommended context".to_string());
         } else if score.score > RECOMMEND_WEAK {
             score
                 .recommendations
-                .push("ℹ️ Consider using this context".to_string());
+                .push("ℹConsider using this context".to_string());
         } else {
             score
                 .recommendations
-                .push("❌ Low match, consider other context".to_string());
+                .push("Low match, consider other context".to_string());
         }
 
         // 添加具体建议

@@ -7,7 +7,6 @@ mod confirmation;
 mod history;
 mod types;
 
-pub use confirmation::*;
 pub use history::*;
 pub use types::*;
 
@@ -16,7 +15,7 @@ mod tests;
 
 use crate::core::feature_flags::FeatureFlags;
 use crate::core::sandbox::SandboxManager;
-use crate::types::ChatEntry;
+use crate::types::{ChatEntry, ChatEntryType};
 use crate::ui::components::virtual_list::VirtualList;
 use ratatui::{
     layout::Rect,
@@ -56,11 +55,18 @@ pub struct ChatState {
     pub thinking_collapse_at: Option<(usize, std::time::Instant)>,
     pub complete_task_message_ids: HashSet<u64>,
     pub auto_continued_message_ids: HashSet<u64>,
-    pub pending_user_messages: VecDeque<String>,
+    pub pending_user_messages: VecDeque<crate::types::UserInput>,
+    /// 普通 `/loop` 的到期快照；独立于用户 steering，空闲时非阻塞派发。
+    pub(crate) pending_loop_tasks: crate::runtime::background::LoopTaskQueue,
+    pub input_intent: crate::types::InputIntent,
+    pub(crate) stashed_prompt: Option<StashedPrompt>,
+    pub command_history_path: Option<std::path::PathBuf>,
+    /// 已送入运行时的补充消息，以独立 message_id 区分，撤回以回执为准。
+    pub steered_user_messages: Vec<(u64, crate::types::UserInput)>,
     // ============ Command History ============
-    pub command_history: VecDeque<String>,
+    pub command_history: VecDeque<crate::types::UserInput>,
     pub history_index: Option<usize>,
-    pub history_input_snapshot: Option<String>,
+    pub history_input_snapshot: Option<crate::types::UserInput>,
     // ==========================================
     pub tool_started_at: HashMap<String, Instant>,
     pub tool_call_args_cache: HashMap<String, String>,
@@ -71,10 +77,13 @@ pub struct ChatState {
     pub transcript_seq: u64,
     pub last_chat_area: Option<Rect>,
     pub last_input_area: Option<Rect>,
+    /// 最后一帧后台 Agent selector 的命中区域，供鼠标点击行切换详情。
+    pub last_bg_selector_area: Option<Rect>,
     pub last_item_heights: Vec<u16>,
     pub show_command_hints: bool,
     pub command_hints: Vec<String>,
     pub selected_hint: usize,
+    pub(crate) plugin_commands: crate::ui::services::plugin_commands::PluginCommandCatalog,
     pub show_mention_hints: bool,
     pub mention_hints: Vec<String>,
     pub selected_mention_hint: usize,
@@ -108,6 +117,8 @@ pub struct ChatState {
     /// （对标 Claude Code Spinner，每个状态至少驻留 2 秒再消失）。
     pub thinking_finished: Option<(u64, Instant)>,
     pub current_status_line: Option<String>,
+    /// 当前重试提示独立于请求阶段；有效输出、终态或取消时清除。
+    pub active_retry_status: Option<String>,
     pub available_models: Vec<String>,
     /// 完整的模型信息列表（包含 supports_thinking 等字段）
     pub available_models_info: Vec<crate::types::ModelInfo>,
@@ -140,6 +151,9 @@ pub struct ChatState {
     pub quick_menu_origin_palette: bool,
     pub quick_menu_back: Option<QuickMenuKind>,
     pub show_help: bool, // 快捷键帮助界面
+    pub help_scroll: u16,
+    /// 上一帧帮助弹窗所在终端的高度，供按键处理计算滚动边界。
+    pub last_help_terminal_height: u16,
     pub auto_follow: bool,
     pub last_chat_height: u16,
     pub last_max_scroll: u16,
@@ -216,8 +230,21 @@ pub struct ChatState {
     pub fast_mode_prev_model: Option<crate::runtime::messages::RuntimeModelSelection>,
     /// 正在等待 runtime acknowledgement 的 /fast 转换。它不能乐观改变 fast mode。
     pub pending_fast_mode_transition: Option<PendingFastModeTransition>,
-    /// /poor 省电模式（对标 Claude Code poor mode：跳过记忆抽取与提示建议）
+    /// /poor 省电模式（对标 Claude Code poor mode）。
+    ///
+    /// 它只关掉**本地的主动建议**（`proactive_suggestions.enabled`）——
+    /// 本仓库没有自动记忆提取任务，也不存在被 poor 门控的后台模型调用，
+    /// 所以它不承诺"更省 token"。语义见 `core::poor`。
     pub poor_mode: bool,
+    /// 用户对主动建议的**偏好**（`/proactive` 的开关）。
+    ///
+    /// 与 [`Self::poor_mode`] 分开存：poor 是临时覆盖，这个是「用户本来
+    /// 想要的」。poor 关闭时按它恢复 —— 用户先前用 `/proactive off` 关掉的
+    /// 主动建议，不会因为一次 `/poor on` + `/poor off` 就被悄悄打开。
+    ///
+    /// [`Self::proactive_suggestions`] 里的 `enabled` 才是**有效**值，
+    /// 由两者合成：`effective = !poor_mode && proactive_preference`。
+    pub proactive_preference: bool,
     /// /advisor 顾问模式（每轮结束后附带简短建议）
     pub advisor_mode: bool,
     pub context_window_override: Option<u32>,
@@ -290,11 +317,33 @@ pub struct ChatState {
     pub typewriter: crate::ui::state::typewriter::TypewriterState,
     // =========================================
     // ============ Palette State ============
-    pub palette_items: Vec<crate::ui::state::palette::PaletteItem>,
+    /// 面板里选中的条目下标 —— 解释成**渲染序**（见
+    /// `palette::palette_display_items`，那是渲染与 Enter 共用的唯一定义）。
+    ///
+    /// 曾经还有一个 `palette_items` 字段存着条目快照，但它只写不读：真正的条目
+    /// 每次都现算（`palette_display_items` 现算 + 过滤），快照与它常年不一致，
+    /// 读它的代码一旦被加回来就会读到过期数据。这个字段已删。
     pub selected_palette_index: usize,
     pub palette_mode: crate::ui::state::palette::PaletteMode,
     pub palette_history: Vec<crate::ui::state::palette::PaletteMode>,
     pub palette_filter: String,
+    /// 面板列表的可视行数（不含搜索框与分组标题行）。
+    ///
+    /// PageUp/PageDown 按它翻页 —— 此前固定跳 10 行，在 34 行终端上会跳过头，
+    /// 在 60 行终端上跳不满，两种都不对。渲染每帧写回（布局记忆，见
+    /// `render_palette`），按键处理只读。
+    pub palette_visible_rows: usize,
+    /// 面板**列表区**在屏幕上的矩形（不含搜索行与边框）。
+    ///
+    /// 鼠标命中测试要用它：面板开着时滚轮应当滚列表、点击应当选中条目，
+    /// 而不是穿过去滚聊天区、拖选聊天文字。
+    pub palette_area: Option<Rect>,
+    /// 列表**行号 → 条目下标**的映射。
+    ///
+    /// 列表里混着分组标题行（不可选），所以「第 3 行」不等于「第 3 个条目」。
+    /// 渲染时建好这张表，鼠标点选直接查它 —— 免得命中逻辑再实现一遍
+    /// 「标题行不占位」这条规则，两边迟早漂。
+    pub palette_row_to_item: Vec<usize>,
     // ============ Unified Modal Stack ============
     /// 单一模态栈：替代散落的 show_* bool。栈顶接收按键与渲染。
     pub modal_stack: Vec<crate::ui::state::modal::Modal>,
@@ -313,7 +362,7 @@ pub struct ChatState {
     pub market_loading: bool,
     pub market_message: Option<String>,
     pub market_confirm: Option<crate::ui::state::modal::MarketConfirm>,
-    /// 已安装名集合（extensions 注册表 ∪ plugins 系统），Browse tab 打 ✓ 用
+    /// 已安装名集合（extensions 注册表 ∪ plugins 系统），Browse tab 打 用
     pub market_installed_names: std::collections::HashSet<String>,
     /// 已安装项的启用状态（含 plugins），Installed tab 图标与开关用
     pub market_enabled_map: std::collections::HashMap<String, bool>,
@@ -350,6 +399,7 @@ pub struct ChatState {
     pub show_session_menu: bool,
     pub selected_session_index: usize,
     pub available_sessions: Vec<crate::utils::session_manager::SessionSummary>,
+    pub(crate) session_picker: Option<crate::ui::services::session_list::SessionPicker>,
     // ============ Input Modal State ============
     // 输入框是否打开同样由 `modal_stack` 里的 `Modal::InputModal` 表达
     // （`ChatState::is_input_modal_open`）。平行的 `show_input_modal` flag 已删除：
@@ -368,7 +418,7 @@ pub struct ChatState {
     /// `configured_providers` 里**没有可用凭证**的那些 id。
     ///
     /// 由 `StreamMessage::ConfiguredProviders` 的处理分支从 provider store 现算
-    /// （那个分支本来就是 async，所以能读盘）。Provider 菜单拿它打"⚠ no API key"
+    /// （那个分支本来就是 async，所以能读盘）。Provider 菜单拿它打"no API key"
     /// 标记 —— 有了凭证随时会变，所以必须是现算的，不能存成配置里的字段。
     ///
     /// 注意这与"该不该出现在菜单里"（`provider_is_configured`：有 Base URL 就算
@@ -392,6 +442,7 @@ pub struct ChatState {
     pub input_folded: bool,
     /// 内嵌粘贴块列表（每块以占位符 [Pasted text #N +M lines] 或 [Image #N] 存于 textarea）
     pub paste_segments: Vec<PasteSegment>,
+    pub pending_clipboard_read: Option<PendingClipboardRead>,
     // ============ App Control ============
     pub should_exit: bool,
     /// 上次按 Ctrl+C 的时间，用于双击退出检测
@@ -423,10 +474,6 @@ pub struct ChatState {
     pub sandbox_available: std::cell::OnceCell<bool>,
     /// 动画帧计数器 — 每帧 +1，用于旋转指示器和闪烁效果
     pub animation_tick: u64,
-    /// 鼠标滚轮检测：待处理的箭头键事件
-    /// 当收到 Up/Down 时，先缓存方向，等待下一个事件判断是否为滚轮
-    pub pending_scroll_direction: Option<i32>, // -1=Up, 1=Down
-    pub pending_scroll_time: Option<Instant>,
     // ============ Smooth Scrolling ============
     /// Scroll velocity for momentum-based scrolling (lines per tick)
     pub scroll_velocity: f64,
@@ -438,6 +485,9 @@ pub struct ChatState {
     // ============ Session Persistence ============
     /// 当前恢复的 canonical session 文件名；退出时覆盖它而非创建新的 auto snapshot。
     pub active_session_id: Option<String>,
+    pub(crate) pending_session_restore:
+        Option<crate::ui::services::session_restore::PendingRestore>,
+    pub(crate) session_schedules: crate::ui::services::session_schedules::SessionSchedules,
     pub current_session_title: Option<String>,
     // ============ Permission Rules ============
     pub permission_rules: crate::core::permission_rules::PermissionRuleEngine,
@@ -649,6 +699,24 @@ impl ChatState {
         self.models_list_age_at_set = age_secs.unwrap_or(0);
     }
 
+    /// 应用启动时从设置解析出的 poor / 主动建议状态。
+    ///
+    /// 按启动配置合成有效值：`enabled = !poor && 偏好`。
+    /// poor 打开时建议列表必须清空 —— 用户看到的界面要立刻与开关一致，
+    /// 不能留着已经"关掉了"的建议卡片。
+    ///
+    /// `ChatState::new()` 刻意**不**读设置文件：那会让快照测试基线依赖
+    /// 运行机器上的真实配置。设置由启动路径（`main.rs` → `run_app`）读好后
+    /// 显式调进来。
+    pub fn apply_poor_startup(&mut self, startup: crate::core::poor::PoorStartup) {
+        self.poor_mode = startup.poor_mode;
+        self.proactive_preference = startup.proactive_preference;
+        self.proactive_suggestions.enabled = startup.proactive_effective();
+        if !self.proactive_suggestions.enabled {
+            self.proactive_suggestions.suggestions.clear();
+        }
+    }
+
     /// Push a toast notification (auto-dismisses after duration)
     pub fn push_toast(&mut self, message: &str, kind: ToastKind) {
         self.toast_queue.push_back(Toast {
@@ -666,12 +734,16 @@ impl ChatState {
     /// Save current input draft to file
     pub fn save_draft(&self) {
         if let Some(ref path) = self.draft_path {
-            let text = self.textarea.lines().join("\n");
-            if !text.trim().is_empty() {
+            let Ok(input) = self.prepared_input() else {
+                return;
+            };
+            if !input.text.trim().is_empty() || !input.images.is_empty() {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let _ = std::fs::write(path, &text);
+                if let Ok(text) = serde_json::to_string(&input) {
+                    let _ = std::fs::write(path, text);
+                }
             } else {
                 let _ = std::fs::remove_file(path);
             }
@@ -696,25 +768,53 @@ impl ChatState {
         }
         let _ = std::fs::remove_file(path);
 
-        let mut parts = vec![text];
-        if !self.input.trim().is_empty() {
-            parts.push(std::mem::take(&mut self.input));
+        let mut restored =
+            serde_json::from_str::<crate::types::UserInput>(&text).unwrap_or_else(|_| text.into());
+        if let Ok(current) = self.prepared_input() {
+            if !current.text.is_empty() || !current.images.is_empty() {
+                restored.text.push('\n');
+                restored.text.push_str(&current.text);
+                restored.images.extend(current.images);
+                restored.intent = crate::types::InputIntent::Literal;
+            }
         }
-        self.set_input_text(&parts.join("\n"));
+        self.set_user_input(restored);
     }
 
     /// 把输入框整体重设为 `text`（重建 textarea，同步 `input` 与行数计数器）。
     ///
-    /// 语义是「设」而不是「追加」：`calc_input_height` 只看 `input_line_count`，
-    /// 只动 textarea 的话多行内容会被压进一行高的输入框，`state.input` 也仍是旧值。
+    /// 语义是「设」而不是「追加」：逻辑行数、编辑内容与提交正文必须同步，
+    /// 布局再按当前宽度测量软换行后的高度。只动 textarea 会让 `state.input` 留着旧值。
     /// 所有需要整体重设输入框的地方都走这里，免得 textarea 和 `state.input` 走岔。
+    pub fn prepared_input(&self) -> Result<crate::types::UserInput, String> {
+        let mut input =
+            super::prepare_user_input(&self.textarea.lines().join("\n"), &self.paste_segments)?;
+        input.intent = self.input_intent;
+        Ok(input)
+    }
+
+    pub fn save_input_history(&self) {
+        if let Some(path) = &self.command_history_path {
+            crate::core::config::history_store::save_history_to(path, &self.command_history);
+        }
+    }
+
+    /// 整体恢复结构化输入，重建编辑历史，旧 undo 不能重新引入命令资格。
+    pub fn set_user_input(&mut self, input: crate::types::UserInput) {
+        self.set_input_text(&input.text);
+        self.input_intent = input.intent;
+        crate::ui::events::clipboard_paste::restore_image_attachments(self, input.images);
+        self.input = self.textarea.lines().join("\n");
+        self.input_line_count = self.textarea.lines().len();
+    }
+
     pub fn set_input_text(&mut self, text: &str) {
+        self.input_intent = crate::types::InputIntent::CommandEligible;
         let mut textarea = TextArea::default();
         textarea.set_placeholder_text(crate::ui::utils::text::input_placeholder_text());
         textarea.set_cursor_line_style(ratatui::style::Style::default());
-        textarea.set_cursor_style(
-            ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::REVERSED),
-        );
+        textarea.set_cursor_render_mode(tui_textarea::CursorRenderMode::Hidden);
+        textarea.set_wrap_mode(tui_textarea::WrapMode::WordOrGlyph);
         if !text.is_empty() {
             textarea.insert_str(text);
         }
@@ -747,21 +847,16 @@ impl ChatState {
         textarea.set_placeholder_text(&crate::ui::utils::text::input_placeholder_text());
         // Remove underline from cursor line
         textarea.set_cursor_line_style(ratatui::style::Style::default());
-        // 确保光标样式可见，使用反转颜色
-        textarea.set_cursor_style(
-            ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::REVERSED),
-        );
+        // 光标由 render_input 交给终端绘制，不在文本缓冲中反色。
+        textarea.set_cursor_render_mode(tui_textarea::CursorRenderMode::Hidden);
+        textarea.set_wrap_mode(tui_textarea::WrapMode::WordOrGlyph);
 
         // 抬头占位条目：渲染走 ui::components::welcome_header（从 state 现算，
         // 见 message_render 里的 `is_welcome` 分支），所以 content 只是兜底文案，
         // 界面上并不显示；其余消费者一律按 is_welcome 跳过它。
         let welcome_entry = ChatEntry {
             entry_type: crate::types::ChatEntryType::Assistant,
-            content: crate::core::i18n::t(
-                "ui.welcome.message",
-                "欢迎使用 StarCode CLI! 输入你的问题，或使用 /help 查看命令。",
-                "Welcome to StarCode CLI! Type your question or use /help for commands.",
-            ),
+            content: crate::core::i18n::t1("ui.welcome.message"),
             is_welcome: true,
             ..ChatEntry::new(crate::types::ChatEntryType::Assistant, String::new())
         };
@@ -782,6 +877,11 @@ impl ChatState {
             complete_task_message_ids: HashSet::new(),
             auto_continued_message_ids: HashSet::new(),
             pending_user_messages: VecDeque::new(),
+            pending_loop_tasks: Default::default(),
+            input_intent: crate::types::InputIntent::CommandEligible,
+            stashed_prompt: None,
+            command_history_path: crate::core::config::history_store::history_file(),
+            steered_user_messages: Vec::new(),
             // ============ Command History ============
             command_history: crate::core::config::history_store::load_history(),
             history_index: None,
@@ -800,10 +900,12 @@ impl ChatState {
             transcript_seq: 0,
             last_chat_area: None,
             last_input_area: None,
+            last_bg_selector_area: None,
             last_item_heights: Vec::new(),
             show_command_hints: false,
             command_hints: Vec::new(),
             selected_hint: 0,
+            plugin_commands: Default::default(),
             show_mention_hints: false,
             mention_hints: Vec::new(),
             selected_mention_hint: 0,
@@ -826,6 +928,7 @@ impl ChatState {
             thinking_started_at: None,
             thinking_finished: None,
             current_status_line: None,
+            active_retry_status: None,
             available_models: Vec::new(),
             available_models_info: Vec::new(),
             model_provider_map: std::collections::HashMap::new(),
@@ -842,6 +945,8 @@ impl ChatState {
             quick_menu_origin_palette: false,
             quick_menu_back: None,
             show_help: false,
+            help_scroll: 0,
+            last_help_terminal_height: 0,
             auto_follow: true,
             last_chat_height: 0,
             last_max_scroll: 0,
@@ -872,6 +977,7 @@ impl ChatState {
             fast_mode_prev_model: None,
             pending_fast_mode_transition: None,
             poor_mode: false,
+            proactive_preference: true,
             advisor_mode: false,
             context_window_override: None,
             pending_tool_calls: None,
@@ -939,16 +1045,19 @@ impl ChatState {
             plugin_op_pending: false,
             plugin_message: None,
             plugin_confirm: None,
-            palette_items: Vec::new(),
             selected_palette_index: 0,
             palette_mode: crate::ui::state::palette::PaletteMode::Main,
             palette_history: Vec::new(),
             palette_filter: String::new(),
+            palette_visible_rows: 0,
+            palette_area: None,
+            palette_row_to_item: Vec::new(),
             show_provider_menu: false,
             selected_provider_index: 0,
             show_session_menu: false,
             selected_session_index: 0,
             available_sessions: Vec::new(),
+            session_picker: None,
             input_modal_title: String::new(),
             input_modal_prompt: String::new(),
             input_modal_value: String::new(),
@@ -963,6 +1072,7 @@ impl ChatState {
             paste_end_time: None,
             input_folded: false,
             paste_segments: Vec::new(),
+            pending_clipboard_read: None,
             should_exit: false,
             last_ctrl_c: None,
             last_esc_at: None,
@@ -980,6 +1090,8 @@ impl ChatState {
             last_scroll_time: None,
             current_tool_name: None,
             active_session_id: None,
+            pending_session_restore: None,
+            session_schedules: Default::default(),
             current_session_title: None,
             permission_rules: crate::core::permission_rules::PermissionRuleEngine::new(),
             feature_flags: FeatureFlags::new(),
@@ -1032,8 +1144,6 @@ impl ChatState {
             bg_agent_selection: None,
             is_transcript_mode: false,
             // ========================================
-            pending_scroll_direction: None,
-            pending_scroll_time: None,
         }
     }
 
@@ -1160,6 +1270,11 @@ impl ChatState {
     ///
     /// 1Hz 足够：清单变更是 TodoWrite 驱动的，收起计时本身也是秒级。
     pub fn tick_task_panel(&mut self) {
+        // 会话 id 是任务清单的隔离键：TodoWrite 在调用时才解析落盘路径，面板必须
+        // 看到同一个 id，否则会一个写 session 文件、另一个读 workspace 文件。
+        crate::core::tasks::manager::TaskManager::set_current_session_id(
+            self.active_session_id.as_deref(),
+        );
         // 先自愈：磁盘清单比内存新（TodoWrite 被打断、别的进程改了文件等没人
         // 通知面板的路径）就 reload，下面的显隐判定才基于最新数据。
         self.task_panel.reload_if_stale();
@@ -1325,19 +1440,23 @@ impl ChatState {
 
     // ── 后台代理选择器（对标 background agent selector）──────────────────
 
-    /// 选择器可列出的后台代理，单一数据源。
+    /// 选择器只列仍在运行的后台代理；终态保留在聊天历史中供回看。
     ///
-    /// 只收 `is_async` 的任务：同步子代理是当前 turn 的一部分，已经在聊天流里逐行展示，
-    /// 再进选择器只会重复。按 `started_at` 升序，保证行序稳定（`active_agent_tasks` 是
-    /// `HashMap`，直接遍历的顺序每帧都可能变）。
-    ///
-    /// 参照实现用 `evictAfter` 做过期驱逐；这里 `active_agent_tasks` 只插不删，所以靠
-    /// [`MAX_BG_AGENT_ROWS`] 上限收敛 —— 长会话里只保留最近启动的若干个。
+    /// 同步子代理已在聊天流中展示，不重复列出。终态从选择器收起，但任务记录
+    /// 仍留在 `active_agent_tasks`，AgentTask / AgentGroup 可以继续展示结果。
+    /// 按启动时间排序以避免 HashMap 的迭代顺序导致选中行跳动。
     pub fn background_agent_rows(&self) -> Vec<&AgentTaskInfo> {
         let mut rows: Vec<&AgentTaskInfo> = self
             .active_agent_tasks
             .values()
-            .filter(|t| t.is_async)
+            .filter(|t| {
+                t.is_async
+                    && matches!(
+                        t.status,
+                        crate::types::AgentTaskStatus::Running
+                            | crate::types::AgentTaskStatus::Background
+                    )
+            })
             .collect();
         rows.sort_by_key(|t| t.started_at);
         if rows.len() > MAX_BG_AGENT_ROWS {
@@ -1362,6 +1481,39 @@ impl ChatState {
     pub fn exit_teammate_view(&mut self) {
         if self.viewing_agent_task_id.take().is_some() {
             self.clear_cache();
+        }
+    }
+
+    /// 点击 AgentTask / AgentGroup 条目时打开仍在运行的后台代理详情。
+    ///
+    /// 分组条目取第一个仍在运行的 async 成员；终态记录留在聊天历史中，
+    /// 但不重新打开已经收起的详情视图。返回 true 表示视图已切换。
+    pub fn open_agent_view_from_entry(&mut self, entry_idx: usize) -> bool {
+        let Some(entry) = self.chat_history.get(entry_idx) else {
+            return false;
+        };
+        let ids: Vec<String> = match (&entry.entry_type, entry.agent_task_ids.as_ref()) {
+            (ChatEntryType::AgentGroup, Some(ids)) => ids.clone(),
+            (ChatEntryType::AgentTask, _) => entry.agent_task_id.clone().into_iter().collect(),
+            _ => return false,
+        };
+        // 与选择器使用同一口径：完成后不能点历史记录重新进入已收起的详情。
+        let target = ids.into_iter().find(|id| {
+            self.active_agent_tasks.get(id).is_some_and(|t| {
+                t.is_async
+                    && matches!(
+                        t.status,
+                        crate::types::AgentTaskStatus::Running
+                            | crate::types::AgentTaskStatus::Background
+                    )
+            })
+        });
+        match target {
+            Some(task_id) => {
+                self.enter_teammate_view(&task_id);
+                true
+            }
+            None => false,
         }
     }
 

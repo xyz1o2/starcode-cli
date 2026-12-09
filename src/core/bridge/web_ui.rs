@@ -46,12 +46,9 @@ impl WebUiServer {
             return Err(WebUiError::NotEnabled);
         }
 
-        self.running = true;
-
-        // TODO: 实现Web UI服务器
-        println!("Web UI server would start on port {}", self.config.port);
-
-        Ok(())
+        return Err(WebUiError::RuntimeError(
+            "Web UI server is not implemented".to_string(),
+        ));
     }
 
     /// 停止Web UI服务器

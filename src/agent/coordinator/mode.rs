@@ -6,7 +6,6 @@
 use crate::agent::subagent::notification::TaskNotification;
 use crate::agent::subagent::runner::AsyncSubagentRunner;
 use crate::core::agents::SubAgentRequest as CoreSubAgentRequest;
-use crate::core::config::Config;
 use crate::types::ApprovalMode;
 use chrono::Utc;
 use std::collections::HashMap;
@@ -117,8 +116,9 @@ impl CoordinatorMode {
             .ok_or_else(|| "AsyncSubagentRunner not set".to_string())?;
 
         let request = CoreSubAgentRequest::new(prompt);
-        let launch =
-            runner.spawn_background(request, None, description.to_string(), "Worker".to_string());
+        let launch = runner
+            .spawn_background(request, None, description.to_string(), "Worker".to_string())
+            .await;
 
         let handle = WorkerHandle {
             agent_id: launch.agent_id.clone(),

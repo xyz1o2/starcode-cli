@@ -139,7 +139,7 @@ impl VoiceManager {
 
     async fn transcribe_anthropic(&self, _audio: &[f32]) -> Result<TranscriptionResult, String> {
         // Anthropic STT API 调用
-        let api_key = self
+        let _api_key = self
             .config
             .api_key
             .as_ref()
@@ -151,7 +151,7 @@ impl VoiceManager {
 
     async fn transcribe_doubao(&self, _audio: &[f32]) -> Result<TranscriptionResult, String> {
         // 豆包 ASR API 调用
-        let api_key = self
+        let _api_key = self
             .config
             .api_key
             .as_ref()
@@ -160,13 +160,13 @@ impl VoiceManager {
         Err("Doubao ASR not yet implemented".to_string())
     }
 
-    async fn transcribe_whisper(&self, audio: &[f32]) -> Result<TranscriptionResult, String> {
+    async fn transcribe_whisper(&self, _audio: &[f32]) -> Result<TranscriptionResult, String> {
         // 本地 Whisper 模型推理
         Err("Local Whisper not yet implemented".to_string())
     }
 
     /// 文本转语音
-    pub async fn synthesize(&self, request: &TtsRequest) -> Result<Vec<f32>, String> {
+    pub async fn synthesize(&self, _request: &TtsRequest) -> Result<Vec<f32>, String> {
         match self.config.backend {
             VoiceBackend::Anthropic => {
                 // Anthropic TTS

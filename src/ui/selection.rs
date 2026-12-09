@@ -25,7 +25,7 @@
 //! let text = crate::ui::selection::entry_text(state, entry_idx);
 //! ```
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Modifier};
 use ratatui::text::Line;
 
 use crate::ui::state::store::TextSelection;
@@ -98,6 +98,13 @@ impl SelectionRange {
 /// 优先用 `rendered_cache`（渲染期写好的）；缓存缺失时按需重渲染一次 —— 流式
 /// 更新刚把缓存清掉时，复制不能静默失败。
 pub fn entry_rendered_lines(state: &ChatState, entry_idx: usize) -> Option<Vec<Line<'static>>> {
+    if state.viewing_agent_task_id.is_some() {
+        if entry_idx != 0 {
+            return None;
+        }
+        let width = state.last_chat_area.map(|area| area.width).unwrap_or(80);
+        return crate::ui::components::chat_history::render_teammate_view(state, width);
+    }
     if let Some((_, lines)) = state.rendered_cache.get(&entry_idx) {
         return Some(lines.clone());
     }
@@ -296,7 +303,28 @@ pub fn copy_selection(state: &mut ChatState) -> Result<(), String> {
     };
     let text = selected_text(&range, |entry_idx| entry_rendered_lines(state, entry_idx))
         .ok_or_else(|| "选区为空".to_string())?;
-    crate::ui::utils::clipboard::copy_to_clipboard(&text)
+    #[cfg(not(test))]
+    {
+        crate::ui::utils::clipboard::copy_to_clipboard(&text)
+    }
+    #[cfg(test)]
+    {
+        TEST_CLIPBOARD_WRITES.with(|writes| writes.borrow_mut().push(text));
+        Ok(())
+    }
+}
+
+// 单元测试只记录复制结果，不触碰系统剪贴板或向终端发送 OSC 52。
+#[cfg(test)]
+thread_local! {
+    static TEST_CLIPBOARD_WRITES: std::cell::RefCell<Vec<String>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_clipboard_writes() -> Vec<String> {
+    TEST_CLIPBOARD_WRITES.with(|writes| std::mem::take(&mut *writes.borrow_mut()))
 }
 
 #[cfg(test)]
@@ -360,6 +388,51 @@ mod tests {
         .expect("文本");
         // 终点列是闭区间：end_col = 3 表示第 4 列也在选中范围内。
         assert_eq!(text, "aa\nbbbb\ncccc");
+    }
+
+    fn teammate_view_selection_uses_the_visible_transcript_for_copy() {
+        let mut state = ChatState::test_fixture();
+        let now = std::time::Instant::now();
+        let task_id = "explore-copy".to_string();
+        let transcript = "Unique Explore transcript text";
+        state.active_agent_tasks.insert(
+            task_id.clone(),
+            crate::ui::state::AgentTaskInfo {
+                task_id: task_id.clone(),
+                agent_type: "Explore".into(),
+                description: "Inspect code".into(),
+                status: crate::types::AgentTaskStatus::Running,
+                tool_use_count: 1,
+                tokens: 100,
+                is_async: true,
+                is_resolved: false,
+                is_error: false,
+                last_tool_info: None,
+                name: None,
+                task_description: None,
+                started_at: now,
+                finished_at: None,
+                sub_entries: vec![crate::types::ChatEntry::assistant(transcript)],
+                entry_idx: 0,
+            },
+        );
+        state.enter_teammate_view(&task_id);
+
+        let rendered = crate::ui::components::chat_history::render_teammate_view(&state, 100)
+            .expect("teammate view should render");
+        let row = rendered
+            .iter()
+            .position(|line| crate::ui::utils::text::line_plain_text(line).contains(transcript))
+            .expect("transcript line should be visible");
+        let end_col = rendered[row].width();
+        state.text_selection.start_selection(0, row, 0);
+        state.text_selection.update_selection(0, row, end_col);
+        state.text_selection.end_selection();
+
+        let copied = state
+            .get_selected_text()
+            .expect("selection should be copyable");
+        assert!(copied.contains(transcript), "{copied}");
     }
 
     /// 起点就在本段开头时，选中段不能为空。

@@ -168,7 +168,11 @@ impl StreamingToolExecutor {
     }
 
     /// 创建合成错误消息
-    fn create_synthetic_error_result(&self, tool_id: &str, reason: &ToolAbortReason) -> ToolResult {
+    fn create_synthetic_error_result(
+        &self,
+        _tool_id: &str,
+        reason: &ToolAbortReason,
+    ) -> ToolResult {
         let error_msg = match reason {
             ToolAbortReason::SiblingError => {
                 if self.errored_tool_description.is_empty() {
@@ -394,7 +398,7 @@ impl StreamingToolExecutor {
         }
 
         // 等待正在执行的工具调用
-        if let Some(mut in_progress) = self.in_progress.remove(tool_id) {
+        if let Some(in_progress) = self.in_progress.remove(tool_id) {
             match in_progress.result_rx.await {
                 Ok(result) => {
                     self.completed_results

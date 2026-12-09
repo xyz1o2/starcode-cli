@@ -98,7 +98,76 @@ pub enum ConfirmationType {
     Ask,
 }
 
+/// 工具执行前的命令审批入口；批准值只能由执行器构造。
+#[async_trait::async_trait]
+pub trait CommandApproval: Send + Sync {
+    async fn approve_command(
+        &self,
+        command: &str,
+        cwd: &std::path::Path,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<ApprovedCommand, String>;
+}
+
+/// 命令、工作目录与审批结果绑定，不允许执行阶段重新解析模板。
+#[derive(Debug, Clone)]
+pub struct ApprovedCommand {
+    command: String,
+    cwd: std::path::PathBuf,
+}
+
+impl ApprovedCommand {
+    pub(crate) fn new(command: String, cwd: std::path::PathBuf) -> Self {
+        Self { command, cwd }
+    }
+
+    pub async fn execute(
+        &self,
+        timeout: std::time::Duration,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<String, String> {
+        crate::core::tools::shell::run_controlled_command(&self.command, &self.cwd, timeout, signal)
+            .await
+    }
+}
+
 pub trait ToolInvocation: Send + Sync {
+    /// 绑定真实工具调用身份，供派生任务的 UI 去重使用，不来自模型参数。
+    fn set_originating_tool_call(&mut self, _call: &crate::types::StarToolCall) {}
+
+    /// 由执行器注入本地用户调用来源；不得从模型工具参数恢复。
+    fn set_user_invoked(&mut self, _user_invoked: bool) {}
+
+    /// 具备独立有效执行预算的编排器可替代外层 watchdog；普通工具始终使用默认值。
+    fn manages_execution_budget(&self) -> bool {
+        false
+    }
+
+    /// 准备与审批不计入执行 watchdog；默认工具无需准备。
+    fn preflight<'a>(
+        &'a mut self,
+        _approval: &'a dyn CommandApproval,
+        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// 真实调用方的目录与工具范围，不使用共享注册表里的旧配置。
+    fn set_agent_parent_config(&mut self, _config: &crate::core::config::Config) {}
+
+    /// 执行器提供真实调用方的结构化历史，只有 Agent 的 fork 路径消费。
+    /// 不从模型参数反序列化，避免伪造父会话或污染共享工具注册表。
+    fn set_agent_parent_context(&mut self, _messages: Arc<Vec<crate::types::StarMessage>>) {}
+
+    /// 从真实调用方继承当前客户端；共享注册表中的启动快照可能已经过时。
+    fn set_agent_parent_client(&mut self, _client: &crate::llm::client::StarClient) {}
+
+    /// 从真实调用方继承当前逻辑回合冻结的思考力度。
+    fn set_agent_parent_thinking_effort(&mut self, _effort: crate::types::ThinkingEffort) {}
+
+    /// 从真实调用方继承消息 hub 中的发件身份。
+    fn set_agent_parent_identity(&mut self, _identity: Option<String>) {}
+
     fn get_description(&self) -> String;
     fn tool_locations(&self) -> Vec<ToolLocation>;
     fn should_confirm_execute(

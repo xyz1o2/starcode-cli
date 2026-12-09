@@ -155,7 +155,7 @@ Searched from the current directory **upwards** to the project root (`.jsonc` wi
 
 #### Project instructions
 
-StarCode reads instructions from the first existing of `STAR.md`, `STARCODE.md`, `CLAUDE.md`, `AGENTS.md` at the project root (truncated to 8000 chars). Use `starcode init` to scaffold a `STAR.md`.
+StarCode merges instructions from the project root and parent directories, in this order: `STAR.md`, `STARCODE.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, and (when no `CLAUDE.md` is present) `AGENTS.md`. `AGENTS.override.md` in a directory replaces the other candidates in that directory. Total injected context is capped at 8000 characters by default (`STAR_PROJECT_CONTEXT_MAX_CHARS` overrides it). Use `starcode init` to scaffold an `AGENTS.md`.
 
 ### Commands
 
@@ -239,7 +239,7 @@ Roughly 300 slash commands are available, grouped into Automation, Tools, Sessio
 | `NotebookRead` / `NotebookEdit`                       | Jupyter notebook support                                                              |
 | `Bash`                                                | Shell execution with sandboxing and timeouts                                          |
 | `Grep` / `Glob`                                       | ripgrep-backed search and file patterns                                               |
-| `CodebaseSearch`                                      | AST-aware semantic search over the codebase                                           |
+| `CodebaseSearch`                                      | AST-aware lexical search over the codebase (BM25-style + RRF fusion)              |
 | `Agent` / `SendMessage`                               | Spawn and steer sub-agents                                                            |
 | `TodoWrite` / `TaskGet`                               | Task and todo tracking                                                                |
 | `WebFetch`                                            | Fetch and analyze web pages                                                           |
@@ -264,18 +264,23 @@ starcode mcp list
 starcode mcp remove filesystem
 ```
 
+`starcode mcp serve` exposes a narrow read-only MCP server (`search_code` and
+`trace_call_chain`) for external harnesses; it is not the full agent tool set.
+Outbound MCP calls use cancellable request handles with a 60-second default
+timeout; an in-flight request can be cancelled by id via `notifications/cancelled`.
+
 ### Development
 
 ```bash
 cargo check --all-targets      # fastest correctness gate — use while iterating
 cargo build --release          # → target/release/starcode-cli
-cargo test --lib -- --test-threads=1   # unit tests live inside src/
+cargo test --workspace --lib -- --test-threads=1   # unit tests live inside src/; gates in CLAUDE.md
 ```
 
-`cargo fmt --all -- --check` is a **blocking** CI gate and is currently green.
-`cargo clippy` still carries ~470 warnings on pre-existing code, so it runs in CI
-without `-D warnings` — keep your own changes warning-free rather than assuming a
-green run.
+`cargo fmt --all -- --check` is a **blocking** CI gate; see CLAUDE.md for the
+authoritative gate list. `cargo clippy --workspace --all-targets` is advisory only:
+the repository has a large pre-existing warning backlog, so CI does not use
+`-D warnings`. Keep your own changes warning-free rather than assuming a green run.
 
 Building needs `cmake`, `pkg-config`, and a C compiler on Linux, because `rustls`
 defaults to `aws-lc-rs`, which compiles C and assembly:

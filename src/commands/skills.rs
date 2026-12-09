@@ -19,13 +19,32 @@ fn diff_skill_names(
     (added, removed)
 }
 
-async fn skill_names_in_dir(dir: &Path) -> BTreeSet<String> {
-    crate::agent::skills::loader::SkillLoader::load_skills_from_dir(dir)
+#[cfg(test)]
+async fn skill_names_in_project(cwd: &Path) -> BTreeSet<String> {
+    crate::agent::skills::catalog::discover_skills(cwd)
         .await
         .into_iter()
-        .filter(|skill| !skill.disabled)
         .map(|skill| skill.name)
         .collect()
+}
+
+/// 分类只用于展示；实际扫描和同名覆盖完全交给共享目录。
+fn skill_scope(
+    skill: &crate::agent::skills::loader::SkillDefinition,
+    roots: &[PathBuf; 3],
+) -> usize {
+    roots
+        .iter()
+        .position(|root| Path::new(&skill.location).starts_with(root))
+        .unwrap_or(3)
+}
+
+fn skill_display_name(skill: &crate::agent::skills::loader::SkillDefinition) -> &str {
+    if skill.metadata.name.is_empty() {
+        &skill.name
+    } else {
+        &skill.metadata.name
+    }
 }
 
 fn reload_snapshot_path(star_dir: &Path) -> PathBuf {
@@ -52,27 +71,22 @@ async fn write_reload_snapshot(
     tokio::fs::write(path, json).await
 }
 
-/// `/reload-skills` — rescan project and user skill directories and report
-/// what changed since the previous reload. Skill discovery reads disk directly,
-/// so the rescan immediately reflects added/removed files in `/skills list`
-/// and `/skills show`.
-pub async fn reload(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
+/// `/reload-skills` 与 `/skills reload` 使用共享目录重扫，并报告相对上次的增删。
+pub async fn reload(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let storage = crate::core::config::storage::Storage::new(cwd);
-    let project_dir = storage.project_skills_dir();
-    let user_dir = crate::core::config::storage::Storage::user_skills_dir();
-    // 扩展安装的 skill 也参与重扫 —— 与 agent 侧同一套根目录。
-    let extension_dir = storage.extensions_skills_dir();
-
-    let project_skills = skill_names_in_dir(&project_dir).await;
-    let user_skills = skill_names_in_dir(&user_dir).await;
-    let extension_skills = skill_names_in_dir(&extension_dir).await;
-    let project_count = project_skills.len();
-    let user_count = user_skills.len();
-    let extension_count = extension_skills.len();
-    let mut current: BTreeSet<String> = project_skills;
-    current.extend(user_skills);
-    current.extend(extension_skills);
+    let storage = crate::core::config::storage::Storage::new(cwd.clone());
+    let roots = [
+        storage.project_skills_dir(),
+        crate::core::config::storage::Storage::user_skills_dir(),
+        storage.extensions_skills_dir(),
+    ];
+    let skills = crate::agent::skills::catalog::discover_skills(&cwd).await;
+    let mut counts = [0usize; 4];
+    for skill in &skills {
+        counts[skill_scope(skill, &roots)] += 1;
+    }
+    let current: BTreeSet<String> = skills.into_iter().map(|skill| skill.name).collect();
+    let [project_count, user_count, extension_count, other_count] = counts;
 
     let snapshot_path = reload_snapshot_path(&storage.star_dir());
     let previous = read_reload_snapshot(&snapshot_path).await;
@@ -107,6 +121,13 @@ pub async fn reload(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandR
         extension_count
     ));
 
+    if other_count > 0 {
+        out.push_str(
+            &crate::core::i18n::t1("cmd.skills.reload_other")
+                .replace("{count}", &other_count.to_string()),
+        );
+    }
+
     if !added.is_empty() {
         out.push_str("\n**Added**\n");
         for name in &added {
@@ -139,7 +160,7 @@ pub async fn reload(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandR
 
     if let Some(error) = write_error {
         out.push_str(&format!(
-            "\n\n⚠ Could not persist the reload snapshot: {}",
+            "\n\nCould not persist the reload snapshot: {}",
             error
         ));
     }
@@ -154,6 +175,9 @@ pub async fn reload(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandR
 pub enum SkillsCommand {
     /// List all custom skills (project + user)
     List,
+    /// 重新扫描技能并报告增删。
+    #[command(about = crate::core::i18n::t1("cmd.skills.reload_help"))]
+    Reload,
     /// Show a skill's content and metadata
     #[command(arg_required_else_help = true)]
     Show {
@@ -194,33 +218,12 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
     let extension_skills_dir = storage.extensions_skills_dir();
 
     match cmd {
+        SkillsCommand::Reload => reload(ctx, Vec::new()).await,
         SkillsCommand::List => {
-            let mut project_skills =
-                crate::agent::skills::loader::SkillLoader::load_skills_from_dir(
-                    &project_skills_dir,
-                )
-                .await;
-            let user_skills =
-                crate::agent::skills::loader::SkillLoader::load_skills_from_dir(&user_skills_dir)
-                    .await;
-            // 扩展装的 skill（`/extension` marketplace 装的）也在清单里 ——
-            // 它们落在 `.star/extensions/skills/`，以前这个目录没人扫，
-            // 于是「装完的 skill 在 `/skills list` 里看不见、模型也调不着」。
-            let extension_skills = crate::agent::skills::loader::SkillLoader::load_skills_from_dir(
-                &extension_skills_dir,
-            )
-            .await;
+            let mut skills = crate::agent::skills::catalog::discover_skills(&cwd).await;
+            skills.sort_by(|a, b| a.name.cmp(&b.name));
 
-            project_skills.sort_by(|a, b| a.name.cmp(&b.name));
-            let mut user_skills_sorted = user_skills;
-            user_skills_sorted.sort_by(|a, b| a.name.cmp(&b.name));
-            let mut extension_skills_sorted = extension_skills;
-            extension_skills_sorted.sort_by(|a, b| a.name.cmp(&b.name));
-
-            if project_skills.is_empty()
-                && user_skills_sorted.is_empty()
-                && extension_skills_sorted.is_empty()
-            {
+            if skills.is_empty() {
                 ctx.state.chat_history.push(
                     crate::types::ChatEntry::assistant(
                         "No custom skills found.\n\nCreate one with `/skills new <name>` or place a `SKILL.md` under `.star/skills/<name>/`.".to_string()
@@ -231,9 +234,24 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
 
             let mut lines = vec!["# Custom Skills\n".to_string()];
 
-            if !project_skills.is_empty() {
-                lines.push("## Project Skills\n".to_string());
-                for s in &project_skills {
+            let roots = [project_skills_dir, user_skills_dir, extension_skills_dir];
+            let headings = [
+                "## Project Skills\n".to_string(),
+                "## User Skills\n".to_string(),
+                "## Extension Skills\n".to_string(),
+                crate::core::i18n::t1("cmd.skills.other_heading"),
+            ];
+            for (scope, heading) in headings.into_iter().enumerate() {
+                let group: Vec<_> = skills
+                    .iter()
+                    .filter(|skill| skill_scope(skill, &roots) == scope)
+                    .collect();
+                if group.is_empty() {
+                    continue;
+                }
+                lines.push(String::new());
+                lines.push(heading);
+                for s in group {
                     let desc = if s.description.is_empty() {
                         String::new()
                     } else {
@@ -244,49 +262,11 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
                         .as_deref()
                         .map(|v| format!(" `v{}`", v))
                         .unwrap_or_default();
-                    lines.push(format!("- **{}**{}{}", s.name, ver, desc));
-                    lines.push(format!("  - location: `{}`", s.location));
-                }
-            }
-
-            if !user_skills_sorted.is_empty() {
-                if !project_skills.is_empty() {
-                    lines.push(String::new());
-                }
-                lines.push("## User Skills\n".to_string());
-                for s in &user_skills_sorted {
-                    let desc = if s.description.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — {}", s.description)
-                    };
-                    let ver = s
-                        .version
-                        .as_deref()
-                        .map(|v| format!(" `v{}`", v))
-                        .unwrap_or_default();
-                    lines.push(format!("- **{}**{}{}", s.name, ver, desc));
-                    lines.push(format!("  - location: `{}`", s.location));
-                }
-            }
-
-            if !extension_skills_sorted.is_empty() {
-                if !project_skills.is_empty() || !user_skills_sorted.is_empty() {
-                    lines.push(String::new());
-                }
-                lines.push("## Extension Skills\n".to_string());
-                for s in &extension_skills_sorted {
-                    let desc = if s.description.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — {}", s.description)
-                    };
-                    let ver = s
-                        .version
-                        .as_deref()
-                        .map(|v| format!(" `v{}`", v))
-                        .unwrap_or_default();
-                    lines.push(format!("- **{}**{}{}", s.name, ver, desc));
+                    lines.push(format!("- **{}**{}{}", skill_display_name(s), ver, desc));
+                    lines.push(
+                        crate::core::i18n::t1("cmd.skills.invocation_id")
+                            .replace("{name}", &s.name),
+                    );
                     lines.push(format!("  - location: `{}`", s.location));
                 }
             }
@@ -298,36 +278,24 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
         }
 
         SkillsCommand::Show { name } => {
-            let all_skills = {
-                let mut v = crate::agent::skills::loader::SkillLoader::load_skills_from_dir(
-                    &project_skills_dir,
-                )
-                .await;
-                v.extend(
-                    crate::agent::skills::loader::SkillLoader::load_skills_from_dir(
-                        &user_skills_dir,
-                    )
-                    .await,
-                );
-                // 扩展装的 skill 也能 `/skills show` 出来。
-                v.extend(
-                    crate::agent::skills::loader::SkillLoader::load_skills_from_dir(
-                        &extension_skills_dir,
-                    )
-                    .await,
-                );
-                v
-            };
-
-            let skill = all_skills.into_iter().find(|s| s.name == name);
+            let skill = crate::agent::skills::catalog::discover_skills(&cwd)
+                .await
+                .into_iter()
+                .find(|skill| skill.name == name);
 
             let msg = match skill {
                 None => format!(
-                    "⚠️ Skill `{}` not found.\n\nUse `/skills list` to see available skills.",
+                    "Skill `{}` not found.\n\nUse `/skills list` to see available skills.",
                     name
                 ),
                 Some(s) => {
                     let mut lines = vec![format!("# Skill: `{}`\n", s.name)];
+                    if skill_display_name(&s) != s.name {
+                        lines.push(
+                            crate::core::i18n::t1("cmd.skills.display_name")
+                                .replace("{name}", skill_display_name(&s)),
+                        );
+                    }
                     if !s.description.is_empty() {
                         lines.push(format!("**Description:** {}\n", s.description));
                     }
@@ -392,7 +360,7 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
 
             let scope = if user { "user" } else { "project" };
             let msg = format!(
-                "✅ Created skill `{}`\n\n- scope: {}\n- location: `{}`\n\nEdit the file to add instructions, then invoke with `skill(\"{}\")` or ask the agent to use it.",
+                "Created skill `{}`\n\n- scope: {}\n- location: `{}`\n\nEdit the file to add instructions, then invoke with `skill(\"{}\")` or ask the agent to use it.",
                 safe_name,
                 scope,
                 skill_file.display(),
@@ -424,7 +392,7 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
                 }
                 ctx.state.chat_history.push(
                     crate::types::ChatEntry::assistant(format!(
-                        "✅ Deleted skill `{}` (removed `{}`)",
+                        "Deleted skill `{}` (removed `{}`)",
                         name,
                         skill_dir.display()
                     ))
@@ -436,7 +404,7 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
                     .map_err(|e| format!("failed to remove skill file: {}", e))?;
                 ctx.state.chat_history.push(
                     crate::types::ChatEntry::assistant(format!(
-                        "✅ Deleted skill `{}` (removed `{}`)",
+                        "Deleted skill `{}` (removed `{}`)",
                         name,
                         skill_file_flat.display()
                     ))
@@ -445,7 +413,7 @@ pub async fn execute_skills_command(ctx: CommandContext<'_>, cmd: SkillsCommand)
             } else {
                 ctx.state.chat_history.push(
                     crate::types::ChatEntry::assistant(format!(
-                        "⚠️ Skill `{}` not found in {} skills directory.\n\nUse `/skills list` to see available skills.",
+                        "Skill `{}` not found in {} skills directory.\n\nUse `/skills list` to see available skills.",
                         name,
                         if user { "user" } else { "project" }
                     ))
@@ -585,18 +553,36 @@ mod tests {
     #[tokio::test]
     async fn reload_scan_detects_real_added_and_removed_skills() {
         let root = unique_temp_dir("scan");
-        write_skill(&root, "alpha", "Alpha skill").await;
-        let first = skill_names_in_dir(&root).await;
-        assert_eq!(first, ["alpha".to_string()].into_iter().collect());
+        let skills_dir =
+            crate::core::config::storage::Storage::new(root.clone()).project_skills_dir();
+        write_skill(&skills_dir, "fixture-reload-alpha", "Alpha skill").await;
+        let first: BTreeSet<_> = skill_names_in_project(&root)
+            .await
+            .into_iter()
+            .filter(|name| name.starts_with("fixture-reload-"))
+            .collect();
+        assert_eq!(
+            first,
+            ["fixture-reload-alpha".to_string()].into_iter().collect()
+        );
 
-        tokio::fs::remove_dir_all(root.join("alpha")).await.unwrap();
-        write_skill(&root, "beta", "Beta skill").await;
-        let second = skill_names_in_dir(&root).await;
-        assert_eq!(second, ["beta".to_string()].into_iter().collect());
+        tokio::fs::remove_dir_all(skills_dir.join("fixture-reload-alpha"))
+            .await
+            .unwrap();
+        write_skill(&skills_dir, "fixture-reload-beta", "Beta skill").await;
+        let second: BTreeSet<_> = skill_names_in_project(&root)
+            .await
+            .into_iter()
+            .filter(|name| name.starts_with("fixture-reload-"))
+            .collect();
+        assert_eq!(
+            second,
+            ["fixture-reload-beta".to_string()].into_iter().collect()
+        );
 
         let (added, removed) = diff_skill_names(&first, &second);
-        assert_eq!(added, vec!["beta".to_string()]);
-        assert_eq!(removed, vec!["alpha".to_string()]);
+        assert_eq!(added, vec!["fixture-reload-beta".to_string()]);
+        assert_eq!(removed, vec!["fixture-reload-alpha".to_string()]);
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

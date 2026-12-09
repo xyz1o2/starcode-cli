@@ -13,7 +13,7 @@ pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
 
     // 2. Notify user
     ctx.state.chat_history.push(
-        crate::types::ChatEntry::assistant(format!("🧪 Running tests: `{}`...", cmd_str))
+        crate::types::ChatEntry::assistant(format!("Running tests: `{}`...", cmd_str))
             .with_streaming(false),
     );
 

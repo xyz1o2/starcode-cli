@@ -22,7 +22,7 @@ pub fn create_smart_edit_tool_definition() -> StarTool {
 
             // ⭐ AI 友好描述：突出优势，引导使用
             description: concat!(
-                "🚀 **Intelligent code editor with 4-layer fallback strategy** (RECOMMENDED over replace).\n\n",
+                "**Intelligent code editor with 4-layer fallback strategy** (RECOMMENDED over replace).\n\n",
                 "**When to use:**\n",
                 "- ANY code editing task (safer and smarter than replace)\n",
                 "- When you're unsure about exact whitespace/indentation\n",
@@ -58,8 +58,8 @@ pub fn create_smart_edit_tool_definition() -> StarTool {
                         "type": "string",
                         "description": concat!(
                             "Code to find and replace. **Don't worry about exact spacing/indentation** - the tool handles it automatically.\n\n",
-                            "✅ GOOD: Include enough context (3-5 lines) to make the match unique.\n",
-                            "❌ AVOID: Single-line matches that appear multiple times.\n\n",
+                            "GOOD: Include enough context (3-5 lines) to make the match unique.\n",
+                            "AVOID: Single-line matches that appear multiple times.\n\n",
                             "Example:\n",
                             "```rust\n",
                             "pub fn calculate(x: i32) -> i32 {\n",
@@ -92,7 +92,7 @@ pub fn create_smart_edit_tool_definition() -> StarTool {
                         "description": concat!(
                             "Replace all occurrences (true) or just the first one (false).\n",
                             "**Default: false** (replace only first occurrence)\n\n",
-                            "⚠️ Use replace_all=true carefully - make sure old_string is unique enough!"
+                            "Use replace_all=true carefully - make sure old_string is unique enough!"
                         )
                     }));
 
@@ -119,7 +119,7 @@ pub fn validate_and_format_params(
     // 1. 检查文件路径
     if file_path.trim().is_empty() {
         return Err(
-            "❌ file_path is empty. Please provide the path to the file you want to edit.\n\
+            "file_path is empty. Please provide the path to the file you want to edit.\n\
              Example: 'src/main.rs'"
                 .to_string(),
         );
@@ -128,8 +128,8 @@ pub fn validate_and_format_params(
     // 2. 检查 old_string
     if old_string.trim().is_empty() {
         return Err(
-            "❌ old_string is empty. You need to specify what code to replace.\n\
-             💡 Tip: Include 3-5 lines of context to make the match unique."
+            "old_string is empty. You need to specify what code to replace.\n\
+             Tip: Include 3-5 lines of context to make the match unique."
                 .to_string(),
         );
     }
@@ -140,8 +140,8 @@ pub fn validate_and_format_params(
     // 4. 检查是否相同
     if old_string == new_string {
         return Err(
-            "❌ old_string and new_string are identical. Nothing to replace.\n\
-             💡 Did you forget to modify the code?"
+            "old_string and new_string are identical. Nothing to replace.\n\
+             Did you forget to modify the code?"
                 .to_string(),
         );
     }
@@ -149,9 +149,9 @@ pub fn validate_and_format_params(
     // 5. 警告：单行匹配可能不唯一
     if old_string.lines().count() == 1 && old_string.len() < 30 {
         crate::utils::logging::append_agent_log_line(
-            "⚠️ WARNING: Your old_string is very short (single line, < 30 chars).\n\
+            "WARNING: Your old_string is very short (single line, < 30 chars).\n\
              If this appears multiple times in the file, only the FIRST occurrence will be replaced.\n\
-             💡 Consider including more context (3-5 lines) for better precision."
+             Consider including more context (3-5 lines) for better precision."
         );
     }
 
@@ -172,18 +172,18 @@ pub fn format_result_for_ai(
         // 成功：告诉 AI 使用了哪个策略
         if let Some(strategy) = strategy_used {
             let strategy_emoji = match strategy {
-                "exact" => "⚡",
-                "flexible" => "🔧",
-                "regex" => "🎯",
-                "llm" => "🤖",
-                _ => "✅",
+                "exact" => "",
+                "flexible" => "",
+                "regex" => "",
+                "llm" => "",
+                _ => "",
             };
 
             formatted.output = Some(format!(
                 "{} Edit successful using **{}** strategy!\n\
-                 📝 File: {}\n\
+                 File: {}\n\
                  {}\n\n\
-                 💡 Strategy used:\n\
+                 Strategy used:\n\
                  - exact: Exact string match (fastest)\n\
                  - flexible: Ignoring indentation differences\n\
                  - regex: Tolerating formatting variations\n\
@@ -197,7 +197,7 @@ pub fn format_result_for_ai(
     } else {
         // 失败：提供可操作的建议
         formatted.error = Some(format!(
-            "❌ Failed to edit file: {}\n\n\
+            "Failed to edit file: {}\n\n\
              **Possible reasons:**\n\
              1. The old_string doesn't exist in the file (typo? outdated?)\n\
              2. The file was already modified by previous edits\n\
@@ -231,7 +231,7 @@ pub fn generate_recovery_suggestions(
 
     // 建议 1: 先查看文件
     suggestions.push(format!(
-        "📖 First, view the file to see current content:\n\
+        "First, view the file to see current content:\n\
          ```json\n\
          {{\n\
            \"tool\": \"Read\",\n\
@@ -246,12 +246,12 @@ pub fn generate_recovery_suggestions(
         || error_msg.to_lowercase().contains("string not found")
     {
         suggestions.push(
-            "🔍 The old_string was not found in the file.\n\
+            "The old_string was not found in the file.\n\
              Possible reasons:\n\
              - The file was already edited in a previous step\n\
              - There's a typo in your old_string\n\
              - The file content is different from what you expected\n\n\
-             💡 After viewing the file, update your old_string to match the actual content."
+             After viewing the file, update your old_string to match the actual content."
                 .to_string(),
         );
     }
@@ -261,7 +261,7 @@ pub fn generate_recovery_suggestions(
         || error_msg.to_lowercase().contains("file not found")
     {
         suggestions.push(format!(
-            "📂 The file '{}' doesn't exist.\n\
+            "The file '{}' doesn't exist.\n\
              - Check if the path is correct (typo?)\n\
              - Maybe you need to create it first with `Write`\n\
              - Or search for the file with `Glob`",

@@ -1,6 +1,6 @@
 use crate::agent::messaging::AsyncMessageQueue;
 use crate::agent::StarAgent;
-use crate::core::confirmation_bus::types::{Message, MessageBusType, ToolConfirmationResponse};
+use crate::core::confirmation_bus::types::{Message, ToolConfirmationResponse};
 use crate::runtime::messages::{
     AgentRequest, PendingCheckpointAction, RuntimeSettingsMutation, StreamMessage, StreamStartKind,
 };
@@ -27,11 +27,6 @@ enum DeferredContextAction {
         last_usage: Option<crate::types::StarUsage>,
         response: mpsc::Sender<Result<(), String>>,
     },
-    Restore {
-        messages: Vec<crate::types::StarMessage>,
-        pending_local_context: Vec<String>,
-        response: mpsc::Sender<Result<(), String>>,
-    },
     /// `/subtask` 在流式回合中到达时不能读 agent 的最终上下文；排到回合结束后
     /// 启动，fork 才能看到本轮完整产出。
     RunSubtask {
@@ -39,7 +34,7 @@ enum DeferredContextAction {
         description: String,
         response: mpsc::Sender<Result<crate::agent::subagent::runner::AsyncLaunchResult, String>>,
     },
-    /// 此项必须排在 save/restore 等上下文变更之后执行，确保快照拿到流结束同步的原生消息。
+    /// 此项排在先到达的上下文变更之后，确保退出快照拿到本轮同步的原生消息。
     Shutdown {
         response: mpsc::Sender<Result<(), String>>,
     },
@@ -47,6 +42,8 @@ enum DeferredContextAction {
 
 #[derive(Default)]
 pub struct DeferredRuntimeActions {
+    /// 取消状态与 abort flag 分离，保证重复 Abort 不会重复运行 hook 或发送提示。
+    abort_notified: bool,
     /// 运行时设置必须保留 UI 到达顺序：在流式回合结束后逐项确认，绝不能把
     /// 模型和 thinking 的最新值各自覆盖成两条无序的副作用。
     pending_runtime_settings: VecDeque<RuntimeSettingsMutation>,
@@ -93,9 +90,10 @@ pub struct StreamingRequestContext<'a> {
     pub current_model_snapshot: &'a str,
     pub project_root: Option<&'a Path>,
     pub abort_flag: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub steering_queue: &'a Arc<AsyncMessageQueue<(u64, String)>>,
+    pub steering_queue: &'a Arc<AsyncMessageQueue<(u64, crate::types::UserInput)>>,
     pub steering_signal: &'a Arc<Notify>,
     pub message_bus: &'a Arc<crate::core::confirmation_bus::MessageBus>,
+    pub(crate) subagent_tasks: Option<crate::agent::subagent::tasks::SharedSubagentTasks>,
     /// 运行中切模型的交接槽。回合跑起来之后 `StarAgent` 是被独占借出的，
     /// 运行时够不到它的 client —— 靠这个槽把用户选中的模型递进去。
     pub model_switch_cell: &'a crate::agent::model_switch::ModelSwitchCell,
@@ -106,9 +104,39 @@ pub async fn handle_streaming_request(
     request: Option<AgentRequest>,
     context: StreamingRequestContext<'_>,
 ) -> StreamingRequestOutcome {
+    if deferred
+        .pending_context_actions
+        .iter()
+        .any(|action| matches!(action, DeferredContextAction::Shutdown { .. }))
+    {
+        // Shutdown 是上下文队列的屏障：其后的动作不会执行，必须及时答复而非悬空。
+        // 不挡确认、定向停止等安全控制，也不在这里启动新的主回合。
+        match request {
+            Some(AgentRequest::SaveSession { response, .. }) => {
+                let _ = response
+                    .send(Err(crate::core::i18n::t1("ui.session.restore.worker_busy")))
+                    .await;
+                return StreamingRequestOutcome::Continue;
+            }
+            Some(AgentRequest::RunSubtask { response, .. }) => {
+                let _ = response
+                    .send(Err(crate::core::i18n::t1("ui.session.restore.worker_busy")))
+                    .await;
+                return StreamingRequestOutcome::Continue;
+            }
+            Some(AgentRequest::AppendContext { .. } | AgentRequest::ResetSession) => {
+                return StreamingRequestOutcome::Continue;
+            }
+            _ => {}
+        }
+    }
     match request {
         Some(AgentRequest::Abort) => {
             context.abort_flag.store(true, Ordering::SeqCst);
+            if deferred.abort_notified {
+                return StreamingRequestOutcome::Abort;
+            }
+            deferred.abort_notified = true;
             crate::runtime::hooks::run_stop_hooks(
                 context.project_root,
                 context.user_message,
@@ -127,15 +155,32 @@ pub async fn handle_streaming_request(
                 "user_abort",
             )
             .await;
-            let _ = context
-                .tx
-                .send(StreamMessage::Done {
-                    message_id: context.message_id,
-                })
-                .await;
+            // Done 由流的拥有者在排空并交还原生上下文后统一发布。
             StreamingRequestOutcome::Abort
         }
+        Some(AgentRequest::StopBackgroundAgent { task_id }) => {
+            let result = match context.subagent_tasks.as_ref() {
+                Some(tasks) => tasks.lock().await.request_stop(&task_id),
+                None => Err("Background task registry unavailable".to_string()),
+            };
+            let _ = context
+                .tx
+                .send(StreamMessage::BackgroundAgentStopResult { task_id, result })
+                .await;
+            StreamingRequestOutcome::Continue
+        }
         Some(AgentRequest::Shutdown { response }) => {
+            if deferred
+                .pending_context_actions
+                .iter()
+                .any(|action| matches!(action, DeferredContextAction::Shutdown { .. }))
+            {
+                // 首个退出请求拥有最终快照回执，重复请求不能被静默排到它之后。
+                let _ = response
+                    .send(Err(crate::core::i18n::t1("ui.session.restore.worker_busy")))
+                    .await;
+                return StreamingRequestOutcome::Shutdown;
+            }
             // 不直接丢掉 outer stream：它负责接收 agent loop 的最终 session_messages。
             // 保持 drain，等取消后的 Done 抵达再让 worker 统一收尾。
             context.abort_flag.store(true, Ordering::SeqCst);
@@ -237,11 +282,30 @@ pub async fn handle_streaming_request(
                 .await;
             StreamingRequestOutcome::Continue
         }
+        Some(AgentRequest::WithdrawMessage { message_id }) => {
+            let withdrawn = context
+                .steering_queue
+                .remove_first(|(id, _)| *id == message_id)
+                .is_some();
+            let _ = context
+                .tx
+                .send(StreamMessage::MessageWithdrawal {
+                    message_id,
+                    withdrawn,
+                })
+                .await;
+            StreamingRequestOutcome::Continue
+        }
         Some(AgentRequest::SendMessage {
             message_id,
             message,
         }) => {
-            let _ = context.steering_queue.enqueue((message_id, message));
+            let _ = context.steering_queue.enqueue((message_id, message.into()));
+            context.steering_signal.notify_one();
+            StreamingRequestOutcome::Continue
+        }
+        Some(AgentRequest::SendUserInput { message_id, input }) => {
+            let _ = context.steering_queue.enqueue((message_id, input));
             context.steering_signal.notify_one();
             StreamingRequestOutcome::Continue
         }
@@ -338,22 +402,12 @@ pub async fn handle_streaming_request(
             StreamingRequestOutcome::Continue
         }
         Some(AgentRequest::ListCheckpoints { message_id }) => {
-            let _ = context
-                .tx
-                .send(StreamMessage::Done {
-                    message_id: context.message_id,
-                })
-                .await;
+            context.abort_flag.store(true, Ordering::SeqCst);
             deferred.pending_checkpoint_action = Some(PendingCheckpointAction::List { message_id });
             StreamingRequestOutcome::Break
         }
         Some(AgentRequest::RestoreCheckpoint { message_id, id }) => {
-            let _ = context
-                .tx
-                .send(StreamMessage::Done {
-                    message_id: context.message_id,
-                })
-                .await;
+            context.abort_flag.store(true, Ordering::SeqCst);
             deferred.pending_checkpoint_action =
                 Some(PendingCheckpointAction::Restore { message_id, id });
             StreamingRequestOutcome::Break
@@ -364,6 +418,7 @@ pub async fn handle_streaming_request(
             approved,
             always_allow,
         }) => {
+            context.abort_flag.store(true, Ordering::SeqCst);
             deferred.pending_tool_confirmation =
                 Some((tool_calls, message_id, approved, always_allow));
             StreamingRequestOutcome::Break
@@ -405,18 +460,15 @@ pub async fn handle_streaming_request(
                 });
             StreamingRequestOutcome::Continue
         }
-        Some(AgentRequest::RestoreSession {
-            messages,
-            pending_local_context,
-            response,
-        }) => {
-            deferred
-                .pending_context_actions
-                .push_back(DeferredContextAction::Restore {
-                    messages,
-                    pending_local_context,
-                    response,
-                });
+        Some(AgentRequest::RestoreSession { .. }) => {
+            // UI 取消宽限期结束不代表 worker 已结束当前回合。正在流式时不换上下文，
+            // 否则本轮迟到的输出或收尾动作可能落到新会话。
+            let _ = context
+                .tx
+                .send(StreamMessage::SessionRestoreFinished(Err(
+                    crate::core::i18n::t1("ui.session.restore.worker_busy"),
+                )))
+                .await;
             StreamingRequestOutcome::Continue
         }
         Some(AgentRequest::ChangeWorkingDirectory { response, .. }) => {
@@ -498,20 +550,14 @@ pub async fn apply_deferred_context_actions(
                 .map_err(|error| error.to_string());
                 let _ = response.send(result).await;
             }
-            DeferredContextAction::Restore {
-                messages,
-                pending_local_context,
-                response,
-            } => {
-                agent.replace_session_context(messages, pending_local_context);
-                let _ = response.send(Ok(())).await;
-            }
             DeferredContextAction::RunSubtask {
                 task,
                 description,
                 response,
             } => {
-                let result = agent.spawn_forked_background_subtask(task, description);
+                let result = agent
+                    .spawn_forked_background_subtask(task, description)
+                    .await;
                 let _ = response.send(result).await;
             }
             DeferredContextAction::Shutdown { response } => return Some(response),
@@ -846,6 +892,60 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stopping_a_background_agent_does_not_abort_the_lead_turn() {
+        let mut deferred = DeferredRuntimeActions::default();
+        let (tx, mut rx) = mpsc::channel(2);
+        let steering_queue = Arc::new(AsyncMessageQueue::new());
+        let steering_signal = Arc::new(Notify::new());
+        let message_bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let model_switch_cell = crate::agent::model_switch::new_cell();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let tasks = Arc::new(tokio::sync::Mutex::new(
+            crate::agent::subagent::tasks::SubagentTasks::default(),
+        ));
+        {
+            let mut registry = tasks.lock().await;
+            registry.register("background-a", "scan".into(), "unused.txt".into());
+            registry.attach_cancel("background-a", cancel_flag.clone());
+        }
+        let outcome = handle_streaming_request(
+            &mut deferred,
+            Some(AgentRequest::StopBackgroundAgent {
+                task_id: "background-a".into(),
+            }),
+            StreamingRequestContext {
+                tx: &tx,
+                message_id: 7,
+                user_message: "lead turn remains active",
+                current_model_snapshot: "model-a",
+                project_root: None,
+                abort_flag: &abort_flag,
+                steering_queue: &steering_queue,
+                steering_signal: &steering_signal,
+                message_bus: &message_bus,
+                subagent_tasks: Some(tasks),
+                model_switch_cell: &model_switch_cell,
+            },
+        )
+        .await;
+
+        assert_eq!(outcome, StreamingRequestOutcome::Continue);
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamMessage::BackgroundAgentStopResult {
+                task_id,
+                result: Ok(true),
+            }) if task_id == "background-a"
+        ));
+        assert!(cancel_flag.load(Ordering::SeqCst));
+        assert!(!abort_flag.load(Ordering::SeqCst));
+    }
+
     /// 运行中切模型：改动要被递进共享槽 —— 运行中的回合靠它在下一次请求前换上
     /// 新模型（Claude Code / OpenCode 的做法）。原来这里只排队等轮末生效，于是
     /// "切不动"：一轮跑得久、或者卡住时，切换就一直不落地。
@@ -890,6 +990,7 @@ mod tests {
                 steering_queue: &steering_queue,
                 steering_signal: &steering_signal,
                 message_bus: &message_bus,
+                subagent_tasks: None,
                 model_switch_cell: &model_switch_cell,
             },
         )
@@ -906,6 +1007,56 @@ mod tests {
         // 轮末的权威安装与回执仍要排队 —— 长寿命 agent 的 client 和 UI 的
         // acknowledgement 都由它负责。
         assert_eq!(deferred.pending_runtime_settings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn streaming_message_reaches_current_turn_queue_once() {
+        let mut deferred = DeferredRuntimeActions::default();
+        let (tx, _rx) = mpsc::channel(1);
+        let steering_queue = Arc::new(AsyncMessageQueue::new());
+        let steering_signal = Arc::new(Notify::new());
+        let message_bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let model_switch_cell = crate::agent::model_switch::new_cell();
+        let outcome = handle_streaming_request(
+            &mut deferred,
+            Some(AgentRequest::SendMessage {
+                message_id: 8,
+                message: "只分析，不要改文件".into(),
+            }),
+            StreamingRequestContext {
+                tx: &tx,
+                message_id: 7,
+                user_message: "test",
+                current_model_snapshot: "local-model",
+                project_root: None,
+                abort_flag: &abort_flag,
+                steering_queue: &steering_queue,
+                steering_signal: &steering_signal,
+                message_bus: &message_bus,
+                subagent_tasks: None,
+                model_switch_cell: &model_switch_cell,
+            },
+        )
+        .await;
+        assert_eq!(outcome, StreamingRequestOutcome::Continue);
+        let (id, input) = steering_queue
+            .try_next()
+            .expect("current turn receives steering");
+        assert_eq!(id, 8);
+        assert_eq!(input.text, "只分析，不要改文件");
+        assert!(steering_queue.try_next().is_none());
+        assert!(deferred.pending_context_actions.is_empty());
+        assert!(!abort_flag.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            steering_signal.notified(),
+        )
+        .await
+        .expect("steering wakes the worker");
     }
 
     #[tokio::test]
@@ -939,6 +1090,7 @@ mod tests {
                 steering_queue: &steering_queue,
                 steering_signal: &steering_signal,
                 message_bus: &message_bus,
+                subagent_tasks: None,
                 model_switch_cell: &model_switch_cell,
             },
         )
@@ -955,6 +1107,50 @@ mod tests {
             Some(DeferredContextAction::RunSubtask { task, .. })
                 if task == "check the regression"
         ));
+    }
+
+    #[tokio::test]
+    async fn restore_during_an_active_turn_is_rejected_without_deferring_a_context_swap() {
+        let mut deferred = DeferredRuntimeActions::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let steering_queue = Arc::new(AsyncMessageQueue::new());
+        let steering_signal = Arc::new(Notify::new());
+        let message_bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let model_switch_cell = crate::agent::model_switch::new_cell();
+
+        let outcome = handle_streaming_request(
+            &mut deferred,
+            Some(AgentRequest::RestoreSession {
+                messages: Vec::new(),
+                pending_local_context: Vec::new(),
+            }),
+            StreamingRequestContext {
+                tx: &tx,
+                message_id: 7,
+                user_message: "fixture turn",
+                current_model_snapshot: "active-model",
+                project_root: None,
+                abort_flag: &abort_flag,
+                steering_queue: &steering_queue,
+                steering_signal: &steering_signal,
+                message_bus: &message_bus,
+                subagent_tasks: None,
+                model_switch_cell: &model_switch_cell,
+            },
+        )
+        .await;
+
+        assert_eq!(outcome, StreamingRequestOutcome::Continue);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(StreamMessage::SessionRestoreFinished(Err(_)))
+        ));
+        assert!(deferred.pending_context_actions.is_empty());
+        assert!(!abort_flag.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -983,6 +1179,7 @@ mod tests {
                 steering_queue: &steering_queue,
                 steering_signal: &steering_signal,
                 message_bus: &message_bus,
+                subagent_tasks: None,
                 model_switch_cell: &model_switch_cell,
             },
         )
@@ -1138,8 +1335,20 @@ pub async fn apply_deferred_runtime_actions(
                 .await;
             let _ = tx.send(StreamMessage::Done { message_id }).await;
         } else {
-            match agent.compress_context(instructions.as_deref()).await {
-                Ok(msg) => {
+            match agent
+                .compress_context_with_stats(instructions.as_deref())
+                .await
+            {
+                Ok((msg, trace_payload)) => {
+                    if let Some(payload) = trace_payload {
+                        let _ = tx
+                            .send(StreamMessage::Trace {
+                                message_id,
+                                event: "auto_compact".to_string(),
+                                payload,
+                            })
+                            .await;
+                    }
                     let _ = tx
                         .send(StreamMessage::Content {
                             message_id,
@@ -1164,7 +1373,7 @@ pub async fn apply_deferred_runtime_actions(
     if let Some((kind, message_id, question)) = deferred.pending_generate_note.take() {
         let content = match agent.generate_note(kind, question).await {
             Ok(text) => text,
-            Err(e) => format!("⚠️ {}", e),
+            Err(e) => format!("{}", e),
         };
         let _ = tx
             .send(StreamMessage::NoteGenerated {
@@ -1229,26 +1438,21 @@ pub async fn apply_deferred_runtime_actions(
                     }
                 }
 
-                // After tool execution, check if mode was changed by on_confirm callback.
-                // The on_confirm callback sets mode via tokio::spawn, so we wait briefly
-                // and then broadcast the current state to UI.
+                // 计划工具只在实际执行成功后切换策略；读取总线中的已提交状态，
+                // 再同步到长寿命 agent 与 UI，不能用预先缓存的模式伪造成功。
                 if matches!(
                     crate::core::tools::constants::resolve_registered_tool_name(
                         &tool_call.function.name
                     ),
                     "EnterPlanMode" | "ExitPlanMode"
                 ) {
-                    // Give the async on_confirm callback time to execute
-                    // Use multiple yields to ensure the spawned task completes
-                    for _ in 0..10 {
-                        tokio::task::yield_now().await;
+                    if let Some(bus) = agent.runtime_message_bus() {
+                        let mode: crate::types::ApprovalMode = bus.approval_mode().await.into();
+                        if mode != agent.get_approval_mode() {
+                            agent.set_approval_mode(mode.clone());
+                            let _ = tx.send(StreamMessage::ApprovalModeChanged { mode }).await;
+                        }
                     }
-                    // Small delay to ensure spawned task completes
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    let current_mode = agent.get_approval_mode();
-                    let _ = tx
-                        .send(StreamMessage::ApprovalModeChanged { mode: current_mode })
-                        .await;
                 }
             }
 

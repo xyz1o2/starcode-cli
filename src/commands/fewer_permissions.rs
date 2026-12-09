@@ -18,13 +18,13 @@
 //!   redirections, command substitution, `find -exec`, `grep --pre`, and MCP
 //!   tools with mutating verbs are excluded.
 
-use crate::commands::activity::{self, ActivityScan, ToolCallRecord};
+use crate::commands::activity::{self, ActivityScan};
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::core::policy::settings_rules::{self, PermissionRuleSpec, RuleVerdict};
 use crate::core::policy::SettingsPermissions;
 use crate::runtime::messages::AgentRequest;
 use crate::types::ChatEntry;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -146,7 +146,7 @@ struct Summary {
     candidates: Vec<Candidate>,
 }
 
-pub async fn run(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if args
         .iter()
         .any(|arg| arg == "-h" || arg == "--help" || arg == "help")

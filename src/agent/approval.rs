@@ -6,7 +6,6 @@
 use std::sync::{Arc, Mutex};
 
 use crate::core::confirmation_bus::MessageBus;
-use crate::core::policy::types::ApprovalMode as PolicyApprovalMode;
 use crate::types::ApprovalMode;
 
 fn spawn_and_log_panic(fut: impl std::future::Future<Output = ()> + Send + 'static) {

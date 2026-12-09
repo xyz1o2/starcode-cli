@@ -141,6 +141,15 @@ pub struct ManagedHook {
     /// 从 settings.json 导入时带上；`/hooks add` 建的一律 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
+    /// Claude Code 的 `once`：本会话里只在第一次命中时执行，之后整段会话
+    /// 跳过（无论成功失败，CC 语义是 "deactivating it after its first
+    /// execution"）。settings.json 导入时带上；`/hooks add` 建的一律 false。
+    #[serde(default)]
+    pub once: bool,
+    /// Claude Code 的 `statusMessage`：hook 执行时展示给用户的一行说明。
+    /// 展示面（阻塞消息、`/hooks run` 输出）优先用它替代 hook 名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
 }
 
 /// 按 Claude Code 的 matcher 语义判断某条工具事件是否命中。
@@ -170,8 +179,7 @@ pub fn matcher_matches(matcher: Option<&str>, tool_name: Option<&str>) -> bool {
         pattern
             .split(['|', ','])
             .map(|s| s.trim())
-            // 折叠大小写：注册名是 PascalCase，hook 配置里写 `edit` 很常见。
-            // 逐字相等会让用户的 hook 静默不触发，而 hook 不触发没有任何提示。
+            // 普通工具事件维持精确名称匹配；子代理别名由生命周期事件单独处理。
             .any(|exact| !exact.is_empty() && exact.eq_ignore_ascii_case(tool_name))
     } else {
         match regex::Regex::new(pattern) {
@@ -379,6 +387,8 @@ pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String>
             source: Some(plugin_hook.source),
             working_dir: Some(plugin_hook.working_dir),
             matcher: None,
+            once: false,
+            status_message: None,
         });
     }
 
@@ -428,6 +438,8 @@ pub async fn add_hook(
         source: None,
         working_dir: None,
         matcher: None,
+        once: false,
+        status_message: None,
     };
 
     store.hooks.push(hook.clone());

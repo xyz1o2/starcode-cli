@@ -26,6 +26,12 @@ const DEFAULT_AUTO_CODEBASE_SEARCH_MAX_FILE_BYTES: u64 = 256 * 1024;
 const DEFAULT_AUTO_CODEBASE_SEARCH_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_AUTO_CODEBASE_SEARCH_TIMEOUT_MS: u64 = 5_000;
 const CODEBASE_SEARCH_PROGRESS_EVERY_FILES: usize = 120;
+const DEFAULT_LEXICAL_RESULT_LIMIT: usize = 5;
+const MAX_LEXICAL_SNIPPET_LINES: usize = 60;
+const MAX_LEXICAL_SNIPPET_CHARS: usize = 3000;
+const DEFAULT_STRUCTURE_SYMBOL_LIMIT: usize = 2;
+const DEFAULT_STRUCTURE_SOURCE_LINES: usize = 40;
+const MAX_STRUCTURE_SOURCE_CHARS: usize = 3000;
 
 /// 语义索引可纳入的**唯一权威**扩展名白名单。
 ///
@@ -81,6 +87,16 @@ pub struct CodebaseSearchParams {
     pub path: Option<String>,
     #[serde(default)]
     pub budget_profile: Option<String>,
+    #[serde(default = "default_codebase_search_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default)]
+    pub max_symbols: Option<usize>,
+}
+
+fn default_codebase_search_mode() -> String {
+    "lexical".to_string()
 }
 
 pub struct CodebaseSearchInvocation {
@@ -625,13 +641,36 @@ impl ToolInvocation for CodebaseSearchInvocation {
         let query = self.params.query.clone();
         let path = self.params.path.clone();
         let budget_profile = self.params.budget_profile.clone();
+        let mode = self.params.mode.clone();
+        let depth = self.params.depth.unwrap_or(2).clamp(1, 4);
+        let max_symbols = self
+            .params
+            .max_symbols
+            .unwrap_or(DEFAULT_STRUCTURE_SYMBOL_LIMIT)
+            .clamp(1, 5);
         let cache = self.tool.search_cache.clone();
 
         Box::pin(async move {
             let root_path = resolve_codebase_search_root(&self.tool.config, path.as_deref());
 
-            let results =
-                run_codebase_search(root_path, query, budget_profile, update_output, cache).await;
+            let results = if mode.eq_ignore_ascii_case("structure") {
+                let limits = ExploreLimits {
+                    max_symbols,
+                    depth,
+                    max_source_lines: DEFAULT_STRUCTURE_SOURCE_LINES,
+                };
+                match tokio::task::spawn_blocking(move || {
+                    explore_symbol(&root_path, &query, limits)
+                })
+                .await
+                {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(error)) => format!("Structure search failed: {error}"),
+                    Err(error) => format!("Structure search worker failed: {error}"),
+                }
+            } else {
+                run_codebase_search(root_path, query, budget_profile, update_output, cache).await
+            };
 
             Ok(CoreToolResult {
                 llm_content: Some(results.clone()),
@@ -661,7 +700,7 @@ impl BaseDeclarativeTool for CodebaseSearchTool {
         // （槽 `ranked-cross-file-locate`）。
         // 注意长度受 `compact_tool_definition` 的 160 字符上限约束，
         // `core::prompts::tests::ace_tool_descriptions_fit_compact_limit` 会盯着。
-        "Ranked cross-file search — top relevant regions with match signals, not every raw match. The index is LEXICAL: the query must be code-side terms (identifiers, type names, technical nouns, path fragments) — never the user's sentence verbatim. Use when you know roughly the code's words; for exact strings use Grep."
+        "Search code in lexical mode by default, or use structure mode for callers/callees and impact of a known symbol. Structure mode returns source and call relationships; exact text matches belong to Grep."
     }
 
     fn kind(&self) -> Kind {
@@ -672,9 +711,26 @@ impl BaseDeclarativeTool for CodebaseSearchTool {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["lexical", "structure"],
+                    "description": "Search mode. Defaults to lexical. Use structure for callers, callees, and impact of a known symbol."
+                },
                 "query": {
                     "type": "string",
-                    "description": "Code-side keywords whose terms appear in the code (e.g. 'retry backoff', 'parse config toml'). Do not pass the user's sentence — the index holds identifiers, paths and English comments, so a Chinese or question-shaped phrasing matches nothing. If the request is in another language, translate it yourself into the words the code would use. Keywords, not a full question: a sentence dilutes the ranking."
+                    "description": "In lexical mode, code-side keywords whose terms appear in code. In structure mode, a known function, method, or type symbol name."
+                },
+                "depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4,
+                    "description": "Structure mode call-chain depth (default: 2)."
+                },
+                "max_symbols": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "description": "Structure mode maximum matching symbols to expand (default: 2)."
                 },
                 "path": {
                     "type": "string",
@@ -1091,6 +1147,34 @@ enum EngineSource {
 /// 3. 冷启动 → 触发后台构建并返回 Warming，让本次查询降级到 Grep，
 ///    绝不在查询路径上同步做全量构建卡住 agent。
 /// 协调器不可用（未启动/上次后台重建失败）时回退旧的同步构建路径。
+fn rebuild_unmanaged_root(
+    root: &Path,
+    limits: CodebaseSearchLimits,
+    update_output: &Option<ProgressCallback>,
+    cache: &Arc<SearchEngineCacheManager>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    crate::core::context::watcher::with_rebuild_slot(|| {
+        if !root.is_dir() {
+            return Err(std::io::Error::other("index root does not exist").into());
+        }
+        let index = crate::core::context::indexer::Indexer::new(root).index_project()?;
+        if index.truncated {
+            return Err(std::io::Error::other(
+                "index rebuild is incomplete (byte budget exhausted)",
+            )
+            .into());
+        }
+        let key = (root.canonicalize()?, limits.cache_key());
+        if !index.new_blobs.is_empty()
+            || !index.removed_blobs.is_empty()
+            || cache.get_engine(&key, index_mtime(root)).is_none()
+        {
+            update_engine_in_cache_with_limits(root, cache, &index, limits, update_output.clone())?;
+        }
+        Ok(())
+    })
+}
+
 fn resolve_engine(
     root: &Path,
     limits: CodebaseSearchLimits,
@@ -1106,47 +1190,32 @@ fn resolve_engine(
             return Ok((engine, IndexStats::default(), EngineSource::Fresh));
         }
 
-        if let Some((stale_engine, _)) = manager.get_engine_stale(&cache_key) {
-            crate::core::context::watcher::request_refresh(root);
-            return Ok((stale_engine, IndexStats::default(), EngineSource::Stale));
+        let managed = Arc::ptr_eq(
+            manager,
+            &crate::core::context::search_cache::shared_search_cache(),
+        ) && crate::core::context::watcher::is_healthy(root)?;
+        if managed {
+            if let Some((stale_engine, _)) = manager.get_engine_stale(&cache_key) {
+                if crate::core::context::watcher::request_refresh(root)? {
+                    return Ok((stale_engine, IndexStats::default(), EngineSource::Stale));
+                }
+            }
         }
 
-        // 冷启动：协调器可用且未发生过失败 → 后台构建 + Warming 兜底
-        //
-        // 但**只有查询的就是协调器实际在重建的那个 root** 时才能走这条路。
-        // 协调器是进程级单例，它只重建第一次交给它的那棵树；对别的 root
-        // （典型：把查询缩到子目录）走 Warming = 永远等不到引擎 —— 后台根本
-        // 不会给那个 root 建索引，而查询侧一次又一次看到同一条 "still
-        // building"。现场：缩到单目录后连着几次都是 Warming，而全仓查询
-        // 同样等不到（协调器的 root 是启动时的 cwd，查询 root 与它不一致）。
-        //
-        // 非托管 root 直接同步构建：它没被后台覆盖，只能自己建。子目录通常
-        // 很小，同步构建代价可接受；大目录则会走上面的超时兜底。
-        let coordinator_engaged = crate::core::context::watcher::is_started();
-        let root_is_managed = crate::core::context::watcher::rebuild_root()
-            .map(|managed| managed == canonical_root)
-            .unwrap_or(false);
-        if coordinator_engaged
-            && root_is_managed
-            && !crate::core::context::watcher::last_rebuild_failed()
-        {
-            crate::core::context::watcher::request_refresh(root);
+        if managed && crate::core::context::watcher::request_refresh(root)? {
             return Ok((
                 SearchEngine::new(),
                 IndexStats::default(),
                 EngineSource::Warming,
             ));
         }
-        // 协调器不可用 → 同步构建（旧行为）
-        let (engine, stats) = build_search_engine_from_fs(root, limits, update_output)?;
-        manager.put_engine(
-            cache_key,
-            CachedSearchEngine {
-                engine: engine.clone(),
-                index_mtime: current_mtime,
-            },
-        );
-        return Ok((engine, stats, EngineSource::Fresh));
+        rebuild_unmanaged_root(root, limits, update_output, manager)?;
+        let engine = manager
+            .get_engine(&cache_key, index_mtime(root))
+            .ok_or_else(|| {
+                std::io::Error::other("index rebuild completed without a fresh engine")
+            })?;
+        return Ok((engine, IndexStats::default(), EngineSource::Fresh));
     }
 
     // 无缓存（standalone/测试）：保持旧的同步构建行为
@@ -1161,8 +1230,17 @@ fn search_codebase_with_limits(
     limits: CodebaseSearchLimits,
     cache: Option<&Arc<SearchEngineCacheManager>>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    // ── Query result cache ────────────────────────────────────────────────────
-    // Check the parking_lot-based LRU cache (no poisoning risk).
+    // 非托管根没有监听新鲜度保证，查询缓存前必须经 Indexer 验证磁盘。
+    if let Some(manager) = cache {
+        let managed = Arc::ptr_eq(
+            manager,
+            &crate::core::context::search_cache::shared_search_cache(),
+        ) && crate::core::context::watcher::is_healthy(root)?;
+        if !managed {
+            rebuild_unmanaged_root(root, limits, &update_output, manager)?;
+        }
+    }
+    let query_revision = cache.map(|manager| manager.revision());
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let current_mtime = index_mtime(root);
     let query_cache_key = (canonical_root.clone(), query.to_string(), current_mtime);
@@ -1191,9 +1269,9 @@ fn search_codebase_with_limits(
         TOP_N_CANDIDATE
     };
     let final_cap = if conservative {
-        TOP_N_FINAL / 2
+        DEFAULT_LEXICAL_RESULT_LIMIT / 2
     } else {
-        TOP_N_FINAL
+        DEFAULT_LEXICAL_RESULT_LIMIT
     };
 
     if matches!(source, EngineSource::Warming) {
@@ -1262,7 +1340,6 @@ fn search_codebase_with_limits(
     // This dual-strategy approach surfaces results that either strategy alone would miss.
     const TOP_N_CANDIDATE: usize = 40;
     const TOP_N_FUSED: usize = 25;
-    const TOP_N_FINAL: usize = 10;
 
     let progress_msg = if was_cached {
         "Using cached index · RRF hybrid search"
@@ -1374,12 +1451,12 @@ fn search_codebase_with_limits(
     // 字面独有候选（`file:0`）不在语义结果里，lookup 查不到 —— 这里补一份
     // 最小可用的 SearchResult，让它照样能进重排。分数给 0：它靠 RRF 的
     // 排名位置进入，而不是靠伪造的高分挤掉语义真正命中的块。
-    let mut rerank_candidates: Vec<RerankCandidate> = fused
+    let rerank_candidates: Vec<RerankCandidate> = fused
         .iter()
         .filter_map(|f| {
             result_lookup.get(&f.id).map(|r| (*r).clone()).or_else(|| {
                 let (file_path, start_line) = f.id.rsplit_once(':')?;
-                let start_line: usize = start_line.parse().ok()?;
+                let _start_line: usize = start_line.parse().ok()?;
                 let chunk = literal_only_files.get(file_path)?.clone();
                 Some(crate::core::context::search_engine::SearchResult {
                     file_path: file_path.to_string(),
@@ -1412,9 +1489,9 @@ fn search_codebase_with_limits(
     // 重复 token —— 正常路径一行头部 + 结果正文就够了。
     let mut output = String::new();
     output.push_str(&format!(
-        "Ranked results for '{}' — {} file(s):\n",
-        query,
+        "CodebaseSearch: {} result(s) for `{}`.\n",
         reranked.len(),
+        query,
     ));
     if matches!(source, EngineSource::Stale) {
         output.push_str(
@@ -1490,26 +1567,29 @@ fn search_codebase_with_limits(
     // ── 有结果：正常渲染 ────────────────────────────────────────────────────────
     for r in &reranked {
         let c = &r.candidate;
-        // 元数据行按有无内容输出：Matched terms / Signals 空的时候不再各占
-        // 一行 "Matched terms: " 空壳（把非空的 and/in 这类词显示出来更吵）。
+        // Terms 为空时不输出空壳行；评分与内部重排信号对模型没有额外价值。
         output.push_str(&format!(
-            "File: {} (Score: {:.2}, Lines: {}-{})\n",
-            c.file_path, r.final_score, c.start_line, c.end_line
+            "{}:{}-{}\n",
+            c.file_path, c.start_line, c.end_line
         ));
         if let Some(ctx) = &c.context_header {
             output.push_str(&format!("Context: {}\n", ctx));
         }
         if !c.matched_terms.is_empty() {
-            output.push_str(&format!("Matched terms: {}\n", c.matched_terms.join(", ")));
-        }
-        if !r.boost_signals.is_empty() {
-            output.push_str(&format!("Signals: {}\n", r.boost_signals.join("; ")));
+            output.push_str(&format!("Terms: {}\n", c.matched_terms.join(", ")));
         }
         output.push_str("```\n");
-        output.push_str(&c.content);
-        output.push_str("\n```\n\n");
+        append_bounded_snippet(
+            &mut output,
+            &c.content,
+            MAX_LEXICAL_SNIPPET_LINES,
+            MAX_LEXICAL_SNIPPET_CHARS,
+        );
+        output.push_str("```\n\n");
     }
-    output.push_str("Suggested next step: read the top 1-3 files above before editing or explaining cross-file behavior.\n");
+    output.push_str(
+        "For full context, read a returned file at its listed line range; use Grep for exact text matches.\n",
+    );
 
     // ── Store in query cache ─────────────────────────────────────────────────
     // LRU eviction is handled automatically by lru::LruCache.
@@ -1517,13 +1597,55 @@ fn search_codebase_with_limits(
     // 但**未就绪**的输出不能进缓存："索引还在构建"不是检索结果。缓存下来会让
     // 同一条 query 在引擎就绪之后仍然重播那句"还在构建"——用户看到的就是
     // "连查两次都是同一句"，像坏了。
-    if let Some(manager) = cache {
-        if !matches!(source, EngineSource::Warming) {
-            manager.put_query(query_cache_key, output.clone());
+    if let (Some(manager), Some(revision)) = (cache, query_revision) {
+        if matches!(source, EngineSource::Fresh) {
+            manager.put_query_if_revision(query_cache_key, output.clone(), revision);
         }
     }
 
     Ok(output)
+}
+
+fn append_bounded_snippet(
+    output: &mut String,
+    content: &str,
+    max_lines: usize,
+    max_chars: usize,
+) -> bool {
+    let mut shown_lines = 0usize;
+    let mut shown_chars = 0usize;
+    let mut truncated = false;
+    let mut lines = content.lines();
+
+    while let Some(line) = lines.next() {
+        if shown_lines >= max_lines || shown_chars >= max_chars {
+            truncated = true;
+            break;
+        }
+
+        let remaining = max_chars - shown_chars;
+        let line_chars = line.chars().count();
+        if line_chars > remaining {
+            output.extend(line.chars().take(remaining));
+            output.push('\n');
+            shown_chars += remaining;
+            shown_lines += 1;
+            truncated = true;
+            break;
+        }
+
+        output.push_str(line);
+        output.push('\n');
+        shown_chars += line_chars;
+        shown_lines += 1;
+    }
+
+    if truncated {
+        output.push_str(&format!(
+            "[snippet limited to {shown_lines} lines / {shown_chars} characters]\n"
+        ));
+    }
+    truncated
 }
 
 fn emit_progress(update_output: &Option<ProgressCallback>, message: impl Into<String>) {
@@ -1556,8 +1678,10 @@ fn resolve_codebase_search_root(
     path: Option<&str>,
 ) -> PathBuf {
     let requested = path
-        .map(|value| crate::core::utils::paths::resolve_tool_path(config.target_dir(), value))
-        .unwrap_or_else(|| config.target_dir().clone());
+        .map(|value| {
+            crate::core::utils::paths::resolve_tool_path(config.agent_working_dir(), value)
+        })
+        .unwrap_or_else(|| config.agent_working_dir().to_path_buf());
 
     if requested.is_dir() {
         return requested;
@@ -1567,10 +1691,10 @@ fn resolve_codebase_search_root(
         return requested
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| config.target_dir().clone());
+            .unwrap_or_else(|| config.agent_working_dir().to_path_buf());
     }
 
-    config.target_dir().clone()
+    config.agent_working_dir().to_path_buf()
 }
 
 fn format_ripgrep_fallback(query: &str, root: &std::path::Path) -> String {
@@ -1636,7 +1760,9 @@ pub async fn wait_for_index_ready_in(
         if root_engine_presence(cache, root) != EnginePresence::Absent {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+        if !crate::core::context::watcher::is_healthy(root).unwrap_or(false)
+            || std::time::Instant::now() >= deadline
+        {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1977,7 +2103,7 @@ impl Default for ExploreLimits {
 
 /// 复合查询（explore）：命中符号 + **逐字源码** + 直接调用关系 + 影响面，一次返回。
 ///
-/// 对标 codegraph 的 `explore`：agent 平时要 `CodeGraph` → `Read` → 再查调用链，
+/// 对标 codegraph 的 `explore`：结构模式将源码与调用链查询合并到 `CodebaseSearch`，
 /// 三次往返；这里合并成一次，源码按符号的行区间精确截取。输出目标"够用且不
 /// 淹没上下文"——源码默认最多 80 行/符号、最多 3 个符号。
 pub fn explore_symbol(
@@ -2168,11 +2294,10 @@ fn source_snippet(root: &Path, symbol: &symbol::SymbolDef, max_lines: usize) -> 
         .min(lines.len())
         .min(start + cap - 1);
 
+    let source = lines[start - 1..end].join("\n");
     let mut snippet = String::from("```\n");
-    for line in &lines[start - 1..end] {
-        snippet.push_str(line);
-        snippet.push('\n');
-    }
+    let char_truncated =
+        append_bounded_snippet(&mut snippet, &source, cap, MAX_STRUCTURE_SOURCE_CHARS);
     snippet.push_str("```\n");
 
     if symbol.end_line > end {
@@ -2181,6 +2306,11 @@ fn source_snippet(root: &Path, symbol: &symbol::SymbolDef, max_lines: usize) -> 
             symbol.end_line - end,
             symbol.file_path,
             end + 1
+        ));
+    } else if char_truncated {
+        snippet.push_str(&format!(
+            "… (source excerpt capped; Read `{}:{}` for the full source)\n",
+            symbol.file_path, start
         ));
     }
     Some(snippet)
@@ -2193,6 +2323,30 @@ mod tests {
     use crate::core::context::indexer::{IndexResult, Indexer};
     use crate::core::context::search_cache::{CachedSearchEngine, SearchEngineCacheManager};
     use std::fs;
+
+    #[test]
+    fn lexical_snippets_respect_both_line_and_character_budgets() {
+        let content = (1..=100)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut output = String::new();
+
+        append_bounded_snippet(&mut output, &content, 3, 100);
+
+        assert!(output.starts_with("line 1\nline 2\nline 3\n"));
+        assert!(output.contains("snippet limited to 3 lines"));
+        assert!(!output.contains("line 4"));
+    }
+
+    #[test]
+    fn lexical_snippets_do_not_split_unicode_characters_at_the_budget() {
+        let mut output = String::new();
+        append_bounded_snippet(&mut output, "错误处理入口", 10, 3);
+
+        assert!(output.starts_with("错误处\n"));
+        assert!(output.contains("snippet limited to 1 lines / 3 characters"));
+    }
 
     /// 字面召回通道：ripgrep 命中但语义排序漏掉的文件，必须能进结果。
     ///

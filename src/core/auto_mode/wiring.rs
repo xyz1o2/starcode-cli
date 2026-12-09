@@ -7,7 +7,7 @@
 //! 1. **模型客户端** —— `StarClient`，在 `Agent` 手上；
 //! 2. **副模型名** —— `small_fast_model`（"小而快"的旁路模型），要走 provider
 //!    解析链（`ProviderStore` / user settings / 环境变量）才能拿到；
-//! 3. **对话上下文** —— 存在 `GlobalState` 里（`auto_mode_transcript` 槽位）。
+//! 3. **对话上下文** —— 存在 `GlobalState` 按 policy identity 分域的槽位里。
 //!
 //! 把这段装配集中在这里，`Agent::lazy_init` 只调一个函数，策略层只认 trait。
 
@@ -70,13 +70,39 @@ pub async fn resolve_classifier_model() -> Option<String> {
         .await
         .unwrap_or_default();
 
-    crate::core::config::provider_resolution::resolve_effective_provider_settings(
+    let resolved = crate::core::config::provider_resolution::resolve_effective_provider_settings(
         crate::core::config::provider_resolution::ProviderResolutionInputs::default(),
         &provider_config,
         &settings,
-    )
-    .small_fast_model
-    .value
+    );
+
+    let selected = select_classifier_model(
+        resolved.small_fast_model.value.as_deref(),
+        resolved.small_fast_model.source.kind,
+    );
+    if selected.is_none() {
+        crate::utils::logging::append_debug_log_line(&format!(
+            "[AutoMode] small_fast_model from {} is not usable as the classifier model — \
+             falling back to the client's own model",
+            resolved.small_fast_model.source.kind
+        ));
+    }
+    selected
+}
+
+/// 外部工具的副模型未绑定当前 client 的端点和凭据，保守回退到 client 自身模型。
+/// 显式分类器模型在调用前已处理，不受此过滤影响。
+fn select_classifier_model(candidate: Option<&str>, source_kind: &str) -> Option<String> {
+    let candidate = candidate.map(str::trim).filter(|c| !c.is_empty())?;
+    if is_external_model_source(source_kind) {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
+/// 这个来源是不是「外部工具配置采纳来的」。
+fn is_external_model_source(source_kind: &str) -> bool {
+    source_kind == crate::core::config::provider_resolution::SRC_CLAUDE_CODE_SMALL_FAST_MODEL
 }
 
 /// 构造分类器并装进策略引擎。
@@ -113,22 +139,11 @@ pub async fn install_auto_classifier(
         ),
     );
 
-    // 对话上下文提供者：每次判定都重新读共享状态里的最新摘要。
-    //
-    // 用 `tokio::sync::RwLock` 读一个槽位 —— 不能用 `blocking_read`，
-    // 那会在 async 运行时里阻塞 executor 线程。
-    let transcript_state = global_state.clone();
-    let transcript_provider: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
-        // 这里拿不到 async 上下文，所以用 `try_read` 拿不到就返回空串 ——
-        // 分类器拿不到上下文时判不准，但它**只收紧不放宽**，拿不到上下文
-        // 最坏的结果是多问一次人，不会误放行。
-        transcript_state
-            .try_auto_mode_transcript()
-            .unwrap_or_default()
-    });
-
     message_bus
-        .set_auto_classifier(classifier, Some(transcript_provider))
+        .set_auto_classifier_for(
+            classifier,
+            Some(auto_transcript_provider(global_state.clone())),
+        )
         .await;
 
     crate::utils::logging::append_debug_log_line(&format!(
@@ -136,4 +151,107 @@ pub async fn install_auto_classifier(
         model, timeout_secs
     ));
     true
+}
+
+/// 每次判定只读取当前调用身份的最新摘要；缺失或锁争用时不跨域回退。
+fn auto_transcript_provider(
+    global_state: Arc<crate::core::state::GlobalState>,
+) -> crate::core::policy::AutoTranscriptProvider {
+    Arc::new(move |identity| {
+        // 同步闭包不能阻塞异步执行器，拿不到读锁就返回空摘要。
+        global_state
+            .try_auto_mode_transcript_for(identity)
+            .unwrap_or_default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::provider_resolution as pr;
+
+    #[tokio::test]
+    async fn transcript_provider_reads_only_current_identity_and_latest_value() {
+        let state = Arc::new(crate::core::state::GlobalState::new());
+        let provider = auto_transcript_provider(state.clone());
+        state.set_auto_mode_transcript(Some("main".into())).await;
+        state
+            .set_auto_mode_transcript_for(Some("child-a"), Some("a".into()))
+            .await;
+        state
+            .set_auto_mode_transcript_for(Some("child-b"), Some("b".into()))
+            .await;
+        assert_eq!(provider(None), "main");
+        assert_eq!(provider(Some("child-a")), "a");
+        assert_eq!(provider(Some("child-b")), "b");
+        assert_eq!(provider(Some("missing")), "");
+        state
+            .set_auto_mode_transcript_for(Some("child-a"), Some("updated-a".into()))
+            .await;
+        assert_eq!(provider(Some("child-a")), "updated-a");
+        state
+            .set_auto_mode_transcript_for(Some("child-a"), None)
+            .await;
+        assert_eq!(provider(Some("child-a")), "");
+        assert_eq!(provider(None), "main");
+        assert_eq!(provider(Some("child-b")), "b");
+    }
+
+    /// 本项目自己 provider 配置给出的副模型 —— 直接采用。
+    #[test]
+    fn project_owned_small_fast_model_is_used() {
+        let picked = select_classifier_model(
+            Some("small-fast-model"),
+            pr::SRC_PROVIDER_STORE_ACTIVE_MODEL,
+        );
+        assert_eq!(picked.as_deref(), Some("small-fast-model"));
+    }
+
+    /// 环境变量给出的副模型（`STAR_SMALL_FAST_MODEL`）也是自己这一侧的。
+    #[test]
+    fn env_owned_small_fast_model_is_used() {
+        let picked =
+            select_classifier_model(Some("small-fast-model"), pr::SRC_ENV_STAR_SMALL_FAST_MODEL);
+        assert_eq!(picked.as_deref(), Some("small-fast-model"));
+    }
+
+    /// 外部工具配置采纳来的副模型：**无法确认**与当前 provider 匹配 →
+    /// 放弃，退回 client 自己的模型（`None`），而不是拿它去撞网关。
+    #[test]
+    fn externally_adopted_small_fast_model_is_not_adopted() {
+        let picked = select_classifier_model(
+            Some("some-other-provider/model"),
+            pr::SRC_CLAUDE_CODE_SMALL_FAST_MODEL,
+        );
+        assert_eq!(
+            picked, None,
+            "外部来源的副模型与当前 provider 是否匹配无法确认，不该采用"
+        );
+    }
+
+    /// 没有候选（provider 没配副模型）→ `None` = 用 client 自己的模型。
+    ///
+    /// 这是**正常**路径，不是「没有分类器」：分类器照样装上，只是模型名
+    /// 留空，由 client 用当前模型跑分类。
+    #[test]
+    fn no_candidate_means_use_the_client_model() {
+        assert_eq!(select_classifier_model(None, pr::SRC_MISSING), None);
+    }
+
+    /// 空串 / 纯空白不算候选。
+    #[test]
+    fn blank_candidates_are_ignored() {
+        assert_eq!(select_classifier_model(Some("   "), pr::SRC_MISSING), None);
+        assert_eq!(select_classifier_model(Some(""), pr::SRC_MISSING), None);
+    }
+
+    /// 候选值两端的空白要被裁掉再采用。
+    #[test]
+    fn candidates_are_trimmed() {
+        let picked = select_classifier_model(
+            Some("  small-fast-model  "),
+            pr::SRC_PROVIDER_STORE_ACTIVE_MODEL,
+        );
+        assert_eq!(picked.as_deref(), Some("small-fast-model"));
+    }
 }

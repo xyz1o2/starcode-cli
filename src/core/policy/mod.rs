@@ -1,4 +1,5 @@
 pub mod policy_engine;
+mod project_edit;
 pub mod security_prompts;
 pub mod settings_rules;
 pub mod types;

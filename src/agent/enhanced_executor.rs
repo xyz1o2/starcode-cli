@@ -1,4 +1,4 @@
-use crate::types::{StarMessage, StarToolCall};
+use crate::types::StarMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -50,33 +50,16 @@ impl ErrorWithholdingManager {
 
     /// 检查是否应该扣留消息
     pub fn should_withhold(&self, message: &StarMessage) -> Option<WithholdReason> {
-        if let Some(content) = &message.content {
-            let content_lower = content.to_lowercase();
-
-            // 检查是否是prompt-too-long错误
-            if content_lower.contains("prompt_too_long")
-                || content_lower.contains("context_length_exceeded")
-                || content_lower.contains("maximum context length")
-            {
-                return Some(WithholdReason::PromptTooLong);
+        let content = message.content.as_deref()?;
+        let kind = crate::llm::error_kind::LlmErrorKind::classify(content);
+        Some(match kind {
+            crate::llm::error_kind::LlmErrorKind::ContextWindow => WithholdReason::PromptTooLong,
+            crate::llm::error_kind::LlmErrorKind::OutputLimit => WithholdReason::MaxOutputTokens,
+            _ if crate::llm::protocol_error::is_media_too_large(content) => {
+                WithholdReason::MediaSizeError
             }
-
-            // 检查是否是max-output-tokens错误
-            if content_lower.contains("max_output_tokens")
-                || content_lower.contains("output token limit")
-            {
-                return Some(WithholdReason::MaxOutputTokens);
-            }
-
-            // 检查是否是媒体大小错误
-            if content_lower.contains("image_too_large")
-                || content_lower.contains("pdf_too_large")
-                || content_lower.contains("media_size")
-            {
-                return Some(WithholdReason::MediaSizeError);
-            }
-        }
-        None
+            _ => return None,
+        })
     }
 
     /// 扣留消息
@@ -171,10 +154,10 @@ impl PostSamplingHooksManager {
     /// 执行Post-sampling hooks
     pub async fn execute_hooks(
         &self,
-        messages: &[StarMessage],
-        system_prompt: &str,
-        user_context: &str,
-        system_context: &str,
+        _messages: &[StarMessage],
+        _system_prompt: &str,
+        _user_context: &str,
+        _system_context: &str,
     ) -> Vec<PostSamplingHookResult> {
         let mut results = Vec::new();
 
@@ -233,7 +216,7 @@ impl BashClassifierChecker {
     }
 
     /// 开始推测性检查
-    pub fn start_speculative_check(&mut self, command: &str, permission_mode: &str) {
+    pub fn start_speculative_check(&mut self, command: &str, _permission_mode: &str) {
         self.is_checking = true;
         self.check_result = None;
 
@@ -605,7 +588,12 @@ impl ToolUseSummaryGenerator {
     }
 
     /// 生成工具使用摘要
-    pub fn generate_summary(&self, tool_name: &str, input: &Value, output: &str) -> Option<String> {
+    pub fn generate_summary(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        _output: &str,
+    ) -> Option<String> {
         match tool_name {
             "Bash" => {
                 if let Some(command) = input.get("command").and_then(|v| v.as_str()) {

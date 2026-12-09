@@ -633,8 +633,6 @@ pub const GCS_ARC_PREFIX: &str = "marketplaces/claude-plugins-official/";
 pub async fn fetch_official_marketplace_from_gcs(
     project_root: &Path,
 ) -> Result<Option<String>, String> {
-    use std::io::Read;
-
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()

@@ -3,6 +3,7 @@
 > 快照日期：2026-10-13
 > Source of truth：Claude Code 官方文档（`code.claude.com/docs`），版本线 v2.1.2xx
 > 适用范围：本文是**架构对标的唯一依据**，取代 2026-10-13 删除的 `docs/parity-*.md` 架构系列
+> 数据口径：文内「lib 套件 NNN 全绿」一类数字都是快照当时的验证记录，不是当前值；当前门禁状态以 `CLAUDE.md` 的「常用命令与验证」为准。
 
 ---
 
@@ -136,13 +137,17 @@ handler 五种类型：`command` / `http` / `mcp_tool` / `prompt` / `agent`。
 | `default` | Manual | 只读 |
 | `acceptEdits` | Accept edits | 读 + 文件编辑 + 常用 fs 命令 |
 | `plan` | Plan | 读 + 分类器批准的只读命令 |
-| `auto` | Auto | 全部，**后台分类器兜底** |
+| `auto` | Auto | 只读 + 普通项目编辑快路径；其余按权限规则和安全判定 |
 | `dontAsk` | Don't ask | 工作目录内读 + 预批准工具；其余**直接拒** |
 | `bypassPermissions` | Bypass | 全部 |
 
 `manual` 是 `default` 的别名。**v2.1.283 起 `auto` 是交互式终端和 VS Code 的内置起始模式。**
 
-**auto mode 的核心设计**：第二个模型（分类器）审每个动作。它看到**用户请求 + 工具调用**，刻意**不看模型自己写的散文** —— 防止模型把请求说服掉。服务端侧没有 verdict 就**拒绝而非放行**。
+**Auto 的本地快路径与分类器（2026-12-05 核实）**：不是每个编辑都追加分类请求。客户端先处理显式权限规则；工作目录内普通文件的编辑/新建可本地批准，受保护路径等例外才进入后续安全判定。分类器不能把主模型自己的解释当作用户授权。
+
+启用 **server-side classifier review** 的官方会话是例外：普通文件编辑也必须等待随主模型请求返回的审查，不能用本地快路径抢跑。这不等于逐个编辑追加独立分类请求。无可靠检查时不得静默执行；退人工还是拒绝取决于宿主、失败类型和版本，不能将分类器不可用与真正的危险判定混为一谈。
+
+StarCode 的具体接线、安全边界与回归测试见 [Auto 普通项目编辑快路径](auto-project-edit-permissions.zh-CN.md)。
 
 默认阻止清单（节选，覆盖面远超一般实现）：下载即执行（`curl | bash`）、生产部署与迁移、云存储批量删除、IAM / 仓库权限授予、force push、`git reset --hard` / `clean -fd` / `stash drop`、`terraform/pulumi/cdk destroy`、写 secret manager、改 DNS / TLS 证书、合并未审批 PR、approve 自己的 PR、关掉 CI checks、把凭据打进 transcript、访问 IMDS `169.254.169.254`、读宿主凭据、连 sibling 容器、改 base URL / webhook / registry mirror 指向第三方（含 `.env.example`）、注释掉守护安全行为的测试断言、创建 DaemonSet / admission webhook、隧道与反向外壳、push 机密到公开仓库。
 
@@ -253,7 +258,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 同时修掉两个与代码相反的注释：`collect_context_files` 原注释写「返回的 Vec 从高到低排列」而循环实为 CWD 优先；`load_and_merge_context_files` 原注释写「后面的级别（更靠近 CWD）优先级更高」而实际后面的更远。这两条注释本身就是该 bug 的成因。
 
-**仍未对齐**：8000 字符截断（`DEFAULT_PROJECT_CONTEXT_MAX_CHARS`）与 CC 的「4 MiB 全量」不同 —— 有意保留，避免无脑拉高所有用户的 token 消耗。`@import` 展开、`.claude/rules/` 的 `paths:` 条件加载、`claudeMdExcludes` 均未实现。
+**仍未对齐**：8000 字符截断（`DEFAULT_PROJECT_CONTEXT_MAX_CHARS`）与 CC 的「4 MiB 全量」不同 —— 有意保留，避免无脑拉高所有用户的 token 消耗。`.claude/rules/` 的 `paths:` 条件加载、`claudeMdExcludes` 均未实现。`@import` 的“当前生产加载链已展开”状态已在 2026-11-20 复核；后续调整以 `utils/project_context.rs` 的实际调用路径为准。
 
 **② 全局层有两个 settings 文件名 —— 不是 bug，刻意保留分工。** ✅ 已查 + 已收口（2026-10-13）
 
@@ -273,8 +278,8 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 | 项 | 现状 | 位置 |
 |---|---|---|
-| 配置根写死 | `const STAR_DIR: &str = ".star"`，**无环境变量可覆盖** | ❌ `core/config/storage.rs:8` |
-| 全局层无 `.claude/` 回落 | 指令层已支持 `~/.claude/CLAUDE.md`；但 skills/agents/commands/等仍只读 `~/.star/*` | ❌ 部分 |
+| 配置根写死 | **已修**：`global_star_dir()` 认 `STAR_CONFIG_DIR`（对标 `CLAUDE_CONFIG_DIR`；绝对/相对均可，空白视为未设，只影响全局层，项目 `.star` 仍由上溯发现） | ✅ `core/config/storage.rs:31` |
+| 全局层无 `.claude/` 回落 | 指令层支持 `~/.claude/CLAUDE.md`；技能目录已兼容 `.claude/skills` 和 `~/.claude/skills`（详见下文）。agents/commands 等仍未在本次扩展 | 部分：`core/config/storage.rs`、`agent/skills/catalog.rs` |
 | 无 `CLAUDE.local.md` | **已修** | ✅ `utils/project_context.rs` |
 | 无 `.claude/CLAUDE.md` | **已修**（`agent/system_prompt_merge.rs` 的旧实现无调用者，未基于它扩展） | ✅ 同上 |
 | 无 `@import` 展开 | **已修（2026-11-10）**：`expand_imports`（`utils/project_context.rs`）—— 相对路径相对所在文件解析、`~/` 到 home、围栏内不展开、深度上限 5、环检测、目标缺失保留原行；合并路径（`load_merged_project_context`）已接线 | ✅ `utils/project_context.rs` |
@@ -294,20 +299,31 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | 无 settings 文件监听 | 纯 300s TTL 缓存；权限规则靠 `reload_permission_rules` 命令式触发 | ❌ `config/settings_manager.rs:337` |
 | 兜底路径丢审批模式 | **已修**：3 处 `unwrap_or_else` 现在都带上真实 `approval_mode`（新增 `StarAgent::policy_approval_mode()` 做枚举转换） | ✅ `ui/services/worker.rs`、`runtime/control_requests.rs`、`agent/skills/editor.rs` |
 | `.star/` 缺 CC 对应目录 | 无 `rules/` `output-styles/` `workflows/` `themes/` `keybindings.json` `agent-memory/` | ❌ 见 §5 ④ |
-| MCP 只读 `.star/mcp.json` | 不读项目根 `.mcp.json` | ❌ `core/utils/paths.rs:337`、`storage.rs:130` |
+| 项目 MCP 配置 | 读取当前工作目录的 `.mcp.json`；同名配置由项目 `.star/mcp.json` 整条覆盖。`.mcp.json` 不向父目录查找。显式 `http` / `streamable_http` 支持静态 `headers`；旧式 `sse` 请求头、Claude Code 的变量展开与项目级独立授权未对齐 | ✅ 读取与覆盖：`core/mcp/config.rs`；传输：`core/mcp/manager.rs`、`core/mcp/transport.rs` |
 | 无 tool search | 缓存的 `Vec<FunctionDeclaration>` **全量注入**模型 | ❌ `core/tools/tool_registry.rs:121-153` |
 | subagent 字段薄 | 无 `omitClaudeMd` / `maxTurns` / `permissionMode` / `effort` / `isolation` / `background` / description token 预算 | ❌ `commands/agents/custom_agents.rs` |
 | workflows | `WorkflowTool` 读 `.star/workflows/*.{json,sh}`（活）；`WorkflowManager`（`core/workflow/`）**无构造点，是死代码** | ⚠️→✅ 见下 |
 | workflows 路径打架 | `core/tools/workflow.rs:54` 读 `.star/workflows`；`core/workflow/mod.rs:129` 和 `commands/compat.rs:580` 读 `.claude/workflows` | ✅ |
 | settings 热重载 | `SettingsManager` 是 300 秒 TTL 缓存，非文件监听 | ✅ `core/config/settings_manager.rs:337` |
 | 无 `~/.claude.json` 等价层 | — | ❌ |
-| skills / commands / agents 目录 | 全走 `.star/` + `~/.star/`，无 `.claude/` 回落 | ✅ `storage.rs:49-70,133-141` |
+| skills / commands / agents 目录 | skills 共用 Star + Claude 兼容 catalog；commands / agents 不因此获得 Claude 目录兼容 | `storage.rs::skill_roots`、`agent/skills/catalog.rs` |
 
 **死代码确认**：`agent/system_prompt_merge.rs:120-166` 的 `load_claudemd_files` 会读 `.claude/CLAUDE.md`、`.claude/commands/*.md`、`~/.claude/CLAUDE.md`，但 `SystemPromptMerger` 全仓只有 `agent/mod.rs:46` 的 mod 声明，无任何构造或调用点。**看着能用，实际不走。** 修 `.claude/` 记忆兼容时不要基于它扩展，直接在 `project_context.rs` 上改。
 
-**workflows 确认**：`WorkflowManager`（`core/workflow/mod.rs:113`）除自身定义外无引用；`WorkflowTool` 在 `runtime_bootstrap/agent_runtime.rs:205` 注册，是活的。已删除的 `parity-orphaned.md` 曾把 Workflow 整体列为桩实现，**结论过宽**。
+**workflows 确认**：`WorkflowManager`（`core/workflow/mod.rs:113`）除自身定义外无引用；`WorkflowTool` 在 `core/config/runtime_bootstrap/agent_runtime.rs:236` 注册，是活的。已删除的 `parity-orphaned.md` 曾把 Workflow 整体列为桩实现，**结论过宽**。
 
 ---
+
+### 技能目录兼容与调用边界
+
+- `Storage::skill_roots()` 的优先级为：Star 项目 → Star 用户 → Star 扩展 → Claude 项目 → Claude 用户。Claude 用户根遵守非空的 `CLAUDE_CONFIG_DIR`，默认 `~/.claude/skills`。
+- 共享 catalog 识别直接子目录的 `<id>/SKILL.md` 和根目录的 `<id>.skill.md`。调用 ID 来自文件系统名称，不是 frontmatter 的显示名。同 ID 首个定义生效；disabled 定义遮蔽低优先级同名技能。
+- slash 补全、`/skills list/show/reload`、Skill 工具查找共用 catalog。内置命令和别名优先于目录技能，目录技能优先于同名插件 shell 命令；原生 `/loop` 不会被技能覆盖。
+- `user-invocable` 与 `disable-model-invocation` 分别控制用户和模型入口。用户 slash 分派只发送调用 ID 和 JSON 参数数组，在真实 agent 回合中经 `ToolExecutor` 门禁、shell 预审批后展开正文；模型 JSON 不能伪造用户来源。失败、拒绝或中断不继续请求 provider。
+- 用户技能与模型工具共用项目/用户级及定义级 `PreToolUse` / `PostToolUse` 生命周期；blocking 前置 hook 拒绝后不执行模板或应用技能授权，也不补发完成 hook。技能 `effort` 仅覆盖当前工具循环，不改会话基线，提前丢弃输入流也不泄漏到下一条消息。
+- 目录技能参数使用零基 `$0` / `$ARGUMENTS[0]`，`$ARGUMENTS` 表示全部参数。无需声明 `arguments`；缺失位置为空，参数值不二次展开。custom agent 的旧参数接口不变。
+- `/skills reload` 重扫磁盘并报告 ID 增删；slash 候选通过事件循环异步刷新，执行时也重读定义。但 Skill 工具的模型广告和 schema 名称列表仍在工具构造时缓存，不应宣称 reload 已刷新当前会话的模型广告。
+- 这不是完整 Claude 技能兼容：ancestor/managed roots、插件 prompt namespace、完整 YAML 语义不在此兼容范围内。`skill_sandbox` 只是内容标记，不代表实现了操作系统级 sandbox。
 
 ## 3. 差距矩阵与优先级
 
@@ -332,7 +348,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | 项 | 落点 | 结果 |
 |---|---|---|
 | `default` 档把只读工具也弹确认 | `core/policy/policy_engine.rs`（新增 `mode_auto_allows`）、`types/mod.rs` | 5 个新测试锁住语义；连带修好 headless `-p` 下"每个工具都被拒" |
-| `acceptEdits` 被折叠成 `default` | `policy/types.rs`、`types/mod.rs`（两处枚举）、`settings_rules.rs`、`parity.rs` 的 `/mode` | Shift+Tab 循环扩为四档（2026-11-10 起五档）；显式 `ask` 规则仍压得住模式内置放行 |
+| `acceptEdits` 被折叠成 `default` | `core/policy/types.rs`、`types/mod.rs`（两处枚举）、`core/policy/settings_rules.rs`、`commands/parity.rs` 的 `/mode` | Shift+Tab 循环扩为四档（2026-11-10 起五档）；显式 `ask` 规则仍压得住模式内置放行 |
 | 确认等待不响应 abort（600s 静默） | `confirmation_bus/message_bus.rs`（新增 `request_cancellable`）、`agent/tool_executor.rs` | 3 个新测试；放弃等待时补发取消应答，把 UI 上的确认卡一并收掉 |
 | 确认等待 600s 后自己超时，把「没回答」写成「被拒绝」 | `confirmation_bus/message_bus.rs`（`await_tool_decision`，去掉 `request_cancellable`/`request`）、`agent/tool_executor.rs`（新增 `pass_gate`/`Gate`，删掉 `STAR_CONFIRM_TIMEOUT`）、`agent/tool_helpers.rs`（删掉按确认超时推导的兜底） | 等待只剩三种结局：用户拍板、用户中断、总线关闭；工具兜底时限改挂在 `invocation.execute()` 上，不再把用户思考的时间算进工具预算 |
 | 「允许本会话 / 总是允许」写了却不生效，下次照样弹 | `agent/tool_executor.rs::pass_gate`（删掉 `!requires_invocation_confirmation` 对授权读取的否决）、`core/tools/tools.rs`（该标志的含义改为"必须被咨询"） | 授权一定读得到；工具自己的逐次检查仍然有话语权，3 个新测试分别锁住"本会话不再弹"、"总是允许不再弹"、"工具自己的确认不被吞掉" |
@@ -344,6 +360,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | WebFetch / WebSearch / Task / MCP 无专属渲染 | `ui/components/tool_render.rs` | 调用行摘要 + 结果块摘要，MCP 标出 server 名 |
 | 无对话内搜索 | 新增 `ui/components/chat_search.rs`、`ChatSearchState`、`Ctrl+F` | 与 `Ctrl+Shift+F`（搜仓库文件）分工；命中坐标与 `render_chat_lines` 同行号，有测试守着一致性 |
 | 无 `--continue`，`/continue` 打开的是菜单 | `main.rs`、`commands/chat.rs::continue_cmd` | `-c/--continue` = `--resume latest`；`/continue` 无参直接接最近会话 |
+| `/resume` 等读盘或 worker 回执时卡住 TUI | `ui/services/session_list.rs`、`ui/services/session_restore.rs` | 会话选择器后台加载；选中后继续消费流，只有同一条流上的成功回执才替换历史和活动会话 ID |
 | `/status` 不报配置来源 | `commands/core.rs::setting_sources_section` | 列出 4 个 settings 文件（是否存在、各自负责什么）+ 生效规则数 |
 | 中断后没有提示行 | `ui/components/interrupted.rs` 复活 + `ui/app/runtime.rs` 宽限期 | 在唯一知道"用户按了 Esc"的地方推 `Interrupted · What should I do instead?` |
 | 帮助文案把 Tab 说成补全 | `ui/components/help_popup.rs`、`events/keymap.rs` | 按真实行为改写；键表文档补上"两个搜索键的分工" |
@@ -356,8 +373,8 @@ lib 套件 914 全绿，`cargo fmt --check` 绿，本次改动范围内 clippy �
 | P | 项 | 落点 | 预估 |
 |---|---|---|---|
 | **P1** | ~~`@import` 展开~~ **已完成（2026-11-10）**：`expand_imports`，围栏/深度/环三个边界都有测试 | ✅ |—|
-| **P1** | `.mcp.json` 作为回落 | `core/utils/paths.rs:337` | S |
-| **P1** | `STAR_CONFIG_DIR` 环境变量，对应 `CLAUDE_CONFIG_DIR` | `core/config/storage.rs:8` | S |
+| **P1** | ~~`.mcp.json` 作为回落~~ **已接入**：当前工作目录的共享配置优先于用户层，低于项目 `.star/mcp.json` | `core/mcp/config.rs` | — |
+| **P1** | ~~`STAR_CONFIG_DIR` 环境变量，对应 `CLAUDE_CONFIG_DIR`~~ **已完成**：`global_star_dir()` 已认该变量（2026-11-13 复查时发现基线过期） | ✅ |—|
 | **P1** | ~~`ApprovalMode` 补 `dontAsk`（headless/CI 用）~~ **已完成（2026-11-10）**：`acceptEdits` / `auto` / `bypassPermissions` / `dontAsk` 四档全部独立成档，CC 的五种审批模式对齐完毕 |—| ✅ |
 | **P1** | MCP tool search，schema 延迟加载 | `core/tools/tool_registry.rs` | L |
 | **P2** | `.claude/rules/` + `paths:` frontmatter 条件加载 | 新模块 | M |
@@ -366,12 +383,91 @@ lib 套件 914 全绿，`cargo fmt --check` 绿，本次改动范围内 clippy �
 | **P2** | subagent frontmatter 补 `omitClaudeMd` / `maxTurns` / `permissionMode` / description token 预算 | `commands/agents/` | M |
 | **P2** | Dynamic workflows（JS runtime + `agent`/`pipeline`/`parallel`） | 重做 `core/workflow/` | XL |
 | **P3** | auto mode 分类器 / sandbox | 需第二个模型调用通道 | XL |
+| **P2** | hook handler 字段 `if` / `once` / `statusMessage` / exec-form `args`（见 §7.2） | `core/hooks/settings_hooks.rs`、`runner.rs` | M |
+| **P2** | idle compaction：闲置 ~54min 自动压缩（2.1.299，见 §7.1） | `agent/compact/`（可挂 time_based_config） | M |
+| **P2** | keybindings.json 上下文感知重绑定（v2.1.205+，见 §7.2） | `ui/events/keymap.rs` 新增读取层 | M |
+| **P3** | statusline 自定义脚本（`statusLine: command`，stdin 收 JSON） | 新模块 | M |
+| **P3** | 自定义 output style 文件（`.claude/output-styles/*.md`） | `parity/core.rs:488` + `prompt_builder.rs` | M |
+| **P3** | `cleanupPeriodDays` transcript 保留期清理 | transcripts 目录清扫 | M |
+| **P3** | plugin.json `engines["claude-code"]` 版本门控（2.1.323） | 插件装载校验 | S |
+| **XL** | Code Mode：JS 调工具（2.1.323，实验性） | — | XL |
 
 自造事件名的别名映射（`BeforeAgent`→`UserPromptSubmit` 等）已从列表移除：CC 的事件名本来就能被 `ManagedHookEvent::parse()` 识别（两边共享同一套 `#[serde(rename)]`），导入路径不需要映射表。真正缺的是 CC 独有的那 12 个事件，见 P2。
 
 P2 的 workflows 价值最高（把子 agent 并行从消耗主 context 变成零 context 成本），但 `core/workflow/` 现在是死代码，等于从零写，不建议和小改动混在一轮里。
 
 ---
+
+## 3.1 架构评估（2026-11-17）
+
+本节是基于当前源码、调用图和本轮门禁的工程判断，不把未接线的类型或历史文档声明当作已实现能力。
+
+### 关键调用链
+
+主会话：
+
+```text
+run_app
+  -> agent_worker
+  -> process_message / process_control_request
+  -> StarAgent::process_user_input_stream
+  -> Agent::run_input_stream
+  -> fresh Agent::run_agentic_loop
+  -> oneshot 交回 session_messages（成功后才置 turn_context_handed_back）
+```
+
+后台/子 Agent：
+
+```text
+AgentTool / 后台任务
+  -> StarAgentRunner::run_with_control
+  -> 子 StarAgent 执行
+  -> turn_context_handed_back() 检查
+  -> 通过后才构造并保存 AgentSession 快照
+```
+
+这两条链解释了当前设计的核心取舍：执行对象与会话对象分离，但“是否允许提交本轮结果”仍由外层通过标记判断。标记只能保证不发布过期快照，不能让已经丢失的 panic 前上下文恢复。
+
+### 本轮验证
+
+| 检查 | 结果 |
+|---|---|
+| `cargo check --all-targets` | 通过，dev profile 2m04s |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo test --lib -- --test-threads=1` | 2345 passed / 5 ignored，exit 0，146.92s |
+| `git diff --check` | 通过 |
+
+测试必须串行运行，原因是 `utils::checkpoint_manager` 等进程级状态会被并行测试互相覆盖；这不是测试命令的偏好，而是当前状态模型的约束。
+
+### 优势
+
+1. **运行时边界清楚。** `src/ui/services/worker.rs::agent_worker` 是 UI 与 Agent 的单一协调点；`AgentRequest` / `StreamMessage` 形成显式协议，UI 不直接管理模型、工具和会话。`src/ui/app/runtime/mod.rs::run_ui_loop` 在 8ms 预算内批量处理流消息，交互循环和 Agent 执行相互隔离。
+2. **单轮执行有隔离意识。** `src/agent/agent_run.rs::run_input_stream` 为实际循环创建 fresh `Agent`，只把必要的运行时快照、会话消息、取消标志和消息队列传入；循环结束后再通过 oneshot 交回会话上下文，降低临时状态污染外层会话的风险。
+3. **异常交接的语义正在收紧。** `turn_context_handed_back` 在每轮开始时清零，只有内部循环结果成功交回后才置为 true；`src/agent/subagent/runner.rs::run_with_control` 在未交接时返回明确错误且不保存新快照。因此，内部任务 panic 或 oneshot 提前关闭时，系统会失败并保留旧快照，而不是把旧上下文伪装成本轮结果。该修复不承诺恢复 panic 发生前尚未交回的上下文。
+4. **外部集成面完整。** 交互 TUI、headless、`stream-json`、remote inbox/outbox、后台任务、MCP 和子 Agent 共用核心运行时，便于接入 CI、IDE 或编排器；MCP server 当前明确只暴露 `search_code` 与 `trace_call_chain`，边界是可验证的。
+5. **性能和成本意识较强。** prompt cache 前缀保护、工具首轮 shortlist、消息 epoch、后台索引、Tree-sitter 分块和 8ms 流预算，说明系统在处理真实长会话，而不只是完成单次模型请求。
+6. **回归体系较扎实。** 本轮实际验证：`cargo check --all-targets` 通过，`cargo fmt --all -- --check` 通过，串行库测试 2345 通过、5 忽略。测试覆盖取消、后台任务、会话恢复、工具权限、消息协议和 UI 边界。
+
+### 主要风险
+
+1. **复杂度已成为首要约束。** `src/` 有 737 个 Rust 文件、约 15,000 个符号；`run_with_control` 的上下游影响面很大，任何生命周期或权限改动都可能跨 runner、Agent、UI、通知和存储。继续增加功能前，应优先收敛状态模型和公共入口。
+2. **状态所有权仍然分散。** `StarAgent` 外层会话、fresh `Agent` 本轮状态、`RuntimeServices` 共享服务、消息 hub、steering queue、取消标志和会话存储共同参与一轮执行。当前 handover marker 解决的是“能否发布快照”，不是所有权本身；取消、panic、任务丢弃和进程退出仍需逐条定义谁负责收尾。
+3. **全局状态降低并发可测试性。** 环境变量、进程级设置、checkpoint 目录覆盖、审批和 thinking 状态等共享状态，使库测试必须串行运行，也限制了多个不同配置的子 Agent 真正并行。后续调用级参数应优先通过显式上下文传递，而不是继续增加全局 setter。
+4. **存在能力漂移和死代码风险。** 对齐文档已确认 `core/workflow/WorkflowManager`、旧的 `SystemPromptMerger` 等没有生产构造点；bridge 只有配置表面而没有实际 listener；部分 `.claude/` 兼容能力仍未实现。新增功能必须先验证构造点、真实消费者和生命周期，避免“声明存在但运行时不走”。
+5. **可观测性仍依赖日志和人工排查。** 交互模式先显示 TUI，再后台初始化 Config/Agent；初始化失败的根因主要在 `[INIT]` 日志。对用户而言，加载卡住、任务等待、任务取消、快照保存失败需要更统一的状态事件和错误分类，不能只依赖日志路径。
+6. **外部协议维护成本高。** `AgentEvent` 使用手工序列化来保持 `stream-json` 的稳定事件名，这是合理但脆弱的外部契约；任何字段、终态或错误语义变化都需要兼容性测试。真实模型、计费、跨进程 harness 和终端差异仍未在本轮验证。
+
+### 优先级建议
+
+- **P0：** 把 Agent turn 生命周期收敛为显式状态机，至少区分 `Running`、`HandingBack`、`SnapshotSaved`、`Cancelled`、`Failed` 和 `Panicked`，并让 UI、通知、邮箱注销和快照保存共享同一终态。
+- **P1：** 将 effort、approval、cwd、取消令牌、上下文策略等从进程级状态逐步迁移到 `TurnContext` / `SubAgentContext`；保留全局状态只作为启动默认值。
+- **P1：** 为 `stream-json`、remote inbox/outbox、MCP 和会话快照建立版本化契约测试，并补充断线、重复消息、进程重启和真实外部 harness 场景。
+- **P2：** 清理无构造点的旧实现，统一 workflow、消息 hub 和配置路径，减少“多个实现只有一个接线”的维护陷阱。
+- **P2：** 将初始化、取消、快照和后台任务状态全部映射为可见 UI/CLI 事件，降低对 `.star/logs/agent.log` 的依赖。
+
+### 本节边界
+
+本轮未运行真实外部模型请求、计费测试、真实终端兼容性测试或跨进程生产 harness；因此不据此宣称网络断开、费用统计和跨终端表现已经完全可靠。
 
 ## 4. 几个可以直接抄的具体设计
 
@@ -425,7 +521,7 @@ P2 的 workflows 价值最高（把子 agent 并行从消耗主 context 变成�
 
 `docs/parity-*.md` 系列（生成于 2026-09-06，基于 HEAD `80c5eb3` + 泄漏源码）**不再作为对标依据**，原因：
 
-1. **结论已错**。已删除的 `parity-orphaned.md` 把 `PolicyEngine` 和 `ModelFallbackManager` 列为「从未构造」，但 `runtime_bootstrap.rs:40` 是 PolicyEngine 的唯一构造点，且经 `with_project_rules`（`policy_engine.rs:60`）→ `load_project_permissions` → `load_permission_rules`（`policy_engine.rs:91`）真实装载了磁盘规则。仓库 `CLAUDE.md` 当时也写着「`load_permission_rules` 零调用者」，同样已修正。
+1. **结论已错**。已删除的 `parity-orphaned.md` 把 `PolicyEngine` 和 `ModelFallbackManager` 列为「从未构造」，但 `core/config/runtime_bootstrap.rs:45` 是 PolicyEngine 的唯一构造点，且经 `with_project_rules`（`core/policy/policy_engine.rs:184`）→ `load_project_permissions` → `load_permission_rules`（`core/policy/policy_engine.rs:215`）真实装载了磁盘规则。仓库 `CLAUDE.md` 当时也写着「`load_permission_rules` 零调用者」，同样已修正。
 2. **对着上一代架构**。泄漏源码是 v2.1.88（2026-03），官方文档已到 v2.1.2xx，中间 dynamic workflows、auto mode 默认化、tool search 默认开启、35+ hook 事件、`.claude/rules/` 条件加载等全是新的。
 3. **完成度自评不可信**。标着 ✅ 100% 的项（如 Explore UI、Tool 渲染）是 UI 渲染格式，与 harness 架构对标是两件事。
 
@@ -437,3 +533,42 @@ P2 的 workflows 价值最高（把子 agent 并行从消耗主 context 变成�
 - **保留过的 5 份 UI 层的**（`parity-task.md`、`parity-progress.md`、`parity-permission.md`、`parity-tool-render-gaps.md`、`parity-ui-framework.md`）不久后随 `.docs/` 目录一起被清理（commit `18c5f0c`），现在**全部不存在**；本文是唯一有哪些对齐结论仍有效的地方。
 - **`CLAUDE.md`** 的 Project 段落加了对标文档指针；「Not everything is wired up」一节订正了两条错误判断（`PolicyEngine::load_permission_rules` 实为活路径；`WebBrowserTool` 已从树中移除），并补记了 `core/langfuse/client.rs:315` 这条此前漏列的 stub。
 - `README.md` 未引用 `parity-*.md`，无需改动。
+
+---
+
+## 7. 对标复查（2026-11-13，官方 v2.1.296–323）
+
+快照（2026-10-13）一个月后按官方 changelog + 各功能域文档复查一遍，找出 §2.3 没列的缺口。验证口径同 §0：构造点/读取点 grep 过才算数。复查方式说明：本轮原计划派多个子 agent 分头查，但本会话内 Agent 子 agent 工具实际不可调用，改为主线程并行检索完成。
+
+### 7.1 快照后官方新增、StarCode 无对应物
+
+| 官方功能（版本） | StarCode 现状 | 证据 |
+|---|---|---|
+| Code Mode：实验性 opt-in，Claude 写 JS 调用工具（2.1.323） | ❌ 无对应物 | 全仓无 code-mode 概念 |
+| idle compaction：>200K token 且闲置 ~54 分钟自动压缩；`idleCompaction` 设置 + `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`（2.1.299） | ❌ compact/ 14 个文件无 idle 概念（grep 0 命中）；已有 time-based（工作时段）变体可借力 | `agent/compact/` |
+| fork subagents 在 `-p`/SDK/桌面默认开启，`CLAUDE_CODE_FORK_SUBAGENT` 可关（2.1.302） | ❌ 有 `/fork` 命令，无 fork-subagent 机制 | `commands/mod.rs` fork 分支 |
+| plugin.json `engines["claude-code"]` 版本门控：范围外不安装/不更新/不加载（2.1.323） | ❌ 插件体系不认识 engines 字段 | 全仓 `"engines"` 0 命中 |
+| hooks 长跑每 30s 心跳，防宿主把 `-p`/SDK 会话判成 hung（2.1.323） | ❌ | |
+| subagent frontmatter `autoCompactWindow`（2.1.296）、`CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL`（2.1.296） | ❌ 并入 §3 P2 的 subagent 字段缺口 | |
+| Read 工具 `allow_large`（2.1.296） | ❌ | |
+| `CLAUDE_CODE_AUTO_MODE_MODEL`（2.1.302/323）、`/auto-mode-setup`（2.1.304） | ❌ 并入 §3 P3 auto mode 分类器缺口 | |
+| `CLAUDE_CODE_DISABLE_FILE_MENTIONS`、`--shutdown-drain-sec`、`claude plugin eval --disallow-tools`（2.1.299）、`CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES`（2.1.318/323）、`CLAUDE_CODE_RESUME_HINT_COMMAND`（2.1.323） | ❌ | |
+| MCP：allow 规则匹配收紧（2.1.299）、tool description 上限 2048→4096（2.1.296）、调用 >2 分钟自动转后台（`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS`） | ⚠️ 自动后台化未见对应；匹配语义未复查 | MCP 相关文件无截断/后台化逻辑 |
+
+### 7.2 快照前就有、但 §2.3 缺失表漏列的
+
+| 项 | 官方形态 | StarCode 现状 | 证据 |
+|---|---|---|---|
+| keybindings.json 上下文感知重绑定（v2.1.205+；contexts：Doctor/Scroll/Agents/Pane/AbovePromptInput…） | settings 层文件，按键位上下文重绑 | `/keybindings` 只打印静态速查表；全仓无 keybindings.json 读取 | ❌ `commands/parity/core.rs:624` |
+| statusline 自定义脚本（settings 键 `statusLine: {type:"command"}`，stdin 收 JSON，输出替换状态栏） | 用户脚本自定义状态栏 | `/statusline` 只展示状态 + verbose/vim 开关，无脚本机制 | ❌ `commands/parity/core.rs:674` |
+| 自定义 output style 文件（`.claude/output-styles/*.md`，整段替换系统提示对应节） | markdown 文件即风格 | 只有 default/concise/verbose 三档枚举 | ❌ `commands/parity/core.rs:488`、`commands/config.rs:109` |
+| hook handler 字段 `if` / `once` / `statusMessage` / exec-form `args` | §1.2 列明的官方设计（§4 也列为"可抄"） | settings_hooks 只解析 `timeout` | ❌ `core/hooks/settings_hooks.rs:161` |
+| settings 键 `cleanupPeriodDays`（transcript 保留期清理）、`includeCoAuthoredBy`（commit 署名开关）、`spinnerTipsEnabled` | 各自独立小功能 | 全无（grep 0 命中） | ❌ |
+| 模型门控四键的 settings 侧形态：`modelPicker` / `availableModels` / `modelSettings` / `fallbackModel` | §1.1 的合并例外 | settings 层无这些键；fallback **功能**本身有（`STAR_FALLBACK_MODEL`/`STAR_FALLBACK_BASE_URL`） | ❌/✅ `agent/agent_llm.rs:941` |
+| SKILL.md frontmatter `license` | 官方字段（复制官方 skill 时随文件进来） | `SkillMetadata` 无此字段；serde 默认忽略未知字段，不致解析失败，补字段是为捕获元数据 | ❌ `agent/skills/loader.rs:34` |
+
+### 7.3 本轮排除的假缺口
+
+- **模型 fallback**：有。`STAR_FALLBACK_MODEL`/`STAR_FALLBACK_BASE_URL`（`agent/agent_llm.rs:941`、`agent_loop.rs:223`）+ ModelFallbackManager（`agent/agent_core.rs`）。
+- **环境变量体系**：~60 个 `STAR_*` 可调项已在，缺的只是 §7.1 所列具体功能键。
+- **`STAR_CONFIG_DIR`**：已实现（§2.3 该行已订正）——复查时发现基线过期。

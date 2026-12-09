@@ -2,10 +2,10 @@
 ///
 /// 对标 Claude Code QuickOpenDialog: 三区域布局（搜索框 / 文件列表 / 预览）。
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    layout::Rect,
+    style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 

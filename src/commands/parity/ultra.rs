@@ -5,9 +5,6 @@ use crate::commands::parity::core::approval_label;
 use crate::commands::parity::core::ask_agent;
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::run;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
-use std::path::PathBuf;
 
 /// `/ultraplan` —— 深度规划：切到 plan 模式并要求模型产出分阶段计划。
 ///

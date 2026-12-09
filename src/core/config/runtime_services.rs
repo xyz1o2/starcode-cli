@@ -1,7 +1,9 @@
 use crate::agent::subagent::notification::NotificationQueue;
 use crate::core::confirmation_bus::MessageBus;
+use crate::core::mcp::request::RequestId;
 use crate::core::state::GlobalState;
 use crate::core::tools::ToolRegistry;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -13,21 +15,15 @@ pub struct RuntimeServices {
     global_state: Arc<GlobalState>,
     /// 后台 SubAgent 完成通知队列（全局共享，供 AgentTool 写入、主 Agent 每轮消费）
     notification_queue: Option<Arc<Mutex<NotificationQueue>>>,
-    /// 运行中切模型的共享槽。
-    ///
-    /// 放在这里（而不是 `Agent::new` 里新建）是因为**两个消费者**：
-    /// - `Agent`：每轮 drain，把用户 `/model` 的选择换上去
-    /// - `SkillTool`：skill 的 `model` frontmatter 字段也要换模型
-    ///
-    /// 两边必须是**同一个槽** —— 否则 skill 的模型切换会被用户的 `/model`
-    /// 覆盖，或者反过来。
+    /// lead 的 Agent 与 SkillTool 共用；子代理使用独立模型切换槽。
     model_switch_cell: Option<crate::agent::model_switch::ModelSwitchCell>,
     /// Agent 间消息路由 hub（进程级单例，见 `agent::messaging::hub`）。
-    ///
-    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §4。放在这里的原因与
-    /// notification_queue 相同：子 config 经 `Arc` clone 自动继承，lead 与
-    /// worker 共享同一个注册表和邮箱分家就永远不存在。
     agent_hub: Option<crate::agent::messaging::SharedAgentRouter>,
+    subagent_tasks: crate::agent::subagent::tasks::SharedSubagentTasks,
+    /// 统一运行注册表；跨 invocation 存活，供 Bash/SubAgent/MCP/Skill 共用身份与控制语义。
+    run_registry: crate::core::run_identity::RunRegistry,
+    /// MCP `tools/call` 的 request id 到可停止 task id 的临时映射。
+    mcp_requests: Arc<std::sync::Mutex<HashMap<String, (String, RequestId)>>>,
 }
 
 impl RuntimeServices {
@@ -45,11 +41,20 @@ impl RuntimeServices {
             notification_queue: None,
             model_switch_cell: None,
             agent_hub: None,
+            subagent_tasks: Arc::new(Mutex::new(Default::default())),
+            run_registry: crate::core::run_identity::RunRegistry::new(),
+            mcp_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
     pub(crate) fn tool_registry(&self) -> Option<Arc<ToolRegistry>> {
         self.tool_registry.clone()
+    }
+
+    /// 仅替换工具映射，保留同一会话的审批、任务与消息句柄。
+    pub(crate) fn with_tool_registry(mut self, registry: Option<Arc<ToolRegistry>>) -> Self {
+        self.tool_registry = registry;
+        self
     }
 
     pub(crate) fn message_bus(&self) -> Arc<MessageBus> {
@@ -64,6 +69,18 @@ impl RuntimeServices {
         self.global_state.clone()
     }
 
+    pub(crate) fn subagent_tasks(&self) -> crate::agent::subagent::tasks::SharedSubagentTasks {
+        self.subagent_tasks.clone()
+    }
+
+    pub(crate) fn with_subagent_tasks(
+        mut self,
+        tasks: crate::agent::subagent::tasks::SharedSubagentTasks,
+    ) -> Self {
+        self.subagent_tasks = tasks;
+        self
+    }
+
     /// 设置或读取后台 SubAgent 通知队列
     pub fn with_notification_queue(mut self, queue: Arc<Mutex<NotificationQueue>>) -> Self {
         self.notification_queue = Some(queue);
@@ -74,7 +91,7 @@ impl RuntimeServices {
         self.notification_queue.clone()
     }
 
-    /// 设置模型切换槽（`Agent::new` 与 `SkillTool` 共用同一个）。
+    /// 设置 lead 的模型切换槽；子代理在 Agent 构造时各自建槽。
     pub fn with_model_switch_cell(
         mut self,
         cell: crate::agent::model_switch::ModelSwitchCell,
@@ -95,6 +112,32 @@ impl RuntimeServices {
 
     pub(crate) fn agent_hub(&self) -> Option<crate::agent::messaging::SharedAgentRouter> {
         self.agent_hub.clone()
+    }
+
+    /// 统一运行注册表；所有后台/长运行工作共用身份与控制语义。
+    pub fn run_registry(&self) -> crate::core::run_identity::RunRegistry {
+        self.run_registry.clone()
+    }
+
+    /// 用指定注册表替换（子代理共享父注册表以便父子关联）。
+    pub fn with_run_registry(mut self, registry: crate::core::run_identity::RunRegistry) -> Self {
+        self.run_registry = registry;
+        self
+    }
+
+    /// MCP 请求控制映射；跨 runtime 重建共享，避免取消时丢失 request id。
+    pub(crate) fn mcp_requests(
+        &self,
+    ) -> Arc<std::sync::Mutex<HashMap<String, (String, RequestId)>>> {
+        Arc::clone(&self.mcp_requests)
+    }
+
+    pub(crate) fn with_mcp_requests(
+        mut self,
+        requests: Arc<std::sync::Mutex<HashMap<String, (String, RequestId)>>>,
+    ) -> Self {
+        self.mcp_requests = requests;
+        self
     }
 }
 

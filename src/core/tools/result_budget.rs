@@ -5,7 +5,6 @@
 //! AI 只收到预览 + 文件路径。
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ── 默认限制 ──

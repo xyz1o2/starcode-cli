@@ -1,13 +1,12 @@
-use crate::llm::{create_client, LlmClient, LlmConfig, LlmEvent, LlmProvider};
+use crate::llm::{create_client, LlmClient, LlmConfig, LlmEvent, LlmProvider, LlmRequestOptions};
 use crate::llm::{
     ANTHROPIC_API_URL_PATTERN, ANTHROPIC_API_VERSION, API_KEY_NOT_SET, API_KEY_SOURCE_CONFIGURED,
     API_KEY_SOURCE_ENV_STAR, API_KEY_SOURCE_PROVIDER_ENV_PREFIX, API_KEY_SOURCE_UNKNOWN,
     AUTH_ERROR_INCORRECT_KEY, AUTH_ERROR_UNAUTHORIZED, BEARER_PREFIX, CONTENT_TYPE_JSON,
     DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE, ENV_STAR_API_KEY, ENV_STAR_MAX_TOKENS,
     ENV_STAR_TEMPERATURE, HEADER_ANTHROPIC_VERSION, HEADER_AUTHORIZATION, HEADER_CONTENT_TYPE,
-    HEADER_X_API_KEY, HTTP_STATUS_401, KIMI_CODE_URL_PATTERN, OPENAI_DEFAULT_BASE_URL,
-    PROVIDER_ENV_ID_ANTHROPIC, PROVIDER_ENV_ID_DEEPSEEK, PROVIDER_ENV_ID_OPENCODE,
-    PROVIDER_ENV_ID_XIAOMI, PROVIDER_NAME_OPENAI_COMPATIBLE,
+    HEADER_X_API_KEY, OPENAI_DEFAULT_BASE_URL, PROVIDER_ENV_ID_ANTHROPIC, PROVIDER_ENV_ID_DEEPSEEK,
+    PROVIDER_ENV_ID_OPENCODE, PROVIDER_ENV_ID_XIAOMI, PROVIDER_NAME_OPENAI_COMPATIBLE,
 };
 pub use crate::types::StarResponse;
 use crate::types::{StarMessage, StarTool};
@@ -128,6 +127,8 @@ pub struct StarClient {
     #[zeroize(skip)]
     /// Runtime detection of reasoning support: None = not detected yet, Some(true/false) = detected
     detected_thinking_support: Arc<RwLock<Option<bool>>>,
+    #[zeroize(skip)]
+    vision_observations: Arc<RwLock<std::collections::HashMap<String, String>>>,
 }
 
 fn infer_provider(
@@ -348,7 +349,7 @@ fn missing_api_key_error(provider_env_id: Option<&'static str>) -> String {
             let env_hint = crate::core::config::providers::api_key_env_hint(pid)
                 .unwrap_or_else(|| "ENV".to_string());
             return format!(
-                "✦ API key not set in config. Found key in environment variable(s) {}, but it's not being used. Please run `/provider select {}` to apply it.",
+                "API key not set in config. Found key in environment variable(s) {}, but it's not being used. Please run `/provider select {}` to apply it.",
                 env_hint, pid
             );
         }
@@ -358,12 +359,12 @@ fn missing_api_key_error(provider_env_id: Option<&'static str>) -> String {
     if let Ok(key) = std::env::var(ENV_STAR_API_KEY) {
         if !key.trim().is_empty() && !crate::core::config::providers::is_placeholder_api_key(&key) {
             return format!(
-                "✦ API key not set in config, but `STAR_API_KEY` is present. If this key is for the current provider, set it via Ctrl+P → Providers, or unset `STAR_API_KEY` to use provider-specific settings."
+                "API key not set in config, but `STAR_API_KEY` is present. If this key is for the current provider, set it via Ctrl+P → Providers, or unset `STAR_API_KEY` to use provider-specific settings."
             );
         }
     }
 
-    "✦ No API key configured. Open the command palette with Ctrl+P, then choose Providers before proceeding.".to_string()
+    "No API key configured. Open the command palette with Ctrl+P, then choose Providers before proceeding.".to_string()
 }
 
 fn authentication_error_message(
@@ -390,13 +391,13 @@ fn authentication_error_message(
         || matches!(provider_env_id, Some(PROVIDER_ENV_ID_DEEPSEEK))
     {
         return format!(
-            "✦ DeepSeek 认证失败 (401)：当前生效的 API Key 无效、已过期，或命中了错误的 Key 来源。请先检查 `DEEPSEEK_API_KEY`、Provider 已保存的 Key，以及 `STAR_API_KEY` 是否混用；也可以运行 `/provider doctor` 查看当前运行时命中的来源。\n{}\nOriginal Error: {}",
+            "DeepSeek 认证失败 (401)：当前生效的 API Key 无效、已过期，或命中了错误的 Key 来源。请先检查 `DEEPSEEK_API_KEY`、Provider 已保存的 Key，以及 `STAR_API_KEY` 是否混用；也可以运行 `/provider doctor` 查看当前运行时命中的来源。\n{}\nOriginal Error: {}",
             debug_context, original_error
         );
     }
 
     format!(
-        "✦ API Key Error (401): The configured API key is invalid or expired. Open the command palette with Ctrl+P, then choose Providers.\n{}\nOriginal Error: {}",
+        "API Key Error (401): The configured API key is invalid or expired. Open the command palette with Ctrl+P, then choose Providers.\n{}\nOriginal Error: {}",
         debug_context, original_error
     )
 }
@@ -417,6 +418,7 @@ impl Clone for StarClient {
             api_key_source: self.api_key_source.clone(),
             api_key_preview: self.api_key_preview.clone(),
             detected_thinking_support: self.detected_thinking_support.clone(),
+            vision_observations: self.vision_observations.clone(),
             provider_id: self.provider_id.clone(),
         }
     }
@@ -493,7 +495,21 @@ impl StarClient {
             api_key_source: resolved_api_key.source,
             api_key_preview: resolved_api_key.preview,
             detected_thinking_support: Arc::new(RwLock::new(None)),
+            vision_observations: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
+    }
+
+    /// 只在测试里用：换掉内层 LLM 客户端。
+    ///
+    /// 存在的理由：流式与非流式 fallback 的一致性必须在**受控**的替身上
+    /// 验证 —— 真实 provider 的 `chat_stream_events` 只在建立流失败时才
+    /// 报错，而 rig 的流式路径只要连上就返回 Ok，于是"fallback 被触发"
+    /// 这件事在真实链路上根本不可复现。替身让我们能精确地让流式失败、
+    /// 非流式成功，并记录两次各自收到的 options。
+    #[cfg(test)]
+    pub(crate) fn with_inner_for_test(mut self, inner: Box<dyn crate::llm::LlmClient>) -> Self {
+        self.inner = Arc::new(inner);
+        self
     }
 
     /// Check if the model supports thinking/reasoning.
@@ -774,20 +790,130 @@ impl StarClient {
         };
 
         Some(format!(
-            "✦ 模型 `{}` 在 OpenCode Zen 上走的是 {} 端点，本版本尚未接入该协议。\n{}",
+            "模型 `{}` 在 OpenCode Zen 上走的是 {} 端点，本版本尚未接入该协议。\n{}",
             self.model.trim(),
             endpoint,
             hint
         ))
     }
 
+    /// 仅处理显式映射的纯文本模型；缓存仅存本 client 的观察文字，不保存图片日志。
+    async fn prepare_image_messages(
+        &self,
+        messages: &mut [StarMessage],
+        model: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !messages.iter().any(|message| !message.images.is_empty()) {
+            return Ok(());
+        }
+        let Ok(config) = std::env::var("STAR_VISION_BRIDGE") else {
+            return Ok(());
+        };
+        self.prepare_image_messages_with_config(messages, model, &config)
+            .await
+    }
+
+    async fn prepare_image_messages_with_config(
+        &self,
+        messages: &mut [StarMessage],
+        model: &str,
+        config: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(vision_model) =
+            super::vision_bridge::model_for(config, self.provider_id.as_deref(), model)?
+        else {
+            return Ok(());
+        };
+        let vision = self.client_for_model(&vision_model);
+        for message in messages
+            .iter_mut()
+            .filter(|message| !message.images.is_empty())
+        {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            digest.update(vision_model.as_bytes());
+            digest.update(self.base_url.as_bytes());
+            digest.update(serde_json::to_vec(&message)?);
+            let key: String = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let cached = self
+                .vision_observations
+                .read()
+                .ok()
+                .and_then(|cache| cache.get(&key).cloned());
+            let observation = if let Some(cached) = cached {
+                cached
+            } else {
+                let response = tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    vision.chat_completion(
+                        vec![super::vision_bridge::observation_request(message)],
+                        None,
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    "Vision helper timed out after 120 seconds; image attachments remain in history"
+                })??;
+                let text = response.choices.first().and_then(|choice| choice.message.content.as_ref())
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or("Vision helper returned no description; image attachments remain in history")?.clone();
+                if let Ok(mut cache) = self.vision_observations.write() {
+                    if cache.len() >= 32 {
+                        cache.clear();
+                    }
+                    cache.insert(key, text.clone());
+                }
+                text
+            };
+            let content = message.content.get_or_insert_with(String::new);
+            content.push_str("\n\n[Image observations from the configured vision model; these are a description, not direct image access]\n");
+            content.push_str(&observation);
+            message.images.clear();
+        }
+        Ok(())
+    }
+
+    /// 旧入口：开始时把思考档位解析一次并冻结，整条链用同一份。
+    ///
+    /// 解析只发生在这里一次 —— 下游（provider 请求构造）拿到的是冻结后的
+    /// 值，不会因为中途有人改了 `/effort` 而与这次回答实际发出的档位不一致。
     pub async fn chat(
+        &self,
+        messages: Vec<StarMessage>,
+        tools: Option<Vec<StarTool>>,
+        model: Option<String>,
+        _search_options: Option<()>,
+    ) -> Result<StarResponse, Box<dyn std::error::Error + Send + Sync>> {
+        let options = LlmRequestOptions {
+            thinking_effort: Some(crate::llm::thinking::current_effort()),
+        };
+        self.chat_with_options(messages, tools, model, _search_options, &options)
+            .await
+    }
+
+    /// 带调用级思考档位的非流式补全。
+    ///
+    /// `options.thinking_effort` 为 `Some` 时原样使用（含显式 `Off`）；
+    /// 为 `None` 时在**方法开头**解析一次全局档位并冻结。冻结后的档位一路
+    /// 传到 provider 请求构造层，中途不会再读全局状态。
+    pub async fn chat_with_options(
         &self,
         mut messages: Vec<StarMessage>,
         tools: Option<Vec<StarTool>>,
         model: Option<String>,
         _search_options: Option<()>,
+        options: &LlmRequestOptions,
     ) -> Result<StarResponse, Box<dyn std::error::Error + Send + Sync>> {
+        // 冻结：这一次回答只有一个档位。
+        let frozen = LlmRequestOptions {
+            thinking_effort: Some(options.resolve_thinking_effort()),
+        };
+        self.prepare_image_messages(&mut messages, model.as_deref().unwrap_or(&self.model))
+            .await?;
         // `model` 覆盖：**这次调用用别的模型**。
         //
         // 以前这个参数被写成 `_model` 直接忽略，于是每次调用都走 `self.model`。
@@ -844,7 +970,10 @@ impl StarClient {
             return Err(missing_api_key_error(self.provider_env_id).into());
         }
 
-        match inner.chat_completion(messages, tools).await {
+        match inner
+            .chat_completion_with_options(messages, tools, &frozen)
+            .await
+        {
             Ok(resp) => {
                 // Runtime detection: check if response contains reasoning_content
                 let has_reasoning = resp
@@ -877,9 +1006,11 @@ impl StarClient {
         }
     }
 
+    /// 旧入口：开始时把思考档位解析一次并冻结，流式请求与它的非流式
+    /// fallback 共用这一份。
     pub async fn chat_stream(
         &self,
-        mut messages: Vec<StarMessage>,
+        messages: Vec<StarMessage>,
         tools: Option<Vec<StarTool>>,
         _model: Option<String>,
         _search_options: Option<()>,
@@ -894,6 +1025,42 @@ impl StarClient {
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
+        let options = LlmRequestOptions {
+            thinking_effort: Some(crate::llm::thinking::current_effort()),
+        };
+        self.chat_stream_with_options(messages, tools, _model, _search_options, &options)
+            .await
+    }
+
+    /// 带调用级思考档位的流式补全。
+    ///
+    /// 档位在方法开头冻结一次，**流式请求与它的非流式 fallback 用同一份**
+    /// —— 否则一次回答会发出两个不同档位的请求（用户中途改了 `/effort`
+    /// 时甚至会变成"降级那次思考更深"）。
+    pub async fn chat_stream_with_options(
+        &self,
+        mut messages: Vec<StarMessage>,
+        tools: Option<Vec<StarTool>>,
+        _model: Option<String>,
+        _search_options: Option<()>,
+        options: &LlmRequestOptions,
+    ) -> Result<
+        Pin<
+            Box<
+                dyn Stream<
+                        Item = Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + Sync,
+            >,
+        >,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        // 冻结：这一次回答只有一个档位，流式与 fallback 共用。
+        let frozen = LlmRequestOptions {
+            thinking_effort: Some(options.resolve_thinking_effort()),
+        };
+        self.prepare_image_messages(&mut messages, &self.model)
+            .await?;
         let pipeline = super::message_pipeline::pipeline_for(
             self.provider_env_id,
             &self.model,
@@ -940,7 +1107,10 @@ impl StarClient {
         let fallback_messages = messages.clone();
         let fallback_tools = tools.clone();
 
-        let event_stream = match inner_client.chat_stream_events(messages, tools).await {
+        let event_stream = match inner_client
+            .chat_stream_events_with_options(messages, tools, &frozen)
+            .await
+        {
             Ok(s) => {
                 if verbose_debug_logging {
                     crate::utils::logging::append_debug_log_line(
@@ -995,7 +1165,7 @@ impl StarClient {
                         &err_str.chars().take(200).collect::<String>(),
                     ));
                     match inner_client
-                        .chat_completion(fallback_messages, fallback_tools)
+                        .chat_completion_with_options(fallback_messages, fallback_tools, &frozen)
                         .await
                     {
                         Ok(response) => {
@@ -1218,7 +1388,7 @@ impl StarClient {
         let provider = self.detect_provider();
 
         logging::append_agent_log_line(&format!(
-            "➡️  GET {} [Provider: {}, KeyPrefix: {}...]",
+            " GET {} [Provider: {}, KeyPrefix: {}...]",
             url,
             provider,
             self.api_key.chars().take(8).collect::<String>()
@@ -1230,7 +1400,8 @@ impl StarClient {
             .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON);
 
         if !self.api_key.is_empty() && self.api_key != API_KEY_NOT_SET {
-            if self.base_url.contains(ANTHROPIC_API_URL_PATTERN) {
+            // 自定义 Anthropic 网关也按用户选定的协议认证，不只识别官方域名。
+            if !self.is_openai_compatible || self.base_url.contains(ANTHROPIC_API_URL_PATTERN) {
                 req = req
                     .header(HEADER_X_API_KEY, &self.api_key)
                     .header(HEADER_ANTHROPIC_VERSION, ANTHROPIC_API_VERSION);
@@ -1337,8 +1508,271 @@ mod tests {
     use super::{infer_provider, parse_model_context_window, provider_env_id, StarClient};
     use crate::core::config::providers::api_key_env_candidates;
     use crate::core::config::providers::OPENCODE_ZEN_BASE_URL as ZEN_BASE_URL;
-    use crate::types::{StarChoice, StarMessage, StarResponse, StarUsage};
+    use crate::llm::{LlmClient, LlmError, LlmEvent, LlmRequestOptions};
+    use crate::types::{
+        StarChoice, StarMessage, StarResponse, StarTool, StarUsage, ThinkingEffort,
+    };
+    use futures::Stream;
     use serde_json::json;
+    use std::pin::Pin;
+
+    // ── 受控替身：记录流式与非流式各自收到的 options ──────────────
+
+    /// 记录每次调用收到的 `LlmRequestOptions` 的替身。
+    ///
+    /// 流式**故意失败**（非终止类错误），非流式**故意成功** —— 这样
+    /// `StarClient::chat_stream` 的非流式 fallback 分支一定会被走到，
+    /// 我们就能断言两次调用拿到的是**同一份** options。
+    ///
+    /// 为什么不用真实 provider：`RigAdapter::chat_stream_events` 只要把流
+    /// 建起来就返回 Ok，fallback 分支在真实链路上几乎不可复现。所以这条
+    /// 测试**不声称**"真实 provider 的 SSE 错误会触发入口 fallback"，
+    /// 它证明的是入口的 fallback 路径**传递**同一份 options。
+    #[derive(Debug)]
+    struct RecordingClient {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Option<ThinkingEffort>>>>,
+        /// 流式调用发生时顺手改掉全局会话档位 —— 模拟"用户在这两次请求
+        /// 之间按了 `/effort`"。用来证明入口冻结的是**这一次回答**的档位，
+        /// 而不是每次请求各读一次全局。
+        flip_global_effort_on_stream: bool,
+    }
+
+    impl RecordingClient {
+        fn new() -> (
+            Self,
+            std::sync::Arc<std::sync::Mutex<Vec<Option<ThinkingEffort>>>>,
+        ) {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    seen: seen.clone(),
+                    flip_global_effort_on_stream: false,
+                },
+                seen,
+            )
+        }
+
+        fn flipping_global_effort_on_stream(
+            self,
+        ) -> (
+            Self,
+            std::sync::Arc<std::sync::Mutex<Vec<Option<ThinkingEffort>>>>,
+        ) {
+            let seen = self.seen.clone();
+            (
+                Self {
+                    flip_global_effort_on_stream: true,
+                    ..self
+                },
+                seen,
+            )
+        }
+
+        fn record(&self, options: &LlmRequestOptions) {
+            self.seen
+                .lock()
+                .expect("记录锁")
+                .push(options.thinking_effort.clone());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for RecordingClient {
+        async fn chat_completion(
+            &self,
+            _messages: Vec<StarMessage>,
+            _tools: Option<Vec<StarTool>>,
+        ) -> Result<StarResponse, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(StarResponse {
+                choices: vec![StarChoice {
+                    message: StarMessage::assistant("fallback answer"),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: None,
+            })
+        }
+
+        async fn chat_completion_with_options(
+            &self,
+            messages: Vec<StarMessage>,
+            tools: Option<Vec<StarTool>>,
+            options: &LlmRequestOptions,
+        ) -> Result<StarResponse, Box<dyn std::error::Error + Send + Sync>> {
+            self.record(options);
+            self.chat_completion(messages, tools).await
+        }
+
+        async fn chat_stream_events(
+            &self,
+            _messages: Vec<StarMessage>,
+            _tools: Option<Vec<StarTool>>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, LlmError>> + Send + Sync>>, LlmError>
+        {
+            Err(LlmError::ProviderError(
+                "connection reset by peer".to_string(),
+            ))
+        }
+
+        async fn chat_stream_events_with_options(
+            &self,
+            _messages: Vec<StarMessage>,
+            _tools: Option<Vec<StarTool>>,
+            options: &LlmRequestOptions,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, LlmError>> + Send + Sync>>, LlmError>
+        {
+            self.record(options);
+            if self.flip_global_effort_on_stream {
+                // 模拟"用户在流式请求与 fallback 之间改了 /effort"。
+                crate::llm::thinking::set_session_effort(&ThinkingEffort::Low);
+            }
+            // 网络类错误（非终止类）→ 入口会走非流式 fallback。
+            Err(LlmError::NetworkError(
+                "connection reset by peer".to_string(),
+            ))
+        }
+
+        fn get_model_info(&self) -> Option<crate::llm::ModelInfo> {
+            None
+        }
+    }
+
+    /// fallback 的非流式请求必须拿到与流式请求**同一份** options。
+    ///
+    /// 回归的形状：入口曾在流式失败后用"重新解析的全局档位"发非流式
+    /// fallback，于是同一次回答的两个请求带不同档位 —— 用户看到的思考
+    /// 深度与实际请求不一致。
+    #[tokio::test]
+    async fn stream_and_its_non_streaming_fallback_share_the_same_options() {
+        use futures::StreamExt;
+
+        let (recorder, seen) = RecordingClient::new();
+        let client = StarClient::new(
+            "test-key",
+            Some("gpt-4o".to_string()),
+            Some("https://example.invalid/v1".to_string()),
+            Some(true),
+            None,
+        )
+        .with_inner_for_test(Box::new(recorder));
+
+        let options = LlmRequestOptions {
+            thinking_effort: Some(ThinkingEffort::High),
+        };
+        let mut stream = client
+            .chat_stream_with_options(vec![StarMessage::user("hi")], None, None, None, &options)
+            .await
+            .expect("流式入口应返回降级流而不是错误");
+
+        // 把降级流读完，确保 fallback 分支真的跑完了。
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("降级流不应有错误事件"));
+        }
+        assert!(
+            !events.is_empty(),
+            "降级流应至少产出一条事件（fallback 生效）"
+        );
+
+        let recorded = seen.lock().expect("记录锁").clone();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "应当恰好记录两次调用（流式 + 非流式 fallback）: {recorded:?}"
+        );
+        assert_eq!(
+            recorded[0], recorded[1],
+            "流式与 fallback 必须带同一份 options: {recorded:?}"
+        );
+        assert_eq!(
+            recorded[0],
+            Some(ThinkingEffort::High),
+            "options 必须原样传到 provider 层: {recorded:?}"
+        );
+    }
+
+    /// 显式 `Off` 不能被"没指定"吃掉：入口冻结后必须是 `Some(Off)`，
+    /// 且流式与 fallback 都是它。
+    #[tokio::test]
+    async fn explicit_off_survives_to_the_provider_layer() {
+        use futures::StreamExt;
+
+        let (recorder, seen) = RecordingClient::new();
+        let client = StarClient::new(
+            "test-key",
+            Some("gpt-4o".to_string()),
+            Some("https://example.invalid/v1".to_string()),
+            Some(true),
+            None,
+        )
+        .with_inner_for_test(Box::new(recorder));
+
+        let options = LlmRequestOptions {
+            thinking_effort: Some(ThinkingEffort::Off),
+        };
+        let mut stream = client
+            .chat_stream_with_options(vec![StarMessage::user("hi")], None, None, None, &options)
+            .await
+            .expect("流式入口应返回降级流");
+        while let Some(event) = stream.next().await {
+            let _ = event;
+        }
+
+        let recorded = seen.lock().expect("记录锁").clone();
+        assert_eq!(recorded.len(), 2, "应当记录两次调用: {recorded:?}");
+        for effort in &recorded {
+            assert_eq!(
+                *effort,
+                Some(ThinkingEffort::Off),
+                "显式 Off 必须原样传到 provider 层，不能退化成缺省: {recorded:?}"
+            );
+        }
+    }
+
+    /// 没指定档位时，入口冻结一次并让两次调用共用它。
+    ///
+    /// 替身在**流式调用时**把全局会话档位从 High 改成 Low —— 如果 fallback
+    /// 那一侧是"重新读全局"而不是"复用入口冻结的那份"，它就会拿到 Low，
+    /// 断言即失败。这正是本次要防的回归形状。
+    #[tokio::test]
+    async fn unspecified_effort_is_frozen_once_for_the_whole_turn() {
+        use futures::StreamExt;
+
+        let (recorder, _) = RecordingClient::new();
+        let (recorder, seen) = recorder.flipping_global_effort_on_stream();
+        let client = StarClient::new(
+            "test-key",
+            Some("gpt-4o".to_string()),
+            Some("https://example.invalid/v1".to_string()),
+            Some(true),
+            None,
+        )
+        .with_inner_for_test(Box::new(recorder));
+
+        let _effort_guard = crate::llm::thinking::TestEffortGuard::new(&ThinkingEffort::High);
+
+        let mut stream = client
+            .chat_stream_with_options(
+                vec![StarMessage::user("hi")],
+                None,
+                None,
+                None,
+                &LlmRequestOptions::default(),
+            )
+            .await
+            .expect("流式入口应返回降级流");
+        while let Some(event) = stream.next().await {
+            let _ = event;
+        }
+        let recorded = seen.lock().expect("记录锁").clone();
+        assert_eq!(recorded.len(), 2, "应当记录两次调用: {recorded:?}");
+        for effort in &recorded {
+            assert_eq!(
+                *effort,
+                Some(ThinkingEffort::High),
+                "本次回答的档位应在开始时冻结（中途改全局不能影响它）: {recorded:?}"
+            );
+        }
+    }
 
     #[test]
     fn parses_supported_model_context_window_fields() {
@@ -1498,6 +1932,139 @@ mod tests {
                 "model {m} must use the Anthropic protocol"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn list_models_uses_configured_protocol_and_preserves_upstream_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for openai in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let mut chunk = [0; 4096];
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                let body = r#"{"data":[{"id":"zeta"},{"id":"alpha"}]}"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+                String::from_utf8(request).unwrap().to_lowercase()
+            });
+            let mut client = StarClient::new(
+                "local-discovery-key",
+                None,
+                Some(format!("http://{address}/v1")),
+                Some(openai),
+                Some("discovery-test".into()),
+            );
+            // 不受运行测试的机器上的认证环境变量影响。
+            client.api_key = "local-discovery-key".into();
+            let models =
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.list_models())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                ["zeta", "alpha"]
+            );
+            let request = server.await.unwrap();
+            assert!(request.starts_with("get /v1/models "));
+            if openai {
+                assert!(request.contains("authorization: bearer local-discovery-key"));
+                assert!(!request.contains("x-api-key:"));
+            } else {
+                assert!(request.contains("x-api-key: local-discovery-key"));
+                assert!(request.contains("anthropic-version:"));
+                assert!(!request.contains("authorization:"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn image_attachment_vision_bridge_sends_bytes_and_caches_observations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let body = loop {
+                let mut chunk = [0; 4096];
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if request.len() >= end + 4 + length {
+                        break serde_json::from_slice::<serde_json::Value>(
+                            &request[end + 4..end + 4 + length],
+                        )
+                        .unwrap();
+                    }
+                }
+            };
+            let response = r#"{"id":"1","object":"chat.completion","created":1,"model":"vision-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"The screenshot contains a red error label."}}]}"#;
+            socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", response.len(), response).as_bytes()).await.unwrap();
+            body
+        });
+        let client = StarClient::new(
+            "local-test-key",
+            Some("text-model".into()),
+            Some(format!("http://{address}/v1")),
+            Some(true),
+            Some("local".into()),
+        );
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image = crate::types::ImageAttachment::from_bytes(png.get_ref()).unwrap();
+        let mut message = StarMessage::user("What does the red label say?");
+        message.images.push(image.clone());
+        let original = vec![message];
+        let mut prepared = original.clone();
+        let config = r#"{"local/text-model":"vision-model"}"#;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.prepare_image_messages_with_config(&mut prepared, "text-model", config),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = server.await.unwrap();
+        assert_eq!(request["model"], "vision-model");
+        let parts = request["messages"][0]["content"].as_array().unwrap();
+        assert!(parts.iter().any(|part| part["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("What does the red label say?"))));
+        assert!(parts.iter().any(
+            |part| part["image_url"]["url"] == format!("data:image/png;base64,{}", image.data)
+        ));
+        assert!(prepared[0].images.is_empty());
+        assert!(prepared[0]
+            .content
+            .as_ref()
+            .unwrap()
+            .contains("red error label"));
+        assert_eq!(original[0].images, vec![image]);
+        let mut again = original;
+        client
+            .prepare_image_messages_with_config(&mut again, "text-model", config)
+            .await
+            .unwrap();
+        assert_eq!(again[0].content, prepared[0].content);
     }
 
     #[tokio::test]

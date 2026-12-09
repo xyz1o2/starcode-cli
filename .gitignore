@@ -24,3 +24,7 @@ logs/
 .image/
 .claude/
 *.snap
+tests/*.snap
+# 本次 UI 渲染基线需要随测试代码版本化。
+skills-lock.json
+.claude/

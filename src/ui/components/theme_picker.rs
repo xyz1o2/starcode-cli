@@ -2,11 +2,9 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph},
     Frame,
 };
-
-use crate::core::i18n;
 
 /// 主题信息
 #[derive(Debug, Clone)]
@@ -98,12 +96,6 @@ pub fn render_theme_picker(f: &mut Frame, state: &ThemePickerState, area: Rect) 
 }
 
 fn render_title(f: &mut Frame, state: &ThemePickerState, area: Rect) {
-    let current_theme_text = if let Some(current) = &state.current_theme {
-        format!("Current: {}", current)
-    } else {
-        "No theme selected".to_string()
-    };
-
     let block = Block::default()
         .title("Theme Picker")
         .borders(Borders::ALL)

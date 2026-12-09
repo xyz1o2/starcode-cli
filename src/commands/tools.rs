@@ -59,7 +59,7 @@ const TOOL_GROUPS: &[&str] = &[
 
 pub async fn tools(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     // 对标 Claude Code：内置工具名即唯一名，不再维护别名表。
-    // 清单来自注册表而不是手写常量 —— 手写的那份漏过 LSP、CodeGraph 等工具，
+    // 清单来自注册表而不是手写常量 —— 手写清单曾漏过 LSP 等工具，
     // `/tools` 因此成了一个会撒谎的命令。新增工具必须先在 `ToolName::category`
     // 里归类，否则编译不过。
     use crate::core::tools::constants::ToolName;

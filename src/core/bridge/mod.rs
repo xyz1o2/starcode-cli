@@ -1,4 +1,4 @@
-//! Bridge 远程控制系统 —— **⚠️ 未接线**
+//! Bridge 远程控制系统 —— **未接线**
 //!
 //! # 状态
 //!
@@ -54,7 +54,6 @@ pub use session::{SessionManager, SessionState};
 pub use transport::{Transport, WebSocketTransport};
 pub use web_ui::WebUiServer;
 
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -201,8 +200,8 @@ impl BridgeManager {
         }
 
         // 处理TCP消息
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (mut reader, mut writer) = stream.into_split();
+        use tokio::io::AsyncReadExt;
+        let (mut reader, _writer) = stream.into_split();
         let mut buffer = vec![0u8; 4096];
 
         loop {
@@ -276,8 +275,7 @@ impl BridgeManager {
                 session_mgr.handle_query(connection_id, &message);
             }
             MessageType::Ping => {
-                // 心跳响应
-                // TODO: 发送Pong响应
+                // 心跳响应：bridge 未接线，暂不回复 Pong
             }
             _ => {}
         }
@@ -337,17 +335,15 @@ impl BridgeManager {
     /// 发送消息
     pub async fn send_message(
         &self,
-        connection_id: &str,
-        message: BridgeMessage,
+        _connection_id: &str,
+        _message: BridgeMessage,
     ) -> Result<(), BridgeError> {
-        // TODO: 实现WebSocket消息发送
-        Ok(())
+        Err(BridgeError::NotEnabled)
     }
 
     /// 广播消息
-    pub async fn broadcast_message(&self, message: BridgeMessage) -> Result<(), BridgeError> {
-        // TODO: 实现消息广播
-        Ok(())
+    pub async fn broadcast_message(&self, _message: BridgeMessage) -> Result<(), BridgeError> {
+        Err(BridgeError::NotEnabled)
     }
 
     /// 获取配置

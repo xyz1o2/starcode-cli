@@ -3,9 +3,7 @@
 //! 对标 CCB sub-agents.mdx §路由规则 + coordinator-and-swarm.mdx §AgentTool 分流。
 //! 纯决策函数：根据参数和上下文返回 AgentRoute，不执行任何副作用。
 
-use crate::core::agents::{
-    AgentExecutionMode, AgentIsolation, AgentToolFullInput, SubAgentRequest, SubagentType,
-};
+use crate::core::agents::{AgentToolFullInput, SubAgentRequest, SubagentType};
 
 // ── AgentRoute ───────────────────────────────────────────────────────────
 
@@ -31,7 +29,7 @@ pub enum AgentRoute {
         agent_id: String,
         request: SubAgentRequest,
     },
-    /// Fork Agent — 继承父上下文 + exact tools，并行探索分支
+    /// Fork Agent — 继承父会话消息的后台分支
     ForkAgent {
         agent_id: String,
         request: ForkRequest,
@@ -43,10 +41,6 @@ pub enum AgentRoute {
 pub struct ForkRequest {
     /// 基础请求
     pub base: SubAgentRequest,
-    /// 父 Agent 的对话历史（用于继承上下文）
-    pub parent_messages: Vec<crate::types::StarMessage>,
-    /// 父 Agent 的活跃工具名称列表
-    pub parent_tool_names: Vec<String>,
     /// Fork 描述（用于 UI 显示）
     pub description: String,
 }
@@ -78,11 +72,11 @@ fn should_fork(input: &AgentToolFullInput) -> bool {
     if input.description.to_lowercase().contains("fork") {
         return true;
     }
-    // 检查 isolation 是否为 Worktree（fork 的一种形式）
-    if input.isolation == Some(AgentIsolation::Worktree) {
-        return true;
-    }
     false
+}
+
+fn fork_requested(input: &AgentToolFullInput, enabled: bool) -> bool {
+    enabled && input.resume.is_none() && input.subagent_type.is_none() && should_fork(input)
 }
 
 // ── 核心分流函数 ─────────────────────────────────────────────────────────
@@ -106,14 +100,12 @@ pub fn route_agent_call(
         };
     }
 
-    // 规则 2：Fork Agent — 省略 subagent_type + fork gate 启用时走此路径
-    if is_fork_agent_enabled() && should_fork(input) {
+    // 只有未指定专用类型的调用才可 fork，避免把 Explorer 等类型悄悄改成分支。
+    if fork_requested(input, is_fork_agent_enabled()) {
         return AgentRoute::ForkAgent {
             agent_id: generate_agent_id(),
             request: ForkRequest {
                 base: build_request(input),
-                parent_messages: Vec::new(),   // 由调用方填充
-                parent_tool_names: Vec::new(), // 由调用方填充
                 description: input.description.clone(),
             },
         };
@@ -163,13 +155,17 @@ pub fn route_agent_call(
 
 fn generate_agent_id() -> String {
     let id = uuid::Uuid::new_v4().to_string();
-    format!("agent-{}", &id[..8])
+    format!("agent-{id}")
 }
 
 fn build_request(input: &AgentToolFullInput) -> SubAgentRequest {
     SubAgentRequest {
         prompt: input.prompt.clone(),
         max_rounds: input.max_rounds,
+        model: input.model.clone(),
+        effort: input.effort.clone(),
+        resume: input.resume.clone(),
+        isolation: input.isolation.clone(),
         subagent_type: input
             .subagent_type
             .clone()
@@ -177,6 +173,10 @@ fn build_request(input: &AgentToolFullInput) -> SubAgentRequest {
         parent_messages: Vec::new(),
         parent_pending_context: Vec::new(),
         identity: None,
+        parent_depth: input.parent_depth,
+        disallowed_tools: Vec::new(),
+        allowed_tools: Vec::new(),
+        parent_tools: None,
     }
 }
 
@@ -192,8 +192,27 @@ mod tests {
             name: None,
             isolation: None,
             model: None,
+            effort: None,
+            resume: None,
             background: None,
             max_rounds: None,
+            parent_depth: 0,
+        }
+    }
+
+    #[test]
+    fn fork_gate_never_overrides_an_explicit_agent_type() {
+        let mut input = default_input();
+        input.description = "fork investigation".into();
+        assert!(!fork_requested(&input, false));
+        assert!(fork_requested(&input, true));
+        for kind in [
+            SubagentType::Explorer,
+            SubagentType::GeneralPurpose,
+            SubagentType::Editor,
+        ] {
+            input.subagent_type = Some(kind);
+            assert!(!fork_requested(&input, true));
         }
     }
 

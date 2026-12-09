@@ -27,6 +27,9 @@
 //! 自动判断猜错时用 `STAR_THINKING_DIALECT` 强制指定方言，
 //! `STAR_THINKING_EFFORT` 仍然作为没设过会话档位时的默认值。
 
+mod auto_effort;
+pub use auto_effort::resolve_effort_for_request;
+
 use crate::types::ThinkingEffort;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -58,6 +61,7 @@ const UNSET: u8 = 0;
 fn encode(effort: &ThinkingEffort) -> u8 {
     match effort {
         ThinkingEffort::Off => 1,
+        ThinkingEffort::Auto => 7,
         ThinkingEffort::Low => 2,
         ThinkingEffort::Medium => 3,
         ThinkingEffort::High => 4,
@@ -69,10 +73,12 @@ fn encode(effort: &ThinkingEffort) -> u8 {
 fn decode(raw: u8) -> Option<ThinkingEffort> {
     match raw {
         1 => Some(ThinkingEffort::Off),
+        7 => Some(ThinkingEffort::Auto),
         2 => Some(ThinkingEffort::Low),
         3 => Some(ThinkingEffort::Medium),
         4 => Some(ThinkingEffort::High),
         5 => Some(ThinkingEffort::Xhigh),
+        6 => Some(ThinkingEffort::Max),
         _ => None,
     }
 }
@@ -87,7 +93,8 @@ pub fn parse_effort(raw: &str) -> Option<ThinkingEffort> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "disable" | "disabled" | "false" | "0" => Some(ThinkingEffort::Off),
         "low" | "minimal" | "think" => Some(ThinkingEffort::Low),
-        "medium" | "mid" | "auto" | "on" | "true" => Some(ThinkingEffort::Medium),
+        "auto" => Some(ThinkingEffort::Auto),
+        "medium" | "mid" | "on" | "true" => Some(ThinkingEffort::Medium),
         "high" => Some(ThinkingEffort::High),
         // xhigh / ultrathink 归扩展档；max 是独立档（对标 CC 的 `max`），
         // 仅在 provider 声明白名单里原词下发，否则 clamp 降档。
@@ -123,6 +130,33 @@ pub fn current_effort() -> ThinkingEffort {
         .ok()
         .and_then(|raw| parse_effort(&raw))
         .unwrap_or_default()
+}
+
+/// 测试临时覆盖全局档位，退出作用域（含 panic）时还原原始未设置状态。
+/// 库测试仍需串行运行，避免其他读者观察到临时值。
+#[cfg(test)]
+pub(crate) struct TestEffortGuard {
+    session: u8,
+    turn: u8,
+}
+
+#[cfg(test)]
+impl TestEffortGuard {
+    pub(crate) fn new(effort: &ThinkingEffort) -> Self {
+        let guard = Self {
+            session: SESSION_EFFORT.swap(encode(effort), Ordering::Relaxed),
+            turn: TURN_EFFORT.swap(UNSET, Ordering::Relaxed),
+        };
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEffortGuard {
+    fn drop(&mut self) {
+        SESSION_EFFORT.store(self.session, Ordering::Relaxed);
+        TURN_EFFORT.store(self.turn, Ordering::Relaxed);
+    }
 }
 
 // ── provider 画像与方言 ────────────────────────────────────────────
@@ -312,7 +346,8 @@ pub fn resolve_dialect(profile: &ProviderProfile<'_>) -> ThinkingDialect {
 fn effort_word(effort: &ThinkingEffort) -> &'static str {
     match effort {
         ThinkingEffort::Off | ThinkingEffort::Low => "low",
-        ThinkingEffort::Medium => "medium",
+        // Auto 在请求入口解析；直接调用方言编码时保留 Medium 降级。
+        ThinkingEffort::Auto | ThinkingEffort::Medium => "medium",
         ThinkingEffort::High => "high",
         ThinkingEffort::Xhigh => "xhigh",
         ThinkingEffort::Max => "max",
@@ -396,7 +431,7 @@ fn supports_effort_for(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -
 fn budget_ladder(effort: &ThinkingEffort) -> (u64, u64) {
     match effort {
         ThinkingEffort::Off | ThinkingEffort::Low => (4_096, 16_384),
-        ThinkingEffort::Medium => (10_000, 24_576),
+        ThinkingEffort::Auto | ThinkingEffort::Medium => (10_000, 24_576),
         ThinkingEffort::High => (24_576, 32_000),
         ThinkingEffort::Xhigh => (30_720, 32_000),
         // Max 档：预算顶格。这里的 (budget, max_tokens) 只在 AnthropicBudget
@@ -590,9 +625,27 @@ mod tests {
     }
 
     #[test]
+    fn every_effort_survives_encoding_including_max() {
+        for effort in [
+            ThinkingEffort::Off,
+            ThinkingEffort::Auto,
+            ThinkingEffort::Low,
+            ThinkingEffort::Medium,
+            ThinkingEffort::High,
+            ThinkingEffort::Xhigh,
+            ThinkingEffort::Max,
+        ] {
+            assert_eq!(decode(encode(&effort)), Some(effort));
+        }
+        assert_eq!(decode(UNSET), None);
+        assert_eq!(decode(u8::MAX), None);
+    }
+
+    #[test]
     fn effort_strings_parse_the_way_the_commands_spell_them() {
         assert_eq!(parse_effort("OFF"), Some(ThinkingEffort::Off));
         assert_eq!(parse_effort(" none "), Some(ThinkingEffort::Off));
+        assert_eq!(parse_effort("AUTO"), Some(ThinkingEffort::Auto));
         assert_eq!(parse_effort("medium"), Some(ThinkingEffort::Medium));
         assert_eq!(parse_effort("high"), Some(ThinkingEffort::High));
         assert_eq!(parse_effort("xhigh"), Some(ThinkingEffort::Xhigh));

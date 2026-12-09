@@ -102,26 +102,33 @@ pub(super) fn handle_tool_result_message(
                         })
                         .unwrap_or_else(|| "Agent task".to_string());
 
-                    handle_agent_task_update(
-                        state,
-                        AgentTaskUpdateArgs {
-                            task_id: agent_id.to_string(),
-                            agent_type: agent_type.to_string(),
-                            description: description.clone(),
-                            // 工具已交回控制权 → backgrounded（is_async +
-                            // is_resolved），状态行显示任务描述而非工具进度
-                            status: crate::types::AgentTaskStatus::Background,
-                            tool_use_count: 0,
-                            tokens: 0,
-                            is_async: true,
-                            is_resolved: true,
-                            is_error: false,
-                            last_tool_info: None,
-                            name,
-                            task_description: Some(description),
-                            new_sub_entries: Vec::new(),
-                        },
-                    );
+                    // 启动快照已经由 runner 发出；这里的 ToolResult 只负责
+                    // 回填缺失记录。不能把已有 Running（或终态）覆盖成
+                    // Background，并把真实工具次数/token 重置为 0。
+                    if !state.active_agent_tasks.contains_key(agent_id) {
+                        handle_agent_task_update(
+                            state,
+                            AgentTaskUpdateArgs {
+                                task_id: agent_id.to_string(),
+                                agent_type: agent_type.to_string(),
+                                description: description.clone(),
+                                // 工具已交回控制权 → backgrounded（is_async +
+                                // is_resolved），状态行显示任务描述而非工具进度
+                                status: crate::types::AgentTaskStatus::Background,
+                                tool_use_count: 0,
+                                tokens: 0,
+                                duration_ms: None,
+                                is_async: true,
+                                is_resolved: true,
+                                is_error: false,
+                                last_tool_info: None,
+                                name,
+                                task_description: Some(description),
+                                new_sub_entries: Vec::new(),
+                                sub_entries_is_snapshot: false,
+                            },
+                        );
+                    }
 
                     // 不再创建重复的 ToolCall 条目 — AgentTask 条目已包含完整信息
                     // 移除已有的 ToolCall streaming 条目
@@ -145,6 +152,25 @@ pub(super) fn handle_tool_result_message(
         }
     }
 
+    // 同步 Agent 结果及后台 Bash 启动结果都携带真实任务 ID。
+    // 通知可能先于启动结果到达，插入结果后还需回绑，避免终态卡片旁重复显示原始结果。
+    let linked_task_id = match tool_call.function.name.as_str() {
+        "Agent" => tool_result
+            .data
+            .as_ref()
+            .and_then(|data| data.get("agent_id")),
+        "Bash" => tool_result
+            .data
+            .as_ref()
+            .and_then(|data| data.get("task_id")),
+        _ => None,
+    }
+    .and_then(|id| id.as_str())
+    .filter(|id| !id.is_empty());
+    if let Some(task_id) = linked_task_id {
+        agent_task::bind_agent_tool_call(state, &tool_call.id, task_id);
+    }
+
     let search_end_idx = state.chat_history.len();
     let mut found: Option<usize> = None;
     for i in (start_idx..search_end_idx).rev() {
@@ -161,13 +187,9 @@ pub(super) fn handle_tool_result_message(
     }
     let elapsed = elapsed_ms.map(|ms| format_elapsed_for_tool(ms));
     let elapsed_for_status = elapsed.clone();
-    let raw_out = if tool_result.success {
-        tool_result.output.as_deref().unwrap_or("")
-    } else {
-        tool_result.error.as_deref().unwrap_or("")
-    };
-    let saved_path = if should_save_tool_output(raw_out) {
-        save_tool_output(&tool_call, raw_out)
+    let raw_out = tool_result.display_output();
+    let saved_path = if should_save_tool_output(&raw_out) {
+        save_tool_output(&tool_call, &raw_out)
     } else {
         None
     };
@@ -182,13 +204,17 @@ pub(super) fn handle_tool_result_message(
     // streaming 标记清掉。否则该工具行的 ● 圆点会因收不到结束事件而永远闪烁。
     for (idx, e) in state.chat_history.iter_mut().enumerate() {
         if e.entry_type == ChatEntryType::ToolCall
-            && e.is_streaming == Some(true)
             && e.tool_call
                 .as_ref()
                 .map(|tc| tc.id == tool_call.id)
                 .unwrap_or(false)
         {
             e.is_streaming = Some(false);
+            e.status = Some(if tool_result.success {
+                EntryStatus::Success
+            } else {
+                EntryStatus::SoftError
+            });
             state.rendered_cache.remove(&idx);
             state.virtual_list.mark_dirty(idx);
         }
@@ -222,7 +248,11 @@ pub(super) fn handle_tool_result_message(
                         .with_streaming(false)
                         .with_soft_error_on_failure(&tool_result);
                 entry.tool_elapsed_ms = elapsed_ms;
-                state.chat_history.push(entry);
+                // 确认回执与工具调用属于同一块。即使 steering 用户消息已经追加到末尾，
+                // 结果仍紧跟确认卡，避免视觉上变成用户消息的子项。
+                let insert_pos = (i + 2).min(state.chat_history.len());
+                state.chat_history.insert(insert_pos, entry);
+                shift_index_caches_after_insert(state, insert_pos);
             }
         } else {
             state.chat_history[i].is_streaming = Some(false);
@@ -247,6 +277,9 @@ pub(super) fn handle_tool_result_message(
         entry.tool_elapsed_ms = elapsed_ms;
         state.chat_history.push(entry);
     }
+    if let Some(task_id) = linked_task_id {
+        agent_task::bind_agent_tool_call(state, &tool_call.id, task_id);
+    }
     // 状态更新：Done 或 Error
     let tool_pretty = format_tool_name_for_status(&tool_call.function.name);
     let status = if tool_result.success {
@@ -258,7 +291,7 @@ pub(super) fn handle_tool_result_message(
     } else {
         // 区分"工具执行报错"与"用户拒绝/策略拒绝"：被拒的 ToolResult 的
         // error 文本含 denied/rejected（由 tool_executor / policy 生成）。
-        // 单独显示为 ⛔ denied，而不是笼统的 Error，让用户一眼区分。
+        // 单独显示为 denied，而不是笼统的 Error，让用户一眼区分。
         let denied = tool_result
             .error
             .as_deref()
@@ -269,9 +302,9 @@ pub(super) fn handle_tool_result_message(
             .unwrap_or(false);
         if denied {
             if let Some(ref e) = elapsed_for_status {
-                format!("⛔ {} denied ({})", tool_pretty, e)
+                format!("{} denied ({})", tool_pretty, e)
             } else {
-                format!("⛔ {} denied", tool_pretty)
+                format!("{} denied", tool_pretty)
             }
         } else if let Some(ref e) = elapsed_for_status {
             format!("Error {} ({})", tool_pretty, e)

@@ -36,6 +36,13 @@ pub async fn handle_modal_key(
         return Ok(false);
     };
 
+    // QuickOpen 把 Enter/Tab/BackTab 都当作"接受选中文件"；但 BackTab 同时是
+    // 全局 TogglePlanMode 绑定。若在全局放行之前不先处理，QuickOpen 里按
+    // Shift+Tab 会切去 Plan 模式而不插入路径（见 quick_open_acceptance...）。
+    if top == Modal::QuickOpen && key.code == crossterm::event::KeyCode::BackTab {
+        return handle_quick_open(state, key, agent_tx).await;
+    }
+
     // 输入框叠在别的模态之上打开时未必在栈顶（见 `exit_input_modal` 用 retain
     // 而不是 pop 的原因）。以前这个判断读的是一个平行的 `show_input_modal` flag，
     // 现在它就是栈本身 —— 两个真相源不同步时的「面板看得见、却什么都按不动」
@@ -93,6 +100,7 @@ pub async fn handle_modal_key(
         Modal::LogSelector => {
             crate::ui::events::input::handle_log_selector_key(state, key, agent_tx).await
         }
+        Modal::PermissionConfirm => Ok(false),
         // 已在上面提前返回（输入框未必在栈顶）。
         Modal::InputModal => Ok(false),
     }
@@ -105,6 +113,9 @@ async fn handle_palette(
 ) -> Result<bool, Err> {
     use crossterm::event::KeyCode::*;
 
+    if key.code == Enter {
+        crate::ui::services::plugin_commands::invalidate_changed_root(state);
+    }
     let query = state.palette_filter.trim().to_lowercase();
     // 下标只能解释成"画出来的顺序"：`palette_display_items` 是那一份定义，
     // `render_palette` 用它画高亮，这里用它解析 Enter。两者曾经各按各的顺序
@@ -113,13 +124,18 @@ async fn handle_palette(
     let display_items =
         crate::ui::components::palette::palette_display_items(&state.palette_mode, state, &query);
     let items_len = display_items.len();
+    if matches!(state.palette_mode, crate::ui::state::PaletteMode::Command) {
+        if key.code == Enter && state.plugin_commands.palette_selection_lost {
+            state.plugin_commands.palette_selection_lost = false;
+            return Ok(true);
+        }
+        state.plugin_commands.palette_selection_lost = false;
+    }
 
     match key.code {
         Esc => {
             if let Some(prev_mode) = state.palette_history.pop() {
-                let items = crate::ui::components::palette::get_items(&prev_mode, state);
                 state.palette_mode = prev_mode;
-                state.palette_items = items;
                 state.selected_palette_index = 0;
                 state.palette_filter.clear();
             } else {
@@ -136,12 +152,6 @@ async fn handle_palette(
             }
         }
         Down => {
-            if state.is_awaiting_confirmation {
-                if state.pending_confirmation_choice < 4 {
-                    state.pending_confirmation_choice += 1;
-                }
-                return Ok(true);
-            }
             if items_len > 0 {
                 if state.selected_palette_index < items_len - 1 {
                     state.selected_palette_index += 1;
@@ -152,17 +162,33 @@ async fn handle_palette(
         }
         PageUp => {
             if items_len > 0 {
-                state.selected_palette_index = state.selected_palette_index.saturating_sub(10);
+                // 按**实际可视行数**翻页。此前写死 10 行：34 行终端上跳过头
+                // （一次跳过三分之一列表），60 行终端上跳不满（翻半屏还剩一半）。
+                // `palette_visible_rows` 由渲染每帧写回（布局记忆）。
+                let page = state.palette_visible_rows.max(1);
+                state.selected_palette_index = state.selected_palette_index.saturating_sub(page);
             }
         }
         PageDown => {
             if items_len > 0 {
+                let page = state.palette_visible_rows.max(1);
                 state.selected_palette_index =
-                    (state.selected_palette_index + 10).min(items_len - 1);
+                    (state.selected_palette_index + page).min(items_len - 1);
             }
         }
         Enter => {
-            if let Some(selected_item) = display_items.get(state.selected_palette_index) {
+            // 下标要钳进范围再取。
+            //
+            // 列表可以在**不重置选中项**的情况下变短：模型列表刷新后条目少了、
+            // provider 被删了、过滤词变了（`palette_filter` 改动时下标会归零，
+            // 但异步到达的 `ModelsList` 不会）。此时 `get(越界下标)` 返回 None，
+            // 按 Enter 就**什么都不发生** —— 用户看到的是"这个模型怎么都切不上去"。
+            //
+            // 钳到最后一项：用户至少能选中一个，而不是敲键无反应。
+            let index = state
+                .selected_palette_index
+                .min(display_items.len().saturating_sub(1));
+            if let Some(selected_item) = display_items.get(index) {
                 let action = selected_item.action.clone();
                 super::input::execute_palette_action(state, action, agent_tx).await?;
             }
@@ -190,24 +216,14 @@ async fn handle_palette(
             }
         }
         Char(c) => {
-            if state.palette_mode == crate::ui::state::PaletteMode::Provider && c == 'e' {
-                if let Some(selected_item) = display_items.get(state.selected_palette_index) {
-                    let provider_id = match &selected_item.action {
-                        crate::ui::state::PaletteAction::SelectProvider(pid) => Some(pid.clone()),
-                        crate::ui::state::PaletteAction::EditProvider(pid) => Some(pid.clone()),
-                        crate::ui::state::PaletteAction::Navigate(
-                            crate::ui::state::PaletteMode::ProviderOptions(pid),
-                        ) => Some(pid.clone()),
-                        _ => None,
-                    };
-
-                    if let Some(pid) = provider_id {
-                        super::input::open_provider_form(state, Some(pid)).await;
-                        return Ok(true);
-                    }
-                }
-            }
-
+            // 搜索框里**每一个**字符都必须能打进去。
+            //
+            // 此前 Providers 页把裸 `e` 劫持成"打开编辑表单"：用户在搜索框里
+            // 想打 "openai-compatible" 之类的词，第一个 e 就把表单弹开了 ——
+            // 搜索框里唯一不能输入的字母，正好是 provider 名里最常见的那个。
+            //
+            // 编辑的入口不该藏在搜索框里：面板里本来就有独立的 "Edit Provider"
+            // 行（`ProviderOptions` 页），编辑从那里进。搜索框只做搜索。
             state.palette_filter.push(c);
             state.selected_palette_index = 0;
         }
@@ -586,7 +602,7 @@ async fn handle_market(
 }
 
 /// 通过 plugins 系统卸载插件（`U` 键 / 确认回车），返回结果消息。
-async fn uninstall_plugin(state: &mut ChatState, name: &str) -> String {
+async fn uninstall_plugin(_state: &mut ChatState, name: &str) -> String {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     match crate::core::plugins::remove_plugin(&cwd, name).await {
         Ok(true) => format!("Uninstalled plugin {}", name),
@@ -1070,36 +1086,21 @@ async fn handle_quick_open(
         Down => {
             state.quick_open_state.move_down();
         }
-        Enter => {
-            // 对标 CCB: Enter 打开外部编辑器（暂无，插入路径）
-            if let Some(file) = state.quick_open_state.selected_file().cloned() {
-                let insert = format!("{} ", file.path);
-                if !state.input.is_empty() && !state.input.ends_with(' ') {
-                    state.input.push(' ');
-                }
-                state.input.push_str(&insert);
-                state.pop_modal();
-            }
-        }
-        Tab => {
-            // 对标 CCB: Tab 插入 mention 格式 @path
-            if let Some(file) = state.quick_open_state.selected_file().cloned() {
-                let insert = format!("@{} ", file.path);
-                if !state.input.is_empty() && !state.input.ends_with(' ') {
-                    state.input.push(' ');
-                }
-                state.input.push_str(&insert);
-                state.pop_modal();
-            }
-        }
-        BackTab => {
-            // 对标 CCB: Shift+Tab 插入纯路径
-            if let Some(file) = state.quick_open_state.selected_file().cloned() {
-                let insert = format!("{} ", file.path);
-                if !state.input.is_empty() && !state.input.ends_with(' ') {
-                    state.input.push(' ');
-                }
-                state.input.push_str(&insert);
+        Enter | Tab | BackTab => {
+            if let Some(file) = state.quick_open_state.selected_file() {
+                let separator = if state.input.is_empty() || state.input.ends_with(' ') {
+                    ""
+                } else {
+                    " "
+                };
+                let prefix = if key.code == Tab { "@" } else { "" };
+                let insert = format!("{separator}{prefix}{} ", file.path);
+                // 保留追加到末尾的语义，不重建编辑器或清除附件与输入意图。
+                state.textarea.cancel_selection();
+                state.textarea.move_cursor(tui_textarea::CursorMove::Bottom);
+                state.textarea.move_cursor(tui_textarea::CursorMove::End);
+                state.textarea.insert_str(insert);
+                crate::ui::events::clipboard_paste::sync_input_from_textarea(state);
                 state.pop_modal();
             }
         }
@@ -1169,7 +1170,30 @@ async fn handle_history_search(
                 .results
                 .get(state.history_search_state.selected_index)
             {
-                state.input = entry.content.clone();
+                let input = state
+                    .chat_history
+                    .iter()
+                    .filter(|item| {
+                        matches!(
+                            item.entry_type,
+                            crate::types::ChatEntryType::User
+                                | crate::types::ChatEntryType::Assistant
+                        )
+                    })
+                    .nth(entry.index)
+                    .map(|item| {
+                        if item.entry_type == crate::types::ChatEntryType::User {
+                            crate::types::UserInput {
+                                text: item.content.clone(),
+                                images: item.images.clone(),
+                                intent: item.input_intent,
+                            }
+                        } else {
+                            item.content.clone().into()
+                        }
+                    })
+                    .unwrap_or_else(|| entry.content.clone().into());
+                state.set_user_input(input);
                 state.pop_modal();
             }
         }
@@ -1234,6 +1258,180 @@ fn open_marketplace_source_input(state: &mut ChatState) {
 mod tests {
     use super::*;
     use crate::ui::state::modal::Modal;
+
+    #[tokio::test]
+    async fn quick_open_acceptance_keeps_editor_text_intent_and_attachments_in_sync() {
+        use crate::types::{ImageAttachment, InputIntent, UserInput};
+        use crate::ui::components::highlight::quick_open::FileEntry;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (code, modifiers, inserted) in [
+            (KeyCode::Enter, KeyModifiers::NONE, "src/example.rs "),
+            (KeyCode::Tab, KeyModifiers::NONE, "@src/example.rs "),
+            (KeyCode::BackTab, KeyModifiers::SHIFT, "src/example.rs "),
+        ] {
+            for (draft, intent, with_image) in [
+                ("", InputIntent::CommandEligible, false),
+                ("review", InputIntent::CommandEligible, false),
+                ("/help 检查", InputIntent::Literal, true),
+            ] {
+                let mut state = ChatState::test_fixture();
+                let images = if with_image {
+                    vec![ImageAttachment {
+                        media_type: "image/png".into(),
+                        data: "aW1hZ2U=".into(),
+                        width: 1,
+                        height: 1,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                state.set_user_input(UserInput {
+                    text: draft.into(),
+                    images: images.clone(),
+                    intent,
+                });
+                let before = state.textarea.lines().join("\n");
+                let expected = format!(
+                    "{before}{}{inserted}",
+                    if before.is_empty() || before.ends_with(' ') {
+                        ""
+                    } else {
+                        " "
+                    }
+                );
+                state.open_quick_open();
+                state.quick_open_state.files = vec![FileEntry {
+                    path: "src/example.rs".into(),
+                    name: "example.rs".into(),
+                    size: String::new(),
+                    modified: String::new(),
+                }];
+                let (tx, mut rx) = mpsc::channel(1);
+                crate::ui::events::input::handle_key_event(
+                    &mut state,
+                    KeyEvent::new(code, modifiers),
+                    &tx,
+                    None,
+                )
+                .await
+                .expect("file selection should insert without submitting");
+
+                assert_eq!(state.input, expected, "{code:?} {draft:?}");
+                assert_eq!(
+                    state.textarea.lines().join("\n"),
+                    expected,
+                    "{code:?} {draft:?}"
+                );
+                assert_eq!(state.input_intent, intent);
+                assert_eq!(state.prepared_input().unwrap().images, images);
+                assert!(state.prepared_input().unwrap().text.ends_with(inserted));
+                assert_ne!(state.top_modal(), Some(&Modal::QuickOpen));
+
+                crate::ui::events::input::handle_key_event(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .expect("inserted path should remain editable");
+                assert_eq!(state.input, format!("{expected}q"));
+                assert_eq!(state.input, state.textarea.lines().join("\n"));
+                assert_eq!(state.input_intent, intent);
+                assert_eq!(state.prepared_input().unwrap().images, images);
+                assert!(rx.try_recv().is_err());
+                assert!(state.pending_user_messages.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn history_search_restores_full_text_instead_of_the_display_summary() {
+        use crate::types::{ChatEntry, ChatEntryType, InputIntent};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for role in [ChatEntryType::User, ChatEntryType::Assistant] {
+            let mut state = ChatState::test_fixture();
+            state.chat_history.clear();
+            state.set_input_text("untouched draft");
+            let original = format!("/help {} END-OF-ORIGINAL", "检查长消息 ".repeat(30));
+            let mut entry = ChatEntry::new(role.clone(), original.clone());
+            entry.input_intent = InputIntent::CommandEligible;
+            state.chat_history.push(entry);
+            state.open_history_search();
+            assert!(!state.history_search_state.results[0]
+                .content
+                .contains("END-OF-ORIGINAL"));
+            let (tx, mut rx) = mpsc::channel(1);
+
+            crate::ui::events::input::handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .expect("history selection should fill the prompt without submitting");
+
+            let restored = state
+                .prepared_input()
+                .expect("restored text should be available");
+            assert_eq!(restored.text, original, "{role:?}");
+            assert_eq!(
+                restored.intent,
+                if role == ChatEntryType::User {
+                    InputIntent::CommandEligible
+                } else {
+                    InputIntent::Literal
+                },
+                "{role:?}"
+            );
+            assert_ne!(state.top_modal(), Some(&Modal::HistorySearch));
+            assert!(rx.try_recv().is_err());
+            assert!(state.pending_user_messages.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn history_search_restores_the_selected_duplicate_entry_and_its_image() {
+        let mut state = ChatState::test_fixture();
+        let first_image = crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "Zmlyc3Q=".into(),
+            width: 1,
+            height: 1,
+        };
+        let selected_image = crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "c2Vjb25k".into(),
+            width: 1,
+            height: 1,
+        };
+        let mut first = crate::types::ChatEntry::new(
+            crate::types::ChatEntryType::User,
+            "same text [Image]".into(),
+        );
+        first.images = vec![first_image];
+        let mut second = crate::types::ChatEntry::new(
+            crate::types::ChatEntryType::User,
+            "same text [Image]".into(),
+        );
+        second.images = vec![selected_image.clone()];
+        state.chat_history.extend([first, second]);
+        state.open_history_search();
+        state.history_search_state.selected_index = 2;
+        let (tx, _rx) = mpsc::channel(1);
+        let enter = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
+
+        assert!(handle_history_search(&mut state, enter, &tx).await.unwrap());
+        assert_eq!(state.paste_segments.len(), 1);
+        assert_eq!(state.prepared_input().unwrap().images, vec![selected_image]);
+        assert_eq!(state.input, "same text [Image #0]");
+    }
 
     /// 每个模态变体都必须**吃掉**按键。
     ///

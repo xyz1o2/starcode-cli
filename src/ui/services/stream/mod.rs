@@ -5,10 +5,12 @@
 //!
 //! - [gent_task] —— 后台代理任务的状态更新
 //! - [index_shift] —— 条目增删后各类索引表的整体位移
+//! - [`model_list`] —— 模型列表状态、缓存预填充与候选集合并
 //! - [`tool_result`] —— 工具结果与正文消息
 
 mod agent_task;
 mod index_shift;
+mod model_list;
 mod tool_result;
 
 use agent_task::*;
@@ -43,9 +45,7 @@ use crate::runtime::messages::{
     AgentRequest, RuntimeSettingsAcknowledgement, StreamMessage, StreamStartKind,
 };
 use crate::types::{ChatEntry, ChatEntryType, EntryStatus, StarToolCall, ToolResult};
-use crate::ui::app::logic::{
-    emit_status_text, enqueue_user_message, recover_missing_tool_results, save_tool_output,
-};
+use crate::ui::app::logic::{emit_status_text, recover_missing_tool_results, save_tool_output};
 use crate::ui::state::store::{
     ChatState, QueuedConfirmation, RuntimeSettingsPersistence, ToastKind,
 };
@@ -57,120 +57,9 @@ use crate::ui::utils::text::{
     should_save_tool_output,
 };
 
-/// 把一份模型列表灌进 UI state。
-///
-/// `StreamMessage::ModelsList` 和"打开面板前先读磁盘缓存"两条路径共用，
-/// 避免缓存命中时和网络返回时渲染出不一致的状态。
-pub(crate) fn apply_models_to_state(
-    state: &mut ChatState,
-    models: &[crate::types::ModelInfo],
-    cache_age_secs: Option<u64>,
-) {
-    // 刷新请求可能经过多个 provider，期间会收到空的中间列表。不要把当前
-    // 面板瞬间清空：那会让 Ctrl+P 的内容闪没，再在下一条响应到达时跳回来。
-    // 初次加载时本来就是空列表，仍由 awaiting_models 渲染 Loading。
-    if models.is_empty() && !state.available_models.is_empty() {
-        state.awaiting_models = true;
-        state
-            .awaiting_models_since
-            .get_or_insert_with(std::time::Instant::now);
-        return;
-    }
-    state.available_models = models.iter().map(|m| m.id.clone()).collect();
-    state.available_models_info = models.to_vec(); // 保存完整的模型信息
-    state.set_models_list_age(cache_age_secs);
-    state.model_provider_map.clear();
-    for m in models {
-        if !m.provider.is_empty() {
-            state
-                .model_provider_map
-                .insert(m.id.clone(), m.provider.clone());
-        }
-    }
-    // 如果当前有模型，更新其 thinking 支持状态
-    if !state.current_model.is_empty() {
-        state.current_model_supports_thinking = models
-            .iter()
-            .find(|m| m.id == state.current_model)
-            .and_then(|m| m.supports_thinking);
-    }
-}
-
-/// 打开模型面板前，先用磁盘缓存把列表填上，让面板立刻有内容可显示。
-///
-/// 之前列表为空时 UI 先画 "Loading models..."，再等 `ListModels` 回来 ——
-/// 可这条请求走的是便宜路径（`force = false`），命中磁盘缓存时几乎立刻返回，
-/// 于是用户每次开面板都被闪一下假 loading，明明不需要任何网络等待。
-///
-/// 这里在发请求之前同步读一次磁盘缓存（纯文件读，不阻塞），面板打开即有真实
-/// 列表；随后那条 `ListModels` 仍照发，拿到新数据再覆盖。
-///
-/// 返回是否命中。已有列表时不做任何事（用户刚拉过的新列表比旧缓存新）。
-pub(crate) fn seed_models_from_disk_cache(state: &mut ChatState, provider_id: &str) -> bool {
-    if !state.available_models.is_empty() {
-        return false;
-    }
-    let Some(hit) = crate::agent::model_cache::load(provider_id) else {
-        return false;
-    };
-    apply_models_to_state(state, &hit.models, Some(hit.age_secs));
-    true
-}
-
-/// 把「磁盘缓存里这个 provider 的模型」与「用户声明的候选集」**合并**成面板列表。
-///
-/// # 为什么要合而不是取一个
-///
-/// 用户只配了 url + apikey（没配模型），provider 的候选集是空的，一切靠 API
-/// 自动发现 —— 这条路上模型面板显示的是完整列表，没问题。
-///
-/// 但只要用户在表单里写了哪怕一个模型名，之前那段代码就把 `available_models`
-/// 整个**替换**成了声明的那几个：API 明明还返回了另外十几个模型，面板上却只看得到
-/// 用户写的那一个，得再点一次刷新才补得回来。用户描述的"下次再选时候它会只有
-/// 这一个模型"就是这个。
-///
-/// 声明的候选集是「用户钦定要用这些」，API 的列表是「这家实际提供这些」——
-/// 两者是**并集**，不是二选一。声明的排在前面（用户的优先级），API 发现的补在后面。
-pub(crate) fn merge_declared_and_discovered_models(
-    state: &mut ChatState,
-    provider_id: &str,
-    declared: &[String],
-) {
-    let cached = crate::agent::model_cache::load(provider_id);
-    merge_declared_and_discovered_models_with(state, provider_id, declared, cached);
-}
-
-/// 合并逻辑本体，缓存由调用方给。
-///
-/// 生产路径走 [`merge_declared_and_discovered_models`]（从磁盘缓存读）；测试直接
-/// 传 `load_from_path` 的结果，**不碰 `STAR_MODEL_CACHE_PATH`** —— 那是进程级
-/// 环境变量，并行跑的两个用例会互相覆盖对方的缓存文件（一个用例单跑也失败）。
-fn merge_declared_and_discovered_models_with(
-    state: &mut ChatState,
-    provider_id: &str,
-    declared: &[String],
-    cached: Option<crate::agent::model_cache::CachedModels>,
-) {
-    let mut merged: Vec<String> = declared.to_vec();
-    let mut seen: std::collections::HashSet<String> = merged.iter().cloned().collect();
-
-    // 磁盘缓存里这个 provider 曾经拉到的模型 —— 大多数情况下不用等网络。
-    if let Some(hit) = cached {
-        for model in &hit.models {
-            if model.provider == provider_id && seen.insert(model.id.clone()) {
-                merged.push(model.id.clone());
-            }
-        }
-    }
-
-    state.available_models = merged.clone();
-    state.model_provider_map = merged
-        .iter()
-        .map(|model| (model.clone(), provider_id.to_string()))
-        .collect();
-    state.awaiting_models = false;
-    state.awaiting_models_since = None;
-}
+pub(crate) use model_list::{
+    apply_models_to_state, merge_declared_and_discovered_models, seed_models_from_disk_cache,
+};
 
 /// 结束 entry 的 streaming 状态，并冻结 thinking 计时器。
 /// 统一处理所有 is_streaming = false 的场景，避免遗漏 reasoning_finished_elapsed_ms。
@@ -378,11 +267,7 @@ fn apply_runtime_settings_acknowledgement(
             match failed_model {
                 Some(model) => format!(
                     "{} · {}",
-                    crate::core::i18n::t(
-                        "ui.model.switch_failed",
-                        &format!("切换模型到 {} 失败", model),
-                        &format!("Switch to model {} failed", model),
-                    ),
+                    crate::core::i18n::t1("ui.model.switch_failed").replace("{0}", model),
                     detail.unwrap_or("unknown reason"),
                 ),
                 None => format!(
@@ -438,6 +323,33 @@ pub async fn handle_stream_update(
     update: StreamMessage,
     agent_tx: &mpsc::Sender<AgentRequest>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // 迟到的输出和状态不能复活已终结/取消的回合，也不能清掉新回合的重试提示。
+    let progress_id = match &update {
+        StreamMessage::Content { message_id, .. }
+        | StreamMessage::TextDelta { message_id, .. }
+        | StreamMessage::ReasoningDelta { message_id, .. }
+        | StreamMessage::Thinking { message_id, .. }
+        | StreamMessage::ToolCalls { message_id, .. }
+        | StreamMessage::RetryStatus { message_id, .. }
+        | StreamMessage::StatusUpdate { message_id, .. } => Some(*message_id),
+        _ => None,
+    };
+    if progress_id.is_some_and(|id| {
+        id != 0
+            && (state.active_message_id.is_some_and(|active| active != id)
+                || state.complete_task_message_ids.contains(&id)
+                || state.last_turn_failed
+                || state.cancelling_since.is_some())
+    }) {
+        return Ok(());
+    }
+    if matches!(&update,
+        StreamMessage::Done { message_id } | StreamMessage::Error { message_id, .. }
+            if *message_id != 0
+                && state.active_message_id.is_some_and(|active| active != *message_id)
+    ) {
+        return Ok(());
+    }
     match update {
         StreamMessage::ReloadTasks => {
             state.task_panel.reload();
@@ -458,16 +370,64 @@ pub async fn handle_stream_update(
                 }),
             );
         }
+        StreamMessage::MessageWithdrawal {
+            message_id,
+            withdrawn,
+        } => {
+            if let Some(pos) = state
+                .steered_user_messages
+                .iter()
+                .position(|(id, _)| *id == message_id)
+            {
+                let (_, raw) = state.steered_user_messages.remove(pos);
+                if withdrawn {
+                    let tag = format!("user-message:{message_id}");
+                    let images = if let Some(idx) = state.chat_history.iter().position(|entry| {
+                        entry.entry_type == ChatEntryType::User
+                            && entry.group_id.as_deref() == Some(tag.as_str())
+                    }) {
+                        let images = state.chat_history[idx].images.clone();
+                        remove_chat_entry_and_shift_indices(state, idx);
+                        images
+                    } else {
+                        raw.images.clone()
+                    };
+                    state.textarea.move_cursor(tui_textarea::CursorMove::Top);
+                    state.textarea.move_cursor(tui_textarea::CursorMove::Head);
+                    state.textarea.insert_str(&format!("{}\n", raw.text));
+                    state.input_intent = crate::types::InputIntent::Literal;
+                    crate::ui::events::clipboard_paste::restore_image_attachments(state, images);
+                    crate::ui::events::clipboard_paste::sync_input_from_textarea(state);
+                    crate::ui::services::suggestions::on_input_changed(state);
+                    append_transcript_event(
+                        state,
+                        "user_withdrawn",
+                        Some(message_id),
+                        serde_json::json!({}),
+                    );
+                }
+            }
+            let message = if withdrawn {
+                i18n::t1("ui.withdraw.success")
+            } else {
+                i18n::t1("ui.withdraw.unavailable")
+            };
+            state.push_toast(&message, ToastKind::Info);
+        }
         StreamMessage::Start { message_id, kind } => {
             let is_fresh_user_turn = matches!(&kind, StreamStartKind::UserTurn { .. })
                 && !state.response_models.contains_key(&message_id);
             if let StreamStartKind::UserTurn { model } = &kind {
+                state
+                    .steered_user_messages
+                    .retain(|(id, _)| *id != message_id);
                 state
                     .response_models
                     .entry(message_id)
                     .or_insert_with(|| model.clone());
             }
             if is_fresh_user_turn {
+                state.active_retry_status = None;
                 state.complete_task_message_ids.remove(&message_id);
                 state.auto_continued_message_ids.remove(&message_id);
                 state.response_costs.remove(&message_id);
@@ -500,15 +460,7 @@ pub async fn handle_stream_update(
             state.current_tool_name = None;
             state.auto_follow = true; // Lock to bottom when streaming starts
             state.show_scroll_to_bottom = false;
-            emit_status_text(
-                state,
-                message_id,
-                &i18n::t(
-                    "ui.status.start",
-                    "Status: processing",
-                    "Status: processing",
-                ),
-            );
+            emit_status_text(state, message_id, &i18n::t1("ui.status.start"));
             append_transcript_event(
                 state,
                 "start",
@@ -545,22 +497,13 @@ pub async fn handle_stream_update(
             emit_status_text(
                 state,
                 message_id,
-                &i18n::t(
-                    "ui.status.restore",
-                    "Status: restored checkpoint {id}",
-                    "Status: restored checkpoint {id}",
-                )
-                .replace("{id}", &checkpoint_id),
+                &i18n::t1("ui.status.restore").replace("{id}", &checkpoint_id),
             );
             state.chat_history.push(
                 ChatEntry::assistant(
-                    i18n::t(
-                        "ui.status.restore.summary",
-                        "Status: restored checkpoint {id}{summary}",
-                        "Status: restored checkpoint {id}{summary}",
-                    )
-                    .replace("{id}", &checkpoint_id)
-                    .replace("{summary}", &summary),
+                    i18n::t1("ui.status.restore.summary")
+                        .replace("{id}", &checkpoint_id)
+                        .replace("{summary}", &summary),
                 )
                 .with_streaming(false),
             );
@@ -579,7 +522,9 @@ pub async fn handle_stream_update(
             message_id,
             content,
         } => {
-            clear_stale_retry_status(state);
+            if !content.trim().is_empty() {
+                clear_stale_retry_status(state);
+            }
             handle_content_message(state, message_id, &content);
         }
         StreamMessage::TextDelta {
@@ -587,8 +532,10 @@ pub async fn handle_stream_update(
             content,
         } => {
             let content = sanitize_for_tui(&content);
-            state.last_token_time = Some(std::time::Instant::now());
-            clear_stale_retry_status(state);
+            if !content.trim().is_empty() {
+                state.last_token_time = Some(std::time::Instant::now());
+                clear_stale_retry_status(state);
+            }
             if let Some(&idx0) = state.stream_targets.get(&message_id) {
                 let mut idx = idx0;
                 if idx < state.chat_history.len() {
@@ -626,6 +573,14 @@ pub async fn handle_stream_update(
             message_id,
             content,
         } => {
+            if state
+                .active_message_id
+                .is_some_and(|active| active != message_id)
+                || state.complete_task_message_ids.contains(&message_id)
+                || state.last_turn_failed
+            {
+                return Ok(());
+            }
             let content = sanitize_for_tui(&content);
             // Providers may emit an empty reasoning delta as a heartbeat or
             // transition marker. It is not a visible thought and must not
@@ -634,6 +589,10 @@ pub async fn handle_stream_update(
                 return Ok(());
             }
             state.last_token_time = Some(std::time::Instant::now());
+            if !state.is_awaiting_confirmation {
+                clear_stale_retry_status(state);
+                state.model_wait_started_at = None;
+            }
             if let Some(&idx0) = state.stream_targets.get(&message_id) {
                 let mut idx = idx0;
                 if idx < state.chat_history.len() {
@@ -768,17 +727,33 @@ pub async fn handle_stream_update(
             event,
             payload,
         } => {
+            let is_model_phase = matches!(
+                event.as_str(),
+                "model_request_preparing"
+                    | "model_request_started"
+                    | "provider_request_started"
+                    | "provider_response_headers"
+                    | "provider_first_byte"
+                    | "model_first_chunk"
+                    | "agent_status"
+            );
+            // 旧回合和低优先级阶段仍留痕，但不能覆盖当前审批或终结性错误。
+            if is_model_phase
+                && (state
+                    .active_message_id
+                    .is_some_and(|active| active != message_id)
+                    || state.complete_task_message_ids.contains(&message_id)
+                    || state.is_awaiting_confirmation
+                    || state.cancelling_since.is_some()
+                    || state.last_turn_failed)
+            {
+                append_transcript_event(state, &event, Some(message_id), payload);
+                return Ok(());
+            }
             match event.as_str() {
                 "model_request_preparing" => {
-                    emit_status_text(
-                        state,
-                        message_id,
-                        &i18n::t(
-                            "ui.status.model_prepare",
-                            "Status: preparing model request",
-                            "Status: preparing model request",
-                        ),
-                    );
+                    state.model_wait_started_at = None;
+                    emit_status_text(state, message_id, &i18n::t1("ui.status.model_prepare"));
                 }
                 "model_request_started" => {
                     state.model_wait_started_at = Some(Instant::now());
@@ -787,32 +762,16 @@ pub async fn handle_stream_update(
                         .and_then(|value| value.as_u64())
                         .unwrap_or(0);
                     let status = if prepare_elapsed_ms > 0 {
-                        i18n::t(
-                            "ui.status.model_wait",
-                            "Status: local request prep finished ({ms}ms), connecting to provider",
-                            "Status: local request prep finished ({ms}ms), connecting to provider",
-                        )
-                        .replace("{ms}", &prepare_elapsed_ms.to_string())
+                        i18n::t1("ui.status.model_wait")
+                            .replace("{ms}", &prepare_elapsed_ms.to_string())
                     } else {
-                        i18n::t(
-                            "ui.status.model_wait_no_ms",
-                            "Status: local request prep finished, connecting to provider",
-                            "Status: local request prep finished, connecting to provider",
-                        )
+                        i18n::t1("ui.status.model_wait_no_ms")
                     };
                     emit_status_text(state, message_id, &status);
                 }
                 "provider_request_started" => {
                     state.model_wait_started_at = Some(Instant::now());
-                    emit_status_text(
-                        state,
-                        message_id,
-                        &i18n::t(
-                            "ui.status.provider_send",
-                            "Status: sending request to provider",
-                            "Status: sending request to provider",
-                        ),
-                    );
+                    emit_status_text(state, message_id, &i18n::t1("ui.status.provider_send"));
                 }
                 "provider_response_headers" => {
                     let elapsed_ms = payload
@@ -821,18 +780,10 @@ pub async fn handle_stream_update(
                         .unwrap_or(0);
                     state.model_wait_started_at = Some(Instant::now());
                     let status = if elapsed_ms > 0 {
-                        i18n::t(
-                            "ui.status.provider_headers",
-                            "Status: provider responded ({ms}ms), waiting for first token",
-                            "Status: provider responded ({ms}ms), waiting for first token",
-                        )
-                        .replace("{ms}", &elapsed_ms.to_string())
+                        i18n::t1("ui.status.provider_headers")
+                            .replace("{ms}", &elapsed_ms.to_string())
                     } else {
-                        i18n::t(
-                            "ui.status.provider_headers_no_ms",
-                            "Status: provider responded, waiting for first token",
-                            "Status: provider responded, waiting for first token",
-                        )
+                        i18n::t1("ui.status.provider_headers_no_ms")
                     };
                     emit_status_text(state, message_id, &status);
                 }
@@ -843,72 +794,69 @@ pub async fn handle_stream_update(
                         .unwrap_or(0);
                     state.model_wait_started_at = Some(Instant::now());
                     let status = if elapsed_ms > 0 {
-                        i18n::t(
-                            "ui.status.provider_first_byte",
-                            "Status: first response bytes received ({ms}ms), waiting for first token",
-                            "Status: first response bytes received ({ms}ms), waiting for first token",
-                        )
-                        .replace("{ms}", &elapsed_ms.to_string())
+                        i18n::t1("ui.status.provider_first_byte")
+                            .replace("{ms}", &elapsed_ms.to_string())
                     } else {
-                        i18n::t(
-                            "ui.status.provider_first_byte_no_ms",
-                            "Status: first response bytes received, waiting for first token",
-                            "Status: first response bytes received, waiting for first token",
-                        )
+                        i18n::t1("ui.status.provider_first_byte_no_ms")
                     };
                     emit_status_text(state, message_id, &status);
                 }
                 "model_first_chunk" => {
                     state.model_wait_started_at = None;
-                    let elapsed_ms = payload
-                        .get("elapsed_ms")
-                        .and_then(|value| value.as_u64())
-                        .unwrap_or(0);
-                    let status = if elapsed_ms > 0 {
-                        i18n::t(
-                            "ui.status.model_ready",
-                            "Status: model started responding ({ms}ms)",
-                            "Status: model started responding ({ms}ms)",
-                        )
-                        .replace("{ms}", &elapsed_ms.to_string())
-                    } else {
-                        i18n::t(
-                            "ui.status.model_ready_no_ms",
-                            "Status: model started responding",
-                            "Status: model started responding",
-                        )
-                    };
-                    emit_status_text(state, message_id, &status);
+                    // 首事件可能只是心跳；重试要等有效正文、思考或工具调用才算恢复。
+                    // 双通道可能晚送首片段通知，只清模型阶段，不抹掉已开始的工具或错误。
+                    let model_statuses = [
+                        i18n::t1("ui.status.model_prepare"),
+                        i18n::t1("ui.status.model_wait"),
+                        i18n::t1("ui.status.model_wait_no_ms"),
+                        i18n::t1("ui.status.provider_send"),
+                        i18n::t1("ui.status.provider_headers"),
+                        i18n::t1("ui.status.provider_headers_no_ms"),
+                        i18n::t1("ui.status.provider_first_byte"),
+                        i18n::t1("ui.status.provider_first_byte_no_ms"),
+                        i18n::t1("ui.status.model_ready"),
+                        i18n::t1("ui.status.model_ready_no_ms"),
+                    ];
+                    if state.current_status_line.as_deref().is_some_and(|status| {
+                        model_statuses.iter().any(|template| {
+                            let prefix = template.split('{').next().unwrap_or(template).trim();
+                            !prefix.is_empty() && status.starts_with(prefix)
+                        })
+                    }) {
+                        state.current_status_line = None;
+                    }
                 }
                 "agent_status" => {
                     // Keep the STALL watchdog alive during agent_status events
                     // (e.g. rate-limit cooldown). Without this the watchdog
                     // clears is_processing after 30s even though the agent
                     // is still working.
-                    state.last_token_time = Some(std::time::Instant::now());
                     let msg = payload
                         .get("message")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                        .unwrap_or("")
+                        .trim();
                     if !msg.is_empty() {
-                        let status = i18n::t("ui.status.agent", "Status: {msg}", "Status: {msg}")
-                            .replace("{msg}", msg);
-                        emit_status_text(state, message_id, &status);
+                        state.last_token_time = Some(std::time::Instant::now());
+                        if payload.get("phase").and_then(|v| v.as_str()) == Some("llm_retry")
+                            && payload.get("status").and_then(|v| v.as_str()) == Some("retrying")
+                        {
+                            state.active_retry_status = Some(msg.to_string());
+                        } else {
+                            let status = i18n::t1("ui.status.agent").replace("{msg}", msg);
+                            emit_status_text(state, message_id, &status);
+                        }
                     }
                 }
                 "auto_compact" => {
-                    // 对标 Claude Code「auto-compact on/off」闪现：compact 发生时
-                    // 给用户一个实时提示。payload 由 agent_loop.rs 的
-                    // run_compression_check 发出。
-                    //
-                    // Toast 一闪而过容易错过（expire_toasts 会收掉），而"上下文被
-                    // 压缩过"恰恰是用户应该知道的事：帮助式输出从此（准）建立在
-                    // 摘要之上。所以除 toast 外，往对话区插一条独立的系统提示行
-                    // —— 格式 `✓ Context compacted: N → M tokens (strategy)`，与
-                    // CC 的 compact 提示行同形。
+                    // 压缩完成后短暂提示，并将结果留在聊天中供回看。
+                    // 不把历史压缩事件作为状态栏的常驻工作状态。
                     if let Some(on) = payload.get("on").and_then(|value| value.as_bool()) {
                         if on {
-                            state.push_toast("Auto-compact on", ToastKind::Success);
+                            state.push_toast(
+                                &i18n::t1("ui.compaction.completed"),
+                                ToastKind::Success,
+                            );
                             let tokens_before = payload
                                 .get("tokens_before")
                                 .and_then(|v| v.as_u64())
@@ -922,12 +870,13 @@ pub async fn handle_stream_update(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("compact");
                             let line = if tokens_before > 0 {
-                                format!(
-                                    "✓ Context compacted: {} → {} tokens ({})",
-                                    tokens_before, tokens_after, strategy
-                                )
+                                i18n::t1("ui.compaction.summary")
+                                    .replace("{before}", &tokens_before.to_string())
+                                    .replace("{after}", &tokens_after.to_string())
+                                    .replace("{strategy}", strategy)
                             } else {
-                                format!("✓ Context compacted ({})", strategy)
+                                i18n::t1("ui.compaction.summary_no_tokens")
+                                    .replace("{strategy}", strategy)
                             };
                             // 同一行不重复插：Trace 可能对 predictive 与常规压缩
                             // 各发一次，相邻两条一样的提示行只是噪声
@@ -945,7 +894,7 @@ pub async fn handle_stream_update(
                                 state.virtual_list.mark_all_dirty();
                             }
                         } else {
-                            state.push_toast("Auto-compact off", ToastKind::Info);
+                            state.push_toast(&i18n::t1("ui.compaction.disabled"), ToastKind::Info);
                         }
                     }
                 }
@@ -957,11 +906,6 @@ pub async fn handle_stream_update(
             message_id,
             tool_calls,
         } => {
-            let _start_idx = state
-                .message_start_indices
-                .get(&message_id)
-                .copied()
-                .unwrap_or(0);
             // Get the current associated Assistant message index
             let assistant_idx = match state.stream_targets.get(&message_id).copied() {
                 Some(v) => v,
@@ -970,28 +914,35 @@ pub async fn handle_stream_update(
             if tool_calls.is_empty() {
                 return Ok(());
             }
+            clear_stale_retry_status(state);
             // 1. End the current Assistant message's streaming state
-            let had_thinking = if let Some(entry) = state.chat_history.get(assistant_idx) {
-                entry.entry_type == ChatEntryType::Assistant
-                    && entry
-                        .reasoning_content
-                        .as_deref()
-                        .is_some_and(|text| !text.trim().is_empty())
-            } else {
-                false
-            };
             finalize_entry_streaming(state, assistant_idx);
+            // 工具行会立刻出现在正文下方；如果此时正文还在打字机“落针”，
+            // 屏幕上就是“工具先显示、文字还在慢慢冒”的双行错位。
+            // 工具要出现时把上一段正文整段露出，保证两者同步出现。
+            state.typewriter.reveal_all(assistant_idx);
 
             // 2. Append tool calls with individual transition messages
             // This creates: thinking → explain1 → tool1 → explain2 → tool2 → ...
-            let mut _insert_pos = state.chat_history.len();
-            for (i, tc) in tool_calls.iter().cloned().enumerate() {
+            for tc in tool_calls.iter().cloned() {
                 // Skip if this tool call already exists (e.g., re-emitted after confirmation)
                 let existing_idx = state.chat_history.iter().position(|e| {
                     e.entry_type == ChatEntryType::ToolCall
                         && e.tool_call.as_ref().map(|t| t.id == tc.id).unwrap_or(false)
                 });
                 if let Some(idx) = existing_idx {
+                    // 双通道迟到的开始事件不能把已经收尾的工具重新标成运行中。
+                    if matches!(
+                        state.chat_history[idx].status,
+                        Some(
+                            EntryStatus::Success
+                                | EntryStatus::Error
+                                | EntryStatus::SoftError
+                                | EntryStatus::Cancelled
+                        )
+                    ) {
+                        continue;
+                    }
                     // Still update tracking state for the existing entry
                     state
                         .tool_started_at
@@ -1039,7 +990,6 @@ pub async fn handle_stream_update(
                         "arguments": tc.function.arguments,
                     }),
                 );
-                _insert_pos += 1;
             }
             // 3. Update stream_targets to point to the next position
             // This way, when the next Content message arrives, it will create a new Assistant Entry because idx == len
@@ -1169,6 +1119,9 @@ pub async fn handle_stream_update(
                 }
             }
         }
+        StreamMessage::SessionRestoreFinished(result) => {
+            crate::ui::services::session_restore::finish(state, result);
+        }
         StreamMessage::Done { message_id } => {
             handle_done_message(state, agent_tx, message_id).await?
         }
@@ -1204,12 +1157,7 @@ pub async fn handle_stream_update(
                     emit_status_text(
                         state,
                         0,
-                        &i18n::t(
-                            "ui.status.provider.awaiting_model",
-                            "Status: switched to {provider}; choose a model for this provider",
-                            "Status: switched to {provider}; choose a model for this provider",
-                        )
-                        .replace("{provider}", &pid),
+                        &i18n::t1("ui.status.provider.awaiting_model").replace("{provider}", &pid),
                     );
                 }
             }
@@ -1235,13 +1183,6 @@ pub async fn handle_stream_update(
                     crate::ui::state::palette::PaletteMode::Model
                 )
             {
-                state.palette_items = crate::ui::components::palette::get_model_palette_items(
-                    &state.available_models,
-                    &state.current_model,
-                    state.awaiting_models,
-                    &state.model_provider_map,
-                    state.models_list_age_secs(),
-                );
                 state.selected_palette_index =
                     crate::ui::components::palette::model_selection_index(state);
             }
@@ -1256,13 +1197,6 @@ pub async fn handle_stream_update(
             {
                 state.palette_history.clear();
                 state.open_palette(crate::ui::state::palette::PaletteMode::Model);
-                state.palette_items = crate::ui::components::palette::get_model_palette_items(
-                    &state.available_models,
-                    &state.current_model,
-                    state.awaiting_models,
-                    &state.model_provider_map,
-                    state.models_list_age_secs(),
-                );
                 state.selected_palette_index =
                     crate::ui::components::palette::model_selection_index(state);
                 state.palette_filter.clear();
@@ -1272,17 +1206,13 @@ pub async fn handle_stream_update(
             state.awaiting_models = false;
             state.awaiting_models_since = None;
             state.chat_history.push(
-                ChatEntry::assistant(
-                    i18n::t("ui.status.error", "Error: {error}", "Error: {error}")
-                        .replace("{error}", &err),
-                )
-                .with_streaming(false),
+                ChatEntry::assistant(i18n::t1("ui.status.error").replace("{error}", &err))
+                    .with_streaming(false),
             );
             emit_status_text(
                 state,
                 0,
-                &i18n::t("ui.status.error", "Error: {error}", "Error: {error}")
-                    .replace("{error}", &err),
+                &i18n::t1("ui.status.error").replace("{error}", &err),
             );
         }
         StreamMessage::McpStatus { ready, error } => {
@@ -1291,8 +1221,7 @@ pub async fn handle_stream_update(
                 emit_status_text(
                     state,
                     0,
-                    &i18n::t("ui.status.error", "Error: {error}", "Error: {error}")
-                        .replace("{error}", &e),
+                    &i18n::t1("ui.status.error").replace("{error}", &e),
                 );
             }
         }
@@ -1351,13 +1280,14 @@ pub async fn handle_stream_update(
             content,
         } => {
             // /summary、/recap 旁路生成结果：作为独立助手条目展示（不进入主上下文）
+            state.active_retry_status = None;
             state.current_status_line = None;
             state.is_processing = false;
             let note = content.trim();
             if note.is_empty() {
                 return Ok(());
             }
-            let entry = if note.starts_with("⚠️") {
+            let entry = if note.starts_with("") {
                 note.to_string()
             } else {
                 format!("**{}**\n\n{}", kind.label(), note)
@@ -1419,23 +1349,46 @@ pub async fn handle_stream_update(
         StreamMessage::RuntimeSettingsPersistenceCompleted { ui_revision, error } => {
             apply_runtime_settings_persistence(state, ui_revision, error);
         }
+        StreamMessage::ToolApprovalRecorded {
+            correlation_id,
+            originating_tool_call_id: _,
+            persisted,
+            requested_persist,
+            error,
+        } => {
+            if let Some(idx) = state.chat_history.iter().position(|entry| {
+                entry.confirmation_correlation_id.as_deref() == Some(correlation_id.as_str())
+            }) {
+                if let Some(confirmation) = state.chat_history[idx].confirmation.as_mut() {
+                    if requested_persist {
+                        confirmation.outcome_state = if persisted {
+                            crate::types::ConfirmationOutcomeState::Persisted
+                        } else {
+                            crate::types::ConfirmationOutcomeState::PersistFailed
+                        };
+                        confirmation.outcome = Some(if persisted {
+                            i18n::t1("ui.confirm.outcome.persisted")
+                        } else {
+                            i18n::t1("ui.confirm.outcome.persist_failed").replace(
+                                "{error}",
+                                error.as_deref().unwrap_or("unknown persistence error"),
+                            )
+                        });
+                    }
+                }
+                state.rendered_cache.remove(&idx);
+                state.virtual_list.mark_dirty(idx);
+            }
+        }
         StreamMessage::ApprovalModeChanged { mode } => {
             state.approval_mode = mode.clone();
             let mode_name = match mode {
-                crate::types::ApprovalMode::Default => {
-                    i18n::t("ui.mode.default", "Default", "Default")
-                }
-                crate::types::ApprovalMode::AcceptEdits => {
-                    i18n::t("ui.mode.accept_edits", "Accept edits", "Accept edits")
-                }
-                crate::types::ApprovalMode::Plan => i18n::t("ui.mode.plan", "Plan", "Plan"),
-                crate::types::ApprovalMode::BypassPermissions => {
-                    i18n::t("ui.mode.bypass", "Bypass", "Bypass")
-                }
-                crate::types::ApprovalMode::DontAsk => {
-                    i18n::t("ui.mode.dont_ask", "Don't ask", "Don't ask")
-                }
-                crate::types::ApprovalMode::Auto => i18n::t("ui.mode.auto", "Auto", "Auto"),
+                crate::types::ApprovalMode::Default => i18n::t1("ui.mode.default"),
+                crate::types::ApprovalMode::AcceptEdits => i18n::t1("ui.mode.accept_edits"),
+                crate::types::ApprovalMode::Plan => i18n::t1("ui.mode.plan"),
+                crate::types::ApprovalMode::BypassPermissions => i18n::t1("ui.mode.bypass"),
+                crate::types::ApprovalMode::DontAsk => i18n::t1("ui.mode.dont_ask"),
+                crate::types::ApprovalMode::Auto => i18n::t1("ui.mode.auto"),
             };
             // 这里**不再**往 chat_history 推一条 assistant 条目。
             //
@@ -1449,12 +1402,7 @@ pub async fn handle_stream_update(
             emit_status_text(
                 state,
                 0,
-                &i18n::t(
-                    "ui.status.approval.current",
-                    "Status: approval mode {name}",
-                    "Status: approval mode {name}",
-                )
-                .replace("{name}", &mode_name),
+                &i18n::t1("ui.status.approval.current").replace("{name}", &mode_name),
             );
         }
         StreamMessage::UpdateGitStatus(status) => {
@@ -1471,68 +1419,40 @@ pub async fn handle_stream_update(
                 confirmation.operation_type,
                 crate::types::ConfirmationType::AskUserQuestion
             );
-            // 已经有一张没人回答的卡时，**不许把它的内容换成新的请求**。
-            //
-            // 换掉之后卡片上写的是新命令、等着回答的却是新 id，而用户是照着刚
-            // 读到的那条命令按的 1 —— 于是"允许"落到一条他没看过的命令上。
-            // 门控拦不住的不是命令，是"用户批准的那一条"和"实际执行的那一条"
-            // 之间的对应关系。
-            //
-            // 但旧的请求**不能丢**：并发工具（`join_all`）可能同时发出多张卡，
-            // 每张背后都有一个正在等待答复的门禁。以前把旧卡标成 superseded 就
-            // 不管了，于是那几条调用永远等下去 —— 整轮卡死在 "Canoodling..."。
-            // 现在把旧卡放进队列，新的这张先问；回答完再一张张接上。
-            if awaiting && state.is_awaiting_confirmation {
-                if let Some(idx) = state.pending_confirmation_entry_idx {
-                    if idx < state.chat_history.len()
-                        && state.chat_history[idx].entry_type == ChatEntryType::ToolConfirmation
-                    {
-                        let active_is_ask = state.chat_history[idx]
-                            .confirmation
-                            .as_ref()
-                            .map(|c| {
-                                matches!(
-                                    c.operation_type,
-                                    crate::types::ConfirmationType::AskUserQuestion
-                                )
-                            })
-                            .unwrap_or(false);
-                        if let Some(entry) = state.chat_history[idx].confirmation.as_mut() {
-                            if entry.outcome.is_none() {
-                                entry.outcome = Some(i18n::t(
-                                    "ui.confirm.queued",
-                                    "排队中 · 回答完当前请求后继续",
-                                    "Queued — will ask after the current decision",
-                                ));
-                            }
-                        }
-                        state.chat_history[idx].is_streaming = Some(false);
-                        state.rendered_cache.remove(&idx);
-                        state.virtual_list.mark_dirty(idx);
-                        if let Some(tool_call_id) = state.pending_tool_call_id.clone() {
-                            state
-                                .pending_confirmation_queue
-                                .push_front(QueuedConfirmation {
-                                    entry_idx: idx,
-                                    message_id: state.pending_message_id.unwrap_or(message_id),
-                                    tool_call_id,
-                                    originating_tool_call_id: state
-                                        .pending_confirmation_originating_id
-                                        .clone(),
-                                    is_ask: active_is_ask,
-                                });
-                        }
-                    }
+            // 并发确认按 FIFO 排队。保留当前用户正在查看和编辑的卡片，
+            // 否则新请求会重置选择/反馈，使 2/3 看起来像是没有生效。
+            let has_active_confirmation = awaiting && state.is_awaiting_confirmation;
+            let idx = state.chat_history.len();
+            let mut entry = ChatEntry::new(ChatEntryType::ToolConfirmation, String::new())
+                .with_confirmation(confirmation)
+                .with_streaming(false);
+            entry.confirmation_correlation_id = Some(tool_call_id.clone());
+            if has_active_confirmation {
+                if let Some(pending) = entry.confirmation.as_mut() {
+                    pending.outcome = Some(i18n::t1("ui.confirm.queued"));
+                    pending.outcome_state = crate::types::ConfirmationOutcomeState::Queued;
                 }
             }
-            let idx = state.chat_history.len();
-            state.chat_history.push(
-                ChatEntry::new(ChatEntryType::ToolConfirmation, String::new())
-                    .with_confirmation(confirmation)
-                    .with_streaming(false),
-            );
-            // New status update
-            if awaiting {
+            state.chat_history.push(entry);
+            if has_active_confirmation {
+                state.auto_follow = false;
+                state
+                    .pending_confirmation_queue
+                    .push_back(QueuedConfirmation {
+                        entry_idx: idx,
+                        message_id,
+                        tool_call_id,
+                        originating_tool_call_id,
+                        is_ask,
+                    });
+                state.rendered_cache.remove(&idx);
+                state.virtual_list.mark_dirty(idx);
+            } else if awaiting {
+                // 确认卡在主历史中，先退出代理详情，避免不可见的卡片接收确认键。
+                state.exit_teammate_view();
+                state.bg_agent_selection = None;
+                state.auto_follow = true;
+                state.show_scroll_to_bottom = false;
                 state.pending_confirmation_entry_idx = Some(idx);
                 state.pending_message_id = Some(message_id);
                 state.is_awaiting_confirmation = true;
@@ -1545,6 +1465,7 @@ pub async fn handle_stream_update(
                 } else {
                     1 // 1-based: "Allow once" is option 1
                 };
+                state.ensure_permission_modal();
             } else if !state.is_awaiting_confirmation {
                 state.pending_confirmation_entry_idx = Some(idx);
                 state.pending_message_id = Some(message_id);
@@ -1553,10 +1474,18 @@ pub async fn handle_stream_update(
                 state.pending_confirmation_choice = 0;
             }
 
-            // Auto-scroll to bottom to display confirmation card
-            state.chat_list_state.select(Some(idx));
+            // 仅 active 卡接收焦点，排队请求不能抢走用户正在阅读的视口。
+            if !has_active_confirmation {
+                state.chat_list_state.select(Some(idx));
+            }
             if state.auto_follow {
                 // Force scroll to bottom calculation in next render
+            }
+        }
+        StreamMessage::RetryStatus { status, .. } => {
+            if !state.is_awaiting_confirmation && !status.trim().is_empty() {
+                state.active_retry_status = Some(status);
+                state.last_token_time = Some(Instant::now());
             }
         }
         StreamMessage::StatusUpdate {
@@ -1572,6 +1501,7 @@ pub async fn handle_stream_update(
         }
         StreamMessage::AgentTaskUpdate {
             message_id: _,
+            originating_tool_call_id,
             task_id,
             agent_type,
             description,
@@ -1584,8 +1514,36 @@ pub async fn handle_stream_update(
             last_tool_info,
             name,
             task_description,
+            duration_ms,
             new_sub_entries,
+            sub_entries_is_snapshot,
         } => {
+            let encoded_identity = new_sub_entries
+                .iter()
+                .find_map(|entry| decode_agent_run_identity(&entry.content))
+                .or_else(|| {
+                    task_description
+                        .as_deref()
+                        .and_then(decode_agent_run_identity)
+                })
+                .or_else(|| decode_agent_run_identity(&description))
+                .or_else(|| {
+                    state.chat_history.iter().rev().find_map(|entry| {
+                        entry
+                            .agent_task_description
+                            .as_deref()
+                            .and_then(decode_agent_run_identity)
+                    })
+                });
+            let cleaned_task_description =
+                task_description.as_deref().map(strip_agent_run_identity);
+            if let Some(call_id) = originating_tool_call_id {
+                agent_task::bind_agent_tool_call(state, &call_id, &task_id);
+            } else if let Some(encoded) = encoded_identity.as_ref() {
+                if !encoded.tool_call_id.is_empty() {
+                    agent_task::bind_agent_tool_call(state, &encoded.tool_call_id, &task_id);
+                }
+            }
             handle_agent_task_update(
                 state,
                 AgentTaskUpdateArgs {
@@ -1600,10 +1558,29 @@ pub async fn handle_stream_update(
                     is_error,
                     last_tool_info,
                     name,
-                    task_description,
+                    task_description: cleaned_task_description,
+                    duration_ms,
                     new_sub_entries,
+                    sub_entries_is_snapshot,
                 },
             );
+        }
+        StreamMessage::BackgroundAgentStopResult { task_id, result } => {
+            let (message, kind) = match result {
+                Ok(true) => (
+                    crate::core::i18n::t1("agent.stop.requested"),
+                    crate::ui::state::store::ToastKind::Info,
+                ),
+                Ok(false) => (
+                    crate::core::i18n::t1("agent.stop.not_cancellable"),
+                    crate::ui::state::store::ToastKind::Info,
+                ),
+                Err(error) => (
+                    crate::core::i18n::t1("agent.stop.failed").replace("{error}", &error),
+                    crate::ui::state::store::ToastKind::Error,
+                ),
+            };
+            state.push_toast(&message.replace("{task}", &task_id), kind);
         }
     }
     Ok(())
@@ -1614,6 +1591,61 @@ pub async fn handle_stream_update(
 /// 对标 Claude Code 把同一条 assistant 消息里的多个 Agent tool_use 合并成
 /// 一个 group 渲染；这里用「相邻启动」近似「同一批并发」。
 const AGENT_GROUP_WINDOW_MS: i64 = 3000;
+
+/// 从兼容字段中恢复通知身份。旧消息没有这些标记时返回 None，行为不变。
+fn decode_agent_run_identity(text: &str) -> Option<AgentRunIdentity> {
+    let marker = "\u{2063}starcode-run-identity:";
+    let marker_start = text.find(marker)?;
+    let rest = &text[marker_start + marker.len()..];
+    let end = rest.find('\u{2064}')?;
+    let encoded = &rest[..end];
+    let bytes = encoded
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let hex = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(hex, 16).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let json = std::str::from_utf8(&bytes).ok()?;
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tool_call_id = value
+        .get("originating_tool_call_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let run_id = value
+        .get("run_id")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .and_then(|run_value| serde_json::from_value(run_value).ok());
+    Some(AgentRunIdentity {
+        tool_call_id,
+        run_id,
+    })
+}
+
+struct AgentRunIdentity {
+    tool_call_id: String,
+    #[allow(dead_code)]
+    run_id: Option<crate::core::run_identity::RunId>,
+}
+
+fn strip_agent_run_identity(text: &str) -> String {
+    let marker = "\u{2063}starcode-run-identity:";
+    let Some(marker_start) = text.find(marker) else {
+        return text.to_string();
+    };
+    let rest_start = marker_start + marker.len();
+    let rest = &text[rest_start..];
+    let Some(end) = rest.find('\u{2064}') else {
+        return text.to_string();
+    };
+    let mut cleaned = String::with_capacity(text.len());
+    cleaned.push_str(&text[..marker_start]);
+    cleaned.push_str(&rest[end + '\u{2064}'.len_utf8()..]);
+    cleaned
+}
 
 /// 一次 Agent 进度更新的全部字段（原先是 12 个位置参数）
 pub(crate) struct AgentTaskUpdateArgs {
@@ -1629,7 +1661,9 @@ pub(crate) struct AgentTaskUpdateArgs {
     pub last_tool_info: Option<String>,
     pub name: Option<String>,
     pub task_description: Option<String>,
+    pub duration_ms: Option<u64>,
     pub new_sub_entries: Vec<crate::types::ChatEntry>,
+    pub sub_entries_is_snapshot: bool,
 }
 
 async fn handle_done_message(
@@ -1685,11 +1719,13 @@ async fn handle_done_message(
         .map(|ce| ce.content.trim().is_empty())
         .unwrap_or(true);
     // Auto-continue keeps the same message ID, so this logical request retains its cost and model.
-    let can_auto_continue = state.auto_continue_enabled
+    let can_auto_continue = state.pending_session_restore.is_none()
+        && state.auto_continue_enabled
         && state.auto_continue_remaining > 0
         && has_tools
         && !state.auto_continued_message_ids.contains(&message_id);
     if can_auto_continue && !cancelling_graceful {
+        state.active_retry_status = None;
         state.auto_continue_remaining = state.auto_continue_remaining.saturating_sub(1);
         state.auto_continued_message_ids.insert(message_id);
         if let Some(idx) = assistant_idx {
@@ -1701,11 +1737,7 @@ async fn handle_done_message(
         state.is_streaming = true;
         state.active_message_id = Some(message_id);
 
-        let continue_msg = i18n::t(
-            "ui.status.continue",
-            "Status: continuing final response",
-            "Status: continuing final response",
-        );
+        let continue_msg = i18n::t1("ui.status.continue");
         state
             .chat_history
             .push(ChatEntry::assistant(format!("⟳ {}", continue_msg)).with_streaming(false));
@@ -1723,11 +1755,7 @@ async fn handle_done_message(
         let _ = agent_tx
             .send(AgentRequest::SendMessage {
                 message_id,
-                message: i18n::t(
-                    "agent.auto_continue.prompt",
-                    "Continue working. If the task is complete, provide a concise summary. If not, use the available tools to continue making progress.",
-                    "Continue working. If the task is complete, provide a concise summary. If not, use the available tools to continue making progress.",
-                ),
+                message: i18n::t1("agent.auto_continue.prompt"),
             })
             .await;
         return Ok(());
@@ -1745,8 +1773,16 @@ async fn handle_done_message(
     }
     settle_response_cost(state, message_id, assistant_idx);
     finish_terminal_stream(state, message_id, cancelling_graceful);
+    // 回合已终结，仍挂着的那张确认卡不会再有人回答。用户真要批准时，
+    // `submit_permission_choice` 早已清掉等待态；此刻还为真只说明门禁被
+    // 回合收尾（压缩、checkpoint、后台任务等路径的 `Done`）带走了。
+    // 不清的话按键全被确认上下文吞掉、排队输入也永远不出队 —— 与错误
+    // 路径（`handle_error_message`）里同一个坑。
     if !cancelling_graceful {
-        state.current_status_line = Some("✓ Done".to_string());
+        state.clear_pending_confirmation();
+    }
+    if !cancelling_graceful {
+        state.current_status_line = Some("Done".to_string());
     }
 
     if let Some(idx) = assistant_idx.filter(|&idx| idx < state.chat_history.len()) {
@@ -1769,11 +1805,8 @@ async fn handle_done_message(
 fn finish_terminal_stream(state: &mut ChatState, message_id: u64, cancelling_graceful: bool) {
     // 回合结束（正常 Done 或错误）后，排队中的确认请求不可能再被回答；
     // 留着它们只会让下一轮收到新请求时把它们当成有效队列项。
-    state.discard_pending_confirmation_queue(&i18n::t(
-        "ui.confirm.cancelled_turn",
-        "已取消 · 回合已结束",
-        "Cancelled — the turn ended",
-    ));
+    state.discard_pending_confirmation_queue(&i18n::t1("ui.confirm.cancelled_turn"));
+    state.active_retry_status = None;
     state.is_processing = false;
     state.current_tool_name = None;
     state.end_thinking();
@@ -1793,30 +1826,28 @@ async fn dequeue_pending_user_input(
     state: &mut ChatState,
     agent_tx: &mpsc::Sender<AgentRequest>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !state.is_awaiting_confirmation {
+    if !state.is_awaiting_confirmation && state.pending_session_restore.is_none() {
         if let Some(next_input) = state.pending_user_messages.pop_front() {
-            enqueue_user_message(state, next_input, agent_tx).await?;
+            crate::ui::app::logic::enqueue_user_input(state, next_input, agent_tx).await?;
         }
     }
     Ok(())
 }
 
-/// 流恢复输出时清掉挂着的重试文案。
+/// 有效正文、思考或工具调用到达时关闭独立重试提示。
 ///
-/// 重试状态的写入点（`agent_status` Trace 与 `StatusUpdate`）只负责"重试期间"
-/// 的展示；重试成功、模型重新开始输出后，没有人清 `current_status_line` ——
-/// 旧的 "Provider Error — retrying now (1/3)" 会一直挂在 spinner 行上，直到
-/// 回合结束被 "✓ Done" 覆盖。实测出现过正文已经流了 5 分钟、括号里还是 1/3
-/// 的情况。TextDelta / Content / Thinking 三个"模型确实在说话"的信号到达时
-/// 调用这里：状态行若还匹配重试文案形状，就清掉（别的状态，如 preflight /
-/// checkpoint，不属于本函数的管辖）。
+/// 同时兼容清理旧状态行中的重试/复杂度分析文案，不抹掉确认、错误等其他状态。
+/// 请求阶段或首个心跳不代表恢复，不能调用这里。
 fn clear_stale_retry_status(state: &mut ChatState) {
+    state.active_retry_status = None;
     const RETRY_MARKERS: [&str; 2] = ["— retrying now", "— retry"];
     let Some(status) = state.current_status_line.as_deref() else {
         return;
     };
     let lowered = status.to_lowercase();
-    if RETRY_MARKERS.iter().any(|m| lowered.contains(m)) {
+    if RETRY_MARKERS.iter().any(|m| lowered.contains(m))
+        || lowered.contains("analyzing task complexity")
+    {
         state.current_status_line = None;
     }
 }
@@ -1833,7 +1864,7 @@ async fn handle_error_message(
 
     recover_missing_tool_results(state, message_id, &error);
     let assistant_idx = state.stream_targets.get(&message_id).copied();
-    // 回合终结性门控的红 ✗ 提级：回合走到 Error，说明这一轮没有产出正常回复，
+    // 回合终结性门控的红 提级：回合走到 Error，说明这一轮没有产出正常回复，
     // 本回合的软失败（SoftError）很可能就是原因 —— 全部提级回红，让用户一眼
     // 看到是哪些工具坏了。正常 Done 收尾则保持软失败灰化不动。
     let turn_start_idx = state
@@ -1891,19 +1922,19 @@ async fn handle_error_message(
     // 让状态栏拖出一长串 "…then retry.Original error: …"。
     let concise = error.split("Original error:").next().unwrap_or(&error);
     let first_line = concise.lines().next().unwrap_or(concise).trim().to_string();
-    emit_status_text(
-        state,
-        message_id,
-        &i18n::t("ui.status.error", "Error: {error}", "Error: {error}")
-            .replace("{error}", &first_line),
-    );
-    state.chat_history.push(
-        ChatEntry::assistant(
-            i18n::t("ui.status.error", "Error: {error}", "Error: {error}")
-                .replace("{error}", error.trim()),
-        )
-        .with_streaming(false),
-    );
+    let error_label = i18n::t1("ui.status.error");
+    let format_error = |text: &str| {
+        let prefix = error_label.split("{error}").next().unwrap_or("");
+        if !prefix.is_empty() && text.starts_with(prefix) {
+            text.to_string()
+        } else {
+            error_label.replace("{error}", text)
+        }
+    };
+    emit_status_text(state, message_id, &format_error(&first_line));
+    state
+        .chat_history
+        .push(ChatEntry::assistant(format_error(error.trim())).with_streaming(false));
     let error_idx = state.chat_history.len() - 1;
     settle_response_cost(state, message_id, Some(error_idx));
     finish_terminal_stream(state, message_id, cancelling_graceful);
@@ -1923,91 +1954,4 @@ async fn handle_error_message(
         }),
     );
     dequeue_pending_user_input(state, agent_tx).await
-}
-
-/// Extract the last fenced code block from markdown content.
-/// Returns the code block content (without fences) if found.
-
-#[cfg(test)]
-mod cache_merge_tests {
-    use super::merge_declared_and_discovered_models_with;
-    use crate::ui::state::store::ChatState;
-
-    /// 面板列表必须是「声明的候选」与「API 发现的」的**并集**。
-    ///
-    /// 用户只配了 url + apikey 时候选集是空的，一切靠 API 自动发现；但只要
-    /// 他在表单里写了哪怕一个模型名，之前那段代码就把整个列表**替换**成了声明
-    /// 的那几个 —— API 明明还返回了另外十几个模型，面板上却只看得到一个，
-    /// 得再点一次刷新才补得回来。
-    ///
-    /// 缓存从临时文件**直接读进函数**，不碰 `STAR_MODEL_CACHE_PATH`：那是进程级
-    /// 环境变量，并行跑的两个用例会互相覆盖对方的缓存文件（单跑第二个也失败）。
-    #[test]
-    fn the_panel_lists_declared_and_discovered_models_together() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cache = dir.path().join("model-cache.json");
-        crate::agent::model_cache::save_to_path(
-            &cache,
-            "e2e",
-            &[
-                crate::types::ModelInfo::new("discovered-a", "e2e"),
-                crate::types::ModelInfo::new("discovered-b", "e2e"),
-            ],
-        );
-        let cached = crate::agent::model_cache::load_from_path(&cache, "e2e");
-
-        let mut state = ChatState::new();
-        merge_declared_and_discovered_models_with(
-            &mut state,
-            "e2e",
-            &["declared".to_string()],
-            cached,
-        );
-
-        assert!(
-            state.available_models.contains(&"declared".to_string()),
-            "声明的候选必须在列表里: {:?}",
-            state.available_models
-        );
-        assert!(
-            state.available_models.contains(&"discovered-a".to_string()),
-            "API 发现的模型也必须在列表里: {:?}",
-            state.available_models
-        );
-        assert!(
-            state.available_models.contains(&"discovered-b".to_string()),
-            "API 发现的模型也必须在列表里: {:?}",
-            state.available_models
-        );
-        // 声明的排前面 —— 那是用户钦定的优先级。
-        assert_eq!(
-            state.available_models.first().map(String::as_str),
-            Some("declared"),
-            "声明的候选必须排在最前"
-        );
-    }
-
-    /// 别家 provider 的模型不能混进来 —— 缓存是按 provider 分桶的。
-    #[test]
-    fn only_this_providers_discovered_models_are_merged_in() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cache = dir.path().join("model-cache.json");
-        crate::agent::model_cache::save_to_path(
-            &cache,
-            "other",
-            &[crate::types::ModelInfo::new("someone-elses-model", "other")],
-        );
-        let cached = crate::agent::model_cache::load_from_path(&cache, "e2e");
-
-        let mut state = ChatState::new();
-        merge_declared_and_discovered_models_with(&mut state, "e2e", &[], cached);
-
-        assert!(
-            !state
-                .available_models
-                .contains(&"someone-elses-model".to_string()),
-            "别家 provider 的模型不该进来: {:?}",
-            state.available_models
-        );
-    }
 }

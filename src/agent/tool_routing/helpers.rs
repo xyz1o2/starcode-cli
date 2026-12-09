@@ -48,6 +48,7 @@ pub(crate) fn truncate_chars(input: &str, max_chars: usize) -> String {
 
 /// 检查是否有操作意图
 pub(crate) fn has_action_intent(text: &str) -> bool {
+    // 英文小写词用 `contains` 匹配（能吃到 "fixing"/"edited" 等变形）。
     let action_keywords = [
         "create",
         "write",
@@ -67,10 +68,61 @@ pub(crate) fn has_action_intent(text: &str) -> bool {
         "improve",
     ];
 
+    // 中文动词不做词形变化，用包含匹配。此前只有英文关键词 —— 中文输入
+    // 「修复这个 bug」「加个测试」一个词都匹配不上，行动 nudge（模型答了
+    // 纯文本、没调工具时把它推回工具调用）从不触发，模型答完解释就停 ——
+    // 用户报告的「对话老是会停下来」的主因之一。中文分词没有空格边界，
+    // 整句 contains 是唯一可行的轻量判法。
+    let cjk_action_keywords = [
+        "修复",
+        "修",
+        "改",
+        "删",
+        "移除",
+        "去掉",
+        "更新",
+        "升级",
+        "创建",
+        "新建",
+        "加",
+        "添加",
+        "写",
+        "实现",
+        "重构",
+        "优化",
+        "补",
+        "接入",
+        "替换",
+        "调整",
+        "清理",
+        "完善",
+        "排查",
+        "处理",
+        "跑",
+        "运行",
+        "部署",
+        "生成",
+        "对齐",
+        "对标",
+        "支持",
+        "迁移",
+        "恢复",
+        "扩展",
+        "改进",
+        "复现",
+        "翻译",
+        "格式化",
+        "改名",
+        "重命名",
+    ];
+
     let text_lower = text.to_lowercase();
     action_keywords
         .iter()
         .any(|keyword| text_lower.contains(keyword))
+        || cjk_action_keywords
+            .iter()
+            .any(|keyword| text.contains(keyword))
 }
 
 /// 获取请求复杂度标签
@@ -208,7 +260,6 @@ pub(crate) const CORE_TOOL_NAMES: &[&str] = &[
     "Bash",
     "CodebaseSearch",
     "ProjectMap",
-    "CodeGraph",
     // 符号地图：模型需要真实标识符名才能喂词法引擎 —— 请求是中文（或任何
     // 与代码语言不一致的语言）时，它是"翻译字典"。不常驻的话模型看不见它，
     // 中文请求就又落回"拿用户原话去搜"。
@@ -230,6 +281,14 @@ pub(crate) const CORE_TOOL_NAMES: &[&str] = &[
     // Discovery of long-tail tools (git/web/team/cron...) — always visible
     // so the agent can find any tool it doesn't know about by name.
     "ToolSearch",
+    // 子代理派发：CC 的 CORE_TOOLS 白名单明确包含 AGENT_TOOL_NAME（见
+    // study_or_copy_projects/claude-code-main src/constants/tools.ts「Agent &
+    // interaction」段）。不常驻的后果是真实的：模型从 ToolSearch 的**描述**
+    // 得知 Agent 存在并宣布"派出 4 个子智能体"，但 schema 不在当轮 tools
+    // 数组里 —— 它反复 ToolSearch(select:Agent) 拿到的仍只是描述，最后用
+    // bash(true) 空转占位等 Agent 出现，直到空响应被用户打断。描述能进
+    // 上下文而 schema 进不了 tools 数组，就是"想调而调不出"的死锁形状。
+    "Agent",
 ];
 
 /// 带限制的工具选择
@@ -677,6 +736,37 @@ mod tests {
     use super::*;
     use crate::types::{StarTool, StarToolFunction, StarToolParameters};
 
+    /// 行动意图判定必须覆盖中文动词。
+    ///
+    /// 回归：此前只有英文关键词，中文输入（「修复这个 bug」「加个测试」）
+    /// 一个词都匹配不上 —— 行动 nudge（模型答了纯文本、没调工具时把它推回
+    /// 工具调用）对中文输入从不触发，模型答完解释就停。用户报告的
+    /// 「对话老是会停下来」主因之一。
+    #[test]
+    fn action_intent_covers_cjk_verbs() {
+        // 中文任务动词必须命中
+        for text in [
+            "修复登录 bug",
+            "修一下这个",
+            "加个测试",
+            "删掉这段死代码",
+            "重构 model_switch",
+            "把这个对标 cc 的实现补上",
+            "排查为什么对话会停",
+            "跑一下测试",
+            "改掉这个闪烁问题",
+        ] {
+            assert!(has_action_intent(text), "中文任务动词必须命中：{text}");
+        }
+        // 英文照常
+        assert!(has_action_intent("fix the login bug"));
+        assert!(has_action_intent("please refactor this module"));
+        // 纯疑问（无行动词）不命中 —— nudge 不该把它推回工具
+        for text in ["什么是所有权", "why is rust memory safe", "你好"] {
+            assert!(!has_action_intent(text), "纯疑问不该命中：{text}");
+        }
+    }
+
     fn tool(name: &str, description: &str) -> StarTool {
         StarTool {
             tool_type: "function".to_string(),
@@ -738,6 +828,42 @@ mod tests {
                 a, b,
                 "tools 数组在第 {turn} 轮发生变化，会击穿 prompt 缓存前缀"
             );
+        }
+    }
+
+    /// Agent 工具必须常驻短名单 —— 对标 CC 的 CORE_TOOLS 白名单（含
+    /// AGENT_TOOL_NAME）。
+    ///
+    /// 回归（真实事故 2026-11-13）：用户要求「开多智能体分析」，模型从
+    /// ToolSearch 的**描述**得知 Agent 存在并宣布"派出 4 个子智能体"，但
+    /// Agent 不在核心白名单、评分也没把它选进 29 个的 shortlist —— 模型
+    /// 拿不到 schema，反复 ToolSearch(select:Agent) 三次，再用 bash(true)
+    /// 空转占位五轮，最后空响应被用户 Esc。"描述能进上下文而 schema 进不了
+    /// tools 数组"就是这种死锁的形状。Agent 是编排入口，必须永远可见。
+    #[test]
+    fn the_agent_tool_is_always_in_the_shortlist() {
+        let _guard = isolated_sticky_state();
+        // 79 个工具（远超 k=29），Agent 藏在其中 —— 评分对 "多智能体" 之外
+        // 的任何输入都不该左右它的入选。
+        let mut tools = wide_tool_set();
+        tools.push(tool(
+            "Agent",
+            "Launch a new agent to perform a complex task",
+        ));
+
+        for input in ["开多智能体分析一下", "refactor the parser", "你好"] {
+            for turn in [1, 5] {
+                let selection = select_tools_for_turn_with_limit(&tools, input, turn, None);
+                let names: Vec<&str> = selection
+                    .tools
+                    .iter()
+                    .map(|t| t.function.name.as_str())
+                    .collect();
+                assert!(
+                    names.contains(&"Agent"),
+                    "input={input:?} turn={turn}: Agent 必须常驻短名单（对齐 CC CORE_TOOLS），实际: {names:?}"
+                );
+            }
         }
     }
 

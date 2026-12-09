@@ -3,6 +3,14 @@ use crate::core::i18n;
 use crate::runtime::messages::StreamMessage;
 use tokio::sync::mpsc;
 
+mod ask_user_question;
+mod tool_confirmation;
+use ask_user_question::build_ask_user_question_confirmation;
+pub use tool_confirmation::build_confirmation_from_tool_call;
+
+#[cfg(test)]
+mod tests;
+
 pub async fn relay_confirmation_bus_message(
     tx: &mpsc::Sender<StreamMessage>,
     message_id: u64,
@@ -26,13 +34,24 @@ pub async fn relay_confirmation_bus_message(
                     },
                 };
 
-                crate::ui::components::confirmation_dialog::build_confirmation_from_tool_call(
-                    &synthetic_tool_call,
-                )
-                .await
+                build_confirmation_from_tool_call(&synthetic_tool_call).await
             };
 
-            if !matches!(
+            // Bash 的动作参数已经结构化，不能被说明段落覆盖成 Generic。
+            let is_bash =
+                crate::core::tools::constants::resolve_registered_tool_name(&req.tool_call.name)
+                    == "Bash";
+            confirmation.presentation = req.presentation.clone();
+            if is_bash {
+                // 兼容旧请求：没有展示元数据时仍完整保留原工具提示，不能吞掉安全信息。
+                if confirmation.presentation.tool_warning.is_none()
+                    && !confirmation.presentation.auto_fallback
+                    && req.reason.is_none()
+                {
+                    confirmation.presentation.tool_warning =
+                        req.prompt.clone().or(req.title.clone());
+                }
+            } else if !matches!(
                 confirmation.operation_type,
                 crate::types::ConfirmationType::AskUserQuestion
             ) {
@@ -69,8 +88,7 @@ pub async fn relay_confirmation_bus_message(
             }
 
             confirmation.tool_name = req.tool_call.name.clone();
-            // 「这次为什么要问」的一行说明 —— 由 pass_gate 按卡片来源填，
-            // 只透传不加工。工具自带的卡为 None（它自己的 prompt 已解释）。
+            // 权限层原因原样保留，Auto 诊断是否折叠只由展示元数据决定。
             confirmation.reason = req.reason.clone();
             let _ = tx
                 .send(StreamMessage::ToolConfirmationRequest {
@@ -94,17 +112,10 @@ pub async fn relay_confirmation_bus_message(
                 },
             };
 
-            let mut confirmation =
-                crate::ui::components::confirmation_dialog::build_confirmation_from_tool_call(
-                    &synthetic_tool_call,
-                )
-                .await;
+            let mut confirmation = build_confirmation_from_tool_call(&synthetic_tool_call).await;
             confirmation.tool_name = rej.tool_call.name.clone();
-            confirmation.outcome = Some(i18n::t(
-                "ui.tool.policy_rejected",
-                "Denied (policy)",
-                "Denied (policy)",
-            ));
+            confirmation.outcome = Some(i18n::t1("ui.tool.policy_rejected"));
+            confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Rejected;
 
             let _ = tx
                 .send(StreamMessage::ToolConfirmationRequest {
@@ -112,6 +123,17 @@ pub async fn relay_confirmation_bus_message(
                     tool_call_id,
                     originating_tool_call_id: None,
                     confirmation,
+                })
+                .await;
+        }
+        Message::ToolApprovalRecorded(receipt) => {
+            let _ = tx
+                .send(StreamMessage::ToolApprovalRecorded {
+                    correlation_id: receipt.correlation_id,
+                    originating_tool_call_id: receipt.originating_tool_call_id,
+                    persisted: receipt.persisted,
+                    requested_persist: receipt.requested_persist,
+                    error: receipt.error,
                 })
                 .await;
         }
@@ -125,118 +147,5 @@ pub async fn relay_confirmation_bus_message(
                 .await;
         }
         _ => {}
-    }
-}
-
-/// Build a ToolConfirmation for the ask_user_question tool directly from
-/// its parsed JSON arguments, bypassing the generic tool-call dialog builder.
-///
-/// 支持两种入参形态（对标 Claude Code）：
-/// - `questions` 数组：每项含 `question` / `header` / `options` / `multiSelect`；
-/// - 旧形态：顶层单个 `question` + `options` + `multiSelect`，包成单问题数组。
-///
-/// 两种形态里 `options` 都可能被 LLM 写成 JSON 字符串或逗号分隔的
-/// label 串，走 [`parse_options_value`] 统一容错。
-fn build_ask_user_question_confirmation(
-    args: &serde_json::Value,
-) -> crate::types::ToolConfirmation {
-    use crate::types::{AskUserQuestionItem, ConfirmationDetails, ConfirmationType};
-
-    // 单个原始问题 JSON → 规范化的 AskUserQuestionItem。
-    let to_item = |raw: &serde_json::Value| {
-        let question = raw
-            .get("question")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let header = raw
-            .get("header")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        let multi_select = raw
-            .get("multiSelect")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        AskUserQuestionItem {
-            question,
-            header,
-            options: raw
-                .get("options")
-                .map(parse_options_value)
-                .unwrap_or_default(),
-            multi_select,
-        }
-    };
-
-    let questions: Vec<AskUserQuestionItem> = match args.get("questions") {
-        // questions 数组形态——每个元素独立解析。
-        Some(serde_json::Value::Array(arr)) => arr.iter().map(to_item).collect(),
-        // 单问题形态（兼容旧调用，也是绝大多数调用的现实路径）。
-        _ => vec![to_item(args)],
-    };
-
-    crate::types::ToolConfirmation {
-        tool_name: "AskUserQuestion".to_string(),
-        operation_type: ConfirmationType::AskUserQuestion,
-        details: ConfirmationDetails::AskUserQuestion { questions },
-        is_dangerous: false,
-        outcome: None,
-        reason: None,
-    }
-}
-
-/// 解析 AskUserQuestion 的 `options` 字段值，容忍三种写法：
-/// 1. 正常的对象数组；
-/// 2. JSON 字符串（部分 LLM 会把数组序列化成字符串再塞回来）；
-/// 3. 逗号分隔的 label 串（如 `"Yes, No"`）——每个 label 生成一个选项。
-pub(crate) fn parse_options_value(
-    raw: &serde_json::Value,
-) -> Vec<crate::types::AskUserQuestionOption> {
-    use crate::types::AskUserQuestionOption;
-
-    match raw {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .map(|opt| AskUserQuestionOption {
-                label: opt
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                description: opt
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                preview: opt
-                    .get("preview")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string()),
-            })
-            .collect(),
-        serde_json::Value::String(s) => {
-            let s = s.trim();
-            if (s.starts_with('[') && s.ends_with(']')) || (s.starts_with('{') && s.ends_with('}'))
-            {
-                serde_json::from_str::<serde_json::Value>(s)
-                    .ok()
-                    .map(|parsed| parse_options_value(&parsed))
-                    .unwrap_or_default()
-            } else {
-                s.split(',')
-                    .map(|label| {
-                        let label = label.trim().trim_matches('"').trim();
-                        AskUserQuestionOption {
-                            label: label.to_string(),
-                            description: label.to_string(),
-                            preview: None,
-                        }
-                    })
-                    .collect()
-            }
-        }
-        _ => Vec::new(),
     }
 }

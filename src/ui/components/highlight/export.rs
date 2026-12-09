@@ -86,7 +86,6 @@ pub fn render_export_dialog(f: &mut Frame, state: &ExportState, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
 
-    let inner = block.inner(area);
     f.render_widget(block, area);
 
     // Title

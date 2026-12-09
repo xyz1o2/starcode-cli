@@ -49,16 +49,12 @@ fn summarize_json_value(v: &serde_json::Value, max: usize) -> String {
             if arr.is_empty() {
                 "[]".to_string()
             } else {
-                i18n::t("ui.format.items", "[{count} items]", "[{count} items]")
-                    .replace("{count}", &arr.len().to_string())
+                i18n::t1("ui.format.items").replace("{count}", &arr.len().to_string())
             }
         }
-        serde_json::Value::Object(obj) => i18n::t(
-            "ui.format.fields",
-            "{{{count} fields}}",
-            "{{{count} fields}}",
-        )
-        .replace("{count}", &obj.len().to_string()),
+        serde_json::Value::Object(obj) => {
+            i18n::t1("ui.format.fields").replace("{count}", &obj.len().to_string())
+        }
     }
 }
 
@@ -108,43 +104,23 @@ fn extract_value_from_kv_like(raw: &str, key: &str) -> Option<String> {
     None
 }
 
-/// 工具在聊天区显示的短标签。
+/// 工具名统一使用注册名；MCP 名称只把协议前缀改成可读的 `server:tool`。
 ///
-/// 只做一件事：把注册名换成界面上的短名。分两类：
-///
-/// - **内置工具**（注册名，`ToolName` 枚举）—— 对标 Claude Code 的观感：
-///   `Read → view`、`Grep → search`、`Glob → glob`、`Bash → bash`。
-///   这些短名只用于显示，schema、权限规则、hook matcher 里的名字仍是注册名。
-/// - **注册名之外的名字**（插件工具、MCP 工具）—— 原样显示。
-///
-/// 两条规矩：
-/// 1. **不合并语义不同的工具**。`Edit` / `SmartEdit` / `MultiEdit` 三个编辑工具
-///    必须能区分 —— 都显示成 `edit` 的话，用户看不出这次改的是哪一种。
-/// 2. **不写已废弃的旧名**。`complete_task` 是 TodoWrite 之前的旧工具名，
-///    项目早已硬切到 `TodoWrite`（见 commit `f50c171` 的"no legacy-name
-///    compatibility"），留着只会让人以为这个工具还在。
-///
-/// 大小写漂移（模型写 `todowrite`）在入口归一，下面的 arm 只写注册名。
+/// 只做大小写归一，不给内置工具另起昵称。这样调用行、进度行和确认界面的名称一致，
+/// `MultiEdit` 也不会被拆成含义不明的 `multi edit`。
 pub fn tool_display_name(name: &str) -> String {
     let name = crate::core::tools::constants::resolve_registered_tool_name(name);
-    match name {
-        "Read" => "view".into(),
-        "Bash" => "bash".into(),
-        "LS" => "ls".into(),
-        "Grep" => "search".into(),
-        "Glob" => "glob".into(),
-        // 编辑家族逐个区分：这三个都是"改文件"，但改法不同（整文件替换 /
-        // 智能定位 / 批量多处），界面上必须看得出是哪一种。
-        "Edit" => "edit".into(),
-        "SmartEdit" => "smart edit".into(),
-        "MultiEdit" => "multi edit".into(),
-        "Write" => "write".into(),
-        "TodoWrite" => "Update Todos".into(),
-        "EnterPlanMode" | "ExitPlanMode" => "plan".into(),
-        // CodebaseSearch / ProjectMap 保持 PascalCase 注册名：显示形态必须和
-        // schema、文档、routing matrix 里的叫法一致（用户点名的是
-        // "codebase search" 里的那个空格）。
-        _ => name.to_string(),
+    crate::core::mcp::split_mcp_tool_name(name)
+        .map(|(server, tool)| format!("{server}:{tool}"))
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// 把只用于后台任务状态机的内部类型名转换为用户看到的真实工具名。
+pub(crate) fn agent_task_display_name(name: &str) -> String {
+    if name == "BashTask" {
+        tool_display_name("Bash")
+    } else {
+        name.to_string()
     }
 }
 
@@ -186,8 +162,8 @@ fn tool_call_brief(tc: &StarToolCall) -> String {
                     .and_then(|vv| vv.get("replace_all"))
                     .and_then(|x| x.as_bool());
                 let mut s = shorten_path_for_display(&p);
-                if let Some(ra) = replace_all {
-                    s.push_str(&format!(" (all={})", ra));
+                if replace_all == Some(true) {
+                    s.push_str(" (all=true)");
                 }
                 return s;
             }
@@ -363,11 +339,8 @@ pub fn format_tool_result(_tc: &StarToolCall, tr: &ToolResult) -> String {
         }
     }
 
-    let out_raw = if tr.success {
-        tr.output.as_deref().unwrap_or("")
-    } else {
-        tr.error.as_deref().unwrap_or("")
-    };
+    let display_output = tr.display_output();
+    let out_raw = display_output.as_ref();
     let out_clean = crate::ui::utils::text::sanitize_for_tui(out_raw);
     let out = truncate_text(&out_clean, 1200);
 
@@ -406,41 +379,25 @@ pub fn format_tool_result_with_saved_path(
     let viewer = if cfg!(unix) { "less" } else { "type" };
 
     let first_with_path = if rest.trim().is_empty() {
-        let template = i18n::t(
-            "ui.tool.output.saved.short",
-            "{first}\n\n[FILE] Output saved to: {file}\n   Tip: view with external editor ({viewer} / .star/tool_outputs/)",
-            "{first}\n\n[FILE] Output saved to: {file}\n   Tip: view with external editor ({viewer} / .star/tool_outputs/)",
-        );
+        let template = i18n::t1("ui.tool.output.saved.short");
         template
             .replace("{first}", first)
             .replace("{file}", filename)
             .replace("{viewer}", viewer)
     } else {
-        let template = i18n::t(
-            "ui.tool.output.saved.tag",
-            "{first} [saved: {file}]",
-            "{first} [saved: {file}]",
-        );
+        let template = i18n::t1("ui.tool.output.saved.tag");
         template
             .replace("{first}", first)
             .replace("{file}", filename)
     };
 
     if rest.trim().is_empty() {
-        let template = i18n::t(
-            "ui.tool.output.saved.full",
-            "{first}\n\n[FILE] Full output saved: {path}",
-            "{first}\n\n[FILE] Full output saved: {path}",
-        );
+        let template = i18n::t1("ui.tool.output.saved.full");
         template
             .replace("{first}", &first_with_path)
             .replace("{path}", &path_display)
     } else {
-        let template = i18n::t(
-            "ui.tool.output.saved.full_with_body",
-            "{first}\n{rest}\n\n[FILE] Full output saved: {path}",
-            "{first}\n{rest}\n\n[FILE] Full output saved: {path}",
-        );
+        let template = i18n::t1("ui.tool.output.saved.full_with_body");
         template
             .replace("{first}", &first_with_path)
             .replace("{rest}", &rest)
@@ -452,40 +409,51 @@ pub fn format_tool_result_with_saved_path(
 mod tests {
     use super::{shorten_path_for_display, tool_display_name};
 
-    /// CodebaseSearch / ProjectMap 显示注册名原样 —— 词表式的短动词
-    /// （view / search）和"两个词加空格"的短语（codebase search）读起来
-    /// 像拼写错误，尤其拼在 `name(args)` 形态里时。PascalCase 注册名
-    /// 和工具 schema、文档、dash 面板里的叫法一致。
     #[test]
-    fn search_tools_get_friendly_display_names() {
-        assert_eq!(tool_display_name("CodebaseSearch"), "CodebaseSearch");
-        assert_eq!(tool_display_name("ProjectMap"), "ProjectMap");
-    }
-
-    #[test]
-    fn unknown_tools_fall_back_to_raw_name() {
+    fn tool_display_uses_one_canonical_name_for_every_builtin() {
+        for tool in crate::core::tools::constants::ToolName::all_builtin() {
+            let name = tool.as_str();
+            assert_eq!(tool_display_name(name), name);
+            assert_eq!(tool_display_name(&name.to_ascii_lowercase()), name);
+        }
+        assert_eq!(tool_display_name("multiedit"), "MultiEdit");
+        assert_eq!(tool_display_name("todowrite"), "TodoWrite");
         assert_eq!(tool_display_name("SomeFutureTool"), "SomeFutureTool");
+        assert_eq!(tool_display_name("mcp__exa__web_search"), "exa:web_search");
     }
 
-    /// 三个编辑工具必须显示得出来 —— 都显示成 `edit` 的话，
-    /// 用户看不出这次改的是整文件替换、智能定位还是批量多处。
+    /// 默认的单处替换不占摘要空间，显式全量替换仍需提示。
     #[test]
-    fn the_edit_family_stays_distinguishable() {
-        assert_eq!(tool_display_name("Edit"), "edit");
-        assert_eq!(tool_display_name("SmartEdit"), "smart edit");
-        assert_eq!(tool_display_name("MultiEdit"), "multi edit");
+    fn false_replace_all_is_omitted_but_true_is_visible() {
+        let call = |replace_all| crate::types::StarToolCall {
+            id: "edit-1".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "MultiEdit".into(),
+                arguments: serde_json::json!({
+                    "file_path": "src/lib.rs",
+                    "replace_all": replace_all,
+                })
+                .to_string(),
+            },
+        };
+        assert_eq!(super::format_tool_call(&call(false)), "src/lib.rs");
+        assert_eq!(
+            super::format_tool_call(&call(true)),
+            "src/lib.rs (all=true)"
+        );
     }
 
-    /// 大小写漂移要归到同一个标签 —— 模型写 `todowrite` 也不能换个显示。
     #[test]
-    fn case_drift_maps_to_the_same_label() {
-        assert_eq!(tool_display_name("todowrite"), "Update Todos");
-        assert_eq!(tool_display_name("multiedit"), "multi edit");
-        assert_eq!(tool_display_name("WEBFETCH"), "WebFetch");
+    fn task_display_hides_internal_bash_type_and_preserves_agent_types() {
+        assert_eq!(super::agent_task_display_name("BashTask"), "Bash");
+        assert_eq!(super::agent_task_display_name("Explore"), "Explore");
+        assert_eq!(
+            super::agent_task_display_name("custom-agent"),
+            "custom-agent"
+        );
     }
 
-    /// 已废弃的旧工具名不该再被特殊显示 —— 项目早已硬切到 `TodoWrite`
-    /// （见 commit `f50c171` 的 "no legacy-name compatibility"）。
     #[test]
     fn the_retired_complete_task_name_is_not_special_cased() {
         // 原样显示，不映射成 "done" —— 这个工具名已经不存在了。

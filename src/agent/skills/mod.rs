@@ -25,6 +25,7 @@
 /// `study_or_copy_projects/claude-code-main/src/skills/`）：bundled skills
 /// （内置，随二进制发布）与 directory-loaded skills（用户目录）本来就是两条
 /// 独立的路径，删掉前者不影响后者。
+pub mod catalog;
 pub mod custom;
 pub mod loader;
 
@@ -33,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use catalog::{discover_skills, discover_skills_sync};
 pub use custom::register_custom_subagents;
 
 /// 子任务定义

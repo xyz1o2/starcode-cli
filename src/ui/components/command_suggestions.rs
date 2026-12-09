@@ -7,7 +7,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState},
     Frame,
 };
 
@@ -80,7 +80,7 @@ fn render_provider_selection_overlay(
         })
         .collect();
 
-    render_centered_list(f, f.area(), "Providers", &items);
+    render_centered_list(f, f.area(), "Providers", items, None);
 }
 
 fn render_session_selection_overlay(
@@ -93,6 +93,18 @@ fn render_session_selection_overlay(
         return;
     }
 
+    use crate::core::i18n;
+    use crate::ui::services::session_list;
+    let title = i18n::t1("ui.log_selector.sessions");
+    if state.available_sessions.is_empty() {
+        let message = if session_list::quick_menu_is_loading(state) {
+            i18n::t1("ui.log_selector.loading")
+        } else {
+            i18n::t1("ui.log_selector.no_sessions")
+        };
+        render_centered_list(f, f.area(), &title, vec![ListItem::new(message)], None);
+        return;
+    }
     let sessions =
         crate::ui::components::palette::get_session_quick_items(&state.available_sessions);
     let items: Vec<ListItem> = sessions
@@ -128,13 +140,21 @@ fn render_session_selection_overlay(
         })
         .collect();
 
-    render_centered_list(f, f.area(), "Sessions", &items);
+    let selected =
+        (state.selected_session_index < items.len()).then_some(state.selected_session_index);
+    render_centered_list(f, f.area(), &title, items, selected);
 }
 
-fn render_centered_list(f: &mut Frame<'_>, area: Rect, title: &str, items: &[ListItem<'_>]) {
+fn render_centered_list(
+    f: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    items: Vec<ListItem<'_>>,
+    selected: Option<usize>,
+) {
     let visible = items.len().clamp(1, 10);
     let popup_area = centered_rect(68, (visible as u16) + 4, area);
-    let list = List::new(items.to_vec()).block(
+    let list = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -144,19 +164,23 @@ fn render_centered_list(f: &mut Frame<'_>, area: Rect, title: &str, items: &[Lis
     );
 
     f.render_widget(Clear, popup_area);
-    f.render_widget(list, popup_area);
+    // 由列表按去掉边框后的高度滚动，不改变 Enter 使用的会话索引。
+    let mut list_state = ListState::default().with_selected(selected);
+    f.render_stateful_widget(list, popup_area, &mut list_state);
 }
 
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
-    let popup_height = height.min(area.height.saturating_sub(2)).max(3);
-    let vertical_margin = area.height.saturating_sub(popup_height) / 2;
-    let popup_width = area.width * percent_x / 100;
-    let horizontal_margin = area.width.saturating_sub(popup_width) / 2;
-
+    let popup_height = height
+        .min(area.height.saturating_sub(2))
+        .max(3)
+        .min(area.height);
+    let popup_width = ((u32::from(area.width) * u32::from(percent_x.min(100)) / 100) as u16)
+        .max(20)
+        .min(area.width);
     Rect {
-        x: area.x + horizontal_margin,
-        y: area.y + vertical_margin,
-        width: popup_width.max(20),
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
+        width: popup_width,
         height: popup_height,
     }
 }
@@ -215,7 +239,7 @@ fn render_mention_hints_overlay(
                 (Color::Reset, theme.foreground)
             };
 
-            let selection_indicator = if is_selected { "▶" } else { " " };
+            let selection_indicator = if is_selected { ">" } else { " " };
 
             let spans = vec![
                 Span::styled(
@@ -223,7 +247,7 @@ fn render_mention_hints_overlay(
                     Style::default().fg(theme.primary).bg(bg),
                 ),
                 Span::styled(
-                    truncate_str(&display_path, 60),
+                    crate::ui::utils::text::truncate_display(&display_path, 60),
                     Style::default().fg(fg).bg(bg).add_modifier(if is_selected {
                         Modifier::BOLD
                     } else {
@@ -267,27 +291,47 @@ fn simplify_path(path: &str, cwd: &std::path::Path) -> String {
     path.to_string()
 }
 
-/// Truncate string to max length（按字符数截断，中文安全）
-fn truncate_str(s: &str, max_len: usize) -> String {
-    crate::ui::utils::text::truncate_display(s, max_len)
-}
-
 fn render_command_hints_overlay(
     f: &mut Frame<'_>,
     state: &ChatState,
     input_area: Rect,
     theme: &Theme,
 ) {
-    if !state.show_command_hints || state.command_hints.is_empty() {
+    if !state.show_command_hints {
+        return;
+    }
+    if state.command_hints.is_empty() {
+        if input_area.y > f.area().y && input_area.width > 0 {
+            if let Some(hint) = crate::commands::system::command_argument_hint_with_plugins(
+                &state.input,
+                state.plugin_commands.candidates(),
+            ) {
+                let area = Rect::new(input_area.x, input_area.y - 1, input_area.width, 1);
+                f.render_widget(Clear, area);
+                f.render_widget(
+                    ratatui::widgets::Paragraph::new(crate::ui::utils::text::truncate_display(
+                        &hint,
+                        area.width as usize,
+                    ))
+                    .style(theme.subtle_style().bg(theme.background)),
+                    area,
+                );
+            }
+        }
         return;
     }
 
     let max_items: usize = 8;
     let total = state.command_hints.len();
-    let visible = total.min(max_items);
-    let hints_height = (visible as u16) + 2;
-    // 与 "@" 文件弹窗统一宽度
-    let popup_width = input_area.width.min(80);
+    let visible = total
+        .min(max_items)
+        .min(input_area.y.saturating_sub(f.area().y) as usize);
+    if visible == 0 || input_area.width < 4 {
+        return;
+    }
+    let hints_height = visible as u16;
+    // 补全属于输入区，占满可用宽度，避免右侧露出聊天文字。
+    let popup_width = input_area.width;
     let popup_area = Rect {
         x: input_area.x,
         y: input_area.y.saturating_sub(hints_height),
@@ -304,22 +348,28 @@ fn render_command_hints_overlay(
     }
 
     // 动态命令列宽（对标 Claude Code：可见项最长命令 + 2，设上下限），
-    // 替代原固定 18 padding——短命令描述贴近、长命令不粘连
+    // 替代原固定 18 padding——短命令描述贴近、长命令不粘连。
+    // 宽度按**显示宽度**算（CJK / emoji 占 2 列）：下文补齐也是
+    // `" ".repeat(name_w - display_width(cmd))`，两边同一口径才不会把描述顶出边框。
+    // 只统计当前可见的那几项，被滚出视野的长命令不该撑宽整列。
     let name_w = {
         let max_cmd = state
             .command_hints
             .iter()
+            .skip(start)
+            .take(visible)
             .map(|h| {
-                h.split_once(" - ")
-                    .map(|(c, _)| c.chars().count())
-                    .unwrap_or(h.chars().count())
+                let cmd = h.split_once(" - ").map(|(c, _)| c).unwrap_or(h);
+                crate::ui::utils::render::display_width(cmd)
             })
             .max()
             .unwrap_or(10);
-        (max_cmd + 2).clamp(10, 24) as usize
+        (max_cmd + 2)
+            .clamp(10, 24)
+            .min(popup_width.saturating_sub(3) as usize)
     };
-    // 描述可用宽度：弹窗宽 - 图标(3) - 命令列 - 边框(2) - 余量(2)
-    let desc_w = popup_width.saturating_sub(name_w as u16 + 7).max(10) as usize;
+    // 描述使用图标和命令列之外的剩余宽度，窄窗口允许为零。
+    let desc_w = popup_width.saturating_sub(name_w as u16 + 3) as usize;
 
     let hint_items: Vec<ListItem> = state
         .command_hints
@@ -338,9 +388,9 @@ fn render_command_hints_overlay(
             };
 
             let (bg, label_fg, desc_fg, icon) = if is_selected {
-                (theme.selection_bg, theme.foreground, theme.secondary, "▶")
+                (theme.selection_bg, theme.foreground, theme.secondary, ">")
             } else {
-                (Color::Reset, theme.primary, theme.inactive, " ")
+                (theme.background, theme.primary, theme.inactive, " ")
             };
 
             let mut spans = vec![
@@ -355,7 +405,14 @@ fn render_command_hints_overlay(
                         .bg(bg),
                 ),
                 Span::styled(
-                    format!("{:<width$}", cmd_part, width = name_w),
+                    format!(
+                        "{}{}",
+                        crate::ui::utils::text::truncate_display(cmd_part, name_w),
+                        " ".repeat(
+                            name_w
+                                .saturating_sub(crate::ui::utils::render::display_width(cmd_part))
+                        )
+                    ),
                     Style::default()
                         .fg(label_fg)
                         .bg(bg)
@@ -369,7 +426,10 @@ fn render_command_hints_overlay(
 
             if !desc_part.is_empty() {
                 spans.push(Span::styled(
-                    truncate_str(desc_part.replace("  ", " ").trim(), desc_w),
+                    crate::ui::utils::text::truncate_display(
+                        desc_part.replace("  ", " ").trim(),
+                        desc_w,
+                    ),
                     Style::default().fg(desc_fg).bg(bg),
                 ));
             }
@@ -378,14 +438,215 @@ fn render_command_hints_overlay(
         })
         .collect();
 
-    let hints_list = List::new(hint_items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.border))
-            .title(" Commands ")
-            .title_style(Style::default().fg(theme.primary)),
-    );
+    let hints_list = List::new(hint_items).style(Style::default().bg(theme.background));
     f.render_widget(Clear, popup_area);
     f.render_widget(hints_list, popup_area);
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    use crate::ui::{services::suggestions, state::PaletteAction};
+    use crate::utils::session_manager::SessionSummary;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn session_picker_keeps_the_confirmed_row_visible_and_highlighted() {
+        for (height, steps, up) in [(22, 12, 0), (8, 4, 0), (8, 15, 2), (3, 15, 0)] {
+            let mut state = ChatState::test_fixture();
+            state.show_session_menu = true;
+            state.available_sessions = (0..16)
+                .map(|i| SessionSummary {
+                    id: format!("saved-{i:02}"),
+                    title: format!("Fixture {i:02}"),
+                    subtitle: String::new(),
+                    created_at: 0,
+                })
+                .collect();
+            for _ in 0..steps {
+                assert!(suggestions::handle_down(&mut state));
+            }
+            for _ in 0..up {
+                assert!(suggestions::handle_up(&mut state));
+            }
+
+            let label = format!("Fixture {:02}", steps - up);
+            let theme = state.theme_manager.current();
+            let mut terminal = Terminal::new(TestBackend::new(60, height)).unwrap();
+            terminal
+                .draw(|f| render_session_selection_overlay(f, &state, f.area(), theme))
+                .unwrap();
+            let highlighted: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .filter(|cell| {
+                    cell.bg == theme.selection_bg && cell.modifier.contains(Modifier::BOLD)
+                })
+                .map(|cell| cell.symbol())
+                .collect();
+            assert_eq!(highlighted, label, "terminal height {height}");
+
+            assert!(suggestions::handle_enter(&mut state));
+            assert!(matches!(
+                state.pending_palette_action,
+                Some(PaletteAction::ExecuteCommand(command))
+                    if command == format!("/chat resume saved-{:02}", steps - up)
+            ));
+        }
+    }
+
+    #[test]
+    fn argument_help_is_a_single_muted_line_without_a_default_selection() {
+        let mut state = ChatState::test_fixture();
+        state.plugin_commands.seed_for_tests(vec![
+            crate::commands::system::PluginCommandCandidate {
+                name: "fixture-check".into(),
+                description: "Inspect fixture metadata".into(),
+            },
+        ]);
+        for input in [
+            "/loop ",
+            "/loop 分析项目",
+            "/goal ",
+            "/goal 分析项目",
+            "/model ",
+            "/chat sa",
+            "/fixture-check args",
+        ] {
+            state.set_input_text(input);
+            suggestions::on_input_changed(&mut state);
+            assert!(state.command_hints.is_empty(), "input={input}");
+            let theme = state.theme_manager.current();
+            let mut terminal = Terminal::new(TestBackend::new(120, 5)).unwrap();
+            terminal
+                .draw(|f| {
+                    render_command_hints_overlay(f, &state, Rect::new(0, 2, 120, 3), theme);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (0..120).map(|x| buffer[(x, 1)].symbol()).collect();
+            assert!(row.starts_with('/'), "input={input}: {row}");
+            for y in 0..5 {
+                for x in 0..120 {
+                    let cell = &buffer[(x, y)];
+                    if y == 1 {
+                        assert_eq!(cell.fg, theme.subtle, "input={input}");
+                        assert_eq!(cell.bg, theme.background, "input={input}");
+                        assert!(!cell.modifier.contains(Modifier::BOLD), "input={input}");
+                    } else {
+                        assert_eq!(cell.symbol(), " ", "no selectable list: {input}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn centered_popup_stays_inside_even_tiny_areas() {
+        for width in 0..=80 {
+            for height in 0..=24 {
+                let area = Rect::new(3, 5, width, height);
+                let popup = centered_rect(68, 14, area);
+                assert!(popup.x >= area.x && popup.y >= area.y);
+                assert!(popup.right() <= area.right());
+                assert!(popup.bottom() <= area.bottom());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod screenshot_regressions {
+    use super::*;
+
+    #[test]
+    fn complete_resume_command_keeps_argument_help_visible() {
+        let mut state = ChatState::test_fixture();
+        state.input = "/resume ".into();
+        crate::ui::services::suggestions::on_input_changed(&mut state);
+        assert!(state.command_hints.is_empty());
+        assert!(state.show_command_hints);
+        assert!(!crate::ui::services::suggestions::handle_enter(&mut state));
+        assert_eq!(state.input, "/resume ");
+        crate::ui::test_support::assert_render!("resume_argument_help", 100, 4, |f| {
+            render_command_hints_overlay(
+                f,
+                &state,
+                Rect::new(0, 1, 100, 3),
+                state.theme_manager.current(),
+            );
+        });
+    }
+
+    #[test]
+    fn argument_help_accepts_aliases_and_keeps_subcommand_completion() {
+        let _state = ChatState::test_fixture();
+        for input in ["/resume", "/resume saved-session", "/chat load "] {
+            let hint = crate::commands::system::command_argument_hint(input).unwrap();
+            assert!(hint.contains("[session]"), "{hint}");
+        }
+        assert!(crate::commands::system::command_argument_hint("/resum").is_none());
+        let parent_hint = crate::commands::system::command_argument_hint("/chat ").unwrap();
+        assert!(parent_hint.contains("save") && parent_hint.contains("resume"));
+        assert!(!crate::commands::system::get_command_hints("/chat ").is_empty());
+    }
+    #[test]
+    fn dynamic_plugin_completion_uses_existing_overlay_layout() {
+        let mut state = ChatState::test_fixture();
+        state.plugin_commands.seed_for_tests(vec![
+            crate::commands::system::PluginCommandCandidate {
+                name: "fixture-check".into(),
+                description: "Inspect local fixture metadata".into(),
+            },
+        ]);
+        state.set_input_text("/fixture-");
+        crate::ui::services::suggestions::on_input_changed(&mut state);
+        crate::ui::test_support::assert_render!("dynamic_plugin_completion", 64, 5, |f| {
+            render_command_hints_overlay(
+                f,
+                &state,
+                Rect::new(0, 2, 64, 3),
+                state.theme_manager.current(),
+            );
+        });
+    }
+
+    #[test]
+    fn command_completion_covers_full_input_width() {
+        let mut state = ChatState::test_fixture();
+        state.show_command_hints = true;
+        state.command_hints = vec![
+            "/chat save - Save current session".into(),
+            "/chat resume - Restore saved session".into(),
+        ];
+        crate::ui::test_support::assert_render!("command_completion_full_width", 96, 6, |f| {
+            f.render_widget(
+                ratatui::widgets::Paragraph::new("behind chat\nbehind chat\nbehind chat"),
+                f.area(),
+            );
+            render_command_hints_overlay(
+                f,
+                &state,
+                Rect::new(0, 3, 96, 3),
+                state.theme_manager.current(),
+            );
+        });
+    }
+    #[test]
+    fn command_completion_fits_short_narrow_terminal() {
+        let mut state = ChatState::test_fixture();
+        state.show_command_hints = true;
+        state.command_hints = vec!["/very-long-command - description".into(); 12];
+        state.selected_hint = 11;
+        crate::ui::test_support::assert_render!("command_completion_narrow", 16, 4, |f| {
+            render_command_hints_overlay(
+                f,
+                &state,
+                Rect::new(0, 2, 16, 2),
+                state.theme_manager.current(),
+            );
+        });
+    }
 }

@@ -4,20 +4,74 @@ use crate::core::tools::tools::{
     BaseDeclarativeTool, Kind, ToolCallConfirmationDetails, ToolInvocation, ToolLocation,
     ToolResult,
 };
-use crate::types::AskUserQuestionOption;
+use crate::types::{AskUserAnswer, AskUserQuestionItem, AskUserQuestionOption};
+
+/// 把整包答案格式化成给模型的文本与界面摘要。
+/// 对标 Claude Code：`User has answered your questions: "q"="a, b" ...`。
+fn format_user_answers(answers: &[AskUserAnswer]) -> (String, String) {
+    let mut llm_content = String::from("User has answered your questions:\n\n");
+    for answer in answers {
+        let mut parts = answer.selected.clone();
+        if let Some(ref text) = answer.text_input {
+            if !text.is_empty() {
+                parts.push(text.clone());
+            }
+        }
+        llm_content.push_str(&format!(
+            "\"{}\"=\"{}\"\n",
+            answer.question,
+            parts.join(", ")
+        ));
+    }
+    llm_content.push_str("\nYou can now continue with the user's answers in mind.");
+
+    let display = if answers.len() == 1 {
+        let a = &answers[0];
+        let mut parts = a.selected.clone();
+        if let Some(ref text) = a.text_input {
+            if !text.is_empty() {
+                parts.push(text.clone());
+            }
+        }
+        format!("User answered: {}", parts.join(", "))
+    } else {
+        format!("User answered {} questions", answers.len())
+    };
+    (llm_content, display)
+}
 use crate::types::ToolConfirmationOutcome;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AskUserQuestionParams {
+    // 这两种形态二选一：questions 数组（对标 Claude Code）或顶层单问题（旧形态）。
+    #[serde(default)]
+    pub questions: Vec<AskUserQuestionItem>,
+    #[serde(default)]
     pub question: String,
     #[serde(default)]
     pub header: Option<String>,
+    #[serde(default)]
     pub options: Vec<AskUserQuestionOption>,
     #[serde(rename = "multiSelect")]
     #[serde(default)]
     pub multi_select: bool,
+}
+
+impl AskUserQuestionParams {
+    /// 归一化为一个或多个问题；两种入参形态都收敛到这里。
+    fn normalized_questions(&self) -> Vec<AskUserQuestionItem> {
+        if !self.questions.is_empty() {
+            return self.questions.clone();
+        }
+        vec![AskUserQuestionItem {
+            question: self.question.clone(),
+            header: self.header.clone(),
+            options: self.options.clone(),
+            multi_select: self.multi_select,
+        }]
+    }
 }
 
 pub struct AskUserQuestionTool {
@@ -27,39 +81,77 @@ pub struct AskUserQuestionTool {
 /// Pre-process ask_user_question params to handle LLM passing options as JSON string.
 /// Some LLMs pass `options` as a JSON string like `"[{\"label\": \"Yes\"}]"` instead
 /// of an actual array. This function detects and converts such cases.
+/// 把可能被字符串化的 `options` 值还原成数组对象列表。
+///
+/// 有些调用方会把整个参数对象做一次 JSON.stringify，导致嵌套的 `options`
+/// 变成字符串。这里统一容错：优先按 JSON 数组解析，失败则按逗号分隔的
+/// label 串生成选项。
+fn coerce_options_value(value: &mut serde_json::Value) {
+    let Some(options) = value.get_mut("options") else {
+        return;
+    };
+    if !options.is_string() {
+        return;
+    }
+    let raw = options.as_str().unwrap_or("").to_string();
+    let parsed = serde_json::from_str::<serde_json::Value>(&raw).unwrap_or_else(|_| {
+        let labels: Vec<serde_json::Value> = raw
+            .split(',')
+            .map(|s| {
+                let label = s.trim().trim_matches('"').trim();
+                serde_json::json!({"label": label, "description": label})
+            })
+            .collect();
+        serde_json::Value::Array(labels)
+    });
+    *options = parsed;
+}
+
 fn preprocess_ask_user_params(
     params: serde_json::Value,
 ) -> Result<AskUserQuestionParams, Box<dyn std::error::Error + Send + Sync>> {
     let mut params = params;
 
-    // If options is a string, try to parse it as JSON
-    if let Some(options) = params.get("options") {
-        if options.is_string() {
-            if let Some(options_str) = options.as_str() {
-                match serde_json::from_str::<serde_json::Value>(options_str) {
-                    Ok(parsed) => {
-                        params["options"] = parsed;
+    // 整个 questions 数组可能被序列化成 JSON 字符串。
+    if let Some(questions) = params.get_mut("questions") {
+        if questions.is_string() {
+            if let Some(raw) = questions.as_str() {
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+                    if let Some(arr) = parsed.as_array_mut() {
+                        for question in arr.iter_mut() {
+                            coerce_options_value(question);
+                        }
                     }
-                    Err(_) => {
-                        // Try to parse as comma-separated labels
-                        let labels: Vec<serde_json::Value> = options_str
-                            .split(',')
-                            .map(|s| {
-                                let label = s.trim().trim_matches('"').trim();
-                                serde_json::json!({
-                                    "label": label,
-                                    "description": label
-                                })
-                            })
-                            .collect();
-                        params["options"] = serde_json::Value::Array(labels);
-                    }
+                    *questions = parsed;
+                }
+            }
+        } else if questions.is_array() {
+            // 数组形态下，每题的 options 也可能被单独字符串化。
+            if let Some(arr) = questions.as_array_mut() {
+                for question in arr.iter_mut() {
+                    coerce_options_value(question);
                 }
             }
         }
     }
 
+    // 顶层单问题形态的 options 也可能是字符串。
+    coerce_options_value(&mut params);
+
     Ok(serde_json::from_value(params)?)
+}
+
+/// 把顶层单问题形态包成 questions 数组，方便 invocation 统一处理。
+fn normalize_params(mut params: AskUserQuestionParams) -> AskUserQuestionParams {
+    if params.questions.is_empty() {
+        params.questions = vec![AskUserQuestionItem {
+            question: params.question.clone(),
+            header: params.header.clone(),
+            options: params.options.clone(),
+            multi_select: params.multi_select,
+        }];
+    }
+    params
 }
 
 impl AskUserQuestionTool {
@@ -89,9 +181,38 @@ impl BaseDeclarativeTool for AskUserQuestionTool {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "questions": {
+                    "type": "array",
+                    "description": "1-4 questions to ask at once. Each item has question/header/options/multiSelect. When present, top-level question/options are ignored. Use this for multi-step interviews.",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string", "description": "The question to ask."},
+                            "header": {"type": "string", "description": "Short header label."},
+                            "options": {
+                                "type": "array",
+                                "minItems": 2,
+                                "maxItems": 4,
+                                "description": "2-4 predefined options.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "description": {"type": "string"}
+                                    },
+                                    "required": ["label", "description"]
+                                }
+                            },
+                            "multiSelect": {"type": "boolean", "description": "Allow multiple selections. Defaults to false."}
+                        },
+                        "required": ["question", "options"]
+                    }
+                },
                 "question": {
                     "type": "string",
-                    "description": "The question to ask the user."
+                    "description": "The question to ask the user (single-question legacy form)."
                 },
                 "header": {
                     "type": "string",
@@ -99,7 +220,7 @@ impl BaseDeclarativeTool for AskUserQuestionTool {
                 },
                 "options": {
                     "type": "array",
-                    "description": "A list of predefined options for the user to choose from.",
+                    "description": "A list of predefined options for the user to choose from (single-question legacy form).",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -124,7 +245,10 @@ impl BaseDeclarativeTool for AskUserQuestionTool {
                     "description": "If true, the user can select multiple options. Defaults to false (single selection)."
                 }
             },
-            "required": ["question", "options"]
+            "anyOf": [
+                {"required": ["questions"]},
+                {"required": ["question", "options"]}
+            ]
         })
     }
 
@@ -133,7 +257,7 @@ impl BaseDeclarativeTool for AskUserQuestionTool {
         params: serde_json::Value,
     ) -> Result<Box<dyn ToolInvocation>, Box<dyn std::error::Error + Send + Sync>> {
         // Pre-process params to handle LLM passing options as JSON string instead of array
-        let params = preprocess_ask_user_params(params)?;
+        let params = normalize_params(preprocess_ask_user_params(params)?);
         Ok(Box::new(AskUserQuestionInvocation {
             params,
             message_bus: self.message_bus.clone(),
@@ -309,6 +433,17 @@ impl ToolInvocation for AskUserQuestionInvocation {
                         data: None,
                     })
                 }
+                Some(ToolConfirmationOutcome::UserAnswers { answers }) => {
+                    // 多问题场景：UI 逐题收集后整包提交。把每题答案展开给模型。
+                    let (llm_content, display) = format_user_answers(answers);
+                    Ok(ToolResult {
+                        llm_content: Some(llm_content),
+                        return_display: Some(display.clone()),
+                        output: display,
+                        error: None,
+                        data: None,
+                    })
+                }
                 Some(ToolConfirmationOutcome::Cancel) => {
                     Ok(ToolResult {
                         llm_content: Some("User cancelled the question. Please continue execution without obtaining additional preference information, or ask again later.".to_string()),
@@ -362,5 +497,85 @@ impl ToolInvocation for AskUserQuestionInvocation {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_answers_are_expanded_and_not_left_waiting() {
+        let answers = vec![
+            AskUserAnswer {
+                question: "Pick one".into(),
+                selected: vec!["A".into(), "B".into()],
+                text_input: Some("plus context".into()),
+            },
+            AskUserAnswer {
+                question: "Custom".into(),
+                selected: vec![],
+                text_input: Some("my own answer".into()),
+            },
+        ];
+        let (llm, display) = format_user_answers(&answers);
+        assert!(llm.contains("User has answered your questions:"));
+        assert!(llm.contains("\"Pick one\"=\"A, B, plus context\""));
+        assert!(llm.contains("\"Custom\"=\"my own answer\""));
+        assert!(!llm.contains("Please wait for the user to reply"));
+        assert_eq!(display, "User answered 2 questions");
+    }
+
+    #[test]
+    fn legacy_params_are_wrapped_into_questions() {
+        let params: AskUserQuestionParams = serde_json::from_value(serde_json::json!({
+            "question": "Keep or discard?",
+            "options": [{"label": "Keep", "description": "stay"}, {"label": "Discard", "description": "go"}],
+            "multiSelect": true
+        }))
+        .unwrap();
+        let normalized = normalize_params(params);
+        assert_eq!(normalized.questions.len(), 1);
+        assert_eq!(normalized.questions[0].question, "Keep or discard?");
+        assert!(normalized.questions[0].multi_select);
+        assert_eq!(normalized.questions[0].options.len(), 2);
+    }
+
+    #[test]
+    fn questions_array_takes_precedence_over_legacy_fields() {
+        let params: AskUserQuestionParams = serde_json::from_value(serde_json::json!({
+            "question": "ignored",
+            "questions": [
+                {"question": "First", "options": [{"label": "A", "description": "a"}]},
+                {"question": "Second", "options": [{"label": "B", "description": "b"}]}
+            ]
+        }))
+        .unwrap();
+        let normalized = normalize_params(params);
+        assert_eq!(normalized.questions.len(), 2);
+        assert_eq!(normalized.questions[0].question, "First");
+        assert_eq!(normalized.questions[1].question, "Second");
+    }
+
+    #[test]
+    fn stringified_questions_and_options_are_coerced() {
+        // 模拟工具框架把整个 questions 数组做了一次 JSON.stringify，
+        // 且每题的 options 也被字符串化的场景。
+        let questions_json = serde_json::json!([
+            {"question": "Pick one", "header": "Target", "multiSelect": true,
+             "options": "[{\"label\":\"A\",\"description\":\"first\"},{\"label\":\"B\",\"description\":\"second\"}]"},
+            {"question": "Pick two", "options": "C, D"}
+        ])
+        .to_string();
+        let raw = serde_json::json!({"questions": questions_json});
+        let params = preprocess_ask_user_params(raw).unwrap();
+        let normalized = normalize_params(params);
+        assert_eq!(normalized.questions.len(), 2);
+        assert_eq!(normalized.questions[0].question, "Pick one");
+        assert_eq!(normalized.questions[0].header.as_deref(), Some("Target"));
+        assert!(normalized.questions[0].multi_select);
+        assert_eq!(normalized.questions[0].options.len(), 2);
+        assert_eq!(normalized.questions[0].options[0].label, "A");
+        assert_eq!(normalized.questions[1].options[1].label, "D");
     }
 }

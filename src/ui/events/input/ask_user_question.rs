@@ -67,11 +67,11 @@ pub(super) async fn handle_ask_user_question_input(
                 state.pending_question_other_focused = false;
                 invalidate_cache(state);
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up => {
                 state.pending_question_other_focused = false;
                 invalidate_cache(state);
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down => {
                 state.pending_question_other_focused = false;
                 invalidate_cache(state);
             }
@@ -91,7 +91,11 @@ pub(super) async fn handle_ask_user_question_input(
                 state.pending_other_input.pop();
                 invalidate_cache(state);
             }
-            KeyCode::Char(ch) => {
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 state.pending_other_input.push(ch);
                 invalidate_cache(state);
             }
@@ -139,7 +143,16 @@ pub(super) async fn handle_ask_user_question_input(
                 if digit >= 1 && digit <= option_count {
                     let opt_idx = digit - 1;
                     if multi_select {
-                        // Multi-select: just focus that option
+                        // Multi-select: digit toggles the option (same as Space) and focuses it.
+                        if let Some(pos) = state
+                            .pending_question_selections
+                            .iter()
+                            .position(|&i| i == opt_idx)
+                        {
+                            state.pending_question_selections.remove(pos);
+                        } else {
+                            state.pending_question_selections.push(opt_idx);
+                        }
                         state.pending_confirmation_choice = opt_idx;
                     } else {
                         // Single-select: select and confirm immediately
@@ -174,8 +187,9 @@ pub(super) async fn handle_ask_user_question_input(
                 invalidate_cache(state);
             }
             KeyCode::Enter => {
-                if !multi_select && state.pending_confirmation_choice == other_idx {
-                    // "Other" is focused — switch to text input mode instead of submitting
+                if state.pending_confirmation_choice == other_idx {
+                    // "Other" is focused (single or multi) — switch to text input
+                    // mode instead of submitting.
                     state.pending_question_other_focused = true;
                     invalidate_cache(state);
                 } else if multi_select {
@@ -299,6 +313,7 @@ async fn submit_current_question(
                     } else {
                         format!("Answered {} questions: {}", answers.len(), summary)
                     });
+                    conf.outcome_state = crate::types::ConfirmationOutcomeState::Answered;
                 }
             }
             state.rendered_cache.remove(&idx);

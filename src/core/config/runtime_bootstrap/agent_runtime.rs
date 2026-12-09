@@ -14,9 +14,9 @@ pub(super) fn register_agent_runtime_tools(
 ) {
     register_skill_tool(client, config, tool_registry, message_bus);
     register_agent_editing_tools(tool_registry, config, message_bus, global_state, client);
-    register_agent_observability_tools(tool_registry, client);
+    register_agent_observability_tools(tool_registry, config, client);
     register_agent_execution_tools(tool_registry, config, message_bus, client);
-    register_tool_search(tool_registry);
+    register_tool_search(tool_registry, config);
 }
 
 fn register_agent_editing_tools(
@@ -27,7 +27,10 @@ fn register_agent_editing_tools(
     client: &StarClient,
 ) {
     use crate::tools::editor::smart_edit::SmartEditTool;
-    tool_registry.register_tool(Arc::new(SmartEditTool::new(client.clone())));
+    tool_registry.register_tool(Arc::new(SmartEditTool::new_with_working_dir(
+        client.clone(),
+        config.agent_working_dir().to_path_buf(),
+    )));
 
     use crate::core::tools::multi_edit::MultiEditTool;
     tool_registry.register_tool(Arc::new(MultiEditTool::new(
@@ -57,7 +60,11 @@ fn register_agent_editing_tools(
     ensure_fallback_core_tools(config, tool_registry, message_bus, global_state);
 }
 
-fn register_agent_observability_tools(tool_registry: &Arc<ToolRegistry>, client: &StarClient) {
+fn register_agent_observability_tools(
+    tool_registry: &Arc<ToolRegistry>,
+    config: &Arc<Config>,
+    client: &StarClient,
+) {
     use crate::core::tools::web_fetch::WebFetchTool;
     // 带客户端注册：WebFetch 的 `prompt` 参数靠它把整页压成一个答案，主上下文里就不用
     // 塞几万字符的网页了（对标 Claude Code 的 WebFetch）
@@ -67,13 +74,19 @@ fn register_agent_observability_tools(tool_registry: &Arc<ToolRegistry>, client:
     // 此处不得再无条件注册，否则 core_tools 白名单形同虚设。
 
     use crate::tools::git_insight::GitInsightTool;
-    tool_registry.register_tool(Arc::new(GitInsightTool::new()));
+    tool_registry.register_tool(Arc::new(GitInsightTool::with_working_dir(
+        config.agent_working_dir().to_path_buf(),
+    )));
 
     use crate::tools::github_pr_comments::GhPrCommentsTool;
-    tool_registry.register_tool(Arc::new(GhPrCommentsTool::new()));
+    tool_registry.register_tool(Arc::new(GhPrCommentsTool::with_base_dir(
+        config.agent_working_dir().to_path_buf(),
+    )));
 
     use crate::tools::memory::MemoryTool;
-    tool_registry.register_tool(Arc::new(MemoryTool::new()));
+    tool_registry.register_tool(Arc::new(MemoryTool::with_base_dir(
+        config.agent_working_dir().to_path_buf(),
+    )));
 }
 
 fn register_agent_execution_tools(
@@ -152,10 +165,9 @@ fn register_agent_execution_tools(
     use crate::core::tools::codebase_search::CodebaseSearchTool;
     tool_registry.register_tool(Arc::new(CodebaseSearchTool::new(config.clone())));
     tool_registry.register_tool(Arc::new(
-        crate::core::tools::code_graph_tool::CodeGraphTool::new(),
-    ));
-    tool_registry.register_tool(Arc::new(
-        crate::core::tools::repo_map_tool::RepoMapTool::new(),
+        crate::core::tools::repo_map_tool::RepoMapTool::with_base_dir(
+            config.agent_working_dir().to_path_buf(),
+        ),
     ));
 
     use crate::core::tools::shell::ShellTool;
@@ -215,12 +227,13 @@ fn register_agent_execution_tools(
 
     // ── Task Management Extensions ──────────────────────────
     use crate::core::tools::task_management::{
-        TaskGetTool, TaskListTool, TaskOutputTool, TaskUpdateTool,
+        TaskGetTool, TaskListTool, TaskOutputTool, TaskStopTool, TaskUpdateTool,
     };
     tool_registry.register_tool(Arc::new(TaskGetTool::new(config.clone())));
     tool_registry.register_tool(Arc::new(TaskListTool::new(config.clone())));
     tool_registry.register_tool(Arc::new(TaskUpdateTool::new(config.clone())));
     tool_registry.register_tool(Arc::new(TaskOutputTool::new(config.clone())));
+    tool_registry.register_tool(Arc::new(TaskStopTool::new(config.clone())));
 
     // ── Process Monitor ─────────────────────────────────────
     use crate::core::tools::monitor::MonitorTool;
@@ -255,9 +268,12 @@ fn register_agent_execution_tools(
     tool_registry.register_tool(Arc::new(McpReadResourceTool::new()));
 }
 
-fn register_tool_search(tool_registry: &Arc<ToolRegistry>) {
+fn register_tool_search(tool_registry: &Arc<ToolRegistry>, config: &Arc<Config>) {
     use crate::core::tools::tool_search::ToolSearchTool;
-    tool_registry.register_tool(Arc::new(ToolSearchTool::new(tool_registry.clone())));
+    tool_registry.register_tool(Arc::new(ToolSearchTool::with_config(
+        tool_registry.clone(),
+        config.clone(),
+    )));
 }
 
 fn register_skill_tool(
@@ -379,8 +395,11 @@ fn ensure_fallback_core_tools(
         crate::utils::logging::append_debug_log_line(
             "Grep missing, attempting manual registration.",
         );
-        use crate::core::tools::grep::GrepTool;
-        tool_registry.register_tool(Arc::new(GrepTool::new(config.clone(), message_bus.clone())));
+        use crate::tools::SearchTool;
+        tool_registry.register_tool(Arc::new(SearchTool::new_with_config(
+            global_state.clone(),
+            config,
+        )));
     }
 
     // Other important tools
@@ -399,7 +418,9 @@ fn ensure_fallback_core_tools(
             "ListDir (ListDirTool) missing, attempting manual registration.",
         );
         use crate::core::tools::ls::ListDirTool;
-        tool_registry.register_tool(Arc::new(ListDirTool::new()));
+        tool_registry.register_tool(Arc::new(ListDirTool::with_base_dir(
+            config.agent_working_dir().to_path_buf(),
+        )));
     }
     if !tool_names.iter().any(|name| name == "Glob") {
         crate::utils::logging::append_debug_log_line(
@@ -411,5 +432,70 @@ fn ensure_fallback_core_tools(
             message_bus.clone(),
             global_state.clone(),
         )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::ConfigParameters;
+    use serde_json::json;
+
+    /// 正常注册与缺名兜底必须使用同一契约，并共享搜索后的 read state 行为。
+    #[tokio::test]
+    async fn grep_fallback_matches_the_primary_schema_and_read_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src/needle.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "literal_needle(\n").unwrap();
+        let mut primary_schema = None;
+        for enabled in [true, false] {
+            let config = Arc::new(Config::new(ConfigParameters {
+                target_dir: temp.path().to_path_buf(),
+                cwd: temp.path().to_path_buf(),
+                core_tools: Some(if enabled { vec!["Grep".into()] } else { vec![] }),
+                ..Default::default()
+            }));
+            let state = Arc::new(GlobalState::new());
+            let bus = Arc::new(MessageBus::new(
+                crate::core::policy::PolicyEngine::new(Default::default()),
+                false,
+            ));
+            let registry = super::super::build_core_tool_registry(
+                &config,
+                config.clone(),
+                bus.clone(),
+                state.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(registry.get_tool("Grep").is_some(), enabled);
+            ensure_fallback_core_tools(&config, &registry, &bus, &state);
+            let tool = registry.get_tool("Grep").unwrap();
+            let schema = tool.parameter_schema();
+            if let Some(expected) = &primary_schema {
+                assert_eq!(&schema, expected);
+            } else {
+                primary_schema = Some(schema);
+            }
+            let invocation = tool
+                .create_invocation(json!({
+                    "query": "literal_needle(",
+                    "path": "src",
+                    "regex": false,
+                    "output_mode": "files_with_matches"
+                }))
+                .unwrap();
+            let result = invocation.execute(None, None).await.unwrap();
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert!(result.output.contains("src/needle.rs"), "{}", result.output);
+            assert!(
+                !result.output.contains("literal_needle"),
+                "{}",
+                result.output
+            );
+            let key = crate::core::utils::paths::read_state_key(&source);
+            assert!(state.read_file_state.read().await.contains_key(&key));
+        }
     }
 }

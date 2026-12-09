@@ -18,7 +18,7 @@ pub struct AgentRunOutcome {
 use crate::agent::Agent;
 use crate::core::config::Config;
 use crate::core::context_policy::{
-    ContextWindowEvidence, ContextWindowSelection, ResolvedContextPolicy, RuntimeSettingOutcome,
+    ContextWindowEvidence, ResolvedContextPolicy, RuntimeSettingOutcome,
 };
 use crate::core::state::{FileSnapshot, ReadFileState};
 use crate::llm::client::StarClient;
@@ -32,7 +32,6 @@ use crate::types::{
     ChatEntry, StarMessage, StarUsage, StreamingChunk, StreamingChunkType, ToolResult,
 };
 use futures::Stream;
-use sha2::{Digest, Sha256};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -58,7 +57,7 @@ pub struct StarAgent {
     approval_mode_lock: Arc<Mutex<ApprovalMode>>,
     fallback_mcp_manager: Option<Arc<crate::core::mcp::MCPManager>>,
     is_mcp_initialized: Arc<AtomicBool>,
-    steering_queue: Option<Arc<AsyncMessageQueue<(u64, String)>>>,
+    steering_queue: Option<Arc<AsyncMessageQueue<(u64, crate::types::UserInput)>>>,
     steering_signal: Option<Arc<Notify>>,
     /// 最近一次被用户请求的值；即使 provider 将实际容量降级，也不能改写它。
     requested_runtime_settings: RequestedRuntimeSettings,
@@ -81,13 +80,62 @@ impl StarAgent {
         self.inner.config.runtime_agent_hub()
     }
 
+    /// 后台子代理的共享任务注册表，供运行时控制请求定向取消任务。
+    pub(crate) fn runtime_subagent_tasks(
+        &self,
+    ) -> Option<crate::agent::subagent::tasks::SharedSubagentTasks> {
+        self.inner.config.runtime_subagent_tasks()
+    }
+
+    /// 请求停止单个后台任务，不影响 lead agent 的当前回合。
+    ///
+    /// Bash 后台任务与子代理共用控制入口，但走各自的注册表；两者都只发停止请求，
+    /// 终态仍由后续通知发布。
+    pub(crate) async fn request_stop_background_agent(
+        &self,
+        task_id: &str,
+    ) -> Result<bool, String> {
+        let config = &self.inner.config;
+        if let Some(rest) = task_id.strip_prefix("mcp:") {
+            let Some((server, id_text)) = rest.rsplit_once(':') else {
+                return Err(format!("Invalid MCP task id: {task_id}"));
+            };
+            let Ok(id) = id_text.parse::<crate::core::mcp::request::RequestId>() else {
+                return Err(format!("Invalid MCP request id: {task_id}"));
+            };
+            let Some(manager) = config.runtime_mcp_manager() else {
+                return Err("MCP manager unavailable".to_string());
+            };
+            let outcome = manager.cancel_request(server, id).await;
+            if let Some(requests) = config.runtime_mcp_requests() {
+                requests
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(task_id);
+            }
+            return Ok(matches!(
+                outcome,
+                crate::core::mcp::request::CancelOutcome::Sent { .. }
+            ));
+        }
+        if crate::core::tools::bash_tasks::is_bash_task_id(task_id) {
+            let owner = config.run_identity(task_id, None);
+            return crate::core::tools::bash_tasks::request_stop_bash_task(task_id, &owner).await;
+        }
+        let tasks = self
+            .runtime_subagent_tasks()
+            .ok_or_else(|| "Background task registry unavailable".to_string())?;
+        let result = tasks.lock().await.request_stop(task_id);
+        result
+    }
+
     /// `/subtask`：fork 当前会话并放到后台执行。
     ///
     /// 与普通 AgentTool 后台任务的区别是父会话的 `StarMessage` 会被完整
     /// 安装到子代理，而不是把历史截断成一段 prompt。子代理使用同一份
     /// client/provider 与运行时通知队列，因此结果会通过现有的
     /// `<task-notification>` 通道回到下一轮对话，UI 也能收到 AgentTaskUpdate。
-    pub fn spawn_forked_background_subtask(
+    pub async fn spawn_forked_background_subtask(
         &self,
         task: String,
         description: String,
@@ -99,7 +147,8 @@ impl StarAgent {
 
         let (messages, pending_context) = self.session_context_snapshot();
         let request = crate::core::agents::SubAgentRequest::new(task)
-            .with_parent_context(messages, pending_context);
+            .with_parent_context(messages, pending_context)
+            .with_effort(self.turn_runtime_snapshot.thinking_effort.clone());
         let runner = Arc::new(crate::agent::subagent::runner::StarAgentRunner::new(
             self.client.clone(),
             config,
@@ -107,7 +156,9 @@ impl StarAgent {
         let async_runner =
             crate::agent::subagent::runner::AsyncSubagentRunner::new(runner, notification_queue);
 
-        Ok(async_runner.spawn_background(request, None, description, "Fork".to_string()))
+        Ok(async_runner
+            .spawn_background(request, None, description, "Fork".to_string())
+            .await)
     }
 
     fn initial_approval_mode(config: &Config) -> ApprovalMode {
@@ -146,7 +197,12 @@ impl StarAgent {
         Some(bus.auto_classifier_stats().await)
     }
 
-    const MAX_RECURSION_DEPTH: usize = 3;
+    /// 子代理能到达的最大深度。
+    ///
+    /// 与 `agent::subagent::runner::MAX_SUBAGENT_DEPTH` 同值 —— 派生处
+    /// （runner）与构造处（这里）必须同一条线，否则超限会被包装成
+    /// `InitializationFailed` 而不是 `RecursionLimitExceeded`。
+    const MAX_RECURSION_DEPTH: usize = crate::agent::subagent::runner::MAX_SUBAGENT_DEPTH;
 
     pub async fn new(
         api_key: &str,
@@ -460,6 +516,16 @@ impl StarAgent {
         self.turn_runtime_snapshot.clone()
     }
 
+    pub(crate) fn set_turn_thinking_effort(&mut self, effort: crate::types::ThinkingEffort) {
+        self.inner.thinking_effort = effort.clone();
+        self.inner
+            .tool_executor
+            .set_agent_parent_thinking_effort(effort.clone());
+        self.requested_runtime_settings.thinking_effort = effort.clone();
+        self.active_runtime_settings.thinking_effort = effort.clone();
+        self.turn_runtime_snapshot.thinking_effort = effort;
+    }
+
     /// 解析并验证一个模型/provider 选择，然后同步长期 Agent 与外层 client。
     /// 不能把未知 provider 静默降级为当前 provider，否则 acknowledgement 会谎报
     /// 完整模型切换已经生效。
@@ -659,13 +725,11 @@ impl StarAgent {
     ///
     /// 那个把 Branch A（`AgentEvent`）和 Branch B（`StreamingChunk` 直接流）
     /// 用 `select()` 合并。`select()` 要等**两个分支都结束**才返回，而
-    /// Branch B 的接收端只有在所有 sender 被 drop 时才结束 —— sender 存在
-    /// `Agent::stream_tx` 里，而 agent 一直活着，于是**流永不结束**。
+    /// Branch B 的接收端只有在所有 sender 被 drop 时才结束。`run_stream` 现在
+    /// 会在回合结束时释放 sender；headless 不需要 UI 的 direct channel，
+    /// 因此直接走 Branch A 更简单，也不会与 UI sink 争用。
     ///
-    /// UI 侧没这个问题：它由外部的退出条件（用户 Ctrl+C / 事件循环退出）
-    /// 收尾。headless 没有那层。
-    ///
-    /// 所以这里走 Branch A 单流。缺的那部分（实时文本 / 思考增量）由
+    /// 缺的那部分（实时文本 / 思考增量）由
     /// `agent_llm.rs` 在**没有 UI 通道时**补发 `AgentEvent::TextDelta` /
     /// `ReasoningDelta` 补上 —— 事件流因此是完整的。
     pub fn process_user_message_streaming<'a>(
@@ -708,25 +772,67 @@ impl StarAgent {
         &mut self,
         instructions: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.compress_context_with_stats(instructions).await?.0)
+    }
+
+    /// 与 [`Self::compress_context`] 走同一条压缩路径，但额外返回 `auto_compact`
+    /// trace payload（没有真正压缩时为 `None`）。
+    ///
+    /// 手动 `/compact` 此前只回一行文本，UI 既不弹 toast 也不写
+    /// 压缩摘要行，用户看到那行字之后什么都没发生。这里把压缩前后的 token 与
+    /// 实际策略交给运行时发 trace，复用自动压缩那套可见反馈。
+    pub async fn compress_context_with_stats(
+        &mut self,
+        instructions: Option<&str>,
+    ) -> Result<(String, Option<serde_json::Value>), Box<dyn std::error::Error + Send + Sync>> {
         let result = self
             .inner
             .force_compress_session_messages(instructions)
             .await?;
         if result.messages.is_empty() {
-            return Ok("Session context is empty; no compression needed.".to_string());
-        }
-        if !result.was_compacted {
-            return Ok(format!(
-                "No compression needed: current context is about {} tokens.",
-                result.new_token_count
+            return Ok((
+                "Session context is empty; no compression needed.".to_string(),
+                None,
             ));
         }
-        Ok(format!(
-            "Context compressed: tokens {} -> {}, message count {}.",
+        if !result.was_compacted {
+            return Ok((
+                format!(
+                    "No compression needed: current context is about {} tokens.",
+                    result.new_token_count
+                ),
+                None,
+            ));
+        }
+        let payload = Self::compression_trace_payload(
             result.original_token_count,
             result.new_token_count,
-            result.messages.len()
+            result.decision,
+        );
+        Ok((
+            format!(
+                "Context compressed: tokens {} -> {}, message count {}.",
+                result.original_token_count,
+                result.new_token_count,
+                result.messages.len()
+            ),
+            payload,
         ))
+    }
+
+    /// 压缩完成事件的 payload；字段与自动压缩路径保持一致，UI 的
+    /// `auto_compact` 分支据此弹 toast 并把摘要行写进聊天历史。
+    fn compression_trace_payload(
+        tokens_before: usize,
+        tokens_after: usize,
+        strategy: &str,
+    ) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "on": true,
+            "tokens_before": tokens_before,
+            "tokens_after": tokens_after,
+            "strategy": strategy,
+        }))
     }
 
     /// /summary、/recap、/btw：对当前会话消息做一次旁路 LLM 生成（对标 Claude Code
@@ -885,6 +991,12 @@ impl StarAgent {
         crate::agent::abort::abort(&self.abort_flag);
     }
 
+    /// 后台任务控制与内部执行循环使用同一标志，避免两层中断状态分离。
+    pub(crate) fn bind_abort_handle(&mut self, flag: Arc<AtomicBool>) {
+        self.abort_flag = flag.clone();
+        self.inner.set_abort_flag(flag);
+    }
+
     pub fn abort_handle(&self) -> Arc<AtomicBool> {
         self.abort_flag.clone()
     }
@@ -907,6 +1019,10 @@ impl StarAgent {
     pub fn clear_session_context(&mut self) {
         self.inner.clear_session_messages();
         self.abort_flag.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn turn_context_handed_back(&self) -> bool {
+        self.inner.turn_context_handed_back
     }
 
     /// 取得 worker 所有的原生 provider 上下文与尚未注入的本地命令输出。
@@ -949,6 +1065,23 @@ impl StarAgent {
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
+        self.process_user_input_stream(prompt.to_string().into())
+            .await
+    }
+
+    pub async fn process_user_input_stream(
+        &mut self,
+        input: crate::types::UserInput,
+    ) -> Result<
+        Pin<
+            Box<
+                dyn Stream<Item = Result<StreamingChunk, Box<dyn std::error::Error + Send + Sync>>>
+                    + Send
+                    + '_,
+            >,
+        >,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         // Create a direct-to-UI channel so that thinking / text deltas
         // emitted during the LLM stream reach the UI in real-time, without
         // waiting for the agent loop to finish.
@@ -962,7 +1095,7 @@ impl StarAgent {
             crate::agent::subagent::progress::set_ui_sink(stream_tx);
         }
 
-        let event_stream = self.inner.run_stream(prompt.to_string());
+        let event_stream = self.inner.run_input_stream(input);
 
         // Branch A: AgentEvent → StreamingChunk (tool calls, final messages, etc.)
         // Branch B is always active (we just set stream_tx above), so skip
@@ -1033,8 +1166,10 @@ impl StarAgent {
                         Some(StreamingChunk::error(err))
                     }
                     AgentEvent::TurnFinished | AgentEvent::Done => {
+                        // Done 要等 direct channel 中已排队的后台任务终态/文本
+                        // 全部送出后才发；否则 UI 收到 Done 就停读，尾部进度丢失。
                         streamed_text_buf.clear();
-                        Some(StreamingChunk::done())
+                        None
                     }
                     AgentEvent::StatsUpdate { token_usage } => {
                         let tokens = token_usage.as_ref().map(|u: &StarUsage| u.total_tokens as u32).unwrap_or(0);
@@ -1061,11 +1196,12 @@ impl StarAgent {
             |c: StreamingChunk| -> Result<StreamingChunk, Box<dyn std::error::Error + Send + Sync>> { Ok(c) },
         );
 
-        // Merge: whichever branch produces first gets yielded next.
-        // Both are Pin<Box<...>> (Unpin) so select() is happy.
-        Ok(Box::pin(futures::stream::select(
-            event_chunks,
-            Box::pin(direct_stream),
+        // 两路全部结束后才发 Done：确保 direct channel 中排队的终态更新
+        // 不会因 UI 提前停止读流而丢失。
+        let merged = futures::stream::select(event_chunks, Box::pin(direct_stream));
+        Ok(Box::pin(futures::StreamExt::chain(
+            merged,
+            futures::stream::once(async { Ok(StreamingChunk::done()) }),
         )))
     }
 
@@ -1326,7 +1462,10 @@ impl StarAgent {
         mode
     }
 
-    pub fn set_steering_queue(&mut self, queue: Arc<AsyncMessageQueue<(u64, String)>>) {
+    pub fn set_steering_queue(
+        &mut self,
+        queue: Arc<AsyncMessageQueue<(u64, crate::types::UserInput)>>,
+    ) {
         self.steering_queue = Some(queue.clone());
         // 真正跑工具循环的是 `inner`（每条用户消息再派生一个 fresh Agent），
         // 队列必须一路传下去，否则运行中插入的需求没人消费。
@@ -1334,7 +1473,8 @@ impl StarAgent {
     }
 
     pub fn set_steering_signal(&mut self, signal: Arc<Notify>) {
-        self.steering_signal = Some(signal);
+        self.steering_signal = Some(signal.clone());
+        self.inner.steering_signal = Some(signal);
     }
 
     /// 运行中切模型的交接槽（见 `agent::model_switch`）。
@@ -1384,6 +1524,39 @@ impl StarAgent {
 mod tests {
     use super::*;
     use crate::runtime::messages::RuntimeSettingsPersistencePolicy;
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn merged_stream_drains_direct_updates_before_done() {
+        let event_chunks =
+            futures::stream::iter(vec![Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                StreamingChunk::content("answer"),
+            )]);
+        let direct_chunks =
+            futures::stream::iter(vec![Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                StreamingChunk::agent_task_update(
+                    crate::types::AgentTaskUpdatePayload::new("child", "Explore")
+                        .with_status(crate::types::AgentTaskStatus::Completed),
+                ),
+            )]);
+        let stream = futures::stream::select(event_chunks, direct_chunks)
+            .chain(futures::stream::once(async { Ok(StreamingChunk::done()) }));
+        futures::pin_mut!(stream);
+        let mut types = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            types.push(chunk.unwrap().chunk_type);
+        }
+        assert_eq!(types.len(), 3);
+        assert!(matches!(
+            types[0],
+            StreamingChunkType::Content | StreamingChunkType::AgentTaskUpdate
+        ));
+        assert!(matches!(
+            types[1],
+            StreamingChunkType::Content | StreamingChunkType::AgentTaskUpdate
+        ));
+        assert!(matches!(types[2], StreamingChunkType::Done));
+    }
 
     /// 回归：启动时 client 必须带着 provider id。
     ///
@@ -1434,6 +1607,39 @@ mod tests {
             agent.client.provider_id, None,
             "空白 provider id 应当按“没有 provider”处理"
         );
+    }
+
+    #[tokio::test]
+    async fn steering_signal_reaches_the_inner_agent() {
+        let mut agent = StarAgent::new_for_runtime_settings_test().await;
+        let signal = Arc::new(Notify::new());
+        agent.set_steering_signal(signal.clone());
+        assert!(Arc::ptr_eq(
+            agent.inner.steering_signal.as_ref().unwrap(),
+            &signal
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_background_agent_routes_bash_tasks_with_current_owner() {
+        let agent = StarAgent::new_for_runtime_settings_test().await;
+        let task_id = "bash-agent-stop-route";
+        let owner = agent.inner.config.run_identity(task_id, None);
+        let handle =
+            crate::core::tools::bash_tasks::register_running_test_bash_task(task_id, &owner);
+
+        assert!(agent.request_stop_background_agent(task_id).await.unwrap());
+        assert!(handle.is_running());
+        assert!(matches!(
+            crate::core::tools::bash_tasks::bash_run_registry()
+                .with_record(task_id, &owner, |record| record.control.clone())
+                .unwrap(),
+            crate::core::run_identity::ControlState::Signalled {
+                signal: crate::core::run_identity::StopSignal::Term,
+                ..
+            }
+        ));
+        crate::core::tools::bash_tasks::unregister_test_bash_task(task_id);
     }
 
     #[tokio::test]

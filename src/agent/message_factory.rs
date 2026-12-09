@@ -55,8 +55,8 @@ pub struct MessageFactory;
 
 impl MessageFactory {
     /// 创建用户消息
-    pub fn create_user_message(content: &str, options: UserMessageOptions) -> StarMessage {
-        let mut msg = StarMessage::user(content);
+    pub fn create_user_message(content: &str, _options: UserMessageOptions) -> StarMessage {
+        let msg = StarMessage::user(content);
         // 设置额外字段（如果需要）
         msg
     }
@@ -91,7 +91,7 @@ impl MessageFactory {
     /// 创建模型切换面包屑消息
     pub fn create_model_switch_breadcrumbs(
         model_arg: &str,
-        resolved_display: &str,
+        _resolved_display: &str,
     ) -> Vec<StarMessage> {
         vec![
             Self::create_synthetic_user_caveat_message(),

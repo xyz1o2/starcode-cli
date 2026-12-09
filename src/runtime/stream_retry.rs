@@ -21,6 +21,8 @@ pub(crate) enum StreamFailureDecision {
     /// 退避后整条流重建重试。`waiting_status` / `retrying_status` 是按
     /// 内核文案生成的两条状态 —— 等待前后各发一次，与 agent 循环一致。
     Retry {
+        kind: LlmErrorKind,
+        attempt: u32,
         delay_ms: u64,
         waiting_status: String,
         retrying_status: String,
@@ -33,7 +35,7 @@ pub(crate) enum StreamFailureDecision {
 /// 5xx 的重试预算 —— 与 `agent_llm::backoff_retry` 同一口径。
 #[derive(Default)]
 pub(crate) struct StreamRetryPolicy {
-    counts: HashMap<String, u32>,
+    counts: HashMap<LlmErrorKind, u32>,
 }
 
 impl StreamRetryPolicy {
@@ -51,6 +53,8 @@ impl StreamRetryPolicy {
         let retry_eligible = matches!(
             kind,
             LlmErrorKind::Network
+                | LlmErrorKind::StreamTimeout
+                | LlmErrorKind::ThinkingTimeout
                 | LlmErrorKind::ServerError
                 | LlmErrorKind::Overloaded
                 | LlmErrorKind::RateLimit
@@ -61,8 +65,7 @@ impl StreamRetryPolicy {
             return StreamFailureDecision::GiveUp(diagnose(err_str));
         }
 
-        let key = format!("llm_backoff:{:?}", kind);
-        let attempt = self.counts.get(&key).copied().unwrap_or(0);
+        let attempt = self.counts.get(&kind).copied().unwrap_or(0);
         if attempt >= max_attempts {
             append_debug_log_line(&format!(
                 "[STREAM_RETRY] {}",
@@ -70,7 +73,7 @@ impl StreamRetryPolicy {
             ));
             return StreamFailureDecision::GiveUp(diagnose(err_str));
         }
-        self.counts.insert(key, attempt + 1);
+        self.counts.insert(kind, attempt + 1);
 
         let delay = retry::delay_ms(err_str, attempt);
         append_debug_log_line(&format!(
@@ -81,6 +84,8 @@ impl StreamRetryPolicy {
             delay,
         ));
         StreamFailureDecision::Retry {
+            kind,
+            attempt,
             delay_ms: delay,
             waiting_status: retry::waiting_status(
                 kind,
@@ -104,6 +109,47 @@ mod tests {
                 StreamFailureDecision::GiveUp(_) => return n,
             }
         }
+    }
+
+    #[test]
+    fn stream_timeout_has_bounded_retries_and_keeps_its_cause() {
+        let error = "Stream idle timeout after 30.0s without a provider event";
+        let mut policy = StreamRetryPolicy::default();
+        assert_eq!(
+            retries_until_give_up(&mut policy, error),
+            retry::max_attempts() as usize
+        );
+        assert!(
+            matches!(policy.decide(error, 0), StreamFailureDecision::GiveUp(text) if text.contains("Stream Timeout") && !text.contains("could not be classified"))
+        );
+        assert!(matches!(
+            StreamRetryPolicy::default().decide(error, 1),
+            StreamFailureDecision::GiveUp(_)
+        ));
+    }
+
+    #[test]
+    fn thinking_timeout_retries_with_its_own_diagnosis() {
+        crate::core::i18n::reset_for_tests();
+        let error = "Thinking timeout after 10.0s without usable content";
+        let kind = LlmErrorKind::classify(error);
+        assert_eq!(kind, LlmErrorKind::ThinkingTimeout);
+        assert!(kind.is_retryable());
+        let mut policy = StreamRetryPolicy::default();
+        assert_eq!(
+            retries_until_give_up(&mut policy, error),
+            retry::max_attempts() as usize
+        );
+        let StreamFailureDecision::GiveUp(text) = policy.decide(error, 0) else {
+            panic!("retry budget must be finite");
+        };
+        assert!(text.contains("Thinking Timeout"), "{text}");
+        // 提示语只应指向仍然存在的旋钮：思考预算（STAR_MAX_THINKING_SECS）
+        // 已不再决定中断，只剩静默宽限可调。
+        assert!(text.contains("STAR_THINKING_ABORT_GRACE_SECS"), "{text}");
+        assert!(!text.contains("STAR_MAX_THINKING_SECS"), "{text}");
+        assert!(!text.contains("HTTPS_PROXY"), "{text}");
+        assert!(text.contains(error), "{text}");
     }
 
     #[test]
@@ -163,6 +209,7 @@ mod tests {
 
     #[test]
     fn retry_status_copy_carries_the_label_and_counter() {
+        crate::core::i18n::reset_for_tests();
         let mut policy = StreamRetryPolicy::default();
         match policy.decide("operation timed out", 0) {
             StreamFailureDecision::Retry {
@@ -172,8 +219,9 @@ mod tests {
             } => {
                 // 延迟带 ±25% 抖动，剩余秒数上取整会落在 1-2s 之间，
                 // 只锁文案结构不锁具体秒数。
-                assert!(waiting_status.starts_with("Network Error — retry 1/3 in "));
-                assert_eq!(retrying_status, "Network Error — retrying now (1/3)");
+                assert!(waiting_status.starts_with("Retry 1/3 in "));
+                assert!(waiting_status.ends_with(" — Network Error"));
+                assert_eq!(retrying_status, "Retrying 1/3 — Network Error");
             }
             _ => panic!("network failure should retry"),
         }

@@ -67,6 +67,36 @@ fn parse_usage(usage: &serde_json::Map<String, serde_json::Value>) -> Option<Sta
         })
 }
 
+/// usage、角色和空心跳都不代表模型已开始产生输出。
+fn chunk_has_model_output(chunk: &serde_json::Value) -> bool {
+    let Some(delta) = chunk
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("delta"))
+    else {
+        return false;
+    };
+    let has_text = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    has_text(delta.get("content"))
+        || has_text(delta.get("reasoning_content"))
+        || delta
+            .get("tool_calls")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    has_text(call.get("id"))
+                        || call.get("function").is_some_and(|function| {
+                            has_text(function.get("name")) || has_text(function.get("arguments"))
+                        })
+                })
+            })
+}
+
 /// LLM 调用的结果
 pub(crate) enum LlmResult {
     Success {
@@ -76,7 +106,7 @@ pub(crate) enum LlmResult {
         usage: Option<crate::types::StarUsage>,
         /// Whether content was already streamed to the UI via TextDelta (Branch B).
         content_streamed: bool,
-        /// Whether reasoning was already streamed to the UI via ReasoningDelta (Branch B).
+        /// 推理是否已通过 UI 直连或 headless 事件通道发送，避免工具前整段重放。
         reasoning_streamed: bool,
         /// True when the model hit its output token limit (finish_reason="length").
         /// Truncated tool calls have already been removed.
@@ -87,6 +117,19 @@ pub(crate) enum LlmResult {
 }
 
 impl Agent {
+    /// 推理增量只走一个通道；普通增量和净化器尾部必须采用相同的分发规则。
+    fn emit_reasoning_delta(&self, reasoning: &str) -> bool {
+        if let Some(tx) = &self.stream_tx {
+            tx.send(crate::types::StreamingChunk::reasoning_delta(reasoning))
+                .is_ok()
+        } else if let Some(tx) = &self.event_tx {
+            tx.send(AgentEvent::ReasoningDelta(reasoning.to_owned()))
+                .is_ok()
+        } else {
+            false
+        }
+    }
+
     // 调用 LLM 并处理流式响应
     pub(crate) async fn call_llm(
         &mut self,
@@ -98,6 +141,11 @@ impl Agent {
         recovery_manager: &mut RecoveryManager,
         loop_state: &mut LoopState,
     ) -> LlmResult {
+        let prepare_started_at = Instant::now();
+        self.emit_event(AgentEvent::Trace {
+            event: "model_request_preparing".to_string(),
+            payload: serde_json::json!({"turn": current_turn}),
+        });
         let verbose_debug_logging = crate::utils::logging::is_verbose_debug_logging_enabled();
 
         // Token 用量预估日志
@@ -244,11 +292,34 @@ impl Agent {
             msgs
         };
 
-        let mut stream = match self
-            .client
-            .chat_stream(msgs, Some(turn_tool_selection.tools.clone()), None, None)
-            .await
-        {
+        // 请求头尚未返回时同样响应取消，不能只在取得流后才监听中断。
+        let request_abort = self.abort_token.clone();
+        let request_options = crate::llm::LlmRequestOptions {
+            thinking_effort: Some(self.thinking_effort.clone()),
+        };
+        let model_request_started_at = Instant::now();
+        self.emit_event(AgentEvent::Trace {
+            event: "model_request_started".to_string(),
+            payload: serde_json::json!({
+                "turn": current_turn,
+                "prepare_elapsed_ms": prepare_started_at.elapsed().as_millis() as u64,
+            }),
+        });
+        let stream_result = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(token) = &request_abort { token.cancelled().await; }
+                else { std::future::pending::<()>().await; }
+            } => return LlmResult::Error(AgentEvent::Done),
+            result = self.client.chat_stream_with_options(
+                msgs,
+                Some(turn_tool_selection.tools.clone()),
+                None,
+                None,
+                &request_options,
+            ) => result,
+        };
+        let mut stream = match stream_result {
             Ok(stream) => stream,
             Err(e) => {
                 return self
@@ -264,8 +335,6 @@ impl Agent {
                     .await;
             }
         };
-
-        let model_request_started_at = Instant::now();
 
         if verbose_debug_logging {
             crate::utils::logging::append_debug_log_line(
@@ -284,49 +353,47 @@ impl Agent {
         let mut finish_reason: Option<String> = None;
         let mut last_usage: Option<crate::types::StarUsage> = None;
 
-        // Thinking protection limits — prevent models from getting stuck in
-        // infinite reasoning loops. Defaults scale by task complexity:
-        //   Simple: 5000 tokens / 30s
-        //   Medium: 15000 tokens / 60s
-        //   Complex: 30000 tokens / 120s
+        // Thinking budget — bounds how much reasoning we forward to the UI and
+        // keep in session history, so a runaway thinker cannot bloat the
+        // context window. Defaults scale by task complexity:
+        //   Simple: 15000 tokens
+        //   Medium: 40000 tokens
+        //   Complex: 80000 tokens
         // Users can override via env vars.
+        //
+        // 这只是**展示/上下文预算**，不是超时：预算耗尽后停止转发 reasoning，
+        // 但请求继续读下去。真正的中断只由"流静默"决定（见
+        // `last_reasoning_at` 与 grace 分支）。旧实现把预算耗尽当成卡死证据，
+        // 于是任何需要长时间思考的需求都会在 10s 宽限后被整条杀掉。
         let complexity_default_tokens = match self.task_complexity {
-            crate::core::routing::RequestComplexity::Simple => 5000,
-            crate::core::routing::RequestComplexity::Medium => 15000,
-            crate::core::routing::RequestComplexity::Complex => 30000,
-        };
-        let complexity_default_secs = match self.task_complexity {
-            crate::core::routing::RequestComplexity::Simple => 30,
-            crate::core::routing::RequestComplexity::Medium => 60,
-            crate::core::routing::RequestComplexity::Complex => 120,
+            crate::core::routing::RequestComplexity::Simple => 15_000,
+            crate::core::routing::RequestComplexity::Medium => 40_000,
+            crate::core::routing::RequestComplexity::Complex => 80_000,
         };
         let max_thinking_tokens: usize = std::env::var("STAR_MAX_THINKING_TOKENS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(complexity_default_tokens);
-        // `thinking_started_at` tracks the LAST reasoning activity (not stream
-        // start). Every incoming reasoning chunk refreshes it, so the
-        // thinking limit acts as an IDLE timeout: a model may reason for as
-        // long as it keeps producing thinking content. Only a pause longer
-        // than max_thinking_duration (or exceeding max_thinking_tokens)
-        // triggers the limit — this prevents thinking from being cut off
-        // mid-reasoning on deep-thinker models (DeepSeek R1 etc.).
-        let mut thinking_started_at = std::time::Instant::now();
-        let max_thinking_duration = std::time::Duration::from_secs(
-            std::env::var("STAR_MAX_THINKING_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(complexity_default_secs),
-        );
+        // 思考活动的时间戳。注意两件事：
+        //
+        // 1. `last_reasoning_at` 记录**最近一次**收到 reasoning 增量的时刻。
+        //    这是判断"模型还在想"的唯一可靠信号 —— 只要它还在吐思考内容，
+        //    就说明流是活的，绝不能中断。
+        // 2. 旧代码把"正文为空且没有工具调用"当成卡死证据，但长时间思考期间
+        //    这恰恰是**正常状态**（模型还没开始回答）。用错信号 → 合法的深度
+        //    思考被当成 runaway loop 杀掉。
+        //
+        // `first_reasoning_at` 用于日志和报错文案，报出真实的思考时长。
+        let mut last_reasoning_at: Option<Instant> = None;
+        let mut first_reasoning_at: Option<Instant> = None;
 
         use futures::StreamExt;
         let mut chunk_count = 0;
         let mut first_model_chunk_seen = false;
+        // 预算耗尽：停止把 reasoning 转发给 UI / 累积进历史，但**不中断请求**。
         let mut thinking_limit_reached = false;
-        let mut thinking_limit_reached_at: Option<std::time::Instant> = None;
-        // Grace period after thinking limit: if the model STILL hasn't produced
-        // text or tool calls within this window, abort the stream to avoid
-        // hanging the UI on a runaway thinking loop. Default 3s, configurable.
+        // 静默宽限：预算耗尽后，只有当流在这么长时间内**完全没有 reasoning
+        // 增量**（模型真的卡住或停止思考）时才中断。默认 10s。
         let thinking_abort_grace = std::time::Duration::from_secs(
             std::env::var("STAR_THINKING_ABORT_GRACE_SECS")
                 .ok()
@@ -335,7 +402,7 @@ impl Agent {
         );
         // 流式停滞检测（类似 Claude Code 的 stall detection）：
         // - stall_threshold: 10s 无事件视为一次 stall
-        // - idle_timeout: 30s 完全无响应则终止流
+        // - idle_timeout: 120s 无事件则终止；保留环境变量覆盖，容纳推理模型首字等待
         let stall_threshold = std::time::Duration::from_secs(
             std::env::var("STAR_STREAM_STALL_SECS")
                 .ok()
@@ -343,14 +410,18 @@ impl Agent {
                 .unwrap_or(10),
         );
         let idle_timeout = std::time::Duration::from_secs(
-            std::env::var("STAR_STREAM_IDLE_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(30),
+            crate::agent::stream_stall::StreamStallConfig::from_env().idle_timeout_secs,
         );
         let mut last_event_at = Instant::now();
         let mut stall_count = 0u32;
         let mut total_stall_ms = 0u64;
+        // 这些标记不能只靠循环结束后的缓冲区推断：idle timeout、正常 EOF
+        // 和用户中断最后都会走到同一个收尾区，但它们的语义完全不同。
+        // 尤其是 timeout，绝不能落成 Success(0 tool_calls)，否则 agent loop
+        // 会把上游已经断掉的请求当成模型正常完成。
+        let mut stream_idle_timed_out = false;
+        let mut thinking_grace_expired = false;
+        let mut user_aborted = false;
 
         // Get abort token for user-initiated cancellation (Ctrl+C)
         let abort_token = self.abort_token.clone();
@@ -371,48 +442,38 @@ impl Agent {
                         stall_count,
                         total_stall_ms,
                     ));
+                    stream_idle_timed_out = true;
                     break;
                 }
-                // Thinking timeout: independent of event stream
+                // 思考静默看门狗：只有当模型**停止产出 reasoning 增量**达到
+                // grace 时才中断。只要它还在吐思考内容，流就是活的 —— 深度
+                // 思考需求不该被当成 runaway loop 杀掉（对标 Claude Code：
+                // 每个事件含 thinking_delta 都无条件 reset idle timer，
+                // 从不因"思考太久"而 abort）。
                 _ = async {
-                    if !thinking_limit_reached {
-                        let remaining = max_thinking_duration.saturating_sub(thinking_started_at.elapsed());
-                        if remaining.is_zero() {
-                            return;
+                    match last_reasoning_at {
+                        Some(last) => {
+                            let remaining = thinking_abort_grace.saturating_sub(last.elapsed());
+                            if !remaining.is_zero() {
+                                tokio::time::sleep(remaining).await;
+                            }
                         }
-                        tokio::time::sleep(remaining).await;
-                    } else {
-                        std::future::pending::<()>().await;
+                        // 还没收到任何 reasoning：让 idle_timeout 那条分支负责，
+                        // 这里永不就绪，避免"首字前"被误判成思考卡死。
+                        None => std::future::pending::<()>().await,
                     }
-                }, if !thinking_limit_reached => {
-                    thinking_limit_reached = true;
-                    thinking_limit_reached_at = Some(std::time::Instant::now());
+                }, if current_content.trim().is_empty() && tool_calls.is_empty() => {
+                    let silent = last_reasoning_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                    let total = first_reasoning_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
                     crate::utils::logging::append_debug_log_line(&format!(
-                        "[THINKING] timeout in select: {:.1}s elapsed (max {}s) — will abort if no content",
-                        thinking_started_at.elapsed().as_secs_f64(),
-                        max_thinking_duration.as_secs(),
+                        "[THINKING] stream went silent for {:.1}s after {:.1}s of thinking \
+                         (grace {}s, budget exhausted={}) — forcing stream break",
+                        silent,
+                        total,
+                        thinking_abort_grace.as_secs(),
+                        thinking_limit_reached,
                     ));
-                    continue;
-                }
-                // Thinking abort grace: after thinking_limit_reached, wait
-                // for the grace period then force-break the stream. This runs
-                // independently of chunk arrivals, so it handles the case
-                // where the model stops sending chunks entirely.
-                _ = async {
-                    if let Some(limit_at) = thinking_limit_reached_at {
-                        let remaining = thinking_abort_grace.saturating_sub(limit_at.elapsed());
-                        if remaining.is_zero() {
-                            return;
-                        }
-                        tokio::time::sleep(remaining).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                }, if thinking_limit_reached && current_content.trim().is_empty() && tool_calls.is_empty() => {
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[THINKING] abort grace timer fired — forcing stream break (no content/tool_calls after {:.1}s)",
-                        thinking_limit_reached_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
-                    ));
+                    thinking_grace_expired = true;
                     break;
                 }
                 _ = async {
@@ -425,6 +486,7 @@ impl Agent {
                     crate::utils::logging::append_debug_log_line(
                         "[ABORT] User abort signal received during streaming — breaking stream",
                     );
+                    user_aborted = true;
                     break;
                 }
             };
@@ -463,8 +525,15 @@ impl Agent {
                         }
                     }
 
-                    if !first_model_chunk_seen {
+                    if !first_model_chunk_seen && chunk_has_model_output(&json) {
                         first_model_chunk_seen = true;
+                        self.emit_event(AgentEvent::Trace {
+                            event: "model_first_chunk".to_string(),
+                            payload: serde_json::json!({
+                                "turn": current_turn,
+                                "elapsed_ms": model_request_started_at.elapsed().as_millis() as u64,
+                            }),
+                        });
                     }
 
                     // Parse usage update
@@ -517,52 +586,41 @@ impl Agent {
                                     }
                                 }
 
-                                // Reasoning content — streamed in real-time via Branch B
-                                // for typewriter effect, also buffered for session history.
+                                // 推理实时发送到 UI 直连或 headless 事件通道，
+                                // 同时单独累积，供会话历史保存。
                                 if let Some(raw_reasoning) =
                                     delta.get("reasoning_content").and_then(|r| r.as_str())
                                 {
-                                    if !raw_reasoning.is_empty() && !thinking_limit_reached {
-                                        // Refresh the thinking idle timer: each incoming
-                                        // reasoning chunk counts as activity, so the
-                                        // limit only fires after a genuine pause.
-                                        thinking_started_at = std::time::Instant::now();
-                                        let reasoning = reasoning_sanitizer.push(raw_reasoning);
-                                        if !reasoning.is_empty() {
-                                            let thinking_tokens = current_reasoning.len() / 4;
-                                            let thinking_elapsed = thinking_started_at.elapsed();
+                                    if !raw_reasoning.is_empty() {
+                                        // 关键：无论预算是否已耗尽，**每个** reasoning
+                                        // 增量都要刷新存活时间戳。模型还在吐思考内容
+                                        // = 流是活的 = 绝不能中断。旧实现把预算耗尽
+                                        // 当成卡死证据，于是合法的深度思考被整条杀掉。
+                                        let now = Instant::now();
+                                        last_reasoning_at = Some(now);
+                                        if first_reasoning_at.is_none() {
+                                            first_reasoning_at = Some(now);
+                                        }
 
-                                            if thinking_tokens >= max_thinking_tokens {
-                                                thinking_limit_reached = true;
-                                                thinking_limit_reached_at =
-                                                    Some(std::time::Instant::now());
-                                                crate::utils::logging::append_debug_log_line(&format!(
-                                                    "[THINKING] limit reached: {} tokens (max {}) — suppressing further reasoning",
-                                                    thinking_tokens, max_thinking_tokens,
-                                                ));
-                                            } else if thinking_elapsed >= max_thinking_duration {
-                                                thinking_limit_reached = true;
-                                                thinking_limit_reached_at =
-                                                    Some(std::time::Instant::now());
-                                                crate::utils::logging::append_debug_log_line(&format!(
-                                                    "[THINKING] limit reached: {:.1}s elapsed (max {}s) — suppressing further reasoning",
-                                                    thinking_elapsed.as_secs_f64(), max_thinking_duration.as_secs(),
-                                                ));
-                                            } else {
-                                                self.emit_direct_chunk(
-                                                    crate::types::StreamingChunk::reasoning_delta(
-                                                        &reasoning,
-                                                    ),
-                                                );
-                                                reasoning_streamed = self.stream_tx.is_some();
-                                                // 同上：headless 没有 UI 通道，
-                                                // Branch B 的思考增量没人收。
-                                                if self.stream_tx.is_none() {
-                                                    self.emit_event(AgentEvent::ReasoningDelta(
-                                                        reasoning.clone(),
+                                        if !thinking_limit_reached {
+                                            let reasoning =
+                                                reasoning_sanitizer.push(raw_reasoning);
+                                            if !reasoning.is_empty() {
+                                                let thinking_tokens =
+                                                    current_reasoning.len() / 4;
+                                                if thinking_tokens >= max_thinking_tokens {
+                                                    // 预算耗尽只停止**转发与累积**
+                                                    // （省上下文 / 省 UI），请求继续读。
+                                                    thinking_limit_reached = true;
+                                                    crate::utils::logging::append_debug_log_line(&format!(
+                                                        "[THINKING] display budget reached: {} tokens (max {}) — suppressing further reasoning to UI/history, stream continues",
+                                                        thinking_tokens, max_thinking_tokens,
                                                     ));
+                                                } else {
+                                                    reasoning_streamed |=
+                                                        self.emit_reasoning_delta(&reasoning);
+                                                    current_reasoning.push_str(&reasoning);
                                                 }
-                                                current_reasoning.push_str(&reasoning);
                                             }
                                         }
                                     }
@@ -658,40 +716,35 @@ impl Agent {
                 last_event_at = Instant::now();
             }
 
-            // 检查 thinking 时间限制（即使没有新 reasoning 内容也要检查）
-            // 这处理模型停发 reasoning 但不关流的情况
+            // 检查思考预算（即使没有新 reasoning 内容也要检查）—— 这处理
+            // 模型一次性吐出大段 reasoning 的情况。预算只影响转发/累积，
+            // 不中断请求。
             if !thinking_limit_reached {
-                let thinking_elapsed = thinking_started_at.elapsed();
                 let thinking_tokens = current_reasoning.len() / 4;
                 if thinking_tokens >= max_thinking_tokens {
                     thinking_limit_reached = true;
-                    thinking_limit_reached_at = Some(std::time::Instant::now());
                     crate::utils::logging::append_debug_log_line(&format!(
-                        "[THINKING] limit reached: {} tokens (max {}) — suppressing further reasoning",
+                        "[THINKING] display budget reached: {} tokens (max {}) — suppressing further reasoning to UI/history, stream continues",
                         thinking_tokens, max_thinking_tokens,
-                    ));
-                } else if thinking_elapsed >= max_thinking_duration {
-                    thinking_limit_reached = true;
-                    thinking_limit_reached_at = Some(std::time::Instant::now());
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[THINKING] limit reached: {:.1}s elapsed (max {}s) — suppressing further reasoning",
-                        thinking_elapsed.as_secs_f64(), max_thinking_duration.as_secs(),
                     ));
                 }
             }
 
-            // Abort runaway thinking: if the thinking limit was reached but the
-            // model still hasn't produced any text or tool calls within the grace
-            // period, drop the stream (cancelling the in-flight request) so the
-            // recovery nudge in process_llm_response can retry the turn.
-            if thinking_limit_reached && current_content.trim().is_empty() && tool_calls.is_empty()
-            {
-                if let Some(limit_at) = thinking_limit_reached_at {
-                    if limit_at.elapsed() >= thinking_abort_grace {
+            // 思考静默检测：只有当模型**停止产出 reasoning 增量**达到 grace
+            // 时才中断 —— 与 select! 里的看门狗同一口径（两者谁先到谁生效）。
+            //
+            // 这里刻意不再用 "thinking_limit_reached && 正文为空 && 无工具调用"
+            // 作为条件：长时间思考期间正文为空、无工具调用是**正常状态**，用它
+            // 当卡死证据会把合法的深度思考整条杀掉。判定信号必须是"流静默"。
+            if current_content.trim().is_empty() && tool_calls.is_empty() {
+                if let Some(last) = last_reasoning_at {
+                    if last.elapsed() >= thinking_abort_grace {
                         crate::utils::logging::append_debug_log_line(&format!(
-                            "[THINKING] aborting stream after {:.1}s grace (thinking limit reached, no content/tool_calls) — will trigger recovery",
-                            limit_at.elapsed().as_secs_f64(),
+                            "[THINKING] reasoning went silent for {:.1}s (total thinking {:.1}s) — breaking stream, will trigger recovery",
+                            last.elapsed().as_secs_f64(),
+                            first_reasoning_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
                         ));
+                        thinking_grace_expired = true;
                         break;
                     }
                 }
@@ -703,12 +756,58 @@ impl Agent {
         {
             let tail = reasoning_sanitizer.flush();
             if !tail.is_empty() && !thinking_limit_reached {
-                self.emit_direct_chunk(crate::types::StreamingChunk::reasoning_delta(&tail));
-                if self.stream_tx.is_some() {
-                    reasoning_streamed = true;
-                }
+                reasoning_streamed |= self.emit_reasoning_delta(&tail);
                 current_reasoning.push_str(&tail);
             }
+        }
+
+        // 流被 idle timeout 或 thinking grace 强制打断时，不能继续走下面的
+        // Success 收尾。否则空缓冲会被 process_llm_response 当成正常文本完成，
+        // 主循环随即输出 "Task completed"，而实际上请求已经断了。
+        // 这条路径沿用 provider 流错误的恢复阶梯：保留已经收到的文本，
+        // 让 RecoveryManager 决定重试 / 切 provider / 向用户报错。
+        if stream_idle_timed_out || thinking_grace_expired {
+            if !current_content.is_empty() {
+                let content = std::mem::take(&mut current_content);
+                let reasoning = std::mem::take(&mut current_reasoning);
+                let mut partial = StarMessage::assistant(content);
+                if !reasoning.is_empty() {
+                    partial.reasoning_content = Some(reasoning);
+                }
+                messages.push(partial);
+            }
+            let reason = if stream_idle_timed_out {
+                format!(
+                    "Stream idle timeout after {:.1}s without a provider event",
+                    idle_timeout.as_secs_f64()
+                )
+            } else {
+                // 报出真实的静默时长与累计思考时长。旧文案把 grace 当成
+                // "思考了多久"，用户看到 "after 10.0s" 误以为模型只思考了
+                // 10 秒就被砍 —— 实际是"停止产出 reasoning 达 10 秒"。
+                format!(
+                    "Thinking timeout after {:.1}s without usable content (reasoning stalled for {:.1}s after {:.1}s of thinking)",
+                    thinking_abort_grace.as_secs_f64(),
+                    last_reasoning_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
+                    first_reasoning_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
+                )
+            };
+            return self
+                .handle_llm_error(
+                    reason,
+                    messages,
+                    recovery_manager,
+                    loop_state,
+                    current_turn,
+                    estimated_tokens,
+                    context_window,
+                )
+                .await;
+        }
+
+        // 用户中断是正常的取消，不应进入错误恢复，也不应被记成一次成功完成。
+        if user_aborted {
+            return LlmResult::Error(AgentEvent::Done);
         }
 
         // Detect thinking-loop: model exhausted its thinking budget without
@@ -802,7 +901,7 @@ impl Agent {
         err_str: String,
         messages: &mut Vec<StarMessage>,
         recovery_manager: &mut RecoveryManager,
-        loop_state: &mut LoopState,
+        _loop_state: &mut LoopState,
         current_turn: i32,
         estimated_tokens: usize,
         context_window: usize,
@@ -849,24 +948,26 @@ impl Agent {
         if matches!(
             kind,
             LlmErrorKind::Network
+                | LlmErrorKind::StreamTimeout
+                | LlmErrorKind::ThinkingTimeout
                 | LlmErrorKind::ServerError
                 | LlmErrorKind::Overloaded
                 | LlmErrorKind::Unknown
         ) {
-            // `None` 表示次数用尽：不返回，落到下面的 RecoveryManager，
-            // 让它决定切 provider 还是收尾。
+            // 退避预算用尽后保留已知错误原因，不再落入未知断流的第二套重试。
             if let Some(result) = self
                 .backoff_retry(&err_str, kind, recovery_manager, current_turn)
                 .await
             {
                 return result;
             }
+            return LlmResult::Error(AgentEvent::Error(diagnose(&err_str)));
         }
 
         let agent_error = match kind {
             LlmErrorKind::ContextWindow => AgentError::PromptTooLong,
             LlmErrorKind::RateLimit => AgentError::RateLimit,
-            _ if err_str.contains("max_output_tokens") => AgentError::MaxOutputTokens,
+            LlmErrorKind::OutputLimit => AgentError::MaxOutputTokens,
             _ => AgentError::StreamingError,
         };
 
@@ -1187,7 +1288,7 @@ impl Agent {
     /// 网络 / 5xx / 过载错误的退避重试。
     ///
     /// 返回 `Some(LlmResult::Retry)` 表示已等待完毕、让外层重跑这一轮；
-    /// 返回 `None` 表示次数用尽，交回 `RecoveryManager` 走切 provider 那条路。
+    /// 返回 `None` 表示次数用尽，由调用方保留原始分类并结束重试。
     async fn backoff_retry(
         &mut self,
         err_str: &str,
@@ -1202,7 +1303,7 @@ impl Agent {
             return None;
         }
         // 计数按类别分桶：一次网络抖动不该消耗 5xx 的重试预算。
-        let key = format!("llm_backoff:{:?}", kind);
+        let key = crate::agent::loop_engineering::RetryBucket::Llm(kind);
         let attempt = recovery_manager
             .retry_counts
             .get(&key)
@@ -1253,6 +1354,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn phase_accuracy_first_chunk_requires_model_output_not_heartbeats() {
+        for chunk in [
+            json!({}),
+            json!({"usage": {"total_tokens": 1}}),
+            json!({"choices": [{"delta": {"role": "assistant"}}]}),
+            json!({"choices": [{"delta": {"content": "", "reasoning_content": " \n", "tool_calls": []}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ""}}]}}]}),
+            json!({"choices": [{"finish_reason": "stop", "delta": {}}]}),
+        ] {
+            assert!(!super::chunk_has_model_output(&chunk), "{chunk}");
+        }
+        for delta in [
+            json!({"content": "answer"}),
+            json!({"reasoning_content": "compare branches"}),
+            json!({"tool_calls": [{"index": 0, "id": "call-1"}]}),
+            json!({"tool_calls": [{"index": 0, "function": {"name": "Read"}}]}),
+            json!({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}),
+        ] {
+            let chunk = json!({"choices": [{"delta": delta}]});
+            assert!(super::chunk_has_model_output(&chunk), "{chunk}");
+        }
+    }
+
+    #[test]
     fn parse_usage_preserves_canonical_cache_telemetry() {
         let usage = json!({
             "prompt_tokens": 100,
@@ -1283,5 +1408,65 @@ mod tests {
 
         let empty = json!({ "prompt_tokens": 0, "total_tokens": 0 });
         assert!(parse_usage(empty.as_object().unwrap()).is_none());
+    }
+
+    /// 回归防线：思考中断必须由"流静默"驱动，不能由"正文为空且无工具调用"
+    /// 或"思考预算耗尽"驱动 —— 后两者在长时间思考期间都是**正常状态**。
+    ///
+    /// 真实事故：一个需要深度思考的需求被分类成 Simple（预算 5000 token ≈
+    /// 20k 字符），思考刚过预算就被判成 runaway loop，10s 宽限后整条流被杀，
+    /// 用户看到 "Thinking timeout after 10.0s"。重试同样失败，最终放弃。
+    ///
+    /// 这里锁的是源码级不变量（`call_llm` 的中断路径无法在单测里跑起来）。
+    /// 针字符串一律**运行时拼接**，否则断言会匹配到本测试自己的字面量，
+    /// 变成永远通过的空检查。
+    #[test]
+    fn thinking_abort_is_gated_on_stream_silence_not_content_presence() {
+        let src = include_str!("agent_llm.rs");
+        let join = |parts: &[&str]| parts.join(" ");
+
+        // 1. 中断条件必须读 `last_reasoning_at`（流静默），而不是
+        //    `thinking_limit_reached_at`（预算耗尽时刻）。
+        assert!(
+            src.contains(&join(&["last.elapsed()", ">=", "thinking_abort_grace"])),
+            "abort must be driven by reasoning silence"
+        );
+        assert!(
+            !src.contains(&join(&["limit_at.elapsed()", ">=", "thinking_abort_grace"])),
+            "abort must not be driven by the budget-exhaustion timestamp"
+        );
+
+        // 2. 每个 reasoning 增量都必须刷新存活时间戳 —— 且刷新必须发生在
+        //    预算判断之外，否则预算耗尽后模型仍在思考，却因不再刷新而被误判
+        //    成静默（这正是旧实现杀掉深度思考的直接原因）。
+        let refresh = join(&["last_reasoning_at", "=", "Some(now);"]);
+        assert!(
+            src.contains(&refresh),
+            "every reasoning delta must refresh the liveness timestamp"
+        );
+        // 存活刷新不得被 `&& !thinking_limit_reached` 挡住。
+        let guarded = join(&[
+            "&&",
+            "!thinking_limit_reached",
+            "{",
+            "//",
+            "Refresh",
+        ]);
+        assert!(
+            !src.contains(&guarded),
+            "liveness refresh must not be skipped once the display budget is exhausted"
+        );
+
+        // 3. 预算耗尽只做展示抑制，不得与中断绑定。
+        assert!(
+            src.contains("display budget reached"),
+            "budget exhaustion must be reported as display suppression"
+        );
+
+        // 4. 已删除的时长上限旋钮不得复活：它是"思考太久就杀"的根源。
+        assert!(
+            !src.contains(&join(&["STAR_MAX_THINKING_SECS"])),
+            "the wall-clock thinking kill switch must stay removed"
+        );
     }
 }

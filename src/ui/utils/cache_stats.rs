@@ -63,6 +63,24 @@ pub fn token_signature(usage: &CacheUsage) -> String {
     )
 }
 
+/// 按 token 总量加权计算命中率：缓存命中 token / 总输入 token。
+///
+/// 简单平均每次调用的百分比会让「一次 100 token 的未命中」与「一次 10000 token
+/// 的 99% 命中」等权，把实际收益严重低估成 49.5%。缓存命中率的定义是命中量
+/// 占总量的比例，因此必须按 token 加权。用 u64 累加也避免 u32 溢出。
+fn weighted_hit_rate<'a>(usages: impl Iterator<Item = &'a CacheUsage>) -> Option<f64> {
+    let (reads, total) = usages.fold((0u64, 0u64), |(reads, total), usage| {
+        let denom = usage.input_tokens as u64
+            + usage.cache_creation_input_tokens as u64
+            + usage.cache_read_input_tokens as u64;
+        (
+            reads + usage.cache_read_input_tokens as u64,
+            total + denom,
+        )
+    });
+    (total > 0).then_some(reads as f64 / total as f64 * 100.0)
+}
+
 /// 缓存统计管理器
 pub struct CacheStatsManager {
     /// 当前状态
@@ -112,56 +130,14 @@ impl CacheStatsManager {
         &self.history
     }
     
-    /// 获取平均命中率
+    /// 获取整体命中率（按 token 加权）
     pub fn get_average_hit_rate(&self) -> Option<f64> {
-        if self.history.is_empty() {
-            return None;
-        }
-        
-        let total_hit_rate: f64 = self.history
-            .iter()
-            .filter_map(|usage| compute_hit_rate(usage))
-            .sum();
-        
-        let count = self.history
-            .iter()
-            .filter(|usage| compute_hit_rate(usage).is_some())
-            .count();
-        
-        if count == 0 {
-            return None;
-        }
-        
-        Some(total_hit_rate / count as f64)
+        weighted_hit_rate(self.history.iter())
     }
     
-    /// 获取最近N次的平均命中率
+    /// 获取最近N次的命中率（按 token 加权）
     pub fn get_recent_hit_rate(&self, n: usize) -> Option<f64> {
-        let recent: Vec<&CacheUsage> = self.history
-            .iter()
-            .rev()
-            .take(n)
-            .collect();
-        
-        if recent.is_empty() {
-            return None;
-        }
-        
-        let total_hit_rate: f64 = recent
-            .iter()
-            .filter_map(|usage| compute_hit_rate(usage))
-            .sum();
-        
-        let count = recent
-            .iter()
-            .filter(|usage| compute_hit_rate(usage).is_some())
-            .count();
-        
-        if count == 0 {
-            return None;
-        }
-        
-        Some(total_hit_rate / count as f64)
+        weighted_hit_rate(self.history.iter().rev().take(n))
     }
     
     /// 清空历史记录
@@ -216,4 +192,30 @@ pub fn format_cache_stats(manager: &CacheStatsManager) -> String {
         .unwrap_or_else(|| "--:--".to_string());
     
     format!("Cache {} {}", hit_rate_str, reset_time)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weighted_hit_rate_reflects_token_volume_not_call_count() {
+        let mut manager = CacheStatsManager::new();
+        manager.update(create_cache_usage(100, 0, 0)); // 0%，100 tokens
+        manager.update(create_cache_usage(100, 0, 9900)); // 99%，10000 tokens
+
+        // 简单平均会报 49.5%；按 token 加权是真 99%。
+        let rate = manager.get_average_hit_rate().expect("rate");
+        assert!((rate - 99.0).abs() < 0.01, "actual: {rate}");
+        assert!(
+            (manager.get_recent_hit_rate(1).unwrap() - 99.0).abs() < 0.01
+        );
+    }
+
+    #[test]
+    fn zero_token_history_has_no_rate() {
+        let mut manager = CacheStatsManager::new();
+        manager.update(create_cache_usage(0, 0, 0));
+        assert_eq!(manager.get_average_hit_rate(), None);
+    }
 }

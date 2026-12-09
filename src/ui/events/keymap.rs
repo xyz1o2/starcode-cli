@@ -40,6 +40,8 @@ pub enum GlobalBinding {
     QuickOpen,
     /// Ctrl+R — 历史搜索
     HistorySearch,
+    /// Ctrl+S — 暂存、恢复或交换输入草稿
+    StashPrompt,
     /// Ctrl+C — 复制选区 / 中断生成 / 连按两次退出
     CopyOrInterrupt,
     /// Ctrl+D — 退出
@@ -48,9 +50,11 @@ pub enum GlobalBinding {
     ClearScreen,
     /// Ctrl+V — 粘贴
     Paste,
+    /// Alt+Shift+Backspace — 撤回最近尚未消费的补充消息
+    WithdrawMessage,
     /// F1 — 帮助
     ToggleHelp,
-    /// Shift+Tab — 切换 Plan/Build
+    /// Shift+Tab — 循环切换权限模式
     TogglePlanMode,
     /// Alt+P — 折叠/展开长输入
     FoldInput,
@@ -71,10 +75,12 @@ impl GlobalBinding {
             Self::SearchChat => "Ctrl+F",
             Self::QuickOpen => "Ctrl+Shift+P",
             Self::HistorySearch => "Ctrl+R",
+            Self::StashPrompt => "Ctrl+S",
             Self::CopyOrInterrupt => "Ctrl+C",
             Self::Exit => "Ctrl+D",
             Self::ClearScreen => "Ctrl+L",
-            Self::Paste => "Ctrl+V",
+            Self::Paste => "Ctrl+V / Ctrl+Alt+V",
+            Self::WithdrawMessage => "Alt+Shift+Backspace",
             Self::ToggleHelp => "F1",
             Self::TogglePlanMode => "Shift+Tab",
             Self::FoldInput => "Alt+P",
@@ -87,9 +93,8 @@ impl GlobalBinding {
 /// 带帮助文案的注册表条目。
 pub struct BindingDoc {
     pub binding: GlobalBinding,
-    /// 帮助文案的中英文键，由 `i18n::t` 在渲染时填充。
-    pub zh: &'static str,
-    pub en: &'static str,
+    /// 帮助文案在 i18n 词典里的 key，由 `i18n::t1` 在渲染时填充。
+    pub key: &'static str,
 }
 
 /// 帮助弹窗「控制」一节的内容，**由注册表生成**。
@@ -98,83 +103,75 @@ pub struct BindingDoc {
 pub const GLOBAL_BINDINGS: &[BindingDoc] = &[
     BindingDoc {
         binding: GlobalBinding::TogglePalette,
-        zh: "打开命令面板",
-        en: "Open command palette",
+        key: "ui.help.key.toggle_palette",
     },
     BindingDoc {
         binding: GlobalBinding::ToggleTasks,
-        zh: "切换任务面板",
-        en: "Toggle tasks",
+        key: "ui.help.key.toggle_tasks",
     },
     BindingDoc {
         binding: GlobalBinding::ToggleTranscript,
-        zh: "切换详细输出（transcript）",
-        en: "Verbose output (transcript)",
+        key: "ui.help.key.toggle_transcript",
     },
     BindingDoc {
         binding: GlobalBinding::GlobalSearch,
-        zh: "全局搜索代码",
-        en: "Search across files",
+        key: "ui.help.key.global_search",
     },
     BindingDoc {
         binding: GlobalBinding::SearchChat,
-        zh: "在本对话中搜索",
-        en: "Search this conversation",
+        key: "ui.help.key.search_chat",
     },
     BindingDoc {
         binding: GlobalBinding::QuickOpen,
-        zh: "快速打开文件",
-        en: "Quick open file",
+        key: "ui.help.key.quick_open",
     },
     BindingDoc {
         binding: GlobalBinding::HistorySearch,
-        zh: "搜索历史输入",
-        en: "Search input history",
+        key: "ui.help.key.history_search",
+    },
+    BindingDoc {
+        binding: GlobalBinding::StashPrompt,
+        key: "ui.help.key.stash_prompt",
     },
     BindingDoc {
         binding: GlobalBinding::CopyOrInterrupt,
-        zh: "复制选区 / 中断生成 / 清空输入（连按两次退出）",
-        en: "Copy selection / interrupt / clear input (press twice to exit)",
+        key: "ui.help.key.copy_or_interrupt",
     },
     BindingDoc {
         binding: GlobalBinding::ClearScreen,
-        zh: "清屏",
-        en: "Clear screen",
+        key: "ui.help.key.clear_screen",
     },
     BindingDoc {
         binding: GlobalBinding::Paste,
-        zh: "粘贴剪贴板内容",
-        en: "Paste from clipboard",
+        key: "ui.help.key.paste",
+    },
+    BindingDoc {
+        binding: GlobalBinding::WithdrawMessage,
+        key: "ui.help.key.withdraw_message",
     },
     BindingDoc {
         binding: GlobalBinding::ToggleHelp,
-        zh: "显示/隐藏本帮助",
-        en: "Toggle this help",
+        key: "ui.help.key.toggle_help",
     },
     BindingDoc {
         binding: GlobalBinding::Exit,
-        zh: "退出程序",
-        en: "Exit",
+        key: "ui.help.key.exit",
     },
     BindingDoc {
         binding: GlobalBinding::TogglePlanMode,
-        zh: "切换 Plan/Build",
-        en: "Toggle Plan/Build",
+        key: "ui.help.key.toggle_plan_mode",
     },
     BindingDoc {
         binding: GlobalBinding::FoldInput,
-        zh: "折叠/展开长输入",
-        en: "Fold/unfold long input",
+        key: "ui.help.key.fold_input",
     },
     BindingDoc {
         binding: GlobalBinding::CycleThinking,
-        zh: "切换思考深度（◌/○/◐/●）",
-        en: "Cycle thinking depth (◌/○/◐/●)",
+        key: "ui.help.key.cycle_thinking",
     },
     BindingDoc {
         binding: GlobalBinding::CycleTheme,
-        zh: "切换主题",
-        en: "Cycle theme",
+        key: "ui.help.key.cycle_theme",
     },
 ];
 
@@ -187,7 +184,11 @@ pub fn binding_for(key: &KeyEvent) -> Option<GlobalBinding> {
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     if ctrl && alt {
-        return None;
+        // 部分终端截获 Ctrl+V；备用组合键仍走同一粘贴处理路径。
+        return match key.code {
+            KeyCode::Char('v') | KeyCode::Char('V') => Some(GlobalBinding::Paste),
+            _ => None,
+        };
     }
 
     if ctrl {
@@ -199,6 +200,7 @@ pub fn binding_for(key: &KeyEvent) -> Option<GlobalBinding> {
             KeyCode::Char('f') => GlobalBinding::SearchChat,
             KeyCode::Char('p') if shift => GlobalBinding::QuickOpen,
             KeyCode::Char('r') => GlobalBinding::HistorySearch,
+            KeyCode::Char('s') if !shift => GlobalBinding::StashPrompt,
             KeyCode::Char('c') => GlobalBinding::CopyOrInterrupt,
             KeyCode::Char('d') => GlobalBinding::Exit,
             KeyCode::Char('l') => GlobalBinding::ClearScreen,
@@ -210,6 +212,7 @@ pub fn binding_for(key: &KeyEvent) -> Option<GlobalBinding> {
 
     if alt {
         return match key.code {
+            KeyCode::Backspace if shift => Some(GlobalBinding::WithdrawMessage),
             KeyCode::Char('p') | KeyCode::Char('P') => Some(GlobalBinding::FoldInput),
             // Alt+T 循环思考深度；Alt+Shift+T 切主题。两者共用 Alt+T 前缀，
             // 用 shift 位区分（此前是靠 `ch.is_uppercase()` 判断字符大小写，
@@ -267,7 +270,11 @@ pub fn map_key(state: &crate::ui::state::ChatState, key: &KeyEvent) -> Option<Ui
     match key.code {
         KeyCode::Up if overlay => Some(UiAction::SelectPrev),
         KeyCode::Down if overlay => Some(UiAction::SelectNext),
-        KeyCode::Enter if overlay => Some(UiAction::AcceptSuggestion),
+        // Shift+Enter 留给输入框换行：浮层开着时它也不能被「采纳建议」吃掉，
+        // 否则「想换行却发出了消息」。不带 SHIFT 的 Enter 行为不变。
+        KeyCode::Enter if overlay && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            Some(UiAction::AcceptSuggestion)
+        }
         KeyCode::Tab | KeyCode::Char('\t')
             if state.show_mention_hints || state.show_command_hints =>
         {
@@ -291,6 +298,53 @@ mod tests {
             binding_for(&key(KeyCode::Char('a'), KeyModifiers::NONE)),
             None
         );
+    }
+
+    #[test]
+    fn shift_enter_never_accepts_a_suggestion() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.show_command_hints = true;
+        state.command_hints = vec!["/help - Show help".into()];
+
+        // 浮层开着：普通 Enter 仍然采纳建议。
+        assert_eq!(
+            map_key(&state, &key(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiAction::AcceptSuggestion)
+        );
+        // Shift+Enter 留给输入框换行，不能被「采纳建议」吃掉 —— 否则想换行却发了消息。
+        assert_eq!(
+            map_key(&state, &key(KeyCode::Enter, KeyModifiers::SHIFT)),
+            None
+        );
+        // 没有浮层时两者都不属于浮层键。
+        state.show_command_hints = false;
+        state.command_hints.clear();
+        assert_eq!(
+            map_key(&state, &key(KeyCode::Enter, KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            map_key(&state, &key(KeyCode::Enter, KeyModifiers::SHIFT)),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_s_stash_does_not_claim_shift_or_alt_variants() {
+        assert_eq!(
+            binding_for(&key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            Some(GlobalBinding::StashPrompt)
+        );
+        for modifiers in [
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyModifiers::NONE,
+        ] {
+            assert_ne!(
+                binding_for(&key(KeyCode::Char('s'), modifiers)),
+                Some(GlobalBinding::StashPrompt)
+            );
+        }
     }
 
     #[test]
@@ -364,6 +418,38 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_paste_has_a_terminal_fallback_binding() {
+        for code in [KeyCode::Char('v'), KeyCode::Char('V')] {
+            assert_eq!(
+                binding_for(&key(code, KeyModifiers::CONTROL | KeyModifiers::ALT)),
+                Some(GlobalBinding::Paste)
+            );
+        }
+        assert_eq!(
+            binding_for(&key(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn withdrawal_does_not_override_alt_backspace_word_deletion() {
+        assert_eq!(
+            binding_for(&key(KeyCode::Backspace, KeyModifiers::ALT)),
+            None
+        );
+        assert_eq!(
+            binding_for(&key(
+                KeyCode::Backspace,
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
+            Some(GlobalBinding::WithdrawMessage)
+        );
+    }
+
+    #[test]
     fn registry_labels_are_unique() {
         let mut labels: Vec<&str> = GLOBAL_BINDINGS.iter().map(|b| b.binding.label()).collect();
         labels.sort_unstable();
@@ -386,10 +472,12 @@ mod tests {
             GlobalBinding::SearchChat,
             GlobalBinding::QuickOpen,
             GlobalBinding::HistorySearch,
+            GlobalBinding::StashPrompt,
             GlobalBinding::CopyOrInterrupt,
             GlobalBinding::Exit,
             GlobalBinding::ClearScreen,
             GlobalBinding::Paste,
+            GlobalBinding::WithdrawMessage,
             GlobalBinding::ToggleHelp,
             GlobalBinding::TogglePlanMode,
             GlobalBinding::FoldInput,

@@ -107,7 +107,7 @@
 | 标准 | 形态 | 取什么 | 留什么 |
 |---|---|---|---|
 | **A2A**（Google → Linux Foundation，v1.0 于 2025-11 批准） | Agent Card 发现 + HTTP/JSON-RPC + 长任务 + webhook push | 发现（Agent Card）、寻址 URL、任务状态回购回 | 它的 task 生命周期（本仓库已有 notification 语义，不重造） |
-| **MCP** | 客户端↔服务器工具协议 | stdio/TCP 传输层的成帧（LSP 风格 Content-Length 头） | 客户端角色（本仓库是 agent↔agent，不是宿主↔工具） |
+| **MCP** | 客户端↔服务器工具协议 | stdio/TCP 传输层的逐行 JSON 成帧（每行一条消息；HTTP/SSE 走 JSON-RPC 消息体） | 客户端角色（本仓库是 agent↔agent，不是宿主↔工具） |
 | **社区 swarm 编排**（claude-swarm 等） | git 分支 / 文件信箱 / tmux+SSH | 「文件即邮箱」的降级路径 | 无协议、无对账——正是 §2 断点 1 的死信反模式 |
 
 结论：**不整体拥抱 A2A**（它的 Agent Card / OAuth / 签名链对局域网可信
@@ -137,14 +137,28 @@ HTTP+JSON 承载、回执语义 —— 包在本仓库已有的 `AgentMessage` �
 1. **进程内 hub 是唯一的语义层**，RemoteBridge 只是一条投递管道。远端
    消息落进本地 mailbox 后，走现成的「turn 开头 drain → user-role XML」
    消费路径，两个身份（lead/worker）同时受益的结论原样成立。
-2. **发现**：对标 A2A，`GET /.well-known/star-agent.json` 返回
-   `{ identity, mail_inbox_url, version, capabilities }`。局域网内
-   显式配置对端列表（`STAR_AGENT_PEERS="http://10.0.0.5:7901,…"`），
-   不做 mDNS 自动发现（v1 保持可审计）。
+2. **发现**：两层。
+   - **静态/可审计层**（默认）：对标 A2A，`GET /.well-known/star-agent.json`
+     返回 `{ kind, version, inbox_path, auth }`；对端列表由
+     `STAR_AGENT_PEERS="http://10.0.0.5:7901,…"` 显式给出，
+     `/agent-mail probe` 逐个核实。
+   - **自动发现层**（opt-in，`STAR_AGENT_DISCOVERY=1`）：
+     `messaging/discovery.rs` 周期性向组播组发一条 [`Beacon`]（TTL=1，仅本局域网），
+     组播地址**没有默认值** —— 组地址属于网络环境的一部分，必须由
+     `STAR_AGENT_DISCOVERY_ADDR=<group>[:<port>]` 显式给出（默认端口
+     `STAR_AGENT_DISCOVERY_PORT` / `9530`）；未配置时自动发现降级为
+     `STAR_AGENT_DISCOVERY_UNICAST` 单播兜底。监听该组写入进程级
+     `PeerDirectory`；收到陌生实例立刻回发一次信标；**信标不可信**：它只用于
+     「看见」对端，鉴权与投递仍由 Bearer 共享密钥 + 入站闸门负责；向
+     发现到的对端转发内容必须显式 `STAR_AGENT_DISCOVERY_FORWARD=1`，
+     且对端要 bearer 而本机无密钥时跳过（`filter_discovered_for_forward`）。
+     `/agent-mail discover` 展示目录内容。
 3. **寻址延续两路 + 广播**：`to=name` 先查进程内 registry，未命中且
-   配置了 peers → 查各 peer 的 well-known 卡片转发；`to="lead"` 是
+   有对端 → 扇出到全部对端；`to=name@peer` **定向**投到匹配 `peer`
+   （实例名 / instance_id / base_url 子串 / 来源 IP）的对端，没有任何
+   对端匹配时显式报 `UnknownPeer`（绝不退化成群发）；`to="lead"` 是
    远端进程主 agent 的固定身份；`"*"` 只在**本进程**内广播，跨机广播
-   显式用 `"*all"`（避免误伤不同项目目录的进程）。
+   显式用 `"*all"`（本地广播 + 转发全部对端；入站把 `*all` 归一为 `*`）。
 4. **投递语义 = HTTP 202 + 进程内 deliver**：接收方把消息写进自己
    mailbox 后回 `{status:"queued", mailbox:"<identity>"}`；不回 ack 的
    peer 记为 `unreachable`，发送方显式报 UnknownTarget（与 §3 「无死信」
@@ -166,6 +180,11 @@ HTTP+JSON 承载、回执语义 —— 包在本仓库已有的 `AgentMessage` �
 | 5.4a | listener 挂生产装配：`AgentRequest::InitAgentMail`（UI 启动时发一次）→ worker 读 `STAR_AGENT_MAIL_*` env → `spawn_inbound_listener`；默认关闭，失败折 `[AgentMail]` 日志 | ✅ |
 | 5.3 | `/.well-known/star-agent.json` 发现 + `/agent-mail probe` 逐对端探测卡片（kind/version/inbox/auth 对账）；不做 mDNS（§7.2 第 2 条：保持可审计） | ✅ |
 | 5.4b | `/agent-mail` 状态命令：listener/peers 配置真相（env 读数）+ `probe` 子命令探测对端；`every_top_level_command_lands_in_a_help_category` 守住 /help 可见性 | ✅ |
+| 5.5 | 自动发现：UDP 组播信标 + 单播兜底 + 进程级 `PeerDirectory`；信标不可信，出站需 `STAR_AGENT_DISCOVERY_FORWARD` opt-in；`/agent-mail discover` 展示 | ✅ `messaging/discovery.rs` |
+| 5.6 | `name@peer` 定向路由（`resolve_outbound_route`）+ `*all` 贯通（发送端本地广播 + 转发、入站归一）；`start_mail_surface` 作为唯一幂等装配入口（交互 + headless） | ✅ `messaging/remote.rs` / `subagent/runner.rs` |
+
+> 历史：`core/lan_pipes` 曾是一个假装做组播的空壳（无 socket、`send_message`
+> 不发、`message_queue` 恒空），已删除；真实实现在 `messaging/discovery.rs`。
 
 E2E（`two_process_cross_forward_lands_in_peer_mailbox`）：两个 hub + 两个 listener
 模拟两个 StarCode 进程，本地未命中 → HTTP 转发 → 对端 mailbox 落箱 → drain 消费，

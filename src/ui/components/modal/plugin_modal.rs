@@ -133,10 +133,6 @@ fn tabs_line(active: PluginTab) -> Line<'static> {
     Line::from(spans)
 }
 
-fn truncate_str(s: &str, max: usize) -> String {
-    crate::ui::utils::text::truncate_display(s, max)
-}
-
 fn plugin_status_icon(enabled: bool) -> Span<'static> {
     if enabled {
         Span::styled("●", Style::default().fg(Color::Green))
@@ -188,7 +184,7 @@ fn discover_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
     }
     if let Some(hint) = &state.plugin_errors_hint {
         lines.push(Line::from(Span::styled(
-            format!("  ⚠ {}", hint),
+            format!("  {}", hint),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -254,11 +250,17 @@ fn discover_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
             Span::raw(" "),
             radio,
             Span::styled(
-                format!(" {:<22}", truncate_str(&row.plugin.name, 22)),
+                format!(
+                    " {:<22}",
+                    crate::ui::utils::text::truncate_display(&row.plugin.name, 22)
+                ),
                 style,
             ),
             Span::styled(
-                format!(" {:<12}", truncate_str(&row.marketplace, 12)),
+                format!(
+                    " {:<12}",
+                    crate::ui::utils::text::truncate_display(&row.marketplace, 12)
+                ),
                 if selected {
                     style
                 } else {
@@ -266,7 +268,10 @@ fn discover_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
                 },
             ),
             Span::styled(
-                format!(" {}", truncate_str(&row.plugin.description, 36)),
+                format!(
+                    " {}",
+                    crate::ui::utils::text::truncate_display(&row.plugin.description, 36)
+                ),
                 if selected {
                     style
                 } else {
@@ -322,9 +327,18 @@ fn installed_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
         lines.push(Line::from(vec![
             Span::raw("  "),
             plugin_status_icon(p.entry.enabled),
-            Span::styled(format!(" {:<22}", truncate_str(&p.entry.name, 22)), style),
             Span::styled(
-                format!(" {:<8}", truncate_str(&p.entry.install_type, 8)),
+                format!(
+                    "{:<22}",
+                    crate::ui::utils::text::truncate_display(&p.entry.name, 22)
+                ),
+                style,
+            ),
+            Span::styled(
+                format!(
+                    " {:<8}",
+                    crate::ui::utils::text::truncate_display(&p.entry.install_type, 8)
+                ),
                 if selected {
                     style
                 } else {
@@ -341,7 +355,10 @@ fn installed_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
                 }),
             ),
             Span::styled(
-                format!(" {}", truncate_str(&p.entry.source, 32)),
+                format!(
+                    " {}",
+                    crate::ui::utils::text::truncate_display(&p.entry.source, 32)
+                ),
                 crate::ui::themes::theme::muted_style(),
             ),
         ]));
@@ -455,13 +472,22 @@ fn marketplaces_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
         lines.push(Line::from(vec![
             Span::raw("  "),
             Span::styled("●", Style::default().fg(Color::Green)),
-            Span::styled(format!(" {:<22}", truncate_str(&m.name, 22)), style),
+            Span::styled(
+                format!(
+                    "{:<22}",
+                    crate::ui::utils::text::truncate_display(&m.name, 22)
+                ),
+                style,
+            ),
             Span::styled(
                 format!(" {} plugins", count),
                 crate::ui::themes::theme::muted_style(),
             ),
             Span::styled(
-                format!("  {}", truncate_str(&m.source, 36)),
+                format!(
+                    " {}",
+                    crate::ui::utils::text::truncate_display(&m.source, 36)
+                ),
                 if selected {
                     style
                 } else {
@@ -520,10 +546,13 @@ fn errors_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
         let (kind, retryable, color) = classify_plugin_error(err);
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled("✗", Style::default().fg(Color::Red)),
+            Span::styled("", Style::default().fg(Color::Red)),
             Span::styled(format!(" {} ", kind), Style::default().fg(color)),
             Span::styled(format!(" {}: ", name), style),
-            Span::styled(truncate_str(err, 48), Style::default().fg(Color::Yellow)),
+            Span::styled(
+                crate::ui::utils::text::truncate_display(err, 48),
+                Style::default().fg(Color::Yellow),
+            ),
             if retryable {
                 Span::styled("  [R]", Style::default().fg(Color::Cyan))
             } else {

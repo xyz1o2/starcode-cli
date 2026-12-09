@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// 自动触发器类型——**同分时的**优先级（从高到低排列）。
+/// 自动触发器类型，同分时用于稳定排序。
 ///
 /// # 排序规则改了：分数优先，kind 只做平手裁决
 ///
@@ -15,8 +15,6 @@ use std::sync::OnceLock;
 /// 才按 Verification > CodebaseSearch > … 的安全序兜底。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum AutoTriggerKind {
-    /// 验证（编辑后必须检查，语义上最硬）
-    Verification = 10,
     /// 语义搜索
     CodebaseSearch = 5,
     /// JSON回退（已检测到行动意图但无工具调用）
@@ -31,8 +29,6 @@ pub(crate) enum AutoTriggerKind {
     ProjectMap = 0,
     /// 真实符号名地图（中文/自然语言需求的代码词典）。
     RepoMap = 6,
-    /// 已知符号的源码 + callers/callees + 影响面。
-    Explore = 7,
 }
 
 /// 触发器评估结果。
@@ -117,10 +113,10 @@ impl RouteFlags {
 
 /// 评估所有可用的自动触发器，返回**分数最高**的那个。
 ///
-/// `verification_required` 走短路：编辑后必须验证，不是打分能压过去的。
+/// 编辑验证在下一次 provider 请求前处理，文本终稿不会触发额外工具调用。
 pub(crate) fn select_best_auto_trigger(
-    verification_required: bool,
-    skip_verification: bool,
+    _verification_required: bool,
+    _skip_verification: bool,
     user_input: &str,
     current_content: &str,
     active_tools: &HashSet<String>,
@@ -133,8 +129,8 @@ pub(crate) fn select_best_auto_trigger(
     available_skills: &SkillAvailability,
 ) -> Option<TriggerEval> {
     select_best_auto_trigger_with_flags(
-        verification_required,
-        skip_verification,
+        false,
+        false,
         user_input,
         current_content,
         active_tools,
@@ -151,8 +147,8 @@ pub(crate) fn select_best_auto_trigger(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_best_auto_trigger_with_flags(
-    verification_required: bool,
-    skip_verification: bool,
+    _verification_required: bool,
+    _skip_verification: bool,
     user_input: &str,
     current_content: &str,
     active_tools: &HashSet<String>,
@@ -167,16 +163,7 @@ pub(crate) fn select_best_auto_trigger_with_flags(
 ) -> Option<TriggerEval> {
     let mut candidates: Vec<TriggerEval> = Vec::new();
 
-    // 验证触发器 — 短路：安全约束优先于任何相关性打分
-    if verification_required && !skip_verification {
-        candidates.push(TriggerEval {
-            kind: AutoTriggerKind::Verification,
-            score: 100,
-            reason: "edits_detected_requires_verification",
-            detail: "verification_required && !skip_verification".to_string(),
-        });
-    }
-
+    // 编辑债务在下一次 provider 请求前处理；终稿已经流出后不能再强塞检查。
     // 语义搜索 — 只有真的像"跨文件排序定位"时才进候选
     if let Some(score) = score_rank_locate_route(user_input) {
         if should_trigger_codebase_search_with_flag(
@@ -194,20 +181,6 @@ pub(crate) fn select_best_auto_trigger_with_flags(
                 detail: describe_rank_locate_route(user_input),
             });
         }
-    }
-
-    // 结构调查：已知函数/模块，想看调用链与影响面。这个槽不能依赖模型
-    // 自己先想起 CodeGraph；当用户明确问 callers/impact 时由框架直接投放。
-    if looks_like_structure_question(user_input)
-        && !codebase_search_attempted
-        && active_tools.contains("CodeGraph")
-    {
-        candidates.push(TriggerEval {
-            kind: AutoTriggerKind::Explore,
-            score: 84,
-            reason: "structural_explore_request",
-            detail: "callers_callees_impact_question".to_string(),
-        });
     }
 
     // JSON回退 — 检测到行动意图但模型没返回工具调用
@@ -477,7 +450,7 @@ fn score_rank_locate_route(user_input: &str) -> Option<u32> {
     if names_another_tool(&lower) {
         return None;
     }
-    // 精确标识符形状（`::`、路径、glob、正则、snake_case）→ Grep / Glob / CodeGraph。
+    // 精确标识符形状（`::`、路径、glob、正则、snake_case）→ Grep / Glob。
     if has_exact_identifier_shape(raw) {
         return None;
     }
@@ -599,7 +572,7 @@ fn describe_rank_locate_route(user_input: &str) -> String {
         return format!("veto: named another tool => [{lower}]");
     }
     if has_exact_identifier_shape(user_input) {
-        return format!("veto: exact-token shape (Grep/Glob/CodeGraph owns this) => [{lower}]");
+        return format!("veto: exact-token shape (Grep/Glob owns this) => [{lower}]");
     }
     // 概念词现在是**扣分**而不是否决，所以不能报成 "veto:" ——
     // 那会让排障时以为「被判死了」，而实际上它只是被压低了分数。
@@ -888,27 +861,6 @@ fn looks_like_overview_question(user_input: &str) -> bool {
         "上手",
     ];
     MARKERS.iter().any(|m| lower.contains(m))
-}
-
-fn looks_like_structure_question(user_input: &str) -> bool {
-    let lower = user_input.to_lowercase();
-    [
-        "who calls",
-        "callers",
-        "callees",
-        "impact",
-        "blast radius",
-        "what calls",
-        "调用者",
-        "谁调用",
-        "调用链",
-        "影响面",
-        "影响范围",
-        "怎么走",
-        "会影响什么",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
 }
 
 /// 检查是否应该触发导航技能
@@ -1231,7 +1183,7 @@ mod tests {
         assert_eq!(normalize_for_markers("the where is x"), "where is x");
     }
 
-    /// 精确 token 的**反向**样本：Grep / Glob / CodeGraph 才是对的那个工具。
+    /// 精确 token 的**反向**样本：Grep / Glob 才是对的那个工具。
     ///
     /// 这一条是本次修复的核心守卫：以前谓词根本不读提问内容，打开开关就对
     /// 这些问题也盲打一发。
@@ -1409,9 +1361,9 @@ mod tests {
         assert_eq!(picked.score, 10);
     }
 
-    /// 回归：编辑后必须验证，短路优先级不能被分数压过去。
+    /// 终稿阶段不再根据遗留编辑债务合成验证调用。
     #[test]
-    fn verification_short_circuits_scoring() {
+    fn verification_does_not_reopen_a_text_only_final_response() {
         let picked = select_best_auto_trigger_with_flags(
             true,
             false,
@@ -1429,9 +1381,8 @@ mod tests {
         );
         assert_eq!(
             picked.as_ref().map(|p| p.kind),
-            Some(AutoTriggerKind::Verification)
+            Some(AutoTriggerKind::CodebaseSearch)
         );
-        assert_eq!(picked.map(|p| p.score), Some(100));
     }
 
     /// 强扫面信号 + 模型沉默 → 选 CodebaseSearch，且带可解释的 detail。

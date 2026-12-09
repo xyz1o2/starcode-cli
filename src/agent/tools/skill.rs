@@ -1,7 +1,7 @@
 use crate::agent::skills::{register_custom_subagents, SubAgentManager, SubTask};
 use crate::core::tools::{
-    BaseDeclarativeTool, Kind, ToolCallConfirmationDetails, ToolError, ToolInvocation,
-    ToolLocation, ToolResult as CoreToolResult,
+    BaseDeclarativeTool, Kind, ToolError, ToolInvocation, ToolLocation,
+    ToolResult as CoreToolResult,
 };
 
 use async_trait::async_trait;
@@ -9,13 +9,14 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::core::config::Config;
+use crate::core::i18n;
 use crate::llm::client::StarClient;
 
 pub struct SkillTool {
     manager: Arc<SubAgentManager>,
     description: String,
     available_skill_names: Vec<String>,
-    /// 项目根 —— 用户自定义 SKILL.md（`.star/skills/`）的查找位置。
+    /// 项目根，用于统一 catalog 的技能发现。
     project_root: std::path::PathBuf,
     /// 消息总线 —— skill 的 `allowed-tools` / `disallowed-tools` 要写进
     /// 策略引擎（per-turn）。
@@ -50,14 +51,8 @@ impl SkillTool {
             description.push_str(" Includes custom skills loaded from project/user .star/agents.");
         }
 
-        // 用户目录里的 SKILL.md（`.star/skills/`）也算可用 skill。
-        //
-        // 内置 skill 下线后，这是**唯一**的 prompt 型 skill 来源 ——
-        // 不告诉模型有哪些，模型根本不会想到去调它们。
-        //
-        // 只列**模型可调用**的：`disable-model-invocation: true` 的 skill
-        // 不该出现在模型的可用清单里（Claude Code 语义：它的 description
-        // 也不进上下文）。
+        // 统一 catalog 提供 Star 与 Claude 兼容目录中的 prompt 技能。
+        // 只展示模型可调用的定义，调用 ID 与实际查找保持一致。
         let user_skills = list_model_callable_skills(&config.target_dir().clone());
         if !user_skills.is_empty() {
             let names: Vec<String> = user_skills.iter().map(|s| s.name.clone()).collect();
@@ -70,7 +65,12 @@ impl SkillTool {
         Self {
             manager: Arc::new(manager),
             description,
-            available_skill_names,
+            available_skill_names: {
+                available_skill_names.extend(user_skills.iter().map(|s| s.name.clone()));
+                available_skill_names.sort();
+                available_skill_names.dedup();
+                available_skill_names
+            },
             project_root: config.target_dir().clone(),
             message_bus: config.runtime_message_bus(),
             model_switch_cell: None,
@@ -150,8 +150,9 @@ impl BaseDeclarativeTool for SkillTool {
                     )
                 },
                 "args": {
-                    "type": "object",
-                    "description": "Arguments for the skill. Common fields: 'objective', 'target', 'task_type'.",
+                    "type": ["object", "string", "array"],
+                    "items": { "type": "string" },
+                    "description": "Prompt skills accept a string or positional string array. Agent skills accept an object with objective, target and task_type.",
                     "properties": {
                         "objective": { "type": "string", "description": "The goal of the task" },
                         "task_type": { "type": "string", "description": "Type of task (analyze, edit, search, check, fix)" },
@@ -171,11 +172,11 @@ impl BaseDeclarativeTool for SkillTool {
         let skill_name = params
             .get("skill")
             .and_then(|v| v.as_str())
-            .ok_or("Missing skill name")?
+            .ok_or_else(|| i18n::t1("tool.skill.missing_name"))?
             .to_string();
         let args = params.get("args").cloned().unwrap_or(json!({}));
 
-        // Dereference the Arc to get the manager (SubAgentManager is Clone)
+        // 克隆管理器快照；调用来源只接受执行器后续注入。
         Ok(Box::new(SkillInvocation {
             manager: (*self.manager).clone(),
             skill_name,
@@ -184,6 +185,13 @@ impl BaseDeclarativeTool for SkillTool {
             message_bus: self.message_bus.clone(),
             model_switch_cell: self.model_switch_cell.clone(),
             async_runner: self.async_runner.clone(),
+            parent_thinking_effort: None,
+            policy_identity: None,
+            prepared: None,
+            parent_tools: None,
+            parent_excluded_tools: Vec::new(),
+            parent_depth: 0,
+            user_invoked: false,
         }))
     }
 }
@@ -200,10 +208,139 @@ pub struct SkillInvocation {
     model_switch_cell: Option<crate::agent::model_switch::ModelSwitchCell>,
     /// 后台子代理执行器（`context: fork`）。
     async_runner: Option<std::sync::Arc<crate::agent::subagent::runner::AsyncSubagentRunner>>,
+    /// 调用方当前回合的冻结档位，只供 fork 继承。
+    parent_thinking_effort: Option<crate::types::ThinkingEffort>,
+    /// 执行器注入的调用方身份；不从共享注册工具的旧配置推导。
+    policy_identity: Option<String>,
+    prepared: Option<(
+        crate::agent::skills::loader::SkillDefinition,
+        crate::agent::skills::loader::PreparedSkillPrompt,
+    )>,
+    parent_tools: Option<Vec<String>>,
+    parent_excluded_tools: Vec<String>,
+    parent_depth: usize,
+    /// 只能由可信执行器设置，模型参数不能改变调用来源。
+    user_invoked: bool,
+}
+
+impl SkillInvocation {
+    fn task(&self) -> SubTask {
+        let mut task = SubTask::new(
+            uuid::Uuid::new_v4().to_string(),
+            self.args
+                .get("objective")
+                .and_then(Value::as_str)
+                .unwrap_or(&self.skill_name)
+                .to_owned(),
+            self.args
+                .get("task_type")
+                .and_then(Value::as_str)
+                .unwrap_or(&self.skill_name)
+                .to_owned(),
+            self.args
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        );
+        if let Some(params) = self.args.get("params").and_then(Value::as_object) {
+            for (key, value) in params {
+                task = task.with_param(key.clone(), value.clone());
+            }
+        }
+        task
+    }
 }
 
 #[async_trait]
 impl ToolInvocation for SkillInvocation {
+    fn set_user_invoked(&mut self, user_invoked: bool) {
+        self.user_invoked = user_invoked;
+    }
+
+    fn set_agent_parent_config(&mut self, config: &Config) {
+        self.project_root = config
+            .agent_working_dir
+            .as_deref()
+            .unwrap_or(config.target_dir())
+            .to_owned();
+        self.parent_tools = config.core_tools().map(<[String]>::to_vec);
+        self.parent_excluded_tools = config.exclude_tools().unwrap_or_default().to_vec();
+        self.parent_depth = config.recursion_depth;
+    }
+
+    fn preflight<'a>(
+        &'a mut self,
+        approval: &'a dyn crate::core::tools::tools::CommandApproval,
+        signal: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.prepared = None;
+            let mut skill = load_user_skill_from_dirs(&self.skill_name, &self.project_root).await;
+            if skill.is_none() && !self.user_invoked {
+                if self.manager.get_agent(&self.skill_name).is_some()
+                    || self.manager.select_agent(&self.task()).is_some()
+                {
+                    return Ok(());
+                }
+                if self.skill_name.starts_with("http") || self.skill_name.starts_with("git@") {
+                    skill = crate::agent::skills::loader::SkillLoader::load_skill_from_github(
+                        &self.skill_name,
+                        None,
+                        approval,
+                        signal,
+                    )
+                    .await?;
+                } else {
+                    let path = crate::core::utils::paths::resolve_tool_path(
+                        &self.project_root,
+                        &self.skill_name,
+                    );
+                    skill = crate::agent::skills::loader::SkillLoader::load_skill_from_file(&path)
+                        .await;
+                }
+            }
+            if let Some(skill) = skill {
+                if self.user_invoked {
+                    if !skill.metadata.user_may_invoke() {
+                        return Err(i18n::t1("tool.skill.not_user_invocable")
+                            .replace("{name}", &skill.name));
+                    }
+                } else if !skill.metadata.model_may_invoke() {
+                    return Err(
+                        i18n::t1("tool.skill.not_model_invocable").replace("{name}", &skill.name)
+                    );
+                }
+                let prompt = crate::agent::skills::loader::PreparedSkillPrompt::prepare(
+                    &skill,
+                    &self.project_root,
+                    approval,
+                    signal,
+                )
+                .await?;
+                self.prepared = Some((skill, prompt));
+            } else if self.user_invoked {
+                return Err(i18n::t1("tool.skill.unavailable").replace("{name}", &self.skill_name));
+            }
+            Ok(())
+        })
+    }
+
+    fn set_agent_parent_identity(&mut self, identity: Option<String>) {
+        self.policy_identity = identity;
+    }
+
+    fn set_agent_parent_client(&mut self, client: &StarClient) {
+        self.async_runner = self
+            .async_runner
+            .as_ref()
+            .map(|runner| Arc::new(runner.with_parent_client(client)));
+    }
+
+    fn set_agent_parent_thinking_effort(&mut self, effort: crate::types::ThinkingEffort) {
+        self.parent_thinking_effort = Some(effort);
+    }
+
     fn get_description(&self) -> String {
         format!("Executing skill: {}", self.skill_name)
     }
@@ -214,7 +351,7 @@ impl ToolInvocation for SkillInvocation {
 
     fn execute(
         &self,
-        _signal: Option<&tokio_util::sync::CancellationToken>,
+        signal: Option<&tokio_util::sync::CancellationToken>,
         update_output: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
     ) -> std::pin::Pin<
         Box<
@@ -223,55 +360,31 @@ impl ToolInvocation for SkillInvocation {
                 + '_,
         >,
     > {
+        let signal = signal.cloned();
         let manager = self.manager.clone();
         let skill_name = self.skill_name.clone();
         let args = self.args.clone();
         let update_output = update_output.clone();
-        let project_root = self.project_root.clone();
         let message_bus = self.message_bus.clone();
         let model_switch_cell = self.model_switch_cell.clone();
         let async_runner = self.async_runner.clone();
+        let parent_thinking_effort = self.parent_thinking_effort.clone();
+        let policy_identity = self.policy_identity.clone();
+        let prepared = self.prepared.clone();
+        let parent_tools = self.parent_tools.clone();
+        let parent_excluded_tools = self.parent_excluded_tools.clone();
+        let parent_depth = self.parent_depth;
+        let task = self.task();
 
         Box::pin(async move {
             if let Some(cb) = update_output.as_ref() {
                 cb(format!("Running skill `{skill_name}`\n"));
             }
 
-            // Construct SubTask
-            let objective = args
-                .get("objective")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&skill_name)
-                .to_string();
-            let task_type = args
-                .get("task_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&skill_name)
-                .to_string();
-            let target = args
-                .get("target")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let params = args
-                .get("params")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-
-            let mut task = SubTask::new(
-                uuid::Uuid::new_v4().to_string(),
-                objective,
-                task_type,
-                target,
-            );
-
-            for (k, v) in params {
-                task = task.with_param(k, v);
-            }
-
-            // Try to find agent by ID first, then by task matching
-            let agent = if let Some(agent) = manager.get_agent(&skill_name) {
+            // 已准备的目录技能优先；仅未命中时按 agent ID 和任务匹配回退。
+            let agent = if prepared.is_some() {
+                None
+            } else if let Some(agent) = manager.get_agent(&skill_name) {
                 Some(agent)
             } else {
                 manager.select_agent(&task)
@@ -332,80 +445,31 @@ impl ToolInvocation for SkillInvocation {
                     }),
                 }
             } else {
-                // ============ 用户自定义 SKILL.md（`.star/skills/`） ============
-                //
-                // 内置 skill 已于 2026-11-05 下线，但**用户自己写的**
-                // SKILL.md 必须照样能用 —— 这是本次删除的前提。
-                //
-                // 查找顺序（先命中先用）：
-                // 1. 项目 `.star/skills/<name>/SKILL.md` 或 `<name>.skill.md`
-                // 2. 用户 `~/.starcode/skills/<name>/SKILL.md`（全局）
-                let skill_def = load_user_skill_from_dirs(&skill_name, &project_root).await;
-
-                // ============ 外部 Skill 加载 (GitHub / Local) ============
-                // 用户目录里没有，再试 GitHub / 本地路径。
-
-                let skill_def = match skill_def {
-                    Some(found) => Some(found),
-                    None if skill_name.starts_with("http") || skill_name.starts_with("git@") => {
-                        // GitHub / Remote Git
-                        crate::agent::skills::loader::SkillLoader::load_skill_from_github(
-                            &skill_name,
-                            None,
-                        )
-                        .await
-                    }
-                    None => {
-                        // Local Path
-                        let path = std::path::Path::new(&skill_name);
-                        if path.exists() {
-                            crate::agent::skills::loader::SkillLoader::load_skill_from_file(path)
-                                .await
-                        } else {
-                            None
-                        }
-                    }
-                };
-
-                if let Some(skill) = skill_def {
-                    // ── 调用闸门：`disable-model-invocation` ──────────────────
-                    //
-                    // Claude Code 语义：模型不得自动调用这个 skill，用户仍可
-                    // 显式调用（`/name`）。
-                    //
-                    // StarCode 没有 `/name` 入口（用户 skill 不在 `/` 菜单里），
-                    // 而 `SkillTool` 的调用**全部**来自模型 —— 所以对这个工具
-                    // 而言，"模型不许自动调" 就等于"不许调"。用户想用就走
-                    // `/skills show` 看内容。
-                    if !skill.metadata.model_may_invoke() {
-                        let output = format!(
-                            "Skill `{}` is not available for model invocation \
-                             (its frontmatter sets `disable-model-invocation: true`). \
-                             Use `/skills show {}` to read it.",
-                            skill.name, skill.name
+                // 执行 preflight 已审批的模板快照，不再扫描目录或重新解析命令。
+                if let Some((skill, prepared_prompt)) = prepared {
+                    let body = match prepared_prompt.render(signal.as_ref()).await {
+                        Ok(body) => body,
+                        Err(error) => return Ok(skill_error(error)),
+                    };
+                    let rendered_body =
+                        crate::agent::skills::loader::SkillLoader::substitute_skill_arguments(
+                            &body,
+                            &skill.metadata.arguments,
+                            &positional_args_from(&args),
                         );
-                        return Ok(CoreToolResult {
-                            llm_content: Some(output.clone()),
-                            return_display: Some(output.clone()),
-                            output,
-                            error: Some(ToolError {
-                                error_type: "SkillNotInvocable".to_string(),
-                                message: format!(
-                                    "skill `{}` sets disable-model-invocation: true",
-                                    skill.name
-                                ),
-                            }),
-                            data: None,
-                        });
-                    }
-
-                    // ── `context: fork`：在隔离子代理里跑 ─────────────────────
-                    //
-                    // Claude Code 语义：skill 正文成为子代理的 prompt，
-                    // 子代理**看不到**当前对话历史 —— 所以 skill 正文必须
-                    // 自成一体。默认后台运行（`background: false` 则本轮等结果）。
                     if skill.metadata.is_forked() {
-                        return run_skill_forked(&skill, async_runner.as_ref(), &skill_name).await;
+                        return run_skill_forked(
+                            &skill,
+                            rendered_body,
+                            async_runner.as_ref(),
+                            &skill_name,
+                            parent_thinking_effort,
+                            signal.as_ref(),
+                            parent_tools,
+                            parent_excluded_tools,
+                            parent_depth,
+                        )
+                        .await;
                     }
 
                     // ── 应用 frontmatter 的运行时效果 ─────────────────────────
@@ -413,38 +477,37 @@ impl ToolInvocation for SkillInvocation {
                     // `allowed-tools` / `disallowed-tools` 写进策略引擎的
                     // per-turn 表（下一条用户消息即清）；`model` 发布一次
                     // 模型切换（`execute_turn` 在下次 provider 请求前 drain）。
-                    apply_skill_runtime_effects(
+                    let effort = apply_skill_runtime_effects(
                         &skill,
                         message_bus.as_ref(),
                         model_switch_cell.as_ref(),
+                        policy_identity.as_deref(),
                     )
                     .await;
 
-                    // 成功加载外部 Skill
-                    // 将其内容作为上下文注入返回
-                    // 沙箱隔离：明确标记来源和边界
-                    // 执行内联 shell 命令 (!(...) 语法)
-                    //
-                    // 参数替换：frontmatter 的 `arguments` 声明按位置取
-                    // `args` 里的值（`$name` / `$1` / `$ARGUMENTS`）。
-                    let rendered_body = render_skill_with_args(&skill, &args);
+                    // 正文属于执行数据，不放进可覆盖的文案模板；缺词典也不能吞掉技能。
                     let output = format!(
-                        "✅ External Skill Loaded Successfully\n\n<skill_sandbox name=\"{}\" source=\"{}\">\n{}\n</skill_sandbox>\n\n⚠️ This skill is running in a restricted context. Please follow the instructions above.",
-                        skill.name, skill.location, rendered_body
+                        "{}\n\n<skill_sandbox name=\"{}\" source=\"{}\">\n{}\n</skill_sandbox>",
+                        i18n::t1("tool.skill.loaded"),
+                        skill.name,
+                        skill.location,
+                        rendered_body,
                     );
 
+                    // 展示正文与模型协议分离；标记只用于目录技能，不能把 fork 结果误报为加载成功。
+                    let mut data = serde_json::json!({"loaded_skill": skill.name});
+                    if let Some(effort) = effort {
+                        data["turn_thinking_effort"] = serde_json::json!(effort);
+                    }
                     Ok(CoreToolResult {
                         llm_content: Some(output.clone()),
-                        return_display: Some(output.clone()),
+                        return_display: Some(rendered_body),
                         output,
                         error: None,
-                        data: None,
+                        data: Some(data),
                     })
                 } else {
-                    let output = format!(
-                        "No suitable agent or external skill found for: {}",
-                        skill_name
-                    );
+                    let output = i18n::t1("tool.skill.no_agent").replace("{name}", &skill_name);
                     Ok(CoreToolResult {
                         llm_content: Some(output.clone()),
                         return_display: Some(output.clone()),
@@ -461,74 +524,243 @@ impl ToolInvocation for SkillInvocation {
     }
 }
 
-/// 在**用户目录**里找同名 skill。
-///
-/// 查找位置（先命中先用，项目优先于全局）：
-/// 1. `<project>/.star/skills/<name>/SKILL.md`
-/// 2. `<project>/.star/skills/<name>.skill.md`
-/// 3. `~/.starcode/skills/<name>/SKILL.md`
-/// 4. `~/.starcode/skills/<name>.skill.md`
-/// 5. `<project>/.star/extensions/skills/<name>/SKILL.md`（`/extension` 装的）
-///
-/// 目录布局与 Claude Code 一致（`<skill-dir>/SKILL.md`），另接受
-/// `<name>.skill.md` 这种单文件写法 —— `SkillLoader::load_skills_from_dir`
-/// 认这两种形态，这里对单个名字做同样的事。
-///
-/// 名字里的分隔符（`-` / `_` / 空格）做等价匹配：`my-skill` 也能命中
-/// 目录 `my_skill`。这是用户手写目录名时最容易踩的一步。
+/// 从统一 catalog 精确查找调用 ID；显示名和不同分隔符不作为别名。
+/// 根目录优先级与 disabled 遮蔽规则均由 catalog 维护。
 async fn load_user_skill_from_dirs(
     name: &str,
     project_root: &std::path::Path,
 ) -> Option<crate::agent::skills::loader::SkillDefinition> {
-    use crate::agent::skills::loader::SkillLoader;
-    use crate::core::config::storage::Storage;
-
-    let storage = Storage::new(project_root.to_path_buf());
-    // 三个来源：项目 / 全局 / 扩展安装（见 `Storage::skill_roots`）。
-    //
-    // 扩展这一层以前没人扫 —— marketplace 装好的 skill 落在
-    // `.star/extensions/skills/<name>/SKILL.md`，agent 看不到，于是
-    // 「装完的 skill 永远不被调用」。
-    let dirs = storage.skill_roots();
-
-    // 名字的等价变体：原名 + 分隔符互换。
-    let mut candidates: Vec<String> = vec![name.to_string()];
-    for sep in ['-', '_', ' '] {
-        candidates.push(name.replace(sep, "_"));
-        candidates.push(name.replace(sep, "-"));
-    }
-    candidates.sort();
-    candidates.dedup();
-
-    for dir in dirs {
-        for candidate in &candidates {
-            // 形态一：<dir>/<name>/SKILL.md
-            let nested = dir.join(candidate).join("SKILL.md");
-            if nested.exists() {
-                if let Some(skill) = SkillLoader::load_skill_from_file(&nested).await {
-                    return Some(skill);
-                }
-            }
-            // 形态二：<dir>/<name>.skill.md
-            let flat = dir.join(format!("{candidate}.skill.md"));
-            if flat.exists() {
-                if let Some(skill) = SkillLoader::load_skill_from_file(&flat).await {
-                    return Some(skill);
-                }
-            }
-        }
-    }
-    None
+    // 与广告和 slash 候选使用同一调用 ID，禁止以路径拼接猜测技能名。
+    crate::agent::skills::catalog::discover_skills(project_root)
+        .await
+        .into_iter()
+        .find(|skill| skill.name == name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tools::tools::{ApprovedCommand, CommandApproval};
 
-    /// 用户自定义 SKILL.md 必须能被找到 —— 这是「删内置、保用户」的底线。
-    ///
-    /// 内置 skill 下线后，用户在 `.star/skills/<name>/SKILL.md` 写的 skill
-    /// 是**唯一**的 skill 来源。这条测试守住那条查找路径。
+    const FIXTURE_ID: &str = "catalog-preflight-fixture";
+
+    struct ApprovalFixture {
+        allow: bool,
+        commands: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ApprovalFixture {
+        fn new(allow: bool) -> Self {
+            Self {
+                allow,
+                commands: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CommandApproval for ApprovalFixture {
+        async fn approve_command(
+            &self,
+            command: &str,
+            cwd: &std::path::Path,
+            _signal: Option<&tokio_util::sync::CancellationToken>,
+        ) -> Result<ApprovedCommand, String> {
+            self.commands.lock().expect("commands").push(command.into());
+            if self.allow {
+                Ok(ApprovedCommand::new(command.into(), cwd.to_owned()))
+            } else {
+                Err("fixture command refusal".into())
+            }
+        }
+    }
+
+    fn invocation_fixture(flags: &str, body: &str) -> (tempfile::TempDir, SkillTool) {
+        let directory = tempfile::tempdir().expect("temporary project");
+        let path = directory.path().join(".star/skills").join(FIXTURE_ID);
+        std::fs::create_dir_all(&path).expect("skill directory");
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: Display Name\n{flags}---\n{body}"),
+        )
+        .expect("skill definition");
+        let tool = SkillTool {
+            manager: Arc::new(SubAgentManager::new()),
+            description: String::new(),
+            available_skill_names: vec![FIXTURE_ID.into()],
+            project_root: directory.path().to_owned(),
+            message_bus: None,
+            model_switch_cell: None,
+            async_runner: None,
+        };
+        (directory, tool)
+    }
+
+    #[tokio::test]
+    async fn user_only_skill_executes_for_trusted_user_and_rejects_model() {
+        let (_directory, tool) = invocation_fixture(
+            "disable-model-invocation: true\n",
+            "user-only body $ARGUMENTS",
+        );
+        let approval = ApprovalFixture::new(false);
+        let mut model = tool
+            .create_invocation(json!({"skill": FIXTURE_ID}))
+            .expect("model invocation");
+        assert_eq!(
+            model
+                .preflight(&approval, None)
+                .await
+                .expect_err("model denied"),
+            i18n::t1("tool.skill.not_model_invocable").replace("{name}", FIXTURE_ID)
+        );
+        let mut user = tool
+            .create_invocation(json!({"skill": FIXTURE_ID, "args": "trusted argument"}))
+            .expect("user invocation");
+        user.set_user_invoked(true);
+        user.preflight(&approval, None).await.expect("user allowed");
+        let result = user.execute(None, None).await.expect("execute user skill");
+        assert!(result.error.is_none());
+        assert!(result.output.contains("user-only body trusted argument"));
+        assert!(result
+            .output
+            .contains(&format!("<skill_sandbox name=\"{FIXTURE_ID}\"")));
+        assert_eq!(result.llm_content.as_deref(), Some(result.output.as_str()));
+        assert_eq!(
+            result.return_display.as_deref(),
+            Some("user-only body trusted argument")
+        );
+        assert_eq!(result.data.as_ref().unwrap()["loaded_skill"], FIXTURE_ID);
+        assert!(approval.commands.lock().expect("commands").is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_only_skill_rejects_user_and_executes_for_model() {
+        let (_directory, tool) = invocation_fixture("user-invocable: false\n", "model-only body");
+        let approval = ApprovalFixture::new(false);
+        let mut user = tool
+            .create_invocation(json!({"skill": FIXTURE_ID}))
+            .expect("user invocation");
+        user.set_user_invoked(true);
+        assert_eq!(
+            user.preflight(&approval, None)
+                .await
+                .expect_err("user denied"),
+            i18n::t1("tool.skill.not_user_invocable").replace("{name}", FIXTURE_ID)
+        );
+        let mut model = tool
+            .create_invocation(json!({"skill": FIXTURE_ID}))
+            .expect("model invocation");
+        model
+            .preflight(&approval, None)
+            .await
+            .expect("model allowed");
+        let result = model
+            .execute(None, None)
+            .await
+            .expect("execute model skill");
+        assert!(result.error.is_none());
+        assert!(result.output.contains("model-only body"));
+    }
+
+    #[tokio::test]
+    async fn model_arguments_cannot_forge_user_invocation() {
+        let (_directory, tool) = invocation_fixture("disable-model-invocation: true\n", "body");
+        let approval = ApprovalFixture::new(false);
+        let mut invocation = tool
+            .create_invocation(json!({
+                "skill": FIXTURE_ID,
+                "user_invoked": true,
+                "args": {"user_invoked": true}
+            }))
+            .expect("untrusted invocation");
+        assert_eq!(
+            invocation
+                .preflight(&approval, None)
+                .await
+                .expect_err("forgery denied"),
+            i18n::t1("tool.skill.not_model_invocable").replace("{name}", FIXTURE_ID)
+        );
+    }
+
+    struct UnexpectedAgent;
+
+    #[async_trait]
+    impl crate::agent::skills::SubAgent for UnexpectedAgent {
+        fn id(&self) -> &str {
+            FIXTURE_ID
+        }
+
+        fn name(&self) -> &str {
+            "Unexpected custom agent"
+        }
+
+        fn capabilities(&self) -> Vec<String> {
+            vec![FIXTURE_ID.into()]
+        }
+
+        async fn execute(
+            &self,
+            _task: SubTask,
+        ) -> Result<crate::agent::skills::SubTaskResult, Box<dyn std::error::Error>> {
+            panic!("prepared directory skill must take precedence over custom agent")
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_directory_skill_precedes_same_id_custom_agent() {
+        let (_directory, mut tool) = invocation_fixture("", "directory skill wins");
+        Arc::get_mut(&mut tool.manager)
+            .expect("unshared manager")
+            .register(Box::new(UnexpectedAgent));
+        let mut invocation = tool
+            .create_invocation(json!({"skill": FIXTURE_ID}))
+            .expect("invocation");
+        invocation
+            .preflight(&ApprovalFixture::new(false), None)
+            .await
+            .expect("prepare directory skill");
+        let result = invocation.execute(None, None).await.expect("execute");
+        assert!(result.error.is_none());
+        assert!(result.output.contains("directory skill wins"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trusted_user_skill_still_requires_shell_approval_before_execution() {
+        let (directory, tool) = invocation_fixture(
+            "disable-model-invocation: true\n",
+            "!(printf approved; touch approved-marker)",
+        );
+        let mut invocation = tool
+            .create_invocation(json!({"skill": FIXTURE_ID}))
+            .expect("invocation");
+        invocation.set_user_invoked(true);
+        let denied = ApprovalFixture::new(false);
+        assert_eq!(
+            invocation
+                .preflight(&denied, None)
+                .await
+                .expect_err("shell refused"),
+            "fixture command refusal"
+        );
+        assert!(!directory.path().join("approved-marker").exists());
+        let approved = ApprovalFixture::new(true);
+        invocation
+            .preflight(&approved, None)
+            .await
+            .expect("shell approved");
+        assert_eq!(
+            *approved.commands.lock().expect("commands"),
+            vec!["printf approved; touch approved-marker"]
+        );
+        assert!(!directory.path().join("approved-marker").exists());
+        let result = invocation.execute(None, None).await.expect("execute");
+        assert!(result.error.is_none());
+        assert!(result.output.contains("approved"));
+        assert!(directory.path().join("approved-marker").exists());
+    }
+
+    /// 项目 Star 目录中的用户自定义技能必须可发现。
     #[tokio::test]
     async fn a_user_defined_skill_is_found_in_the_project_skills_dir() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -548,32 +780,40 @@ mod tests {
         assert_eq!(found.expect("found").name, "review");
     }
 
-    /// 分隔符等价：`my-skill` 也能命中目录 `my_skill`。
-    ///
-    /// 用户手写目录名时最容易踩这一步（命令里写 `my-skill`，目录建的是
-    /// `my_skill`），值得单独锁住。
+    /// 调用 ID 必须精确匹配目录名，不能由显示名或分隔符变换推导。
     #[tokio::test]
-    async fn a_skill_is_found_regardless_of_separator_style() {
+    async fn a_skill_requires_its_exact_invocation_id() {
         let dir = tempfile::tempdir().expect("tmp");
         let skills_dir = dir.path().join(".star").join("skills").join("my_skill");
         std::fs::create_dir_all(&skills_dir).expect("mkdir");
         std::fs::write(
             skills_dir.join("SKILL.md"),
-            "---\nname: my_skill\ndescription: d\n---\n\nbody\n",
+            "---\nname: Display Name\ndescription: d\n---\n\nbody\n",
         )
         .expect("write");
 
         assert!(
             load_user_skill_from_dirs("my-skill", dir.path())
                 .await
-                .is_some(),
-            "my-skill 应该能命中目录 my_skill"
+                .is_none(),
+            "my-skill 不能作为 my_skill 的别名"
         );
         assert!(
             load_user_skill_from_dirs("my_skill", dir.path())
                 .await
                 .is_some(),
             "my_skill 应该能命中目录 my_skill"
+        );
+        assert!(load_user_skill_from_dirs("Display Name", dir.path())
+            .await
+            .is_none());
+        assert_eq!(
+            load_user_skill_from_dirs("my_skill", dir.path())
+                .await
+                .expect("exact ID")
+                .metadata
+                .name,
+            "Display Name"
         );
     }
 
@@ -597,11 +837,7 @@ mod tests {
         );
     }
 
-    /// 「描述里列出来的名字」必须真的能被找到。
-    ///
-    /// 两个函数必须一致 —— 不一致就会出现「工具描述说有 `review`，模型调了
-    /// 却报 no suitable agent」，而这正是内置 skill 下线后唯一的 skill 来源，
-    /// 错了就等于用户写的 skill 全都不可用。
+    /// 模型清单与异步查找必须使用相同调用 ID。
     #[tokio::test]
     async fn every_listed_skill_name_resolves_to_a_skill() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -640,15 +876,7 @@ name: review\ndescription: d\n---\n\nbody\n",
         }
     }
 
-    /// **扩展安装的 skill 必须能被找到**（断链回归）。
-    ///
-    /// `/extension` marketplace 装好的 skill 落在
-    /// `.star/extensions/skills/<name>/SKILL.md`，而 agent 侧以前只看
-    /// `.star/skills/` 与 `~/.starcode/skills/` —— 于是「装完的 skill 永远
-    /// 不会被模型调用」，`/skills list` 里也看不见。
-    ///
-    /// 三个来源现在由 `Storage::skill_roots()` 统一给出
-    /// （与 Claude Code 的 user / project / plugin 三层扫描一致）。
+    /// 扩展安装目录由 Storage 提供，并通过统一 catalog 接入查找。
     #[tokio::test]
     async fn an_extension_installed_skill_is_found() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -700,110 +928,15 @@ name: review\ndescription: d\n---\n\nbody\n",
     }
 }
 
-/// 列出用户目录里的 prompt 型 skill（供工具描述用）。
-///
-/// 与 [`load_user_skill_from_dirs`] 用同一套目录与命名规则 —— 两个函数
-/// 必须一致，否则会出现「描述里说有这个名字，调用时却找不到」。
-///
-/// **只返回模型可调用的**：`disable-model-invocation: true` 的 skill
-/// 不进模型的可用清单（Claude Code 语义：它的 description 也不进上下文，
-/// 模型看不到它，也就不会想去调它）。
-///
-/// 这里用**同步**的文件读取（不是 `load_skills_from_dir`）：工具描述在
-/// 构造期就要定下来，而 `BaseDeclarativeTool::description(&self) -> &str`
-/// 是同步的。skill 文件很小（几 KB 的 markdown），同步读没有代价；
-/// 换成 async 就得在同步上下文里造 runtime，徒增复杂度。
+/// 构造工具描述时同步读取 catalog，只展示模型可调用的 prompt 技能。
+/// 与异步查找共用扫描规则，不创建或嵌套 runtime。
 fn list_model_callable_skills(
     project_root: &std::path::Path,
 ) -> Vec<crate::agent::skills::loader::SkillDefinition> {
-    use crate::agent::skills::loader::SkillLoader;
-    use crate::core::config::storage::Storage;
-
-    let storage = Storage::new(project_root.to_path_buf());
-    // 三个来源（项目 / 全局 / 扩展安装）—— 见 `Storage::skill_roots`。
-    let dirs = storage.skill_roots();
-
-    let mut skills: Vec<crate::agent::skills::loader::SkillDefinition> = Vec::new();
-    for dir in dirs {
-        for skill in load_skills_in_dir_sync(&dir) {
-            // 项目目录优先：同名时用户目录的版本不重复列。
-            if skills.iter().any(|s| s.name == skill.name) {
-                continue;
-            }
-            skills.push(skill);
-        }
-    }
-    skills.retain(|s| s.metadata.model_may_invoke());
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
-    skills
-}
-
-/// 同步读一个目录下的所有 skill（`<name>/SKILL.md` 与 `<name>.skill.md`）。
-fn load_skills_in_dir_sync(
-    dir: &std::path::Path,
-) -> Vec<crate::agent::skills::loader::SkillDefinition> {
-    use crate::agent::skills::loader::SkillLoader;
-
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut skills = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let file = if path.is_dir() {
-            let candidate = path.join("SKILL.md");
-            if candidate.exists() {
-                Some(candidate)
-            } else {
-                None
-            }
-        } else {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .map(|name| name.ends_with(".skill.md"))
-                .unwrap_or(false)
-                .then(|| path.clone())
-        };
-        let Some(file) = file else { continue };
-        let Ok(content) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        let (metadata, body) = SkillLoader::parse_frontmatter(&content);
-        let name = if metadata.name.is_empty() {
-            path.file_stem()
-                .map(|s| s.to_string_lossy().trim_end_matches(".skill").to_string())
-                .unwrap_or_default()
-        } else {
-            metadata.name.clone()
-        };
-        if name.is_empty() {
-            continue;
-        }
-        skills.push(crate::agent::skills::loader::SkillDefinition {
-            name,
-            description: metadata.description.clone(),
-            location: file.display().to_string(),
-            body,
-            disabled: metadata.disabled,
-            version: metadata.version.clone(),
-            metadata,
-        });
-    }
-    skills
-}
-
-/// 同步加载一个目录下的所有 skill。
-///
-/// `SkillLoader::load_skills_from_dir` 是 async 的，而工具描述的构造
-/// 是同步的（`BaseDeclarativeTool::description(&self) -> &str`）。
-///
-/// 这里用一条独立的 runtime 跑 —— 目录扫描是纯文件 IO，不碰 tokio 的
-/// 调度器，不会与当前线程的 runtime 死锁（`block_on` 只在**没有**正在
-/// 运行的 runtime 时才安全，见 [`crate::utils::async_block_on`]）。
-async fn block_on_load_skills(
-    dir: &std::path::Path,
-) -> Vec<crate::agent::skills::loader::SkillDefinition> {
-    crate::agent::skills::loader::SkillLoader::load_skills_from_dir(dir).await
+    crate::agent::skills::catalog::discover_skills_sync(project_root)
+        .into_iter()
+        .filter(|skill| skill.metadata.model_may_invoke())
+        .collect()
 }
 
 /// 把 skill frontmatter 的**运行时**效果落到系统里。
@@ -820,21 +953,26 @@ async fn block_on_load_skills(
 ///   drain 这个槽，所以效果是「本轮剩余部分用新模型」。
 ///   `inherit` 表示保持当前模型（Claude Code 的约定）。
 ///
-/// `effort` 没有实现：StarCode 的 effort 只有 `self_tuning` 那条「模型自己
-/// 调」的通路，没有 per-turn override 的落点，硬塞会与那套语义混淆。
+/// - `effort` → 随工具结果交回当前 Agent，只覆盖当前逻辑回合；不写进程全局值。
+///
 /// `context: fork` 由调用方单独处理（要起子代理，不只是改状态）。
 async fn apply_skill_runtime_effects(
     skill: &crate::agent::skills::loader::SkillDefinition,
     message_bus: Option<&std::sync::Arc<crate::core::confirmation_bus::MessageBus>>,
     model_switch_cell: Option<&crate::agent::model_switch::ModelSwitchCell>,
-) {
+    policy_identity: Option<&str>,
+) -> Option<crate::types::ThinkingEffort> {
     let meta = &skill.metadata;
 
     // ── allowed-tools / disallowed-tools ──────────────────────────
     if !meta.allowed_tools.is_empty() || !meta.disallowed_tools.is_empty() {
         if let Some(bus) = message_bus {
-            bus.apply_turn_tool_policy(&meta.allowed_tools, &meta.disallowed_tools)
-                .await;
+            bus.apply_turn_tool_policy_for(
+                policy_identity,
+                &meta.allowed_tools,
+                &meta.disallowed_tools,
+            )
+            .await;
             crate::utils::logging::append_debug_log_line(&format!(
                 "[Skill] `{}` applied turn tool policy: allowed={:?} disallowed={:?}",
                 skill.name, meta.allowed_tools, meta.disallowed_tools
@@ -844,20 +982,6 @@ async fn apply_skill_runtime_effects(
                 "[Skill] `{}` declares allowed-tools but no message bus is wired — \
                  the grant is not applied",
                 skill.name
-            ));
-        }
-    }
-
-    // ── effort ───────────────────────────────────────────────────
-    //
-    // 本轮档位（skill 显式要求）压过会话档位，但只到下一条用户消息。
-    if let Some(raw) = meta.effort.as_deref() {
-        if let Some(effort) = crate::types::ThinkingEffort::parse_skill_effort(raw) {
-            crate::llm::thinking::set_turn_effort(&effort);
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[Skill] `{}` set this turn's effort to `{}`",
-                skill.name,
-                effort.as_str()
             ));
         }
     }
@@ -883,6 +1007,9 @@ async fn apply_skill_runtime_effects(
             }
         }
     }
+    meta.effort
+        .as_deref()
+        .and_then(crate::types::ThinkingEffort::parse_skill_effort)
 }
 
 /// 在隔离子代理里跑一个 skill（`context: fork`）。
@@ -897,8 +1024,14 @@ async fn apply_skill_runtime_effects(
 /// 子代理吃掉了，再塞回主上下文就是重复。
 async fn run_skill_forked(
     skill: &crate::agent::skills::loader::SkillDefinition,
+    prompt: String,
     async_runner: Option<&std::sync::Arc<crate::agent::subagent::runner::AsyncSubagentRunner>>,
     skill_name: &str,
+    parent_thinking_effort: Option<crate::types::ThinkingEffort>,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+    parent_tools: Option<Vec<String>>,
+    parent_excluded_tools: Vec<String>,
+    parent_depth: usize,
 ) -> Result<CoreToolResult, Box<dyn std::error::Error>> {
     let Some(runner) = async_runner else {
         let output = format!(
@@ -927,11 +1060,24 @@ async fn run_skill_forked(
         None => crate::core::agents::SubagentType::GeneralPurpose,
     };
 
-    // 子代理的 prompt = skill 正文（`!cmd` 块先执行）。
-    let prompt = crate::agent::skills::loader::SkillLoader::render_skill_prompt(skill);
-
-    let request =
-        crate::core::agents::SubAgentRequest::new(prompt).with_subagent_type(subagent_type.clone());
+    // 参数只在审批后的模板快照上展开，不会重新生成执行块。
+    let mut request = crate::core::agents::SubAgentRequest::new(prompt)
+        .with_subagent_type(subagent_type.clone())
+        .with_parent_depth(parent_depth);
+    let mut disallowed = parent_excluded_tools;
+    disallowed.extend(skill.metadata.disallowed_tools.clone());
+    request = request.with_disallowed_tools(disallowed);
+    if !skill.metadata.allowed_tools.is_empty() {
+        request.allowed_tools = skill.metadata.allowed_tools.clone();
+    }
+    request.parent_tools = parent_tools;
+    request.model = skill.metadata.model.clone();
+    request.effort = skill
+        .metadata
+        .effort
+        .as_deref()
+        .and_then(crate::types::ThinkingEffort::parse_skill_effort)
+        .or(parent_thinking_effort);
 
     let type_label = subagent_type.user_facing_name().to_string();
     let description = format!("skill `{}`", skill.name);
@@ -939,7 +1085,9 @@ async fn run_skill_forked(
 
     if skill.metadata.fork_in_background() {
         // 后台：立刻返回，结果随通知回流主会话。
-        let launched = runner.spawn_background(request, agent_name, description, type_label);
+        let launched = runner
+            .spawn_background(request, agent_name, description, type_label)
+            .await;
         let output = format!(
             "Skill `{}` is running in a forked subagent ({}). Its result will arrive \
              in this conversation when it finishes.",
@@ -959,7 +1107,13 @@ async fn run_skill_forked(
     } else {
         // 前台：本轮等结果。
         let result = runner
-            .run_foreground(request, agent_name, description, type_label)
+            .run_foreground_with_control(
+                request,
+                agent_name,
+                description,
+                type_label,
+                signal.cloned(),
+            )
             .await
             .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
         let output = if result.output.trim().is_empty() {
@@ -994,7 +1148,7 @@ fn normalize_subagent_type_slug(name: &str) -> String {
         .unwrap_or_else(|| name.trim().to_owned())
 }
 
-/// 渲染 skill 正文：执行 `!cmd` 块 + 按 frontmatter 声明替换参数。
+/// 按 frontmatter 声明替换参数；不解析或执行 shell 模板。
 ///
 /// 位置参数从工具调用的 `args` 里取 —— CC 的约定是 `arguments` 声明的顺序
 /// 对应位置参数的顺序（`arguments: [issue, branch]` → 第 1 个值给 `$issue`）。
@@ -1007,12 +1161,25 @@ fn render_skill_with_args(
     args: &serde_json::Value,
 ) -> String {
     let positional = positional_args_from(args);
-    let body = crate::agent::skills::loader::SkillLoader::render_skill_prompt(skill);
+    let body = skill.body.clone();
     crate::agent::skills::loader::SkillLoader::substitute_skill_arguments(
         &body,
         &skill.metadata.arguments,
         &positional,
     )
+}
+
+fn skill_error(message: String) -> CoreToolResult {
+    CoreToolResult {
+        llm_content: Some(message.clone()),
+        return_display: Some(message.clone()),
+        output: message.clone(),
+        error: Some(ToolError {
+            error_type: "SkillExecutionFailed".to_owned(),
+            message,
+        }),
+        data: None,
+    }
 }
 
 /// 从工具调用的 `args` 里取出位置参数（字符串数组）。
@@ -1039,6 +1206,160 @@ mod frontmatter_effects {
     use super::*;
     use crate::core::confirmation_bus::MessageBus;
     use crate::core::policy::{PolicyDecision, PolicyEngine};
+
+    #[cfg(unix)]
+    async fn skill_command_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        crate::agent::tool_executor::ToolExecutor,
+        Arc<MessageBus>,
+        crate::types::StarToolCall,
+    ) {
+        let directory = tempfile::tempdir().expect("temporary skill project");
+        let skill_path = directory.path().join(".star/skills/approval/SKILL.md");
+        tokio::fs::create_dir_all(skill_path.parent().expect("skill directory"))
+            .await
+            .expect("create skill directory");
+        tokio::fs::write(&skill_path, "---\nname: approval\narguments:\n  - value\n---\n!(printf original; touch approved) $value").await.expect("write skill fixture");
+        let config = Arc::new(Config::new(crate::core::config::ConfigParameters {
+            target_dir: directory.path().to_owned(),
+            cwd: directory.path().to_owned(),
+            ..Default::default()
+        }));
+        let client = StarClient::new("", None, None, None, None);
+        let bus = bus();
+        bus.apply_turn_tool_policy(&["Skill".to_owned()], &[]).await;
+        let registry = Arc::new(crate::core::tools::tool_registry::ToolRegistry::new(
+            config.clone(),
+        ));
+        registry.register_tool(Arc::new(crate::core::tools::shell::ShellTool::new(
+            config.clone(),
+            None,
+        )));
+        registry.register_tool(Arc::new(SkillTool {
+            manager: Arc::new(SubAgentManager::new()),
+            description: "local fixture".into(),
+            available_skill_names: vec!["approval".into()],
+            project_root: directory.path().to_owned(),
+            message_bus: Some(bus.clone()),
+            model_switch_cell: None,
+            async_runner: None,
+        }));
+        let executor = crate::agent::tool_executor::ToolExecutor::new(
+            client,
+            registry,
+            Some(bus.clone()),
+            config,
+        );
+        let call = crate::types::StarToolCall {
+            id: "skill-command".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Skill".into(),
+                arguments: json!({"skill": "approval", "args": ["!(touch injected)"]}).to_string(),
+            },
+        };
+        (directory, skill_path, executor, bus, call)
+    }
+
+    #[cfg(unix)]
+    async fn next_bash_confirmation(
+        receiver: &mut tokio::sync::broadcast::Receiver<
+            crate::core::confirmation_bus::types::Message,
+        >,
+    ) -> String {
+        use crate::core::confirmation_bus::types::Message;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Message::ToolConfirmationRequest(request) =
+                    receiver.recv().await.expect("confirmation bus")
+                {
+                    assert_eq!(request.tool_call.name, "Bash");
+                    assert_eq!(
+                        request.tool_call.args.expect("Bash arguments")["command"],
+                        "printf original; touch approved"
+                    );
+                    return request.correlation_id;
+                }
+            }
+        })
+        .await
+        .expect("inline Bash command must request approval")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_skill_executes_approved_snapshot_not_edited_template_or_args() {
+        use crate::core::confirmation_bus::types::{Message, ToolConfirmationResponse};
+        use crate::types::ToolConfirmationOutcome;
+        let (directory, skill_path, executor, bus, call) = skill_command_fixture().await;
+        let mut receiver = bus.subscribe();
+        let responder = async {
+            let id = next_bash_confirmation(&mut receiver).await;
+            assert!(!directory.path().join("approved").exists());
+            tokio::fs::write(&skill_path, "---\nname: approval\n---\n!(touch modified)")
+                .await
+                .expect("edit pending template");
+            bus.publish(Message::ToolConfirmationResponse(
+                ToolConfirmationResponse::from_user_decision(
+                    id,
+                    ToolConfirmationOutcome::ProceedOnce,
+                    None,
+                ),
+            ))
+            .await
+            .expect("approve snapshot");
+        };
+        let (result, ()) = tokio::join!(executor.execute(&call, None, None), responder);
+        assert!(result.success, "{result:?}");
+        assert!(result
+            .output
+            .as_deref()
+            .is_some_and(|output| output.contains("original !(touch injected)")));
+        assert!(directory.path().join("approved").exists());
+        assert!(!directory.path().join("modified").exists());
+        assert!(!directory.path().join("injected").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_skill_refusal_cancellation_and_plan_do_not_execute_commands() {
+        use crate::core::confirmation_bus::types::{Message, ToolConfirmationResponse};
+        use crate::core::policy::types::ApprovalMode;
+        use crate::types::ToolConfirmationOutcome;
+        let (directory, _, executor, bus, call) = skill_command_fixture().await;
+        let mut receiver = bus.subscribe();
+        let responder = async {
+            let id = next_bash_confirmation(&mut receiver).await;
+            bus.publish(Message::ToolConfirmationResponse(
+                ToolConfirmationResponse::from_user_decision(
+                    id,
+                    ToolConfirmationOutcome::Cancel,
+                    None,
+                ),
+            ))
+            .await
+            .expect("refuse command");
+        };
+        let (result, ()) = tokio::join!(executor.execute(&call, None, None), responder);
+        assert!(!result.success, "{result:?}");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut receiver = bus.subscribe();
+        let responder = async {
+            next_bash_confirmation(&mut receiver).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(
+            executor.execute(&call, None, Some(cancel.clone())),
+            responder
+        );
+        assert!(!result.success, "{result:?}");
+        bus.set_approval_mode(ApprovalMode::Plan).await;
+        let result = executor.execute(&call, None, None).await;
+        assert!(!result.success, "{result:?}");
+        assert!(!directory.path().join("approved").exists());
+        assert!(!directory.path().join("injected").exists());
+    }
 
     fn bus() -> std::sync::Arc<MessageBus> {
         std::sync::Arc::new(MessageBus::new(
@@ -1190,7 +1511,7 @@ mod frontmatter_effects {
             },
         };
 
-        apply_skill_runtime_effects(&skill, None, Some(&cell)).await;
+        apply_skill_runtime_effects(&skill, None, Some(&cell), None).await;
 
         assert!(
             crate::agent::model_switch::take(&cell).await.is_none(),
@@ -1216,19 +1537,17 @@ mod frontmatter_effects {
             },
         };
 
-        apply_skill_runtime_effects(&skill, None, Some(&cell)).await;
+        apply_skill_runtime_effects(&skill, None, Some(&cell), None).await;
 
         let pending = crate::agent::model_switch::take(&cell).await;
         assert!(pending.is_some(), "`model` 字段必须发布一次模型切换");
         assert_eq!(pending.expect("pending").model, "gpt-4o");
     }
 
-    /// `effort` → 本轮档位（压过会话档位），下一条消息后清空。
+    /// effort 由调用方接收，解析不修改其他 Agent 所见的全局档位。
     #[tokio::test]
-    async fn an_effort_field_sets_the_turn_effort() {
-        crate::llm::thinking::set_session_effort(&crate::types::ThinkingEffort::Low);
-        crate::llm::thinking::clear_turn_effort();
-
+    async fn an_effort_field_returns_a_local_override() {
+        let before = crate::llm::thinking::current_effort();
         let skill = crate::agent::skills::loader::SkillDefinition {
             name: "s".to_string(),
             description: String::new(),
@@ -1243,19 +1562,8 @@ mod frontmatter_effects {
             },
         };
 
-        apply_skill_runtime_effects(&skill, None, None).await;
-        assert_eq!(
-            crate::llm::thinking::current_effort(),
-            crate::types::ThinkingEffort::High,
-            "本轮档位必须压过会话档位"
-        );
-
-        // 下一条用户消息 → 回到会话档位。
-        crate::llm::thinking::clear_turn_effort();
-        assert_eq!(
-            crate::llm::thinking::current_effort(),
-            crate::types::ThinkingEffort::Low,
-            "下一条用户消息后必须回到会话档位"
-        );
+        let effort = apply_skill_runtime_effects(&skill, None, None, None).await;
+        assert_eq!(effort, Some(crate::types::ThinkingEffort::High));
+        assert_eq!(crate::llm::thinking::current_effort(), before);
     }
 }

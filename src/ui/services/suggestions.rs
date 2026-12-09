@@ -20,13 +20,14 @@ fn extract_mention_path(hint: &str) -> &str {
 /// 返回 Some((start, quoted))：start 是 '@' 的字节位置，quoted 表示 @" 引号形式。
 /// 引号形式允许 token 内含空格；普通形式以空白结尾即失效。
 ///
-/// 触发规则：输入里的**每一个** `@` 都算（取最后一个）。发送侧
-/// `at_processor::find_next_unescaped_at` 就是不管前缀直接解析所有 `@` 的，
-/// UI 若还要求「@ 前面必须是空白」，`看看@src` 这类紧贴文字的引用就会
-/// 发送时被解析、输入时却弹不出提示 —— 两侧必须同一条规则。
+/// 与发送侧一致，跳过转义的 `@` 和连续 `@@`，保留紧贴文字的 `看看@src`。
+/// 裸 `@` 仍可打开候选，让用户继续选择文件。
 fn last_at_token_start(input: &str) -> Option<(usize, bool)> {
     let at = input.rfind('@')?;
     let bytes = input.as_bytes();
+    if at > 0 && matches!(bytes[at - 1], b'\\' | b'@') {
+        return None;
+    }
     let quoted = bytes.get(at + 1) == Some(&b'"');
     if quoted {
         // 引号形式：闭合引号出现即 token 已终结，不再激活 —— 否则引用完
@@ -122,14 +123,55 @@ pub fn on_input_changed(state: &mut ChatState) {
 
     refresh_mention_hints(state);
 
-    if state.input.starts_with('/') && !state.show_mention_hints {
+    state.plugin_commands.inline_selection_lost = false;
+    refresh_command_hints(state);
+}
+
+/// 完整命令名后的参数或子命令输入只显示用法，不自动接受候选。
+fn is_command_argument_input(state: &ChatState) -> bool {
+    state.input.chars().any(char::is_whitespace)
+        || crate::commands::system::command_argument_hint_with_plugins(
+            &state.input,
+            state.plugin_commands.candidates(),
+        )
+        .is_some()
+}
+
+pub(crate) fn refresh_command_hints(state: &mut ChatState) {
+    if state.input_intent == crate::types::InputIntent::CommandEligible
+        && state.input.starts_with('/')
+        && !state.show_mention_hints
+        && !should_suppress_hints(state)
+    {
         state.show_command_hints = true;
-        state.command_hints = crate::commands::system::get_command_hints(&state.input);
+        state.command_hints = if is_command_argument_input(state) {
+            Vec::new()
+        } else {
+            crate::commands::system::get_command_hints_with_plugins(
+                &state.input,
+                state.plugin_commands.candidates(),
+            )
+        };
         state.selected_hint = 0;
     } else {
         state.show_command_hints = false;
         state.command_hints.clear();
     }
+}
+
+/// 粘贴保护到期本身也是状态变化，必须恢复当时被隐藏的候选并触发重绘。
+pub(crate) fn expire_paste_guard(state: &mut ChatState) -> bool {
+    if state.pending_clipboard_read.is_some()
+        || !state
+            .paste_end_time
+            .is_some_and(|ended| ended.elapsed() >= Duration::from_millis(PASTE_HINT_GUARD_MS))
+    {
+        return false;
+    }
+    state.paste_in_progress = false;
+    state.paste_end_time = None;
+    on_input_changed(state);
+    true
 }
 
 fn should_suppress_hints(state: &ChatState) -> bool {
@@ -165,6 +207,7 @@ pub fn handle_up(state: &mut ChatState) -> bool {
         return true;
     }
     if state.show_command_hints && !state.command_hints.is_empty() {
+        state.plugin_commands.inline_selection_lost = false;
         if state.selected_hint > 0 {
             state.selected_hint -= 1;
         }
@@ -175,9 +218,7 @@ pub fn handle_up(state: &mut ChatState) -> bool {
 
 pub fn handle_down(state: &mut ChatState) -> bool {
     if state.show_session_menu {
-        let sessions_len =
-            crate::ui::components::palette::get_session_quick_items(&state.available_sessions)
-                .len();
+        let sessions_len = state.available_sessions.len();
         if state.selected_session_index + 1 < sessions_len {
             state.selected_session_index += 1;
         }
@@ -199,6 +240,7 @@ pub fn handle_down(state: &mut ChatState) -> bool {
         return true;
     }
     if state.show_command_hints && !state.command_hints.is_empty() {
+        state.plugin_commands.inline_selection_lost = false;
         if state.selected_hint + 1 < state.command_hints.len() {
             state.selected_hint += 1;
         }
@@ -217,6 +259,8 @@ fn update_textarea_from_input(state: &mut ChatState) {
     };
     textarea.set_placeholder_text("Type a message...");
     textarea.set_cursor_line_style(ratatui::style::Style::default());
+    textarea.set_cursor_render_mode(tui_textarea::CursorRenderMode::Hidden);
+    textarea.set_wrap_mode(tui_textarea::WrapMode::WordOrGlyph);
 
     // Move cursor to end
     textarea.move_cursor(tui_textarea::CursorMove::Bottom);
@@ -231,14 +275,26 @@ fn update_textarea_from_input(state: &mut ChatState) {
     state.textarea = textarea;
 }
 
+fn discard_literal_command_hints(state: &mut ChatState) {
+    if state.input_intent == crate::types::InputIntent::Literal {
+        state.show_command_hints = false;
+        state.command_hints.clear();
+        state.plugin_commands.inline_selection_lost = false;
+    }
+}
+
 pub fn handle_enter(state: &mut ChatState) -> bool {
+    crate::ui::services::plugin_commands::invalidate_changed_root(state);
+    discard_literal_command_hints(state);
     if state.show_session_menu {
-        let sessions =
-            crate::ui::components::palette::get_session_quick_items(&state.available_sessions);
-        if state.selected_session_index < sessions.len() {
-            state.pending_palette_action =
-                Some(sessions[state.selected_session_index].action.clone());
-            state.show_session_menu = false;
+        if crate::ui::services::session_list::invalidate_changed_directory(state) {
+            return true;
+        }
+        if let Some(session) = state.available_sessions.get(state.selected_session_index) {
+            state.pending_palette_action = Some(crate::ui::state::PaletteAction::ExecuteCommand(
+                format!("/chat resume {}", session.id),
+            ));
+            state.close_quick_menus();
         }
         return true;
     }
@@ -258,8 +314,19 @@ pub fn handle_enter(state: &mut ChatState) -> bool {
         return true;
     }
 
+    // 参数提示不参与接受动作，完整命令必须原样交给提交分流。
+    if state.show_command_hints && is_command_argument_input(state) {
+        state.plugin_commands.inline_selection_lost = false;
+        return false;
+    }
+    if state.show_command_hints && state.plugin_commands.inline_selection_lost {
+        state.plugin_commands.inline_selection_lost = false;
+        return true;
+    }
     if state.show_command_hints && !state.command_hints.is_empty() {
-        let selected = &state.command_hints[state.selected_hint];
+        let Some(selected) = state.command_hints.get(state.selected_hint) else {
+            return true;
+        };
         let cmd_text = extract_hint_primary_text(selected);
 
         // 如果提取出的命令文本已经是一个完整的命令路径（例如 /memory add），
@@ -276,8 +343,7 @@ pub fn handle_enter(state: &mut ChatState) -> bool {
         }
 
         update_textarea_from_input(state);
-        state.show_command_hints = false;
-        state.command_hints.clear();
+        on_input_changed(state);
         return true;
     }
 
@@ -285,13 +351,43 @@ pub fn handle_enter(state: &mut ChatState) -> bool {
 }
 
 pub fn handle_tab(state: &mut ChatState) -> bool {
+    crate::ui::services::plugin_commands::invalidate_changed_root(state);
+    discard_literal_command_hints(state);
     if state.show_mention_hints && !state.mention_hints.is_empty() {
         accept_mention_hint(state);
         return true;
     }
 
-    if state.show_command_hints && !state.command_hints.is_empty() {
-        let selected = &state.command_hints[state.selected_hint];
+    let argument_input = is_command_argument_input(state);
+    if state.show_command_hints && argument_input {
+        state.plugin_commands.inline_selection_lost = false;
+    } else if state.show_command_hints && state.plugin_commands.inline_selection_lost {
+        state.plugin_commands.inline_selection_lost = false;
+        return true;
+    }
+    // 参数阶段只在显式 Tab 时查询候选，不把子命令放进默认选中列表。
+    let explicit_hints = if state.show_command_hints && argument_input {
+        crate::commands::system::get_command_hints_with_plugins(
+            &state.input,
+            state.plugin_commands.candidates(),
+        )
+    } else {
+        Vec::new()
+    };
+    let hints = if argument_input {
+        &explicit_hints
+    } else {
+        &state.command_hints
+    };
+    if state.show_command_hints && !hints.is_empty() {
+        let index = if argument_input {
+            0
+        } else {
+            state.selected_hint
+        };
+        let Some(selected) = hints.get(index) else {
+            return true;
+        };
         let cmd_text = extract_hint_primary_text(selected);
 
         if cmd_text.starts_with('/') {
@@ -303,8 +399,7 @@ pub fn handle_tab(state: &mut ChatState) -> bool {
         }
 
         update_textarea_from_input(state);
-        state.show_command_hints = false;
-        state.command_hints.clear();
+        on_input_changed(state);
         return true;
     }
 
@@ -365,6 +460,26 @@ fn refresh_mention_hints(state: &mut ChatState) {
 mod tests {
     use super::*;
     use crate::ui::state::ChatState;
+
+    #[test]
+    fn literal_at_markers_do_not_open_or_accept_file_hints() {
+        let mut state = ChatState::test_fixture();
+        for input in ["@@", "@@:", "@@Cargo", "@@@Cargo", r"转义 \@Cargo"] {
+            state.set_input_text(input);
+            on_input_changed(&mut state);
+            assert!(last_at_token_start(input).is_none(), "{input:?}");
+            assert!(!state.show_mention_hints, "{input:?}");
+            assert!(state.mention_hints.is_empty(), "{input:?}");
+            assert!(!handle_tab(&mut state));
+            assert!(!handle_enter(&mut state));
+            assert_eq!(state.input, input);
+        }
+        assert_eq!(last_at_token_start("看看@"), Some(("看看".len(), false)));
+        assert_eq!(
+            last_at_token_start("看看@Cargo"),
+            Some(("看看".len(), false))
+        );
+    }
 
     /// 回归：任意段落中的裸 `/` 不得再弹出目录列表。
     ///
@@ -472,6 +587,260 @@ mod tests {
         state.input = "读 @\"src".to_string();
         on_input_changed(&mut state);
         assert!(state.show_mention_hints, "未闭合的 @\" 仍应激活提示");
+    }
+
+    #[test]
+    fn literal_input_does_not_offer_or_accept_command_completions() {
+        for stale_hints in [false, true] {
+            for use_tab in [false, true] {
+                let mut state = ChatState::test_fixture();
+                state.set_user_input("/resum".into());
+                if stale_hints {
+                    state.show_command_hints = true;
+                    state.command_hints = vec!["/resume - Resume a session".into()];
+                } else {
+                    on_input_changed(&mut state);
+                    assert!(!state.show_command_hints);
+                    assert!(state.command_hints.is_empty());
+                }
+                let accepted = if use_tab {
+                    handle_tab(&mut state)
+                } else {
+                    handle_enter(&mut state)
+                };
+                assert!(
+                    !accepted,
+                    "literal input must not consume command completion"
+                );
+                assert_eq!(state.input, "/resum");
+                assert_eq!(state.textarea.lines().join("\n"), "/resum");
+                assert_eq!(state.input_intent, crate::types::InputIntent::Literal);
+                assert!(!state.show_command_hints);
+                assert!(state.command_hints.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn deleting_literal_prompt_restores_completion_only_after_full_clear() {
+        let mut state = ChatState::test_fixture();
+        state.set_user_input("/resumX".into());
+        state.textarea.delete_char();
+        crate::ui::events::clipboard_paste::sync_input_from_textarea(&mut state);
+        on_input_changed(&mut state);
+        assert_eq!(state.input, "/resum");
+        assert_eq!(state.input_intent, crate::types::InputIntent::Literal);
+        assert!(!state.show_command_hints);
+        assert!(state.command_hints.is_empty());
+        state.textarea.select_all();
+        state.textarea.cut();
+        crate::ui::events::clipboard_paste::sync_input_from_textarea(&mut state);
+        assert_eq!(
+            state.input_intent,
+            crate::types::InputIntent::CommandEligible
+        );
+        assert!(
+            !state.textarea.undo(),
+            "cleared literal text must not return as a command"
+        );
+        state.textarea.insert_str("/resum");
+        crate::ui::events::clipboard_paste::sync_input_from_textarea(&mut state);
+        on_input_changed(&mut state);
+        assert!(state.show_command_hints);
+        assert!(handle_tab(&mut state));
+        assert_eq!(state.input, "/resume");
+    }
+
+    #[test]
+    fn literal_input_still_offers_file_mentions() {
+        let mut state = ChatState::test_fixture();
+        state.set_user_input("See @Cargo".into());
+        on_input_changed(&mut state);
+        assert!(state.show_mention_hints);
+        assert!(state
+            .mention_hints
+            .iter()
+            .any(|hint| hint.contains("Cargo.toml")));
+    }
+
+    #[test]
+    fn unmatched_command_completion_preserves_input_on_enter_and_tab() {
+        for input in ["/zzzzzzzzzz", "/mcp zzzzzzzzzz"] {
+            for use_tab in [false, true] {
+                let mut state = ChatState::test_fixture();
+                state.set_input_text(input);
+                on_input_changed(&mut state);
+                let accepted = if use_tab {
+                    handle_tab(&mut state)
+                } else {
+                    handle_enter(&mut state)
+                };
+                assert!(
+                    !accepted,
+                    "unknown input must not accept an unrelated completion: {input}, tab={use_tab}"
+                );
+                assert_eq!(state.input, input, "tab={use_tab}");
+                assert_eq!(state.textarea.lines().join("\n"), input, "tab={use_tab}");
+                assert!(state.command_hints.is_empty(), "input={input}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_command_queries_still_offer_completions() {
+        for input in ["/", "/mc"] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text(input);
+            on_input_changed(&mut state);
+            assert!(state.show_command_hints, "input={input}");
+            assert!(!state.command_hints.is_empty(), "input={input}");
+            let palette = crate::commands::system::command_palette_items(input);
+            assert!(
+                palette.iter().all(|item| item.label.starts_with('/')),
+                "completion entries must remain slash commands: {input}"
+            );
+            if input == "/mc" {
+                assert!(palette.iter().any(|item| item.label == "/mcp"));
+            }
+        }
+
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("/mcp ");
+        on_input_changed(&mut state);
+        assert!(state.show_command_hints);
+        assert!(state.command_hints.is_empty());
+        assert!(!crate::commands::system::get_command_hints("/mcp ").is_empty());
+    }
+
+    #[test]
+    fn complete_builtin_names_and_aliases_never_require_accepting_arguments() {
+        let mut state = ChatState::test_fixture();
+        for command in crate::commands::system::ALL_COMMANDS {
+            for name in std::iter::once(command.name).chain(command.alt_names.iter().copied()) {
+                for suffix in ["", " ", " 分析项目"] {
+                    let input = format!("/{name}{suffix}");
+                    state.set_input_text(&input);
+                    on_input_changed(&mut state);
+                    assert!(state.show_command_hints, "input={input}");
+                    assert!(state.command_hints.is_empty(), "input={input}");
+                    assert!(!handle_up(&mut state), "input={input}");
+                    assert!(!handle_down(&mut state), "input={input}");
+                    // 后台刷新遗留的选择失效标记也不能拦截完整命令的提交。
+                    state.plugin_commands.inline_selection_lost = true;
+                    assert!(!handle_enter(&mut state), "input={input}");
+                    assert_eq!(state.input, input);
+                    assert_eq!(state.textarea.lines().join("\n"), input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_tab_completes_subcommands_but_enter_keeps_partial_arguments() {
+        for (input, completed) in [
+            ("/loop ", "/loop add"),
+            ("/loop a", "/loop add"),
+            ("/chat ", "/chat save"),
+            ("/chat sa", "/chat save"),
+            ("/remember ad", "/remember add"),
+            ("/model us", "/model use"),
+        ] {
+            let mut state = ChatState::test_fixture();
+            state.set_input_text(input);
+            on_input_changed(&mut state);
+            assert!(state.command_hints.is_empty(), "input={input}");
+            assert!(!handle_enter(&mut state), "input={input}");
+            assert_eq!(state.input, input);
+            assert!(handle_tab(&mut state), "input={input}");
+            assert_eq!(state.input, completed);
+            assert_eq!(state.textarea.lines().join("\n"), completed);
+            assert!(state.command_hints.is_empty());
+            assert!(!handle_enter(&mut state));
+        }
+    }
+
+    #[test]
+    fn complete_plugin_commands_keep_arguments_and_do_not_consume_enter() {
+        let mut state = ChatState::test_fixture();
+        state.plugin_commands.seed_for_tests(vec![
+            crate::commands::system::PluginCommandCandidate {
+                name: "fixture-check".into(),
+                description: "Inspect fixture metadata".into(),
+            },
+        ]);
+        for input in [
+            "/fixture-check",
+            "/fixture-check ",
+            "/fixture-check 分析项目",
+        ] {
+            state.set_input_text(input);
+            on_input_changed(&mut state);
+            assert!(state.command_hints.is_empty());
+            assert!(!handle_enter(&mut state));
+            assert_eq!(state.input, input);
+            assert_eq!(state.textarea.lines().join("\n"), input);
+        }
+    }
+
+    #[test]
+    fn unmatched_command_queries_leave_palette_empty() {
+        for input in ["/zzzzzzzzzz", "/mcp zzzzzzzzzz"] {
+            assert!(
+                crate::commands::system::command_palette_items(input).is_empty(),
+                "unknown input must not offer unrelated palette entries: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepting_command_completion_keeps_usage_without_consuming_submit() {
+        for use_tab in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.input = "/resum".into();
+            on_input_changed(&mut state);
+            state.selected_hint = state
+                .command_hints
+                .iter()
+                .position(|hint| hint.starts_with("/resume - "))
+                .unwrap();
+            assert!(if use_tab {
+                handle_tab(&mut state)
+            } else {
+                handle_enter(&mut state)
+            });
+            assert_eq!(state.input.trim(), "/resume");
+            assert!(state.show_command_hints);
+            assert!(state.command_hints.is_empty());
+            assert!(crate::commands::system::command_argument_hint(&state.input).is_some());
+            assert!(
+                !handle_enter(&mut state),
+                "next Enter must reach command dispatch"
+            );
+        }
+    }
+
+    /// 已取回的剪贴板结果同样受短保护；仍在读取时不能提前解锁。
+    #[test]
+    fn paste_guard_waits_for_reader_and_refreshes_completed_paste() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("/");
+        state.paste_end_time = Some(std::time::Instant::now() - Duration::from_secs(1));
+        let (_tx, result) = tokio::sync::oneshot::channel();
+        state.pending_clipboard_read = Some(crate::ui::state::PendingClipboardRead {
+            target: crate::ui::state::ClipboardTarget::Prompt {
+                session_id: state.active_session_id.clone(),
+                session_started_at: state.session_started_at,
+                next_message_id: state.next_message_id,
+            },
+            result,
+        });
+        assert!(!expire_paste_guard(&mut state));
+        state.pending_clipboard_read = None;
+        assert!(!state.paste_in_progress);
+        assert!(expire_paste_guard(&mut state));
+        assert!(state.show_command_hints);
+        assert!(!state.command_hints.is_empty());
+        assert!(!expire_paste_guard(&mut state));
     }
 
     /// 输入开头的 `/` 命令提示不受影响。

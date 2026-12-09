@@ -216,10 +216,17 @@ pub enum StreamMessage {
     Done {
         message_id: u64,
     },
+    /// 只有运行时确实从待消费队列移除后，UI 才能声称撤回成功。
+    MessageWithdrawal {
+        message_id: u64,
+        withdrawn: bool,
+    },
     Error {
         message_id: u64,
         error: String,
     },
+    /// 会话原生上下文已切换（或被拒绝）；与旧回合输出走同一条 FIFO 流。
+    SessionRestoreFinished(Result<(), String>),
     RestoreCheckpointApplied {
         message_id: u64,
         checkpoint_id: String,
@@ -234,6 +241,14 @@ pub enum StreamMessage {
         /// 没有它就分不清"这张卡对应的工具已经结束了"。
         originating_tool_call_id: Option<String>,
         confirmation: crate::types::ToolConfirmation,
+    },
+    ToolApprovalRecorded {
+        /// 与待确认卡关联的 bus correlation id，不可用当前 active 卡推断。
+        correlation_id: String,
+        originating_tool_call_id: Option<String>,
+        persisted: bool,
+        requested_persist: bool,
+        error: Option<String>,
     },
     ModelsList {
         models: Vec<crate::types::ModelInfo>,
@@ -280,9 +295,16 @@ pub enum StreamMessage {
         message_id: u64,
         status: String,
     },
+    /// 有上限的模型重试进度；与普通阶段状态独立展示。
+    RetryStatus {
+        message_id: u64,
+        status: String,
+    },
     /// Agent 任务生命周期更新（启动/进度/完成）
     AgentTaskUpdate {
         message_id: u64,
+        /// 派生任务的真实工具调用身份；旧生产者可以不提供。
+        originating_tool_call_id: Option<String>,
         task_id: String,
         agent_type: String,
         description: String,
@@ -297,8 +319,16 @@ pub enum StreamMessage {
         name: Option<String>,
         /// 后台运行时替代 "Done" 的描述
         task_description: Option<String>,
-        /// 新增的子消息（追加到现有列表）
+        /// 后端报告的终态耗时。
+        duration_ms: Option<u64>,
+        /// 子消息；默认增量追加，完整累计快照由下面的标志区分。
         new_sub_entries: Vec<ChatEntry>,
+        sub_entries_is_snapshot: bool,
+    },
+    /// 后台子代理停止请求处理结果。
+    BackgroundAgentStopResult {
+        task_id: String,
+        result: Result<bool, String>,
     },
     /// 插件市场后台操作完成：`None` 表示无需提示的成功（如已注册过）
     PluginOpResult {
@@ -343,6 +373,14 @@ pub enum AgentRequest {
         message_id: u64,
         message: String,
     },
+    SendUserInput {
+        message_id: u64,
+        input: crate::types::UserInput,
+    },
+    /// 撤回尚在 steering 队列里的消息；已进入模型请求的消息不可撤回。
+    WithdrawMessage {
+        message_id: u64,
+    },
     /// 请求模型列表。`force = false`（打开面板等隐式触发）走缓存优先的便宜路径；
     /// `force = true`（面板里的 `⟳`）跳过缓存并扇出到所有已配置 provider。
     /// 详见 `agent::model_list` 的模块说明。
@@ -361,6 +399,10 @@ pub enum AgentRequest {
     /// 并且只会在该逻辑回合结束后才影响下一条用户消息。
     UpdateRuntimeSettings(RuntimeSettingsMutation),
     Abort,
+    /// 定向取消一个后台代理，不中断主代理的当前回合。
+    StopBackgroundAgent {
+        task_id: String,
+    },
     ListCheckpoints {
         message_id: u64,
     },
@@ -452,7 +494,6 @@ pub enum AgentRequest {
     RestoreSession {
         messages: Vec<crate::types::StarMessage>,
         pending_local_context: Vec<String>,
-        response: tokio::sync::mpsc::Sender<Result<(), String>>,
     },
     /// Move the session to another working directory. Handled on the agent
     /// worker so the OS cwd, cached path, memory manager and project-scoped

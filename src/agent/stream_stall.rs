@@ -18,7 +18,7 @@ impl Default for StreamStallConfig {
         Self {
             enabled: true,
             stall_threshold_secs: 10,
-            idle_timeout_secs: 30,
+            idle_timeout_secs: 120,
             max_stall_count: 3,
         }
     }
@@ -39,7 +39,8 @@ impl StreamStallConfig {
         let idle_timeout_secs = std::env::var("STAR_STREAM_IDLE_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(30);
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(120);
 
         let max_stall_count = std::env::var("STAR_STREAM_MAX_STALLS")
             .ok()
@@ -193,6 +194,32 @@ pub struct StallStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_idle_limit_allows_thinking_but_remains_bounded() {
+        let now = Instant::now();
+        let mut detector = StreamStallDetector {
+            config: StreamStallConfig::default(),
+            last_event_at: now - Duration::from_secs(31),
+            stall_count: 0,
+            total_stall_ms: 0,
+            stream_start_at: now - Duration::from_secs(31),
+        };
+        assert!(!matches!(
+            detector.should_abort(),
+            StallDecision::Abort { .. }
+        ));
+        detector.last_event_at = now - Duration::from_secs(121);
+        assert!(matches!(
+            detector.should_abort(),
+            StallDecision::Abort { .. }
+        ));
+        detector.record_event();
+        assert!(!matches!(
+            detector.should_abort(),
+            StallDecision::Abort { .. }
+        ));
+    }
 
     #[test]
     fn test_stall_detection() {

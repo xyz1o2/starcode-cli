@@ -207,12 +207,6 @@ impl MediaRecoveryConfig {
 
     /// 检查是否是媒体错误
     pub fn is_media_error(&self, error: &str) -> bool {
-        let error_lower = error.to_lowercase();
-        error_lower.contains("image_too_large")
-            || error_lower.contains("image_size")
-            || error_lower.contains("pdf_too_large")
-            || error_lower.contains("pdf_size")
-            || error_lower.contains("media_size")
-            || error_lower.contains("file_too_large")
+        crate::llm::protocol_error::is_media_too_large(error)
     }
 }

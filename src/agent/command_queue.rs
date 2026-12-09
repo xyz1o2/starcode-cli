@@ -1,7 +1,5 @@
 use crate::types::StarMessage;
-use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
 
 /// 队列命令管理器 - 对标claude-code的队列命令系统
 pub struct CommandQueue {

@@ -8,8 +8,6 @@ use crate::commands::parity::core::redact;
 use crate::commands::parity::core::run;
 use crate::commands::parity::git_github::repo_slug;
 use crate::commands::parity::memory::store_row;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
 use std::path::PathBuf;
 
 /// 渲染一行「环境变量 | 当前值 | 说明」表格行（值按名字脱敏）
@@ -411,7 +409,7 @@ pub async fn web_setup(mut ctx: CommandContext<'_>, _args: &[String]) -> Command
     let row = |ok: bool, name: &str, detail: String, next: &str| {
         format!(
             "| {} | {} | {} | {} |\n",
-            if ok { "✅" } else { "○" },
+            if ok { "" } else { "○" },
             name,
             detail,
             next
@@ -538,7 +536,7 @@ pub async fn chrome(mut ctx: CommandContext<'_>, args: &[String]) -> CommandResu
             push_msg(
                 &mut ctx,
                 format!(
-                    "## Chrome · port {}\n\n❌ {}\n\n\
+                    "## Chrome · port {}\n\n{}\n\n\
                      Start a browser with remote debugging first, then run `/chrome` again:\n\n\
                      ```\nchrome --remote-debugging-port={}\n```\n\n\
                      Set `STAR_CHROME_DEBUG_PORT` or pass the port: `/chrome 9333`.\n{}",

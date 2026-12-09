@@ -2,10 +2,11 @@ pub mod early_input;
 pub mod logic;
 pub mod runtime;
 
+#[cfg(test)]
+mod tests;
+
 use crate::ui::state::ChatState;
 use ratatui::prelude::Rect;
-use ratatui::style::{Color, Style};
-use ratatui::widgets::Block;
 
 /// 渲染算出来、需要写回 [`ChatState`] 的布局结果。
 ///
@@ -37,19 +38,22 @@ pub struct RenderOutput {
     pub chat_area: Rect,
     /// 输入框矩形：点击聚焦输入框靠它。
     pub input_area: Rect,
+    /// 后台 Agent selector 矩形：鼠标点击行切换详情。
+    pub bg_selector_area: Option<Rect>,
 }
 
 fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect) -> RenderOutput {
     use ratatui::layout::{Constraint, Direction, Layout};
 
-    let input_height = crate::ui::components::chat_input::calc_input_height(state);
+    let confirmation_h = u16::from(state.show_clear_confirmation || state.show_paste_confirmation);
+    let input_height = crate::ui::components::chat_input::calc_input_height(state, viewport.width)
+        .min(viewport.height.saturating_sub(4 + confirmation_h).max(3));
     let status_lines =
         crate::ui::components::status_line::build_status_lines(state, viewport.width);
-    let footer_h = input_height + status_lines.len() as u16;
+    let footer_h = confirmation_h + input_height + status_lines.len() as u16;
 
     // Spinner between chat and footer — always reserve space to avoid layout jump
     // The spinner provides feedback that work is happening
-    let show_spinner = state.is_processing;
     let spinner_h = 2u16; // Always reserve 2 lines to prevent layout jumps
 
     // Token warning: show when context window is getting full
@@ -64,20 +68,10 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     // Task panel above input (like openclaude's TaskListV2 above PromptInput)
     let task_panel_visible = state.task_panel.is_visible;
     let task_panel_h = if task_panel_visible {
-        let task_count = state.task_panel.flatten_tasks().len();
-        // goal 进度条也在面板里：高度把 goal 段一起数进去，cap 随 goal 行数上浮
-        // ——否则任务多时 8 行 cap 先到，goal 段会被挤出可视面积。
-        let goal_count = state.task_panel.active_goals.len();
-        (task_count as u16 + goal_count as u16 + 3)
-            .min(8 + goal_count as u16)
-            .max(3)
+        state.task_panel.preferred_height()
     } else {
         0u16
     };
-
-    // 后台代理选择器（对标 background agent selector）：仅在 ↓ 进入选择器后占位，
-    // 与 task_panel 同一套「按需撑开一段高度」的模式
-    let bg_panel_h = crate::ui::components::bg_agent_selector::selector_height(state);
 
     // 排队中的用户输入（对标 PromptInputQueuedCommands）：紧贴输入框上方，
     // 同样按需撑开
@@ -87,6 +81,37 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     // 对话内搜索横条（Ctrl+F）：贴在聊天区正上方，恒 1 行。
     let search_bar_h = crate::ui::components::chat_search::search_bar_height(state);
 
+    // 面板与输入区共用真实视口预算；短终端至少给聊天留三行。
+    // 不分配不足三行的残框，避免布局预留了高度却没有任何可绘制内容。
+    let task_panel_limit = viewport.height.saturating_sub(
+        search_bar_h
+            .saturating_add(token_warning_h)
+            .saturating_add(spinner_h)
+            .saturating_add(queued_panel_h)
+            .saturating_add(footer_h)
+            .saturating_add(3),
+    );
+    let task_panel_h = task_panel_h.min(task_panel_limit);
+    let task_panel_h = if task_panel_h >= 3 { task_panel_h } else { 0 };
+
+    // Todo 面板与后台代理选择器并存时，Todo 优先；短终端先裁代理行，避免挤掉输入区。
+    let fixed_h = search_bar_h
+        .saturating_add(token_warning_h)
+        .saturating_add(spinner_h)
+        .saturating_add(task_panel_h)
+        .saturating_add(queued_panel_h)
+        .saturating_add(footer_h);
+    let bg_panel_limit = viewport.height.saturating_sub(fixed_h.saturating_add(1));
+    let bg_panel_h =
+        crate::ui::components::bg_agent_selector::selector_height_with_limit(state, bg_panel_limit);
+
+    // 先保留确认提示、输入框和状态栏，再让辅助面板共享剩余空间。
+    // 所有约束放在同一层时，满队列会在矮终端里把输入区一起压缩。
+    let page_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(footer_h)])
+        .split(viewport);
+    let footer_area = page_chunks[1];
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -97,9 +122,8 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             Constraint::Length(task_panel_h),
             Constraint::Length(bg_panel_h),
             Constraint::Length(queued_panel_h),
-            Constraint::Length(footer_h),
         ])
-        .split(viewport);
+        .split(page_chunks[0]);
     let search_bar_area = chunks[0];
     let chat_area = chunks[1];
     let token_warning_area = chunks[2];
@@ -107,7 +131,6 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     let task_area = chunks[4];
     let bg_panel_area = chunks[5];
     let queued_panel_area = chunks[6];
-    let footer_area = chunks[7];
 
     // 右侧永远留 1 列给滚动条。
     //
@@ -149,11 +172,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
                 ratatui::style::Style::default().fg(theme.success),
             )]),
             ratatui::text::Line::from(vec![ratatui::text::Span::styled(
-                crate::core::i18n::t(
-                    "ui.empty.hint",
-                    "  输入问题开始对话，或 Ctrl+P 打开命令面板",
-                    "  Type a question to start, or Ctrl+P for commands",
-                ),
+                crate::core::i18n::t1("ui.empty.hint"),
                 ratatui::style::Style::default().fg(theme.secondary),
             )]),
         ])
@@ -211,16 +230,13 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
 
     // Render token warning (context window usage)
     if !token_warning_lines.is_empty() {
-        f.render_widget(
-            ratatui::widgets::Paragraph::new(token_warning_lines),
-            token_warning_area,
-        );
+        crate::ui::components::common::render_lines(f, token_warning_area, token_warning_lines);
     }
 
     // Render spinner between chat and footer (always render to prevent layout jumps)
     let spinner_line =
         crate::ui::components::status_line::processing_spinner_line(state, spinner_area.width);
-    f.render_widget(ratatui::widgets::Paragraph::new(spinner_line), spinner_area);
+    crate::ui::components::common::render_lines(f, spinner_area, spinner_line);
 
     // Render task panel above input (like openclaude's TaskListV2 above PromptInput)
     if task_panel_visible {
@@ -241,12 +257,12 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     }
 
     if bg_panel_h > 0 {
-        let selector_lines =
-            crate::ui::components::bg_agent_selector::render_selector(state, bg_panel_area.width);
-        f.render_widget(
-            ratatui::widgets::Paragraph::new(selector_lines),
-            bg_panel_area,
+        let selector_lines = crate::ui::components::bg_agent_selector::render_selector_with_limit(
+            state,
+            bg_panel_area.width,
+            bg_panel_area.height,
         );
+        crate::ui::components::common::render_lines(f, bg_panel_area, selector_lines);
     }
 
     if queued_panel_h > 0 {
@@ -254,25 +270,21 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             state,
             queued_panel_area.width,
         );
-        f.render_widget(
-            ratatui::widgets::Paragraph::new(queued_lines),
-            queued_panel_area,
-        );
+        crate::ui::components::common::render_lines(f, queued_panel_area, queued_lines);
     }
 
     let footer_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(confirmation_h),
             Constraint::Length(input_height),
             Constraint::Length(status_lines.len() as u16),
         ])
         .split(footer_area);
-    let input_area = footer_chunks[0];
+    let confirmation_area = footer_chunks[0];
+    let input_area = footer_chunks[1];
     crate::ui::components::chat_input::render_input(f, state, input_area);
-    f.render_widget(
-        ratatui::widgets::Paragraph::new(status_lines),
-        footer_chunks[1],
-    );
+    crate::ui::components::common::render_lines(f, footer_chunks[2], status_lines);
 
     // 滚动到底部浮动指示器 — 当用户向上滚动且有新内容时显示
     if state.show_scroll_to_bottom && !state.auto_follow {
@@ -292,10 +304,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             height: 1,
         };
         if indicator_y >= chat_area.y && indicator_x >= chat_area.x {
-            f.render_widget(
-                ratatui::widgets::Paragraph::new(indicator_text),
-                indicator_area,
-            );
+            crate::ui::components::common::render_lines(f, indicator_area, indicator_text);
         }
     }
 
@@ -303,27 +312,18 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     if state.show_clear_confirmation {
         let confirm_text = ratatui::text::Line::from(vec![
             ratatui::text::Span::styled(
-                " ⚠ ",
+                " ",
                 ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
             ),
             ratatui::text::Span::styled(
-                crate::core::i18n::t(
-                    "ui.clear.confirm",
-                    "确认清除所有对话? (y/n)",
-                    "Clear all conversation? (y/n)",
-                ),
+                crate::core::i18n::t1("ui.clear.confirm"),
                 ratatui::style::Style::default().fg(ratatui::style::Color::White),
             ),
         ]);
-        let confirm_area = ratatui::layout::Rect {
-            x: input_area.x,
-            y: input_area.y.saturating_sub(1),
-            width: input_area.width,
-            height: 1,
-        };
-        if confirm_area.y >= chat_area.y {
-            f.render_widget(ratatui::widgets::Paragraph::new(confirm_text), confirm_area);
-        }
+        f.render_widget(
+            ratatui::widgets::Paragraph::new(confirm_text),
+            confirmation_area,
+        );
     }
 
     // 大段粘贴确认 — 内联显示在输入框上方
@@ -335,30 +335,18 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             .unwrap_or(0);
         let paste_confirm_text = ratatui::text::Line::from(vec![
             ratatui::text::Span::styled(
-                " ⚠ ",
+                " ",
                 ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
             ),
             ratatui::text::Span::styled(
-                crate::core::i18n::t(
-                    "ui.paste.confirm",
-                    &format!("粘贴 {} 行文本？(y/n)", line_count),
-                    &format!("Paste {} lines? (y/n)", line_count),
-                ),
+                crate::core::i18n::t1("ui.paste.confirm").replace("{0}", &line_count.to_string()),
                 ratatui::style::Style::default().fg(ratatui::style::Color::White),
             ),
         ]);
-        let paste_confirm_area = ratatui::layout::Rect {
-            x: input_area.x,
-            y: input_area.y.saturating_sub(1),
-            width: input_area.width,
-            height: 1,
-        };
-        if paste_confirm_area.y >= chat_area.y {
-            f.render_widget(
-                ratatui::widgets::Paragraph::new(paste_confirm_text),
-                paste_confirm_area,
-            );
-        }
+        f.render_widget(
+            ratatui::widgets::Paragraph::new(paste_confirm_text),
+            confirmation_area,
+        );
     }
 
     RenderOutput {
@@ -366,6 +354,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         total_rendered_lines: total,
         chat_area,
         input_area,
+        bg_selector_area: (bg_panel_h > 0).then_some(bg_panel_area),
     }
 }
 
@@ -385,6 +374,7 @@ pub fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
     state.last_chat_area = Some(out.chat_area);
     state.last_chat_height = out.chat_area.height;
     state.last_input_area = Some(out.input_area);
+    state.last_bg_selector_area = out.bg_selector_area;
 
     let input_area = out.input_area;
     if state.show_command_hints
@@ -397,7 +387,8 @@ pub fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
 
     // Draw help popup if needed
     if state.show_help {
-        crate::ui::components::help_popup::render_help_popup(f, f.area());
+        state.last_help_terminal_height = f.area().height;
+        crate::ui::components::help_popup::render_help_popup(f, f.area(), state.help_scroll);
     }
 
     // Palette 是唯一可以在「不在栈顶」时也要画的弹窗：输入框会叠在它上面
@@ -433,6 +424,13 @@ pub fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
             }
             Modal::StatusModal => {
                 crate::ui::components::status_modal::render_status_modal(f, f.area(), state);
+            }
+            Modal::PermissionConfirm => {
+                crate::ui::components::permission_modal::render_permission_modal(
+                    f,
+                    f.area(),
+                    state,
+                );
             }
             Modal::GlobalSearch => crate::ui::components::highlight::search::render_global_search(
                 f,
@@ -520,9 +518,9 @@ fn render_toasts(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
     for toast in state.toast_queue.iter().take(5) {
         let (icon, color) = match toast.kind {
             ToastKind::Info => ("ℹ", ratatui::style::Color::Cyan),
-            ToastKind::Success => ("✓", ratatui::style::Color::Green),
-            ToastKind::Warning => ("⚠", ratatui::style::Color::Yellow),
-            ToastKind::Error => ("✗", ratatui::style::Color::Red),
+            ToastKind::Success => ("", ratatui::style::Color::Green),
+            ToastKind::Warning => ("", ratatui::style::Color::Yellow),
+            ToastKind::Error => ("", ratatui::style::Color::Red),
         };
         let text = format!(" {} {} ", icon, toast.message);
         let width = text.len().min(max_width as usize) as u16;

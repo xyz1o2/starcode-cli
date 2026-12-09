@@ -1,13 +1,10 @@
+use crate::{types::ChatEntryType, ui::state::ChatState};
+#[cfg(test)]
+use ratatui::layout::Rect;
 use ratatui::{
-    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::Block,
-    Frame,
 };
-use unicode_width::UnicodeWidthStr;
-
-use crate::{types::ChatEntryType, ui::state::ChatState};
 
 /// Apply selection highlight to text lines (Optimized)
 ///
@@ -214,7 +211,11 @@ pub fn render_chat_lines(
     // 后台代理详情视图不缓存：它的行数少，且内容来自 `active_agent_tasks`
     // （带每秒变化的耗时），放进按 `chat_history` 尺寸分配的缓存里只会互相污染。
     if state.viewing_agent_task_id.is_some() {
-        return std::rc::Rc::new(build_document(state, area_width));
+        let mut lines = build_document(state, area_width);
+        if let Some(range) = crate::ui::selection::SelectionRange::resolve(&state.text_selection) {
+            crate::ui::selection::apply_highlight(&mut lines, &range, 0);
+        }
+        return std::rc::Rc::new(lines);
     }
 
     let key = DocumentKey::of(state, area_width);
@@ -276,9 +277,15 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
 
     // Single pass: render once, use for both height tracking and output.
     let mut all_lines: Vec<Line<'static>> = Vec::new();
+    // 条目 [0, idx) 的累计高度。原先每处理一个脏条目就调一次
+    // `virtual_list.prefix_height(idx)`，那是一次 O(n) 遍历 —— 主题/宽度变化触发
+    // `mark_all_dirty` 时整份重建退化成 O(n²)，长会话里就是一次肉眼可见的卡顿。
+    // 高度按 idx 顺序定稿，所以这里顺序累加即可，O(1) 拿到同一个值。
+    let mut running_prefix = 0usize;
     for idx in 0..history_len {
         let entry = &state.chat_history[idx];
-        let is_streaming = entry.is_streaming == Some(true);
+        let represented = agent_tool_is_represented(state, entry);
+        let is_streaming = entry.is_streaming == Some(true) && !represented;
         let reasoning_len = entry
             .reasoning_content
             .as_ref()
@@ -287,19 +294,23 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
         let content_len = entry.content.len();
         // 第三项是打字机已揭示的字符数：内容不再增长、但还在逐字铺开时，
         // 前两项不变，少了它这一帧就会被判成“没变化”，屏幕停在中途。
-        let typewriter_shown = state.typewriter.shown(idx).unwrap_or(0);
-        let current_key = (reasoning_len, content_len, typewriter_shown);
-
-        let stale = if is_streaming {
-            state.virtual_list.item_height(idx) == 0
-                || state
-                    .last_rendered_stream_key
-                    .get(&idx)
-                    .map(|k| *k != current_key)
-                    .unwrap_or(true)
-        } else {
-            state.virtual_list.is_dirty(idx) || !state.rendered_cache.contains_key(&idx)
-        };
+        let reveal_progress = state.typewriter.shown(idx);
+        let current_key = (reasoning_len, content_len, reveal_progress.unwrap_or(0));
+        // Done 只结束上游流，打字机可能还在落针；前缀不能提前变成静态缓存。
+        // 揭示进度回收时也要重画一次，才能安全退回完成态缓存。
+        let has_live_text = is_streaming || (!represented && reveal_progress.is_some());
+        let stale = state.virtual_list.is_dirty(idx)
+            || !state.rendered_cache.contains_key(&idx)
+            || if has_live_text {
+                state.virtual_list.item_height(idx) == 0
+                    || state
+                        .last_rendered_stream_key
+                        .get(&idx)
+                        .map(|k| *k != current_key)
+                        .unwrap_or(true)
+            } else {
+                state.last_rendered_stream_key.contains_key(&idx)
+            };
 
         if stale {
             let mut lines = render_entry_lines(state, idx, area_width);
@@ -319,7 +330,7 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
             }
             let h = lines.len().min(u16::MAX as usize) as u16;
             let old_height = state.virtual_list.get_height(idx);
-            let prefix_height = state.virtual_list.prefix_height(idx);
+            let prefix_height = running_prefix;
             state.virtual_list.set_height(idx, h);
             // 高度变化不能把用户正在看的内容整体推走。auto-follow 时滚动位置
             // 会在 app/mod.rs 按底部重新计算；只有用户主动往上看时，才补偿
@@ -336,22 +347,15 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
                 state.last_item_heights.push(0);
             }
             state.last_item_heights[idx] = h;
-            if !is_streaming {
-                state.rendered_cache.insert(idx, (h, lines.clone()));
-                state.last_rendered_stream_key.remove(&idx);
-                // 脏标记必须在这里清掉。此前 `clear_dirty` 全仓零调用：任何被标脏
-                // 过的条目会永久命中 stale 分支，每帧重新解析一次 markdown ——
-                // 滚动时这一条就足以把帧时间拖到两位数毫秒，长会话里表现为卡顿。
-                state.virtual_list.clear_dirty(idx);
-                all_lines.extend(lines);
-            } else {
-                state.rendered_cache.remove(&idx);
+            if has_live_text {
                 state.last_rendered_stream_key.insert(idx, current_key);
-                all_lines.extend(lines.clone()); // streaming: use the freshly rendered lines
-                                                 // 拖选松开时 get_selected_text() 依赖 rendered_cache 取文本。
-                                                 // 流式渲染每帧都会刷新，这里必须同步保留一份，否则左键选择永远取不到内容。
-                state.rendered_cache.insert(idx, (h, lines));
+            } else {
+                state.last_rendered_stream_key.remove(&idx);
             }
+            // 流式、落针和完成态共享同一份可选取文本及高度；无变化时仍复用缓存。
+            state.rendered_cache.insert(idx, (h, lines.clone()));
+            state.virtual_list.clear_dirty(idx);
+            all_lines.extend(lines);
         } else {
             // Not stale: reuse cached lines for both branches.
             //
@@ -370,6 +374,9 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
                 all_lines.extend(lines);
             }
         }
+        // 本条目高度已定稿（stale 分支刚写入，非 stale 分支沿用缓存值），
+        // 累加进前缀和供下一个条目使用。
+        running_prefix += state.virtual_list.get_height(idx) as usize;
     }
 
     // Apply text selection highlighting to visible entries
@@ -390,7 +397,7 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
     all_lines
 }
 
-/// ⚠️ 曾经的死函数 `render_chat_history` 已于 2026-10-13 删除。**不要在这里找聊天区的渲染逻辑。**
+/// 曾经的死函数 `render_chat_history` 已于 2026-10-13 删除。**不要在这里找聊天区的渲染逻辑。**
 ///
 /// 它是 `render_chat_lines` + `write_lines_to_buffer` 之前的旧实现，`ui/app/mod.rs`
 /// 里真正跑的是那条路径。它内部唯一值得留的逻辑 —— 右侧滚动条与
@@ -406,7 +413,10 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
 /// `viewing_agent_task_id` 命中 `active_agent_tasks` 时返回「标题行 + 该任务的 sub_entries」，
 /// 否则返回 `None` 让调用方退回主会话。子条目复用 `tool_render` / `message_render` 的
 /// 同一套 block 构造器，不另写渲染逻辑。
-fn render_teammate_view(state: &ChatState, area_width: u16) -> Option<Vec<Line<'static>>> {
+pub(crate) fn render_teammate_view(
+    state: &ChatState,
+    area_width: u16,
+) -> Option<Vec<Line<'static>>> {
     let task_id = state.viewing_agent_task_id.as_deref()?;
     let info = state.active_agent_tasks.get(task_id)?;
     let theme = state.theme_manager.current();
@@ -425,6 +435,7 @@ fn render_teammate_view(state: &ChatState, area_width: u16) -> Option<Vec<Line<'
             theme.error
         }
         crate::types::AgentTaskStatus::Background => theme.info,
+        crate::types::AgentTaskStatus::Killed => theme.inactive,
     };
 
     let hint = "Esc to return";
@@ -437,7 +448,13 @@ fn render_teammate_view(state: &ChatState, area_width: u16) -> Option<Vec<Line<'
         tool_uses,
         plural,
     );
-    let fixed = 2 + label.chars().count() + 3 + stats.chars().count() + hint.chars().count() + 4;
+    let display_width = crate::ui::utils::render::display_width;
+    let fixed = display_width("⏵ ")
+        + display_width(label)
+        + display_width(" — ")
+        + display_width(&stats)
+        + display_width(hint)
+        + 4;
     let desc_width = (area_width as usize).saturating_sub(fixed);
     let desc_shown = crate::ui::utils::render::truncate_to_display_width(desc, desc_width);
 
@@ -460,9 +477,13 @@ fn render_teammate_view(state: &ChatState, area_width: u16) -> Option<Vec<Line<'
         format!(" · {}", stats),
         Style::default().fg(theme.inactive),
     ));
-    let used: usize = header.iter().map(|s| s.content.chars().count()).sum();
-    if (area_width as usize) > used + hint.chars().count() + 2 {
-        let pad = area_width as usize - used - hint.chars().count() - 1;
+    let used: usize = header
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    let hint_width = display_width(hint);
+    if (area_width as usize) > used + hint_width + 2 {
+        let pad = area_width as usize - used - hint_width - 1;
         header.push(Span::styled(" ".repeat(pad), Style::default()));
     } else {
         header.push(Span::styled("  ", Style::default()));
@@ -472,15 +493,36 @@ fn render_teammate_view(state: &ChatState, area_width: u16) -> Option<Vec<Line<'
     let mut lines = vec![Line::from(header), Line::from("")];
 
     if info.sub_entries.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  Waiting for the first tool call…",
-            Style::default().fg(theme.inactive),
-        )));
+        let stopped_label = crate::core::i18n::t1("agent.killed");
+        let detail = match info.status {
+            crate::types::AgentTaskStatus::Failed | crate::types::AgentTaskStatus::Rejected => {
+                info.last_tool_info.as_deref().unwrap_or("Task failed")
+            }
+            crate::types::AgentTaskStatus::Completed => "Task completed without tool calls",
+            crate::types::AgentTaskStatus::Killed => stopped_label.as_str(),
+            crate::types::AgentTaskStatus::Running | crate::types::AgentTaskStatus::Background => {
+                info.last_tool_info
+                    .as_deref()
+                    .unwrap_or("Waiting for the first tool call…")
+            }
+        };
+        for wrapped in crate::ui::utils::text::wrap_detail(
+            detail,
+            area_width.saturating_sub(2).max(1) as usize,
+        ) {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", wrapped),
+                Style::default().fg(status_color),
+            )));
+        }
         return Some(lines);
     }
 
     let wrap_width = area_width.saturating_sub(2) as usize;
-    for sub in &info.sub_entries {
+    for (idx, sub) in info.sub_entries.iter().enumerate() {
+        if entry_leading_blank_rows(&info.sub_entries, idx) > 0 {
+            lines.push(Line::from(""));
+        }
         let blocks = if super::tool_render::is_tool_entry(sub) {
             super::tool_render::render_tool_entry_blocks(
                 state,
@@ -516,26 +558,69 @@ fn render_teammate_view(state: &ChatState, area_width: u16) -> Option<Vec<Line<'
 /// `[前导空行] + [● 工具名(参数)]`，两处各算一次的话，命中测试会跟屏幕上
 /// 的那一行错开 —— 于是「点工具名」打空，点工具名上面那行空白反而有反应。
 ///
-/// 规则：除首条外都垫一行，但工具序列（ToolCall/ToolResult/ToolConfirmation）
-/// 之间、以及 Agent 任务条目之间连续排布，不垫。
+/// 规则：新工具调用前固定垫一行；同一调用的确认与结果紧随其后。
+/// 其他消息除首条外垫一行，Agent 任务条目之间保持连续。
 pub fn leading_blank_rows(state: &ChatState, entry_idx: usize) -> usize {
-    if entry_idx == 0 {
+    if agent_tool_is_represented(state, &state.chat_history[entry_idx]) {
         return 0;
     }
-    let Some(entry) = state.chat_history.get(entry_idx) else {
+    let Some(previous) = state.chat_history[..entry_idx]
+        .iter()
+        .rfind(|entry| !agent_tool_is_represented(state, entry))
+    else {
         return 0;
     };
-    let Some(prev) = state.chat_history.get(entry_idx - 1) else {
+    let current = &state.chat_history[entry_idx];
+    entry_pair_blank_rows(current, previous)
+}
+
+/// 只有具有真实任务身份和实际进度条目的 Agent 调用才被摘要替代。
+/// 完整转录仍保留原始结果；授权拒绝、启动失败等未生成任务的调用始终可见。
+fn agent_tool_is_represented(state: &ChatState, entry: &crate::types::ChatEntry) -> bool {
+    if state.is_transcript_mode
+        || !matches!(
+            entry.entry_type,
+            ChatEntryType::ToolCall | ChatEntryType::ToolResult
+        )
+    {
+        return false;
+    }
+    let Some(task_id) = entry.agent_task_id.as_ref() else {
+        return false;
+    };
+    state.active_agent_tasks.get(task_id).is_some_and(|info| {
+        state.chat_history.get(info.entry_idx).is_some_and(|task| {
+            (task.entry_type == ChatEntryType::AgentTask
+                && task.agent_task_id.as_ref() == Some(task_id))
+                || (task.entry_type == ChatEntryType::AgentGroup
+                    && task
+                        .agent_task_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(task_id)))
+        })
+    })
+}
+
+/// 主聊天、分组工具与队友转录共用同一套间距，不依赖各工具的输出长度或折叠提示。
+fn entry_leading_blank_rows(entries: &[crate::types::ChatEntry], entry_idx: usize) -> usize {
+    let Some(prev_idx) = entry_idx.checked_sub(1) else {
         return 0;
     };
-    // 工具调用序列：ToolCall/ToolResult/ToolConfirmation 之间不加空行
+    let Some(entry) = entries.get(entry_idx) else {
+        return 0;
+    };
+    let Some(prev) = entries.get(prev_idx) else {
+        return 0;
+    };
+    entry_pair_blank_rows(entry, prev)
+}
+
+fn entry_pair_blank_rows(entry: &crate::types::ChatEntry, prev: &crate::types::ChatEntry) -> usize {
+    // 调用头是新块的起点，确认回执与结果则附属于前面的工具块。
     let is_tool_sequence = matches!(
         entry.entry_type,
-        ChatEntryType::ToolCall | ChatEntryType::ToolResult | ChatEntryType::ToolConfirmation
-    ) && matches!(
-        prev.entry_type,
-        ChatEntryType::ToolCall | ChatEntryType::ToolResult | ChatEntryType::ToolConfirmation
-    );
+        ChatEntryType::ToolResult | ChatEntryType::ToolConfirmation
+    ) && super::tool_render::is_tool_entry(prev);
     // Agent 任务条目之间不加空行
     let is_agent_sequence = matches!(
         entry.entry_type,
@@ -551,6 +636,38 @@ pub fn leading_blank_rows(state: &ChatState, entry_idx: usize) -> usize {
     }
 }
 
+/// 为展开详情补齐整行背板；真实写屏路径只读取 span，不继承 Line 的背景。
+///
+/// 专用背景为透明时复用主题 surface；只补背景，不改文字、状态色和 diff 高亮。
+/// 空行也生成有样式的空格，保证缩进、折行及右侧留白不会露出页面底色。
+pub(crate) fn apply_expanded_block_background(
+    lines: &mut [Line<'static>],
+    width: usize,
+    background: Color,
+    theme: &crate::ui::themes::theme::Theme,
+) {
+    let background = if background == Color::Reset {
+        theme.user_message_bg
+    } else {
+        background
+    };
+    for line in lines {
+        line.style = line.style.bg(background);
+        for span in &mut line.spans {
+            if matches!(span.style.bg, None | Some(Color::Reset)) {
+                span.style = span.style.bg(background);
+            }
+        }
+        let padding = width.saturating_sub(line.width());
+        if padding > 0 {
+            line.spans.push(Span::styled(
+                " ".repeat(padding),
+                Style::default().bg(background),
+            ));
+        }
+    }
+}
+
 /// 渲染单个条目的完整行序列。`pub(crate)`：`store::get_selected_text` 在
 /// rendered_cache 缺失时用它兜底重渲染，否则复制会静默失败。
 pub(crate) fn render_entry_lines(
@@ -559,6 +676,9 @@ pub(crate) fn render_entry_lines(
     area_width: u16,
 ) -> Vec<Line<'static>> {
     let entry = &state.chat_history[entry_idx];
+    if agent_tool_is_represented(state, entry) {
+        return Vec::new();
+    }
     let mut entry_lines: Vec<Line<'static>> = Vec::new();
 
     let prev_is_tool = entry_idx
@@ -602,8 +722,11 @@ pub(crate) fn render_entry_lines(
     } else if entry.entry_type == ChatEntryType::GroupedToolUse {
         // 分组工具调用：展开显示子条目
         if let Some(sub_entries) = &entry.collapsed_entries {
-            for sub in sub_entries {
+            for (idx, sub) in sub_entries.iter().enumerate() {
                 if super::tool_render::is_tool_entry(sub) {
+                    if entry_leading_blank_rows(sub_entries, idx) > 0 {
+                        blocks.push(vec![Line::from("")]);
+                    }
                     blocks.extend(super::tool_render::render_tool_entry_blocks(
                         state, sub, entry_idx, area_width, false, false, false,
                     ));
@@ -630,14 +753,8 @@ pub(crate) fn render_entry_lines(
         entry_lines.extend(b);
     }
 
-    // ── Uniform leading spacing ──
-    // Unified rule: all entries get 1 blank line separator, EXCEPT:
-    //   - First entry (no blank)
-    //   - ToolResult/ToolConfirmation immediately after ToolCall (flow together)
-    //   - ToolCall immediately after ToolCall (multiple tool calls in sequence)
-    //   - ToolCall immediately after ToolResult (continuation of tool sequence)
-    //   - AgentTask/AgentGroup entries (always flow together)
-    if leading_blank_rows(state, entry_idx) > 0 {
+    // 间距与鼠标命中共用 leading_blank_rows：新调用分块，确认和结果不拆开。
+    if !entry_lines.is_empty() && leading_blank_rows(state, entry_idx) > 0 {
         entry_lines.insert(0, Line::from(""));
     }
 
@@ -654,8 +771,8 @@ pub(crate) fn render_entry_lines(
 
                 if let Some(mut curr) = current_span.take() {
                     if curr.style == span.style {
-                        // Merge
-                        curr.content = format!("{}{}", curr.content, span.content).into();
+                        // 原地合并：Cow 已持有内容时 to_mut() 不再重新分配整段字符串。
+                        curr.content.to_mut().push_str(span.content.as_ref());
                         current_span = Some(curr);
                     } else {
                         // Push previous, start new
@@ -674,4 +791,603 @@ pub(crate) fn render_entry_lines(
     }
 
     entry_lines
+}
+
+#[cfg(test)]
+mod typewriter_cache_tests {
+    use super::*;
+    use crate::runtime::messages::{StreamMessage, StreamStartKind};
+    use crate::ui::services::stream::handle_stream_update;
+
+    async fn finishing_answer(width: u16) -> ChatState {
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        state.typewriter.enabled = true;
+        state.typewriter.cps = 1.0;
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        for update in [
+            StreamMessage::Start {
+                message_id: 42,
+                kind: StreamStartKind::UserTurn {
+                    model: "test".into(),
+                },
+            },
+            StreamMessage::TextDelta {
+                message_id: 42,
+                content: "完整的中文回答与 **Markdown** 混排。\n\n8. Snapshot tests: `src/ui/test_support`\n\nTAIL_MARKER".into(),
+            },
+        ] {
+            handle_stream_update(&mut state, update, &tx).await.unwrap();
+        }
+        assert_eq!(state.chat_history.len(), 1);
+        // 首次宽度初始化会清空打字机；先固定宽度，只测试流结束后的缓存生命周期。
+        state.last_terminal_width = width;
+        assert!(state.typewriter.advance(&state.chat_history));
+        render_chat_lines(&mut state, width);
+        handle_stream_update(&mut state, StreamMessage::Done { message_id: 42 }, &tx)
+            .await
+            .unwrap();
+        assert_eq!(state.chat_history[0].is_streaming, Some(false));
+        assert!(state.typewriter.has_pending_reveal(&state.chat_history));
+        // 收到 Done 后先画一次，复现完成态缓存保存了正文前缀的时序。
+        render_chat_lines(&mut state, width);
+        state
+    }
+
+    #[tokio::test]
+    async fn done_keeps_revealing_text_through_the_real_document_cache() {
+        for width in [18, 44, 96] {
+            let mut state = finishing_answer(width).await;
+            let total = state.chat_history[0].content.chars().count();
+            for _ in 0..total {
+                assert!(state.typewriter.advance(&state.chat_history));
+                let expected = render_entry_lines(&state, 0, width);
+                let actual = render_chat_lines(&mut state, width);
+                assert_eq!(*actual, expected, "width={width}");
+                assert_eq!(state.last_item_heights[0] as usize, actual.len());
+                assert_eq!(state.virtual_list.item_height(0) as usize, actual.len());
+                if !state.typewriter.has_pending_reveal(&state.chat_history) {
+                    break;
+                }
+            }
+            assert!(!state.typewriter.has_pending_reveal(&state.chat_history));
+            let lines = render_chat_lines(&mut state, width);
+            let area = Rect::new(0, 0, width, lines.len() as u16);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            crate::ui::utils::render::write_lines_to_buffer(&mut buffer, area, &lines, 0);
+            let painted: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(painted.contains("TAIL_MARKER"), "width={width}");
+            let reused = render_chat_lines(&mut state, width);
+            assert!(std::rc::Rc::ptr_eq(&lines, &reused));
+            // 追平后的下一次 tick 回收进度，缓存仍须保留全文，并恢复稳定复用。
+            state.typewriter.advance(&state.chat_history);
+            assert_eq!(state.typewriter.shown(0), None);
+            let retired = render_chat_lines(&mut state, width);
+            assert_eq!(*retired, *lines);
+            assert!(!state.last_rendered_stream_key.contains_key(&0));
+            let reused = render_chat_lines(&mut state, width);
+            assert!(std::rc::Rc::ptr_eq(&retired, &reused));
+        }
+    }
+
+    #[tokio::test]
+    async fn retiring_typewriter_progress_refreshes_the_finished_prefix_cache() {
+        let mut state = finishing_answer(44).await;
+        state.typewriter.reset();
+        let expected = render_entry_lines(&state, 0, 44);
+        let actual = render_chat_lines(&mut state, 44);
+        assert_eq!(*actual, expected);
+        assert!(!state.last_rendered_stream_key.contains_key(&0));
+    }
+
+    #[test]
+    fn streaming_progress_refreshes_but_unchanged_frames_reuse_the_document() {
+        let mut state = ChatState::test_fixture();
+        state.chat_history =
+            vec![
+                crate::types::ChatEntry::assistant("Streaming answer with a tail still arriving")
+                    .with_streaming(true),
+            ];
+        state.last_terminal_width = 44;
+        state.typewriter.enabled = true;
+        state.typewriter.cps = 1.0;
+        state.typewriter.advance(&state.chat_history);
+        let first = render_chat_lines(&mut state, 44);
+        let unchanged = render_chat_lines(&mut state, 44);
+        assert!(std::rc::Rc::ptr_eq(&first, &unchanged));
+        state.typewriter.advance(&state.chat_history);
+        let advanced = render_chat_lines(&mut state, 44);
+        assert_ne!(*first, *advanced);
+        assert_eq!(*advanced, render_entry_lines(&state, 0, 44));
+        assert!(state.streaming_height_floor.contains_key(&0));
+        assert!(!state.virtual_list.is_dirty(0));
+    }
+
+    #[test]
+    fn finished_answers_without_pending_progress_keep_a_static_cache() {
+        for enabled in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.chat_history = vec![crate::types::ChatEntry::assistant(
+                "A complete answer without a pending reveal",
+            )
+            .with_streaming(false)];
+            state.typewriter.enabled = enabled;
+            let first = render_chat_lines(&mut state, 44);
+            assert_eq!(*first, render_entry_lines(&state, 0, 44));
+            assert!(!state.last_rendered_stream_key.contains_key(&0));
+            assert!(!state.streaming_height_floor.contains_key(&0));
+            let unchanged = render_chat_lines(&mut state, 44);
+            assert!(std::rc::Rc::ptr_eq(&first, &unchanged));
+        }
+    }
+}
+
+#[cfg(test)]
+mod markdown_layout_tests {
+    use super::*;
+
+    fn markdown_fixture(streaming: bool) -> ChatState {
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        assert!(state.theme_manager.set_theme("dark"));
+        let content = "```markdown\n# 文档\n**bold** `code`\n```\n\n\
+            ```rust\nfn main() {\n\tprintln!(\"中文\");\n}\n```\n\n\
+            ```java\nclass Demo {}\n```\n\n\
+            ```svg\n<svg><text>图</text></svg>\n```\n\n\
+            ```text\n┌─────────┐\n│ 👩‍💻 e\u{301}    │\n└─────────┘\n```";
+        state.chat_history =
+            vec![crate::types::ChatEntry::assistant(content).with_streaming(streaming)];
+        state
+    }
+
+    #[test]
+    fn fenced_content_survives_the_live_chat_pipeline() {
+        for streaming in [false, true] {
+            for width in [16, 24, 52, 96] {
+                let mut state = markdown_fixture(streaming);
+                let lines = render_chat_lines(&mut state, width);
+                assert!(lines.iter().all(|line| line.width() <= width as usize));
+                let area = Rect::new(0, 0, width, lines.len() as u16);
+                let mut buffer = ratatui::buffer::Buffer::empty(area);
+                crate::ui::utils::render::write_lines_to_buffer(&mut buffer, area, &lines, 0);
+                let cells: Vec<_> = buffer.content.iter().map(|cell| cell.symbol()).collect();
+                assert!(
+                    cells.contains(&"👩‍💻"),
+                    "width={width}, streaming={streaming}"
+                );
+                assert!(
+                    cells.contains(&"e\u{301}"),
+                    "width={width}, streaming={streaming}"
+                );
+                let source: String = lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                // 窄屏会在标签中间换行并补 gutter；忽略装饰空白后仍须保留完整闭合标签。
+                let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+                assert!(
+                    compact.contains("</svg>"),
+                    "width={width}, streaming={streaming}"
+                );
+                assert!(source.contains("# 文档"));
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_fenced_markdown_code_and_text_diagram() {
+        let mut state = markdown_fixture(false);
+        let lines = render_chat_lines(&mut state, 40);
+        crate::ui::test_support::assert_render!(
+            "fenced_markdown_code_and_text_diagram",
+            40,
+            31,
+            |f| {
+                let area = f.area();
+                crate::ui::utils::render::write_lines_to_buffer(f.buffer_mut(), area, &lines, 0);
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod teammate_view_tests {
+    use super::*;
+
+    fn expanded_backdrop_fixture() -> ChatState {
+        use crate::types::{
+            ChatEntry, EntryStatus, StarToolCall, StarToolCallFunction, ToolResult,
+        };
+        let mut state = ChatState::test_fixture();
+        let call = StarToolCall {
+            id: "backdrop-tool".into(),
+            call_type: "function".into(),
+            function: StarToolCallFunction {
+                name: "Bash".into(),
+                arguments: r#"{"command":"cargo check"}"#.into(),
+            },
+        };
+        let mut header = ChatEntry::tool_call("", call.clone());
+        header.status = Some(EntryStatus::Success);
+        header.is_streaming = Some(false);
+        let result = ChatEntry::tool_result(
+            "",
+            call,
+            ToolResult {
+                success: true,
+                output: Some(
+                    "A long tool output line that wraps across narrow screens 中\n\nDone".into(),
+                ),
+                error: None,
+                data: None,
+                llm_content: None,
+            },
+        );
+        let mut assistant = ChatEntry::new(ChatEntryType::Assistant, "Plain reply".into());
+        assistant.reasoning_content = Some(
+            "**Review** the tool output carefully across wrapped lines 中\n\n```rust\nlet ready = true;\n```".into(),
+        );
+        assistant.reasoning_finished_elapsed_ms = Some(1200);
+        state.chat_history = vec![header, result, assistant];
+        state.expanded_tool_call_ids.insert("backdrop-tool".into());
+        state.expanded_thinking_indices.insert(2);
+        state
+    }
+
+    #[test]
+    fn expanded_backdrop_preserves_foreground_modifiers_and_diff_backgrounds() {
+        let theme = crate::ui::themes::theme::Theme::default_dark();
+        let original = Style::default()
+            .fg(theme.tool_error)
+            .add_modifier(Modifier::BOLD);
+        let diff = Style::default().fg(theme.success).bg(theme.diff_added);
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("error", original),
+                Span::styled("+", diff),
+                Span::styled("!", original.bg(Color::Reset)),
+            ]),
+            Line::from(""),
+        ];
+        apply_expanded_block_background(&mut lines, 12, theme.tool_bg, &theme);
+        assert_eq!(lines[0].spans[0].style, original.bg(theme.user_message_bg));
+        assert_eq!(lines[0].spans[1].style, diff);
+        assert_eq!(lines[0].spans[2].style, original.bg(theme.user_message_bg));
+        assert!(lines.iter().all(|line| line.width() == 12));
+        let mut custom = vec![Line::from("custom")];
+        apply_expanded_block_background(&mut custom, 12, theme.code_bg, &theme);
+        assert_eq!(custom[0].style.bg, Some(theme.code_bg));
+        assert!(custom[0]
+            .spans
+            .iter()
+            .all(|span| span.style.bg == Some(theme.code_bg)));
+    }
+
+    /// 走真实文档与逐格写屏链路，覆盖全部主题、窄屏、空行、宽字符及滚动裁切。
+    #[test]
+    fn expanded_backdrop_fills_live_chat_without_tinting_headers_or_plain_text() {
+        let mut state = expanded_backdrop_fixture();
+        let themes: Vec<_> = state
+            .theme_manager
+            .list_themes()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for name in themes {
+            assert!(state.theme_manager.set_theme(&name));
+            for width in [16, 44, 96] {
+                state.clear_cache();
+                let lines = render_chat_lines(&mut state, width);
+                let theme = state.theme_manager.current();
+                let tool_bg = if theme.tool_bg == Color::Reset {
+                    theme.user_message_bg
+                } else {
+                    theme.tool_bg
+                };
+                let thinking_bg = if theme.thinking_bg == Color::Reset {
+                    theme.user_message_bg
+                } else {
+                    theme.thinking_bg
+                };
+                assert_ne!(tool_bg, theme.background, "{name}");
+                assert_ne!(thinking_bg, theme.background, "{name}");
+                let thinking_start: usize = state.last_item_heights[..2]
+                    .iter()
+                    .map(|height| usize::from(*height))
+                    .sum();
+                let mut tool_rows = 0;
+                let mut thinking_rows = 0;
+                let mut blank_rows = 0;
+                for (row, line) in lines.iter().enumerate() {
+                    let area = Rect::new(1, 1, width, 1);
+                    let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, width + 2, 3));
+                    crate::ui::utils::render::write_lines_to_buffer(&mut buf, area, &lines, row);
+                    if let Some(bg) = line.style.bg {
+                        let expected = if row < thinking_start {
+                            tool_bg
+                        } else {
+                            thinking_bg
+                        };
+                        assert_eq!(bg, expected);
+                        assert!(line.width() >= width as usize);
+                        for x in area.x..area.right() {
+                            assert_eq!(
+                                buf[(x, 1)].bg,
+                                bg,
+                                "{name}, width={width}, row={row}, x={x}"
+                            );
+                        }
+                        tool_rows += usize::from(row < thinking_start);
+                        thinking_rows += usize::from(row >= thinking_start);
+                        blank_rows += usize::from(
+                            line.spans.iter().all(|span| span.content.trim().is_empty()),
+                        );
+                    } else {
+                        assert_eq!(buf[(width, 1)].bg, Color::Reset);
+                    }
+                    assert_eq!(buf[(width + 1, 1)].bg, Color::Reset, "scrollbar column");
+                }
+                assert!(tool_rows >= 3 && thinking_rows >= 4 && blank_rows >= 2);
+                assert_eq!(lines[0].style.bg, None, "tool title");
+                assert_eq!(lines.last().unwrap().style.bg, None, "plain reply");
+            }
+        }
+        assert!(state.theme_manager.set_theme("dark"));
+    }
+
+    #[test]
+    fn collapsed_backdrop_removes_panels_and_keeps_plain_chat_unpainted() {
+        let mut state = expanded_backdrop_fixture();
+        let expanded = render_chat_lines(&mut state, 44);
+        assert!(expanded.iter().any(|line| line.style.bg.is_some()));
+        state.toggle_tool_expansion(0);
+        state.toggle_thinking_expansion(2);
+        let collapsed = render_chat_lines(&mut state, 44);
+        assert!(collapsed.iter().all(|line| line.style.bg.is_none()));
+        assert!(collapsed
+            .iter()
+            .flat_map(|line| &line.spans)
+            .all(|span| span.style.bg.is_none()));
+    }
+
+    #[test]
+    fn snapshot_expanded_chat_backdrops() {
+        let mut state = expanded_backdrop_fixture();
+        assert!(state.theme_manager.set_theme("dark"));
+        let lines = render_chat_lines(&mut state, 44);
+        crate::ui::test_support::assert_render!("expanded_chat_backdrops", 44, 18, |f| {
+            let area = f.area();
+            crate::ui::utils::render::write_lines_to_buffer(f.buffer_mut(), area, &lines, 0);
+        });
+    }
+
+    /// 不同长度、是否有折叠提示，都不能改变相邻工具块之间的一行分隔。
+    #[test]
+    fn tool_calls_start_new_blocks_while_confirmations_and_results_stay_attached() {
+        use crate::types::ChatEntry;
+        let mut state = ChatState::test_fixture();
+        state.chat_history = [
+            ChatEntryType::ToolCall,
+            ChatEntryType::ToolConfirmation,
+            ChatEntryType::ToolResult,
+            ChatEntryType::ToolCall,
+            ChatEntryType::ToolResult,
+            ChatEntryType::ToolCall,
+            ChatEntryType::ToolCall,
+            ChatEntryType::Assistant,
+            ChatEntryType::ToolCall,
+        ]
+        .into_iter()
+        .map(|kind| ChatEntry::new(kind, "".into()))
+        .collect();
+        let spacing: Vec<_> = (0..state.chat_history.len())
+            .map(|idx| leading_blank_rows(&state, idx))
+            .collect();
+        assert_eq!(spacing, [0, 0, 0, 1, 0, 1, 1, 1, 1]);
+    }
+
+    /// 独立确认卡收起后也不能留下一条空白占位行。
+    #[test]
+    fn hidden_once_confirmation_has_no_separator_row() {
+        use crate::types::{ChatEntry, ConfirmationDetails, ConfirmationType, ToolConfirmation};
+        let mut state = ChatState::test_fixture();
+        let mut entry = ChatEntry::new(ChatEntryType::ToolConfirmation, String::new());
+        entry.confirmation = Some(ToolConfirmation {
+            tool_name: "Edit".into(),
+            operation_type: ConfirmationType::Generic,
+            details: ConfirmationDetails::Generic {
+                title: "Edit".into(),
+                prompt: "Update src/main.rs".into(),
+            },
+            is_dangerous: false,
+            outcome: Some(crate::core::i18n::t1("ui.confirm.outcome.once")),
+            outcome_state: crate::types::ConfirmationOutcomeState::AllowedOnce,
+            reason: None,
+            presentation: Default::default(),
+        });
+        state.chat_history = vec![
+            ChatEntry::new(ChatEntryType::Assistant, "Ready".into()),
+            entry,
+        ];
+        for width in [24, 44, 96] {
+            assert!(render_entry_lines(&state, 1, width).is_empty());
+        }
+    }
+
+    fn tool_transcript() -> Vec<crate::types::ChatEntry> {
+        use crate::types::{
+            ChatEntry, EntryStatus, StarToolCall, StarToolCallFunction, ToolResult,
+        };
+        let mut entries = Vec::new();
+        for (id, name, arguments, output, status) in [
+            (
+                "one",
+                "Bash",
+                r#"{"command":"pwd"}"#,
+                "/project",
+                EntryStatus::Success,
+            ),
+            (
+                "two",
+                "Bash",
+                r#"{"command":"false"}"#,
+                "Command exited with code: 1",
+                EntryStatus::SoftError,
+            ),
+            (
+                "three",
+                "Grep",
+                r#"{"pattern":"TODO","path":"."}"#,
+                "No matches",
+                EntryStatus::Success,
+            ),
+        ] {
+            let call = StarToolCall {
+                id: id.into(),
+                call_type: "function".into(),
+                function: StarToolCallFunction {
+                    name: name.into(),
+                    arguments: arguments.into(),
+                },
+            };
+            let success = status == EntryStatus::Success;
+            let mut header = ChatEntry::tool_call("", call.clone());
+            header.status = Some(status.clone());
+            header.is_streaming = Some(false);
+            entries.push(header);
+            let mut result = ChatEntry::tool_result(
+                "",
+                call,
+                ToolResult {
+                    success,
+                    output: success.then(|| output.into()),
+                    error: (!success).then(|| output.into()),
+                    data: None,
+                    llm_content: None,
+                },
+            );
+            result.status = Some(status);
+            entries.push(result);
+        }
+        entries
+    }
+
+    #[test]
+    fn snapshot_tool_transcript_spacing() {
+        let mut state = ChatState::test_fixture();
+        state.chat_history = tool_transcript();
+        let lines: Vec<_> = (0..state.chat_history.len())
+            .flat_map(|idx| render_entry_lines(&state, idx, 60))
+            .collect();
+        let headers: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.spans
+                    .first()
+                    .is_some_and(|span| span.content.starts_with("● "))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(headers.len(), 3);
+        for idx in headers.into_iter().skip(1) {
+            assert!(lines[idx - 1]
+                .spans
+                .iter()
+                .all(|span| span.content.trim().is_empty()));
+            assert!(lines[idx - 2]
+                .spans
+                .iter()
+                .any(|span| !span.content.trim().is_empty()));
+        }
+        crate::ui::test_support::assert_lines_render!("tool_transcript_spacing", 60, 16, &lines);
+    }
+
+    #[test]
+    fn grouped_tool_transcript_uses_the_same_spacing_as_main_chat() {
+        for width in [24, 44, 96] {
+            for expanded in [false, true] {
+                let mut state = ChatState::test_fixture();
+                state.chat_history = tool_transcript();
+                if expanded {
+                    state
+                        .expanded_tool_call_ids
+                        .extend(["one", "two", "three"].into_iter().map(String::from));
+                }
+                let main: Vec<_> = (0..state.chat_history.len())
+                    .flat_map(|idx| render_entry_lines(&state, idx, width))
+                    .collect();
+                let mut group =
+                    crate::types::ChatEntry::new(ChatEntryType::GroupedToolUse, "".into());
+                group.collapsed_entries = Some(std::mem::take(&mut state.chat_history));
+                state.chat_history.push(group);
+                assert_eq!(render_entry_lines(&state, 0, width), main);
+            }
+        }
+    }
+
+    #[test]
+    fn teammate_detail_renders_one_call_header_and_its_result_at_varied_widths() {
+        let call = crate::types::StarToolCall {
+            id: "detail-read-1".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "mcp__demo__inspect".into(),
+                arguments: r#"{"query":"read the main file"}"#.into(),
+            },
+        };
+        let result = crate::types::ToolResult {
+            success: true,
+            output: Some("result visible".into()),
+            error: None,
+            data: None,
+            llm_content: None,
+        };
+        let mut call_entry = crate::types::ChatEntry::tool_call("", call.clone());
+        call_entry.status = Some(crate::types::EntryStatus::Success);
+        call_entry.is_streaming = Some(false);
+        let info = crate::ui::state::store::AgentTaskInfo {
+            task_id: "detail-agent".into(),
+            agent_type: "Explore".into(),
+            description: "inspect a file".into(),
+            status: crate::types::AgentTaskStatus::Completed,
+            tool_use_count: 1,
+            tokens: 0,
+            is_async: true,
+            is_resolved: true,
+            is_error: false,
+            last_tool_info: None,
+            name: None,
+            task_description: None,
+            started_at: std::time::Instant::now(),
+            finished_at: Some(std::time::Instant::now()),
+            sub_entries: vec![
+                call_entry,
+                crate::types::ChatEntry::tool_result("", call, result),
+            ],
+            entry_idx: 0,
+        };
+        let mut state = ChatState::test_fixture();
+        state.viewing_agent_task_id = Some("detail-agent".into());
+        state.active_agent_tasks.insert("detail-agent".into(), info);
+
+        for width in [24, 44, 96] {
+            let lines = render_teammate_view(&state, width).expect("teammate detail view");
+            let text = lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            assert_eq!(
+                text.matches("demo:inspect").count(),
+                1,
+                "the call label appears once at width={width}: {text}"
+            );
+            assert!(
+                text.contains("result visible"),
+                "tool result remains visible at width={width}: {text}"
+            );
+        }
+    }
 }

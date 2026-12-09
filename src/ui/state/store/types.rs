@@ -3,10 +3,7 @@
 //! 它们散在 store.rs 里时，要读 ChatState 的字段定义得先跳过一堆不相干的东西；
 //! 拆出来后 state/store/mod.rs 只剩状态本体。
 
-use std::collections::HashMap;
 use std::time::Instant;
-
-use crate::types::ChatEntry;
 
 /// Simple placeholder for preview scroll state (replaces tui-scrollview, unused in rendering)
 #[derive(Default, Clone)]
@@ -82,6 +79,41 @@ pub struct PendingModelChange {
     pub provider_id: Option<String>,
 }
 
+/// 剪贴板读取启动时固定目标，防止慢读取把内容插进另一张确认卡。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardTarget {
+    Prompt {
+        session_id: Option<String>,
+        session_started_at: Instant,
+        next_message_id: u64,
+    },
+    Question {
+        tool_call_id: String,
+        question_index: usize,
+    },
+    Feedback {
+        tool_call_id: String,
+    },
+}
+
+pub enum ClipboardPayload {
+    Image(String, u32, u32),
+    Text(String),
+}
+
+pub struct PendingClipboardRead {
+    pub target: ClipboardTarget,
+    pub result: tokio::sync::oneshot::Receiver<Result<ClipboardPayload, String>>,
+}
+
+/// 会话内暂存的完整编辑状态；不展开磁盘附件，恢复时仍由发送路径校验。
+pub(crate) struct StashedPrompt {
+    pub textarea: tui_textarea::TextArea<'static>,
+    pub paste_segments: Vec<PasteSegment>,
+    pub intent: crate::types::InputIntent,
+    pub folded: bool,
+}
+
 /// 粘贴块类型
 #[derive(Debug, Clone)]
 pub enum PasteKind {
@@ -91,6 +123,7 @@ pub enum PasteKind {
         width: u32,
         height: u32,
     },
+    AttachedImage(crate::types::ImageAttachment),
     Files(Vec<String>),
 }
 
@@ -122,7 +155,7 @@ pub fn format_files_paste_ref(id: usize) -> String {
     format!("[Files #{}]", id)
 }
 
-/// 正则匹配粘贴占位符: [Pasted text #N], [Image #N], [Files #N]
+/// 解析粘贴引用行：[Pasted text #N]、[Image #N] 或 [Files #N]。
 pub fn parse_paste_reference(line: &str) -> Option<usize> {
     // Match [Pasted text #N +M lines] or [Pasted text #N]
     if let Some(captures) = line.strip_prefix("[Pasted text #") {
@@ -151,12 +184,41 @@ pub fn expand_paste_segments(text: &str, segments: &[PasteSegment]) -> String {
     for seg in segments {
         let placeholder = match seg.kind {
             PasteKind::Text => format_text_paste_ref(seg.id, seg.line_count),
-            PasteKind::Image { .. } => format_image_paste_ref(seg.id),
+            PasteKind::Image { .. } | PasteKind::AttachedImage(_) => format_image_paste_ref(seg.id),
             PasteKind::Files(_) => format_files_paste_ref(seg.id),
         };
         result = result.replace(&placeholder, &seg.content);
     }
     result
+}
+
+/// 提交前读取仍被引用的附件；删除占位符即取消附加，不解析 Markdown 路径。
+pub fn prepare_user_input(
+    text: &str,
+    segments: &[PasteSegment],
+) -> Result<crate::types::UserInput, String> {
+    let mut input = crate::types::UserInput::default();
+    let mut expanded = text.to_string();
+    for segment in segments {
+        let reference = format_image_paste_ref(segment.id);
+        if !text.contains(&reference) {
+            continue;
+        }
+        let image = match &segment.kind {
+            PasteKind::Image { path, .. } => {
+                crate::types::ImageAttachment::from_path(std::path::Path::new(path))?
+            }
+            PasteKind::AttachedImage(image) => image.clone(),
+            _ => continue,
+        };
+        if input.images.len() >= 8 {
+            return Err("A message can contain at most 8 images".into());
+        }
+        input.images.push(image);
+        expanded = expanded.replace(&reference, "[Image]");
+    }
+    input.text = expand_paste_segments(&expanded, segments);
+    Ok(input)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +230,7 @@ pub enum QuickMenuKind {
 
 /// 对话内搜索状态（对标 Claude Code 的 Ctrl+F）。
 ///
-/// 与 `GlobalSearchState`（ripgrep 搜文件）**不是一回事**：那个搜仓库里的文件，
+/// 与 `GlobalSearchState`（ripgrep 搜文件）**不是一回事**：那个搜工作区里的文件，
 /// 这个搜已经发生过的对话 —— 长会话里"刚才那条命令是什么"只能靠它。
 ///
 /// 命中位置用**渲染行号**记录（`rendered_cache` 按 entry 下标展开后的行下标），
@@ -257,6 +319,8 @@ pub struct TextSelection {
     pub end: Option<(usize, usize)>,
     /// 是否正在拖拽选择中
     pub is_selecting: bool,
+    /// 鼠标按下时的终端坐标；手势判定不能依赖随流式输出变化的内容行号。
+    pub mouse_down_position: Option<(u16, u16)>,
     /// 选择开始的聊天项索引
     pub start_entry_idx: Option<usize>,
     /// 选择结束的聊天项索引
@@ -269,6 +333,7 @@ impl TextSelection {
             start: None,
             end: None,
             is_selecting: false,
+            mouse_down_position: None,
             start_entry_idx: None,
             end_entry_idx: None,
         }
@@ -279,6 +344,7 @@ impl TextSelection {
         self.start = Some((row, col));
         self.end = Some((row, col));
         self.is_selecting = true;
+        self.mouse_down_position = None;
         self.start_entry_idx = Some(entry_idx);
         self.end_entry_idx = Some(entry_idx);
     }
@@ -294,6 +360,7 @@ impl TextSelection {
     /// 结束选择
     pub fn end_selection(&mut self) {
         self.is_selecting = false;
+        self.mouse_down_position = None;
     }
 
     /// 清除选择
@@ -301,6 +368,7 @@ impl TextSelection {
         self.start = None;
         self.end = None;
         self.is_selecting = false;
+        self.mouse_down_position = None;
         self.start_entry_idx = None;
         self.end_entry_idx = None;
     }
@@ -379,3 +447,47 @@ impl AgentTaskInfo {
 
 /// 模型列表"还在拉"的最长时间。见 [`ChatState::models_loading`]。
 pub const MODELS_LOADING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn image_attachment_only_reads_explicit_live_references() {
+        let segment = PasteSegment {
+            id: 0,
+            content: "![Image](/missing.png)".into(),
+            line_count: 1,
+            kind: PasteKind::Image {
+                path: "/missing.png".into(),
+                width: 1,
+                height: 1,
+            },
+        };
+        let plain = prepare_user_input("![Image](/missing.png)", &[segment.clone()]).unwrap();
+        assert!(plain.images.is_empty());
+        assert!(prepare_user_input("deleted attachment", &[segment.clone()])
+            .unwrap()
+            .images
+            .is_empty());
+        assert!(prepare_user_input("[Image #0]", &[segment]).is_err());
+    }
+
+    #[test]
+    fn image_attachment_can_be_submitted_without_text_or_source_file() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image = crate::types::ImageAttachment::from_bytes(png.get_ref()).unwrap();
+        let segment = PasteSegment {
+            id: 0,
+            content: "[Image]".into(),
+            line_count: 1,
+            kind: PasteKind::AttachedImage(image.clone()),
+        };
+        let input = prepare_user_input("[Image #0]", &[segment]).unwrap();
+        assert_eq!(input.images, vec![image]);
+        assert_eq!(input.text, "[Image]");
+    }
+}

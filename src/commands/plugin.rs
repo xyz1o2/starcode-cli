@@ -185,7 +185,7 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
 
             let msg = match plugin {
                 Some(plugin) => render_plugin_detail(&plugin),
-                None => format!("⚠️ 未找到插件 `{}`", name),
+                None => format!("未找到插件 `{}`", name),
             };
 
             ctx.state
@@ -204,7 +204,7 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
                         None => {
                             ctx.state.chat_history.push(
                                 crate::types::ChatEntry::assistant(format!(
-                                    "⚠️ 未找到插件 `{}`",
+                                    "未找到插件 `{}`",
                                     name
                                 ))
                                 .with_streaming(false),
@@ -290,7 +290,7 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
                 .map_err(|e| format!("failed to inspect plugin runtime: {}", e))?;
 
             let msg = format!(
-                "✅ 插件安装完成\n\n- name: `{}`\n- type: {}\n- source: {}\n- ref: {}\n- runtime: {}{}{}",
+                "插件安装完成\n\n- name: `{}`\n- type: {}\n- source: {}\n- ref: {}\n- runtime: {}{}{}",
                 entry.name,
                 entry.install_type,
                 entry.source,
@@ -338,12 +338,12 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
 
             let msg = if removed {
                 format!(
-                    "✅ 已删除插件 `{}`{}",
+                    "已删除插件 `{}`{}",
                     name,
                     summarize_lifecycle_result(shutdown_results.as_deref(), "shutdown")
                 )
             } else {
-                format!("⚠️ 未找到插件 `{}`", name)
+                format!("未找到插件 `{}`", name)
             };
 
             if removed {
@@ -365,7 +365,7 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
 
             let Some(updated) = updated else {
                 ctx.state.chat_history.push(
-                    crate::types::ChatEntry::assistant(format!("⚠️ 未找到插件 `{}`", name))
+                    crate::types::ChatEntry::assistant(format!("未找到插件 `{}`", name))
                         .with_streaming(false),
                 );
                 return Ok(());
@@ -388,7 +388,7 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
 
             let msg = if updated.changed {
                 format!(
-                    "✅ 已启用插件 `{}`\n\n- runtime: {}{}{}",
+                    "已启用插件 `{}`\n\n- runtime: {}{}{}",
                     name,
                     inspection
                         .as_ref()
@@ -402,7 +402,7 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
                 )
             } else {
                 format!(
-                    "ℹ️ 插件 `{}` 已经是启用状态\n\n- runtime: {}{}",
+                    "ℹ插件 `{}` 已经是启用状态\n\n- runtime: {}{}",
                     name,
                     inspection
                         .as_ref()
@@ -483,9 +483,9 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
                 crate::core::plugins::execute_plugin_command(&cwd, &command, &args).await?;
 
             let msg = match result {
-                None => format!("⚠️ 未找到插件命令 `{}`", command),
+                None => format!("未找到插件命令 `{}`", command),
                 Some(result) => {
-                    let status = if result.success { "✅" } else { "❌" };
+                    let status = if result.success { "" } else { "" };
                     let mut lines = vec![format!(
                         "{} 插件命令 `/{}`（来自 `{}`）{}",
                         status,
@@ -642,7 +642,7 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
 
             let Some(updated) = updated else {
                 ctx.state.chat_history.push(
-                    crate::types::ChatEntry::assistant(format!("⚠️ 未找到插件 `{}`", name))
+                    crate::types::ChatEntry::assistant(format!("未找到插件 `{}`", name))
                         .with_streaming(false),
                 );
                 return Ok(());
@@ -650,12 +650,12 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
 
             let msg = if updated.changed {
                 format!(
-                    "✅ 已禁用插件 `{}`{}",
+                    "已禁用插件 `{}`{}",
                     name,
                     summarize_lifecycle_result(shutdown_results.as_deref(), "shutdown")
                 )
             } else {
-                format!("ℹ️ 插件 `{}` 已经是禁用状态", name)
+                format!("ℹ插件 `{}` 已经是禁用状态", name)
             };
 
             let _ = ctx
@@ -678,7 +678,7 @@ fn render_update_result(result: &crate::core::plugins::UpdatePluginResult) -> St
             format!("\n  - output: {}", trim_line(&result.output))
         };
         format!(
-            "✅ `{}` [{}] updated{}",
+            "`{}` [{}] updated{}",
             result.plugin_name, result.install_type, output_part
         )
     } else {
@@ -688,7 +688,7 @@ fn render_update_result(result: &crate::core::plugins::UpdatePluginResult) -> St
             .map(|e| format!("\n  - error: {}", trim_line(e)))
             .unwrap_or_default();
         format!(
-            "❌ `{}` [{}] update failed{}",
+            "`{}` [{}] update failed{}",
             result.plugin_name, result.install_type, error_part
         )
     }
@@ -1293,10 +1293,7 @@ mod tests {
             error: None,
         };
         let rendered = render_update_result(&ok);
-        assert!(
-            rendered.starts_with("✅ `demo` [git] updated"),
-            "{rendered}"
-        );
+        assert!(rendered.starts_with("`demo` [git] updated"), "{rendered}");
         assert!(!rendered.contains('\n') || rendered.lines().count() == 2);
 
         let failed = crate::core::plugins::UpdatePluginResult {
@@ -1308,7 +1305,7 @@ mod tests {
         };
         let rendered = render_update_result(&failed);
         assert!(
-            rendered.starts_with("❌ `demo` [git] update failed"),
+            rendered.starts_with("`demo` [git] update failed"),
             "{rendered}"
         );
         assert!(rendered.contains("network down"), "{rendered}");

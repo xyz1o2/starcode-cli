@@ -3,10 +3,7 @@
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::approval_label;
 use crate::commands::parity::core::ask_agent;
-use crate::commands::parity::core::autocompact;
-use crate::commands::parity::core::format_token_count;
 use crate::commands::parity::core::on_off;
-use crate::commands::parity::core::parse_autocompact_tokens;
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::run;
 use crate::commands::parity::core::star_dir;
@@ -15,11 +12,6 @@ use crate::commands::parity::memory::dir_stats;
 use crate::commands::parity::memory::human_bytes;
 use crate::commands::parity::memory::store_row;
 use crate::commands::parity::team_mail::now_ms;
-use crate::commands::parity::trigger::format_schedule_when;
-use crate::commands::parity::trigger::parse_schedule_delay;
-use crate::commands::parity::trigger::split_schedule_args;
-use crate::commands::parity::trigger::DEFAULT_SCHEDULE_DELAY_SECS;
-use crate::runtime::messages::AgentRequest;
 use crate::types::ChatEntry;
 use std::path::PathBuf;
 
@@ -172,8 +164,8 @@ pub async fn debug_tool_call(mut ctx: CommandContext<'_>, args: Vec<String>) -> 
             for (i, e) in calls.iter().rev().enumerate().take(30) {
                 let tc = e.tool_call.as_ref().unwrap();
                 let status = match &e.tool_result {
-                    Some(r) if r.success => "✅",
-                    Some(_) => "❌",
+                    Some(r) if r.success => "",
+                    Some(_) => "",
                     None => "…",
                 };
                 out.push_str(&format!(
@@ -219,11 +211,7 @@ pub(crate) fn render_tool_call(entry: &ChatEntry, back: usize) -> String {
         Some(r) => {
             out.push_str(&format!(
                 "\n## Result — {}\n",
-                if r.success {
-                    "success ✅"
-                } else {
-                    "failure ❌"
-                }
+                if r.success { "success " } else { "failure " }
             ));
             if let Some(err) = &r.error {
                 out.push_str(&format!("\n**error:** {}\n", err));
@@ -698,7 +686,7 @@ pub(crate) fn render_checks(checks: &[Check]) -> String {
     let mut out = String::from("## /torch — environment self-check\n\n");
     out.push_str(&format!(
         "{} **{} passed, {} failed** out of {} checks.\n\n",
-        if failed == 0 { "✅" } else { "⚠️" },
+        if failed == 0 { "" } else { "" },
         passed,
         failed,
         checks.len()
@@ -707,7 +695,7 @@ pub(crate) fn render_checks(checks: &[Check]) -> String {
     for c in checks {
         out.push_str(&format!(
             "| {} | {} | {} |\n",
-            if c.ok { "✅" } else { "❌" },
+            if c.ok { "" } else { "" },
             c.name,
             c.detail.replace('\n', " ").replace('|', "\\|")
         ));
@@ -864,7 +852,7 @@ pub(crate) fn perf_report_runtime(ctx: &CommandContext<'_>) -> String {
             "- since last token: {:.1}s{}\n",
             t.elapsed().as_secs_f64(),
             if t.elapsed().as_secs() > 30 {
-                " ⚠️ stalled"
+                " stalled"
             } else {
                 ""
             }
@@ -1470,7 +1458,7 @@ pub(crate) fn render_steps(steps: &[Step]) -> String {
     for s in steps {
         out.push_str(&format!(
             "| {} | {} | {} | `{}` |\n",
-            if s.done { "✅" } else { "⬜" },
+            if s.done { "" } else { "⬜" },
             s.title,
             s.detail.replace('|', "\\|"),
             s.action
@@ -1949,6 +1937,13 @@ pub async fn stickers(mut ctx: CommandContext<'_>, args: &[String]) -> CommandRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::parity::core::{
+        autocompact, format_token_count, parse_autocompact_tokens,
+    };
+    use crate::commands::parity::trigger::{
+        format_schedule_when, parse_schedule_delay, split_schedule_args,
+        DEFAULT_SCHEDULE_DELAY_SECS,
+    };
 
     #[test]
     fn autocompact_tokens_accept_compact_units_and_separators() {

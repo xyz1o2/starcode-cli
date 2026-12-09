@@ -2,7 +2,20 @@
 //!
 //! 使用 `ToolName` 枚举管理所有工具名称，避免魔法字符串。
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
+
+static BUILTIN_NAMES_LOWERCASE: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+
+fn builtin_names_lowercase() -> &'static HashMap<String, &'static str> {
+    BUILTIN_NAMES_LOWERCASE.get_or_init(|| {
+        ToolName::all_builtin()
+            .iter()
+            .map(|tool| (fold_tool_name(tool.as_str()), tool.as_str()))
+            .collect()
+    })
+}
 
 // ── Tool Name Enum ──────────────────────────────────────────────────
 // 所有工具名称的单一事实源
@@ -41,7 +54,6 @@ pub enum ToolName {
     GetDiagnostics,
     CodebaseSearch,
     ProjectMap,
-    CodeGraph,
     /// 仓库符号地图（按调用图中心性排序的真实标识符清单）。
     RepoMap,
     NextEdit,
@@ -66,6 +78,7 @@ pub enum ToolName {
     TaskList,
     TaskUpdate,
     TaskOutput,
+    TaskStop,
     /// 后台 bash 治理（对标 CC 的 TaskOutput；本仓库 TaskOutput 已被任务
     /// 系统占用，改名避开）。配套 `KillShell`。
     BashTaskOutput,
@@ -142,7 +155,6 @@ impl ToolName {
             ToolName::GetDiagnostics => "GetDiagnostics",
             ToolName::CodebaseSearch => "CodebaseSearch",
             ToolName::ProjectMap => "ProjectMap",
-            ToolName::CodeGraph => "CodeGraph",
             ToolName::RepoMap => "RepoMap",
             ToolName::NextEdit => "NextEdit",
 
@@ -166,6 +178,7 @@ impl ToolName {
             ToolName::TaskList => "TaskList",
             ToolName::TaskUpdate => "TaskUpdate",
             ToolName::TaskOutput => "TaskOutput",
+            ToolName::TaskStop => "TaskStop",
             ToolName::BashTaskOutput => "BashTaskOutput",
             ToolName::KillShell => "KillShell",
 
@@ -235,7 +248,6 @@ impl ToolName {
             "GetDiagnostics" => Some(ToolName::GetDiagnostics),
             "CodebaseSearch" => Some(ToolName::CodebaseSearch),
             "ProjectMap" => Some(ToolName::ProjectMap),
-            "CodeGraph" => Some(ToolName::CodeGraph),
             "RepoMap" => Some(ToolName::RepoMap),
             "NextEdit" => Some(ToolName::NextEdit),
             "GitInsight" => Some(ToolName::GitInsight),
@@ -253,6 +265,7 @@ impl ToolName {
             "TaskList" => Some(ToolName::TaskList),
             "TaskUpdate" => Some(ToolName::TaskUpdate),
             "TaskOutput" => Some(ToolName::TaskOutput),
+            "TaskStop" => Some(ToolName::TaskStop),
             "BashTaskOutput" => Some(ToolName::BashTaskOutput),
             "KillShell" => Some(ToolName::KillShell),
             "Wait" => Some(ToolName::Wait),
@@ -317,7 +330,6 @@ impl ToolName {
             ToolName::GetDiagnostics,
             ToolName::CodebaseSearch,
             ToolName::ProjectMap,
-            ToolName::CodeGraph,
             ToolName::RepoMap,
             ToolName::NextEdit,
             // Git/GitHub
@@ -338,6 +350,7 @@ impl ToolName {
             ToolName::TaskList,
             ToolName::TaskUpdate,
             ToolName::TaskOutput,
+            ToolName::TaskStop,
             ToolName::BashTaskOutput,
             ToolName::KillShell,
             // 调度
@@ -384,7 +397,6 @@ impl ToolName {
                 | ToolName::LS
                 | ToolName::CodebaseSearch
                 | ToolName::ProjectMap
-                | ToolName::CodeGraph
                 | ToolName::RepoMap
                 | ToolName::GetDiagnostics
                 | ToolName::LSP
@@ -453,7 +465,6 @@ impl ToolName {
             | ToolName::LSP
             | ToolName::CodebaseSearch
             | ToolName::ProjectMap
-            | ToolName::CodeGraph
             | ToolName::RepoMap
             | ToolName::NextEdit
             | ToolName::ToolSearch
@@ -468,6 +479,7 @@ impl ToolName {
             | ToolName::TaskList
             | ToolName::TaskUpdate
             | ToolName::TaskOutput
+            | ToolName::TaskStop
             | ToolName::BashTaskOutput
             | ToolName::KillShell
             | ToolName::SendMessage
@@ -556,9 +568,7 @@ pub fn canonical_tool_name(name: &str) -> String {
 /// 找不到时返回 `None` —— 调用方应保留原样，而不是猜一个。
 pub fn find_builtin_tool_name(name: &str) -> Option<&'static str> {
     let wanted = fold_tool_name(name);
-    all_builtin_tool_names()
-        .into_iter()
-        .find(|candidate| fold_tool_name(candidate) == wanted)
+    builtin_names_lowercase().get(&wanted).copied()
 }
 
 /// 把工具名解析成**注册名**（忽略大小写），找不到就原样返回。
@@ -647,7 +657,7 @@ mod alias_tests {
         assert!(is_read_only_tool_name("Grep"));
         assert!(is_read_only_tool_name("CodebaseSearch"));
         assert!(is_read_only_tool_name("ProjectMap"));
-        assert!(is_read_only_tool_name("CodeGraph"));
+        assert!(!is_read_only_tool_name("CodeGraph"));
         assert!(is_read_only_tool_name("GetDiagnostics"));
         assert!(is_read_only_tool_name("LS"));
         // 编辑工具不是只读

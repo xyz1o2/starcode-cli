@@ -6,7 +6,7 @@
 //!
 //! - `system-prompt-tool-guidance.md` 的表格 + Workflow 段
 //! - `tool-description-codebase_search.md` 自己的正文
-//! - `tool-description-code_graph.md` 的 `NOT for` 段（反过来把活儿推给 CodebaseSearch）
+//! - `tool-description-repomap.md` 的 `NOT for` 段
 //! - `tool-description-projectmap.md` 的 `NOT for` 段（同上）
 //!
 //! 四份没有任何校验，于是它们各自漂移。最致命的一次漂移：目录表写着
@@ -18,7 +18,8 @@
 //! 现在这张表是**代码里的唯一真相**：
 //! - `tool_list::render` 从这里渲染出模型看到的那张表（md 里的手写表格已删除）；
 //! - 每个 `tool-description-*.md` 在 frontmatter 里用 `routing: <slot.id>` 声明
-//!   **它主张的职责槽**，测试强制"一个槽有且只有一个主张者"。
+//!   **它主张的职责槽**；多个槽用逗号分隔，测试强制"一个槽有且只有一个主张者"。
+//!   同一个工具可按模式承担多个槽，例如 CodebaseSearch 的 lexical / structure。
 //!
 //! 于是"两个工具抢同一个活儿"和"某个活儿没人认领"都会直接让测试变红，
 //! 不再依赖人眼去比对四份文案。
@@ -68,8 +69,8 @@ pub const ROUTING_MATRIX: &[RouteSlot] = &[
     },
     RouteSlot {
         id: "call-structure",
-        job: "Who calls this, what does it call, what breaks if I change it",
-        primary: "CodeGraph",
+        job: "Callers, callees and change impact for a known symbol (mode=structure, query=symbol)",
+        primary: "CodebaseSearch",
         never_via_bash: "—",
     },
     RouteSlot {
@@ -166,10 +167,11 @@ pub fn render_matrix_markdown() -> String {
 /// Workflow 段：定位 → 读 → 改 → 验。
 ///
 /// 这段话以前也是手写的，并且和表格一起漂移过。现在它由矩阵推导：
-/// 前三步点名 `ranked-cross-file-locate` / `exact-content` / `file-name` 三槽的
+/// 定位步骤点名 lexical / structure / exact / file-name 各槽的
 /// 主管工具，槽换了这里自动跟着换。
 pub fn render_workflow_markdown() -> String {
     let ranked = primary_for("ranked-cross-file-locate").unwrap_or("CodebaseSearch");
+    let structure = primary_for("call-structure").unwrap_or("CodebaseSearch");
     let exact = primary_for("exact-content").unwrap_or("Grep");
     let by_name = primary_for("file-name").unwrap_or("Glob");
     let read = primary_for("read-known-file").unwrap_or("Read");
@@ -181,9 +183,9 @@ pub fn render_workflow_markdown() -> String {
     format!(
         "## Workflow\n\
          1. **Locate** — when you know the rough domain words but not the exact token and you want the\n   \
-         most relevant regions across the codebase, call `{ranked}` first: it ranks and fuses matches\n   \
-         so you get the important files, not every hit. When you already know the literal string or\n   \
-         symbol, go straight to `{exact}`. For file names go to `{by_name}`.\n\
+         most relevant regions across the codebase, call `{ranked}` in default lexical mode: it ranks and fuses matches\n   \
+         so you get the important files, not every hit. For exact string/symbol/regex content\n   \
+         matches, use `{exact}`. For callers/callees or impact, use `{structure}` with mode=structure and query=known symbol. For file names use `{by_name}`.\n\
          2. **Read** — `{read}` the relevant range, then edit in the same response.\n\
          3. **Edit** — `{edit_one}` for one change; `{edit_many}` when changes are coupled across sites.\n\
          4. **Verify** — `{diag}`, then `{tests}` or the project's test command.\n"
@@ -195,19 +197,13 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// 槽 id 唯一、工具名唯一（一个工具不能霸占两个槽，否则"这个活儿归谁"又变成多解）。
+    /// 槽 id 唯一且职责非空；同一个工具可以用不同模式承担多个槽。
     #[test]
-    fn slot_ids_and_primaries_are_unique() {
+    fn slot_ids_are_unique_and_jobs_are_nonempty() {
         let mut ids = HashSet::new();
-        let mut primaries = HashSet::new();
         for s in ROUTING_MATRIX {
             assert!(ids.insert(s.id), "重复的槽 id: {}", s.id);
             assert!(!s.job.trim().is_empty(), "槽 {} 没有描述活儿", s.id);
-            assert!(
-                primaries.insert(s.primary),
-                "工具 {} 霸占了多个槽：'何时用它'会重新变成多解",
-                s.primary
-            );
         }
     }
 
@@ -242,6 +238,22 @@ mod tests {
     }
 
     #[test]
+    fn structure_route_uses_codebase_search_without_lexical_veto() {
+        assert_eq!(primary_for("call-structure"), Some("CodebaseSearch"));
+        assert_eq!(
+            primary_for("ranked-cross-file-locate"),
+            Some("CodebaseSearch")
+        );
+        let matrix = render_matrix_markdown();
+        let workflow = render_workflow_markdown();
+        assert!(matrix.contains("mode=structure"));
+        assert!(workflow.contains("mode=structure"));
+        assert!(workflow.contains("query=known symbol"));
+        assert!(!matrix.contains("CodeGraph"));
+        assert!(!workflow.contains("CodeGraph"));
+    }
+
+    #[test]
     fn rendered_matrix_lists_every_slot() {
         let md = render_matrix_markdown();
         for s in ROUTING_MATRIX {
@@ -255,9 +267,8 @@ mod tests {
 
     /// **每个槽有且只有一个主张者。**
     ///
-    /// 这条直接钉死本次事故的根因：`CodebaseSearch` 曾被 `code_graph.md` /
-    /// `projectmap.md` 说成"概念问题走这里"，同时它自己的描述又说"不做概念问题"。
-    /// 两个工具抢同一个槽（或一个槽没人认领），这里就红。
+    /// 矩阵与描述文件必须认领相同职责；多个模式可以共享一个工具，
+    /// 但两个工具抢同一个槽（或一个槽没人认领）仍然报错。
     #[test]
     fn every_slot_has_exactly_one_claimer() {
         let claims = tool_descriptions::declared_routing_claims();
@@ -279,9 +290,9 @@ mod tests {
                 claimers.len(),
                 claimers
             );
-            assert_eq!(
-                tool_descriptions::resolve_tool_routing(s.primary).as_deref(),
-                Some(s.id),
+            assert!(
+                tool_descriptions::resolve_tool_routing(s.primary)
+                    .is_some_and(|routing| routing.split(',').any(|id| id.trim() == s.id)),
                 "槽 `{}` 的主管工具是 {}，但它的描述文件没有声明 routing: {}",
                 s.id,
                 s.primary,

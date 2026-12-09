@@ -35,17 +35,12 @@ pub struct RipgrepConfig {
     ///
     /// # 为什么必须显式区分
     ///
-    /// 调用方经常已经把搜索范围收窄过一遍了：`Grep(pattern, path="src")` 里
-    /// `path` 既被 `SearchTool::resolve_search_base_dir` 用来把 walker 的根换成
-    /// `<cwd>/src`，又被 `tool_executor::normalize_search_args` 折成一个
-    /// `include_pattern = "src/**"`。两个 glob 基于是不同���：
+    /// `Grep(path="src", include_pattern="src/**")` 的 walker 从工作目录下的
+    /// src 出发，但显式 include 仍相对代理绑定根。若直接拿 walker 根做基准，
+    /// `src/foo.rs` 就变成 `foo.rs`，从而被 `src/**` 错误过滤。
     ///
-    /// - walker 从 `<cwd>/src` 出发 → `entry.path()` = `<cwd>/src/foo.rs`；
-    /// - 若拿 `base_dir` 当基 → `relative = "foo.rs"`；
-    /// - 而 glob 是 `"src/**"` → **一个文件都匹配不上** → 结果恒为空。
-    ///
-    /// `normalize_search_scope` 会把绝对路径剥成相对 cwd，所以 include pattern
-    /// 的基其实是 **cwd**。传进来就按它匹配，两处作用域就不再互相抵消。
+    /// Grep 只解析一次 path；兼容旧 include 参数时，也使用同一个绑定根换算。
+    /// 项目外的显式搜索则由调用方传入该搜索范围对应的基准。
     pub include_base: Option<std::path::PathBuf>,
     /// Include hidden files
     pub include_hidden: bool,
@@ -503,7 +498,7 @@ pub fn search_with_ripgrep(
 }
 
 /// 同 [`search_with_ripgrep`]，但把扫描统计也带出来 —— 有统计的调用方
-/// （两个 Grep 工具、CodebaseSearch 兜底）才能在空结果时说得清"为什么空"。
+/// （Grep 与 CodebaseSearch 兜底）才能在空结果时说得清"为什么空"。
 pub fn search_with_ripgrep_stats(
     query: &str,
     base_dir: &str,
@@ -753,8 +748,7 @@ mod tests {
         assert!(fixed[0].file.ends_with("lib.rs"));
     }
 
-    /// 不给 `include_base` 时保持旧语义：相对 walker 根。这样 `GrepTool` 那些
-    /// 直接传 `include` 的调用点不受影响。
+    /// 不给 `include_base` 时仍相对 walker 根，保留共享扫描器的默认调用约定。
     #[test]
     fn without_an_include_base_the_glob_is_relative_to_the_walk_root() {
         let dir = fixture();

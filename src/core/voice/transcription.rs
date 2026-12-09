@@ -1,5 +1,4 @@
-use super::capture::{AudioCapture, CaptureConfig, CaptureError};
-use super::stt::{SttConfig, SttError, SttProvider, SttResult};
+use super::stt::{SttConfig, SttProvider};
 /// 转录引擎
 ///
 /// 整合音频捕获和STT提供商，提供统一的转录接口

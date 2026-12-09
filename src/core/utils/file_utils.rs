@@ -284,7 +284,7 @@ pub fn process_file_read_blocking(
 
     // If user specifies a limit, use it directly (line-based)
     // If user doesn't specify, use dynamic char-based limit
-    let (end_line, is_token_limited) = if let Some(user_limit) = limit {
+    let (end_line, _is_token_limited) = if let Some(user_limit) = limit {
         // User explicitly specified line limit — use it directly
         let end = (offset + user_limit).min(total_lines);
         (end, false)

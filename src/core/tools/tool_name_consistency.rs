@@ -107,14 +107,18 @@ fn is_legal_tool_name_literal(literal: &str) -> bool {
     NON_TOOL_NAME_LITERALS.contains(&literal) || ToolName::from_str(literal).is_some()
 }
 
-fn collect_ui_names_from_dir(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+/// 递归遍历目录下的所有 `.rs` 文件，对每个文件调用 `visit`。
+///
+/// 三个扫描器（声明名、UI arm、旧别名）原本各自复制了一份遍历逻辑，
+/// 这里抽成唯一实现；扫描规则的变化再也不用同步三处。
+fn walk_rs_files(dir: &std::path::Path, visit: &mut impl FnMut(&std::path::Path, &str)) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_ui_names_from_dir(&path, out);
+            walk_rs_files(&path, visit);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
@@ -123,6 +127,12 @@ fn collect_ui_names_from_dir(dir: &std::path::Path, out: &mut Vec<(String, Strin
         let Ok(source) = std::fs::read_to_string(&path) else {
             continue;
         };
+        visit(&path, &source);
+    }
+}
+
+fn collect_ui_names_from_dir(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+    walk_rs_files(dir, &mut |path, source| {
         // 只在"工具渲染"文件里扫：文件名含 tool 或等于 format。
         // 工具名的 match arm 就住在这几个文件里；扫全 UI 会撞上 badge 之类的无关 arm。
         let file_stem = path
@@ -130,7 +140,7 @@ fn collect_ui_names_from_dir(dir: &std::path::Path, out: &mut Vec<(String, Strin
             .and_then(|s| s.to_str())
             .unwrap_or_default();
         if !(file_stem.contains("tool") || file_stem == "format") {
-            continue;
+            return;
         }
         for (lineno, line) in source.lines().enumerate() {
             // 只看 match arm 的标签位置。一行里可能有多个字面量
@@ -165,29 +175,15 @@ fn collect_ui_names_from_dir(dir: &std::path::Path, out: &mut Vec<(String, Strin
                 out.push((literal, format!("{}:{}", path.display(), lineno + 1)));
             }
         }
-    }
+    });
 }
 
 fn collect_from_dir(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_from_dir(&path, out);
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let Ok(source) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        for name in extract_declared_names(&source) {
+    walk_rs_files(dir, &mut |path, source| {
+        for name in extract_declared_names(source) {
             out.push((name, path.display().to_string()));
         }
-    }
+    });
 }
 
 /// 注册名 → 它改名之前的 snake_case 写法。
@@ -236,27 +232,13 @@ fn collect_legacy_from_dir(
     legacy: &[(String, String)],
     out: &mut Vec<(String, String)>,
 ) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_legacy_from_dir(&path, legacy, out);
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let Ok(source) = std::fs::read_to_string(&path) else {
-            continue;
-        };
+    walk_rs_files(dir, &mut |path, source| {
         // 整个文件都是 cfg(test) 的测试模块（如 reference_guards.rs）：
         // 里面的字面量是断言和白名单，不是"当成工具名用"，跳过。
         if source.contains("#![cfg(test)]") {
-            continue;
+            return;
         }
-        for (lineno, line) in non_test_lines(&source) {
+        for (lineno, line) in non_test_lines(source) {
             let trimmed = line.trim_start();
             // 只看行首的字面量（match arm 标签 / 常量定义）。
             let Some(rest) = trimmed.strip_prefix('"') else {
@@ -273,7 +255,7 @@ fn collect_legacy_from_dir(
                 ));
             }
         }
-    }
+    });
 }
 
 /// 去掉测试专用区域里的行，返回 `(行号, 行内容)`。

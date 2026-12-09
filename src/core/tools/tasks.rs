@@ -176,7 +176,7 @@ fn json_type_name(value: &Value) -> &'static str {
 /// `prev` 是落盘文件里的旧图。TodoWrite 每次整表替换，节点 id 全换新的，
 /// 但完成时间戳要尽量延续：面板的 30s TTL（`is_completed_expired`）和
 /// "最近完成排最前"的排序都读 `completed_at`，如果每次重写都盖成 now，
-/// 模型只要不停地把已完成项原样发回来，它们就永远不过期，清单被 ✔ 顶满
+/// 模型只要不停地把已完成项原样发回来，它们就永远不过期，清单被 顶满
 /// 下不去。按 content（= 落库后的 title）匹配旧节点，命中就沿用旧时间戳。
 fn next_todo_graph(items: &[TodoItemInput], prev: &TaskGraph) -> TaskGraph {
     let mut graph = TaskGraph::new();
@@ -260,15 +260,20 @@ impl TodoWriteTool {
         self
     }
 
-    /// 按 session > team > workspace 的优先级选落盘文件（与旧 Todo 工具一致）
+    /// 按 team > session > workspace 的优先级选落盘文件。
+    ///
+    /// 构造期通常没有 session/team（注册处是 `TodoWriteTool::new(config)`），
+    /// 所以回落到进程级当前会话 id，保证与面板读的是同一个文件。
     fn task_file(&self) -> PathBuf {
-        if let Some(team) = &self.team_name {
-            TaskManager::task_file_for_team(self.config.working_dir(), team)
-        } else if let Some(session) = &self.session_id {
-            TaskManager::task_file_for_session(self.config.working_dir(), session)
-        } else {
-            TaskManager::task_file_for_workspace(self.config.working_dir())
-        }
+        let session = self
+            .session_id
+            .clone()
+            .or_else(TaskManager::current_session_id);
+        TaskManager::resolve_task_file(
+            self.config.working_dir(),
+            session.as_deref(),
+            self.team_name.as_deref(),
+        )
     }
 }
 
@@ -282,7 +287,7 @@ impl BaseDeclarativeTool for TodoWriteTool {
     }
 
     fn description(&self) -> &str {
-        "Update the todo list for the current session. To be used proactively and often to track progress and pending tasks. Make sure that at least one task is in_progress at all times. Always provide both content (imperative) and activeForm (present continuous) for each task."
+        "Update the todo list for the current session. To be used proactively and often to track progress and pending tasks. Keep exactly one task in_progress while work remains, and set every task to completed once the work is done — a fully completed list is cleared. Always provide both content (imperative) and activeForm (present continuous) for each task."
     }
 
     fn kind(&self) -> crate::core::tools::tools::Kind {
@@ -371,7 +376,7 @@ impl ToolInvocation for TodoWriteInvocation {
         let workspace = self.workspace.clone();
 
         Box::pin(async move {
-            let output = tokio::task::spawn_blocking(move || {
+            let _output = tokio::task::spawn_blocking(move || {
                 let mut manager =
                     TaskManager::load_from_file(&path).unwrap_or_else(|_| TaskManager::new());
                 // 整表替换前把旧图交给 next_todo_graph：旧节点的 completed_at 按
@@ -398,7 +403,7 @@ impl ToolInvocation for TodoWriteInvocation {
             Ok(ToolResult {
                 llm_content: None,
                 return_display: None,
-                output: "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable".to_string(),
+                output: "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable. If every task is now completed the list has been cleared; do not leave finished work as in_progress or pending.".to_string(),
                 error: None,
                 data: Some(json!({
                     "workspace": workspace.display().to_string(),
@@ -588,7 +593,7 @@ mod tests {
     }
 
     /// 回归：completed 项必须带 `completed_at`，否则面板的 30s TTL
-    /// （`TaskPanel::is_completed_expired`）永远判 false，✔ 项既不淡出也不
+    /// （`TaskPanel::is_completed_expired`）永远判 false，项既不淡出也不
     /// 排到末尾，清单被已完成项顶满——用户看到的就是"Todo 有残留"。
     /// pending / in_progress 项则必须留 None，否则会被 TTL 误删。
     #[test]

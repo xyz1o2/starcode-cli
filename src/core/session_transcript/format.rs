@@ -41,12 +41,12 @@ impl TranscriptFormatter {
 
         for entry in &transcript.entries {
             let (prefix, icon) = match entry.entry_type {
-                EntryType::UserMessage => ("User", "👤"),
-                EntryType::AssistantResponse => ("Assistant", "🤖"),
-                EntryType::ToolCall => ("Tool Call", "🔧"),
-                EntryType::ToolResult => ("Tool Result", "📋"),
-                EntryType::SystemMessage => ("System", "⚙️"),
-                EntryType::Error => ("Error", "❌"),
+                EntryType::UserMessage => ("User", ""),
+                EntryType::AssistantResponse => ("Assistant", ""),
+                EntryType::ToolCall => ("Tool Call", ""),
+                EntryType::ToolResult => ("Tool Result", ""),
+                EntryType::SystemMessage => ("System", ""),
+                EntryType::Error => ("Error", ""),
             };
 
             output.push_str(&format!("### {} {}\n\n", icon, prefix));

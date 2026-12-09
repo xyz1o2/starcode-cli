@@ -495,7 +495,7 @@ fn render_frequency(out: &mut String, title: &str, entries: &[(String, usize)], 
     }
 }
 
-pub async fn run(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if args
         .iter()
         .any(|arg| arg == "-h" || arg == "--help" || arg == "help")

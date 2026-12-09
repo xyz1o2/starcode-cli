@@ -131,7 +131,7 @@ fn command_hit(command: &str) -> Option<&'static str> {
     let mut token = String::new();
     let mut in_single = false;
     let mut in_double = false;
-    let mut flush = |token: &mut String| -> Option<&'static str> {
+    let flush = |token: &mut String| -> Option<&'static str> {
         let hit = if token.is_empty() {
             None
         } else {

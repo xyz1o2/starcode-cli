@@ -20,11 +20,12 @@ use crate::types::AgentTaskStatus;
 use crate::ui::state::ChatState;
 use crate::ui::utils::render::truncate_to_display_width;
 
-/// main 行 + 每个后台代理各一行；`bg_agent_selection` 为 `None`（焦点在输入框）时不显示。
+/// 有后台代理时常驻显示 main 行 + 每个代理一行。
+///
+/// `bg_agent_selection` 只表示键盘焦点，不决定是否渲染：焦点在输入框时
+/// 仍然必须让用户看见 Explore 的实时状态；否则选择器高度为 0，整个窗口
+/// 会被布局直接裁掉，用户只能在底部任务计数里看到一个模糊的 "tasks"。
 pub fn selector_height(state: &ChatState) -> u16 {
-    if state.bg_agent_selection.is_none() {
-        return 0;
-    }
     let rows = state.background_agent_rows().len();
     if rows == 0 {
         return 0;
@@ -32,11 +33,51 @@ pub fn selector_height(state: &ChatState) -> u16 {
     (rows + 1) as u16
 }
 
+/// Todo 面板优先占位；终端高度不足时压缩后台代理选择器，不挤掉输入区。
+pub fn selector_height_with_limit(state: &ChatState, max_height: u16) -> u16 {
+    selector_height(state).min(max_height)
+}
+
 /// 渲染选择器的全部行。调用方保证高度与 [`selector_height`] 一致。
 pub fn render_selector(state: &ChatState, area_width: u16) -> Vec<Line<'static>> {
+    render_selector_with_limit(state, area_width, u16::MAX)
+}
+
+/// 绘制和鼠标命中共用窗口起点，焦点离开后仍保持正在查看的代理可见。
+pub(crate) fn selector_window_start(state: &ChatState, max_height: u16) -> usize {
+    let rows = state.background_agent_rows();
+    let anchor = state.bg_agent_selection.or_else(|| {
+        state.viewing_agent_task_id.as_ref().and_then(|id| {
+            rows.iter()
+                .position(|info| &info.task_id == id)
+                .map(|index| index + 1)
+        })
+    });
+    anchor
+        .unwrap_or(0)
+        .saturating_sub(max_height.saturating_sub(1) as usize)
+}
+
+/// 渲染受高度限制的选择器，固定 main 行并跟随当前焦点。
+pub fn render_selector_with_limit(
+    state: &ChatState,
+    area_width: u16,
+    max_height: u16,
+) -> Vec<Line<'static>> {
     let theme = state.theme_manager.current();
     let selected = state.bg_agent_selection;
-    let rows = state.background_agent_rows();
+    let all_rows = state.background_agent_rows();
+    if max_height == 0 {
+        return Vec::new();
+    }
+    let visible_count = max_height.saturating_sub(1) as usize;
+    let start = selector_window_start(state, max_height);
+    let rows = all_rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_count)
+        .collect::<Vec<_>>();
 
     let mut lines = Vec::with_capacity(rows.len() + 1);
 
@@ -49,19 +90,25 @@ pub fn render_selector(state: &ChatState, area_width: u16) -> Vec<Line<'static>>
     } else {
         theme.inactive
     };
-    let main_fg = if main_focused {
+    let main_fg = if main_focused || main_active {
         theme.foreground
     } else {
         theme.subtle
     };
-    let main_mod = if main_focused {
+    let main_mod = if main_focused || main_active {
         Modifier::BOLD
     } else {
         Modifier::empty()
     };
+    let viewing_label = crate::core::i18n::t1("ui.agent.viewing");
+    let main_label = if main_active {
+        format!("main [{viewing_label}]")
+    } else {
+        "main".to_string()
+    };
     let mut main_spans = vec![
         Span::styled(
-            if main_focused { "❯ " } else { "  " },
+            if main_focused { "" } else { "  " },
             Style::default().fg(theme.suggestion),
         ),
         Span::styled(
@@ -69,23 +116,26 @@ pub fn render_selector(state: &ChatState, area_width: u16) -> Vec<Line<'static>>
             Style::default().fg(main_dot),
         ),
         Span::styled(
-            "main".to_string(),
+            main_label.clone(),
             Style::default().fg(main_fg).add_modifier(main_mod),
         ),
     ];
     // 操作提示只挂在 main 行右侧，避免每行都重复一遍（文案对齐参考实现文档）
     let hint = "↑/↓ to select · Enter to view";
-    let used = 4 + 4 + "main".len();
-    if (area_width as usize) > used + hint.len() + 2 {
-        let pad = area_width as usize - used - hint.len() - 1;
+    let used = crate::ui::utils::render::display_width("")
+        + crate::ui::utils::render::display_width(if main_active { "● " } else { "○ " })
+        + crate::ui::utils::render::display_width(&main_label);
+    let hint_width = crate::ui::utils::render::display_width(hint);
+    if (area_width as usize) > used + hint_width + 2 {
+        let pad = area_width as usize - used - hint_width - 1;
         main_spans.push(Span::styled(" ".repeat(pad), Style::default()));
         main_spans.push(Span::styled(hint, Style::default().fg(theme.inactive)));
     }
     lines.push(Line::from(main_spans));
 
     // ── 各后台代理行 ──
-    for (i, info) in rows.iter().enumerate() {
-        let idx = i + 1;
+    for (row_index, info) in rows {
+        let idx = row_index + 1;
         let focused = selected == Some(idx);
         let viewing = state.viewing_agent_task_id.as_deref() == Some(info.task_id.as_str());
 
@@ -95,43 +145,61 @@ pub fn render_selector(state: &ChatState, area_width: u16) -> Vec<Line<'static>>
             super::agent_group_render::format_duration(info.elapsed()),
             format_tokens(info.tokens),
         );
-        let label = info.name.as_deref().unwrap_or(info.agent_type.as_str());
+        let name = info.name.as_deref().unwrap_or(info.agent_type.as_str());
+        let label = if viewing {
+            format!("{name} [{viewing_label}]")
+        } else {
+            name.to_string()
+        };
         let desc = info
             .task_description
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(info.description.as_str());
 
-        // 2(❯) + 2(●) + label + 2 空格 + desc + 空隙 + stats
-        let fixed = 4 + label.chars().count() + 2 + stats.chars().count() + 2;
+        // 状态标记必须反映任务状态，而不是当前查看对象：之前用
+        // `viewing_agent_task_id` 决定 ●/○，导致所有未打开详情的运行中
+        // Explore 都显示成空心圆，看起来像没启动。查看状态改用行高亮表达。
+        let (status_mark, status_color) = match info.status {
+            AgentTaskStatus::Running => ("●", theme.success),
+            AgentTaskStatus::Completed => ("", theme.success),
+            AgentTaskStatus::Failed | AgentTaskStatus::Rejected => ("×", theme.error),
+            AgentTaskStatus::Background => ("·", theme.info),
+            AgentTaskStatus::Killed => ("⊘", theme.inactive),
+        };
+
+        // 2() + 2(●) + label + 2 空格 + desc + 空隙 + stats。
+        // 所有宽度都按终端列数计算，不能用 chars().count() 处理中文/emoji。
+        let fixed = crate::ui::utils::render::display_width("")
+            + crate::ui::utils::render::display_width(&format!("{} ", status_mark))
+            + crate::ui::utils::render::display_width(&label)
+            + crate::ui::utils::render::display_width("  ")
+            + crate::ui::utils::render::display_width(&stats)
+            + 2;
         let desc_width = (area_width as usize).saturating_sub(fixed);
         let desc_shown = truncate_to_display_width(desc, desc_width);
 
-        let dot_color = match info.status {
-            AgentTaskStatus::Running => theme.warning,
-            AgentTaskStatus::Completed => theme.success,
-            AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.error,
-            AgentTaskStatus::Background => theme.info,
-        };
-
-        let row_fg = if focused {
+        let row_fg = if focused || viewing {
             theme.foreground
         } else {
             theme.subtle
         };
-        let row_mod = if focused {
+        let mut row_mod = if focused || viewing {
             Modifier::BOLD
         } else {
             Modifier::empty()
         };
+        if viewing && !focused {
+            row_mod |= Modifier::UNDERLINED;
+        }
         let mut spans = vec![
             Span::styled(
-                if focused { "❯ " } else { "  " },
+                if focused { "" } else { "  " },
                 Style::default().fg(theme.suggestion),
             ),
             Span::styled(
-                if viewing { "● " } else { "○ " },
-                Style::default().fg(dot_color),
+                format!("{} ", status_mark),
+                Style::default().fg(status_color),
             ),
             Span::styled(
                 label.to_string(),
@@ -141,10 +209,16 @@ pub fn render_selector(state: &ChatState, area_width: u16) -> Vec<Line<'static>>
             Span::styled(desc_shown.clone(), Style::default().fg(theme.inactive)),
         ];
 
-        // 右对齐统计
-        let left_width = 4 + label.chars().count() + 2 + desc_shown.chars().count();
-        if (area_width as usize) > left_width + stats.chars().count() + 1 {
-            let pad = area_width as usize - left_width - stats.chars().count() - 1;
+        // 右对齐统计。状态图标的宽度按实际字符计算，不能假定所有图标都相同。
+        let status_prefix = format!("{} ", status_mark);
+        let left_width = crate::ui::utils::render::display_width("")
+            + crate::ui::utils::render::display_width(&status_prefix)
+            + crate::ui::utils::render::display_width(&label)
+            + crate::ui::utils::render::display_width("  ")
+            + crate::ui::utils::render::display_width(&desc_shown);
+        let stats_width = crate::ui::utils::render::display_width(&stats);
+        if (area_width as usize) > left_width + stats_width + 1 {
+            let pad = area_width as usize - left_width - stats_width - 1;
             spans.push(Span::styled(" ".repeat(pad), Style::default()));
         } else {
             spans.push(Span::styled(" ", Style::default()));
@@ -196,7 +270,7 @@ mod tests {
     }
 
     fn state_with(n: usize, desc: &str) -> ChatState {
-        let mut state = ChatState::new();
+        let mut state = ChatState::test_fixture();
         for i in 0..n {
             let id = format!("t{i}");
             state
@@ -206,14 +280,18 @@ mod tests {
         state
     }
 
-    /// 焦点不在选择器上、或者没有后台代理时高度必须是 0（面板整块隐藏）
+    /// 有后台代理时即使焦点在输入框也必须显示；没有代理才隐藏。
     #[test]
-    fn height_is_zero_unless_focused_with_rows() {
+    fn selector_stays_visible_while_input_has_focus() {
         let mut state = state_with(2, "research");
-        assert_eq!(selector_height(&state), 0, "focus in input → hidden");
+        assert_eq!(selector_height(&state), 3, "main 行 + 2 个代理");
 
         state.bg_agent_selection = Some(0);
-        assert_eq!(selector_height(&state), 3, "main 行 + 2 个代理");
+        assert_eq!(
+            selector_height(&state),
+            3,
+            "focus only changes highlighting"
+        );
 
         state.active_agent_tasks.clear();
         assert_eq!(selector_height(&state), 0, "no rows → hidden");
@@ -233,15 +311,83 @@ mod tests {
         }
     }
 
+    /// 短终端同时存在 Todo 和代理任务时，代理列表收缩但 main 行保留。
+    #[test]
+    fn selector_respects_available_height() {
+        let mut state = state_with(3, "研究任务");
+        assert_eq!(selector_height_with_limit(&state, 2), 2);
+        assert_eq!(render_selector_with_limit(&state, 80, 2).len(), 2);
+        state.bg_agent_selection = Some(3);
+        let lines = render_selector_with_limit(&state, 80, 2);
+        let rendered: String = lines[1]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            rendered.starts_with(""),
+            "selected row must remain visible: {rendered}"
+        );
+        assert_eq!(selector_height_with_limit(&state, 0), 0);
+        assert!(render_selector_with_limit(&state, 80, 0).is_empty());
+    }
+
     /// 回归：中文描述 + 任意窄宽度都不能 panic（字节切片实现在这里必崩）
     #[test]
     fn render_survives_cjk_description_at_every_width() {
-        let mut state = state_with(2, "研究 src/hooks 目录下的组件实现 🎉");
+        let mut state = state_with(2, "研究 src/hooks 目录下的组件实现 ");
         state.bg_agent_selection = Some(1);
         state.viewing_agent_task_id = Some("t0".to_string());
         for width in 0..=120u16 {
             let lines = render_selector(&state, width);
             assert_eq!(lines.len(), 3, "width = {width}");
         }
+    }
+
+    #[test]
+    fn viewed_agent_is_labeled_after_keyboard_focus_returns_to_input() {
+        let mut state = state_with(3, "检查组件");
+        state.viewing_agent_task_id = Some("t2".into());
+        state.bg_agent_selection = None;
+        assert_eq!(selector_window_start(&state, 2), 2);
+        let lines = render_selector_with_limit(&state, 100, 2);
+        let main = crate::ui::utils::text::line_plain_text(&lines[0]);
+        let agent = crate::ui::utils::text::line_plain_text(&lines[1]);
+        let label = crate::core::i18n::t1("ui.agent.viewing");
+        assert!(!main.contains(&label));
+        assert!(agent.contains(&label), "{agent}");
+        assert!(
+            agent.contains("●"),
+            "running status remains independent: {agent}"
+        );
+        let info = state.active_agent_tasks.get_mut("t2").unwrap();
+        info.finished_at = Some(info.started_at + std::time::Duration::from_secs(3));
+        let lines = render_selector_with_limit(&state, 100, 2);
+        crate::ui::test_support::assert_lines_render!("agent_selector_viewing", 100, 2, &lines);
+        state.viewing_agent_task_id = None;
+        let lines = render_selector_with_limit(&state, 100, 2);
+        assert_eq!(selector_window_start(&state, 2), 0);
+        assert!(crate::ui::utils::text::line_plain_text(&lines[0]).contains(&label));
+        assert!(!crate::ui::utils::text::line_plain_text(&lines[1]).contains(&label));
+    }
+
+    #[test]
+    fn running_state_mark_is_visible_without_opening_agent() {
+        let state = state_with(1, "research");
+        let lines = render_selector(&state, 80);
+        let rendered: String = lines[1]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            rendered.contains("●"),
+            "running agents must look active: {rendered}"
+        );
+        assert!(
+            !rendered.contains("○"),
+            "viewing must not control running marker"
+        );
     }
 }

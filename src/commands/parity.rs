@@ -9,11 +9,6 @@
 //! - 需要模型参与的命令（/brief、/ultrareview…）走 [`ask_agent`]；
 //! - 需要旁路生成、不污染主上下文的走 `AgentRequest::GenerateNote`。
 
-use crate::commands::execution::{CommandContext, CommandResult};
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
-use std::path::PathBuf;
-
 mod core;
 mod diag;
 mod git_github;
@@ -41,6 +36,7 @@ pub use web::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::execution::CommandContext;
 
     #[test]
     fn autocompact_tokens_accept_compact_units_and_separators() {

@@ -4,9 +4,6 @@ use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::run;
 use crate::commands::parity::core::star_dir;
-use crate::runtime::messages::AgentRequest;
-use crate::types::ChatEntry;
-use std::path::PathBuf;
 
 /// `gh` 是否可用（未安装时给出一致的提示）
 pub(crate) fn gh_ready() -> Result<(), String> {
@@ -38,13 +35,13 @@ pub(crate) fn repo_slug() -> Option<String> {
 /// `/issue [list | new <title…> | view <n>]` — 通过 `gh` 管理 issue。
 pub async fn issue(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if let Err(e) = gh_ready() {
-        push_msg(&mut ctx, format!("❌ {}", e));
+        push_msg(&mut ctx, format!("{}", e));
         return Ok(());
     }
     let Some(slug) = repo_slug() else {
         push_msg(
             &mut ctx,
-            "❌ Not inside a GitHub repository (or `gh` is not authenticated).",
+            "Not inside a GitHub repository (or `gh` is not authenticated).",
         );
         return Ok(());
     };
@@ -59,7 +56,7 @@ pub async fn issue(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
         "list" => match run("gh", &["issue", "list", "--limit", "20"]) {
             Ok(t) if t.is_empty() => format!("No open issues in `{}`.", slug),
             Ok(t) => format!("# Open issues — {}\n\n```\n{}\n```", slug, t),
-            Err(e) => format!("❌ {}", e),
+            Err(e) => format!("{}", e),
         },
         "view" => {
             let Some(n) = rest.first() else {
@@ -68,7 +65,7 @@ pub async fn issue(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
             };
             match run("gh", &["issue", "view", n.trim_start_matches('#')]) {
                 Ok(t) => format!("```\n{}\n```", t),
-                Err(e) => format!("❌ {}", e),
+                Err(e) => format!("{}", e),
             }
         }
         "new" | "create" => {
@@ -121,7 +118,7 @@ pub async fn subscribe_pr(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
         }
         push_msg(
             &mut ctx,
-            format!("🗑️ Removed {} subscription(s) for PR #{}.", removed, n),
+            format!("Removed {} subscription(s) for PR #{}.", removed, n),
         );
         return Ok(());
     }
@@ -164,11 +161,11 @@ pub async fn subscribe_pr(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
         return Ok(());
     };
     if let Err(e) = gh_ready() {
-        push_msg(&mut ctx, format!("❌ {}", e));
+        push_msg(&mut ctx, format!("{}", e));
         return Ok(());
     }
     let Some(slug) = repo_slug() else {
-        push_msg(&mut ctx, "❌ Not inside a GitHub repository.");
+        push_msg(&mut ctx, "Not inside a GitHub repository.");
         return Ok(());
     };
 
@@ -202,7 +199,7 @@ pub async fn subscribe_pr(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
     push_msg(
         &mut ctx,
         format!(
-            "🔔 Subscribed to `{}` #{}\n\n- state: {}\n- record: `{}`\n\n\
+            "Subscribed to `{}` #{}\n\n- state: {}\n- record: `{}`\n\n\
              _Local tracking only — GitHub notification settings are untouched._",
             slug,
             n,
@@ -221,7 +218,7 @@ pub async fn install_github_app(mut ctx: CommandContext<'_>, _args: Vec<String>)
     let mut out = String::from("# GitHub integration\n\n");
 
     match gh_ready() {
-        Err(e) => out.push_str(&format!("- `gh`: ❌ {}\n", e)),
+        Err(e) => out.push_str(&format!("- `gh`: {}\n", e)),
         Ok(()) => {
             let version = run("gh", &["--version"])
                 .unwrap_or_default()
@@ -229,7 +226,7 @@ pub async fn install_github_app(mut ctx: CommandContext<'_>, _args: Vec<String>)
                 .next()
                 .unwrap_or("gh")
                 .to_string();
-            out.push_str(&format!("- `gh`: ✅ {}\n", version));
+            out.push_str(&format!("- `gh`: {}\n", version));
             match run("gh", &["auth", "status"]) {
                 Ok(t) | Err(t) => {
                     for line in t.lines().filter(|l| !l.trim().is_empty()).take(4) {
@@ -282,9 +279,9 @@ pub async fn install_slack_app(mut ctx: CommandContext<'_>, _args: Vec<String>) 
     match &webhook {
         Some(url) => {
             let host = url.split('/').nth(2).unwrap_or("hooks.slack.com");
-            out.push_str(&format!("- webhook: ✅ configured (`{}`)\n", host));
+            out.push_str(&format!("- webhook: configured (`{}`)\n", host));
         }
-        None => out.push_str("- webhook: ❌ not configured\n"),
+        None => out.push_str("- webhook: not configured\n"),
     }
     out.push_str(&format!(
         "- notifications recorded this session: `{}`\n",
@@ -327,7 +324,7 @@ pub async fn commit_push_pr(mut ctx: CommandContext<'_>, args: Vec<String>) -> C
         push_msg(
             &mut ctx,
             format!(
-                "❌ Commit/push failed: {}\n\n`/commit-push-pr` did not open a PR.",
+                "Commit/push failed: {}\n\n`/commit-push-pr` did not open a PR.",
                 e
             ),
         );
@@ -337,7 +334,7 @@ pub async fn commit_push_pr(mut ctx: CommandContext<'_>, args: Vec<String>) -> C
         push_msg(
             &mut ctx,
             format!(
-                "✅ Committed and pushed.\n\n⚠️ `gh` CLI is not available ({}), so no PR was opened. Install `gh` and run `gh pr create` manually.",
+                "Committed and pushed.\n\n`gh` CLI is not available ({}), so no PR was opened. Install `gh` and run `gh pr create` manually.",
                 e
             ),
         );
@@ -347,15 +344,18 @@ pub async fn commit_push_pr(mut ctx: CommandContext<'_>, args: Vec<String>) -> C
         Ok(pr_url) => {
             let url = pr_url.trim().lines().last().unwrap_or("").to_string();
             if url.is_empty() {
-                push_msg(&mut ctx, "✅ Committed and pushed. `gh pr create` ran (no URL returned).");
+                push_msg(
+                    &mut ctx,
+                    "Committed and pushed. `gh pr create` ran (no URL returned).",
+                );
             } else {
-                push_msg(&mut ctx, format!("✅ PR opened: {}", url));
+                push_msg(&mut ctx, format!("PR opened: {}", url));
             }
         }
         Err(e) => push_msg(
             &mut ctx,
             format!(
-                "✅ Committed and pushed, but PR creation failed: {}\n\nRun `gh pr create` manually.",
+                "Committed and pushed, but PR creation failed: {}\n\nRun `gh pr create` manually.",
                 e
             ),
         ),
