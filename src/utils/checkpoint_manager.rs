@@ -54,21 +54,11 @@ pub struct FileHistorySnapshot {
     pub triggered_file: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FileHistoryState {
     pub snapshots: Vec<FileHistorySnapshot>,
     pub tracked_files: HashSet<String>,
     pub snapshot_sequence: u64,
-}
-
-impl Default for FileHistoryState {
-    fn default() -> Self {
-        Self {
-            snapshots: Vec::new(),
-            tracked_files: HashSet::new(),
-            snapshot_sequence: 0,
-        }
-    }
 }
 
 /// Summary item for `/rewind` list rendering.

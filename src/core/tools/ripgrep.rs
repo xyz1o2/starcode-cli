@@ -476,10 +476,8 @@ pub fn first_unbalanced_paren(pattern: &str) -> Option<usize> {
             '[' if !escaped => in_class = true,
             ']' if !escaped => in_class = false,
             '(' if !escaped && !in_class => stack.push(i),
-            ')' if !escaped && !in_class => {
-                if stack.pop().is_none() {
-                    return Some(i);
-                }
+            ')' if !escaped && !in_class && stack.pop().is_none() => {
+                return Some(i);
             }
             _ => {}
         }

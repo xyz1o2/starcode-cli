@@ -44,10 +44,9 @@ async fn hooks_maybe_enabled_for_event(
     cwd: &std::path::Path,
     event: crate::core::hooks::store::ManagedHookEvent,
 ) -> bool {
-    match crate::core::hooks::store::has_enabled_hooks_for_events(cwd, &[event]).await {
-        Ok(enabled) => enabled,
-        Err(_) => true,
-    }
+    crate::core::hooks::store::has_enabled_hooks_for_events(cwd, &[event])
+        .await
+        .unwrap_or(true)
 }
 
 pub(crate) async fn run_stage_hooks(

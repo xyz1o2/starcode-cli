@@ -93,7 +93,7 @@ pub fn is_ci() -> bool {
 /// Render static environment info (does NOT change between turns).
 /// This part is cached with cache_control for prompt caching.
 pub fn render_static_env_info(platform: &str, cwd: &str, shell: &str) -> String {
-    let parts = vec![
+    let parts = [
         "# Environment".to_string(),
         "You have been invoked in the following environment:".to_string(),
         format!("  Working directory: {}", cwd),

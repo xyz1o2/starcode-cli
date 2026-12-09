@@ -3,7 +3,6 @@ use crate::types::StarMessage;
 
 /// Planner system prompt - loaded from centralized .md file
 /// (external dir overrides embedded, cached via loader).
-
 pub struct Planner;
 
 impl Planner {

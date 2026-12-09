@@ -342,8 +342,7 @@ impl ToolInvocation for ReadFileToolInvocation {
 
                 let mut result = match result {
                     Ok(res) => res.map_err(|e| {
-                        Box::new(std::io::Error::new(std::io::ErrorKind::Other, e))
-                            as Box<dyn std::error::Error>
+                        Box::new(std::io::Error::other(e)) as Box<dyn std::error::Error>
                     })?,
                     Err(e) => return Err(Box::new(e) as Box<dyn std::error::Error>),
                 };

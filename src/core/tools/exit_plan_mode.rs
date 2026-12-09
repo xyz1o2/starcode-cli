@@ -325,7 +325,7 @@ async fn seed_tasks_from_plan(
                 let root_id = root.id.clone();
                 manager
                     .add_task(root)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                    .map_err(|e| std::io::Error::other(e))?;
                 root_override = Some(root_id);
             }
 
@@ -356,7 +356,7 @@ async fn seed_tasks_from_plan(
                         let id = node.id.clone();
                         manager
                             .add_task(node)
-                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                            .map_err(|e| std::io::Error::other(e))?;
                         heading_ids[*index] = Some(id);
                         heading_stack.push((heading.level, *index));
                         current_heading_idx = Some(*index);
@@ -407,7 +407,7 @@ async fn seed_tasks_from_plan(
                         let id = node.id.clone();
                         manager
                             .add_task(node)
-                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                            .map_err(|e| std::io::Error::other(e))?;
                         list_stack.push((*indent, id));
                         created += 1;
                     }
@@ -420,7 +420,7 @@ async fn seed_tasks_from_plan(
 
             manager
                 .save_to_file(&tasks_path)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                .map_err(|e| std::io::Error::other(e))?;
             let meta = PlanSeedMeta {
                 plan_hash,
                 root_id: root_override,
@@ -586,9 +586,7 @@ fn strip_numeric_prefix(input: &str) -> Option<String> {
         Some('.') | Some(')') | Some('、') | Some(':') | Some('：') => chars.next(),
         _ => None,
     };
-    if sep.is_none() {
-        return None;
-    }
+    sep?;
 
     if let Some(&next) = chars.peek() {
         if next.is_whitespace() {
@@ -638,7 +636,7 @@ fn strip_checkbox(input: &str) -> &str {
 fn normalize_title(title: &str) -> String {
     let trimmed = title
         .trim()
-        .trim_end_matches(|c: char| matches!(c, ':' | '：' | ';' | '；' | '.' | '。'));
+        .trim_end_matches([':', '：', ';', '；', '.', '。']);
     let mut out = String::new();
     let mut last_space = false;
     for ch in trimmed.chars() {
@@ -703,7 +701,6 @@ fn save_plan_seed_meta(path: &Path, meta: &PlanSeedMeta) -> Result<(), std::io::
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let content = serde_json::to_string_pretty(meta)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let content = serde_json::to_string_pretty(meta).map_err(|e| std::io::Error::other(e))?;
     fs::write(path, content)
 }

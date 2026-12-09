@@ -45,7 +45,7 @@ pub async fn schedule(mut ctx: CommandContext<'_>, args: Vec<String>) -> Command
                     std::time::Duration::from_secs(secs),
                 );
             }
-            Err(e) => push_msg(&mut ctx, format!("{}", e)),
+            Err(e) => push_msg(&mut ctx, e.to_string()),
         }
         return Ok(());
     }

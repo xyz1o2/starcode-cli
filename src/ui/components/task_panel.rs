@@ -71,6 +71,12 @@ pub struct TaskPanel {
 
 use std::path::PathBuf;
 
+impl Default for TaskPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TaskPanel {
     pub fn new() -> Self {
         let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -778,7 +784,7 @@ impl TaskPanel {
 
         let new_id = new_task.id.clone();
 
-        if let Ok(_) = self.task_manager.add_task(new_task) {
+        if self.task_manager.add_task(new_task).is_ok() {
             // If we wanted it at a specific position
             if let Some(after) = after_id {
                 let _ = self.task_manager.move_task(&new_id, parent_id, Some(after));

@@ -265,9 +265,9 @@ fn walk_entries(root: &Path) -> Vec<CachedEntry> {
 /// 下钻模式：pattern 形如 "dir/sub/" 时列出该目录的直接子项
 fn search_children(pattern: &str, current_dir: &Path) -> Option<Vec<String>> {
     let normalized = expand_tilde(pattern);
-    let (dir_part, name_query) = match normalized.rfind('/') {
-        Some(i) => (&normalized[..=i], &normalized[i + 1..]),
-        None => return None,
+    let (dir_part, name_query) = {
+        let i = normalized.rfind('/')?;
+        (&normalized[..=i], &normalized[i + 1..])
     };
 
     let base: PathBuf = if Path::new(dir_part).is_absolute() {

@@ -102,7 +102,6 @@ impl ToolInvocation for MultiEditToolInvocation {
             // 归一成 LF，写回时必须还原，否则 MultiEdit 会把 CRLF 文件静默
             // 转成 LF —— Edit 工具是保留行尾的，两个工具不能行为分叉。
             let mut line_endings: HashMap<PathBuf, LineEnding> = HashMap::new();
-            let final_contents;
 
             // ============ P1.2 改进：前置验证 - 检查所有编辑文件是否已被读取 ============
             let strict_read_check = std::env::var("STAR_DISABLE_READ_CHECK")
@@ -272,7 +271,7 @@ impl ToolInvocation for MultiEditToolInvocation {
                 working_contents.insert(path, new_content);
             }
 
-            final_contents = working_contents;
+            let final_contents = working_contents;
 
             // 2. Write Phase (Atomic-ish)
             // Ideally we would use a transaction log or backup, but for now we rely on the pre-validation.
@@ -282,7 +281,7 @@ impl ToolInvocation for MultiEditToolInvocation {
             let mut write_error: Option<String> = None;
 
             // Backup phase
-            for (path, _) in &final_contents {
+            for path in final_contents.keys() {
                 let is_target = params
                     .edits
                     .iter()

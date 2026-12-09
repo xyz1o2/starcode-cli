@@ -1352,7 +1352,7 @@ impl ToolExecutor {
             &on_confirm,
         ) {
             Self::publish_approval_recorded(
-                &bus,
+                bus,
                 &response.correlation_id,
                 Some(originating_tool_call_id.to_string()),
                 result,
@@ -2422,9 +2422,10 @@ impl ToolExecutor {
     /// 归一化 multi_edit 参数，处理 LLM 常见的参数格式错误
     fn normalize_multi_edit_args(mut args: Value) -> Value {
         // 如果 LLM 错误地使用了 flat 格式（跟 replace 一样），自动包装成 edits 数组
-        if args.as_object().map_or(false, |obj| {
-            obj.contains_key("file_path") && !obj.contains_key("edits")
-        }) {
+        if args
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("file_path") && !obj.contains_key("edits"))
+        {
             let obj = args.as_object_mut().unwrap();
             // 提取 file_path, old_string, new_string
             let file_path =
@@ -3884,8 +3885,13 @@ mod tests {
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut handlers = tokio::task::JoinSet::new();
-            for _ in 0..6 {
-                let (mut socket, _) = listener.accept().await.unwrap();
+            for _ in 0..12 {
+                let accept =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                        .await;
+                let Ok(Ok((mut socket, _))) = accept else {
+                    break;
+                };
                 handlers.spawn(async move {
                     let mut bytes = Vec::new();
                     let mut buf = [0; 4096];
@@ -3904,14 +3910,38 @@ mod tests {
                             }
                         }
                     };
+                    // auto-plan 的非流式 planner 请求用空完成应答，不计入断言样本。
+                    if request["stream"] != true {
+                        let completion = serde_json::json!({
+                            "id": "planner",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": "planner",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": ""},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                        })
+                        .to_string();
+                        socket.write_all(format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            completion.len(),
+                            completion
+                        ).as_bytes()).await.unwrap();
+                        return None;
+                    }
                     let body = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fork answer\"}}]}\n\ndata: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                    request
+                    Some(request)
                 });
             }
             let mut requests = Vec::new();
             while let Some(request) = handlers.join_next().await {
-                requests.push(request.unwrap());
+                if let Some(request) = request.unwrap() {
+                    requests.push(request);
+                }
             }
             requests
         });

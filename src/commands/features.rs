@@ -227,14 +227,14 @@ pub async fn buddy(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
             push_msg(&mut ctx, "Buddy mode disabled");
         }
         "encourage" => {
-            let messages = vec![
+            let messages = [
                 "You're doing amazing! Every line of code is a step forward. ",
                 "Keep going! You're making great progress! ",
                 "That's the spirit! You've got this! ⭐",
                 "Don't give up! The best code comes from persistence! ",
             ];
             let idx = (chrono::Utc::now().timestamp() as usize) % messages.len();
-            push_msg(&mut ctx, format!("{}", messages[idx]));
+            push_msg(&mut ctx, messages[idx].to_string());
         }
         "celebrate" => {
             let achievement = rest.join(" ");

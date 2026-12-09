@@ -20,6 +20,12 @@ pub struct MicroCompactStrategy {
     trigger_frequency: usize,
 }
 
+impl Default for MicroCompactStrategy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MicroCompactStrategy {
     pub fn new() -> Self {
         Self {
@@ -46,7 +52,7 @@ impl MicroCompactStrategy {
         let count = self
             .message_counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        count % self.trigger_frequency == 0
+        count.is_multiple_of(self.trigger_frequency)
     }
 
     /// 压缩单个工具输出

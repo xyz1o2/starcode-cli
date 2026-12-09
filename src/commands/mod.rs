@@ -196,7 +196,7 @@ pub async fn handle_command(
         "plugin" => {
             if args.is_empty() {
                 ctx.state.close_palette();
-                ctx.state.open_plugins_modal(&ctx.agent_tx).await;
+                ctx.state.open_plugins_modal(ctx.agent_tx).await;
                 return Ok(());
             }
             plugin_wrapper(ctx, args).await
@@ -232,207 +232,255 @@ pub async fn handle_command(
         "commit-and-push" => git_wrapper(args).await,
         "sandbox" => sandbox_wrapper(ctx, args).await,
         "feature-flags" => feature_flags_cmd(ctx, args).await,
-        // ── Git subcommands ────────────────────────────────────
-        "git" => git_ext_wrapper(ctx, args).await,
-        "git-status" => extended::git_status(ctx, args).await,
-        "git-log" => extended::git_log(ctx, args).await,
-        "git-diff" => extended::git_diff(ctx, args).await,
-        "git-branch" => extended::git_branch(ctx, args).await,
-        "git-merge" => extended::git_merge(ctx, args).await,
-        "git-rebase" => extended::git_rebase(ctx, args).await,
-        "git-stash" => extended::git_stash(ctx, args).await,
-        "git-tag" => extended::git_tag(ctx, args).await,
-        "git-blame" => extended::git_blame(ctx, args).await,
-        // ── Config subcommands ─────────────────────────────────
-        "config-ext" => config_ext_wrapper(ctx, args).await,
-        "config-show" => extended::config_show(ctx, args).await,
-        "config-set" => extended::config_set(ctx, args).await,
-        "config-reset" => extended::config_reset(ctx, args).await,
-        "config-export" => extended::config_export(ctx, args).await,
-        "config-import" => extended::config_import(ctx, args).await,
-        // ── Session subcommands ────────────────────────────────
-        "session" => session_ext_wrapper(ctx, args).await,
-        "session-list" => extended::session_list(ctx, args).await,
-        "session-resume" => extended::session_resume(ctx, args).await,
-        "session-delete" => extended::session_delete(ctx, args).await,
-        "session-export" => extended::session_export(ctx, args).await,
-        "session-title" => extended::session_title(ctx, args).await,
-        // ── Debug subcommands ──────────────────────────────────
-        "debug" => debug_ext_wrapper(ctx, args).await,
-        "debug-log" => extended::debug_log(ctx, args).await,
-        "debug-tokens" => extended::debug_tokens(ctx, args).await,
-        "debug-tools" => extended::debug_tools(ctx, args).await,
-        "debug-state" => extended::debug_state(ctx, args).await,
-        "debug-perf" => extended::debug_perf(ctx, args).await,
-        // ── Agent subcommands ──────────────────────────────────
-        "agent" => agent_ext_wrapper(ctx, args).await,
-        "agent-list" => extended::agent_list(ctx, args).await,
-        "agent-switch" => extended::agent_switch(ctx, args).await,
-        "agent-create" => extended::agent_create(ctx, args).await,
-        "agent-delete" => extended::agent_delete(ctx, args).await,
-        // ── Workflow subcommands ───────────────────────────────
-        "workflow" => workflow_ext_wrapper(ctx, args).await,
-        "workflow-list" => extended::workflow_list(ctx, args).await,
-        "workflow-run" => extended::workflow_run(ctx, args).await,
-        "workflow-create" => extended::workflow_create(ctx, args).await,
-        "workflow-edit" => extended::workflow_edit(ctx, args).await,
-        // ── Utility commands ───────────────────────────────────
-        "paste" => extended::paste_cmd(ctx, args).await,
-        "clear-screen" => extended::clear_screen(ctx, args).await,
-        "compact-ext" => extended::compact_cmd(ctx, args).await,
-        "cost-breakdown" => extended::cost_cmd(ctx, args).await,
-        "model-info" => extended::model_cmd(ctx, args).await,
-        "provider-info" => extended::provider_cmd(ctx, args).await,
-        "temperature" => extended::temperature_cmd(ctx, args).await,
-        "token-count" => extended::tokens_cmd(ctx, args).await,
-        "undo-edit" => extended::undo_cmd(ctx, args).await,
-        "redo-edit" => extended::redo_cmd(ctx, args).await,
-        "pending-diff" => extended::diff_cmd(ctx, args).await,
-        "code-review-ext" => extended::review_cmd(ctx, args).await,
-        "run-tests" => extended::test_cmd(ctx, args).await,
-        "run-lint" => extended::lint_cmd(ctx, args).await,
-        "run-format" => extended::format_cmd(ctx, args).await,
-        "gen-docs" => extended::docs_cmd(ctx, args).await,
-        "explain-code" => extended::explain_cmd(ctx, args).await,
-        "suggest-refactor" => extended::refactor_cmd(ctx, args).await,
-        "suggest-optimize" => extended::optimize_cmd(ctx, args).await,
-        // ── Proactive & Remote Settings ─────────────────────────
-        "suggestions" => extended::suggestions_cmd(ctx, args).await,
-        "remote-settings" => extended::remote_settings_cmd(ctx, args).await,
-        "voice" => extended::voice_cmd(ctx, args).await,
-        "notifications" => extended::notifications_cmd(ctx, args).await,
-        // ── Conversation (Claude Code parity) ───────────────────
-        "export" => extended::export_conversation(ctx, args).await,
-        "import" => import::run(ctx, args).await,
-        "diff" => extended::diff_top(ctx, args).await,
-        "files" => extended::files_in_context(ctx, args).await,
-        "rewind" | "checkpoint" => extended::rewind(ctx, args).await,
-        "rename" => extended::rename_session(ctx, args).await,
-        // ── Claude Code parity: newly implemented commands ──────
-        "add-dir" => extended::add_dir(ctx, args).await,
-        "cd" => extended::cd(ctx, args).await,
-        "branch" => extended::branch_conversation(ctx, args).await,
-        "list-agents" => extended::list_agents(ctx, args).await,
-        "subtask" => extended::subtask(ctx, args).await,
-        "reload-skills" => skills::reload(ctx, args).await,
-        "team-onboarding" => team_onboarding::run(ctx, args).await,
-        "autocompact" => parity::autocompact(ctx, args).await,
-        "effort" => extended::effort(ctx, args).await,
-        "fast" => extended::fast(ctx, args).await,
-        "fork" => extended::fork(ctx, args).await,
-        "summary" => extended::summary_cmd(ctx, args).await,
-        "recap" | "away" | "catchup" => extended::recap(ctx, args).await,
-        // ── 对标 Claude Code：parity.rs 里补齐的实现 ─────────────────────
-        "env" => parity::env(ctx, args).await,
-        "lens" => parity::lens(ctx, args).await,
-        "release-notes" => parity::release_notes(ctx, args).await,
-        "history" => parity::history(ctx, args).await,
-        "mode" => parity::mode(ctx, args).await,
-        "output-style" => parity::output_style(ctx, args).await,
-        "tag" => parity::tag(ctx, args).await,
-        "keybindings" => parity::keybindings(ctx, args).await,
-        "reload-plugins" => parity::reload_plugins(ctx, args).await,
-        "statusline" => parity::statusline(ctx, args).await,
-        "poor" => parity::poor(ctx, args).await,
-        "attach" => parity::attach(ctx, args).await,
-        "tui" => parity::tui(ctx, args).await,
-        "network" => parity::network(ctx, args).await,
-        "proactive" => parity::proactive(ctx, args).await,
-        "advisor" => parity::advisor(ctx, args).await,
-        "autonomy" => parity::autonomy(ctx, args).await,
-        "coordinator" => parity::coordinator(ctx, args).await,
-        // current/view/clear 与持久列表扩展由 goal topic 严格区分。
-        "goal" => parity::goal(ctx, args).await,
-        "insights" => parity::insights(ctx, args).await,
-        "heapdump" => parity::heapdump(ctx, args).await,
-        "debug-tool-call" => parity::debug_tool_call(ctx, args).await,
-        "torch" => parity::torch(ctx, &args).await,
-        "perf-issue" => parity::perf_issue(ctx, &args).await,
-        "onboarding" => parity::onboarding(ctx, &args).await,
-        "init-verifiers" => parity::init_verifiers(ctx, &args).await,
-        "assistant" => parity::assistant(ctx, &args).await,
-        "agents-platform" => parity::agents_platform(ctx, &args).await,
-        "artifacts" => parity::artifacts(ctx, &args).await,
-        "stickers" => parity::stickers(ctx, &args).await,
-        "install-github-app" => parity::install_github_app(ctx, args).await,
-        "install-slack-app" => parity::install_slack_app(ctx, args).await,
-        "subscribe-pr" => parity::subscribe_pr(ctx, args).await,
-        "issue" => parity::issue(ctx, args).await,
-        "job" => parity::job(ctx, args).await,
-        "monitor" => parity::monitor(ctx, args).await,
-        "daemon" => parity::daemon(ctx, args).await,
-        "peers" => parity::peers(ctx, args).await,
-        "send" => parity::send(ctx, args).await,
-        "claim-main" => parity::claim_main(ctx, args).await,
-        "bridge-kick" => parity::bridge_kick(ctx, args).await,
-        "remote-control" => parity::remote_control(ctx, args).await,
-        "mobile" => parity::mobile(ctx, args).await,
-        "desktop" => parity::desktop(ctx, args).await,
-        "chrome" => parity::chrome(ctx, &args).await,
-        "web-tools" => parity::web_tools(ctx, &args).await,
-        "web-setup" => parity::web_setup(ctx, &args).await,
-        "privacy-settings" => parity::privacy_settings(ctx, &args).await,
-        "extra-usage" => parity::extra_usage(ctx, &args).await,
-        "rate-limit-options" => parity::rate_limit_options(ctx, &args).await,
-        "passes" => parity::passes(ctx, &args).await,
-        "skill-search" => parity::skill_search(ctx, args).await,
-        "skill-learning" => parity::skill_learning(ctx, &args).await,
-        "skill-store" => parity::skill_store(ctx, &args).await,
-        "memory-stores" => parity::memory_stores(ctx, args).await,
-        "local-memory" => parity::local_memory(ctx, args).await,
-        "local-vault" => parity::local_vault(ctx, args).await,
-        "vault" => parity::vault(ctx, args).await,
-        "ultraplan" => parity::ultraplan(ctx, &args).await,
-        "ultrareview" => parity::ultrareview(ctx, &args).await,
-        "brief" => parity::brief(ctx, &args).await,
-        "btw" => parity::btw(ctx, &args).await,
-        "think-back" => parity::think_back(ctx, &args).await,
-        "weekly-report" => parity::weekly_report(ctx, &args).await,
-        // ── 对标 Claude Code 的别名 / 补齐命令（command gaps）─────────────
-        "continue" => chat::continue_cmd(ctx, args).await,
-        "quit" => core::exit(ctx, args).await,
-        "hist" => parity::history(ctx, args).await,
-        "allowed-tools" => permissions::run(ctx, args).await,
-        "watch-pr" => parity::subscribe_pr(ctx, args).await,
-        "api" => provider_wrapper(ctx, args).await,
-        "app" => parity::desktop(ctx, args).await,
-        "ios" => parity::mobile(ctx, args).await,
-        "android" => parity::mobile(ctx, args).await,
-        "who" => parity::peers(ctx, args).await,
-        "cron" => parity::schedule(ctx, args).await,
-        "rc" => parity::remote_control(ctx, args).await,
-        "rcs" => parity::remote_control(ctx, args).await,
-        "agent-mail" => parity::agent_mail(ctx, args).await,
-        "color" => config::theme(ctx, args).await,
-        "detach" => parity::detach(ctx, args).await,
-        "schedule" => parity::schedule(ctx, args).await,
-        "triggers" => parity::triggers(ctx, args).await,
-        "commit" => git_wrapper(args).await,
-        "commit-push-pr" => parity::commit_push_pr(ctx, args).await,
-        "remote-env" => parity::remote_env(ctx, args).await,
-        "pipes" => parity::pipes(ctx, args).await,
-        "pipe-status" => parity::pipe_status(ctx, args).await,
-        "break-cache" => parity::break_cache(ctx, args).await,
-        "autofix-pr" => parity::autofix_pr(ctx, args).await,
-        "thinkback-play" => parity::thinkback_play(ctx, args).await,
-        "force-snip" => parity::force_snip(ctx, args).await,
-        "remote-control-server" => parity::remote_control_server(ctx, args).await,
-        // ── 对标 Claude Code：已声明待实现的命令 ─────────────────
-        // 仅占位提示，尚未实现；逐个补齐实现后在此添加真实分支
-        n if system::is_declared_pending(n) => {
-            let content = format!(
-                "`/{}` is declared (aligned with Claude Code) but not implemented yet.",
-                n
-            );
-            ctx.state
-                .chat_history
-                .push(crate::types::ChatEntry::assistant(content).with_streaming(false));
-            Ok(())
+        _ => {
+            if let Some(result) = dispatch_extended_commands(
+                name,
+                &args,
+                CommandContext {
+                    state: &mut *ctx.state,
+                    agent_tx: ctx.agent_tx,
+                },
+            )
+            .await
+            {
+                return result;
+            }
+            if let Some(result) = dispatch_parity_commands(
+                name,
+                &args,
+                CommandContext {
+                    state: &mut *ctx.state,
+                    agent_tx: ctx.agent_tx,
+                },
+            )
+            .await
+            {
+                return result;
+            }
+            match name {
+                n if system::is_declared_pending(n) => {
+                    let content = format!(
+                        "`/{}` is declared (aligned with Claude Code) but not implemented yet.",
+                        n
+                    );
+                    ctx.state
+                        .chat_history
+                        .push(crate::types::ChatEntry::assistant(content).with_streaming(false));
+                    Ok(())
+                }
+                _ => plugin_command_fallback(name, args, ctx).await,
+            }
         }
-        _ => plugin_command_fallback(name, args, ctx).await,
     }
 }
 
+/// Git / config / session / debug / agent / workflow / utility 子命令。
+///
+/// 这些分支都是纯转发；拆出来后 `handle_command` 只保留需要交互特判的命令。
+async fn dispatch_extended_commands(
+    name: &str,
+    args: &[String],
+    ctx: CommandContext<'_>,
+) -> Option<CommandResult> {
+    match name {
+        // ── Git subcommands ────────────────────────────────────
+        "git" => Some(git_ext_wrapper(ctx, args.to_vec()).await),
+        "git-status" => Some(extended::git_status(ctx, args.to_vec()).await),
+        "git-log" => Some(extended::git_log(ctx, args.to_vec()).await),
+        "git-diff" => Some(extended::git_diff(ctx, args.to_vec()).await),
+        "git-branch" => Some(extended::git_branch(ctx, args.to_vec()).await),
+        "git-merge" => Some(extended::git_merge(ctx, args.to_vec()).await),
+        "git-rebase" => Some(extended::git_rebase(ctx, args.to_vec()).await),
+        "git-stash" => Some(extended::git_stash(ctx, args.to_vec()).await),
+        "git-tag" => Some(extended::git_tag(ctx, args.to_vec()).await),
+        "git-blame" => Some(extended::git_blame(ctx, args.to_vec()).await),
+        // ── Config subcommands ─────────────────────────────────
+        "config-ext" => Some(config_ext_wrapper(ctx, args.to_vec()).await),
+        "config-show" => Some(extended::config_show(ctx, args.to_vec()).await),
+        "config-set" => Some(extended::config_set(ctx, args.to_vec()).await),
+        "config-reset" => Some(extended::config_reset(ctx, args.to_vec()).await),
+        "config-export" => Some(extended::config_export(ctx, args.to_vec()).await),
+        "config-import" => Some(extended::config_import(ctx, args.to_vec()).await),
+        // ── Session subcommands ────────────────────────────────
+        "session" => Some(session_ext_wrapper(ctx, args.to_vec()).await),
+        "session-list" => Some(extended::session_list(ctx, args.to_vec()).await),
+        "session-resume" => Some(extended::session_resume(ctx, args.to_vec()).await),
+        "session-delete" => Some(extended::session_delete(ctx, args.to_vec()).await),
+        "session-export" => Some(extended::session_export(ctx, args.to_vec()).await),
+        "session-title" => Some(extended::session_title(ctx, args.to_vec()).await),
+        // ── Debug subcommands ──────────────────────────────────
+        "debug" => Some(debug_ext_wrapper(ctx, args.to_vec()).await),
+        "debug-log" => Some(extended::debug_log(ctx, args.to_vec()).await),
+        "debug-tokens" => Some(extended::debug_tokens(ctx, args.to_vec()).await),
+        "debug-tools" => Some(extended::debug_tools(ctx, args.to_vec()).await),
+        "debug-state" => Some(extended::debug_state(ctx, args.to_vec()).await),
+        "debug-perf" => Some(extended::debug_perf(ctx, args.to_vec()).await),
+        // ── Agent subcommands ──────────────────────────────────
+        "agent" => Some(agent_ext_wrapper(ctx, args.to_vec()).await),
+        "agent-list" => Some(extended::agent_list(ctx, args.to_vec()).await),
+        "agent-switch" => Some(extended::agent_switch(ctx, args.to_vec()).await),
+        "agent-create" => Some(extended::agent_create(ctx, args.to_vec()).await),
+        "agent-delete" => Some(extended::agent_delete(ctx, args.to_vec()).await),
+        // ── Workflow subcommands ───────────────────────────────
+        "workflow" => Some(workflow_ext_wrapper(ctx, args.to_vec()).await),
+        "workflow-list" => Some(extended::workflow_list(ctx, args.to_vec()).await),
+        "workflow-run" => Some(extended::workflow_run(ctx, args.to_vec()).await),
+        "workflow-create" => Some(extended::workflow_create(ctx, args.to_vec()).await),
+        "workflow-edit" => Some(extended::workflow_edit(ctx, args.to_vec()).await),
+        // ── Utility commands ───────────────────────────────────
+        "paste" => Some(extended::paste_cmd(ctx, args.to_vec()).await),
+        "clear-screen" => Some(extended::clear_screen(ctx, args.to_vec()).await),
+        "compact-ext" => Some(extended::compact_cmd(ctx, args.to_vec()).await),
+        "cost-breakdown" => Some(extended::cost_cmd(ctx, args.to_vec()).await),
+        "model-info" => Some(extended::model_cmd(ctx, args.to_vec()).await),
+        "provider-info" => Some(extended::provider_cmd(ctx, args.to_vec()).await),
+        "temperature" => Some(extended::temperature_cmd(ctx, args.to_vec()).await),
+        "token-count" => Some(extended::tokens_cmd(ctx, args.to_vec()).await),
+        "undo-edit" => Some(extended::undo_cmd(ctx, args.to_vec()).await),
+        "redo-edit" => Some(extended::redo_cmd(ctx, args.to_vec()).await),
+        "pending-diff" => Some(extended::diff_cmd(ctx, args.to_vec()).await),
+        "code-review-ext" => Some(extended::review_cmd(ctx, args.to_vec()).await),
+        "run-tests" => Some(extended::test_cmd(ctx, args.to_vec()).await),
+        "run-lint" => Some(extended::lint_cmd(ctx, args.to_vec()).await),
+        "run-format" => Some(extended::format_cmd(ctx, args.to_vec()).await),
+        "gen-docs" => Some(extended::docs_cmd(ctx, args.to_vec()).await),
+        "explain-code" => Some(extended::explain_cmd(ctx, args.to_vec()).await),
+        "suggest-refactor" => Some(extended::refactor_cmd(ctx, args.to_vec()).await),
+        "suggest-optimize" => Some(extended::optimize_cmd(ctx, args.to_vec()).await),
+        // ── Proactive & Remote Settings ─────────────────────────
+        "suggestions" => Some(extended::suggestions_cmd(ctx, args.to_vec()).await),
+        "remote-settings" => Some(extended::remote_settings_cmd(ctx, args.to_vec()).await),
+        "voice" => Some(extended::voice_cmd(ctx, args.to_vec()).await),
+        "notifications" => Some(extended::notifications_cmd(ctx, args.to_vec()).await),
+        _ => None,
+    }
+}
+
+/// Conversation / Claude Code parity 命令与别名。
+async fn dispatch_parity_commands(
+    name: &str,
+    args: &[String],
+    ctx: CommandContext<'_>,
+) -> Option<CommandResult> {
+    match name {
+        // ── Conversation (Claude Code parity) ───────────────────
+        "export" => Some(extended::export_conversation(ctx, args.to_vec()).await),
+        "import" => Some(import::run(ctx, args.to_vec()).await),
+        "diff" => Some(extended::diff_top(ctx, args.to_vec()).await),
+        "files" => Some(extended::files_in_context(ctx, args.to_vec()).await),
+        "rewind" | "checkpoint" => Some(extended::rewind(ctx, args.to_vec()).await),
+        "rename" => Some(extended::rename_session(ctx, args.to_vec()).await),
+        // ── Claude Code parity: newly implemented commands ──────
+        "add-dir" => Some(extended::add_dir(ctx, args.to_vec()).await),
+        "cd" => Some(extended::cd(ctx, args.to_vec()).await),
+        "branch" => Some(extended::branch_conversation(ctx, args.to_vec()).await),
+        "list-agents" => Some(extended::list_agents(ctx, args.to_vec()).await),
+        "subtask" => Some(extended::subtask(ctx, args.to_vec()).await),
+        "reload-skills" => Some(skills::reload(ctx, args.to_vec()).await),
+        "team-onboarding" => Some(team_onboarding::run(ctx, args.to_vec()).await),
+        "autocompact" => Some(parity::autocompact(ctx, args.to_vec()).await),
+        "effort" => Some(extended::effort(ctx, args.to_vec()).await),
+        "fast" => Some(extended::fast(ctx, args.to_vec()).await),
+        "fork" => Some(extended::fork(ctx, args.to_vec()).await),
+        "summary" => Some(extended::summary_cmd(ctx, args.to_vec()).await),
+        "recap" | "away" | "catchup" => Some(extended::recap(ctx, args.to_vec()).await),
+        // ── 对标 Claude Code：parity.rs 里补齐的实现 ─────────────────────
+        "env" => Some(parity::env(ctx, args.to_vec()).await),
+        "lens" => Some(parity::lens(ctx, args.to_vec()).await),
+        "release-notes" => Some(parity::release_notes(ctx, args.to_vec()).await),
+        "history" => Some(parity::history(ctx, args.to_vec()).await),
+        "mode" => Some(parity::mode(ctx, args.to_vec()).await),
+        "output-style" => Some(parity::output_style(ctx, args.to_vec()).await),
+        "tag" => Some(parity::tag(ctx, args.to_vec()).await),
+        "keybindings" => Some(parity::keybindings(ctx, args.to_vec()).await),
+        "reload-plugins" => Some(parity::reload_plugins(ctx, args.to_vec()).await),
+        "statusline" => Some(parity::statusline(ctx, args.to_vec()).await),
+        "poor" => Some(parity::poor(ctx, args.to_vec()).await),
+        "attach" => Some(parity::attach(ctx, args.to_vec()).await),
+        "tui" => Some(parity::tui(ctx, args.to_vec()).await),
+        "network" => Some(parity::network(ctx, args.to_vec()).await),
+        "proactive" => Some(parity::proactive(ctx, args.to_vec()).await),
+        "advisor" => Some(parity::advisor(ctx, args.to_vec()).await),
+        "autonomy" => Some(parity::autonomy(ctx, args.to_vec()).await),
+        "coordinator" => Some(parity::coordinator(ctx, args.to_vec()).await),
+        "goal" => Some(parity::goal(ctx, args.to_vec()).await),
+        "insights" => Some(parity::insights(ctx, args.to_vec()).await),
+        "heapdump" => Some(parity::heapdump(ctx, args.to_vec()).await),
+        "debug-tool-call" => Some(parity::debug_tool_call(ctx, args.to_vec()).await),
+        "torch" => Some(parity::torch(ctx, args).await),
+        "perf-issue" => Some(parity::perf_issue(ctx, args).await),
+        "onboarding" => Some(parity::onboarding(ctx, args).await),
+        "init-verifiers" => Some(parity::init_verifiers(ctx, args).await),
+        "assistant" => Some(parity::assistant(ctx, args).await),
+        "agents-platform" => Some(parity::agents_platform(ctx, args).await),
+        "artifacts" => Some(parity::artifacts(ctx, args).await),
+        "stickers" => Some(parity::stickers(ctx, args).await),
+        "install-github-app" => Some(parity::install_github_app(ctx, args.to_vec()).await),
+        "install-slack-app" => Some(parity::install_slack_app(ctx, args.to_vec()).await),
+        "subscribe-pr" => Some(parity::subscribe_pr(ctx, args.to_vec()).await),
+        "issue" => Some(parity::issue(ctx, args.to_vec()).await),
+        "job" => Some(parity::job(ctx, args.to_vec()).await),
+        "monitor" => Some(parity::monitor(ctx, args.to_vec()).await),
+        "daemon" => Some(parity::daemon(ctx, args.to_vec()).await),
+        "peers" => Some(parity::peers(ctx, args.to_vec()).await),
+        "send" => Some(parity::send(ctx, args.to_vec()).await),
+        "claim-main" => Some(parity::claim_main(ctx, args.to_vec()).await),
+        "bridge-kick" => Some(parity::bridge_kick(ctx, args.to_vec()).await),
+        "remote-control" => Some(parity::remote_control(ctx, args.to_vec()).await),
+        "mobile" => Some(parity::mobile(ctx, args.to_vec()).await),
+        "desktop" => Some(parity::desktop(ctx, args.to_vec()).await),
+        "chrome" => Some(parity::chrome(ctx, args).await),
+        "web-tools" => Some(parity::web_tools(ctx, args).await),
+        "web-setup" => Some(parity::web_setup(ctx, args).await),
+        "privacy-settings" => Some(parity::privacy_settings(ctx, args).await),
+        "extra-usage" => Some(parity::extra_usage(ctx, args).await),
+        "rate-limit-options" => Some(parity::rate_limit_options(ctx, args).await),
+        "passes" => Some(parity::passes(ctx, args).await),
+        "skill-search" => Some(parity::skill_search(ctx, args.to_vec()).await),
+        "skill-learning" => Some(parity::skill_learning(ctx, args).await),
+        "skill-store" => Some(parity::skill_store(ctx, args).await),
+        "memory-stores" => Some(parity::memory_stores(ctx, args.to_vec()).await),
+        "local-memory" => Some(parity::local_memory(ctx, args.to_vec()).await),
+        "local-vault" => Some(parity::local_vault(ctx, args.to_vec()).await),
+        "vault" => Some(parity::vault(ctx, args.to_vec()).await),
+        "ultraplan" => Some(parity::ultraplan(ctx, args).await),
+        "ultrareview" => Some(parity::ultrareview(ctx, args).await),
+        "brief" => Some(parity::brief(ctx, args).await),
+        "btw" => Some(parity::btw(ctx, args).await),
+        "think-back" => Some(parity::think_back(ctx, args).await),
+        "weekly-report" => Some(parity::weekly_report(ctx, args).await),
+        // ── 对标 Claude Code 的别名 / 补齐命令（command gaps）─────────────
+        "continue" => Some(chat::continue_cmd(ctx, args.to_vec()).await),
+        "quit" => Some(core::exit(ctx, args.to_vec()).await),
+        "hist" => Some(parity::history(ctx, args.to_vec()).await),
+        "allowed-tools" => Some(permissions::run(ctx, args.to_vec()).await),
+        "watch-pr" => Some(parity::subscribe_pr(ctx, args.to_vec()).await),
+        "api" => Some(provider_wrapper(ctx, args.to_vec()).await),
+        "app" => Some(parity::desktop(ctx, args.to_vec()).await),
+        "ios" => Some(parity::mobile(ctx, args.to_vec()).await),
+        "android" => Some(parity::mobile(ctx, args.to_vec()).await),
+        "who" => Some(parity::peers(ctx, args.to_vec()).await),
+        "cron" => Some(parity::schedule(ctx, args.to_vec()).await),
+        "rc" => Some(parity::remote_control(ctx, args.to_vec()).await),
+        "rcs" => Some(parity::remote_control(ctx, args.to_vec()).await),
+        "agent-mail" => Some(parity::agent_mail(ctx, args.to_vec()).await),
+        "color" => Some(config::theme(ctx, args.to_vec()).await),
+        "detach" => Some(parity::detach(ctx, args.to_vec()).await),
+        "schedule" => Some(parity::schedule(ctx, args.to_vec()).await),
+        "triggers" => Some(parity::triggers(ctx, args.to_vec()).await),
+        "commit" => Some(git_wrapper(args.to_vec()).await),
+        "commit-push-pr" => Some(parity::commit_push_pr(ctx, args.to_vec()).await),
+        "remote-env" => Some(parity::remote_env(ctx, args.to_vec()).await),
+        "pipes" => Some(parity::pipes(ctx, args.to_vec()).await),
+        "pipe-status" => Some(parity::pipe_status(ctx, args.to_vec()).await),
+        "break-cache" => Some(parity::break_cache(ctx, args.to_vec()).await),
+        "autofix-pr" => Some(parity::autofix_pr(ctx, args.to_vec()).await),
+        "thinkback-play" => Some(parity::thinkback_play(ctx, args.to_vec()).await),
+        "force-snip" => Some(parity::force_snip(ctx, args.to_vec()).await),
+        "remote-control-server" => Some(parity::remote_control_server(ctx, args.to_vec()).await),
+        _ => None,
+    }
+}
 simple_command_wrapper!(
     model_wrapper,
     "model",
@@ -458,21 +506,21 @@ async fn mcp_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
     let cmd = clap::Command::new("mcp");
     let cmd = crate::commands::mcp::McpCommand::augment_subcommands(cmd);
 
-    let cli_args = std::iter::once("mcp".to_string()).chain(args.into_iter());
+    let cli_args = std::iter::once("mcp".to_string()).chain(args);
 
     match cmd.try_get_matches_from(cli_args) {
         Ok(matches) => {
             let mcp_cmd = crate::commands::mcp::McpCommand::from_arg_matches(&matches)
                 .map_err(|e| e.to_string())?;
 
-            let needs_refresh = match &mcp_cmd {
+            let needs_refresh = matches!(
+                &mcp_cmd,
                 crate::commands::mcp::McpCommand::Add { .. }
-                | crate::commands::mcp::McpCommand::Remove { .. }
-                | crate::commands::mcp::McpCommand::Import { .. }
-                | crate::commands::mcp::McpCommand::Refresh
-                | crate::commands::mcp::McpCommand::Install { .. } => true,
-                _ => false,
-            };
+                    | crate::commands::mcp::McpCommand::Remove { .. }
+                    | crate::commands::mcp::McpCommand::Import { .. }
+                    | crate::commands::mcp::McpCommand::Refresh
+                    | crate::commands::mcp::McpCommand::Install { .. }
+            );
 
             let msg = crate::commands::mcp::execute_mcp_command(mcp_cmd)
                 .await
@@ -549,7 +597,7 @@ async fn extension_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         Err(e) => {
             ctx.state.chat_history.push(crate::types::ChatEntry {
                 is_streaming: Some(false),
-                ..crate::types::ChatEntry::assistant(format!("{}", e))
+                ..crate::types::ChatEntry::assistant(e.to_string())
             });
             Ok(())
         }
@@ -569,7 +617,7 @@ async fn git_wrapper(args: Vec<String>) -> CommandResult {
 
     let cli_args = std::iter::once("commit-and-push".to_string())
         .chain(std::iter::once("commit-and-push".to_string()))
-        .chain(args.into_iter());
+        .chain(args);
 
     match cmd.try_get_matches_from(cli_args) {
         Ok(matches) => {
@@ -769,7 +817,7 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
             let help = crate::core::sandbox::SandboxManager::get_installation_help();
             help.join("\n")
         }
-        "status" | _ => {
+        _ => {
             let enabled = ctx.state.sandbox_enabled;
             let available = crate::core::sandbox::SandboxManager::is_available();
 
@@ -983,8 +1031,8 @@ async fn index_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
 
     // Build summary
     let mut summary = Vec::new();
-    summary.push(format!("Code Structure Index Complete"));
-    summary.push(format!(""));
+    summary.push("Code Structure Index Complete".to_string());
+    summary.push(String::new());
     summary.push(format!("Directory: {}", dir.display()));
     summary.push(format!("Files indexed: {}", file_count));
     summary.push(format!("⏱ Time: {:.2}s", elapsed.as_secs_f64()));
@@ -993,8 +1041,8 @@ async fn index_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
         summary.push(format!(" Errors: {}", error_count));
     }
 
-    summary.push(format!(""));
-    summary.push(format!("Index Statistics:"));
+    summary.push(String::new());
+    summary.push("Index Statistics:".to_string());
     summary.push(format!("   Functions: {}", index.functions.len()));
     summary.push(format!("   Types: {}", index.types.len()));
     summary.push(format!("   Imports: {}", index.imports.len()));
@@ -1139,7 +1187,7 @@ async fn mdm_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
             }
             Err(e) => format!("Failed to sync policies: {}", e),
         },
-        "status" | _ => {
+        _ => {
             let status = ctx.state.mdm.get_status();
             format!("MDM Status\n\n{}", status)
         }
@@ -1453,7 +1501,7 @@ mod dispatch_tests {
         assert!(reply.contains("/config set"));
     }
 
-    /// `handle_command` 的函数体源码。
+    /// `handle_command` 及其子分派器的函数体源码。
     ///
     /// 为什么要读源码：`ALL_COMMANDS` 里的命令一旦漏了 `match` 分支，行为是
     /// **静默**的 —— `is_declared_pending()` 只认 `category == "Pending"`，
@@ -1461,28 +1509,36 @@ mod dispatch_tests {
     /// `/eval` 就这样活了很久。这条规则没法用"调一遍"来测（`/commit`、
     /// `/login` 之类真的会跑 git、开浏览器），所以退一步守住"声明必须有分支"
     /// 这个可静态判定的部分。
-    fn handle_command_body() -> &'static str {
+    fn dispatch_bodies() -> Vec<&'static str> {
         const SOURCE: &str = include_str!("mod.rs");
-        let start = SOURCE
-            .find("pub async fn handle_command(")
-            .expect("handle_command must exist");
-        let rest = &SOURCE[start..];
-        let end = rest.find("\n}\n").expect("handle_command body end");
-        &rest[..end]
+        [
+            "pub async fn handle_command(",
+            "async fn dispatch_extended_commands(",
+            "async fn dispatch_parity_commands(",
+        ]
+        .into_iter()
+        .filter_map(|header| {
+            let start = SOURCE.find(header)?;
+            let rest = &SOURCE[start..];
+            let end = rest.find("\n}\n")?;
+            Some(&rest[..end])
+        })
+        .collect()
     }
 
     /// 从 `match` 分支里抠出所有字符串字面量（命令名没有转义字符）。
     fn dispatched_names() -> Vec<&'static str> {
-        let body = handle_command_body();
         let mut names = Vec::new();
-        let mut rest = body;
-        while let Some(open) = rest.find('"') {
-            let after = &rest[open + 1..];
-            let Some(close) = after.find('"') else {
-                break;
-            };
-            names.push(&after[..close]);
-            rest = &after[close + 1..];
+        for body in dispatch_bodies() {
+            let mut rest = body;
+            while let Some(open) = rest.find('"') {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find('"') else {
+                    break;
+                };
+                names.push(&after[..close]);
+                rest = &after[close + 1..];
+            }
         }
         names
     }

@@ -28,9 +28,7 @@ pub(crate) async fn run_controlled_command(
     #[cfg(not(unix))]
     {
         let _ = (command, cwd, timeout, signal);
-        return Err(
-            "Controlled Skill processes require process-tree supervision on this platform".into(),
-        );
+        Err("Controlled Skill processes require process-tree supervision on this platform".into())
     }
     #[cfg(unix)]
     {
@@ -568,7 +566,7 @@ impl ShellToolInvocation {
     }
 
     fn strip_glob_prefix(token: &str) -> &str {
-        if let Some(idx) = token.find(|c| c == '*' || c == '?' || c == '[') {
+        if let Some(idx) = token.find(['*', '?', '[']) {
             return &token[..idx];
         }
         token

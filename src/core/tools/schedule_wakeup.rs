@@ -14,6 +14,12 @@ pub struct ScheduleWakeupTool {
     last_call_time: Arc<AtomicI64>,
 }
 
+impl Default for ScheduleWakeupTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ScheduleWakeupTool {
     pub fn new() -> Self {
         Self {

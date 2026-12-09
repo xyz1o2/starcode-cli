@@ -55,7 +55,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 /// Auto Mode 状态
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AutoModeState {
     /// 是否处于 auto mode
     pub active: bool,
@@ -86,18 +86,6 @@ pub struct AutoModeStats {
     pub asked: u64,
     pub fallback_count: u64,
     pub avg_latency_ms: f64,
-}
-
-impl Default for AutoModeState {
-    fn default() -> Self {
-        Self {
-            active: false,
-            circuit_broken: false,
-            stripped_rules: Vec::new(),
-            stats: AutoModeStats::default(),
-            needs_exit_attachment: false,
-        }
-    }
 }
 
 impl AutoModeState {
@@ -154,6 +142,12 @@ impl AutoModeState {
 pub struct AutoModeManager {
     state: Arc<Mutex<AutoModeState>>,
     classifier: AutoModeClassifier,
+}
+
+impl Default for AutoModeManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AutoModeManager {

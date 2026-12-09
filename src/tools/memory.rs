@@ -23,6 +23,12 @@ pub struct MemoryToolInvocation {
     params: MemoryParams,
 }
 
+impl Default for MemoryTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MemoryTool {
     pub fn new() -> Self {
         Self::with_base_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))

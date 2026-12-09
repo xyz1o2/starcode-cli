@@ -592,18 +592,17 @@ async fn handle_market(
             }
             MarketTab::Sources => {}
         },
-        Char(c) => {
+        Char(c)
             if matches!(
                 state.top_modal(),
                 Some(Modal::Market {
                     tab: MarketTab::Browse
                 })
-            ) && !c.is_control()
-            {
-                state.market_query.push(c);
-                state.market_index = 0;
-                state.reload_market_entries().await;
-            }
+            ) && !c.is_control() =>
+        {
+            state.market_query.push(c);
+            state.market_index = 0;
+            state.reload_market_entries().await;
         }
         _ => {}
     }

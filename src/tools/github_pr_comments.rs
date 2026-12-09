@@ -10,6 +10,12 @@ pub struct GhPrCommentsTool {
     base_dir: std::path::PathBuf,
 }
 
+impl Default for GhPrCommentsTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GhPrCommentsTool {
     pub fn new() -> Self {
         Self::with_base_dir(std::env::current_dir().unwrap_or_else(|_| ".".into()))

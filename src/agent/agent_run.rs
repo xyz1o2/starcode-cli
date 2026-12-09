@@ -179,6 +179,68 @@ impl Agent {
         self.run_input_stream(user_input.into())
     }
 
+    /// 分类本轮请求、写入动态思考预算所需的 complexity，并选出策略提示。
+    async fn prepare_turn_routing(
+        &mut self,
+        routing_input: &str,
+        history_len: usize,
+    ) -> (crate::core::routing::RoutingContext, Option<String>) {
+        // 从 strategies 文本中抽取指定小节（如 "## COMPLEX" 到下一个 "## "）
+        fn extract_strategy_section<'a>(strategies: &'a str, section: &str) -> Option<&'a str> {
+            let start = strategies.find(section)?;
+            let rest = &strategies[start..];
+            let end = rest[section.len()..]
+                .find("\n## ")
+                .map(|i| section.len() + i)
+                .unwrap_or(rest.len());
+            Some(rest[..end].trim())
+        }
+
+        let request_complexity = crate::agent::router::Router::classify_with_semantic_upgrade(
+            &self.client,
+            routing_input,
+            history_len,
+        )
+        .await;
+        // Store complexity for dynamic thinking limits in call_llm
+        self.task_complexity = request_complexity;
+        let ctx = crate::core::routing::RoutingContext {
+            history_length: history_len,
+            request_complexity,
+            user_override: None,
+            default_model: self.client.model.clone(),
+            fast_model: None,
+            cheap_model: None,
+        };
+
+        // Complexity Hint Logic
+        // Loaded from complexity-strategies.md (external dir overrides embedded).
+        let complexity_hint = {
+            let strategies = crate::core::prompts::loader::load_prompt("complexity-strategies.md");
+            match ctx.request_complexity {
+                crate::core::routing::RequestComplexity::Complex => {
+                    crate::utils::logging::append_debug_log_line(
+                        "[ROUTER] Task complexity: Complex. Planning internally by default.",
+                    );
+                    extract_strategy_section(&strategies, "## COMPLEX").map(ToOwned::to_owned)
+                }
+                crate::core::routing::RequestComplexity::Medium => {
+                    crate::utils::logging::append_debug_log_line(
+                        "[ROUTER] Task complexity: Medium.",
+                    );
+                    extract_strategy_section(&strategies, "## MEDIUM").map(ToOwned::to_owned)
+                }
+                crate::core::routing::RequestComplexity::Simple => {
+                    crate::utils::logging::append_debug_log_line(
+                        "[ROUTER] Task complexity: Simple.",
+                    );
+                    extract_strategy_section(&strategies, "## SIMPLE").map(ToOwned::to_owned)
+                }
+            }
+        };
+        (ctx, complexity_hint)
+    }
+
     pub fn run_input_stream<'a>(
         &'a mut self,
         input: crate::types::UserInput,
@@ -278,57 +340,12 @@ impl Agent {
                     "message": "Analyzing task complexity...",
                 }),
             };
-            let request_complexity = crate::agent::router::Router::classify_with_semantic_upgrade(
-                &self.client,
-                &routing_input,
-                history_len,
-            ).await;
-            // 分类已经结束，后续上下文加载不能继续沿用分析阶段。
+            let (ctx, complexity_hint) =
+                self.prepare_turn_routing(&routing_input, history_len).await;
             yield AgentEvent::Trace {
                 event: "model_request_preparing".to_string(),
                 payload: serde_json::json!({"phase": "context_preparation"}),
             };
-            // Store complexity for dynamic thinking limits in call_llm
-            self.task_complexity = request_complexity;
-            let ctx = crate::core::routing::RoutingContext {
-                history_length: history_len,
-                request_complexity,
-                user_override: None,
-                default_model: self.client.model.clone(),
-                fast_model: None,
-                cheap_model: None,
-            };
-
-            // Complexity Hint Logic
-            // Loaded from complexity-strategies.md (external dir overrides embedded).
-            let complexity_hint = {
-                let strategies = crate::core::prompts::loader::load_prompt("complexity-strategies.md");
-                match ctx.request_complexity {
-                    crate::core::routing::RequestComplexity::Complex => {
-                        crate::utils::logging::append_debug_log_line("[ROUTER] Task complexity: Complex. Planning internally by default.");
-                        extract_strategy_section(&strategies, "## COMPLEX").map(ToOwned::to_owned)
-                    }
-                    crate::core::routing::RequestComplexity::Medium => {
-                        crate::utils::logging::append_debug_log_line("[ROUTER] Task complexity: Medium.");
-                        extract_strategy_section(&strategies, "## MEDIUM").map(ToOwned::to_owned)
-                    }
-                    crate::core::routing::RequestComplexity::Simple => {
-                        crate::utils::logging::append_debug_log_line("[ROUTER] Task complexity: Simple.");
-                        extract_strategy_section(&strategies, "## SIMPLE").map(ToOwned::to_owned)
-                    }
-                }
-            };
-
-            // 从 strategies 文本中抽取指定小节（如 "## COMPLEX" 到下一个 "## "）
-            fn extract_strategy_section<'a>(strategies: &'a str, section: &str) -> Option<&'a str> {
-                let start = strategies.find(section)?;
-                let rest = &strategies[start..];
-                let end = rest[section.len()..]
-                    .find("\n## ")
-                    .map(|i| section.len() + i)
-                    .unwrap_or(rest.len());
-                Some(rest[..end].trim())
-            }
 
             // 4. Get Tool Definitions (all tools + first-turn shortlist)
             let all_tools = self.tool_executor.get_tool_definitions();

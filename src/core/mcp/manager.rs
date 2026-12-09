@@ -389,13 +389,10 @@ impl MCPManager {
             let Some(srv) = servers.get_mut(&name) else {
                 continue;
             };
-            match srv.discover_mcp_skills().await {
-                Ok(skills) => {
-                    for (skill_name, content) in skills {
-                        all_skills.push((format!("{}:{}", name, skill_name), content));
-                    }
+            if let Ok(skills) = srv.discover_mcp_skills().await {
+                for (skill_name, content) in skills {
+                    all_skills.push((format!("{}:{}", name, skill_name), content));
                 }
-                Err(_) => {}
             }
         }
 

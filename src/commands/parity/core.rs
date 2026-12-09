@@ -338,7 +338,7 @@ pub async fn autocompact(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
             &mut ctx,
             format!("{}\n\nIt takes effect on the next loop iteration.", message),
         ),
-        Err(error) => push_msg(&mut ctx, format!("{}", error)),
+        Err(error) => push_msg(&mut ctx, error.to_string()),
     }
     Ok(())
 }

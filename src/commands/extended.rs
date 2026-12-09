@@ -912,7 +912,7 @@ pub async fn voice_cmd(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
                 .clone()
                 .unwrap_or_else(|| "default".to_string());
 
-            let lines = vec![
+            let lines = [
                 "Voice Mode Status:".to_string(),
                 format!("  Status: {}", status),
                 format!("  Language: {}", lang),
@@ -1532,7 +1532,7 @@ pub async fn add_dir(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     let path = args.join(" ");
     match add_working_dir_to_state(ctx.state, &path) {
         Ok(msg) => push_msg(&mut ctx, msg),
-        Err(e) => push_msg(&mut ctx, format!("{}", e)),
+        Err(e) => push_msg(&mut ctx, e.to_string()),
     }
     Ok(())
 }
@@ -1544,7 +1544,7 @@ fn expand_cd_home(raw: &str) -> PathBuf {
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             let mut path = std::path::PathBuf::from(home);
             if raw.len() > 1 {
-                path.push(raw[2..].trim_start_matches(|c| c == '/' || c == '\\'));
+                path.push(raw[2..].trim_start_matches(['/', '\\']));
             }
             return path;
         }
@@ -1610,7 +1610,7 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     let target = match resolve_cd_target(&args.join(" "), &base) {
         Ok(target) => target,
         Err(error) => {
-            push_msg(&mut ctx, format!("{}", error));
+            push_msg(&mut ctx, error.to_string());
             return Ok(());
         }
     };
@@ -1703,7 +1703,7 @@ pub(crate) fn sanitize_session_atom(raw: &str) -> String {
         }
     }
 
-    let trimmed = out.trim_end_matches(|c| c == '-' || c == '_');
+    let trimmed = out.trim_end_matches(['-', '_']);
     if trimmed.is_empty() {
         "branch".to_string()
     } else {
@@ -1777,7 +1777,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
 
     let usage = ctx.state.token_usage.clone();
     if let Err(error) = crate::commands::chat::request_session_save(
-        &ctx.agent_tx,
+        ctx.agent_tx,
         original_id.clone(),
         history.clone(),
         usage.clone(),
@@ -1795,7 +1795,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
     }
 
     if let Err(error) = crate::commands::chat::request_session_save(
-        &ctx.agent_tx,
+        ctx.agent_tx,
         branch_id.clone(),
         history.clone(),
         usage,
@@ -2448,7 +2448,7 @@ pub async fn fork(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
 
     let fork_id = format!("fork-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
     match crate::commands::chat::request_session_save(
-        &ctx.agent_tx,
+        ctx.agent_tx,
         fork_id.clone(),
         history.clone(),
         ctx.state.token_usage.clone(),

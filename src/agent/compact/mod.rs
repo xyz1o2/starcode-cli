@@ -424,8 +424,8 @@ impl PredictiveCompactConfig {
     /// 估算当前轮次的总增长
     pub fn estimate_turn_growth(&self) -> usize {
         let base_growth = self.estimated_tool_result_growth + self.estimated_model_output;
-        let with_margin = (base_growth as f64 * (1.0 + self.safety_margin)) as usize;
-        with_margin
+
+        (base_growth as f64 * (1.0 + self.safety_margin)) as usize
     }
 }
 

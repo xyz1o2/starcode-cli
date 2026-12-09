@@ -19,6 +19,12 @@ pub enum TeleportStatus {
     Failed,
 }
 
+impl Default for TeleportManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TeleportManager {
     pub fn new() -> Self {
         Self {

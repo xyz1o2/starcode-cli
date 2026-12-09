@@ -261,6 +261,119 @@ fn is_plain_requirement(input: &str) -> bool {
 /// 聊天区里的顺序是「助手已输出的前半 / 用户这条 / 助手还没写完的后半」。
 /// 前半在这里被收尾，后半另起一条继续流 —— 切点必须落在 markdown 的安全边界
 /// 上，否则前半的代码块没闭合，渲染时会把用户这条一起当成代码。
+/// `!cmd` / `!!cmd` 的本地执行；返回 true 表示已消费输入。
+async fn handle_bang_command(
+    state: &mut ChatState,
+    user_input: &str,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+    commands_allowed: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    // Check for ! shortcut (Bash/Shell) - Direct Execution
+    // Exclude markdown image syntax ![...] which starts with ! but is NOT a shell command
+    //
+    // `!cmd`  → 本地执行，并把输出追加进模型上下文（对标 Claude Code）
+    // `!!cmd` → 本地执行，输出只给人看，不进上下文
+    if commands_allowed
+        && user_input.trim().starts_with('!')
+        && !user_input.trim().starts_with("![")
+    {
+        if state.approval_mode == crate::types::ApprovalMode::Plan {
+            state.chat_history.push(ChatEntry {
+                 is_streaming: Some(false),
+                 ..ChatEntry::assistant("Plan Mode is active. Direct shell execution is disabled in this mode to prevent accidental changes. Please switch to Default mode (Shift+Tab) to execute commands.")
+             });
+            return Ok(true);
+        }
+
+        let trimmed = user_input.trim();
+        let local_only = trimmed.starts_with("!!");
+        let cmd = trimmed[if local_only { 2 } else { 1 }..].trim();
+        if !cmd.is_empty() {
+            // Show the command in history as user message
+            state.chat_history.push(ChatEntry::user(user_input));
+
+            // Execute directly
+            let cwd = crate::core::utils::paths::current_dir_cached();
+            let config = crate::core::services::shell_execution_service::ShellExecutionConfig {
+                terminal_width: None,
+                terminal_height: None,
+                pager: None,
+                show_color: Some(true),
+                default_fg: None,
+                default_bg: None,
+                sanitization_config:
+                    crate::core::services::shell_execution_service::EnvironmentSanitizationConfig {
+                        allowed_environment_variables: vec![],
+                        blocked_environment_variables: vec![],
+                        enable_environment_variable_redaction: false,
+                    },
+                disable_dynamic_line_trimming: None,
+                scrollback: None,
+            };
+
+            let result_handle =
+                crate::core::services::shell_execution_service::ShellExecutionService::execute(
+                    cmd,
+                    cwd.to_str().unwrap_or("."),
+                    |_| {},
+                    None,
+                    config,
+                )
+                .await;
+
+            match result_handle {
+                Ok(handle) => {
+                    // ShellExecutionService::execute returns a handle that runs in background.
+                    // We await the result immediately for this synchronous-like CLI experience.
+                    let result = handle.result.await;
+                    match result {
+                        Ok(res) => {
+                            let content = if res.exit_code == Some(0) {
+                                res.output
+                            } else {
+                                format!("Exit Code: {:?}\n\n{}", res.exit_code, res.output)
+                            };
+
+                            // 先喂给模型再回显：`!!` 才跳过这一步。
+                            // 包成 <local-command-stdout> 是为了让模型明确知道
+                            // 这段是用户自己在终端里跑出来的，不是它调工具的结果。
+                            if !local_only {
+                                let payload = format!(
+                                    "<local-command-stdout cmd=\"{}\">\n{}\n</local-command-stdout>",
+                                    cmd.replace('"', "'"),
+                                    truncate_local_command_output(&content)
+                                );
+                                let _ = agent_tx
+                                    .send(AgentRequest::AppendContext { content: payload })
+                                    .await;
+                            }
+
+                            state.chat_history.push(ChatEntry {
+                                is_streaming: Some(false),
+                                ..ChatEntry::assistant(content)
+                            });
+                        }
+                        Err(e) => {
+                            state.chat_history.push(ChatEntry {
+                                is_streaming: Some(false),
+                                ..ChatEntry::assistant(format!("Execution Panic: {}", e))
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    state.chat_history.push(ChatEntry {
+                        is_streaming: Some(false),
+                        ..ChatEntry::assistant(format!("Execution Start Error: {}", e))
+                    });
+                }
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn steer_user_message(
     state: &mut ChatState,
     user_input: String,
@@ -706,108 +819,8 @@ pub async fn enqueue_user_input(
         }
     }
 
-    // Check for ! shortcut (Bash/Shell) - Direct Execution
-    // Exclude markdown image syntax ![...] which starts with ! but is NOT a shell command
-    //
-    // `!cmd`  → 本地执行，并把输出追加进模型上下文（对标 Claude Code）
-    // `!!cmd` → 本地执行，输出只给人看，不进上下文
-    if commands_allowed
-        && user_input.trim().starts_with('!')
-        && !user_input.trim().starts_with("![")
-    {
-        if state.approval_mode == crate::types::ApprovalMode::Plan {
-            state.chat_history.push(ChatEntry {
-                 is_streaming: Some(false),
-                 ..ChatEntry::assistant("Plan Mode is active. Direct shell execution is disabled in this mode to prevent accidental changes. Please switch to Default mode (Shift+Tab) to execute commands.")
-             });
-            return Ok(());
-        }
-
-        let trimmed = user_input.trim();
-        let local_only = trimmed.starts_with("!!");
-        let cmd = trimmed[if local_only { 2 } else { 1 }..].trim();
-        if !cmd.is_empty() {
-            // Show the command in history as user message
-            state.chat_history.push(ChatEntry::user(user_input.clone()));
-
-            // Execute directly
-            let cwd = crate::core::utils::paths::current_dir_cached();
-            let config = crate::core::services::shell_execution_service::ShellExecutionConfig {
-                terminal_width: None,
-                terminal_height: None,
-                pager: None,
-                show_color: Some(true),
-                default_fg: None,
-                default_bg: None,
-                sanitization_config:
-                    crate::core::services::shell_execution_service::EnvironmentSanitizationConfig {
-                        allowed_environment_variables: vec![],
-                        blocked_environment_variables: vec![],
-                        enable_environment_variable_redaction: false,
-                    },
-                disable_dynamic_line_trimming: None,
-                scrollback: None,
-            };
-
-            let result_handle =
-                crate::core::services::shell_execution_service::ShellExecutionService::execute(
-                    cmd,
-                    cwd.to_str().unwrap_or("."),
-                    |_| {},
-                    None,
-                    config,
-                )
-                .await;
-
-            match result_handle {
-                Ok(handle) => {
-                    // ShellExecutionService::execute returns a handle that runs in background.
-                    // We await the result immediately for this synchronous-like CLI experience.
-                    let result = handle.result.await;
-                    match result {
-                        Ok(res) => {
-                            let content = if res.exit_code == Some(0) {
-                                res.output
-                            } else {
-                                format!("Exit Code: {:?}\n\n{}", res.exit_code, res.output)
-                            };
-
-                            // 先喂给模型再回显：`!!` 才跳过这一步。
-                            // 包成 <local-command-stdout> 是为了让模型明确知道
-                            // 这段是用户自己在终端里跑出来的，不是它调工具的结果。
-                            if !local_only {
-                                let payload = format!(
-                                    "<local-command-stdout cmd=\"{}\">\n{}\n</local-command-stdout>",
-                                    cmd.replace('"', "'"),
-                                    truncate_local_command_output(&content)
-                                );
-                                let _ = agent_tx
-                                    .send(AgentRequest::AppendContext { content: payload })
-                                    .await;
-                            }
-
-                            state.chat_history.push(ChatEntry {
-                                is_streaming: Some(false),
-                                ..ChatEntry::assistant(content)
-                            });
-                        }
-                        Err(e) => {
-                            state.chat_history.push(ChatEntry {
-                                is_streaming: Some(false),
-                                ..ChatEntry::assistant(format!("Execution Panic: {}", e))
-                            });
-                        }
-                    }
-                }
-                Err(e) => {
-                    state.chat_history.push(ChatEntry {
-                        is_streaming: Some(false),
-                        ..ChatEntry::assistant(format!("Execution Start Error: {}", e))
-                    });
-                }
-            }
-            return Ok(());
-        }
+    if handle_bang_command(state, &user_input, agent_tx, commands_allowed).await? {
+        return Ok(());
     }
 
     // 离线模式：拒绝发送真正的消息（/、! 前缀在上方已分流，能走到这里的是普通消息）。
@@ -846,7 +859,7 @@ pub async fn enqueue_user_input(
         if !was_already_open {
             state.chat_history.push(ChatEntry {
                 is_streaming: Some(false),
-                ..ChatEntry::assistant(&i18n::t1("ui.provider.no_model_selected"))
+                ..ChatEntry::assistant(i18n::t1("ui.provider.no_model_selected"))
             });
         }
         state.current_status_line = Some(i18n::t1("ui.provider.no_model_selected.status"));
@@ -917,7 +930,7 @@ pub async fn enqueue_user_input(
             }
         };
 
-        let cwd = workspace_root.as_deref();
+        let cwd = workspace_root;
         let display_path = |raw: &str| -> String {
             let p = std::path::PathBuf::from(raw);
             if p.is_absolute() {

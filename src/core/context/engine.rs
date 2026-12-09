@@ -35,19 +35,10 @@ fn background_indexing_enabled() -> bool {
 }
 
 /// 索引缓存状态
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct IndexCache {
     result: Option<IndexResult>,
     last_update: Option<Instant>,
-}
-
-impl Default for IndexCache {
-    fn default() -> Self {
-        Self {
-            result: None,
-            last_update: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +89,12 @@ pub struct ContextEngine {
     /// `context_engine.search_cache` 的调用方拿到的都是同一个对象，
     /// "watcher 写的"和"工具读的"不可能分家。
     pub search_cache: Arc<SearchEngineCacheManager>,
+}
+
+impl Default for ContextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ContextEngine {

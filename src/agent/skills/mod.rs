@@ -210,6 +210,12 @@ pub struct SubAgentManager {
     project_root: Option<String>,
 }
 
+impl Default for SubAgentManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SubAgentManager {
     pub fn new() -> Self {
         Self {

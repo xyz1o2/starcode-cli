@@ -33,6 +33,12 @@ pub struct Marketplace {
     index_path: PathBuf,
 }
 
+impl Default for Marketplace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Marketplace {
     pub fn new() -> Self {
         let marketplace_dir = ExtensionRegistryManager::marketplace_dir();
@@ -225,7 +231,7 @@ impl Marketplace {
 
         // Clone the repository
         let output = tokio::process::Command::new("git")
-            .args(&[
+            .args([
                 "clone",
                 "--depth",
                 "1",

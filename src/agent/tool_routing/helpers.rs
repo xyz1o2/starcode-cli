@@ -207,10 +207,10 @@ fn select_tools_for_turn_with_limit(
     let mut selected_names: HashSet<String> = HashSet::new();
 
     for tool in all_tools {
-        if CORE_TOOL_NAMES.contains(&tool.function.name.as_str()) {
-            if selected_names.insert(tool.function.name.clone()) {
-                selected.push(tool.clone());
-            }
+        if CORE_TOOL_NAMES.contains(&tool.function.name.as_str())
+            && selected_names.insert(tool.function.name.clone())
+        {
+            selected.push(tool.clone());
         }
     }
 
@@ -429,13 +429,12 @@ fn score_tool_for_turn(tool: &StarTool, user_input: &str, _current_turn: i32) ->
                 score += 5.0;
             }
         }
-        "Bash" => {
-            if input_lower.contains("run")
+        "Bash"
+            if (input_lower.contains("run")
                 || input_lower.contains("execute")
-                || input_lower.contains("command")
-            {
-                score += 5.0;
-            }
+                || input_lower.contains("command")) =>
+        {
+            score += 5.0;
         }
         _ => {}
     }

@@ -220,8 +220,8 @@ impl Config {
             storage,
             use_write_todos: params.use_write_todos.unwrap_or(true),
             output_settings: params.output.unwrap_or_default(),
-            codebase_investigator_settings: params.codebase_investigator_settings.unwrap_or_else(
-                || CodebaseInvestigatorSettings {
+            codebase_investigator_settings: params.codebase_investigator_settings.unwrap_or(
+                CodebaseInvestigatorSettings {
                     enabled: Some(true),
                     max_num_turns: Some(10),
                     max_time_minutes: Some(3),
@@ -229,8 +229,8 @@ impl Config {
                     model: None,
                 },
             ),
-            introspection_agent_settings: params.introspection_agent_settings.unwrap_or_else(
-                || IntrospectionAgentSettings {
+            introspection_agent_settings: params.introspection_agent_settings.unwrap_or(
+                IntrospectionAgentSettings {
                     enabled: Some(false),
                 },
             ),
@@ -252,7 +252,7 @@ impl Config {
             skills_support: params.skills_support.unwrap_or(true),
             disabled_skills: params.disabled_skills.unwrap_or_default(),
             experimental_jit_context: params.experimental_jit_context.unwrap_or(false),
-            file_filtering: params.file_filtering.unwrap_or_else(|| FileFiltering {
+            file_filtering: params.file_filtering.unwrap_or(FileFiltering {
                 respect_git_ignore: Some(true),
                 respect_star_ignore: Some(true),
                 enable_recursive_file_search: Some(true),
@@ -276,12 +276,11 @@ impl Config {
                 // `permissions.disableBypassPermissionsMode: "disable"`（对标 Claude Code）：
                 // 设置写了就压过 CLI flag 和 `defaultMode` —— 这是托管的硬锁，
                 // 能被启动 flag 绕过的话就等于没锁。
-                if params.disable_bypass_mode.unwrap_or(false)
-                    || settings_permissions.disable_bypass_permissions_mode
+                if (params.disable_bypass_mode.unwrap_or(false)
+                    || settings_permissions.disable_bypass_permissions_mode)
+                    && mode == ApprovalMode::BypassPermissions
                 {
-                    if mode == ApprovalMode::BypassPermissions {
-                        mode = ApprovalMode::Default;
-                    }
+                    mode = ApprovalMode::Default;
                 }
                 mode
             },

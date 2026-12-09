@@ -812,6 +812,24 @@ mod tests {
                         }
                     };
                     let prompt = request["messages"].to_string();
+                    // auto-plan 的非流式 planner 请求不应计入 agent 样本。
+                    if request["stream"] != true {
+                        let completion = json!({
+                            "id": "planner",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": "planner",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": ""},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                        })
+                        .to_string();
+                        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", completion.len(), completion).as_bytes()).await.unwrap();
+                        continue;
+                    }
                     let answer = if prompt.contains("invalid-schema-task") {
                         r#"{"count":"wrong type"}"#
                     } else if prompt.contains("structured-task") {

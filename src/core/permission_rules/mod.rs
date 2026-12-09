@@ -267,8 +267,7 @@ impl PermissionRuleEngine {
         if pattern == "*" {
             return true;
         }
-        if pattern.ends_with("__*") {
-            let prefix = &pattern[..pattern.len() - 3];
+        if let Some(prefix) = pattern.strip_suffix("__*") {
             return tool.starts_with(&format!("{}__", prefix)) || tool == prefix;
         }
         pattern == tool

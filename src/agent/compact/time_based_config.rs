@@ -19,6 +19,12 @@ pub struct TimeBasedCompactConfig {
     timezone_offset: i8,
 }
 
+impl Default for TimeBasedCompactConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TimeBasedCompactConfig {
     pub fn new() -> Self {
         Self {
@@ -218,6 +224,12 @@ pub struct TimeAwareCompactManager {
 struct CompactionRecord {
     tokens_before: usize,
     tokens_after: usize,
+}
+
+impl Default for TimeAwareCompactManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TimeAwareCompactManager {

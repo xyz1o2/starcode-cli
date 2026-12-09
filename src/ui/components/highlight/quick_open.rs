@@ -39,6 +39,12 @@ pub struct QuickOpenState {
     search_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl Default for QuickOpenState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl QuickOpenState {
     pub fn new() -> Self {
         let (result_tx, result_rx) = tokio::sync::mpsc::unbounded_channel();

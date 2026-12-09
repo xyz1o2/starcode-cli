@@ -493,6 +493,12 @@ pub struct WorktreeSafety {
     protected_paths: Vec<PathBuf>,
 }
 
+impl Default for WorktreeSafety {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WorktreeSafety {
     pub fn new() -> Self {
         Self {

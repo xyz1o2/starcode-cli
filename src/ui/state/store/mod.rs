@@ -654,6 +654,12 @@ fn resolve_draft_path() -> Option<std::path::PathBuf> {
     }
 }
 
+impl Default for ChatState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ChatState {
     pub fn new() -> Self {
         // 不再同步阻塞获取 git status（大仓库中 git status 可能需要数秒），
@@ -1021,7 +1027,7 @@ impl ChatState {
         };
 
         let mut textarea = TextArea::default();
-        textarea.set_placeholder_text(&crate::ui::utils::text::input_placeholder_text());
+        textarea.set_placeholder_text(crate::ui::utils::text::input_placeholder_text());
         // Remove underline from cursor line
         textarea.set_cursor_line_style(ratatui::style::Style::default());
         // 光标由 render_input 交给终端绘制，不在文本缓冲中反色。

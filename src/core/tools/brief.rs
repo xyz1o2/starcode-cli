@@ -6,6 +6,12 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct BriefTool;
 
+impl Default for BriefTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BriefTool {
     pub fn new() -> Self {
         Self

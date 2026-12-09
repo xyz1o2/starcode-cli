@@ -10,6 +10,12 @@ pub struct TaskManager {
     pub notifier: Arc<TaskNotifier>,
 }
 
+impl Default for TaskManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TaskManager {
     pub fn new() -> Self {
         Self {

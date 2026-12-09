@@ -202,7 +202,11 @@ impl Agent {
         let mut current_turn = 0i32;
         let max_turns = {
             let t = self.config.max_session_turns();
-            (if t <= 0 { 200 } else { t }) as i32
+            if t <= 0 {
+                200
+            } else {
+                t
+            }
         };
         let skip_verification =
             crate::agent::policies::automation::should_skip_verification(routing_input);
@@ -692,7 +696,7 @@ impl Agent {
             return Ok(());
         }
 
-        if let Err(reason) = hooks::run_stage_hooks(
+        hooks::run_stage_hooks(
             user_input,
             crate::core::hooks::store::ManagedHookEvent::PreCompact,
             "before_auto_compact",
@@ -702,10 +706,7 @@ impl Agent {
                 "message_count": messages.len(),
             })),
         )
-        .await
-        {
-            return Err(reason);
-        }
+        .await?;
 
         // 0. 释放前一轮次的工具结果原始数据（防止内存无限增长）
         self.release_stale_tool_results(messages);

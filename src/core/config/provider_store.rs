@@ -88,6 +88,12 @@ fn now_order() -> u64 {
         .unwrap_or(0)
 }
 
+impl Default for ProviderStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProviderStore {
     pub fn new() -> Self {
         // Unified Config: Use user-settings.json instead of providers.json

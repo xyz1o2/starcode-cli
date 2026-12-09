@@ -340,6 +340,12 @@ pub struct ModeManager {
     config_path: Option<PathBuf>,
 }
 
+impl Default for ModeManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ModeManager {
     pub fn new() -> Self {
         let mut modes = HashMap::new();

@@ -21,7 +21,7 @@ pub struct FileSnapshot {
 
 /// ============ P1.1 改进：完善 execution_state 机制 ============
 /// 追踪文件操作的完整生命周期
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FileOperationState {
     /// 文件是否已被读取
     pub was_read: bool,
@@ -31,17 +31,6 @@ pub struct FileOperationState {
     pub was_modified: bool,
     /// 修改历史（用于验证）
     pub modification_count: u32,
-}
-
-impl Default for FileOperationState {
-    fn default() -> Self {
-        Self {
-            was_read: false,
-            last_read_snapshot: None,
-            was_modified: false,
-            modification_count: 0,
-        }
-    }
 }
 
 /// ============ P1.1 改进：execution_state 机制扩展 ============

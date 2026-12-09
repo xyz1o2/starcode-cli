@@ -33,6 +33,12 @@ pub struct ProactiveSuggestions {
     pub last_check: Option<i64>,
 }
 
+impl Default for ProactiveSuggestions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProactiveSuggestions {
     pub fn new() -> Self {
         Self {

@@ -35,7 +35,7 @@ pub(crate) fn repo_slug() -> Option<String> {
 /// `/issue [list | new <title…> | view <n>]` — 通过 `gh` 管理 issue。
 pub async fn issue(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if let Err(e) = gh_ready() {
-        push_msg(&mut ctx, format!("{}", e));
+        push_msg(&mut ctx, e.to_string());
         return Ok(());
     }
     let Some(slug) = repo_slug() else {
@@ -56,7 +56,7 @@ pub async fn issue(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
         "list" => match run("gh", &["issue", "list", "--limit", "20"]) {
             Ok(t) if t.is_empty() => format!("No open issues in `{}`.", slug),
             Ok(t) => format!("# Open issues — {}\n\n```\n{}\n```", slug, t),
-            Err(e) => format!("{}", e),
+            Err(e) => e.to_string(),
         },
         "view" => {
             let Some(n) = rest.first() else {
@@ -65,7 +65,7 @@ pub async fn issue(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
             };
             match run("gh", &["issue", "view", n.trim_start_matches('#')]) {
                 Ok(t) => format!("```\n{}\n```", t),
-                Err(e) => format!("{}", e),
+                Err(e) => e.to_string(),
             }
         }
         "new" | "create" => {
@@ -161,7 +161,7 @@ pub async fn subscribe_pr(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
         return Ok(());
     };
     if let Err(e) = gh_ready() {
-        push_msg(&mut ctx, format!("{}", e));
+        push_msg(&mut ctx, e.to_string());
         return Ok(());
     }
     let Some(slug) = repo_slug() else {

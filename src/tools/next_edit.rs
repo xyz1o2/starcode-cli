@@ -12,6 +12,12 @@ pub struct NextEditTool {
     base_dir: PathBuf,
 }
 
+impl Default for NextEditTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NextEditTool {
     pub fn new() -> Self {
         Self::with_base_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))

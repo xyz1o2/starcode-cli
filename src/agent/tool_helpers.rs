@@ -283,9 +283,17 @@ mod tests {
     fn verification_reminder_is_once_per_successful_edit_generation() {
         let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
         let mut state = VerificationState::default();
-        state.observe_batch(&[edit.clone()], &[result(false, "edit denied")], false);
+        state.observe_batch(
+            std::slice::from_ref(&edit),
+            &[result(false, "edit denied")],
+            false,
+        );
         assert!(!state.is_pending());
-        state.observe_batch(&[edit.clone()], &[result(true, "edited")], false);
+        state.observe_batch(
+            std::slice::from_ref(&edit),
+            &[result(true, "edited")],
+            false,
+        );
         assert!(state.is_pending());
         state.record_reminder();
         assert!(!state.is_pending());
@@ -323,7 +331,11 @@ mod tests {
         ] {
             for success in [true, false] {
                 let mut state = VerificationState::default();
-                state.observe_batch(&[edit.clone()], &[result(true, "edited")], false);
+                state.observe_batch(
+                    std::slice::from_ref(&edit),
+                    &[result(true, "edited")],
+                    false,
+                );
                 state.observe_batch(
                     &[call("Bash", serde_json::json!({"command":command}))],
                     &[result(success, "command output")],

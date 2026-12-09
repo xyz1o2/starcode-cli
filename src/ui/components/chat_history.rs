@@ -788,7 +788,7 @@ pub(crate) fn render_entry_lines(
     let prev_is_tool = entry_idx
         .checked_sub(1)
         .and_then(|i| state.chat_history.get(i))
-        .map(|e| super::tool_render::is_tool_entry(e))
+        .map(super::tool_render::is_tool_entry)
         .unwrap_or(false);
 
     let prev_is_confirmation = entry_idx
@@ -800,7 +800,7 @@ pub(crate) fn render_entry_lines(
     let next_is_tool = state
         .chat_history
         .get(entry_idx + 1)
-        .map(|e| super::tool_render::is_tool_entry(e))
+        .map(super::tool_render::is_tool_entry)
         .unwrap_or(false);
 
     let is_tool = super::tool_render::is_tool_entry(entry);

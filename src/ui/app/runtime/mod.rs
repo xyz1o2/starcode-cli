@@ -221,23 +221,12 @@ async fn wait_for_ui_activity(
     }
 }
 
-#[allow(unused_assignments)]
-pub async fn run_ui_loop(
-    terminal: &mut RatatuiTerminal<CrosstermBackend<std::io::Stdout>>,
-    state: &mut ChatState,
-    agent_tx: mpsc::Sender<AgentRequest>,
-    mut rx: mpsc::Receiver<StreamMessage>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut last_processed_key_time: Option<Instant> = None;
-
-    // Initialize Watchdog (check every 1s, alert after 5s)
-    let watchdog = Watchdog::default();
-    watchdog.spawn();
-
-    // Spawn a dedicated thread for reading keyboard events.
-    // crossterm::event::poll()/read() fails in release builds on WSL2 (stdin-based).
-    // With "use-dev-tty" feature, crossterm uses /dev/tty directly which should work.
-    let (key_tx, mut key_rx) = mpsc::channel::<crossterm::event::Event>(256);
+/// 启动专用键盘读取线程；crossterm 的 poll/read 在 WSL2 的 stdin 上不可靠。
+fn spawn_key_reader_thread() -> std::io::Result<(
+    mpsc::Receiver<crossterm::event::Event>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+)> {
+    let (key_tx, key_rx) = mpsc::channel::<crossterm::event::Event>(256);
     let key_thread_alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let key_thread_alive_clone = key_thread_alive.clone();
     std::thread::Builder::new()
@@ -271,6 +260,23 @@ pub async fn run_ui_loop(
             key_thread_alive_clone.store(false, std::sync::atomic::Ordering::Relaxed);
             crate::utils::logging::append_debug_log_line("[KEY_THREAD] Exiting");
         })?;
+    Ok((key_rx, key_thread_alive))
+}
+
+#[allow(unused_assignments)]
+pub async fn run_ui_loop(
+    terminal: &mut RatatuiTerminal<CrosstermBackend<std::io::Stdout>>,
+    state: &mut ChatState,
+    agent_tx: mpsc::Sender<AgentRequest>,
+    mut rx: mpsc::Receiver<StreamMessage>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut last_processed_key_time: Option<Instant> = None;
+
+    // Initialize Watchdog (check every 1s, alert after 5s)
+    let watchdog = Watchdog::default();
+    watchdog.spawn();
+
+    let (mut key_rx, key_thread_alive) = spawn_key_reader_thread()?;
 
     // Frame rate control (~30 FPS idle, ~24 FPS streaming)
     // Streaming at 24fps (42ms) for smoother text flow; adaptive when content changes rapidly.
@@ -982,10 +988,7 @@ fn init_terminal() -> Result<
         "[TERM] All retries failed, attempting fallback...",
     );
     Err(Box::new(last_err.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "Terminal initialization failed after all retries",
-        )
+        std::io::Error::other("Terminal initialization failed after all retries")
     })))
 }
 
@@ -1119,7 +1122,7 @@ pub async fn run_app(
     install_panic_hook();
 
     // ── 终端初始化（在独立线程执行，避免阻塞 tokio 运行时）──
-    let terminal_result = tokio::task::spawn_blocking(|| init_terminal()).await?;
+    let terminal_result = tokio::task::spawn_blocking(init_terminal).await?;
 
     let mut terminal = match terminal_result {
         Ok(t) => t,

@@ -431,17 +431,12 @@ mod tests {
 }
 
 /// SubAgent 权限模式（对标 CCB permissionMode）
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SubagentPermissionMode {
+    #[default]
     AcceptEdits,
     Default,
     BypassPermissions,
     Bubble, // fork 专用：权限上浮到父级
     Plan,   // 只读模式
-}
-
-impl Default for SubagentPermissionMode {
-    fn default() -> Self {
-        Self::AcceptEdits
-    }
 }

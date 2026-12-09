@@ -1,5 +1,6 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PaletteMode {
+    #[default]
     Main,
     /// `/` 打开的命令面板。与 `Main` 共用同一个窗口、配色和选中行为，
     /// 只是条目来源换成 slash 命令（`commands::system::command_palette_items`）。
@@ -147,12 +148,6 @@ pub enum InputContext {
     MarketplaceSource,
     /// /add-dir 无参数：录入要追加的工作目录路径
     AddWorkingDir,
-}
-
-impl Default for PaletteMode {
-    fn default() -> Self {
-        Self::Main
-    }
 }
 
 /// "新增 provider" 单面板表单的编辑状态。

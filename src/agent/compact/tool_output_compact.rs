@@ -28,6 +28,12 @@ pub struct ToolResultBudget {
     pub exempt_tools: Vec<String>,
 }
 
+impl Default for ToolResultBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ToolResultBudget {
     pub fn new() -> Self {
         Self {
@@ -90,6 +96,12 @@ pub struct ToolOutputCompactStrategy {
     min_lines_to_compress: usize,
     /// 豁免工具列表
     exempt_tools: Vec<String>,
+}
+
+impl Default for ToolOutputCompactStrategy {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ToolOutputCompactStrategy {

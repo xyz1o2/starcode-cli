@@ -11,6 +11,12 @@ pub struct GitInsightTool {
     working_dir: PathBuf,
 }
 
+impl Default for GitInsightTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GitInsightTool {
     pub fn new() -> Self {
         Self::with_working_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
@@ -484,10 +490,7 @@ async fn execute_git_command(
             sorted.sort_by(|a, b| b.1.cmp(&a.1));
 
             let limit = max_count.unwrap_or(10);
-            let mut result = String::from(format!(
-                "Files frequently co-changed with '{}':\n",
-                target_path
-            ));
+            let mut result = format!("Files frequently co-changed with '{}':\n", target_path);
             if sorted.is_empty() {
                 result.push_str("None found.");
             } else {

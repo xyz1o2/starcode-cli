@@ -81,7 +81,7 @@ pub fn generate_heatmap(activities: &[DailyActivity], terminal_width: Option<usi
     let terminal_width = terminal_width.unwrap_or(80);
     let day_label_width = 4;
     let available_width = terminal_width.saturating_sub(day_label_width);
-    let width = available_width.min(52).max(10);
+    let width = available_width.clamp(10, 52);
 
     // 构建活动映射
     let mut activity_map: HashMap<String, &DailyActivity> = HashMap::new();

@@ -126,9 +126,7 @@ impl Router {
     }
 
     pub fn env_model(name: &str) -> Option<String> {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| if v.trim().is_empty() { None } else { Some(v) })
+        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
     }
 }
 

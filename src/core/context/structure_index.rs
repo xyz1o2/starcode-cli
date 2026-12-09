@@ -55,6 +55,12 @@ pub struct Import {
     pub alias: Option<String>,
 }
 
+impl Default for StructureIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StructureIndex {
     pub fn new() -> Self {
         Self {
@@ -239,10 +245,7 @@ impl StructureIndex {
                 body_hash: format!("{:x}", md5::compute(&cap[0])),
             };
 
-            self.functions
-                .entry(name)
-                .or_insert_with(Vec::new)
-                .push(func_def);
+            self.functions.entry(name).or_default().push(func_def);
         }
 
         // Index structs
@@ -258,10 +261,7 @@ impl StructureIndex {
                 methods: Vec::new(),
             };
 
-            self.types
-                .entry(name)
-                .or_insert_with(Vec::new)
-                .push(type_def);
+            self.types.entry(name).or_default().push(type_def);
         }
 
         // Index enums
@@ -277,10 +277,7 @@ impl StructureIndex {
                 methods: Vec::new(),
             };
 
-            self.types
-                .entry(name)
-                .or_insert_with(Vec::new)
-                .push(type_def);
+            self.types.entry(name).or_default().push(type_def);
         }
 
         // Index impls
@@ -296,10 +293,7 @@ impl StructureIndex {
                 methods: Vec::new(),
             };
 
-            self.types
-                .entry(name)
-                .or_insert_with(Vec::new)
-                .push(type_def);
+            self.types.entry(name).or_default().push(type_def);
         }
 
         // Index imports
@@ -316,7 +310,7 @@ impl StructureIndex {
 
             self.imports
                 .entry(path.to_string())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(import);
         }
 
@@ -357,10 +351,7 @@ impl StructureIndex {
                 body_hash: format!("{:x}", md5::compute(&cap[0])),
             };
 
-            self.functions
-                .entry(name)
-                .or_insert_with(Vec::new)
-                .push(func_def);
+            self.functions.entry(name).or_default().push(func_def);
         }
     }
 
@@ -398,10 +389,7 @@ impl StructureIndex {
                 body_hash: format!("{:x}", md5::compute(&cap[0])),
             };
 
-            self.functions
-                .entry(name)
-                .or_insert_with(Vec::new)
-                .push(func_def);
+            self.functions.entry(name).or_default().push(func_def);
         }
     }
 
@@ -432,7 +420,7 @@ impl StructureIndex {
                     // Update reverse call graph
                     self.reverse_call_graph
                         .entry(called)
-                        .or_insert_with(HashSet::new)
+                        .or_default()
                         .insert(func_name.clone());
                 }
             }

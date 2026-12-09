@@ -21,6 +21,12 @@ const SIGNAL_LOW: f64 = 0.5; // metric score below this → emit improvement hin
 
 pub struct ContextMatcher;
 
+impl Default for ContextMatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ContextMatcher {
     pub fn new() -> Self {
         Self

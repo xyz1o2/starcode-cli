@@ -1226,7 +1226,7 @@ mod tests {
         let mut msg = AgentMessage::new("lead", "只给 B", "定向");
         msg.to = "researcher".into();
         let target = format!("http://{}", bound_b);
-        let report = client.forward_to(&msg, &[target.clone()]).await;
+        let report = client.forward_to(&msg, std::slice::from_ref(&target)).await;
         assert_eq!(report.accepted, vec![target]);
         assert!(report.failed.is_empty());
 

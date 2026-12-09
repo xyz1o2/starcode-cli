@@ -100,7 +100,7 @@ pub fn render_shimmer_text(
 
     let cycle_len = len + 10;
     let pos = (tick / speed) as usize % cycle_len;
-    let shimmer_start = if pos >= 10 { pos - 10 } else { 0 };
+    let shimmer_start = pos.saturating_sub(10);
     let shimmer_end = pos.min(len);
 
     let mut spans = Vec::new();

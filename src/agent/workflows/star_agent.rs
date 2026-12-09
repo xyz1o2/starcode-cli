@@ -1253,7 +1253,7 @@ impl StarAgent {
                         None
                     }
                     AgentEvent::StatsUpdate { token_usage } => {
-                        let tokens = token_usage.as_ref().map(|u: &StarUsage| u.total_tokens as u32).unwrap_or(0);
+                        let tokens = token_usage.as_ref().map(|u: &StarUsage| u.total_tokens).unwrap_or(0);
                         Some(StreamingChunk {
                             chunk_type: StreamingChunkType::TokenCount,
                             token_count: Some(tokens),

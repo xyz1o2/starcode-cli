@@ -10,6 +10,12 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct McpListResourcesTool;
 
+impl Default for McpListResourcesTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl McpListResourcesTool {
     pub fn new() -> Self {
         Self
@@ -120,6 +126,12 @@ impl BaseDeclarativeTool for McpListResourcesTool {
 
 #[derive(Clone)]
 pub struct McpReadResourceTool;
+
+impl Default for McpReadResourceTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl McpReadResourceTool {
     pub fn new() -> Self {

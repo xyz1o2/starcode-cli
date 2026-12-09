@@ -231,8 +231,7 @@ const SETTING_ITEMS: &[SettingItem] = &[
         label: "Output Style",
         get_value: |_s| {
             crate::core::config::settings_manager::SettingsManager::new()
-                .ok()
-                .and_then(|_| Some("default".to_string()))
+                .ok().map(|_| "default".to_string())
                 .unwrap_or_else(|| "default".to_string())
         },
         description: "Default: standard output\nConcise: minimal explanations\nVerbose: detailed output",

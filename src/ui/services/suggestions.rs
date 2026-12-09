@@ -69,8 +69,7 @@ fn replace_at_token_with_path(input: &mut String, path: &str, is_dir: bool) {
     // 计算原 token 的结束位置：引号形式到闭合引号或末尾；普通形式到空白或末尾
     let end = {
         let after = &input[at + 1..];
-        if after.starts_with('"') {
-            let body = &after[1..];
+        if let Some(body) = after.strip_prefix('"') {
             body.find('"')
                 .map(|i| at + 1 + 1 + i + 1)
                 .unwrap_or(input.len())

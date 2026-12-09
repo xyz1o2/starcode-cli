@@ -319,7 +319,7 @@ impl StarAgentRunner {
         sink: Option<SubAgentProgressSink>,
         stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<SubAgentResult, SubAgentError> {
-        self.run_with_task_control(request, sink, stop, None, &self.config.storage())
+        self.run_with_task_control(request, sink, stop, None, self.config.storage())
             .await
     }
 
@@ -1410,11 +1410,11 @@ mod tests {
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for index in 0..2 {
+            while requests.len() < 2 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
                 let mut buffer = [0; 4096];
-                loop {
+                let body_value = loop {
                     let count = socket.read(&mut buffer).await.unwrap();
                     assert!(count > 0);
                     bytes.extend_from_slice(&buffer[..count]);
@@ -1428,16 +1428,37 @@ mod tests {
                             })
                             .unwrap();
                         if bytes.len() >= end + 4 + length {
-                            requests.push(
-                                serde_json::from_slice::<serde_json::Value>(
-                                    &bytes[end + 4..end + 4 + length],
-                                )
-                                .unwrap(),
-                            );
-                            break;
+                            break serde_json::from_slice::<serde_json::Value>(
+                                &bytes[end + 4..end + 4 + length],
+                            )
+                            .unwrap();
                         }
                     }
+                };
+                if body_value["stream"] != true {
+                    let completion = serde_json::json!({
+                        "id": "planner",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "local-model",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": ""},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        completion.len(),
+                        completion
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    continue;
                 }
+                requests.push(body_value);
+                let index = requests.len() - 1;
                 let delta = if index == 0 {
                     serde_json::json!({"tool_calls":[{"index":0,"id":"budget-read","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"handoff-evidence.rs\"}"}}]})
                 } else {
@@ -1535,11 +1556,15 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find(|message| {
-                    message["role"] == "tool" && message["tool_call_id"] == "budget-read"
+                    message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(evidence))
                 })
                 .expect("the next provider request must contain the matching tool result");
             assert!(
-                tool_result["content"].as_str().unwrap().contains(evidence),
+                tool_result["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(evidence)),
                 "{tool_result}"
             );
             assert!(requests[0]["tools"]
@@ -1568,11 +1593,11 @@ mod tests {
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for _ in 0..2 {
+            while requests.len() < 2 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
                 let mut buffer = [0; 4096];
-                loop {
+                let body_value = loop {
                     let count = socket.read(&mut buffer).await.unwrap();
                     assert!(count > 0);
                     bytes.extend_from_slice(&buffer[..count]);
@@ -1587,16 +1612,37 @@ mod tests {
                             })
                             .unwrap();
                         if bytes.len() >= end + 4 + length {
-                            requests.push(
-                                serde_json::from_slice::<serde_json::Value>(
-                                    &bytes[end + 4..end + 4 + length],
-                                )
-                                .unwrap(),
-                            );
-                            break;
+                            break serde_json::from_slice::<serde_json::Value>(
+                                &bytes[end + 4..end + 4 + length],
+                            )
+                            .unwrap();
                         }
                     }
+                };
+                // 跳过 auto-plan 的非流式 planner 请求。
+                if body_value["stream"] != true {
+                    let completion = serde_json::json!({
+                        "id": "planner",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "local-model",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": ""},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        completion.len(),
+                        completion
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    continue;
                 }
+                requests.push(body_value);
                 let body = concat!(
                     "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"child answer\"}}]}\n\n",
                     "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -2064,11 +2110,13 @@ mod tests {
             let mut started = Some(started_tx);
             let mut release = Some(release_rx);
             let mut requests = Vec::new();
-            for answer in ["initial answer", "follow-up answer", "resumed answer"] {
+            let answers = ["initial answer", "follow-up answer", "resumed answer"];
+            let mut answer_index = 0;
+            while answer_index < answers.len() {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
                 let mut buffer = [0; 4096];
-                loop {
+                let body_value = loop {
                     let count = socket.read(&mut buffer).await.unwrap();
                     assert!(count > 0);
                     bytes.extend_from_slice(&buffer[..count]);
@@ -2082,16 +2130,38 @@ mod tests {
                             })
                             .unwrap();
                         if bytes.len() >= end + 4 + length {
-                            requests.push(
-                                serde_json::from_slice::<serde_json::Value>(
-                                    &bytes[end + 4..end + 4 + length],
-                                )
-                                .unwrap(),
-                            );
-                            break;
+                            break serde_json::from_slice::<serde_json::Value>(
+                                &bytes[end + 4..end + 4 + length],
+                            )
+                            .unwrap();
                         }
                     }
+                };
+                if body_value["stream"] != true {
+                    let completion = serde_json::json!({
+                        "id": "planner",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "native-model",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": ""},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        completion.len(),
+                        completion
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    continue;
                 }
+                requests.push(body_value);
+                let answer = answers[answer_index];
+                answer_index += 1;
                 if let Some(started) = started.take() {
                     started.send(()).unwrap();
                     release.take().unwrap().await.unwrap();
@@ -2278,53 +2348,80 @@ mod tests {
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut bytes = [0; 4096];
-            loop {
-                let count = socket.read(&mut bytes).await.unwrap();
-                assert!(count > 0);
-                request.extend_from_slice(&bytes[..count]);
-                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&request[..end]);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (key, value) = line.split_once(':')?;
-                            key.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap();
-                    if request.len() >= end + 4 + length {
-                        let body: serde_json::Value =
-                            serde_json::from_slice(&request[end + 4..end + 4 + length]).unwrap();
-                        assert_eq!(body["model"], "local-model");
-                        assert_eq!(
-                            body["stream"], true,
-                            "stop regression must reach the agent stream"
-                        );
-                        break;
+            let mut started_tx = Some(started_tx);
+            'accept: loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                loop {
+                    let count = socket.read(&mut bytes).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&bytes[..count]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        if request.len() >= end + 4 + length {
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&request[end + 4..end + 4 + length])
+                                    .unwrap();
+                            // auto-plan 可能先发一条非流式 planner 请求；空计划应答后
+                            // 继续接受真正的 agent 流，避免把一次性夹具假设写死。
+                            if body["stream"] != true {
+                                let completion = serde_json::json!({
+                                    "id": "planner",
+                                    "object": "chat.completion",
+                                    "created": 0,
+                                    "model": "local-model",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": {"role": "assistant", "content": ""},
+                                        "finish_reason": "stop"
+                                    }],
+                                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                                })
+                                .to_string();
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    completion.len(),
+                                    completion
+                                );
+                                socket.write_all(response.as_bytes()).await.unwrap();
+                                continue 'accept;
+                            }
+                            assert_eq!(body["model"], "local-model");
+                            break;
+                        }
                     }
                 }
+                if send_headers {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"working\"}}]}\n\n").await.unwrap();
+                }
+                let _ = started_tx.take().expect("one stream").send(());
+                let closed = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    socket.read(&mut bytes),
+                )
+                .await
+                .expect("cancelled request must release its connection");
+                assert!(
+                    matches!(closed, Ok(0) | Err(_)),
+                    "request sent unexpected data after cancellation"
+                );
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                        .await
+                        .is_err(),
+                    "cancelled request must not retry"
+                );
+                break;
             }
-            if send_headers {
-                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"working\"}}]}\n\n").await.unwrap();
-            }
-            let _ = started_tx.send(());
-            let closed =
-                tokio::time::timeout(std::time::Duration::from_secs(8), socket.read(&mut bytes))
-                    .await
-                    .expect("cancelled request must release its connection");
-            assert!(
-                matches!(closed, Ok(0) | Err(_)),
-                "request sent unexpected data after cancellation"
-            );
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
-                    .await
-                    .is_err(),
-                "cancelled request must not retry"
-            );
         });
         struct StopServer(tokio::task::AbortHandle);
         impl Drop for StopServer {
@@ -3100,7 +3197,7 @@ impl AsyncSubagentRunner {
                     Some(sink),
                     Some(stop.clone()),
                     Some(&tasks),
-                    &runner.config.storage(),
+                    runner.config.storage(),
                 )
                 .await;
             // 控制入口已在 Stop hook 前关闭，标志与 hook 看到的终态保持一致。

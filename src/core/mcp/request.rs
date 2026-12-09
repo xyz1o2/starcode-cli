@@ -415,7 +415,7 @@ impl RequestController {
             .reader
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if guard.as_ref().map_or(false, |handle| !handle.is_finished()) {
+        if guard.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return;
         }
 

@@ -576,7 +576,7 @@ async fn run_codebase_search(
     tokio::pin!(search_future);
     tokio::pin!(sleep);
 
-    let _result = tokio::select! {
+    tokio::select! {
         result = &mut search_future => {
             match result {
                 Ok(Ok(res)) => return res,
@@ -1219,7 +1219,7 @@ fn resolve_engine(
     }
 
     // 无缓存（standalone/测试）：保持旧的同步构建行为
-    let (engine, stats) = build_search_engine_from_fs(root, limits, &update_output)?;
+    let (engine, stats) = build_search_engine_from_fs(root, limits, update_output)?;
     Ok((engine, stats, EngineSource::Fresh))
 }
 
@@ -1615,9 +1615,9 @@ fn append_bounded_snippet(
     let mut shown_lines = 0usize;
     let mut shown_chars = 0usize;
     let mut truncated = false;
-    let mut lines = content.lines();
+    let lines = content.lines();
 
-    while let Some(line) = lines.next() {
+    for line in lines {
         if shown_lines >= max_lines || shown_chars >= max_chars {
             truncated = true;
             break;

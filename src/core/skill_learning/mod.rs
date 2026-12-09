@@ -136,7 +136,7 @@ impl SkillLearningManager {
         let mut new_skills = Vec::new();
 
         for observation in observations {
-            if let Some(skill) = self.generator.generate_from_observation(&observation) {
+            if let Some(skill) = self.generator.generate_from_observation(observation) {
                 new_skills.push(skill);
             }
         }

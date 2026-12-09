@@ -34,7 +34,7 @@ pub struct GoalPersistence {
 impl GoalPersistence {
     /// 创建新的目标持久化管理器
     pub fn new(storage_path: Option<&str>) -> Self {
-        let path = storage_path.map(|p| PathBuf::from(p)).unwrap_or_else(|| {
+        let path = storage_path.map(PathBuf::from).unwrap_or_else(|| {
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".starcode")

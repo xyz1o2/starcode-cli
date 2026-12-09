@@ -375,7 +375,7 @@ pub(crate) async fn set_from_args(ctx: CommandContext<'_>, args: Vec<String>) ->
             .map(|(key, value)| format!("- {}: {}", key, value)),
     );
     for note in runtime_notes {
-        lines.push(format!("{}", note));
+        lines.push(note.to_string());
     }
     reply(ctx, lines.join("\n"))
 }

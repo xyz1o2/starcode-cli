@@ -5,6 +5,12 @@ use super::types::{ContextDefinition, ContextSource};
 
 pub struct ContextFinder;
 
+impl Default for ContextFinder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ContextFinder {
     pub fn new() -> Self {
         Self

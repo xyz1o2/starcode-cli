@@ -89,7 +89,7 @@ impl ToolInvocation for BackgroundTaskInvocation {
                 params.task_description, params.task_prompt
             );
             match crate::core::remote::queue_message(
-                &config.project_root(),
+                config.project_root(),
                 message,
                 Some("BackgroundTask".to_string()),
             )

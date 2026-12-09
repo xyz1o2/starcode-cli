@@ -81,7 +81,7 @@ async fn list_models(ctx: CommandContext<'_>) -> CommandResult {
         } else {
             output.push_str("- *(Fetch models via API or see provider docs)*\n");
         }
-        output.push_str("\n");
+        output.push('\n');
     }
 
     // 2. Custom Providers
@@ -103,7 +103,7 @@ async fn list_models(ctx: CommandContext<'_>) -> CommandResult {
             } else {
                 output.push_str("- *(No models explicitly configured)*\n");
             }
-            output.push_str("\n");
+            output.push('\n');
         }
     }
 

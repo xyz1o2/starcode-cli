@@ -344,10 +344,13 @@ impl SmartEditTool {
         ToolResult {
             success: false,
             output: None,
-            error: Some(format!(
-                "{}",
-                result.details.as_deref().unwrap_or("edit failed")
-            )),
+            error: Some(
+                result
+                    .details
+                    .as_deref()
+                    .unwrap_or("edit failed")
+                    .to_string(),
+            ),
             data: None,
             llm_content: None,
         }

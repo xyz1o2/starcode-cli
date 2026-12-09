@@ -143,6 +143,14 @@ pub(crate) enum LlmResult {
     Retry,
 }
 
+/// 发送前准备的结果，避免 `call_llm` 在压缩/预算逻辑之间维护十几个局部变量。
+struct PreparedLlmCall {
+    msgs: Vec<StarMessage>,
+    estimated_tokens: usize,
+    context_window: usize,
+    prepare_started_at: Instant,
+}
+
 impl Agent {
     /// 推理增量只走一个通道；普通增量和净化器尾部必须采用相同的分发规则。
     fn emit_reasoning_delta(&self, reasoning: &str) -> bool {
@@ -171,143 +179,15 @@ impl Agent {
         if self.is_aborted() {
             return LlmResult::Error(AgentEvent::Done);
         }
-        let prepare_started_at = Instant::now();
-        self.emit_event(AgentEvent::Trace {
-            event: "model_request_preparing".to_string(),
-            payload: serde_json::json!({"turn": current_turn}),
-        });
         let verbose_debug_logging = crate::utils::logging::is_verbose_debug_logging_enabled();
-
-        // Token 用量预估日志
-        let estimated_tokens = crate::agent::compact::token_counter::count_tokens(request_messages);
-        let tool_schema_json_len: usize = turn_tool_selection
-            .tools
-            .iter()
-            .map(|t| {
-                *self
-                    .tool_schema_len_cache
-                    .entry(t.function.name.clone())
-                    .or_insert_with(|| serde_json::to_string(t).map(|s| s.len()).unwrap_or(0))
-            })
-            .sum();
-        let tool_schema_tokens = tool_schema_json_len / 4;
-
-        crate::utils::logging::append_debug_log_line(&format!(
-            "[TOKEN] Turn {}: {} msgs, ~{} msg tokens + ~{} tool-schema tokens ({} tools, {} bytes JSON), ~{} total est.",
-            current_turn,
-            request_messages.len(),
+        let PreparedLlmCall {
+            msgs,
             estimated_tokens,
-            tool_schema_tokens,
-            turn_tool_selection.tools.len(),
-            tool_schema_json_len,
-            estimated_tokens + tool_schema_tokens,
-        ));
-
-        // 请求出线指纹：registry 本身按名字索引（重名会互相覆盖），短名单又由
-        // 多个来源拼装（核心集 / 评分 / MCP 配额 / 已发现配额），按理不可能
-        // 发出重名条目；但只要抓包看到某个工具在请求里出现两次，就需要能
-        // 首先排除"本进程真的发重了"这一条 —— 这行就是为那一刻准备的对照。
-        {
-            let mut seen: std::collections::HashSet<&str> =
-                std::collections::HashSet::with_capacity(turn_tool_selection.tools.len());
-            let dedup_names: Vec<&str> = turn_tool_selection
-                .tools
-                .iter()
-                .filter(|t| !seen.insert(t.function.name.as_str()))
-                .map(|t| t.function.name.as_str())
-                .collect();
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[LLM] Turn {} request tools: {} entries, {} unique{}",
-                current_turn,
-                turn_tool_selection.tools.len(),
-                seen.len(),
-                if dedup_names.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — DUPLICATE: {}", dedup_names.join(", "))
-                }
-            ));
-        }
-
-        // 预发送 Token 检查
-        let context_window = self.context_compressor.context_window() as usize;
-        let safety_threshold = (context_window as f64 * 0.80) as usize;
-        if estimated_tokens + tool_schema_tokens > safety_threshold {
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[WARN] Estimated tokens {} > {} (80% of {}), auto-compressing before send",
-                estimated_tokens + tool_schema_tokens,
-                safety_threshold,
-                context_window,
-            ));
-
-            let before_tokens = estimated_tokens;
-            let compact_result = self.compact_manager.compact(request_messages);
-
-            if compact_result.was_compacted {
-                *request_messages = compact_result.messages;
-                // 压缩完成 —— 外部 harness 靠这个事件知道上下文被裁过
-                // （以及裁了多少），否则它看到的 token 曲线会毫无征兆地掉一截。
-                crate::agent::hooks::run_post_compact_hook(
-                    before_tokens,
-                    crate::agent::compact::token_counter::count_tokens(request_messages),
-                )
-                .await;
-            } else {
-                // Clone messages before compression attempt so we can recover on failure
-                let original_messages = request_messages.clone();
-                match self
-                    .context_compressor
-                    .force_compress(request_messages.clone(), Some(&self.client), None)
-                    .await
-                {
-                    Ok(compression_result) => {
-                        *request_messages = compression_result.messages;
-                    }
-                    Err(e) => {
-                        // Don't stop the agent for compression failures
-                        // Restore original messages and continue
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[WARN] Pre-send compression failed: {} — using original messages",
-                            e,
-                        ));
-                        *request_messages = original_messages;
-                    }
-                }
-            }
-        }
-
-        // 压缩可能改变待发送消息，提醒及后续恢复诊断不能复用压缩前估算。
-        let estimated_tokens = crate::agent::compact::token_counter::count_tokens(request_messages);
-        let pressure_tokens =
-            context_pressure_tokens(request_messages, tool_schema_tokens, context_window);
-        let msgs = std::mem::take(request_messages);
-
-        // 上下文压力不是任务期限，也不扩大用户的修改授权。
-        let msgs = if let Some(total_est) = pressure_tokens {
-            let pct = ((total_est as f64 / context_window as f64) * 100.0) as u32;
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[TOKEN_BUDGET] {pct}% of context window used (~{est}/{max} tokens) — injecting budget nudge",
-                pct = pct,
-                est = total_est,
-                max = context_window,
-            ));
-            let mut nudged_msgs = msgs;
-            let warning_template =
-                crate::core::prompts::loader::load_prompt("token-budget-warning.md");
-            nudged_msgs.push(StarMessage::system(
-                crate::core::prompts::loader::render_template(
-                    &warning_template,
-                    &[
-                        ("pct", &format!("{pct}")),
-                        ("est", &format!("{total_est}")),
-                        ("max", &format!("{context_window}")),
-                    ],
-                ),
-            ));
-            nudged_msgs
-        } else {
-            msgs
-        };
+            context_window,
+            prepare_started_at,
+        } = self
+            .prepare_llm_call(request_messages, turn_tool_selection, current_turn)
+            .await;
 
         // 请求头尚未返回时同样响应取消，不能只在取得流后才监听中断。
         let request_abort = self.abort_token.clone();
@@ -903,6 +783,157 @@ impl Agent {
     //      每次等待都发 Trace 让状态栏有字，别让 UI 看起来像卡死。
     //   3. 其余（限流 / 上下文超限 / 认不出来）—— 交给 RecoveryManager
     //      的策略阶梯（切 provider、压缩、冷却）。
+    /// 发送前的 token 预估、压缩与上下文压力提示。
+    async fn prepare_llm_call(
+        &mut self,
+        request_messages: &mut Vec<StarMessage>,
+        turn_tool_selection: &ToolSelection,
+        current_turn: i32,
+    ) -> PreparedLlmCall {
+        let prepare_started_at = Instant::now();
+        self.emit_event(AgentEvent::Trace {
+            event: "model_request_preparing".to_string(),
+            payload: serde_json::json!({"turn": current_turn}),
+        });
+
+        // Token 用量预估日志
+        let estimated_tokens = crate::agent::compact::token_counter::count_tokens(request_messages);
+        let tool_schema_json_len: usize = turn_tool_selection
+            .tools
+            .iter()
+            .map(|t| {
+                *self
+                    .tool_schema_len_cache
+                    .entry(t.function.name.clone())
+                    .or_insert_with(|| serde_json::to_string(t).map(|s| s.len()).unwrap_or(0))
+            })
+            .sum();
+        let tool_schema_tokens = tool_schema_json_len / 4;
+
+        crate::utils::logging::append_debug_log_line(&format!(
+            "[TOKEN] Turn {}: {} msgs, ~{} msg tokens + ~{} tool-schema tokens ({} tools, {} bytes JSON), ~{} total est.",
+            current_turn,
+            request_messages.len(),
+            estimated_tokens,
+            tool_schema_tokens,
+            turn_tool_selection.tools.len(),
+            tool_schema_json_len,
+            estimated_tokens + tool_schema_tokens,
+        ));
+
+        // 请求出线指纹：registry 本身按名字索引（重名会互相覆盖），短名单又由
+        // 多个来源拼装（核心集 / 评分 / MCP 配额 / 已发现配额），按理不可能
+        // 发出重名条目；但只要抓包看到某个工具在请求里出现两次，就需要能
+        // 首先排除"本进程真的发重了"这一条 —— 这行就是为那一刻准备的对照。
+        {
+            let mut seen: std::collections::HashSet<&str> =
+                std::collections::HashSet::with_capacity(turn_tool_selection.tools.len());
+            let dedup_names: Vec<&str> = turn_tool_selection
+                .tools
+                .iter()
+                .filter(|t| !seen.insert(t.function.name.as_str()))
+                .map(|t| t.function.name.as_str())
+                .collect();
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[LLM] Turn {} request tools: {} entries, {} unique{}",
+                current_turn,
+                turn_tool_selection.tools.len(),
+                seen.len(),
+                if dedup_names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — DUPLICATE: {}", dedup_names.join(", "))
+                }
+            ));
+        }
+
+        // 预发送 Token 检查
+        let context_window = self.context_compressor.context_window();
+        let safety_threshold = (context_window as f64 * 0.80) as usize;
+        if estimated_tokens + tool_schema_tokens > safety_threshold {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[WARN] Estimated tokens {} > {} (80% of {}), auto-compressing before send",
+                estimated_tokens + tool_schema_tokens,
+                safety_threshold,
+                context_window,
+            ));
+
+            let before_tokens = estimated_tokens;
+            let compact_result = self.compact_manager.compact(request_messages);
+
+            if compact_result.was_compacted {
+                *request_messages = compact_result.messages;
+                // 压缩完成 —— 外部 harness 靠这个事件知道上下文被裁过
+                // （以及裁了多少），否则它看到的 token 曲线会毫无征兆地掉一截。
+                crate::agent::hooks::run_post_compact_hook(
+                    before_tokens,
+                    crate::agent::compact::token_counter::count_tokens(request_messages),
+                )
+                .await;
+            } else {
+                // Clone messages before compression attempt so we can recover on failure
+                let original_messages = request_messages.clone();
+                match self
+                    .context_compressor
+                    .force_compress(request_messages.clone(), Some(&self.client), None)
+                    .await
+                {
+                    Ok(compression_result) => {
+                        *request_messages = compression_result.messages;
+                    }
+                    Err(e) => {
+                        // Don't stop the agent for compression failures
+                        // Restore original messages and continue
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "[WARN] Pre-send compression failed: {} — using original messages",
+                            e,
+                        ));
+                        *request_messages = original_messages;
+                    }
+                }
+            }
+        }
+
+        // 压缩可能改变待发送消息，提醒及后续恢复诊断不能复用压缩前估算。
+        let estimated_tokens = crate::agent::compact::token_counter::count_tokens(request_messages);
+        let pressure_tokens =
+            context_pressure_tokens(request_messages, tool_schema_tokens, context_window);
+        let msgs = std::mem::take(request_messages);
+
+        // 上下文压力不是任务期限，也不扩大用户的修改授权。
+        let msgs = if let Some(total_est) = pressure_tokens {
+            let pct = ((total_est as f64 / context_window as f64) * 100.0) as u32;
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[TOKEN_BUDGET] {pct}% of context window used (~{est}/{max} tokens) — injecting budget nudge",
+                pct = pct,
+                est = total_est,
+                max = context_window,
+            ));
+            let mut nudged_msgs = msgs;
+            let warning_template =
+                crate::core::prompts::loader::load_prompt("token-budget-warning.md");
+            nudged_msgs.push(StarMessage::system(
+                crate::core::prompts::loader::render_template(
+                    &warning_template,
+                    &[
+                        ("pct", &format!("{pct}")),
+                        ("est", &format!("{total_est}")),
+                        ("max", &format!("{context_window}")),
+                    ],
+                ),
+            ));
+            nudged_msgs
+        } else {
+            msgs
+        };
+        PreparedLlmCall {
+            msgs,
+            estimated_tokens,
+            context_window,
+            prepare_started_at,
+        }
+    }
+
     pub(crate) async fn handle_llm_error(
         &mut self,
         err_str: String,
@@ -994,7 +1025,7 @@ impl Agent {
                 crate::utils::logging::append_debug_log_line(
                     "[RECOVERY] Attempting context compression and retry",
                 );
-                let before_tokens = recovery_context.current_tokens as usize;
+                let before_tokens = recovery_context.current_tokens;
                 let compact_result = self.compact_manager.compact(messages);
                 if compact_result.was_compacted {
                     *messages = compact_result.messages;

@@ -56,7 +56,7 @@ impl ToolInvocation for CronCreateInvocation {
         let params = self.params.clone();
         Box::pin(async move {
             match crate::core::loops::add_task(
-                &config.project_root(),
+                config.project_root(),
                 params.name.clone(),
                 params.interval_minutes,
                 params.prompt.clone(),
@@ -181,7 +181,7 @@ impl ToolInvocation for CronListInvocation {
     > {
         let config = self.config.clone();
         Box::pin(async move {
-            match crate::core::loops::list_tasks(&config.project_root()).await {
+            match crate::core::loops::list_tasks(config.project_root()).await {
                 Ok(tasks) => {
                     if tasks.is_empty() {
                         Ok(ToolResult {
@@ -311,7 +311,7 @@ impl ToolInvocation for CronDeleteInvocation {
         let config = self.config.clone();
         let name = self.params.name.clone();
         Box::pin(async move {
-            match crate::core::loops::remove_task(&config.project_root(), &name).await {
+            match crate::core::loops::remove_task(config.project_root(), &name).await {
                 Ok(true) => Ok(ToolResult {
                     llm_content: Some(format!("Loop task '{}' deleted.", name)),
                     return_display: Some(format!("Loop task '{}' deleted", name)),

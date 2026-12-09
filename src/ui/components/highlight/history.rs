@@ -24,6 +24,12 @@ pub struct HistorySearchState {
     pub selected_index: usize,
 }
 
+impl Default for HistorySearchState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HistorySearchState {
     pub fn new() -> Self {
         Self {

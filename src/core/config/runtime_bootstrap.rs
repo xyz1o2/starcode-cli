@@ -87,7 +87,7 @@ pub async fn build_runtime_services(
     // 统一运行注册表也随 RuntimeServices 跨重建/子代理传递，避免父子运行身份断裂。
     let run_registry = existing_runtime
         .map(|runtime| runtime.run_registry())
-        .unwrap_or_else(crate::core::run_identity::RunRegistry::new);
+        .unwrap_or_default();
     let mcp_requests = existing_runtime
         .map(|runtime| runtime.mcp_requests())
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())));

@@ -691,7 +691,7 @@ pub fn normalize_provider_id(input: &str) -> Option<String> {
 }
 
 fn push_env_var(vars: &mut Vec<&'static str>, value: &'static str) {
-    if !vars.iter().any(|v| *v == value) {
+    if !vars.contains(&value) {
         vars.push(value);
     }
 }

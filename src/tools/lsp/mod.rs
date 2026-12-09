@@ -16,6 +16,12 @@ pub struct LspTool {
     root_dir: PathBuf,
 }
 
+impl Default for LspTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LspTool {
     pub fn new() -> Self {
         Self::with_root_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
@@ -538,7 +544,7 @@ impl ToolInvocation for LspInvocation {
                                             "  [{}] {} (line {})\n",
                                             kind, sym.name, sym.range.start.line
                                         ));
-                                        // TODO: Recursively print children if needed? For now just top level or flat list.
+                                        // 当前只列顶层符号；需要子符号时再递归展开。
                                     }
                                 } else {
                                     output.push_str(&format!(
@@ -590,27 +596,26 @@ impl ToolInvocation for LspInvocation {
                         let target_path = file_path_str.unwrap_or("");
 
                         for (u, diags) in diagnostics.iter() {
-                            if target_path.is_empty() || u.path().as_str().contains(target_path) {
-                                if !diags.is_empty() {
-                                    found_any = true;
+                            if (target_path.is_empty() || u.path().as_str().contains(target_path))
+                                && !diags.is_empty()
+                            {
+                                found_any = true;
+                                output.push_str(&format!(
+                                    "Language: {} | File: {}\n",
+                                    lang,
+                                    u.as_str()
+                                ));
+                                for d in diags {
+                                    let severity = format!(
+                                        "{:?}",
+                                        d.severity.unwrap_or(lsp_types::DiagnosticSeverity::HINT)
+                                    );
                                     output.push_str(&format!(
-                                        "Language: {} | File: {}\n",
-                                        lang,
-                                        u.as_str()
+                                        "  [{}] {}: {}\n",
+                                        severity,
+                                        d.range.start.line + 1,
+                                        d.message
                                     ));
-                                    for d in diags {
-                                        let severity = format!(
-                                            "{:?}",
-                                            d.severity
-                                                .unwrap_or(lsp_types::DiagnosticSeverity::HINT)
-                                        );
-                                        output.push_str(&format!(
-                                            "  [{}] {}: {}\n",
-                                            severity,
-                                            d.range.start.line + 1,
-                                            d.message
-                                        ));
-                                    }
                                 }
                             }
                         }

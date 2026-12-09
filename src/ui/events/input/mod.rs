@@ -51,8 +51,6 @@ use crate::ui::events::keymap::GlobalBinding;
 use crate::ui::state::palette::{PaletteAction, PaletteMode};
 use crate::ui::state::ChatState;
 
-/// 尝试从剪贴板读取图片并保存到 .star/images/，返回 (相对路径, 宽, 高)
-
 fn clear_suggestion_overlays(state: &mut ChatState) {
     state.show_command_hints = false;
     state.command_hints.clear();
@@ -405,10 +403,6 @@ pub(crate) async fn open_provider_form(state: &mut ChatState, editing: Option<St
     state.input_context = Some(crate::ui::state::palette::InputContext::ProviderForm);
 }
 
-/// 用 provider 的现值预填表单。
-///
-/// 类型优先读已保存的设置，没有就按内置 provider 的协议推断；名称 / Base URL /
-
 /// 建议浮层（provider / session 快捷菜单、命令与 @ 补全）：↑↓ 选择、Enter 采纳、
 /// Tab 采纳补全。
 ///
@@ -654,7 +648,7 @@ pub async fn dispatch_global_binding(
                 &crate::core::i18n::t1("ui.agent.input.moved_to_main"),
                 crate::ui::state::ToastKind::Info,
             );
-            return Ok(true);
+            Ok(true)
         }
         GlobalBinding::StashPrompt => {
             if state.viewing_agent_task_id.is_some()
@@ -1347,28 +1341,27 @@ pub async fn handle_key_event(
     if key.code == KeyCode::Char('c')
         && key.modifiers.is_empty()
         && state.viewing_agent_task_id.is_none()
+        && state.input.is_empty()
     {
-        if state.input.is_empty() {
-            if let Some(ref code) = state.last_code_block_content {
-                // Copy to clipboard（含 OSC 52 兜底）
-                match crate::ui::utils::clipboard::copy_to_clipboard(code) {
-                    Ok(()) => state.push_toast(
-                        &crate::core::i18n::t1("ui.status.copied_code_block"),
-                        crate::ui::state::store::ToastKind::Success,
-                    ),
-                    Err(e) => {
-                        // 此前这里只 `if let Ok(...)`，失败时什么都不发生 ——
-                        // 用户按了 'c' 却毫无反馈。失败要说出来。
-                        state.current_status_line =
-                            Some(format!("Copy failed: {e} — press 'c' to retry"));
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[COPY] code block failed: {}",
-                            e
-                        ));
-                    }
+        if let Some(ref code) = state.last_code_block_content {
+            // Copy to clipboard（含 OSC 52 兜底）
+            match crate::ui::utils::clipboard::copy_to_clipboard(code) {
+                Ok(()) => state.push_toast(
+                    &crate::core::i18n::t1("ui.status.copied_code_block"),
+                    crate::ui::state::store::ToastKind::Success,
+                ),
+                Err(e) => {
+                    // 此前这里只 `if let Ok(...)`，失败时什么都不发生 ——
+                    // 用户按了 'c' 却毫无反馈。失败要说出来。
+                    state.current_status_line =
+                        Some(format!("Copy failed: {e} — press 'c' to retry"));
+                    crate::utils::logging::append_debug_log_line(&format!(
+                        "[COPY] code block failed: {}",
+                        e
+                    ));
                 }
-                return Ok(());
             }
+            return Ok(());
         }
     }
 
@@ -1491,13 +1484,12 @@ pub async fn handle_key_event(
         } else {
             // Non-char keys in vim modes
             match state.vim_state.mode {
-                VimMode::Normal => match key.code {
-                    KeyCode::Esc => {
+                VimMode::Normal => {
+                    if key.code == KeyCode::Esc {
                         state.vim_state.reset();
                         return Ok(());
                     }
-                    _ => {}
-                },
+                }
                 VimMode::Insert => {
                     // Fall through to normal input handling for non-char keys
                 }
@@ -1515,6 +1507,16 @@ pub async fn handle_key_event(
     // 建议浮层（provider / session 菜单、命令与 @ 补全）的按键由上下文分发表接管；
     // 粘贴与主输入区的键在这里处理。
 
+    handle_text_input(state, key, agent_tx, last_key_time).await
+}
+
+/// 处理主输入区的按键：粘贴、Enter 提交、历史/补全与 textarea 编辑。
+async fn handle_text_input(
+    state: &mut ChatState,
+    key: KeyEvent,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+    last_key_time: Option<Instant>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if handle_paste(state, key).await? {
         return Ok(());
     }
@@ -1725,13 +1727,10 @@ pub async fn handle_key_event(
             state.mention_hints.clear();
             // 关闭 modal stack 栈顶（如果有）
             if let Some(closed) = state.pop_modal() {
-                match closed {
-                    crate::ui::state::modal::Modal::ThemePicker { prev_theme } => {
-                        if let Some(prev) = prev_theme {
-                            state.set_theme(&prev);
-                        }
+                if let crate::ui::state::modal::Modal::ThemePicker { prev_theme } = closed {
+                    if let Some(prev) = prev_theme {
+                        state.set_theme(&prev);
                     }
-                    _ => {}
                 }
                 return Ok(());
             }
@@ -1772,12 +1771,11 @@ pub async fn handle_key_event(
                 && state.last_turn_failed
                 && !blocked_by_no_model_guard
                 && state.input.trim().is_empty()
+                && retry_last_user_message(state, agent_tx).await?
             {
-                if retry_last_user_message(state, agent_tx).await? {
-                    state.last_esc_at = None;
-                    state.current_status_line = Some("Retrying last message…".to_string());
-                    return Ok(());
-                }
+                state.last_esc_at = None;
+                state.current_status_line = Some("Retrying last message…".to_string());
+                return Ok(());
             }
 
             // 本轮已经停了但队列还压着东西：Esc 先把它取回输入框，

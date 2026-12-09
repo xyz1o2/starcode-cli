@@ -97,10 +97,7 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
                 .write_all(&bytes)
                 .and_then(|()| std::io::stdout().flush())
         } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "CopyToClipboard write_ansi failed",
-            ))
+            Err(std::io::Error::other("CopyToClipboard write_ansi failed"))
         };
         match result {
             Ok(()) => Ok(()),

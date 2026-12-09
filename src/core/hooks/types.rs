@@ -290,7 +290,7 @@ impl DefaultHookOutput {
             }),
             decision: data
                 .as_ref()
-                .and_then(|d| d.get("decision").and_then(|v| Self::parse_decision(v))),
+                .and_then(|d| d.get("decision").and_then(Self::parse_decision)),
             reason: data.as_ref().and_then(|d| {
                 d.get("reason")
                     .and_then(|v| v.as_str().map(|s| s.to_string()))

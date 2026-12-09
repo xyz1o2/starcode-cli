@@ -410,6 +410,12 @@ pub struct WebFetchTool {
     client: Option<StarClient>,
 }
 
+impl Default for WebFetchTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WebFetchTool {
     pub fn new() -> Self {
         Self { client: None }

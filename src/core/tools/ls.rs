@@ -89,7 +89,7 @@ impl ToolInvocation for ListDirToolInvocation {
             let result = tool
                 .list(&dir, recursive, max_depth, filter, hidden)
                 .await
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             Ok(result)
         })
     }
@@ -160,6 +160,12 @@ impl BaseDeclarativeTool for ListDirTool {
 
     fn is_read_only(&self) -> bool {
         true
+    }
+}
+
+impl Default for ListDirTool {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -382,7 +388,7 @@ impl ListDirTool {
             let entry_type = if entry.is_dir { "dir" } else { "file" };
             let size_str = entry
                 .size
-                .map(|s| format_file_size(s))
+                .map(format_file_size)
                 .unwrap_or_else(|| "-".to_string());
             let mod_str = entry.modified.as_deref().unwrap_or("-");
 

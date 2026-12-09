@@ -29,6 +29,12 @@ pub struct VirtualList {
     pub auto_follow: bool,
 }
 
+impl Default for VirtualList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VirtualList {
     pub fn new() -> Self {
         Self {
@@ -344,11 +350,7 @@ impl VirtualMessageList {
     /// 滚动到底部
     pub fn scroll_to_bottom(&mut self) {
         let total = self.total_height();
-        self.scroll_offset = if total > self.viewport_height {
-            total - self.viewport_height
-        } else {
-            0
-        };
+        self.scroll_offset = total.saturating_sub(self.viewport_height);
     }
 
     /// 滚动到顶部
@@ -364,11 +366,7 @@ impl VirtualMessageList {
     /// 向下滚动
     pub fn scroll_down(&mut self, lines: u16) {
         let total = self.total_height();
-        let max_offset = if total > self.viewport_height {
-            total - self.viewport_height
-        } else {
-            0
-        };
+        let max_offset = total.saturating_sub(self.viewport_height);
         self.scroll_offset = (self.scroll_offset + lines).min(max_offset);
     }
 

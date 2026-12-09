@@ -44,13 +44,13 @@ pub(crate) fn approval_mode_span(
             Style::default().fg(theme.subtle),
         ),
         ApprovalMode::AcceptEdits => (
-            format!("⏵⏵ accept-edits"),
+            "⏵⏵ accept-edits".to_string(),
             Style::default().fg(theme.success),
         ),
-        ApprovalMode::Plan => (format!("⏸ plan"), Style::default().fg(theme.info)),
+        ApprovalMode::Plan => ("⏸ plan".to_string(), Style::default().fg(theme.info)),
         ApprovalMode::BypassPermissions => (
             // 对标 Claude Code 的状态栏文案。
-            format!("⏵⏵ bypass permissions on"),
+            "⏵⏵ bypass permissions on".to_string(),
             Style::default()
                 .fg(theme.error)
                 .add_modifier(Modifier::BOLD),
@@ -62,7 +62,7 @@ pub(crate) fn approval_mode_span(
             Style::default().fg(theme.error),
         ),
         ApprovalMode::Auto => (
-            format!("auto"),
+            "auto".to_string(),
             Style::default()
                 .fg(theme.success)
                 .add_modifier(Modifier::BOLD),
@@ -691,9 +691,7 @@ pub fn token_warning_line(state: &ChatState) -> Vec<ratatui::text::Line<'static>
         // 压缩一旦触发旧消息就没了，所以同时给出 /clear（别名 /new）这条"不压缩、
         // 直接开新会话"的出口 —— 两者是不同取舍，用户需要都看得到。
         (
-            format!(
-                "Autocompact will trigger soon · discards older messages · /compact to control what gets kept · /clear (or /new) to start fresh",
-            ),
+            "Autocompact will trigger soon · discards older messages · /compact to control what gets kept · /clear (or /new) to start fresh".to_string(),
             theme.warning,
         )
     } else {
@@ -1198,7 +1196,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
             let lang_color = theme.secondary;
             spans.push(sep());
             spans.push(Span::styled(
-                format!("{}", lang_code),
+                lang_code.to_string(),
                 Style::default().fg(lang_color),
             ));
         }

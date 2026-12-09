@@ -113,6 +113,12 @@ pub struct ThemeManager {
     current_index: usize,
 }
 
+impl Default for ThemeManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ThemeManager {
     pub fn new() -> Self {
         let mut manager = Self {

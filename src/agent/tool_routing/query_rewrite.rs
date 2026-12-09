@@ -46,7 +46,7 @@ fn has_code_like_token(input: &str) -> bool {
 pub(crate) fn needs_rewrite(user_input: &str) -> bool {
     let has_cjk = user_input
         .chars()
-        .any(|c| crate::core::context::search_engine::is_cjk_char(c));
+        .any(crate::core::context::search_engine::is_cjk_char);
     has_cjk && !has_code_like_token(user_input)
 }
 
@@ -335,7 +335,7 @@ pub(crate) fn parse_rewritten_terms(text: &str) -> Option<Vec<String>> {
             continue;
         }
         // 去掉 "1." "2)" "- " 这类前缀
-        let line = line.trim_start_matches(|c: char| c == '-' || c == '*' || c == '•');
+        let line = line.trim_start_matches(['-', '*', '•']);
         let line = line.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')');
         let line = line.trim_start_matches(['"', '\'', '`', ':', ' ']);
 

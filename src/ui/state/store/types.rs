@@ -327,6 +327,12 @@ pub struct TextSelection {
     pub end_entry_idx: Option<usize>,
 }
 
+impl Default for TextSelection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TextSelection {
     pub fn new() -> Self {
         Self {
@@ -464,12 +470,15 @@ mod attachment_tests {
                 height: 1,
             },
         };
-        let plain = prepare_user_input("![Image](/missing.png)", &[segment.clone()]).unwrap();
+        let plain =
+            prepare_user_input("![Image](/missing.png)", std::slice::from_ref(&segment)).unwrap();
         assert!(plain.images.is_empty());
-        assert!(prepare_user_input("deleted attachment", &[segment.clone()])
-            .unwrap()
-            .images
-            .is_empty());
+        assert!(
+            prepare_user_input("deleted attachment", std::slice::from_ref(&segment))
+                .unwrap()
+                .images
+                .is_empty()
+        );
         assert!(prepare_user_input("[Image #0]", &[segment]).is_err());
     }
 

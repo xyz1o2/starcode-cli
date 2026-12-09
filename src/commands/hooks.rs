@@ -191,7 +191,7 @@ pub(crate) async fn execute_hooks_command_in(
 }
 
 fn trim_line(s: &str) -> String {
-    let one_line = s.replace('\n', " ").replace('\r', " ");
+    let one_line = s.replace(['\n', '\r'], " ");
     if one_line.chars().count() <= 180 {
         one_line
     } else {

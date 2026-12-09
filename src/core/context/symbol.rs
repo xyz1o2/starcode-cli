@@ -180,7 +180,7 @@ fn walk_for_symbols(
         if let Some(name) = extract_def_name(node, source) {
             let start_line = byte_to_line(source, node.start_byte());
             let end_line = byte_to_line(source, node.end_byte());
-            let signature = node_text_first_line(&node, source);
+            let signature = node_text_first_line(node, source);
 
             symbols.push(SymbolDef {
                 id: *next_id,
@@ -311,7 +311,7 @@ fn extract_property_name(node: &Node, source: &str) -> Option<String> {
 
     // Fallback: last named child
     let children: Vec<Node> = node.named_children(&mut node.walk()).collect();
-    children.last().map(|c| node_text(&c, source).to_string())
+    children.last().map(|c| node_text(c, source).to_string())
 }
 
 // ── Text helpers ──────────────────────────────────────────────────────────────

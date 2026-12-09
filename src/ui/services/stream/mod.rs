@@ -423,7 +423,7 @@ pub async fn handle_stream_update(
                     };
                     state.textarea.move_cursor(tui_textarea::CursorMove::Top);
                     state.textarea.move_cursor(tui_textarea::CursorMove::Head);
-                    state.textarea.insert_str(&format!("{}\n", raw.text));
+                    state.textarea.insert_str(format!("{}\n", raw.text));
                     state.input_intent = crate::types::InputIntent::Literal;
                     crate::ui::events::clipboard_paste::restore_image_attachments(state, images);
                     crate::ui::events::clipboard_paste::sync_input_from_textarea(state);
@@ -1086,7 +1086,7 @@ pub async fn handle_stream_update(
                 // 回合累计（对标 CC `↓ Xk tokens`）：一条 StatsUpdate 就是一次真实
                 // provider 响应，逐响应累加；不能拿 token_usage 整体替换盖过来——
                 // 那个只是最近一次响应的上下文口径。
-                state.turn_tokens = state.turn_tokens.saturating_add(u.total_tokens as u32);
+                state.turn_tokens = state.turn_tokens.saturating_add(u.total_tokens);
                 // 每个 TokenCount 带的是一次具体 provider 响应，必须整体替换。
                 // 不能将工具循环中不同模型调用的 prompt/completion/cache 字段拼成一条。
                 state.token_usage = Some(u.clone());
@@ -1218,11 +1218,7 @@ pub async fn handle_stream_update(
         StreamMessage::McpStatus { ready, error } => {
             state.mcp_ready = ready;
             if let Some(e) = error.as_deref() {
-                emit_status_text(
-                    state,
-                    0,
-                    &i18n::t1("ui.status.error").replace("{error}", &e),
-                );
+                emit_status_text(state, 0, &i18n::t1("ui.status.error").replace("{error}", e));
             }
         }
         StreamMessage::McpServers(_) => {}

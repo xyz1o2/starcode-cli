@@ -18,12 +18,6 @@ pub(crate) fn render_non_tool_entry_blocks(
     let theme = state.theme_manager.current();
     let _theme_scope = crate::ui::themes::ThemeManager::enter_theme(theme);
     let mut blocks = Vec::new();
-    let is_status_line = |s: &str| {
-        let t = s.trim();
-        crate::core::i18n::status_prefixes()
-            .iter()
-            .any(|prefix| t.starts_with(prefix))
-    };
 
     let is_streaming_now = entry.is_streaming == Some(true);
     let cancelling = state.cancelling_since.is_some();
@@ -35,415 +29,15 @@ pub(crate) fn render_non_tool_entry_blocks(
             blocks.push(super::welcome_header::welcome_header_lines(state));
         }
         ChatEntryType::Assistant => {
-            // 打字机只截"源文本"，截完再 sanitize：按字符截断必须发生在原文上，
-            // 否则 sanitize 后的字符数偏差会让进度与内容错位。
-            //
-            // 只要这个条目**还有没铺完的进度**就按进度截 —— 不只是"正在流式"时。
-            // 流结束后进度还在"落针"（见 `TypewriterState::advance`），
-            // 这时候若直接显示全文，剩下的字会整块弹出来。
-            let visible_source = if entry_idx != usize::MAX {
-                state.typewriter.preview(entry_idx, &entry.content)
-            } else {
-                std::borrow::Cow::Borrowed(entry.content.as_str())
-            };
-            let display_content = crate::ui::utils::text::sanitize_for_tui(&visible_source);
-            if let Some(reasoning) = &entry.reasoning_content {
-                let reasoning_display = crate::ui::utils::text::sanitize_for_tui(reasoning);
-                // 过滤掉空的或无意义的 thinking 内容
-                let reasoning_trimmed = reasoning_display.trim();
-                // 「至少 5 个字符才算有意义」这条阈值会让思考块**半途才冒出来**：
-                // 推理刚开始时正文不足 6 个字符 → 整块不渲染；等流过了阈值 →
-                // 块突然出现。视觉上就是"闪"了一下。
-                //
-                // 现在：有任何非空正文就渲染（只有 "empty" 这种占位串除外）。
-                //
-                // 只有实际收到正文才渲染 thinking；空的 provider 占位不会生成
-                // 一个用户可见的 Thought 标题。
-                let is_meaningful = !reasoning_trimmed.is_empty() && reasoning_trimmed != "empty";
-
-                if is_meaningful {
-                    // thinking 折叠头（含 `∴ Thought for Xs` 耗时标签）一旦出现就保留
-                    // 在会话里，不再按"完成多久"自动隐藏。
-                    //
-                    // 旧行为靠一个 30 秒宽限窗口判断可见性，完成 30 秒后整块连带耗时
-                    // 标签一起消失；可重启读回历史时又一直可见（完成时刻 serde skip，
-                    // 恢复出来是 None）——同一条历史里前后表现不一致，用户没法预期它
-                    // 在哪。窗口移除后统一为"始终可见"。
-                    //
-                    // 折叠态只占一行；想看正文用 Ctrl+O / Tab 切展开模式。
-                    let is_expanded = state.is_thinking_expanded(entry_idx, is_streaming_now);
-
-                    // 间距规则（对标 Claude Code：只有"块的顶部 margin"一个所有者）：
-                    // thinking 块前不另加空行 — entry 级 leading blank 已提供分隔，
-                    // 此处再加会叠加成双空行
-
-                    // 标签颜色随状态变化（对标 Claude Code：思考中亮、完成后
-                    // 降为弱化色）。思考中用 primary + 加粗 + 斜体：
-                    // - primary 各主题都是鲜艳强调色（secondary 在 10/13 套
-                    //   主题里和 inactive 同色，不能用）
-                    // - 加粗是主题无关的兜底：就算某主题色值接近，粗细差异
-                    //   也肉眼可见
-                    // 与流式光标 ▌（primary+BOLD）同一视觉语言。
-                    let label_style = if is_streaming_now || cancelling {
-                        Style::default()
-                            .fg(theme.primary)
-                            .add_modifier(Modifier::ITALIC | Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme.inactive)
-                    };
-
-                    // 头部随状态变化。三种形态：
-                    // 进行中   → `∴ Thinking 5s…`（计时器实时走动）
-                    // 已完成   → `∴ Thought for 14s`
-                    // 取消中   → `∴ Canceling…`
-                    //
-                    // 进行中为什么也带耗时：只写"Thinking…"的话，用户看不出模型
-                    // 是在推进还是卡住了 —— 一行实时走动的时间（"Thinking 12s…"）
-                    // 才能区分"想得久"和"卡住了"。业界一致做法（Cursor /
-                    // Backstage 的 `"Thinking ${elapsedSeconds}s…"`）。
-                    // token 后缀（两种状态都显示）：正文为空时占位串
-                    // 估不出 1 个 token，就不挂后缀。
-                    //
-                    // 带 `~` 前缀：Claude Code 头部没有 token 数，它的真实计数
-                    // 走 spinner 行（`↓ 8.7k tokens`）且依赖 provider 在思考期
-                    // 回传增量 usage —— 2.1.178 起 thinking 阶段已经拿不到。
-                    // 我们这里是字符数估算，不是 provider 计数，必须标出来；
-                    // 与状态栏 fallback 的 `~Xk` 同一视觉语言。
-                    let token_suffix = match estimate_reasoning_tokens(reasoning_trimmed) {
-                        0 => String::new(),
-                        n => format!(" · ~{} tokens", n),
-                    };
-                    let header_text = if cancelling {
-                        format!("{}…", crate::core::i18n::t1("ui.thinking.cancelling"))
-                    } else {
-                        match entry.reasoning_finished_elapsed_ms {
-                            Some(ms) => format!(
-                                "{} {}{}",
-                                crate::core::i18n::t1("ui.thinking.thought_for"),
-                                format_thinking_duration(ms),
-                                token_suffix,
-                            ),
-                            // 进行中：现在态 + 实时耗时。
-                            //
-                            // 耗时基准是**这个块自己的**开始时刻
-                            // （`reasoning_started_at`），不是回合起点 ——
-                            // 一轮里有多个思考块时，用回合起点会让每个块都显示
-                            // 同一个"从回合开始算"的时间。
-                            None if is_streaming_now => {
-                                let label = crate::core::i18n::t1("ui.thinking.in_progress");
-                                match entry.reasoning_started_at {
-                                    Some(started) => format!(
-                                        "{} {}{}…",
-                                        label,
-                                        format_thinking_duration(started.elapsed().as_millis()),
-                                        token_suffix,
-                                    ),
-                                    None => format!("{label}{}…", token_suffix),
-                                }
-                            }
-                            // 历史会话恢复的条目既没有冻结耗时、也不在流式里 ——
-                            // 用过去态，别让它永远停在 "Thinking"。
-                            None => format!(
-                                "{}{}",
-                                crate::core::i18n::t1("ui.thinking.past"),
-                                token_suffix,
-                            ),
-                        }
-                    };
-                    let thinking_marker = if is_streaming_now && !cancelling {
-                        crate::ui::components::common::spinner::get_thinking_marker_frame(
-                            state.animation_tick,
-                        )
-                    } else {
-                        entry.reasoning_finished_marker.as_deref().unwrap_or("∴")
-                    };
-
-                    if is_expanded {
-                        // 展开态：头部（不重复展开提示）
-                        let mut header = vec![Line::from(vec![
-                            Span::styled(format!("{} ", thinking_marker), label_style),
-                            Span::styled(header_text, label_style),
-                        ])];
-                        super::chat_history::apply_expanded_block_background(
-                            &mut header,
-                            wrap_width.saturating_add(2),
-                            theme.thinking_bg,
-                            theme,
-                        );
-                        blocks.push(header);
-
-                        // 内容：dim 色 + 缩进 2 列，逐行渲染不走 markdown 段落排版。
-                        //
-                        // 宽度：按终端宽折行（对标 CC，2026-11-13 取消 100 列封顶
-                        // —— 封顶让宽屏上内容钉死在左边、右侧大片留白）。
-                        let content_width = wrap_width.saturating_sub(2);
-
-                        // 折行续行比首行多缩进 `HANGING_INDENT` 列：续行此前与源新行
-                        // 前缀完全相同（都是 2 空格），长行折行后看不出哪里是断点，
-                        // 读起来像一长条没有换行的面条。
-                        const HANGING_INDENT: &str = "  ";
-                        let thinking_style = if is_streaming_now || cancelling {
-                            Style::default()
-                                .fg(theme.primary)
-                                .add_modifier(Modifier::ITALIC)
-                        } else {
-                            Style::default().fg(theme.inactive)
-                        };
-                        let mut thinking_lines: Vec<Line<'static>> = Vec::new();
-                        let mut fence_lang: Option<String> = None;
-                        let mut fence_buf: Vec<String> = Vec::new();
-                        let mut pending_blank = false;
-                        for raw_line in reasoning_display.lines() {
-                            let line = raw_line.trim_end();
-
-                            // ``` 围栏：开段记语言，闭段整块渲染；围栏内的行
-                            // 攒进 buffer，不做行内 markdown 解析
-                            if let Some(rest) = line.trim_start().strip_prefix("```") {
-                                // 延迟补空行：连续源空行折叠成一个，且只在下一行
-                                // 真的有内容时补 —— 块尾的空行因此不会被渲染出来
-                                if pending_blank {
-                                    pending_blank = false;
-                                    if !thinking_lines.is_empty() {
-                                        thinking_lines.push(Line::from(""));
-                                    }
-                                }
-                                if fence_lang.is_none() {
-                                    fence_lang = Some(rest.trim().to_string());
-                                } else {
-                                    thinking_lines.extend(
-                                        crate::utils::markdown_parser::render_thinking_code_segment(
-                                            &fence_buf.join("\n"),
-                                            fence_lang.as_deref().unwrap_or(""),
-                                            Some(content_width),
-                                        ),
-                                    );
-                                    fence_lang = None;
-                                }
-                                continue;
-                            }
-                            if fence_lang.is_some() {
-                                fence_buf.push(line.to_string());
-                                continue;
-                            }
-
-                            if line.trim().is_empty() {
-                                // 源空行 = 段落分隔。只置标记、不立刻落行：真正的
-                                // 空行在"下一行有内容时"才补，这样尾部连续空行不会在
-                                // 块尾留下悬空行。围栏内的空行由上面的
-                                // `fence_lang.is_some()` 分支接管，不走这里。
-                                pending_blank = true;
-                                continue;
-                            }
-                            if pending_blank {
-                                pending_blank = false;
-                                if !thinking_lines.is_empty() {
-                                    thinking_lines.push(Line::from(""));
-                                }
-                            }
-                            let indent = line.len() - line.trim_start().len();
-                            let indent_width =
-                                crate::ui::utils::render::display_width(&line[..indent]);
-                            let first_width = content_width.saturating_sub(indent_width);
-                            // 续行要多让出 `HANGING_INDENT` 的宽度，否则加上缩进
-                            // 后会超出 `content_width`
-                            let rest_width =
-                                first_width.saturating_sub(HANGING_INDENT.len()).max(2);
-                            let wrapped = crate::ui::utils::render::wrap_char_ranges(
-                                &line.chars().collect::<Vec<_>>(),
-                                first_width,
-                                rest_width,
-                            )
-                            .into_iter()
-                            .map(|(start, end)| {
-                                line.chars()
-                                    .skip(start)
-                                    .take(end - start)
-                                    .collect::<String>()
-                            });
-                            for (line_idx, w) in wrapped.into_iter().enumerate() {
-                                let prefix = if line_idx == 0 {
-                                    "  ".to_string()
-                                } else {
-                                    format!("  {}{}", &line[..indent], HANGING_INDENT)
-                                };
-                                let mut spans = vec![Span::raw(prefix)];
-                                spans.extend(thinking_line_spans(
-                                    &w,
-                                    thinking_style,
-                                    line_idx == 0,
-                                ));
-                                // 围栏行等剥掉标记后为空：整行跳过，不留悬空行
-                                if spans.len() > 1 {
-                                    thinking_lines.push(Line::from(spans));
-                                }
-                            }
-                        }
-                        // 流式期间闭合 ``` 可能还没到：把攒着的半截代码段
-                        // 照常渲染，随流式增长逐帧补全
-                        if fence_lang.is_some() {
-                            thinking_lines.extend(
-                                crate::utils::markdown_parser::render_thinking_code_segment(
-                                    &fence_buf.join("\n"),
-                                    fence_lang.as_deref().unwrap_or(""),
-                                    Some(content_width),
-                                ),
-                            );
-                        }
-                        if thinking_lines.is_empty() {
-                            let mut spans = vec![Span::raw("  ")];
-                            spans.extend(thinking_line_spans(
-                                reasoning_trimmed,
-                                thinking_style,
-                                true,
-                            ));
-                            thinking_lines.push(Line::from(spans));
-                        }
-                        super::chat_history::apply_expanded_block_background(
-                            &mut thinking_lines,
-                            wrap_width.saturating_add(2),
-                            theme.thinking_bg,
-                            theme,
-                        );
-                        blocks.push(thinking_lines);
-                    } else if !is_streaming_now && !cancelling {
-                        // 折叠态 + 已完成：这一块唯一的形态 —— 一条记录。
-                        // `∴ Thought for 14s  (ctrl+o to expand)`
-                        //
-                        // 之前"折叠 + 进行中"时什么都不渲染，理由是避免与输入框上方的
-                        // spinner 行重复。但这导致用户手动收缩进行中的思考块时，
-                        // 整块消失，用户会困惑"我的思考块去哪了"。
-                        //
-                        // 新策略：折叠 + 进行中时显示简短占位符（不带展开提示），
-                        // 折叠 + 已完成时显示完整标题（带展开提示）。
-                        let header_spans = vec![
-                            Span::styled(format!("{} ", thinking_marker), label_style),
-                            Span::styled(header_text.clone(), label_style),
-                            Span::styled(
-                                format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
-                                theme.subtle_style(),
-                            ),
-                        ];
-                        blocks.push(vec![Line::from(header_spans)]);
-                    } else if is_streaming_now && !cancelling {
-                        // 折叠态 + 进行中：**和完成态用同一套结构**（标记 + 标签 +
-                        // 展开提示），只有文案与配色不同。
-                        //
-                        // 以前进行中是不带提示的短占位符（"∴ Thinking"），完成瞬间
-                        // 才补上 "  (ctrl+o to expand)" —— 行宽从 11 列暴涨到 ~39 列，
-                        // 窄终端里当场折行 → 文档高度 +1 → 视口整体下移一格。
-                        // 用户看到的就是"思考块一结束屏幕就跳一下"（闪屏）。
-                        //
-                        // 结构恒定 → 只有标签文案变化（"Thinking…" → "Thought for
-                        // 14s"，+6 列），绝大多数终端不会因此折行。
-                        let header_spans = vec![
-                            Span::styled(format!("{} ", thinking_marker), label_style),
-                            Span::styled(header_text, label_style),
-                            Span::styled(
-                                format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
-                                theme.subtle_style(),
-                            ),
-                        ];
-                        blocks.push(vec![Line::from(header_spans)]);
-                    }
-                    // 顶部 margin 规则：正文块的"顶部空行"是 thinking 与正文之间
-                    // 唯一的间隔来源；只在正文确实会渲染时才加，避免条目尾部悬空行
-                    // 与下一个条目的 leading blank 叠加成双空行
-                    if !entry.content.trim().is_empty() {
-                        blocks.push(vec![Line::from("")]);
-                    }
-                }
-            }
-
-            // 此前这里在"还没有正文、模型正在思考"时先渲染一条 `∴ Thinking…` 占位。
-            // 已删除：那同样是在正文里抢实时状态的活，而输入框上方的 spinner 行
-            // 就在两行之下说着同一句话。此处 content 为空，正文分支自然什么都不出。
-            if is_status_line(&display_content) {
-                // 状态行**也要折行**。
-                //
-                // 这里原来只推一条 `Line` + 一个装着全文的 `Span`：不折行、不封顶、
-                // 也不处理内嵌换行。而 `"Error: "` 正在 `i18n::status_prefixes` 里 ——
-                // 也就是说，整个应用里最长的那种单行字符串（provider 错误全文，
-                // 常常几百个字符）恰好是唯一一条永不折行的路径。它一路冲出右边界，
-                // 在半个单词上被截掉（"…status 429 Too M"）。
-                //
-                // 仍然不走去 markdown 排版：状态行里常有 `*`、`_`、反引号和 URL，
-                // 当正文解析会把它们吃成斜体/代码/链接。但折行必须和正文同一套，
-                // 否则窄窗口下同一条消息里的两种文本宽度上限还不一样。
-                //
-                // 错误类状态行（`Error: ` / `异常：` 前缀）用 `theme.error`：
-                // 失败必须和普通状态一眼可分 —— 服务器原始反馈全文（含
-                // `Original error:` 一段）就在这条里。
-                let is_error_status = crate::core::i18n::error_status_prefixes()
-                    .iter()
-                    .any(|prefix| display_content.trim().starts_with(prefix));
-                let status_style = if is_error_status {
-                    Style::default().fg(theme.error)
-                } else {
-                    Style::default().fg(theme.secondary)
-                };
-                let status_text = display_content.trim();
-                // 续行比首行多缩进 2 列：折行后看不出哪里是断点，错误全文读起来
-                // 会像一长条没有换行的面条（与 thinking 展开态同一个理由）。
-                const STATUS_HANGING_INDENT: &str = "  ";
-                let first_width = wrap_width;
-                // 续行要多让出缩进的宽度，否则加上缩进后会超出 `first_width`
-                let rest_width = first_width
-                    .saturating_sub(STATUS_HANGING_INDENT.len())
-                    .max(2);
-                let chars: Vec<char> = status_text.chars().collect();
-                for (idx, (start, end)) in
-                    crate::ui::utils::render::wrap_char_ranges(&chars, first_width, rest_width)
-                        .into_iter()
-                        .enumerate()
-                {
-                    let lead = if idx == 0 { "" } else { STATUS_HANGING_INDENT };
-                    blocks.push(vec![Line::from(Span::styled(
-                        format!("{lead}{}", chars[start..end].iter().collect::<String>()),
-                        status_style,
-                    ))]);
-                }
-            } else if !display_content.trim().is_empty() {
-                // 折行宽度流式与完成必须**同一个值**。旧实现流式预留 1 列光标位
-                // （完成态没有光标就不预留），流结束的瞬间整段按新宽度重新折行，
-                // 用户看到的就是"回复一完成文字全跳一下"。
-                // 现在一律预留 1 列：
-                // - 打字机的 ▌ 追加在折行之后，预留让任何一帧都不超宽；
-                // - 完成后这 1 列只是留白，肉眼无感，换流→完成零重排。
-                let body_width = wrap_width.saturating_sub(1);
-                let mut lines = crate::ui::utils::render::build_assistant_body_block(
-                    &display_content,
-                    is_streaming_now,
-                    body_width,
-                );
-                // If markdown parsing returned empty lines but content exists,
-                // render as plain text (handles edge cases like thinking-only responses)
-                if lines.is_empty() && !display_content.trim().is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        display_content.trim().to_string(),
-                        Style::default().fg(theme.foreground),
-                    )));
-                }
-                // No prefix for assistant messages — clean layout like Claude Code
-                if is_streaming_now {
-                    if let Some(last) = lines.last_mut() {
-                        last.spans.push(Span::styled(
-                            "▌",
-                            Style::default()
-                                .fg(theme.primary)
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                    } else {
-                        lines.push(Line::from(Span::styled(
-                            "▌",
-                            Style::default()
-                                .fg(theme.primary)
-                                .add_modifier(Modifier::BOLD),
-                        )));
-                    }
-                }
-                // 每条回复的成本显示已移除（不再追加 "$x.xxxx"）
-                blocks.push(lines);
-            }
+            blocks.extend(render_assistant_entry(
+                state,
+                entry,
+                entry_idx,
+                wrap_width,
+                theme,
+                cancelling,
+                is_streaming_now,
+            ));
         }
         ChatEntryType::User => {
             const USER_PREFIX: &str = "> ";
@@ -506,6 +100,425 @@ pub(crate) fn render_non_tool_entry_blocks(
 /// （需要逐行紧凑渲染），但模型输出的行内标记也不该把 `**` 原样亮出来。
 /// 未闭合的标记按字面保留；`` ``` `` 围栏行剥掉标记后为空时返回空 Vec，
 /// 由调用方跳过该行。
+/// 渲染 assistant 正文、thinking 折叠块与状态行。
+fn render_assistant_entry(
+    state: &ChatState,
+    entry: &crate::types::ChatEntry,
+    entry_idx: usize,
+    wrap_width: usize,
+    theme: &crate::ui::themes::Theme,
+    cancelling: bool,
+    is_streaming_now: bool,
+) -> Vec<Vec<Line<'static>>> {
+    let is_status_line = |s: &str| {
+        let t = s.trim();
+        crate::core::i18n::status_prefixes()
+            .iter()
+            .any(|prefix| t.starts_with(prefix))
+    };
+    let mut blocks = Vec::new();
+    // 打字机只截"源文本"，截完再 sanitize：按字符截断必须发生在原文上，
+    // 否则 sanitize 后的字符数偏差会让进度与内容错位。
+    //
+    // 只要这个条目**还有没铺完的进度**就按进度截 —— 不只是"正在流式"时。
+    // 流结束后进度还在"落针"（见 `TypewriterState::advance`），
+    // 这时候若直接显示全文，剩下的字会整块弹出来。
+    let visible_source = if entry_idx != usize::MAX {
+        state.typewriter.preview(entry_idx, &entry.content)
+    } else {
+        std::borrow::Cow::Borrowed(entry.content.as_str())
+    };
+    let display_content = crate::ui::utils::text::sanitize_for_tui(&visible_source);
+    if let Some(reasoning) = &entry.reasoning_content {
+        let reasoning_display = crate::ui::utils::text::sanitize_for_tui(reasoning);
+        // 过滤掉空的或无意义的 thinking 内容
+        let reasoning_trimmed = reasoning_display.trim();
+        // 「至少 5 个字符才算有意义」这条阈值会让思考块**半途才冒出来**：
+        // 推理刚开始时正文不足 6 个字符 → 整块不渲染；等流过了阈值 →
+        // 块突然出现。视觉上就是"闪"了一下。
+        //
+        // 现在：有任何非空正文就渲染（只有 "empty" 这种占位串除外）。
+        //
+        // 只有实际收到正文才渲染 thinking；空的 provider 占位不会生成
+        // 一个用户可见的 Thought 标题。
+        let is_meaningful = !reasoning_trimmed.is_empty() && reasoning_trimmed != "empty";
+
+        if is_meaningful {
+            // thinking 折叠头（含 `∴ Thought for Xs` 耗时标签）一旦出现就保留
+            // 在会话里，不再按"完成多久"自动隐藏。
+            //
+            // 旧行为靠一个 30 秒宽限窗口判断可见性，完成 30 秒后整块连带耗时
+            // 标签一起消失；可重启读回历史时又一直可见（完成时刻 serde skip，
+            // 恢复出来是 None）——同一条历史里前后表现不一致，用户没法预期它
+            // 在哪。窗口移除后统一为"始终可见"。
+            //
+            // 折叠态只占一行；想看正文用 Ctrl+O / Tab 切展开模式。
+            let is_expanded = state.is_thinking_expanded(entry_idx, is_streaming_now);
+
+            // 间距规则（对标 Claude Code：只有"块的顶部 margin"一个所有者）：
+            // thinking 块前不另加空行 — entry 级 leading blank 已提供分隔，
+            // 此处再加会叠加成双空行
+
+            // 标签颜色随状态变化（对标 Claude Code：思考中亮、完成后
+            // 降为弱化色）。思考中用 primary + 加粗 + 斜体：
+            // - primary 各主题都是鲜艳强调色（secondary 在 10/13 套
+            //   主题里和 inactive 同色，不能用）
+            // - 加粗是主题无关的兜底：就算某主题色值接近，粗细差异
+            //   也肉眼可见
+            // 与流式光标 ▌（primary+BOLD）同一视觉语言。
+            let label_style = if is_streaming_now || cancelling {
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::ITALIC | Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.inactive)
+            };
+
+            // 头部随状态变化。三种形态：
+            // 进行中   → `∴ Thinking 5s…`（计时器实时走动）
+            // 已完成   → `∴ Thought for 14s`
+            // 取消中   → `∴ Canceling…`
+            //
+            // 进行中为什么也带耗时：只写"Thinking…"的话，用户看不出模型
+            // 是在推进还是卡住了 —— 一行实时走动的时间（"Thinking 12s…"）
+            // 才能区分"想得久"和"卡住了"。业界一致做法（Cursor /
+            // Backstage 的 `"Thinking ${elapsedSeconds}s…"`）。
+            // token 后缀（两种状态都显示）：正文为空时占位串
+            // 估不出 1 个 token，就不挂后缀。
+            //
+            // 带 `~` 前缀：Claude Code 头部没有 token 数，它的真实计数
+            // 走 spinner 行（`↓ 8.7k tokens`）且依赖 provider 在思考期
+            // 回传增量 usage —— 2.1.178 起 thinking 阶段已经拿不到。
+            // 我们这里是字符数估算，不是 provider 计数，必须标出来；
+            // 与状态栏 fallback 的 `~Xk` 同一视觉语言。
+            let token_suffix = match estimate_reasoning_tokens(reasoning_trimmed) {
+                0 => String::new(),
+                n => format!(" · ~{} tokens", n),
+            };
+            let header_text = if cancelling {
+                format!("{}…", crate::core::i18n::t1("ui.thinking.cancelling"))
+            } else {
+                match entry.reasoning_finished_elapsed_ms {
+                    Some(ms) => format!(
+                        "{} {}{}",
+                        crate::core::i18n::t1("ui.thinking.thought_for"),
+                        format_thinking_duration(ms),
+                        token_suffix,
+                    ),
+                    // 进行中：现在态 + 实时耗时。
+                    //
+                    // 耗时基准是**这个块自己的**开始时刻
+                    // （`reasoning_started_at`），不是回合起点 ——
+                    // 一轮里有多个思考块时，用回合起点会让每个块都显示
+                    // 同一个"从回合开始算"的时间。
+                    None if is_streaming_now => {
+                        let label = crate::core::i18n::t1("ui.thinking.in_progress");
+                        match entry.reasoning_started_at {
+                            Some(started) => format!(
+                                "{} {}{}…",
+                                label,
+                                format_thinking_duration(started.elapsed().as_millis()),
+                                token_suffix,
+                            ),
+                            None => format!("{label}{}…", token_suffix),
+                        }
+                    }
+                    // 历史会话恢复的条目既没有冻结耗时、也不在流式里 ——
+                    // 用过去态，别让它永远停在 "Thinking"。
+                    None => format!(
+                        "{}{}",
+                        crate::core::i18n::t1("ui.thinking.past"),
+                        token_suffix,
+                    ),
+                }
+            };
+            let thinking_marker = if is_streaming_now && !cancelling {
+                crate::ui::components::common::spinner::get_thinking_marker_frame(
+                    state.animation_tick,
+                )
+            } else {
+                entry.reasoning_finished_marker.as_deref().unwrap_or("∴")
+            };
+
+            if is_expanded {
+                // 展开态：头部（不重复展开提示）
+                let mut header = vec![Line::from(vec![
+                    Span::styled(format!("{} ", thinking_marker), label_style),
+                    Span::styled(header_text, label_style),
+                ])];
+                super::chat_history::apply_expanded_block_background(
+                    &mut header,
+                    wrap_width.saturating_add(2),
+                    theme.thinking_bg,
+                    theme,
+                );
+                blocks.push(header);
+
+                // 内容：dim 色 + 缩进 2 列，逐行渲染不走 markdown 段落排版。
+                //
+                // 宽度：按终端宽折行（对标 CC，2026-11-13 取消 100 列封顶
+                // —— 封顶让宽屏上内容钉死在左边、右侧大片留白）。
+                let content_width = wrap_width.saturating_sub(2);
+
+                // 折行续行比首行多缩进 `HANGING_INDENT` 列：续行此前与源新行
+                // 前缀完全相同（都是 2 空格），长行折行后看不出哪里是断点，
+                // 读起来像一长条没有换行的面条。
+                const HANGING_INDENT: &str = "  ";
+                let thinking_style = if is_streaming_now || cancelling {
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::ITALIC)
+                } else {
+                    Style::default().fg(theme.inactive)
+                };
+                let mut thinking_lines: Vec<Line<'static>> = Vec::new();
+                let mut fence_lang: Option<String> = None;
+                let mut fence_buf: Vec<String> = Vec::new();
+                let mut pending_blank = false;
+                for raw_line in reasoning_display.lines() {
+                    let line = raw_line.trim_end();
+
+                    // ``` 围栏：开段记语言，闭段整块渲染；围栏内的行
+                    // 攒进 buffer，不做行内 markdown 解析
+                    if let Some(rest) = line.trim_start().strip_prefix("```") {
+                        // 延迟补空行：连续源空行折叠成一个，且只在下一行
+                        // 真的有内容时补 —— 块尾的空行因此不会被渲染出来
+                        if pending_blank {
+                            pending_blank = false;
+                            if !thinking_lines.is_empty() {
+                                thinking_lines.push(Line::from(""));
+                            }
+                        }
+                        if fence_lang.is_none() {
+                            fence_lang = Some(rest.trim().to_string());
+                        } else {
+                            thinking_lines.extend(
+                                crate::utils::markdown_parser::render_thinking_code_segment(
+                                    &fence_buf.join("\n"),
+                                    fence_lang.as_deref().unwrap_or(""),
+                                    Some(content_width),
+                                ),
+                            );
+                            fence_lang = None;
+                        }
+                        continue;
+                    }
+                    if fence_lang.is_some() {
+                        fence_buf.push(line.to_string());
+                        continue;
+                    }
+
+                    if line.trim().is_empty() {
+                        // 源空行 = 段落分隔。只置标记、不立刻落行：真正的
+                        // 空行在"下一行有内容时"才补，这样尾部连续空行不会在
+                        // 块尾留下悬空行。围栏内的空行由上面的
+                        // `fence_lang.is_some()` 分支接管，不走这里。
+                        pending_blank = true;
+                        continue;
+                    }
+                    if pending_blank {
+                        pending_blank = false;
+                        if !thinking_lines.is_empty() {
+                            thinking_lines.push(Line::from(""));
+                        }
+                    }
+                    let indent = line.len() - line.trim_start().len();
+                    let indent_width = crate::ui::utils::render::display_width(&line[..indent]);
+                    let first_width = content_width.saturating_sub(indent_width);
+                    // 续行要多让出 `HANGING_INDENT` 的宽度，否则加上缩进
+                    // 后会超出 `content_width`
+                    let rest_width = first_width.saturating_sub(HANGING_INDENT.len()).max(2);
+                    let wrapped = crate::ui::utils::render::wrap_char_ranges(
+                        &line.chars().collect::<Vec<_>>(),
+                        first_width,
+                        rest_width,
+                    )
+                    .into_iter()
+                    .map(|(start, end)| {
+                        line.chars()
+                            .skip(start)
+                            .take(end - start)
+                            .collect::<String>()
+                    });
+                    for (line_idx, w) in wrapped.into_iter().enumerate() {
+                        let prefix = if line_idx == 0 {
+                            "  ".to_string()
+                        } else {
+                            format!("  {}{}", &line[..indent], HANGING_INDENT)
+                        };
+                        let mut spans = vec![Span::raw(prefix)];
+                        spans.extend(thinking_line_spans(&w, thinking_style, line_idx == 0));
+                        // 围栏行等剥掉标记后为空：整行跳过，不留悬空行
+                        if spans.len() > 1 {
+                            thinking_lines.push(Line::from(spans));
+                        }
+                    }
+                }
+                // 流式期间闭合 ``` 可能还没到：把攒着的半截代码段
+                // 照常渲染，随流式增长逐帧补全
+                if fence_lang.is_some() {
+                    thinking_lines.extend(
+                        crate::utils::markdown_parser::render_thinking_code_segment(
+                            &fence_buf.join("\n"),
+                            fence_lang.as_deref().unwrap_or(""),
+                            Some(content_width),
+                        ),
+                    );
+                }
+                if thinking_lines.is_empty() {
+                    let mut spans = vec![Span::raw("  ")];
+                    spans.extend(thinking_line_spans(reasoning_trimmed, thinking_style, true));
+                    thinking_lines.push(Line::from(spans));
+                }
+                super::chat_history::apply_expanded_block_background(
+                    &mut thinking_lines,
+                    wrap_width.saturating_add(2),
+                    theme.thinking_bg,
+                    theme,
+                );
+                blocks.push(thinking_lines);
+            } else if !is_streaming_now && !cancelling {
+                // 折叠态 + 已完成：这一块唯一的形态 —— 一条记录。
+                // `∴ Thought for 14s  (ctrl+o to expand)`
+                //
+                // 之前"折叠 + 进行中"时什么都不渲染，理由是避免与输入框上方的
+                // spinner 行重复。但这导致用户手动收缩进行中的思考块时，
+                // 整块消失，用户会困惑"我的思考块去哪了"。
+                //
+                // 新策略：折叠 + 进行中时显示简短占位符（不带展开提示），
+                // 折叠 + 已完成时显示完整标题（带展开提示）。
+                let header_spans = vec![
+                    Span::styled(format!("{} ", thinking_marker), label_style),
+                    Span::styled(header_text.clone(), label_style),
+                    Span::styled(
+                        format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
+                        theme.subtle_style(),
+                    ),
+                ];
+                blocks.push(vec![Line::from(header_spans)]);
+            } else if is_streaming_now && !cancelling {
+                // 折叠态 + 进行中：**和完成态用同一套结构**（标记 + 标签 +
+                // 展开提示），只有文案与配色不同。
+                //
+                // 以前进行中是不带提示的短占位符（"∴ Thinking"），完成瞬间
+                // 才补上 "  (ctrl+o to expand)" —— 行宽从 11 列暴涨到 ~39 列，
+                // 窄终端里当场折行 → 文档高度 +1 → 视口整体下移一格。
+                // 用户看到的就是"思考块一结束屏幕就跳一下"（闪屏）。
+                //
+                // 结构恒定 → 只有标签文案变化（"Thinking…" → "Thought for
+                // 14s"，+6 列），绝大多数终端不会因此折行。
+                let header_spans = vec![
+                    Span::styled(format!("{} ", thinking_marker), label_style),
+                    Span::styled(header_text, label_style),
+                    Span::styled(
+                        format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
+                        theme.subtle_style(),
+                    ),
+                ];
+                blocks.push(vec![Line::from(header_spans)]);
+            }
+            // 顶部 margin 规则：正文块的"顶部空行"是 thinking 与正文之间
+            // 唯一的间隔来源；只在正文确实会渲染时才加，避免条目尾部悬空行
+            // 与下一个条目的 leading blank 叠加成双空行
+            if !entry.content.trim().is_empty() {
+                blocks.push(vec![Line::from("")]);
+            }
+        }
+    }
+
+    // 此前这里在"还没有正文、模型正在思考"时先渲染一条 `∴ Thinking…` 占位。
+    // 已删除：那同样是在正文里抢实时状态的活，而输入框上方的 spinner 行
+    // 就在两行之下说着同一句话。此处 content 为空，正文分支自然什么都不出。
+    if is_status_line(&display_content) {
+        // 状态行**也要折行**。
+        //
+        // 这里原来只推一条 `Line` + 一个装着全文的 `Span`：不折行、不封顶、
+        // 也不处理内嵌换行。而 `"Error: "` 正在 `i18n::status_prefixes` 里 ——
+        // 也就是说，整个应用里最长的那种单行字符串（provider 错误全文，
+        // 常常几百个字符）恰好是唯一一条永不折行的路径。它一路冲出右边界，
+        // 在半个单词上被截掉（"…status 429 Too M"）。
+        //
+        // 仍然不走去 markdown 排版：状态行里常有 `*`、`_`、反引号和 URL，
+        // 当正文解析会把它们吃成斜体/代码/链接。但折行必须和正文同一套，
+        // 否则窄窗口下同一条消息里的两种文本宽度上限还不一样。
+        //
+        // 错误类状态行（`Error: ` / `异常：` 前缀）用 `theme.error`：
+        // 失败必须和普通状态一眼可分 —— 服务器原始反馈全文（含
+        // `Original error:` 一段）就在这条里。
+        let is_error_status = crate::core::i18n::error_status_prefixes()
+            .iter()
+            .any(|prefix| display_content.trim().starts_with(prefix));
+        let status_style = if is_error_status {
+            Style::default().fg(theme.error)
+        } else {
+            Style::default().fg(theme.secondary)
+        };
+        let status_text = display_content.trim();
+        // 续行比首行多缩进 2 列：折行后看不出哪里是断点，错误全文读起来
+        // 会像一长条没有换行的面条（与 thinking 展开态同一个理由）。
+        const STATUS_HANGING_INDENT: &str = "  ";
+        let first_width = wrap_width;
+        // 续行要多让出缩进的宽度，否则加上缩进后会超出 `first_width`
+        let rest_width = first_width
+            .saturating_sub(STATUS_HANGING_INDENT.len())
+            .max(2);
+        let chars: Vec<char> = status_text.chars().collect();
+        for (idx, (start, end)) in
+            crate::ui::utils::render::wrap_char_ranges(&chars, first_width, rest_width)
+                .into_iter()
+                .enumerate()
+        {
+            let lead = if idx == 0 { "" } else { STATUS_HANGING_INDENT };
+            blocks.push(vec![Line::from(Span::styled(
+                format!("{lead}{}", chars[start..end].iter().collect::<String>()),
+                status_style,
+            ))]);
+        }
+    } else if !display_content.trim().is_empty() {
+        // 折行宽度流式与完成必须**同一个值**。旧实现流式预留 1 列光标位
+        // （完成态没有光标就不预留），流结束的瞬间整段按新宽度重新折行，
+        // 用户看到的就是"回复一完成文字全跳一下"。
+        // 现在一律预留 1 列：
+        // - 打字机的 ▌ 追加在折行之后，预留让任何一帧都不超宽；
+        // - 完成后这 1 列只是留白，肉眼无感，换流→完成零重排。
+        let body_width = wrap_width.saturating_sub(1);
+        let mut lines = crate::ui::utils::render::build_assistant_body_block(
+            &display_content,
+            is_streaming_now,
+            body_width,
+        );
+        // If markdown parsing returned empty lines but content exists,
+        // render as plain text (handles edge cases like thinking-only responses)
+        if lines.is_empty() && !display_content.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                display_content.trim().to_string(),
+                Style::default().fg(theme.foreground),
+            )));
+        }
+        // No prefix for assistant messages — clean layout like Claude Code
+        if is_streaming_now {
+            if let Some(last) = lines.last_mut() {
+                last.spans.push(Span::styled(
+                    "▌",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "▌",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+        }
+        // 每条回复的成本显示已移除（不再追加 "$x.xxxx"）
+        blocks.push(lines);
+    }
+    blocks
+}
+
 fn thinking_line_spans(chunk: &str, base: Style, at_line_start: bool) -> Vec<Span<'static>> {
     let mut text = chunk;
     let mut base = base;
@@ -555,7 +568,7 @@ fn thinking_line_spans(chunk: &str, base: Style, at_line_start: bool) -> Vec<Spa
         };
     }
 
-    let seg_ends_nonspace = |seg: &str| seg.chars().last().map_or(false, |c| !c.is_whitespace());
+    let seg_ends_nonspace = |seg: &str| seg.chars().last().is_some_and(|c| !c.is_whitespace());
 
     let mut i = 0usize;
     while i < chars.len() {
@@ -578,7 +591,7 @@ fn thinking_line_spans(chunk: &str, base: Style, at_line_start: bool) -> Vec<Spa
                         i += 2;
                         continue;
                     }
-                } else if chars.get(i + 2).map_or(false, |n| !n.is_whitespace()) {
+                } else if chars.get(i + 2).is_some_and(|n| !n.is_whitespace()) {
                     // 开启粗体：`**` 后非空白。前面不设限——中文标点
                     // （`：**重点**`）紧跟粗体是模型输出的大头
                     flush!();
@@ -601,7 +614,7 @@ fn thinking_line_spans(chunk: &str, base: Style, at_line_start: bool) -> Vec<Spa
             } else if seg.is_empty()
                 && chars
                     .get(i + 1)
-                    .map_or(false, |n| !n.is_whitespace() && *n != '*')
+                    .is_some_and(|n| !n.is_whitespace() && *n != '*')
             {
                 // 单星斜体只在段首开启（前面是空白/标记边界），避免 `3 * 4` 误判
                 flush!();

@@ -184,17 +184,15 @@ fn set_internal(
 
     // 预算在合法性校验之后才扣：一次被拒的写入不该消耗预算，否则模型对着
     // 一个永远改不对的值会很快把预算烧光。
-    if spend_budget {
-        if remaining_budget() == 0 {
-            return Err(format!(
-                "Self-tuning budget for this session is exhausted ({} successful changes). \
+    if spend_budget && remaining_budget() == 0 {
+        return Err(format!(
+            "Self-tuning budget for this session is exhausted ({} successful changes). \
                  The current value of `{}` stays as it is. You can still use the `reset` action to \
                  undo earlier changes, and you can describe the situation to the user instead of \
                  tuning further.",
-                budget(),
-                knob.key
-            ));
-        }
+            budget(),
+            knob.key
+        ));
     }
 
     if let Ok(mut map) = table().write() {

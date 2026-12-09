@@ -673,10 +673,8 @@ fn sanitize_tool_arguments(raw: &str) -> String {
 
     // Repair attempt 1: strip trailing commas (common LLM error)
     let no_trailing = trimmed.replace(",}", "}").replace(",]", "]");
-    if no_trailing != trimmed {
-        if serde_json::from_str::<serde_json::Value>(&no_trailing).is_ok() {
-            return no_trailing;
-        }
+    if no_trailing != trimmed && serde_json::from_str::<serde_json::Value>(&no_trailing).is_ok() {
+        return no_trailing;
     }
 
     // Repair attempt 2: balance braces — append missing closing chars
@@ -1312,21 +1310,16 @@ impl From<crate::core::policy::types::ApprovalMode> for ApprovalMode {
 }
 
 // ============ UX 改进: ThinkingEffort（思考努力级别）============
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum ThinkingEffort {
-    Off,    // 禁用思考
+    #[default]
+    Off, // 禁用思考
     Auto,   // 自动：按每次请求的本地任务特征选择档位
     Low,    // 低努力：快速简单思考
     Medium, // 中等努力：平衡思考
     High,   // 高努力：深度思考
     Xhigh,  // 超高努力：旗舰模型扩展档（对标 OpenAI/Anthropic 的 xhigh）
     Max,    // 最大努力：provider 声明支持才发原词，否则 clamp 降档
-}
-
-impl Default for ThinkingEffort {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 impl ThinkingEffort {

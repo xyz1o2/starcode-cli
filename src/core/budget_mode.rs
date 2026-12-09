@@ -46,7 +46,7 @@ impl Default for BudgetModeConfig {
 }
 
 /// 穷鬼模式统计
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BudgetModeStats {
     /// 总请求数
     pub total_requests: u64,
@@ -64,26 +64,18 @@ pub struct BudgetModeStats {
     pub total_enabled_seconds: u64,
 }
 
-impl Default for BudgetModeStats {
-    fn default() -> Self {
-        Self {
-            total_requests: 0,
-            tokens_saved: 0,
-            memory_extractions_skipped: 0,
-            prompt_suggestions_skipped: 0,
-            verification_agents_skipped: 0,
-            last_enabled_at: None,
-            total_enabled_seconds: 0,
-        }
-    }
-}
-
 /// 穷鬼模式管理器
 pub struct BudgetModeManager {
     config: Arc<RwLock<BudgetModeConfig>>,
     stats: Arc<RwLock<BudgetModeStats>>,
     config_path: Option<PathBuf>,
     enabled_since: Arc<RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
+}
+
+impl Default for BudgetModeManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BudgetModeManager {

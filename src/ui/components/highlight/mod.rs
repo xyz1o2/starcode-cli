@@ -119,6 +119,12 @@ pub struct SyntaxHighlighter {
     keywords: HashMap<&'static str, Vec<&'static str>>,
 }
 
+impl Default for SyntaxHighlighter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SyntaxHighlighter {
     pub fn new() -> Self {
         let mut keywords: HashMap<&'static str, Vec<&'static str>> = HashMap::new();

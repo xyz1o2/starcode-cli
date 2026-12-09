@@ -499,7 +499,7 @@ pub async fn job(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
                      next tick; watch it with `/job` or `/monitor`.",
                     body
                 ),
-                Err(e) => format!("{}", e),
+                Err(e) => e.to_string(),
             };
             push_msg(&mut ctx, out);
         }

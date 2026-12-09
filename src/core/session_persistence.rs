@@ -176,7 +176,7 @@ pub async fn list_sessions() -> Result<Vec<SessionMetadata>, String> {
             && path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .map_or(false, |s| s.ends_with(".meta"))
+                .is_some_and(|s| s.ends_with(".meta"))
         {
             if let Ok(content) = fs::read_to_string(&path).await {
                 if let Ok(meta) = serde_json::from_str::<SessionMetadata>(&content) {

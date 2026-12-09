@@ -27,7 +27,7 @@ pub async fn local_memory(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
     let mut mgr = match classified_manager() {
         Ok(m) => m,
         Err(e) => {
-            push_msg(&mut ctx, format!("{}", e));
+            push_msg(&mut ctx, e.to_string());
             return Ok(());
         }
     };
@@ -115,7 +115,7 @@ pub(crate) fn add_local_memory(
             let _ = mgr.save_index();
             format!("Stored [{}] **{}** (`{}`).", mem_type, title, id)
         }
-        Err(e) => format!("{}", e),
+        Err(e) => e.to_string(),
     }
 }
 
@@ -378,7 +378,7 @@ pub async fn vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
                 .to_string(),
             Some(url) => match ctx.state.remote_settings.sync().await {
                 Ok(()) => format!("Synced remote settings from `{}`.", url),
-                Err(e) => format!("{}", e),
+                Err(e) => e.to_string(),
             },
         };
         push_msg(&mut ctx, out);

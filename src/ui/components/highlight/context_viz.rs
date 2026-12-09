@@ -85,7 +85,7 @@ pub fn render_context_visualization(f: &mut Frame, breakdown: &TokenBreakdown, a
     f.render_widget(Paragraph::new(title), chunks[0]);
 
     // Progress bar
-    let ratio = (pct / 100.0).min(1.0) as f64;
+    let ratio = (pct / 100.0).min(1.0);
     let bar_color = if pct >= 90.0 {
         theme.error
     } else if pct >= 75.0 {

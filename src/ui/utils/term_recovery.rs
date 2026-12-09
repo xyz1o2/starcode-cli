@@ -180,10 +180,10 @@ where
                     terminal.draw(&mut draw_fn)?;
                     Ok(())
                 }
-                TermHealth::Broken => Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("Terminal is broken, draw failed: {}", e),
-                ))),
+                TermHealth::Broken => Err(Box::new(std::io::Error::other(format!(
+                    "Terminal is broken, draw failed: {}",
+                    e
+                )))),
             }
         }
     }

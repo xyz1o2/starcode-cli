@@ -42,6 +42,12 @@ pub struct ExportState {
     pub include_tool_calls: bool,
 }
 
+impl Default for ExportState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ExportState {
     pub fn new() -> Self {
         Self {

@@ -38,7 +38,7 @@ impl ContextDefinition {
 
     // Tag operations
     pub fn add_tag(&mut self, category: String, tag: String) {
-        self.tags.entry(category).or_insert_with(Vec::new).push(tag);
+        self.tags.entry(category).or_default().push(tag);
     }
 
     pub fn has_tag(&self, category: &str, tag: &str) -> bool {

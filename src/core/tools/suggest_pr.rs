@@ -53,7 +53,7 @@ impl ToolInvocation for SuggestPRInvocation {
             let root = config.project_root();
 
             // 1. Get current branch name
-            let current_branch = match run_git(&root, &["branch", "--show-current"]).await {
+            let current_branch = match run_git(root, &["branch", "--show-current"]).await {
                 Ok(b) => b.trim().to_string(),
                 Err(e) => {
                     return Ok(ToolResult {
@@ -85,7 +85,7 @@ impl ToolInvocation for SuggestPRInvocation {
 
             let mut base_branch = String::new();
             for candidate in &base_candidates {
-                if let Ok(output) = run_git(&root, &["rev-parse", "--verify", candidate]).await {
+                if let Ok(output) = run_git(root, &["rev-parse", "--verify", candidate]).await {
                     if !output.trim().is_empty() {
                         base_branch = candidate.to_string();
                         break;
@@ -106,32 +106,26 @@ impl ToolInvocation for SuggestPRInvocation {
 
             // 3. Get commit log
             let log_output = run_git(
-                &root,
+                root,
                 &["log", &format!("{}..HEAD", base_branch), "--oneline"],
             )
             .await
             .unwrap_or_default();
 
             // 4. Get diff stat
-            let diff_stat = run_git(
-                &root,
-                &["diff", &format!("{}..HEAD", base_branch), "--stat"],
-            )
-            .await
-            .unwrap_or_default();
+            let diff_stat = run_git(root, &["diff", &format!("{}..HEAD", base_branch), "--stat"])
+                .await
+                .unwrap_or_default();
 
             // 5. Get diff (first 200 lines)
-            let diff_output = run_git(&root, &["diff", &format!("{}..HEAD", base_branch)])
+            let diff_output = run_git(root, &["diff", &format!("{}..HEAD", base_branch)])
                 .await
                 .unwrap_or_default();
             let diff_truncated: String =
                 diff_output.lines().take(200).collect::<Vec<_>>().join("\n");
 
             // 6. Infer PR title from branch name
-            let title = current_branch
-                .replace('-', " ")
-                .replace('_', " ")
-                .replace('/', " / ");
+            let title = current_branch.replace(['-', '_'], " ").replace('/', " / ");
 
             let suggestion = format!(
                 "## PR Suggestion\n\n\

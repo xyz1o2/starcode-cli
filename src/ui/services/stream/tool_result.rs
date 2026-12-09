@@ -189,7 +189,7 @@ pub(super) fn handle_tool_result_message(
     // 通知可能已经绑定来源调用；迟到的结果即使没有 data.task_id 也继承同一身份。
     let linked_task_id = linked_task_id
         .or_else(|| found.and_then(|idx| state.chat_history[idx].agent_task_id.clone()));
-    let elapsed = elapsed_ms.map(|ms| format_elapsed_for_tool(ms));
+    let elapsed = elapsed_ms.map(format_elapsed_for_tool);
     let elapsed_for_status = elapsed.clone();
     let raw_out = tool_result.display_output();
     let saved_path = if should_save_tool_output(&raw_out) {
@@ -290,7 +290,7 @@ pub(super) fn handle_tool_result_message(
         if let Some(ref e) = elapsed_for_status {
             format!("Done ({})", e)
         } else {
-            format!("Done")
+            "Done".to_string()
         }
     } else {
         // 区分"工具执行报错"与"用户拒绝/策略拒绝"：被拒的 ToolResult 的

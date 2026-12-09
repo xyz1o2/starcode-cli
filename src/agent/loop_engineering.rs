@@ -903,7 +903,7 @@ impl RecoveryManager {
         // 记录失败
         self.known_tool_failures
             .entry(tool_name.to_string())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(error_msg.to_string());
 
         // 尝试回退到更简单的工具
@@ -974,7 +974,7 @@ impl RecoveryManager {
     fn record_failed_strategy(&mut self, context: RecoveryFailure, strategy: FailedStrategy) {
         self.failed_strategies
             .entry(context)
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(strategy);
     }
 
@@ -1025,7 +1025,7 @@ fn analyze_tool_loop(signatures: &[String]) -> String {
         signatures.iter().map(|s| extract_tool_name(s)).collect();
 
     if unique_tools.len() == 1 {
-        format!("repeated call to same tool with same arguments")
+        "repeated call to same tool with same arguments".to_string()
     } else if unique_tools.len() == 2 {
         let tools: Vec<_> = unique_tools.into_iter().collect();
         format!("alternating between {} and {}", tools[0], tools[1])

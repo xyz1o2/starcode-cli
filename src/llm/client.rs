@@ -358,9 +358,7 @@ fn missing_api_key_error(provider_env_id: Option<&'static str>) -> String {
     // Generic / OpenAI-compatible provider: check STAR_API_KEY as last resort
     if let Ok(key) = std::env::var(ENV_STAR_API_KEY) {
         if !key.trim().is_empty() && !crate::core::config::providers::is_placeholder_api_key(&key) {
-            return format!(
-                "API key not set in config, but `STAR_API_KEY` is present. If this key is for the current provider, set it via Ctrl+P → Providers, or unset `STAR_API_KEY` to use provider-specific settings."
-            );
+            return "API key not set in config, but `STAR_API_KEY` is present. If this key is for the current provider, set it via Ctrl+P → Providers, or unset `STAR_API_KEY` to use provider-specific settings.".to_string();
         }
     }
 
@@ -619,7 +617,7 @@ impl StarClient {
         let provider_env_id =
             provider_env_id(&provider, &self.base_url, self.provider_id.as_deref());
         let provider_requires_key = provider_env_id
-            .and_then(|pid| crate::core::config::providers::get_provider_by_id(pid))
+            .and_then(crate::core::config::providers::get_provider_by_id)
             .map(|p| p.requires_api_key)
             .unwrap_or(true);
         let resolved_api_key = if self.api_key.trim().is_empty() {
@@ -951,7 +949,7 @@ impl StarClient {
 
         let provider_requires_key = self
             .provider_env_id
-            .and_then(|pid| crate::core::config::providers::get_provider_by_id(pid))
+            .and_then(crate::core::config::providers::get_provider_by_id)
             .map(|p| p.requires_api_key)
             .unwrap_or(true);
         // Last-resort fallback: when the stored key is a placeholder and the
@@ -1075,7 +1073,7 @@ impl StarClient {
 
         let provider_requires_key = self
             .provider_env_id
-            .and_then(|pid| crate::core::config::providers::get_provider_by_id(pid))
+            .and_then(crate::core::config::providers::get_provider_by_id)
             .map(|p| p.requires_api_key)
             .unwrap_or(true);
         let effective_api_key = resolve_effective_api_key(&self.api_key);
@@ -1163,7 +1161,7 @@ impl StarClient {
                 {
                     crate::utils::logging::append_debug_log_line(&format!(
                         "[FALLBACK] chat_stream_events failed ({}), attempting non-streaming fallback",
-                        &err_str.chars().take(200).collect::<String>(),
+                        err_str.chars().take(200).collect::<String>(),
                     ));
                     match inner_client
                         .chat_completion_with_options(fallback_messages, fallback_tools, &frozen)

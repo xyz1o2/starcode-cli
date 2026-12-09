@@ -3,7 +3,7 @@ use std::process::Command;
 pub fn get_git_info() -> Option<(String, String)> {
     // Check if we are in a git repo
     let status_output = Command::new("git")
-        .args(&["status", "--porcelain", "-b"])
+        .args(["status", "--porcelain", "-b"])
         .output()
         .ok()?;
 
@@ -17,11 +17,7 @@ pub fn get_git_info() -> Option<(String, String)> {
     // First line contains branch info: ## main...origin/main [ahead 1]
     let first_line = lines.next()?;
 
-    let branch_info = if let Some(info) = first_line.strip_prefix("## ") {
-        info
-    } else {
-        return None;
-    };
+    let branch_info = first_line.strip_prefix("## ")?;
 
     // Parse branch name and remote status
     // Examples:
@@ -61,7 +57,7 @@ pub fn get_git_info() -> Option<(String, String)> {
         if let Some(start) = remote.find('[') {
             if let Some(end) = remote.find(']') {
                 let status_part = &remote[start + 1..end];
-                detailed_status.push_str(" ");
+                detailed_status.push(' ');
                 detailed_status.push_str(status_part);
             }
         }

@@ -182,8 +182,8 @@ impl SearchTool {
                     whole_word,
                     regex,
                     max_results,
-                    file_types_ref.map(|v| v),
-                    exclude_files_ref.map(|v| v),
+                    file_types_ref,
+                    exclude_files_ref,
                     include_hidden_flag,
                 )
                 .await;
@@ -361,7 +361,7 @@ impl SearchTool {
         }
 
         let results =
-            crate::core::tools::ripgrep::search_with_ripgrep_stats(query, &base_dir, config)?;
+            crate::core::tools::ripgrep::search_with_ripgrep_stats(query, base_dir, config)?;
 
         Ok(results)
     }

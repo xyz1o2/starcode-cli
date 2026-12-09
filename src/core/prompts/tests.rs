@@ -197,7 +197,7 @@ fn test_loader_external_override() {
     let marker = "EXTERNAL OVERRIDE MARKER 42";
     std::fs::write(dir.join("system-prompt.md"), marker).unwrap();
 
-    let loaded = loader::load_prompt_with_dirs("system-prompt.md", &[dir.clone()]);
+    let loaded = loader::load_prompt_with_dirs("system-prompt.md", std::slice::from_ref(&dir));
     std::fs::remove_dir_all(&dir).unwrap();
 
     assert_eq!(loaded, marker);

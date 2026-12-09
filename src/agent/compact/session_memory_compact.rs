@@ -14,6 +14,12 @@ pub struct SessionMemoryCompactStrategy {
     keep_tool_details: bool,
 }
 
+impl Default for SessionMemoryCompactStrategy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SessionMemoryCompactStrategy {
     pub fn new() -> Self {
         Self {
@@ -254,7 +260,7 @@ impl CompactStrategy for SessionMemoryCompactStrategy {
 
         // 添加轮次边界标记
         if !result.is_empty() {
-            let marker = StarMessage::system(&format!(
+            let marker = StarMessage::system(format!(
                 "[Session memory: {} turns compressed, {} recent turns preserved]",
                 total_turns - self.recent_turns_to_keep,
                 self.recent_turns_to_keep

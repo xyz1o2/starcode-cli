@@ -104,10 +104,8 @@ pub(crate) fn parse_todo_write_params(params: &Value) -> Result<TodoWriteParams,
             if object.contains_key("content") {
                 vec![params.clone()]
             } else {
-                return Err(format!(
-                    "invalid TodoWrite parameters: missing field `todos` \
-                     (expected {{\"todos\":[{{\"content\":\"...\",\"status\":\"pending|in_progress|completed\",\"activeForm\":\"...\"}}]}})"
-                ));
+                return Err("invalid TodoWrite parameters: missing field `todos` \
+                     (expected {\"todos\":[{\"content\":\"...\",\"status\":\"pending|in_progress|completed\",\"activeForm\":\"...\"}]})".to_string());
             }
         }
     };
@@ -331,7 +329,7 @@ impl BaseDeclarativeTool for TodoWriteTool {
         params: serde_json::Value,
     ) -> Result<Box<dyn ToolInvocation>, Box<dyn std::error::Error + Send + Sync>> {
         let params = parse_todo_write_params(&params)
-            .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e))?;
+            .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
         Ok(Box::new(TodoWriteInvocation {
             params,
             path: self.task_file(),
@@ -372,7 +370,7 @@ impl ToolInvocation for TodoWriteInvocation {
         let workspace = self.workspace.clone();
 
         Box::pin(async move {
-            let _output = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let mut manager =
                     TaskManager::load_from_file(&path).unwrap_or_else(|_| TaskManager::new());
                 // 整表替换前把旧图交给 next_todo_graph：旧节点的 completed_at 按
@@ -385,15 +383,9 @@ impl ToolInvocation for TodoWriteInvocation {
             })
             .await
             .map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error>
+                Box::new(std::io::Error::other(e.to_string())) as Box<dyn std::error::Error>
             })?
-            .map_err(|e| {
-                Box::new(std::io::Error::new(std::io::ErrorKind::Other, e))
-                    as Box<dyn std::error::Error>
-            })?;
+            .map_err(|e| Box::new(std::io::Error::other(e)) as Box<dyn std::error::Error>)?;
 
             // 对齐 CC 的 tool_result 文案：确认写入 + 敦促继续用清单跟踪进度
             Ok(ToolResult {

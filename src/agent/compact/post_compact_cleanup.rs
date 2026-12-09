@@ -15,6 +15,12 @@ pub struct PostCompactCleanup {
     add_compaction_marker: bool,
 }
 
+impl Default for PostCompactCleanup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PostCompactCleanup {
     pub fn new() -> Self {
         Self {
@@ -97,8 +103,8 @@ impl PostCompactCleanup {
                 }
 
                 // 检查是否有内容
-                let has_content = msg.content.as_ref().map_or(false, |c| !c.trim().is_empty());
-                let has_tool_calls = msg.tool_calls.as_ref().map_or(false, |tc| !tc.is_empty());
+                let has_content = msg.content.as_ref().is_some_and(|c| !c.trim().is_empty());
+                let has_tool_calls = msg.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
                 let has_tool_call_id = msg.tool_call_id.is_some();
 
                 has_content || has_tool_calls || has_tool_call_id
@@ -280,6 +286,12 @@ pub struct CleanupStats {
     pub empty_messages_removed: u64,
     pub orphaned_tool_calls_removed: u64,
     pub messages_recalculated: u64,
+}
+
+impl Default for PostCompactCleanupManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PostCompactCleanupManager {

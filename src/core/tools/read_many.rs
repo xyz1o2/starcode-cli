@@ -404,7 +404,7 @@ impl ToolInvocation for ReadManyToolInvocation {
             let (result, successful_paths) = tool
                 .read_many_with_paths(paths, skip, max, trunc)
                 .await
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
 
             // ── 更新 read_file_state：只登记实际成功读取的文件 ──
             let now = SystemTime::now()

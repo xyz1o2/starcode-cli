@@ -359,8 +359,8 @@ pub(crate) async fn execute_palette_action(
         PaletteAction::ClearProviderKey(provider_id) => {
             clear_provider_key(state, &provider_id, agent_tx).await;
         }
-        PaletteAction::ToggleFeature(feature) => match feature.as_str() {
-            "context_viz" => {
+        PaletteAction::ToggleFeature(feature) => {
+            if feature.as_str() == "context_viz" {
                 if matches!(
                     state.top_modal(),
                     Some(crate::ui::state::modal::Modal::ContextViz)
@@ -371,8 +371,7 @@ pub(crate) async fn execute_palette_action(
                     state.context_breakdown = build_context_breakdown(state);
                 }
             }
-            _ => {}
-        },
+        }
         PaletteAction::SetOutputStyle(style) => {
             state.close_palette();
             let style_clone = style.clone();

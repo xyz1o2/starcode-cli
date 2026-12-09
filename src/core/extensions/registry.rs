@@ -10,6 +10,12 @@ pub struct ExtensionRegistryManager {
     extensions_dir: PathBuf,
 }
 
+impl Default for ExtensionRegistryManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ExtensionRegistryManager {
     pub fn new() -> Self {
         Self::with_root(&Self::global_extensions_dir())

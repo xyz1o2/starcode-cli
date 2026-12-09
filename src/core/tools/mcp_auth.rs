@@ -11,6 +11,12 @@ pub struct McpAuthTool {
     oauth_states: Arc<Mutex<HashMap<String, McpOAuthState>>>,
 }
 
+impl Default for McpAuthTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl McpAuthTool {
     pub fn new() -> Self {
         Self {

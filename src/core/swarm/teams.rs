@@ -77,6 +77,12 @@ pub enum TeamStatus {
     Failed,
 }
 
+impl Default for SwarmManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SwarmManager {
     pub fn new() -> Self {
         Self {

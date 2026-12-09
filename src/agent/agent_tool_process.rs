@@ -517,7 +517,7 @@ impl Agent {
                 let edited_files: std::collections::HashSet<String> = runnable_tool_calls
                     .iter()
                     .filter(|tc| is_edit_tool_name(&tc.function.name))
-                    .filter_map(|tc| extract_file_path_from_tool_call(tc))
+                    .filter_map(extract_file_path_from_tool_call)
                     .collect();
                 if edited_files.is_empty() {
                     file_read_tracker.clear();

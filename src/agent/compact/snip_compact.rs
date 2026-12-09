@@ -14,6 +14,12 @@ pub struct SnipCompactStrategy {
     token_threshold: usize,
 }
 
+impl Default for SnipCompactStrategy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SnipCompactStrategy {
     pub fn new() -> Self {
         Self {

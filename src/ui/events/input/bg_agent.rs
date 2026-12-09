@@ -144,11 +144,9 @@ pub(crate) async fn handle_log_selector_key(
                 state.log_selector_state.selected_index = 0;
             }
         }
-        KeyCode::Char(c) => {
-            if !state.log_selector_state.is_loading {
-                state.log_selector_state.search_query.push(c);
-                state.log_selector_state.selected_index = 0;
-            }
+        KeyCode::Char(c) if !state.log_selector_state.is_loading => {
+            state.log_selector_state.search_query.push(c);
+            state.log_selector_state.selected_index = 0;
         }
         _ => {}
     }
@@ -221,12 +219,11 @@ pub(crate) fn handle_theme_picker_key(state: &mut ChatState, key: KeyEvent) -> b
         }
         KeyCode::Esc => {
             // 取消：恢复进入 picker 前的主题
-            if let Some(crate::ui::state::modal::Modal::ThemePicker { prev_theme }) =
-                state.pop_modal()
+            if let Some(crate::ui::state::modal::Modal::ThemePicker {
+                prev_theme: Some(prev),
+            }) = state.pop_modal()
             {
-                if let Some(prev) = prev_theme {
-                    state.set_theme(&prev);
-                }
+                state.set_theme(&prev);
             }
             return true;
         }

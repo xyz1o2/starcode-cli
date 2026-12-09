@@ -236,7 +236,7 @@ fn patch_request(request: &mut rig_core::http_client::Request<Body>) -> Result<(
             return Ok(());
         }
     };
-    let byte_vec: Vec<u8> = body.into();
+    let byte_vec: Vec<u8> = body;
     let mut value: serde_json::Value = serde_json::from_slice(&byte_vec)
         .map_err(|e| format!("patching cache breakpoints: chat body is not JSON: {e}"))?;
     apply_cache_breakpoints(&mut value);

@@ -79,8 +79,7 @@ fn is_comment_line(line: &str) -> bool {
 
 /// 保留旧 exclude_patterns 的匹配规则，不在合并工具时扩大其排除范围。
 fn matches_glob_pattern(file_path: &str, pattern: &str) -> bool {
-    if pattern.starts_with("*.") {
-        let ext = &pattern[2..];
+    if let Some(ext) = pattern.strip_prefix("*.") {
         return file_path.ends_with(ext);
     }
     if pattern.contains('*') {

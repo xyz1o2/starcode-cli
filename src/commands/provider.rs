@@ -563,22 +563,21 @@ fn build_provider_doctor_notes(diagnosis: &ProviderDoctorDiagnosis) -> Vec<Strin
         }
     }
 
-    if provider_id == Some("moonshot") {
-        if diagnosis
+    if provider_id == Some("moonshot")
+        && diagnosis
             .base_url
             .value
             .as_deref()
             .map(|value| value.to_ascii_lowercase().contains("api.kimi.com/coding"))
             .unwrap_or(false)
-        {
-            notes.push(i18n::t1("cmd.provider.doctor.note.moonshot_kimi_base_url"));
-        }
+    {
+        notes.push(i18n::t1("cmd.provider.doctor.note.moonshot_kimi_base_url"));
     }
 
-    if provider_id == Some("anthropic") {
-        if diagnosis.base_url.value.as_deref() == Some("https://api.anthropic.com") {
-            notes.push(i18n::t1("cmd.provider.doctor.note.anthropic_base_url_v1"));
-        }
+    if provider_id == Some("anthropic")
+        && diagnosis.base_url.value.as_deref() == Some("https://api.anthropic.com")
+    {
+        notes.push(i18n::t1("cmd.provider.doctor.note.anthropic_base_url_v1"));
     }
 
     if notes.is_empty() {

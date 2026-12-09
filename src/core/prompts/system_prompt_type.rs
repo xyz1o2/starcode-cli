@@ -226,6 +226,12 @@ pub struct SectionRegistry {
     sections: Arc<RwLock<HashMap<String, PromptSection>>>,
 }
 
+impl Default for SectionRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SectionRegistry {
     pub fn new() -> Self {
         Self {
@@ -330,7 +336,7 @@ impl SectionRegistry {
 
 fn global_section_registry() -> &'static SectionRegistry {
     static REGISTRY: OnceLock<SectionRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(|| SectionRegistry::new())
+    REGISTRY.get_or_init(SectionRegistry::new)
 }
 
 /// 获取全局 Section 注册表

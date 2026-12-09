@@ -103,6 +103,12 @@ pub struct ReactiveCompactManager {
     retry_count: usize,
 }
 
+impl Default for ReactiveCompactManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ReactiveCompactManager {
     pub fn new() -> Self {
         let config = ReactiveCompactConfig::from_env();

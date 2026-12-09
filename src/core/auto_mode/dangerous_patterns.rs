@@ -133,8 +133,7 @@ pub fn is_dangerous_permission(rule: &str) -> bool {
 
 /// 简单的通配符匹配
 fn rule_matches_pattern(rule: &str, pattern: &str) -> bool {
-    if pattern.ends_with("(*)") {
-        let prefix = &pattern[..pattern.len() - 3];
+    if let Some(prefix) = pattern.strip_suffix("(*)") {
         rule.starts_with(prefix)
     } else {
         rule == pattern

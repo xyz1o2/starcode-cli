@@ -428,7 +428,7 @@ fn spawn_watcher(
             handle.exit_code.store(code, Ordering::SeqCst);
         }
         if let Some(run_id) = &handle.run_id {
-            BASH_RUNS.confirm_stopped(&run_id.run_id, &run_id, exit_code);
+            BASH_RUNS.confirm_stopped(&run_id.run_id, run_id, exit_code);
         }
         let killed = handle.stop_requested.load(Ordering::SeqCst)
             || matches!(
@@ -737,7 +737,7 @@ pub async fn request_stop_bash_task(
                 kill_group(pid, "-TERM");
             }
             #[cfg(not(unix))]
-            let _ = child.kill();
+            let _ = child.kill().await;
         }
     }
 
@@ -754,7 +754,7 @@ pub async fn request_stop_bash_task(
                     kill_group(pid, "-KILL");
                 }
                 #[cfg(not(unix))]
-                let _ = child.kill();
+                let _ = child.kill().await;
             }
         }
     });

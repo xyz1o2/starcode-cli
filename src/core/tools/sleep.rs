@@ -6,6 +6,12 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct WaitTool;
 
+impl Default for WaitTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WaitTool {
     pub fn new() -> Self {
         Self

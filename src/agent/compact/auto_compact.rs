@@ -16,6 +16,12 @@ pub struct CircuitBreaker {
     pub is_open: bool,
 }
 
+impl Default for CircuitBreaker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CircuitBreaker {
     pub fn new() -> Self {
         Self {
@@ -160,10 +166,10 @@ impl AutoCompactStrategy {
                         || trimmed.starts_with("创建"))
                         && trimmed.len() > 6
                         && trimmed.len() < 160
+                        && !key_actions.contains(&trimmed.to_string())
+                        && key_actions.len() < 12
                     {
-                        if !key_actions.contains(&trimmed.to_string()) && key_actions.len() < 12 {
-                            key_actions.push(trimmed.to_string());
-                        }
+                        key_actions.push(trimmed.to_string());
                     }
                 }
             }
@@ -319,9 +325,7 @@ impl CompactStrategy for AutoCompactStrategy {
             .cloned()
             .collect();
         if !omitted_tools.is_empty() {
-            result.push(StarMessage::system(format!(
-                "## Recent Tool Calls and Output (retained)\nRetained the latest tool call/result pairs from the compressed portion because their content may still be needed (file contents / search results)."
-            )));
+            result.push(StarMessage::system("## Recent Tool Calls and Output (retained)\nRetained the latest tool call/result pairs from the compressed portion because their content may still be needed (file contents / search results).".to_string()));
             result.extend(omitted_tools);
         }
 

@@ -126,6 +126,56 @@ struct ResolvedResumeSession {
 
 /// Resolve CLI resume input to the one canonical JSON snapshot that will own the session.
 /// Exact IDs win; only explicit non-auto IDs may use the historical `auto-` fallback.
+/// 处理不需要初始化 Config/StarAgent 的 CLI 子命令。
+async fn run_early_subcommand(
+    command: Option<Commands>,
+    directory: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    match command {
+        Some(Commands::Mcp { command }) => {
+            match crate::commands::mcp::execute_mcp_command(command).await {
+                Ok(msg) => println!("{}", msg),
+                Err(e) => eprintln!("Error: {}", e),
+            }
+            Ok(true)
+        }
+        Some(Commands::Git { command }) => {
+            match crate::commands::git::execute_git_command(command).await {
+                Ok(_) => Ok(true),
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Commands::Init) => {
+            let cwd = std::env::current_dir()?.join(directory);
+            let (_, context_exists) = crate::commands::init::resolve_context_target(&cwd);
+            match crate::commands::init::generate_initial_context(&cwd) {
+                Ok(path) => {
+                    println!(
+                        "{}",
+                        crate::core::i18n::t1("cmd.init.created")
+                            .replace("{path}", &path.display().to_string())
+                    );
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    if !context_exists {
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Some(Commands::Doctor) => {
+            println!("{}", crate::commands::doctor::run_cli().await);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 async fn resolve_resume_session(requested_id: &str) -> Result<ResolvedResumeSession, String> {
     let exact_id = if requested_id == "latest" {
         crate::utils::session_manager::read_latest_session_id()
@@ -167,7 +217,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // sc / starcode / starcode-cli 是同一个二进制的三个入口，usage 和报错要回显
     // 本次实际敲的那个名字，所以 name 在这里按 argv[0] 覆盖掉派生宏里的兜底值。
-    let args = {
+    let mut args = {
         use clap::{CommandFactory, FromArgMatches};
         let prog = crate::utils::invocation::program_name();
         let matches = CliArgs::command()
@@ -177,52 +227,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         CliArgs::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
     };
 
-    // Handle subcommands first
-    match args.command {
-        Some(Commands::Mcp { command }) => {
-            match crate::commands::mcp::execute_mcp_command(command).await {
-                Ok(msg) => println!("{}", msg),
-                Err(e) => eprintln!("Error: {}", e),
-            }
-            return Ok(());
-        }
-        Some(Commands::Git { command }) => {
-            match crate::commands::git::execute_git_command(command).await {
-                Ok(_) => return Ok(()),
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some(Commands::Init) => {
-            let cwd = std::env::current_dir()?.join(&args.directory);
-            let (_, context_exists) = crate::commands::init::resolve_context_target(&cwd);
-            match crate::commands::init::generate_initial_context(&cwd) {
-                Ok(path) => {
-                    println!(
-                        "{}",
-                        crate::core::i18n::t1("cmd.init.created")
-                            .replace("{path}", &path.display().to_string())
-                    );
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    // 不通过本地化错误文案判断错误类型。
-                    if !context_exists {
-                        std::process::exit(1);
-                    }
-                }
-            }
-            return Ok(());
-        }
-        Some(Commands::Doctor) => {
-            // doctor 必须能在 TUI 起不来时用，所以这里不做任何终端初始化，
-            // 也不初始化 Config/StarAgent——那正是它要诊断的东西。
-            println!("{}", crate::commands::doctor::run_cli().await);
-            return Ok(());
-        }
-        None => {}
+    if run_early_subcommand(args.command.take(), &args.directory).await? {
+        return Ok(());
     }
 
     // Change directory if specified

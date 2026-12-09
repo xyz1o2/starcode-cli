@@ -127,7 +127,7 @@ async fn export_windsurf_config(
 ) -> Result<String, crate::core::mcp::McpError> {
     let mut project_cfg = crate::core::mcp::load_project_mcp_config().await?;
     if strip_env {
-        for (_, s) in project_cfg.mcp_servers.iter_mut() {
+        for s in project_cfg.mcp_servers.values_mut() {
             s.env = None;
             s.headers = None;
         }

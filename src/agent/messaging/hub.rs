@@ -27,17 +27,13 @@ pub const LEAD_IDENTITY: &str = "lead";
 /// v1 只接线“互通”需要的四个，其余等 swarm 工作流起来再扩）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum HubMessageType {
+    #[default]
     PlainText,
     TaskAssignment,
     PlanApprovalRequest,
     PermissionRequest,
-}
-
-impl Default for HubMessageType {
-    fn default() -> Self {
-        Self::PlainText
-    }
 }
 
 impl HubMessageType {

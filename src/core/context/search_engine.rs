@@ -199,6 +199,12 @@ pub struct QueryDiagnosis {
     pub query_is_pure_cjk: bool,
 }
 
+impl Default for SearchEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SearchEngine {
     pub fn new() -> Self {
         Self {
@@ -255,7 +261,7 @@ impl SearchEngine {
         let cjk: usize = self
             .index
             .iter()
-            .filter(|(t, _)| t.chars().any(|c| Self::is_cjk_char(c)))
+            .filter(|(t, _)| t.chars().any(Self::is_cjk_char))
             .map(|(_, v)| v.len())
             .sum();
         cjk as f64 / total as f64
@@ -302,8 +308,7 @@ impl SearchEngine {
         // 仍然是"这个词是中文的"。
         let query_is_pure_cjk = !terms.is_empty()
             && terms.iter().all(|t| {
-                t.chars().any(|c| Self::is_cjk_char(c))
-                    && !t.chars().any(|c| c.is_ascii_alphabetic())
+                t.chars().any(Self::is_cjk_char) && !t.chars().any(|c| c.is_ascii_alphabetic())
             });
         QueryDiagnosis {
             term_coverage: self.term_coverage(terms),
@@ -393,7 +398,7 @@ impl SearchEngine {
             for word in self.chunk_words(&file_path, chunk) {
                 // 先判 CJK 再收进 `doc_words`：`insert` 会把 `word` 移走，
                 // 之后再用 `word.chars()` 就是 use-after-move。
-                if word.chars().any(|c| Self::is_cjk_char(c)) {
+                if word.chars().any(Self::is_cjk_char) {
                     doc_has_cjk = true;
                 }
                 self.index
@@ -779,8 +784,6 @@ impl SearchEngine {
     pub fn extract_base_terms(&self, query: &str) -> Vec<String> {
         self.tokenize(query)
     }
-
-    /// 一次查询的诊断信息。
 
     /// Expand query terms using **co-occurrence within the actual index**.
     ///

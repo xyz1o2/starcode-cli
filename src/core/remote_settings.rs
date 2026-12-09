@@ -8,6 +8,12 @@ pub struct RemoteSettings {
     pub sync_interval_secs: u64,
 }
 
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RemoteSettings {
     pub fn new() -> Self {
         Self {

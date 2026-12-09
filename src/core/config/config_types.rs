@@ -52,19 +52,10 @@ pub enum SandboxCommand {
     SandboxExec,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AccessibilitySettings {
     pub disable_loading_phrases: Option<bool>,
     pub screen_reader: Option<bool>,
-}
-
-impl Default for AccessibilitySettings {
-    fn default() -> Self {
-        Self {
-            disable_loading_phrases: None,
-            screen_reader: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +68,7 @@ pub struct SummarizeToolOutputSettings {
     pub token_budget: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TelemetrySettings {
     pub enabled: Option<bool>,
     pub target: Option<TelemetryTarget>,
@@ -87,21 +78,6 @@ pub struct TelemetrySettings {
     pub outfile: Option<String>,
     pub use_collector: Option<bool>,
     pub use_cli_auth: Option<bool>,
-}
-
-impl Default for TelemetrySettings {
-    fn default() -> Self {
-        Self {
-            enabled: None,
-            target: None,
-            otlp_endpoint: None,
-            otlp_protocol: None,
-            log_prompts: None,
-            outfile: None,
-            use_collector: None,
-            use_cli_auth: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,15 +92,9 @@ pub enum OtlpProtocol {
     Http,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct OutputSettings {
     pub format: Option<OutputFormat>,
-}
-
-impl Default for OutputSettings {
-    fn default() -> Self {
-        Self { format: None }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -507,7 +507,7 @@ pub async fn handle_streaming_request(
         }
         Some(AgentRequest::PluginOp { project_root, op }) => {
             // 插件市场后台操作不依赖 agent：即使正在流式回复中也直接执行
-            crate::runtime::control_requests::spawn_plugin_op(&context.tx, project_root, op);
+            crate::runtime::control_requests::spawn_plugin_op(context.tx, project_root, op);
             StreamingRequestOutcome::Continue
         }
         Some(AgentRequest::RunGlobalSearch {
@@ -518,7 +518,7 @@ pub async fn handle_streaming_request(
         }) => {
             // 全局搜索与主 agent 回合无关，必须立刻后台执行，不能等流式结束。
             crate::runtime::control_requests::spawn_global_search(
-                &context.tx,
+                context.tx,
                 request_id,
                 query,
                 cwd,

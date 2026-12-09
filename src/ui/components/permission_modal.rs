@@ -52,7 +52,7 @@ pub fn render_permission_modal(f: &mut Frame<'_>, area: Rect, state: &ChatState)
 
     // 模态宽度只受终端限制，不再跟随聊天区的滚动条列宽；内容仍沿用确认卡的
     // wrap 规则，保证 shell 内不会出现半截英文单词或越界 CJK。
-    let width = area.width.saturating_sub(4).min(MAX_MODAL_WIDTH).max(24);
+    let width = area.width.saturating_sub(4).clamp(24, MAX_MODAL_WIDTH);
     let wrap_width = confirmation_card_wrap_width(width.saturating_sub(2));
 
     let mut card_lines = if is_ask {

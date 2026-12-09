@@ -12,7 +12,7 @@ pub(crate) fn shorten_path_for_display(path: &str) -> String {
     }
     let cwd = crate::core::utils::paths::current_dir_cached();
     let p = std::path::Path::new(path);
-    if let Ok(rel) = p.strip_prefix(&cwd) {
+    if let Ok(rel) = p.strip_prefix(cwd) {
         let rel = rel.to_string_lossy();
         if rel.is_empty() {
             ".".to_string()

@@ -368,6 +368,12 @@ use crate::core::tools::tools::{
 #[derive(Clone)]
 pub struct SendMessageTool;
 
+impl Default for SendMessageTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SendMessageTool {
     pub fn new() -> Self {
         Self

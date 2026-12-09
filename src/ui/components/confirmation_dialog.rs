@@ -466,7 +466,7 @@ pub fn build_confirmation_card_block(
                                     "  {}",
                                     crate::ui::utils::text::truncate_display(
                                         diff_line,
-                                        wrap_width.saturating_sub(4) as usize
+                                        wrap_width.saturating_sub(4)
                                     )
                                 ),
                                 Style::default().fg(color),

@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 pub use crate::runtime::messages::GlobalSearchMatch as SearchResult;
 
 /// Global search state
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GlobalSearchState {
     pub query: String,
     pub results: Vec<SearchResult>,
@@ -39,21 +39,6 @@ pub struct GlobalSearchState {
 const MAX_MATCHES_PER_FILE: usize = 10;
 /// 全局最大匹配数
 const MAX_TOTAL_MATCHES: usize = 500;
-
-impl Default for GlobalSearchState {
-    fn default() -> Self {
-        Self {
-            query: String::new(),
-            results: Vec::new(),
-            selected_index: 0,
-            is_searching: false,
-            search_error: None,
-            active_request_id: None,
-            cancel_token: None,
-            truncated: false,
-        }
-    }
-}
 
 impl GlobalSearchState {
     pub fn new() -> Self {

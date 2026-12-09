@@ -175,7 +175,7 @@ pub fn aggregate_stats(
         .max_by_key(|a| a.message_count)
         .map(|a| a.date.clone());
 
-    // TODO: SessionStats/DailyActivity 均无小时粒度数据，无法真实计算；
+    // 说明：SessionStats/DailyActivity 均无小时粒度数据，无法真实计算；
     // 上游接入带时间戳的消息数据后再统计峰值小时，宁缺毋假
     let peak_activity_hour = None;
 
@@ -210,7 +210,7 @@ fn calculate_streaks(daily_activity: &[DailyActivity]) -> StreakInfo {
     let mut temp_streak = 0;
     let mut temp_start = None;
 
-    for (_i, day) in daily_activity.iter().enumerate() {
+    for day in daily_activity.iter() {
         if day.message_count > 0 {
             if temp_streak == 0 {
                 temp_start = Some(day.date.clone());

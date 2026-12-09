@@ -685,7 +685,7 @@ fn build_tool_argument_display(
                 .unwrap_or_default();
             if obj.get("warmup_retry").and_then(|v| v.as_bool()) == Some(true) {
                 if !summary.is_empty() {
-                    summary.push_str(" ");
+                    summary.push(' ');
                 }
                 summary.push_str("· retry");
             }

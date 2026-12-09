@@ -131,6 +131,12 @@ pub struct AutoModeClassifier {
     model: String,
 }
 
+impl Default for AutoModeClassifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AutoModeClassifier {
     pub fn new() -> Self {
         let mode =
