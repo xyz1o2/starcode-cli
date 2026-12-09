@@ -67,8 +67,6 @@ pub fn format_tokens(tokens: u32) -> String {
 pub fn format_cost(cost: f64) -> String {
     if cost < 0.01 {
         format!("${:.4}", cost)
-    } else if cost < 1.0 {
-        format!("${:.2}", cost)
     } else {
         format!("${:.2}", cost)
     }
@@ -156,4 +154,24 @@ fn pad_right(s: &str, width: usize, fill: char) -> String {
 
 fn repeat(s: &str, n: usize) -> String {
     s.repeat(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cost_precision_changes_at_one_cent() {
+        for (cost, expected) in [
+            (0.0, "$0.0000"),
+            (0.0001, "$0.0001"),
+            (0.0099, "$0.0099"),
+            (0.01, "$0.01"),
+            (0.99, "$0.99"),
+            (1.0, "$1.00"),
+            (12.5, "$12.50"),
+        ] {
+            assert_eq!(format_cost(cost), expected, "cost={cost}");
+        }
+    }
 }

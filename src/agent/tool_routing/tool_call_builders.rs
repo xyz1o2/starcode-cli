@@ -58,7 +58,10 @@ mod tests {
             r#"{"name":"Read","arguments":null}"#,
             r#"{"name":"Read","arguments":[]}"#,
         ] {
-            assert!(json_fallback_extract_tool_call(text, &active_tools()).is_none(), "{text}");
+            assert!(
+                json_fallback_extract_tool_call(text, &active_tools()).is_none(),
+                "{text}"
+            );
         }
     }
 

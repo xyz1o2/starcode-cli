@@ -928,7 +928,6 @@ fn render_read_many_summary(
             Style::default().fg(color),
         )));
     }
-    push_expand_hint(&mut lines);
     Some(lines)
 }
 
@@ -1097,8 +1096,6 @@ fn render_rich_tool_content(
                     None,
                     tool_color,
                 );
-            } else {
-                push_expand_hint(&mut lines);
             }
             return lines;
         }
@@ -1146,7 +1143,6 @@ fn render_rich_tool_content(
                             crate::core::i18n::t1("tool.no_matches"),
                             crate::ui::themes::theme::muted_dim_style(),
                         )));
-                        push_expand_hint(&mut lines);
                         return lines;
                     }
                     let extra = files.filter(|f| *f > 0).map(|f| {
@@ -1179,7 +1175,6 @@ fn render_rich_tool_content(
                             crate::core::i18n::t1("tool.no_files"),
                             crate::ui::themes::theme::muted_dim_style(),
                         )));
-                        push_expand_hint(&mut lines);
                         return lines;
                     }
                     push_collapsed_summary(
@@ -1201,7 +1196,6 @@ fn render_rich_tool_content(
                                 crate::core::i18n::t1("tool.empty_dir"),
                                 crate::ui::themes::theme::muted_dim_style(),
                             )));
-                            push_expand_hint(&mut lines);
                             return lines;
                         }
                         // 表格没解析出总数：退回通用预览，不编造数字。
@@ -1239,7 +1233,6 @@ fn render_rich_tool_content(
                                 Style::default().fg(tool_color).add_modifier(Modifier::BOLD),
                             ),
                         ]));
-                        push_expand_hint(&mut lines);
                         return lines;
                     }
                     if let Some(hits) = hits {
@@ -1378,7 +1371,6 @@ fn render_rich_tool_content(
                             ),
                             crate::ui::themes::theme::muted_style(),
                         )));
-                        push_expand_hint(&mut lines);
                         return lines;
                     }
                     // 没有正文时退回通用预览，不返回空块
@@ -1626,12 +1618,7 @@ fn push_collapsed_summary(
         spans.push(Span::raw(format!(" {}", extra)));
     }
     lines.push(Line::from(spans));
-    push_expand_hint(lines);
 }
-
-/// 展开提示已移除：Tab 依然可以展开折叠结果，但不再为每个工具块重复输出提示行。
-/// 保留集中空实现，避免调用点散落判断；若以后要恢复提示，只改这一处。
-fn push_expand_hint(_lines: &mut Vec<Line<'static>>) {}
 
 /// ToolResult 文本渲染的公共函数（折叠态：第一行预览 + 行数；展开态：完整内容）
 /// `soft` = 软失败（回合未因它终结）：错误正文不刷红，灰化呈现

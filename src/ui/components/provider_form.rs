@@ -138,11 +138,7 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
         label_line.push(Span::styled(
             *label,
             Style::default()
-                .fg(if is_active {
-                    theme.foreground
-                } else {
-                    theme.foreground
-                })
+                .fg(theme.foreground)
                 .add_modifier(if is_active {
                     Modifier::BOLD
                 } else {
@@ -170,11 +166,7 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
             f.render_widget(
                 Paragraph::new(summary)
                     .block(input_block)
-                    .style(Style::default().fg(if is_active {
-                        theme.foreground
-                    } else {
-                        theme.foreground
-                    })),
+                    .style(Style::default().fg(theme.foreground)),
                 input_area,
             );
         } else if *is_text {
@@ -265,11 +257,7 @@ pub fn render_provider_form(f: &mut Frame, area: Rect, state: &mut ChatState) {
                 .alignment(Alignment::Center)
                 .style(
                     Style::default()
-                        .fg(if selected {
-                            theme.foreground
-                        } else {
-                            theme.foreground
-                        })
+                        .fg(theme.foreground)
                         .add_modifier(if selected {
                             Modifier::BOLD
                         } else {

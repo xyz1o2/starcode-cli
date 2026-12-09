@@ -1023,10 +1023,8 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         let mut output = String::from("Feature Flags:\n\n");
 
         for (name, enabled) in flags {
-            let status = if enabled { "" } else { "" };
             output.push_str(&format!(
-                "  {} {}: {}\n",
-                status,
+                "   {}: {}\n",
                 name,
                 if enabled { "enabled" } else { "disabled" }
             ));
@@ -1164,6 +1162,54 @@ mod dispatch_tests {
     use super::*;
     use crate::runtime::messages::AgentRequest;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn feature_flag_listing_preserves_state_labels_and_spacing() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.feature_flags.set_enabled("vim_mode", true);
+        state.feature_flags.set_enabled("voice_mode", false);
+        let mut expected_rows: Vec<String> = state
+            .feature_flags
+            .list_flags()
+            .into_iter()
+            .map(|(name, enabled)| {
+                format!(
+                    "   {name}: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                )
+            })
+            .collect();
+        expected_rows.sort();
+        let (tx, mut rx) = mpsc::channel(1);
+        feature_flags_cmd(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec![],
+        )
+        .await
+        .expect("listing flags should succeed");
+        let entry = state
+            .chat_history
+            .last()
+            .expect("listing should be displayed");
+        let (body, usage) = entry.content.split_once("\nUsage:").expect("usage suffix");
+        let mut actual_rows: Vec<_> = body
+            .strip_prefix("Feature Flags:\n\n")
+            .expect("listing header")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        actual_rows.sort();
+        assert_eq!(actual_rows, expected_rows);
+        assert_eq!(
+            usage,
+            " /feature-flags <flag_name> [on|off]\nExample: /feature-flags vim_mode off\n"
+        );
+        assert_eq!(entry.is_streaming, Some(false));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn bare_model_commands_refresh_even_when_models_are_cached() {

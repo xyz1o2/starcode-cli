@@ -47,7 +47,7 @@
   "tool.skill.no_agent": "No suitable agent or external skill found for: {name}",
   "tool.skill.loaded": "External Skill Loaded Successfully",
   "ui.tool.skill_loaded": "Skill loaded",
-  "ui.tool.skill_expand": "  (Tab to view instructions)",
+  "ui.question.cancelled": "Question cancelled",
   "ui.tool.diff_location": "Lines {range}",
   "ui.tool.diff_section": "Changes",
   "tool.read_many.failed": "{count} files failed to read",

@@ -183,12 +183,7 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
 
     // Block with cursor position in top-right corner
     let (cursor_row, cursor_col) = state.textarea.cursor();
-    let line_count = state.textarea.lines().len();
-    let count_label = if line_count > 1 {
-        format!("{}:{}", cursor_row + 1, cursor_col + 1)
-    } else {
-        format!("{}:{}", cursor_row + 1, cursor_col + 1)
-    };
+    let count_label = format!("{}:{}", cursor_row + 1, cursor_col + 1);
     let block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_style(Style::default().fg(border_color))

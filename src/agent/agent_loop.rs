@@ -195,7 +195,6 @@ impl Agent {
         routing_input: &str,
         messages: &mut Vec<StarMessage>,
         all_tools: &[crate::types::StarTool],
-        all_active_tools: &HashSet<String>,
         shortlist_profile: &str,
         history_len: usize,
         _initial_tool_selection: &ToolSelection,

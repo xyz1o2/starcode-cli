@@ -641,7 +641,6 @@ impl Agent {
             let user_input_clone = user_input.clone();
             let routing_input_clone = routing_input.clone();
             let all_tools_clone = all_tools.clone();
-            let all_active_tools_clone = all_active_tools.clone();
             let shortlist_profile_clone = shortlist_profile.to_string();
             let initial_tool_selection_clone = initial_tool_selection.clone();
             let mut messages_clone = messages.clone();
@@ -656,7 +655,6 @@ impl Agent {
                     &routing_input_clone,
                     &mut messages_clone,
                     &all_tools_clone,
-                    &all_active_tools_clone,
                     &shortlist_profile_clone,
                     history_len,
                     &initial_tool_selection_clone,

@@ -69,7 +69,13 @@ mod tests {
         let source = "\nfirst  line\r\n\n第二行\n \n";
         let chunks = SmartChunker::chunk(source, "unknown-extension");
         assert_eq!(chunks, chunk_text(source));
-        assert_eq!(chunks.iter().map(|chunk| chunk.content.as_str()).collect::<String>(), source);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.content.as_str())
+                .collect::<String>(),
+            source
+        );
         assert_eq!((chunks[0].start_line, chunks[0].end_line), (1, 5));
     }
 
@@ -96,7 +102,12 @@ mod tests {
             assert!(chunk.content.len() <= 4096);
             let end = offset + chunk.content.len();
             assert_eq!(chunk.content, source[offset..end]);
-            let line_at = |byte| 1 + source.as_bytes()[..byte].iter().filter(|&&b| b == b'\n').count();
+            let line_at = |byte| {
+                1 + source.as_bytes()[..byte]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+            };
             assert_eq!(chunk.start_line, line_at(offset));
             assert_eq!(chunk.end_line, line_at(end - 1));
             offset = end;

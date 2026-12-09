@@ -102,6 +102,8 @@ const WHITELISTED: &[&str] = &[
     "kill",
     "language",
     "lexical",
+    "main",    // HTML 主内容元素，不是工具名
+    "article", // HTML 文章内容元素，不是工具名
     "limit",
     "list",
     "max_depth",

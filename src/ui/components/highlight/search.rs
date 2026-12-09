@@ -40,8 +40,8 @@ const MAX_MATCHES_PER_FILE: usize = 10;
 /// 全局最大匹配数
 const MAX_TOTAL_MATCHES: usize = 500;
 
-impl GlobalSearchState {
-    pub fn new() -> Self {
+impl Default for GlobalSearchState {
+    fn default() -> Self {
         Self {
             query: String::new(),
             results: Vec::new(),
@@ -52,6 +52,12 @@ impl GlobalSearchState {
             cancel_token: None,
             truncated: false,
         }
+    }
+}
+
+impl GlobalSearchState {
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn reset(&mut self) {
@@ -237,19 +243,19 @@ async fn execute_native_search(
     let (matches, truncated) = result.ok()?.ok()?;
     let results = matches
         .into_iter()
-        .filter_map(|matched| {
+        .map(|matched| {
             let file = Path::new(&matched.file)
                 .strip_prefix(&cwd)
                 .unwrap_or(Path::new(&matched.file))
                 .to_string_lossy()
                 .trim_start_matches(std::path::MAIN_SEPARATOR)
                 .to_string();
-            Some(SearchResult {
+            SearchResult {
                 file,
                 line_number: matched.line.unwrap_or_default() as usize,
                 content: matched.text.unwrap_or_default(),
                 score: 0,
-            })
+            }
         })
         .collect();
     Some((results, truncated))
@@ -382,6 +388,24 @@ mod tests {
     }
 
     #[test]
+    fn default_and_new_create_an_idle_search_state() {
+        for mut state in [GlobalSearchState::default(), GlobalSearchState::new()] {
+            assert!(state.query.is_empty());
+            assert!(state.results.is_empty());
+            assert_eq!(state.selected_index, 0);
+            assert!(!state.is_searching);
+            assert_eq!(state.search_error, None);
+            assert_eq!(state.active_request_id, None);
+            assert!(!state.truncated);
+
+            let token = state.begin_request(1);
+            state.reset();
+            assert!(token.is_cancelled());
+            assert!(!state.is_searching);
+        }
+    }
+
+    #[test]
     fn active_request_accepts_only_matching_results() {
         let mut state = GlobalSearchState::new();
         let token = state.begin_request(7);
@@ -450,15 +474,18 @@ mod tests {
     fn path_truncation_uses_character_boundaries_and_display_width() {
         use crate::ui::utils::render::display_width;
 
-        assert_eq!(truncate_path_middle("//file.rs", 14), "/.../file.rs");
-        assert_eq!(truncate_path_middle(".rs", 8), "....rs");
-        assert_eq!(truncate_path_middle("src/.rs", 10), "src/.rs");
+        assert_eq!(
+            truncate_path_middle("/🙂🙂🙂/file.rs", 14),
+            "/🙂.../file.rs"
+        );
+        assert_eq!(truncate_path_middle("🙂🙂🙂.rs", 8), "...🙂.rs");
+        assert_eq!(truncate_path_middle("src/🙂.rs", 10), "src/🙂.rs");
         assert_eq!(
             truncate_path_middle("/alpha/beta/file.rs", 18),
             "/alpha/.../file.rs"
         );
 
-        for path in ["//文件.rs", ".rs", "src/short.rs", ""] {
+        for path in ["/🙂🙂🙂/文件.rs", "🙂🙂🙂.rs", "src/short.rs", ""] {
             for width in 0..=24 {
                 let truncated = truncate_path_middle(path, width);
                 assert!(display_width(&truncated) <= width);
@@ -510,9 +537,10 @@ mod tests {
         .expect("write search fixture");
         let token = CancellationToken::new();
 
-        let (results, _) = execute_search("needle", directory.path(), &token)
+        let (results, truncated) = execute_native_search("needle", directory.path(), &token)
             .await
-            .expect("search should complete");
+            .expect("native search should complete");
+        assert!(!truncated);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].file, "note.txt");
         assert_eq!(results[0].line_number, 1);

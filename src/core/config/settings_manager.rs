@@ -741,12 +741,7 @@ impl SettingsManager {
                     "status {} body {} (auth={})",
                     status, body_text, use_auth
                 ));
-                // If first attempt with auth failed, retry without auth
-                if use_auth {
-                    continue;
-                } else {
-                    continue;
-                }
+                continue;
             }
 
             let json: serde_json::Value = match serde_json::from_str(&body_text) {

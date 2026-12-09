@@ -4189,7 +4189,6 @@ dependencies = [
 name = "starcode-cli"
 version = "0.4.0"
 dependencies = [
- "anyhow",
  "arboard",
  "async-stream",
  "async-trait",

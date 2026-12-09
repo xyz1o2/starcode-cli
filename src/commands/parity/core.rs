@@ -1059,8 +1059,7 @@ pub async fn network(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     push_msg(
         &mut ctx,
         format!(
-            "{} Offline mode is now **{}**.\n\n{}\n\nUse `/network on` / `/network off` to toggle. The status bar shows `OFFLINE` while it is active.",
-            if enable { "" } else { "" },
+            " Offline mode is now **{}**.\n\n{}\n\nUse `/network on` / `/network off` to toggle. The status bar shows `OFFLINE` while it is active.",
             if enable { "ON" } else { "OFF" },
             if enable {
                 "Messages will not be sent and web tools (WebSearch/WebFetch) will refuse requests."

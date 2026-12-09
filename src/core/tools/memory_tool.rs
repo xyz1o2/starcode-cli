@@ -47,15 +47,16 @@ pub struct SaveMemoryParams {
     pub modified_content: Option<String>,
 }
 
-fn ensure_newline_separation(current_content: &str) -> String {
-    if current_content.is_empty() {
-        String::new()
-    } else if current_content.ends_with("\n\n") || current_content.ends_with("\r\n\r\n") {
-        String::new()
-    } else if current_content.ends_with('\n') || current_content.ends_with("\r\n") {
-        "\n".to_string()
+fn ensure_newline_separation(current_content: &str) -> &'static str {
+    if current_content.is_empty()
+        || current_content.ends_with("\n\n")
+        || current_content.ends_with("\r\n\r\n")
+    {
+        ""
+    } else if current_content.ends_with('\n') {
+        "\n"
     } else {
-        "\n\n".to_string()
+        "\n\n"
     }
 }
 
@@ -70,7 +71,7 @@ async fn read_memory_file_content() -> Result<String, Box<dyn std::error::Error>
 }
 
 fn get_header_for_category(category: Option<&str>) -> String {
-    match category.as_deref() {
+    match category {
         Some("user") => "## User Preferences".to_string(),
         Some("project") => "## Project Context".to_string(),
         Some(c) => format!("## {} Memories", c),
@@ -79,11 +80,7 @@ fn get_header_for_category(category: Option<&str>) -> String {
 }
 
 fn compute_new_content(current_content: &str, fact: &str, category: Option<&str>) -> String {
-    let mut processed_text = fact.trim().to_string();
-    processed_text = processed_text
-        .trim_start_matches(|c| c == '-')
-        .trim()
-        .to_string();
+    let processed_text = fact.trim().trim_start_matches('-').trim();
     let new_memory_item = format!("- {}", processed_text);
 
     let header = get_header_for_category(category);
@@ -96,13 +93,14 @@ fn compute_new_content(current_content: &str, fact: &str, category: Option<&str>
             .map(|pos| start_of_section + pos)
             .unwrap_or(current_content.len());
 
-        let before_section = current_content[..start_of_section].trim_end().to_string();
+        let before_section = current_content[..start_of_section].trim_end();
         let mut section_content = current_content[start_of_section..end_of_section]
             .trim_end()
             .to_string();
-        let after_section = current_content[end_of_section..].to_string();
+        let after_section = &current_content[end_of_section..];
 
-        section_content.push_str(&format!("\n{}", new_memory_item));
+        section_content.push('\n');
+        section_content.push_str(&new_memory_item);
 
         format!(
             "{}\n{}\n{}\n",
@@ -421,6 +419,79 @@ impl ModifiableDeclarativeTool<SaveMemoryParams> for MemoryTool {
                     }
                 },
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newline_separation_preserves_existing_line_endings() {
+        for (content, separator) in [
+            ("", ""),
+            ("notes", "\n\n"),
+            ("notes\n", "\n"),
+            ("notes\n\n", ""),
+            ("notes\r\n", "\n"),
+            ("notes\r\n\r\n", ""),
+        ] {
+            assert_eq!(ensure_newline_separation(content), separator, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn category_headers_preserve_builtin_and_custom_names() {
+        for (category, header) in [
+            (None, MEMORY_SECTION_HEADER),
+            (Some("user"), "## User Preferences"),
+            (Some("project"), "## Project Context"),
+            (Some("custom"), "## custom Memories"),
+        ] {
+            assert_eq!(get_header_for_category(category), header);
+        }
+    }
+
+    #[test]
+    fn new_section_preserves_prefix_and_normalizes_fact() {
+        for (content, prefix) in [
+            ("", ""),
+            ("notes", "notes\n\n"),
+            ("notes\n", "notes\n\n"),
+            ("notes\n\n", "notes\n\n"),
+            ("notes\r\n", "notes\r\n\n"),
+            ("notes\r\n\r\n", "notes\r\n\r\n"),
+        ] {
+            assert_eq!(
+                compute_new_content(content, "  ---  Keep 中文  \n", Some("user")),
+                format!("{prefix}## User Preferences\n- Keep 中文\n"),
+                "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_section_keeps_following_sections_and_spacing() {
+        for (content, expected) in [
+            ("## Project Context", "## Project Context\n- new\n\n"),
+            (
+                "intro\n\n## Project Context\n- old\n",
+                "intro\n\n## Project Context\n- old\n- new\n\n",
+            ),
+            (
+                "## Project Context\n- old\n\n## Other\n- keep\n",
+                "## Project Context\n- old\n- new\n\n## Other\n- keep\n\n",
+            ),
+            (
+                "## Project Context\r\n- old\r\n\r\n## Other\r\n- keep\r\n",
+                "## Project Context\n- old\n- new\n\n## Other\r\n- keep\r\n\n",
+            ),
+        ] {
+            assert_eq!(
+                compute_new_content(content, "new", Some("project")),
+                expected
+            );
         }
     }
 }

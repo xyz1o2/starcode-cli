@@ -2157,8 +2157,7 @@ impl ToolExecutor {
     /// 规则（对标 Augment Code `codebase-retrieval` / Windsurf FastContext）：
     /// - **调用方可以传自然语言**，翻译是检索器的内部责任；
     /// - 已经是代码侧词（英文标识符）时**原样放行**，不额外花一次 LLM 调用；
-    /// - 翻译失败时退回规则压缩（`extract_search_keywords`），再不行就是原词 ——
-    ///   但那会零命中，所以由语言闸门兜住（见 `language_gate_allows`）。
+    /// - 翻译失败时复用搜索引擎的分词规则，避免维护第二套关键词提取逻辑。
     async fn normalize_codebase_search_query(&self, args: Value) -> Value {
         let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
             return args;
@@ -2188,7 +2187,15 @@ impl ToolExecutor {
                     Some(self.config.target_dir().as_path()),
                 )
                 .await
-                .unwrap_or_else(|| crate::agent::tool_routing::extract_search_keywords(&query));
+                .unwrap_or_else(|| {
+                    let terms = crate::core::context::search_engine::SearchEngine::new()
+                        .extract_base_terms(&query);
+                    if terms.is_empty() {
+                        query.clone()
+                    } else {
+                        terms.join(" ")
+                    }
+                });
                 if let Ok(mut cache) = self.query_rewrite_cache.write() {
                     cache.insert(query.clone(), terms.clone());
                 }
@@ -4357,10 +4364,6 @@ mod tests {
     /// 现场事故：界面出现 `CodebaseSearch(缺点)` —— 词法索引里全是英文标识符，
     /// 这一发必然零命中，而工具还回一句"索引还在建"，模型据此认定"这功能不存在"。
     ///
-    /// 以前改写只在**自动触发**那条路径上做（`agent_tool_process.rs`），
-    /// 模型自己发起的调用完全绕过它 —— 于是"谁来调用谁负责翻译"这个错配
-    /// 变成了"谁都能跳过翻译"。
-    ///
     /// 对标 Augment Code 的 `codebase-retrieval`（参数是自然语言
     /// `information_request`，翻译由检索器内部做）与 Windsurf FastContext
     /// （`query` 是自然语言描述，由后端模型决定搜什么）：**翻译是检索器的
@@ -4392,8 +4395,7 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
 
-        // 没有 LLM 可用时退回规则压缩 —— 至少不能是**原样的中文整句**。
-        // 规则压缩会把 CJK 段切成 bigram，至少是可检索的形态。
+        // 没有 LLM 可用时复用索引分词器，避免把中文整句原样传给检索引擎。
         assert_ne!(
             query, "这个项目的缺点在哪",
             "中文 query 必须被归一，不能原样进词法引擎"

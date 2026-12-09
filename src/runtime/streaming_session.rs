@@ -424,10 +424,36 @@ mod tests {
             .send(AgentRequest::EmitStatus("draining".into()))
             .await
             .unwrap();
-        assert!(matches!(
-            next_event(&mut events).await,
-            StreamMessage::StatusUpdate { .. }
-        ));
+        let mut saw_cancellation = false;
+        let mut saw_status = false;
+        for _ in 0..2 {
+            match next_event(&mut events).await {
+                StreamMessage::Trace {
+                    message_id: 7,
+                    event,
+                    payload,
+                } => {
+                    assert!(!saw_cancellation, "取消审批事件不能重复");
+                    assert_eq!(event, "tool_confirmation_cancelled");
+                    assert_eq!(
+                        payload,
+                        serde_json::json!({"correlation_id": "confirm-child"})
+                    );
+                    saw_cancellation = true;
+                }
+                StreamMessage::StatusUpdate {
+                    message_id: 7,
+                    status,
+                } => {
+                    assert!(!saw_status, "状态更新不能重复");
+                    assert_eq!(status, "draining");
+                    saw_status = true;
+                }
+                other => panic!("收尾期间收到意外事件：{other:?}"),
+            }
+        }
+        assert!(saw_cancellation, "取消审批必须通知 UI 清理对应卡片");
+        assert!(saw_status, "收尾期间状态更新必须保持可用");
         assert!(!driver.is_finished(), "收尾期间不能启动新的 main turn");
         chunks.send(Ok(StreamingChunk::done())).await.unwrap();
         chunks

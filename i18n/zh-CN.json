@@ -47,7 +47,7 @@
   "tool.skill.no_agent": "未找到适合的 agent 或外部技能：{name}",
   "tool.skill.loaded": "外部技能已成功加载",
   "ui.tool.skill_loaded": "技能已加载",
-  "ui.tool.skill_expand": "  （Tab 查看技能说明）",
+  "ui.question.cancelled": "已取消问答",
   "ui.tool.diff_location": "行 {range}",
   "ui.tool.diff_section": "改动",
   "tool.read_many.failed": "有 {count} 个文件读取失败",

@@ -796,7 +796,8 @@ fn cached_system_prompts_max_file_chars() -> usize {
         std::env::var("STAR_SYSTEM_PROMPTS_MAX_FILE_CHARS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(6_000)
+            // 默认由总预算限制，避免独立的固定阈值截断仍能装入 bundle 的指南。
+            .unwrap_or_else(cached_system_prompts_max_chars)
     })
 }
 

@@ -97,10 +97,9 @@ fn cmd_list(registry: &ExtensionRegistryManager) -> Result<String, String> {
     let mut output = i18n::t1("cmd.extension.registry_title");
 
     for entry in &entries {
-        let status = if entry.enabled { "" } else { "" };
         output.push_str(&format!(
-            "  {} {:<20} {:<8} v{}\n",
-            status, entry.name, entry.extension_type, entry.version
+            "   {:<20} {:<8} v{}\n",
+            entry.name, entry.extension_type, entry.version
         ));
     }
 
@@ -130,11 +129,7 @@ fn cmd_list_by_type(
     };
 
     for entry in &entries {
-        let status = if entry.enabled { "" } else { "" };
-        output.push_str(&format!(
-            "  {} {:<20} v{}\n",
-            status, entry.name, entry.version
-        ));
+        output.push_str(&format!("   {:<20} v{}\n", entry.name, entry.version));
     }
 
     output.push_str("\n\n");
@@ -283,6 +278,38 @@ mod tests {
             downloads: 0,
             stars: 0,
             featured,
+        }
+    }
+
+    #[test]
+    fn registry_list_rows_preserve_spacing_for_enabled_and_disabled_entries() {
+        let sb = Sandbox::new();
+        sb.registry
+            .register("fixture", ExtensionType::Skill, "local", "1.2.3")
+            .unwrap();
+        for enabled in [true, false] {
+            sb.registry.set_enabled("fixture", enabled).unwrap();
+            let all = cmd_list(&sb.registry).unwrap();
+            assert_eq!(
+                all,
+                format!(
+                    "{}   {:<20} {:<8} v1.2.3\n\nTotal: 1 extensions\n\n{}",
+                    i18n::t1("cmd.extension.registry_title"),
+                    "fixture",
+                    ExtensionType::Skill,
+                    i18n::t1("cmd.extension.registry_hint")
+                )
+            );
+            let skills = cmd_list_by_type(&sb.registry, "skill").unwrap();
+            assert_eq!(
+                skills,
+                format!(
+                    "{}   {:<20} v1.2.3\n\n\n{}",
+                    i18n::t1("cmd.extension.type_title").replace("{type}", "skill"),
+                    "fixture",
+                    i18n::t1("cmd.extension.registry_hint")
+                )
+            );
         }
     }
 

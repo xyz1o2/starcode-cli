@@ -685,8 +685,7 @@ pub(crate) fn render_checks(checks: &[Check]) -> String {
 
     let mut out = String::from("## /torch — environment self-check\n\n");
     out.push_str(&format!(
-        "{} **{} passed, {} failed** out of {} checks.\n\n",
-        if failed == 0 { "" } else { "" },
+        " **{} passed, {} failed** out of {} checks.\n\n",
         passed,
         failed,
         checks.len()
@@ -694,8 +693,7 @@ pub(crate) fn render_checks(checks: &[Check]) -> String {
     out.push_str("| | Check | Detail |\n|---|---|---|\n");
     for c in checks {
         out.push_str(&format!(
-            "| {} | {} | {} |\n",
-            if c.ok { "" } else { "" },
+            "|  | {} | {} |\n",
             c.name,
             c.detail.replace('\n', " ").replace('|', "\\|")
         ));
@@ -1944,6 +1942,31 @@ mod tests {
         format_schedule_when, parse_schedule_delay, split_schedule_args,
         DEFAULT_SCHEDULE_DELAY_SECS,
     };
+
+    #[test]
+    fn check_report_preserves_counts_escaping_and_failure_notice() {
+        for checks in [
+            vec![],
+            vec![check(true, "ready", "line\none|two")],
+            vec![
+                check(true, "ready", "ok"),
+                check(false, "missing", "not found"),
+            ],
+        ] {
+            let rendered = render_checks(&checks);
+            let expected_body = match checks.len() {
+                0 => " **0 passed, 0 failed** out of 0 checks.\n\n| | Check | Detail |\n|---|---|---|\n",
+                1 => " **1 passed, 0 failed** out of 1 checks.\n\n| | Check | Detail |\n|---|---|---|\n|  | ready | line one\\|two |\n",
+                _ => " **1 passed, 1 failed** out of 2 checks.\n\n| | Check | Detail |\n|---|---|---|\n|  | ready | ok |\n|  | missing | not found |\n\nFailed checks are reported as-is — nothing is repaired automatically.\n",
+            };
+            assert_eq!(
+                rendered,
+                format!(
+                    "## /torch — environment self-check\n\n{expected_body}\nThis command only inspects the local environment: binaries on `PATH`, the provider config on disk, the parsed MCP config and whether `.star/` accepts a write. It does not contact any provider or validate that an API key is accepted.\n"
+                )
+            );
+        }
+    }
 
     #[test]
     fn autocompact_tokens_accept_compact_units_and_separators() {

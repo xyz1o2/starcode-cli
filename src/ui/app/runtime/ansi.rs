@@ -331,18 +331,10 @@ pub(super) fn byte_to_keycode(b: u8, alt: bool) -> (KeyCode, KeyModifiers) {
         KeyModifiers::NONE
     };
     match b {
-        b'a'..=b'z' => {
-            if b >= b'a' && b <= b'z' {
-                (KeyCode::Char(b as char), mods)
-            } else {
-                (KeyCode::Char(b as char), mods)
-            }
-        }
         b'A'..=b'Z' => {
             mods |= KeyModifiers::SHIFT;
             (KeyCode::Char((b - b'A' + b'a') as char), mods)
         }
-        b'0'..=b'9' => (KeyCode::Char(b as char), mods),
         _ => (KeyCode::Char(b as char), mods),
     }
 }
@@ -355,5 +347,34 @@ pub(super) fn utf8_char_len(first: u8) -> usize {
         0xE0..=0xEF => 3,
         0xF0..=0xF7 => 4,
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_mapping_preserves_characters_and_modifiers() {
+        for byte in u8::MIN..=u8::MAX {
+            for alt in [false, true] {
+                let mut expected_modifiers = if alt {
+                    KeyModifiers::ALT
+                } else {
+                    KeyModifiers::NONE
+                };
+                if byte.is_ascii_uppercase() {
+                    expected_modifiers |= KeyModifiers::SHIFT;
+                }
+                assert_eq!(
+                    byte_to_keycode(byte, alt),
+                    (
+                        KeyCode::Char(byte.to_ascii_lowercase() as char),
+                        expected_modifiers,
+                    ),
+                    "byte={byte}, alt={alt}"
+                );
+            }
+        }
     }
 }
