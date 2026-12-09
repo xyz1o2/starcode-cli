@@ -97,7 +97,7 @@ pub async fn handle_command(
             }
             mcp_wrapper(ctx, args).await
         }
-        "memory" => {
+        "memory" | "mem" | "mstore" => {
             let args = system::default_subcommand_args("memory", args);
             memory_wrapper(ctx, args).await
         }
@@ -392,10 +392,6 @@ pub async fn handle_command(
         "continue" => chat::continue_cmd(ctx, args).await,
         "quit" => core::exit(ctx, args).await,
         "hist" => parity::history(ctx, args).await,
-        "mem" | "mstore" => {
-            let args = system::default_subcommand_args("memory", args);
-            memory_wrapper(ctx, args).await
-        }
         "allowed-tools" => permissions::run(ctx, args).await,
         "watch-pr" => parity::subscribe_pr(ctx, args).await,
         "api" => provider_wrapper(ctx, args).await,

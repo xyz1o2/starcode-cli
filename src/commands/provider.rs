@@ -721,22 +721,14 @@ fn mask_secret(value: &str) -> String {
         return "-".to_string();
     }
 
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 6 {
+    let char_count = trimmed.chars().count();
+    if char_count <= 6 {
         return "***".to_string();
     }
 
-    let head_len = if chars.len() <= 10 { 2 } else { 4 };
-    let tail_len = if chars.len() <= 10 { 2 } else { 4 };
-    let head: String = chars.iter().take(head_len).collect();
-    let tail: String = chars
-        .iter()
-        .rev()
-        .take(tail_len)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let visible_chars = if char_count <= 10 { 2 } else { 4 };
+    let head: String = trimmed.chars().take(visible_chars).collect();
+    let tail: String = trimmed.chars().skip(char_count - visible_chars).collect();
 
     format!("{}...{}", head, tail)
 }
@@ -746,10 +738,10 @@ fn secret_input_line(label: &str, raw_value: Option<String>) -> String {
         Some(raw_value) => {
             if let Some(normalized) = providers::normalize_api_key_value(Some(raw_value.clone())) {
                 return format!(
-                    "- {}: {} {}",
+                    "- {}: {} `{}`",
                     label,
                     status_label("set"),
-                    format!("`{}`", mask_secret(&normalized))
+                    mask_secret(&normalized)
                 );
             }
 
@@ -878,6 +870,24 @@ mod tests {
         assert_eq!(masked, "sk-a...mnop");
         assert!(!masked.contains("api03"));
         assert_eq!(masked.chars().count(), 11);
+    }
+
+    #[test]
+    fn masking_preserves_character_thresholds_and_unicode_boundaries() {
+        for (value, expected) in [
+            ("abcdef", "***"),
+            ("abcdefg", "ab...fg"),
+            ("abcdefghij", "ab...ij"),
+            ("abcdefghijk", "abcd...hijk"),
+            ("  abcdefg\n", "ab...fg"),
+            ("甲乙丙丁戊己", "***"),
+            ("甲乙丙丁戊己庚", "甲乙...己庚"),
+            ("😀🚀🦀甲乙丙丁戊己庚", "😀🚀...己庚"),
+            ("😀🚀🦀甲乙丙丁戊己庚辛", "😀🚀🦀甲...戊己庚辛"),
+            ("\u{2003}\n", "-"),
+        ] {
+            assert_eq!(mask_secret(value), expected);
+        }
     }
 
     /// `doctor` 输出会贴到 issue 里，任何路径都不能把完整 key 带出去。

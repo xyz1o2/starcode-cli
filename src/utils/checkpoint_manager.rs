@@ -10,14 +10,7 @@
 //! `{star_dir}/file-history/{session_id}/`, never inlined in the state JSON,
 //! so memory does not grow with snapshot count or file size.
 //!
-//! Legacy API (`Checkpoint` / `create_checkpoint` / `apply_checkpoint` /
-//! `list_checkpoints` / `load_checkpoint` / `save_checkpoint`) is preserved as
-//! a thin adapter so existing call sites (`agent::checkpoint`,
-//! `agent::workflows::star_agent`, `commands::utility`, `runtime::checkpoints`)
-//! keep compiling during the migration. New code should call the new API.
-
 use crate::core::utils::paths::current_project_star_dir;
-use crate::types::{ChatEntry, StarMessage, StarToolCall};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -462,7 +455,6 @@ pub async fn track_edit(
             if let Some(last) = state.snapshots.last_mut() {
                 last.tracked_file_backups
                     .insert(tracking_path.clone(), backup);
-                last.snapshot_sequence_touch();
             }
             state
                 .snapshots
@@ -766,194 +758,6 @@ pub async fn latest_snapshot_id(
 ) -> Result<Option<String>, CheckpointError> {
     let state = load_state(session_id).await?;
     Ok(state.snapshots.last().map(|s| s.snapshot_id.clone()))
-}
-
-// Helper used by `track_edit` to bump sequence on in-place mutation.
-impl FileHistorySnapshot {
-    fn snapshot_sequence_touch(&mut self) {
-        // No-op placeholder kept for API symmetry with the future migration to
-        // a global sequence counter. Snapshot id is already unique + sortable.
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────
-// Legacy API (compatibility shim — DO NOT extend; new code uses the API above)
-// ─────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckpointFile {
-    pub path: String,
-    pub existed: bool,
-    pub content: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Checkpoint {
-    pub id: String,
-    pub created_at_unix: i64,
-    pub cwd: String,
-    pub tool_call: StarToolCall,
-    pub files: Vec<CheckpointFile>,
-    pub messages: Vec<StarMessage>,
-    pub chat_history: Vec<ChatEntry>,
-}
-
-fn legacy_sanitize_for_filename(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    while out.contains("__") {
-        out = out.replace("__", "_");
-    }
-    out.trim_matches('_').to_string()
-}
-
-fn legacy_checkpoints_dir() -> Result<PathBuf, CheckpointError> {
-    Ok(current_project_star_dir().join("tmp").join("checkpoints"))
-}
-
-/// Legacy: list legacy checkpoint ids (json filenames in tmp/checkpoints/).
-/// Use `list_snapshots()` for the new file-history API.
-pub async fn list_checkpoints() -> Result<Vec<String>, CheckpointError> {
-    let dir = legacy_checkpoints_dir()?;
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut out: Vec<String> = Vec::new();
-    let mut rd = tokio::fs::read_dir(&dir).await?;
-    while let Some(ent) = rd.next_entry().await? {
-        let path = ent.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            out.push(stem.to_string());
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
-pub async fn load_checkpoint(id: &str) -> Result<Checkpoint, CheckpointError> {
-    let dir = legacy_checkpoints_dir()?;
-    let p = dir.join(format!("{}.json", id));
-    let content = tokio::fs::read_to_string(&p).await?;
-    let cp: Checkpoint = serde_json::from_str(&content)?;
-    Ok(cp)
-}
-
-pub async fn save_checkpoint(cp: &Checkpoint) -> Result<(), CheckpointError> {
-    let dir = legacy_checkpoints_dir()?;
-    tokio::fs::create_dir_all(&dir).await?;
-    let p = dir.join(format!("{}.json", cp.id));
-    let s = serde_json::to_string_pretty(cp)?;
-    tokio::fs::write(&p, s).await?;
-    Ok(())
-}
-
-pub async fn create_checkpoint(
-    tool_call: &StarToolCall,
-    messages: &[StarMessage],
-    chat_history: &[ChatEntry],
-    file_paths: &[String],
-) -> Result<String, CheckpointError> {
-    let cwd = std::env::current_dir()?;
-    let cwd_s = cwd.to_string_lossy().to_string();
-    let created_at = Utc::now().timestamp();
-
-    let tool = legacy_sanitize_for_filename(tool_call.function.name.as_str());
-    let file_hint = file_paths
-        .first()
-        .map(|p| legacy_sanitize_for_filename(p))
-        .unwrap_or_else(|| "no_file".to_string());
-
-    let id = format!("{}-{}-{}", created_at, tool, file_hint);
-
-    let mut files: Vec<CheckpointFile> = Vec::new();
-    for fp in file_paths {
-        let path = PathBuf::from(fp);
-        let existed = path.exists();
-        let content = if existed {
-            match tokio::fs::read(&path).await {
-                Ok(bytes) => Some(String::from_utf8_lossy(&bytes).to_string()),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-        files.push(CheckpointFile {
-            path: fp.clone(),
-            existed,
-            content,
-        });
-    }
-
-    let msg_tail = if messages.len() > 200 {
-        messages[messages.len() - 200..].to_vec()
-    } else {
-        messages.to_vec()
-    };
-    let hist_tail = if chat_history.len() > 400 {
-        chat_history[chat_history.len() - 400..].to_vec()
-    } else {
-        chat_history.to_vec()
-    };
-
-    let cp = Checkpoint {
-        id: id.clone(),
-        created_at_unix: created_at,
-        cwd: cwd_s,
-        tool_call: tool_call.clone(),
-        files,
-        messages: msg_tail,
-        chat_history: hist_tail,
-    };
-
-    save_checkpoint(&cp).await?;
-    Ok(id)
-}
-
-pub async fn apply_checkpoint(cp: &Checkpoint) -> Result<String, CheckpointError> {
-    let mut restored: Vec<String> = Vec::new();
-    let mut removed: Vec<String> = Vec::new();
-
-    for f in &cp.files {
-        let p = PathBuf::from(&f.path);
-        if f.existed {
-            if let Some(parent) = p.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            let content = f.content.clone().unwrap_or_default();
-            tokio::fs::write(&p, content).await?;
-            restored.push(f.path.clone());
-        } else if p.exists() {
-            let _ = tokio::fs::remove_file(&p).await;
-            removed.push(f.path.clone());
-        }
-    }
-
-    let mut summary = String::new();
-    if !restored.is_empty() {
-        summary.push_str("restored:\n");
-        summary.push_str(&restored.join("\n"));
-        summary.push('\n');
-    }
-    if !removed.is_empty() {
-        summary.push_str("removed:\n");
-        summary.push_str(&removed.join("\n"));
-        summary.push('\n');
-    }
-    if summary.trim().is_empty() {
-        summary = "no changes".to_string();
-    }
-
-    Ok(summary)
 }
 
 // ─────────────────────────────────────────────────────────────────────────

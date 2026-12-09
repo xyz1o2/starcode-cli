@@ -1080,6 +1080,19 @@ pub(super) fn push_model_refresh_option(
     });
 }
 
+/// 只凭列表归属（缺失时按名字推测）得到分组键；不参与路由。
+fn model_group(
+    model: &str,
+    model_provider_map: &std::collections::HashMap<String, String>,
+) -> String {
+    normalize_model_group(
+        &model_provider_map
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| infer_provider_from_model(model)),
+    )
+}
+
 /// 模型面板只包含模型；自动刷新状态由渲染器单独绘制。
 ///
 /// 这里曾经平铺着四条与"选一个模型"无关的行：
@@ -1106,11 +1119,9 @@ pub fn get_model_palette_items(
                 id: format!("model_{}", current),
                 label: current.to_string(),
                 description: i18n::t1("palette.desc.current_model"),
-                category: Some(format_provider_name(&normalize_model_group(
-                    &model_provider_map
-                        .get(current)
-                        .cloned()
-                        .unwrap_or_else(|| infer_provider_from_model(current)),
+                category: Some(format_provider_name(&model_group(
+                    current,
+                    model_provider_map,
                 ))),
                 action: PaletteAction::SetModel {
                     model: current.to_string(),
@@ -1126,14 +1137,7 @@ pub fn get_model_palette_items(
         std::collections::BTreeMap::new();
 
     for model in models {
-        let provider = model_provider_map.get(model).cloned().unwrap_or_else(|| {
-            // Infer provider from model name
-            infer_provider_from_model(model)
-        });
-        // 兼容层合成的 `claude-code` 与 Anthropic 是同一批 Claude 模型。分组时
-        // 并到 Anthropic 名下，面板里只出现一个 "Anthropic"；选项本身仍然带着
-        // 真实的归属（见下面 `SetModel` 的 `provider_id`），端点/凭证不会被换掉。
-        let group = normalize_model_group(&provider);
+        let group = model_group(model, model_provider_map);
         provider_models.entry(group).or_default().push(model);
     }
 
@@ -1192,47 +1196,45 @@ pub fn get_model_palette_items(
     items
 }
 
+// 按模型名前缀猜分组，仅供面板标题使用；`provider_id` 必须取自列表归属。
+const MODEL_NAME_PROVIDER_PREFIXES: &[(&str, &str)] = &[
+    ("gpt-", "openai"),
+    ("o1-", "openai"),
+    ("o3-", "openai"),
+    ("claude-", "anthropic"),
+    ("gemini-", "google"),
+    ("palm-", "google"),
+    ("deepseek-", "deepseek"),
+    ("qwen-", "alibaba"),
+    ("qwq-", "alibaba"),
+    ("glm-", "zhipu"),
+    ("chatglm-", "zhipu"),
+    ("moonshot-", "moonshot"),
+    ("kimi-", "moonshot"),
+    ("doubao-", "bytedance"),
+    ("bytedance-", "bytedance"),
+    ("mistral-", "mistral"),
+    ("mixtral-", "mistral"),
+    ("llama-", "meta"),
+    ("codellama-", "meta"),
+    ("yi-", "01ai"),
+    ("internlm-", "internlm"),
+    ("phi-", "microsoft"),
+    ("amazon-", "amazon"),
+    ("titan-", "amazon"),
+    ("command-", "cohere"),
+    ("c4ai-", "cohere"),
+];
+
 /// Infer provider from model name prefix
 pub(super) fn infer_provider_from_model(model: &str) -> String {
     let model_lower = model.to_lowercase();
-    if model_lower.starts_with("gpt-")
-        || model_lower.starts_with("o1-")
-        || model_lower.starts_with("o3-")
-    {
-        "openai".to_string()
-    } else if model_lower.starts_with("claude-") {
-        "anthropic".to_string()
-    } else if model_lower.starts_with("gemini-") || model_lower.starts_with("palm-") {
-        "google".to_string()
-    } else if model_lower.starts_with("deepseek-") {
-        "deepseek".to_string()
-    } else if model_lower.starts_with("qwen-") || model_lower.starts_with("qwq-") {
-        "alibaba".to_string()
-    } else if model_lower.starts_with("glm-") || model_lower.starts_with("chatglm-") {
-        "zhipu".to_string()
-    } else if model_lower.starts_with("moonshot-") || model_lower.starts_with("kimi-") {
-        "moonshot".to_string()
-    } else if model_lower.starts_with("doubao-") || model_lower.starts_with("bytedance-") {
-        "bytedance".to_string()
-    } else if model_lower.starts_with("mistral-") || model_lower.starts_with("mixtral-") {
-        "mistral".to_string()
-    } else if model_lower.starts_with("llama-") || model_lower.starts_with("codellama-") {
-        "meta".to_string()
-    } else if model_lower.starts_with("yi-") {
-        "01ai".to_string()
-    } else if model_lower.starts_with("internlm-") {
-        "internlm".to_string()
-    } else if model_lower.starts_with("phi-") {
-        "microsoft".to_string()
-    } else if model_lower.starts_with("amazon-") || model_lower.starts_with("titan-") {
-        "amazon".to_string()
-    } else if model_lower.starts_with("command-") || model_lower.starts_with("c4ai-") {
-        "cohere".to_string()
-    } else if model_lower.contains("grok") {
-        "xai".to_string()
-    } else {
-        "other".to_string()
-    }
+    MODEL_NAME_PROVIDER_PREFIXES
+        .iter()
+        .find_map(|(prefix, provider)| model_lower.starts_with(prefix).then_some(*provider))
+        .or_else(|| model_lower.contains("grok").then_some("xai"))
+        .unwrap_or("other")
+        .to_string()
 }
 
 /// 模型面板里用来分组的 provider 名。

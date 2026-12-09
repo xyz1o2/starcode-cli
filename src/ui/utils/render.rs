@@ -1126,13 +1126,13 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
     metadata
 }
 
-/// 将文件路径和 hunk 位置与源代码行分离，便于调用方将定位信息放在变更摘要之前。
+/// 渲染 diff 正文；文件路径直接位于对应 diff 段前，纯行号分段标题不再展示。
 pub fn build_diff_block_parts(
     diff_content: &str,
     wrap_width: usize,
 ) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     let theme = ThemeManager::current_theme();
-    let mut metadata_lines = Vec::new();
+    let metadata_lines = Vec::new();
     let mut lines = Vec::new();
     if wrap_width == 0 {
         return (metadata_lines, lines);
@@ -1142,7 +1142,7 @@ pub fn build_diff_block_parts(
     let mut language = "text";
     let mut old_path = String::new();
     struct DiffLine {
-        line_type: u8, // 0: 其他，1: 分段，2: 新增，3: 删除，4: 上下文，5: 文件
+        line_type: u8, // 0: 其他，1: 分段标题，2: 新增，3: 删除，4: 上下文，5: 文件，6: 不可见 hunk 边界
         old_line: Option<usize>,
         new_line: Option<usize>,
         content: String,
@@ -1203,13 +1203,24 @@ pub fn build_diff_block_parts(
             remaining_old = old_count;
             remaining_new = new_count;
             in_hunk = remaining_old > 0 || remaining_new > 0;
-            parsed_lines.push(DiffLine {
-                line_type: 1,
-                old_line: None,
-                new_line: None,
-                content: format_hunk_header(line),
-                language,
-            });
+            if let Some(context) = hunk_header_context(line) {
+                parsed_lines.push(DiffLine {
+                    line_type: 1,
+                    old_line: None,
+                    new_line: None,
+                    content: context.to_string(),
+                    language,
+                });
+            } else {
+                // 不展示纯行号标题，但仍要标记 hunk 边界，避免跨 hunk 画间隔线。
+                parsed_lines.push(DiffLine {
+                    line_type: 6,
+                    old_line: None,
+                    new_line: None,
+                    content: String::new(),
+                    language,
+                });
+            }
             continue;
         }
 
@@ -1311,6 +1322,11 @@ pub fn build_diff_block_parts(
     let render_limit = total_lines.min(MAX_RENDER_LINES);
 
     for (_idx, line) in displayable_lines.iter().enumerate().take(render_limit) {
+        if line.line_type == 6 {
+            last_line_num = None;
+            continue;
+        }
+
         // 文件和分段标题本身就是跳跃标记，避免紧随的正文重复补间隔线。
         if line.line_type == 1 || line.line_type == 5 {
             last_line_num = None;
@@ -1326,7 +1342,7 @@ pub fn build_diff_block_parts(
             } else {
                 crate::ui::themes::theme::muted_style()
             };
-            metadata_lines.extend(
+            lines.extend(
                 wrap_spans_to_width(
                     vec![Span::styled(
                         format!("{}{content}", " ".repeat(indent), content = line.content),
@@ -1904,9 +1920,9 @@ mod tests {
         }
     }
 
-    /// 无章节名时显示可读行区间，同一位置不重复补 `═`。
+    /// 纯行号分段标题不再占位；只有带章节名的 hunk 才保留标题，且不补间隔线。
     #[test]
-    fn hunk_headers_replace_the_gap_separator() {
+    fn numeric_hunk_locations_are_hidden_without_a_gap() {
         let diff = "@@ -1,2 +1,2 @@\n a\n-b\n+B\n\
 @@ -40,2 +40,2 @@\n c\n-d\n+D\n";
         let lines = build_diff_block(diff, 80);
@@ -1918,7 +1934,7 @@ mod tests {
         for range in ["1–2", "40–41"] {
             let label = crate::core::i18n::t1("ui.tool.diff_location").replace("{range}", range);
             assert!(
-                rendered.iter().any(|line| line.trim() == label),
+                !rendered.iter().any(|line| line.trim() == label),
                 "{rendered:#?}"
             );
         }
@@ -2016,13 +2032,17 @@ mod tests {
     }
 
     #[test]
-    fn diff_block_deleted_file_uses_old_path_and_range() {
+    fn diff_block_deleted_file_uses_old_path_without_range() {
         let diff = "--- a/old file.rs\t2026-01-01\n+++ /dev/null\n@@ -4,2 +3,0 @@\n-old\n-file\n\\ No newline at end of file\n";
         let lines = build_diff_block(diff, 80);
-        assert_eq!(lines[0].to_string(), "old file.rs");
+        let rendered: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        assert_eq!(rendered[0], "old file.rs");
         let label = crate::core::i18n::t1("ui.tool.diff_location").replace("{range}", "4–5");
-        assert_eq!(lines[1].to_string().trim(), label);
-        assert_eq!(lines.len(), 4);
+        assert!(
+            !rendered.iter().any(|line| line.trim() == label),
+            "{rendered:#?}"
+        );
+        assert_eq!(rendered.len(), 3);
     }
 
     #[test]
@@ -2164,11 +2184,12 @@ mod tests {
         theme.link_fg = Color::Rgb(70, 80, 90);
         let diff = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old text\n+new text\n";
         ThemeManager::with_theme(&theme, || {
-            let (metadata, body) = build_diff_block_parts(diff, 80);
+            let (mut metadata, body) = build_diff_block_parts(diff, 80);
+            metadata.extend(body.iter().cloned());
             assert_eq!(metadata[0].spans[0].style.fg, Some(theme.link_fg));
             for (line, foreground, background) in [
-                (&body[0], theme.diff_removed, theme.diff_removed_dimmed),
-                (&body[1], theme.diff_added, theme.diff_added_dimmed),
+                (&metadata[1], theme.diff_removed, theme.diff_removed_dimmed),
+                (&metadata[2], theme.diff_added, theme.diff_added_dimmed),
             ] {
                 assert_eq!(line.spans[2].style.fg, Some(foreground));
                 assert!(line

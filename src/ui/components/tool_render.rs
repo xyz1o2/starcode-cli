@@ -2157,8 +2157,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Added 1 lines, removed 1 lines"), "{text}");
+        assert!(!text.contains("Lines 1–2"), "{text}");
         assert!(text.contains("notes.md"), "{text}");
-        assert!(text.contains("Lines 1–2"), "{text}");
         assert!(text.contains("-- old heading"), "{text}");
         assert!(text.contains("++ new heading"), "{text}");
         assert!(!text.contains("@@"), "{text}");

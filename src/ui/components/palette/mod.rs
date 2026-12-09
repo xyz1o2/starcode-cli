@@ -1551,6 +1551,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn empty_model_list_keeps_current_model_with_its_provider_group() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("claude-opus-5".to_string(), "claude-code".to_string());
+
+        let items = get_model_palette_items(&[], "claude-opus-5", false, &map, Some(60));
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "claude-opus-5");
+        assert_eq!(items[0].category.as_deref(), Some("Anthropic"));
+        match &items[0].action {
+            PaletteAction::SetModel { model, provider_id } => {
+                assert_eq!(model, "claude-opus-5");
+                assert_eq!(provider_id.as_deref(), Some("claude-code"));
+            }
+            other => panic!("预期 SetModel，实际 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn provider_inference_uses_the_shared_prefix_table() {
+        for (model, expected) in [
+            ("GPT-5", "openai"),
+            ("o3-mini", "openai"),
+            ("claude-opus-5", "anthropic"),
+            ("grok-4", "xai"),
+            ("mystery-model", "other"),
+        ] {
+            assert_eq!(infer_provider_from_model(model), expected, "{model}");
+        }
+    }
+
     /// Claude Code 加载到的模型在模型面板里归到 Anthropic 分组，但归属不变 ——
     /// 选中时仍然带着 `claude-code`，端点与凭证不会被换掉。
     #[test]
