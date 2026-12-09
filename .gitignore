@@ -1,3 +1,35 @@
+<<<<<<< HEAD
+target/
+.docs
+.study
+!Cargo.lock
+.env
+*.tmp
+*.temp
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+# Logs
+*.log
+logs/
+.agents
+.empryo
+.spec-workflow
+# Generated context indexes (index.json / callgraph.db and WAL sidecars).
+# `.star/settings.json` stays committable; only derived data is ignored.
+.star/context/
+.code/
+.image/
+.claude/
+*.snap
+tests/*.snap
+# 本次 UI 渲染基线需要随测试代码版本化。
+skills-lock.json
+.claude/
+=======
 target/
 .docs
 .study
@@ -30,3 +62,4 @@ tests/*.snap
 !tests/snapshots/ui/subagent_models_policy_zh.snap
 skills-lock.json
 .claude/
+>>>>>>> sc-dev-m
