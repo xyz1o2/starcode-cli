@@ -149,6 +149,7 @@ pub fn load(provider_id: &str) -> Option<CachedModels> {
 /// 给"先用缓存填 UI"这类路径用：那里需要在发请求之前同步读一次，
 /// 测试则可以指向临时文件，不必去动 `STAR_MODEL_CACHE_PATH` 这个进程级
 /// 环境变量（并行跑测试时会互相串味）。
+#[cfg(test)]
 pub fn load_from_path(path: &Path, provider_id: &str) -> Option<CachedModels> {
     load_from(path, provider_id)
 }
@@ -343,14 +344,6 @@ pub fn purge_orphans_from(path: &Path, live_providers: &HashSet<String>) -> Vec<
 /// 同 [`purge_orphans_from`]，但路径取默认的缓存文件。
 pub fn purge_orphans(live_providers: &HashSet<String>) -> Vec<String> {
     purge_orphans_from(&cache_path(), live_providers)
-}
-
-/// 删除整个缓存文件（`/model` 的显式刷新不需要它，留给排查问题时用）。
-pub fn clear() {
-    let path = cache_path();
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
 }
 
 #[cfg(test)]

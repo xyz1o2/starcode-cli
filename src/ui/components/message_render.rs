@@ -617,60 +617,6 @@ fn thinking_line_spans(chunk: &str, base: Style, at_line_start: bool) -> Vec<Spa
     spans
 }
 
-fn recent_thinking_preview_lines(
-    reasoning: &str,
-    max_width: usize,
-    max_lines: usize,
-) -> Vec<String> {
-    if reasoning.is_empty() || max_lines == 0 {
-        return Vec::new();
-    }
-
-    let mut visual_lines = Vec::new();
-    for raw_line in reasoning.lines() {
-        push_wrapped_preview_line(&mut visual_lines, raw_line.trim(), max_width);
-    }
-
-    if visual_lines.is_empty() {
-        return Vec::new();
-    }
-
-    let omitted = visual_lines.len().saturating_sub(max_lines);
-    let mut preview: Vec<String> = visual_lines.into_iter().skip(omitted).collect();
-    if omitted > 0 {
-        if let Some(first) = preview.first_mut() {
-            *first = format!("...{}", first);
-        }
-    }
-    preview
-}
-
-fn push_wrapped_preview_line(out: &mut Vec<String>, line: &str, max_width: usize) {
-    if line.is_empty() {
-        return;
-    }
-
-    let max_width = max_width.max(1);
-    let mut current = String::new();
-    let mut width = 0usize;
-
-    for ch in line.chars() {
-        // 与 ratatui 的缓冲区度量保持一致（见 render::display_width）
-        let ch_width = crate::ui::utils::render::char_display_width(ch).max(1);
-        if width > 0 && width + ch_width > max_width {
-            out.push(current);
-            current = String::new();
-            width = 0;
-        }
-        current.push(ch);
-        width += ch_width;
-    }
-
-    if !current.is_empty() {
-        out.push(current);
-    }
-}
-
 /// thinking 耗时展示（对标 Claude Code `Thought for 14s`）：秒向上取整、
 /// 最少显示 1s，超过 1 分钟显示 `Xm Ys`。
 fn format_thinking_duration(ms: u128) -> String {

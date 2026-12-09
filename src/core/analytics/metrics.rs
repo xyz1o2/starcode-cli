@@ -135,9 +135,8 @@ impl MetricsCollector {
     }
 
     /// 开始计时
-    pub fn start_timer(&self, name: &str) -> TimerGuard {
+    pub fn start_timer(&self, _name: &str) -> TimerGuard {
         TimerGuard {
-            name: name.to_string(),
             start: Instant::now(),
         }
     }
@@ -238,9 +237,8 @@ impl MetricsCollector {
 
 /// 计时器守卫
 ///
-/// 自动记录计时器值
+/// `stop()` 返回从创建到停止的毫秒数。
 pub struct TimerGuard {
-    name: String,
     start: Instant,
 }
 
@@ -248,13 +246,6 @@ impl TimerGuard {
     /// 停止计时并返回持续时间（毫秒）
     pub fn stop(self) -> f64 {
         self.start.elapsed().as_secs_f64() * 1000.0
-    }
-}
-
-impl Drop for TimerGuard {
-    fn drop(&mut self) {
-        // 注意：这里不能直接调用MetricsCollector，因为所有权问题
-        // 实际使用时需要手动调用stop()或在外部记录
     }
 }
 

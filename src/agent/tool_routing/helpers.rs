@@ -624,7 +624,8 @@ mod tests {
         let _guard = isolated_sticky_state();
         let tools = wide_tool_set();
 
-        let selection = select_tools_for_turn_with_limit(&tools, "refactor parser and run tests", 1, None);
+        let selection =
+            select_tools_for_turn_with_limit(&tools, "refactor parser and run tests", 1, None);
         let mut names: Vec<&str> = selection
             .tools
             .iter()

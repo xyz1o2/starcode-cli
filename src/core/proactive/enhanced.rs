@@ -107,7 +107,6 @@ pub struct ProactiveManager {
     config: ProactiveConfig,
     state: Arc<Mutex<ProactiveState>>,
     suggestions: Vec<ProactiveSuggestion>,
-    last_analysis: Option<Instant>,
 }
 
 impl ProactiveManager {
@@ -116,7 +115,6 @@ impl ProactiveManager {
             config,
             state: Arc::new(Mutex::new(ProactiveState::default())),
             suggestions: Vec::new(),
-            last_analysis: None,
         }
     }
 

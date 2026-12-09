@@ -746,6 +746,7 @@ impl StarClient {
     /// OpenCode Zen 的免费档要求固定公共令牌 `public`（官方客户端在无 key 时发的就是它）。
     /// `recreate_inner` 已把无 key 的 Zen 规范成 `public`，这里再兜一次底，确保占位符/空
     /// key 永远不会以空 Bearer 的形式发给 Zen（那会 403）。
+    #[cfg(test)]
     fn upstream_api_key(&self) -> &str {
         use crate::core::config::providers as prov;
 

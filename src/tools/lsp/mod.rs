@@ -245,14 +245,6 @@ impl ToolInvocation for LspInvocation {
                 if let Some(lang) = LspTool::detect_language(path) {
                     target_languages.push(lang);
                 }
-            } else if action == "workspace_symbol" {
-                // For workspace symbol, we might want to search in all active clients or default to rust?
-                // For now, let's try to infer from project files or default to rust if nothing else.
-                // Or simply search in all initialized clients?
-                // Let's assume the user has opened some files and thus initialized some clients.
-                // But if no clients are initialized, we can't do much without a file path to hint the language.
-                // TODO: Scan project root for files to detect languages?
-                // For simplicity: If no file_path, check active clients.
             }
 
             // Ensure clients are running (if file_path provided)

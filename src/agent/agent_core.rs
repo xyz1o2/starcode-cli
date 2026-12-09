@@ -206,7 +206,6 @@ impl Agent {
         let compact_manager = crate::agent::compact::CompactManager::new(
             crate::agent::compact::CompactConfig::from_context_policy(&context_policy),
         );
-        let compact_config = compact_manager.config().clone();
 
         let memory_manager = crate::core::memory::MemoryManager::new(config.agent_working_dir());
         let mut agent = Self {
@@ -243,7 +242,7 @@ impl Agent {
             context_engine_initialized: false,
             token_budget_tracker: crate::agent::token_budget::TokenBudgetTracker::new(),
             reactive_compact_manager:
-                crate::agent::compact::reactive_compact::ReactiveCompactManager::new(compact_config),
+                crate::agent::compact::reactive_compact::ReactiveCompactManager::new(),
             context_policy,
             thinking_effort: crate::types::ThinkingEffort::default(),
             model_fallback: crate::agent::model_fallback::ModelFallbackManager::new(),
@@ -767,9 +766,9 @@ impl Agent {
         let compact_config =
             crate::agent::compact::CompactConfig::from_context_policy(&context_policy);
         self.context_compressor = ContextCompressor::from_context_policy(&context_policy);
-        self.compact_manager = crate::agent::compact::CompactManager::new(compact_config.clone());
+        self.compact_manager = crate::agent::compact::CompactManager::new(compact_config);
         self.reactive_compact_manager =
-            crate::agent::compact::reactive_compact::ReactiveCompactManager::new(compact_config);
+            crate::agent::compact::reactive_compact::ReactiveCompactManager::new();
         self.context_policy = context_policy;
         self.thinking_effort = thinking_effort.clone();
         self.tool_executor

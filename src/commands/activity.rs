@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 pub struct ToolCallRecord {
     pub tool: String,
     pub arguments: Value,
-    pub timestamp: Option<DateTime<Utc>>,
 }
 
 impl ToolCallRecord {
@@ -34,7 +33,6 @@ impl ToolCallRecord {
 #[derive(Debug, Clone)]
 pub struct UserPromptRecord {
     pub content: String,
-    pub timestamp: Option<DateTime<Utc>>,
 }
 
 /// Aggregated local history. `sources` counts files that were readable and
@@ -49,10 +47,6 @@ pub struct ActivityScan {
 }
 
 impl ActivityScan {
-    pub fn is_empty(&self) -> bool {
-        self.tool_calls.is_empty() && self.user_prompts.is_empty()
-    }
-
     pub fn tool_counts(&self) -> BTreeMap<String, usize> {
         let mut counts = BTreeMap::new();
         for call in &self.tool_calls {
@@ -105,13 +99,6 @@ impl ActivityScan {
             *counts.entry(normalize_skill_name(name)).or_insert(0) += 1;
         }
         counts
-    }
-
-    pub fn distinct_tools(&self) -> BTreeSet<String> {
-        self.tool_calls
-            .iter()
-            .map(|call| call.tool.clone())
-            .collect()
     }
 }
 
@@ -277,7 +264,6 @@ fn collect_session(
                     if !content.trim().is_empty() {
                         scan.user_prompts.push(UserPromptRecord {
                             content: content.to_string(),
-                            timestamp: at,
                         });
                         found = true;
                     }
@@ -285,14 +271,14 @@ fn collect_session(
             }
             if let Some(calls) = entry.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
-                    if collect_tool_call(call, at, scan) {
+                    if collect_tool_call(call, scan) {
                         history_tool_calls += 1;
                         found = true;
                     }
                 }
             }
             if let Some(call) = entry.get("tool_call") {
-                if collect_tool_call(call, at, scan) {
+                if collect_tool_call(call, scan) {
                     history_tool_calls += 1;
                     found = true;
                 }
@@ -307,7 +293,7 @@ fn collect_session(
             for message in messages {
                 if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
-                        if collect_tool_call(call, fallback_time, scan) {
+                        if collect_tool_call(call, scan) {
                             found = true;
                         }
                     }
@@ -343,7 +329,6 @@ fn collect_transcript_line(
             if !content.trim().is_empty() {
                 scan.user_prompts.push(UserPromptRecord {
                     content: content.to_string(),
-                    timestamp: at,
                 });
                 return true;
             }
@@ -363,13 +348,13 @@ fn collect_transcript_line(
         if let Some(arguments) = line.get("arguments") {
             call["function"]["arguments"] = arguments.clone();
         }
-        return collect_tool_call(&call, at, scan);
+        return collect_tool_call(&call, scan);
     }
 
     if let Some(calls) = line.get("tool_calls").and_then(Value::as_array) {
         let mut found = false;
         for call in calls {
-            if collect_tool_call(call, at, scan) {
+            if collect_tool_call(call, scan) {
                 found = true;
             }
         }
@@ -427,7 +412,7 @@ fn is_after_cutoff(at: Option<DateTime<Utc>>, cutoff: Option<DateTime<Utc>>) -> 
     }
 }
 
-fn collect_tool_call(call: &Value, at: Option<DateTime<Utc>>, scan: &mut ActivityScan) -> bool {
+fn collect_tool_call(call: &Value, scan: &mut ActivityScan) -> bool {
     let name = call
         .get("function")
         .and_then(|function| function.get("name"))
@@ -455,7 +440,6 @@ fn collect_tool_call(call: &Value, at: Option<DateTime<Utc>>, scan: &mut Activit
     scan.tool_calls.push(ToolCallRecord {
         tool: name.to_string(),
         arguments,
-        timestamp: at,
     });
     true
 }

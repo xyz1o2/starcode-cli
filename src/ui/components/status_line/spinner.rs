@@ -348,6 +348,7 @@ pub(super) fn spinner_color(
 ///
 /// 变暖只染 spinner 字形 —— 整行文字一起变琥珀会和确认卡、错误提示撞色，
 /// 反而削弱了 spinner 本身的信号强度。
+#[cfg(test)]
 pub(super) fn text_color(normal: Color, stall: f64) -> Color {
     if stall > 0.0 {
         lerp_color(

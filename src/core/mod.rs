@@ -67,7 +67,6 @@ pub mod ultraplan;
 pub mod utils;
 pub mod voice;
 pub mod wiki;
-pub mod workflow;
 
 pub mod prompts;
 pub mod token_limits;

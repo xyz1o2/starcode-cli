@@ -40,38 +40,6 @@ fn apply_selection_highlight(
     crate::ui::selection::apply_highlight(lines, &shifted, entry_idx);
 }
 
-fn find_scroll_anchor(heights: &[u16], scroll_top: usize) -> Option<(usize, usize)> {
-    let mut current_y = 0usize;
-    for (idx, &h) in heights.iter().enumerate() {
-        let h = h as usize;
-        if h == 0 {
-            continue;
-        }
-        if scroll_top < current_y + h {
-            return Some((idx, scroll_top.saturating_sub(current_y)));
-        }
-        current_y += h;
-    }
-    None
-}
-
-fn scroll_top_for_anchor(heights: &[u16], entry_idx: usize, row: usize) -> Option<usize> {
-    if entry_idx >= heights.len() {
-        return None;
-    }
-    let mut current_y = 0usize;
-    for &h in heights.iter().take(entry_idx) {
-        current_y += h as usize;
-    }
-    let h = heights[entry_idx] as usize;
-    let clamped_row = if h == 0 {
-        0
-    } else {
-        row.min(h.saturating_sub(1))
-    };
-    Some(current_y + clamped_row)
-}
-
 /// 整份聊天文档的扁平行缓存。
 ///
 /// 聊天区不虚拟化**输出**（每一帧写进 buffer 的只有视口那几十行），但

@@ -145,8 +145,12 @@ fn read_prompt_override(cwd: &Path, env_key: &str, filename: &str) -> Option<Str
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PromptMode {
+    /// 运行时目前只构造 Agent/Explorer；Interactive 分支保留给交互式 prompt bundle。
+    #[allow(dead_code)]
     Interactive,
     Agent,
+    /// 运行时目前用 Agent 承载 plan 模式；显式 Plan 分支保留给 prompt bundle 变体。
+    #[allow(dead_code)]
     Plan,
     Explorer,
 }
@@ -314,6 +318,7 @@ impl PromptBuilder {
     ///
     /// If `STAR_PROMPT_CACHE_ENABLED=0`, the messages are plain system messages
     /// without cache_control.
+    #[cfg(test)]
     pub fn build_cached_system_messages(
         mode: PromptMode,
         today: &str,
@@ -695,6 +700,7 @@ impl PromptBuilder {
 /// Agent/Plan 用 system-prompt-agent-mode.md，两者都要算进引用守卫的输入）。
 /// 与各 `render` 函数的加载点一一对应——新增静态段时必须同步更新这里。
 /// `reference_guards` 的引用守卫以此为输入。
+#[cfg(test)]
 pub(crate) const BUNDLE_STATIC_FILE_NAMES: &[&str] = &[
     "system-prompt.md",
     "system-prompt-agent-mode.md",

@@ -61,29 +61,6 @@ pub fn get_tool_status_icon(
     ("●", color)
 }
 
-/// 工具名称颜色 — 使用热粉色边框色
-pub fn get_tool_name_color(entry: &crate::types::ChatEntry, theme: &Theme) -> Color {
-    if entry.entry_type == ChatEntryType::ToolResult {
-        if let Some(tr) = &entry.tool_result {
-            if tr.success {
-                theme.tool_success
-            } else if entry.status == Some(EntryStatus::SoftError) {
-                theme.subtle
-            } else {
-                theme.tool_error
-            }
-        } else {
-            theme.warning
-        }
-    } else {
-        if entry.is_streaming == Some(true) {
-            theme.warning
-        } else {
-            theme.primary
-        }
-    }
-}
-
 /// 运行灯按实际耗时作 1.6 秒的明暗呼吸，80ms 一档，长时间无输出也不中断。
 fn tool_status_pulse_phase(elapsed: std::time::Duration) -> u8 {
     ((elapsed.as_millis() % 1_600) / 80) as u8
@@ -150,23 +127,6 @@ pub(crate) fn confirmation_card_wrap_width(area_width: u16) -> usize {
     (area_width as usize)
         .saturating_sub(4)
         .min(MAX_CONFIRMATION_CARD_WRAP_WIDTH)
-}
-
-/// 对工具输出行应用预览行数限制，超出部分添加溢出提示行
-/// 返回 (截断后的行, 被隐藏的行数)
-fn apply_preview_limit(lines: &mut Vec<Line<'static>>, max_lines: usize, theme: &Theme) -> usize {
-    let total = lines.len();
-    if total > max_lines {
-        let hidden = total.saturating_sub(max_lines);
-        lines.truncate(max_lines);
-        lines.push(Line::from(Span::styled(
-            format!("... ({} more lines)", hidden),
-            Style::default().fg(theme.subtle),
-        )));
-        hidden
-    } else {
-        0
-    }
 }
 
 pub(crate) fn render_tool_entry_blocks(

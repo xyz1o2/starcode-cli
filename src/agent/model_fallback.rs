@@ -123,18 +123,11 @@ impl ModelFallbackManager {
     /// 尝试回退到下一个模型
     pub fn try_fallback(&mut self, original_model: &str) -> FallbackDecision {
         if !self.config.enabled {
-            return FallbackDecision::NoFallback {
-                reason: "Fallback disabled".to_string(),
-            };
+            return FallbackDecision::NoFallback;
         }
 
         if self.retry_count >= self.config.max_retries {
-            return FallbackDecision::NoFallback {
-                reason: format!(
-                    "Max retries reached ({}/{})",
-                    self.retry_count, self.config.max_retries
-                ),
-            };
+            return FallbackDecision::NoFallback;
         }
 
         // 尝试回退模型
@@ -152,7 +145,6 @@ impl ModelFallbackManager {
                 return FallbackDecision::Fallback {
                     model: fallback_model.to_string(),
                     base_url: None,
-                    reason: format!("Fallback to {}", fallback_model),
                 };
             }
         }
@@ -174,13 +166,10 @@ impl ModelFallbackManager {
             return FallbackDecision::Fallback {
                 model: original_model.to_string(),
                 base_url: Some(fallback_url.to_string()),
-                reason: format!("Fallback to URL {}", fallback_url),
             };
         }
 
-        FallbackDecision::NoFallback {
-            reason: "No more fallback options".to_string(),
-        }
+        FallbackDecision::NoFallback
     }
 
     /// 重置回退状态
@@ -190,15 +179,10 @@ impl ModelFallbackManager {
         self.retry_count = 0;
     }
 
-    /// 获取当前回退状态
-    pub fn get_status(&self) -> FallbackStatus {
-        FallbackStatus {
-            enabled: self.config.enabled,
-            retry_count: self.retry_count,
-            max_retries: self.config.max_retries,
-            available_fallbacks: self.config.fallback_models.len()
-                + self.config.fallback_base_urls.len(),
-        }
+    /// 当前重试次数（测试断言用）
+    #[cfg(test)]
+    pub fn retry_count(&self) -> usize {
+        self.retry_count
     }
 }
 
@@ -209,19 +193,9 @@ pub enum FallbackDecision {
     Fallback {
         model: String,
         base_url: Option<String>,
-        reason: String,
     },
     /// 不回退
-    NoFallback { reason: String },
-}
-
-/// 回退状态
-#[derive(Debug, Clone)]
-pub struct FallbackStatus {
-    pub enabled: bool,
-    pub retry_count: usize,
-    pub max_retries: usize,
-    pub available_fallbacks: usize,
+    NoFallback,
 }
 
 #[cfg(test)]
@@ -244,9 +218,9 @@ mod tests {
         );
         assert!(matches!(
             manager.try_fallback("last"),
-            FallbackDecision::NoFallback { .. }
+            FallbackDecision::NoFallback
         ));
-        assert_eq!(manager.get_status().retry_count, 2);
+        assert_eq!(manager.retry_count, 2);
         manager.reset();
         assert!(
             matches!(manager.try_fallback("backup"), FallbackDecision::Fallback { model, .. } if model == "primary")
@@ -270,7 +244,7 @@ mod tests {
         ] {
             assert!(matches!(
                 ModelFallbackManager::with_config(config).try_fallback("primary"),
-                FallbackDecision::NoFallback { .. }
+                FallbackDecision::NoFallback
             ));
         }
     }

@@ -6,9 +6,6 @@ use ratatui::{
 use crate::types::{ChatEntry, ChatEntryType};
 use crate::ui::state::ChatState;
 
-/// 折叠组的最大预览行数
-const MAX_PREVIEW_LINES: usize = 3;
-
 /// 折叠组的最大摘要长度
 const MAX_SUMMARY_LENGTH: usize = 80;
 

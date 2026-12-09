@@ -391,6 +391,7 @@ mod tests {
         assert_eq!(text, "aa\nbbbb\ncccc");
     }
 
+    #[test]
     fn teammate_view_selection_uses_the_visible_transcript_for_copy() {
         let mut state = ChatState::test_fixture();
         let now = std::time::Instant::now();

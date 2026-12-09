@@ -372,6 +372,7 @@ impl ShadowSession {
         Self::with_strategy(mode, phase, kind, strategy)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_judge(mode: SupervisorMode, judge: Option<Arc<dyn RuntimeJudge>>) -> Self {
         let strategy = judge.map(|judge| {
             Arc::new(ProviderJudgeStrategy::new(judge)) as Arc<dyn SupervisorStrategy>

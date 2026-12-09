@@ -906,7 +906,6 @@ impl EditTool {
 pub struct EditToolInvocation {
     config: Arc<crate::core::config::Config>,
     params: EditToolParams,
-    message_bus: Arc<MessageBus>,
     global_state: Arc<GlobalState>,
     resolved_path: PathBuf,
     confirmed_untrusted_edit: Arc<AtomicBool>,
@@ -916,7 +915,7 @@ impl EditToolInvocation {
     pub fn new(
         config: Arc<crate::core::config::Config>,
         params: EditToolParams,
-        message_bus: Arc<MessageBus>,
+        _message_bus: Arc<MessageBus>,
         global_state: Arc<GlobalState>,
     ) -> Self {
         let base_dir = config.agent_working_dir();
@@ -925,7 +924,6 @@ impl EditToolInvocation {
         Self {
             config,
             params,
-            message_bus,
             global_state,
             resolved_path,
             confirmed_untrusted_edit: Arc::new(AtomicBool::new(false)),

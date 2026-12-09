@@ -32,7 +32,6 @@ pub mod skills;
 mod stream_stall;
 mod streaming_executor;
 pub mod subagent;
-mod subagent_runner;
 mod token_budget;
 pub(crate) mod tool_executor;
 mod tool_helpers;

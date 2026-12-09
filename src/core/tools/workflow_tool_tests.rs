@@ -106,7 +106,6 @@ impl BaseDeclarativeTool for FixtureTool {
 
 struct Fixture {
     directory: tempfile::TempDir,
-    config: Arc<Config>,
     executor: ToolExecutor,
     bus: Arc<MessageBus>,
     probe: Arc<Probe>,
@@ -201,7 +200,6 @@ impl Fixture {
         executor.set_agent_parent_client(&client);
         Self {
             directory,
-            config,
             executor,
             bus,
             probe,

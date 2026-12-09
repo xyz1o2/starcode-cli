@@ -692,10 +692,6 @@ impl PreparedSkillPrompt {
     }
 }
 
-fn execute_single_shell(cmd: &str) -> String {
-    execute_single_shell_with(cmd, false)
-}
-
 /// 执行一条 shell 命令，返回合并后的 stdout/stderr。
 ///
 /// `powershell: true` 时走 `powershell -Command`（Windows）；
@@ -1000,8 +996,10 @@ mod tests {
         meta
     }
 
+    #[cfg(unix)]
     struct ApproveFixture;
 
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl crate::core::tools::tools::CommandApproval for ApproveFixture {
         async fn approve_command(
@@ -1017,8 +1015,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct DenyFixture;
 
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl crate::core::tools::tools::CommandApproval for DenyFixture {
         async fn approve_command(

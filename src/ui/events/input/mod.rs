@@ -166,21 +166,21 @@ fn build_context_breakdown(
     }
 }
 
+/// 模型族关键字 → 上下文窗口。顺序即优先级，未知模型按 128k 处理。
+const MODEL_CONTEXT_WINDOWS: &[(&[&str], u32)] = &[
+    (&["claude-opus", "claude-sonnet", "claude-haiku"], 200_000),
+    (&["gpt-4o", "gpt-4-turbo"], 128_000),
+    (&["deepseek"], 128_000),
+    (&["gemini"], 1_000_000),
+];
+
 fn get_max_context_for_model(model: &str) -> u32 {
     let lower = model.to_lowercase();
-    if lower.contains("claude-opus") || lower.contains("claude-sonnet") {
-        200_000
-    } else if lower.contains("claude-haiku") {
-        200_000
-    } else if lower.contains("gpt-4o") || lower.contains("gpt-4-turbo") {
-        128_000
-    } else if lower.contains("deepseek") {
-        128_000
-    } else if lower.contains("gemini") {
-        1_000_000
-    } else {
-        128_000
-    }
+    MODEL_CONTEXT_WINDOWS
+        .iter()
+        .find(|(needles, _)| needles.iter().any(|needle| lower.contains(*needle)))
+        .map(|(_, window)| *window)
+        .unwrap_or(128_000)
 }
 
 fn open_provider_selection_menu(

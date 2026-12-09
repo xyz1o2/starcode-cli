@@ -563,13 +563,6 @@ fn parse_csv_field(raw: Option<&String>) -> Vec<String> {
     out
 }
 
-fn is_truthy(input: &str) -> bool {
-    matches!(
-        input.trim().to_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 fn infer_description_from_prompt(prompt: &str, fallback_name: &str) -> String {
     for line in prompt.lines() {
         let cleaned = line

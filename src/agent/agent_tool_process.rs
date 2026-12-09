@@ -17,6 +17,7 @@ use std::collections::{HashSet, VecDeque};
 /// 从它向前只略过目标收敛和验证提醒：它们允许报告完成或未执行的验证，
 /// 不应把合法收尾误判为拒绝行动。用户消息、其他系统指令和更早的
 /// assistant 消息仍是边界，不能拿历史工具调用作为本轮已行动的证据。
+#[cfg(test)]
 fn follows_tool_results(messages: &[StarMessage]) -> bool {
     let Some(assistant_index) = messages.iter().rposition(|m| m.role == "assistant") else {
         return false;

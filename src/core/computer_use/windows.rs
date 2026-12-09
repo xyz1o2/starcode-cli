@@ -135,27 +135,46 @@ impl ComputerAdapter for WindowsComputerAdapter {
     }
 
     fn screenshot(&self) -> Result<Screenshot, String> {
-        let script = r#"Add-Type -AssemblyName System.Windows.Forms
+        let path =
+            std::env::temp_dir().join(format!("starcode_screenshot_{}.png", std::process::id()));
+        let quoted_path = path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            r#"Add-Type -AssemblyName System.Windows.Forms
         Add-Type -AssemblyName System.Drawing
         $screen = [System.Windows.Forms.Screen]::PrimaryScreen
         $bitmap = New-Object System.Drawing.Bitmap($screen.Bounds.Width, $screen.Bounds.Height)
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
         $graphics.CopyFromScreen($screen.Bounds.Location, [System.Drawing.Point]::Empty, $screen.Bounds.Size)
-        $bitmap.Save("C:\temp\starcode_screenshot.png", [System.Drawing.Imaging.ImageFormat]::Png)
+        $bitmap.Save('{quoted_path}', [System.Drawing.Imaging.ImageFormat]::Png)
         $graphics.Dispose()
-        $bitmap.Dispose()"#;
+        $bitmap.Dispose()
+        Write-Output "$($screen.Bounds.Width)x$($screen.Bounds.Height)""#
+        );
 
-        std::process::Command::new("powershell")
-            .args(["-Command", script])
+        let output = std::process::Command::new("powershell")
+            .args(["-Command", &script])
             .output()
             .map_err(|e| format!("Windows screenshot failed: {}", e))?;
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!(
+                "Windows screenshot failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
 
-        let data = std::fs::read("C:\\temp\\starcode_screenshot.png")
-            .map_err(|e| format!("failed to read screenshot: {}", e))?;
+        let data = std::fs::read(&path).map_err(|e| format!("failed to read screenshot: {}", e))?;
+        let _ = std::fs::remove_file(&path);
+
+        let (width, height) = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+            .unwrap_or((0, 0));
 
         Ok(Screenshot {
-            width: 0,
-            height: 0,
+            width,
+            height,
             data,
             format: ImageFormat::Png,
         })

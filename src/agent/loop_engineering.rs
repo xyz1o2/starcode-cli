@@ -57,45 +57,51 @@ impl StructuredError {
 
     fn categorize_error(tool_name: &str, error: &str) -> ErrorCategory {
         let error_lower = error.to_lowercase();
+        let contains_any = |needles: &[&str]| needles.iter().any(|needle| error_lower.contains(*needle));
 
-        if error_lower.contains("compilation")
-            || error_lower.contains("compile")
-            || error_lower.contains("syntax error")
-            || error_lower.contains("cannot find")
-        {
-            ErrorCategory::Compilation
-        } else if error_lower.contains("test")
-            && (error_lower.contains("fail") || error_lower.contains("assert"))
-        {
-            ErrorCategory::TestFailure
-        } else if Self::is_network_error(&error_lower) {
-            // 网络错误必须在 `not found` 之前判掉。`HTTP error: 404 Not Found` 本来会掉进
-            // NotFound 分支，于是模型收到的建议是"用 glob/search 找到正确的文件路径" ——
-            // 对 URL 抓取毫无意义，还正好把它推回搜索循环。
-            ErrorCategory::ToolExecution
-        } else if error_lower.contains("permission") || error_lower.contains("access denied") {
-            ErrorCategory::Permission
-        } else if error_lower.contains("not found") || error_lower.contains("no such file") {
-            ErrorCategory::NotFound
-        } else if error_lower.contains("timeout") || error_lower.contains("timed out") {
-            ErrorCategory::Timeout
-        } else if crate::core::tools::constants::resolve_registered_tool_name(tool_name) == "Bash" {
-            ErrorCategory::Runtime
-        } else {
-            ErrorCategory::ToolExecution
+        // 顺序即优先级。
+        if contains_any(&["compilation", "compile", "syntax error", "cannot find"]) {
+            return ErrorCategory::Compilation;
         }
+        if contains_any(&["test"]) && contains_any(&["fail", "assert"]) {
+            return ErrorCategory::TestFailure;
+        }
+        // 网络错误必须在 `not found` 之前判掉。`HTTP error: 404 Not Found` 本来会掉进
+        // NotFound 分支，于是模型收到的建议是"用 glob/search 找到正确的文件路径" ——
+        // 对 URL 抓取毫无意义，还正好把它推回搜索循环。
+        if Self::is_network_error(&error_lower) {
+            return ErrorCategory::ToolExecution;
+        }
+        if contains_any(&["permission", "access denied"]) {
+            return ErrorCategory::Permission;
+        }
+        if contains_any(&["not found", "no such file"]) {
+            return ErrorCategory::NotFound;
+        }
+        if contains_any(&["timeout", "timed out"]) {
+            return ErrorCategory::Timeout;
+        }
+        if crate::core::tools::constants::resolve_registered_tool_name(tool_name) == "Bash" {
+            return ErrorCategory::Runtime;
+        }
+        ErrorCategory::ToolExecution
     }
 
     /// 判断是不是网络/HTTP 层的失败（入参需已转小写）
     fn is_network_error(error_lower: &str) -> bool {
-        error_lower.contains("http error")
-            || error_lower.contains("http status")
-            || error_lower.starts_with("http ")
-            || error_lower.contains("connection refused")
-            || error_lower.contains("connection reset")
-            || error_lower.contains("connect error")
-            || error_lower.contains("dns error")
-            || error_lower.contains("certificate")
+        const NETWORK_MARKERS: &[&str] = &[
+            "http error",
+            "http status",
+            "connection refused",
+            "connection reset",
+            "connect error",
+            "dns error",
+            "certificate",
+        ];
+        error_lower.starts_with("http ")
+            || NETWORK_MARKERS
+                .iter()
+                .any(|marker| error_lower.contains(*marker))
     }
 
     fn is_recoverable(category: &ErrorCategory) -> bool {

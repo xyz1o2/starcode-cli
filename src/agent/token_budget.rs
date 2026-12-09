@@ -66,25 +66,6 @@ impl TokenBudgetConfig {
     }
 }
 
-/// Token使用统计
-#[derive(Debug, Clone)]
-pub struct TokenUsage {
-    /// 输入tokens
-    pub input_tokens: usize,
-    /// 输出tokens
-    pub output_tokens: usize,
-    /// 缓存读取tokens
-    pub cache_read_tokens: usize,
-    /// 缓存写入tokens
-    pub cache_write_tokens: usize,
-}
-
-impl TokenUsage {
-    pub fn total(&self) -> usize {
-        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_write_tokens
-    }
-}
-
 /// Token预算跟踪器
 pub struct TokenBudgetTracker {
     config: TokenBudgetConfig,

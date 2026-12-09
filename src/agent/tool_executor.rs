@@ -6436,19 +6436,6 @@ mod tests {
         }
     }
 
-    /// 数一数这轮里弹了几次确认框。
-    async fn count_prompts(bus: &MessageBus, within: std::time::Duration) -> usize {
-        let mut rx = bus.subscribe();
-        let deadline = tokio::time::Instant::now() + within;
-        let mut count = 0;
-        while let Ok(Ok(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await {
-            if matches!(msg, Message::ToolConfirmationRequest(_)) {
-                count += 1;
-            }
-        }
-        count
-    }
-
     /// 对每一次确认按 `plan` 依次作答，plan 用完后一律重复最后一项。
     ///
     /// 订阅必须在**调用方线程**上完成再 spawn：`broadcast::Receiver` 只缓冲订阅

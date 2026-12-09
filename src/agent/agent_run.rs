@@ -920,6 +920,7 @@ mod tests {
         (dir, Agent::new(client, std::sync::Arc::new(config)), bus)
     }
 
+    #[cfg(unix)]
     fn skill_hook(
         event: crate::core::hooks::store::ManagedHookEvent,
         command: &str,

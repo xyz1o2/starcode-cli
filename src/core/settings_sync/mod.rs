@@ -57,18 +57,16 @@ pub struct SettingEntry {
 
 /// 设置同步管理器
 pub struct SettingsSyncManager {
-    config: SyncConfig,
     settings: HashMap<String, SettingEntry>,
     sync_status: SyncStatus,
     device_id: String,
 }
 
 impl SettingsSyncManager {
-    pub fn new(config: SyncConfig) -> Self {
+    pub fn new(_config: SyncConfig) -> Self {
         let device_id = uuid::Uuid::new_v4().to_string();
 
         Self {
-            config,
             settings: HashMap::new(),
             sync_status: SyncStatus::NotSynced,
             device_id,

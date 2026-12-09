@@ -1675,21 +1675,11 @@ fn decode_agent_run_identity(text: &str) -> Option<AgentRunIdentity> {
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let run_id = value
-        .get("run_id")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .and_then(|run_value| serde_json::from_value(run_value).ok());
-    Some(AgentRunIdentity {
-        tool_call_id,
-        run_id,
-    })
+    Some(AgentRunIdentity { tool_call_id })
 }
 
 struct AgentRunIdentity {
     tool_call_id: String,
-    #[allow(dead_code)]
-    run_id: Option<crate::core::run_identity::RunId>,
 }
 
 fn strip_agent_run_identity(text: &str) -> String {

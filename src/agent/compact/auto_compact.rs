@@ -101,27 +101,6 @@ impl AutoCompactStrategy {
         6
     }
 
-    /// 检查消息是否包含重要数据（不应被压缩）
-    fn has_important_data(&self, msg: &StarMessage) -> bool {
-        // 系统消息通常重要
-        if msg.role == "system" {
-            return true;
-        }
-
-        // 包含错误信息的工具结果
-        if msg.role == "tool" {
-            if let Some(content) = &msg.content {
-                let lower = content.to_lowercase();
-                if lower.contains("error") || lower.contains("failed") || lower.contains("failure")
-                {
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
     /// 从被压缩的旧消息中提取关键信息，生成压缩摘要。
     /// 保留涉及文件、关键操作/决策与使用工具，避免压缩后信息丢失。
     fn extract_key_summary(omitted: &[StarMessage]) -> String {

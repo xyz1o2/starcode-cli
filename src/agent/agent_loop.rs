@@ -1147,7 +1147,10 @@ pub(crate) async fn hub_has_pending_mail(
     }
 }
 
-/// Agent 停止原因 — 对齐 Claude Code 的 11 种终止条件
+/// Agent 停止原因。
+///
+/// 只保留循环实际会产生的分支；不再保留没有构造点的 Claude Code 终止条件枚举，
+/// 避免读取方误以为这些状态会被发出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopReason {
     /// AI 完成了任务（无 tool_use，且内容完整）
@@ -1156,18 +1159,8 @@ pub(crate) enum StopReason {
     MaxTurns,
     /// 用户中断（Ctrl+C）
     Aborted,
-    /// 上下文窗口超限
-    PromptTooLong,
     /// 连续失败次数超限
     ConsecutiveFailures,
-    /// Nudge 次数超限（空响应/短文本循环）
-    NudgeLimitReached,
-    /// 工具循环检测
-    ToolLoopDetected,
-    /// 流式错误且恢复失败
-    StreamingError,
-    /// 循环状态指示停止
-    LoopStateStopped,
 }
 
 impl std::fmt::Display for StopReason {
@@ -1176,12 +1169,7 @@ impl std::fmt::Display for StopReason {
             StopReason::Completed => write!(f, "Task completed"),
             StopReason::MaxTurns => write!(f, "Max turns reached"),
             StopReason::Aborted => write!(f, "Aborted by user"),
-            StopReason::PromptTooLong => write!(f, "Context window exceeded"),
             StopReason::ConsecutiveFailures => write!(f, "Too many consecutive failures"),
-            StopReason::NudgeLimitReached => write!(f, "Nudge limit reached (no progress)"),
-            StopReason::ToolLoopDetected => write!(f, "Tool loop detected"),
-            StopReason::StreamingError => write!(f, "Streaming error"),
-            StopReason::LoopStateStopped => write!(f, "Loop state stopped"),
         }
     }
 }

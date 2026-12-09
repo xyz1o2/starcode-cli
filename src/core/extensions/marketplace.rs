@@ -31,7 +31,6 @@ use std::path::{Path, PathBuf};
 pub struct Marketplace {
     registry: ExtensionRegistryManager,
     index_path: PathBuf,
-    packages_dir: PathBuf,
 }
 
 impl Marketplace {
@@ -49,7 +48,6 @@ impl Marketplace {
         Self {
             registry: ExtensionRegistryManager::with_root(extensions_dir),
             index_path: marketplace_dir.join("index.json"),
-            packages_dir: marketplace_dir.join("packages"),
         }
     }
 

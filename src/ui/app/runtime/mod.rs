@@ -43,10 +43,6 @@ use crate::ui::state::{modal::Modal, ChatState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Minimum interval between two paste events — skips the second one when
-/// WSL2/Windows Terminal sends both Event::Paste and individual char events for a single paste action.
-const PASTE_DEBOUNCE_MS: u64 = 200;
-
 /// UI 事件循环是否已接管终端渲染。
 ///
 /// panic hook 拆终端（离开 alternate screen、关 raw mode）是有副作用的：后台
@@ -95,7 +91,6 @@ fn stalled_processing_secs_without_active_tool(state: &ChatState) -> Option<u64>
 }
 
 mod anchor;
-mod input;
 mod key;
 
 use anchor::*;

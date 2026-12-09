@@ -31,16 +31,12 @@ pub enum WorktreeStatus {
 /// Worktree 管理器
 pub struct WorktreeManager {
     base_dir: PathBuf,
-    worktrees: Vec<WorktreeInfo>,
 }
 
 impl WorktreeManager {
     pub fn new(project_root: &Path) -> Self {
         let base_dir = project_root.join(".star").join("worktrees");
-        Self {
-            base_dir,
-            worktrees: Vec::new(),
-        }
+        Self { base_dir }
     }
 
     /// 创建 worktree

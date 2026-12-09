@@ -201,6 +201,9 @@ fn save_clipboard_image_wsl() -> Option<(String, u32, u32)> {
 }
 
 /// Windows 临时路径按实际盘符映射到 WSL 挂载点。
+///
+/// 只在 WSL 图片桥里调用；Windows 原生构建不编译那条路径。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn windows_clipboard_path(path: &str) -> Option<std::path::PathBuf> {
     let normalized = path.replace('\\', "/");
     let bytes = normalized.as_bytes();

@@ -78,12 +78,6 @@ impl SkillTool {
         }
     }
 
-    fn extras(&self) -> Option<crate::core::tools::tools::ToolExtras> {
-        Some(crate::core::tools::tools::ToolExtras::SkillNames(
-            self.available_skill_names.clone(),
-        ))
-    }
-
     /// 当前可用的 skill 名字（用户自定义 agent + 用户 SKILL.md）。
     ///
     /// 自动触发器要用它判断「这个 skill 到底存不存在」——
@@ -122,6 +116,12 @@ impl SkillTool {
 }
 
 impl BaseDeclarativeTool for SkillTool {
+    fn extras(&self) -> Option<crate::core::tools::tools::ToolExtras> {
+        Some(crate::core::tools::tools::ToolExtras::SkillNames(
+            self.available_skill_names.clone(),
+        ))
+    }
+
     fn name(&self) -> &str {
         "Skill"
     }
@@ -1146,27 +1146,6 @@ fn normalize_subagent_type_slug(name: &str) -> String {
     crate::core::agents::SubagentType::from_name(name)
         .map(|t| t.as_str().to_string())
         .unwrap_or_else(|| name.trim().to_owned())
-}
-
-/// 按 frontmatter 声明替换参数；不解析或执行 shell 模板。
-///
-/// 位置参数从工具调用的 `args` 里取 —— CC 的约定是 `arguments` 声明的顺序
-/// 对应位置参数的顺序（`arguments: [issue, branch]` → 第 1 个值给 `$issue`）。
-///
-/// `args` 的形状有两种：
-/// - 字符串 → 整个当作 `$ARGUMENTS`（单参数 skill 的常见写法）
-/// - 数组 → 按顺序映射到声明的参数名
-fn render_skill_with_args(
-    skill: &crate::agent::skills::loader::SkillDefinition,
-    args: &serde_json::Value,
-) -> String {
-    let positional = positional_args_from(args);
-    let body = skill.body.clone();
-    crate::agent::skills::loader::SkillLoader::substitute_skill_arguments(
-        &body,
-        &skill.metadata.arguments,
-        &positional,
-    )
 }
 
 fn skill_error(message: String) -> CoreToolResult {

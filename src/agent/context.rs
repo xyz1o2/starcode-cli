@@ -62,7 +62,6 @@ pub(crate) fn auto_mode_reminder_if_needed(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

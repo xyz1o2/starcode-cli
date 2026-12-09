@@ -1183,7 +1183,7 @@ impl Agent {
                     self.emit_fallback_event(err_str, &model, base_url.as_deref());
                     return true;
                 }
-                crate::agent::model_fallback::FallbackDecision::NoFallback { .. } => return false,
+                crate::agent::model_fallback::FallbackDecision::NoFallback => return false,
             }
         }
     }
@@ -1470,7 +1470,7 @@ mod tests {
             )
             .await;
         assert!(matches!(result, super::LlmResult::Error(_)));
-        assert_eq!(agent.model_fallback.get_status().retry_count, 0);
+        assert_eq!(agent.model_fallback.retry_count(), 0);
     }
 
     #[tokio::test]
