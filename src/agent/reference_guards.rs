@@ -61,6 +61,7 @@ const WHITELISTED: &[&str] = &[
     "code_reviewer",
     "completed",
     "content",
+    "context", // Agent 工具的可选入参：随任务下发的背景
     "count",
     "curl",
     "delete",
@@ -146,6 +147,7 @@ const WHITELISTED: &[&str] = &[
     "retry_backoff",
     "rg",
     "save",
+    "scope", // Agent 工具的可选入参：任务边界与允许的动作
     "search_type",
     "sed",
     "send_message",

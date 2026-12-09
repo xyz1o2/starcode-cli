@@ -55,6 +55,14 @@ impl Storage {
                 .map(|cwd| cwd.join(&configured))
                 .unwrap_or(configured);
         }
+        Self::default_global_star_dir()
+    }
+
+    /// 未设置 `STAR_CONFIG_DIR` 时的默认全局目录（`~/.star`）。
+    ///
+    /// 即使用户把全局目录重定向到别处，`~/.star` 仍可能残留旧版全局状态；
+    /// 项目目录上溯发现时要把两个位置都排除，不能把它当成项目自己的 `.star`。
+    pub fn default_global_star_dir() -> PathBuf {
         if let Some(home) = home_dir() {
             home.join(STAR_DIR)
         } else {
