@@ -22,6 +22,7 @@ pub mod precise_retrieval;
 pub mod reflector;
 pub mod repo_map;
 pub mod reranker;
+#[cfg(test)]
 pub mod retrieval_baseline;
 pub mod search_cache;
 pub mod search_engine;

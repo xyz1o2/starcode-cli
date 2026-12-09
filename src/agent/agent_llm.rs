@@ -412,15 +412,8 @@ impl Agent {
         // 流式停滞检测（类似 Claude Code 的 stall detection）：
         // - stall_threshold: 10s 无事件视为一次 stall
         // - idle_timeout: 300s 无事件则终止；保留环境变量覆盖，容纳推理模型首字等待
-        let stall_threshold = std::time::Duration::from_secs(
-            std::env::var("STAR_STREAM_STALL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(10),
-        );
-        let idle_timeout = std::time::Duration::from_secs(
-            crate::agent::stream_stall::StreamStallConfig::from_env().idle_timeout_secs,
-        );
+        let stall_threshold = crate::agent::stream_stall::stall_threshold();
+        let idle_timeout = crate::agent::stream_stall::idle_timeout();
         let thinking_abort_grace = thinking_abort_grace(
             idle_timeout,
             std::env::var("STAR_THINKING_ABORT_GRACE_SECS")

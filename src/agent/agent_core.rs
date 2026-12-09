@@ -93,8 +93,6 @@ pub struct Agent {
     pub(crate) context_engine_initialized: bool,
     /// Token预算跟踪器
     pub(crate) token_budget_tracker: crate::agent::token_budget::TokenBudgetTracker,
-    /// 流式停滞检测器
-    pub(crate) stream_stall_detector: crate::agent::stream_stall::StreamStallDetector,
     /// Reactive Compact管理器
     pub(crate) reactive_compact_manager:
         crate::agent::compact::reactive_compact::ReactiveCompactManager,
@@ -244,7 +242,6 @@ impl Agent {
             memory_manager,
             context_engine_initialized: false,
             token_budget_tracker: crate::agent::token_budget::TokenBudgetTracker::new(),
-            stream_stall_detector: crate::agent::stream_stall::StreamStallDetector::new(),
             reactive_compact_manager:
                 crate::agent::compact::reactive_compact::ReactiveCompactManager::new(compact_config),
             context_policy,

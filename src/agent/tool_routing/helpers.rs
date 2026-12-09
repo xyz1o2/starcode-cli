@@ -114,16 +114,6 @@ fn is_path_like_tool_arg(key: &str) -> bool {
     )
 }
 
-/// 检查是否应该跳过验证
-pub(crate) fn should_skip_verification(user_input: &str) -> bool {
-    let skip_keywords = ["quick", "fast", "simple", "minor", "small"];
-    let input_lower = user_input.to_lowercase();
-    skip_keywords
-        .iter()
-        .any(|keyword| input_lower.contains(keyword))
-}
-
-/// 构建工具选择系统消息
 /// Note: This is now only used for debug logging, not injected into messages
 pub(crate) fn build_tool_selection_system_message(
     tool_selection: &super::ToolSelection,
@@ -135,16 +125,6 @@ pub(crate) fn build_tool_selection_system_message(
     String::new()
 }
 
-/// 选择工具短名单
-pub(crate) fn select_tools_for_turn(
-    all_tools: &[StarTool],
-    user_input: &str,
-    current_turn: i32,
-) -> super::ToolSelection {
-    select_tools_for_turn_with_limit(all_tools, user_input, current_turn, None)
-}
-
-/// 为特定客户端选择工具短名单
 pub(crate) fn select_tools_for_turn_for_client(
     client: &crate::llm::client::StarClient,
     all_tools: &[StarTool],
@@ -159,8 +139,6 @@ pub(crate) fn select_tools_for_turn_for_client(
     select_tools_for_turn_with_limit(all_tools, user_input, current_turn, limit)
 }
 
-/// 核心工具集：无论评分如何，始终入选工具短名单。
-/// 防止首轮因关键词评分遗漏关键工具，导致 agent "不知道能做什么"。
 /// 核心工具集：无论评分如何，始终入选工具短名单。
 /// 防止首轮因关键词评分遗漏关键工具，导致 agent "不知道能做什么"。
 /// 注意：这里必须使用**真实注册名**（LLM 看到的是 schema 里的注册名）。
@@ -468,180 +446,6 @@ fn score_tool_for_turn(tool: &StarTool, user_input: &str, _current_turn: i32) ->
     score
 }
 
-/// 工具提示
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ToolHints {
-    pub(crate) explicit_skill: bool,
-    pub(crate) explicit_plan: bool,
-    pub(crate) explicit_git: bool,
-    pub(crate) explicit_web: bool,
-    pub(crate) explicit_diag: bool,
-    pub(crate) explicit_task: bool,
-    pub(crate) explicit_new_file: bool,
-    pub(crate) explicit_code_nav: bool,
-    pub(crate) explicit_memory: bool,
-}
-
-impl ToolHints {
-    pub(crate) fn active_tags(&self) -> Vec<&'static str> {
-        let mut tags = Vec::new();
-        if self.explicit_skill {
-            tags.push("skill");
-        }
-        if self.explicit_plan {
-            tags.push("plan");
-        }
-        if self.explicit_git {
-            tags.push("git");
-        }
-        if self.explicit_web {
-            tags.push("web");
-        }
-        if self.explicit_diag {
-            tags.push("diag");
-        }
-        if self.explicit_task {
-            tags.push("task");
-        }
-        if self.explicit_new_file {
-            tags.push("new_file");
-        }
-        if self.explicit_code_nav {
-            tags.push("code_nav");
-        }
-        if self.explicit_memory {
-            tags.push("memory");
-        }
-        tags
-    }
-}
-
-/// 推断工具提示
-pub(crate) fn infer_tool_hints(user_input: &str) -> ToolHints {
-    let input_lower = user_input.to_lowercase();
-    let mut hints = ToolHints::default();
-
-    // 技能提示
-    if input_lower.contains("skill") || input_lower.contains("能力") {
-        hints.explicit_skill = true;
-    }
-
-    // 计划提示
-    if input_lower.contains("plan") || input_lower.contains("计划") {
-        hints.explicit_plan = true;
-    }
-
-    // Git 提示
-    if input_lower.contains("git")
-        || input_lower.contains("commit")
-        || input_lower.contains("branch")
-    {
-        hints.explicit_git = true;
-    }
-
-    // Web 提示
-    if input_lower.contains("web") || input_lower.contains("http") || input_lower.contains("url") {
-        hints.explicit_web = true;
-    }
-
-    // 诊断提示
-    if input_lower.contains("diagnostic")
-        || input_lower.contains("error")
-        || input_lower.contains("lint")
-    {
-        hints.explicit_diag = true;
-    }
-
-    // 任务提示
-    if input_lower.contains("task") || input_lower.contains("任务") {
-        hints.explicit_task = true;
-    }
-
-    // 新文件提示
-    if input_lower.contains("new file")
-        || input_lower.contains("create file")
-        || input_lower.contains("新建文件")
-    {
-        hints.explicit_new_file = true;
-    }
-
-    // 代码导航提示
-    if input_lower.contains("navigate")
-        || input_lower.contains("go to")
-        || input_lower.contains("跳转")
-    {
-        hints.explicit_code_nav = true;
-    }
-
-    // 记忆提示
-    if input_lower.contains("remember")
-        || input_lower.contains("memory")
-        || input_lower.contains("记忆")
-    {
-        hints.explicit_memory = true;
-    }
-
-    hints
-}
-
-/// 工具角色
-#[derive(Debug, Clone)]
-pub(crate) struct ToolRoles {
-    pub(crate) is_read: bool,
-    pub(crate) is_search: bool,
-    pub(crate) is_edit: bool,
-    pub(crate) is_execute: bool,
-    pub(crate) is_project_map: bool,
-    pub(crate) is_codebase_search: bool,
-}
-
-/// 计算工具角色
-pub(crate) fn compute_tool_roles(tool: &StarTool) -> ToolRoles {
-    let name = &tool.function.name;
-    ToolRoles {
-        is_read: is_read_tool(tool),
-        is_search: is_search_tool(tool),
-        is_edit: is_edit_tool_name(name),
-        is_execute: crate::core::tools::constants::resolve_registered_tool_name(name) == "Bash",
-        is_project_map: is_project_map_tool(tool),
-        is_codebase_search: is_codebase_search_tool(tool),
-    }
-}
-
-/// 检查是否是读取工具
-fn is_read_tool(tool: &StarTool) -> bool {
-    matches!(
-        crate::core::tools::constants::resolve_registered_tool_name(&tool.function.name),
-        "Read" | "LS"
-    )
-}
-
-/// 检查是否是搜索工具
-fn is_search_tool(tool: &StarTool) -> bool {
-    matches!(
-        crate::core::tools::constants::resolve_registered_tool_name(&tool.function.name),
-        "Grep" | "Glob" | "CodebaseSearch"
-    )
-}
-
-/// 检查是否是项目地图工具
-fn is_project_map_tool(tool: &StarTool) -> bool {
-    crate::core::tools::constants::resolve_registered_tool_name(&tool.function.name) == "ProjectMap"
-}
-
-/// 检查是否是语义搜索工具
-fn is_codebase_search_tool(tool: &StarTool) -> bool {
-    crate::core::tools::constants::resolve_registered_tool_name(&tool.function.name)
-        == "CodebaseSearch"
-}
-
-/// 检查是否匹配模式
-fn tool_matches_patterns(tool: &StarTool, patterns: &[&str]) -> bool {
-    patterns
-        .iter()
-        .any(|pattern| tool.function.name.contains(pattern))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,7 +624,7 @@ mod tests {
         let _guard = isolated_sticky_state();
         let tools = wide_tool_set();
 
-        let selection = select_tools_for_turn(&tools, "refactor parser and run tests", 1);
+        let selection = select_tools_for_turn_with_limit(&tools, "refactor parser and run tests", 1, None);
         let mut names: Vec<&str> = selection
             .tools
             .iter()

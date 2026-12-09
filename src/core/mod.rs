@@ -1,7 +1,6 @@
 pub mod context;
 pub mod routing;
 
-pub mod acp;
 pub mod agents;
 pub mod analytics;
 pub mod attachment_processor;
@@ -26,7 +25,6 @@ pub mod goal_tracking;
 pub mod hooks;
 pub mod i18n;
 pub mod i18n_dict;
-pub mod langfuse;
 pub mod loops;
 pub mod mcp;
 pub mod mdm;

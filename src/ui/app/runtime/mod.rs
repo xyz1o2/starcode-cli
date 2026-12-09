@@ -95,7 +95,6 @@ fn stalled_processing_secs_without_active_tool(state: &ChatState) -> Option<u64>
 }
 
 mod anchor;
-mod ansi;
 mod input;
 mod key;
 

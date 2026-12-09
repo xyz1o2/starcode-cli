@@ -25,9 +25,6 @@ pub mod glob;
 pub mod ls;
 pub mod mcp_auth;
 pub mod mcp_resources;
-/// MemoryTool 结构体已废弃未注册（实现见 crate::tools::memory），
-/// 但 get_global_memory_file_path 等路径辅助函数仍被 agent::context 使用。
-pub mod memory_tool;
 pub mod modifiable_tool;
 pub mod monitor;
 pub mod multi_edit;
@@ -52,6 +49,7 @@ pub mod snip;
 pub mod suggest_pr;
 pub mod task_management;
 pub mod tasks;
+#[cfg(test)]
 pub mod tool_name_consistency;
 pub mod tool_registry;
 pub mod tool_search;
