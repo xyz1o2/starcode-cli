@@ -1108,8 +1108,10 @@ mod tests {
         .is_some());
     }
 
+    #[cfg(unix)]
     struct ApproveEcho;
 
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl crate::core::tools::tools::CommandApproval for ApproveEcho {
         async fn approve_command(
@@ -1126,6 +1128,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn skill_arguments_cannot_create_new_shell_blocks() {
         let (mut metadata, body) = SkillLoader::parse_frontmatter(

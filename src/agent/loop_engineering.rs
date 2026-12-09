@@ -57,7 +57,8 @@ impl StructuredError {
 
     fn categorize_error(tool_name: &str, error: &str) -> ErrorCategory {
         let error_lower = error.to_lowercase();
-        let contains_any = |needles: &[&str]| needles.iter().any(|needle| error_lower.contains(*needle));
+        let contains_any =
+            |needles: &[&str]| needles.iter().any(|needle| error_lower.contains(*needle));
 
         // 顺序即优先级。
         if contains_any(&["compilation", "compile", "syntax error", "cannot find"]) {

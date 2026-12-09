@@ -277,8 +277,8 @@ mod tests {
         // 脚本把关键环境变量写进文件。
         let script = if cfg!(windows) {
             format!(
-                "(echo %STAR_HOOK_EVENT%& echo %STAR_HOOK_TOOL_CALL_ID%) > \"{}\"",
-                out.display()
+                "(echo %STAR_HOOK_EVENT%& echo %STAR_HOOK_TOOL_CALL_ID%) > {}",
+                out.display().to_string().replace('\\', "/")
             )
         } else {
             format!(
