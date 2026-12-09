@@ -577,6 +577,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stdio_control_send_is_not_blocked_by_pending_receive() {
         let config: TransportConfig = serde_json::from_value(serde_json::json!({

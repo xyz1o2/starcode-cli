@@ -406,7 +406,7 @@ mod tests {
         assert!(validate_worktree_removal(&main, &main).is_err());
         assert_eq!(
             validate_worktree_removal(&main, &secondary).unwrap(),
-            secondary
+            secondary.canonicalize().unwrap()
         );
         std::fs::write(secondary.join("tracked"), "changed").unwrap();
         assert!(validate_worktree_removal(&main, &secondary).is_err());

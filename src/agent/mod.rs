@@ -9,7 +9,6 @@ mod approval;
 pub(crate) mod cache_warning;
 pub mod compact;
 pub(crate) mod context;
-pub mod coordinator;
 mod hooks;
 pub mod loop_engineering;
 mod message_processing;
@@ -41,7 +40,6 @@ mod workflows;
 pub mod worktree;
 
 pub use agent_core::Agent;
-pub use coordinator::CoordinatorMode;
 pub use subagent::runner::AsyncSubagentRunner;
 pub use subagent::runner::StarAgentRunner;
 

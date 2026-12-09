@@ -709,6 +709,8 @@ mod tests {
         let fake_file = temp.path().join("fake-file");
         fs::create_dir(&fake_file).unwrap();
         fs::write(fake_file.join(".git"), "gitdir: missing\n").unwrap();
+        let fake = fake.canonicalize().unwrap();
+        let fake_file = fake_file.canonicalize().unwrap();
         expire(&temp.path().canonicalize().unwrap());
         let workspace = get_workspace_git_status(temp.path()).await.unwrap();
         assert_eq!(workspace.repositories.len(), 1);

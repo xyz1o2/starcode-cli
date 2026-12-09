@@ -344,6 +344,7 @@ mod agent_worktree_tests {
     }
 
     /// 在子命令上模拟污染环境，不修改测试进程的全局环境。
+    #[cfg(unix)]
     #[tokio::test]
     async fn inherited_git_locations_do_not_redirect_an_isolated_shell() {
         let repository = tempfile::tempdir().expect("temporary repository");

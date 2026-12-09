@@ -860,7 +860,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(confirmation.title, "Untrusted Folder");
-        assert!(confirmation.prompt.contains(source.to_str().unwrap()));
+        let expected_source = crate::core::utils::paths::normalize_path(&source)
+            .to_string_lossy()
+            .to_string();
+        assert!(confirmation.prompt.contains(&expected_source));
         (confirmation.on_confirm)(
             crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave,
             None,
@@ -1120,8 +1123,8 @@ impl ToolInvocation for SearchToolInvocation {
                 confirmation_type: crate::core::tools::tools::ConfirmationType::Warning,
                 title: "Untrusted Folder".to_string(),
                 prompt: format!(
-                    "Security: Path {:?} is not in a trusted folder. Do you want to proceed?",
-                    path
+                    "Security: Path {} is not in a trusted folder. Do you want to proceed?",
+                    path.display()
                 ),
                 on_confirm: Arc::new(move |outcome, _feedback| {
                     if let crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave = outcome {
