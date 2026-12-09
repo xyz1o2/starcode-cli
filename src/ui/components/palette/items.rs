@@ -762,7 +762,7 @@ pub(super) fn build_provider_item_flat(
     let label = provider.name.to_string();
 
     let action = if is_configured || uses_manual_base_url {
-        // 已配置的走选项页（Use / Edit / 删除都在那）；需要先填 URL 的本地端点
+        // 已配置的走选项页（编辑 / 删除都在那）；需要先填 URL 的本地端点
         // 也走选项页，那里一次说清还要干什么
         PaletteAction::Navigate(PaletteMode::ProviderOptions(provider.id.to_string()))
     } else {
@@ -850,28 +850,17 @@ pub fn get_provider_options_items(provider_id: &str, configured: &[String]) -> V
         action: PaletteAction::Back,
     }];
 
-    // 已配置：进去就是启用它；没配置：进去就是填表单（endpoint / key / model 一屏）
-    let (primary_label, primary_description, primary_action) = if is_configured {
-        (
-            "Use This Provider".to_string(),
-            "Activate this provider and choose a model".to_string(),
-            PaletteAction::SelectProvider(provider_id.to_string()),
-        )
-    } else {
-        (
-            "Configure This Provider".to_string(),
-            "Type, endpoint URL, API key and model in one form".to_string(),
-            PaletteAction::EditProvider(provider_id.to_string()),
-        )
-    };
-
-    items.push(PaletteItem {
-        id: "use_provider".to_string(),
-        label: primary_label,
-        description: primary_description,
-        category: Some("Connect".to_string()),
-        action: primary_action,
-    });
+    // 已配置的模型可直接选择，不再要求单独启用 provider。
+    // 没配置时仍保留配置入口（endpoint / key / model 一屏）。
+    if !is_configured {
+        items.push(PaletteItem {
+            id: "configure_provider".to_string(),
+            label: "Configure This Provider".to_string(),
+            description: "Type, endpoint URL, API key and model in one form".to_string(),
+            category: Some("Connect".to_string()),
+            action: PaletteAction::EditProvider(provider_id.to_string()),
+        });
+    }
 
     // 增删查改里的"改"：Type / Name / Base URL / API Key / Model 都在表单里改，
     // 取代以前 Set API Key + Set Base URL 两个串行弹窗。

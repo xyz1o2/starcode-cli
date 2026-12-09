@@ -2063,10 +2063,10 @@ mod tests {
     /// Set Base URL 两个串行弹窗已下线），删入口只给自定义 provider。
     #[test]
     fn provider_options_page_has_one_edit_entry() {
-        // 已配置的内置 provider：主行是 Use This Provider，另有 Edit Provider
+        // 已配置的内置 provider：直接使用模型，只保留 Edit Provider。
         let items = get_provider_options_items("openai", &["openai".to_string()]);
-        assert!(items.iter().any(
-            |i| i.id == "use_provider" && matches!(i.action, PaletteAction::SelectProvider(_))
+        assert!(!items.iter().any(
+            |i| i.id == "use_provider" || matches!(i.action, PaletteAction::SelectProvider(_))
         ));
         assert_eq!(
             items
@@ -2092,7 +2092,7 @@ mod tests {
             1,
             "只有主行开表单，不该列两行同一个动作"
         );
-        assert!(items.iter().any(|i| i.id == "use_provider"));
+        assert!(items.iter().any(|i| i.id == "configure_provider"));
         assert!(!items.iter().any(|i| i.id == "edit_provider"));
     }
 
