@@ -878,22 +878,13 @@ mod tests {
         let mut dir = PeerDirectory::new();
         let source: SocketAddr = "10.0.0.9:9530".parse().unwrap();
         let mine = sample_beacon("self-id", "me").encode().expect("encode");
-        assert_eq!(
-            ingest_datagram(&mut dir, "self-id", source, &mine, 10).expect("ingest"),
-            false
-        );
+        assert!(!ingest_datagram(&mut dir, "self-id", source, &mine, 10).expect("ingest"));
         assert!(dir.is_empty());
 
         let theirs = sample_beacon("peer-id", "host-b").encode().expect("encode");
-        assert_eq!(
-            ingest_datagram(&mut dir, "self-id", source, &theirs, 10).expect("ingest"),
-            true
-        );
+        assert!(ingest_datagram(&mut dir, "self-id", source, &theirs, 10).expect("ingest"));
         // 同一实例再次出现：不是新实例，只刷新 last_seen。
-        assert_eq!(
-            ingest_datagram(&mut dir, "self-id", source, &theirs, 25).expect("ingest"),
-            false
-        );
+        assert!(!ingest_datagram(&mut dir, "self-id", source, &theirs, 25).expect("ingest"));
         assert_eq!(dir.len(), 1);
         assert_eq!(dir.get("peer-id").expect("peer").last_seen, 25);
 
@@ -978,10 +969,7 @@ mod tests {
 
         // 收到的信标按真实流程入目录。
         let mut dir = PeerDirectory::new();
-        assert_eq!(
-            ingest_datagram(&mut dir, "someone-else", source, &buf[..n], 42).expect("ingest"),
-            true
-        );
+        assert!(ingest_datagram(&mut dir, "someone-else", source, &buf[..n], 42).expect("ingest"));
         let listed = dir.list();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "test-host");

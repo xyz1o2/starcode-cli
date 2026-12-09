@@ -123,10 +123,10 @@ impl WorktreeManager {
         let mut current_branch = None;
 
         for line in stdout.lines() {
-            if line.starts_with("worktree ") {
-                current_path = Some(PathBuf::from(&line[9..]));
-            } else if line.starts_with("branch ") {
-                current_branch = Some(line[7..].to_string());
+            if let Some(path) = line.strip_prefix("worktree ") {
+                current_path = Some(PathBuf::from(path));
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                current_branch = Some(branch.to_string());
             } else if line.is_empty() {
                 if let (Some(path), Some(branch)) = (current_path.take(), current_branch.take()) {
                     worktrees.push(WorktreeInfo {
@@ -456,14 +456,14 @@ mod agent_worktree_tests {
                 index_mtime: Some(std::time::SystemTime::now()),
             },
         );
-        assert_eq!(clean.finish().await.unwrap(), true);
+        assert!(clean.finish().await.unwrap());
         assert!(!clean_path.exists(), "clean worktree should be removed");
         assert!(cache.engine_meta(&(index_root, "engine".into())).is_none());
 
         let dirty = AgentWorktree::create(repository.path()).await.unwrap();
         let dirty_path = dirty.path.clone();
         std::fs::write(dirty_path.join("new.txt"), "keep").unwrap();
-        assert_eq!(dirty.finish().await.unwrap(), false);
+        assert!(!dirty.finish().await.unwrap());
         assert!(dirty_path.exists(), "dirty worktree must remain available");
         git(
             repository.path(),
@@ -475,7 +475,7 @@ mod agent_worktree_tests {
         std::fs::write(committed_path.join("tracked.txt"), "changed").unwrap();
         git(&committed_path, &["add", "tracked.txt"]);
         git(&committed_path, &["commit", "-qm", "agent result"]);
-        assert_eq!(committed.finish().await.unwrap(), false);
+        assert!(!committed.finish().await.unwrap());
         assert!(
             committed_path.exists(),
             "committed result must remain available"

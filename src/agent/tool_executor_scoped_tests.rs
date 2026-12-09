@@ -67,11 +67,10 @@ fn call(name: &str, args: Value) -> StarToolCall {
 
 fn deliver(executor: &ToolExecutor, result: &ToolResult) {
     // 与 consume_tool_result 一样，只有真正创建模型工具消息后才登记。
-    let mut messages = Vec::new();
-    messages.push(crate::types::StarMessage::tool(
+    let messages = vec![crate::types::StarMessage::tool(
         "fixture",
         crate::agent::tool_helpers::llm_facing_content(result),
-    ));
+    )];
     executor.record_scoped_instruction_delivery(result);
     assert_eq!(messages.len(), 1);
 }

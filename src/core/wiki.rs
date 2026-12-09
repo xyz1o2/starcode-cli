@@ -50,10 +50,10 @@ impl WikiManager {
     }
 
     fn parse_page(&self, content: &str) -> Option<WikiPage> {
-        if content.starts_with("---") {
-            let end = content[3..].find("---")?;
-            let frontmatter = &content[3..end + 3];
-            let body = &content[end + 6..];
+        if let Some(rest) = content.strip_prefix("---") {
+            let end = rest.find("---")?;
+            let frontmatter = &rest[..end];
+            let body = &rest[end + 3..];
 
             let mut title = String::new();
             let mut tags = Vec::new();

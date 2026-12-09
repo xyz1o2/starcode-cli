@@ -58,7 +58,7 @@ pub fn parse_diff(diff_text: &str) -> Vec<DiffLine> {
                 line_type: DiffLineType::Added,
                 old_line: None,
                 new_line: Some(new_line),
-                content: line[1..].to_string(),
+                content: line.strip_prefix('+').unwrap_or(line).to_string(),
             });
             new_line += 1;
         } else if line.starts_with('-') {
@@ -66,7 +66,7 @@ pub fn parse_diff(diff_text: &str) -> Vec<DiffLine> {
                 line_type: DiffLineType::Removed,
                 old_line: Some(old_line),
                 new_line: None,
-                content: line[1..].to_string(),
+                content: line.strip_prefix('-').unwrap_or(line).to_string(),
             });
             old_line += 1;
         } else if line.starts_with(' ') || line.is_empty() {

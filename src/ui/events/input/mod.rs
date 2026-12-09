@@ -3968,7 +3968,7 @@ mod tests {
             state.is_streaming,
             "宽限期内 is_streaming 仍是 true（用于动画）"
         );
-        assert_eq!(state.is_processing, false);
+        assert!(!state.is_processing);
         assert!(state.cancelling_since.is_some());
         let _ = rx.try_recv(); // 吃掉 Abort 请求
 

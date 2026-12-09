@@ -441,26 +441,19 @@ pub struct CompactManager {
 impl CompactManager {
     /// 创建新的压缩管理器
     pub fn new(config: CompactConfig) -> Self {
-        let mut strategies: Vec<Box<dyn CompactStrategy>> = Vec::new();
-
-        // 添加工具输出压缩策略（优先级最高）
-        strategies.push(Box::new(
-            tool_output_compact::ToolOutputCompactStrategy::new(),
-        ));
-
-        // 添加微压缩策略
-        strategies.push(Box::new(
-            micro_compact::MicroCompactStrategy::new()
-                .with_tool_output_threshold(config.micro_compact_threshold),
-        ));
-
-        // 添加自动压缩策略
-        strategies.push(Box::new(auto_compact::AutoCompactStrategy::new(
-            config.clone(),
-        )));
-
-        // 添加激进压缩策略（优先级最低）
-        strategies.push(Box::new(snip_compact::SnipCompactStrategy::new()));
+        let mut strategies: Vec<Box<dyn CompactStrategy>> = vec![
+            // 工具输出压缩策略（优先级最高）
+            Box::new(tool_output_compact::ToolOutputCompactStrategy::new()),
+            // 微压缩策略
+            Box::new(
+                micro_compact::MicroCompactStrategy::new()
+                    .with_tool_output_threshold(config.micro_compact_threshold),
+            ),
+            // 自动压缩策略
+            Box::new(auto_compact::AutoCompactStrategy::new(config.clone())),
+            // 激进压缩策略（优先级最低）
+            Box::new(snip_compact::SnipCompactStrategy::new()),
+        ];
 
         // 按优先级排序
         strategies.sort_by_key(|s| s.priority());

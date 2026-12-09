@@ -1627,10 +1627,7 @@ pub fn render_diff_stats_summary(stats: &DiffStats) -> Line<'static> {
 pub fn render_collapsed_diff_summary(diff_content: &str, file_path: &str) -> Vec<Line<'static>> {
     let theme = ThemeManager::current_theme();
     let stats = calculate_diff_stats(diff_content);
-    let mut lines = Vec::new();
-
-    // 文件路径
-    lines.push(Line::from(vec![
+    let mut lines = vec![Line::from(vec![
         Span::styled("", Style::default().fg(theme.primary)),
         Span::styled(
             file_path.to_string(),
@@ -1638,7 +1635,7 @@ pub fn render_collapsed_diff_summary(diff_content: &str, file_path: &str) -> Vec
                 .fg(theme.link_fg)
                 .add_modifier(Modifier::BOLD),
         ),
-    ]));
+    ])];
 
     // 统计信息
     lines.push(render_diff_stats_summary(&stats));

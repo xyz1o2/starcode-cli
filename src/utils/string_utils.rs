@@ -117,11 +117,7 @@ pub fn is_not_blank(s: &str) -> bool {
 
 /// 移除前缀
 pub fn remove_prefix<'a>(s: &'a str, prefix: &str) -> &'a str {
-    if s.starts_with(prefix) {
-        &s[prefix.len()..]
-    } else {
-        s
-    }
+    s.strip_prefix(prefix).unwrap_or(s)
 }
 
 /// 移除后缀

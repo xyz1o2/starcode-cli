@@ -579,14 +579,14 @@ async fn run_codebase_search(
     tokio::select! {
         result = &mut search_future => {
             match result {
-                Ok(Ok(res)) => return res,
+                Ok(Ok(res)) => res,
                 Ok(Err(e)) => {
                     emit_progress(
                         &update_output,
                         "Semantic search failed · falling back to text search",
                     );
                     let fallback = format_ripgrep_fallback(&query, &root_path);
-                    return format!("Semantic search error: {}\n\n{}", e, fallback);
+                    format!("Semantic search error: {}\n\n{}", e, fallback)
                 }
                 Err(e) => {
                     emit_progress(
@@ -594,7 +594,7 @@ async fn run_codebase_search(
                         "Semantic search worker crashed · falling back to text search",
                     );
                     let fallback = format_ripgrep_fallback(&query, &root_path);
-                    return format!("Semantic search execution failed: {}\n\n{}", e, fallback);
+                    format!("Semantic search execution failed: {}\n\n{}", e, fallback)
                 }
             }
         }
@@ -604,12 +604,12 @@ async fn run_codebase_search(
                 "Semantic search timed out · falling back to text search",
             );
             let fallback = format_ripgrep_fallback(&query, &root_path);
-            return format!(
+            format!(
                 "Semantic search timed out after {}ms. Returning ripgrep fallback.\n\n{}",
                 limits.timeout_ms, fallback
-            );
+            )
         }
-    };
+    }
 }
 
 pub async fn run_codebase_search_for_skill(root_path: std::path::PathBuf, query: String) -> String {
