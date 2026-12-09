@@ -148,6 +148,10 @@ fn test_task_agent_usage_render() {
     assert!(output.contains("at most two sub-agents active"));
     assert!(output.contains("Split by deliverable, not by file"));
     assert!(output.contains("not a fresh account quota"));
+    assert!(output.contains("Ordinary agents do not inherit the main conversation"));
+    assert!(output.contains("`context`"));
+    assert!(output.contains("`scope`"));
+    assert!(output.contains("stopping condition"));
 }
 
 #[test]

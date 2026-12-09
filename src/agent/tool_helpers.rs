@@ -56,7 +56,7 @@ pub(crate) fn llm_facing_content(result: &ToolResult) -> String {
         .llm_content
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| result.output.clone())
+        .or_else(|| result.output.clone().filter(|s| !s.trim().is_empty()))
         .or_else(|| result.error.clone())
         .unwrap_or_default()
 }
@@ -528,6 +528,20 @@ mod tests {
             llm_content: None,
         };
         assert_eq!(llm_facing_content(&r), "boom");
+    }
+
+    #[test]
+    fn blank_output_does_not_hide_a_tool_error() {
+        for output in ["", "  \n  "] {
+            let r = ToolResult {
+                success: false,
+                output: Some(output.to_owned()),
+                error: Some("read denied by policy".to_owned()),
+                data: None,
+                llm_content: Some("  ".to_owned()),
+            };
+            assert_eq!(llm_facing_content(&r), "read denied by policy");
+        }
     }
 
     /// 回归：`codebase_search_attempted` 曾是"调用过"语义，于是冷启动那次

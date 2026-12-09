@@ -1388,7 +1388,9 @@ mod tests {
             .iter()
             .any(|m| m.content.as_deref() == Some(expected.as_str())));
         assert!(!expected.contains("Edit/Write"));
-        assert!(expected.contains("five candidate files"));
+        assert!(expected.contains("caller's scope"));
+        assert!(expected.contains("tool errors"));
+        assert!(!expected.contains("five candidate files"));
         assert!(!messages.iter().any(|m| m
             .content
             .as_deref()

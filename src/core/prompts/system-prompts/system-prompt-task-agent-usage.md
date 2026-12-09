@@ -7,7 +7,8 @@
 - Before delegation, briefly tell the user what independent work is being split and why. A sub-agent has a separate context, not a fresh account quota: its model requests still consume the configured provider's tokens, cost and rate limits.
 
 **Instruction**:
-- Give the agent a specific goal, relevant context, and the expected deliverable. State whether it may edit files; do not assume every agent is read-only.
+- Ordinary agents do not inherit the main conversation. Send a self-contained `prompt` with the question and acceptance criteria. Use `context` for relevant user constraints, known evidence, previous attempts, and ruled-out paths; use `scope` for included paths or relationships, exclusions, search breadth, and whether edits are allowed. These optional fields are delivered with the task, not inferred from hidden parent history. If the prompt already contains all of this, do not duplicate it.
+- Define a distinct deliverable and a stopping condition: what must be established, what is outside the task, and what evidence to return. For Explore, ask for file:line findings and unresolved links, not an open-ended repository audit. Do not assume every agent is read-only.
 - Launch independent agents in parallel when useful; avoid delegating the same investigation twice.
 - While an Explore is actively investigating a scope, keep the main agent's work on distinct paths or a separate subproblem. If the result is needed before proceeding, wait for its handoff instead of repeating its search; any later cross-check should verify one specific claim, not redo the investigation.
 - Use the `Agent` tool when it is available; if it is not declared, discover it with `ToolSearch` (`select:Agent`).

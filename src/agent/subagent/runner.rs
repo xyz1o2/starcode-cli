@@ -57,6 +57,37 @@ fn install_parent_context(agent: &mut crate::agent::StarAgent, request: &SubAgen
     }
 }
 
+/// 在首条输入中附带实际执行环境，不把普通任务升级为父会话 fork。
+fn subagent_initial_input(
+    request: &SubAgentRequest,
+    working_dir: &std::path::Path,
+    rounds: u32,
+) -> crate::types::UserInput {
+    let mut input = request
+        .user_input
+        .clone()
+        .unwrap_or_else(|| request.prompt.clone().into());
+    let context_mode = if request.resume.is_some() {
+        "You are continuing a saved child session, not the caller's current conversation."
+    } else if !request.parent_messages.is_empty() || !request.parent_pending_context.is_empty() {
+        "Parent history was explicitly provided as background; the delegated task below defines your current scope."
+    } else {
+        "You have not inherited the caller's conversation. Use the task and explicit caller context below; do not assume access to earlier main-agent messages or tool results."
+    };
+    input.text = format!(
+        "## Subagent execution\n\
+         Agent type: {}\nWorking directory: {}\nTurn budget: {rounds} (includes the final handoff).\n\
+         {context_mode}\n\
+         Follow the delegated scope and exclusions. If essential scope is missing, report the specific gap rather than expanding the task. Task instructions do not grant extra permissions.\n\
+         Return findings with evidence, uncertainties, and unfinished work to the caller. Distinguish a tool error or empty output from a verified no-match result. If tools are disabled for the final handoff, that is budget exhaustion, not proof that earlier results were lost.\n\n\
+         ## Delegated task\n{}",
+        request.subagent_type.as_str(),
+        working_dir.display(),
+        input.text,
+    );
+    input
+}
+
 /// 子代理未显式指定 max_rounds 时的默认轮次上限。
 ///
 /// Explore 的定向检索通常应在少量轮次内收敛；独立预算避免继承主会话的大
@@ -655,10 +686,8 @@ impl StarAgentRunner {
             use crate::types::StreamingChunkType;
             use futures::StreamExt;
 
-            let mut next_input = request
-                .user_input
-                .clone()
-                .unwrap_or_else(|| request.prompt.clone().into());
+            let mut next_input =
+                subagent_initial_input(&request, self.config.agent_working_dir(), rounds);
             loop {
                 let mut stream =
                     agent
@@ -851,6 +880,58 @@ async fn emit_team_snapshot(hub: &crate::agent::messaging::SharedAgentRouter) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_brief_keeps_the_complete_task_and_identifies_its_context_mode() {
+        let task = format!("Inspect only src/auth. {}", "evidence ".repeat(1500));
+        let request = SubAgentRequest::new(task.clone())
+            .with_subagent_type(crate::core::agents::SubagentType::Explorer);
+        let input = subagent_initial_input(&request, std::path::Path::new("/repo/isolated"), 12);
+        assert!(input.text.contains("Agent type: explorer"));
+        assert!(input.text.contains("Working directory: /repo/isolated"));
+        assert!(input.text.contains("Turn budget: 12"));
+        assert!(input
+            .text
+            .contains("not inherited the caller's conversation"));
+        assert!(
+            input.text.ends_with(&task),
+            "delegated content must stay intact"
+        );
+        assert_eq!(input.intent, crate::types::InputIntent::Literal);
+
+        let fork = request.clone().with_parent_context(
+            vec![crate::types::StarMessage::user("parent history")],
+            Vec::new(),
+        );
+        assert!(
+            subagent_initial_input(&fork, std::path::Path::new("/repo"), 12)
+                .text
+                .contains("Parent history was explicitly provided")
+        );
+        let mut resumed = request;
+        resumed.resume = Some("agent-ended".into());
+        assert!(
+            subagent_initial_input(&resumed, std::path::Path::new("/repo"), 12)
+                .text
+                .contains("continuing a saved child session")
+        );
+    }
+
+    #[test]
+    fn initial_brief_preserves_native_input_attachments() {
+        let mut input: crate::types::UserInput = "inspect the attached image".into();
+        input.images.push(crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "fixture".into(),
+            width: 1,
+            height: 1,
+        });
+        let request = SubAgentRequest::new("routing prompt").with_user_input(input.clone());
+        let prepared = subagent_initial_input(&request, std::path::Path::new("/repo"), 5);
+        assert!(prepared.text.ends_with(&input.text));
+        assert_eq!(prepared.images, input.images);
+        assert_eq!(prepared.intent, input.intent);
+    }
 
     #[tokio::test]
     async fn fork_skill_limits_filter_schema_and_execution_without_mutating_siblings() {
@@ -1323,6 +1404,8 @@ mod tests {
     async fn turn_budget_reserves_tool_free_summary_and_returns_partial_error() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let directory = tempfile::tempdir().unwrap();
+        let evidence = "pub const HANDOFF_EVIDENCE: &str = \"child read result reached provider\";";
+        std::fs::write(directory.path().join("handoff-evidence.rs"), evidence).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1356,7 +1439,7 @@ mod tests {
                     }
                 }
                 let delta = if index == 0 {
-                    serde_json::json!({"tool_calls":[{"index":0,"id":"budget-read","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"missing-budget-test.rs\"}"}}]})
+                    serde_json::json!({"tool_calls":[{"index":0,"id":"budget-read","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"handoff-evidence.rs\"}"}}]})
                 } else {
                     serde_json::json!({"content":"Collected findings in auth.rs; verification unfinished."})
                 };
@@ -1393,15 +1476,24 @@ mod tests {
                 Some("local-test".into()),
             );
             let runner = StarAgentRunner::new(client, config.clone());
+            let params: crate::core::tools::agent_tool::AgentToolParams =
+                serde_json::from_value(serde_json::json!({
+                    "description": "inspect delegated evidence",
+                    "prompt": "Read handoff-evidence.rs and report the evidence.",
+                    "context": "Main verified this fixture; unrelated UI work is excluded.",
+                    "scope": "Only handoff-evidence.rs, read-only, return file:line evidence.",
+                    "subagent_type": "explorer",
+                    "background": false,
+                    "max_rounds": 2,
+                }))
+                .unwrap();
+            let request = match super::super::router::route_agent_call(&params.into(), false, false)
+            {
+                super::super::router::AgentRoute::SyncNamedAgent { request, .. } => request,
+                other => panic!("expected synchronous Explorer, got {other:?}"),
+            };
             let error = runner
-                .run_with_control(
-                    SubAgentRequest::new("inspect existing evidence")
-                        .with_identity("agent-budget-summary")
-                        .with_max_rounds(2)
-                        .with_subagent_type(crate::core::agents::SubagentType::Explorer),
-                    None,
-                    None,
-                )
+                .run_with_control(request.with_identity("agent-budget-summary"), None, None)
                 .await
                 .unwrap_err();
             assert_eq!(error.kind, SubAgentErrorKind::ExecutionFailed);
@@ -1421,6 +1513,35 @@ mod tests {
             );
             let requests = server.await.unwrap();
             assert_eq!(requests.len(), 2);
+            let initial = requests[0]["messages"].as_array().unwrap();
+            let brief = initial
+                .iter()
+                .find(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("## Delegated task"))
+                })
+                .expect("initial request must contain the actual delegation brief");
+            let brief = brief["content"].as_str().unwrap();
+            assert!(brief.contains("Main verified this fixture"));
+            assert!(brief.contains("Only handoff-evidence.rs, read-only"));
+            assert!(brief.contains(&format!(
+                "Working directory: {}",
+                directory.path().display()
+            )));
+            let tool_result = requests[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| {
+                    message["role"] == "tool" && message["tool_call_id"] == "budget-read"
+                })
+                .expect("the next provider request must contain the matching tool result");
+            assert!(
+                tool_result["content"].as_str().unwrap().contains(evidence),
+                "{tool_result}"
+            );
             assert!(requests[0]["tools"]
                 .as_array()
                 .is_some_and(|tools| !tools.is_empty()));

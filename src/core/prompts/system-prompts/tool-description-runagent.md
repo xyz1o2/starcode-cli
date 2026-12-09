@@ -1,6 +1,6 @@
 <!--
 name: 'Tool Description: RunAgent'
-description: Delegate multi-step work to a specialized agent; background results arrive via task notifications
+description: Delegate a self-contained task with explicit context and scope to a specialized agent; ordinary agents do not inherit this conversation
 -->
 Launch a specialized agent for a distinct, multi-step task. Each agent type has its own capabilities and available tools.
 
@@ -17,7 +17,8 @@ Prefer direct work and normally keep at most two sub-agents active. Split only b
 - `code_reviewer`: reviewing code changes
 
 **Launch and completion**:
-- Provide a short description (3–5 words) and a detailed prompt. Specify the goal, what you already know, paths already ruled out, expected output, and whether edits are allowed. Ordinary agents start without this conversation; provide the background needed to do the work.
+- Provide a short description (3–5 words) and a self-contained `prompt` with the goal, acceptance criteria, expected evidence, and stopping condition. Ordinary agents start without this conversation and cannot see your earlier tool results.
+- Pass `context` for relevant user instructions, verified evidence with file references, previous attempts, and ruled-out paths. Pass `scope` for included paths or relationships, exclusions, search breadth, and allowed actions. Both are optional when already covered in `prompt`; neither copies the parent history or grants additional permissions. Do not delegate a vague task that relies on "the above" or unstated main-agent knowledge.
 - Fork is opt-in: when STAR_FORK_AGENT_ENABLED is enabled, omit `subagent_type` and include "fork" in the description to start a background branch with the caller's completed conversation history. The current unfinished tool batch is excluded. Fork does not promise an identical system prompt or tool pool. `/subtask` is the explicit command for branching the current session.
 - `explorer` runs in the background unless you explicitly set `background: false`. Other agent types run in the foreground unless you set `background: true`. Use background for independent work; use foreground if you need the result before continuing.
 - Optionally set "model" to a model ID available on the current provider. Omitting it uses the custom agent's configured model when present, otherwise the parent model. Use "inherit" explicitly to keep the parent model. This does not select another provider or endpoint, or trim context.
