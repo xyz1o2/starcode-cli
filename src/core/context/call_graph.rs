@@ -50,8 +50,6 @@ pub enum EdgeProvenance {
 pub struct CallGraph {
     /// All symbol definitions, indexed by SymbolId
     symbols: Vec<SymbolDef>,
-    /// Fast lookup by name → list of SymbolIds
-    name_index: HashMap<String, Vec<SymbolId>>,
     /// Resolved call edges
     edges: Vec<ResolvedEdge>,
     /// caller_id → list of callee_ids
@@ -164,7 +162,6 @@ impl CallGraph {
 
         CallGraph {
             symbols,
-            name_index,
             edges,
             calls_out,
             calls_in,

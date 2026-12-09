@@ -38,6 +38,37 @@ fn is_notification_tool(tool_name: &str) -> bool {
     matches!(resolved, "Agent" | "Bash" | "BashTask" | "Skill") || resolved.starts_with("Mcp")
 }
 
+/// 查询先完成、任务通知后到时，查询块和相邻条目的间距缓存都必须重算。
+fn invalidate_bash_task_queries(state: &mut ChatState, task_id: &str) {
+    let indices: Vec<_> = state
+        .chat_history
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let call = entry.tool_call.as_ref()?;
+            if !matches!(
+                entry.entry_type,
+                ChatEntryType::ToolCall | ChatEntryType::ToolResult
+            ) || !matches!(
+                crate::core::tools::constants::resolve_registered_tool_name(&call.function.name),
+                "BashTaskOutput" | "TaskOutput"
+            ) {
+                return None;
+            }
+            let args: serde_json::Value = serde_json::from_str(&call.function.arguments).ok()?;
+            (args.get("task_id").and_then(|id| id.as_str()) == Some(task_id)).then_some(idx)
+        })
+        .collect();
+    for idx in indices {
+        state.rendered_cache.remove(&idx);
+        state.virtual_list.mark_dirty(idx);
+        state.streaming_height_floor.remove(&idx);
+        state.last_rendered_stream_key.remove(&idx);
+        state.rendered_cache.remove(&(idx + 1));
+        state.virtual_list.mark_dirty(idx + 1);
+    }
+}
+
 /// 处理 Agent 任务更新：创建或更新 chat_history 中的 AgentTask / AgentGroup 条目
 ///
 /// 条目归属只在该 task 的**第一条**更新时决定，之后一直复用
@@ -197,6 +228,9 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
         state.bg_agent_selection = None;
     }
 
+    if args.agent_type == "BashTask" {
+        invalidate_bash_task_queries(state, &args.task_id);
+    }
     state.active_agent_tasks.insert(
         args.task_id.clone(),
         crate::ui::state::store::AgentTaskInfo {

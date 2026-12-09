@@ -130,16 +130,15 @@ fn drain_steering_messages(
     };
     let mut injected = 0usize;
     while let Some((steer_id, input)) = queue.try_next() {
-        let steer_text = input.text.trim();
-        if steer_text.is_empty() && input.images.is_empty() {
+        if input.text.trim().is_empty() && input.images.is_empty() {
             continue;
         }
         crate::utils::logging::append_debug_log_line(&format!(
             "[AGENT] Steering message injected (id={}): {}",
             steer_id,
-            steer_text.chars().take(120).collect::<String>()
+            input.text.chars().take(120).collect::<String>()
         ));
-        let mut message = StarMessage::user(steer_text.to_string());
+        let mut message = StarMessage::user(input.text);
         message.images = input.images;
         messages.push(message);
         injected += 1;
@@ -196,7 +195,6 @@ impl Agent {
         routing_input: &str,
         messages: &mut Vec<StarMessage>,
         all_tools: &[crate::types::StarTool],
-        all_active_tools: &HashSet<String>,
         shortlist_profile: &str,
         history_len: usize,
         _initial_tool_selection: &ToolSelection,
@@ -206,11 +204,6 @@ impl Agent {
             let t = self.config.max_session_turns();
             (if t <= 0 { 200 } else { t }) as i32
         };
-        let mut codebase_search_attempted = false;
-        let mut navigator_skill_attempted = false;
-        let mut analyzer_skill_attempted = false;
-        let mut editor_skill_attempted = false;
-        let mut project_map_attempted = false;
         let skip_verification =
             crate::agent::policies::automation::should_skip_verification(routing_input);
         let mut verification_required = crate::agent::tool_helpers::VerificationState::default();
@@ -234,17 +227,9 @@ impl Agent {
         // 延迟初始化 ContextEngine（首次使用时才做 I/O）
         self.lazy_init().await;
         let mut loop_state = LoopState::new(max_turns as usize);
-
-        // Handle prefetch logic
-        self.handle_prefetch(
-            routing_input,
-            messages,
-            all_active_tools,
-            history_len,
-            &mut project_map_attempted,
-            &mut codebase_search_attempted,
-        )
-        .await;
+        if self.config.subagent_type == Some(crate::core::agents::SubagentType::Explorer) {
+            loop_state.configure_explorer_budget();
+        }
 
         // Main loop
         while current_turn < max_turns && loop_state.should_continue() {
@@ -386,14 +371,8 @@ impl Agent {
                     routing_input,
                     messages,
                     all_tools,
-                    all_active_tools,
                     shortlist_profile,
                     current_turn,
-                    &mut codebase_search_attempted,
-                    &mut navigator_skill_attempted,
-                    &mut analyzer_skill_attempted,
-                    &mut editor_skill_attempted,
-                    &mut project_map_attempted,
                     skip_verification,
                     &mut verification_required,
                     tool_loop_repeat_threshold,
@@ -569,126 +548,6 @@ impl Agent {
             LlmResult::Retry => "final summary could not complete within the turn budget",
         };
         TurnResult::Error(AgentEvent::Error(format!("Max turns reached; {detail}")))
-    }
-
-    // 处理预取逻辑
-    pub(crate) async fn handle_prefetch(
-        &mut self,
-        user_input: &str,
-        messages: &mut Vec<StarMessage>,
-        all_active_tools: &HashSet<String>,
-        history_len: usize,
-        project_map_attempted: &mut bool,
-        codebase_search_attempted: &mut bool,
-    ) {
-        use crate::agent::tool_routing::{
-            build_codebase_search_tool_call_for_query, build_project_map_tool_call,
-            extract_search_keywords, rewrite_search_query, should_prefetch_codebase_search,
-            should_prefetch_project_map,
-        };
-
-        if should_prefetch_project_map(user_input, all_active_tools, history_len) {
-            *project_map_attempted = true;
-            let project_map_tool_call = build_project_map_tool_call(user_input, 0);
-
-            crate::utils::logging::append_debug_log_line(
-                "[ACE_PREFETCH] first-turn overview request detected; prefetching project_map before the first model call",
-            );
-
-            messages.push(StarMessage::assistant_with_tool_calls(vec![
-                project_map_tool_call.clone(),
-            ]));
-
-            match hooks::run_pre_tool_hooks(user_input, &project_map_tool_call).await {
-                Ok(()) => {
-                    let result = self.execute_single_tool(&project_map_tool_call).await;
-                    hooks::run_post_tool_hooks(user_input, &project_map_tool_call, &result).await;
-                    messages.push(StarMessage::tool(
-                        project_map_tool_call.id.clone(),
-                        crate::agent::tool_helpers::llm_facing_content(&result),
-                    ));
-                }
-                Err(reason) => {
-                    let blocked_result = ToolResult {
-                        success: false,
-                        output: None,
-                        error: Some(reason),
-                        data: None,
-                        llm_content: None,
-                    };
-                    messages.push(StarMessage::tool(
-                        project_map_tool_call.id.clone(),
-                        blocked_result.error.unwrap_or_default(),
-                    ));
-                }
-            }
-        } else if should_prefetch_codebase_search(
-            user_input,
-            all_active_tools,
-            history_len,
-            Some(self.config.target_dir().as_path()),
-        ) {
-            // 中文需求必须先改写成"代码侧"的检索词：词法引擎的索引里全是英文
-            // 标识符，把「然后 后停 停来」原样塞进 query 命中不了任何 token。
-            // 改写失败（超时/模型抽风）就回退规则压缩，绝不拖住首轮。
-            let query = rewrite_search_query(&self.client, user_input)
-                .await
-                .unwrap_or_else(|| extract_search_keywords(user_input));
-            // 闸门兜底：改写失败 → query 还是中文。索引里没有中文 token 时，
-            // 这一发必然零命中 —— 与其在工具里空转，不如根本不触发。
-            if !crate::agent::tool_routing::language_gate_allows(
-                &query,
-                Some(self.config.target_dir().as_path()),
-            ) {
-                crate::utils::logging::append_debug_log_line(
-                    "[ACE_PREFETCH] CodebaseSearch skipped — language gate (query is CJK-only, index has no CJK tokens)",
-                );
-                return;
-            }
-            let codebase_tool_call = build_codebase_search_tool_call_for_query(&query, 0, false);
-
-            crate::utils::logging::append_debug_log_line(
-                "[ACE_PREFETCH] first-turn conceptual query detected; prefetching codebase_search before the first model call",
-            );
-
-            messages.push(StarMessage::assistant_with_tool_calls(vec![
-                codebase_tool_call.clone(),
-            ]));
-
-            match hooks::run_pre_tool_hooks(user_input, &codebase_tool_call).await {
-                Ok(()) => {
-                    let result = self.execute_single_tool(&codebase_tool_call).await;
-                    hooks::run_post_tool_hooks(user_input, &codebase_tool_call, &result).await;
-                    // 闸门**按结果置位**，不按"调用过"置位。
-                    //
-                    // 预取发生在首轮模型请求之前 —— 那时索引几乎必然还在构建，
-                    // 于是工具回的是 Warming（"稍后重跑"）。按"调用过"置位的话，
-                    // 闸门被这一次**什么都没搜到**的调用永久关上，
-                    // 工具自己给的"再试一次"建议被自家 flag 当场否掉。
-                    // 这正是 `tool_helpers::tool_result_is_usable` 存在的原因，
-                    // 也是自动触发路径（`handle_auto_triggers`）已经用上的口径。
-                    *codebase_search_attempted =
-                        crate::agent::tool_helpers::tool_result_is_usable(&result);
-                    messages.push(StarMessage::tool(
-                        codebase_tool_call.id.clone(),
-                        crate::agent::tool_helpers::llm_facing_content(&result),
-                    ));
-                }
-                Err(reason) => {
-                    let blocked_result = ToolResult {
-                        success: false,
-                        output: None,
-                        error: Some(reason),
-                        data: None,
-                        llm_content: None,
-                    };
-                    messages.push(StarMessage::tool(
-                        codebase_tool_call.id.clone(),
-                        blocked_result.error.unwrap_or_default(),
-                    ));
-                }
-            }
-        }
     }
 
     // 执行单个工具（带进度报告）
@@ -998,14 +857,8 @@ impl Agent {
         routing_input: &str,
         messages: &mut Vec<StarMessage>,
         all_tools: &[crate::types::StarTool],
-        all_active_tools: &HashSet<String>,
         shortlist_profile: &str,
         current_turn: i32,
-        codebase_search_attempted: &mut bool,
-        navigator_skill_attempted: &mut bool,
-        analyzer_skill_attempted: &mut bool,
-        editor_skill_attempted: &mut bool,
-        project_map_attempted: &mut bool,
         skip_verification: bool,
         verification_required: &mut crate::agent::tool_helpers::VerificationState,
         tool_loop_repeat_threshold: usize,
@@ -1040,8 +893,8 @@ impl Agent {
 
         // 只在子代理的既有预算内预留末轮；主会话的完成语义保持不变。
         // 单轮调用没有可留给后续总结的轮次，保留原有执行与限额语义。
-        let final_summary_turn =
-            self.config.subagent_type.is_some() && current_turn > 1 && loop_state.is_final_turn();
+        let final_summary_turn = self.config.subagent_type.is_some()
+            && ((current_turn > 1 && loop_state.is_final_turn()) || loop_state.force_final_summary);
         let turn_tool_selection = if final_summary_turn {
             ToolSelection {
                 tools: Vec::new(),
@@ -1064,16 +917,7 @@ impl Agent {
 
         let turn_active_tools = turn_tool_selection.selected_names.clone();
         if !final_summary_turn {
-            self.settle_pending_verification(
-                user_input,
-                messages,
-                &turn_active_tools,
-                current_turn,
-                verification_required,
-                skip_verification,
-                loop_state,
-            )
-            .await;
+            self.remind_pending_verification(messages, verification_required, skip_verification);
         }
         if self
             .abort_token
@@ -1233,7 +1077,6 @@ impl Agent {
                 let result = self
                     .process_llm_response(
                         user_input,
-                        routing_input,
                         messages,
                         content,
                         reasoning,
@@ -1242,12 +1085,6 @@ impl Agent {
                         content_streamed,
                         reasoning_streamed,
                         current_turn,
-                        all_active_tools,
-                        codebase_search_attempted,
-                        navigator_skill_attempted,
-                        analyzer_skill_attempted,
-                        editor_skill_attempted,
-                        project_map_attempted,
                         skip_verification,
                         verification_required,
                         tool_loop_repeat_threshold,
@@ -1310,7 +1147,10 @@ pub(crate) async fn hub_has_pending_mail(
     }
 }
 
-/// Agent 停止原因 — 对齐 Claude Code 的 11 种终止条件
+/// Agent 停止原因。
+///
+/// 只保留循环实际会产生的分支；不再保留没有构造点的 Claude Code 终止条件枚举，
+/// 避免读取方误以为这些状态会被发出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopReason {
     /// AI 完成了任务（无 tool_use，且内容完整）
@@ -1319,18 +1159,8 @@ pub(crate) enum StopReason {
     MaxTurns,
     /// 用户中断（Ctrl+C）
     Aborted,
-    /// 上下文窗口超限
-    PromptTooLong,
     /// 连续失败次数超限
     ConsecutiveFailures,
-    /// Nudge 次数超限（空响应/短文本循环）
-    NudgeLimitReached,
-    /// 工具循环检测
-    ToolLoopDetected,
-    /// 流式错误且恢复失败
-    StreamingError,
-    /// 循环状态指示停止
-    LoopStateStopped,
 }
 
 impl std::fmt::Display for StopReason {
@@ -1339,12 +1169,7 @@ impl std::fmt::Display for StopReason {
             StopReason::Completed => write!(f, "Task completed"),
             StopReason::MaxTurns => write!(f, "Max turns reached"),
             StopReason::Aborted => write!(f, "Aborted by user"),
-            StopReason::PromptTooLong => write!(f, "Context window exceeded"),
             StopReason::ConsecutiveFailures => write!(f, "Too many consecutive failures"),
-            StopReason::NudgeLimitReached => write!(f, "Nudge limit reached (no progress)"),
-            StopReason::ToolLoopDetected => write!(f, "Tool loop detected"),
-            StopReason::StreamingError => write!(f, "Streaming error"),
-            StopReason::LoopStateStopped => write!(f, "Loop state stopped"),
         }
     }
 }
@@ -1599,8 +1424,75 @@ mod tests {
             .unwrap();
         let mut messages = Vec::new();
         assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 1);
+        assert_eq!(messages[0].content.as_deref(), Some(""));
         assert_eq!(messages[0].images, vec![image]);
         assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 0);
+    }
+
+    #[test]
+    fn steering_preserves_text_whitespace() {
+        for text in [
+            "    first-line indentation\n  next line",
+            "\n\n正文\n\n",
+            "\n    indented code\n  trailing spaces  \n\t",
+        ] {
+            let queue = Arc::new(crate::agent::messaging::AsyncMessageQueue::new());
+            queue.enqueue((1, text.into())).unwrap();
+            let mut messages = Vec::new();
+            assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 1);
+            assert_eq!(messages[0].content.as_deref(), Some(text));
+            assert!(queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn steering_preserves_image_body_and_whitespace_only_image_body() {
+        let image = crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "fixture".into(),
+            width: 1,
+            height: 1,
+        };
+        for text in ["", "\n\n  图片正文  \n\n", "\n  图片正文  \n\t", " \n\t "] {
+            let queue = Arc::new(crate::agent::messaging::AsyncMessageQueue::new());
+            queue
+                .enqueue((
+                    1,
+                    crate::types::UserInput {
+                        text: text.into(),
+                        images: vec![image.clone()],
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            let mut messages = Vec::new();
+            assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 1);
+            assert_eq!(messages[0].content.as_deref(), Some(text));
+            assert_eq!(messages[0].images, vec![image.clone()]);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].role, "user");
+            assert!(queue.is_empty());
+            assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 0);
+        }
+    }
+
+    #[test]
+    fn steering_ignores_whitespace_only_input_and_releases_capacity() {
+        let queue = Arc::new(crate::agent::messaging::AsyncMessageQueue::with_bounds(
+            1,
+            4,
+            |(_, input): &(u64, crate::types::UserInput)| input.text.len(),
+        ));
+        let mut messages = Vec::new();
+        for text in ["", " ", " \n\t ", "\r\n\t", "\u{2003}"] {
+            queue.enqueue((1, text.into())).unwrap();
+            assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 0);
+            assert!(messages.is_empty());
+            assert!(queue.is_empty());
+        }
+        queue.enqueue((2, "body".into())).unwrap();
+        assert_eq!(drain_steering_messages(Some(&queue), &mut messages), 1);
+        assert_eq!(messages[0].content.as_deref(), Some("body"));
     }
 
     #[test]

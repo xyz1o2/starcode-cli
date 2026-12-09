@@ -1,11 +1,8 @@
-/// Read Many Files Tool - AI-Friendly Batch Reading
+/// 批量读取已知路径的小型文本文件，减少相关文件之间的工具往返。
 ///
-/// 核心价值：减少工具调用次数，一次读取多个文件
-///
-/// 场景：
-/// - 查看多个相关文件（如所有 .rs 文件）
-/// - 读取目录下的所有文件
-/// - 对比多个文件内容
+/// 按输入顺序异步读取并保留每个文件的独立结果；单个文件失败不阻止其余读取。
+/// 原文留给模型和手动展开态，结构化计数供默认折叠摘要使用。
+/// 不展开目录或 glob；大文件的局部读取使用带 offset/limit 的 Read。
 use crate::core::state::{GlobalState, ReadFileState};
 use crate::core::tools::tools::{
     BaseDeclarativeTool, Kind, LocationType, ToolInvocation, ToolLocation,
@@ -120,6 +117,12 @@ impl ReadManyFilesTool {
         max_size: Option<u64>,
         truncate_lines: Option<usize>,
     ) -> Result<(CoreToolResult, Vec<PathBuf>), String> {
+        if paths.is_empty() || paths.iter().any(|path| path.trim().is_empty()) {
+            return Err(crate::core::i18n::t1("tool.read_many.invalid_paths"));
+        }
+        if max_size == Some(0) || truncate_lines == Some(0) {
+            return Err(crate::core::i18n::t1("tool.read_many.invalid_limits"));
+        }
         let mut results = Vec::new();
         let mut successful_paths = Vec::new();
 
@@ -144,12 +147,48 @@ impl ReadManyFilesTool {
             results.push(res);
         }
 
+        let succeeded = results.iter().filter(|result| result.success).count();
+        let failed = results.len() - succeeded;
+        let files: Vec<_> = results
+            .iter()
+            .map(|result| {
+                let total_lines = result.metadata.as_ref().map_or(0, |meta| meta.lines);
+                let shown_lines =
+                    truncate_lines.map_or(total_lines, |limit| total_lines.min(limit));
+                serde_json::json!({
+                    "path": result.file_path,
+                    "success": result.success,
+                    "total_lines": total_lines,
+                    "shown_lines": shown_lines,
+                    "truncated": shown_lines < total_lines,
+                    "error": result.error,
+                })
+            })
+            .collect();
+        let metadata = || results.iter().filter_map(|result| result.metadata.as_ref());
+        let shown_lines: usize = metadata()
+            .map(|meta| truncate_lines.map_or(meta.lines, |limit| meta.lines.min(limit)))
+            .sum();
+        let truncated_files = metadata()
+            .filter(|meta| truncate_lines.is_some_and(|limit| meta.lines > limit))
+            .count();
         let result = CoreToolResult {
             llm_content: None,
             return_display: None,
             output: format_batch_results(&results),
-            error: None,
-            data: None,
+            error: (failed > 0).then(|| crate::core::tools::tools::ToolError {
+                error_type: "batch_read_error".to_string(),
+                message: crate::core::i18n::t1("tool.read_many.failed")
+                    .replace("{count}", &failed.to_string()),
+            }),
+            data: Some(serde_json::json!({
+                "total_files": results.len(),
+                "succeeded": succeeded,
+                "failed": failed,
+                "shown_lines": shown_lines,
+                "truncated_files": truncated_files,
+                "files": files,
+            })),
         };
         Ok((result, successful_paths))
     }
@@ -401,7 +440,7 @@ impl BaseDeclarativeTool for ReadManyFilesTool {
     }
 
     fn description(&self) -> &str {
-        "Read multiple files at once. Use this to read 2+ files instead of calling Read multiple times."
+        "Read several known small text files in one call with file_paths. Use Read with offset/limit for large files or targeted ranges; use Glob/Grep to discover paths first."
     }
 
     fn kind(&self) -> Kind {
@@ -414,8 +453,9 @@ impl BaseDeclarativeTool for ReadManyFilesTool {
             "properties": {
                 "file_paths": {
                     "type": "array",
-                    "items": { "type": "string" },
-                    "description": "List of file paths to read"
+                    "items": { "type": "string", "minLength": 1 },
+                    "minItems": 1,
+                    "description": "Known text file paths, resolved against the agent working directory. No directories or glob expansion."
                 },
                 "skip_binary": {
                     "type": "boolean",
@@ -423,11 +463,13 @@ impl BaseDeclarativeTool for ReadManyFilesTool {
                 },
                 "max_size_per_file": {
                     "type": "integer",
-                    "description": "Max bytes per file"
+                    "minimum": 1,
+                    "description": "Skip files larger than this byte limit; omitted means no size limit."
                 },
                 "truncate_lines": {
                     "type": "integer",
-                    "description": "Truncate after N lines"
+                    "minimum": 1,
+                    "description": "Return at most N lines per file with an explicit truncation notice. Omitted means full contents; prefer Read for targeted ranges."
                 }
             },
             "required": ["file_paths"]
@@ -476,6 +518,82 @@ mod tests {
             .execute(None, None)
             .await
             .expect("execute ReadManyFiles invocation")
+    }
+
+    #[tokio::test]
+    async fn batch_read_keeps_contents_and_reports_real_counts_and_failures() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "first\nsecond\nthird\n").unwrap();
+        std::fs::write(root.path().join("b.txt"), "other\n").unwrap();
+        let tool = ReadManyFilesTool::new(
+            Arc::new(config_for(root.path()).await),
+            Arc::new(GlobalState::new()),
+        );
+        let result = invoke(&tool, serde_json::json!({"file_paths": ["a.txt", "b.txt"]})).await;
+        assert!(result.error.is_none());
+        assert!(result.output.contains("third"));
+        let data = result.data.unwrap();
+        assert_eq!(data["total_files"], 2);
+        assert_eq!(data["succeeded"], 2);
+        assert_eq!(data["shown_lines"], 4);
+        assert_eq!(data["truncated_files"], 0);
+        assert!(data["files"][0].get("content").is_none());
+
+        let result = invoke(
+            &tool,
+            serde_json::json!({"file_paths": ["a.txt", "missing.txt"], "truncate_lines": 2}),
+        )
+        .await;
+        assert_eq!(
+            result.error.as_ref().unwrap().error_type,
+            "batch_read_error"
+        );
+        assert!(result.output.contains("first\nsecond"));
+        assert!(!result.output.contains("third"));
+        assert!(result.output.contains("truncated, 3 lines total"));
+        assert!(result.output.contains("missing.txt"));
+        let data = result.data.unwrap();
+        assert_eq!(data["succeeded"], 1);
+        assert_eq!(data["failed"], 1);
+        assert_eq!(data["shown_lines"], 2);
+        assert_eq!(data["truncated_files"], 1);
+        assert_eq!(data["files"][0]["total_lines"], 3);
+        assert_eq!(data["files"][1]["success"], false);
+
+        let result = invoke(&tool, serde_json::json!({"file_paths": ["missing.txt"]})).await;
+        assert!(result.error.is_some());
+        assert_eq!(result.data.unwrap()["succeeded"], 0);
+    }
+
+    #[tokio::test]
+    async fn batch_read_rejects_empty_paths_and_zero_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let tool = ReadManyFilesTool::new(
+            Arc::new(config_for(root.path()).await),
+            Arc::new(GlobalState::new()),
+        );
+        for (paths, max_size, lines) in [
+            (vec![], None, None),
+            (vec![" "], None, None),
+            (vec!["a.txt"], Some(0), None),
+            (vec!["a.txt"], None, Some(0)),
+        ] {
+            assert!(tool
+                .read_many(
+                    paths.into_iter().map(String::from).collect(),
+                    None,
+                    max_size,
+                    lines
+                )
+                .await
+                .is_err());
+        }
+        let result = invoke(
+            &tool,
+            serde_json::json!({"file_paths": ["missing.txt"], "max_size_per_file": 1}),
+        )
+        .await;
+        assert!(result.error.is_some());
     }
 
     #[tokio::test]

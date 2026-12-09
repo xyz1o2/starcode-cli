@@ -471,18 +471,34 @@ impl Agent {
             // 见 PromptBuilder::build_turn_context。
             let git_snapshot = crate::agent::prompt_builder::PromptBuilder::render_git_snapshot(
                 &cwd,
-            );
+            ).await;
             // 活跃目标（`/goal` 持久化的）注入当轮上下文：模型不知道目标存在的话，
             // `/goal` 就只是一条本地笔记 —— 设定了目标 agent 也照做自己的。
             // 每轮重读 goals.json（本地小文件 IO），用户刚改的 progress 下一轮
             // 就能被看到，不值得上缓存。
             let goal_context = Self::render_active_goals(&cwd);
-            let turn_context = crate::agent::prompt_builder::PromptBuilder::build_turn_context(
+            let mut turn_context = crate::agent::prompt_builder::PromptBuilder::build_turn_context(
                 dynamic_ctx.as_deref(),
                 complexity_hint.as_deref(),
                 git_snapshot.as_deref(),
                 goal_context.as_deref(),
             );
+            // 映射只进入当轮上下文，不污染工具 schema / 静态缓存前缀。
+            // 选型由主模型完成；这里不再发起分类器或按 agent 类型猜模型。
+            if all_active_tools.contains("Agent") {
+                match crate::core::agents::model_selection::SubagentModelSettings::load_for_provider(
+                    self.client.provider_id.as_deref(),
+                ).await {
+                    Ok(settings) => {
+                        let context = turn_context.get_or_insert_with(String::new);
+                        context.push_str("\n\n");
+                        context.push_str(&settings.selection_hint());
+                    }
+                    Err(_) => crate::utils::logging::append_debug_log_line(
+                        "[WARN] Subagent model settings unavailable; role mapping was not injected",
+                    ),
+                }
+            }
             // 日期只落在静态断点之后的准静态 system 块，跨日更新不会
             // 击穿工具定义和静态 system 的缓存前缀。
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -492,8 +508,8 @@ impl Agent {
             } else {
                 crate::agent::prompt_builder::PromptMode::Agent
             };
-            let cached_system_msgs = tokio::task::spawn_blocking(move || {
-                crate::agent::prompt_builder::PromptBuilder::build_cached_system_messages(
+            let (cached_system_msgs, automatic_instructions) = tokio::task::spawn_blocking(move || {
+                crate::agent::prompt_builder::PromptBuilder::build_cached_system_messages_with_instruction_mode(
                     prompt_mode,
                     &today,
                     std::env::consts::OS,
@@ -505,6 +521,7 @@ impl Agent {
                     output_style_clone.as_deref(),
                 )
             }).await.unwrap_or_default();
+            self.tool_executor.configure_scoped_instructions(automatic_instructions);
 
             // 6. Execution Loop (Orchestrator Role)
             let mut messages = if self.session_messages.is_empty() {
@@ -624,7 +641,6 @@ impl Agent {
             let user_input_clone = user_input.clone();
             let routing_input_clone = routing_input.clone();
             let all_tools_clone = all_tools.clone();
-            let all_active_tools_clone = all_active_tools.clone();
             let shortlist_profile_clone = shortlist_profile.to_string();
             let initial_tool_selection_clone = initial_tool_selection.clone();
             let mut messages_clone = messages.clone();
@@ -639,7 +655,6 @@ impl Agent {
                     &routing_input_clone,
                     &mut messages_clone,
                     &all_tools_clone,
-                    &all_active_tools_clone,
                     &shortlist_profile_clone,
                     history_len,
                     &initial_tool_selection_clone,
@@ -905,6 +920,7 @@ mod tests {
         (dir, Agent::new(client, std::sync::Arc::new(config)), bus)
     }
 
+    #[cfg(unix)]
     fn skill_hook(
         event: crate::core::hooks::store::ManagedHookEvent,
         command: &str,

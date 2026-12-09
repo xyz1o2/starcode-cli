@@ -565,7 +565,6 @@ async fn drive_stream_events(
     use futures::StreamExt;
 
     let mut has_tool_calls = false;
-    let mut last_usage: Option<rig_core::completion::request::Usage> = None;
 
     while let Some(item) = streamed.next().await {
         match item {
@@ -630,29 +629,38 @@ async fn drive_stream_events(
         }
     }
 
-    // 流结束：折叠出 usage。0.46 的 usage 在 CompletionResponse 里，
-    // 中途出错时 finish() 也返回 Err —— 那条错误已经在上面以流内 Err 形式
-    // 发过了，这里不再重复。
-    if let Ok(response) = streamed.finish().await {
-        if usage_reported(&response.usage) {
-            last_usage = Some(response.usage.clone());
-        }
-    }
-    if let Some(usage) = last_usage {
-        if tx
-            .send(Ok(LlmEvent::UsageUpdate(convert_usage(&usage))))
-            .await
-            .is_err()
-        {
+    // 流内错误已在上面返回；折叠阶段仍可能失败，不能把它伪装成正常完成。
+    let response = match streamed.finish().await {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = tx
+                .send(Err(LlmError::ProviderError(format!(
+                    "rig {label} stream finish error: {error}"
+                ))))
+                .await;
             return;
         }
-    }
-    let finish = if has_tool_calls {
-        FINISH_TOOL_CALLS
-    } else {
-        FINISH_STOP
     };
-    let _ = tx.send(Ok(LlmEvent::Finish(finish.to_string()))).await;
+    if usage_reported(&response.usage)
+        && tx
+            .send(Ok(LlmEvent::UsageUpdate(convert_usage(&response.usage))))
+            .await
+            .is_err()
+    {
+        return;
+    }
+    // 保留 provider 的真实终止原因；length 不能被改写为 stop，否则上层
+    // 会丢失续写提示并错误重置连续失败预算。
+    use rig_core::completion::request::FinishReason;
+    let finish = match response.finish_reason() {
+        Some(FinishReason::Length) => "length".to_string(),
+        Some(FinishReason::ContentFilter) => "content_filter".to_string(),
+        Some(FinishReason::Other(reason)) => reason,
+        Some(FinishReason::ToolCalls) => FINISH_TOOL_CALLS.to_string(),
+        _ if has_tool_calls => FINISH_TOOL_CALLS.to_string(),
+        _ => FINISH_STOP.to_string(),
+    };
+    let _ = tx.send(Ok(LlmEvent::Finish(finish))).await;
 }
 
 /// 起一条流：`Model::stream` 拿到 `Streamed`，丢进 spawned task 驱动，

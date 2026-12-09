@@ -212,11 +212,8 @@ pub async fn skill_store(mut ctx: CommandContext<'_>, args: &[String]) -> Comman
                 Ok(r) => push_msg(
                     &mut ctx,
                     format!(
-                        "{} **{}** ({}) — {}\n\nReload with `/reload-plugins`.",
-                        if r.success { "" } else { "" },
-                        r.name,
-                        r.extension_type,
-                        r.message
+                        " **{}** ({}) — {}\n\nReload with `/reload-plugins`.",
+                        r.name, r.extension_type, r.message
                     ),
                 ),
                 Err(e) => push_msg(&mut ctx, format!("Install failed: {}", e)),
@@ -231,15 +228,7 @@ pub async fn skill_store(mut ctx: CommandContext<'_>, args: &[String]) -> Comman
                 }
             };
             match market.uninstall(&name) {
-                Ok(r) => push_msg(
-                    &mut ctx,
-                    format!(
-                        "{} **{}** — {}",
-                        if r.success { "" } else { "" },
-                        r.name,
-                        r.message
-                    ),
-                ),
+                Ok(r) => push_msg(&mut ctx, format!(" **{}** — {}", r.name, r.message)),
                 Err(e) => push_msg(&mut ctx, format!("Uninstall failed: {}", e)),
             }
         }

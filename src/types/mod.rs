@@ -161,6 +161,9 @@ pub struct ChatEntry {
     /// on completed thinking blocks while new blocks are still streaming.
     #[serde(skip)]
     pub reasoning_finished_elapsed_ms: Option<u128>,
+    /// 思考结束时保留最后显示的动画帧；历史恢复时使用默认静态标记。
+    #[serde(skip)]
+    pub reasoning_finished_marker: Option<String>,
     /// 思考块**开始**的时刻，用于流式期间的实时计时（"Thinking 5s…"）。
     ///
     /// 为什么不能用 `reasoning_finished_elapsed_ms`：那是结束时刻冻结的值，
@@ -264,6 +267,7 @@ impl ChatEntry {
             confirmation_correlation_id: None,
             reasoning_content: None,
             reasoning_finished_elapsed_ms: None,
+            reasoning_finished_marker: None,
             reasoning_started_at: None,
             is_welcome: false,
             // 新增字段
@@ -1568,7 +1572,12 @@ pub struct AskUserQuestionItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     pub options: Vec<AskUserQuestionOption>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        rename = "multiSelect",
+        alias = "multi_select",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub multi_select: bool,
 }
 
@@ -1675,9 +1684,6 @@ pub fn is_safe_query_tool(tool_name: &str) -> bool {
             | "McpReadResource"
             | "McpListPrompts"
             | "McpGetPrompt"
-            // `GetDiagnostics` 只跑 `cargo check` / `eslint` / `pylint`，纯读不写任何状态，
-            // 只是把编译错误和 lint 警告收集一遍——每调用一次弹一次确认会让这个工具形同虚设。
-            | "GetDiagnostics"
     )
 }
 
@@ -2011,14 +2017,13 @@ mod thinking_effort_tests {
         assert!(matches!(ThinkingEffort::Xhigh.next(), ThinkingEffort::Max));
     }
 
-    /// `GetDiagnostics` 是只读工具（跑 `cargo check`/`eslint`/`pylint`，不写文件），
-    /// Default 模式不该对它有确认弹窗——它只是把编译错误和 lint 警告收集一遍。
+    /// 验证命令统一走 Bash，不再通过旧工具名获得只读豁免。
     #[test]
-    fn get_diagnostics_is_a_safe_query_tool() {
-        assert!(crate::types::is_safe_query_tool("GetDiagnostics"));
-        assert!(crate::core::tools::constants::is_read_only_tool_name(
-            "GetDiagnostics"
-        ));
+    fn retired_verification_tools_are_not_safe_queries() {
+        for name in ["GetDiagnostics", "RunTests", "Bash"] {
+            assert!(!crate::types::is_safe_query_tool(name));
+            assert!(!crate::core::tools::constants::is_read_only_tool_name(name));
+        }
     }
 
     /// 审批档位的 slug 必须**唯一** —— 加上 `Auto` 档位之后，

@@ -16,9 +16,6 @@ const RETRYABLE_NETWORK_CODES: &[&str] = &[
 
 /// HTTP 状态码：429 Rate Limit — 必须尊重 Retry-After
 const STATUS_RATE_LIMIT: u16 = 429;
-/// HTTP 状态码范围：5xx 服务端故障（可重试子集）
-const STATUS_SERVER_ERROR_MIN: u16 = 500;
-const STATUS_SERVER_ERROR_MAX: u16 = 599;
 
 /// 5xx 中明确可重试的状态码（不包括 501 Not Implemented 等语义错误）
 const RETRYABLE_SERVER_CODES: &[u16] = &[500, 502, 503, 504, 507, 529];

@@ -14,11 +14,6 @@ pub(crate) fn is_read_only_tool_name(name: &str) -> bool {
     canonical_is_read_only(name)
 }
 
-/// 检查是否是验证工具
-pub(crate) fn is_validation_tool_name(name: &str) -> bool {
-    matches!(name, "GetDiagnostics" | "RunTests")
-}
-
 /// 检查是否是记忆工具（只认注册名；/remember、/recall 是斜杠命令，不是工具）
 pub(crate) fn is_memory_tool_name(name: &str) -> bool {
     matches!(name, "Memory")
@@ -44,85 +39,6 @@ pub(crate) fn truncate_chars(input: &str, max_chars: usize) -> String {
         let truncated: String = input.chars().take(max_chars).collect();
         format!("{}...", truncated)
     }
-}
-
-/// 检查是否有操作意图
-pub(crate) fn has_action_intent(text: &str) -> bool {
-    // 英文小写词用 `contains` 匹配（能吃到 "fixing"/"edited" 等变形）。
-    let action_keywords = [
-        "create",
-        "write",
-        "edit",
-        "Edit",
-        "delete",
-        "remove",
-        "update",
-        "change",
-        "fix",
-        "add",
-        "insert",
-        "modify",
-        "implement",
-        "refactor",
-        "optimize",
-        "improve",
-    ];
-
-    // 中文动词不做词形变化，用包含匹配。此前只有英文关键词 —— 中文输入
-    // 「修复这个 bug」「加个测试」一个词都匹配不上，行动 nudge（模型答了
-    // 纯文本、没调工具时把它推回工具调用）从不触发，模型答完解释就停 ——
-    // 用户报告的「对话老是会停下来」的主因之一。中文分词没有空格边界，
-    // 整句 contains 是唯一可行的轻量判法。
-    let cjk_action_keywords = [
-        "修复",
-        "修",
-        "改",
-        "删",
-        "移除",
-        "去掉",
-        "更新",
-        "升级",
-        "创建",
-        "新建",
-        "加",
-        "添加",
-        "写",
-        "实现",
-        "重构",
-        "优化",
-        "补",
-        "接入",
-        "替换",
-        "调整",
-        "清理",
-        "完善",
-        "排查",
-        "处理",
-        "跑",
-        "运行",
-        "部署",
-        "生成",
-        "对齐",
-        "对标",
-        "支持",
-        "迁移",
-        "恢复",
-        "扩展",
-        "改进",
-        "复现",
-        "翻译",
-        "格式化",
-        "改名",
-        "重命名",
-    ];
-
-    let text_lower = text.to_lowercase();
-    action_keywords
-        .iter()
-        .any(|keyword| text_lower.contains(keyword))
-        || cjk_action_keywords
-            .iter()
-            .any(|keyword| text.contains(keyword))
 }
 
 /// 获取请求复杂度标签
@@ -198,16 +114,6 @@ fn is_path_like_tool_arg(key: &str) -> bool {
     )
 }
 
-/// 检查是否应该跳过验证
-pub(crate) fn should_skip_verification(user_input: &str) -> bool {
-    let skip_keywords = ["quick", "fast", "simple", "minor", "small"];
-    let input_lower = user_input.to_lowercase();
-    skip_keywords
-        .iter()
-        .any(|keyword| input_lower.contains(keyword))
-}
-
-/// 构建工具选择系统消息
 /// Note: This is now only used for debug logging, not injected into messages
 pub(crate) fn build_tool_selection_system_message(
     tool_selection: &super::ToolSelection,
@@ -219,16 +125,6 @@ pub(crate) fn build_tool_selection_system_message(
     String::new()
 }
 
-/// 选择工具短名单
-pub(crate) fn select_tools_for_turn(
-    all_tools: &[StarTool],
-    user_input: &str,
-    current_turn: i32,
-) -> super::ToolSelection {
-    select_tools_for_turn_with_limit(all_tools, user_input, current_turn, None)
-}
-
-/// 为特定客户端选择工具短名单
 pub(crate) fn select_tools_for_turn_for_client(
     client: &crate::llm::client::StarClient,
     all_tools: &[StarTool],
@@ -243,8 +139,6 @@ pub(crate) fn select_tools_for_turn_for_client(
     select_tools_for_turn_with_limit(all_tools, user_input, current_turn, limit)
 }
 
-/// 核心工具集：无论评分如何，始终入选工具短名单。
-/// 防止首轮因关键词评分遗漏关键工具，导致 agent "不知道能做什么"。
 /// 核心工具集：无论评分如何，始终入选工具短名单。
 /// 防止首轮因关键词评分遗漏关键工具，导致 agent "不知道能做什么"。
 /// 注意：这里必须使用**真实注册名**（LLM 看到的是 schema 里的注册名）。
@@ -270,8 +164,6 @@ pub(crate) const CORE_TOOL_NAMES: &[&str] = &[
     // 一并纳入核心集，保证模型随时能看到自己列过的待办。
     "TaskList",
     "TaskGet",
-    "GetDiagnostics",
-    "RunTests",
     // Background bash governance: the shortlist must contain the pair that
     // takes care of tasks moved to the background (CC keeps TaskOutput/KillShell
     // always visible, otherwise the model has no entry point to poll/stop them).
@@ -554,218 +446,10 @@ fn score_tool_for_turn(tool: &StarTool, user_input: &str, _current_turn: i32) ->
     score
 }
 
-/// 工具提示
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ToolHints {
-    pub(crate) explicit_skill: bool,
-    pub(crate) explicit_plan: bool,
-    pub(crate) explicit_git: bool,
-    pub(crate) explicit_web: bool,
-    pub(crate) explicit_diag: bool,
-    pub(crate) explicit_task: bool,
-    pub(crate) explicit_new_file: bool,
-    pub(crate) explicit_code_nav: bool,
-    pub(crate) explicit_memory: bool,
-}
-
-impl ToolHints {
-    pub(crate) fn active_tags(&self) -> Vec<&'static str> {
-        let mut tags = Vec::new();
-        if self.explicit_skill {
-            tags.push("skill");
-        }
-        if self.explicit_plan {
-            tags.push("plan");
-        }
-        if self.explicit_git {
-            tags.push("git");
-        }
-        if self.explicit_web {
-            tags.push("web");
-        }
-        if self.explicit_diag {
-            tags.push("diag");
-        }
-        if self.explicit_task {
-            tags.push("task");
-        }
-        if self.explicit_new_file {
-            tags.push("new_file");
-        }
-        if self.explicit_code_nav {
-            tags.push("code_nav");
-        }
-        if self.explicit_memory {
-            tags.push("memory");
-        }
-        tags
-    }
-}
-
-/// 推断工具提示
-pub(crate) fn infer_tool_hints(user_input: &str) -> ToolHints {
-    let input_lower = user_input.to_lowercase();
-    let mut hints = ToolHints::default();
-
-    // 技能提示
-    if input_lower.contains("skill") || input_lower.contains("能力") {
-        hints.explicit_skill = true;
-    }
-
-    // 计划提示
-    if input_lower.contains("plan") || input_lower.contains("计划") {
-        hints.explicit_plan = true;
-    }
-
-    // Git 提示
-    if input_lower.contains("git")
-        || input_lower.contains("commit")
-        || input_lower.contains("branch")
-    {
-        hints.explicit_git = true;
-    }
-
-    // Web 提示
-    if input_lower.contains("web") || input_lower.contains("http") || input_lower.contains("url") {
-        hints.explicit_web = true;
-    }
-
-    // 诊断提示
-    if input_lower.contains("diagnostic")
-        || input_lower.contains("error")
-        || input_lower.contains("lint")
-    {
-        hints.explicit_diag = true;
-    }
-
-    // 任务提示
-    if input_lower.contains("task") || input_lower.contains("任务") {
-        hints.explicit_task = true;
-    }
-
-    // 新文件提示
-    if input_lower.contains("new file")
-        || input_lower.contains("create file")
-        || input_lower.contains("新建文件")
-    {
-        hints.explicit_new_file = true;
-    }
-
-    // 代码导航提示
-    if input_lower.contains("navigate")
-        || input_lower.contains("go to")
-        || input_lower.contains("跳转")
-    {
-        hints.explicit_code_nav = true;
-    }
-
-    // 记忆提示
-    if input_lower.contains("remember")
-        || input_lower.contains("memory")
-        || input_lower.contains("记忆")
-    {
-        hints.explicit_memory = true;
-    }
-
-    hints
-}
-
-/// 工具角色
-#[derive(Debug, Clone)]
-pub(crate) struct ToolRoles {
-    pub(crate) is_read: bool,
-    pub(crate) is_search: bool,
-    pub(crate) is_edit: bool,
-    pub(crate) is_execute: bool,
-    pub(crate) is_project_map: bool,
-    pub(crate) is_codebase_search: bool,
-}
-
-/// 计算工具角色
-pub(crate) fn compute_tool_roles(tool: &StarTool) -> ToolRoles {
-    let name = &tool.function.name;
-    ToolRoles {
-        is_read: is_read_tool(tool),
-        is_search: is_search_tool(tool),
-        is_edit: is_edit_tool_name(name),
-        is_execute: matches!(
-            crate::core::tools::constants::resolve_registered_tool_name(name),
-            "Bash" | "RunTests"
-        ),
-        is_project_map: is_project_map_tool(tool),
-        is_codebase_search: is_codebase_search_tool(tool),
-    }
-}
-
-/// 检查是否是读取工具
-fn is_read_tool(tool: &StarTool) -> bool {
-    matches!(
-        crate::core::tools::constants::resolve_registered_tool_name(&tool.function.name),
-        "Read" | "LS"
-    )
-}
-
-/// 检查是否是搜索工具
-fn is_search_tool(tool: &StarTool) -> bool {
-    matches!(
-        crate::core::tools::constants::resolve_registered_tool_name(&tool.function.name),
-        "Grep" | "Glob" | "CodebaseSearch"
-    )
-}
-
-/// 检查是否是项目地图工具
-fn is_project_map_tool(tool: &StarTool) -> bool {
-    crate::core::tools::constants::resolve_registered_tool_name(&tool.function.name) == "ProjectMap"
-}
-
-/// 检查是否是语义搜索工具
-fn is_codebase_search_tool(tool: &StarTool) -> bool {
-    crate::core::tools::constants::resolve_registered_tool_name(&tool.function.name)
-        == "CodebaseSearch"
-}
-
-/// 检查是否匹配模式
-fn tool_matches_patterns(tool: &StarTool, patterns: &[&str]) -> bool {
-    patterns
-        .iter()
-        .any(|pattern| tool.function.name.contains(pattern))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{StarTool, StarToolFunction, StarToolParameters};
-
-    /// 行动意图判定必须覆盖中文动词。
-    ///
-    /// 回归：此前只有英文关键词，中文输入（「修复这个 bug」「加个测试」）
-    /// 一个词都匹配不上 —— 行动 nudge（模型答了纯文本、没调工具时把它推回
-    /// 工具调用）对中文输入从不触发，模型答完解释就停。用户报告的
-    /// 「对话老是会停下来」主因之一。
-    #[test]
-    fn action_intent_covers_cjk_verbs() {
-        // 中文任务动词必须命中
-        for text in [
-            "修复登录 bug",
-            "修一下这个",
-            "加个测试",
-            "删掉这段死代码",
-            "重构 model_switch",
-            "把这个对标 cc 的实现补上",
-            "排查为什么对话会停",
-            "跑一下测试",
-            "改掉这个闪烁问题",
-        ] {
-            assert!(has_action_intent(text), "中文任务动词必须命中：{text}");
-        }
-        // 英文照常
-        assert!(has_action_intent("fix the login bug"));
-        assert!(has_action_intent("please refactor this module"));
-        // 纯疑问（无行动词）不命中 —— nudge 不该把它推回工具
-        for text in ["什么是所有权", "why is rust memory safe", "你好"] {
-            assert!(!has_action_intent(text), "纯疑问不该命中：{text}");
-        }
-    }
 
     fn tool(name: &str, description: &str) -> StarTool {
         StarTool {
@@ -940,7 +624,8 @@ mod tests {
         let _guard = isolated_sticky_state();
         let tools = wide_tool_set();
 
-        let selection = select_tools_for_turn(&tools, "refactor parser and run tests", 1);
+        let selection =
+            select_tools_for_turn_with_limit(&tools, "refactor parser and run tests", 1, None);
         let mut names: Vec<&str> = selection
             .tools
             .iter()

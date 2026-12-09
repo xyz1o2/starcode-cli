@@ -57,45 +57,52 @@ impl StructuredError {
 
     fn categorize_error(tool_name: &str, error: &str) -> ErrorCategory {
         let error_lower = error.to_lowercase();
+        let contains_any =
+            |needles: &[&str]| needles.iter().any(|needle| error_lower.contains(*needle));
 
-        if error_lower.contains("compilation")
-            || error_lower.contains("compile")
-            || error_lower.contains("syntax error")
-            || error_lower.contains("cannot find")
-        {
-            ErrorCategory::Compilation
-        } else if error_lower.contains("test")
-            && (error_lower.contains("fail") || error_lower.contains("assert"))
-        {
-            ErrorCategory::TestFailure
-        } else if Self::is_network_error(&error_lower) {
-            // 网络错误必须在 `not found` 之前判掉。`HTTP error: 404 Not Found` 本来会掉进
-            // NotFound 分支，于是模型收到的建议是"用 glob/search 找到正确的文件路径" ——
-            // 对 URL 抓取毫无意义，还正好把它推回搜索循环。
-            ErrorCategory::ToolExecution
-        } else if error_lower.contains("permission") || error_lower.contains("access denied") {
-            ErrorCategory::Permission
-        } else if error_lower.contains("not found") || error_lower.contains("no such file") {
-            ErrorCategory::NotFound
-        } else if error_lower.contains("timeout") || error_lower.contains("timed out") {
-            ErrorCategory::Timeout
-        } else if crate::core::tools::constants::resolve_registered_tool_name(tool_name) == "Bash" {
-            ErrorCategory::Runtime
-        } else {
-            ErrorCategory::ToolExecution
+        // 顺序即优先级。
+        if contains_any(&["compilation", "compile", "syntax error", "cannot find"]) {
+            return ErrorCategory::Compilation;
         }
+        if contains_any(&["test"]) && contains_any(&["fail", "assert"]) {
+            return ErrorCategory::TestFailure;
+        }
+        // 网络错误必须在 `not found` 之前判掉。`HTTP error: 404 Not Found` 本来会掉进
+        // NotFound 分支，于是模型收到的建议是"用 glob/search 找到正确的文件路径" ——
+        // 对 URL 抓取毫无意义，还正好把它推回搜索循环。
+        if Self::is_network_error(&error_lower) {
+            return ErrorCategory::ToolExecution;
+        }
+        if contains_any(&["permission", "access denied"]) {
+            return ErrorCategory::Permission;
+        }
+        if contains_any(&["not found", "no such file"]) {
+            return ErrorCategory::NotFound;
+        }
+        if contains_any(&["timeout", "timed out"]) {
+            return ErrorCategory::Timeout;
+        }
+        if crate::core::tools::constants::resolve_registered_tool_name(tool_name) == "Bash" {
+            return ErrorCategory::Runtime;
+        }
+        ErrorCategory::ToolExecution
     }
 
     /// 判断是不是网络/HTTP 层的失败（入参需已转小写）
     fn is_network_error(error_lower: &str) -> bool {
-        error_lower.contains("http error")
-            || error_lower.contains("http status")
-            || error_lower.starts_with("http ")
-            || error_lower.contains("connection refused")
-            || error_lower.contains("connection reset")
-            || error_lower.contains("connect error")
-            || error_lower.contains("dns error")
-            || error_lower.contains("certificate")
+        const NETWORK_MARKERS: &[&str] = &[
+            "http error",
+            "http status",
+            "connection refused",
+            "connection reset",
+            "connect error",
+            "dns error",
+            "certificate",
+        ];
+        error_lower.starts_with("http ")
+            || NETWORK_MARKERS
+                .iter()
+                .any(|marker| error_lower.contains(*marker))
     }
 
     fn is_recoverable(category: &ErrorCategory) -> bool {
@@ -125,7 +132,7 @@ impl StructuredError {
 
         match category {
             ErrorCategory::Compilation => {
-                Some("Read the error message carefully. Check syntax, imports, and type annotations. Use `GetDiagnostics` to see all issues.".to_string())
+                Some(crate::core::i18n::t1("agent.error.compilation_suggestion"))
             }
             ErrorCategory::TestFailure => {
                 Some("Read the test output to understand what failed. Check if your changes broke existing behavior. Run the specific failing test to isolate the issue.".to_string())
@@ -338,7 +345,10 @@ impl AttemptHistory {
 pub struct ToolCallBudget {
     pub max_calls_per_turn: usize,
     pub max_calls_per_tool: usize,
+    /// Whole-loop cap; `usize::MAX` keeps the existing uncapped behavior.
+    pub max_calls_total: usize,
     pub calls_this_turn: usize,
+    pub calls_total: usize,
     pub tool_calls: std::collections::HashMap<String, usize>,
     pub total_cost_estimate: f64,
     pub max_cost_per_turn: f64,
@@ -349,7 +359,9 @@ impl ToolCallBudget {
         Self {
             max_calls_per_turn,
             max_calls_per_tool: 15, // Increased from 5 - SWE-bench needs more tool calls per tool
+            max_calls_total: usize::MAX,
             calls_this_turn: 0,
+            calls_total: 0,
             tool_calls: std::collections::HashMap::new(),
             total_cost_estimate: 0.0,
             max_cost_per_turn,
@@ -396,6 +408,8 @@ pub struct LoopState {
     pub strategy: LoopStrategy,
     pub attempt_history: AttemptHistory,
     pub budget: ToolCallBudget,
+    /// A hard task budget was reached; the next subagent request must be summary-only.
+    pub force_final_summary: bool,
     /// Tracks unique actions to detect loops (e.g. same file edit 3 times)
     pub recent_actions: VecDeque<String>,
     /// Maximum unique actions to track for loop detection
@@ -428,9 +442,17 @@ impl LoopState {
             strategy: LoopStrategy::Normal,
             attempt_history: AttemptHistory::new(30), // Increased from 20
             budget: ToolCallBudget::new(50, 50.0), // Increased from (20, 2.0) - SWE-bench needs more budget
+            force_final_summary: false,
             recent_actions: VecDeque::new(),
             max_recent_actions: 15, // Increased from 10
         }
+    }
+
+    /// Apply finite search-specific limits without changing other agent types.
+    pub(crate) fn configure_explorer_budget(&mut self) {
+        self.budget.max_calls_per_turn = 4;
+        self.budget.max_calls_per_tool = 3;
+        self.budget.max_calls_total = 24;
     }
 
     /// Advance to next turn
@@ -639,6 +661,21 @@ impl RecoveryManager {
             failed_strategies: HashMap::new(),
             known_tool_failures: HashMap::new(),
         }
+    }
+
+    /// Provider 错误预算只覆盖连续失败；一次成功响应后不能继续消耗旧请求的预算。
+    /// 工具失败及其历史必须保留，避免成功读文件掩盖反复失败的编辑。
+    pub(crate) fn reset_llm_retries(&mut self) {
+        self.retry_counts.retain(|bucket, _| {
+            matches!(
+                bucket,
+                RetryBucket::ToolFailure(_)
+                    | RetryBucket::CompilationError
+                    | RetryBucket::TestFailure
+            )
+        });
+        self.current_provider_index = 0;
+        self.failed_strategies.clear();
     }
 
     pub fn handle_error(
@@ -1097,6 +1134,43 @@ fn analyze_test_failure(error_msg: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn successful_provider_request_resets_only_provider_recovery_budgets() {
+        let mut manager = RecoveryManager::new(vec!["backup".into()]);
+        let tool = RetryBucket::ToolFailure("Edit".into());
+        for bucket in [
+            RetryBucket::Llm(crate::llm::error_kind::LlmErrorKind::StreamTimeout),
+            RetryBucket::PromptTooLong,
+            RetryBucket::MaxOutputTokens,
+            RetryBucket::RateLimit,
+            RetryBucket::Streaming,
+            tool.clone(),
+            RetryBucket::CompilationError,
+            RetryBucket::TestFailure,
+        ] {
+            manager.retry_counts.insert(bucket, 3);
+        }
+        manager.current_provider_index = 1;
+        manager.record_failed_strategy(RecoveryFailure::RateLimit, FailedStrategy::ProviderSwitch);
+        manager
+            .known_tool_failures
+            .insert("Edit".into(), vec!["missing text".into()]);
+        manager.reset_llm_retries();
+        assert_eq!(manager.retry_counts.len(), 3);
+        assert_eq!(manager.retry_counts.get(&tool), Some(&3));
+        assert_eq!(
+            manager.retry_counts.get(&RetryBucket::CompilationError),
+            Some(&3)
+        );
+        assert_eq!(
+            manager.retry_counts.get(&RetryBucket::TestFailure),
+            Some(&3)
+        );
+        assert_eq!(manager.current_provider_index, 0);
+        assert!(manager.failed_strategies.is_empty());
+        assert_eq!(manager.known_tool_failures["Edit"], vec!["missing text"]);
+    }
+
     /// 恢复策略失败记录必须类型化，且真正被后续查询命中。
     #[test]
     fn repeated_compaction_failure_is_recorded_and_observed() {
@@ -1126,6 +1200,17 @@ mod tests {
         ));
         assert!(manager
             .is_strategy_known_failed(RecoveryFailure::ContextOverflow, FailedStrategy::Compact));
+    }
+
+    #[test]
+    fn explorer_budget_caps_turn_tool_and_total_calls() {
+        let mut state = LoopState::new(12);
+        state.configure_explorer_budget();
+        assert_eq!(state.max_turns, 12);
+        assert_eq!(state.budget.max_calls_per_turn, 4);
+        assert_eq!(state.budget.max_calls_per_tool, 3);
+        assert_eq!(state.budget.max_calls_total, 24);
+        assert!(!state.force_final_summary);
     }
 
     #[test]

@@ -565,7 +565,6 @@ mod tests {
         ToolCallRecord {
             tool: tool.to_string(),
             arguments,
-            timestamp: None,
         }
     }
 
@@ -646,15 +645,12 @@ mod tests {
             user_prompts: vec![
                 activity::UserPromptRecord {
                     content: "/compact keep tests".to_string(),
-                    timestamp: None,
                 },
                 activity::UserPromptRecord {
                     content: "/compact again".to_string(),
-                    timestamp: None,
                 },
                 activity::UserPromptRecord {
                     content: "/review".to_string(),
-                    timestamp: None,
                 },
             ],
             malformed: 1,

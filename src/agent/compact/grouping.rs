@@ -7,16 +7,11 @@ use crate::types::StarMessage;
 pub struct MessageGroupingStrategy {
     /// 最大组大小
     max_group_size: usize,
-    /// 是否保留组边界
-    preserve_group_boundaries: bool,
 }
 
 impl MessageGroupingStrategy {
     pub fn new() -> Self {
-        Self {
-            max_group_size: 10,
-            preserve_group_boundaries: true,
-        }
+        Self { max_group_size: 10 }
     }
 
     /// 将消息分组

@@ -58,7 +58,8 @@ pub async fn handle_modal_key(
     // input modal is still present in the stack from the async transition that
     // produced the card. Return false here so the main input dispatcher can
     // route the key through KeyContext::ToolConfirmation.
-    if state.is_awaiting_confirmation {
+    if super::key_context::KeyContext::of(state) == super::key_context::KeyContext::ToolConfirmation
+    {
         return Ok(false);
     }
     if state.is_input_modal_open() {
@@ -134,7 +135,16 @@ async fn handle_palette(
 
     match key.code {
         Esc => {
-            if let Some(prev_mode) = state.palette_history.pop() {
+            if let Some(prev_mode) = state.palette_history.last().cloned() {
+                if !crate::ui::services::subagent_models::prepare_navigation(state, &prev_mode)
+                    .await
+                {
+                    return Ok(true);
+                }
+                state.palette_history.pop();
+                if matches!(prev_mode, crate::ui::state::PaletteMode::Model) {
+                    crate::ui::services::stream::refresh_models_on_entry(state, agent_tx).await;
+                }
                 state.palette_mode = prev_mode;
                 state.selected_palette_index = 0;
                 state.palette_filter.clear();

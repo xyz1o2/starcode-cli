@@ -137,6 +137,47 @@ pub(super) fn has_expandable_entries(entries: &[ChatEntry]) -> bool {
     })
 }
 
+/// 只解析后台通知的固定头部；输出里的同名字段不能覆盖真实退出码。
+pub(super) fn bash_failure_summary(entries: &[ChatEntry]) -> Option<String> {
+    entries.iter().rev().find_map(|entry| {
+        let content = entry.content.strip_prefix("Command: ")?;
+        let (header, output) = content.split_once("\n--- output tail ---\n")?;
+        let (_, code) = header.rsplit_once("\nExit code: ")?;
+        let code = code.trim().parse::<i32>().ok()?;
+        let exit =
+            crate::core::i18n::t1("agent.bash.exit_code").replace("{code}", &code.to_string());
+        let clean = crate::ui::utils::render::strip_ansi_codes(output);
+        let clean: String = clean
+            .chars()
+            .filter(|c| !c.is_control() || c.is_whitespace())
+            .collect();
+        let lines: Vec<_> = clean
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let reason = lines
+            .iter()
+            .copied()
+            .find(|line| {
+                let lower = line.to_lowercase();
+                lower.starts_with("error")
+                    || lower.starts_with("fatal")
+                    || lower.contains("panicked at")
+                    || lower.starts_with("assertion")
+                    || lower.starts_with("test result: failed")
+            })
+            .or_else(|| lines.last().copied())
+            .unwrap_or("(no output)");
+        let reason = if reason == "(no output)" {
+            crate::core::i18n::t1("agent.bash.no_output")
+        } else {
+            reason.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        Some(format!("{exit} — {reason}"))
+    })
+}
+
 /// 原样展示已传入的命令结果尾部；只过滤终端控制字符，不解析 Markdown 或 XML。
 pub(super) fn render_bash_results(
     state: &ChatState,
@@ -202,6 +243,9 @@ fn render_agent_header(
         .unwrap_or(&AgentTaskStatus::Running);
     let tool_count = entry.agent_tool_use_count.unwrap_or(0);
     let tokens = entry.agent_tokens.unwrap_or(0);
+    if agent_type == "BashTask" {
+        return render_bash_task_header(description, status, area_width, transcript, theme);
+    }
     let prefix = if flat { "  " } else { "├─ " };
     let mut spans = task_header_spans(
         description,
@@ -261,6 +305,27 @@ pub(super) fn task_header_spans(
     } else {
         description.split_whitespace().collect::<Vec<_>>().join(" ")
     };
+    if agent_type == "BashTask" && !description.is_empty() {
+        let mut spans = vec![
+            Span::styled(prefix.to_string(), theme.subtle_style()),
+            Span::styled(
+                label.clone(),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("("),
+            Span::raw(description),
+            Span::raw(")"),
+        ];
+        if let Some(name) = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != label)
+        {
+            spans.push(Span::styled(format!(" · {name}"), theme.subtle_style()));
+        }
+        return spans;
+    }
     let title = if description.is_empty() {
         label.clone()
     } else {
@@ -294,6 +359,58 @@ pub(super) fn task_header_spans(
         ));
     }
     spans
+}
+
+/// 后台命令与普通工具头使用同一视觉层级：默认一行摘要，转录保留完整命令。
+/// 续行对齐到左括号后的命令正文，不能把长路径重新顶到聊天区左缘。
+pub(super) fn render_bash_task_header(
+    command: &str,
+    status: &AgentTaskStatus,
+    width: u16,
+    transcript: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut spans = task_header_spans(command, None, "BashTask", status, "● ", theme);
+    // 后台命令是独立工具块，不能用空白缩进伪装成上一条查询的续行。
+    let color = match status {
+        AgentTaskStatus::Completed => theme.tool_success,
+        AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.tool_error,
+        AgentTaskStatus::Killed => theme.inactive,
+        _ => theme.primary,
+    };
+    spans[0].style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    if !transcript {
+        if crate::ui::utils::render::line_spans_display_width(&spans) > usize::from(width) {
+            let suffix = if width >= 8 { "...)" } else { "…" };
+            spans = crate::ui::utils::render::truncate_spans_to_width(
+                &spans,
+                usize::from(width).saturating_sub(crate::ui::utils::render::display_width(suffix)),
+            );
+            spans.push(Span::raw(suffix));
+        }
+        return vec![Line::from(spans)];
+    }
+    // 极窄终端先保证能放下正文；有足够宽度时才使用七列悬挂缩进。
+    if width < 12 || spans.len() < 5 {
+        return wrap_task_spans(spans, width);
+    }
+    let body = spans.split_off(3);
+    crate::ui::utils::render::wrap_spans_to_width(body, usize::from(width) - 7)
+        .into_iter()
+        .enumerate()
+        .map(|(row, body)| {
+            let mut prefix = if row == 0 {
+                spans.clone()
+            } else {
+                vec![Span::raw("       ")]
+            };
+            prefix.extend(body);
+            Line::from(prefix)
+        })
+        .collect()
 }
 
 fn wrap_task_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
@@ -394,9 +511,12 @@ fn render_done_line(
 
     let mut lines = wrap_task_spans(spans, area_width);
     if matches!(status, AgentTaskStatus::Failed | AgentTaskStatus::Rejected) {
-        if let Some(reason) = entry
-            .agent_last_tool_info
+        let bash_summary = flat
+            .then(|| bash_failure_summary(entry.agent_sub_entries.as_deref().unwrap_or(&[])))
+            .flatten();
+        if let Some(reason) = bash_summary
             .as_deref()
+            .or(entry.agent_last_tool_info.as_deref())
             .filter(|s| !s.is_empty())
         {
             let prefix = if area_width >= 10 { "      " } else { "" };
@@ -406,7 +526,7 @@ fn render_done_line(
             } else {
                 crate::ui::utils::text::truncate_display(
                     &reason.split_whitespace().collect::<Vec<_>>().join(" "),
-                    width.min(120),
+                    width,
                 )
             };
             let rows = wrap_task_spans(
@@ -448,6 +568,9 @@ fn condense_sub_activities(sub_entries: &[ChatEntry]) -> Vec<SubActivity> {
         .collect();
     let mut items: Vec<SubActivity> = Vec::new();
     for entry in sub_entries {
+        if super::tool_render::is_hidden_task_query(entry) {
+            continue;
+        }
         if entry.entry_type == ChatEntryType::ToolCall
             && entry
                 .tool_call
@@ -576,7 +699,32 @@ pub(super) fn render_sub_entries_verbose(
     all_blocks
 }
 
-/// Transcript 模式复用后台详情页的消息/工具渲染器，避免同一子条目因入口不同而变形。
+/// 工具转录只过滤终端控制序列；不解析 Markdown、裁剪参数或限制预览行数。
+fn render_transcript_tool_text(
+    text: &str,
+    style: Style,
+    area_width: u16,
+    prefix: &str,
+) -> Vec<Line<'static>> {
+    if area_width == 0 {
+        return Vec::new();
+    }
+    let clean = crate::ui::utils::render::strip_ansi_codes(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    let clean: String = clean
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n')
+        .collect();
+    let width = usize::from(area_width).saturating_sub(prefix.len()).max(1);
+    crate::ui::utils::text::wrap_detail(&clean, width)
+        .into_iter()
+        .map(|text| Line::from(Span::styled(format!("{prefix}{text}"), style)))
+        .collect()
+}
+
+/// 工具读取原始参数和展示结果；普通消息仍复用 Markdown 渲染器。
 fn render_sub_entry_verbose(
     state: &ChatState,
     entry: &ChatEntry,
@@ -584,6 +732,44 @@ fn render_sub_entry_verbose(
 ) -> Vec<Line<'static>> {
     if area_width == 0 {
         return Vec::new();
+    }
+
+    let theme = state.theme_manager.current();
+    let prefix = if area_width >= 8 { "    " } else { "" };
+    if entry.entry_type == crate::types::ChatEntryType::ToolCall {
+        if let Some(call) = &entry.tool_call {
+            let name = crate::ui::utils::format::tool_display_name(&call.function.name);
+            let (marker, color) = super::tool_render::get_tool_status_icon(entry, theme);
+            let mut lines = render_transcript_tool_text(
+                &format!("{marker} {name}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                area_width,
+                "",
+            );
+            if !call.function.arguments.is_empty() {
+                lines.extend(render_transcript_tool_text(
+                    &call.function.arguments,
+                    theme.subtle_style(),
+                    area_width,
+                    prefix,
+                ));
+            }
+            return lines;
+        }
+    } else if entry.entry_type == crate::types::ChatEntryType::ToolResult {
+        let output = entry
+            .tool_result
+            .as_ref()
+            .map(|result| result.display_output());
+        let text = output
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .unwrap_or(&entry.content);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let (_, color) = super::tool_render::get_tool_status_icon(entry, theme);
+        return render_transcript_tool_text(text, Style::default().fg(color), area_width, prefix);
     }
 
     let blocks = if super::tool_render::is_tool_entry(entry) {
@@ -605,7 +791,25 @@ fn render_sub_entry_verbose(
             true,
         )
     };
-    blocks.into_iter().flatten().collect()
+    // 复用渲染器在极窄窗口可能走不受宽度限制的正文兜底，或追加缩进。
+    // 在转录边界再次折行，保留整行样式与内容，避免后续缓冲写入时截尾。
+    blocks
+        .into_iter()
+        .flatten()
+        .flat_map(|mut line| {
+            if line.width() <= usize::from(area_width) {
+                return vec![line];
+            }
+            wrap_task_spans(std::mem::take(&mut line.spans), area_width)
+                .into_iter()
+                .map(|mut row| {
+                    row.style = line.style;
+                    row.alignment = line.alignment;
+                    row
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// 格式化 token 数量
@@ -683,23 +887,95 @@ mod tests {
     }
 
     #[test]
-    fn bash_command_title_wraps_without_losing_actual_command() {
+    fn bash_failure_uses_notification_exit_code_and_diagnostic_not_output_metadata() {
         let state = ChatState::test_fixture();
-        let command = "cargo test --workspace --lib --locked -- --test-threads=1";
+        let result = ChatEntry::system_message(
+            "Command: cargo test\nsecond command line\nExit code: 7\n--- output tail ---\nrunning 1 test\n\u{1b}[31merror: assertion failed\u{1b}[0m\u{7}\nExit code: 0\nFAILURE-TAIL",
+        );
+        assert_eq!(
+            bash_failure_summary(std::slice::from_ref(&result)).as_deref(),
+            Some("Exit code: 7 — error: assertion failed"),
+        );
+        let mut entry =
+            ChatEntry::agent_task("test", "BashTask").with_agent_description("cargo test");
+        entry.agent_is_resolved = Some(true);
+        entry.agent_status = Some(AgentTaskStatus::Failed);
+        entry.agent_sub_entries = Some(vec![result]);
+        let compact = rendered_text(&render_agent_task_entry(&state, &entry, 120, 0));
+        assert!(
+            compact.contains("Exit code: 7 — error: assertion failed"),
+            "{compact}"
+        );
+        assert!(!compact.contains("FAILURE-TAIL"));
+        assert!(!compact.contains('\u{1b}'));
+        assert!(!compact.contains('\u{7}'));
+        let empty = ChatEntry::system_message(
+            "Command: false\nExit code: 1\n--- output tail ---\n(no output)",
+        );
+        assert_eq!(
+            bash_failure_summary(&[empty]).as_deref(),
+            Some("Exit code: 1 — No output")
+        );
+        assert!(bash_failure_summary(&[ChatEntry::system_message(
+            "Exit code: 99\nnot a notification"
+        )])
+        .is_none());
+    }
+
+    #[test]
+    fn bash_command_title_is_compact_and_transcript_keeps_indented_command() {
+        let mut state = ChatState::test_fixture();
+        let command = "bun test '中文  参数' src/features/settings/model-router.test.ts -- --run";
         let mut entry = ChatEntry::agent_task("build", "BashTask").with_agent_description(command);
         entry.agent_is_resolved = Some(true);
-        entry.agent_status = Some(AgentTaskStatus::Completed);
+        entry.agent_status = Some(AgentTaskStatus::Failed);
+        for width in [1, 2, 5, 12, 24, 80] {
+            let blocks = render_agent_task_entry(&state, &entry, width, 0);
+            assert_eq!(blocks[0].len(), 1, "width={width}");
+            assert!(blocks
+                .iter()
+                .flatten()
+                .all(|line| line.width() <= usize::from(width)));
+            let title = crate::ui::utils::text::line_plain_text(&blocks[0][0]);
+            if width >= 12 {
+                assert!(title.starts_with("● Bash("), "{title}");
+                assert_eq!(
+                    blocks[0][0].spans[0].style.fg,
+                    Some(state.theme_manager.current().tool_error)
+                );
+            }
+            if width == 24 {
+                assert!(title.ends_with("...)"), "{title}");
+            }
+        }
+        state.is_transcript_mode = true;
         for width in [1, 2, 5, 12, 24, 80] {
             let blocks = render_agent_task_entry(&state, &entry, width, 0);
             assert!(blocks
                 .iter()
                 .flatten()
                 .all(|line| line.width() <= usize::from(width)));
-            let title = blocks[0]
+            let indent = if width >= 12 { "       " } else { "" };
+            let title: String = blocks[0]
                 .iter()
-                .map(crate::ui::utils::text::line_plain_text)
-                .collect::<String>();
-            assert!(title.contains(command), "width={width}: {title}");
+                .enumerate()
+                .map(|(row, line)| {
+                    let text = crate::ui::utils::text::line_plain_text(line);
+                    if row == 0 {
+                        text
+                    } else {
+                        text.strip_prefix(indent).unwrap().to_string()
+                    }
+                })
+                .collect();
+            if width >= 12 {
+                assert_eq!(title, format!("● Bash({command})"));
+                assert!(blocks[0][0]
+                    .spans
+                    .iter()
+                    .any(|span| span.content.starts_with("Bash")
+                        && span.style.fg == Some(state.theme_manager.current().primary)));
+            }
             assert!(title.contains("Bash"));
             assert!(!title.contains("BashTask"));
         }
@@ -847,6 +1123,33 @@ mod tests {
     }
 
     #[test]
+    fn internal_task_queries_do_not_become_progress_activities() {
+        for name in ["TaskList", "TaskGet"] {
+            let call = progress_tool_call(name, "{}");
+            let mut result = ChatEntry::tool_result(
+                "3 tasks",
+                call.clone(),
+                crate::types::ToolResult {
+                    success: true,
+                    output: Some("3 tasks".into()),
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            );
+            assert!(condense_sub_activities(&[
+                ChatEntry::tool_call("", call.clone()),
+                result.clone()
+            ])
+            .is_empty());
+            result.tool_result.as_mut().unwrap().success = false;
+            let activities = condense_sub_activities(&[ChatEntry::tool_call("", call), result]);
+            assert_eq!(activities.len(), 1);
+            assert!(!activities[0].success);
+        }
+    }
+
+    #[test]
     fn unfinished_tool_call_shows_current_action_without_raw_tool_name() {
         crate::core::i18n::reset_for_tests();
         let call = progress_tool_call("Grep", r#"{"pattern":"TODO","dir_path":"src/ui"}"#);
@@ -882,6 +1185,7 @@ mod tests {
         assert!(render_sub_entries_verbose(&state, &entries, 0).is_empty());
         for width in [1, 2, 5, 7, 8, 12, 24, 80] {
             let blocks = render_sub_entries_verbose(&state, &entries, width);
+            assert_eq!(blocks.len(), entries.len(), "width={width}");
             assert!(blocks
                 .iter()
                 .flatten()
@@ -900,6 +1204,77 @@ mod tests {
                     "width={width}: missing {tail}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn transcript_preserves_query_raw_text_errors_and_restored_result_content() {
+        let state = ChatState::test_fixture();
+        let args = "{\n  \"query\": \"<thinking>literal</thinking>\",\n  \"limit\": 12\n}";
+        let raw = "\u{1b}[13;5u\u{1b}[57442;1:3u\t<thinking>literal</thinking>\r\n\n  中文  e\u{301}  END\u{7}\n";
+        let expected = "    <thinking>literal</thinking>\n\n  中文  e\u{301}  END\n";
+        for name in ["TaskList", "TaskGet"] {
+            let call = progress_tool_call(name, args);
+            let mut result = ChatEntry::tool_result(
+                "content is not the complete result",
+                call.clone(),
+                crate::types::ToolResult {
+                    success: false,
+                    output: Some(raw.into()),
+                    error: Some("QUERY_FAILURE".into()),
+                    data: None,
+                    llm_content: None,
+                },
+            );
+            for width in [2, 5, 7, 8, 12, 80] {
+                let blocks = render_sub_entries_verbose(
+                    &state,
+                    &[ChatEntry::tool_call("", call.clone()), result.clone()],
+                    width,
+                );
+                assert_eq!(blocks.len(), 2);
+                assert!(blocks
+                    .iter()
+                    .flatten()
+                    .all(|line| line.width() <= usize::from(width)));
+                let text = rendered_text(&blocks);
+                assert!(!text.contains('\u{1b}'));
+                assert!(!text.contains('\u{7}'));
+                let joined = blocks[1]
+                    .iter()
+                    .map(crate::ui::utils::text::line_plain_text)
+                    .collect::<String>()
+                    .replace(' ', "");
+                assert!(joined.contains("QUERY_FAILURE"));
+                assert!(joined.contains("<thinking>literal</thinking>"));
+                assert!(joined.ends_with("中文e\u{301}END"));
+            }
+            let blocks = render_sub_entries_verbose(
+                &state,
+                &[ChatEntry::tool_call("", call), result.clone()],
+                80,
+            );
+            let arguments = blocks[0]
+                .iter()
+                .skip(1)
+                .map(|line| crate::ui::utils::text::line_plain_text(line)[4..].to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(arguments, args);
+            let output = blocks[1]
+                .iter()
+                .map(|line| crate::ui::utils::text::line_plain_text(line)[4..].to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(output, format!("QUERY_FAILURE\n{expected}"));
+
+            // 恢复的旧条目可能只有 content，没有 tool_result 结构。
+            result.tool_result = None;
+            result.content = "RESTORED_RESULT".into();
+            assert!(
+                rendered_text(&render_sub_entries_verbose(&state, &[result], 80))
+                    .contains("RESTORED_RESULT")
+            );
         }
     }
 

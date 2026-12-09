@@ -145,18 +145,31 @@ pub(crate) fn compact_instructions(args: &[String]) -> Option<String> {
 
 pub async fn compact(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let message_id = ctx.state.next_message_id;
-    ctx.state.next_message_id += 1;
-
-    let _ = ctx
-        .agent_tx
-        .send(crate::runtime::messages::AgentRequest::Compress {
+    // 不阻塞输入循环；入队失败时保留原状态和 message_id，不能伪报正在压缩。
+    ctx.agent_tx
+        .try_send(crate::runtime::messages::AgentRequest::Compress {
             message_id,
             instructions: compact_instructions(&args),
         })
-        .await;
+        .map_err(|error| {
+            i18n::t1("ui.compaction.start_failed").replace("{error}", &error.to_string())
+        })?;
+    ctx.state.next_message_id += 1;
 
-    // 即时反馈：压缩结果稍后由 agent 流式返回，先给状态提示
-    ctx.state.current_status_line = Some("Compacting conversation...".to_string());
+    let now = std::time::Instant::now();
+    ctx.state.active_message_id = Some(message_id);
+    ctx.state.is_processing = true;
+    ctx.state.is_streaming = true;
+    ctx.state.processing_started_at = Some(now);
+    ctx.state.compaction_started_at = Some(now);
+    ctx.state.processing_time_secs = 0;
+    ctx.state.last_token_time = Some(now);
+    ctx.state.model_wait_started_at = None;
+    ctx.state.cancelling_since = None;
+    ctx.state.last_turn_failed = false;
+    ctx.state.active_retry_status = None;
+    ctx.state.current_tool_name = None;
+    ctx.state.current_status_line = Some(i18n::t1("ui.compaction.working"));
 
     Ok(())
 }
@@ -201,6 +214,74 @@ mod tests {
         assert!(nth_latest_assistant(&history, 0).is_none());
         assert!(nth_latest_assistant(&history, 99).is_none());
         assert!(nth_latest_assistant(&[], 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn compact_starts_animation_only_after_the_request_is_queued() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.last_turn_failed = true;
+        state.active_retry_status = Some("old retry".into());
+        let message_id = state.next_message_id;
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel(1);
+        compact(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            vec!["keep the API".into()],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(agent_rx.try_recv().unwrap(),
+            crate::runtime::messages::AgentRequest::Compress { message_id: id, instructions }
+                if id == message_id && instructions.as_deref() == Some("keep the API")
+        ));
+        assert_eq!(state.next_message_id, message_id + 1);
+        assert_eq!(state.active_message_id, Some(message_id));
+        assert!(state.is_processing && state.is_streaming);
+        assert!(state.compaction_started_at.is_some());
+        assert_eq!(state.processing_started_at, state.compaction_started_at);
+        assert!(!state.last_turn_failed);
+        assert!(state.active_retry_status.is_none());
+        assert_eq!(
+            state.current_status_line,
+            Some(i18n::t1("ui.compaction.working"))
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_queue_failure_keeps_the_previous_state_and_message_id() {
+        for closed in [false, true] {
+            let mut state = crate::ui::state::ChatState::test_fixture();
+            let message_id = state.next_message_id;
+            state.current_status_line = Some("keep previous status".into());
+            state.last_turn_failed = true;
+            let (agent_tx, agent_rx) = tokio::sync::mpsc::channel(1);
+            agent_tx
+                .try_send(crate::runtime::messages::AgentRequest::Abort)
+                .unwrap();
+            if closed {
+                drop(agent_rx);
+            }
+            let result = compact(
+                CommandContext {
+                    state: &mut state,
+                    agent_tx: &agent_tx,
+                },
+                Vec::new(),
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(state.next_message_id, message_id);
+            assert!(!state.is_processing && !state.is_streaming);
+            assert!(state.compaction_started_at.is_none());
+            assert!(state.processing_started_at.is_none());
+            assert!(state.last_turn_failed);
+            assert_eq!(
+                state.current_status_line.as_deref(),
+                Some("keep previous status")
+            );
+        }
     }
 
     #[test]

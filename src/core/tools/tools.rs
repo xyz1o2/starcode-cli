@@ -170,6 +170,17 @@ pub trait ToolInvocation: Send + Sync {
 
     fn get_description(&self) -> String;
     fn tool_locations(&self) -> Vec<ToolLocation>;
+
+    /// 执行前冻结的实际参数；策略、确认卡和授权签名必须查看同一份调用。
+    /// 默认沿用模型参数，不由工具名称猜测隐含命令。
+    fn permission_arguments(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// 额外的分类证据，不代表用户授权，也不能进入远端工具的参数正文。
+    fn classification_context(&self) -> Option<serde_json::Value> {
+        None
+    }
     fn should_confirm_execute(
         &self,
         _abort_signal: Option<&tokio_util::sync::CancellationToken>,
@@ -220,6 +231,11 @@ pub trait BaseDeclarativeTool: Send + Sync {
     }
 
     fn is_read_only(&self) -> bool {
+        false
+    }
+
+    /// 必须由用户现场决定，不能用分类器或通用授权代替交互。
+    fn requires_user_interaction(&self) -> bool {
         false
     }
 

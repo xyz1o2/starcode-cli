@@ -197,7 +197,7 @@ fn path_args(args: &serde_json::Value) -> Vec<String> {
 ///
 /// 返回 `Some(命中类别)`（如 `.env`、`*.pem`），调用方用它拼确认卡片。
 /// 工具覆盖面：
-/// - Bash（含 RunTests 字面意义上的 command 工具）：扫 `command` 字符串；
+/// - Bash：扫 `command` 字符串；
 /// - 其余带路径参数的工具（Read/Write/Edit 家族/Grep/Glob/LS/LSP/Notebook/
 ///   ReadManyFiles）：扫 `file_path`/`path`/`notebook_path`/`paths`。
 /// MCP 工具（`mcp__*`）不在此列——参数 schema 形态未知，强扫只会误报。
@@ -206,7 +206,7 @@ pub fn guard_hit(tool_name: &str, args: &serde_json::Value) -> Option<&'static s
         return None;
     }
     let tool_name = crate::core::tools::constants::resolve_registered_tool_name(tool_name);
-    if tool_name == "Bash" || tool_name == "RunTests" {
+    if tool_name == "Bash" {
         if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
             return command_hit(command);
         }

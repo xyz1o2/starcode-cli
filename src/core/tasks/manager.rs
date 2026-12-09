@@ -67,7 +67,7 @@ impl TaskManager {
             .join(format!("tasks_team_{}.json", sanitized_team))
     }
 
-    /// 按 team > session > workspace 选任务清单落盘文件。
+    /// 按显式共享 > team > session > 进程隔离键选任务清单落盘文件。
     ///
     /// 此前只有 `TodoWriteTool::task_file()` 各自实现这套优先级，而注册时从不传
     /// session/team，于是同目录的两个实例都落到 `.star/tasks.json`：面板靠 1Hz
@@ -89,7 +89,7 @@ impl TaskManager {
         if let Some(session) = session_id.filter(|s| !s.trim().is_empty()) {
             return Self::task_file_for_session(workspace, session);
         }
-        Self::task_file_for_workspace(workspace)
+        Self::task_file_for_session(workspace, &PROCESS_TASK_SESSION)
     }
 
     /// 进程级当前会话 id：UI 在会话切换/恢复时写入，工具在**调用时**读取。
@@ -103,7 +103,8 @@ impl TaskManager {
         *guard = session_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| Some(uuid::Uuid::new_v4().to_string()));
     }
 
     pub fn current_session_id() -> Option<String> {
@@ -113,9 +114,25 @@ impl TaskManager {
             .clone()
     }
 
-    /// 当前会话的清单文件；没有会话 id 时回落到项目级 `.star/tasks.json`。
+    /// 当前会话的清单文件；启动尚未绑定会话时也使用进程独有的隔离键。
     pub fn current_task_file(workspace: &Path) -> PathBuf {
         Self::resolve_task_file(workspace, Self::current_session_id().as_deref(), None)
+    }
+
+    /// headless 同样从 Config 取得身份；子代理不能跟随 lead 的 UI 会话切换。
+    pub fn task_file_for_config(config: &crate::core::config::Config) -> PathBuf {
+        let session = if config.recursion_depth > 0 || config.agent_identity.is_some() {
+            config.session_id().to_string()
+        } else {
+            Self::current_session_id().unwrap_or_else(|| {
+                if config.is_resume_session() {
+                    config.session_id().to_string()
+                } else {
+                    format!("auto-{}", config.session_id())
+                }
+            })
+        };
+        Self::resolve_task_file(config.working_dir(), Some(&session), None)
     }
 
     pub fn archive_file_for_workspace(workspace: &Path) -> PathBuf {
@@ -779,7 +796,9 @@ fn dedup_retain_existing(ids: &mut Vec<String>, existing: &HashSet<String>) {
     ids.retain(|id| existing.contains(id) && seen.insert(id.clone()));
 }
 
-/// 清理路径组件，移除危险字符
+// 未绑定 UI/Config 时仍不读取旧的项目共享清单；UUID 避免 PID 重用。
+static PROCESS_TASK_SESSION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
 static CURRENT_SESSION_ID: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 fn tasks_shared_via_env() -> bool {

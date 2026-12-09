@@ -58,52 +58,6 @@ fn summarize_json_value(v: &serde_json::Value, max: usize) -> String {
     }
 }
 
-fn extract_value_from_kv_like(raw: &str, key: &str) -> Option<String> {
-    let patterns = [
-        format!("{}=", key),
-        format!("\"{}\":", key),
-        format!("'{}':", key),
-        format!("{}:", key),
-    ];
-
-    for pat in patterns {
-        let Some(pos) = raw.find(&pat) else {
-            continue;
-        };
-        let mut rest = raw[pos + pat.len()..].trim_start();
-        if rest.is_empty() {
-            continue;
-        }
-
-        if rest.starts_with("'''") || rest.starts_with("\"\"\"") {
-            rest = &rest[3..];
-            if let Some(end) = rest.find("'''").or_else(|| rest.find("\"\"\"")) {
-                return Some(rest[..end].trim().to_string());
-            }
-            return Some(truncate_text(rest.trim(), 120));
-        }
-
-        if rest.starts_with('"') || rest.starts_with('\'') {
-            let quote = rest.chars().next().unwrap_or('"');
-            rest = &rest[quote.len_utf8()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].trim().to_string());
-            }
-            return Some(truncate_text(rest.trim(), 120));
-        }
-
-        let end = rest
-            .find(|c: char| c == ',' || c == '\n' || c == '\r' || c == ' ' || c == '\t')
-            .unwrap_or(rest.len());
-        let value = rest[..end].trim();
-        if !value.is_empty() {
-            return Some(value.to_string());
-        }
-    }
-
-    None
-}
-
 /// 工具名统一使用注册名；MCP 名称只把协议前缀改成可读的 `server:tool`。
 ///
 /// 只做大小写归一，不给内置工具另起昵称。这样调用行、进度行和确认界面的名称一致，

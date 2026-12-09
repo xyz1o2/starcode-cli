@@ -3,36 +3,36 @@ use crate::agent::agent_loop::TurnResult;
 use crate::agent::loop_engineering::{LoopState, LoopStrategy, StructuredError, ToolCallBudget};
 use crate::agent::nudges;
 use crate::agent::tool_routing::{
-    build_analyzer_skill_tool_call, build_editor_skill_tool_call, build_json_fallback_prompt,
-    build_navigator_skill_tool_call, build_project_map_tool_call, build_repo_map_tool_call,
-    build_tool_loop_signature, build_validation_tool_call, detect_tool_loop, has_action_intent,
-    is_edit_tool_name, is_read_only_tool_name, json_fallback_extract_tool_call,
-    resolved_read_only_turn_limit, select_best_auto_trigger, AutoTriggerKind,
+    build_tool_loop_signature, detect_tool_loop, is_edit_tool_name, is_read_only_tool_name,
+    json_fallback_enabled, json_fallback_extract_tool_call, resolved_read_only_turn_limit,
 };
 use crate::agent::{hooks, reflection, tool_helpers};
 use crate::core::i18n;
 use crate::types::{StarMessage, StarToolCall, ToolResult};
 use std::collections::{HashSet, VecDeque};
 
-/// 这一轮的纯文本回应是不是**紧跟在工具结果之后**。
+/// 判断本轮纯文本是否在回应刚返回的工具结果。
 ///
-/// 判据：**最后一条 assistant 消息的前一条是不是 tool**。
-///
-/// `process_llm_response` 在检查本轮响应之前，已经把本轮的 assistant 消息
-/// （纯文本、无 tool_calls）压进 `messages`，所以「最后一条 assistant」就是
-/// 本轮这条；它前面若是 tool，说明工具结果刚回来、模型正在回应它 ——
-/// 那是合法收尾，不是「拒绝行动」。
-///
-/// 早先的写法是从后往前 find「role 是 tool/user/system **或**带 tool_calls
-/// 的消息」，再判断命中的是不是 tool —— 那会先撞上上一轮带 tool_calls 的
-/// assistant 消息并判成 false，判据几乎恒假，修复等于没生效。
+/// `process_llm_response` 已把本轮 assistant 消息压进 `messages`。
+/// 从它向前只略过目标收敛和验证提醒：它们允许报告完成或未执行的验证，
+/// 不应把合法收尾误判为拒绝行动。用户消息、其他系统指令和更早的
+/// assistant 消息仍是边界，不能拿历史工具调用作为本轮已行动的证据。
+#[cfg(test)]
 fn follows_tool_results(messages: &[StarMessage]) -> bool {
-    messages
+    let Some(assistant_index) = messages.iter().rposition(|m| m.role == "assistant") else {
+        return false;
+    };
+    messages[..assistant_index]
         .iter()
-        .rposition(|m| m.role == "assistant")
-        .and_then(|idx| idx.checked_sub(1))
-        .map(|idx| messages[idx].role == "tool")
-        .unwrap_or(false)
+        .rev()
+        .find(|message| {
+            !(message.role == "system"
+                && message.content.as_deref().is_some_and(|text| {
+                    text.starts_with("[GOAL_CONVERGE] ")
+                        || text.starts_with("[VERIFICATION_REMINDER] ")
+                }))
+        })
+        .is_some_and(|message| message.role == "tool")
 }
 
 impl Agent {
@@ -40,7 +40,6 @@ impl Agent {
     pub(crate) async fn process_llm_response(
         &mut self,
         user_input: &str,
-        routing_input: &str,
         messages: &mut Vec<StarMessage>,
         content: String,
         reasoning: String,
@@ -49,12 +48,6 @@ impl Agent {
         content_streamed: bool,
         reasoning_streamed: bool,
         current_turn: i32,
-        all_active_tools: &HashSet<String>,
-        codebase_search_attempted: &mut bool,
-        navigator_skill_attempted: &mut bool,
-        analyzer_skill_attempted: &mut bool,
-        editor_skill_attempted: &mut bool,
-        project_map_attempted: &mut bool,
         skip_verification: bool,
         verification_required: &mut tool_helpers::VerificationState,
         tool_loop_repeat_threshold: usize,
@@ -87,6 +80,15 @@ impl Agent {
                 token_usage: Some(usage.clone()),
             });
         }
+
+        // JSON 协议兼容仅转换模型明确返回的对象，随后复用正常的预算、hook 和权限链。
+        let tool_calls = if tool_calls.is_empty() && json_fallback_enabled() {
+            json_fallback_extract_tool_call(&content, turn_active_tools)
+                .into_iter()
+                .collect()
+        } else {
+            tool_calls
+        };
 
         // Check for tool loop
         if !tool_calls.is_empty() {
@@ -143,35 +145,6 @@ impl Agent {
 
         // Check if we have tool calls to execute
         if !tool_calls.is_empty() {
-            // Track which tools were attempted
-            if tool_calls.iter().any(|tc| {
-                crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
-                    == "CodebaseSearch"
-            }) {
-                *codebase_search_attempted = true;
-            }
-            if tool_calls.iter().any(|tc| {
-                crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
-                    == "ProjectMap"
-            }) {
-                *project_map_attempted = true;
-            }
-            if tool_calls.iter().any(|tc| {
-                crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
-                    == "Skill"
-                    && tc.function.arguments.contains("\"navigator\"")
-            }) {
-                *navigator_skill_attempted = true;
-            }
-            if tool_calls.iter().any(|tc| {
-                crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
-                    == "Skill"
-                    && (tc.function.arguments.contains("\"analyzer\"")
-                        || tc.function.arguments.contains("\"task_type\":\"analyze\""))
-            }) {
-                *analyzer_skill_attempted = true;
-            }
-
             // 工具前补发尚未交付的内容。正文保留 headless 的 Message 契约，
             // 推理则在 UI 直连或 headless 增量已发送后跳过整段重放。
             if !content.is_empty() && !content_streamed {
@@ -280,39 +253,10 @@ impl Agent {
                 messages.push(StarMessage::system(nudges::NUDGE_THINKING_ONLY.to_string()));
                 return TurnResult::Continue;
             }
-            // No tool calls - check for auto-triggers
-            let trigger_result = self
-                .handle_auto_triggers(
-                    user_input,
-                    routing_input,
-                    messages,
-                    content_trimmed,
-                    all_active_tools,
-                    current_turn,
-                    codebase_search_attempted,
-                    navigator_skill_attempted,
-                    analyzer_skill_attempted,
-                    editor_skill_attempted,
-                    project_map_attempted,
-                    turn_active_tools,
-                    skip_verification,
-                    verification_required,
-                    loop_state,
-                )
-                .await;
-
-            // Auto-trigger executed a tool → model produced useful output,
-            // reset the consecutive-empty counter. Only reset on Continue
-            // (auto-trigger fired), NOT on Done (text-only — let the guards
-            // accumulate nudge_interventions to eventually stop the loop).
-            if matches!(trigger_result, TurnResult::Continue) {
-                *nudge_interventions = 0;
-            }
-
             // Conclusion guard: if the agent is about to finish (Done) but
             // the last assistant message has no meaningful content, inject a
             // request for a conclusion/summary so the user sees a result.
-            if matches!(trigger_result, TurnResult::Done) && content_trimmed.len() < 20 {
+            if content_trimmed.len() < 20 {
                 let already_asked_conclusion = messages
                     .last()
                     .map(|m| {
@@ -350,86 +294,8 @@ impl Agent {
                 }
             }
 
-            // Action nudge guard: if the model returned text but no tool calls
-            // and the user's request looks like a real coding task, inject a nudge.
-            // Heuristics:
-            // - Any input with action intent (EN or CJK keywords) → likely a task
-            // - Short input without action keywords → likely a question, don't nudge
-            //
-            // 短输入豁免（<30 字符不 nudge）曾按**长度**一刀切，但中文任务往往
-            // 就五六个字（"修复登录 bug"）—— `has_action_intent` 补上中文动词后
-            // 判据改成"有没有行动词"，长度只决定**没有**行动词时的兜底。
-            if matches!(trigger_result, TurnResult::Done) && routing_input.chars().count() > 5 {
-                let input_len = routing_input.chars().count();
-                let looks_like_task = if input_len > 50 {
-                    // Long input: nudge if it has any action intent
-                    has_action_intent(routing_input)
-                } else if has_action_intent(routing_input) {
-                    // Short/medium input with action keywords: still a task.
-                    // （中文任务短，长度不能当"是提问"的证据。）
-                    true
-                } else {
-                    // Short input without any action keyword: likely a question.
-                    input_len > 30 && has_action_intent(routing_input)
-                };
-
-                if looks_like_task {
-                    // Check if the last message is already a nudge to avoid duplicates
-                    let already_nudged = messages
-                        .last()
-                        .map(|m| {
-                            m.role == "system"
-                                && m.content
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .starts_with("You responded with a text explanation")
-                        })
-                        .unwrap_or(false);
-                    // 刚做完一轮工具调用就来 text-only → 这是**收尾报告**，不是
-                    // 拒绝行动。nudge 它只会逼出「好的，我继续……」式的空转循环
-                    // （本次事故：子代理在 turn 30-54 间被 action nudge 反复拖着
-                    // 跑，token 烧到 84k+）。
-                    let after_tool_results = follows_tool_results(messages);
-                    if after_tool_results {
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[AGENT] turn {} text-only response follows tool results — treating as final report, not nudging",
-                            current_turn,
-                        ));
-                        // 不重置计数器：工具调用那轮（line 174）已经归零过，
-                        // 这里再归零等于让「工具 → 文本」交替模式永远撞不到
-                        // nudge 上限。
-                        return TurnResult::Done;
-                    }
-                    if already_nudged || *nudge_interventions >= max_nudge_interventions {
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[AGENT] turn {} text-only nudge already present or limit reached — Done",
-                            current_turn,
-                        ));
-                        return TurnResult::Done;
-                    }
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[AGENT] turn {} produced text-only response with no tool calls — injecting action nudge",
-                        current_turn,
-                    ));
-                    *nudge_interventions += 1;
-                    messages.push(StarMessage::system(
-                        nudges::NUDGE_ACTION_REQUIRED.to_string(),
-                    ));
-                    return TurnResult::Continue;
-                }
-            }
-
-            // 走到这里说明模型这一轮只给了文字、没有工具调用。
-            //
-            // **不重置 nudge 计数器。** 计数器的语义是「连续多少轮没产出
-            // 工具调用」，唯一的归零点是本函数 line 174（本轮有工具调用）。
-            // 早先这里无条件归零，让「几个工具调用 → 一段长文本」的交替模式
-            // 每轮把计数器清零，nudge 上限对那种空转永久失效（本次事故：
-            // 一个子代理被 action nudge 拖到 turn 50+，token 烧到 84k+）。
-            //
-            // 连续空转会累积到上限（默认 3）并停下来 —— 那正是上限存在的意义。
-
-            trigger_result
+            // 有正文且没有工具调用即为终稿，不按自然语言动词重新开启工具循环。
+            TurnResult::Done
         }
     }
 
@@ -446,6 +312,10 @@ impl Agent {
         file_read_tracker: &mut std::collections::HashMap<String, usize>,
         loop_state: &mut LoopState,
     ) {
+        // 整个模型批次只推进一次：不能在内部 Batch/Barrier 段之间提前确认。
+        self.tool_executor
+            .retain_visible_scoped_instructions(messages);
+        self.tool_executor.begin_scoped_instruction_batch();
         if tool_calls.iter().any(|call| {
             matches!(
                 crate::core::tools::constants::resolve_registered_tool_name(&call.function.name),
@@ -462,6 +332,9 @@ impl Agent {
                 "[BUDGET] turn {} rejected tool calls: {:?}",
                 current_turn, exhausted
             ));
+            if matches!(&exhausted, ToolBudgetExhausted::TotalSession { .. }) {
+                loop_state.force_final_summary = true;
+            }
             messages.push(StarMessage::system(
                 exhausted.recovery_message(tool_calls.len()),
             ));
@@ -866,6 +739,8 @@ impl Agent {
             tool_call.id.clone(),
             tool_msg_content.clone(),
         ));
+        self.tool_executor
+            .record_scoped_instruction_delivery(&result);
 
         if is_edit_tool_name(&tool_call.function.name)
             && tool_msg_content.contains(crate::core::tools::constants::EDIT_FILE_NOT_READ_MARKER)
@@ -927,478 +802,45 @@ impl Agent {
         }
     }
 
-    /// 在下一次 provider 请求前补齐一代编辑的验证，不触碰已经发出的终稿。
-    pub(crate) async fn settle_pending_verification(
-        &mut self,
-        user_input: &str,
+    /// 下一次 provider 请求前每代编辑仅提醒一次；不执行命令、不占预算，也不报告检查结果。
+    pub(crate) fn remind_pending_verification(
+        &self,
         messages: &mut Vec<StarMessage>,
-        active_tools: &HashSet<String>,
-        _current_turn: i32,
         state: &mut tool_helpers::VerificationState,
         skip_verification: bool,
-        loop_state: &mut LoopState,
     ) {
-        if skip_verification || !state.is_pending() {
+        if !state.is_pending() {
             return;
         }
-        if self
-            .abort_token
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
+        // 跳过或取消也消费这代提醒，避免恢复后补发过期提醒；新编辑仍可触发。
+        state.record_reminder();
+        if skip_verification
+            || self
+                .abort_token
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
             || self
                 .abort_flag
                 .as_ref()
                 .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
         {
-            state.record_attempt(tool_helpers::VerificationOutcome::Failed);
             return;
         }
-        if !active_tools.contains("GetDiagnostics")
-            || !crate::core::tools::diagnostics::supports_automatic_check(
-                &self.config.target_dir(),
-                state.edited_paths(),
-            )
-        {
-            state.record_attempt(tool_helpers::VerificationOutcome::Unavailable);
-            messages.push(StarMessage::system(
-                "Automatic verification was not run: no active diagnostic tool or supported checker for the edited files. Do not claim the changes passed verification.".to_string(),
-            ));
-            return;
-        }
-        // 在 hooks/权限等待前记尝试，拒绝、取消或预算不足不能开启自动重试环。
-        state.record_attempt(tool_helpers::VerificationOutcome::Failed);
-        let call = build_validation_tool_call();
-        self.run_auto_trigger_tool(
-            user_input,
-            messages,
-            call,
-            state,
-            skip_verification,
-            loop_state,
-            None,
-        )
-        .await;
-    }
-
-    /// 执行通用的自动触发器——构建工具调用、推送助手消息、执行工具、推送结果
-    ///
-    /// `usable_flag`：可选的"这次调用真的给出了可用结果"回写槽。
-    /// 只有 [`AutoTriggerKind::CodebaseSearch`] 用它——它的冷启动首查会返回
-    /// `Warming`（空结果 + "稍后重跑"），若把闸门当成"调用过"就置位，
-    /// 工具自己给出的重跑建议会被自家 flag 否掉。
-    #[allow(clippy::too_many_arguments)]
-    async fn run_auto_trigger_tool(
-        &mut self,
-        user_input: &str,
-        messages: &mut Vec<StarMessage>,
-        tool_call: StarToolCall,
-        verification_required: &mut tool_helpers::VerificationState,
-        skip_verification: bool,
-        loop_state: &mut LoopState,
-        usable_flag: Option<&mut bool>,
-    ) -> TurnResult {
-        if let Err(exhausted) =
-            accept_tool_calls(&mut loop_state.budget, std::slice::from_ref(&tool_call))
-        {
-            messages.push(StarMessage::system(exhausted.recovery_message(1)));
-            if let Some(flag) = usable_flag {
-                *flag = false;
-            }
-            return TurnResult::Continue;
-        }
-        messages.push(StarMessage::assistant_with_tool_calls(vec![
-            tool_call.clone()
-        ]));
-
-        self.emit_event(crate::agent::messaging::AgentEvent::ToolStarted {
-            tool_call: tool_call.clone(),
-        });
-
-        match hooks::run_pre_tool_hooks(user_input, &tool_call).await {
-            Ok(()) => {
-                let result = self.execute_single_tool(&tool_call).await;
-                self.adopt_skill_effort(&tool_call, &result);
-                if let Some(flag) = usable_flag {
-                    *flag = tool_helpers::tool_result_is_usable(&result);
-                }
-                verification_required.observe_batch(
-                    std::slice::from_ref(&tool_call),
-                    std::slice::from_ref(&result),
-                    skip_verification,
-                );
-                hooks::run_post_tool_hooks(user_input, &tool_call, &result).await;
-                reflection::maybe_write_reflection_memory(
-                    self.config.agent_working_dir(),
-                    user_input,
-                    &tool_call,
-                    &result,
-                )
-                .await;
-                messages.push(StarMessage::tool(
-                    tool_call.id.clone(),
-                    // 同 `consume_tool_result`：`llm_content` 才是给模型的那份正文。
-                    tool_helpers::llm_facing_content(&result),
-                ));
-                self.emit_event(crate::agent::messaging::AgentEvent::ToolFinished {
-                    tool_call: tool_call.clone(),
-                    result: result.clone(),
-                });
-                TurnResult::Continue
-            }
-            Err(reason) => {
-                // 被 PreToolUse 钩子拦下 = 这次调用什么都没产出，不能算"已搜过"。
-                if let Some(flag) = usable_flag {
-                    *flag = false;
-                }
-                // Denial tracking for auto-trigger tools too
-                if let Some(nudge_msg) = self
-                    .denial_tracker
-                    .record_denial(&tool_call.function.name, &reason)
-                {
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[DENIAL_TRACKING] auto-trigger threshold ({}) reached for {} — injecting nudge",
-                        self.denial_tracker.threshold(),
-                        tool_call.function.name,
-                    ));
-                    messages.push(StarMessage::system(nudge_msg));
-                }
-                let blocked = ToolResult {
-                    success: false,
-                    output: None,
-                    error: Some(reason),
-                    data: None,
-                    llm_content: None,
-                };
-                reflection::maybe_write_reflection_memory(
-                    self.config.agent_working_dir(),
-                    user_input,
-                    &tool_call,
-                    &blocked,
-                )
-                .await;
-                self.emit_event(crate::agent::messaging::AgentEvent::ToolFinished {
-                    tool_call: tool_call.clone(),
-                    result: blocked.clone(),
-                });
-                messages.push(StarMessage::tool(
-                    tool_call.id.clone(),
-                    blocked.error.unwrap_or_default(),
-                ));
-                TurnResult::Continue
-            }
-        }
-    }
-
-    /// 处理自动触发器（优先级驱动的选择，替代原串行 if-else 链）
-    pub(crate) async fn handle_auto_triggers(
-        &mut self,
-        user_input: &str,
-        routing_input: &str,
-        messages: &mut Vec<StarMessage>,
-        current_content: &str,
-        all_active_tools: &HashSet<String>,
-        current_turn: i32,
-        codebase_search_attempted: &mut bool,
-        navigator_skill_attempted: &mut bool,
-        analyzer_skill_attempted: &mut bool,
-        editor_skill_attempted: &mut bool,
-        project_map_attempted: &mut bool,
-        turn_active_tools: &HashSet<String>,
-        skip_verification: bool,
-        verification_required: &mut tool_helpers::VerificationState,
-        loop_state: &mut LoopState,
-    ) -> TurnResult {
-        // 当前可用的 skill 名单 ——
-        //
-        // 内置 skill（analyzer / editor / navigator）已于 2026-11-05 下线，
-        // 但自动触发器还在无条件调它们。于是每次分析任务都会：
-        //   ProjectMap → 触发 AnalyzerSkill → Skill(skill="analyzer")
-        //              → 「No suitable agent or external skill found」
-        // 白跑一轮，还把模型带偏（截图里的现象）。
-        //
-        // 触发器必须先知道「这个 skill 到底存不存在」。
-        let available_skills = crate::agent::tool_routing::SkillAvailability::from_names(
-            self.runtime_tool_registry()
-                .map(|reg| reg.available_skill_names())
-                .unwrap_or_default(),
-        );
-
-        // 使用优先级驱动选择替代原串行链
-        let best = select_best_auto_trigger(
-            false,
-            skip_verification,
-            routing_input,
-            current_content,
-            all_active_tools,
-            *codebase_search_attempted,
-            *navigator_skill_attempted,
-            *analyzer_skill_attempted,
-            *editor_skill_attempted,
-            *project_map_attempted,
-            Some(self.config.target_dir().as_path()),
-            &available_skills,
-        );
-
-        let Some(selected) = best else {
-            return TurnResult::Done;
-        };
-
-        crate::utils::logging::append_debug_log_line(&format!(
-            "[ACE_AUTO] selected trigger {:?} (score={}, reason={}) detail=[{}] turn={}",
-            selected.kind, selected.score, selected.reason, selected.detail, current_turn,
+        messages.push(StarMessage::system(
+            "[VERIFICATION_REMINDER] Files were edited. This reminder has not run any checks and is not evidence of verification. Use the repository instructions and build/test/lint configuration, changed scope, available toolchain, and user constraints to choose appropriate verification commands via Bash. Reuse relevant completed checks when they cover the latest edits; do not rerun them just because of this reminder. Report the commands actually run, working directory, scope, actual exit codes, and checks not run with reasons. Failed, denied, cancelled, unavailable, skipped, or unfinished checks are not passes. Respect instructions to skip verification."
+                .to_string(),
         ));
-
-        match selected.kind {
-            AutoTriggerKind::CodebaseSearch => {
-                // 闸门**不**在这里置位——它在工具真给出可用结果之后才置。
-                // 冷启动首查几乎必然是 Warming（后台建索引与首轮 LLM 请求并发），
-                // 以前在这里一刀切置 true，于是工具自己给出的"稍后重跑"建议
-                // 被自家 flag 当场否掉，这一轮再也补不上那次搜索。
-                let mut satisfied = false;
-                // 检索词构造：英文/代码侧需求走规则压缩；中文需求必须改写成
-                // 英文标识符，改写失败就**不发**这一发（回退 bigram 是中文词，
-                // 索引里没有 → 必然零命中，还会把模型带进"再搜一遍同样的词"
-                // 的死循环 —— 现场：ARTEX，`[ACE_REWRITE] query rewrite timed
-                // out after 8000ms` 之后发出 `CodebaseSearch(缺点)`，连着两次
-                // 零命中）。
-                //
-                // 少一次检索好过给模型一个必然为空的答案 —— 空结果会被它当成
-                // 「这个功能不存在」。
-                let Some(query) = crate::agent::tool_routing::build_auto_search_query_in(
-                    &self.client,
-                    routing_input,
-                    Some(self.config.target_dir().as_path()),
-                )
-                .await
-                else {
-                    crate::utils::logging::append_debug_log_line(
-                        "[ACE_AUTO] CodebaseSearch skipped — no usable query (CJK request whose rewrite failed)",
-                    );
-                    return TurnResult::Done;
-                };
-                // 闸门兜底：query 仍是中文且索引里查无此词 → 零命中，别触发。
-                if !crate::agent::tool_routing::language_gate_allows(
-                    &query,
-                    Some(self.config.target_dir().as_path()),
-                ) {
-                    crate::utils::logging::append_debug_log_line(
-                        "[ACE_AUTO] CodebaseSearch skipped — language gate (query terms are not in the index)",
-                    );
-                    return TurnResult::Done;
-                }
-                let tool_call =
-                    crate::agent::tool_routing::build_codebase_search_tool_call_for_query(
-                        &query,
-                        current_turn,
-                        false,
-                    );
-                let result = self
-                    .run_auto_trigger_tool(
-                        user_input,
-                        messages,
-                        tool_call,
-                        verification_required,
-                        skip_verification,
-                        loop_state,
-                        Some(&mut satisfied),
-                    )
-                    .await;
-
-                // 冷启动补跑：首查拿到的是 Warming（空结果）时，**框架自己**
-                // 等索引就绪后重跑一次。
-                //
-                // 不这么做的后果很具体：自动触发那一次几乎必然空手而归，而
-                // "稍后重跑"要靠模型自觉 —— 模型看到空结果多半就认定
-                // "这个功能不存在"，改用别的工具或者直接猜。整条自动检索
-                // 链路等于白跑一次，还烧掉一个回合。
-                //
-                // 这里等的是 watcher 的就绪信号，不是盲目 sleep：索引建完
-                // `is_engine_ready()` 立刻为真，延迟通常在一秒以内。
-                if !satisfied {
-                    let wait_budget = std::time::Duration::from_millis(
-                        std::env::var("STAR_CODEBASE_SEARCH_WARMUP_WAIT_MS")
-                            .ok()
-                            .and_then(|v| v.trim().parse().ok())
-                            .unwrap_or(8_000),
-                    );
-                    let ready = crate::core::tools::codebase_search::wait_for_index_ready(
-                        self.config.target_dir().as_path(),
-                        wait_budget,
-                    )
-                    .await;
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[ACE_AUTO] CodebaseSearch cold-start warmup wait ready={ready} waited_ms={} turn={current_turn}",
-                        wait_budget.as_millis()
-                    ));
-                    if ready {
-                        // 重跑要用新的 tool_call id —— 同一个 id 出现两次，
-                        // 消息流里就是两个同 id 的 tool call，很多下游按 id 配对
-                        // （tool_result ↔ tool_call）会认错。
-                        //
-                        // 另外带上 `warmup_retry` 标记：补跑与首查的 query/turn
-                        // 完全相同，不标记的话在 UI 上就是"同一个调用出现两次"
-                        // （事故记录 §1.5 的 `turn=1` 双发）。
-                        let mut retry_satisfied = false;
-                        let retry_call =
-                            crate::agent::tool_routing::build_codebase_search_tool_call_for_query(
-                                &query,
-                                current_turn,
-                                true,
-                            );
-                        self.run_auto_trigger_tool(
-                            user_input,
-                            messages,
-                            retry_call,
-                            verification_required,
-                            skip_verification,
-                            loop_state,
-                            Some(&mut retry_satisfied),
-                        )
-                        .await;
-                        satisfied = retry_satisfied;
-                    }
-                }
-
-                *codebase_search_attempted = satisfied;
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[ACE_AUTO] CodebaseSearch auto-run satisfied={satisfied} turn={current_turn}"
-                ));
-                result
-            }
-            AutoTriggerKind::NavigatorSkill => {
-                *navigator_skill_attempted = true;
-                let tool_call = build_navigator_skill_tool_call(user_input, current_turn);
-                self.run_auto_trigger_tool(
-                    user_input,
-                    messages,
-                    tool_call,
-                    verification_required,
-                    skip_verification,
-                    loop_state,
-                    None,
-                )
-                .await
-            }
-            AutoTriggerKind::ProjectMap => {
-                *project_map_attempted = true;
-                let tool_call = build_project_map_tool_call(user_input, current_turn);
-                self.run_auto_trigger_tool(
-                    user_input,
-                    messages,
-                    tool_call,
-                    verification_required,
-                    skip_verification,
-                    loop_state,
-                    None,
-                )
-                .await
-            }
-            AutoTriggerKind::RepoMap => {
-                *project_map_attempted = true;
-                let tool_call = build_repo_map_tool_call(user_input, current_turn);
-                self.run_auto_trigger_tool(
-                    user_input,
-                    messages,
-                    tool_call,
-                    verification_required,
-                    skip_verification,
-                    loop_state,
-                    None,
-                )
-                .await
-            }
-            AutoTriggerKind::AnalyzerSkill => {
-                *analyzer_skill_attempted = true;
-                let tool_call = build_analyzer_skill_tool_call(user_input, current_turn);
-                self.run_auto_trigger_tool(
-                    user_input,
-                    messages,
-                    tool_call,
-                    verification_required,
-                    skip_verification,
-                    loop_state,
-                    None,
-                )
-                .await
-            }
-            AutoTriggerKind::JsonFallback => {
-                let fallback_prompt =
-                    build_json_fallback_prompt(current_content, turn_active_tools);
-                let mut fallback_messages = messages.clone();
-                fallback_messages.push(StarMessage::user(fallback_prompt));
-                crate::agent::message_processing::repair_tool_message_sequence(
-                    &mut fallback_messages,
-                );
-                crate::agent::message_processing::normalize_messages_for_llm(
-                    &mut fallback_messages,
-                    self.client.supports_thinking(),
-                );
-
-                match self.client.chat(fallback_messages, None, None, None).await {
-                    Ok(response) => {
-                        let response_text = response
-                            .choices
-                            .first()
-                            .and_then(|c| c.message.content.as_deref())
-                            .unwrap_or("");
-                        if let Some(fb_tool) = json_fallback_extract_tool_call(response_text) {
-                            crate::utils::logging::append_debug_log_line(&format!(
-                                "[JSON_FALLBACK] extracted: {}",
-                                fb_tool.function.name
-                            ));
-                            return self
-                                .run_auto_trigger_tool(
-                                    user_input,
-                                    messages,
-                                    fb_tool,
-                                    verification_required,
-                                    skip_verification,
-                                    loop_state,
-                                    None,
-                                )
-                                .await;
-                        }
-                    }
-                    Err(e) => {
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[JSON_FALLBACK] error: {}",
-                            e
-                        ));
-                    }
-                }
-                // Fallback failed — inject nudge to use standard tool calling format
-                crate::utils::logging::append_debug_log_line(
-                    "[JSON_FALLBACK] extraction failed — injecting format nudge",
-                );
-                messages.push(StarMessage::system(
-                    "Your response could not be parsed as a tool call. \
-                     Please use the standard tool calling mechanism (not JSON text). \
-                     Call the appropriate tools directly to continue the task."
-                        .to_string(),
-                ));
-                TurnResult::Continue
-            }
-            AutoTriggerKind::EditorSkill => {
-                *editor_skill_attempted = true;
-                let tool_call = build_editor_skill_tool_call(user_input, current_turn);
-                self.run_auto_trigger_tool(
-                    user_input,
-                    messages,
-                    tool_call,
-                    verification_required,
-                    skip_verification,
-                    loop_state,
-                    None,
-                )
-                .await
-            }
-        }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ToolBudgetExhausted {
     Total {
+        accepted: usize,
+        pending: usize,
+        limit: usize,
+    },
+    TotalSession {
         accepted: usize,
         pending: usize,
         limit: usize,
@@ -1423,6 +865,15 @@ impl ToolBudgetExhausted {
                  {pending} pending in this {batch_size}-call response). Summarize your progress \
                  so far and describe the remaining work."
             ),
+            Self::TotalSession {
+                accepted,
+                pending,
+                limit,
+            } => format!(
+                "Total tool-call budget exhausted ({accepted}/{limit} calls already made, \
+                 {pending} pending in this {batch_size}-call response). Do not call more tools; \
+                 return a concise handoff using evidence already collected and state any gaps."
+            ),
             Self::PerTool {
                 tool_name,
                 accepted,
@@ -1442,6 +893,13 @@ fn accept_tool_calls(
     budget: &mut ToolCallBudget,
     tool_calls: &[StarToolCall],
 ) -> Result<(), ToolBudgetExhausted> {
+    if budget.calls_total.saturating_add(tool_calls.len()) > budget.max_calls_total {
+        return Err(ToolBudgetExhausted::TotalSession {
+            accepted: budget.calls_total,
+            pending: tool_calls.len(),
+            limit: budget.max_calls_total,
+        });
+    }
     if budget.calls_this_turn + tool_calls.len() > budget.max_calls_per_turn {
         return Err(ToolBudgetExhausted::Total {
             accepted: budget.calls_this_turn,
@@ -1473,6 +931,7 @@ fn accept_tool_calls(
     }
 
     budget.calls_this_turn += tool_calls.len();
+    budget.calls_total += tool_calls.len();
     for tool_call in tool_calls {
         *budget
             .tool_calls
@@ -1689,8 +1148,8 @@ mod tests {
                     .push(self.name.into());
                 Ok(crate::core::tools::tools::ToolResult {
                     output: format!("local-{}-{}", self.name, self.status),
-                    data: Some(serde_json::json!({"verification_status":self.status})),
-                    error: (self.name == "GetDiagnostics" && self.status == "failed").then(|| {
+                    data: None,
+                    error: (self.status == "failed").then(|| {
                         crate::core::tools::tools::ToolError {
                             error_type: "fixture_failure".into(),
                             message: "local checker failed".into(),
@@ -1749,7 +1208,7 @@ mod tests {
             config.clone(),
         ));
         let calls = FakeCallLog::default();
-        for name in ["Edit", "Bash", "GetDiagnostics", "Grep"] {
+        for name in ["Edit", "Bash", "Grep"] {
             registry.register_tool(std::sync::Arc::new(VerificationFakeTool {
                 name,
                 status,
@@ -1791,7 +1250,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_rules_are_delivered_before_next_model_batch_and_survive_internal_barriers() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("B/.git")).unwrap();
+        std::fs::write(root.path().join("B/CLAUDE.md"), "LOOP_SCOPE_RULE").unwrap();
+        let (mut agent, bus, log) =
+            verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), "passed").await;
+        let registry =
+            std::sync::Arc::new(crate::core::tools::ToolRegistry::new(agent.config.clone()));
+        for name in ["Read", "Write", "Bash"] {
+            registry.register_tool(std::sync::Arc::new(VerificationFakeTool {
+                name,
+                status: "passed",
+                calls: log.clone(),
+            }));
+        }
+        agent.tool_executor = std::sync::Arc::new(crate::agent::tool_executor::ToolExecutor::new(
+            agent.client.clone(),
+            registry,
+            Some(bus),
+            agent.config.clone(),
+        ));
+        agent.tool_executor.configure_scoped_instructions(true);
+        let mut calls = vec![
+            tool_call(1, "Read"),
+            tool_call(2, "Bash"),
+            tool_call(3, "Write"),
+            tool_call(4, "Write"),
+        ];
+        calls[0].function.arguments = serde_json::json!({"file_path":"B/file"}).to_string();
+        calls[1].function.arguments =
+            serde_json::json!({"command":"ignored","dir_path":"B"}).to_string();
+        for call in &mut calls[2..] {
+            call.function.arguments =
+                serde_json::json!({"file_path":"B/file","content":"new"}).to_string();
+        }
+        let mut messages = vec![StarMessage::user("Perform the scoped change.")];
+        let mut verification = tool_helpers::VerificationState::default();
+        let mut loop_state = LoopState::new(20);
+        apply_fake_batch(
+            &mut agent,
+            &mut verification,
+            &mut messages,
+            &calls,
+            true,
+            &mut loop_state,
+        )
+        .await;
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "same model batch must execute nothing, even after an internal barrier"
+        );
+        let delivered = messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .collect::<Vec<_>>();
+        assert_eq!(delivered.len(), 4);
+        for message in delivered {
+            assert!(
+                message
+                    .content
+                    .as_deref()
+                    .unwrap()
+                    .contains("LOOP_SCOPE_RULE"),
+                "llm_content must be delivered, not the display summary"
+            );
+        }
+        apply_fake_batch(
+            &mut agent,
+            &mut verification,
+            &mut messages,
+            &calls,
+            true,
+            &mut loop_state,
+        )
+        .await;
+        assert_eq!(
+            log.lock().unwrap().len(),
+            4,
+            "next model batch acknowledges actually delivered rules"
+        );
+        // 模拟压缩丢失完整工具正文，内存中的确认不能继续生效。
+        messages.retain(|m| m.role != "tool");
+        apply_fake_batch(
+            &mut agent,
+            &mut verification,
+            &mut messages,
+            &calls[..1],
+            true,
+            &mut loop_state,
+        )
+        .await;
+        assert_eq!(log.lock().unwrap().len(), 4);
+        assert!(messages.iter().any(|m| m.role == "tool"
+            && m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("LOOP_SCOPE_RULE"))));
+    }
+
+    #[tokio::test]
     async fn explorer_read_only_turns_receive_evidence_nudge_not_editing_orders() {
+        i18n::reset_for_tests();
         let root = tempfile::tempdir().unwrap();
         let (mut agent, _, calls) =
             verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), "passed").await;
@@ -1830,6 +1389,9 @@ mod tests {
             .iter()
             .any(|m| m.content.as_deref() == Some(expected.as_str())));
         assert!(!expected.contains("Edit/Write"));
+        assert!(expected.contains("caller's scope"));
+        assert!(expected.contains("tool errors"));
+        assert!(!expected.contains("five candidate files"));
         assert!(!messages.iter().any(|m| m
             .content
             .as_deref()
@@ -1845,7 +1407,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verification_explicit_bash_in_the_edit_batch_avoids_duplicate_diagnostics() {
+    async fn verification_reminder_does_not_repeat_a_bash_command_in_the_edit_batch() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("Cargo.toml"), "[package]\n").unwrap();
         let (mut agent, _, calls) =
@@ -1867,38 +1429,37 @@ mod tests {
             &mut loop_state,
         )
         .await;
+        assert!(state.is_pending());
+        let budget_before = loop_state.budget.calls_total;
+        for _ in 0..2 {
+            agent.remind_pending_verification(&mut messages, &mut state, false);
+        }
         assert!(!state.is_pending());
-        agent
-            .settle_pending_verification(
-                "Return the requested change.",
-                &mut messages,
-                &HashSet::from(["GetDiagnostics".into()]),
-                2,
-                &mut state,
-                false,
-                &mut loop_state,
-            )
-            .await;
+        assert_eq!(loop_state.budget.calls_total, budget_before);
         assert_eq!(*calls.lock().unwrap(), ["Edit", "Bash"]);
+        let reminders: Vec<_> = messages
+            .iter()
+            .filter_map(|message| message.content.as_deref())
+            .filter(|text| text.starts_with("[VERIFICATION_REMINDER]"))
+            .collect();
+        assert_eq!(reminders.len(), 1);
+        assert!(reminders[0].contains("do not rerun them just because of this reminder"));
     }
 
     #[tokio::test]
-    async fn verification_failure_unavailable_skip_and_new_edits_do_not_retry_forever() {
-        for scenario in ["failed", "unavailable", "skip", "svg", "cancel"] {
+    async fn verification_reminders_respect_skip_cancel_and_new_edits_in_any_language() {
+        for scenario in ["rust", "go", "svg", "skip", "cancel", "skip_after_edit"] {
             let root = tempfile::tempdir().unwrap();
-            std::fs::write(root.path().join("Cargo.toml"), "[package]\n").unwrap();
-            let (mut agent, _, calls) = verification_fixture(
-                root.path(),
-                "http://127.0.0.1:1/v1".into(),
-                if scenario == "failed" {
-                    "failed"
-                } else {
-                    "passed"
-                },
-            )
-            .await;
+            let (mut agent, _, calls) =
+                verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), "passed").await;
             let mut edit = tool_call(30, "Edit");
-            edit.function.arguments = serde_json::json!({"file_path":root.path().join(if scenario == "svg" {"logo.svg"} else {"lib.rs"})}).to_string();
+            let filename = match scenario {
+                "go" => "main.go",
+                "svg" => "logo.svg",
+                _ => "lib.rs",
+            };
+            edit.function.arguments =
+                serde_json::json!({"file_path":root.path().join(filename)}).to_string();
             let mut state = tool_helpers::VerificationState::default();
             let mut messages = vec![StarMessage::user("Return the requested change.")];
             let mut loop_state = LoopState::new(8);
@@ -1916,74 +1477,56 @@ mod tests {
                 token.cancel();
                 agent.abort_token = Some(token);
             }
-            let active = if scenario == "unavailable" {
-                HashSet::new()
-            } else {
-                HashSet::from(["GetDiagnostics".into()])
-            };
+            let suppressed = matches!(scenario, "skip" | "cancel" | "skip_after_edit");
+            let budget_before = loop_state.budget.calls_total;
             for _ in 0..2 {
-                agent
-                    .settle_pending_verification(
-                        "Return the requested change.",
-                        &mut messages,
-                        &active,
-                        2,
-                        &mut state,
-                        scenario == "skip",
-                        &mut loop_state,
-                    )
-                    .await;
-            }
-            let count = calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.as_str() == "GetDiagnostics")
-                .count();
-            assert_eq!(count, usize::from(scenario == "failed"), "{scenario}");
-            if scenario != "skip" {
-                assert!(!state.is_pending(), "{scenario}");
-            }
-            if scenario == "failed" {
-                apply_fake_batch(
-                    &mut agent,
-                    &mut state,
+                agent.remind_pending_verification(
                     &mut messages,
-                    &[edit],
-                    false,
-                    &mut loop_state,
-                )
-                .await;
-                assert!(
-                    state.is_pending(),
-                    "a new successful edit creates fresh debt"
-                );
-                agent
-                    .settle_pending_verification(
-                        "Return the requested change.",
-                        &mut messages,
-                        &active,
-                        3,
-                        &mut state,
-                        false,
-                        &mut loop_state,
-                    )
-                    .await;
-                assert_eq!(
-                    calls
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|call| call.as_str() == "GetDiagnostics")
-                        .count(),
-                    2
+                    &mut state,
+                    matches!(scenario, "skip" | "skip_after_edit"),
                 );
             }
+            let count_reminders = |messages: &[StarMessage]| {
+                messages
+                    .iter()
+                    .filter(|message| {
+                        message
+                            .content
+                            .as_deref()
+                            .is_some_and(|text| text.starts_with("[VERIFICATION_REMINDER]"))
+                    })
+                    .count()
+            };
+            assert_eq!(
+                count_reminders(&messages),
+                usize::from(!suppressed),
+                "{scenario}"
+            );
+            assert_eq!(loop_state.budget.calls_total, budget_before);
+            assert_eq!(*calls.lock().unwrap(), ["Edit"]);
+            assert!(!state.is_pending(), "{scenario}");
+            // 恢复不会补发过期提醒，但新的成功编辑会产生新一代提醒。
+            agent.abort_token = None;
+            agent.remind_pending_verification(&mut messages, &mut state, false);
+            assert_eq!(count_reminders(&messages), usize::from(!suppressed));
+            apply_fake_batch(
+                &mut agent,
+                &mut state,
+                &mut messages,
+                &[edit],
+                false,
+                &mut loop_state,
+            )
+            .await;
+            assert!(state.is_pending());
+            agent.remind_pending_verification(&mut messages, &mut state, false);
+            assert_eq!(count_reminders(&messages), usize::from(!suppressed) + 1);
+            assert_eq!(*calls.lock().unwrap(), ["Edit", "Edit"]);
         }
     }
 
     #[tokio::test]
-    async fn verification_permission_refusal_uses_the_real_executor_and_is_not_retried() {
+    async fn explicit_bash_verification_keeps_permission_gates_and_is_not_retried_by_reminders() {
         use crate::core::confirmation_bus::types::{Message, ToolConfirmationResponse};
         use crate::core::policy::{
             types::{PolicyDecision, PolicyEngineConfig, PolicyRule},
@@ -1998,14 +1541,14 @@ mod tests {
             config.clone(),
         ));
         registry.register_tool(std::sync::Arc::new(VerificationFakeTool {
-            name: "GetDiagnostics",
+            name: "Bash",
             status: "passed",
             calls: calls.clone(),
         }));
         let bus = std::sync::Arc::new(crate::core::confirmation_bus::MessageBus::new(
             PolicyEngine::new(PolicyEngineConfig {
                 rules: Some(vec![PolicyRule {
-                    tool_name: Some("GetDiagnostics".into()),
+                    tool_name: Some("Bash".into()),
                     args_pattern: None,
                     decision: PolicyDecision::AskUser,
                     priority: Some(100),
@@ -2055,32 +1598,34 @@ mod tests {
             false,
         );
         let mut messages = Vec::new();
-        let mut loop_state = LoopState::new(5);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            for _ in 0..2 {
-                agent
-                    .settle_pending_verification(
-                        "Return the requested change.",
-                        &mut messages,
-                        &HashSet::from(["GetDiagnostics".into()]),
-                        2,
-                        &mut state,
-                        false,
-                        &mut loop_state,
-                    )
-                    .await;
-            }
+        for _ in 0..2 {
+            agent.remind_pending_verification(&mut messages, &mut state, false);
+        }
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "system");
+        let mut bash = tool_call(41, "Bash");
+        bash.function.arguments = serde_json::json!({"command":"cargo check --lib"}).to_string();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let result = agent.execute_single_tool(&bash).await;
             responder.await.unwrap();
+            result
         })
         .await
-        .expect("permission refusal must resolve without retrying");
+        .expect("explicit Bash must resolve its real permission request");
+        assert!(!result.success);
+        state.observe_batch(&[bash], &[result], false);
+        agent.remind_pending_verification(&mut messages, &mut state, false);
         assert!(calls.lock().unwrap().is_empty());
         assert!(!state.is_pending());
-        assert!(messages.iter().any(|message| message.role == "tool"));
+        assert_eq!(
+            messages.len(),
+            1,
+            "a denied command must not trigger another reminder"
+        );
     }
 
     #[tokio::test]
-    async fn verification_runs_before_the_next_local_http_request_and_emits_one_final_report() {
+    async fn verification_reminder_precedes_the_next_request_without_running_a_checker() {
         assert_local_stream_reasoning(false).await;
     }
 
@@ -2131,7 +1676,7 @@ mod tests {
                 let delta = if index == 0 {
                     serde_json::json!({"tool_calls":[{"index":0,"id":"edit-http","type":"function","function":{"name":"Edit","arguments":serde_json::json!({"file_path":file}).to_string()}}]})
                 } else {
-                    serde_json::json!({"content":"The requested change is complete. The local verification passed."})
+                    serde_json::json!({"content":"The requested change is complete. Verification was not run."})
                 };
                 let frame = serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta}]});
                 let mut body = String::new();
@@ -2174,7 +1719,6 @@ mod tests {
                     "Return the requested change.",
                     &mut messages,
                     &tools,
-                    &names,
                     "local",
                     0,
                     &selection,
@@ -2185,8 +1729,9 @@ mod tests {
             assert_eq!(requests.len(), 2);
             assert!(requests[1]["messages"]
                 .to_string()
-                .contains("local-GetDiagnostics-passed"));
-            assert_eq!(*calls.lock().unwrap(), ["Edit", "GetDiagnostics"]);
+                .contains("[VERIFICATION_REMINDER]"));
+            assert!(!requests[1]["messages"].to_string().contains("local-Bash"));
+            assert_eq!(*calls.lock().unwrap(), ["Edit"]);
             assert_eq!(
                 messages
                     .iter()
@@ -2236,7 +1781,7 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(order, ["Edit", "GetDiagnostics", "final"]);
+            assert_eq!(order, ["Edit", "final"]);
             assert_eq!(
                 event_reasoning,
                 if direct_stream {
@@ -2473,7 +2018,6 @@ mod tests {
                     "Use the http-effort skill and return its result.",
                     &mut messages,
                     &tools,
-                    &names,
                     "local",
                     0,
                     &selection,
@@ -2543,6 +2087,51 @@ mod tests {
     }
 
     #[test]
+    fn completion_reminders_preserve_tool_result_adjacency() {
+        for reminders in [
+            vec!["[GOAL_CONVERGE] Report the completed scope."],
+            vec!["[VERIFICATION_REMINDER] Report checks not run."],
+            vec![
+                "[GOAL_CONVERGE] Report the completed scope.",
+                "[VERIFICATION_REMINDER] Report checks not run.",
+            ],
+        ] {
+            let mut messages = vec![
+                StarMessage::user("Make the requested change."),
+                StarMessage::assistant_with_tool_calls(vec![tool_call(0, "Edit")]),
+                StarMessage::tool("call_0", "file edited"),
+            ];
+            messages.extend(reminders.iter().map(|text| StarMessage::system(*text)));
+            messages.push(StarMessage::assistant("Done; verification was not run."));
+            assert!(follows_tool_results(&messages), "{reminders:?}");
+        }
+    }
+
+    #[test]
+    fn completion_reminders_do_not_hide_new_instructions_or_missing_tool_results() {
+        for boundary in [
+            StarMessage::user("Now fix another file."),
+            StarMessage::system("[CONCLUSION_REQUEST] please summarize"),
+            StarMessage::assistant("An earlier final response."),
+        ] {
+            let messages = vec![
+                StarMessage::user("Make the requested change."),
+                StarMessage::assistant_with_tool_calls(vec![tool_call(0, "Edit")]),
+                StarMessage::tool("call_0", "file edited"),
+                boundary,
+                StarMessage::system("[VERIFICATION_REMINDER] Report checks not run."),
+                StarMessage::assistant("Done; verification was not run."),
+            ];
+            assert!(!follows_tool_results(&messages));
+        }
+        let messages = vec![
+            StarMessage::system("[VERIFICATION_REMINDER] Report checks not run."),
+            StarMessage::assistant("No tools were called."),
+        ];
+        assert!(!follows_tool_results(&messages));
+    }
+
+    #[test]
     fn a_system_nudge_between_tool_and_text_breaks_the_adjacency() {
         // 中间插了 system 消息（nudge / 通知）→ 文本回应不是紧跟工具结果。
         let messages = vec![
@@ -2553,6 +2142,27 @@ mod tests {
             StarMessage::assistant("好的，我继续处理。".to_string()),
         ];
         assert!(!follows_tool_results(&messages));
+    }
+
+    #[test]
+    fn total_tool_budget_rejects_batches_atomically_and_survives_turn_reset() {
+        let mut budget = ToolCallBudget::new(4, 0.0);
+        budget.max_calls_total = 2;
+        accept_tool_calls(&mut budget, &[tool_call(0, "Grep"), tool_call(1, "Read")])
+            .expect("initial batch fits the session cap");
+        budget.reset_turn();
+
+        let rejected = accept_tool_calls(&mut budget, &[tool_call(2, "Glob")]);
+        assert!(matches!(
+            rejected,
+            Err(ToolBudgetExhausted::TotalSession {
+                accepted: 2,
+                pending: 1,
+                limit: 2,
+            })
+        ));
+        assert_eq!(budget.calls_this_turn, 0);
+        assert_eq!(budget.calls_total, 2);
     }
 
     #[test]

@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "project_context_scoped.rs"]
+mod scoped;
+pub(crate) use scoped::{load_scoped_instructions, ScopedInstructions};
+
 const PROJECT_CONTEXT_CACHE_TTL_SECS: u64 = 30;
 /// 注入到 system prompt 的 CLAUDE.md / STAR.md 最大字符数
 const DEFAULT_PROJECT_CONTEXT_MAX_CHARS: usize = 8000;
@@ -329,6 +333,25 @@ fn expand_imports_with_fingerprints(
     depth: usize,
     fingerprints: &mut Vec<ContextFileFingerprint>,
 ) -> String {
+    expand_imports_with_reads(
+        content,
+        base_dir,
+        seen,
+        depth,
+        fingerprints,
+        &mut Vec::new(),
+    )
+}
+
+/// 动态规则需要比较实际读取的内容，而不只比较 mtime/长度；旧缓存仍保留原指纹语义。
+fn expand_imports_with_reads(
+    content: &str,
+    base_dir: &Path,
+    seen: &mut HashSet<PathBuf>,
+    depth: usize,
+    fingerprints: &mut Vec<ContextFileFingerprint>,
+    reads: &mut Vec<(PathBuf, Option<String>)>,
+) -> String {
     let mut out = String::with_capacity(content.len());
     let mut in_fence = false;
     for line in content.lines() {
@@ -364,13 +387,15 @@ fn expand_imports_with_fingerprints(
         fingerprints.push((resolved.clone(), file_fingerprint(&resolved)));
         match std::fs::read_to_string(&resolved) {
             Ok(imported) => {
+                reads.push((resolved.clone(), Some(imported.clone())));
                 let import_dir = resolved.parent().unwrap_or(base_dir);
-                let expanded = expand_imports_with_fingerprints(
+                let expanded = expand_imports_with_reads(
                     &imported,
                     import_dir,
                     seen,
                     depth + 1,
                     fingerprints,
+                    reads,
                 );
                 // 展开体带一个提醒标签，模型看得见内容来源。
                 out.push_str(&format!(
@@ -382,6 +407,7 @@ fn expand_imports_with_fingerprints(
                 out.push('\n');
             }
             Err(_) => {
+                reads.push((resolved, None));
                 out.push_str(line);
                 out.push('\n');
             }

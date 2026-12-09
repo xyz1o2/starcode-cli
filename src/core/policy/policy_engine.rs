@@ -46,6 +46,8 @@ pub struct CheckResult {
     pub explicit_rule: bool,
     /// Auto 退回询问的实际原因，不参与授权决策。
     pub ask_reason: Option<String>,
+    /// 检查故障与正常 Ask 分开，供无人值守运行报告未检查动作。
+    pub auto_check_failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,13 +183,14 @@ impl PolicyEngine {
         tool_name: &str,
         args: &serde_json::Value,
         policy_identity: Option<&str>,
+        tool_context: Option<&serde_json::Value>,
     ) -> Option<crate::core::auto_mode::service::AutoVerdict> {
         if self.approval_mode != ApprovalMode::Auto {
             return None;
         }
         let classifier = self.auto_classifier.as_ref()?;
         if !classifier.is_available() {
-            return Some(crate::core::auto_mode::service::AutoVerdict::Ask {
+            return Some(crate::core::auto_mode::service::AutoVerdict::Unavailable {
                 reason: classifier.unavailable_reason().to_string(),
             });
         }
@@ -202,7 +205,8 @@ impl PolicyEngine {
             tool_name,
             args.clone(),
             transcript,
-        );
+        )
+        .with_tool_context(tool_context.cloned());
 
         let started = std::time::Instant::now();
         let verdict = classifier.classify(&request).await;
@@ -215,8 +219,14 @@ impl PolicyEngine {
             thinking: None,
             model: "auto-classifier".to_string(),
             latency_ms,
-            fallback: verdict.needs_user(),
-            unavailable: false,
+            fallback: matches!(
+                verdict,
+                crate::core::auto_mode::service::AutoVerdict::Unavailable { .. }
+            ),
+            unavailable: matches!(
+                verdict,
+                crate::core::auto_mode::service::AutoVerdict::Unavailable { .. }
+            ),
             transcript_too_long: false,
         };
         self.auto_counter.record(&result, latency_ms);
@@ -564,6 +574,27 @@ impl PolicyEngine {
         permission: crate::core::permissions::PermissionHit,
         working_dir: Option<&std::path::Path>,
     ) -> CheckResult {
+        self.check_with_tool_context_for(
+            tool_call,
+            server_name,
+            policy_identity,
+            permission,
+            working_dir,
+            None,
+        )
+        .await
+    }
+
+    /// 工具上下文由真实 invocation 提供，不混入规则匹配及远端参数。
+    pub(crate) async fn check_with_tool_context_for(
+        &self,
+        tool_call: &FunctionCall,
+        server_name: Option<&str>,
+        policy_identity: Option<&str>,
+        permission: crate::core::permissions::PermissionHit,
+        working_dir: Option<&std::path::Path>,
+        tool_context: Option<&serde_json::Value>,
+    ) -> CheckResult {
         self.evaluate_for(
             tool_call,
             server_name,
@@ -571,6 +602,7 @@ impl PolicyEngine {
             permission,
             EvaluationStage::Complete,
             working_dir,
+            tool_context,
         )
         .await
     }
@@ -589,6 +621,7 @@ impl PolicyEngine {
             crate::core::permissions::PermissionHit::None,
             EvaluationStage::LocalRecheck,
             None,
+            None,
         )
         .await
     }
@@ -601,6 +634,7 @@ impl PolicyEngine {
         permission: crate::core::permissions::PermissionHit,
         stage: EvaluationStage,
         working_dir: Option<&std::path::Path>,
+        tool_context: Option<&serde_json::Value>,
     ) -> CheckResult {
         use crate::core::auto_mode::service::AutoVerdict;
 
@@ -621,6 +655,7 @@ impl PolicyEngine {
                     rule: None,
                     explicit_rule: true,
                     ask_reason: None,
+                    auto_check_failed: false,
                 };
             }
         }
@@ -633,6 +668,7 @@ impl PolicyEngine {
                 rule: None,
                 explicit_rule: false,
                 ask_reason: None,
+                auto_check_failed: false,
             };
         }
         if self.approval_mode == ApprovalMode::Plan
@@ -644,6 +680,7 @@ impl PolicyEngine {
                 rule: None,
                 explicit_rule: false,
                 ask_reason: None,
+                auto_check_failed: false,
             };
         }
         // 本地判定只做一次，硬拒绝必须先于所有授权，白名单仍沿用原来的口径。
@@ -663,6 +700,22 @@ impl PolicyEngine {
                 rule: None,
                 explicit_rule: false,
                 ask_reason: None,
+                auto_check_failed: false,
+            };
+        }
+
+        // 交互要求只能收紧，不能由通用 grant、分类器或 bypass 代替用户决定。
+        if tool_context
+            .and_then(|context| context.get("requires_user_interaction"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return CheckResult {
+                decision: self.apply_non_interactive_mode(PolicyDecision::AskUser),
+                rule: None,
+                explicit_rule: false,
+                ask_reason: None,
+                auto_check_failed: false,
             };
         }
 
@@ -672,6 +725,7 @@ impl PolicyEngine {
                 rule: None,
                 explicit_rule: false,
                 ask_reason: None,
+                auto_check_failed: false,
             };
         }
 
@@ -689,6 +743,7 @@ impl PolicyEngine {
                     rule: Some(rule.clone()),
                     explicit_rule: true,
                     ask_reason: None,
+                    auto_check_failed: false,
                 };
             }
         }
@@ -729,6 +784,7 @@ impl PolicyEngine {
                 },
                 explicit_rule: true,
                 ask_reason: None,
+                auto_check_failed: false,
             };
         }
 
@@ -743,6 +799,7 @@ impl PolicyEngine {
                 rule: None,
                 explicit_rule: false,
                 ask_reason: None,
+                auto_check_failed: false,
             };
         }
 
@@ -760,6 +817,7 @@ impl PolicyEngine {
                 rule: None,
                 explicit_rule: false,
                 ask_reason: None,
+                auto_check_failed: false,
             };
         }
 
@@ -774,6 +832,7 @@ impl PolicyEngine {
                 rule: None,
                 explicit_rule: true,
                 ask_reason: None,
+                auto_check_failed: false,
             };
         }
         if let Some(rule) = configured_rule {
@@ -782,6 +841,7 @@ impl PolicyEngine {
                 rule: Some(rule.clone()),
                 explicit_rule: true,
                 ask_reason: None,
+                auto_check_failed: false,
             };
         }
 
@@ -795,26 +855,36 @@ impl PolicyEngine {
                 rule: None,
                 explicit_rule: false,
                 ask_reason: None,
+                auto_check_failed: false,
             };
         }
         if self.approval_mode == ApprovalMode::Auto {
             let verdict = if stage == EvaluationStage::Complete {
-                self.classify_with_llm(&tool_call.name, args, policy_identity)
+                self.classify_with_llm(&tool_call.name, args, policy_identity, tool_context)
                     .await
             } else {
                 None
             };
             // Ask、超时及不可用都必须询问，不能被 default_decision: Allow 降级。
             let ask_reason = match &verdict {
-                Some(AutoVerdict::Ask { reason }) => Some(reason.clone()),
+                Some(AutoVerdict::Ask { reason } | AutoVerdict::Unavailable { reason }) => {
+                    Some(reason.clone())
+                }
                 None if stage == EvaluationStage::Complete => {
                     Some("AI classifier is not configured — asking the user instead".to_string())
                 }
                 _ => None,
             };
+            let auto_check_failed = stage == EvaluationStage::Complete
+                && (verdict.is_none() || matches!(verdict, Some(AutoVerdict::Unavailable { .. })));
             let decision = match verdict {
                 Some(AutoVerdict::Allow { .. }) => PolicyDecision::Allow,
                 Some(AutoVerdict::Deny { reason }) => PolicyDecision::DenyWithReason(reason),
+                _ if auto_check_failed && self.non_interactive => PolicyDecision::DenyWithReason(
+                    crate::core::i18n::t1("ui.confirm.auto_unchecked")
+                        .replace("{tool}", &tool_call.name)
+                        .replace("{reason}", ask_reason.as_deref().unwrap_or_default()),
+                ),
                 _ => self.apply_non_interactive_mode(PolicyDecision::AskUser),
             };
             return CheckResult {
@@ -822,6 +892,7 @@ impl PolicyEngine {
                 rule: None,
                 explicit_rule: false,
                 ask_reason,
+                auto_check_failed,
             };
         }
 
@@ -830,6 +901,7 @@ impl PolicyEngine {
             rule: None,
             explicit_rule: false,
             ask_reason: None,
+            auto_check_failed: false,
         }
     }
 
@@ -1124,15 +1196,6 @@ mod tests {
             assert!(
                 !result.explicit_rule,
                 "模式内置放行不是规则命中，`explicit_rule` 必须为 false，否则「本会话允许」会失效"
-            );
-        }
-        // GetDiagnostics 同样免确认：它只跑 cargo check/eslint/pylint，不写任何状态
-        for tool in ["GetDiagnostics"] {
-            let result = engine.check(&call(tool, serde_json::json!({})), None).await;
-            assert_eq!(
-                result.decision,
-                PolicyDecision::Allow,
-                "{tool} 是只读诊断工具，default 模式不该弹确认"
             );
         }
     }

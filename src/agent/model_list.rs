@@ -740,39 +740,31 @@ async fn fetch_with_timeout(
     }
 }
 
+/// base URL 关键字 → 展示名。顺序即优先级：更具体的域名必须排在通用词之前。
+const PROVIDER_URL_PATTERNS: &[(&[&str], &str)] = &[
+    (&["openai.com"], "OpenAI"),
+    (&["anthropic", "claude"], "Anthropic"),
+    (&["api.kimi.com/coding"], "Kimi Code"),
+    (&["google", "vertex", "generativelanguage"], "Google"),
+    (&["azure", "microsoft"], "Azure"),
+    (&["deepseek"], "DeepSeek"),
+    (&["moonshot", "kimi"], "Moonshot"),
+    (&["dashscope", "aliyun"], "Alibaba"),
+    (&["siliconflow"], "SiliconFlow"),
+    (&["zhipu", "glm"], "Zhipu"),
+    (&["doubao", "volces"], "Doubao"),
+    (&["localhost", "127.0.0.1", "lmstudio"], "LM Studio"),
+    (&["ollama"], "Ollama"),
+];
+
 /// Detect provider name from base URL
 pub(crate) fn detect_provider_name(base_url: &str) -> String {
     let url = base_url.to_lowercase();
-    if url.contains("openai.com") {
-        "OpenAI".to_string()
-    } else if url.contains("anthropic") || url.contains("claude") {
-        "Anthropic".to_string()
-    } else if url.contains("api.kimi.com/coding") {
-        "Kimi Code".to_string()
-    } else if url.contains("google") || url.contains("vertex") || url.contains("generativelanguage")
-    {
-        "Google".to_string()
-    } else if url.contains("azure") || url.contains("microsoft") {
-        "Azure".to_string()
-    } else if url.contains("deepseek") {
-        "DeepSeek".to_string()
-    } else if url.contains("moonshot") || url.contains("kimi") {
-        "Moonshot".to_string()
-    } else if url.contains("dashscope") || url.contains("aliyun") {
-        "Alibaba".to_string()
-    } else if url.contains("siliconflow") {
-        "SiliconFlow".to_string()
-    } else if url.contains("zhipu") || url.contains("glm") {
-        "Zhipu".to_string()
-    } else if url.contains("doubao") || url.contains("volces") {
-        "Doubao".to_string()
-    } else if url.contains("localhost") || url.contains("127.0.0.1") || url.contains("lmstudio") {
-        "LM Studio".to_string()
-    } else if url.contains("ollama") {
-        "Ollama".to_string()
-    } else {
-        "Local/Other".to_string()
-    }
+    PROVIDER_URL_PATTERNS
+        .iter()
+        .find(|(needles, _)| needles.iter().any(|needle| url.contains(*needle)))
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| "Local/Other".to_string())
 }
 
 /// 清除模型列表缓存（切换 provider 时调用）

@@ -26,6 +26,22 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use tui_textarea::TextArea;
 
+/// 子代理输入的入队回执；不等待子代理回复，也不占用父会话队列。
+pub(crate) struct PendingSubagentInput {
+    pub task_id: String,
+    pub input: crate::types::UserInput,
+    pub response: tokio::sync::mpsc::Receiver<Result<(), String>>,
+}
+
+/// 磁盘草稿只保存正文和收件人；运行时入队回执绝不能跨进程恢复。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedInputDraft {
+    #[serde(flatten)]
+    input: crate::types::UserInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent_input_target: Option<String>,
+}
+
 pub struct ChatState {
     pub chat_history: Vec<ChatEntry>,
     pub input: String,
@@ -56,6 +72,9 @@ pub struct ChatState {
     pub complete_task_message_ids: HashSet<u64>,
     pub auto_continued_message_ids: HashSet<u64>,
     pub pending_user_messages: VecDeque<crate::types::UserInput>,
+    pub(crate) pending_subagent_input: Option<PendingSubagentInput>,
+    /// 已尝试定向提交的草稿保留原目标；详情自动关闭后不能误投父代理。
+    pub(crate) subagent_input_target: Option<String>,
     /// 普通 `/loop` 的到期快照；独立于用户 steering，空闲时非阻塞派发。
     pub(crate) pending_loop_tasks: crate::runtime::background::LoopTaskQueue,
     pub input_intent: crate::types::InputIntent,
@@ -70,6 +89,8 @@ pub struct ChatState {
     // ==========================================
     pub tool_started_at: HashMap<String, Instant>,
     pub tool_call_args_cache: HashMap<String, String>,
+    /// 仅主流工具事件可证明回合归属；共享总线转发的 message_id 不是请求身份。
+    pub tool_call_message_ids: HashMap<String, u64>,
     pub tool_call_transcript_written: HashSet<String>,
     pub transcript_enabled: bool,
     pub transcript_path: Option<std::path::PathBuf>,
@@ -97,6 +118,8 @@ pub struct ChatState {
     pub is_processing: bool,
     pub is_streaming: bool,
     pub processing_started_at: Option<Instant>,
+    /// 压缩阶段独立计时，不把整轮耗时或模型连接阶段当成压缩进度。
+    pub compaction_started_at: Option<Instant>,
     pub model_wait_started_at: Option<Instant>,
     /// ESC/Ctrl+C 取消流式操作的时间点，用于过渡动画
     pub cancelling_since: Option<Instant>,
@@ -127,6 +150,12 @@ pub struct ChatState {
     /// 当前模型是否支持 thinking/reasoning 功能（从模型列表中获取）
     pub current_model_supports_thinking: Option<bool>,
     pub current_provider_id: Option<String>,
+    /// 子代理模型页在导航时加载；渲染不访问磁盘。
+    pub subagent_model_settings: crate::core::agents::model_selection::SubagentModelSettings,
+    /// 当前缓存属于哪个 provider；加载失败时不得拿旧缓存生成可保存的条目。
+    pub subagent_model_settings_provider_id: Option<String>,
+    /// 设置页内常驻反馈，空闲时也可见。
+    pub subagent_model_notice: Option<String>,
     /// 最近一个回合是否以错误收场。
     ///
     /// 为什么不靠 `content` 开头是不是 `"Error: "`：
@@ -268,8 +297,12 @@ pub struct ChatState {
     /// 当前正在回答第几个问题（0-based）。一次 AskUserQuestion 调用可以带
     /// 多个问题，UI 一次只展示一个，答完一题自动推进（对标 Claude Code）。
     pub pending_question_index: usize,
-    /// 已经回答过的各题答案，全部答完时整包提交为 `UserAnswers`。
+    /// 已确认的各题答案，提交检查后整包发送为 `UserAnswers`。
     pub pending_question_answers: Vec<crate::types::AskUserAnswer>,
+    /// 每题的光标、勾选、自由输入和输入焦点草稿，切题时保存。
+    pub pending_question_drafts: Vec<(usize, Vec<usize>, String, bool)>,
+    /// 问答正文的滚动偏移，导航和操作提示固定显示。
+    pub pending_question_scroll: usize,
     pub last_confirmation_message_id: Option<u64>,
     /// 对标 Claude Code: Tab 切换到反馈输入模式
     pub confirmation_feedback_mode: bool,
@@ -277,6 +310,8 @@ pub struct ChatState {
     pub pending_confirmation_feedback: String,
     /// 同时到达、还没轮到回答的确认请求（先进后出：刚被顶下去的那张先答）。
     pub pending_confirmation_queue: VecDeque<QueuedConfirmation>,
+    /// 已作废 correlation 的墓碑，防止迟到/重复请求重新变成可批准卡。
+    pub cancelled_confirmation_ids: HashSet<String>,
     // ============================================
     // ============ 文本选择和复制功能 ============
     pub text_selection: TextSelection,
@@ -306,6 +341,8 @@ pub struct ChatState {
     /// Virtual-scrolling list with per-entry dirty tracking (tuie-inspired).
     pub virtual_list: VirtualList,
     pub last_terminal_width: u16,
+    /// 条目缓存使用的完整调色板，独立于可能被提前清空的文档缓存。
+    pub(crate) rendered_theme: Option<crate::ui::themes::Theme>,
     /// 流式条目的“显示指纹”：(reasoning 字符数, content 字符数, 打字机已揭示字符数)。
     ///
     /// 第三项是打字机效果的关键：内容不再增长、但还在逐字揭示时，前两项不变 ——
@@ -550,6 +587,8 @@ pub struct ChatState {
     pub toast_queue: VecDeque<Toast>,
     pub send_animation_since: Option<Instant>,
     pub draft_path: Option<std::path::PathBuf>,
+    /// 恢复冲突/失败时保护原文件，后续自动保存与发送清理都不能覆盖它。
+    draft_restore_blocked: bool,
     pub request_clear_screen: bool,
     pub show_paste_confirmation: bool,
     pub pending_paste: Option<String>,
@@ -731,17 +770,59 @@ impl ChatState {
         }
     }
 
-    /// Save current input draft to file
+    /// 输入草稿绑定的子收件人；不随详情视图切换或目标消失而回退到父代理。
+    pub fn input_draft_target(&self) -> Option<&str> {
+        self.subagent_input_target.as_deref()
+    }
+
+    /// 显式回到草稿收件人的详情。目标不在可用后台任务中时保留绑定并返回 false。
+    pub fn restore_input_draft_target_view(&mut self) -> bool {
+        let Some(task_id) = self.subagent_input_target.clone() else {
+            return false;
+        };
+        let available = self.active_agent_tasks.get(&task_id).is_some_and(|task| {
+            task.is_async
+                && matches!(
+                    task.status,
+                    crate::types::AgentTaskStatus::Running
+                        | crate::types::AgentTaskStatus::Background
+                )
+        });
+        if !available {
+            return false;
+        }
+        self.enter_teammate_view(&task_id);
+        self.bg_agent_selection = None;
+        self.input_intent = crate::types::InputIntent::Literal;
+        true
+    }
+
+    /// Save current input draft to file. 被拒绝合并的磁盘草稿必须留待用户恢复。
     pub fn save_draft(&self) {
+        if self.draft_restore_blocked {
+            return;
+        }
         if let Some(ref path) = self.draft_path {
-            let Ok(input) = self.prepared_input() else {
+            let Ok(mut input) = self.prepared_input() else {
                 return;
             };
             if !input.text.trim().is_empty() || !input.images.is_empty() {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if let Ok(text) = serde_json::to_string(&input) {
+                let target = self
+                    .subagent_input_target
+                    .as_ref()
+                    .or(self.viewing_agent_task_id.as_ref())
+                    .cloned();
+                if target.is_some() {
+                    input.intent = crate::types::InputIntent::Literal;
+                }
+                let draft = PersistedInputDraft {
+                    input,
+                    subagent_input_target: target,
+                };
+                if let Ok(text) = serde_json::to_string(&draft) {
                     let _ = std::fs::write(path, text);
                 }
             } else {
@@ -750,35 +831,127 @@ impl ChatState {
         }
     }
 
-    /// Restore draft from file
+    /// Restore draft from file.
     ///
-    /// 草稿排在前，输入框里已有的内容（初始化等待期间敲的字）接在后面 ——
-    /// 规则和 `restore_queued_messages_to_input` 一致：先敲的内容不能被后恢复的内容覆盖。
-    /// 草稿文件取完即删，不会连续两次启动都恢复同一段。
+    /// 同一收件人的草稿排在前，初始化期间敲的内容接在后面；不同收件人绝不合并。
+    /// 成功恢复后才删文件，冲突/失败则保护原文件免遭自动保存或发送清理覆盖。
     pub fn restore_draft(&mut self) {
-        let Some(path) = self.draft_path.as_ref() else {
+        let Some(path) = self.draft_path.clone() else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.draft_restore_blocked = false;
+                return;
+            }
+            Err(_) => {
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_restore_failed",
+                ));
+                return;
+            }
         };
         if text.trim().is_empty() {
-            let _ = std::fs::remove_file(path);
+            if std::fs::remove_file(&path).is_err() {
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_restore_failed",
+                ));
+            } else {
+                self.draft_restore_blocked = false;
+            }
             return;
         }
-        let _ = std::fs::remove_file(path);
+        let draft = match serde_json::from_str::<PersistedInputDraft>(&text) {
+            Ok(draft) => draft,
+            // 旧版还支持纯文本。带收件人标记却无法解析的数据不能变成父正文。
+            Err(_) if text.contains("\"subagent_input_target\"") => {
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_restore_failed",
+                ));
+                return;
+            }
+            Err(_) => PersistedInputDraft {
+                input: text.into(),
+                subagent_input_target: None,
+            },
+        };
+        let mut restored = draft.input;
+        if draft.subagent_input_target.is_some() {
+            restored.intent = crate::types::InputIntent::Literal;
+        }
+        let current = match self.prepared_input() {
+            Ok(current) => current,
+            Err(_) => {
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_restore_failed",
+                ));
+                return;
+            }
+        };
+        if !current.text.is_empty() || !current.images.is_empty() {
+            let current_target = self
+                .subagent_input_target
+                .as_ref()
+                .or(self.viewing_agent_task_id.as_ref());
+            if current_target != draft.subagent_input_target.as_ref() {
+                self.block_draft_restore(&crate::core::i18n::t1(
+                    "ui.agent.input.draft_target_conflict",
+                ));
+                return;
+            }
+            restored.text.push('\n');
+            restored.text.push_str(&current.text);
+            restored.images.extend(current.images);
+            restored.intent = crate::types::InputIntent::Literal;
+        }
+        if std::fs::remove_file(&path).is_err() {
+            self.block_draft_restore(&crate::core::i18n::t1(
+                "ui.agent.input.draft_restore_failed",
+            ));
+            return;
+        }
+        // 图片恢复会同步输入并触发自动保存，不能重新创建已消费的磁盘草稿。
+        self.draft_restore_blocked = true;
+        self.subagent_input_target = draft.subagent_input_target;
+        self.set_user_input(restored);
+        self.draft_restore_blocked = false;
+    }
 
-        let mut restored =
-            serde_json::from_str::<crate::types::UserInput>(&text).unwrap_or_else(|_| text.into());
-        if let Ok(current) = self.prepared_input() {
-            if !current.text.is_empty() || !current.images.is_empty() {
-                restored.text.push('\n');
-                restored.text.push_str(&current.text);
-                restored.images.extend(current.images);
-                restored.intent = crate::types::InputIntent::Literal;
+    fn block_draft_restore(&mut self, message: &str) {
+        self.draft_restore_blocked = true;
+        self.push_toast(message, ToastKind::Warning);
+    }
+
+    /// 显式丢弃当前输入；正在等待发送回执时拒绝，以免旧回执复活/清除新草稿。
+    /// 恢复冲突时只清空输入框，原磁盘草稿仍保留，可随后调用 restore_draft 重试。
+    pub fn discard_input_draft(&mut self) -> bool {
+        if self.pending_subagent_input.is_some() {
+            return false;
+        }
+        if !self.draft_restore_blocked {
+            if let Some(path) = &self.draft_path {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        self.block_draft_restore(&crate::core::i18n::t1(
+                            "ui.agent.input.draft_restore_failed",
+                        ));
+                        return false;
+                    }
+                }
             }
         }
-        self.set_user_input(restored);
+        if self.pending_clipboard_read.take().is_some() {
+            self.paste_in_progress = false;
+            self.paste_end_time = Some(Instant::now());
+        }
+        self.set_input_text("");
+        self.subagent_input_target = None;
+        self.history_index = None;
+        self.history_input_snapshot = None;
+        true
     }
 
     /// 把输入框整体重设为 `text`（重建 textarea，同步 `input` 与行数计数器）。
@@ -819,6 +992,7 @@ impl ChatState {
             textarea.insert_str(text);
         }
         self.textarea = textarea;
+        self.sync_theme_styles();
         self.input = text.to_string();
         self.input_line_count = text.lines().count().max(1);
         self.input_folded = false;
@@ -827,6 +1001,9 @@ impl ChatState {
 
     /// Clear saved draft
     pub fn clear_draft(&self) {
+        if self.draft_restore_blocked {
+            return;
+        }
         if let Some(ref path) = self.draft_path {
             let _ = std::fs::remove_file(path);
         }
@@ -861,7 +1038,7 @@ impl ChatState {
             ..ChatEntry::new(crate::types::ChatEntryType::Assistant, String::new())
         };
 
-        Self {
+        let mut state = Self {
             chat_history: vec![welcome_entry],
             input: String::new(),
             input_line_count: 1, // textarea always has at least 1 line [""]
@@ -877,6 +1054,8 @@ impl ChatState {
             complete_task_message_ids: HashSet::new(),
             auto_continued_message_ids: HashSet::new(),
             pending_user_messages: VecDeque::new(),
+            pending_subagent_input: None,
+            subagent_input_target: None,
             pending_loop_tasks: Default::default(),
             input_intent: crate::types::InputIntent::CommandEligible,
             stashed_prompt: None,
@@ -889,6 +1068,7 @@ impl ChatState {
             // ==========================================
             tool_started_at: HashMap::new(),
             tool_call_args_cache: HashMap::new(),
+            tool_call_message_ids: HashMap::new(),
             tool_call_transcript_written: HashSet::new(),
             transcript_enabled: transcript_enabled && transcript_path.is_some(),
             transcript_path,
@@ -915,6 +1095,7 @@ impl ChatState {
             is_processing: false,
             is_streaming: false,
             processing_started_at: None,
+            compaction_started_at: None,
             model_wait_started_at: None,
             cancelling_since: None,
             processing_time_secs: 0,
@@ -935,6 +1116,9 @@ impl ChatState {
             current_model: String::new(),
             current_model_supports_thinking: None,
             current_provider_id: None,
+            subagent_model_settings: Default::default(),
+            subagent_model_settings_provider_id: None,
+            subagent_model_notice: None,
             last_turn_failed: false,
             pending_confirmation: None,
             pending_model_change: None,
@@ -992,9 +1176,12 @@ impl ChatState {
             pending_question_other_focused: false,
             pending_question_index: 0,
             pending_question_answers: Vec::new(),
+            pending_question_drafts: Vec::new(),
+            pending_question_scroll: 0,
             confirmation_feedback_mode: false,
             pending_confirmation_feedback: String::new(),
             pending_confirmation_queue: VecDeque::new(),
+            cancelled_confirmation_ids: HashSet::new(),
             last_confirmation_message_id: None,
             text_selection: TextSelection::new(),
             chat_search: ChatSearchState::default(),
@@ -1009,6 +1196,7 @@ impl ChatState {
             rendered_cache: HashMap::new(),
             virtual_list: VirtualList::new(),
             last_terminal_width: 0,
+            rendered_theme: None,
             last_rendered_stream_key: HashMap::new(),
             document_cache: None,
             typewriter: crate::ui::state::typewriter::TypewriterState::new(),
@@ -1134,6 +1322,7 @@ impl ChatState {
             toast_queue: VecDeque::new(),
             send_animation_since: None,
             draft_path: resolve_draft_path(),
+            draft_restore_blocked: false,
             request_clear_screen: false,
             show_paste_confirmation: false,
             pending_paste: None,
@@ -1144,7 +1333,9 @@ impl ChatState {
             bg_agent_selection: None,
             is_transcript_mode: false,
             // ========================================
-        }
+        };
+        state.sync_theme_styles();
+        state
     }
 
     /// 分配单调 UI revision，并记录请求意图；active 值必须等 worker acknowledgement。
@@ -1253,6 +1444,33 @@ impl ChatState {
         self.requested_runtime_settings = requested;
     }
 
+    /// 主题更新属于状态更新阶段，不在绘制期间重设输入控件。
+    pub(crate) fn sync_theme_styles(&mut self) {
+        use ratatui::style::Style;
+        let theme = self.theme_manager.current();
+        for textarea in [&mut self.textarea, &mut self.modal_textarea] {
+            textarea.set_style(Style::default().fg(theme.input_fg).bg(theme.input_bg));
+            textarea
+                .set_selection_style(Style::default().fg(theme.foreground).bg(theme.selection_bg));
+            textarea.set_placeholder_style(theme.subtle_style());
+        }
+        self.modal_textarea
+            .set_block(crate::ui::state::modal::modal_textarea_block(theme));
+    }
+
+    pub(crate) fn set_theme(&mut self, name: &str) -> bool {
+        if !self.theme_manager.set_theme(name) {
+            return false;
+        }
+        self.sync_theme_styles();
+        true
+    }
+
+    pub(crate) fn next_theme(&mut self) {
+        self.theme_manager.next_theme();
+        self.sync_theme_styles();
+    }
+
     pub fn clear_cache(&mut self) {
         self.rendered_cache.clear();
         self.last_rendered_stream_key.clear();
@@ -1260,6 +1478,15 @@ impl ChatState {
         self.document_cache = None;
         self.typewriter.reset();
         self.virtual_list.mark_all_dirty();
+    }
+
+    /// 会话切换时立即同步任务隔离键，不等待下一次 1Hz tick。
+    /// None 表示开始全新会话，必须分配新键，不能复用上一份清单。
+    pub fn set_active_session_id(&mut self, session_id: Option<String>) {
+        crate::core::tasks::manager::TaskManager::set_current_session_id(session_id.as_deref());
+        self.active_session_id = session_id;
+        self.task_panel.cancel_edit();
+        self.task_panel.reload();
     }
 
     /// 推进任务面板的时间相关状态：磁盘自愈、自动显隐、完成后 5 秒收起计时。
@@ -1270,25 +1497,22 @@ impl ChatState {
     ///
     /// 1Hz 足够：清单变更是 TodoWrite 驱动的，收起计时本身也是秒级。
     pub fn tick_task_panel(&mut self) {
-        // 会话 id 是任务清单的隔离键：TodoWrite 在调用时才解析落盘路径，面板必须
-        // 看到同一个 id，否则会一个写 session 文件、另一个读 workspace 文件。
-        crate::core::tasks::manager::TaskManager::set_current_session_id(
-            self.active_session_id.as_deref(),
-        );
         // 先自愈：磁盘清单比内存新（TodoWrite 被打断、别的进程改了文件等没人
         // 通知面板的路径）就 reload，下面的显隐判定才基于最新数据。
         self.task_panel.reload_if_stale();
-        self.task_panel.auto_show_if_needed();
+        self.task_panel.auto_show_if_needed(self.is_processing);
         // is_processing 在 agent 收到 Done 时回落 false（stream.rs）——残留
         // in_progress 的清单在 agent 停下后才能开始 5 秒收起计时
         self.task_panel.check_auto_hide(self.is_processing);
     }
 
-    /// 清掉过期 toast。
+    /// 处理独立入队回执并清掉过期 toast。
     ///
     /// 此前这一步在 `render_toasts` 里：绘制过程中删队列元素，意味着「画没画过」
     /// 会改变状态。现在与任务面板一起挂在事件循环的 1Hz 节拍上。
     pub fn expire_toasts(&mut self) {
+        // 复用事件循环的 1Hz 节拍；父代理忙碌或没有后续按键时也能收回执。
+        crate::ui::app::logic::poll_subagent_input_ack(self);
         let now = std::time::Instant::now();
         self.toast_queue
             .retain(|t| now.duration_since(t.created_at).as_secs() < t.duration_secs);
@@ -1465,6 +1689,24 @@ impl ChatState {
         rows
     }
 
+    /// 详情输入仅让位给显式弹窗、确认和导航焦点；父工具审批不能截走子正文。
+    pub(crate) fn subagent_input_focused(&self) -> bool {
+        self.viewing_agent_task_id.is_some()
+            && matches!(
+                self.top_modal(),
+                None | Some(crate::ui::state::modal::Modal::PermissionConfirm)
+            )
+            && !self.show_help
+            && !self.chat_search.active
+            && !self.show_clear_confirmation
+            && !self.show_paste_confirmation
+            && !self.pending_model_confirmation
+            && !self.show_provider_menu
+            && !self.show_session_menu
+            && self.bg_agent_selection.is_none()
+            && !self.task_panel.is_editing()
+    }
+
     /// 进入某个后台代理的详情视图（对标 `enterTeammateView`）。
     ///
     /// 只改 `viewing_agent_task_id`，**不动** `bg_agent_selection` —— 选择器的焦点要留在
@@ -1473,13 +1715,25 @@ impl ChatState {
         if self.viewing_agent_task_id.as_deref() == Some(task_id) {
             return;
         }
+        // 剪贴板结果属于发起时的输入目标；切换详情后不能沿用旧目标的读取。
+        if self.pending_clipboard_read.take().is_some() {
+            self.paste_in_progress = false;
+            self.paste_end_time = Some(Instant::now());
+        }
         self.viewing_agent_task_id = Some(task_id.to_string());
+        if self.subagent_input_target.is_none() && !self.input.is_empty() {
+            self.subagent_input_target = Some(task_id.to_string());
+        }
         self.clear_cache();
     }
 
     /// 退出详情视图，回到主会话（对标 `exitTeammateView`）。
     pub fn exit_teammate_view(&mut self) {
         if self.viewing_agent_task_id.take().is_some() {
+            if self.pending_clipboard_read.take().is_some() {
+                self.paste_in_progress = false;
+                self.paste_end_time = Some(Instant::now());
+            }
             self.clear_cache();
         }
     }

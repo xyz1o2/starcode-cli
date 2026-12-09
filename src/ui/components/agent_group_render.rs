@@ -57,18 +57,22 @@ pub fn render_agent_group(
     let header = render_group_header(&agent_stats, state.theme_manager.current(), area_width);
     blocks.push(header);
 
-    // ── 2. 每个 Agent 两行进度 ──
+    // ── 2. Bash 默认压成状态与命令一行，失败才补充诊断；完整转录保留原文。 ──
     let bash_only = agent_stats.iter().all(|stat| stat.agent_type == "BashTask");
     for (i, stat) in agent_stats.iter().enumerate() {
+        if stat.agent_type == "BashTask" && !state.is_transcript_mode {
+            blocks.extend(render_compact_bash_progress(state, stat, area_width));
+            continue;
+        }
         let is_last = i == agent_stats.len() - 1;
         let mut lines = render_agent_progress_lines(state, stat, is_last, area_width);
-        // BashTask 的工具结果行已经给出终态，再画 ├─/│ ⎿ 树形层级就像从左边缘
-        // 凭空长出树枝。压平成统一缩进，并去掉 ⎿ 后重复的 ●。
         if bash_only {
-            lines = lines
-                .into_iter()
-                .map(|group| group.into_iter().map(simplify_bash_progress_line).collect())
-                .collect();
+            for group in lines.iter_mut().skip(1) {
+                *group = std::mem::take(group)
+                    .into_iter()
+                    .map(simplify_bash_progress_line)
+                    .collect();
+            }
         }
         blocks.extend(lines);
         if state.is_transcript_mode {
@@ -100,7 +104,7 @@ pub fn render_agent_group(
         blocks.push(wrap_group_spans(
             vec![Span::styled(
                 if bash_only {
-                    crate::core::i18n::t1("agent.bash.expand")
+                    crate::core::i18n::t1("agent.bash.group_expand")
                 } else {
                     crate::core::i18n::t1("agent.group.expand")
                 },
@@ -108,6 +112,68 @@ pub fn render_agent_group(
             )],
             area_width,
         ));
+    }
+    blocks
+}
+
+/// 默认后台命令以统一缩进归入汇总块，成功项不再额外占一行状态。
+fn render_compact_bash_progress(
+    state: &ChatState,
+    stat: &AgentStat,
+    area_width: u16,
+) -> Vec<Vec<Line<'static>>> {
+    let theme = state.theme_manager.current();
+    let (label, color) = match stat.status {
+        AgentTaskStatus::Completed => (crate::core::i18n::t1("agent.done"), theme.success),
+        AgentTaskStatus::Failed => (crate::core::i18n::t1("agent.failed"), theme.error),
+        AgentTaskStatus::Rejected => (crate::core::i18n::t1("agent.rejected"), theme.error),
+        AgentTaskStatus::Killed => (crate::core::i18n::t1("agent.killed"), theme.inactive),
+        _ => (crate::core::i18n::t1("agent.background"), theme.warning),
+    };
+    let prefix = format!("  {label} · Bash(");
+    let width = usize::from(area_width);
+    let elapsed = if stat.elapsed.is_zero() {
+        ")".to_string()
+    } else {
+        format!(") · {}", format_duration(stat.elapsed))
+    };
+    let reserved = crate::ui::utils::render::display_width(&prefix)
+        + crate::ui::utils::render::display_width(&elapsed);
+    let available = width.saturating_sub(reserved);
+    let command = stat.description.as_deref().unwrap_or("");
+    let mut spans = vec![Span::styled(prefix, Style::default().fg(color))];
+    if available > 0 {
+        spans.push(Span::styled(
+            crate::ui::utils::text::truncate_display(
+                &command.lines().collect::<Vec<_>>().join(" "),
+                available.min(80),
+            ),
+            Style::default().fg(theme.foreground),
+        ));
+        spans.push(Span::styled(elapsed, theme.subtle_style()));
+    }
+    let spans = crate::ui::utils::render::truncate_spans_to_width(&spans, width);
+    let mut blocks = vec![vec![Line::from(spans)]];
+    if matches!(
+        stat.status,
+        AgentTaskStatus::Failed | AgentTaskStatus::Rejected
+    ) {
+        let summary = state
+            .active_agent_tasks
+            .get(&stat.task_id)
+            .and_then(|info| super::agent_task_render::bash_failure_summary(&info.sub_entries))
+            .or_else(|| stat.last_tool_info.clone());
+        if let Some(summary) = summary.filter(|s| !s.trim().is_empty()) {
+            let prefix = if area_width >= 8 { "    " } else { "" };
+            let summary = crate::ui::utils::text::truncate_display(
+                &summary.split_whitespace().collect::<Vec<_>>().join(" "),
+                width.saturating_sub(prefix.len()),
+            );
+            blocks.push(vec![Line::from(Span::styled(
+                format!("{prefix}{summary}"),
+                theme.subtle_style(),
+            ))]);
+        }
     }
     blocks
 }
@@ -226,7 +292,38 @@ fn render_group_header(stats: &[AgentStat], theme: &Theme, area_width: u16) -> V
         Span::styled(format!("{icon} "), Style::default().fg(color)),
         Span::styled(label, Style::default().fg(theme.foreground)),
     ];
-    if failed > 0 || (stopped > 0 && stopped < total) {
+    if shell_tasks {
+        let completed = stats
+            .iter()
+            .filter(|s| s.status == AgentTaskStatus::Completed)
+            .count();
+        let counts = [
+            (
+                completed,
+                crate::core::i18n::t1("agent.group.succeeded"),
+                theme.success,
+            ),
+            (
+                failed,
+                crate::core::i18n::t1("agent.group.failed"),
+                theme.error,
+            ),
+            (
+                stopped,
+                crate::core::i18n::t1("agent.group.stopped"),
+                theme.inactive,
+            ),
+        ];
+        for (count, template, color) in counts {
+            if count > 0 {
+                spans.push(Span::styled(" · ", theme.subtle_style()));
+                spans.push(Span::styled(
+                    template.replace("{count}", &count.to_string()),
+                    Style::default().fg(color),
+                ));
+            }
+        }
+    } else if failed > 0 || (stopped > 0 && stopped < total) {
         spans.push(Span::styled(" (", theme.subtle_style()));
         if failed > 0 {
             spans.push(Span::styled(
@@ -418,7 +515,18 @@ fn render_agent_progress_lines(
             Line::from(spans)
         })
         .collect();
-    vec![wrap_group_spans(line1_spans, area_width), status_lines]
+    let header = if stat.agent_type == "BashTask" {
+        super::agent_task_render::render_bash_task_header(
+            stat.description.as_deref().unwrap_or(""),
+            &stat.status,
+            area_width,
+            state.is_transcript_mode,
+            theme,
+        )
+    } else {
+        wrap_group_spans(line1_spans, area_width)
+    };
+    vec![header, status_lines]
 }
 
 /// Agent 统计信息（从 AgentTaskInfo 提取）
@@ -736,6 +844,109 @@ mod tests {
         let rejected = text(render_agent_group(&state, &entry, 80));
         assert!(rejected.contains("2 tool uses"));
         assert!(rejected.contains("1.2k tokens"));
+    }
+
+    #[test]
+    fn grouped_bash_title_matches_standalone_compact_and_transcript_layout() {
+        let mut state = ChatState::test_fixture();
+        let command = "bun test '中文  参数' src/features/settings/model-router.test.ts -- --run";
+        let mut info = task("bash", AgentTaskStatus::Completed);
+        info.agent_type = "BashTask".into();
+        info.description = command.into();
+        state.active_agent_tasks.insert("bash".into(), info);
+        let group = ChatEntry::agent_group(vec!["bash".into()]);
+        let mut entry = ChatEntry::agent_task("bash", "BashTask").with_agent_description(command);
+        entry.agent_status = Some(AgentTaskStatus::Completed);
+        for transcript in [false, true] {
+            state.is_transcript_mode = transcript;
+            for width in [1, 2, 5, 12, 24, 80] {
+                let grouped = render_agent_group(&state, &group, width);
+                let standalone = super::super::agent_task_render::render_agent_task_entry(
+                    &state, &entry, width, 0,
+                );
+                if transcript {
+                    assert_eq!(grouped[1], standalone[0], "width={width}");
+                } else {
+                    assert_eq!(grouped[1].len(), 1, "width={width}");
+                }
+                assert!(grouped
+                    .iter()
+                    .flatten()
+                    .all(|line| line.width() <= usize::from(width)));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_bash_group_separates_status_command_and_failure_summary() {
+        let mut state = ChatState::test_fixture();
+        let command = format!(
+            "cargo test --lib {} -- --test-threads=1",
+            "long_module::".repeat(20)
+        );
+        for (id, status) in [
+            ("ok", AgentTaskStatus::Completed),
+            ("fail", AgentTaskStatus::Failed),
+        ] {
+            let mut info = task(id, status);
+            info.agent_type = "BashTask".into();
+            info.description = command.clone();
+            info.last_tool_info = None;
+            info.finished_at = Some(info.started_at + std::time::Duration::from_secs(117));
+            info.sub_entries = vec![ChatEntry::system_message(
+                "Command: cargo test\nExit code: 7\n--- output tail ---\nrunning 1 test\nerror: assertion failed\nFULL-OUTPUT-END",
+            )];
+            state.active_agent_tasks.insert(id.into(), info);
+        }
+        let entry = ChatEntry::agent_group(vec!["ok".into(), "fail".into()]);
+        for width in [1, 2, 5, 12, 24, 80, 240] {
+            let blocks = render_agent_group(&state, &entry, width);
+            assert!(blocks
+                .iter()
+                .flatten()
+                .all(|line| line.width() <= usize::from(width)));
+            assert_eq!(blocks[1].len(), 1);
+            assert_eq!(blocks[2].len(), 1);
+            let body = text(blocks.clone());
+            assert!(!body.contains(&command), "{body}");
+            assert!(!body.contains("FULL-OUTPUT-END"), "{body}");
+            if width >= 80 {
+                assert!(body.contains("1 succeeded · 1 failed"), "{body}");
+                assert!(
+                    body.contains("Exit code: 7 — error: assertion failed"),
+                    "{body}"
+                );
+                assert!(
+                    body.contains("ctrl+o for all commands and output"),
+                    "{body}"
+                );
+                let spans = &blocks[2][0].spans;
+                assert_eq!(spans[0].style.fg, Some(state.theme_manager.current().error));
+                assert_eq!(
+                    spans[1].style.fg,
+                    Some(state.theme_manager.current().foreground)
+                );
+                assert!(blocks[2][0].width() <= 110);
+            }
+        }
+        state.is_transcript_mode = true;
+        let full = text(render_agent_group(&state, &entry, 240));
+        assert!(full.contains("FULL-OUTPUT-END"));
+        assert!(full.contains("--test-threads=1"));
+    }
+
+    #[test]
+    fn compact_failed_bash_without_result_does_not_invent_exit_code() {
+        let mut state = ChatState::test_fixture();
+        let mut info = task("fail", AgentTaskStatus::Failed);
+        info.agent_type = "BashTask".into();
+        info.last_tool_info = None;
+        state.active_agent_tasks.insert("fail".into(), info);
+        let entry = ChatEntry::agent_group(vec!["fail".into()]);
+        let body = text(render_agent_group(&state, &entry, 80));
+        assert!(body.contains("Failed"));
+        assert!(!body.contains("Exit code"));
+        assert!(!body.contains("ctrl+o"));
     }
 
     #[test]

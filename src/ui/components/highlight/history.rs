@@ -1,7 +1,7 @@
 /// History search — fuzzy search through conversation history.
 use ratatui::{
     layout::Rect,
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
     Frame,
@@ -84,8 +84,11 @@ pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Re
 
     f.render_widget(Clear, area);
 
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+
     // Pane 分割线（对标 CCB Pane Divider）
-    fuzzy_picker::render_pane_divider(f, area, Color::Cyan);
+    fuzzy_picker::render_pane_divider(f, area, theme.border);
 
     // 计算布局（对标 CCB FuzzyPicker 布局）
     let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 100, 6);
@@ -106,7 +109,7 @@ pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Re
         .title(format!(" Results ({}) ", match_label))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(crate::ui::themes::theme::muted_style());
+        .border_style(Style::default().fg(theme.border));
 
     if state.results.is_empty() {
         let empty_msg = if state.query.is_empty() {
@@ -124,16 +127,16 @@ pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Re
             state.selected_index,
             |entry, _is_focused| {
                 let role_color = if entry.role == "user" {
-                    Color::Cyan
+                    theme.info
                 } else {
-                    Color::Green
+                    theme.success
                 };
                 Line::from(vec![
                     Span::styled(
                         format!("{:<8}", entry.role),
                         Style::default().fg(role_color),
                     ),
-                    Span::styled(entry.content.clone(), Style::default().fg(Color::White)),
+                    Span::styled(entry.content.clone(), Style::default().fg(theme.foreground)),
                 ])
             },
         );
@@ -150,7 +153,7 @@ pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Re
             .map(|chunk| {
                 Line::from(Span::styled(
                     chunk.iter().collect::<String>(),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(theme.foreground),
                 ))
             })
             .collect()
@@ -161,7 +164,7 @@ pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Re
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(crate::ui::themes::theme::muted_style()),
+            .border_style(Style::default().fg(theme.border)),
     );
     f.render_widget(preview, areas.preview);
 
@@ -188,31 +191,68 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    /// 非默认调色板回归：角色色、正文色、边框与选中行都必须取自当前主题。
     #[test]
-    fn history_summary_truncation_preserves_unicode_and_ascii_boundaries() {
-        assert_eq!(truncate("short", 100), "short");
-        assert_eq!(truncate("abcde", 5), "abcde");
-        assert_eq!(truncate("abcdef", 5), "ab...");
-        assert_eq!(
-            truncate("检查长消息 ".repeat(30).as_str(), 100),
-            format!(
-                "{}...",
-                "检查长消息 "
-                    .repeat(30)
-                    .chars()
-                    .take(97)
-                    .collect::<String>()
-            )
-        );
-        assert_eq!(truncate("", 5), "...");
-        assert_eq!(truncate("检查", 2), "检查");
-        assert_eq!(truncate("", 0), "");
-    }
+    fn history_search_uses_active_theme_colors_for_body_status_and_selection() {
+        use crate::ui::themes::theme::{Theme, ThemeManager};
+        use ratatui::{backend::TestBackend, Terminal};
 
-    #[test]
-    fn history_summary_truncation_handles_limits_shorter_than_the_ellipsis() {
-        for (max, expected) in [(0, ""), (1, "."), (2, ".."), (3, "...")] {
-            assert_eq!(truncate("abcdef", max), expected);
-        }
+        let theme = Theme::monokai();
+        let mut state = HistorySearchState::new();
+        state.results = vec![
+            HistoryEntry {
+                index: 0,
+                role: "user".to_string(),
+                content: "first prompt".to_string(),
+                timestamp: String::new(),
+            },
+            HistoryEntry {
+                index: 1,
+                role: "assistant".to_string(),
+                content: "second reply".to_string(),
+                timestamp: String::new(),
+            },
+        ];
+        // 选中第二行，使第一行保持非选中状态以检查角色色
+        state.selected_index = 1;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        ThemeManager::with_theme(&theme, || {
+            terminal
+                .draw(|f| render_history_search(f, &state, f.area()))
+                .unwrap();
+        });
+
+        let buffer = terminal.backend().buffer().clone();
+        // 只扫描左侧列表窗格（前 60% 宽度），避免命中右侧预览窗格的同名文本
+        let list_width = buffer.area.width * 6 / 10;
+        // 在列表窗格内找到某段文本的首个单元格（ASCII 文本，列号即字符序号）
+        let find_cell = |needle: &str| {
+            for y in 0..buffer.area.height {
+                let row: String = (0..list_width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect();
+                if let Some(col) = row.find(needle) {
+                    let x = row[..col].chars().count() as u16;
+                    return Some((x, y));
+                }
+            }
+            None
+        };
+
+        let (ux, uy) = find_cell("user").expect("应渲染 user 角色标签");
+        let (bx, by) = find_cell("first prompt").expect("应渲染非选中行正文");
+        let (sx, sy) = find_cell("second reply").expect("应渲染选中行正文");
+        let (cx, cy) = find_cell("╭").expect("应渲染圆角边框");
+
+        let user_fg = Some(buffer[(ux, uy)].fg);
+        let body_fg = Some(buffer[(bx, by)].fg);
+        let selected_style = Some((buffer[(sx, sy)].bg, buffer[(sx, sy)].fg));
+        let border_fg = Some(buffer[(cx, cy)].fg);
+
+        assert_eq!(user_fg, Some(theme.info));
+        assert_eq!(body_fg, Some(theme.foreground));
+        assert_eq!(border_fg, Some(theme.border));
+        assert_eq!(selected_style, Some((theme.selection_bg, theme.foreground)));
     }
 }

@@ -6,10 +6,6 @@ use std::time::{Duration, Instant};
 
 /// 触发压缩的阈值比例（默认 95%）
 const COMPRESSION_THRESHOLD_RATIO: f64 = 0.95;
-/// 触发压缩的最小绝对 token 数（低于此值不压缩，避免小会话误触发）
-const DEFAULT_COMPRESSION_MIN_TOKENS: usize = 30_000;
-/// 压缩前预留的 buffer token 数（确保模型有空间完成当前响应）
-const COMPRESSION_BUFFER_TOKENS: usize = 10_000;
 /// 默认 Context Window 大小（由会话 context policy 统一派生）。
 const DEFAULT_CONTEXT_WINDOW: usize = crate::core::context_policy::DEFAULT_CONTEXT_WINDOW as usize;
 /// 压缩检查冷却时间 (秒) - 避免频繁检查
@@ -211,26 +207,6 @@ impl ContextCompressor {
         }
     }
 
-    /// 使用 provider + 模型身份创建，自动从 API 缓存中查找上下文窗口。
-    pub fn new_with_model(provider_id: Option<&str>, model_name: &str) -> Self {
-        // 1. 尝试从 API /models 缓存中获取；同名模型不能跨 provider 借用容量。
-        let cached =
-            crate::agent::model_catalog::get_cached_context_window(provider_id, model_name)
-                .map(|v| v as usize);
-
-        // 2. 使用默认值
-        let context_window = cached.unwrap_or(DEFAULT_CONTEXT_WINDOW);
-
-        let compressor = Self::new(Some(context_window));
-
-        crate::utils::logging::append_debug_log_line(&format!(
-            "[CTX] ContextCompressor for '{}': window={} tokens, min_tokens={}, buffer={}, cooldown={}s (from_api={})",
-            model_name, context_window, compressor.min_tokens, compressor.buffer_tokens, compressor.check_cooldown_secs, cached.is_some()
-        ));
-
-        compressor
-    }
-
     /// 检查是否在冷却期内 (跳过压缩检查)
     fn is_in_cooldown(&self) -> bool {
         if let Ok(guard) = self.last_check_time.lock() {
@@ -321,18 +297,7 @@ impl ContextCompressor {
         instructions: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let au2_prompt = crate::core::prompts::summary::summary_prompt();
-        // Build prompt message
-        let mut history_text = String::new();
-        for msg in messages {
-            let role = &msg.role;
-            let content = msg.content.as_deref().unwrap_or("[No Content]");
-            let tool_info = if let Some(calls) = &msg.tool_calls {
-                format!(" [Tool Calls: {}]", calls.len())
-            } else {
-                String::new()
-            };
-            history_text.push_str(&format!("\n{}: {}{}\n", role, content, tool_info));
-        }
+        let history_text = crate::core::prompts::summary::render_summary_history(messages);
 
         let prompt_message = StarMessage::user(build_summary_prompt(
             &au2_prompt,

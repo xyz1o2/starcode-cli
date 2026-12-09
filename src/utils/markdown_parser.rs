@@ -1,11 +1,12 @@
 mod safe_boundary;
 mod table;
 
+use crate::ui::themes::ThemeManager;
 use crate::ui::utils::render::{
     char_display_width, display_width, line_spans_display_width, MAX_WRAP_SOURCE_CHARS,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use safe_boundary::last_paragraph_boundary;
 pub use safe_boundary::split_markdown_at_safe_boundary;
@@ -149,12 +150,13 @@ fn contains_thinking_tag(content: &str) -> bool {
 
 /// Render a single thinking block with dimmed styling and vertical bar prefix.
 fn render_thinking_lines(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> {
+    let theme = ThemeManager::current_theme();
     let mut lines = Vec::new();
 
     lines.push(Line::from(vec![Span::styled(
         "Thinking Process:",
         Style::default()
-            .fg(Color::DarkGray)
+            .fg(theme.subtle)
             .add_modifier(ratatui::style::Modifier::BOLD),
     )]));
 
@@ -179,11 +181,11 @@ fn render_thinking_lines(text: &str, wrap_width: Option<usize>) -> Vec<Line<'sta
             lines.push(Line::from(""));
         } else {
             lines.push(Line::from(vec![
-                Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                Span::styled("│ ", Style::default().fg(theme.subtle)),
                 Span::styled(
                     line,
                     Style::default()
-                        .fg(Color::DarkGray)
+                        .fg(theme.subtle)
                         .add_modifier(ratatui::style::Modifier::ITALIC),
                 ),
             ]));
@@ -255,14 +257,13 @@ fn code_fence_head(language: &str, total: usize) -> (usize, String) {
 /// 无语言标签时 dash 紧接 `┌`（旧实现写成 `"  ┌ "` + dash，顶边比底边晚一列起笔，
 /// 左上角凭空多出一个缺口）。
 fn code_fence_top(language: &str, total: usize) -> Line<'static> {
-    let border = Style::default().fg(Color::DarkGray);
+    let theme = ThemeManager::current_theme();
+    let border = Style::default().fg(theme.border);
     let (head_w, head) = code_fence_head(language, total);
     let head_style = if language.is_empty() || head_w == display_width("  ┌") {
         border
     } else {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.info).add_modifier(Modifier::BOLD)
     };
     Line::from(vec![
         Span::styled(head, head_style),
@@ -272,7 +273,7 @@ fn code_fence_top(language: &str, total: usize) -> Line<'static> {
 
 /// 代码块下边框：`  └────────`，宽度与 [`code_fence_top`] 一致。
 fn code_fence_bottom(total: usize) -> Line<'static> {
-    let border = Style::default().fg(Color::DarkGray);
+    let border = Style::default().fg(ThemeManager::current_theme().border);
     const HEAD: &str = "  └";
     if total < display_width(HEAD) {
         return Line::from("");
@@ -310,6 +311,7 @@ fn code_block_lines(
     language: &str,
     wrap_width: Option<usize>,
 ) -> Vec<Line<'static>> {
+    let theme = ThemeManager::current_theme();
     const GUTTER: &str = "  ";
     // 完成态、流式态与思考块共用同一个 tab 展开点，避免流结束时缩进跳变。
     let expanded = line_str.replace('\t', "    ");
@@ -357,7 +359,7 @@ fn code_block_lines(
                 "{GUTTER}… [本行过长，省略了后面 {} 字符]",
                 total_chars - MAX_WRAP_SOURCE_CHARS
             ),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.subtle),
         )));
     }
     out
@@ -411,6 +413,10 @@ pub(crate) fn render_thinking_code_segment(
     language: &str,
     wrap_width: Option<usize>,
 ) -> Vec<Line<'static>> {
+    // 嵌入思考面板时，应用生成的代码背景继承整块背板；外部 ANSI 背景仍保留。
+    let mut theme = (*ThemeManager::current_theme()).clone();
+    theme.code_bg = ratatui::style::Color::Reset;
+    let _theme_scope = ThemeManager::enter_theme(&theme);
     let mut body = Vec::new();
     let mut content_w = 0usize;
     for src_line in code.lines() {
@@ -503,10 +509,11 @@ fn flush_inline(
 
 /// 续行前缀：引用块用竖线，列表用与标记等宽的缩进。
 fn continuation_prefix(blockquote_depth: usize, list_marker_width: usize) -> Vec<Span<'static>> {
+    let theme = ThemeManager::current_theme();
     if blockquote_depth > 0 {
         vec![Span::styled(
             "│ ".repeat(blockquote_depth),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.subtle),
         )]
     } else if list_marker_width > 0 {
         vec![Span::raw(" ".repeat(list_marker_width))]
@@ -517,10 +524,11 @@ fn continuation_prefix(blockquote_depth: usize, list_marker_width: usize) -> Vec
 
 /// Render markdown text using pulldown-cmark, producing ratatui `Line`s.
 fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> {
+    let theme = ThemeManager::current_theme();
     let parser = Parser::new_ext(text, Options::all());
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current_spans: Vec<Span<'static>> = Vec::new();
-    let mut style_stack: Vec<Style> = vec![Style::default()];
+    let mut style_stack: Vec<Style> = vec![Style::default().fg(theme.foreground)];
 
     // Block-level state
     let mut in_code_block = false;
@@ -562,27 +570,28 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                     if blockquote_depth > 0 && current_spans.is_empty() {
                         current_spans.push(Span::styled(
                             "│ ".repeat(blockquote_depth),
-                            Style::default().fg(Color::DarkGray),
+                            Style::default().fg(theme.subtle),
                         ));
                     }
                 }
                 Tag::Heading { level, .. } => {
                     let heading_style = match level {
                         HeadingLevel::H1 => Style::default()
-                            .fg(Color::Cyan)
+                            .fg(theme.primary)
                             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                         HeadingLevel::H2 => Style::default()
-                            .fg(Color::Cyan)
+                            .fg(theme.primary)
                             .add_modifier(Modifier::BOLD),
                         HeadingLevel::H3 => Style::default()
-                            .fg(Color::Blue)
+                            .fg(theme.secondary)
                             .add_modifier(Modifier::BOLD),
-                        _ => Style::default().fg(Color::Blue),
+                        _ => Style::default().fg(theme.secondary),
                     };
                     style_stack.push(heading_style);
                 }
                 Tag::BlockQuote(_) => {
                     blockquote_depth += 1;
+                    style_stack.push(current_style(&style_stack).fg(theme.subtle));
                 }
                 Tag::CodeBlock(kind) => {
                     in_code_block = true;
@@ -625,7 +634,7 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                         // "• " 这类 Ambiguous 字符用 width_cjk 会多算一列、缩进歪一格
                         list_marker_width = UnicodeWidthStr::width(marker.as_str());
                         current_spans
-                            .push(Span::styled(marker, Style::default().fg(Color::Yellow)));
+                            .push(Span::styled(marker, Style::default().fg(theme.secondary)));
                     }
                 }
                 Tag::FootnoteDefinition(_) => {}
@@ -664,15 +673,14 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                 }
                 Tag::Link { dest_url, .. } => {
                     let mut s = current_style(&style_stack);
-                    s = s.fg(Color::Cyan).add_modifier(Modifier::UNDERLINED);
+                    s = s.fg(theme.link_fg).add_modifier(Modifier::UNDERLINED);
                     style_stack.push(s);
                     link_url_stack.push(dest_url.to_string());
                 }
                 Tag::Image { dest_url, .. } => {
-                    current_spans
-                        .push(Span::styled("[img: ", Style::default().fg(Color::DarkGray)));
+                    current_spans.push(Span::styled("[img: ", Style::default().fg(theme.subtle)));
                     let mut s = current_style(&style_stack);
-                    s = s.fg(Color::Cyan).add_modifier(Modifier::UNDERLINED);
+                    s = s.fg(theme.link_fg).add_modifier(Modifier::UNDERLINED);
                     style_stack.push(s);
                     link_url_stack.push(dest_url.to_string());
                 }
@@ -701,6 +709,7 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                     // 先 flush 再降深度：续行前缀依赖当前深度
                     flush_line!();
                     blockquote_depth = blockquote_depth.saturating_sub(1);
+                    style_stack.pop();
                     if blockquote_depth == 0 {
                         lines.push(Line::from(""));
                     }
@@ -765,7 +774,7 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                     if let Some(url) = link_url_stack.pop() {
                         current_spans.push(Span::styled(
                             format!(" ({})", url),
-                            Style::default().fg(Color::DarkGray),
+                            Style::default().fg(theme.subtle),
                         ));
                     }
                 }
@@ -774,7 +783,7 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                     if let Some(url) = link_url_stack.pop() {
                         current_spans.push(Span::styled(
                             format!("]({})", url),
-                            Style::default().fg(Color::DarkGray),
+                            Style::default().fg(theme.subtle),
                         ));
                     }
                 }
@@ -800,7 +809,9 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                 } else {
                     current_spans.push(Span::styled(
                         text.to_string(),
-                        Style::default().fg(Color::White).bg(Color::DarkGray),
+                        current_style(&style_stack)
+                            .fg(theme.code_fg)
+                            .bg(theme.code_bg),
                     ));
                 }
             }
@@ -826,7 +837,7 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                 if !in_table {
                     current_spans.push(Span::styled(
                         html.to_string(),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.subtle),
                     ));
                 }
             }
@@ -845,7 +856,7 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                 }
                 if blockquote_depth > 0 {
                     let prefix = "│ ".repeat(blockquote_depth);
-                    current_spans.push(Span::styled(prefix, Style::default().fg(Color::DarkGray)));
+                    current_spans.push(Span::styled(prefix, Style::default().fg(theme.subtle)));
                 }
             }
             Event::Rule => {
@@ -855,7 +866,7 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                 let rule = "─".repeat(rule_w);
                 lines.push(Line::from(Span::styled(
                     rule,
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.subtle),
                 )));
                 lines.push(Line::from(""));
             }
@@ -869,7 +880,14 @@ fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> 
                     }
                 }
                 let marker = if checked { "[x] " } else { "[ ] " };
-                current_spans.push(Span::styled(marker, Style::default().fg(Color::Yellow)));
+                current_spans.push(Span::styled(
+                    marker,
+                    Style::default().fg(if checked {
+                        theme.success
+                    } else {
+                        theme.secondary
+                    }),
+                ));
             }
         }
     }
@@ -931,6 +949,7 @@ pub fn render_content_blocks(
     blocks: &[ContentBlock],
     wrap_width: Option<usize>,
 ) -> Vec<Line<'static>> {
+    let theme = ThemeManager::current_theme();
     const MAX_MD_LINES: usize = 3000;
     let mut lines = Vec::new();
 
@@ -938,7 +957,7 @@ pub fn render_content_blocks(
         if lines.len() >= MAX_MD_LINES {
             lines.push(Line::from(Span::styled(
                 "... (content too long, truncated) ...",
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme.warning),
             )));
             break;
         }
@@ -1013,6 +1032,56 @@ pub fn render_markdown_incremental(
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
+    use crate::ui::themes::Theme;
+    use ratatui::style::Color;
+
+    #[test]
+    fn custom_theme_colors_markdown_and_table_without_global_switch() {
+        let mut theme = Theme::default_light();
+        theme.foreground = Color::Indexed(140);
+        theme.primary = Color::Rgb(10, 30, 50);
+        theme.secondary = Color::Indexed(141);
+        theme.subtle = Color::Rgb(20, 40, 60);
+        theme.code_fg = Color::Indexed(142);
+        theme.code_bg = Color::Rgb(30, 50, 70);
+        theme.link_fg = Color::Indexed(143);
+        theme.border = Color::Rgb(40, 60, 80);
+        theme.success = Color::Indexed(144);
+        ThemeManager::with_theme(&theme, || {
+            let md = "# 标题一\n\n## 标题二\n\n### 标题三\n\n> 引用正文\n\n`inline_code` [链接](https://example.test)\n\n- 列表项\n- [x] 已完成\n\n| 表头 |\n| --- |\n| 内容 |";
+            let lines = render_markdown(md, Some(80));
+            let spans: Vec<_> = lines.iter().flat_map(|line| &line.spans).collect();
+            for (text, color) in [
+                ("标题一", theme.primary),
+                ("标题二", theme.primary),
+                ("标题三", theme.secondary),
+                ("引用正文", theme.subtle),
+                ("inline_code", theme.code_fg),
+                ("链接", theme.link_fg),
+                ("• ", theme.secondary),
+                ("[x] ", theme.success),
+                ("表头", theme.primary),
+                ("内容", theme.foreground),
+                ("┌", theme.border),
+            ] {
+                assert!(
+                    spans
+                        .iter()
+                        .any(|span| span.content.contains(text) && span.style.fg == Some(color)),
+                    "{text} 必须使用自定义主题: {lines:?}"
+                );
+            }
+            assert!(spans
+                .iter()
+                .any(|span| span.content.contains("inline_code")
+                    && span.style.bg == Some(theme.code_bg)));
+            let compact = render_markdown("| A | B |\n| --- | --- |\n| 1 | 2 |", Some(3));
+            assert!(compact
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg == Some(theme.foreground)));
+        });
+    }
 
     #[test]
     fn tiny_terminal_markdown_blocks_stay_within_width() {

@@ -9,14 +9,11 @@ use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
 use super::config::{FilesystemRule, SandboxConfig};
-use super::proxy::NetworkProxy;
 use super::runtime::{SandboxError, SandboxResult, SandboxRuntime};
 
 /// Bubblewrap runtime via WSL2 on Windows
 pub struct BubblewrapRuntime {
     config: SandboxConfig,
-    proxy: Option<NetworkProxy>,
-    proxy_port: u16,
 }
 
 impl BubblewrapRuntime {
@@ -30,8 +27,6 @@ impl BubblewrapRuntime {
 
         Ok(Self {
             config: config.clone(),
-            proxy: None,
-            proxy_port: 0,
         })
     }
 

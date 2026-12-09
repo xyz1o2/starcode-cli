@@ -5,6 +5,8 @@ use regex::Regex;
 use std::sync::OnceLock;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::ui::themes::ThemeManager;
+
 /// Detect language from content for syntax highlighting
 fn detect_language_from_content(content: &str) -> &'static str {
     let trimmed = content.trim();
@@ -320,10 +322,19 @@ pub fn wrap_spans_to_width(
 /// Bash output often contains broken sequences (truncated pipes, partial writes).
 /// We must consume everything from ESC until a safe boundary to prevent leaked chars.
 pub fn strip_ansi_codes(s: &str) -> String {
+    strip_ansi_sequences(s, false)
+}
+
+/// 仅保留合法 SGR，其他终端控制序列不能进入工具输出。
+pub(crate) fn strip_ansi_controls(s: &str) -> String {
+    strip_ansi_sequences(s, true)
+}
+
+fn strip_ansi_sequences(s: &str, preserve_sgr: bool) -> String {
     let regex = ANSI_REGEX.get_or_init(|| {
         Regex::new(concat!(
-            r"\x1b\[[\d;?>=]*[a-zA-Z]", // CSI: ESC [ params* letter
-            r"|\x1b\[[\d;?>=]*",        // Broken CSI: ESC [ params* (no terminator)
+            r"\x1b\[[0-?]*[ -/]*[@-~]", // CSI: parameter, intermediate and final bytes
+            r"|\x1b\[[0-?]*[ -/]*",     // Broken CSI: no final byte
             r"|\x1b\].*?(\x07|\x1b\\)", // OSC: ESC ] ... (BEL or ST)
             r"|\x1b\][^\x07\x1b]*",     // Broken OSC: ESC ] ... (no terminator)
             r"|\x1b[PX^_].*?\x1b\\",    // DCS/SOS/PM/APC ... ST
@@ -331,7 +342,22 @@ pub fn strip_ansi_codes(s: &str) -> String {
         ))
         .unwrap()
     });
-    regex.replace_all(s, "").to_string()
+    regex
+        .replace_all(s, |captures: &regex::Captures<'_>| {
+            let sequence = &captures[0];
+            if preserve_sgr
+                && sequence.starts_with("\x1b[")
+                && sequence.ends_with('m')
+                && sequence[2..sequence.len() - 1]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b';')
+            {
+                sequence.to_string()
+            } else {
+                String::new()
+            }
+        })
+        .into_owned()
 }
 
 pub fn parse_ansi_text(text: &str) -> Vec<Span<'static>> {
@@ -355,17 +381,23 @@ pub fn parse_ansi_text(text: &str) -> Vec<Span<'static>> {
             Some('[') => {
                 chars.next(); // consume '['
                 let mut params = String::new();
-                // Consume CSI parameter bytes: digits, ;, ?, >, =
+                // ECMA-48 参数包括冒号（Kitty 按键事件），不能留下 `3u` 等片段。
                 while let Some(&pc) = chars.peek() {
-                    if pc.is_ascii_digit() || matches!(pc, ';' | '?' | '>' | '=') {
+                    if ('0'..='?').contains(&pc) {
                         params.push(chars.next().unwrap());
                     } else {
                         break;
                     }
                 }
-                // Consume terminator
-                if let Some(term) = chars.next() {
-                    if term == 'm' {
+                let mut has_intermediate = false;
+                while chars.peek().is_some_and(|pc| (' '..='/').contains(pc)) {
+                    has_intermediate = true;
+                    chars.next();
+                }
+                // 只消费合法终止字节；不把截断序列后的换行或中文吞掉。
+                if let Some(term) = chars.peek().copied().filter(|pc| ('@'..='~').contains(pc)) {
+                    chars.next();
+                    if term == 'm' && !has_intermediate {
                         // SGR: apply style
                         if params.is_empty() {
                             current_style = Style::default();
@@ -790,6 +822,8 @@ pub fn build_tool_body_block(
     wrap_width: usize,
     expanded: bool,
 ) -> Vec<Line<'static>> {
+    let theme = ThemeManager::current_theme();
+    let tool_style = Style::default().fg(theme.tool_fg);
     if !expanded {
         // Collapsed: show first line (display-width truncated), don't wrap.
         // Wrapping short summaries (like "Found 4 file(s)") across multiple lines
@@ -799,7 +833,7 @@ pub fn build_tool_body_block(
         let clean_first = strip_ansi_codes(clean_first);
         let preview = truncate_to_display_width(&clean_first, wrap_width.saturating_sub(3));
 
-        let mut result = vec![Line::from(preview)];
+        let mut result = vec![Line::from(Span::styled(preview, tool_style))];
         if total_lines > 1 {
             result.push(Line::from(vec![Span::styled(
                 format!("... +{} lines", total_lines - 1),
@@ -848,7 +882,7 @@ pub fn build_tool_body_block(
             lines.push(Line::from(vec![Span::styled(
                 "... (output too long, truncated) ...".to_string(),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme.warning)
                     .add_modifier(Modifier::BOLD),
             )]));
             break;
@@ -872,7 +906,10 @@ pub fn build_tool_body_block(
         // 带颜色输出的行：保留 ANSI 颜色渲染（对标参考实现 <Ansi> 组件），
         // 而不是剥掉全部转义序列导致彩色输出（git/ls/测试运行器等）褪色。
         if line.contains('\x1b') {
-            let spans = parse_ansi_text(line);
+            let mut spans = parse_ansi_text(line);
+            for span in &mut spans {
+                span.style = tool_style.patch(span.style);
+            }
             let rows = if line_spans_display_width(&spans) > wrap_width {
                 wrap_spans_to_width(spans, wrap_width)
             } else {
@@ -890,7 +927,7 @@ pub fn build_tool_body_block(
             // Manual wrapping logic (CJK-aware width check)
             if line_spans_display_width(&highlighted.spans) > wrap_width {
                 for wrapped in wrap_text_to_width(&clean_line, wrap_width) {
-                    lines.push(Line::from(wrapped));
+                    lines.push(Line::from(Span::styled(wrapped, tool_style)));
                 }
             } else {
                 lines.push(highlighted);
@@ -905,10 +942,7 @@ pub fn build_tool_body_block(
                     "  • ",
                     crate::ui::themes::theme::muted_style(),
                 ));
-                spans.push(Span::styled(
-                    trimmed[2..].to_string(),
-                    Style::default().fg(Color::White),
-                ));
+                spans.push(Span::styled(trimmed[2..].to_string(), tool_style));
             }
             // Check for JSON key-value patterns: "key": value
             else if trimmed.starts_with('"') {
@@ -917,15 +951,12 @@ pub fn build_tool_body_block(
                     let val = &trimmed[colon_pos + 3..].trim_end_matches(',');
                     spans.push(Span::styled(
                         format!("\"{}\"", key),
-                        Style::default().fg(Color::Blue),
+                        Style::default().fg(theme.keyword),
                     ));
                     spans.push(Span::styled(": ", crate::ui::themes::theme::muted_style()));
-                    spans.push(Span::styled(
-                        val.to_string(),
-                        Style::default().fg(Color::White),
-                    ));
+                    spans.push(Span::styled(val.to_string(), tool_style));
                 } else {
-                    spans.push(Span::styled(clean_line.to_string(), Style::default()));
+                    spans.push(Span::styled(clean_line.to_string(), tool_style));
                 }
             }
             // Check for Key: Value patterns (simple heuristic)
@@ -935,15 +966,12 @@ pub fn build_tool_body_block(
                 if !key.contains(char::is_whitespace) && key.len() < 30 {
                     spans.push(Span::styled(
                         key.to_string(),
-                        Style::default().fg(Color::Blue),
+                        Style::default().fg(theme.keyword),
                     ));
                     spans.push(Span::styled(": ", crate::ui::themes::theme::muted_style()));
-                    spans.push(Span::styled(
-                        val.to_string(),
-                        Style::default().fg(Color::White),
-                    ));
+                    spans.push(Span::styled(val.to_string(), tool_style));
                 } else {
-                    spans.push(Span::styled(clean_line.to_string(), Style::default()));
+                    spans.push(Span::styled(clean_line.to_string(), tool_style));
                 }
             }
             // Check for JSON brackets/braces (standalone)
@@ -960,17 +988,17 @@ pub fn build_tool_body_block(
                 spans.push(Span::styled(
                     clean_line.to_string(),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(theme.link_fg)
                         .add_modifier(Modifier::UNDERLINED),
                 ));
             } else {
-                spans.push(Span::styled(clean_line.to_string(), Style::default()));
+                spans.push(Span::styled(clean_line.to_string(), tool_style));
             }
 
             // Manual wrapping logic (CJK-aware width check)
             if line_spans_display_width(&spans) > wrap_width {
                 for wrapped in wrap_text_to_width(&clean_line, wrap_width) {
-                    lines.push(Line::from(wrapped));
+                    lines.push(Line::from(Span::styled(wrapped, tool_style)));
                 }
             } else {
                 lines.push(Line::from(spans));
@@ -987,8 +1015,8 @@ pub fn build_user_body_block(content: &str, wrap_width: usize) -> Vec<Line<'stat
     // 底色板走当前主题的 `user_message_bg`：13 套主题都定义了这个字段、
     // 却一直没有渲染引用 —— 用户消息「> 」与 assistant 正文毫无视觉区分。
     // 深色主题配深灰底、浅色主题配浅灰底，与 `Theme::user_fg` 同一套来源。
-    let bg = crate::ui::themes::ThemeManager::current_theme().user_message_bg;
-    let user_style = Style::default().fg(Color::White).bg(bg);
+    let theme = ThemeManager::current_theme();
+    let user_style = Style::default().fg(theme.user_fg).bg(theme.user_message_bg);
     let mut lines: Vec<Line<'static>> = Vec::new();
     for line in content.lines() {
         let clean = strip_ansi_codes(line);
@@ -1093,16 +1121,28 @@ fn diff_language(path: &str) -> &'static str {
 }
 
 pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'static>> {
+    let (mut metadata, mut body) = build_diff_block_parts(diff_content, wrap_width);
+    metadata.append(&mut body);
+    metadata
+}
+
+/// 渲染 diff 正文；文件路径直接位于对应 diff 段前，纯行号分段标题不再展示。
+pub fn build_diff_block_parts(
+    diff_content: &str,
+    wrap_width: usize,
+) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
+    let theme = ThemeManager::current_theme();
+    let metadata_lines = Vec::new();
     let mut lines = Vec::new();
     if wrap_width == 0 {
-        return lines;
+        return (metadata_lines, lines);
     }
 
     // 文件语言随行保存，后续文件不能改变前一个文件的高亮。
     let mut language = "text";
     let mut old_path = String::new();
     struct DiffLine {
-        line_type: u8, // 0: 其他，1: 分段，2: 新增，3: 删除，4: 上下文，5: 文件
+        line_type: u8, // 0: 其他，1: 分段标题，2: 新增，3: 删除，4: 上下文，5: 文件，6: 不可见 hunk 边界
         old_line: Option<usize>,
         new_line: Option<usize>,
         content: String,
@@ -1163,13 +1203,24 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
             remaining_old = old_count;
             remaining_new = new_count;
             in_hunk = remaining_old > 0 || remaining_new > 0;
-            parsed_lines.push(DiffLine {
-                line_type: 1,
-                old_line: None,
-                new_line: None,
-                content: format_hunk_header(line),
-                language,
-            });
+            if let Some(context) = hunk_header_context(line) {
+                parsed_lines.push(DiffLine {
+                    line_type: 1,
+                    old_line: None,
+                    new_line: None,
+                    content: context.to_string(),
+                    language,
+                });
+            } else {
+                // 不展示纯行号标题，但仍要标记 hunk 边界，避免跨 hunk 画间隔线。
+                parsed_lines.push(DiffLine {
+                    line_type: 6,
+                    old_line: None,
+                    new_line: None,
+                    content: String::new(),
+                    language,
+                });
+            }
             continue;
         }
 
@@ -1260,7 +1311,7 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
             "No changes detected.",
             crate::ui::themes::theme::muted_style(),
         )));
-        return lines;
+        return (metadata_lines, lines);
     }
 
     use crate::utils::markdown_parser::highlight_code_line;
@@ -1271,6 +1322,11 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
     let render_limit = total_lines.min(MAX_RENDER_LINES);
 
     for (_idx, line) in displayable_lines.iter().enumerate().take(render_limit) {
+        if line.line_type == 6 {
+            last_line_num = None;
+            continue;
+        }
+
         // 文件和分段标题本身就是跳跃标记，避免紧随的正文重复补间隔线。
         if line.line_type == 1 || line.line_type == 5 {
             last_line_num = None;
@@ -1281,7 +1337,7 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
             };
             let style = if line.line_type == 5 {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(theme.link_fg)
                     .add_modifier(Modifier::BOLD)
             } else {
                 crate::ui::themes::theme::muted_style()
@@ -1368,8 +1424,8 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
                     .map(|n| format!("{:width$}", n, width = gutter_width))
                     .unwrap_or_else(|| " ".repeat(gutter_width)),
                 "+",
-                Style::default().fg(Color::Green),
-                Some(Color::Indexed(22)),
+                Style::default().fg(theme.diff_added),
+                Some(theme.diff_added_dimmed),
             ),
             3 => (
                 // Del: Show old line num
@@ -1377,8 +1433,8 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
                     .map(|n| format!("{:width$}", n, width = gutter_width))
                     .unwrap_or_else(|| " ".repeat(gutter_width)),
                 "-",
-                Style::default().fg(Color::Red),
-                Some(Color::Indexed(52)),
+                Style::default().fg(theme.diff_removed),
+                Some(theme.diff_removed_dimmed),
             ),
             4 => (
                 // Context: Show new line num (or old if new is missing, but context usually has both)
@@ -1426,8 +1482,8 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
 
         // Marker
         let marker_style = match line.line_type {
-            2 => Style::default().fg(Color::Green),
-            3 => Style::default().fg(Color::Red),
+            2 => Style::default().fg(theme.diff_added),
+            3 => Style::default().fg(theme.diff_removed),
             _ => crate::ui::themes::theme::muted_style(),
         };
         spans.push(Span::styled(
@@ -1479,12 +1535,12 @@ pub fn build_diff_block(diff_content: &str, wrap_width: usize) -> Vec<Line<'stat
                 total_lines - MAX_RENDER_LINES
             ),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
         )]));
     }
 
-    lines
+    (metadata_lines, lines)
 }
 
 /// Diff 统计信息
@@ -1546,17 +1602,20 @@ pub fn calculate_diff_stats(diff_content: &str) -> DiffStats {
 
 /// 渲染 Diff 统计摘要
 pub fn render_diff_stats_summary(stats: &DiffStats) -> Line<'static> {
+    let theme = ThemeManager::current_theme();
     Line::from(vec![
         Span::styled(
             format!("+{}", stats.additions),
             Style::default()
-                .fg(Color::Green)
+                .fg(theme.diff_added)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(" ", Style::default()),
         Span::styled(
             format!("-{}", stats.deletions),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.diff_removed)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(" in {} file(s)", stats.files_changed),
@@ -1567,16 +1626,17 @@ pub fn render_diff_stats_summary(stats: &DiffStats) -> Line<'static> {
 
 /// 渲染折叠的 Diff 摘要
 pub fn render_collapsed_diff_summary(diff_content: &str, file_path: &str) -> Vec<Line<'static>> {
+    let theme = ThemeManager::current_theme();
     let stats = calculate_diff_stats(diff_content);
     let mut lines = Vec::new();
 
     // 文件路径
     lines.push(Line::from(vec![
-        Span::styled("", Style::default().fg(Color::Blue)),
+        Span::styled("", Style::default().fg(theme.primary)),
         Span::styled(
             file_path.to_string(),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(theme.link_fg)
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
@@ -1593,15 +1653,16 @@ pub fn render_expanded_diff(
     file_path: &str,
     wrap_width: usize,
 ) -> Vec<Line<'static>> {
+    let theme = ThemeManager::current_theme();
     let mut lines = Vec::new();
 
     // 文件路径标题
     lines.push(Line::from(vec![
-        Span::styled("", Style::default().fg(Color::Blue)),
+        Span::styled("", Style::default().fg(theme.primary)),
         Span::styled(
             file_path.to_string(),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(theme.link_fg)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -1859,9 +1920,9 @@ mod tests {
         }
     }
 
-    /// 无章节名时显示可读行区间，同一位置不重复补 `═`。
+    /// 纯行号分段标题不再占位；只有带章节名的 hunk 才保留标题，且不补间隔线。
     #[test]
-    fn hunk_headers_replace_the_gap_separator() {
+    fn numeric_hunk_locations_are_hidden_without_a_gap() {
         let diff = "@@ -1,2 +1,2 @@\n a\n-b\n+B\n\
 @@ -40,2 +40,2 @@\n c\n-d\n+D\n";
         let lines = build_diff_block(diff, 80);
@@ -1873,7 +1934,7 @@ mod tests {
         for range in ["1–2", "40–41"] {
             let label = crate::core::i18n::t1("ui.tool.diff_location").replace("{range}", range);
             assert!(
-                rendered.iter().any(|line| line.trim() == label),
+                !rendered.iter().any(|line| line.trim() == label),
                 "{rendered:#?}"
             );
         }
@@ -1917,35 +1978,39 @@ mod tests {
     /// 真实 diff 渲染复用统一语法库，并为任意文本保留正文及增删背景。
     #[test]
     fn diff_block_uses_shared_syntax_for_code_and_plain_text() {
-        for (path, content) in [
-            ("lib.c", "int answer = 42;"),
-            ("query.sql", "SELECT value FROM records;"),
-            ("Makefile", "all: target"),
-            ("notes.unknown_ext", "中文 arbitrary text"),
-        ] {
-            let language = crate::utils::syntax_highlight::language_for_path(path);
-            assert_eq!(diff_language(path), language);
-            let diff = format!("--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+{content}\n");
-            let lines = build_diff_block(&diff, 100);
-            let added = lines
-                .iter()
-                .find(|line| line.to_string().contains(content))
-                .unwrap();
-            let mut expected: Vec<Span<'static>> = vec![];
-            for span in crate::utils::syntax_highlight::highlight_line(content, language).spans {
-                let style = span.style.bg(Color::Indexed(22));
-                if let Some(last) = expected.last_mut().filter(|last| last.style == style) {
-                    last.content = format!("{}{}", last.content, span.content).into();
-                } else {
-                    expected.push(Span::styled(span.content, style));
+        let theme = crate::ui::themes::Theme::default_light();
+        ThemeManager::with_theme(&theme, || {
+            for (path, content) in [
+                ("lib.c", "int answer = 42;"),
+                ("query.sql", "SELECT value FROM records;"),
+                ("Makefile", "all: target"),
+                ("notes.unknown_ext", "中文 arbitrary text"),
+            ] {
+                let language = crate::utils::syntax_highlight::language_for_path(path);
+                assert_eq!(diff_language(path), language);
+                let diff = format!("--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+{content}\n");
+                let lines = build_diff_block(&diff, 100);
+                let added = lines
+                    .iter()
+                    .find(|line| line.to_string().contains(content))
+                    .unwrap();
+                let mut expected: Vec<Span<'static>> = vec![];
+                for span in crate::utils::syntax_highlight::highlight_line(content, language).spans
+                {
+                    let style = span.style.bg(theme.diff_added_dimmed);
+                    if let Some(last) = expected.last_mut().filter(|last| last.style == style) {
+                        last.content = format!("{}{}", last.content, span.content).into();
+                    } else {
+                        expected.push(Span::styled(span.content, style));
+                    }
                 }
+                assert_eq!(
+                    &added.spans[3..3 + expected.len()],
+                    expected.as_slice(),
+                    "{path}"
+                );
             }
-            assert_eq!(
-                &added.spans[3..3 + expected.len()],
-                expected.as_slice(),
-                "{path}"
-            );
-        }
+        });
     }
 
     #[test]
@@ -1953,11 +2018,12 @@ mod tests {
         let first = "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-let n = 1;\n+let n = 2;\n";
         let second =
             "--- a/settings.json\n+++ b/settings.json\n@@ -1 +1 @@\n-{\"n\":1}\n+{\"n\":2}\n";
-        let combined = build_diff_block(&format!("{first}{second}"), 80);
-        let rust = build_diff_block(first, 80);
-        let json = build_diff_block(second, 80);
-        assert_eq!(&combined[..rust.len()], rust.as_slice());
-        assert_eq!(&combined[rust.len()..], json.as_slice());
+        let (metadata, body) = build_diff_block_parts(&format!("{first}{second}"), 80);
+        let (rust_metadata, rust_body) = build_diff_block_parts(first, 80);
+        let (json_metadata, json_body) = build_diff_block_parts(second, 80);
+        // 定位元信息统一位于正文之前，分别比较两部分，仍校验每个文件的语法色。
+        assert_eq!(metadata, [rust_metadata, json_metadata].concat());
+        assert_eq!(body, [rust_body, json_body].concat());
         let stats = calculate_diff_stats(&format!("{first}{second}"));
         assert_eq!(
             (stats.additions, stats.deletions, stats.files_changed),
@@ -1966,13 +2032,17 @@ mod tests {
     }
 
     #[test]
-    fn diff_block_deleted_file_uses_old_path_and_range() {
+    fn diff_block_deleted_file_uses_old_path_without_range() {
         let diff = "--- a/old file.rs\t2026-01-01\n+++ /dev/null\n@@ -4,2 +3,0 @@\n-old\n-file\n\\ No newline at end of file\n";
         let lines = build_diff_block(diff, 80);
-        assert_eq!(lines[0].to_string(), "old file.rs");
+        let rendered: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        assert_eq!(rendered[0], "old file.rs");
         let label = crate::core::i18n::t1("ui.tool.diff_location").replace("{range}", "4–5");
-        assert_eq!(lines[1].to_string().trim(), label);
-        assert_eq!(lines.len(), 4);
+        assert!(
+            !rendered.iter().any(|line| line.trim() == label),
+            "{rendered:#?}"
+        );
+        assert_eq!(rendered.len(), 3);
     }
 
     #[test]
@@ -1995,6 +2065,54 @@ mod tests {
     }
 
     #[test]
+    fn csi_keyboard_sequences_are_removed_without_leaking_parameters() {
+        for sequence in [
+            "\x1b[13;5u",
+            "\x1b[57442;1:3u",
+            "\x1b[?25l",
+            "\x1b[1 q",
+            "\x1b[200~",
+            "\x1b[201~",
+        ] {
+            let text = format!("前{sequence}后");
+            assert_eq!(strip_ansi_codes(&text), "前后", "{sequence:?}");
+            let parsed: String = parse_ansi_text(&text)
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(parsed, "前后", "{sequence:?}");
+        }
+        let text = "\x1b[32mTaskList\x1b[13;5u\x1b[57442;1:3u\x1b[0m 3 tasks";
+        assert_eq!(strip_ansi_codes(text), "TaskList 3 tasks");
+        let spans = parse_ansi_text(text);
+        assert_eq!(spans[0].content, "TaskList");
+        assert_eq!(spans[0].style.fg, Some(Color::Green));
+        assert_eq!(
+            spans.iter().map(|s| s.content.as_ref()).collect::<String>(),
+            "TaskList 3 tasks"
+        );
+    }
+
+    #[test]
+    fn partial_csi_preserves_following_newline_and_unicode() {
+        for (input, expected) in [
+            ("before\x1b[57442;1:3", "before"),
+            ("before\x1b[13;\n后", "before\n后"),
+            ("before\x1b[13;后", "before后"),
+            ("plain [13;5u and 中文", "plain [13;5u and 中文"),
+        ] {
+            assert_eq!(strip_ansi_codes(input), expected);
+            assert_eq!(
+                parse_ansi_text(input)
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn sgr_256_and_truecolor_are_preserved() {
         let spans = parse_ansi_text("\x1b[38;5;196mred\x1b[0m plain");
         assert_eq!(spans[0].style.fg, Some(Color::Indexed(196)));
@@ -2012,6 +2130,83 @@ mod tests {
         assert_eq!(spans[0].style.fg, Some(Color::Red));
         assert!(!spans[1].style.add_modifier.contains(Modifier::BOLD));
         assert_eq!(spans[1].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn custom_theme_colors_tool_and_user_bodies_without_overriding_ansi() {
+        let mut theme = crate::ui::themes::Theme::default_light();
+        theme.tool_fg = Color::Rgb(12, 34, 56);
+        theme.user_fg = Color::Rgb(21, 43, 65);
+        theme.user_message_bg = Color::Rgb(230, 231, 232);
+        theme.keyword = Color::Rgb(67, 89, 101);
+        theme.link_fg = Color::Rgb(90, 70, 50);
+        ThemeManager::with_theme(&theme, || {
+            for expanded in [false, true] {
+                let lines = build_tool_body_block("plain output", 80, expanded);
+                assert_eq!(lines[0].spans[0].style.fg, Some(theme.tool_fg));
+            }
+            let lines = build_tool_body_block("- item\nkey: value\nsrc/file.txt", 80, true);
+            assert_eq!(lines[0].spans[1].style.fg, Some(theme.tool_fg));
+            assert_eq!(lines[1].spans[0].style.fg, Some(theme.keyword));
+            assert_eq!(lines[1].spans[2].style.fg, Some(theme.tool_fg));
+            assert_eq!(lines[2].spans[0].style.fg, Some(theme.link_fg));
+            let wrapped = build_tool_body_block("plain output", 4, true);
+            assert!(wrapped
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg == Some(theme.tool_fg)));
+            let user = build_user_body_block("短行\nwrapped user text", 8);
+            for line in user {
+                assert_eq!(line.width(), 8);
+                for span in line.spans {
+                    assert_eq!(span.style.fg, Some(theme.user_fg));
+                    assert_eq!(span.style.bg, Some(theme.user_message_bg));
+                }
+            }
+            let ansi = build_tool_body_block(
+                "\x1b[31mred\x1b[0m plain\x1b[39m reset\x1b[0m\n\x1b[38;5;196mindexed\x1b[0m\n\x1b[38;2;1;2;3mtruecolor\x1b[0m", 80, true,
+            );
+            assert_eq!(ansi[0].spans[0].style.fg, Some(Color::Red));
+            assert_eq!(ansi[0].spans[1].style.fg, Some(theme.tool_fg));
+            assert_eq!(ansi[0].spans[2].style.fg, Some(Color::Reset));
+            assert_eq!(ansi[1].spans[0].style.fg, Some(Color::Indexed(196)));
+            assert_eq!(ansi[2].spans[0].style.fg, Some(Color::Rgb(1, 2, 3)));
+        });
+    }
+
+    #[test]
+    fn custom_theme_colors_diff_parts_and_summaries() {
+        let mut theme = crate::ui::themes::Theme::default_light();
+        theme.diff_added = Color::Rgb(11, 22, 33);
+        theme.diff_removed = Color::Rgb(44, 55, 66);
+        theme.diff_added_dimmed = Color::Rgb(210, 220, 230);
+        theme.diff_removed_dimmed = Color::Rgb(230, 220, 210);
+        theme.link_fg = Color::Rgb(70, 80, 90);
+        let diff = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old text\n+new text\n";
+        ThemeManager::with_theme(&theme, || {
+            let (mut metadata, body) = build_diff_block_parts(diff, 80);
+            metadata.extend(body.iter().cloned());
+            assert_eq!(metadata[0].spans[0].style.fg, Some(theme.link_fg));
+            for (line, foreground, background) in [
+                (&metadata[1], theme.diff_removed, theme.diff_removed_dimmed),
+                (&metadata[2], theme.diff_added, theme.diff_added_dimmed),
+            ] {
+                assert_eq!(line.spans[2].style.fg, Some(foreground));
+                assert!(line
+                    .spans
+                    .iter()
+                    .all(|span| span.style.bg == Some(background)));
+            }
+            let summary = render_diff_stats_summary(&calculate_diff_stats(diff));
+            assert_eq!(summary.spans[0].style.fg, Some(theme.diff_added));
+            assert_eq!(summary.spans[2].style.fg, Some(theme.diff_removed));
+            for lines in [
+                render_collapsed_diff_summary(diff, "notes.txt"),
+                render_expanded_diff(diff, "notes.txt", 80),
+            ] {
+                assert_eq!(lines[0].spans[1].style.fg, Some(theme.link_fg));
+            }
+        });
     }
 
     #[test]

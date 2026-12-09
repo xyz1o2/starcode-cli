@@ -17,45 +17,6 @@ pub(crate) fn push_leading_system_messages(out: &mut Vec<StarMessage>, messages:
     out.extend_from_slice(&messages[..n]);
 }
 
-/// Estimate total character count of all messages.
-pub(crate) fn estimate_messages_chars(messages: &[StarMessage]) -> usize {
-    let mut total = 0;
-    for m in messages {
-        total += m.content.as_deref().map(|s| s.len()).unwrap_or(0);
-        if let Some(ref tool_calls) = m.tool_calls {
-            for tc in tool_calls {
-                total += tc.function.arguments.len();
-                total += tc.function.name.len();
-            }
-        }
-    }
-    total
-}
-
-/// Find the split point in non_system_msgs to preserve `fraction` of total chars.
-/// Returns the index in non_system_msgs at which to start keeping messages.
-pub(crate) fn find_compress_split_point(
-    non_system_msgs: &[StarMessage],
-    fraction: f64,
-) -> Option<usize> {
-    let total = estimate_messages_chars(non_system_msgs);
-    let target = (total as f64 * (1.0 - fraction)) as usize;
-    let mut accumulated = 0;
-    for (i, m) in non_system_msgs.iter().enumerate() {
-        accumulated += m.content.as_deref().map(|s| s.len()).unwrap_or(0);
-        if let Some(ref tool_calls) = m.tool_calls {
-            for tc in tool_calls {
-                accumulated += tc.function.arguments.len();
-                accumulated += tc.function.name.len();
-            }
-        }
-        if accumulated >= target {
-            return Some(i);
-        }
-    }
-    None
-}
-
 /// Normalize messages for LLM API - ensure empty messages have placeholders
 /// and filter out system markers that might confuse the model
 pub(crate) fn normalize_messages_for_llm(messages: &mut Vec<StarMessage>, supports_thinking: bool) {

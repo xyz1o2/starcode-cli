@@ -10,77 +10,62 @@ use std::path::Path;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
-/// Spawn background git status polling loop.
-///
-/// Architecture notes:
-/// - Runs as a tokio task (not a blocking thread)
-/// - Polls every 5 seconds
-/// - Sends git status updates to UI via agent_tx
-/// - Failure reasons are carried all the way into the log
-///   (`Status query failed (attempt N): <reason>`)
-/// - Permanently-not-a-repo failures stop the loop entirely (之前以 60s 的
-///   背退节奏永远空问下去，实测 new-api 这种解压目录就是 3 连无原因失败)
-/// - Other git errors back off exponentially to avoid log spam
+/// 后台刷新当前目录及其独立子仓库，结果只经消息通道更新 UI。
+/// 非仓库是可恢复的空状态：保留轮询以支持 `/cd`、新建仓库和仓库删除。
 pub fn spawn_git_status_loop(agent_tx: mpsc::Sender<AgentRequest>, _initial_cwd: PathBuf) {
     tokio::spawn(async move {
+        use crate::core::services::git_workspace::{
+            format_workspace_git_status, get_workspace_git_status,
+        };
+
         let mut consecutive_errors = 0u32;
+        let mut last_cwd = PathBuf::new();
         const MAX_BACKOFF_SECS: u64 = 60;
 
         loop {
-            // Follow the live process root so `/cd` refreshes the status line
-            // without restarting the loop or recreating the UI.
+            if agent_tx.is_closed() {
+                return;
+            }
             let cwd = crate::core::utils::paths::current_dir_cached().clone();
-            match crate::core::services::git_service::get_git_status(&cwd).await {
-                Ok(Some(status)) => {
-                    consecutive_errors = 0; // Reset on success
-                    let mut status_str = status.branch;
-                    let mut flags = Vec::new();
-                    if status.has_staged {
-                        flags.push("+");
-                    }
-                    if status.has_modified {
-                        flags.push("*");
-                    }
-                    if status.has_untracked {
-                        flags.push("?");
-                    }
-                    if !flags.is_empty() {
-                        status_str = format!("{} [{}]", status_str, flags.join(""));
-                    }
-                    let _ = agent_tx
-                        .send(AgentRequest::UpdateGitStatus(status_str))
-                        .await;
-                }
-                // git 成功但输出没有分支头：解析层的「不是工作树」语义。
-                // 这不是错误，重试也拿不到状态 —— 打一条说明后停止轮询。
-                Ok(None) => {
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[GIT] {}: 不含分支头的 status 输出，判定非工作树，轮询停止",
-                        cwd.display()
-                    ));
-                    return;
-                }
-                Err(reason) => {
-                    // 永久性的「这里不是仓库」：重试显然没用，直接收工。
-                    if crate::core::services::git_service::is_permanently_not_a_repo(&reason) {
+            if cwd != last_cwd {
+                consecutive_errors = 0;
+                last_cwd = cwd.clone();
+            }
+            let (status, errors) = match get_workspace_git_status(&cwd).await {
+                Ok(workspace) => (
+                    format_workspace_git_status(&cwd, &workspace),
+                    workspace.errors,
+                ),
+                Err(reason) => ("Git unavailable".to_string(), vec![(cwd.clone(), reason)]),
+            };
+            // 慢查询完成时 `/cd` 可能已经发生；不要用旧目录的结果覆盖新状态。
+            if *crate::core::utils::paths::current_dir_cached() != cwd {
+                continue;
+            }
+            if errors.is_empty() {
+                consecutive_errors = 0;
+            } else {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                if consecutive_errors <= 3 {
+                    for (path, reason) in &errors {
                         crate::utils::logging::append_debug_log_line(&format!(
-                            "[GIT] {}: {reason} —— 非 git 仓库，状态轮询停止",
-                            cwd.display()
-                        ));
-                        return;
-                    }
-                    consecutive_errors += 1;
-                    // Log first few errors, then suppress to avoid log spam
-                    if consecutive_errors <= 3 {
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[GIT] Status query failed (attempt {}): {reason}",
-                            consecutive_errors
+                            "[GIT] {}: {reason}",
+                            path.display()
                         ));
                     }
                 }
             }
-
-            // Adaptive polling interval: normal = 5s, on errors = exponential backoff
+            // 空串用于清除旧目录的分支和状态，不保留过期的成功结果。
+            if agent_tx
+                .send(AgentRequest::UpdateGitStatus {
+                    cwd: cwd.clone(),
+                    status,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
             let sleep_secs = if consecutive_errors == 0 {
                 5
             } else {

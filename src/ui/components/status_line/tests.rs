@@ -1,6 +1,53 @@
 //! 状态栏与 spinner 的测试。
 
 #[test]
+fn compaction_animation_is_ascii_stable_and_fits_narrow_widths() {
+    let mut state = crate::ui::state::ChatState::test_fixture();
+    state.is_processing = true;
+    state.compaction_started_at = Some(std::time::Instant::now());
+    state.current_status_line = Some("Waiting for provider response".into());
+    let label = crate::core::i18n::t1("ui.compaction.working");
+    let frames: Vec<_> = (0..24)
+        .map(crate::ui::components::common::spinner::get_compaction_frame)
+        .collect();
+    assert!(frames
+        .iter()
+        .all(|frame| frame.is_ascii() && frame.len() == 11));
+    assert_eq!(frames[0], frames[2]);
+    assert_ne!(frames[2], frames[3]);
+    for tick in [0, 3, 12, 23, u64::MAX] {
+        state.animation_tick = tick;
+        for width in [0, 1, 2, 3, 8, 16, 24, 44, 80, 120] {
+            let lines = processing_spinner_line(&state, width);
+            assert_eq!(lines.len(), 2);
+            assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+            let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+            if width >= 24 {
+                assert!(text.contains(&label), "{width}: {text}");
+            }
+            if width >= 44 {
+                assert!(text
+                    .contains(crate::ui::components::common::spinner::get_compaction_frame(tick)));
+            }
+            assert!(!text.contains("Waiting for provider"));
+        }
+    }
+    state.is_awaiting_confirmation = true;
+    assert!(
+        !crate::ui::utils::text::line_plain_text(&processing_spinner_line(&state, 80)[1])
+            .contains(&label)
+    );
+    state.is_awaiting_confirmation = false;
+    state.cancelling_since = Some(std::time::Instant::now());
+    assert!(
+        !crate::ui::utils::text::line_plain_text(&processing_spinner_line(&state, 80)[1])
+            .contains(&label)
+    );
+    state.is_processing = false;
+    assert!(processing_spinner_line(&state, 80).is_empty());
+}
+
+#[test]
 fn retry_progress_stays_visible_at_narrow_width_without_extra_rows() {
     let mut state = crate::ui::state::ChatState::test_fixture();
     state.is_processing = true;
@@ -39,11 +86,82 @@ fn retry_progress_stays_visible_at_narrow_width_without_extra_rows() {
 }
 
 use super::spinner::{
-    is_latin_phrase, text_color, SHIMMER_BAND_HALF_WIDTH, SHIMMER_GAP_COLUMNS,
-    SHIMMER_TICKS_PER_COLUMN, SPINNER_VERBS,
+    text_color, SHIMMER_BAND_HALF_WIDTH, SHIMMER_GAP_COLUMNS, SHIMMER_TICKS_PER_COLUMN,
+    SPINNER_VERBS,
 };
 use super::*;
 use crate::ui::themes::ThemeManager;
+
+#[test]
+fn subagent_view_suppresses_all_main_progress_states() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.current_status_line = Some("local request prep".into());
+    state.turn_tokens = 8700;
+    state.active_retry_status = Some("Retry 1/3".into());
+    assert!(!processing_spinner_line(&state, 120).is_empty());
+    state.viewing_agent_task_id = Some("child".into());
+    for awaiting in [false, true] {
+        state.is_awaiting_confirmation = awaiting;
+        assert!(processing_spinner_line(&state, 120).is_empty());
+    }
+    state.is_awaiting_confirmation = false;
+    state.viewing_agent_task_id = None;
+    assert!(!processing_spinner_line(&state, 120).is_empty());
+    assert!(state.is_processing);
+    assert_eq!(state.turn_tokens, 8700);
+}
+
+#[test]
+fn subagent_status_keeps_configuration_but_not_main_session_telemetry() {
+    let mut state = ChatState::test_fixture();
+    state.current_model = "configured-model".into();
+    state.network_offline = true;
+    state.fast_mode = true;
+    state.is_processing = true;
+    state.processing_started_at = Some(std::time::Instant::now());
+    state.total_cost = 12.34;
+    state.token_usage = Some(crate::types::StarUsage {
+        prompt_tokens: 4321,
+        total_tokens: 4321,
+        cache_read_tokens: 1234,
+        cache_telemetry_reported: true,
+        ..Default::default()
+    });
+    state.task_panel.task_manager = crate::core::tasks::manager::TaskManager::new();
+    state
+        .task_panel
+        .task_manager
+        .add_task(crate::core::tasks::models::TaskNode::new(
+            "main todo".into(),
+        ))
+        .unwrap();
+    state.task_panel.is_visible = false;
+    let summary = state.task_panel.get_summary().unwrap();
+    let text = |state: &ChatState| {
+        build_status_lines(state, 200)
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<String>()
+    };
+    let main = text(&state);
+    assert!(main.contains("4.3k") && main.contains("$12.34") && main.contains("◈"));
+    assert!(main.contains(&summary));
+    state.viewing_agent_task_id = Some("child".into());
+    let child = text(&state);
+    for label in ["configured-model", "OFFLINE", "fast", "default"] {
+        assert!(child.contains(label), "{child}");
+    }
+    for label in ["4.3k", "$12.34", "◈", "0s", &summary] {
+        assert!(!child.contains(label), "{child}");
+    }
+    state.pending_model_confirmation = true;
+    assert_eq!(build_status_lines(&state, 200).len(), 2);
+    state.pending_model_confirmation = false;
+    state.viewing_agent_task_id = None;
+    let restored = text(&state);
+    assert!(restored.contains("$12.34") && restored.contains(&summary));
+}
 
 /// 父模块的历史公开入口与子模块必须指向同一个实现，避免再次出现两份动词表。
 #[test]
@@ -73,7 +191,7 @@ fn processing_row_uses_spinner_animation_without_changing_its_frames() {
         let spans = &lines[1].spans;
         assert_eq!(
             spans[0].content,
-            format!(" {} ", frames[tick as usize % 10])
+            format!(" {} ", frames[(tick / 3) as usize % 10])
         );
         assert_eq!(
             spans[0].style.fg,
@@ -93,6 +211,211 @@ fn processing_row_uses_spinner_animation_without_changing_its_frames() {
         }
         assert_eq!(spans[segments.len() + 1].content, "…");
     }
+}
+
+/// 字形保持三帧再推进，且整圈始终单列，不推挤后面的标题。
+#[test]
+fn spinner_frames_hold_their_cadence_and_column_width() {
+    use crate::ui::components::common::spinner::get_spinner_frame;
+
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    for tick in 0..90 {
+        let frame = get_spinner_frame(tick);
+        assert_eq!(frame, frames[(tick / 3) as usize % frames.len()]);
+        assert_eq!(frame.width(), 1);
+    }
+    assert!(frames.contains(&get_spinner_frame(u64::MAX)));
+}
+
+/// 呼吸应逐帧平滑、跨周期连续；颜色不是 RGB 时保持主题语义色。
+#[test]
+fn spinner_breathing_is_smooth_and_periodic() {
+    let base = Color::Rgb(200, 200, 200);
+    let channel = |tick| match spinner::pulse_color(base, tick, 3) {
+        Color::Rgb(r, _, _) => r,
+        color => panic!("unexpected color: {color:?}"),
+    };
+    assert_eq!(channel(0), 140);
+    assert_eq!(channel(36), 200);
+    assert_eq!(channel(72), channel(0));
+    for tick in 0..72 {
+        assert!(channel(tick).abs_diff(channel(tick + 1)) <= 3);
+    }
+    assert_eq!(spinner::pulse_color(Color::Cyan, 12, 3), Color::Cyan);
+    assert_eq!(
+        spinner::pulse_color(base, 0, 0),
+        spinner::pulse_color(base, 24, 0)
+    );
+}
+
+/// 逐列缩小到零宽也不能溢出；普通状态、确认状态及宽字符共用同一预算。
+#[test]
+fn spinner_title_and_metadata_fit_every_terminal_width() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.current_tool_name = Some("Bash".into());
+    state.turn_tokens = 8700;
+    for awaiting in [false, true] {
+        state.is_awaiting_confirmation = awaiting;
+        for status in [
+            None,
+            Some("Running preflight checks"),
+            Some("Waiting for a very long provider response"),
+            Some("正在检查工具执行状态"),
+            Some("Checking 👩‍💻 deployment"),
+        ] {
+            state.current_status_line = status.map(str::to_string);
+            for width in 0..=120 {
+                let lines = processing_spinner_line(&state, width);
+                assert_eq!(lines.len(), 2);
+                for line in &lines {
+                    assert!(line.width() <= width as usize, "{width}: {line:?}");
+                }
+            }
+        }
+    }
+}
+
+/// 刚好容纳时钟时也要显示，不额外收费首组分隔符或一列括号。
+#[test]
+fn spinner_metadata_uses_exact_remaining_columns() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.current_status_line = Some("Working".into());
+    let lines = processing_spinner_line(&state, 16);
+    let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+    assert_eq!(text, " ⠋ Working… (0s)");
+    assert_eq!(lines[1].width(), 16);
+
+    let groups = vec![(Color::Gray, "0s".into()), (Color::Gray, "Bash".into())];
+    assert_eq!(fit_meta_groups(&groups, 2).len(), 1);
+    assert_eq!(fit_meta_groups(&groups, 9).len(), 3);
+}
+
+/// 确认等待优先保留完整短标题，而不是半句 Waiting for 或随机动词。
+#[test]
+fn narrow_spinner_keeps_a_complete_action_label() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    state.is_awaiting_confirmation = true;
+    let lines = processing_spinner_line(&state, 24);
+    let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+    assert_eq!(text, " ! Approval needed");
+    let lines = processing_spinner_line(&state, 12);
+    assert_eq!(
+        crate::ui::utils::text::line_plain_text(&lines[1]),
+        " ! Approve?"
+    );
+}
+
+/// 等待态不随动画时钟改变像素，不再让用户误以为系统仍在自动推进。
+#[test]
+fn approval_wait_is_static_and_has_contextual_actions() {
+    let mut state = ChatState::test_fixture();
+    state.is_awaiting_confirmation = true;
+    state.current_tool_name = Some("Bash".into());
+    state.active_retry_status = Some("Retry 1/3".into());
+    state.turn_tokens = 8700;
+    let baseline = processing_spinner_line(&state, 120);
+    let text = crate::ui::utils::text::line_plain_text(&baseline[1]);
+    assert!(text.contains("Waiting for your approval"), "{text}");
+    assert!(
+        text.contains("↑/↓ select · Enter confirm · Esc deny"),
+        "{text}"
+    );
+    assert!(text.contains("elapsed this turn"), "{text}");
+    assert!(!text.contains("interrupt") && !text.contains("tokens") && !text.contains("Bash"));
+    assert_eq!(baseline[0].width(), 0);
+    for tick in [1, 15, 60, 120] {
+        state.animation_tick = tick;
+        assert_eq!(processing_spinner_line(&state, 120), baseline);
+    }
+    state.confirmation_feedback_mode = true;
+    let lines = processing_spinner_line(&state, 120);
+    let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+    assert!(text.contains("Enter submit decision · Esc back"), "{text}");
+    assert!(!text.contains("Esc deny"), "{text}");
+}
+
+/// 问答等待不能显示审批或中断提示；宽度不足时保留完整的行动标题。
+#[test]
+fn question_wait_has_answer_specific_labels_and_actions() {
+    use crate::types::{ChatEntry, ConfirmationDetails, ConfirmationType, ToolConfirmation};
+    let mut state = ChatState::test_fixture();
+    state.is_awaiting_confirmation = true;
+    let confirmation = ToolConfirmation {
+        tool_name: "AskUserQuestion".into(),
+        operation_type: ConfirmationType::AskUserQuestion,
+        details: ConfirmationDetails::AskUserQuestion { questions: vec![] },
+        is_dangerous: false,
+        outcome: None,
+        outcome_state: Default::default(),
+        reason: None,
+        presentation: Default::default(),
+    };
+    state
+        .chat_history
+        .push(ChatEntry::assistant("").with_confirmation(confirmation));
+    state.pending_confirmation_entry_idx = Some(state.chat_history.len() - 1);
+    let lines = processing_spinner_line(&state, 120);
+    let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+    assert!(text.contains("Waiting for your answer"), "{text}");
+    assert!(text.contains("Enter confirm answer · Esc cancel"), "{text}");
+    assert!(!text.contains("approval") && !text.contains("deny") && !text.contains("interrupt"));
+    let lines = processing_spinner_line(&state, 24);
+    assert_eq!(
+        crate::ui::utils::text::line_plain_text(&lines[1]),
+        " ! Answer needed"
+    );
+    for width in 0..=120 {
+        assert!(processing_spinner_line(&state, width)
+            .iter()
+            .all(|line| line.width() <= width as usize));
+    }
+}
+
+/// 工具已在标题中出现时不再重复；相似工具名不应被误判为重复。
+#[test]
+fn tool_metadata_deduplicates_registered_and_mcp_display_names() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    for (tool, title, expected) in [
+        ("Bash", "Running Bash", "Bash"),
+        ("Bash", "Running Bash (2s) · building", "Bash"),
+        (
+            "mcp__exa__web_search",
+            "Running exa:web_search",
+            "exa:web_search",
+        ),
+    ] {
+        state.current_tool_name = Some(tool.into());
+        state.current_status_line = Some(title.into());
+        let lines = processing_spinner_line(&state, 160);
+        let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+        assert_eq!(text.matches(expected).count(), 1, "{text}");
+    }
+    state.current_tool_name = Some("Read".into());
+    state.current_status_line = Some("Running ReadFile".into());
+    let lines = processing_spinner_line(&state, 160);
+    assert!(crate::ui::utils::text::line_plain_text(&lines[1]).contains(" · Read"));
+    for id in ["one", "two", "three"] {
+        state
+            .tool_started_at
+            .insert(id.into(), std::time::Instant::now());
+    }
+    let lines = processing_spinner_line(&state, 160);
+    assert!(crate::ui::utils::text::line_plain_text(&lines[1]).contains("3 tools running"));
+}
+
+#[test]
+fn turn_elapsed_is_labeled_when_space_allows() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    let lines = processing_spinner_line(&state, 120);
+    let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+    assert!(text.contains("0s elapsed this turn"), "{text}");
+    let lines = processing_spinner_line(&state, 26);
+    assert!(crate::ui::utils::text::line_plain_text(&lines[1]).contains("0s this turn"));
 }
 
 /// 把分段还原成"高亮起止列"，方便断言光带位置。
@@ -300,23 +623,40 @@ fn shimmer_handles_empty_text() {
     assert!(shimmer_segments("", 0).is_empty());
 }
 
+/// 用户任务内容保留原语言，也不因描述较长而退回无信息量的兜底词。
 #[test]
-fn latin_phrases_pass_the_ui_text_gate() {
-    // 参照实现的动词表里有 Flambéing / Sautéing，带变音符号的拉丁词要放行
-    assert!(is_latin_phrase("Running tests"));
-    assert!(is_latin_phrase("Flambéing"));
-    assert!(is_latin_phrase("Wiring up the /login flow"));
+fn task_descriptions_preserve_their_language_and_real_action() {
+    use crate::core::tasks::models::{TaskNode, TaskStatus};
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    for description in [
+        "Running tests",
+        "正在完善前端页面",
+        "Fixing 前端页面",
+        "Running the focused regression tests for the current changes",
+    ] {
+        let mut node = TaskNode::new("task".into());
+        node.status = TaskStatus::InProgress;
+        node.active_form = Some(description.into());
+        let graph = &mut state.task_panel.task_manager.graph;
+        graph.nodes.clear();
+        graph.root_ids = vec![node.id.clone()];
+        graph.nodes.insert(node.id.clone(), node);
+        assert_eq!(in_progress_todo_verb(&state).as_deref(), Some(description));
+        let lines = processing_spinner_line(&state, 120);
+        assert!(crate::ui::utils::text::line_plain_text(&lines[1]).contains(description));
+    }
 }
 
 #[test]
-fn wide_script_fails_the_ui_text_gate() {
-    // 这条就是 bug 现场：中文 activeForm 不能进状态行
-    assert!(!is_latin_phrase("正在完善前端页面"));
-    assert!(!is_latin_phrase("Fixing 前端页面"));
-    assert!(!is_latin_phrase("shipping 前端页面"));
-    // 没有字母的纯符号也不算文案
-    assert!(!is_latin_phrase("---"));
-    assert!(!is_latin_phrase(""));
+fn missing_phase_uses_a_neutral_localized_fallback() {
+    let mut state = ChatState::test_fixture();
+    state.is_processing = true;
+    for id in [None, Some(1), Some(42)] {
+        state.active_message_id = id;
+        let lines = processing_spinner_line(&state, 120);
+        assert!(crate::ui::utils::text::line_plain_text(&lines[1]).starts_with(" ⠋ Working…"));
+    }
 }
 
 #[test]
@@ -329,7 +669,7 @@ fn cache_telemetry_shows_raw_counts_and_a_cross_provider_hit_rate() {
     };
     assert_eq!(
         format_cache_telemetry(Some(&read_only)).as_deref(),
-        Some("Cache last response: read 12.3k")
+        Some("◈ read 12.3k")
     );
 
     let write_only = crate::types::StarUsage {
@@ -339,7 +679,7 @@ fn cache_telemetry_shows_raw_counts_and_a_cross_provider_hit_rate() {
     };
     assert_eq!(
         format_cache_telemetry(Some(&write_only)).as_deref(),
-        Some("Cache last response: write 100")
+        Some("◈ write 100")
     );
     assert!(format_cache_telemetry(None).is_none());
     assert!(format_cache_telemetry(Some(&crate::types::StarUsage::default())).is_none());
@@ -360,7 +700,7 @@ fn cache_hit_rate_uses_input_side_denominator_for_openai_semantics() {
     assert!((rate - 90.0).abs() < 0.1, "got {rate}");
     assert_eq!(
         format_cache_telemetry(Some(&usage)).as_deref(),
-        Some("Cache last response: read 9.0k · 90%")
+        Some("◈ read 9.0k · 90%")
     );
 }
 
@@ -460,6 +800,7 @@ fn input_context_tokens_falls_back_when_total_omits_input() {
 fn warmup_actually_moves_the_spinner_in_a_real_theme() {
     let manager = ThemeManager::new();
     let theme = manager.current();
+    let _scope = ThemeManager::enter_theme(theme);
 
     // 冷态与暖态必须可区分。暖态取 40 秒静默（满格）。
     let cold = spinner_color(theme.primary, 0.0, 0.0, 0);
@@ -468,7 +809,7 @@ fn warmup_actually_moves_the_spinner_in_a_real_theme() {
         cold, warm,
         "spinner 必须真的从基色走到琥珀；两者相同说明变暖通道断了"
     );
-    assert_eq!(warm, Color::Rgb(222, 160, 40));
+    assert_eq!(warm, theme.warning);
 }
 
 /// 回归：`current_status_line` 里的**通知**不该出现在活动 spinner 行上。
@@ -709,8 +1050,10 @@ fn spinner_line_carries_one_interrupt_hint_in_one_wording() {
 #[test]
 fn a_slow_turn_warms_to_amber_and_never_to_red() {
     let base = Color::Rgb(10, 10, 10);
-    const WARM: Color = Color::Rgb(222, 160, 40);
-    const STALLED: Color = Color::Rgb(171, 43, 63);
+    let theme = crate::ui::themes::Theme::monokai();
+    let _scope = ThemeManager::enter_theme(&theme);
+    let warm = theme.warning;
+    let stalled = theme.error;
 
     // 未到阈值：保持主题色。
     assert_eq!(
@@ -727,7 +1070,7 @@ fn a_slow_turn_warms_to_amber_and_never_to_red() {
         0,
     );
     assert!(warming > 0.9, "40 秒静默应接近满格，实际 {warming}");
-    assert_eq!(spinner_color(base, warming, 0.0, 0), WARM);
+    assert_eq!(spinner_color(base, warming, 0.0, 0), warm);
 
     // 静默 5 分钟依然是琥珀，不是红：变暖强度会饱和，不会继续往红走。
     let long_wait = warmup_intensity(
@@ -735,8 +1078,8 @@ fn a_slow_turn_warms_to_amber_and_never_to_red() {
         0,
     );
     assert!(long_wait > 0.9, "变暖强度应饱和：{long_wait}");
-    assert_eq!(spinner_color(base, long_wait, 0.0, 0), WARM);
-    assert_ne!(spinner_color(base, long_wait, 0.0, 0), STALLED);
+    assert_eq!(spinner_color(base, long_wait, 0.0, 0), warm);
+    assert_ne!(spinner_color(base, long_wait, 0.0, 0), stalled);
 
     // 文字 span 完全不参与变暖，只在工具真报警时偏红。
     assert_eq!(text_color(base, 0.0), base);
@@ -744,7 +1087,7 @@ fn a_slow_turn_warms_to_amber_and_never_to_red() {
     let alarmed_text = text_color(base, 1.0);
     assert_ne!(alarmed_text, base, "工具报警时文字也应当偏红");
     assert_ne!(
-        alarmed_text, STALLED,
+        alarmed_text, stalled,
         "文字只跟着偏移 70%，不与 spinner 字形一样染满红 —— 整行全红会盖掉动词本身"
     );
 }
@@ -753,7 +1096,8 @@ fn a_slow_turn_warms_to_amber_and_never_to_red() {
 #[test]
 fn explicit_alarm_color_remains_available_to_spinner_helper() {
     let base = Color::Rgb(10, 10, 10);
-    const STALLED: Color = Color::Rgb(171, 43, 63);
+    let theme = crate::ui::themes::Theme::monokai();
+    let _scope = ThemeManager::enter_theme(&theme);
 
     let running = tool_stall_intensity(
         Some(std::time::Instant::now() - std::time::Duration::from_secs(5)),
@@ -770,7 +1114,7 @@ fn explicit_alarm_color_remains_available_to_spinner_helper() {
         "120 秒未结束的工具应满格报警，实际 {overdue}"
     );
     // 工具报警优先于变暖：正在跑一个四分钟的构建恰恰最该让人知道它在占资源。
-    assert_eq!(spinner_color(base, 1.0, overdue, 0), STALLED);
+    assert_eq!(spinner_color(base, 1.0, overdue, 0), theme.error);
 }
 
 /// 慢工具不等于执行失败：真实行构建只让字形变暖，不把文字、时钟和 token 染红。
@@ -807,7 +1151,7 @@ fn elapsed_tool_wait_does_not_color_processing_row_as_error() {
                     theme.primary_shimmer,
                     theme.secondary,
                     theme.inactive,
-                    Color::DarkGray,
+                    theme.subtle,
                 ]
                 .contains(&color),
                 "unexpected wait color: {color:?}"
@@ -816,10 +1160,7 @@ fn elapsed_tool_wait_does_not_color_processing_row_as_error() {
     }
     state.is_awaiting_confirmation = true;
     let lines = processing_spinner_line(&state, 120);
-    assert_eq!(
-        lines[1].spans[0].style.fg,
-        Some(spinner_color(theme.primary, 0.0, 0.0, state.animation_tick))
-    );
+    assert_eq!(lines[1].spans[0].style.fg, Some(theme.warning));
 }
 
 /// 回归：`current_status_line` 此前全仓 40+ 处写入、零处渲染。
@@ -840,7 +1181,7 @@ fn explicit_phase_replaces_random_verb_and_normalizes_ellipsis() {
     assert_eq!(text.matches("Analyzing task complexity").count(), 1);
     assert_eq!(text.matches('…').count(), 1);
     assert!(!text.contains("..."));
-    assert!(!text.contains(turn_spinner_verb(&state)));
+    assert!(!text.contains("Working"));
     assert!(text.contains("esc to interrupt"));
     crate::ui::test_support::assert_lines_render!("spinner_explicit_phase", 100, 2, &lines);
 }

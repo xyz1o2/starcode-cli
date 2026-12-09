@@ -4,8 +4,9 @@
 //! 信息转换成 styled lines。共享的 `truncate_to_width` 仍由父模块提供。
 
 use super::{truncate_to_width, Alignment};
+use crate::ui::themes::ThemeManager;
 use crate::ui::utils::render::display_width;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 /// 把各列的自然宽度压进 `max_width`，**保证**渲染后的总宽不超限
@@ -121,6 +122,7 @@ pub(super) fn render_table(
     alignments: &[pulldown_cmark::Alignment],
     max_width: Option<usize>,
 ) {
+    let theme = ThemeManager::current_theme();
     if rows.is_empty() {
         return;
     }
@@ -149,7 +151,10 @@ pub(super) fn render_table(
             for row in rows {
                 let compact = row.join(" | ");
                 for line in crate::ui::utils::render::wrap_text_to_width(&compact, max_w) {
-                    lines.push(Line::from(line));
+                    lines.push(Line::from(Span::styled(
+                        line,
+                        Style::default().fg(theme.foreground),
+                    )));
                 }
             }
             return;
@@ -172,10 +177,10 @@ pub(super) fn render_table(
     let adjusted_widths = fit_column_widths(&col_widths, max_width);
 
     let header_style = Style::default()
-        .fg(Color::Cyan)
+        .fg(theme.primary)
         .add_modifier(Modifier::BOLD);
-    let body_style = Style::default();
-    let border_style = Style::default().fg(Color::DarkGray);
+    let body_style = Style::default().fg(theme.foreground);
+    let border_style = Style::default().fg(theme.border);
 
     // Convert pulldown_cmark Alignment to local Alignment for padding logic
     let col_alignments: Vec<Alignment> = alignments

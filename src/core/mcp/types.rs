@@ -86,6 +86,28 @@ pub struct MCPTool {
     pub name: String,
     pub description: String,
     pub input_schema: serde_json::Value,
+    /// 远端标注只作为分类证据，不能据此跳过权限检查。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<serde_json::Value>,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+impl MCPTool {
+    /// 只接收明确的布尔标志，不能把字符串 false 当作真。
+    pub fn requires_user_interaction(&self) -> bool {
+        self.annotations
+            .as_ref()
+            .and_then(|value| value.get("requiresUserInteraction"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || self
+                .meta
+                .as_ref()
+                .and_then(|value| value.get("anthropic/requiresUserInteraction"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

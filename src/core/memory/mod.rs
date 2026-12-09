@@ -123,7 +123,6 @@ pub struct ErrorPattern {
 
 /// Memory manager - handles loading and saving memory
 pub struct MemoryManager {
-    project_root: PathBuf,
     memory_dir: PathBuf,
 }
 
@@ -131,10 +130,7 @@ impl MemoryManager {
     /// Create a new memory manager
     pub fn new(project_root: &Path) -> Self {
         let memory_dir = project_root.join(".star").join("memory");
-        Self {
-            project_root: project_root.to_path_buf(),
-            memory_dir,
-        }
+        Self { memory_dir }
     }
 
     /// Ensure memory directory exists

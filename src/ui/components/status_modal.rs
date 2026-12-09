@@ -4,7 +4,7 @@ use crate::ui::utils::status::{
 };
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph},
     Frame,
@@ -59,20 +59,19 @@ fn setting_outcome_label(
 }
 
 fn context_window_detail_lines(state: &ChatState) -> Vec<Line<'static>> {
+    let theme = state.theme_manager.current();
     let requested = requested_context_selection(state)
         .map(crate::core::context_policy::ContextWindowSelection::display)
         .unwrap_or_else(|| "Waiting for worker".to_string());
     let mut lines = vec![
         Line::from(Span::styled(
             "Context Window",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
         Line::from(Span::styled(
             format!("Requested: {}", requested),
-            Style::default().fg(Color::White),
+            Style::default().fg(theme.foreground),
         )),
     ];
 
@@ -88,7 +87,7 @@ fn context_window_detail_lines(state: &ChatState) -> Vec<Line<'static>> {
             .unwrap_or_else(|| "unchanged".to_string());
         lines.push(Line::from(Span::styled(
             format!("Pending #{}: {}", pending.ui_revision, selection),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(theme.warning),
         )));
     }
 
@@ -97,7 +96,7 @@ fn context_window_detail_lines(state: &ChatState) -> Vec<Line<'static>> {
         let active = crate::core::context_policy::format_context_window(policy.effective_tokens);
         lines.push(Line::from(Span::styled(
             format!("Active: {} ({})", active, policy.source.label()),
-            Style::default().fg(Color::White),
+            Style::default().fg(theme.foreground),
         )));
         if policy.nominal_tokens != policy.effective_tokens {
             lines.push(Line::from(Span::styled(
@@ -105,7 +104,7 @@ fn context_window_detail_lines(state: &ChatState) -> Vec<Line<'static>> {
                     "Selected capacity: {}",
                     crate::core::context_policy::format_context_window(policy.nominal_tokens)
                 ),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme.warning),
             )));
         }
     }
@@ -116,7 +115,7 @@ fn context_window_detail_lines(state: &ChatState) -> Vec<Line<'static>> {
                 "Last result: {}",
                 setting_outcome_label(acknowledgement.outcome)
             ),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(theme.subtle),
         )));
         if let Some(reason) = acknowledgement.reason.as_deref().or(acknowledgement
             .snapshot
@@ -127,7 +126,7 @@ fn context_window_detail_lines(state: &ChatState) -> Vec<Line<'static>> {
         {
             lines.push(Line::from(Span::styled(
                 reason.to_string(),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme.warning),
             )));
         }
     }
@@ -155,7 +154,7 @@ fn context_window_detail_lines(state: &ChatState) -> Vec<Line<'static>> {
         Line::default(),
         Line::from(Span::styled(
             "Auto follows provider/model capability. Custom values stay exact.",
-            Style::default().fg(Color::Gray),
+            Style::default().fg(theme.subtle),
         )),
         Line::default(),
         Line::from(Span::styled(
@@ -271,6 +270,7 @@ const SETTING_ITEMS: &[SettingItem] = &[
 ];
 
 fn build_setting_lines(state: &ChatState, selected: usize) -> Vec<ListItem<'static>> {
+    let theme = state.theme_manager.current();
     SETTING_ITEMS
         .iter()
         .enumerate()
@@ -279,20 +279,20 @@ fn build_setting_lines(state: &ChatState, selected: usize) -> Vec<ListItem<'stat
             let is_selected = i == selected;
             let style = if is_selected {
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(theme.foreground)
+                    .bg(theme.selection_bg)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(theme.foreground)
             };
             let line = Line::from(vec![
                 Span::styled(format!("{:<18}", item.label), style),
                 Span::styled(
                     value,
                     style.fg(if is_selected {
-                        Color::Black
+                        theme.foreground
                     } else {
-                        Color::Gray
+                        theme.subtle
                     }),
                 ),
             ]);
@@ -302,6 +302,7 @@ fn build_setting_lines(state: &ChatState, selected: usize) -> Vec<ListItem<'stat
 }
 
 fn build_detail_lines(state: &ChatState, selected: usize) -> Vec<Line<'static>> {
+    let theme = state.theme_manager.current();
     if selected >= SETTING_ITEMS.len() {
         return vec![];
     }
@@ -313,19 +314,17 @@ fn build_detail_lines(state: &ChatState, selected: usize) -> Vec<Line<'static>> 
     vec![
         Line::from(Span::styled(
             item.label,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
         Line::from(Span::styled(
             format!("Current: {}", value),
-            Style::default().fg(Color::White),
+            Style::default().fg(theme.foreground),
         )),
         Line::default(),
         Line::from(Span::styled(
             item.description,
-            Style::default().fg(Color::Gray),
+            Style::default().fg(theme.subtle),
         )),
         Line::default(),
         Line::from(Span::styled(
@@ -342,12 +341,15 @@ fn build_detail_lines(state: &ChatState, selected: usize) -> Vec<Line<'static>> 
 /// 全仓库只被赋 `false`：按键侧照常消费 Esc/↑/↓/Enter，渲染侧却什么都不画，
 /// 于是「看不见的窗口把按键全吃掉」。
 pub fn render_status_modal(f: &mut Frame, area: Rect, state: &ChatState) {
+    let theme = state.theme_manager.current();
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(theme);
     let area = centered_rect(70, 50, area);
     let block = Block::default()
+        .style(Style::default().fg(theme.foreground).bg(theme.background))
         .title(" Settings ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(Style::default().fg(theme.info));
 
     f.render_widget(Clear, area);
     f.render_widget(block.clone(), area);
@@ -366,7 +368,7 @@ pub fn render_status_modal(f: &mut Frame, area: Rect, state: &ChatState) {
                 .borders(Borders::RIGHT)
                 .border_style(crate::ui::themes::theme::muted_style()),
         )
-        .highlight_style(Style::default().bg(Color::DarkGray));
+        .highlight_style(Style::default().fg(theme.foreground).bg(theme.selection_bg));
 
     let mut list_state = ListState::default();
     list_state.select(Some(state.settings_selected_index));
@@ -432,4 +434,48 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::themes::{Theme, ThemeManager};
+    use ratatui::{backend::TestBackend, style::Color, Terminal};
+
+    #[test]
+    fn settings_use_state_theme_for_body_and_selection() {
+        let mut state = ChatState::test_fixture();
+        state.settings_selected_index = 0;
+        let theme = state.theme_manager.current_mut();
+        theme.foreground = Color::Rgb(12, 34, 56);
+        theme.selection_bg = Color::Rgb(178, 190, 212);
+        theme.info = Color::Rgb(67, 89, 101);
+        let theme = theme.clone();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        // 外层主题故意不同，直接绘制仍应优先使用 state 自己的调色板。
+        ThemeManager::with_theme(&Theme::monokai(), || {
+            terminal
+                .draw(|f| render_status_modal(f, f.area(), &state))
+                .unwrap();
+        });
+        let buffer = terminal.backend().buffer();
+        let find = |label: &str| {
+            for y in 0..40 {
+                let row: String = (0..120).map(|x| buffer[(x, y)].symbol()).collect();
+                if let Some(x) = row.find(label) {
+                    return &buffer[(row[..x].chars().count() as u16, y)];
+                }
+            }
+            panic!("未找到设置项 {label}");
+        };
+        let selected = find("Model");
+        assert_eq!(selected.fg, theme.foreground);
+        assert_eq!(selected.bg, theme.selection_bg);
+        assert_eq!(find("Provider").fg, theme.foreground);
+        assert_eq!(find("Settings").fg, theme.info);
+        assert_eq!(
+            build_detail_lines(&state, 0)[2].spans[0].style.fg,
+            Some(theme.foreground)
+        );
+    }
 }

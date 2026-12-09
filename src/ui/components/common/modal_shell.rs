@@ -31,7 +31,8 @@ impl Default for ModalSpec {
             percent_x: 70,
             percent_y: 60,
             title: String::new(),
-            accent: Color::Cyan,
+            // 默认强调色跟随当前主题的 primary（无上下文时取共享快照）。
+            accent: crate::ui::themes::theme::ThemeManager::current_theme().primary,
             size: None,
         }
     }
@@ -115,10 +116,8 @@ pub fn with_footer(inner: Rect) -> (Rect, Rect) {
 /// Footer key-hint bar: `[(key, label), ...]` rendered dim with bright keys.
 /// 使用当前会话的主题（通过全局默认主题获取）。
 pub fn footer_hints(hints: &[(&str, &str)]) -> Line<'static> {
-    // 使用默认主题颜色。大多数调用点都有 state，但签名已经在很多地方使用，
-    // 为了避免破坏性更改，使用 primary 色的合理默认值。
-    use crate::ui::themes::theme::Theme;
-    let theme = Theme::default_dark(); // 回退到默认深色主题
+    // 无 state 的签名保持不变：取当前绘制作用域/共享快照主题，而非默认深色主题。
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     let mut spans: Vec<Span> = vec![Span::raw(" ")];
     for (i, (key, label)) in hints.iter().enumerate() {
         if i > 0 {
@@ -144,8 +143,8 @@ pub fn footer_hints(hints: &[(&str, &str)]) -> Line<'static> {
 /// Status icon for list rows: connected / error / disabled (shape + color so
 /// it also works in colorblind mode).
 pub fn status_spans(connected: bool, disabled: bool) -> Vec<Span<'static>> {
-    use crate::ui::themes::theme::Theme;
-    let theme = Theme::default_dark();
+    // 状态色取当前主题的 success/error，保留形状区分。
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     if disabled {
         return vec![Span::styled("○", crate::ui::themes::theme::muted_style())];
     }
@@ -158,8 +157,8 @@ pub fn status_spans(connected: bool, disabled: bool) -> Vec<Span<'static>> {
 /// Build highlight/normal styles for row `index` given `selected`.
 /// 使用主题颜色而不是硬编码，与主 UI 保持一致。
 pub fn row_style(index: usize, selected: usize) -> Style {
-    use crate::ui::themes::theme::Theme;
-    let theme = Theme::default_dark();
+    // 选中行：selection_bg + foreground，不固定黑白。
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     if index == selected {
         Style::default()
             .bg(theme.selection_bg)
@@ -183,6 +182,41 @@ pub fn render_body(f: &mut Frame<'_>, body: Rect, lines: Vec<Line<'static>>) {
 mod tests {
     use super::*;
     use crate::ui::test_support::capture;
+
+    #[test]
+    fn common_widgets_use_custom_body_selection_and_status_colors() {
+        use crate::ui::themes::{Theme, ThemeManager};
+
+        let mut theme = Theme::default_light();
+        theme.foreground = Color::Rgb(21, 32, 43);
+        theme.selection_bg = Color::Rgb(154, 165, 176);
+        theme.success = Color::Rgb(61, 72, 83);
+        theme.error = Color::Rgb(94, 105, 116);
+        theme.warning = Color::Rgb(127, 138, 149);
+        theme.info = Color::Rgb(160, 171, 182);
+        ThemeManager::with_theme(&theme, || {
+            assert_eq!(row_style(1, 0).fg, Some(theme.foreground));
+            let selected = row_style(0, 0);
+            assert_eq!(selected.fg, Some(theme.foreground));
+            assert_eq!(selected.bg, Some(theme.selection_bg));
+            assert_eq!(status_spans(true, false)[0].style.fg, Some(theme.success));
+            assert_eq!(status_spans(false, false)[0].style.fg, Some(theme.error));
+            for (status, color) in [
+                ("success", theme.success),
+                ("error", theme.error),
+                ("warning", theme.warning),
+                ("info", theme.info),
+            ] {
+                assert_eq!(
+                    super::super::render_status_icon(status).style.fg,
+                    Some(color)
+                );
+            }
+            let buttons = super::super::render_action_buttons(&[("y", "yes"), ("n", "no")], 0);
+            assert_eq!(buttons[0].spans[0].style.fg, Some(theme.foreground));
+            assert_eq!(buttons[0].spans[0].style.bg, Some(theme.selection_bg));
+        });
+    }
 
     #[test]
     fn fixed_modal_shell_stays_within_tiny_and_offset_areas() {

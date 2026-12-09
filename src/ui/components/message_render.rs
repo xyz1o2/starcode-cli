@@ -15,8 +15,9 @@ pub(crate) fn render_non_tool_entry_blocks(
     wrap_width: usize,
     _is_sub_transcript: bool,
 ) -> Vec<Vec<Line<'static>>> {
-    let mut blocks = Vec::new();
     let theme = state.theme_manager.current();
+    let _theme_scope = crate::ui::themes::ThemeManager::enter_theme(theme);
+    let mut blocks = Vec::new();
     let is_status_line = |s: &str| {
         let t = s.trim();
         crate::core::i18n::status_prefixes()
@@ -149,11 +150,18 @@ pub(crate) fn render_non_tool_entry_blocks(
                             ),
                         }
                     };
+                    let thinking_marker = if is_streaming_now && !cancelling {
+                        crate::ui::components::common::spinner::get_thinking_marker_frame(
+                            state.animation_tick,
+                        )
+                    } else {
+                        entry.reasoning_finished_marker.as_deref().unwrap_or("∴")
+                    };
 
                     if is_expanded {
                         // 展开态：头部（不重复展开提示）
                         let mut header = vec![Line::from(vec![
-                            Span::styled("∴ ", label_style),
+                            Span::styled(format!("{} ", thinking_marker), label_style),
                             Span::styled(header_text, label_style),
                         ])];
                         super::chat_history::apply_expanded_block_background(
@@ -308,7 +316,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                         // 新策略：折叠 + 进行中时显示简短占位符（不带展开提示），
                         // 折叠 + 已完成时显示完整标题（带展开提示）。
                         let header_spans = vec![
-                            Span::styled("∴ ", label_style),
+                            Span::styled(format!("{} ", thinking_marker), label_style),
                             Span::styled(header_text.clone(), label_style),
                             Span::styled(
                                 format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
@@ -328,7 +336,7 @@ pub(crate) fn render_non_tool_entry_blocks(
                         // 结构恒定 → 只有标签文案变化（"Thinking…" → "Thought for
                         // 14s"，+6 列），绝大多数终端不会因此折行。
                         let header_spans = vec![
-                            Span::styled("∴ ", label_style),
+                            Span::styled(format!("{} ", thinking_marker), label_style),
                             Span::styled(header_text, label_style),
                             Span::styled(
                                 format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
@@ -609,60 +617,6 @@ fn thinking_line_spans(chunk: &str, base: Style, at_line_start: bool) -> Vec<Spa
     spans
 }
 
-fn recent_thinking_preview_lines(
-    reasoning: &str,
-    max_width: usize,
-    max_lines: usize,
-) -> Vec<String> {
-    if reasoning.is_empty() || max_lines == 0 {
-        return Vec::new();
-    }
-
-    let mut visual_lines = Vec::new();
-    for raw_line in reasoning.lines() {
-        push_wrapped_preview_line(&mut visual_lines, raw_line.trim(), max_width);
-    }
-
-    if visual_lines.is_empty() {
-        return Vec::new();
-    }
-
-    let omitted = visual_lines.len().saturating_sub(max_lines);
-    let mut preview: Vec<String> = visual_lines.into_iter().skip(omitted).collect();
-    if omitted > 0 {
-        if let Some(first) = preview.first_mut() {
-            *first = format!("...{}", first);
-        }
-    }
-    preview
-}
-
-fn push_wrapped_preview_line(out: &mut Vec<String>, line: &str, max_width: usize) {
-    if line.is_empty() {
-        return;
-    }
-
-    let max_width = max_width.max(1);
-    let mut current = String::new();
-    let mut width = 0usize;
-
-    for ch in line.chars() {
-        // 与 ratatui 的缓冲区度量保持一致（见 render::display_width）
-        let ch_width = crate::ui::utils::render::char_display_width(ch).max(1);
-        if width > 0 && width + ch_width > max_width {
-            out.push(current);
-            current = String::new();
-            width = 0;
-        }
-        current.push(ch);
-        width += ch_width;
-    }
-
-    if !current.is_empty() {
-        out.push(current);
-    }
-}
-
 /// thinking 耗时展示（对标 Claude Code `Thought for 14s`）：秒向上取整、
 /// 最少显示 1s，超过 1 分钟显示 `Xm Ys`。
 fn format_thinking_duration(ms: u128) -> String {
@@ -694,6 +648,23 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
+
+    #[test]
+    fn direct_message_render_uses_state_theme_and_restores_outer_scope() {
+        let mut state = ChatState::test_fixture();
+        let mut theme = crate::ui::themes::Theme::default_light();
+        theme.user_fg = Color::Rgb(31, 47, 63);
+        theme.user_message_bg = Color::Rgb(220, 221, 222);
+        *state.theme_manager.current_mut() = theme.clone();
+        let outer = crate::ui::themes::Theme::default_dark();
+        crate::ui::themes::ThemeManager::with_theme(&outer, || {
+            let entry = crate::types::ChatEntry::user("message");
+            let blocks = render_non_tool_entry_blocks(&state, &entry, usize::MAX, 44, false);
+            assert_eq!(blocks[0][0].spans[1].style.fg, Some(theme.user_fg));
+            assert_eq!(blocks[0][0].spans[1].style.bg, Some(theme.user_message_bg));
+            assert_eq!(*crate::ui::themes::ThemeManager::current_theme(), outer);
+        });
+    }
 
     #[test]
     fn sent_image_metadata_is_visible() {

@@ -80,7 +80,7 @@ fn render_provider_selection_overlay(
         })
         .collect();
 
-    render_centered_list(f, f.area(), "Providers", items, None);
+    render_centered_list(f, f.area(), "Providers", items, None, theme);
 }
 
 fn render_session_selection_overlay(
@@ -102,7 +102,14 @@ fn render_session_selection_overlay(
         } else {
             i18n::t1("ui.log_selector.no_sessions")
         };
-        render_centered_list(f, f.area(), &title, vec![ListItem::new(message)], None);
+        render_centered_list(
+            f,
+            f.area(),
+            &title,
+            vec![ListItem::new(message)],
+            None,
+            theme,
+        );
         return;
     }
     let sessions =
@@ -142,7 +149,7 @@ fn render_session_selection_overlay(
 
     let selected =
         (state.selected_session_index < items.len()).then_some(state.selected_session_index);
-    render_centered_list(f, f.area(), &title, items, selected);
+    render_centered_list(f, f.area(), &title, items, selected, theme);
 }
 
 fn render_centered_list(
@@ -151,6 +158,7 @@ fn render_centered_list(
     title: &str,
     items: Vec<ListItem<'_>>,
     selected: Option<usize>,
+    theme: &Theme,
 ) {
     let visible = items.len().clamp(1, 10);
     let popup_area = centered_rect(68, (visible as u16) + 4, area);
@@ -160,7 +168,7 @@ fn render_centered_list(
             .border_type(BorderType::Rounded)
             .border_style(crate::ui::themes::theme::muted_style())
             .title(format!(" {} ", title))
-            .title_style(Style::default().fg(Color::Cyan)),
+            .title_style(Style::default().fg(theme.info)),
     );
 
     f.render_widget(Clear, popup_area);

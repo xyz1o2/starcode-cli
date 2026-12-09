@@ -1,7 +1,7 @@
 /// Export functionality — export conversation to file or clipboard.
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
@@ -68,6 +68,8 @@ impl ExportState {
 
 /// Render export dialog
 pub fn render_export_dialog(f: &mut Frame, state: &ExportState, area: Rect) {
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -84,14 +86,14 @@ pub fn render_export_dialog(f: &mut Frame, state: &ExportState, area: Rect) {
     let block = Block::default()
         .title(" Export Conversation ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(Style::default().fg(theme.border));
 
     f.render_widget(block, area);
 
     // Title
     let title = Line::from(vec![Span::styled(
         "  Export conversation to file",
-        Style::default().fg(Color::White),
+        Style::default().fg(theme.foreground),
     )]);
     f.render_widget(Paragraph::new(title), chunks[0]);
 
@@ -100,9 +102,7 @@ pub fn render_export_dialog(f: &mut Frame, state: &ExportState, area: Rect) {
         Span::styled("  Format: ", crate::ui::themes::theme::muted_style()),
         Span::styled(
             state.format.name(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
         ),
         Span::styled(" (Tab to change)", crate::ui::themes::theme::muted_style()),
     ]);
@@ -111,7 +111,7 @@ pub fn render_export_dialog(f: &mut Frame, state: &ExportState, area: Rect) {
     // Filename
     let filename_line = Line::from(vec![
         Span::styled("  File: ", crate::ui::themes::theme::muted_style()),
-        Span::styled(state.filename.clone(), Style::default().fg(Color::Yellow)),
+        Span::styled(state.filename.clone(), Style::default().fg(theme.warning)),
     ]);
     f.render_widget(Paragraph::new(filename_line), chunks[2]);
 
@@ -124,9 +124,9 @@ pub fn render_export_dialog(f: &mut Frame, state: &ExportState, area: Rect) {
         Span::styled(
             if state.include_metadata { "Yes" } else { "No" },
             Style::default().fg(if state.include_metadata {
-                Color::Green
+                theme.success
             } else {
-                Color::Red
+                theme.error
             }),
         ),
         Span::styled(
@@ -140,9 +140,9 @@ pub fn render_export_dialog(f: &mut Frame, state: &ExportState, area: Rect) {
                 "No"
             },
             Style::default().fg(if state.include_tool_calls {
-                Color::Green
+                theme.success
             } else {
-                Color::Red
+                theme.error
             }),
         ),
     ]);

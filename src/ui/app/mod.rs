@@ -42,8 +42,22 @@ pub struct RenderOutput {
     pub bg_selector_area: Option<Rect>,
 }
 
+fn scroll_to_bottom_area(chat_area: Rect) -> Option<Rect> {
+    if chat_area.width == 0 || chat_area.height == 0 {
+        return None;
+    }
+    let width = chat_area.width.min(18);
+    Some(Rect {
+        x: chat_area.x + chat_area.width.saturating_sub(width + 2),
+        y: chat_area.bottom() - 1,
+        width,
+        height: 1,
+    })
+}
+
 fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect) -> RenderOutput {
     use ratatui::layout::{Constraint, Direction, Layout};
+    let theme = state.theme_manager.current().clone();
 
     let confirmation_h = u16::from(state.show_clear_confirmation || state.show_paste_confirmation);
     let input_height = crate::ui::components::chat_input::calc_input_height(state, viewport.width)
@@ -52,9 +66,9 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         crate::ui::components::status_line::build_status_lines(state, viewport.width);
     let footer_h = confirmation_h + input_height + status_lines.len() as u16;
 
-    // Spinner between chat and footer — always reserve space to avoid layout jump
-    // The spinner provides feedback that work is happening
-    let spinner_h = 2u16; // Always reserve 2 lines to prevent layout jumps
+    // 主会话内固定预留进度高度；子代理详情不占用主会话进度的空行。
+    let viewing_main = state.viewing_agent_task_id.is_none();
+    let spinner_h = if viewing_main { 2u16 } else { 0 };
 
     // Token warning: show when context window is getting full
     let token_warning_lines = crate::ui::components::status_line::token_warning_line(state);
@@ -66,7 +80,8 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     // 现在由事件循环的 1Hz 节拍调用 `ChatState::tick_task_panel` 推进。
 
     // Task panel above input (like openclaude's TaskListV2 above PromptInput)
-    let task_panel_visible = state.task_panel.is_visible;
+    // 只隔离呈现，不修改主会话清单的显隐状态，返回时仍保留原面板。
+    let task_panel_visible = viewing_main && state.task_panel.is_visible;
     let task_panel_h = if task_panel_visible {
         state.task_panel.preferred_height()
     } else {
@@ -288,22 +303,13 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
 
     // 滚动到底部浮动指示器 — 当用户向上滚动且有新内容时显示
     if state.show_scroll_to_bottom && !state.auto_follow {
-        let indicator_text = ratatui::text::Line::from(ratatui::text::Span::styled(
-            " ↓ New messages ",
-            ratatui::style::Style::default()
-                .fg(ratatui::style::Color::Black)
-                .bg(ratatui::style::Color::Cyan),
-        ));
-        let indicator_width = 18u16;
-        let indicator_x = chat_area.x + chat_area.width.saturating_sub(indicator_width + 2);
-        let indicator_y = chat_area.y + chat_area.height.saturating_sub(1);
-        let indicator_area = ratatui::layout::Rect {
-            x: indicator_x,
-            y: indicator_y,
-            width: indicator_width,
-            height: 1,
-        };
-        if indicator_y >= chat_area.y && indicator_x >= chat_area.x {
+        if let Some(indicator_area) = scroll_to_bottom_area(chat_area) {
+            let indicator_text = ratatui::text::Line::from(ratatui::text::Span::styled(
+                " ↓ New messages ",
+                ratatui::style::Style::default()
+                    .fg(theme.foreground)
+                    .bg(theme.selection_bg),
+            ));
             crate::ui::components::common::render_lines(f, indicator_area, indicator_text);
         }
     }
@@ -311,13 +317,10 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     // /clear 确认对话框 — 内联显示在输入框上方
     if state.show_clear_confirmation {
         let confirm_text = ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                " ",
-                ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
-            ),
+            ratatui::text::Span::styled(" ", ratatui::style::Style::default().fg(theme.warning)),
             ratatui::text::Span::styled(
                 crate::core::i18n::t1("ui.clear.confirm"),
-                ratatui::style::Style::default().fg(ratatui::style::Color::White),
+                ratatui::style::Style::default().fg(theme.foreground),
             ),
         ]);
         f.render_widget(
@@ -334,13 +337,10 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             .map(|t| t.lines().count())
             .unwrap_or(0);
         let paste_confirm_text = ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                " ",
-                ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
-            ),
+            ratatui::text::Span::styled(" ", ratatui::style::Style::default().fg(theme.warning)),
             ratatui::text::Span::styled(
                 crate::core::i18n::t1("ui.paste.confirm").replace("{0}", &line_count.to_string()),
-                ratatui::style::Style::default().fg(ratatui::style::Color::White),
+                ratatui::style::Style::default().fg(theme.foreground),
             ),
         ]);
         f.render_widget(
@@ -359,6 +359,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
 }
 
 pub fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
+    let _theme_scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     // 注意：**不要**在这里自增 `animation_tick`。
     //
     // 此前 draw_ui 每次调用都 `animation_tick += 1`，导致帧与帧之间 buffer 必然不同，
@@ -511,16 +512,17 @@ fn render_toasts(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
         return;
     }
 
+    let theme = state.theme_manager.current();
     let area = f.area();
     let max_width = 40u16;
     let mut y = area.y + 1; // Start 1 row from top
 
     for toast in state.toast_queue.iter().take(5) {
         let (icon, color) = match toast.kind {
-            ToastKind::Info => ("ℹ", ratatui::style::Color::Cyan),
-            ToastKind::Success => ("", ratatui::style::Color::Green),
-            ToastKind::Warning => ("", ratatui::style::Color::Yellow),
-            ToastKind::Error => ("", ratatui::style::Color::Red),
+            ToastKind::Info => ("ℹ", theme.info),
+            ToastKind::Success => ("", theme.success),
+            ToastKind::Warning => ("", theme.warning),
+            ToastKind::Error => ("", theme.error),
         };
         let text = format!(" {} {} ", icon, toast.message);
         let width = text.len().min(max_width as usize) as u16;
@@ -540,170 +542,5 @@ fn render_toasts(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
             );
         }
         y += 1;
-    }
-}
-
-use crate::runtime::messages::AgentRequest;
-use crate::runtime::messages::StreamMessage;
-
-/// Alternative event loop using crossterm::event::poll/read directly.
-///
-/// **Deprecated**: Use `runtime::run_app` instead, which uses a dedicated keyboard
-/// reader thread with `use-dev-tty` feature for better WSL2/SSH compatibility.
-///
-/// This function is kept for reference and potential fallback scenarios.
-#[deprecated(note = "Use runtime::run_app instead")]
-pub async fn run_app(
-    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
-    mut state: ChatState,
-    mut agent_rx: tokio::sync::mpsc::Receiver<StreamMessage>,
-    agent_tx: tokio::sync::mpsc::Sender<AgentRequest>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use crossterm::event::{self, Event};
-    use std::time::Duration;
-
-    // Initial load of configured providers
-    let _ = agent_tx.send(AgentRequest::LoadConfiguredProviders).await;
-
-    let mut last_processed_key_time: Option<std::time::Instant> = None;
-
-    let mut last_draw = std::time::Instant::now();
-    let mut needs_redraw = true;
-    let target_framerate = Duration::from_millis(33); // ~30 FPS
-
-    // Track layout changes for terminal clear (only on task panel toggle)
-    let mut last_task_panel_visible = state.task_panel.is_visible;
-
-    loop {
-        // Only clear terminal on layout changes (task panel toggle), not on scroll.
-        // Scroll changes are handled by the buffer reset in render_page which clears
-        // every cell before writing, avoiding the need for a full terminal clear.
-        // This eliminates the main source of screen flickering.
-        let task_panel_changed = state.task_panel.is_visible != last_task_panel_visible;
-        if task_panel_changed {
-            terminal.clear()?;
-        }
-        last_task_panel_visible = state.task_panel.is_visible;
-
-        // Only draw if needed or enough time passed (to prevent freezing if needs_redraw logic is flawed)
-        if needs_redraw || last_draw.elapsed() > target_framerate {
-            terminal.draw(|f| draw_ui(f, &mut state))?;
-            needs_redraw = false;
-            last_draw = std::time::Instant::now();
-        }
-
-        // Calculate how long to wait for input
-        let now = std::time::Instant::now();
-        let elapsed = now.duration_since(last_draw);
-        let timeout = target_framerate
-            .checked_sub(elapsed)
-            .unwrap_or(Duration::from_millis(0));
-
-        if crossterm::event::poll(timeout)? {
-            // Handle the first event
-            match event::read()? {
-                Event::Key(key) => {
-                    if let Err(_e) = crate::ui::events::input::handle_key_event(
-                        &mut state,
-                        key,
-                        &agent_tx,
-                        last_processed_key_time,
-                    )
-                    .await
-                    {
-                        state.chat_history.push(
-                            crate::types::ChatEntry::assistant(format!(
-                                "Error handling key event: {}",
-                                _e
-                            ))
-                            .with_streaming(false),
-                        );
-                    }
-                    last_processed_key_time = Some(std::time::Instant::now());
-                    needs_redraw = true;
-                }
-                Event::Mouse(mouse) => {
-                    // 鼠标捕获开启时 Moved（悬停）事件高频产生，
-                    // 不处理也不触发重绘，避免重绘风暴。
-                    // 但拖选进行中的 Moved 必须放行：不支持 SGR 鼠标模式
-                    // （?1006h）的终端把「按住左键移动」编码成 button 3 + motion，
-                    // crossterm 解成 Moved 而非 Drag(Left)，一律丢弃会导致这类
-                    // 终端上左键拖选完全失效。
-                    let is_move = matches!(mouse.kind, crossterm::event::MouseEventKind::Moved);
-                    if !is_move || state.text_selection.is_selecting {
-                        crate::ui::events::mouse::handle_mouse_event(&mut state, mouse);
-                        needs_redraw = true;
-                    }
-                }
-                Event::Resize(width, height) => {
-                    // Force cache clear on resize.
-                    // Full frame clearing happens via the ratatui render cycle below;
-                    // the key fix for CJK artifacts is the Unicode width tracking in render_page.
-                    state.last_chat_height = height.saturating_sub(4);
-                    state.last_terminal_width = width;
-                    state.clear_cache();
-                    needs_redraw = true;
-                }
-                _ => {}
-            }
-
-            // Try to consume pending events (e.g. paste or fast scroll)
-            // Increased limit to 50ms to handle fast scroll wheels better
-            let start = std::time::Instant::now();
-            let mut count = 0;
-            while count < 50
-                && start.elapsed() < Duration::from_millis(15)
-                && crossterm::event::poll(Duration::from_millis(0))?
-            {
-                match event::read()? {
-                    Event::Key(key) => {
-                        if let Err(_e) = crate::ui::events::input::handle_key_event(
-                            &mut state,
-                            key,
-                            &agent_tx,
-                            last_processed_key_time,
-                        )
-                        .await
-                        {
-                            // Log error
-                        }
-                        last_processed_key_time = Some(std::time::Instant::now());
-                        needs_redraw = true;
-                    }
-                    Event::Mouse(mouse) => {
-                        let is_move = matches!(mouse.kind, crossterm::event::MouseEventKind::Moved);
-                        if !is_move || state.text_selection.is_selecting {
-                            crate::ui::events::mouse::handle_mouse_event(&mut state, mouse);
-                            needs_redraw = true;
-                        }
-                    }
-                    Event::Resize(width, height) => {
-                        state.last_chat_height = height.saturating_sub(4);
-                        state.last_terminal_width = width;
-                        state.clear_cache();
-                        needs_redraw = true;
-                    }
-                    _ => {}
-                }
-                count += 1;
-            }
-        }
-
-        // Process agent messages
-        let mut msg_processed = false;
-        // Limit message processing per frame to avoid blocking input for too long
-        let mut msg_count = 0;
-        while let Ok(msg) = agent_rx.try_recv() {
-            crate::ui::services::stream::handle_stream_update(&mut state, msg, &agent_tx).await?;
-            msg_processed = true;
-            msg_count += 1;
-            if msg_count > 50 {
-                break;
-            }
-        }
-
-        if msg_processed {
-            needs_redraw = true;
-        }
     }
 }

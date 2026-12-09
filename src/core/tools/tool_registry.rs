@@ -149,10 +149,6 @@ impl ToolRegistry {
         }
     }
 
-    pub fn sort_tools(&self) {
-        // 目前不做排序；必要时可在 get_function_declarations 中排序
-    }
-
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }

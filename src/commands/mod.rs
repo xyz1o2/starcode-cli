@@ -97,7 +97,7 @@ pub async fn handle_command(
             }
             mcp_wrapper(ctx, args).await
         }
-        "memory" => {
+        "memory" | "mem" | "mstore" => {
             let args = system::default_subcommand_args("memory", args);
             memory_wrapper(ctx, args).await
         }
@@ -155,28 +155,11 @@ pub async fn handle_command(
         "model" | "models" => match args.first().map(|s| s.as_str()) {
             None => {
                 ctx.state.palette_history.clear();
-                // 先吃磁盘缓存再开面板：列表立刻可见，也不闪假 loading。
-                let pid = ctx
-                    .state
-                    .current_provider_id
-                    .clone()
-                    .unwrap_or_else(|| crate::agent::model_cache::DEFAULT_BUCKET.to_string());
-                let seeded =
-                    crate::ui::services::stream::seed_models_from_disk_cache(ctx.state, &pid);
-                ctx.state.awaiting_models = !seeded;
-                ctx.state.awaiting_models_since = if seeded {
-                    None
-                } else {
-                    Some(std::time::Instant::now())
-                };
+                crate::ui::services::stream::refresh_models_on_entry(ctx.state, ctx.agent_tx).await;
                 ctx.state
                     .open_palette(crate::ui::state::palette::PaletteMode::Model);
-                if ctx.state.available_models.is_empty() {
-                    let _ = ctx
-                        .agent_tx
-                        .send(crate::runtime::messages::AgentRequest::ListModels { force: false })
-                        .await;
-                }
+                ctx.state.selected_palette_index =
+                    crate::ui::components::palette::model_selection_index(ctx.state);
                 Ok(())
             }
             Some("list") | Some("use") | Some("help") | Some("--help") | Some("-h") => {
@@ -409,10 +392,6 @@ pub async fn handle_command(
         "continue" => chat::continue_cmd(ctx, args).await,
         "quit" => core::exit(ctx, args).await,
         "hist" => parity::history(ctx, args).await,
-        "mem" | "mstore" => {
-            let args = system::default_subcommand_args("memory", args);
-            memory_wrapper(ctx, args).await
-        }
         "allowed-tools" => permissions::run(ctx, args).await,
         "watch-pr" => parity::subscribe_pr(ctx, args).await,
         "api" => provider_wrapper(ctx, args).await,
@@ -1040,10 +1019,8 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         let mut output = String::from("Feature Flags:\n\n");
 
         for (name, enabled) in flags {
-            let status = if enabled { "" } else { "" };
             output.push_str(&format!(
-                "  {} {}: {}\n",
-                status,
+                "   {}: {}\n",
                 name,
                 if enabled { "enabled" } else { "disabled" }
             ));
@@ -1181,6 +1158,83 @@ mod dispatch_tests {
     use super::*;
     use crate::runtime::messages::AgentRequest;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn feature_flag_listing_preserves_state_labels_and_spacing() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.feature_flags.set_enabled("vim_mode", true);
+        state.feature_flags.set_enabled("voice_mode", false);
+        let mut expected_rows: Vec<String> = state
+            .feature_flags
+            .list_flags()
+            .into_iter()
+            .map(|(name, enabled)| {
+                format!(
+                    "   {name}: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                )
+            })
+            .collect();
+        expected_rows.sort();
+        let (tx, mut rx) = mpsc::channel(1);
+        feature_flags_cmd(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec![],
+        )
+        .await
+        .expect("listing flags should succeed");
+        let entry = state
+            .chat_history
+            .last()
+            .expect("listing should be displayed");
+        let (body, usage) = entry.content.split_once("\nUsage:").expect("usage suffix");
+        let mut actual_rows: Vec<_> = body
+            .strip_prefix("Feature Flags:\n\n")
+            .expect("listing header")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        actual_rows.sort();
+        assert_eq!(actual_rows, expected_rows);
+        assert_eq!(
+            usage,
+            " /feature-flags <flag_name> [on|off]\nExample: /feature-flags vim_mode off\n"
+        );
+        assert_eq!(entry.is_streaming, Some(false));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn bare_model_commands_refresh_even_when_models_are_cached() {
+        for command in ["model", "models"] {
+            let mut state = crate::ui::state::ChatState::test_fixture();
+            state.available_models = vec!["cached-model".into()];
+            state.current_model = "cached-model".into();
+            let (agent_tx, mut agent_rx) = mpsc::channel(2);
+            handle_command(
+                command,
+                Vec::new(),
+                CommandContext {
+                    state: &mut state,
+                    agent_tx: &agent_tx,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(state.is_palette_open());
+            assert_eq!(state.palette_mode, crate::ui::state::PaletteMode::Model);
+            assert!(state.models_loading());
+            assert_eq!(state.available_models, ["cached-model"]);
+            assert!(matches!(
+                agent_rx.try_recv(),
+                Ok(AgentRequest::ListModels { force: true })
+            ));
+            assert!(agent_rx.try_recv().is_err());
+        }
+    }
 
     fn directory_skill(user_invocable: bool) -> crate::agent::skills::loader::SkillDefinition {
         crate::agent::skills::loader::SkillDefinition {

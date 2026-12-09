@@ -157,7 +157,7 @@ mod tests {
         assert!(skill.metadata.name.is_empty());
         assert_eq!(skill.description, "No name needed");
         assert_eq!(skill.version.as_deref(), Some("2"));
-        assert_eq!(skill.location, file.to_string_lossy());
+        assert_eq!(Path::new(&skill.location), file.as_path());
         assert_eq!(skill.body, "body");
     }
 

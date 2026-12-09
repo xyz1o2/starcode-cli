@@ -77,17 +77,7 @@ impl AutoCompactStrategy {
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let summary_prompt = crate::core::prompts::summary::summary_prompt();
 
-        let mut history_text = String::new();
-        for msg in messages {
-            let role = &msg.role;
-            let content = msg.content.as_deref().unwrap_or("[No Content]");
-            let tool_info = if let Some(calls) = &msg.tool_calls {
-                format!(" [Tool Calls: {}]", calls.len())
-            } else {
-                String::new()
-            };
-            history_text.push_str(&format!("\n{}: {}{}\n", role, content, tool_info));
-        }
+        let history_text = crate::core::prompts::summary::render_summary_history(messages);
 
         let prompt_message = StarMessage::user(format!(
             "{}\n\n## Conversation History:\n{}",
@@ -109,27 +99,6 @@ impl AutoCompactStrategy {
     fn get_keep_recent_count(&self) -> usize {
         // 保留最近的 6 条消息（3 轮对话）
         6
-    }
-
-    /// 检查消息是否包含重要数据（不应被压缩）
-    fn has_important_data(&self, msg: &StarMessage) -> bool {
-        // 系统消息通常重要
-        if msg.role == "system" {
-            return true;
-        }
-
-        // 包含错误信息的工具结果
-        if msg.role == "tool" {
-            if let Some(content) = &msg.content {
-                let lower = content.to_lowercase();
-                if lower.contains("error") || lower.contains("failed") || lower.contains("failure")
-                {
-                    return true;
-                }
-            }
-        }
-
-        false
     }
 
     /// 从被压缩的旧消息中提取关键信息，生成压缩摘要。

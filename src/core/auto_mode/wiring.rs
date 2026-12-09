@@ -51,7 +51,7 @@ pub fn classifier_enabled() -> bool {
 /// 3. `None` —— 用 client 自己的模型。
 ///
 /// 分类任务短、频率高，用主模型既慢又贵，所以副模型是首选。
-pub async fn resolve_classifier_model() -> Option<String> {
+pub async fn resolve_classifier_model(client: &crate::llm::client::StarClient) -> Option<String> {
     if let Ok(explicit) = std::env::var(ENV_CLASSIFIER_MODEL) {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -71,7 +71,12 @@ pub async fn resolve_classifier_model() -> Option<String> {
         .unwrap_or_default();
 
     let resolved = crate::core::config::provider_resolution::resolve_effective_provider_settings(
-        crate::core::config::provider_resolution::ProviderResolutionInputs::default(),
+        crate::core::config::provider_resolution::ProviderResolutionInputs {
+            session_provider_id: client.provider_id.clone(),
+            session_model: Some(client.model.clone()),
+            cli_base_url: Some(client.base_url.clone()),
+            ..Default::default()
+        },
         &provider_config,
         &settings,
     );
@@ -121,7 +126,7 @@ pub async fn install_auto_classifier(
         return false;
     }
 
-    let model = resolve_classifier_model().await;
+    let model = resolve_classifier_model(client).await;
     let timeout_secs = LlmAutoModeClassifier::timeout_from_env();
 
     // 熔断包装：provider 挂掉时不让每个工具调用都白等一次超时。

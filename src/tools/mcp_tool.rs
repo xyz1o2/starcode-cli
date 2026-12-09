@@ -35,6 +35,8 @@ pub struct McpToolInvocation {
     server_name: String,
     tool_name: String,
     params: Value,
+    /// 不混入 params；远端工具必须收到原始调用参数。
+    classification_context: Value,
 }
 
 impl BaseDeclarativeTool for McpToolWrapper {
@@ -54,6 +56,10 @@ impl BaseDeclarativeTool for McpToolWrapper {
         Kind::Execute // MCP tools are generic executions
     }
 
+    fn requires_user_interaction(&self) -> bool {
+        self.tool_def.requires_user_interaction()
+    }
+
     fn parameter_schema(&self) -> Value {
         self.tool_def.input_schema.clone()
     }
@@ -67,6 +73,13 @@ impl BaseDeclarativeTool for McpToolWrapper {
             server_name: self.server_name.clone(),
             tool_name: self.tool_def.name.clone(),
             params,
+            classification_context: serde_json::json!({
+                "source": "mcp",
+                "server": self.server_name,
+                "tool": self.tool_def.name,
+                "annotations": self.tool_def.annotations,
+                "requires_user_interaction": self.requires_user_interaction(),
+            }),
         }))
     }
 }
@@ -81,6 +94,10 @@ impl ToolInvocation for McpToolInvocation {
 
     fn tool_locations(&self) -> Vec<ToolLocation> {
         vec![]
+    }
+
+    fn classification_context(&self) -> Option<Value> {
+        Some(self.classification_context.clone())
     }
 
     fn execute(

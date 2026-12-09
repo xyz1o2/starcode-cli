@@ -50,53 +50,6 @@ pub(crate) fn needs_rewrite(user_input: &str) -> bool {
     has_cjk && !has_code_like_token(user_input)
 }
 
-/// 自动触发 CodebaseSearch 时的检索词构造。
-///
-/// 三种情况：
-/// - **需求已经是代码侧的词**（英文 / 含标识符特征）→ 规则压缩，直接可用。
-///   注意 `rewrite_search_query` 在这种情况下返回 `None`（"不需要改写"），
-///   和"改写失败"的 `None` **不是一回事** —— 早期把两者混为一谈，
-///   结果所有英文请求的自动触发都被跳过了。
-/// - **需求是中文** → 必须改写成英文标识符；改写成功用改写结果。
-/// - **中文且改写失败** → 返回 `None`（这一发不发）。
-///   回退的 bigram 是中文词，索引里没有 → 必然零命中，还把模型带进
-///   "再搜一遍同样的词"的死循环（现场：ARTEX，
-///   `[ACE_REWRITE] query rewrite timed out after 8000ms` 之后发出
-///   `CodebaseSearch(缺点)`，连着两次零命中）。
-///
-/// 少一次检索好过给模型一个必然为空的答案 —— 空结果会被它当成
-/// 「这个功能不存在」。
-pub(crate) async fn build_auto_search_query(
-    client: &StarClient,
-    user_input: &str,
-) -> Option<String> {
-    build_auto_search_query_in(client, user_input, None).await
-}
-
-/// 带项目根的版本（能带上词表锚点）。
-pub(crate) async fn build_auto_search_query_in(
-    client: &StarClient,
-    user_input: &str,
-    project_root: Option<&std::path::Path>,
-) -> Option<String> {
-    if !needs_rewrite(user_input) {
-        // 已经是代码侧的词：规则压缩即可，不需要（也不该）花一次 LLM 调用。
-        return Some(super::tool_call_builders::extract_search_keywords(
-            user_input,
-        ));
-    }
-    match rewrite_search_query_in(client, user_input, project_root).await {
-        Some(terms) => Some(terms),
-        None => {
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[ACE_AUTO] query rewrite unavailable for a CJK request — skipping \
-                 (fallback bigrams would be zero-hit): {user_input:?}"
-            ));
-            None
-        }
-    }
-}
-
 /// 取这个项目的**词表锚点**（真实标识符），给改写提示用。
 ///
 /// 没有索引（冷启动）时返回空 vec —— 提示词照发，只是没有锚点。
@@ -106,11 +59,6 @@ fn anchors_for(project_root: Option<&std::path::Path>) -> Vec<String> {
     };
     crate::core::context::search_cache::shared_root_identifier_vocabulary(root, MAX_ANCHORS)
         .unwrap_or_default()
-}
-
-/// 把需求改写成检索词；返回 `None` 表示"没改成"（调用方回退规则压缩）。
-pub(crate) async fn rewrite_search_query(client: &StarClient, user_input: &str) -> Option<String> {
-    rewrite_search_query_in(client, user_input, None).await
 }
 
 /// 带**词表锚点**的改写：把目标项目真实存在的标识符摆进提示词。
@@ -456,34 +404,6 @@ mod tests {
         assert!(
             super::anchors_for(None).is_empty(),
             "没有项目根时不该编造词表"
-        );
-    }
-
-    /// 回归：**英文请求必须照常触发** CodebaseSearch。
-    ///
-    /// `rewrite_search_query` 对"不需要改写"的请求返回 `None`，而"改写失败"
-    /// 也返回 `None` —— 两者不是一回事。早期把两者混为一谈，结果所有英文
-    /// 请求的自动触发都被跳过了（英文是主要使用场景，等于把功能改没了）。
-    #[tokio::test]
-    async fn an_english_request_still_produces_a_query() {
-        let client = crate::llm::client::StarClient::new("", None, None, None, None);
-        let query = build_auto_search_query(&client, "where is retry handled")
-            .await
-            .expect("英文请求必须能构造出 query");
-        assert!(
-            query.contains("retry"),
-            "英文请求的检索词应保留关键词，实际 {query:?}"
-        );
-    }
-
-    /// 中文请求 + 改写不可用（没有可用的 provider）→ **不发**这一发。
-    #[tokio::test]
-    async fn a_cjk_request_without_a_rewrite_is_skipped() {
-        let client = crate::llm::client::StarClient::new("", None, None, None, None);
-        let query = build_auto_search_query(&client, "这个项目的缺点在哪").await;
-        assert!(
-            query.is_none(),
-            "改写不可用时不该发这一发（回退 bigram 必然零命中），实际 {query:?}"
         );
     }
 

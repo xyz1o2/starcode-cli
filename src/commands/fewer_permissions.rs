@@ -600,7 +600,6 @@ mod tests {
         ToolCallRecord {
             tool: tool.to_string(),
             arguments,
-            timestamp: None,
         }
     }
 

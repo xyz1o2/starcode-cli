@@ -1,0 +1,42 @@
+─── 64x24 ───
+  0│                                                                │
+  1│                                                                │
+  2│                                                                │
+  3│  ╭ 选择策略 ────────────────────────────────────────────────╮  │
+  4│  │Filter                                                    │  │
+  5│  │提供商：local · 主模型不变                                │  │
+  6│  │选中设置后按回车修改                                      │  │
+  7│  │  [ ] 自动                                                │  │
+  8│  │  [x] 继承父模型                                          │  │
+  9│  │  [ ] 固定使用 轻量                                       │  │
+ 10│  │  [ ] 固定使用 均衡                                       │  │
+ 11│  │  [ ] 固定使用 高阶                                       │  │
+ 12│  │  ← 返回   Esc                                            │  │
+ 13│  │未设代理自身默认值时，使用父模型                          │  │
+ 14│  │                                                          │  │
+ 15│  │                                                          │  │
+ 16│  │上下键 移动 · 回车 修改 · Esc 返回                        │  │
+ 17│  ╰──────────────────────────────────────────────────────────╯  │
+ 18│                                                                │
+ 19│                                                                │
+ 20│                                                                │
+ 21│                                                                │
+ 22│                                                                │
+ 23│                                                                │
+
+─── styles ───
+  3│0-1 plain · 2 fg:darkgray · 3-12 fg:rgb(153,153,153) · 13-61 fg:darkgray · 62-63 plain│
+  4│0-1 plain · 2 fg:darkgray · 3-8 fg:rgb(80,80,80) · 9 reversed,fg:white · 10-60 plain · 61 fg:darkgray · 62-63 plain│
+  5│0-1 plain · 2 fg:darkgray · 3-60 fg:rgb(153,153,153) · 61 fg:darkgray · 62-63 plain│
+  6│0-1 plain · 2 fg:darkgray · 3-60 fg:rgb(153,153,153) · 61 fg:darkgray · 62-63 plain│
+  7│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-12 fg:white · 13-60 plain · 61 fg:darkgray · 62-63 plain│
+  8│0-1 plain · 2 fg:darkgray · 3-4 bold,bg:rgb(38,79,120) · 5-18 bold,fg:white,bg:rgb(38,79,120) · 19-60 bold,bg:rgb(38,79,120) · 61 fg:darkgray · 62-63 plain│
+  9│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-21 fg:white · 22-60 plain · 61 fg:darkgray · 62-63 plain│
+ 10│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-21 fg:white · 22-60 plain · 61 fg:darkgray · 62-63 plain│
+ 11│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-21 fg:white · 22-60 plain · 61 fg:darkgray · 62-63 plain│
+ 12│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-10 fg:white · 11-12 plain · 13-17 bold,fg:white,bg:rgb(80,80,80) · 18-60 plain · 61 fg:darkgray · 62-63 plain│
+ 13│0-1 plain · 2 fg:darkgray · 3-60 fg:rgb(153,153,153) · 61 fg:darkgray · 62-63 plain│
+ 14│0-1 plain · 2 fg:darkgray · 3-60 fg:rgb(153,153,153) · 61 fg:darkgray · 62-63 plain│
+ 15│0-1 plain · 2 fg:darkgray · 3-60 fg:rgb(153,153,153) · 61 fg:darkgray · 62-63 plain│
+ 16│0-1 plain · 2 fg:darkgray · 3-60 fg:rgb(80,80,80) · 61 fg:darkgray · 62-63 plain│
+ 17│0-1 plain · 2-61 fg:darkgray · 62-63 plain│

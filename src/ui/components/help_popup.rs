@@ -1,6 +1,6 @@
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation,
@@ -40,6 +40,7 @@ fn wrapped_help_lines(terminal_width: u16) -> Vec<Line<'static>> {
 }
 
 fn help_lines() -> Vec<Line<'static>> {
+    let theme = crate::ui::themes::ThemeManager::current_theme();
     let sections: Vec<(String, Vec<(String, String)>)> = vec![
         (
             i18n::t1("ui.help.section.nav"),
@@ -125,9 +126,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from(vec![
             Span::styled(
                 i18n::t1("ui.help.title"),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
             ),
             Span::raw(" ("),
             Span::styled(
@@ -144,7 +143,7 @@ fn help_lines() -> Vec<Line<'static>> {
             Span::styled(
                 format!("{}:", section_name),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme.secondary)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
@@ -153,15 +152,18 @@ fn help_lines() -> Vec<Line<'static>> {
         for (key, desc) in keys {
             lines.push(Line::from(vec![
                 Span::styled("  ", Style::default()),
-                Span::styled(format!("{:<12}", key), Style::default().fg(Color::Green)),
-                Span::styled(format!(" - {}", desc), Style::default().fg(Color::White)),
+                Span::styled(format!("{:<12}", key), Style::default().fg(theme.primary)),
+                Span::styled(
+                    format!(" - {}", desc),
+                    Style::default().fg(theme.foreground),
+                ),
             ]));
         }
         lines.push(Line::from(""));
     }
 
     lines.push(Line::from(vec![
-        Span::styled(i18n::t1("ui.help.tip"), Style::default().fg(Color::Cyan)),
+        Span::styled(i18n::t1("ui.help.tip"), Style::default().fg(theme.info)),
         Span::styled(
             i18n::t1("ui.help.tip.confirm"),
             crate::ui::themes::theme::muted_style(),
@@ -203,6 +205,7 @@ mod tests {
 }
 
 pub fn render_help_popup(f: &mut Frame, area: Rect, scroll: u16) {
+    let theme = crate::ui::themes::ThemeManager::current_theme();
     let lines = wrapped_help_lines(area.width);
     let content_height = lines.len();
     let height = (content_height as u16 + 2).min(area.height.saturating_sub(4));
@@ -218,13 +221,17 @@ pub fn render_help_popup(f: &mut Frame, area: Rect, scroll: u16) {
 
     let viewport_height = height.saturating_sub(2) as usize;
     let scroll = usize::from(scroll).min(content_height.saturating_sub(viewport_height));
-    let paragraph = Paragraph::new(lines).scroll((scroll as u16, 0)).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(i18n::t1("ui.help.block"))
-            .title_bottom(" ↑↓ PgUp/PgDn Home/End · Esc "),
-    );
+    let paragraph = Paragraph::new(lines)
+        .style(Style::default().fg(theme.foreground).bg(theme.background))
+        .scroll((scroll as u16, 0))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.border))
+                .title(i18n::t1("ui.help.block"))
+                .title_bottom(" ↑↓ PgUp/PgDn Home/End · Esc "),
+        );
 
     f.render_widget(Clear, popup_area);
     f.render_widget(paragraph, popup_area);
@@ -233,7 +240,7 @@ pub fn render_help_popup(f: &mut Frame, area: Rect, scroll: u16) {
             .viewport_content_length(viewport_height)
             .position(scroll);
         f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            Scrollbar::new(ScrollbarOrientation::VerticalRight).style(theme.subtle_style()),
             popup_area,
             &mut scrollbar,
         );

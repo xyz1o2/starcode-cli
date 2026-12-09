@@ -50,6 +50,12 @@ pub const ROUTING_MATRIX: &[RouteSlot] = &[
         never_via_bash: "`cat`, `head`, `tail`",
     },
     RouteSlot {
+        id: "read-known-text-batch",
+        job: "Read several known small text files with the same options; use Read for targeted ranges",
+        primary: "ReadManyFiles",
+        never_via_bash: "`cat`",
+    },
+    RouteSlot {
         id: "exact-content",
         job: "Exact string, symbol or regex inside file contents",
         primary: "Grep",
@@ -123,14 +129,14 @@ pub const ROUTING_MATRIX: &[RouteSlot] = &[
     },
     RouteSlot {
         id: "check-compile",
-        job: "Check compile / lint errors after an edit",
-        primary: "GetDiagnostics",
+        job: "Run project-selected compile / lint checks",
+        primary: "Bash",
         never_via_bash: "—",
     },
     RouteSlot {
         id: "run-tests",
-        job: "Run the test suite",
-        primary: "RunTests",
+        job: "Run project-selected tests",
+        primary: "Bash",
         never_via_bash: "—",
     },
     RouteSlot {
@@ -175,10 +181,10 @@ pub fn render_workflow_markdown() -> String {
     let exact = primary_for("exact-content").unwrap_or("Grep");
     let by_name = primary_for("file-name").unwrap_or("Glob");
     let read = primary_for("read-known-file").unwrap_or("Read");
+    let read_batch = primary_for("read-known-text-batch").unwrap_or("ReadManyFiles");
     let edit_one = primary_for("edit-one").unwrap_or("Edit");
     let edit_many = primary_for("edit-many").unwrap_or("MultiEdit");
-    let diag = primary_for("check-compile").unwrap_or("GetDiagnostics");
-    let tests = primary_for("run-tests").unwrap_or("RunTests");
+    let command = primary_for("run-command").unwrap_or("Bash");
 
     format!(
         "## Workflow\n\
@@ -186,9 +192,12 @@ pub fn render_workflow_markdown() -> String {
          most relevant regions across the codebase, call `{ranked}` in default lexical mode: it ranks and fuses matches\n   \
          so you get the important files, not every hit. For exact string/symbol/regex content\n   \
          matches, use `{exact}`. For callers/callees or impact, use `{structure}` with mode=structure and query=known symbol. For file names use `{by_name}`.\n\
-         2. **Read** — `{read}` the relevant range, then edit in the same response.\n\
+         2. **Read** — `{read}` the relevant range; use `{read_batch}` for several known small text files with the same options.\n   \
+         Wait for the `{read}` or `{read_batch}` results before preparing edits that depend on them.\n   \
+         Batch only independent operations; never batch a read with an edit that depends on its unseen result.\n\
          3. **Edit** — `{edit_one}` for one change; `{edit_many}` when changes are coupled across sites.\n\
-         4. **Verify** — `{diag}`, then `{tests}` or the project's test command.\n"
+         4. **Verify** — read project instructions and build/test/lint configuration, choose commands relevant to the changed scope, and run them via `{command}`.\n   \
+         Do not assume a language or impose a check-before-test order. Report commands, actual exit codes, scope, and checks not run; never invent a pass for unavailable, unfinished, or unexecuted checks.\n"
     )
 }
 
@@ -238,6 +247,22 @@ mod tests {
     }
 
     #[test]
+    fn workflow_waits_for_reads_and_batches_only_independent_operations() {
+        let workflow = render_workflow_markdown();
+        for expected in [
+            "Wait for the `Read` or `ReadManyFiles` results before preparing edits that depend on them",
+            "Batch only independent operations",
+            "never batch a read with an edit that depends on its unseen result",
+        ] {
+            assert!(
+                workflow.contains(expected),
+                "Workflow 缺少依赖顺序约束 {expected}: {workflow}"
+            );
+        }
+        assert!(!workflow.contains("Then edit in the same response"));
+    }
+
+    #[test]
     fn structure_route_uses_codebase_search_without_lexical_veto() {
         assert_eq!(primary_for("call-structure"), Some("CodebaseSearch"));
         assert_eq!(
@@ -251,6 +276,38 @@ mod tests {
         assert!(workflow.contains("query=known symbol"));
         assert!(!matrix.contains("CodeGraph"));
         assert!(!workflow.contains("CodeGraph"));
+    }
+
+    #[test]
+    fn verification_routes_and_bash_frontmatter_agree() {
+        let routing = tool_descriptions::resolve_tool_routing("Bash").expect("Bash routing");
+        let claims: HashSet<&str> = routing.split(',').map(str::trim).collect();
+        assert_eq!(
+            claims,
+            HashSet::from(["run-command", "check-compile", "run-tests"])
+        );
+        for id in claims {
+            assert_eq!(primary_for(id), Some("Bash"));
+        }
+        let workflow = render_workflow_markdown();
+        for expected in [
+            "build/test/lint configuration",
+            "via `Bash`",
+            "Do not assume a language",
+            "actual exit codes",
+            "scope",
+            "checks not run",
+            "never invent a pass",
+        ] {
+            assert!(
+                workflow.contains(expected),
+                "Workflow missing {expected}: {workflow}"
+            );
+        }
+        for retired in ["GetDiagnostics", "RunTests"] {
+            assert!(!render_matrix_markdown().contains(retired));
+            assert!(!workflow.contains(retired));
+        }
     }
 
     #[test]

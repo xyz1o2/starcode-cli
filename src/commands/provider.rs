@@ -222,17 +222,14 @@ async fn list_providers(ctx: CommandContext<'_>) -> CommandResult {
 
     use crate::core::config::providers::ProviderCategory;
 
-    // Render a single provider entry as a compact one-liner.
-    // Returns (line, is_active) so callers can place it under the right group.
+    // 渲染紧凑的 provider 行；密钥来源仍按实际配置和环境解析。
     fn render_provider_line(
         id: &str,
         name: &str,
         description: &str,
         requires_api_key: bool,
-        is_active: bool,
         config: &StoredProviderConfig,
     ) -> String {
-        let status_icon = if is_active { "" } else { "" };
         let key_status = if !requires_api_key {
             "Not Required"
         } else if providers::resolve_api_key_from_env(id).is_some() {
@@ -251,8 +248,8 @@ async fn list_providers(ctx: CommandContext<'_>) -> CommandResult {
             "Missing"
         };
         format!(
-            "{} **{}** (`{}`) — {} | key: {}",
-            status_icon, name, id, description, key_status
+            " **{}** (`{}`) — {} | key: {}",
+            name, id, description, key_status
         )
     }
 
@@ -282,7 +279,6 @@ async fn list_providers(ctx: CommandContext<'_>) -> CommandResult {
         output.push_str(&format!("## {}\n", group_title));
         for provider in in_group {
             listed_ids.insert(provider.id.to_string());
-            let is_active = config.active_provider_id.as_deref() == Some(provider.id);
             output.push_str(&format!(
                 "- {}\n",
                 render_provider_line(
@@ -290,7 +286,6 @@ async fn list_providers(ctx: CommandContext<'_>) -> CommandResult {
                     provider.name,
                     provider.description,
                     provider.requires_api_key,
-                    is_active,
                     &config,
                 )
             ));
@@ -308,16 +303,13 @@ async fn list_providers(ctx: CommandContext<'_>) -> CommandResult {
     if !custom_providers.is_empty() {
         output.push_str("## Custom\n");
         for (id, settings) in custom_providers {
-            let is_active = config.active_provider_id.as_deref() == Some(id.as_str());
             let name = settings.name.as_deref().unwrap_or(id);
             let description = settings.description.as_deref().unwrap_or("Custom Provider");
             let requires_key =
                 providers::normalize_api_key_value(settings.api_key.clone()).is_some();
             let key_status = if requires_key { "Config" } else { "Optional" };
-            let status_icon = if is_active { "" } else { "" };
             output.push_str(&format!(
-                "- {} **{}** (`{}`) — {} | type: {} | key: {}\n",
-                status_icon,
+                "-  **{}** (`{}`) — {} | type: {} | key: {}\n",
                 name,
                 id,
                 description,
@@ -729,22 +721,14 @@ fn mask_secret(value: &str) -> String {
         return "-".to_string();
     }
 
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 6 {
+    let char_count = trimmed.chars().count();
+    if char_count <= 6 {
         return "***".to_string();
     }
 
-    let head_len = if chars.len() <= 10 { 2 } else { 4 };
-    let tail_len = if chars.len() <= 10 { 2 } else { 4 };
-    let head: String = chars.iter().take(head_len).collect();
-    let tail: String = chars
-        .iter()
-        .rev()
-        .take(tail_len)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let visible_chars = if char_count <= 10 { 2 } else { 4 };
+    let head: String = trimmed.chars().take(visible_chars).collect();
+    let tail: String = trimmed.chars().skip(char_count - visible_chars).collect();
 
     format!("{}...{}", head, tail)
 }
@@ -754,10 +738,10 @@ fn secret_input_line(label: &str, raw_value: Option<String>) -> String {
         Some(raw_value) => {
             if let Some(normalized) = providers::normalize_api_key_value(Some(raw_value.clone())) {
                 return format!(
-                    "- {}: {} {}",
+                    "- {}: {} `{}`",
                     label,
                     status_label("set"),
-                    format!("`{}`", mask_secret(&normalized))
+                    mask_secret(&normalized)
                 );
             }
 
@@ -888,9 +872,28 @@ mod tests {
         assert_eq!(masked.chars().count(), 11);
     }
 
+    #[test]
+    fn masking_preserves_character_thresholds_and_unicode_boundaries() {
+        for (value, expected) in [
+            ("abcdef", "***"),
+            ("abcdefg", "ab...fg"),
+            ("abcdefghij", "ab...ij"),
+            ("abcdefghijk", "abcd...hijk"),
+            ("  abcdefg\n", "ab...fg"),
+            ("甲乙丙丁戊己", "***"),
+            ("甲乙丙丁戊己庚", "甲乙...己庚"),
+            ("😀🚀🦀甲乙丙丁戊己庚", "😀🚀...己庚"),
+            ("😀🚀🦀甲乙丙丁戊己庚辛", "😀🚀🦀甲...戊己庚辛"),
+            ("\u{2003}\n", "-"),
+        ] {
+            assert_eq!(mask_secret(value), expected);
+        }
+    }
+
     /// `doctor` 输出会贴到 issue 里，任何路径都不能把完整 key 带出去。
     #[test]
     fn doctor_never_prints_a_full_secret() {
+        crate::core::i18n::reset_for_tests();
         let line = secret_input_line("API Key", Some("sk-secret-value-1234".to_string()));
         assert!(!line.contains("secret-value"), "{line}");
         assert!(line.contains("set"), "{line}");
@@ -957,6 +960,7 @@ mod tests {
 
     #[test]
     fn provider_display_names_prefer_builtin_metadata() {
+        crate::core::i18n::reset_for_tests();
         assert_eq!(provider_display_name(Some("anthropic"), None), "Anthropic");
 
         let mut settings = StoredProviderSettings::default();
@@ -992,6 +996,7 @@ mod tests {
     /// 兼容层的来源只报字段名，不把整条 CC 配置说成"当前会话设置"。
     #[test]
     fn external_config_sources_are_attributed_to_the_external_file() {
+        crate::core::i18n::reset_for_tests();
         let described = describe_source(&SourceRef::new(SRC_CLAUDE_CODE_MODEL));
         assert!(described.contains("external CLI config"), "{described}");
         assert!(described.contains("model"), "{described}");

@@ -7,16 +7,43 @@ const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦
 /// 简单的 ASCII spinner
 const ASCII_SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
 
-/// 获取当前 spinner 帧
+/// 字形每三帧推进一次；20–30fps 下每步约 100–150ms，避免高速闪动。
+const SPINNER_TICKS_PER_FRAME: u64 = 3;
+
+/// 获取当前 spinner 帧；渲染帧与字形帧分离，文字流光仍可逐帧更新。
 pub fn get_spinner_frame(tick: u64) -> &'static str {
-    let idx = (tick as usize) % SPINNER_FRAMES.len();
-    SPINNER_FRAMES[idx]
+    let idx = (tick / SPINNER_TICKS_PER_FRAME) % SPINNER_FRAMES.len() as u64;
+    SPINNER_FRAMES[idx as usize]
+}
+
+/// 思考块标题前的动态标记。
+///
+/// 这些字符都占一列，因此动画不会改变聊天布局；完成后保留最后显示的帧。
+pub fn get_thinking_marker_frame(tick: u64) -> &'static str {
+    const FRAMES: &[&str] = &["∴", "∵", "⋮", "⁙", "⋮", "∵"];
+    let idx = (tick / SPINNER_TICKS_PER_FRAME) % FRAMES.len() as u64;
+    FRAMES[idx as usize]
 }
 
 /// 获取 ASCII spinner 帧
 pub fn get_ascii_spinner_frame(tick: u64) -> &'static str {
     let idx = (tick as usize) % ASCII_SPINNER_FRAMES.len();
     ASCII_SPINNER_FRAMES[idx]
+}
+
+/// 两侧向中心收拢的等宽 ASCII 动画，只表达忙碌，不伪造完成百分比。
+pub fn get_compaction_frame(tick: u64) -> &'static str {
+    const FRAMES: &[&str] = &[
+        "[>       <]",
+        "[ >     < ]",
+        "[  >   <  ]",
+        "[   > <   ]",
+        "[    #    ]",
+        "[   > <   ]",
+        "[  >   <  ]",
+        "[ >     < ]",
+    ];
+    FRAMES[((tick / SPINNER_TICKS_PER_FRAME) % FRAMES.len() as u64) as usize]
 }
 
 /// 渲染 spinner
@@ -34,19 +61,26 @@ pub fn render_spinner_with_text(tick: u64, text: &str, color: Color) -> Span<'st
 
 /// 渲染加载 spinner
 pub fn render_loading_spinner(tick: u64) -> Span<'static> {
-    render_spinner(tick, Color::Blue)
+    render_spinner(
+        tick,
+        crate::ui::themes::theme::ThemeManager::current_theme().info,
+    )
 }
 
 /// 渲染处理中 spinner — Claude Code 风格随机动词
 pub fn render_processing_spinner(tick: u64) -> Span<'static> {
     let verb = crate::ui::components::status_line::random_spinner_verb();
-    render_spinner_with_text(tick, &format!("{}...", verb), Color::Rgb(215, 119, 87))
+    // 原固定赤陶色改为主题 primary（活动指示语义）。
+    let color = crate::ui::themes::theme::ThemeManager::current_theme().primary;
+    render_spinner_with_text(tick, &format!("{}...", verb), color)
 }
 
 /// 渲染思考中 spinner — Claude Code 风格赤陶色
 pub fn render_thinking_spinner(tick: u64) -> Span<'static> {
     let verb = crate::ui::components::status_line::random_spinner_verb();
-    render_spinner_with_text(tick, &format!("{}...", verb), Color::Rgb(215, 119, 87))
+    // 思考中使用 thinking_fg，与思考块配色一致。
+    let color = crate::ui::themes::theme::ThemeManager::current_theme().thinking_fg;
+    render_spinner_with_text(tick, &format!("{}...", verb), color)
 }
 
 /// 渲染带 shimmer 效果的文本

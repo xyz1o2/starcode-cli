@@ -23,7 +23,23 @@ pub async fn relay_confirmation_bus_message(
 
             // ask_user_question gets its own confirmation type with parsed options
             let mut confirmation = if req.tool_call.name == "AskUserQuestion" {
-                build_ask_user_question_confirmation(&args_value)
+                match build_ask_user_question_confirmation(&args_value) {
+                    Ok(confirmation) => confirmation,
+                    Err(error) => crate::types::ToolConfirmation {
+                        tool_name: req.tool_call.name.clone(),
+                        operation_type: crate::types::ConfirmationType::AskUserQuestion,
+                        details: crate::types::ConfirmationDetails::AskUserQuestion {
+                            questions: vec![],
+                        },
+                        is_dangerous: false,
+                        // 正常 executor 已在 create_invocation 拒绝；旧/外部坏请求
+                        // 只能展示失败记录，不能变成一个可批准的 permission 卡。
+                        outcome: Some(format!("Invalid AskUserQuestion: {error}")),
+                        outcome_state: crate::types::ConfirmationOutcomeState::Rejected,
+                        reason: None,
+                        presentation: Default::default(),
+                    },
+                }
             } else {
                 let synthetic_tool_call = crate::types::StarToolCall {
                     id: req.correlation_id.clone(),
@@ -88,7 +104,7 @@ pub async fn relay_confirmation_bus_message(
             }
 
             confirmation.tool_name = req.tool_call.name.clone();
-            // 权限层原因原样保留，Auto 诊断是否折叠只由展示元数据决定。
+            // 权限层原因原样保留，不能用泛用 Auto 提示冒充分类器的实际结果。
             confirmation.reason = req.reason.clone();
             let _ = tx
                 .send(StreamMessage::ToolConfirmationRequest {
@@ -123,6 +139,19 @@ pub async fn relay_confirmation_bus_message(
                     tool_call_id,
                     originating_tool_call_id: None,
                     confirmation,
+                })
+                .await;
+        }
+        Message::ToolConfirmationResponse(response) if !response.confirmed => {
+            // bus 在 waiter 中断/拒绝时广播精确 correlation；它不属于当前主流。
+            // 不依赖转发时的 message_id，避免误取消并发子代理的另一张审批卡。
+            let _ = tx
+                .send(StreamMessage::Trace {
+                    message_id,
+                    event: "tool_confirmation_cancelled".to_string(),
+                    payload: serde_json::json!({
+                        "correlation_id": response.correlation_id,
+                    }),
                 })
                 .await;
         }

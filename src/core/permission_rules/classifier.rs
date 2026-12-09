@@ -1,134 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// Safe cache/build directories that can be recursively deleted without risk.
-/// These are auto-generated, reproducible, and contain no user data.
-const SAFE_CACHE_DIRS: &[&str] = &[
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".tox",
-    ".nox",
-    "node_modules/.cache",
-    ".cache",
-    ".gradle/caches",
-    ".npm/_cacache",
-    ".yarn/cache",
-    "target/debug",
-    "target/release",
-    "dist",
-    "build",
-    ".next",
-    ".nuxt",
-    ".parcel-cache",
-    ".turbo",
-    ".eslintcache",
-    ".tsbuildinfo",
-    "*.pyc",
-    "*.pyo",
-    ".DS_Store",
-    "Thumbs.db",
-];
-
-/// Check if a `rm -rf` command targets only safe paths.
-/// Returns true if all targets are relative paths (within working directory).
-/// Returns false if any target is an absolute path or contains `..` traversal.
-fn is_safe_working_dir_deletion(command: &str) -> bool {
-    // Extract the arguments after rm -rf / rm -fr
-    let args_part = if let Some(pos) = command.find("rm -rf") {
-        &command[pos + 6..]
-    } else if let Some(pos) = command.find("rm -fr") {
-        &command[pos + 6..]
-    } else if let Some(pos) = command.find("rm -r -f") {
-        &command[pos + 8..]
-    } else if let Some(pos) = command.find("rm -f -r") {
-        &command[pos + 8..]
-    } else {
-        return false;
-    };
-
-    let args = args_part.trim();
-    if args.is_empty() {
-        return false;
-    }
-
-    // Check each argument
-    for arg in args.split_whitespace() {
-        // Skip flags
-        if arg.starts_with('-') {
-            continue;
-        }
-        // Absolute paths are dangerous
-        if arg.starts_with('/') {
-            return false;
-        }
-        // Parent directory traversal is dangerous
-        if arg.contains("..") {
-            return false;
-        }
-        // System directories are dangerous
-        let lower = arg.to_lowercase();
-        if lower.starts_with("etc")
-            || lower.starts_with("var")
-            || lower.starts_with("usr")
-            || lower.starts_with("bin")
-            || lower.starts_with("sbin")
-            || lower.starts_with("boot")
-            || lower.starts_with("dev")
-            || lower.starts_with("proc")
-            || lower.starts_with("sys")
-            || lower.starts_with("tmp")
-            || lower.starts_with("opt")
-            || lower.starts_with("mnt")
-            || lower.starts_with("media")
-            || lower.starts_with("root")
-            || lower.starts_with("home")
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// Check if a `rm -rf` command targets only safe cache directories.
-/// Returns true if all targets are in the safe list.
-fn is_safe_cache_deletion(command: &str) -> bool {
-    // Extract the arguments after rm -rf / rm -fr
-    let args_part = if let Some(pos) = command.find("rm -rf") {
-        &command[pos + 6..]
-    } else if let Some(pos) = command.find("rm -fr") {
-        &command[pos + 6..]
-    } else if let Some(pos) = command.find("rm -r -f") {
-        &command[pos + 8..]
-    } else if let Some(pos) = command.find("rm -f -r") {
-        &command[pos + 8..]
-    } else {
-        return false;
-    };
-
-    let args = args_part.trim();
-    if args.is_empty() {
-        return false;
-    }
-
-    // Check each argument
-    for arg in args.split_whitespace() {
-        // Skip flags
-        if arg.starts_with('-') {
-            continue;
-        }
-        // Get the basename for comparison
-        let basename = arg.rsplit('/').next().unwrap_or(arg);
-        let is_safe = SAFE_CACHE_DIRS
-            .iter()
-            .any(|safe| *safe == basename || *safe == arg || arg.ends_with(safe));
-        if !is_safe {
-            return false;
-        }
-    }
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SafetyLevel {
     Safe,
@@ -166,10 +37,11 @@ impl CommandClassifier {
 
         let cmd_name = Self::extract_command_name(trimmed);
         let level = Self::classify_by_name(&cmd_name, trimmed);
+        let reason = Self::reason_for_level(&level, &cmd_name);
 
         CommandClassification {
-            level: level.clone(),
-            reason: Self::reason_for_level(&level, &cmd_name),
+            level,
+            reason,
             command_name: cmd_name,
         }
     }
@@ -227,40 +99,13 @@ impl CommandClassifier {
         false
     }
 
-    /// `curl|wget … | <shell>` 形判断：取最后一个管道的右侧，剥掉
-    /// `sudo` / `env` 包装前缀后首词是 shell 才算注入。
-    ///
-    /// 不能用子串匹配 —— `curl -LsSf https://astral.sh/uv/install.sh | sh`
-    /// 里 URL 自带 `sh`，裸 `contains("sh")` 会把任何带域名的下载管道都
-    /// 误判成注入。
-    fn pipes_into_shell(cmd_lower: &str) -> bool {
-        let Some((_, rhs)) = cmd_lower.rsplit_once('|') else {
-            return false;
-        };
-        let mut words = rhs.split_whitespace();
-        let Some(mut first) = words.next() else {
-            return false;
-        };
-        if first == "sudo" || first == "env" {
-            match words.next() {
-                Some(next) => first = next,
-                None => return false,
-            }
-        }
-        matches!(first, "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh")
-    }
-
     fn extract_command_name(command: &str) -> String {
-        let parts: Vec<&str> = command.split_whitespace().collect();
-        if parts.is_empty() {
+        let Some(first) = command.split_whitespace().next() else {
             return String::new();
-        }
-
-        let first = parts[0];
+        };
 
         if first.ends_with('/') {
-            let path_parts: Vec<&str> = first.rsplit('/').collect();
-            path_parts[0].to_string()
+            String::new()
         } else {
             first.to_string()
         }
@@ -309,13 +154,7 @@ impl CommandClassifier {
             // 后交给模式层：default 弹确认，auto 走分类器 / 确认框。
             "curl" | "wget" => SafetyLevel::Moderate,
 
-            _ => {
-                if cmd_name.starts_with('.') || cmd_name.starts_with('/') {
-                    SafetyLevel::Moderate
-                } else {
-                    SafetyLevel::Moderate
-                }
-            }
+            _ => SafetyLevel::Moderate,
         }
     }
 
@@ -330,12 +169,15 @@ impl CommandClassifier {
     /// Get detailed reason for command classification
     pub fn classify_detailed(command: &str) -> (SafetyLevel, String) {
         let result = Self::classify(command);
-        (result.level, result.reason.clone())
+        (result.level, result.reason)
     }
 
     pub fn classify_with_pipes(command: &str) -> Vec<CommandClassification> {
-        let segments: Vec<&str> = command.split('|').map(|s| s.trim()).collect();
-        segments.iter().map(|seg| Self::classify(seg)).collect()
+        command
+            .split('|')
+            .map(str::trim)
+            .map(Self::classify)
+            .collect()
     }
 
     pub fn overall_safety(classifications: &[CommandClassification]) -> SafetyLevel {
@@ -358,6 +200,86 @@ impl CommandClassifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_names_preserve_whitespace_paths_and_trailing_slashes() {
+        for (command, expected) in [
+            ("", ""),
+            (" \t\n", ""),
+            ("  cat\tfile.txt", "cat"),
+            ("\u{2003}echo\u{2003}hello", "echo"),
+            ("/usr/bin/cat file.txt", "/usr/bin/cat"),
+            ("./scripts/check --all", "./scripts/check"),
+            ("directory/ argument", ""),
+            ("/usr/bin/ argument", ""),
+            ("/ argument", ""),
+            ("/// argument", ""),
+        ] {
+            assert_eq!(CommandClassifier::extract_command_name(command), expected);
+            assert_eq!(CommandClassifier::classify(command).command_name, expected);
+        }
+    }
+
+    #[test]
+    fn detailed_classification_preserves_levels_and_reasons() {
+        for (command, level, reason) in [
+            (" \t", SafetyLevel::Safe, "Empty command"),
+            (
+                "cat file.txt",
+                SafetyLevel::Safe,
+                "cat is a read-only/safe command",
+            ),
+            (
+                "cargo check",
+                SafetyLevel::Moderate,
+                "cargo may modify system state",
+            ),
+            (
+                "directory/",
+                SafetyLevel::Moderate,
+                " may modify system state",
+            ),
+            (
+                "rm -rf /",
+                SafetyLevel::Dangerous,
+                "Contains dangerous pattern",
+            ),
+        ] {
+            let classification = CommandClassifier::classify(command);
+            assert_eq!(classification.level, level);
+            assert_eq!(classification.reason, reason);
+            assert_eq!(
+                CommandClassifier::classify_detailed(command),
+                (level, reason.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn pipe_classification_preserves_empty_segments_and_order() {
+        let classifications =
+            CommandClassifier::classify_with_pipes(" | cat file.txt || cargo check | rm -rf / | ");
+        let expected = [
+            ("", SafetyLevel::Safe),
+            ("cat", SafetyLevel::Safe),
+            ("", SafetyLevel::Safe),
+            ("cargo", SafetyLevel::Moderate),
+            ("rm", SafetyLevel::Dangerous),
+            ("", SafetyLevel::Safe),
+        ];
+        assert_eq!(classifications.len(), expected.len());
+        for (classification, (name, level)) in classifications.iter().zip(expected) {
+            assert_eq!(classification.command_name, name);
+            assert_eq!(classification.level, level);
+        }
+        assert_eq!(
+            CommandClassifier::overall_safety(&classifications),
+            SafetyLevel::Dangerous
+        );
+        let empty = CommandClassifier::classify_with_pipes("");
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].reason, "Empty command");
+    }
 
     /// `rm -f /mnt/.../points.sqlite`（删项目里的一个文件）不能被当成删根。
     /// 曾因 critical_patterns 里的 `"rm -f /"` 子串匹配被硬拦截，

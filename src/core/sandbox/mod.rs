@@ -26,7 +26,6 @@
 //! ```text
 //! ┌─────────────────────────────────────────────┐
 pub mod config;
-pub mod network;
 pub mod proxy;
 pub mod runtime;
 

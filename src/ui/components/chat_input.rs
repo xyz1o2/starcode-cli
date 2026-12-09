@@ -13,6 +13,48 @@ use crate::ui::state::{ChatState, PasteKind};
 const MAX_RENDER_LINES: usize = 100;
 const FOLDED_PREVIEW_MAX_CHARS: usize = 72;
 
+/// 输入边框优先显示任务名，不让完整 UUID 挤掉恢复快捷键。
+fn subagent_target_label(state: &ChatState, task_id: &str) -> String {
+    let task = state.active_agent_tasks.get(task_id);
+    let title = task
+        .and_then(|task| {
+            [
+                Some(task.description.as_str()),
+                task.name.as_deref(),
+                task.task_description.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|label| !label.trim().is_empty())
+        })
+        .map(|label| label.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| {
+            task_id
+                .strip_prefix("agent-")
+                .unwrap_or(task_id)
+                .chars()
+                .take(8)
+                .collect()
+        });
+    crate::ui::utils::render::truncate_to_display_width(&title, 24)
+}
+
+/// 详情仅支持仍在运行的后台任务；终态或失联记录不能承诺 Enter 可发送。
+fn viewed_subagent_accepts_input(state: &ChatState) -> bool {
+    state
+        .viewing_agent_task_id
+        .as_ref()
+        .and_then(|id| state.active_agent_tasks.get(id))
+        .is_some_and(|task| {
+            task.is_async
+                && matches!(
+                    task.status,
+                    crate::types::AgentTaskStatus::Running
+                        | crate::types::AgentTaskStatus::Background
+                )
+        })
+}
+
 fn truncate_for_preview(value: &str, max_chars: usize) -> String {
     if value.is_empty() {
         return i18n::t1("ui.input.empty");
@@ -45,35 +87,37 @@ pub fn resolve_border_color(state: &ChatState) -> Color {
         .unwrap_or("");
     let base_color = match state.approval_mode {
         crate::types::ApprovalMode::Default => theme.input_border,
-        crate::types::ApprovalMode::AcceptEdits => Color::LightGreen,
-        crate::types::ApprovalMode::Plan => Color::Cyan,
-        crate::types::ApprovalMode::BypassPermissions => Color::Red,
+        crate::types::ApprovalMode::AcceptEdits => theme.success,
+        crate::types::ApprovalMode::Plan => theme.info,
+        crate::types::ApprovalMode::BypassPermissions => theme.error,
         // 与 bypass 同属「注意：会被拒」的警示色，但深一档 —— 不是"全部放行"
         // 而是"其余一律拒"。
-        crate::types::ApprovalMode::DontAsk => Color::LightRed,
-        crate::types::ApprovalMode::Auto => Color::Green,
+        crate::types::ApprovalMode::DontAsk => theme.warning,
+        crate::types::ApprovalMode::Auto => theme.success,
     };
     // Send animation: brief cyan flash when message is sent
     if let Some(since) = state.send_animation_since {
         if since.elapsed() < std::time::Duration::from_millis(300) {
-            return Color::Cyan;
+            return theme.primary;
         }
     }
     // Vim mode override: green border in Normal mode
     if state.vim_enabled && state.vim_state.is_normal_mode() {
-        return Color::Green;
+        return theme.success;
     }
-    if state.input_intent == crate::types::InputIntent::Literal {
+    if state.input_intent == crate::types::InputIntent::Literal
+        || state.viewing_agent_task_id.is_some()
+    {
         return base_color;
     }
     if first_line.starts_with('!') {
         if state.approval_mode == crate::types::ApprovalMode::Plan {
             base_color // Plan mode keeps cyan even with !
         } else {
-            Color::Magenta
+            theme.secondary
         }
     } else if first_line.starts_with('/') {
-        Color::Blue
+        theme.primary
     } else {
         base_color
     }
@@ -121,6 +165,7 @@ pub fn calc_input_height(state: &mut ChatState, width: u16) -> u16 {
 /// Render the input box with proper Block borders.
 /// Uses textarea widget for proper cursor handling.
 pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
+    let _theme_scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     // Clear the area first, then overwrite with terminal's default background
     f.render_widget(Clear, area);
     // Use a block with no background to let terminal's own color show through
@@ -138,12 +183,7 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
 
     // Block with cursor position in top-right corner
     let (cursor_row, cursor_col) = state.textarea.cursor();
-    let line_count = state.textarea.lines().len();
-    let count_label = if line_count > 1 {
-        format!("{}:{}", cursor_row + 1, cursor_col + 1)
-    } else {
-        format!("{}:{}", cursor_row + 1, cursor_col + 1)
-    };
+    let count_label = format!("{}:{}", cursor_row + 1, cursor_col + 1);
     let block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_style(Style::default().fg(border_color))
@@ -155,12 +195,35 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
             .alignment(ratatui::layout::Alignment::Right),
         );
 
+    // 边框只显示需要处理的输入状态；常驻导航提示归会话选择器，不混入输入区。
+    let input_notice = if state.pending_subagent_input.is_some() {
+        Some(i18n::t1("ui.agent.input.pending"))
+    } else {
+        state
+            .subagent_input_target
+            .as_ref()
+            .filter(|task_id| state.viewing_agent_task_id.as_ref() != Some(*task_id))
+            .map(|task_id| {
+                let target = subagent_target_label(state, task_id);
+                i18n::t1("ui.agent.input.target_changed").replace("{task_id}", &target)
+            })
+    };
+    let block = if let Some(label) = input_notice {
+        block.title_bottom(Line::from(Span::styled(
+            format!(" {label} "),
+            crate::ui::themes::theme::muted_style(),
+        )))
+    } else {
+        block
+    };
     let inner_area = block.inner(area);
     f.render_widget(block, area);
 
     // 补全和常驻任务面板仍接收正文输入，其余独占上下文不显示主输入光标。
     let context = KeyContext::of(state);
-    let show_cursor = !context.is_exclusive() || context == KeyContext::SuggestionOverlay;
+    let show_cursor = !context.is_exclusive()
+        || context == KeyContext::SuggestionOverlay
+        || state.subagent_input_focused();
 
     // 行内粘贴引用与普通文字共用 textarea 的软换行、滚动和光标布局。
     if is_folded {
@@ -172,6 +235,21 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
         }
     } else {
         f.render_widget(&state.textarea, inner_area);
+        // 空输入时覆盖主会话 placeholder，不重建 textarea 或改变输入/撤销历史。
+        if state.viewing_agent_task_id.is_some()
+            && state.textarea.lines().iter().all(String::is_empty)
+        {
+            let placeholder = if viewed_subagent_accepts_input(state) {
+                i18n::t1("ui.agent.input.placeholder")
+            } else {
+                i18n::t1("ui.agent.input.read_only_placeholder")
+            };
+            f.render_widget(Clear, inner_area);
+            f.render_widget(
+                Paragraph::new(placeholder).style(ghost_hint_style()),
+                inner_area,
+            );
+        }
         // 输入库已算好含宽字符和滚动的屏幕坐标，交给终端绘制原生光标。
         // 不向差分缓冲写反色光标块，避免快速删除时在部分终端留下色块。
         if let Some(position) = state.textarea.rendered_cursor_position() {
@@ -189,7 +267,12 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
 /// 重复，光标不在行尾时会盖住右侧已输入的文字。提示是纯视觉的，不进 textarea，
 /// 因此不改变提交内容、软换行和光标布局。
 fn render_input_ghost_hint(f: &mut Frame<'_>, state: &ChatState, inner_area: Rect) {
-    if !state.command_hints.is_empty() || inner_area.width < 8 || inner_area.height == 0 {
+    if state.viewing_agent_task_id.is_some()
+        || state.subagent_input_target.is_some()
+        || !state.command_hints.is_empty()
+        || inner_area.width < 8
+        || inner_area.height == 0
+    {
         return;
     }
     let lines = state.textarea.lines();
@@ -262,7 +345,7 @@ fn build_folded_lines(state: &ChatState, total_lines: usize) -> Vec<Line<'static
             Span::styled(
                 i18n::t1("ui.input.paste_folded")
                     .replace("{lines}", &total_lines.saturating_sub(1).to_string()),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(state.theme_manager.current().warning),
             ),
             Span::styled(
                 " (Alt+P 展开)".to_string(),
@@ -297,6 +380,176 @@ mod tests {
         state.textarea.insert_str(input);
         state.input_line_count = state.textarea.lines().len();
         state
+    }
+
+    #[test]
+    fn subagent_detail_keeps_border_clean_and_prefix_literal() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("/model");
+        state.enter_teammate_view("viewed-task");
+        let before = state.prepared_input().unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 3)).unwrap();
+        terminal
+            .draw(|f| render_input(f, &state, f.area()))
+            .unwrap();
+        let drawn = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!((0..120).all(|x| terminal.backend().buffer()[(x, 2)].symbol() == "─"));
+        assert!(!drawn.contains("viewed-t"));
+        assert_eq!(state.prepared_input().unwrap(), before);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().input_border
+        );
+        assert!(state.pending_subagent_input.is_none());
+        assert!(terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn subagent_detail_uses_contextual_placeholders_without_border_help() {
+        use crate::types::AgentTaskStatus;
+        use crate::ui::state::store::AgentTaskInfo;
+
+        for (status, is_async, can_send) in [
+            (AgentTaskStatus::Running, true, true),
+            (AgentTaskStatus::Background, true, true),
+            (AgentTaskStatus::Completed, true, false),
+            (AgentTaskStatus::Failed, true, false),
+            (AgentTaskStatus::Killed, true, false),
+            (AgentTaskStatus::Rejected, true, false),
+            (AgentTaskStatus::Running, false, false),
+        ] {
+            let mut state = ChatState::test_fixture();
+            state.active_agent_tasks.insert(
+                "child".into(),
+                AgentTaskInfo {
+                    task_id: "child".into(),
+                    agent_type: "Explore".into(),
+                    description: "A very long repeated subagent title that belongs in the header"
+                        .into(),
+                    status,
+                    tool_use_count: 0,
+                    tokens: 0,
+                    is_async,
+                    is_resolved: false,
+                    is_error: false,
+                    last_tool_info: None,
+                    name: None,
+                    task_description: None,
+                    started_at: std::time::Instant::now(),
+                    finished_at: None,
+                    sub_entries: Vec::new(),
+                    entry_idx: 0,
+                },
+            );
+            state.enter_teammate_view("child");
+            assert_eq!(viewed_subagent_accepts_input(&state), can_send);
+            let placeholder = if can_send {
+                i18n::t1("ui.agent.input.placeholder")
+            } else {
+                i18n::t1("ui.agent.input.read_only_placeholder")
+            };
+            let before = state.prepared_input().unwrap();
+            for width in [48, 120] {
+                let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+                terminal
+                    .draw(|f| render_input(f, &state, f.area()))
+                    .unwrap();
+                let drawn: String = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(drawn.contains(&placeholder), "{drawn}");
+                assert!(
+                    (0..width).all(|x| terminal.backend().buffer()[(x, 2)].symbol() == "─"),
+                    "input border must not contain navigation help: {drawn}"
+                );
+                assert!(!drawn.contains("A very long"));
+                assert!(!drawn.contains(&i18n::t1("ui.input.placeholder")));
+                assert_eq!(state.prepared_input().unwrap(), before);
+            }
+            state.exit_teammate_view();
+            let mut terminal = Terminal::new(TestBackend::new(160, 3)).unwrap();
+            terminal
+                .draw(|f| render_input(f, &state, f.area()))
+                .unwrap();
+            let drawn: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(drawn.contains(&i18n::t1("ui.input.placeholder")), "{drawn}");
+        }
+    }
+
+    #[test]
+    fn subagent_pending_ack_keeps_draft_and_clears_notice_after_ack() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("draft awaiting acknowledgement");
+        state.enter_teammate_view("child");
+        let before = state.prepared_input().unwrap();
+        let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+        state.pending_subagent_input = Some(crate::ui::state::store::PendingSubagentInput {
+            task_id: "child".into(),
+            input: before.clone(),
+            response: receiver,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(120, 3)).unwrap();
+        terminal
+            .draw(|f| render_input(f, &state, f.area()))
+            .unwrap();
+        let drawn: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(drawn.contains(&i18n::t1("ui.agent.input.pending")));
+        assert!(drawn.contains("draft awaiting acknowledgement"));
+        assert_eq!(state.prepared_input().unwrap(), before);
+        assert!(state.pending_subagent_input.is_some());
+
+        state.pending_subagent_input = None;
+        terminal
+            .draw(|f| render_input(f, &state, f.area()))
+            .unwrap();
+        assert!((0..120).all(|x| terminal.backend().buffer()[(x, 2)].symbol() == "─"));
+        assert_eq!(state.prepared_input().unwrap(), before);
+    }
+
+    #[test]
+    fn orphan_draft_shows_recovery_before_a_compact_task_id() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("kept draft");
+        let id = "agent-45c6d5ab-d493-46bf-b951-6699ec426b3e";
+        state.subagent_input_target = Some(id.into());
+        assert_eq!(subagent_target_label(&state, id), "45c6d5ab");
+        let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
+        terminal
+            .draw(|f| render_input(f, &state, f.area()))
+            .unwrap();
+        let drawn: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(drawn.contains("Ctrl+G"), "{drawn}");
+        assert!(!drawn.contains(id));
+        assert_eq!(state.subagent_input_target.as_deref(), Some(id));
+        assert_eq!(state.input, "kept draft");
     }
 
     #[test]
@@ -440,19 +693,28 @@ mod tests {
     #[test]
     fn test_border_color_plan() {
         let state = make_state(ApprovalMode::Plan, "");
-        assert_eq!(resolve_border_color(&state), Color::Cyan);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().info
+        );
     }
 
     #[test]
     fn test_border_color_bypass_permissions() {
         let state = make_state(ApprovalMode::BypassPermissions, "");
-        assert_eq!(resolve_border_color(&state), Color::Red);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().error
+        );
     }
 
     #[test]
     fn test_border_color_bash() {
         let state = make_state(ApprovalMode::Default, "!ls");
-        assert_eq!(resolve_border_color(&state), Color::Magenta);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().secondary
+        );
     }
 
     #[test]
@@ -470,7 +732,42 @@ mod tests {
     #[test]
     fn test_border_color_command() {
         let state = make_state(ApprovalMode::Default, "/help");
-        assert_eq!(resolve_border_color(&state), Color::Blue);
+        assert_eq!(
+            resolve_border_color(&state),
+            state.theme_manager.current().primary
+        );
+    }
+
+    #[test]
+    fn input_modes_follow_custom_semantic_colors() {
+        let mut state = make_state(ApprovalMode::Default, "");
+        let theme = state.theme_manager.current_mut();
+        theme.input_border = Color::Indexed(120);
+        theme.success = Color::Indexed(121);
+        theme.info = Color::Indexed(122);
+        theme.error = Color::Indexed(123);
+        theme.warning = Color::Indexed(124);
+        theme.secondary = Color::Indexed(125);
+        theme.primary = Color::Indexed(126);
+        let theme = theme.clone();
+        for (mode, color) in [
+            (ApprovalMode::Default, theme.input_border),
+            (ApprovalMode::AcceptEdits, theme.success),
+            (ApprovalMode::Plan, theme.info),
+            (ApprovalMode::BypassPermissions, theme.error),
+            (ApprovalMode::DontAsk, theme.warning),
+            (ApprovalMode::Auto, theme.success),
+        ] {
+            state.approval_mode = mode;
+            assert_eq!(resolve_border_color(&state), color);
+        }
+        state.approval_mode = ApprovalMode::Default;
+        state.set_input_text("!command");
+        assert_eq!(resolve_border_color(&state), theme.secondary);
+        state.set_input_text("/help");
+        assert_eq!(resolve_border_color(&state), theme.primary);
+        state.send_animation_since = Some(std::time::Instant::now());
+        assert_eq!(resolve_border_color(&state), theme.primary);
     }
 
     #[test]

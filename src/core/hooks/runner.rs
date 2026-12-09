@@ -275,10 +275,17 @@ mod tests {
         let out = dir.join("captured.txt");
 
         // 脚本把关键环境变量写进文件。
-        let script = format!(
-            "printf '%s\\n%s\\n' \"$STAR_HOOK_EVENT\" \"$STAR_HOOK_TOOL_CALL_ID\" > {}",
-            out.display()
-        );
+        let script = if cfg!(windows) {
+            format!(
+                "(echo %STAR_HOOK_EVENT%& echo %STAR_HOOK_TOOL_CALL_ID%) > {}",
+                out.display().to_string().replace('\\', "/")
+            )
+        } else {
+            format!(
+                "printf '%s\\n%s\\n' \"$STAR_HOOK_EVENT\" \"$STAR_HOOK_TOOL_CALL_ID\" > {}",
+                out.display()
+            )
+        };
         let now = chrono::Utc::now().timestamp();
         let hook = ManagedHook {
             name: "capture".to_string(),

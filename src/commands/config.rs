@@ -857,7 +857,7 @@ pub async fn theme(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
     let sub = args[0].clone();
     match sub.as_str() {
         "next" => {
-            ctx.state.theme_manager.next_theme();
+            ctx.state.next_theme();
             let name = ctx.state.theme_manager.current().name.clone();
             ctx.state.chat_history.push(
                 ChatEntry::assistant(format!("Switched to theme: {}", name)).with_streaming(false),
@@ -881,7 +881,7 @@ pub async fn theme(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
         }
         name => {
             let name_owned = name.to_string();
-            if ctx.state.theme_manager.set_theme(&name_owned) {
+            if ctx.state.set_theme(&name_owned) {
                 ctx.state.chat_history.push(
                     ChatEntry::assistant(format!("Switched to theme: {}", name_owned))
                         .with_streaming(false),

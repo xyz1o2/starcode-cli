@@ -1,7 +1,7 @@
 //! Task management extension tools — merged from task_get + task_list + task_update + task_output
 
 use crate::core::tasks::manager::TaskManager;
-use crate::core::tasks::models::TaskStatus;
+use crate::core::tasks::models::{TaskNode, TaskStatus};
 use crate::core::tools::tools::{
     BaseDeclarativeTool, Kind, ToolError, ToolInvocation, ToolLocation, ToolResult,
 };
@@ -54,8 +54,7 @@ impl ToolInvocation for TaskGetInvocation {
         let config = self.config.clone();
         let task_id = self.params.task_id.clone();
         Box::pin(async move {
-            let workspace = config.working_dir();
-            let path = TaskManager::current_task_file(workspace);
+            let path = TaskManager::task_file_for_config(&config);
 
             let manager = tokio::task::spawn_blocking(move || {
                 TaskManager::load_from_file(&path).unwrap_or_else(|_| TaskManager::new())
@@ -197,8 +196,7 @@ impl ToolInvocation for TaskListInvocation {
         let params = self.params.clone();
         let status_label = params.status.clone();
         Box::pin(async move {
-            let workspace = config.working_dir();
-            let path = TaskManager::current_task_file(workspace);
+            let path = TaskManager::task_file_for_config(&config);
 
             let result = tokio::task::spawn_blocking(move || {
                 let manager =
@@ -357,6 +355,18 @@ pub struct TaskUpdateInvocation {
     params: TaskUpdateParams,
 }
 
+/// 终态转换时盖章，同一终态不续期；缺戳时补齐，重开时清戳。
+fn update_task_status(task: &mut TaskNode, new_status: TaskStatus) {
+    if matches!(new_status, TaskStatus::Completed | TaskStatus::Skipped) {
+        if task.status != new_status || task.completed_at.is_none() {
+            task.completed_at = Some(chrono::Utc::now());
+        }
+    } else {
+        task.completed_at = None;
+    }
+    task.status = new_status;
+}
+
 impl ToolInvocation for TaskUpdateInvocation {
     fn get_description(&self) -> String {
         format!("Update task: {}", self.params.task_id)
@@ -380,8 +390,7 @@ impl ToolInvocation for TaskUpdateInvocation {
         let config = self.config.clone();
         let params = self.params.clone();
         Box::pin(async move {
-            let workspace = config.working_dir().clone();
-            let path = TaskManager::current_task_file(&workspace);
+            let path = TaskManager::task_file_for_config(&config);
 
             let result = tokio::task::spawn_blocking(move || {
                 let mut manager =
@@ -399,16 +408,8 @@ impl ToolInvocation for TaskUpdateInvocation {
                             "skipped" => TaskStatus::Skipped,
                             _ => return Err(format!("Invalid status: {}", status_str)),
                         };
-                        let is_terminal =
-                            matches!(new_status, TaskStatus::Completed | TaskStatus::Skipped);
                         if let Some(task) = manager.get_task_mut(&params.task_id) {
-                            task.status = new_status;
-                            // Set completed_at timestamp for 30s TTL
-                            if is_terminal {
-                                task.completed_at = Some(chrono::Utc::now());
-                            } else {
-                                task.completed_at = None;
-                            }
+                            update_task_status(task, new_status);
                         }
                         changes.push(format!("status={}", status_str));
                     }
@@ -625,6 +626,74 @@ impl BaseDeclarativeTool for TaskUpdateTool {
             config: self.config.clone(),
             params,
         }))
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn status_transitions_stamp_terminal_changes_and_clear_reopened_tasks() {
+        let statuses = [
+            TaskStatus::Pending,
+            TaskStatus::InProgress,
+            TaskStatus::Blocked,
+            TaskStatus::Completed,
+            TaskStatus::Skipped,
+        ];
+        let old_stamp = chrono::Utc::now() - chrono::Duration::seconds(60);
+        for old_status in &statuses {
+            for new_status in &statuses {
+                let mut task = TaskNode::new("Run tests".into());
+                task.status = old_status.clone();
+                task.completed_at = Some(old_stamp);
+                let before = chrono::Utc::now();
+                update_task_status(&mut task, new_status.clone());
+                assert_eq!(&task.status, new_status);
+                if matches!(new_status, TaskStatus::Completed | TaskStatus::Skipped) {
+                    if old_status == new_status {
+                        assert_eq!(task.completed_at, Some(old_stamp));
+                    } else {
+                        assert!(task.completed_at.unwrap() >= before);
+                        assert!(task.completed_at.unwrap() <= chrono::Utc::now());
+                    }
+                } else {
+                    assert!(task.completed_at.is_none(), "重开任务必须清戳");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_terminal_updates_preserve_the_original_expired_timestamp() {
+        for status in [TaskStatus::Completed, TaskStatus::Skipped] {
+            let mut task = TaskNode::new("Run tests".into());
+            task.status = status.clone();
+            let original = chrono::Utc::now() - chrono::Duration::seconds(60);
+            task.completed_at = Some(original);
+            for _ in 0..5 {
+                update_task_status(&mut task, status.clone());
+                assert_eq!(task.completed_at, Some(original), "重复终态不能续期 TTL");
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_updates_stamp_first_completion_and_backfill_missing_timestamps() {
+        for status in [TaskStatus::Completed, TaskStatus::Skipped] {
+            for old_status in [TaskStatus::Pending, status.clone()] {
+                let mut task = TaskNode::new("Run tests".into());
+                task.status = old_status;
+                let before = chrono::Utc::now();
+                update_task_status(&mut task, status.clone());
+                let first_stamp = task.completed_at.unwrap();
+                assert!(first_stamp >= before);
+                assert!(first_stamp <= chrono::Utc::now());
+                update_task_status(&mut task, status.clone());
+                assert_eq!(task.completed_at, Some(first_stamp));
+            }
+        }
     }
 }
 
@@ -1086,7 +1155,6 @@ impl ToolInvocation for TaskOutputInvocation {
         let config = self.config.clone();
         let task_id = self.params.task_id.clone();
         Box::pin(async move {
-            let workspace = config.working_dir();
             let live_task = if let Some(tasks) = config.runtime_subagent_tasks() {
                 tasks.lock().await.get(&task_id)
             } else {
@@ -1147,7 +1215,7 @@ impl ToolInvocation for TaskOutputInvocation {
                 .join(format!("{}.json", task_id));
 
             if !output_path.exists() {
-                let path = TaskManager::current_task_file(workspace);
+                let path = TaskManager::task_file_for_config(&config);
                 let manager = tokio::task::spawn_blocking(move || {
                     TaskManager::load_from_file(&path).unwrap_or_else(|_| TaskManager::new())
                 })

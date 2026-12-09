@@ -52,18 +52,17 @@ impl ProactiveSuggestions {
         if let Some(last_msg) = messages.last() {
             if tools_used
                 .iter()
-                .any(|t| t.contains("edit") || t.contains("write"))
+                .any(|tool| crate::types::is_file_edit_tool(tool))
             {
-                if !tools_used.iter().any(|t| t.contains("test")) {
-                    self.suggestions.push(Suggestion {
-                        id: "RunTests".to_string(),
-                        suggestion_type: SuggestionType::ActionSuggestion,
-                        message: "You've made code changes. Consider running tests.".to_string(),
-                        action: Some("RunTests".to_string()),
-                        priority: SuggestionPriority::Medium,
-                        timestamp: chrono::Utc::now().timestamp(),
-                    });
-                }
+                // 工具名无法证明检查命令与结果；任意 Bash 调用都不能视作已验证。
+                self.suggestions.push(Suggestion {
+                    id: "verify_changes".to_string(),
+                    suggestion_type: SuggestionType::ActionSuggestion,
+                    message: crate::core::i18n::t1("proactive.verification.after_edits"),
+                    action: None,
+                    priority: SuggestionPriority::Medium,
+                    timestamp: chrono::Utc::now().timestamp(),
+                });
             }
 
             if let Some(content) = &last_msg.content {

@@ -22,14 +22,14 @@
 use std::sync::OnceLock;
 
 /// 工具注册名 → `tool-description-*.md` 文件名键 的映射。
-/// 多个工具可共享同一份描述（如 Read/ReadManyFiles → readfile）。
+/// 描述键按实际 schema 区分，避免单文件读取与批量读取的参数说明互相污染。
 fn tool_description_key_map() -> &'static std::collections::HashMap<&'static str, &'static str> {
     static MAP: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {
         let mut m = std::collections::HashMap::new();
         // 文件操作
         m.insert("Read", "readfile");
-        m.insert("ReadManyFiles", "readfile");
+        m.insert("ReadManyFiles", "readmanyfiles");
         m.insert("Edit", "edit");
         m.insert("Write", "write");
         m.insert("MultiEdit", "multiedit");
@@ -50,10 +50,8 @@ fn tool_description_key_map() -> &'static std::collections::HashMap<&'static str
         m.insert("ProjectMap", "projectmap");
         m.insert("RepoMap", "repomap");
         m.insert("ToolSearch", "toolsearch");
-        m.insert("GetDiagnostics", "getdiagnostics");
         // 执行
         m.insert("Bash", "bash");
-        m.insert("RunTests", "runtests");
         m.insert("BackgroundTask", "backgroundtask");
         m.insert("Monitor", "monitor");
         m.insert("Wait", "wait");
@@ -168,7 +166,7 @@ pub fn resolve_tool_routing(tool_name: &str) -> Option<String> {
 /// 列出**磁盘上**所有声明了 `routing:` 的描述文件：
 /// `[(文件名, 槽 id, 映射到该文件的工具注册名…)]`。
 ///
-/// 一个描述文件可以服务多个工具（如 `readfile` 同时喂 `Read` 和 `ReadManyFiles`），
+/// 一个描述文件可以服务多个工具（如 `cron` 同时描述三个调度工具），
 /// 所以第三项是列表（已排序——`tool_description_key_map` 是 HashMap，迭代序不稳定）。
 /// 拿不到任何注册名的条目由测试判为孤儿描述。
 pub fn declared_routing_claims() -> Vec<(String, String, Vec<String>)> {
@@ -276,6 +274,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_read_guidance_matches_its_own_schema_and_route() {
+        assert_eq!(
+            tool_description_filename("ReadManyFiles").as_deref(),
+            Some("tool-description-readmanyfiles.md")
+        );
+        assert_eq!(
+            resolve_tool_routing("ReadManyFiles").as_deref(),
+            Some("read-known-text-batch")
+        );
+        let body = resolve_tool_body("ReadManyFiles").expect("batch read guide");
+        let description =
+            resolve_tool_description("ReadManyFiles").expect("batch read description");
+        assert!(body.contains("`file_paths` (required)"));
+        assert!(body.contains("omitted means full contents"));
+        assert!(!body.contains("`items`"));
+        assert!(description.contains("small text files"));
+        assert!(super::super::routing_matrix::render_workflow_markdown().contains("ReadManyFiles"));
+    }
+
+    #[test]
     fn tool_body_strips_frontmatter_and_returns_prose() {
         let body = resolve_tool_body("Edit").expect("Edit 必须有使用说明");
         assert!(!body.contains("<!--"), "正文不得包含 frontmatter");
@@ -310,6 +328,45 @@ mod tests {
         assert!(resolve_tool_description("CodeGraph").is_none());
         assert!(resolve_tool_body("CodeGraph").is_none());
         assert!(super::super::SystemPrompts::get("tool-description-code_graph.md").is_none());
+    }
+
+    #[test]
+    fn retired_verification_tools_have_no_prompt_mapping_or_embedded_description() {
+        for (tool, key) in [
+            ("GetDiagnostics", "getdiagnostics"),
+            ("RunTests", "runtests"),
+        ] {
+            assert!(tool_description_filename(tool).is_none());
+            assert!(resolve_tool_description(tool).is_none());
+            assert!(resolve_tool_body(tool).is_none());
+            assert!(resolve_tool_routing(tool).is_none());
+            assert!(
+                super::super::SystemPrompts::get(&format!("tool-description-{key}.md")).is_none()
+            );
+            let active = std::collections::HashSet::from([tool.to_string()]);
+            assert!(!description_key_matches_active_tools(key, &active));
+        }
+    }
+
+    #[test]
+    fn bash_verification_guidance_uses_project_configuration_and_actual_results() {
+        let description = resolve_tool_description("Bash").expect("Bash description");
+        assert!(description.contains("builds, tests, and lint"));
+        let body = resolve_tool_body("Bash").expect("Bash guide");
+        for expected in [
+            "Read project instructions and build/test/lint configuration",
+            "Do not assume a language",
+            "no fixed check-before-test order",
+            "actual exit codes",
+            "checks not run with reasons",
+            "obtain the final result",
+            "Never invent a successful result",
+        ] {
+            assert!(
+                body.contains(expected),
+                "Bash guide missing {expected}: {body}"
+            );
+        }
     }
 
     #[test]

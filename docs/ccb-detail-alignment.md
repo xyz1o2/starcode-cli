@@ -55,6 +55,12 @@
 
 完整问题核查见 [2026-11-17 核查报告](archive/2026-11-17-ccb-issue-verification.md)，该归档保留当时状态。本轮已通过普通与 fork Skill 的受控异步 shell 执行、child 工具限制和输入意图回归收敛相关遗留项；未修改此前受拒绝的 `custom.rs`。A2 Keychain store argv 已改为系统 API，macOS 实机/托管 runner 验收尚缺；B1 索引锁污染已改为明确错误及调用图内存降级，不强行恢复受损状态；多 root watcher 现已实现并经本轮串行库测试验证，但不代表跨进程协调或 OS 沙箱。B3 shell 竞态未证实，不凭 expect 直接改成已修复。
 
+## 验证工具面
+
+`GetDiagnostics` 与 `RunTests` 退出模型工具面；测试、编译、lint 统一由模型先读取项目说明及构建/测试/lint 配置，再选择与改动范围相关的命令通过 `Bash` 执行。不预设语言，也不强制先 check 后 test。报告必须包含实际命令、退出码、范围、未执行项及原因；不可用、超时或未结束的命令不算通过，不能把定向成功外推成全量通过。
+
+提示词路由的 `check-compile`、`run-tests` 归属 `Bash`，与其 frontmatter 的多槽声明保持一致；旧说明映射和两个内嵌 Markdown 已移除，回归守卫覆盖路由、说明与系统提示一致性。注册、constants、UI、runtime 由主 agent 同步收尾；这里不宣称其联动验收完成。下方验证记录是历史证据，其中旧工具名不代表当前工具可用，也不代替本次检查结果。
+
 ## 验证记录
 
 - 2026-11-20 本轮最终核验：全目标 `cargo check --workspace --all-targets --locked` 通过；串行库测试 2431 通过 / 7 忽略；文档测试 0 通过 / 3 忽略；`cargo fmt --all -- --check` 与 `git diff --check` 通过。新增/修复覆盖粘贴正文意图、队列图片恢复、历史搜索重复正文选中对应附件、fork Skill child-scoped `allowed-tools` 清理后重装与 Plan 拒绝、Skill 模板批准快照、拒绝/取消、POSIX 进程组输出/超时/取消及多 root watcher。Clippy 0 errors / 622 warnings；`cargo doc --no-deps --locked` 成功但报告 41 条 rustdoc 链接/标记警告，未清理全仓既有文档警告。Linux/WSL2 无法执行 Darwin Keychain 实机验收；没有启动真实 TUI、真实外部模型、参考项目脚本，也没有提交或推送。

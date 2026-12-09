@@ -3,7 +3,7 @@
 /// 对标 Claude Code QuickOpenDialog: 三区域布局（搜索框 / 文件列表 / 预览）。
 use ratatui::{
     layout::Rect,
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
@@ -172,7 +172,9 @@ pub fn render_quick_open(f: &mut Frame, state: &QuickOpenState, area: Rect) {
     f.render_widget(Clear, area);
 
     // Pane 分割线（对标 CCB Pane Divider）
-    fuzzy_picker::render_pane_divider(f, area, Color::Cyan);
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+    fuzzy_picker::render_pane_divider(f, area, theme.border);
 
     // 计算布局（对标 CCB FuzzyPicker 布局）
     let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 120, 5);
@@ -191,7 +193,7 @@ pub fn render_quick_open(f: &mut Frame, state: &QuickOpenState, area: Rect) {
     let files_block = Block::default()
         .title(format!(" Files ({}) ", match_label))
         .borders(Borders::ALL)
-        .border_style(crate::ui::themes::theme::muted_style());
+        .border_style(Style::default().fg(theme.border));
 
     if state.files.is_empty() {
         let empty_msg = if state.query.is_empty() {
@@ -212,7 +214,7 @@ pub fn render_quick_open(f: &mut Frame, state: &QuickOpenState, area: Rect) {
                     crate::ui::components::highlight::search::truncate_path_middle(&file.path, 50);
                 Line::from(vec![Span::styled(
                     path_display,
-                    Style::default().fg(Color::White),
+                    Style::default().fg(theme.foreground),
                 )])
             },
         );
@@ -223,7 +225,7 @@ pub fn render_quick_open(f: &mut Frame, state: &QuickOpenState, area: Rect) {
         vec![
             Line::from(Span::styled(
                 file.path.clone(),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(theme.info),
             )),
             Line::from(Span::styled(
                 state
@@ -239,7 +241,7 @@ pub fn render_quick_open(f: &mut Frame, state: &QuickOpenState, area: Rect) {
     let preview = Paragraph::new(preview_lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(crate::ui::themes::theme::muted_style()),
+            .border_style(Style::default().fg(theme.border)),
     );
     f.render_widget(preview, areas.preview);
 

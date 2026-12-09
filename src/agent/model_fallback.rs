@@ -83,7 +83,10 @@ pub struct ModelFallbackManager {
 
 impl ModelFallbackManager {
     pub fn new() -> Self {
-        let config = ModelFallbackConfig::from_env();
+        Self::with_config(ModelFallbackConfig::from_env())
+    }
+
+    pub(crate) fn with_config(config: ModelFallbackConfig) -> Self {
         Self {
             config,
             current_model_index: 0,
@@ -114,38 +117,24 @@ impl ModelFallbackManager {
     /// 就不会引入新的一类误判。
     pub fn is_fallback_eligible_error(&self, error: &str) -> bool {
         use crate::llm::error_kind::LlmErrorKind;
-        match LlmErrorKind::classify(error) {
-            // 限流 / 过载 / 上游故障 —— 换个模型或等一会儿就能好。
-            LlmErrorKind::RateLimit | LlmErrorKind::Overloaded | LlmErrorKind::ServerError => true,
-            // 认不出来时保守回退：一次尝试的代价是几秒，收益是绕过一次瞬时故障。
-            LlmErrorKind::Unknown => true,
-            // 认证 / 欠费 / 请求非法 —— 换个模型也一样失败。
-            _ => false,
-        }
+        LlmErrorKind::classify(error).is_retryable()
     }
 
     /// 尝试回退到下一个模型
     pub fn try_fallback(&mut self, original_model: &str) -> FallbackDecision {
         if !self.config.enabled {
-            return FallbackDecision::NoFallback {
-                reason: "Fallback disabled".to_string(),
-            };
+            return FallbackDecision::NoFallback;
         }
 
         if self.retry_count >= self.config.max_retries {
-            return FallbackDecision::NoFallback {
-                reason: format!(
-                    "Max retries reached ({}/{})",
-                    self.retry_count, self.config.max_retries
-                ),
-            };
+            return FallbackDecision::NoFallback;
         }
 
         // 尝试回退模型
-        if self.current_model_index < self.config.fallback_models.len() {
-            let fallback_model = &self.config.fallback_models[self.current_model_index];
-            if fallback_model != original_model {
-                self.current_model_index += 1;
+        while self.current_model_index < self.config.fallback_models.len() {
+            let fallback_model = self.config.fallback_models[self.current_model_index].trim();
+            self.current_model_index += 1;
+            if !fallback_model.is_empty() && fallback_model != original_model {
                 self.retry_count += 1;
 
                 crate::utils::logging::append_debug_log_line(&format!(
@@ -154,17 +143,19 @@ impl ModelFallbackManager {
                 ));
 
                 return FallbackDecision::Fallback {
-                    model: fallback_model.clone(),
+                    model: fallback_model.to_string(),
                     base_url: None,
-                    reason: format!("Fallback to {}", fallback_model),
                 };
             }
         }
 
         // 尝试回退基础URL
-        if self.current_url_index < self.config.fallback_base_urls.len() {
-            let fallback_url = &self.config.fallback_base_urls[self.current_url_index];
+        while self.current_url_index < self.config.fallback_base_urls.len() {
+            let fallback_url = self.config.fallback_base_urls[self.current_url_index].trim();
             self.current_url_index += 1;
+            if fallback_url.is_empty() {
+                continue;
+            }
             self.retry_count += 1;
 
             crate::utils::logging::append_debug_log_line(&format!(
@@ -174,14 +165,11 @@ impl ModelFallbackManager {
 
             return FallbackDecision::Fallback {
                 model: original_model.to_string(),
-                base_url: Some(fallback_url.clone()),
-                reason: format!("Fallback to URL {}", fallback_url),
+                base_url: Some(fallback_url.to_string()),
             };
         }
 
-        FallbackDecision::NoFallback {
-            reason: "No more fallback options".to_string(),
-        }
+        FallbackDecision::NoFallback
     }
 
     /// 重置回退状态
@@ -191,15 +179,10 @@ impl ModelFallbackManager {
         self.retry_count = 0;
     }
 
-    /// 获取当前回退状态
-    pub fn get_status(&self) -> FallbackStatus {
-        FallbackStatus {
-            enabled: self.config.enabled,
-            retry_count: self.retry_count,
-            max_retries: self.config.max_retries,
-            available_fallbacks: self.config.fallback_models.len()
-                + self.config.fallback_base_urls.len(),
-        }
+    /// 当前重试次数（测试断言用）
+    #[cfg(test)]
+    pub fn retry_count(&self) -> usize {
+        self.retry_count
     }
 }
 
@@ -210,24 +193,74 @@ pub enum FallbackDecision {
     Fallback {
         model: String,
         base_url: Option<String>,
-        reason: String,
     },
     /// 不回退
-    NoFallback { reason: String },
-}
-
-/// 回退状态
-#[derive(Debug, Clone)]
-pub struct FallbackStatus {
-    pub enabled: bool,
-    pub retry_count: usize,
-    pub max_retries: usize,
-    pub available_fallbacks: usize,
+    NoFallback,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_skips_current_and_empty_models_without_stalling_the_chain() {
+        let mut manager = ModelFallbackManager::with_config(ModelFallbackConfig {
+            fallback_models: vec!["primary".into(), " ".into(), "backup".into(), "last".into()],
+            fallback_base_urls: vec!["".into(), "http://127.0.0.1:9/v1".into()],
+            max_retries: 2,
+            ..Default::default()
+        });
+        assert!(
+            matches!(manager.try_fallback("primary"), FallbackDecision::Fallback { model, .. } if model == "backup")
+        );
+        assert!(
+            matches!(manager.try_fallback("backup"), FallbackDecision::Fallback { model, .. } if model == "last")
+        );
+        assert!(matches!(
+            manager.try_fallback("last"),
+            FallbackDecision::NoFallback
+        ));
+        assert_eq!(manager.retry_count, 2);
+        manager.reset();
+        assert!(
+            matches!(manager.try_fallback("backup"), FallbackDecision::Fallback { model, .. } if model == "primary")
+        );
+    }
+
+    #[test]
+    fn fallback_disabled_or_empty_never_switches() {
+        for config in [
+            ModelFallbackConfig::default(),
+            ModelFallbackConfig {
+                enabled: false,
+                fallback_models: vec!["backup".into()],
+                ..Default::default()
+            },
+            ModelFallbackConfig {
+                fallback_models: vec!["backup".into()],
+                max_retries: 0,
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                ModelFallbackManager::with_config(config).try_fallback("primary"),
+                FallbackDecision::NoFallback
+            ));
+        }
+    }
+
+    #[test]
+    fn transport_and_silence_errors_are_fallback_eligible() {
+        let manager = ModelFallbackManager::with_config(ModelFallbackConfig::default());
+        for error in [
+            "connection reset",
+            "Stream idle timeout after 120.0s",
+            "Thinking timeout after 120.0s",
+            "error decoding response body",
+        ] {
+            assert!(manager.is_fallback_eligible_error(error), "{error}");
+        }
+    }
 
     #[test]
     fn test_is_fallback_eligible_error() {

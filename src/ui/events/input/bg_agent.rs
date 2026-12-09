@@ -213,7 +213,7 @@ pub(crate) fn handle_theme_picker_key(state: &mut ChatState, key: KeyEvent) -> b
                 .get(state.selected_theme_index)
                 .map(|t| t.name.clone())
                 .unwrap_or_default();
-            if state.theme_manager.set_theme(&name) {
+            if state.set_theme(&name) {
                 state.current_status_line = Some(format!("Theme: {}", name));
             }
             state.pop_modal();
@@ -225,7 +225,7 @@ pub(crate) fn handle_theme_picker_key(state: &mut ChatState, key: KeyEvent) -> b
                 state.pop_modal()
             {
                 if let Some(prev) = prev_theme {
-                    state.theme_manager.set_theme(&prev);
+                    state.set_theme(&prev);
                 }
             }
             return true;
@@ -235,7 +235,7 @@ pub(crate) fn handle_theme_picker_key(state: &mut ChatState, key: KeyEvent) -> b
     // 实时预览：光标移动即切换主题
     if prev_index != state.selected_theme_index {
         if let Some(t) = themes.get(state.selected_theme_index) {
-            state.theme_manager.set_theme(&t.name);
+            state.set_theme(&t.name);
         }
     }
     true
@@ -328,9 +328,16 @@ mod tests {
         state.log_selector_state.selected_index = 1;
         let (tx, mut rx) = mpsc::channel(1);
 
+        let key_for_modifier = |modifier| {
+            (b'a'..=b'z')
+                .map(char::from)
+                .map(|character| KeyEvent::new(KeyCode::Char(character), modifier))
+                .find(|key| crate::ui::events::keymap::binding_for(key).is_none())
+                .expect("每种修饰键都应有未绑定字母供 modal 处理")
+        };
         for key in [
-            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            key_for_modifier(KeyModifiers::CONTROL),
+            key_for_modifier(KeyModifiers::ALT),
             KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
             KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT),
         ] {
@@ -344,6 +351,32 @@ mod tests {
         }
         assert!(rx.try_recv().is_err());
         assert!(state.pending_user_messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn log_selector_blocks_bound_draft_transfer_without_redirecting_input() {
+        use crate::ui::events::keymap::{binding_for, GlobalBinding};
+        use crate::ui::state::modal::Modal;
+
+        let mut state = browser_fixture();
+        state.log_selector_state.search_query = "jk".to_string();
+        state.log_selector_state.selected_index = 1;
+        state.subagent_input_target = Some("child".to_string());
+        let (tx, mut rx) = mpsc::channel(1);
+        let key = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert_eq!(binding_for(&key), Some(GlobalBinding::DraftToMain));
+
+        super::super::handle_key_event(&mut state, key, &tx, None)
+            .await
+            .expect("selector should block draft transfer");
+
+        assert_eq!(state.top_modal(), Some(&Modal::LogSelector));
+        assert_eq!(state.log_selector_state.search_query, "jk");
+        assert_eq!(state.log_selector_state.selected_index, 1);
+        assert_eq!(state.input, "untouched draft");
+        assert_eq!(state.input_draft_target(), Some("child"));
+        assert!(state.pending_user_messages.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

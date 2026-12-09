@@ -42,6 +42,8 @@ pub enum GlobalBinding {
     HistorySearch,
     /// Ctrl+S — 暂存、恢复或交换输入草稿
     StashPrompt,
+    /// Ctrl+G — 将保留的子代理草稿转交主会话（不发送）
+    DraftToMain,
     /// Ctrl+C — 复制选区 / 中断生成 / 连按两次退出
     CopyOrInterrupt,
     /// Ctrl+D — 退出
@@ -76,6 +78,7 @@ impl GlobalBinding {
             Self::QuickOpen => "Ctrl+Shift+P",
             Self::HistorySearch => "Ctrl+R",
             Self::StashPrompt => "Ctrl+S",
+            Self::DraftToMain => "Ctrl+G",
             Self::CopyOrInterrupt => "Ctrl+C",
             Self::Exit => "Ctrl+D",
             Self::ClearScreen => "Ctrl+L",
@@ -132,6 +135,10 @@ pub const GLOBAL_BINDINGS: &[BindingDoc] = &[
     BindingDoc {
         binding: GlobalBinding::StashPrompt,
         key: "ui.help.key.stash_prompt",
+    },
+    BindingDoc {
+        binding: GlobalBinding::DraftToMain,
+        key: "ui.help.key.draft_to_main",
     },
     BindingDoc {
         binding: GlobalBinding::CopyOrInterrupt,
@@ -201,6 +208,7 @@ pub fn binding_for(key: &KeyEvent) -> Option<GlobalBinding> {
             KeyCode::Char('p') if shift => GlobalBinding::QuickOpen,
             KeyCode::Char('r') => GlobalBinding::HistorySearch,
             KeyCode::Char('s') if !shift => GlobalBinding::StashPrompt,
+            KeyCode::Char('g') if !shift => GlobalBinding::DraftToMain,
             KeyCode::Char('c') => GlobalBinding::CopyOrInterrupt,
             KeyCode::Char('d') => GlobalBinding::Exit,
             KeyCode::Char('l') => GlobalBinding::ClearScreen,
@@ -473,6 +481,7 @@ mod tests {
             GlobalBinding::QuickOpen,
             GlobalBinding::HistorySearch,
             GlobalBinding::StashPrompt,
+            GlobalBinding::DraftToMain,
             GlobalBinding::CopyOrInterrupt,
             GlobalBinding::Exit,
             GlobalBinding::ClearScreen,

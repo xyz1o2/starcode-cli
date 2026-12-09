@@ -83,8 +83,6 @@ pub struct SkillLearningManager {
     observer: SkillObserver,
     /// 技能生成器
     generator: SkillGenerator,
-    /// 学习策略
-    policy: LearningPolicy,
     /// 技能进化器
     evolution: SkillEvolution,
     /// 是否启用
@@ -98,7 +96,6 @@ impl SkillLearningManager {
             storage: SkillStorage::new(),
             observer: SkillObserver::new(),
             generator: SkillGenerator::new(),
-            policy: LearningPolicy::default(),
             evolution: SkillEvolution::new(),
             enabled: true,
         }
@@ -115,7 +112,6 @@ impl SkillLearningManager {
             storage: SkillStorage::new(),
             observer: SkillObserver::new(),
             generator: SkillGenerator::new(),
-            policy: LearningPolicy::default(),
             evolution: SkillEvolution::new(),
             enabled,
         }

@@ -3,6 +3,8 @@ use crate::agent::loop_engineering::StructuredError;
 #[cfg(test)]
 #[path = "tool_executor_auto_edit_tests.rs"]
 mod auto_edit_tests;
+#[path = "tool_executor_scoped_instructions.rs"]
+mod scoped_instructions;
 use crate::core::tools::ToolRegistry;
 use crate::llm::client::StarClient;
 use crate::types::{StarTool, StarToolCall, ToolResult};
@@ -376,6 +378,7 @@ pub struct ToolExecutor {
     confirmation_budget:
         Option<Arc<crate::core::confirmation_bus::confirmation_budget::ConfirmationBudget>>,
     read_only_tool_cache_enabled: bool,
+    scoped_instructions: std::sync::Mutex<scoped_instructions::ScopedInstructionState>,
     cached_tool_definitions: RwLock<Option<(u64, Vec<StarTool>)>>,
     permission_manager: Arc<SessionPermissionManager>,
     agent_parent_context: RwLock<Arc<Vec<crate::types::StarMessage>>>,
@@ -411,6 +414,7 @@ impl ToolExecutor {
             message_bus,
             confirmation_budget: None,
             read_only_tool_cache_enabled: true,
+            scoped_instructions: std::sync::Mutex::new(Default::default()),
             cached_tool_definitions: RwLock::new(None),
             permission_manager,
             query_rewrite_cache: RwLock::new(std::collections::HashMap::new()),
@@ -994,6 +998,13 @@ impl ToolExecutor {
             originating_tool_call_id,
             abort_signal,
         } = input;
+        let effective_args = invocation.permission_arguments();
+        let args = effective_args.as_ref().unwrap_or(args);
+        let tool_context = serde_json::json!({
+            "description": tool.description(),
+            "invocation": invocation.classification_context(),
+            "requires_user_interaction": tool.requires_user_interaction(),
+        });
 
         // 必须在读取 grant 和 Auto 分类前取锁，并持有到 record_approval 完成。
         // 否则并发调用会在用户按 2/3 之前全部生成确认卡，旧卡不会消费新授权。
@@ -1026,22 +1037,29 @@ impl ToolExecutor {
             permission_identity,
         );
         if let Some(bus) = &self.message_bus {
-            let check = bus
-                .check_tool_policy_with_permission_for(
-                    &FunctionCall {
-                        name: tool_name.to_string(),
-                        args: Some(args.clone()),
-                        // 工具自己声明的只读性质 —— 策略引擎看不到工具注册表，
-                        // 只能由这里告知（`RepoMap` / `CodebaseSearch` 这类纯读工具
-                        // 靠它免确认，不必进硬编码名单）。
-                        read_only: Some(tool.is_read_only()),
-                    },
-                    None,
-                    self.config.agent_identity.as_deref(),
-                    permission_hit,
-                    self.config.agent_working_dir(),
-                )
-                .await;
+            let policy_call = FunctionCall {
+                name: tool_name.to_string(),
+                args: Some(args.clone()),
+                read_only: Some(tool.is_read_only()),
+            };
+            let check_future = bus.check_tool_policy_with_context_for(
+                &policy_call,
+                None,
+                self.config.agent_identity.as_deref(),
+                permission_hit,
+                self.config.agent_working_dir(),
+                Some(&tool_context),
+            );
+            // 分类等待不计入执行 watchdog，并且必须响应当前回合中断。
+            let check = if let Some(signal) = abort_signal {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => return Gate::Closed("Approval cancelled".into()),
+                    result = check_future => result,
+                }
+            } else {
+                check_future.await
+            };
 
             match check.decision {
                 PolicyDecision::Deny => {
@@ -1101,7 +1119,7 @@ impl ToolExecutor {
         // 口径与匹配规则见 `agent::sensitive_paths` 模块头；
         // `STAR_SENSITIVE_FILE_ASK=0` 可整体关闭。
         let sensitive_hit = crate::agent::sensitive_paths::guard_hit(tool_name, args);
-        if sensitive_hit.is_some() {
+        if sensitive_hit.is_some() || tool.requires_user_interaction() {
             requires_prompt = true;
             approved = false;
         }
@@ -1116,7 +1134,10 @@ impl ToolExecutor {
         //
         // 仍然压得住的有两件事：用户自己写下的 `ask` 规则（语义就是"每次都问我"），
         // 以及敏感文件门闸 —— 会话/持久授权不允许把它降级成"问过一次就放行"。
-        if !policy_requires_confirmation && sensitive_hit.is_none() {
+        if !policy_requires_confirmation
+            && sensitive_hit.is_none()
+            && !tool.requires_user_interaction()
+        {
             let permission_hit = self.permission_manager.check_allowed_with_identity(
                 tool_name,
                 args,
@@ -1211,6 +1232,10 @@ impl ToolExecutor {
                         "sensitive_file",
                         sensitive_confirmation_details(tool_name, args, hit),
                     )
+                } else if tool.requires_user_interaction() {
+                    let mut details = default_confirmation_details(tool_name, args);
+                    details.prompt = crate::core::i18n::t1("ui.confirm.interaction_required");
+                    ("user_interaction", details)
                 } else if policy_requires_confirmation {
                     ("ask_rule", policy_confirmation_details(tool_name, args))
                 } else if auto_ask_reason.is_some() {
@@ -1544,6 +1569,11 @@ impl ToolExecutor {
             if token.is_cancelled() {
                 return Self::error_result("Tool execution cancelled before start.".into());
             }
+        }
+
+        // 在缓存和任何工具副作用前发现规则。规则确认不会替代下面的权限门禁。
+        if let Some(blocked) = self.scoped_instruction_precheck(name, &args) {
+            return blocked;
         }
 
         // --- Cache Logic: Read ---
@@ -2127,8 +2157,7 @@ impl ToolExecutor {
     /// 规则（对标 Augment Code `codebase-retrieval` / Windsurf FastContext）：
     /// - **调用方可以传自然语言**，翻译是检索器的内部责任；
     /// - 已经是代码侧词（英文标识符）时**原样放行**，不额外花一次 LLM 调用；
-    /// - 翻译失败时退回规则压缩（`extract_search_keywords`），再不行就是原词 ——
-    ///   但那会零命中，所以由语言闸门兜住（见 `language_gate_allows`）。
+    /// - 翻译失败时复用搜索引擎的分词规则，避免维护第二套关键词提取逻辑。
     async fn normalize_codebase_search_query(&self, args: Value) -> Value {
         let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
             return args;
@@ -2158,7 +2187,15 @@ impl ToolExecutor {
                     Some(self.config.target_dir().as_path()),
                 )
                 .await
-                .unwrap_or_else(|| crate::agent::tool_routing::extract_search_keywords(&query));
+                .unwrap_or_else(|| {
+                    let terms = crate::core::context::search_engine::SearchEngine::new()
+                        .extract_base_terms(&query);
+                    if terms.is_empty() {
+                        query.clone()
+                    } else {
+                        terms.join(" ")
+                    }
+                });
                 if let Ok(mut cache) = self.query_rewrite_cache.write() {
                     cache.insert(query.clone(), terms.clone());
                 }
@@ -4327,10 +4364,6 @@ mod tests {
     /// 现场事故：界面出现 `CodebaseSearch(缺点)` —— 词法索引里全是英文标识符，
     /// 这一发必然零命中，而工具还回一句"索引还在建"，模型据此认定"这功能不存在"。
     ///
-    /// 以前改写只在**自动触发**那条路径上做（`agent_tool_process.rs`），
-    /// 模型自己发起的调用完全绕过它 —— 于是"谁来调用谁负责翻译"这个错配
-    /// 变成了"谁都能跳过翻译"。
-    ///
     /// 对标 Augment Code 的 `codebase-retrieval`（参数是自然语言
     /// `information_request`，翻译由检索器内部做）与 Windsurf FastContext
     /// （`query` 是自然语言描述，由后端模型决定搜什么）：**翻译是检索器的
@@ -4362,8 +4395,7 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
 
-        // 没有 LLM 可用时退回规则压缩 —— 至少不能是**原样的中文整句**。
-        // 规则压缩会把 CJK 段切成 bigram，至少是可检索的形态。
+        // 没有 LLM 可用时复用索引分词器，避免把中文整句原样传给检索引擎。
         assert_ne!(
             query, "这个项目的缺点在哪",
             "中文 query 必须被归一，不能原样进词法引擎"
@@ -6404,19 +6436,6 @@ mod tests {
         }
     }
 
-    /// 数一数这轮里弹了几次确认框。
-    async fn count_prompts(bus: &MessageBus, within: std::time::Duration) -> usize {
-        let mut rx = bus.subscribe();
-        let deadline = tokio::time::Instant::now() + within;
-        let mut count = 0;
-        while let Ok(Ok(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await {
-            if matches!(msg, Message::ToolConfirmationRequest(_)) {
-                count += 1;
-            }
-        }
-        count
-    }
-
     /// 对每一次确认按 `plan` 依次作答，plan 用完后一律重复最后一项。
     ///
     /// 订阅必须在**调用方线程**上完成再 spawn：`broadcast::Receiver` 只缓冲订阅
@@ -6752,6 +6771,116 @@ mod tests {
             3,
             "工具自己提出的确认不能被「本会话允许」吞掉"
         );
+    }
+
+    /// 真实提问工具必须经过 pass_gate/bus/callback；Auto 或会话 grant 都不是答案。
+    #[tokio::test]
+    async fn ask_user_question_reaches_bus_despite_auto_and_session_approval() {
+        use crate::core::config::ConfigParameters;
+        use crate::core::policy::{ApprovalMode, PolicyEngine, PolicyEngineConfig};
+        use crate::core::tools::ask_user_question::AskUserQuestionTool;
+        use crate::types::{AskUserAnswer, ToolConfirmationOutcome};
+
+        for mode in [
+            ApprovalMode::Auto,
+            ApprovalMode::Default,
+            ApprovalMode::BypassPermissions,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::create_dir(temp.path().join(".star")).unwrap();
+            let config = Arc::new(Config::new(ConfigParameters {
+                target_dir: temp.path().to_path_buf(),
+                cwd: temp.path().to_path_buf(),
+                ..Default::default()
+            }));
+            let bus = Arc::new(MessageBus::new(
+                PolicyEngine::new(PolicyEngineConfig {
+                    approval_mode: Some(mode),
+                    ..Default::default()
+                }),
+                false,
+            ));
+            let registry = Arc::new(ToolRegistry::new(config.clone()));
+            registry.register_tool(Arc::new(AskUserQuestionTool::new(
+                config.clone(),
+                bus.clone(),
+            )));
+            let executor = ToolExecutor::new(
+                StarClient::new("", None, None, None, None),
+                registry,
+                Some(bus.clone()),
+                config,
+            );
+            executor
+                .permission_manager
+                .allow_tool_session_with_identity("AskUserQuestion", None);
+            let mut requests = bus.subscribe();
+            let responder_bus = bus.clone();
+            let responder = async move {
+                let mut count = 0;
+                for outcome in [
+                    ToolConfirmationOutcome::UserAnswers {
+                        answers: vec![AskUserAnswer {
+                            question: "Pick".into(),
+                            selected: vec!["A".into()],
+                            text_input: None,
+                        }],
+                    },
+                    ToolConfirmationOutcome::ProceedOnce,
+                    ToolConfirmationOutcome::AllowSession,
+                ] {
+                    let request = loop {
+                        if let Message::ToolConfirmationRequest(request) =
+                            requests.recv().await.unwrap()
+                        {
+                            break request;
+                        }
+                    };
+                    assert_eq!(request.tool_call.name, "AskUserQuestion");
+                    assert_eq!(
+                        request.originating_tool_call_id.as_deref(),
+                        Some("ask-gate")
+                    );
+                    responder_bus
+                        .publish(Message::ToolConfirmationResponse(
+                            ToolConfirmationResponse::from_user_decision(
+                                request.correlation_id,
+                                outcome,
+                                None,
+                            ),
+                        ))
+                        .await
+                        .unwrap();
+                    count += 1;
+                }
+                count
+            };
+            let caller = async {
+                for expects_success in [true, false, false] {
+                    let result = executor.execute(&StarToolCall {
+                        id: "ask-gate".into(), call_type: "function".into(),
+                        function: crate::types::StarToolCallFunction {
+                            name: "AskUserQuestion".into(),
+                            arguments: json!({"questions": [{"question": "Pick", "options": [{"label": "A"}]}]}).to_string(),
+                        },
+                    }, None, None).await;
+                    assert_eq!(result.success, expects_success, "{:?}", result.error);
+                    if expects_success {
+                        assert!(result.llm_content.unwrap().contains("\"Pick\"=\"A\""));
+                    } else {
+                        assert!(result.error.unwrap().contains("interaction not completed"));
+                    }
+                }
+            };
+            // 测试限时只防测试挂死；生产门控仍无用户答题超时。
+            let (_, count) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(caller, responder)
+            })
+            .await
+            .expect("every call must reach the confirmation bus and receive its callback");
+            assert_eq!(count, 3);
+            assert_eq!(bus.auto_classifier_stats().await.total_classifications, 0);
+        }
     }
 
     /// 中断这一轮必须让等待立刻收手：用户不想等了，剩下的就不该继续挂着。

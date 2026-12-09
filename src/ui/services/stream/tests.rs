@@ -1,5 +1,200 @@
 //! handle_stream_update 的测试。
 
+#[tokio::test]
+async fn compaction_command_animation_lasts_until_done_or_error_including_noop() {
+    for outcome in ["compressed", "noop", "error"] {
+        let mut state = ChatState::test_fixture();
+        let (agent_tx, mut agent_rx) = mpsc::channel(4);
+        crate::commands::handle_command(
+            "compact",
+            Vec::new(),
+            crate::commands::execution::CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+        let AgentRequest::Compress { message_id, .. } = agent_rx.try_recv().unwrap() else {
+            panic!("expected compression request");
+        };
+        let started = state.compaction_started_at;
+        assert!(started.is_some());
+        handle_stream_update(
+            &mut state,
+            StreamMessage::Start {
+                message_id,
+                kind: StreamStartKind::Operation,
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.compaction_started_at, started);
+        handle_stream_update(
+            &mut state,
+            StreamMessage::StatusUpdate {
+                message_id,
+                status: "waiting for summarizer".into(),
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        let label = i18n::t1("ui.compaction.working");
+        let lines = crate::ui::components::status_line::processing_spinner_line(&state, 80);
+        assert!(crate::ui::utils::text::line_plain_text(&lines[1]).contains(&label));
+        if outcome == "error" {
+            handle_stream_update(
+                &mut state,
+                StreamMessage::Error {
+                    message_id,
+                    error: "summarizer unavailable".into(),
+                },
+                &agent_tx,
+            )
+            .await
+            .unwrap();
+        } else if outcome == "compressed" {
+            handle_stream_update(
+                &mut state,
+                StreamMessage::Content {
+                    message_id,
+                    content: "Context compacted".into(),
+                },
+                &agent_tx,
+            )
+            .await
+            .unwrap();
+        }
+        handle_stream_update(&mut state, StreamMessage::Done { message_id }, &agent_tx)
+            .await
+            .unwrap();
+        assert!(state.compaction_started_at.is_none(), "{outcome}");
+        assert!(!state.is_processing && !state.is_streaming, "{outcome}");
+        assert!(crate::ui::components::status_line::processing_spinner_line(&state, 80).is_empty());
+        assert_eq!(state.last_turn_failed, outcome == "error");
+    }
+}
+
+#[tokio::test]
+async fn compaction_animation_is_cleared_by_interrupt_and_by_a_new_turn() {
+    for control_c in [false, true] {
+        let mut state = ChatState::test_fixture();
+        let (agent_tx, mut agent_rx) = mpsc::channel(4);
+        crate::commands::handle_command(
+            "compact",
+            Vec::new(),
+            crate::commands::execution::CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            agent_rx.try_recv(),
+            Ok(AgentRequest::Compress { .. })
+        ));
+        let key = if control_c {
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('c'),
+                crossterm::event::KeyModifiers::CONTROL,
+            )
+        } else {
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            )
+        };
+        crate::ui::events::input::handle_key_event(&mut state, key, &agent_tx, None)
+            .await
+            .unwrap();
+        assert!(matches!(agent_rx.try_recv(), Ok(AgentRequest::Abort)));
+        assert!(state.compaction_started_at.is_none());
+        assert!(!state.is_processing);
+        assert!(crate::ui::components::status_line::processing_spinner_line(&state, 80).is_empty());
+    }
+    let mut state = ChatState::test_fixture();
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    state.compaction_started_at = Some(Instant::now());
+    state.active_message_id = Some(1);
+    handle_stream_update(
+        &mut state,
+        StreamMessage::Start {
+            message_id: 2,
+            kind: StreamStartKind::UserTurn {
+                model: "fixture-model".into(),
+            },
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert!(state.compaction_started_at.is_none());
+}
+
+#[tokio::test]
+async fn workspace_git_status_updates_display_and_clears_stale_branch() {
+    let mut state = ChatState::test_fixture();
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    let summary = "B:main [*] | C:dev [?]";
+    handle_stream_update(
+        &mut state,
+        StreamMessage::UpdateGitStatus {
+            cwd: crate::core::utils::paths::current_dir_cached().clone(),
+            status: summary.into(),
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.git_branch.as_deref(), Some(summary));
+    assert_eq!(state.git_status.as_deref(), Some(summary));
+    let rendered = crate::ui::components::status_line::build_status_lines(&state, 160)
+        .into_iter()
+        .flat_map(|line| line.spans)
+        .map(|span| span.content.into_owned())
+        .collect::<String>();
+    assert!(rendered.contains(summary), "{rendered}");
+    handle_stream_update(
+        &mut state,
+        StreamMessage::UpdateGitStatus {
+            cwd: crate::core::utils::paths::current_dir_cached().clone(),
+            status: String::new(),
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert!(state.git_branch.is_none());
+    assert!(state.git_status.is_none());
+}
+
+#[tokio::test]
+async fn workspace_git_status_discards_queued_results_from_previous_directory() {
+    let mut state = ChatState::test_fixture();
+    state.git_branch = Some("current".into());
+    state.git_status = Some("current".into());
+    let previous = tempfile::tempdir().unwrap();
+    let (agent_tx, _agent_rx) = mpsc::channel(4);
+    // 模拟旧目录结果在 /cd 完成后才被 UI 消费；不改进程级 cwd。
+    for status in ["old-branch [*]", ""] {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::UpdateGitStatus {
+                cwd: previous.path().to_path_buf(),
+                status: status.into(),
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.git_branch.as_deref(), Some("current"));
+        assert_eq!(state.git_status.as_deref(), Some("current"));
+    }
+}
+
 fn bash_card_text(state: &ChatState, entry_idx: usize) -> String {
     let entry = &state.chat_history[entry_idx];
     let blocks = if entry.entry_type == ChatEntryType::AgentGroup {
@@ -23,16 +218,9 @@ fn bash_card_text(state: &ChatState, entry_idx: usize) -> String {
 }
 
 #[test]
-fn agent_run_identity_decodes_non_none_run_id() {
-    let run = crate::core::run_identity::RunId::root(
-        "run-42",
-        "session-1",
-        "agent-1",
-        Some("tool-call-7".to_string()),
-    );
+fn agent_run_identity_decodes_originating_tool_call_id() {
     let value = serde_json::json!({
         "originating_tool_call_id": "tool-call-7",
-        "run_id": run,
     });
     let encoded = value
         .to_string()
@@ -44,7 +232,6 @@ fn agent_run_identity_decodes_non_none_run_id() {
     let identity =
         super::decode_agent_run_identity(&marker).expect("identity marker should decode");
     assert_eq!(identity.tool_call_id, "tool-call-7");
-    assert_eq!(identity.run_id.expect("run id should decode"), run);
 }
 
 #[tokio::test]
@@ -175,13 +362,23 @@ async fn bash_notifications_render_real_duration_and_results_in_standalone_and_g
         assert!(!collapsed.contains("BashTask"), "{collapsed}");
         assert!(collapsed.contains("cargo test"), "{collapsed}");
         assert!(collapsed.contains("4.3s"), "{collapsed}");
-        assert!(
-            collapsed.contains(&crate::core::i18n::t1("agent.bash.expand")),
-            "{collapsed}"
-        );
+        let expand_hint = if state.chat_history[entry_idx].entry_type == ChatEntryType::AgentGroup {
+            crate::core::i18n::t1("agent.bash.group_expand")
+        } else {
+            crate::core::i18n::t1("agent.bash.expand")
+        };
+        assert!(collapsed.contains(&expand_hint), "{collapsed}");
         assert!(!collapsed.contains("bash [completed]"));
         assert!(!collapsed.contains("0ms"));
-        assert!(!collapsed.contains(output));
+        if expected_status == AgentTaskStatus::Failed {
+            assert!(collapsed.contains(output), "{collapsed}");
+            assert!(
+                collapsed.contains(&format!("Exit code: {exit_code}")),
+                "{collapsed}"
+            );
+        } else {
+            assert!(!collapsed.contains(output));
+        }
 
         state.is_transcript_mode = true;
         let expanded = bash_card_text(&state, entry_idx);
@@ -279,6 +476,137 @@ async fn bash_launch_result_after_terminal_notification_stays_linked_to_task() {
     assert!(
         !crate::ui::components::chat_history::render_entry_lines(&state, result_idx, 80).is_empty()
     );
+}
+
+#[test]
+fn bash_output_queries_share_the_task_card_without_hiding_errors_or_transcripts() {
+    let notify = |state: &mut ChatState, task_id: &str| {
+        handle_agent_task_update(
+            state,
+            AgentTaskUpdateArgs {
+                task_id: task_id.into(),
+                agent_type: "BashTask".into(),
+                description: "cargo test".into(),
+                status: crate::types::AgentTaskStatus::Failed,
+                tool_use_count: 0,
+                tokens: 0,
+                duration_ms: Some(4321),
+                is_async: true,
+                is_resolved: true,
+                is_error: true,
+                last_tool_info: None,
+                name: None,
+                task_description: None,
+                new_sub_entries: Vec::new(),
+                sub_entries_is_snapshot: false,
+            },
+        );
+    };
+    for tool_name in ["BashTaskOutput", "TaskOutput"] {
+        for notification_first in [false, true] {
+            for grouped in [false, true] {
+                for success in [false, true] {
+                    let mut state = ChatState::test_fixture();
+                    state.chat_history.clear();
+                    if grouped {
+                        notify(&mut state, "bash-sibling");
+                    }
+                    if notification_first {
+                        notify(&mut state, "bash-target");
+                    }
+                    let call = StarToolCall {
+                        id: "output-query-call".into(),
+                        call_type: "function".into(),
+                        function: StarToolCallFunction {
+                            name: tool_name.into(),
+                            arguments: r#"{"task_id":"bash-target","block":true}"#.into(),
+                        },
+                    };
+                    let call_idx = state.chat_history.len();
+                    state
+                        .chat_history
+                        .push(ChatEntry::tool_call("", call.clone()).with_streaming(true));
+                    // 等待中的查询不是成功回执，即使已有任务卡也不能提前吞掉。
+                    assert!(!crate::ui::components::chat_history::render_entry_lines(
+                        &state, call_idx, 80,
+                    )
+                    .is_empty());
+                    handle_tool_result_message(
+                        &mut state,
+                        42,
+                        call.clone(),
+                        ToolResult {
+                            success,
+                            output: Some("QUERY-OUTPUT".into()),
+                            error: (!success).then(|| "QUERY-ERROR".into()),
+                            data: None,
+                            llm_content: None,
+                        },
+                    );
+                    let result_idx = call_idx + 1;
+                    let following_idx = state.chat_history.len();
+                    state
+                        .chat_history
+                        .push(ChatEntry::assistant("FOLLOWING-TEXT"));
+                    let _ = crate::ui::components::chat_history::render_chat_lines(&mut state, 80);
+                    if !notification_first {
+                        assert!(state.last_item_heights[call_idx] > 0);
+                        assert!(state.last_item_heights[result_idx] > 0);
+                        state.streaming_height_floor.insert(call_idx, 12);
+                        state.last_rendered_stream_key.insert(call_idx, (0, 0, 0));
+                        notify(&mut state, "bash-target");
+                        for idx in [call_idx, result_idx, following_idx] {
+                            assert!(!state.rendered_cache.contains_key(&idx));
+                            assert!(state.virtual_list.is_dirty(idx));
+                        }
+                        assert!(!state.streaming_height_floor.contains_key(&call_idx));
+                        assert!(!state.last_rendered_stream_key.contains_key(&call_idx));
+                    }
+                    let task_idx = state.active_agent_tasks["bash-target"].entry_idx;
+                    assert_eq!(
+                        state.chat_history[task_idx].entry_type,
+                        if grouped {
+                            ChatEntryType::AgentGroup
+                        } else {
+                            ChatEntryType::AgentTask
+                        },
+                    );
+                    let _ = crate::ui::components::chat_history::render_chat_lines(&mut state, 80);
+                    for idx in [call_idx, result_idx] {
+                        assert_eq!(state.last_item_heights[idx] == 0, success);
+                        // 查询的调用 ID 不冒充来源 Bash 调用，也不改变其原始身份。
+                        assert_eq!(state.chat_history[idx].agent_task_id, None);
+                        assert_eq!(
+                            state.chat_history[idx].tool_call.as_ref().unwrap().id,
+                            call.id
+                        );
+                    }
+                    assert!(state.last_item_heights[following_idx] > 0);
+                    let count = state.chat_history.len();
+                    notify(&mut state, "bash-target");
+                    assert_eq!(state.chat_history.len(), count);
+                    state.is_transcript_mode = true;
+                    state.clear_cache();
+                    let text: String =
+                        crate::ui::components::chat_history::render_chat_lines(&mut state, 80)
+                            .iter()
+                            .flat_map(|line| &line.spans)
+                            .map(|span| span.content.as_ref())
+                            .collect();
+                    assert!(text.contains(tool_name), "{text}");
+                    assert!(
+                        text.contains(if success {
+                            "QUERY-OUTPUT"
+                        } else {
+                            "QUERY-ERROR"
+                        }),
+                        "{text}"
+                    );
+                    assert!(text.contains("FOLLOWING-TEXT"), "{text}");
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -623,6 +951,305 @@ async fn text_deltas_clear_completed_analysis_and_preserve_repeated_text() {
         state.current_status_line.as_deref(),
         Some("Waiting for approval")
     );
+}
+
+async fn assert_stream_output_preserves_inserted_entries(output: StreamMessage, task_count: usize) {
+    let mut state = ChatState::test_fixture();
+    state.chat_history.clear();
+    let (tx, _rx) = mpsc::channel(4);
+    for update in [
+        StreamMessage::Start {
+            message_id: 42,
+            kind: StreamStartKind::UserTurn {
+                model: "test".into(),
+            },
+        },
+        StreamMessage::Content {
+            message_id: 42,
+            content: "Before tool".into(),
+        },
+        StreamMessage::ToolCalls {
+            message_id: 42,
+            tool_calls: vec![agent_tool_call()],
+        },
+    ] {
+        handle_stream_update(&mut state, update, &tx).await.unwrap();
+    }
+    let occupied_idx = state.chat_history.len();
+    assert_eq!(state.stream_targets.get(&42), Some(&occupied_idx));
+    assert_eq!(state.chat_history[0].is_streaming, Some(false));
+    if task_count == 0 {
+        // 模拟用户消息占用 ToolCalls 预留给下一段助手输出的位置。
+        state.chat_history.push(ChatEntry::user("Inserted user"));
+    } else {
+        for i in 0..task_count {
+            handle_stream_update(
+                &mut state,
+                StreamMessage::AgentTaskUpdate {
+                    message_id: 42,
+                    originating_tool_call_id: Some("agent-call".into()),
+                    task_id: format!("worker-{i}"),
+                    agent_type: "Explore".into(),
+                    description: "scan".into(),
+                    status: crate::types::AgentTaskStatus::Running,
+                    tool_use_count: 1,
+                    tokens: 12,
+                    is_async: true,
+                    is_resolved: false,
+                    is_error: false,
+                    last_tool_info: Some("Reading config".into()),
+                    name: None,
+                    task_description: None,
+                    duration_ms: None,
+                    new_sub_entries: Vec::new(),
+                    sub_entries_is_snapshot: false,
+                },
+                &tx,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let expected_type = match task_count {
+        0 => ChatEntryType::User,
+        1 => ChatEntryType::AgentTask,
+        _ => ChatEntryType::AgentGroup,
+    };
+    assert_eq!(state.chat_history[occupied_idx].entry_type, expected_type);
+    assert_eq!(state.stream_targets.get(&42), Some(&occupied_idx));
+    let before = state.chat_history.clone();
+    let reasoning = matches!(
+        &output,
+        StreamMessage::ReasoningDelta { .. } | StreamMessage::Thinking { .. }
+    );
+    let assistant_idx = state.chat_history.len();
+    for _ in 0..2 {
+        handle_stream_update(&mut state, output.clone(), &tx)
+            .await
+            .unwrap();
+    }
+    for (idx, prior) in before.iter().enumerate() {
+        let entry = &state.chat_history[idx];
+        assert_eq!(entry.content, prior.content, "{expected_type:?} content");
+        assert_eq!(
+            entry.reasoning_content, prior.reasoning_content,
+            "{expected_type:?} reasoning"
+        );
+        assert_eq!(entry.reasoning_started_at, prior.reasoning_started_at);
+        assert_eq!(entry.is_streaming, prior.is_streaming);
+        assert_eq!(entry.entry_type, prior.entry_type);
+    }
+    assert_eq!(state.chat_history.len(), assistant_idx + 1);
+    assert_eq!(state.stream_targets.get(&42), Some(&assistant_idx));
+    let entry = &state.chat_history[assistant_idx];
+    assert_eq!(entry.entry_type, ChatEntryType::Assistant);
+    assert_eq!(entry.is_streaming, Some(true));
+    assert_eq!(entry.content, if reasoning { "" } else { "AfterAfter" });
+    assert_eq!(
+        entry.reasoning_content.as_deref(),
+        reasoning.then_some("AfterAfter")
+    );
+    assert_eq!(entry.reasoning_started_at.is_some(), reasoning);
+    for task in state.active_agent_tasks.values() {
+        assert_eq!(task.entry_idx, occupied_idx);
+        assert_eq!(task.tool_use_count, 1);
+        assert_eq!(task.tokens, 12);
+    }
+    // 后续正文仍接在同一助手块；Done 必须照常冻结 reasoning 并结束 streaming。
+    handle_stream_update(
+        &mut state,
+        StreamMessage::TextDelta {
+            message_id: 42,
+            content: " tail".into(),
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.chat_history.len(), assistant_idx + 1);
+    assert_eq!(
+        state.chat_history[assistant_idx].content,
+        if reasoning {
+            " tail"
+        } else {
+            "AfterAfter tail"
+        }
+    );
+    state.auto_continue_enabled = false;
+    handle_stream_update(&mut state, StreamMessage::Done { message_id: 42 }, &tx)
+        .await
+        .unwrap();
+    let entry = &state.chat_history[assistant_idx];
+    assert_eq!(entry.is_streaming, Some(false));
+    assert_eq!(entry.reasoning_finished_elapsed_ms.is_some(), reasoning);
+    assert!(state.complete_task_message_ids.contains(&42));
+}
+
+#[tokio::test]
+async fn content_stream_output_preserves_inserted_entries() {
+    for task_count in [1, 2, 0] {
+        assert_stream_output_preserves_inserted_entries(
+            StreamMessage::Content {
+                message_id: 42,
+                content: "After".into(),
+            },
+            task_count,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn text_delta_stream_output_preserves_inserted_entries() {
+    for task_count in [1, 2, 0] {
+        assert_stream_output_preserves_inserted_entries(
+            StreamMessage::TextDelta {
+                message_id: 42,
+                content: "After".into(),
+            },
+            task_count,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn reasoning_delta_stream_output_preserves_inserted_entries() {
+    for task_count in [1, 2, 0] {
+        assert_stream_output_preserves_inserted_entries(
+            StreamMessage::ReasoningDelta {
+                message_id: 42,
+                content: "After".into(),
+            },
+            task_count,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn thinking_stream_output_preserves_inserted_entries() {
+    for task_count in [1, 2, 0] {
+        assert_stream_output_preserves_inserted_entries(
+            StreamMessage::Thinking {
+                message_id: 42,
+                content: "After".into(),
+            },
+            task_count,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn stream_output_only_reuses_last_streaming_assistant() {
+    for output in [
+        StreamMessage::Content {
+            message_id: 42,
+            content: "After".into(),
+        },
+        StreamMessage::TextDelta {
+            message_id: 42,
+            content: "After".into(),
+        },
+        StreamMessage::ReasoningDelta {
+            message_id: 42,
+            content: "After".into(),
+        },
+        StreamMessage::Thinking {
+            message_id: 42,
+            content: "After".into(),
+        },
+    ] {
+        for scenario in [
+            "streaming",
+            "finished",
+            "user_after",
+            "other_target",
+            "missing",
+        ] {
+            let mut state = ChatState::test_fixture();
+            state.chat_history.clear();
+            let (tx, _rx) = mpsc::channel(4);
+            handle_stream_update(
+                &mut state,
+                StreamMessage::Start {
+                    message_id: 42,
+                    kind: StreamStartKind::UserTurn {
+                        model: "test".into(),
+                    },
+                },
+                &tx,
+            )
+            .await
+            .unwrap();
+            if scenario != "missing" {
+                state.chat_history.push(
+                    ChatEntry::assistant("Before")
+                        .with_streaming(scenario != "finished")
+                        .with_reasoning("Prior"),
+                );
+            }
+            match scenario {
+                "user_after" => state.chat_history.push(ChatEntry::user("Inserted user")),
+                "other_target" => {
+                    state.stream_targets.insert(42, 1);
+                }
+                "missing" => {
+                    state.stream_targets.remove(&42);
+                }
+                _ => {}
+            }
+            let before = state.chat_history.clone();
+            let expected_idx = if scenario == "streaming" {
+                0
+            } else {
+                state.chat_history.len()
+            };
+            let reasoning = matches!(
+                &output,
+                StreamMessage::ReasoningDelta { .. } | StreamMessage::Thinking { .. }
+            );
+            for _ in 0..2 {
+                handle_stream_update(&mut state, output.clone(), &tx)
+                    .await
+                    .unwrap();
+            }
+            if scenario == "missing" {
+                assert!(state.chat_history.is_empty());
+                assert!(!state.stream_targets.contains_key(&42));
+                continue;
+            }
+            if scenario != "streaming" {
+                for (entry, prior) in state.chat_history.iter().zip(&before) {
+                    assert_eq!(entry.content, prior.content, "{scenario}");
+                    assert_eq!(
+                        entry.reasoning_content, prior.reasoning_content,
+                        "{scenario}"
+                    );
+                    assert_eq!(entry.is_streaming, prior.is_streaming, "{scenario}");
+                }
+            }
+            assert_eq!(state.stream_targets.get(&42), Some(&expected_idx));
+            assert_eq!(state.chat_history.len(), expected_idx + 1, "{scenario}");
+            let entry = &state.chat_history[expected_idx];
+            assert_eq!(entry.entry_type, ChatEntryType::Assistant);
+            assert_eq!(entry.is_streaming, Some(true));
+            let (expected_content, expected_reasoning) = match (scenario == "streaming", reasoning)
+            {
+                (true, false) => ("BeforeAfterAfter", Some("Prior")),
+                (true, true) => ("Before", Some("PriorAfterAfter")),
+                (false, false) => ("AfterAfter", None),
+                (false, true) => ("", Some("AfterAfter")),
+            };
+            assert_eq!(entry.content, expected_content, "{scenario}");
+            assert_eq!(
+                entry.reasoning_content.as_deref(),
+                expected_reasoning,
+                "{scenario}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -3338,6 +3965,399 @@ async fn approved_multi_edit_history_shows_target_without_once_receipt() {
     crate::assert_lines_render!("approved_multi_edit_targets", 92, 6, &lines);
 }
 
+#[tokio::test]
+async fn confirmation_rejected_question_releases_waiter_once_without_stealing_focus() {
+    use crate::types::{ConfirmationDetails, ConfirmationOutcomeState, ConfirmationType};
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolConfirmationRequest {
+            message_id: 1,
+            tool_call_id: "valid-approval".into(),
+            originating_tool_call_id: None,
+            confirmation: shell_confirmation("Requires approval"),
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    let active_idx = state.pending_confirmation_entry_idx;
+    state.pending_confirmation_feedback = "keep this draft".into();
+    let mut confirmation = shell_confirmation("Invalid question");
+    confirmation.tool_name = "AskUserQuestion".into();
+    confirmation.operation_type = ConfirmationType::AskUserQuestion;
+    confirmation.details = ConfirmationDetails::AskUserQuestion { questions: vec![] };
+    confirmation.outcome = Some("Invalid AskUserQuestion: expected 1-4 questions".into());
+    confirmation.outcome_state = ConfirmationOutcomeState::Rejected;
+    for _ in 0..2 {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::ToolConfirmationRequest {
+                message_id: 0,
+                tool_call_id: "invalid-question".into(),
+                originating_tool_call_id: Some("child-question".into()),
+                confirmation: confirmation.clone(),
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(matches!(rx.try_recv().unwrap(), AgentRequest::ConfirmTool {
+        tool_call_id, outcome: crate::types::ToolConfirmationOutcome::Cancel, feedback: Some(reason),
+    } if tool_call_id == "invalid-question" && reason.contains("1-4 questions")));
+    assert!(rx.try_recv().is_err(), "重复失败卡不能重复答复 waiter");
+    assert!(state.is_awaiting_confirmation);
+    assert_eq!(
+        state.pending_tool_call_id.as_deref(),
+        Some("valid-approval")
+    );
+    assert_eq!(state.pending_confirmation_entry_idx, active_idx);
+    assert_eq!(state.chat_list_state.selected(), active_idx);
+    assert_eq!(state.pending_confirmation_feedback, "keep this draft");
+    assert!(state.pending_confirmation_queue.is_empty());
+    state.cancel_confirmation_by_correlation_id("invalid-question", "cancelled");
+    let rejected_entries: Vec<_> = state
+        .chat_history
+        .iter()
+        .filter(|entry| entry.confirmation_correlation_id.as_deref() == Some("invalid-question"))
+        .collect();
+    assert_eq!(rejected_entries.len(), 2);
+    for entry in rejected_entries {
+        let rejected = entry.confirmation.as_ref().unwrap();
+        assert_eq!(rejected.outcome_state, ConfirmationOutcomeState::Rejected);
+        assert_eq!(rejected.outcome, confirmation.outcome);
+    }
+    let active = state.chat_history[active_idx.unwrap()]
+        .confirmation
+        .as_ref()
+        .unwrap();
+    assert_eq!(active.outcome_state, ConfirmationOutcomeState::Pending);
+    assert!(active.outcome.is_none());
+}
+
+#[tokio::test]
+async fn confirmation_terminal_cleanup_is_scoped_and_idempotent() {
+    use crate::types::ConfirmationOutcomeState as Outcome;
+    for failed in [false, true] {
+        for background_first in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.approval_mode = crate::types::ApprovalMode::Auto;
+            let (tx, mut rx) = mpsc::channel(16);
+            handle_stream_update(
+                &mut state,
+                StreamMessage::Start {
+                    message_id: 81,
+                    kind: StreamStartKind::Operation,
+                },
+                &tx,
+            )
+            .await
+            .unwrap();
+            handle_stream_update(
+                &mut state,
+                StreamMessage::ToolCalls {
+                    message_id: 81,
+                    tool_calls: ["main-1", "main-2"]
+                        .into_iter()
+                        .map(|id| StarToolCall {
+                            id: id.to_string(),
+                            ..agent_tool_call()
+                        })
+                        .collect(),
+                },
+                &tx,
+            )
+            .await
+            .unwrap();
+            state
+                .tool_call_message_ids
+                .insert("other-tool".to_string(), 82);
+            let mut requests = vec![
+                ("corr-main-1", Some("main-1"), 81),
+                ("corr-main-2", Some("main-2"), 81),
+                // 共享 bus 给后台卡也附带主 message_id，不能据此取消。
+                ("corr-background", Some("background-tool"), 81),
+                ("corr-unknown", None, 81),
+                ("corr-other-message", Some("other-tool"), 82),
+            ];
+            if background_first {
+                requests.rotate_right(3);
+            }
+            for (corr, origin, message_id) in requests {
+                handle_stream_update(
+                    &mut state,
+                    StreamMessage::ToolConfirmationRequest {
+                        message_id,
+                        tool_call_id: corr.to_string(),
+                        originating_tool_call_id: origin.map(str::to_string),
+                        confirmation: shell_confirmation("MCP still requires explicit approval"),
+                    },
+                    &tx,
+                )
+                .await
+                .unwrap();
+            }
+            state.pending_confirmation_feedback = "keep background draft".to_string();
+            let terminal = if failed {
+                StreamMessage::Error {
+                    message_id: 81,
+                    error: "StreamTimeout".to_string(),
+                }
+            } else {
+                StreamMessage::Done { message_id: 81 }
+            };
+            handle_stream_update(&mut state, terminal, &tx)
+                .await
+                .unwrap();
+            let mut cancelled = Vec::new();
+            while let Ok(request) = rx.try_recv() {
+                let AgentRequest::ConfirmTool {
+                    tool_call_id,
+                    outcome,
+                    ..
+                } = request
+                else {
+                    panic!("terminal cleanup must only send a rejection");
+                };
+                assert!(matches!(
+                    outcome,
+                    crate::types::ToolConfirmationOutcome::Cancel
+                ));
+                cancelled.push(tool_call_id);
+            }
+            cancelled.sort();
+            assert_eq!(cancelled, ["corr-main-1", "corr-main-2"]);
+            for entry in state
+                .chat_history
+                .iter()
+                .filter(|entry| entry.confirmation.is_some())
+            {
+                let confirmation = entry.confirmation.as_ref().unwrap();
+                let corr = entry.confirmation_correlation_id.as_deref().unwrap();
+                if corr.starts_with("corr-main") {
+                    assert_eq!(confirmation.outcome_state, Outcome::Cancelled);
+                    assert!(confirmation.outcome.is_some());
+                } else {
+                    assert!(matches!(
+                        confirmation.outcome_state,
+                        Outcome::Pending | Outcome::Queued
+                    ));
+                }
+            }
+            assert!(state.is_awaiting_confirmation);
+            assert_eq!(
+                state.pending_tool_call_id.as_deref(),
+                Some("corr-background")
+            );
+            assert_eq!(state.pending_confirmation_queue.len(), 2);
+            if background_first {
+                assert_eq!(state.pending_confirmation_feedback, "keep background draft");
+            }
+            let history_len = state.chat_history.len();
+            for update in [
+                StreamMessage::Done { message_id: 81 },
+                StreamMessage::Error {
+                    message_id: 81,
+                    error: "duplicate".to_string(),
+                },
+            ] {
+                handle_stream_update(&mut state, update, &tx).await.unwrap();
+            }
+            assert_eq!(state.chat_history.len(), history_len);
+            assert_eq!(
+                state.pending_tool_call_id.as_deref(),
+                Some("corr-background")
+            );
+            assert_eq!(state.pending_confirmation_queue.len(), 2);
+            assert_eq!(state.last_turn_failed, failed);
+            assert!(
+                rx.try_recv().is_err(),
+                "duplicate terminal cannot issue more decisions"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn confirmation_terminal_cleanup_releases_current_card_and_keeps_history_terminal() {
+    use crate::types::ConfirmationOutcomeState as Outcome;
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    state
+        .tool_call_message_ids
+        .insert("main-tool".to_string(), 91);
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolConfirmationRequest {
+            message_id: 91,
+            tool_call_id: "corr-main".to_string(),
+            originating_tool_call_id: Some("main-tool".to_string()),
+            confirmation: shell_confirmation("requires explicit approval"),
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    let idx = state.pending_confirmation_entry_idx.unwrap();
+    handle_stream_update(&mut state, StreamMessage::Done { message_id: 91 }, &tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.chat_history[idx]
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .outcome_state,
+        Outcome::Cancelled
+    );
+    assert!(!state.is_awaiting_confirmation);
+    assert!(state.pending_tool_call_id.is_none());
+    assert!(state.pending_message_id.is_none());
+    assert!(state.pending_confirmation_entry_idx.is_none());
+    assert!(!state
+        .modal_stack
+        .iter()
+        .any(|modal| matches!(modal, crate::ui::state::modal::Modal::PermissionConfirm)));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentRequest::ConfirmTool {
+            outcome: crate::types::ToolConfirmationOutcome::Cancel,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn confirmation_cancel_trace_is_correlation_scoped_and_late_requests_stay_cancelled() {
+    use crate::types::ConfirmationOutcomeState as Outcome;
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    for corr in ["active", "queued", "next"] {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::ToolConfirmationRequest {
+                message_id: 1,
+                tool_call_id: corr.to_string(),
+                originating_tool_call_id: None,
+                confirmation: shell_confirmation("requires approval"),
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+    }
+    for corr in ["queued", "queued", "active", "late"] {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::Trace {
+                message_id: 999, // 通知不依赖主流 message_id，只按 correlation 对应。
+                event: "tool_confirmation_cancelled".to_string(),
+                payload: serde_json::json!({"correlation_id": corr}),
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(state.pending_tool_call_id.as_deref(), Some("next"));
+    assert!(state.pending_confirmation_queue.is_empty());
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolConfirmationRequest {
+            message_id: 1,
+            tool_call_id: "late".to_string(),
+            originating_tool_call_id: None,
+            confirmation: shell_confirmation("already cancelled"),
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state
+            .chat_history
+            .last()
+            .unwrap()
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .outcome_state,
+        Outcome::Cancelled
+    );
+    assert_eq!(state.pending_tool_call_id.as_deref(), Some("next"));
+    assert_eq!(
+        state.chat_list_state.selected(),
+        state.pending_confirmation_entry_idx
+    );
+    assert!(state.pending_confirmation_queue.is_empty());
+    assert!(
+        rx.try_recv().is_err(),
+        "backend cancellation cannot become a new approval"
+    );
+    // 已有用户裁决不能被迟到取消重写。
+    let idx = state.pending_confirmation_entry_idx.unwrap();
+    let confirmation = state.chat_history[idx].confirmation.as_mut().unwrap();
+    confirmation.outcome = Some("Allowed once".to_string());
+    confirmation.outcome_state = Outcome::AllowedOnce;
+    state.clear_pending_confirmation();
+    state.cancel_confirmation_by_correlation_id("next", "late cancel");
+    assert_eq!(
+        state.chat_history[idx]
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .outcome_state,
+        Outcome::AllowedOnce
+    );
+}
+
+#[tokio::test]
+async fn confirmation_late_request_needs_tool_evidence_not_terminal_message_id() {
+    use crate::types::ConfirmationOutcomeState as Outcome;
+    let mut state = ChatState::test_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    state.complete_task_message_ids.insert(100);
+    state
+        .tool_call_message_ids
+        .insert("finished-main".to_string(), 100);
+    for (corr, origin) in [
+        ("late-main", "finished-main"),
+        ("background", "unknown-background"),
+    ] {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::ToolConfirmationRequest {
+                message_id: 100,
+                tool_call_id: corr.to_string(),
+                originating_tool_call_id: Some(origin.to_string()),
+                confirmation: shell_confirmation("still fail closed"),
+            },
+            &tx,
+        )
+        .await
+        .unwrap();
+    }
+    let confirmation_state = |correlation_id| {
+        state
+            .chat_history
+            .iter()
+            .find(|entry| entry.confirmation_correlation_id.as_deref() == Some(correlation_id))
+            .and_then(|entry| entry.confirmation.as_ref())
+            .unwrap()
+            .outcome_state
+            .clone()
+    };
+    assert_eq!(confirmation_state("late-main"), Outcome::Cancelled);
+    assert_eq!(state.pending_tool_call_id.as_deref(), Some("background"));
+    assert_eq!(confirmation_state("background"), Outcome::Pending);
+    assert!(
+        matches!(rx.try_recv().unwrap(), AgentRequest::ConfirmTool { tool_call_id, outcome: crate::types::ToolConfirmationOutcome::Cancel, .. } if tool_call_id == "late-main")
+    );
+    assert!(rx.try_recv().is_err());
+}
+
 fn shell_confirmation(command: &str) -> crate::types::ToolConfirmation {
     crate::types::ToolConfirmation {
         tool_name: "Bash".to_string(),
@@ -4667,13 +5687,8 @@ async fn phase_accuracy_empty_agent_status_does_not_advance_activity() {
     );
 }
 
-/// 回合以 `Done` 收尾时，没人回答的确认卡必须一起作废。
-///
-/// 现场表现：确认卡挂起期间回合被收尾（压缩、checkpoint、后台任务等路径的
-/// `Done`），`is_awaiting_confirmation` 仍然为真。此后每一次按键都被确认上下文
-/// 吞掉 —— 输入框打不了字、也删不掉；排队中的消息因为
-/// `dequeue_pending_user_input` 拒绝出队而永远发不出去。错误路径早已清理，
-/// 这里补齐正常收尾那条。
+/// 回合以 `Done` 收尾时，有本轮主工具归属证据的未答确认必须作废。
+/// 后台确认可能沿用主 message_id，不能仅凭该字段清理。
 #[tokio::test]
 async fn done_releases_an_unanswered_confirmation_and_restores_typing() {
     use crate::runtime::messages::StreamStartKind;
@@ -4686,6 +5701,19 @@ async fn done_releases_an_unanswered_confirmation_and_restores_typing() {
             kind: StreamStartKind::UserTurn {
                 model: "test-model".to_string(),
             },
+        },
+        &tx,
+    )
+    .await
+    .unwrap();
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolCalls {
+            message_id: 7,
+            tool_calls: vec![StarToolCall {
+                id: "call-stuck".to_string(),
+                ..agent_tool_call()
+            }],
         },
         &tx,
     )
@@ -4727,7 +5755,12 @@ async fn done_releases_an_unanswered_confirmation_and_restores_typing() {
         .unwrap();
     }
     assert_eq!(state.input, "abc");
-    // 字符进的是输入框，不是被当成对那张卡的裁决发给了 worker。
+    // 终态只向 worker 发送一次精确拒绝；普通字符不能成为卡片裁决。
+    assert!(matches!(rx.try_recv().unwrap(), AgentRequest::ConfirmTool {
+        tool_call_id,
+        outcome: crate::types::ToolConfirmationOutcome::Cancel,
+        ..
+    } if tool_call_id == "corr-stuck"));
     assert!(rx.try_recv().is_err());
 }
 

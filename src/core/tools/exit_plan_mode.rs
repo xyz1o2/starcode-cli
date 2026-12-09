@@ -289,10 +289,10 @@ async fn seed_tasks_from_plan(
     let plan_title = derive_plan_title(&parsed);
     let cwd = config.working_dir().clone();
     let parsed_for_seed = parsed.clone();
+    let tasks_path = TaskManager::task_file_for_config(config);
 
     let outcome =
         tokio::task::spawn_blocking(move || -> Result<PlanSeedOutcome, std::io::Error> {
-            let tasks_path = TaskManager::current_task_file(&cwd);
             let star_dir = tasks_path
                 .parent()
                 .map(|path| path.to_path_buf())

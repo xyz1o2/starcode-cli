@@ -50,8 +50,9 @@ async fn list_models(ctx: CommandContext<'_>) -> CommandResult {
             crate::ui::components::palette::format_cache_age(ctx.state.models_list_age_secs())
         {
             output.push_str(&format!(
-                "List was fetched {} — refresh via `/model` → `⟳ Fetch model list from API`.\n",
-                age
+                "List was fetched {} — {}\n",
+                age,
+                crate::core::i18n::t1("ui.model.auto_refresh_hint")
             ));
         }
         ctx.state

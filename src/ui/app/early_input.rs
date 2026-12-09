@@ -38,15 +38,7 @@ pub fn start_capturing() {
                                     std::process::exit(130);
                                 }
                             }
-                            crossterm::event::Event::Paste(text) => {
-                                let mut input = buffer.lock().unwrap_or_else(|e| e.into_inner());
-                                input.text.push_str(
-                                    &text
-                                        .replace("\r\n", "\n")
-                                        .replace(['\r', '\u{2028}', '\u{2029}'], "\n"),
-                                );
-                                input.intent = InputIntent::Literal;
-                            }
+                            crossterm::event::Event::Paste(text) => handle_paste(&buffer, &text),
                             _ => {}
                         }
                     }
@@ -57,6 +49,19 @@ pub fn start_capturing() {
         .expect("Failed to spawn early input capture thread");
 
     *THREAD_HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+}
+
+fn handle_paste(buffer: &Arc<Mutex<UserInput>>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let mut input = buffer.lock().unwrap_or_else(|e| e.into_inner());
+    input.intent = input.intent.after_text_paste(&input.text);
+    input.text.push_str(
+        &text
+            .replace("\r\n", "\n")
+            .replace(['\r', '\u{2028}', '\u{2029}'], "\n"),
+    );
 }
 
 fn handle_key(
@@ -259,6 +264,43 @@ mod tests {
             "join must not hold the handle lock"
         );
         assert!(slot.lock().expect("empty handle slot").is_none());
+    }
+
+    #[test]
+    fn startup_shell_prefix_preserves_intent_when_pasting_command() {
+        for prefix in ["!", "!! ", " \n!echo "] {
+            let buffer = Arc::new(Mutex::new(UserInput::command_eligible(String::new())));
+            for c in prefix.chars() {
+                assert!(
+                    handle_key(&buffer, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                        .is_continue()
+                );
+            }
+            handle_paste(&buffer, "echo startup\r\nnext\u{2028}line");
+            let input = buffer.lock().unwrap();
+            assert_eq!(input.text, format!("{prefix}echo startup\nnext\nline"));
+            assert_eq!(input.intent, InputIntent::CommandEligible);
+        }
+    }
+
+    #[test]
+    fn startup_paste_cannot_grant_command_intent() {
+        for input in [
+            UserInput::command_eligible(String::new()),
+            UserInput::command_eligible("/help ".into()),
+            UserInput::command_eligible("![image]".into()),
+            UserInput::from("!echo "),
+        ] {
+            let prefix = input.text.clone();
+            let buffer = Arc::new(Mutex::new(input));
+            handle_paste(&buffer, "!echo pasted");
+            let input = buffer.lock().unwrap();
+            assert_eq!(input.text, format!("{prefix}!echo pasted"));
+            assert_eq!(input.intent, InputIntent::Literal);
+        }
+        let buffer = Arc::new(Mutex::new(UserInput::command_eligible(String::new())));
+        handle_paste(&buffer, "");
+        assert_eq!(buffer.lock().unwrap().intent, InputIntent::CommandEligible);
     }
 
     #[test]

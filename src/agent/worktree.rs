@@ -31,16 +31,12 @@ pub enum WorktreeStatus {
 /// Worktree 管理器
 pub struct WorktreeManager {
     base_dir: PathBuf,
-    worktrees: Vec<WorktreeInfo>,
 }
 
 impl WorktreeManager {
     pub fn new(project_root: &Path) -> Self {
         let base_dir = project_root.join(".star").join("worktrees");
-        Self {
-            base_dir,
-            worktrees: Vec::new(),
-        }
+        Self { base_dir }
     }
 
     /// 创建 worktree
@@ -348,6 +344,7 @@ mod agent_worktree_tests {
     }
 
     /// 在子命令上模拟污染环境，不修改测试进程的全局环境。
+    #[cfg(unix)]
     #[tokio::test]
     async fn inherited_git_locations_do_not_redirect_an_isolated_shell() {
         let repository = tempfile::tempdir().expect("temporary repository");

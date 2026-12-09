@@ -485,10 +485,8 @@ pub async fn execute_plugin_command(ctx: CommandContext<'_>, cmd: PluginCommand)
             let msg = match result {
                 None => format!("未找到插件命令 `{}`", command),
                 Some(result) => {
-                    let status = if result.success { "" } else { "" };
                     let mut lines = vec![format!(
-                        "{} 插件命令 `/{}`（来自 `{}`）{}",
-                        status,
+                        " 插件命令 `/{}`（来自 `{}`）{}",
                         result.command_name,
                         result.plugin_name,
                         if result.timed_out {

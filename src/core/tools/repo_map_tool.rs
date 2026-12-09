@@ -41,6 +41,7 @@ impl RepoMapTool {
         Self { base_dir }
     }
 
+    #[cfg(test)]
     fn resolve_root(&self, path: Option<&str>) -> PathBuf {
         crate::core::utils::paths::resolve_tool_path(&self.base_dir, path.unwrap_or("."))
     }

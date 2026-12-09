@@ -174,12 +174,24 @@ pub fn strip_system_reminder_blocks_inplace(s: &mut String) {
 }
 
 pub fn sanitize_for_tui(input: &str) -> String {
+    sanitize_tui_text(input, false)
+}
+
+/// 工具输出保留可解析的 SGR 颜色和字体样式，但不保留终端控制指令。
+pub(crate) fn sanitize_tool_output(input: &str) -> String {
+    sanitize_tui_text(input, true)
+}
+
+fn sanitize_tui_text(input: &str, preserve_sgr: bool) -> String {
     if input.is_empty() {
         return String::new();
     }
 
-    // First, strip all ANSI escape sequences to prevent screen corruption
-    let cleaned = crate::ui::utils::render::strip_ansi_codes(input);
+    let cleaned = if preserve_sgr {
+        crate::ui::utils::render::strip_ansi_controls(input)
+    } else {
+        crate::ui::utils::render::strip_ansi_codes(input)
+    };
 
     let mut out = String::with_capacity(cleaned.len());
     let mut prev_was_cr = false;
@@ -218,6 +230,11 @@ pub fn sanitize_for_tui(input: &str) -> String {
                 out.push(' ');
                 prev_was_cr = false;
                 last_was_newline = false;
+            }
+            // 上方已过滤非 SGR 序列；保留 ESC 供样式解析器消费，不直接写终端。
+            '\x1b' if preserve_sgr => {
+                out.push(ch);
+                prev_was_cr = false;
             }
             c if c.is_control() => {
                 // Skip other control characters
@@ -581,6 +598,27 @@ mod tests {
     #[test]
     fn truncate_display_keeps_short_input_intact() {
         assert_eq!(truncate_display("abc", 10), "abc");
+    }
+
+    #[test]
+    fn tool_sanitizer_preserves_sgr_without_terminal_controls() {
+        let raw = "\x1b[1mfailed\x1b[0m \x1b[32mgreen\x1b[0m\x1b[2J\x1b[?25l\x1b]0;title\x07\r\nnext\tline\x07";
+        let clean = sanitize_tool_output(raw);
+        assert_eq!(
+            clean,
+            "\x1b[1mfailed\x1b[0m \x1b[32mgreen\x1b[0m\nnext    line"
+        );
+        assert_eq!(sanitize_for_tui(raw), "failed green\nnext    line");
+        let spans = crate::ui::utils::render::parse_ansi_text(&clean);
+        assert!(spans[0]
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD));
+        assert_eq!(spans[2].style.fg, Some(ratatui::style::Color::Green));
+        for sequence in ["\x1b[31", "\x1b[1 q", "\x1b[57442;1:3u", "\x1b]broken"] {
+            let clean = sanitize_tool_output(&format!("safe{sequence}"));
+            assert_eq!(clean, "safe", "{sequence:?}");
+        }
     }
 
     #[test]

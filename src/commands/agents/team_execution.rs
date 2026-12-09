@@ -1092,47 +1092,43 @@ pub(super) async fn run_agent_team(
     lines.push("## Members".to_string());
 
     for item in &final_round_outcomes {
-        let status = if item.result.success { "" } else { "" };
-        lines.push(format!(
-            "### {} `{}` (`{}`) [round={} {}ms]",
-            status, item.member_name, item.member_internal_id, item.round, item.duration_ms
-        ));
-        lines.push(format!("- summary: {}", item.result.summary));
-        lines.push(format!("- work_dir: `{}`", item.work_dir.display()));
-        lines.push(format!("- target: `{}`", item.target));
-        lines.push(format!("- isolation_mode: `{}`", item.isolation_mode));
-        if item.isolation_mode == "git-worktree" {
-            lines.push(format!("- changed_files: {}", item.changed_files));
-            lines.push(format!("- patch: `{}`", item.patch_path.display()));
-        }
-
-        if let Some(error) = &item.result.error {
-            if !error.trim().is_empty() {
-                lines.push(format!("- error: {}", error));
-            }
-        }
-        if let Some(next_action) = &item.result.next_action {
-            if !next_action.trim().is_empty() {
-                lines.push(format!("- next_action: {}", next_action));
-            }
-        }
-        if let Some(details) = &item.result.details {
-            let body = truncate_chars(details, 1800);
-            lines.push("```text".to_string());
-            lines.push(body);
-            lines.push("```".to_string());
-        }
+        append_member_report(&mut lines, item);
     }
 
-    ctx.state.chat_history.push(
-        ChatEntry::assistant(lines.join(
-            "
-",
-        ))
-        .with_streaming(false),
-    );
+    ctx.state
+        .chat_history
+        .push(ChatEntry::assistant(lines.join("\n")).with_streaming(false));
 
     Ok(())
+}
+
+/// 纯文本报告与团队调度分离；判空只决定是否展示，不修改原始反馈内容。
+fn append_member_report(lines: &mut Vec<String>, item: &TeamTaskOutcome) {
+    lines.push(format!(
+        "###  `{}` (`{}`) [round={} {}ms]",
+        item.member_name, item.member_internal_id, item.round, item.duration_ms
+    ));
+    lines.push(format!("- summary: {}", item.result.summary));
+    lines.push(format!("- work_dir: `{}`", item.work_dir.display()));
+    lines.push(format!("- target: `{}`", item.target));
+    lines.push(format!("- isolation_mode: `{}`", item.isolation_mode));
+    if item.isolation_mode == "git-worktree" {
+        lines.push(format!("- changed_files: {}", item.changed_files));
+        lines.push(format!("- patch: `{}`", item.patch_path.display()));
+    }
+    for (label, value) in [
+        ("error", &item.result.error),
+        ("next_action", &item.result.next_action),
+    ] {
+        if let Some(value) = value.as_deref().filter(|value| !value.trim().is_empty()) {
+            lines.push(format!("- {label}: {value}"));
+        }
+    }
+    if let Some(details) = &item.result.details {
+        lines.push("```text".to_string());
+        lines.push(truncate_chars(details, 1800));
+        lines.push("```".to_string());
+    }
 }
 
 #[cfg(test)]
@@ -1172,6 +1168,59 @@ mod tests {
             patch_path: PathBuf::from("/tmp/w.patch"),
             has_changes: false,
             changed_files: 0,
+        }
+    }
+
+    #[test]
+    fn member_report_preserves_shared_workspace_output_for_both_results() {
+        for success in [true, false] {
+            let mut item = outcome("editor", success, "summary");
+            item.result.error = Some(" \n ".to_string());
+            item.result.next_action = Some(String::new());
+            item.result.details = None;
+            let mut lines = Vec::new();
+            append_member_report(&mut lines, &item);
+            let expected_summary = if success {
+                "summary"
+            } else {
+                "Task failed: summary"
+            };
+            assert_eq!(
+                lines.join("\n"),
+                format!("###  `editor` (`editor`) [round=1 7ms]\n- summary: {expected_summary}\n- work_dir: `/tmp/w`\n- target: `.`\n- isolation_mode: `shared`")
+            );
+        }
+    }
+
+    #[test]
+    fn member_report_preserves_patch_and_untrimmed_feedback() {
+        let mut item = outcome("editor", false, "summary");
+        item.isolation_mode = "git-worktree".to_string();
+        item.changed_files = 2;
+        item.result.error = Some("  failed  ".to_string());
+        item.result.next_action = Some(" retry ".to_string());
+        item.result.details = Some("中文".to_string());
+        let mut lines = Vec::new();
+        append_member_report(&mut lines, &item);
+        assert_eq!(
+            lines.join("\n"),
+            "###  `editor` (`editor`) [round=1 7ms]\n- summary: Task failed: summary\n- work_dir: `/tmp/w`\n- target: `.`\n- isolation_mode: `git-worktree`\n- changed_files: 2\n- patch: `/tmp/w.patch`\n- error:   failed  \n- next_action:  retry \n```text\n中文\n```"
+        );
+    }
+
+    #[test]
+    fn member_report_keeps_empty_details_and_truncates_at_character_boundaries() {
+        for details in [String::new(), "中".repeat(1801)] {
+            let mut item = outcome("editor", true, "summary");
+            item.result.details = Some(details.clone());
+            let mut lines = Vec::new();
+            append_member_report(&mut lines, &item);
+            let expected = if details.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n...[truncated]", "中".repeat(1800))
+            };
+            assert_eq!(&lines[lines.len() - 3..], &["```text", &expected, "```"]);
         }
     }
 

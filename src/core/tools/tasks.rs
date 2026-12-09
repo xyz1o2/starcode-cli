@@ -260,20 +260,16 @@ impl TodoWriteTool {
         self
     }
 
-    /// 按 team > session > workspace 的优先级选落盘文件。
-    ///
-    /// 构造期通常没有 session/team（注册处是 `TodoWriteTool::new(config)`），
-    /// 所以回落到进程级当前会话 id，保证与面板读的是同一个文件。
+    /// 显式 team/session 保持优先，否则调用时解析当前运行身份。
     fn task_file(&self) -> PathBuf {
-        let session = self
-            .session_id
-            .clone()
-            .or_else(TaskManager::current_session_id);
-        TaskManager::resolve_task_file(
-            self.config.working_dir(),
-            session.as_deref(),
-            self.team_name.as_deref(),
-        )
+        if self.session_id.is_some() || self.team_name.is_some() {
+            return TaskManager::resolve_task_file(
+                self.config.working_dir(),
+                self.session_id.as_deref(),
+                self.team_name.as_deref(),
+            );
+        }
+        TaskManager::task_file_for_config(&self.config)
     }
 }
 
@@ -419,6 +415,180 @@ mod tests {
     use super::*;
     use crate::core::tasks::models::{TaskGraph, TaskStatus as GraphTaskStatus};
     use chrono::Utc;
+
+    /// 子进程执行完整工具链，保证未绑定 UI 的 headless、新进程及共享模式都被覆盖。
+    #[test]
+    fn task_scope_isolation_across_processes() {
+        let directory = tempfile::tempdir().unwrap();
+        let run = |mode: &str, shared: bool| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "core::tools::tasks::tests::task_scope_child",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env("STAR_TEST_TODO_ROOT", directory.path())
+                .env("STAR_TEST_TODO_MODE", mode)
+                .env_remove("STARCODE_TASKS_SHARED");
+            if shared {
+                command.env("STARCODE_TASKS_SHARED", "1");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run("writer", false);
+        run("reader", false);
+        run("shared-writer", true);
+        run("shared-reader", true);
+        run("switch", false);
+    }
+
+    #[tokio::test]
+    #[ignore = "invoked in a temporary project by task_scope_isolation_across_processes"]
+    async fn task_scope_child() {
+        use crate::core::tools::task_management::{TaskGetTool, TaskListTool, TaskUpdateTool};
+        let directory = PathBuf::from(std::env::var_os("STAR_TEST_TODO_ROOT").unwrap());
+        let mode = std::env::var("STAR_TEST_TODO_MODE").unwrap();
+        let config_for = |session: &str, headless: bool| {
+            Arc::new(Config::new(crate::core::config::ConfigParameters {
+                session_id: session.to_string(),
+                cwd: directory.clone(),
+                target_dir: directory.clone(),
+                headless: Some(headless),
+                ..Default::default()
+            }))
+        };
+        let config = config_for(&uuid::Uuid::new_v4().to_string(), true);
+        let tool = TodoWriteTool::new(config.clone());
+        let payload = json!({"todos": [{"content": "private todo", "status": "in_progress", "activeForm": "working"}]});
+        let path = tool.task_file();
+        let shared = mode.starts_with("shared-");
+        assert_eq!(
+            path == TaskManager::task_file_for_workspace(&directory),
+            shared
+        );
+        let fallback = TaskManager::current_task_file(&directory);
+        if !shared {
+            assert_ne!(fallback, TaskManager::task_file_for_workspace(&directory));
+            assert_eq!(fallback, TaskManager::current_task_file(&directory));
+        }
+        if mode.ends_with("writer") {
+            tool.create_invocation(payload)
+                .unwrap()
+                .execute(None, None)
+                .await
+                .unwrap();
+            let graph = TaskManager::load_from_file(&path).unwrap().graph;
+            let id = graph.root_ids[0].clone();
+            let get = TaskGetTool::new(config.clone())
+                .create_invocation(json!({"task_id": id}))
+                .unwrap();
+            assert_eq!(
+                get.execute(None, None).await.unwrap().data.unwrap()["title"],
+                "private todo"
+            );
+            let update = TaskUpdateTool::new(config.clone())
+                .create_invocation(json!({"task_id": id, "subject": "updated private todo"}))
+                .unwrap();
+            assert!(update.execute(None, None).await.unwrap().error.is_none());
+            assert_eq!(
+                TaskManager::load_from_file(&path)
+                    .unwrap()
+                    .get_task(&id)
+                    .unwrap()
+                    .title,
+                "updated private todo"
+            );
+            // 另一个未绑定会话的进程不能读到这个 fallback 文件。
+            if !shared {
+                TaskManager::new().save_to_file(&fallback).unwrap();
+                std::fs::write(
+                    directory.join("writer-fallback-path"),
+                    fallback.to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+            }
+        } else if mode.ends_with("reader") {
+            let result = TaskListTool::new(config.clone())
+                .create_invocation(json!({}))
+                .unwrap()
+                .execute(None, None)
+                .await
+                .unwrap();
+            if shared {
+                assert!(result.output.contains("updated private todo"));
+            } else {
+                assert!(!path.exists());
+                assert!(result.output.contains("No tasks found"));
+                let previous =
+                    std::fs::read_to_string(directory.join("writer-fallback-path")).unwrap();
+                assert_ne!(fallback, PathBuf::from(previous));
+                assert!(!fallback.exists());
+            }
+        } else {
+            // UI 启动的绑定先于首次 tick；长生命周期工具随恢复和 clear 立即切换。
+            TaskManager::set_current_session_id(Some("auto-startup"));
+            let interactive = config_for("startup", false);
+            let long_lived = TodoWriteTool::new(interactive.clone());
+            assert_eq!(
+                long_lived.task_file(),
+                TaskManager::current_task_file(&directory)
+            );
+            long_lived
+                .create_invocation(payload.clone())
+                .unwrap()
+                .execute(None, None)
+                .await
+                .unwrap();
+            TaskManager::set_current_session_id(Some("restored"));
+            let restored = long_lived.task_file();
+            assert_eq!(
+                restored,
+                TaskManager::task_file_for_session(&directory, "restored")
+            );
+            assert!(!restored.exists());
+            long_lived
+                .create_invocation(payload)
+                .unwrap()
+                .execute(None, None)
+                .await
+                .unwrap();
+            TaskManager::set_current_session_id(None);
+            let cleared = long_lived.task_file();
+            assert_ne!(cleared, restored);
+            assert_eq!(cleared, TaskManager::current_task_file(&directory));
+            assert!(!cleared.exists());
+            TaskManager::set_current_session_id(None);
+            assert_ne!(long_lived.task_file(), cleared);
+            TaskManager::set_current_session_id(Some("restored"));
+            assert_eq!(long_lived.task_file(), restored);
+            let mut child = (*interactive).clone();
+            child.recursion_depth = 1;
+            child.session_id = "child-owner".to_string();
+            assert_eq!(
+                TaskManager::task_file_for_config(&child),
+                TaskManager::task_file_for_session(&directory, "child-owner")
+            );
+            assert_eq!(
+                long_lived.task_file(),
+                restored,
+                "child config must not take over lead identity"
+            );
+            let mut moved = (*interactive).clone();
+            moved.cwd = directory.join("moved");
+            assert_eq!(
+                TaskManager::task_file_for_config(&moved),
+                TaskManager::current_task_file(moved.working_dir())
+            );
+        }
+    }
 
     /// CC 形态（camelCase activeForm）原样通过
     #[test]

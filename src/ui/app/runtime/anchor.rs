@@ -125,7 +125,12 @@ pub(super) fn restore_initial_session_state(
             .into_iter()
             .filter(|entry| !entry.is_welcome),
     );
-    state.active_session_id = initial_session_id;
+    // 普通启动的 None 不重置 entry 已绑定的启动身份。
+    if initial_session_id.is_some() {
+        state.set_active_session_id(initial_session_id);
+    } else {
+        state.active_session_id = None;
+    }
     state.token_count = initial_usage
         .as_ref()
         .map(|usage| usage.total_tokens)

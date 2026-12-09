@@ -23,6 +23,7 @@
 
 pub mod describe;
 pub mod items;
+mod subagent_models;
 
 use crate::core::config::providers::ALL_PROVIDERS;
 use crate::ui::state::{ChatState, PaletteAction, PaletteItem, PaletteMode};
@@ -30,7 +31,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 use std::collections::HashSet;
@@ -38,14 +39,9 @@ use unicode_width::UnicodeWidthStr;
 
 pub use items::*;
 
-/// 命令面板（Ctrl+P）占屏比例。宽度刻意压得比常见弹窗窄。
-const PALETTE_WIDTH_PERCENT: u16 = 58;
-/// 高度比例。
-///
-/// 60% 在 34 行终端上只留 11 行可用，Main 页的 21 个条目加 5 个分组标题要
-/// 26 行 —— 一半多在屏幕外。收到 72% 后同样终端有 19 行可用，滚动一圈就能
-/// 看完，比"打开面板先滚半屏"好。
-const PALETTE_HEIGHT_PERCENT: u16 = 72;
+/// 按内容取宽度，并限制在可读范围内；小终端优先服从可用空间。
+const PALETTE_MIN_WIDTH: usize = 64;
+const PALETTE_MAX_WIDTH: usize = 96;
 
 /// 分组内条目的缩进列数。
 ///
@@ -56,7 +52,7 @@ const INDENT_GROUPED: usize = 2;
 /// 描述与标题之间的间隔列数。
 ///
 /// 两列：一个空格会让描述看起来像标题的一部分（"Status Not set"），四列以上
-/// 在 58% 宽的面板里会把描述挤到换行。
+/// 则会在窄面板里挤掉本来放得下的描述。
 const DESCRIPTION_GAP: usize = 2;
 
 /// 选中标记占的列数。
@@ -113,6 +109,11 @@ pub fn get_items(mode: &PaletteMode, state: &ChatState) -> Vec<PaletteItem> {
         PaletteMode::ProviderDelete(provider_id) => get_provider_delete_items(provider_id),
         PaletteMode::Memory => get_memory_palette_items(),
         PaletteMode::AgentMode => get_agent_mode_palette_items(),
+        PaletteMode::SubagentModels => subagent_models::settings_items(state),
+        PaletteMode::SubagentModelPolicy => subagent_models::policy_items(state),
+        PaletteMode::SubagentModelRole { provider_id, role } => {
+            subagent_models::role_items(state, provider_id, role)
+        }
         PaletteMode::ThinkingEffort => {
             get_thinking_effort_palette_items(&state.thinking_effort, &state.current_model)
         }
@@ -145,7 +146,7 @@ pub fn get_items(mode: &PaletteMode, state: &ChatState) -> Vec<PaletteItem> {
         PaletteMode::Language => get_language_palette_items(),
         PaletteMode::OutputStyle => get_output_style_palette_items(),
         PaletteMode::Git => get_git_palette_items(),
-        _ => vec![],
+        PaletteMode::Mcp => vec![],
     }
 }
 
@@ -181,7 +182,7 @@ pub fn palette_is_grouped(mode: &PaletteMode, query: &str) -> bool {
 /// 大小写不敏感 —— 分类名是 i18n 的结果，页面标题是硬编码的英文，
 /// "Context Window" 与 "Context window" 指的是同一件事。
 fn palette_category_repeats_title(mode: &PaletteMode, category: &str) -> bool {
-    category.eq_ignore_ascii_case(palette_scope(mode, ""))
+    category.eq_ignore_ascii_case(&palette_scope(mode, ""))
 }
 
 /// 这个分类要不要画标题（以及要不要给它的条目缩进）。
@@ -217,9 +218,8 @@ pub fn palette_category_has_header(mode: &PaletteMode, query: &str, category: &s
 ///
 /// # 置顶 / 置底
 ///
-/// 面板顺序不是简单的"分组在前、散项在后"：刷新模型列表永远在最前，
-/// 「Add New Provider」紧跟其后，返回项固定压到最后。这三条都是**跨分组的
-/// 全局动作**，混在 provider/模型分组里只会让人先翻过一屏才找到它们。
+/// Providers 页的刷新与「Add New Provider」置顶，返回项固定压到最后。
+/// Models 页只列模型，当前模型保留在所属分组内，刷新状态单独绘制。
 pub fn palette_display_items(
     mode: &PaletteMode,
     state: &ChatState,
@@ -244,26 +244,6 @@ pub fn palette_display_items(
         }
     }
     pinned_top.sort_by_key(|item| palette_pin_rank(item, mode));
-
-    // 模型页：当前正在用的模型置顶 —— 排在刷新入口之后、其它分组之前。
-    //
-    // 用户打开模型面板第一眼要回答的是"我现在在用哪个"，而不是在一屏
-    // provider 分组里翻找那个名字。
-    if matches!(mode, PaletteMode::Model) {
-        if let Some(pos) = rest
-            .iter()
-            .position(|item| palette_item_is_current_model(item, &state.current_model))
-        {
-            let mut current = rest.remove(pos);
-            // 置顶项顶格显示，不带分组标题。
-            //
-            // 它**不能**消费掉后面那个分组的标题：渲染器靠"分类是否变化"决定
-            // 画不画标题，置顶项若还带着 "OpenAI"，真正的 OpenAI 分组就会
-            // 不再画标题，而 "OpenAI" 这个字却留在 Anthropic 的模型上。
-            current.category = None;
-            pinned_top.push(current);
-        }
-    }
 
     let mut ordered = pinned_top;
     // 分不分组：**只有**渲染器也会画标题时才重排。
@@ -317,8 +297,7 @@ pub fn palette_display_items(
 
 /// 返回模型面板打开时应聚焦的条目：当前模型优先，其次第一个可选项。
 ///
-/// 刷新入口是置顶的全局动作，但不应该抢默认焦点；用户打开 Ctrl+P 后通常
-/// 先确认/切换当前模型，而不是立刻重新请求所有 provider。
+/// 自动刷新不占可选项；默认焦点跟随当前模型在所属分组中的位置。
 pub fn model_selection_index(state: &ChatState) -> usize {
     let items = palette_display_items(&PaletteMode::Model, state, "");
     items
@@ -335,6 +314,23 @@ pub fn model_selection_index(state: &ChatState) -> usize {
                 .position(|item| !matches!(item.action, PaletteAction::RefreshModels))
                 .unwrap_or(0)
         })
+}
+
+/// 策略页打开时聚焦已保存的选项，不改变其显示顺序。
+pub(crate) fn subagent_policy_selection_index(state: &ChatState) -> usize {
+    let current = crate::core::agents::model_selection::canonical_model_role(
+        &state.subagent_model_settings.default_model,
+    )
+    .unwrap_or(&state.subagent_model_settings.default_model);
+    palette_display_items(&PaletteMode::SubagentModelPolicy, state, "")
+        .iter()
+        .position(|item| {
+            matches!(
+                &item.action,
+                PaletteAction::SetSubagentModelDefault { model, .. } if model == current
+            )
+        })
+        .unwrap_or(0)
 }
 
 /// 全局动作在列表里的位置：0/1 置顶，3 置底，2 跟随原有分组。
@@ -376,9 +372,9 @@ pub fn palette_title(mode: &PaletteMode, query: &str) -> String {
 /// 单独抽出来，是因为"某个分类标题是不是在重复页面标题"这条判断需要它 ——
 /// 主题页的分类叫 "Theme"、页面标题也叫 "Theme"，同一个词在一屏里出现两次
 /// 就是噪音。
-fn palette_scope(mode: &PaletteMode, query: &str) -> &'static str {
+fn palette_scope(mode: &PaletteMode, query: &str) -> String {
     if !query.trim().is_empty() && matches!(mode, PaletteMode::Main) {
-        return "Search all";
+        return "Search all".to_string();
     }
     match mode {
         PaletteMode::Main => "Actions",
@@ -395,6 +391,19 @@ fn palette_scope(mode: &PaletteMode, query: &str) -> &'static str {
         PaletteMode::McpManage => "MCP",
         PaletteMode::Help => "Help",
         PaletteMode::Model => "Models",
+        PaletteMode::SubagentModels => {
+            return crate::core::i18n::t1("palette.subagent.title");
+        }
+        PaletteMode::SubagentModelPolicy => {
+            return crate::core::i18n::t1("palette.subagent.default_strategy");
+        }
+        PaletteMode::SubagentModelRole { role, .. } => {
+            return format!(
+                "{} · {}",
+                crate::core::i18n::t1("palette.subagent.role_mappings"),
+                crate::ui::services::subagent_models::role_label(role)
+            );
+        }
         PaletteMode::AgentMode => "Approval mode",
         PaletteMode::ThinkingEffort => "Thinking",
         PaletteMode::ContextWindow => "Context window",
@@ -407,6 +416,7 @@ fn palette_scope(mode: &PaletteMode, query: &str) -> &'static str {
         PaletteMode::Language => "Language",
         PaletteMode::OutputStyle => "Output style",
     }
+    .to_string()
 }
 
 /// 搜索框的占位符 —— 说的是**这一页能搜什么**，不是"搜索"两个字。
@@ -445,6 +455,13 @@ fn get_global_search_palette_items(state: &ChatState) -> Vec<PaletteItem> {
             .into_iter()
             .filter(|item| !matches!(item.action, PaletteAction::Navigate(_)))
             .collect(),
+    );
+    push_unique_actionable_items(
+        &mut items,
+        &mut seen,
+        vec![subagent_models::entry(Some(crate::core::i18n::t1(
+            "palette.cat.ai",
+        )))],
     );
     push_unique_actionable_items(&mut items, &mut seen, get_session_palette_items());
     push_unique_actionable_items(&mut items, &mut seen, get_project_palette_items());
@@ -547,6 +564,19 @@ fn palette_action_key(action: &PaletteAction) -> String {
             Some(owner) => format!("model:{}@{}", model, owner),
             None => format!("model:{}", model),
         },
+        PaletteAction::SetSubagentModelDefault { provider_id, model } => {
+            format!("subagent_default:{provider_id}:{model}")
+        }
+        PaletteAction::SetSubagentModelRole {
+            provider_id,
+            role,
+            model,
+        } => {
+            format!("subagent_role:{provider_id}:{role}:{model:?}")
+        }
+        PaletteAction::InputSubagentModelRole { provider_id, role } => {
+            format!("subagent_role_input:{provider_id}:{role}")
+        }
         PaletteAction::SetAgentMode(mode) => format!("agent_mode:{}", mode),
         PaletteAction::SetThinkingEffort(effort) => {
             format!("thinking_effort:{}", effort.as_str())
@@ -592,6 +622,11 @@ fn palette_mode_key(mode: &PaletteMode) -> String {
         PaletteMode::McpManage => "mcp_manage".to_string(),
         PaletteMode::Help => "help".to_string(),
         PaletteMode::Model => "model".to_string(),
+        PaletteMode::SubagentModels => "subagent_models".to_string(),
+        PaletteMode::SubagentModelPolicy => "subagent_policy".to_string(),
+        PaletteMode::SubagentModelRole { provider_id, role } => {
+            format!("subagent_role:{provider_id}:{role}")
+        }
         PaletteMode::AgentMode => "agent_mode".to_string(),
         PaletteMode::ThinkingEffort => "thinking_effort".to_string(),
         PaletteMode::ContextWindow => "context_window".to_string(),
@@ -627,10 +662,16 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     // 循环里还要读 `state.current_model`。
     let success_color = theme.success;
 
-    // 70% 太宽：行内 label + description 拉得过开，视觉上压住整个会话区。
-    // 收到 58% 后两侧留白足够，最长的描述行（删除 provider 的那句）在 120 列
-    // 终端上正好放得下。
-    let area = centered_rect(PALETTE_WIDTH_PERCENT, PALETTE_HEIGHT_PERCENT, area);
+    // 几何只看未过滤的页面，避免每输入一个字就缩放、移动面板。
+    // 空查询复用这份条目，实际列表顺序仍统一由 palette_display_items 定义。
+    let query = state.palette_filter.trim();
+    let page_items = palette_display_items(&state.palette_mode, state, "");
+    let area = palette_rect(area, &state.palette_mode, &page_items);
+    let display_items = if query.is_empty() {
+        page_items
+    } else {
+        palette_display_items(&state.palette_mode, state, query)
+    };
     f.render_widget(Clear, area);
 
     // **一个边框**。此前外框套着内框（内框是"Search"），两条同色 hairline 相距
@@ -644,14 +685,81 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
         .title_style(Style::default().fg(inactive_color));
     f.render_widget(block, area);
 
-    // 外框之内：标题行（搜索）1 行 + 列表。列表至少留 1 行。
+    // 模型页保留一行不可选的刷新状态，加载与结束时列表位置保持不变。
+    let is_model_page = matches!(state.palette_mode, PaletteMode::Model);
+    let is_subagent_page = matches!(
+        state.palette_mode,
+        PaletteMode::SubagentModels
+            | PaletteMode::SubagentModelPolicy
+            | PaletteMode::SubagentModelRole { .. }
+    );
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
-        .constraints([Constraint::Length(1), Constraint::Min(1)].as_ref())
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(if is_subagent_page {
+                2
+            } else {
+                u16::from(is_model_page)
+            }),
+            Constraint::Min(1),
+            Constraint::Length(if is_subagent_page { 3 } else { 0 }),
+            Constraint::Length(u16::from(is_subagent_page)),
+        ])
         .split(area);
+    if is_model_page {
+        f.render_widget(
+            Paragraph::new(model_refresh_status(state)).style(Style::default().fg(inactive_color)),
+            chunks[1],
+        );
+    }
+    if is_subagent_page {
+        let notice = state
+            .subagent_model_notice
+            .clone()
+            .unwrap_or_else(|| crate::core::i18n::t1("palette.subagent.hint"));
+        let provider = state.current_provider_id.as_deref().unwrap_or("—");
+        f.render_widget(
+            Paragraph::new(format!(
+                "{}\n{notice}",
+                crate::core::i18n::t1("palette.subagent.provider").replace("{provider}", provider)
+            ))
+            .style(Style::default().fg(inactive_color))
+            .wrap(Wrap { trim: false }),
+            chunks[1],
+        );
+        let detail = display_items
+            .get(
+                state
+                    .selected_palette_index
+                    .min(display_items.len().saturating_sub(1)),
+            )
+            .map(|item| {
+                // 普通项只展示解释；长模型 ID 才在详情区完整换行。
+                if display_width(&item.label) + INDENT_GROUPED + HIGHLIGHT_SYMBOL_WIDTH
+                    > usize::from(chunks[2].width)
+                {
+                    format!("{}\n{}", item.label, item.description)
+                } else {
+                    item.description.clone()
+                }
+            })
+            .unwrap_or_default();
+        f.render_widget(
+            Paragraph::new(detail)
+                .style(Style::default().fg(inactive_color))
+                .wrap(Wrap { trim: false }),
+            chunks[3],
+        );
+        f.render_widget(
+            Paragraph::new(crate::core::i18n::t1("palette.subagent.keys"))
+                .style(Style::default().fg(subtle_color)),
+            chunks[4],
+        );
+    }
+    let list_area = chunks[2];
 
-    let query = state.palette_filter.trim();
     let is_empty = query.is_empty();
 
     // 搜索行：空输入时显示这一页能搜什么，有输入时显示输入本身。
@@ -679,17 +787,13 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     ));
     f.render_widget(Paragraph::new(Line::from(input_spans)), chunks[0]);
 
-    // 顺序只在 `palette_display_items` 里定义一次（见它的文档注释）。这里和
-    // `handle_palette` 用的是同一个 vec，所以高亮画在第 `selected_palette_index`
-    // 项上、按 Enter 触发的也是第 `selected_palette_index` 项。
-    let display_items = palette_display_items(&state.palette_mode, state, query);
     // 当前模型 id 拷出来：`theme` 借用着 `state`，渲染循环里不能再读 state。
     let current_model = state.current_model.clone();
 
     let mut list_items: Vec<ListItem> = Vec::new();
     // 列表区的可用列数 —— 决定一行里还塞不塞得下描述。
     // 选中标记（`highlight_symbol`）占掉的开头几列也要扣掉。
-    let list_width = (chunks[1].width as usize).saturating_sub(HIGHLIGHT_SYMBOL_WIDTH);
+    let list_width = (list_area.width as usize).saturating_sub(HIGHLIGHT_SYMBOL_WIDTH);
     // `display_items[i]` 对应 `list_items` 里的哪一行（标题行不占位）。
     let mut row_of_item: Vec<usize> = Vec::with_capacity(display_items.len());
     // 反向映射：列表第几行对应第几个条目。鼠标点选用 —— 分组标题行不占位，
@@ -702,10 +806,10 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     if display_items.is_empty() {
         // 空列表只出一条**不可选**的提示。模型面板加载中时说明原因，而不是
         // 摆一条 action=Back 的"加载中"菜单项让人去选。
-        let hint = if matches!(state.palette_mode, PaletteMode::Model) && state.awaiting_models {
-            "Loading models..."
+        let hint = if is_model_page && query.is_empty() {
+            crate::core::i18n::t1("palette.models.empty")
         } else {
-            "No matches"
+            "No matches".to_string()
         };
         list_items.push(ListItem::new(Line::from(Span::styled(
             hint,
@@ -767,21 +871,26 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
             if indented {
                 spans.push(Span::raw(" ".repeat(INDENT_GROUPED)));
             }
-            spans.push(Span::styled(item.label.clone(), label_style));
+            let label = if is_subagent_page {
+                subagent_models::fit_label(
+                    &item.label,
+                    list_width.saturating_sub(INDENT_GROUPED * usize::from(indented)),
+                )
+            } else {
+                item.label.clone()
+            };
+            spans.push(Span::styled(label, label_style));
 
             // 描述要么**完整**显示，要么**整条不显示** —— 不能显示一半。
             //
-            // 80 列终端上，面板内部只有 44 列可用；标签 + 缩进 + 间隔占掉
-            // 二十几列，剩下的放不下 "On · no terminal text selection" 这种
-            // 描述。此前是让 ratatui 去切，结果是 "Config paths, languag" ——
-            // 半个单词悬在那儿，读起来像 bug 而不是像省略。
-            //
-            // 放不下就不显示描述：标签本身已经能认出这是什么，次要信息在窄屏
-            // 上让位给标签。宽终端上（120 列以上）描述照常全显示。
+            // 极窄终端或达到面板宽度上限时，描述可能仍然放不下。
+            // 不让 ratatui 把描述切成半个词：次要信息在窄屏上让位给标签。
             let used = INDENT_GROUPED * usize::from(indented)
                 + display_width(item.label.as_str())
                 + DESCRIPTION_GAP;
-            let description_fits = !item.description.is_empty()
+            // 子代理设置页的解释统一放在底部，不与模型 ID 抢占同一行。
+            let description_fits = !is_subagent_page
+                && !item.description.is_empty()
                 && used + display_width(item.description.as_str()) <= list_width;
             if description_fits {
                 spans.push(Span::raw(" ".repeat(DESCRIPTION_GAP)));
@@ -835,15 +944,32 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
         // 选中标记也得说同一种。
         .highlight_symbol("  ");
 
-    f.render_stateful_widget(list, chunks[1], &mut list_state);
+    f.render_stateful_widget(list, list_area, &mut list_state);
 
     // 列表可视行数写回状态，供 PageUp/PageDown 按**实际行数**翻页。
     // 此前固定跳 10 行：34 行终端上跳过头，60 行终端上跳不满。
-    state.palette_visible_rows = chunks[1].height as usize;
+    state.palette_visible_rows = list_area.height as usize;
     // 命中测试用的几何与行号映射。鼠标滚轮与点选靠它们落在面板而不是
     // 穿过去落到聊天区（见 `events::mouse`）。
-    state.palette_area = Some(chunks[1]);
+    state.palette_area = Some(list_area);
     state.palette_row_to_item = item_of_row;
+}
+
+/// 刷新状态与字符动画在同一行，不占用可选择的模型条目。
+fn model_refresh_status(state: &ChatState) -> String {
+    if state.models_loading() {
+        format!(
+            "{} {}",
+            crate::ui::components::common::spinner::get_spinner_frame(state.animation_tick),
+            crate::core::i18n::t1("palette.models.refreshing"),
+        )
+    } else if state.awaiting_models {
+        crate::core::i18n::t1("palette.models.refresh_timeout")
+    } else if let Some(age) = format_cache_age(state.models_list_age_secs()) {
+        crate::core::i18n::t1("palette.models.cached").replace("{age}", &age)
+    } else {
+        crate::core::i18n::t1("palette.models.auto_refresh")
+    }
 }
 
 /// 一段文本在终端里占几列。
@@ -854,32 +980,59 @@ fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(
-            [
-                Constraint::Percentage((100 - percent_y) / 2),
-                Constraint::Percentage(percent_y),
-                Constraint::Percentage((100 - percent_y) / 2),
-            ]
-            .as_ref(),
-        )
-        .split(r);
+/// 页面内容决定尺寸，终端只提供上限；items 必须是未过滤的显示顺序。
+fn palette_rect(terminal: Rect, mode: &PaletteMode, items: &[PaletteItem]) -> Rect {
+    // 与渲染器共用标题/缩进规则：标题被抑制的页不能多算行，散项不消费分组。
+    let mut rows = items.len().max(1);
+    let mut content_width = display_width(palette_placeholder(mode)) + 1; // 搜索光标
+    content_width = content_width.max(display_width(&palette_title(mode, "")));
+    let mut last_header: Option<&str> = None;
+    for item in items {
+        let mut indented = false;
+        if let Some(category) = item.category.as_deref() {
+            indented = palette_category_has_header(mode, "", category);
+            if last_header != Some(category) {
+                if indented {
+                    rows += 1;
+                    content_width = content_width.max(display_width(category));
+                }
+                last_header = Some(category);
+            }
+        }
+        let mut width = INDENT_GROUPED * usize::from(indented) + display_width(&item.label);
+        if !item.description.is_empty() {
+            width += DESCRIPTION_GAP + display_width(&item.description);
+        }
+        if matches!(item.action, PaletteAction::Back) {
+            width += DESCRIPTION_GAP + display_width(" Esc ");
+        }
+        content_width = content_width.max(width + HIGHLIGHT_SYMBOL_WIDTH);
+    }
 
-    let layout = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(
-            [
-                Constraint::Percentage((100 - percent_x) / 2),
-                Constraint::Percentage(percent_x),
-                Constraint::Percentage((100 - percent_x) / 2),
-            ]
-            .as_ref(),
-        )
-        .split(popup_layout[1]);
+    // 正常留出左右各 2 列、上下各 1 行；过小的终端先让出边距。
+    let margin_x = 2.min(terminal.width.saturating_sub(4) / 2);
+    let margin_y = 1.min(terminal.height.saturating_sub(4) / 2);
+    let available_width = terminal.width.saturating_sub(margin_x * 2);
+    let available_height = terminal.height.saturating_sub(margin_y * 2);
+    let width = (content_width + 2) // 左右边框
+        .clamp(PALETTE_MIN_WIDTH, PALETTE_MAX_WIDTH)
+        .min(usize::from(available_width)) as u16;
+    let status_rows = match mode {
+        PaletteMode::Model => 1,
+        PaletteMode::SubagentModels
+        | PaletteMode::SubagentModelPolicy
+        | PaletteMode::SubagentModelRole { .. } => 6,
+        _ => 0,
+    };
+    let height = (rows + 3 + status_rows) // 搜索、状态与边框
+        .min(usize::from(available_height)) as u16;
 
-    layout[1]
+    Rect::new(
+        terminal.x + (terminal.width - width) / 2,
+        terminal.y + margin_y + (available_height - height) / 3,
+        width,
+        height,
+    )
 }
 
 #[cfg(test)]
@@ -889,6 +1042,320 @@ mod tests {
 
     fn ids(items: &[PaletteItem]) -> Vec<&str> {
         items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    #[test]
+    fn subagent_settings_entry_is_available_on_main_agent_and_global_search() {
+        let state = ChatState::test_fixture();
+        for items in [
+            get_items(&PaletteMode::Main, &state),
+            get_items(&PaletteMode::Agent, &state),
+            get_search_items(&PaletteMode::Main, &state, "subagent"),
+        ] {
+            assert!(items.iter().any(|item| matches!(
+                item.action,
+                PaletteAction::Navigate(PaletteMode::SubagentModels)
+            )));
+        }
+    }
+
+    #[test]
+    fn subagent_action_and_mode_keys_include_provider_and_role() {
+        let role_mode = |provider: &str| PaletteMode::SubagentModelRole {
+            provider_id: provider.into(),
+            role: "haiku".into(),
+        };
+        assert_ne!(
+            palette_mode_key(&role_mode("alpha")),
+            palette_mode_key(&role_mode("beta"))
+        );
+        let action = |provider: &str| PaletteAction::SetSubagentModelRole {
+            provider_id: provider.into(),
+            role: "haiku".into(),
+            model: Some("shared-model-name".into()),
+        };
+        assert_ne!(
+            palette_action_key(&action("alpha")),
+            palette_action_key(&action("beta"))
+        );
+        assert!(!palette_title(&PaletteMode::SubagentModels, "")
+            .trim()
+            .is_empty());
+        assert!(!palette_title(&role_mode("alpha"), "").trim().is_empty());
+    }
+
+    #[test]
+    fn subagent_notice_is_visible_without_mutating_model_or_settings() {
+        let mut state = ChatState::test_fixture();
+        state.current_provider_id = Some("alpha".into());
+        state.current_model = "parent-model".into();
+        state.subagent_model_settings_provider_id = Some("alpha".into());
+        state.subagent_model_notice = Some("Save failed; previous values unchanged".into());
+        state.open_palette(PaletteMode::SubagentModels);
+        let original = state.subagent_model_settings.clone();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(96, 28)).unwrap();
+        terminal
+            .draw(|f| render_palette(f, f.area(), &mut state))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..28)
+            .flat_map(|y| (0..96).map(move |x| buffer[(x, y)].symbol()))
+            .collect();
+        assert!(text.contains("Save failed; previous values unchanged"));
+        assert_eq!(state.current_model, "parent-model");
+        assert_eq!(state.subagent_model_settings, original);
+    }
+
+    #[test]
+    fn subagent_tiers_and_model_bindings_are_visible_in_the_rendered_menu() {
+        let mut state = ChatState::test_fixture();
+        state.current_provider_id = Some("alpha".into());
+        state.current_model = "parent-model".into();
+        state.subagent_model_settings_provider_id = Some("alpha".into());
+        state.subagent_model_settings.default_model = "haiku".into();
+        state.subagent_model_settings.roles = [
+            ("haiku".into(), "mini-model".into()),
+            ("balanced".into(), "mid-model".into()),
+            ("powerful".into(), "large-model".into()),
+        ]
+        .into();
+        state.open_palette(PaletteMode::SubagentModels);
+        let original = state.subagent_model_settings.clone();
+        for width in [80, 120] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|f| render_palette(f, f.area(), &mut state))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..24)
+                .flat_map(|y| (0..width).map(move |x| buffer[(x, y)].symbol()))
+                .collect();
+            for (role, model) in [
+                ("light", "mini-model"),
+                ("balanced", "mid-model"),
+                ("powerful", "large-model"),
+            ] {
+                let label = format!(
+                    "{}: {model}",
+                    crate::ui::services::subagent_models::role_label(role)
+                );
+                assert!(text.contains(&label), "width={width}: missing {label}");
+            }
+            assert!(text.contains(&crate::core::i18n::t1("palette.subagent.role_mappings")));
+            assert!(text.contains("Provider: alpha"));
+            assert!(!text.contains("[#"));
+            for model in ["mini-model", "mid-model", "large-model"] {
+                assert_eq!(text.matches(model).count(), 1, "模型不应在概要页重复出现");
+            }
+            for legacy in ["haiku", "sonnet", "opus"] {
+                assert!(
+                    !text.contains(legacy),
+                    "legacy tier leaked into menu: {legacy}"
+                );
+            }
+            assert_eq!(state.current_model, "parent-model");
+            assert_eq!(state.subagent_model_settings, original);
+        }
+    }
+
+    fn subagent_fixture() -> ChatState {
+        let mut state = ChatState::test_fixture();
+        state.current_provider_id = Some("local".into());
+        state.subagent_model_settings_provider_id = Some("local".into());
+        state.subagent_model_settings.default_model = "inherit".into();
+        state.subagent_model_settings.roles = [
+            ("light".into(), "aws-quick/smart".into()),
+            ("balanced".into(), "aws-quick/balanced".into()),
+            ("powerful".into(), "aws-quick/advanced".into()),
+        ]
+        .into();
+        state.open_palette(PaletteMode::SubagentModels);
+        state
+    }
+
+    #[test]
+    fn subagent_overview_appearance() {
+        let mut state = subagent_fixture();
+        crate::ui::test_support::assert_render!("subagent_models_overview", 80, 24, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+    }
+
+    #[test]
+    fn subagent_policy_chinese_appearance() {
+        let mut state = subagent_fixture();
+        let project = tempfile::tempdir().unwrap();
+        crate::core::i18n::reload_for_language(crate::core::i18n::UiLanguage::ZhCN, project.path())
+            .unwrap();
+        state.palette_mode = PaletteMode::SubagentModelPolicy;
+        state.selected_palette_index = 1;
+        // 先恢复词典再断言，基线首次生成的 panic 不污染后续测试。
+        let rendered = crate::ui::test_support::capture(64, 24, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+        crate::core::i18n::reset_for_tests();
+        crate::ui::test_support::assert_render_named("subagent_models_policy_zh", &rendered);
+    }
+
+    #[test]
+    fn subagent_policy_initial_focus_tracks_current_and_legacy_tiers() {
+        let mut state = subagent_fixture();
+        for (policy, expected) in [("auto", 0), ("inherit", 1), ("haiku", 2), ("powerful", 4)] {
+            state.subagent_model_settings.default_model = policy.into();
+            assert_eq!(subagent_policy_selection_index(&state), expected);
+        }
+    }
+
+    #[test]
+    fn subagent_details_and_geometry_remain_visible_when_filtering() {
+        let mut state = subagent_fixture();
+        for mode in [
+            PaletteMode::SubagentModels,
+            PaletteMode::SubagentModelPolicy,
+        ] {
+            state.palette_mode = mode;
+            let selected = if matches!(state.palette_mode, PaletteMode::SubagentModelPolicy) {
+                subagent_policy_selection_index(&state)
+            } else {
+                0
+            };
+            state.palette_filter.clear();
+            let settings = state.subagent_model_settings.clone();
+            for (width, height) in [(52, 22), (80, 24)] {
+                state.selected_palette_index = selected;
+                let rendered = crate::ui::test_support::capture(width, height, |f| {
+                    render_palette(f, f.area(), &mut state);
+                });
+                let area = state.palette_area;
+                assert!(rendered.contains("Use the parent model"));
+                assert!(rendered.contains("Esc Back"));
+                state.palette_filter = "no-such-setting".into();
+                state.selected_palette_index = 0;
+                let empty = crate::ui::test_support::capture(width, height, |f| {
+                    render_palette(f, f.area(), &mut state);
+                });
+                assert!(empty.contains("No matches"));
+                assert_eq!(state.palette_area, area);
+                assert_eq!(state.selected_palette_index, 0);
+                assert_eq!(state.subagent_model_settings, settings);
+                state.palette_filter.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn subagent_locale_keys_exist_in_both_languages() {
+        let english: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../i18n/en-US.json")).unwrap();
+        let chinese: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../i18n/zh-CN.json")).unwrap();
+        let keys = [
+            "title",
+            "description",
+            "hint",
+            "default_strategy",
+            "provider",
+            "keys",
+            "auto",
+            "auto_desc",
+            "inherit",
+            "inherit_desc",
+            "fixed",
+            "fixed_desc",
+            "not_bound",
+            "tier.light",
+            "tier.balanced",
+            "tier.powerful",
+            "tier.light_desc",
+            "tier.balanced_desc",
+            "tier.powerful_desc",
+            "current",
+            "role_mappings",
+            "unmapped",
+            "input",
+            "input_desc",
+            "input_title",
+            "input_prompt",
+            "clear",
+            "clear_desc",
+            "choose_provider",
+            "provider_required",
+            "retry",
+            "load_failed",
+            "save_failed",
+            "saved",
+            "invalid_model",
+        ];
+        for suffix in keys {
+            let key = format!("palette.subagent.{suffix}");
+            for locale in [&english, &chinese] {
+                assert!(
+                    locale[&key].as_str().is_some_and(|text| !text.is_empty()),
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn model_refresh_status_animates_inline_without_changing_model_rows() {
+        let mut state = ChatState::test_fixture();
+        state.available_models = vec!["example-model".to_string()];
+        state.current_model = "example-model".to_string();
+        state.open_palette(PaletteMode::Model);
+        state.awaiting_models = true;
+        state.awaiting_models_since = Some(std::time::Instant::now());
+        state.animation_tick = 0;
+        let first = model_refresh_status(&state);
+        state.animation_tick = 3;
+        let next = model_refresh_status(&state);
+        assert_ne!(first, next);
+        assert!(first.ends_with(&crate::core::i18n::t1("palette.models.refreshing")));
+        assert_eq!(first.lines().count(), 1);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        terminal
+            .draw(|f| render_palette(f, f.area(), &mut state))
+            .unwrap();
+        let loading_area = state.palette_area.unwrap();
+        let row_text = |y: u16, buffer: &ratatui::buffer::Buffer| -> String {
+            (0..90).map(|x| buffer[(x, y)].symbol()).collect()
+        };
+        let status = row_text(loading_area.y - 1, terminal.backend().buffer());
+        assert!(
+            status.contains(&next),
+            "动画和状态文字必须在同一行：{status}"
+        );
+        assert!(!status.contains("Fetch model list from API"));
+        assert_eq!(
+            palette_display_items(&PaletteMode::Model, &state, "").len(),
+            1
+        );
+
+        state.awaiting_models = false;
+        state.awaiting_models_since = None;
+        state.set_models_list_age(Some(0));
+        terminal
+            .draw(|f| render_palette(f, f.area(), &mut state))
+            .unwrap();
+        assert_eq!(
+            state.palette_area,
+            Some(loading_area),
+            "刷新结束不能让列表跳动"
+        );
+        assert!(!model_refresh_status(&state).contains("⠙"));
+        assert!(model_refresh_status(&state).contains("just now"));
+
+        state.awaiting_models = true;
+        state.awaiting_models_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        assert_eq!(
+            model_refresh_status(&state),
+            crate::core::i18n::t1("palette.models.refresh_timeout")
+        );
     }
 
     /// 回归：高亮画在第几行，Enter 必须触发**同一个**条目。
@@ -906,106 +1373,52 @@ mod tests {
     /// 不再是"原始 vec 里第一、屏幕上最后"。
     #[test]
     fn the_model_panels_highlight_order_is_the_order_enter_uses() {
-        let models = vec![
-            "opencode-zen/longcat-2.5-preview-free".to_string(),
-            "opencode-zen/space-bunny-free".to_string(),
-        ];
-        let mut map = std::collections::HashMap::new();
-        map.insert(
-            "opencode-zen/longcat-2.5-preview-free".to_string(),
-            "magpie".to_string(),
-        );
-        map.insert(
-            "opencode-zen/space-bunny-free".to_string(),
-            "magpie".to_string(),
-        );
-
-        // 刷新入口在原始 vec 里就是第一项。
-        let raw = get_model_palette_items(
-            &models,
-            "opencode-zen/longcat-2.5-preview-free",
-            false,
-            &map,
-            Some(60),
-        );
-        assert_eq!(
-            raw.first().map(|i| i.id.as_str()),
-            Some("refresh_models"),
-            "刷新入口应当排在最前，实际：{:?}",
-            raw.first().map(|i| i.label.clone())
-        );
-
-        let mut state = crate::ui::state::ChatState::test_fixture();
-        state.palette_mode = crate::ui::state::PaletteMode::Model;
-        state.available_models = models;
-        state.model_provider_map = map;
-        state.current_model = "opencode-zen/longcat-2.5-preview-free".to_string();
-
-        let display =
-            palette_display_items(&state.palette_mode, &state, state.palette_filter.trim());
-
-        // 渲染序：刷新入口置顶，其余按 provider 分组。
-        assert_eq!(display.len(), raw.len(), "可选项数量不能因为重排而变化");
-        assert_eq!(
-            display.first().map(|i| i.id.as_str()),
-            Some("refresh_models"),
-            "渲染序里刷新入口必须在第一项，实际：{:?}",
-            display.first().map(|i| i.label.clone())
-        );
-        assert!(
-            display.first().map(|i| i.category.is_none()) == Some(true),
-            "刷新入口不该被提升成一级分组标题"
-        );
-
-        // 关键断言：下标 0 在渲染时是刷新入口，Enter 也必须是它。
-        assert_eq!(
-            display.first().map(|i| i.id.as_str()),
-            Some("refresh_models"),
-            "渲染序里刷新入口必须在第一项，实际：{:?}",
-            display.first().map(|i| i.label.clone())
-        );
-        assert!(
-            display.first().map(|i| i.category.is_none()) == Some(true),
-            "刷新入口不该被提升成一级分组标题"
-        );
-
-        // 当前正在用的模型紧跟刷新入口置顶：用户打开面板第一眼要看到
-        // "我现在在用哪个"，而不是在一屏 provider 分组里翻那个名字。
-        assert_eq!(
-            display.get(1).map(|i| i.label.as_str()),
-            Some("opencode-zen/longcat-2.5-preview-free"),
-            "当前模型应当紧跟刷新入口置顶，实际：{:?}",
-            display.iter().map(|i| &i.label).collect::<Vec<_>>()
-        );
-        assert!(
-            display.get(1).map(|i| i.category.is_none()) == Some(true),
-            "置顶的当前模型被提出了分组 —— 否则它的分组标题会标到别的组的模型上"
-        );
-
-        // 其余才是分组模型。
-        assert!(
-            display[2..].iter().all(|i| i.category.is_some()),
-            "刷新入口与置顶的当前模型之后应当全是分组模型"
-        );
-        let raw_models: Vec<&str> = raw
+        let mut state = ChatState::test_fixture();
+        state.palette_mode = PaletteMode::Model;
+        state.available_models = [
+            "alpha-first",
+            "beta-first",
+            "alpha-second",
+            "beta-current",
+            "beta-last",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        state.model_provider_map = state
+            .available_models
             .iter()
-            .filter(|i| i.category.is_some())
-            .map(|i| i.label.as_str())
+            .map(|model| (model.clone(), model.split('-').next().unwrap().to_string()))
             .collect();
-        let display_models: Vec<&str> = display
-            .iter()
-            .filter(|i| i.category.is_some())
-            .map(|i| i.label.as_str())
-            .collect();
+        state.current_model = "beta-current".to_string();
+
+        let display = palette_display_items(&PaletteMode::Model, &state, "");
         assert_eq!(
-            display_models,
-            raw_models
-                .iter()
-                .copied()
-                .filter(|label| *label != "opencode-zen/longcat-2.5-preview-free")
-                .collect::<Vec<_>>(),
-            "分组模型之间的相对顺序不能被重排改变"
+            ids(&display),
+            [
+                "alpha-first",
+                "alpha-second",
+                "beta-current",
+                "beta-first",
+                "beta-last"
+            ],
+            "当前模型只在 beta 组内置顶，不移动分组或打乱其它模型"
         );
+        assert_eq!(display[2].category.as_deref(), Some("beta"));
+        assert!(matches!(
+            &display[2].action,
+            PaletteAction::SetModel { model, provider_id }
+                if model == "beta-current" && provider_id.as_deref() == Some("beta")
+        ));
+        assert_eq!(model_selection_index(&state), 2);
+        assert!(display
+            .iter()
+            .all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
+
+        let filtered = palette_display_items(&PaletteMode::Model, &state, "beta");
+        assert_eq!(ids(&filtered), ["beta-current", "beta-first", "beta-last"]);
+        assert!(filtered
+            .iter()
+            .all(|item| item.category.as_deref() == Some("beta")));
     }
 
     /// 模型面板没开筛选时，`palette_display_items` 的顺序就是屏幕上的顺序：
@@ -1025,16 +1438,8 @@ mod tests {
         let display = palette_display_items(&state.palette_mode, &state, "");
         assert!(palette_is_grouped(&state.palette_mode, ""));
 
-        // 第一项一定是 category: None 的刷新入口，后面全是分组模型。
-        assert_eq!(
-            display.first().map(|i| i.id.as_str()),
-            Some("refresh_models")
-        );
-        assert!(display.first().unwrap().category.is_none());
-        assert!(
-            display[1..].iter().all(|i| i.category.is_some()),
-            "只有刷新入口可以没有分组，其余都该在某个 provider 分组下"
-        );
+        assert_eq!(ids(&display), ["m-a", "m-b"]);
+        assert!(display.iter().all(|item| item.category.is_some()));
     }
 
     /// Main 页的分类标题不得在同一屏里出现两次。
@@ -1144,6 +1549,38 @@ mod tests {
             "Claude Code 不该再单独占一行：{:?}",
             ids(&items)
         );
+    }
+
+    #[test]
+    fn empty_model_list_keeps_current_model_with_its_provider_group() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("claude-opus-5".to_string(), "claude-code".to_string());
+
+        let items = get_model_palette_items(&[], "claude-opus-5", false, &map, Some(60));
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "claude-opus-5");
+        assert_eq!(items[0].category.as_deref(), Some("Anthropic"));
+        match &items[0].action {
+            PaletteAction::SetModel { model, provider_id } => {
+                assert_eq!(model, "claude-opus-5");
+                assert_eq!(provider_id.as_deref(), Some("claude-code"));
+            }
+            other => panic!("预期 SetModel，实际 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn provider_inference_uses_the_shared_prefix_table() {
+        for (model, expected) in [
+            ("GPT-5", "openai"),
+            ("o3-mini", "openai"),
+            ("claude-opus-5", "anthropic"),
+            ("grok-4", "xai"),
+            ("mystery-model", "other"),
+        ] {
+            assert_eq!(infer_provider_from_model(model), expected, "{model}");
+        }
     }
 
     /// Claude Code 加载到的模型在模型面板里归到 Anthropic 分组，但归属不变 ——
@@ -1468,7 +1905,7 @@ mod tests {
         assert!(!ids.contains(&"thinking_high"), "{ids:?}");
     }
 
-    /// 模型面板里只有模型（外加空闲时的刷新入口）。
+    /// 模型面板只有模型，刷新状态不是可选项。
     ///
     /// 回归点：这里曾平铺着 `← Back`、`⌨ Enter model name...` 以及两条加载态
     /// 伪装的菜单项。`← Back` 与 Esc 的实现完全相同（都走
@@ -1499,12 +1936,11 @@ mod tests {
             "加载状态不该是可选条目：{labels:?}"
         );
 
-        // 空闲时保留刷新入口，且它不参与 provider 分组（分组标题只服务于模型本身）
-        assert_eq!(labels[0], "Fetch model list from API", "{labels:?}");
-        assert!(
-            items[0].category.is_none(),
-            "刷新入口不应被提升成一级分组标题"
-        );
+        assert_eq!(items.len(), models.len());
+        assert!(items
+            .iter()
+            .all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
+        assert!(items.iter().all(|item| item.category.is_some()));
 
         // 模型仍带 provider 分组（这是真正有用的标题）
         assert!(
@@ -1515,13 +1951,9 @@ mod tests {
         );
     }
 
-    /// 加载中、空列表：刷新行仍在（描述显示加载状态），没有其它占位项。
-    ///
-    /// 回归点：此前加载中连刷新行都撤掉，渲染层只在**空列表**时画一条
-    /// "Loading models..." 提示 —— 非空列表刷新时刷新行消失、列表上移一格、
-    /// 响应到达后跳回来，第一项闪一下。
+    /// 首次刷新期间仍可看到当前模型，状态行不是菜单项。
     #[test]
-    fn loading_keeps_the_refresh_row_and_yields_nothing_else() {
+    fn loading_keeps_the_current_model_without_a_refresh_action() {
         let items = get_model_palette_items(
             &[],
             "claude-opus-5",
@@ -1529,16 +1961,13 @@ mod tests {
             &std::collections::HashMap::new(),
             None,
         );
-        assert_eq!(items.len(), 1, "加载中只留刷新行：{:?}", ids(&items));
-        assert_eq!(items[0].id, "refresh_models");
-        assert!(
-            items[0].description.contains("Fetching"),
-            "加载状态写在描述里：{}",
-            items[0].description
-        );
+        assert_eq!(ids(&items), ["claude-opus-5"]);
+        assert_eq!(items[0].category.as_deref(), Some("Anthropic"));
+        assert!(matches!(items[0].action, PaletteAction::SetModel { .. }));
+        assert!(get_model_palette_items(&[], "", true, &Default::default(), None).is_empty());
     }
 
-    /// 空列表（已加载完但一个模型都没拿到）仍要给出当前模型与刷新出口。
+    /// API 返回空列表时仍保留当前模型。
     #[test]
     fn an_empty_list_still_offers_a_way_forward() {
         let items = get_model_palette_items(
@@ -1550,10 +1979,7 @@ mod tests {
         );
 
         let labels = ids(&items);
-        assert!(
-            labels.iter().any(|l| l.contains("Fetch model list")),
-            "{labels:?}"
-        );
+        assert_eq!(labels, ["claude-opus-5"]);
         // 当前模型即使不在列表里也要能选回来
         assert!(
             labels.iter().any(|l| l.starts_with("claude-opus-5")),
@@ -1561,12 +1987,9 @@ mod tests {
         );
     }
 
-    /// 加载中列表不跳：刷新行留在原位，只换描述 —— 列表形状不变，就不会闪。
-    ///
-    /// 回归点：此前加载中把刷新行整行撤掉（也曾经把 label 换成
-    /// "⟳ Fetching model list..."），行数/行序一变，整个列表在眼前跳动。
+    /// 刷新只更新独立状态行，不改变可选模型的行数与顺序。
     #[test]
-    fn loading_does_not_remove_or_relabel_the_refresh_row() {
+    fn loading_keeps_model_rows_stable() {
         let idle = get_model_palette_items(
             &["a".to_string()],
             "a",
@@ -1588,33 +2011,17 @@ mod tests {
             ids(&idle),
             ids(&loading)
         );
-        let refresh = loading
+        assert_eq!(ids(&idle), ids(&loading));
+        assert!(loading
             .iter()
-            .find(|i| i.id == "refresh_models")
-            .expect("刷新行必须始终存在");
-        assert_eq!(refresh.label, "Fetch model list from API", "label 不变");
-        assert!(
-            refresh.description.contains("Fetching"),
-            "加载状态只写在描述里：{}",
-            refresh.description
-        );
+            .all(|item| matches!(item.action, PaletteAction::SetModel { .. })));
     }
 
     #[test]
-    fn cache_age_shows_up_in_the_refresh_hint() {
-        let items = get_model_palette_items(
-            &["a".to_string()],
-            "a",
-            false,
-            &std::collections::HashMap::new(),
-            Some(7_200),
-        );
-        let refresh = items.iter().find(|i| i.id == "refresh_models").unwrap();
-        assert!(
-            refresh.description.contains("2h ago"),
-            "{}",
-            refresh.description
-        );
+    fn cache_age_shows_up_in_the_refresh_status() {
+        let mut state = ChatState::test_fixture();
+        state.set_models_list_age(Some(7_200));
+        assert!(model_refresh_status(&state).contains("2h ago"));
     }
 
     #[test]
@@ -1642,7 +2049,8 @@ mod tests {
         let mut merged = Vec::new();
         push_unique_actionable_items(&mut merged, &mut seen, items);
 
-        assert!(merged.iter().any(|i| i.id == "refresh_models"));
+        assert!(merged.iter().all(|i| i.id != "refresh_models"));
+        assert_eq!(ids(&merged), ["a"]);
         assert_eq!(
             seen.len(),
             merged.len(),
@@ -1655,10 +2063,10 @@ mod tests {
     /// Set Base URL 两个串行弹窗已下线），删入口只给自定义 provider。
     #[test]
     fn provider_options_page_has_one_edit_entry() {
-        // 已配置的内置 provider：主行是 Use This Provider，另有 Edit Provider
+        // 已配置的内置 provider：直接使用模型，只保留 Edit Provider。
         let items = get_provider_options_items("openai", &["openai".to_string()]);
-        assert!(items.iter().any(
-            |i| i.id == "use_provider" && matches!(i.action, PaletteAction::SelectProvider(_))
+        assert!(!items.iter().any(
+            |i| i.id == "use_provider" || matches!(i.action, PaletteAction::SelectProvider(_))
         ));
         assert_eq!(
             items
@@ -1684,7 +2092,7 @@ mod tests {
             1,
             "只有主行开表单，不该列两行同一个动作"
         );
-        assert!(items.iter().any(|i| i.id == "use_provider"));
+        assert!(items.iter().any(|i| i.id == "configure_provider"));
         assert!(!items.iter().any(|i| i.id == "edit_provider"));
     }
 
@@ -1698,6 +2106,140 @@ mod tests {
         assert!(matches!(item.action, PaletteAction::EditProvider(_)));
     }
 
+    fn layout_item(label: &str, category: Option<&str>) -> PaletteItem {
+        PaletteItem {
+            id: label.to_string(),
+            label: label.to_string(),
+            description: String::new(),
+            category: category.map(str::to_string),
+            action: PaletteAction::ShowStatus,
+        }
+    }
+
+    #[test]
+    fn palette_layout_fits_content_and_caps_width() {
+        let items = vec![layout_item("Short action", None)];
+        let terminal = Rect::new(10, 5, 200, 60);
+        let compact = palette_rect(terminal, &PaletteMode::Main, &items);
+        assert_eq!(compact.width, PALETTE_MIN_WIDTH as u16);
+        assert_eq!(compact.height, 4);
+        assert_eq!(compact.x - terminal.x, (terminal.width - compact.width) / 2);
+        assert!(compact.y - terminal.y < (terminal.height - compact.height) / 2);
+
+        let long_items = vec![layout_item(&"model-".repeat(100), None)];
+        let wide = palette_rect(terminal, &PaletteMode::Model, &long_items);
+        assert_eq!(wide.width, PALETTE_MAX_WIDTH as u16);
+        assert_eq!(wide.height, 5); // 搜索、刷新状态、模型与上下边框
+    }
+
+    #[test]
+    fn palette_layout_counts_only_visible_group_headers() {
+        let items = vec![
+            layout_item("one", Some("Settings")),
+            layout_item("two", Some("Settings")),
+            layout_item("three", Some("Other")),
+            layout_item("loose", None),
+        ];
+        let terminal = Rect::new(0, 0, 120, 40);
+        // Main 显示两个分组标题；System 的页面标题已是 Settings，只显示 Other。
+        assert_eq!(palette_rect(terminal, &PaletteMode::Main, &items).height, 9);
+        assert_eq!(
+            palette_rect(terminal, &PaletteMode::System, &items).height,
+            8
+        );
+        assert_eq!(palette_rect(terminal, &PaletteMode::Main, &[]).height, 4);
+    }
+
+    #[test]
+    fn palette_layout_measures_unicode_columns_and_descriptions() {
+        let terminal = Rect::new(0, 0, 200, 60);
+        let mut item = layout_item(&"模".repeat(32), None);
+        assert_eq!(
+            palette_rect(terminal, &PaletteMode::Model, &[item.clone()]).width,
+            68
+        );
+        item.description = "description".to_string();
+        assert_eq!(
+            palette_rect(terminal, &PaletteMode::Model, &[item]).width,
+            81
+        );
+    }
+
+    #[test]
+    fn palette_layout_stays_inside_small_and_offset_terminals() {
+        let items = vec![layout_item("a long action", Some("Group")); 100];
+        for width in [0, 1, 2, 4, 6, 20, 80, 120, 200] {
+            for height in [0, 1, 2, 4, 6, 24, 40, 60] {
+                let terminal = Rect::new(7, 9, width, height);
+                let popup = palette_rect(terminal, &PaletteMode::Main, &items);
+                assert!(popup.x >= terminal.x && popup.y >= terminal.y);
+                assert!(popup.right() <= terminal.right());
+                assert!(popup.bottom() <= terminal.bottom());
+                if width >= 8 && height >= 6 {
+                    assert!(popup.x >= terminal.x + 2);
+                    assert!(popup.right() <= terminal.right() - 2);
+                    assert!(popup.y > terminal.y);
+                    assert!(popup.bottom() < terminal.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_render_keeps_geometry_stable_while_filtering() {
+        let mut state = ChatState::test_fixture();
+        state.modal_stack.push(crate::ui::state::Modal::Palette);
+        for (width, height) in [(80, 24), (120, 40), (200, 60)] {
+            state.palette_filter.clear();
+            crate::ui::test_support::capture(width, height, |f| {
+                render_palette(f, f.area(), &mut state);
+            });
+            let initial_area = state.palette_area;
+            let initial_rows = state.palette_visible_rows;
+            assert!(initial_rows > 0);
+            assert!(initial_area.unwrap().width <= PALETTE_MAX_WIDTH as u16 - 2);
+
+            for query in ["model", "no-such-action-987654321"] {
+                state.palette_filter = query.to_string();
+                let rendered = crate::ui::test_support::capture(width, height, |f| {
+                    render_palette(f, f.area(), &mut state);
+                });
+                assert_eq!(state.palette_area, initial_area);
+                assert_eq!(state.palette_visible_rows, initial_rows);
+                if query.starts_with("no-such") {
+                    assert!(rendered.contains("No matches"));
+                    assert!(state.palette_row_to_item.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_short_page_shrinks_and_long_page_scrolls_to_selection() {
+        let mut state = ChatState::test_fixture();
+        state.modal_stack.push(crate::ui::state::Modal::Palette);
+        state.palette_mode = PaletteMode::Language;
+        let page_items = palette_display_items(&state.palette_mode, &state, "");
+        let expected = palette_rect(Rect::new(0, 0, 120, 40), &state.palette_mode, &page_items);
+        crate::ui::test_support::capture(120, 40, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+        assert!(expected.height < 20);
+        assert_eq!(state.palette_visible_rows, usize::from(expected.height - 3));
+
+        state.palette_mode = PaletteMode::Model;
+        state.available_models = (0..100).map(|i| format!("test-model-{i:03}")).collect();
+        let page_items = palette_display_items(&state.palette_mode, &state, "");
+        state.selected_palette_index = page_items.len() - 1;
+        let last_label = page_items.last().unwrap().label.clone();
+        let rendered = crate::ui::test_support::capture(80, 24, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+        assert_eq!(state.palette_visible_rows, 18); // 状态行不计入可选列表高度
+        assert!(rendered.contains(&last_label));
+        assert_eq!(state.selected_palette_index, page_items.len() - 1);
+    }
+
     /// 面板的**样子**基线。
     ///
     /// 逻辑断言管不了"长什么样"：层级靠缩进、颜色只有一处强调、字重只用在
@@ -1707,8 +2249,8 @@ mod tests {
     /// 本仓库的基线把每个 cell 的 fg/bg/modifier 都编码进去（见
     /// `ui::test_support::snapshot`），所以改颜色即改基线。
     ///
-    /// 终端尺寸取 80x24 —— 最小、最常见的那一档。窄终端上描述被截断、
-    /// 列表要滚动，那正是最该被盯住的场景。
+    /// 终端尺寸取 80x24 —— 常见的小终端档位。验证边距、描述与需要滚动的
+    /// 列表，防止回到固定比例下空间利用不足的布局。
     #[test]
     fn palette_main_page_appearance() {
         let mut state = crate::ui::state::ChatState::test_fixture();

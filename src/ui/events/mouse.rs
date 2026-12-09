@@ -45,6 +45,9 @@ fn bg_selector_row_at(state: &ChatState, col: u16, row: u16) -> Option<usize> {
         return None;
     }
     let visible_row = row.saturating_sub(area.y) as usize;
+    if area.height == 1 {
+        return Some(crate::ui::components::bg_agent_selector::selector_window_start(state, 1));
+    }
     if visible_row == 0 {
         return Some(0);
     }
@@ -243,37 +246,12 @@ pub(crate) fn try_toggle_on_click(state: &mut ChatState, entry_idx: usize, row: 
         // 那行"∴ Thinking…"看得见却点不动 —— 点了没反应，用户只会当成卡住。
         let block_visible = !reasoning.is_empty() || entry.is_streaming == Some(true);
         if block_visible {
-            // 展开状态问的是**同一个**判定入口（`is_thinking_expanded`）：
-            // 流式期间块是自动展开的，单看 `expanded_thinking_indices` 会
-            // 得出"折叠"的结论，于是点一下反而变成"展开"（其实早就展开着），
-            // 用户的直觉（点一下收起来）被反转。
-            let is_expanded =
-                state.is_thinking_expanded(entry_idx, entry.is_streaming == Some(true));
-            // 思考块折叠时只渲染 1 行标题："∴ Thought for 14s  (ctrl+o to expand)"
-            // 点击这一行（row 0）应该展开；展开后点任意行都收起。
-            //
-            // 之前的 `row <= preview_lines` 判断有问题：折叠态的 heading 占 1 行，
-            // preview_lines 却统计的是 reasoning 内容的前 3 行（折叠时根本不渲染），
-            // 导致 row 0 可能大于 preview_lines（reasoning 内容少于 1 行时），
-            // 无法展开。正确的逻辑：折叠时点任意位置（实际只有 row 0）都展开。
-            let should_toggle = if is_expanded {
-                true // 展开时点任意行都收起
-            } else {
-                true // 折叠时点标题行（唯一可见的那一行）展开
-            };
-            if should_toggle {
-                // 走统一入口：它会记录"用户手动干预"，此后自动展开/收起
-                // 对这个块永久失效（手动意图压过自动化）。
-                state.toggle_thinking_expansion(entry_idx);
-                state.rendered_cache.remove(&entry_idx);
-                // 折叠/展开是用户明确的布局意图，不是流式内容导致的抖动，
-                // `streaming_height_floor` 的"只增不减"下限从这一帧起作废，
-                // 否则折叠后的 1 行标题会被垫回展开时刻的高度（大片空白行）。
-                // 反抖动保护在下一个 stale 帧按折叠后的新高度重新钉底。
-                state.streaming_height_floor.remove(&entry_idx);
-                return true;
-            }
-            return false;
+            // 可见行均可切换；统一入口会记录手动意图，覆盖后续自动展开/收起。
+            state.toggle_thinking_expansion(entry_idx);
+            state.rendered_cache.remove(&entry_idx);
+            // 手动改变布局后清除流式高度下限，避免折叠后保留展开时的空白。
+            state.streaming_height_floor.remove(&entry_idx);
+            return true;
         }
     }
 
@@ -740,6 +718,10 @@ mod tests {
         assert_eq!(state.viewing_agent_task_id.as_deref(), Some("agent-d"));
         state.bg_agent_selection = None;
         assert_eq!(bg_selector_row_at(&state, 10, 21), Some(4));
+        assert_eq!(bg_selector_row_at(&state, 10, 20), Some(0));
+        state.last_bg_selector_area.as_mut().unwrap().height = 1;
+        assert_eq!(bg_selector_row_at(&state, 10, 20), Some(4));
+        state.bg_agent_selection = Some(0);
         assert_eq!(bg_selector_row_at(&state, 10, 20), Some(0));
     }
 

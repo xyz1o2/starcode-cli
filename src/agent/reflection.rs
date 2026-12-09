@@ -1,73 +1,16 @@
 use crate::agent::tool_routing::{is_memory_tool_name, truncate_chars};
 use crate::types::{StarToolCall, ToolResult};
 
-fn validation_failure_summary(tool_name: &str, result: &ToolResult) -> Option<String> {
-    let lower =
-        crate::core::tools::constants::resolve_registered_tool_name(tool_name).to_lowercase();
-    if lower.contains("runtests") {
-        return run_tests_failure_summary(result);
-    }
-    if lower.contains("diagnostics") {
-        return diagnostics_failure_summary(result);
-    }
-    if lower.contains("lint") || lower.contains("check") {
-        return generic_failure_summary(result, "validation reported errors");
-    }
-    None
-}
-
-fn run_tests_failure_summary(result: &ToolResult) -> Option<String> {
-    if let Some(data) = &result.data {
-        if let Some(status) = data.get("status").and_then(|v| v.as_str()) {
-            if status == "failed" {
-                let summary = data
-                    .get("summary")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tests failed");
-                return Some(format!("run_tests failed: {}", summary));
-            }
-        }
-    }
-    if let Some(output) = &result.output {
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(output) {
-            if let Some(status) = json.get("status").and_then(|v| v.as_str()) {
-                if status == "failed" {
-                    let summary = json
-                        .get("summary")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tests failed");
-                    return Some(format!("run_tests failed: {}", summary));
-                }
-            }
-        }
-        let lower = output.to_lowercase();
-        if lower.contains("failed") || lower.contains("fail") || lower.contains("error") {
-            return Some("run_tests failed".to_string());
-        }
-    }
-    None
-}
-
-fn diagnostics_failure_summary(result: &ToolResult) -> Option<String> {
-    let output = result.output.as_deref().unwrap_or("").trim();
-    if output.is_empty() {
+/// 只使用工具实际失败状态，不通过工具名或日志关键词推断成功结果失败。
+fn tool_failure_summary(tool_name: &str, result: &ToolResult) -> Option<String> {
+    if result.success {
         return None;
     }
-    if output.contains("No diagnostics found") {
-        return None;
-    }
-    if output.contains("[ERROR]") || output.contains(" ERROR ") {
-        return Some("diagnostics reported errors".to_string());
-    }
-    None
-}
-
-fn generic_failure_summary(result: &ToolResult, fallback: &str) -> Option<String> {
-    let output = result.output.as_deref().unwrap_or("").to_lowercase();
-    if output.contains("error") || output.contains("fail") {
-        return Some(fallback.to_string());
-    }
-    None
+    Some(format!(
+        "tool '{}' failed: {}",
+        tool_name,
+        result.error.as_deref().unwrap_or("unknown error")
+    ))
 }
 
 pub(crate) async fn maybe_write_reflection_memory(
@@ -91,20 +34,7 @@ pub(crate) async fn maybe_write_reflection_memory(
         return;
     }
 
-    let failure_summary = if !result.success {
-        Some(format!(
-            "tool '{}' failed: {}",
-            tool_call.function.name,
-            result
-                .error
-                .clone()
-                .unwrap_or_else(|| "unknown error".to_string())
-        ))
-    } else {
-        validation_failure_summary(&tool_call.function.name, result)
-    };
-
-    let Some(summary) = failure_summary else {
+    let Some(summary) = tool_failure_summary(&tool_call.function.name, result) else {
         return;
     };
 

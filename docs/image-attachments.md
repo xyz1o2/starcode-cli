@@ -28,6 +28,6 @@ export STAR_VISION_BRIDGE='{"local/text-model":"vision-model"}'
 
 ## 流式空闲超时
 
-默认连续 120 秒没有 provider 事件时结束等待；可通过 `STAR_STREAM_IDLE_SECS` 设置正整数秒数。显式设置的 30 秒仍然是 30 秒。此阈值是事件间隔，不是整个回答的总时长。
+默认连续 300 秒没有 provider 事件时结束等待；可通过 `STAR_STREAM_IDLE_SECS` 设置正整数秒数。显式设置的 30 秒仍然是 30 秒。此阈值是事件间隔，不是整个回答的总时长。
 
 空闲超时显示为 `Stream Timeout`，与 DNS/连接失败分开。退避重试预算耗尽后保留原始超时原因，不再进入“无法分类的断流”第二套恢复阶梯。提高阈值可以容纳推理或网关缓冲，但不能修复服务端长期无响应。

@@ -602,17 +602,6 @@ mod tests {
         ExternalConfigs::default()
     }
 
-    fn claude_with_model(model: &str) -> ExternalConfigs {
-        ExternalConfigs {
-            claude: Some(ClaudeCodeConfig {
-                source_path: PathBuf::from("/home/u/.claude/settings.json"),
-                model: Some(model.to_string()),
-                ..Default::default()
-            }),
-            codex: None,
-        }
-    }
-
     fn full_claude() -> ExternalConfigs {
         ExternalConfigs {
             claude: Some(ClaudeCodeConfig {

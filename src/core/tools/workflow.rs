@@ -670,6 +670,7 @@ mod tests {
         assert!(!dir.path().join("should-not-exist").exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn both_formats_inherit_project_root_and_parameters() {
         let dir = tempfile::tempdir().unwrap();

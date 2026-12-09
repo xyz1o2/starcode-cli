@@ -43,10 +43,6 @@ use crate::ui::state::{modal::Modal, ChatState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Minimum interval between two paste events — skips the second one when
-/// WSL2/Windows Terminal sends both Event::Paste and individual char events for a single paste action.
-const PASTE_DEBOUNCE_MS: u64 = 200;
-
 /// UI 事件循环是否已接管终端渲染。
 ///
 /// panic hook 拆终端（离开 alternate screen、关 raw mode）是有副作用的：后台
@@ -95,8 +91,6 @@ fn stalled_processing_secs_without_active_tool(state: &ChatState) -> Option<u64>
 }
 
 mod anchor;
-mod ansi;
-mod input;
 mod key;
 
 use anchor::*;
@@ -126,6 +120,10 @@ fn is_animating(state: &ChatState) -> bool {
     state.is_processing
         // 流式输出中：token 计数脉动、工具调用 ● 闪烁、打字机揭示
         || state.is_streaming
+        // 模型列表在后台刷新时也要推进同行 spinner，不能依赖聊天输出或按键。
+        || (state.is_palette_open()
+            && matches!(state.palette_mode, crate::ui::state::PaletteMode::Model)
+            && state.models_loading())
         // 平滑滚动的惯性尚未停下
         || state.scroll_velocity.abs() > f64::EPSILON
         // 打字机还有没铺完的正文（流结束后的"落针"阶段）。
@@ -416,7 +414,9 @@ pub async fn run_ui_loop(
                             &pasted_text,
                         ) {
                             // 当前确认卡已接收正文。
-                        } else if state.is_awaiting_confirmation {
+                        } else if crate::ui::events::key_context::KeyContext::of(state)
+                            == crate::ui::events::key_context::KeyContext::ToolConfirmation
+                        {
                             // 确认卡状态尚未就绪时不能把内容写到背后的输入框。
                         } else if crate::ui::services::provider_models::paste(state, &pasted_text) {
                             // 多选页粘贴进入搜索，非文本字段直接忽略。
@@ -460,6 +460,10 @@ pub async fn run_ui_loop(
                             sync_input_from_textarea(state);
                             crate::ui::services::suggestions::on_input_changed(state);
                         }
+                        needs_redraw = true;
+                    }
+                    Event::Resize(_, _) => {
+                        // 下一次 Terminal::draw 会自动 resize 并重算布局，无需每帧 clear。
                         needs_redraw = true;
                     }
                     _ => {}
@@ -536,6 +540,7 @@ pub async fn run_ui_loop(
             state.is_streaming = false;
             state.active_retry_status = None;
             state.is_processing = false;
+            state.compaction_started_at = None;
             state.cancelling_since = None;
             state.current_tool_name = None;
             state.end_thinking();
@@ -585,6 +590,7 @@ pub async fn run_ui_loop(
             ));
             state.active_retry_status = None;
             state.is_processing = false;
+            state.compaction_started_at = None;
             state.is_streaming = false;
             state.current_tool_name = None;
             state.end_thinking();

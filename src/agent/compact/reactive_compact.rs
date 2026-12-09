@@ -1,4 +1,3 @@
-use super::CompactConfig;
 use crate::llm::client::StarClient;
 use crate::types::StarMessage;
 
@@ -100,17 +99,15 @@ pub struct ReactiveCompactResult {
 /// 在API返回prompt-too-long错误时进行响应式压缩
 pub struct ReactiveCompactManager {
     config: ReactiveCompactConfig,
-    compact_config: CompactConfig,
     /// 重试计数器
     retry_count: usize,
 }
 
 impl ReactiveCompactManager {
-    pub fn new(compact_config: CompactConfig) -> Self {
+    pub fn new() -> Self {
         let config = ReactiveCompactConfig::from_env();
         Self {
             config,
-            compact_config,
             retry_count: 0,
         }
     }

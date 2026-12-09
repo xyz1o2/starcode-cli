@@ -216,10 +216,8 @@ pub struct TimeAwareCompactManager {
 /// 压缩记录
 #[derive(Debug)]
 struct CompactionRecord {
-    timestamp: std::time::Instant,
     tokens_before: usize,
     tokens_after: usize,
-    strategy: String,
 }
 
 impl TimeAwareCompactManager {
@@ -257,13 +255,16 @@ impl TimeAwareCompactManager {
     }
 
     /// 记录压缩事件
-    pub fn record_compaction(&mut self, tokens_before: usize, tokens_after: usize, strategy: &str) {
+    pub fn record_compaction(
+        &mut self,
+        tokens_before: usize,
+        tokens_after: usize,
+        _strategy: &str,
+    ) {
         self.last_compaction_time = Some(std::time::Instant::now());
         self.compaction_history.push(CompactionRecord {
-            timestamp: std::time::Instant::now(),
             tokens_before,
             tokens_after,
-            strategy: strategy.to_string(),
         });
 
         // 限制历史记录大小

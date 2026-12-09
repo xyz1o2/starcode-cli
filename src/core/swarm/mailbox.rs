@@ -366,15 +366,11 @@ use crate::core::tools::tools::{
 
 /// SendMessage 工具：向团队成员发送消息
 #[derive(Clone)]
-pub struct SendMessageTool {
-    mailbox: MailboxManager,
-}
+pub struct SendMessageTool;
 
 impl SendMessageTool {
     pub fn new() -> Self {
-        Self {
-            mailbox: MailboxManager::new(),
-        }
+        Self
     }
 }
 
@@ -388,7 +384,6 @@ pub struct SendMessageParams {
 
 pub struct SendMessageInvocation {
     params: SendMessageParams,
-    mailbox: MailboxManager,
 }
 
 impl ToolInvocation for SendMessageInvocation {
@@ -496,10 +491,7 @@ impl BaseDeclarativeTool for SendMessageTool {
         params: serde_json::Value,
     ) -> Result<Box<dyn ToolInvocation>, Box<dyn std::error::Error + Send + Sync>> {
         let params: SendMessageParams = serde_json::from_value(params)?;
-        Ok(Box::new(SendMessageInvocation {
-            params,
-            mailbox: MailboxManager::new(),
-        }))
+        Ok(Box::new(SendMessageInvocation { params }))
     }
 
     fn is_read_only(&self) -> bool {

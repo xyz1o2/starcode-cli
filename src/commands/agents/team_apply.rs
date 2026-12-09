@@ -822,7 +822,9 @@ mod tests {
             "{out}"
         );
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("file.txt")).unwrap(),
+            std::fs::read_to_string(dir.path().join("file.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "line one changed\n"
         );
     }

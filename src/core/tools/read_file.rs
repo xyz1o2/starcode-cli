@@ -527,7 +527,7 @@ impl ReadFileTool {
     }
 
     pub fn description(&self) -> &str {
-        "Reads and returns the content of a specified file. If the file is large, the content will be truncated. The tool's response will clearly indicate if truncation has occurred and will provide details on how to read more of the file using the 'offset' and 'limit' parameters. Handles text, images (PNG, JPG, GIF, WEBP, SVG, BMP), and PDF files. For text files, it can read specific line ranges. IMPORTANT: Prefer reading the entire file at once (without offset/limit) to avoid multiple tool calls."
+        "Reads a file from the local filesystem. Small text files may be read in full. For large files or known locations, use 'offset' and 'limit' to read a relevant range with enough surrounding context, rather than tiny slices. Truncated responses indicate how to read more. Handles text, images (PNG, JPG, GIF, WEBP, SVG, BMP), and PDF files."
     }
 
     pub fn kind(&self) -> Kind {
@@ -549,11 +549,11 @@ impl ReadFileTool {
                     }
                 },
                 "offset": {
-                    "description": "Optional: For text files, the 0-based line number to start reading from. Requires 'limit' to be set. Use for paginating through large files. PREFER reading the entire file without offset/limit when possible.",
+                    "description": "Optional: For text files, the 0-based line number to start reading from. Requires 'limit' to be set. Use for large files or known locations, starting early enough to include surrounding context.",
                     "type": "number"
                 },
                 "limit": {
-                    "description": "Optional: For text files, maximum number of lines to read. Use with 'offset' to paginate through large files. If omitted, reads the entire file (if feasible, up to a default limit). AVOID setting small limits — prefer reading the full file.",
+                    "description": "Optional: For text files, maximum number of lines to read. If omitted, the response may be truncated. Small files may be read in full. For large files or known locations, choose a range with enough surrounding context rather than tiny slices.",
                     "type": "number"
                 }
             },
@@ -670,6 +670,72 @@ mod tests {
             Default::default(),
             false,
         ))
+    }
+
+    #[tokio::test]
+    async fn schema_guidance_balances_full_and_targeted_reads() {
+        let dir = temp_dir("schema-guidance");
+        let tool = ReadFileTool::new(
+            test_config(&dir).await,
+            test_bus(),
+            Arc::new(GlobalState::new()),
+        );
+        let schema = tool.parameter_schema();
+        let description = tool.description();
+        let offset = schema["properties"]["offset"]["description"]
+            .as_str()
+            .expect("offset 应有参数说明");
+        let limit = schema["properties"]["limit"]["description"]
+            .as_str()
+            .expect("limit 应有参数说明");
+
+        for text in [description, limit] {
+            assert!(text.contains("read in full"), "小文件可以整读：{text}");
+            assert!(
+                text.contains("large files or known locations"),
+                "大文件或已知位置应按范围读：{text}"
+            );
+            assert!(
+                text.contains("surrounding context"),
+                "读取应保留上下文：{text}"
+            );
+            assert!(!text.contains("prefer reading the full file"));
+            assert!(!text.contains("Prefer reading the entire file"));
+        }
+        assert!(offset.contains("0-based"));
+        assert!(offset.contains("Requires 'limit'"));
+        assert!(offset.contains("large files or known locations"));
+        assert!(offset.contains("surrounding context"));
+        assert!(!offset.contains("PREFER reading the entire file"));
+        assert!(limit.contains("If omitted, the response may be truncated"));
+
+        // 只允许描述文案变化，参数名、类型和必填关系保持不变。
+        let mut shape = schema;
+        for property in shape["properties"]
+            .as_object_mut()
+            .expect("参数 schema 应包含 properties")
+            .values_mut()
+        {
+            property
+                .as_object_mut()
+                .expect("参数应为对象")
+                .remove("description");
+        }
+        assert_eq!(
+            shape,
+            serde_json::json!({
+                "properties": {
+                    "file_path": { "type": "string" },
+                    "file_paths": { "type": "array", "items": { "type": "string" } },
+                    "offset": { "type": "number" },
+                    "limit": { "type": "number" }
+                },
+                "required": [],
+                "type": "object"
+            }),
+            "文案调整不得改变参数形状"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 回归：批量 `Read` 也要登记 read state。

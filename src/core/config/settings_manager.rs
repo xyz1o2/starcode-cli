@@ -13,127 +13,6 @@ use crate::core::utils::paths::find_project_file_upwards;
 /// This triggers automatic migration for existing users
 const SETTINGS_VERSION: u32 = 2;
 
-/// 设置源类型
-///
-/// 对标claude-code-main的SettingSource
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum SettingSource {
-    /// 用户设置（全局）
-    UserSettings,
-    /// 项目设置（共享）
-    ProjectSettings,
-    /// 本地设置（git忽略）
-    LocalSettings,
-    /// 标志设置（CLI参数）
-    FlagSettings,
-    /// 策略设置（托管设置）
-    PolicySettings,
-}
-
-impl SettingSource {
-    /// 获取源名称
-    pub fn name(&self) -> &str {
-        match self {
-            SettingSource::UserSettings => "user",
-            SettingSource::ProjectSettings => "project",
-            SettingSource::LocalSettings => "local",
-            SettingSource::FlagSettings => "flag",
-            SettingSource::PolicySettings => "policy",
-        }
-    }
-
-    /// 获取显示名称
-    pub fn display_name(&self) -> &str {
-        match self {
-            SettingSource::UserSettings => "User Settings",
-            SettingSource::ProjectSettings => "Project Settings",
-            SettingSource::LocalSettings => "Local Settings",
-            SettingSource::FlagSettings => "CLI Flag",
-            SettingSource::PolicySettings => "Managed Settings",
-        }
-    }
-}
-
-/// 设置变更事件
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SettingsChangeEvent {
-    /// 变更的源
-    pub source: SettingSource,
-    /// 变更的键
-    pub key: String,
-    /// 旧值
-    pub old_value: Option<serde_json::Value>,
-    /// 新值
-    pub new_value: Option<serde_json::Value>,
-    /// 时间戳
-    pub timestamp: i64,
-}
-
-/// 设置缓存
-///
-/// 对标claude-code-main的settingsCache.ts
-pub(crate) struct SettingsCache {
-    /// 缓存的设置
-    cache: HashMap<String, CachedSettings>,
-    /// 缓存TTL（秒）
-    ttl_secs: u64,
-}
-
-/// 缓存的设置
-#[derive(Debug, Clone)]
-pub(crate) struct CachedSettings {
-    /// 设置数据
-    data: serde_json::Value,
-    /// 缓存时间
-    cached_at: i64,
-    /// 源
-    source: SettingSource,
-}
-
-impl SettingsCache {
-    /// 创建新的设置缓存
-    pub(crate) fn new(ttl_secs: u64) -> Self {
-        Self {
-            cache: HashMap::new(),
-            ttl_secs,
-        }
-    }
-
-    /// 获取缓存的设置
-    pub(crate) fn get(&self, key: &str) -> Option<&CachedSettings> {
-        self.cache.get(key).and_then(|cached| {
-            let now = chrono::Utc::now().timestamp();
-            if now - cached.cached_at < self.ttl_secs as i64 {
-                Some(cached)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// 设置缓存
-    pub(crate) fn set(&mut self, key: String, data: serde_json::Value, source: SettingSource) {
-        let cached = CachedSettings {
-            data,
-            cached_at: chrono::Utc::now().timestamp(),
-            source,
-        };
-        self.cache.insert(key, cached);
-    }
-
-    /// 清除缓存
-    pub(crate) fn clear(&mut self) {
-        self.cache.clear();
-    }
-
-    /// 清除过期缓存
-    pub(crate) fn clear_expired(&mut self) {
-        let now = chrono::Utc::now().timestamp();
-        self.cache
-            .retain(|_, cached| now - cached.cached_at < self.ttl_secs as i64);
-    }
-}
-
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
 #[serde(default)]
 pub struct UserSettings {
@@ -224,6 +103,11 @@ pub struct UserSettings {
     #[serde(alias = "proactiveSuggestions")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proactive_suggestions: Option<bool>,
+
+    /// 按 provider 隔离的子代理模型策略与角色映射，不影响主会话模型。
+    #[serde(alias = "subagentModels", skip_serializing_if = "Option::is_none")]
+    pub subagent_models:
+        Option<HashMap<String, crate::core::agents::model_selection::SubagentModelSettings>>,
 }
 
 /// Sandbox settings for user-level configuration
@@ -328,6 +212,11 @@ pub struct ProjectSettings {
     #[serde(alias = "proactiveSuggestions")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proactive_suggestions: Option<bool>,
+
+    /// 按 provider 隔离的子代理模型策略与角色映射，不影响主会话模型。
+    #[serde(alias = "subagentModels", skip_serializing_if = "Option::is_none")]
+    pub subagent_models:
+        Option<HashMap<String, crate::core::agents::model_selection::SubagentModelSettings>>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -350,10 +239,6 @@ pub struct SettingsManager {
     project_settings_path: PathBuf,
     system_settings_path: PathBuf,
     force_settings_path: PathBuf,
-    /// 设置缓存
-    cache: SettingsCache,
-    /// 变更监听器
-    change_listeners: Vec<Box<dyn Fn(&SettingsChangeEvent) + Send + Sync>>,
 }
 
 /// **测试专用**：把用户设置文件重定向到别的路径。
@@ -429,8 +314,6 @@ impl SettingsManager {
             project_settings_path,
             system_settings_path,
             force_settings_path,
-            cache: SettingsCache::new(300), // 5分钟缓存
-            change_listeners: Vec::new(),
         })
     }
 
@@ -541,6 +424,7 @@ impl SettingsManager {
             env: None,
             poor_mode: None,
             proactive_suggestions: None,
+            subagent_models: None,
         }
     }
 
@@ -730,12 +614,7 @@ impl SettingsManager {
                     "status {} body {} (auth={})",
                     status, body_text, use_auth
                 ));
-                // If first attempt with auth failed, retry without auth
-                if use_auth {
-                    continue;
-                } else {
-                    continue;
-                }
+                continue;
             }
 
             let json: serde_json::Value = match serde_json::from_str(&body_text) {

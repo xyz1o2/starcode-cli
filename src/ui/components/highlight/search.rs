@@ -7,7 +7,7 @@
 /// - Keyboard navigation
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
@@ -40,8 +40,8 @@ const MAX_MATCHES_PER_FILE: usize = 10;
 /// 全局最大匹配数
 const MAX_TOTAL_MATCHES: usize = 500;
 
-impl GlobalSearchState {
-    pub fn new() -> Self {
+impl Default for GlobalSearchState {
+    fn default() -> Self {
         Self {
             query: String::new(),
             results: Vec::new(),
@@ -52,6 +52,12 @@ impl GlobalSearchState {
             cancel_token: None,
             truncated: false,
         }
+    }
+}
+
+impl GlobalSearchState {
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn reset(&mut self) {
@@ -237,19 +243,19 @@ async fn execute_native_search(
     let (matches, truncated) = result.ok()?.ok()?;
     let results = matches
         .into_iter()
-        .filter_map(|matched| {
+        .map(|matched| {
             let file = Path::new(&matched.file)
                 .strip_prefix(&cwd)
                 .unwrap_or(Path::new(&matched.file))
                 .to_string_lossy()
                 .trim_start_matches(std::path::MAIN_SEPARATOR)
                 .to_string();
-            Some(SearchResult {
+            SearchResult {
                 file,
                 line_number: matched.line.unwrap_or_default() as usize,
                 content: matched.text.unwrap_or_default(),
                 score: 0,
-            })
+            }
         })
         .collect();
     Some((results, truncated))
@@ -382,6 +388,24 @@ mod tests {
     }
 
     #[test]
+    fn default_and_new_create_an_idle_search_state() {
+        for mut state in [GlobalSearchState::default(), GlobalSearchState::new()] {
+            assert!(state.query.is_empty());
+            assert!(state.results.is_empty());
+            assert_eq!(state.selected_index, 0);
+            assert!(!state.is_searching);
+            assert_eq!(state.search_error, None);
+            assert_eq!(state.active_request_id, None);
+            assert!(!state.truncated);
+
+            let token = state.begin_request(1);
+            state.reset();
+            assert!(token.is_cancelled());
+            assert!(!state.is_searching);
+        }
+    }
+
+    #[test]
     fn active_request_accepts_only_matching_results() {
         let mut state = GlobalSearchState::new();
         let token = state.begin_request(7);
@@ -450,15 +474,18 @@ mod tests {
     fn path_truncation_uses_character_boundaries_and_display_width() {
         use crate::ui::utils::render::display_width;
 
-        assert_eq!(truncate_path_middle("//file.rs", 14), "/.../file.rs");
-        assert_eq!(truncate_path_middle(".rs", 8), "....rs");
-        assert_eq!(truncate_path_middle("src/.rs", 10), "src/.rs");
+        assert_eq!(
+            truncate_path_middle("/🙂🙂🙂/file.rs", 14),
+            "/🙂.../file.rs"
+        );
+        assert_eq!(truncate_path_middle("🙂🙂🙂.rs", 8), "...🙂.rs");
+        assert_eq!(truncate_path_middle("src/🙂.rs", 10), "src/🙂.rs");
         assert_eq!(
             truncate_path_middle("/alpha/beta/file.rs", 18),
             "/alpha/.../file.rs"
         );
 
-        for path in ["//文件.rs", ".rs", "src/short.rs", ""] {
+        for path in ["/🙂🙂🙂/文件.rs", "🙂🙂🙂.rs", "src/short.rs", ""] {
             for width in 0..=24 {
                 let truncated = truncate_path_middle(path, width);
                 assert!(display_width(&truncated) <= width);
@@ -474,7 +501,7 @@ mod tests {
             ("K", "K", vec!["K"]),
             ("İneedle", "needle", vec!["needle"]),
             ("a.b axb A.B ", "a.b", vec!["a.b", "A.B"]),
-            ("", "", vec![""]),
+            ("", "", vec![]),
             ("text", "", vec![]),
             ("text", "absent", vec![]),
             ("", "needle", vec![]),
@@ -484,7 +511,7 @@ mod tests {
             assert_eq!(restored, text);
             let highlighted: Vec<&str> = spans
                 .iter()
-                .filter(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+                .filter(|span| span.style.bg.is_some())
                 .map(|span| span.content.as_ref())
                 .collect();
             assert_eq!(highlighted, expected_matches);
@@ -510,21 +537,22 @@ mod tests {
         .expect("write search fixture");
         let token = CancellationToken::new();
 
-        let (results, _) = execute_search("needle", directory.path(), &token)
+        let (results, truncated) = execute_native_search("needle", directory.path(), &token)
             .await
-            .expect("search should complete");
+            .expect("native search should complete");
+        assert!(!truncated);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].file, "note.txt");
         assert_eq!(results[0].line_number, 1);
     }
 }
 
-/// 高亮文本中的 query 匹配（对标 CCB highlightMatch — inverse video）。
-///
-/// 返回 Vec<Span>，匹配部分用 REVERSED 样式高亮。
+/// 高亮文本中的 query 匹配，普通文字和命中均使用主题语义色。
 pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
+    let theme = crate::ui::themes::ThemeManager::current_theme();
+    let base = Style::default().fg(theme.foreground);
     if query.is_empty() || text.is_empty() {
-        return vec![Span::raw(text.to_string())];
+        return vec![Span::styled(text.to_string(), base)];
     }
 
     // 与搜索后端一样做字面量、大小写不敏感匹配；偏移始终来自原文，
@@ -533,7 +561,7 @@ pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
         .case_insensitive(true)
         .build()
     else {
-        return vec![Span::raw(text.to_string())];
+        return vec![Span::styled(text.to_string(), base)];
     };
     let mut spans = Vec::new();
     let mut last_end = 0;
@@ -541,22 +569,24 @@ pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
     for matched in pattern.find_iter(text) {
         // 匹配前的普通文本
         if matched.start() > last_end {
-            spans.push(Span::raw(text[last_end..matched.start()].to_string()));
+            spans.push(Span::styled(
+                text[last_end..matched.start()].to_string(),
+                base,
+            ));
         }
-        // 匹配部分 — inverse video 高亮
         spans.push(Span::styled(
             matched.as_str().to_string(),
-            Style::default().add_modifier(Modifier::REVERSED),
+            base.bg(theme.selection_bg),
         ));
         last_end = matched.end();
     }
     // 剩余普通文本
     if last_end < text.len() {
-        spans.push(Span::raw(text[last_end..].to_string()));
+        spans.push(Span::styled(text[last_end..].to_string(), base));
     }
 
     if spans.is_empty() {
-        vec![Span::raw(text.to_string())]
+        vec![Span::styled(text.to_string(), base)]
     } else {
         spans
     }
@@ -572,7 +602,9 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     f.render_widget(Clear, area);
 
     // Pane 分割线（对标 CCB Pane Divider）
-    fuzzy_picker::render_pane_divider(f, area, Color::Cyan);
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+    fuzzy_picker::render_pane_divider(f, area, theme.border);
 
     // 计算布局（对标 CCB FuzzyPicker 布局）
     let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 140, 5);
@@ -590,7 +622,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     let results_block = Block::default()
         .title(format!(" Results ({}) ", match_label))
         .borders(Borders::ALL)
-        .border_style(crate::ui::themes::theme::muted_style());
+        .border_style(Style::default().fg(theme.border));
 
     if state.results.is_empty() {
         let empty_msg = if state.is_searching {
@@ -614,11 +646,11 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
                 let path_display = truncate_path_middle(&result.file, 40);
                 spans.push(Span::styled(
                     format!("{}:", path_display),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.warning),
                 ));
                 spans.push(Span::styled(
                     format!("{} ", result.line_number),
-                    Style::default().fg(Color::Green),
+                    Style::default().fg(theme.success),
                 ));
                 spans.extend(highlight_query_matches(result.content.trim_start(), &query));
                 Line::from(spans)
@@ -631,7 +663,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
         vec![
             Line::from(vec![Span::styled(
                 format!("{}:{}", result.file, result.line_number),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(theme.info),
             )]),
             Line::from(highlight_query_matches(
                 result.content.trim_start(),
@@ -644,7 +676,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     let preview = Paragraph::new(preview_lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(crate::ui::themes::theme::muted_style()),
+            .border_style(Style::default().fg(theme.border)),
     );
     f.render_widget(preview, areas.preview);
 

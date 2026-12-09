@@ -6,26 +6,11 @@
 //
 // This gives the LLM AST-level awareness without requiring a separate tool call.
 
-use tree_sitter::{Language, Node, Parser};
+use super::symbol::language_for_file;
+use tree_sitter::{Node, Parser};
 
 /// Maximum symbols to include in the overview (avoid context bloat).
 const MAX_SYMBOL_OVERVIEW_ENTRIES: usize = 50;
-
-/// Map file extension to tree-sitter Language.
-fn language_for_ext(ext: &str) -> Option<Language> {
-    match ext {
-        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
-        "py" | "pyi" => Some(tree_sitter_python::LANGUAGE.into()),
-        "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
-        "ts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        "go" => Some(tree_sitter_go::LANGUAGE.into()),
-        "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
-        "cpp" | "hpp" | "cc" | "cxx" | "hxx" => Some(tree_sitter_cpp::LANGUAGE.into()),
-        "java" => Some(tree_sitter_java::LANGUAGE.into()),
-        _ => None,
-    }
-}
 
 /// Top-level definition kinds worth listing in the overview.
 const DEF_KINDS: &[(&str, &str)] = &[
@@ -60,7 +45,7 @@ const DEF_KINDS: &[(&str, &str)] = &[
 ///
 /// Returns `None` if tree-sitter is unavailable for the language or parsing fails.
 pub fn build_symbol_overview(content: &str, file_ext: &str) -> Option<String> {
-    let language = language_for_ext(file_ext)?;
+    let language = language_for_file(file_ext)?;
     let mut parser = Parser::new();
     parser.set_language(&language).ok()?;
     let tree = parser.parse(content, None)?;

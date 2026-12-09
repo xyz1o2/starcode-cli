@@ -1,43 +1,7 @@
 use crate::agent::tool_executor::ToolExecutor;
-use crate::agent::tool_routing::{is_edit_tool_name, is_validation_tool_name};
+use crate::agent::tool_routing::is_edit_tool_name;
 use crate::types::{StarToolCall, ToolResult};
 use std::sync::Arc;
-
-/// 这次工具调用算不算"给出了可用结果"。
-///
-/// 只用于驱动 `codebase_search_attempted` 这类**一次性闸门**。区别很重要：
-/// 冷启动时 `CodebaseSearch` 第一次调用几乎必然返回 `Warming`——空结果 + 一句
-/// "稍后重跑"。把它算成"已搜过"的话，闸门就永久关上了，工具自己给的重跑建议
-/// 被自家 flag 当场否掉，这次搜索永远补不上。
-///
-/// 认输（`success == false`）当然也不算——错误不代表拿到了答案。
-pub(crate) fn tool_result_is_usable(result: &ToolResult) -> bool {
-    if !result.success {
-        return false;
-    }
-    let text = result.output.as_deref().unwrap_or_default();
-    if text.trim().is_empty() {
-        return false;
-    }
-    // 索引还在预热：内容是解释性文字而非检索结果。
-    //
-    // 标记必须跟着工具的实际文案走 —— 少了任何一个，"预热空结果"就会被当成
-    // 真结果，闸门当场关上，工具自己给的"稍后重跑"被自家 flag 否掉。
-    //
-    // 大小写必须对得上：工具的文案是 `"No hits — ..."`（大写 N），
-    // 而旧文案是 `"No hits this turn ..."`（也是大写 N）。写成小写的
-    // `"no hits —"` 匹配不到任何东西 —— 那是个**永远不会命中**的标记，
-    // 等于没加。
-    //
-    // 旧的 `"no hits this turn"` 保留：兼容仍在跑的旧构建产物。
-    const COLD_MARKERS: &[&str] = &[
-        "is still building",
-        "is building in the background",
-        "No hits this turn",
-        "No hits —",
-    ];
-    !COLD_MARKERS.iter().any(|m| text.contains(m))
-}
 
 /// 工具结果里**给模型看**的那份正文。
 ///
@@ -56,7 +20,7 @@ pub(crate) fn llm_facing_content(result: &ToolResult) -> String {
         .llm_content
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| result.output.clone())
+        .or_else(|| result.output.clone().filter(|s| !s.trim().is_empty()))
         .or_else(|| result.error.clone())
         .unwrap_or_default()
 }
@@ -95,38 +59,25 @@ pub(crate) fn execute_single_tool_with_progress<'a>(
     (progress_rx, future)
 }
 
-/// 每代编辑最多补验一次；失败、拒绝和不可用不等同于验证通过。
+/// 仅追踪每代成功编辑是否已提醒验证，不记录或推断验证通过。
 #[derive(Debug, Default)]
 pub(crate) struct VerificationState {
     edit_generation: u64,
-    attempted_generation: u64,
-    outcome: Option<VerificationOutcome>,
-    edited_paths: Vec<std::path::PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VerificationOutcome {
-    Passed,
-    Issues,
-    Failed,
-    Unavailable,
+    reminded_generation: u64,
 }
 
 impl VerificationState {
+    /// 待处理的是提醒，不是尚未运行或尚未通过的检查。
     pub(crate) fn is_pending(&self) -> bool {
-        self.edit_generation > self.attempted_generation
+        self.edit_generation > self.reminded_generation
     }
 
-    pub(crate) fn edited_paths(&self) -> &[std::path::PathBuf] {
-        &self.edited_paths
+    pub(crate) fn record_reminder(&mut self) {
+        self.reminded_generation = self.edit_generation;
     }
 
-    pub(crate) fn record_attempt(&mut self, outcome: VerificationOutcome) {
-        self.attempted_generation = self.edit_generation;
-        self.outcome = Some(outcome);
-    }
-
-    /// 同一并发段的检查可能先于编辑完成，不能用结果返回顺序证明覆盖关系。
+    /// 只观察成功编辑；并发段中的 Bash 无法按返回顺序证明覆盖关系。
+    /// 命令选择、实际执行结果与验证范围由模型根据仓库说明判断。
     pub(crate) fn observe_batch(
         &mut self,
         calls: &[StarToolCall],
@@ -136,110 +87,12 @@ impl VerificationState {
         if skip_verification {
             return;
         }
-        let mut edited = false;
         for (call, result) in calls.iter().zip(results) {
-            if !is_edit_tool_name(&call.function.name) || !result.success {
-                continue;
-            }
-            edited = true;
-            if !self.is_pending() {
-                self.edited_paths.clear();
-            }
-            self.edit_generation += 1;
-            self.outcome = None;
-            if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-                collect_edit_paths(&args, &mut self.edited_paths);
-            }
-        }
-        if edited || self.edit_generation == 0 {
-            return;
-        }
-        for (call, result) in calls.iter().zip(results) {
-            if is_validation_tool_name(&call.function.name) {
-                let status = result
-                    .data
-                    .as_ref()
-                    .and_then(|v| v.get("verification_status"))
-                    .and_then(|v| v.as_str());
-                let outcome = match status {
-                    Some("passed") if result.success => VerificationOutcome::Passed,
-                    Some("issues") if result.success => VerificationOutcome::Issues,
-                    Some("unavailable") => VerificationOutcome::Unavailable,
-                    _ if call.function.name == "RunTests" && result.success => {
-                        match result
-                            .data
-                            .as_ref()
-                            .and_then(|data| data.get("status"))
-                            .and_then(|status| status.as_str())
-                        {
-                            Some("passed") => VerificationOutcome::Passed,
-                            Some("failed") => VerificationOutcome::Issues,
-                            _ => VerificationOutcome::Failed,
-                        }
-                    }
-                    _ => VerificationOutcome::Failed,
-                };
-                self.record_attempt(outcome);
-            } else if explicit_cargo_verification(call, result) {
-                self.record_attempt(VerificationOutcome::Passed);
+            if is_edit_tool_name(&call.function.name) && result.success {
+                self.edit_generation += 1;
             }
         }
     }
-}
-
-fn collect_edit_paths(args: &serde_json::Value, paths: &mut Vec<std::path::PathBuf>) {
-    for key in ["file_path", "filePath", "path", "filename", "file"] {
-        if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
-            let path = std::path::PathBuf::from(path);
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-            break;
-        }
-    }
-    if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
-        for edit in edits {
-            collect_edit_paths(edit, paths);
-        }
-    }
-}
-
-/// 只接受无 shell 组合的前台 cargo check/test；成功启动后台任务不是验证完成。
-fn explicit_cargo_verification(call: &StarToolCall, result: &ToolResult) -> bool {
-    if call.function.name != "Bash"
-        || !result.success
-        || result.error.is_some()
-        || result
-            .data
-            .as_ref()
-            .is_some_and(|v| v.get("task_id").is_some())
-    {
-        return false;
-    }
-    let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) else {
-        return false;
-    };
-    if args.get("dir_path").is_some()
-        || args.get("run_in_background").and_then(|v| v.as_bool()) == Some(true)
-    {
-        return false;
-    }
-    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
-        return false;
-    };
-    if command.contains([
-        ';', '|', '&', '\n', '\r', '`', '$', '<', '>', '(', ')', '\\', '\'', '"',
-    ]) {
-        return false;
-    }
-    let words: Vec<_> = command.split_whitespace().collect();
-    matches!(words.as_slice(), ["cargo", "check" | "test", ..])
-        && !words.iter().any(|word| {
-            matches!(
-                *word,
-                "--no-run" | "--help" | "-h" | "--list" | "--version" | "-V" | "--manifest-path"
-            ) || word.starts_with("--manifest-path=")
-        })
 }
 
 /// 模型偶尔会把伪工具调用标签吐进 reasoning 流，这些标记不该出现在思考块里。
@@ -427,22 +280,22 @@ mod tests {
     }
 
     #[test]
-    fn verification_debt_is_per_edit_generation_and_failed_attempts_do_not_retry() {
+    fn verification_reminder_is_once_per_successful_edit_generation() {
         let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
-        let check = call("GetDiagnostics", serde_json::json!({}));
         let mut state = VerificationState::default();
+        state.observe_batch(&[edit.clone()], &[result(false, "edit denied")], false);
+        assert!(!state.is_pending());
         state.observe_batch(&[edit.clone()], &[result(true, "edited")], false);
         assert!(state.is_pending());
-        state.observe_batch(&[check], &[result(false, "checker failed")], false);
+        state.record_reminder();
         assert!(!state.is_pending());
-        assert_eq!(state.outcome, Some(VerificationOutcome::Failed));
         state.observe_batch(&[edit], &[result(true, "edited again")], false);
         assert!(state.is_pending());
         assert_eq!(state.edit_generation, 2);
     }
 
     #[test]
-    fn concurrent_edit_and_check_leave_debt_regardless_of_result_order() {
+    fn concurrent_edit_and_check_still_require_a_reminder() {
         let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
         let check = call("Bash", serde_json::json!({"command":"cargo check --lib"}));
         for calls in [vec![edit.clone(), check.clone()], vec![check, edit]] {
@@ -450,39 +303,45 @@ mod tests {
             state.observe_batch(&calls, &[result(true, "ok"), result(true, "ok")], false);
             assert!(
                 state.is_pending(),
-                "concurrent checks cannot verify the final edit"
+                "command results must not be interpreted as verification coverage"
             );
         }
     }
 
     #[test]
-    fn only_explicit_completed_cargo_checks_count_as_bash_verification() {
+    fn bash_results_do_not_infer_verification_or_consume_reminders() {
         let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
-        for (command, expected) in [
-            ("cargo check --workspace --all-targets --locked", true),
-            ("cargo test --lib -- --test-threads=1", true),
-            ("echo cargo test", false),
-            ("cargo test || true", false),
-            ("cargo test &", false),
-            ("cargo check; echo ok", false),
-            ("printf test", false),
-            ("cargo test --no-run", false),
+        for command in [
+            "cargo check --workspace --all-targets --locked",
+            "cargo test --lib -- --test-threads=1",
+            "npm test",
+            "go test ./...",
+            "python -m pytest",
+            "cargo test || true",
+            "cargo test &",
+            "cargo test --no-run",
         ] {
-            let mut state = VerificationState::default();
-            state.observe_batch(&[edit.clone()], &[result(true, "edited")], false);
-            state.observe_batch(
-                &[call("Bash", serde_json::json!({"command":command}))],
-                &[result(true, "ok")],
-                false,
-            );
-            assert_eq!(!state.is_pending(), expected, "{command}");
+            for success in [true, false] {
+                let mut state = VerificationState::default();
+                state.observe_batch(&[edit.clone()], &[result(true, "edited")], false);
+                state.observe_batch(
+                    &[call("Bash", serde_json::json!({"command":command}))],
+                    &[result(success, "command output")],
+                    false,
+                );
+                assert!(state.is_pending(), "{command}: success={success}");
+                state.record_reminder();
+                assert!(!state.is_pending());
+            }
         }
+    }
+
+    #[test]
+    fn skipped_verification_does_not_create_a_reminder() {
+        let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
         let mut state = VerificationState::default();
         state.observe_batch(&[edit], &[result(true, "edited")], true);
-        assert!(
-            !state.is_pending(),
-            "skip_verification must not create debt"
-        );
+        assert!(!state.is_pending());
     }
 
     /// 模拟流式：逐片喂入并拼接输出，最后 flush。
@@ -581,7 +440,7 @@ mod tests {
         assert_eq!(out, "用户想要修复这个 bug");
     }
 
-    // ── tool_result_is_usable ──────────────────────────────────────────────
+    // ── shared fixtures ────────────────────────────────────────────────────
 
     fn result(success: bool, output: &str) -> ToolResult {
         ToolResult {
@@ -635,84 +494,17 @@ mod tests {
         assert_eq!(llm_facing_content(&r), "boom");
     }
 
-    /// 回归：`codebase_search_attempted` 曾是"调用过"语义，于是冷启动那次
-    /// Warming 空结果把闸门永久关上，工具自己给的"稍后重跑"被自家 flag 否掉。
     #[test]
-    fn warming_result_is_not_usable() {
-        let warming = result(
-            true,
-            "The cross-file search index for '/repo' is still building in the background \
-             (first build; typically finishes in seconds).\nNo hits this turn — this is a cold \
-             index, not an empty result. Re-run `CodebaseSearch` with the same keywords once \
-             before giving up on it.",
-        );
-        assert!(
-            !tool_result_is_usable(&warming),
-            "预热空结果不能让闸门关闭，否则那次重跑永远补不上"
-        );
-    }
-
-    /// **标记必须与工具的实际文案逐字对得上。**
-    ///
-    /// 事故原样：文案是 `"No hits — ..."`（大写 N），而标记写成了小写的
-    /// `"no hits —"` —— `contains` 大小写敏感，那个标记**永远匹配不到**，
-    /// 等于没加。于是新的"重跑无用"文案被当成了真结果，闸门当场关上。
-    ///
-    /// 这条测试直接用工具的**真实文案**（两版：新版 + 旧版），
-    /// 任何一边漂移都会红。
-    #[test]
-    fn the_cold_markers_match_the_tools_actual_wording() {
-        // 新版文案（工具当前输出的原文）。
-        let current = result(
-            true,
-            "The cross-file search index for '/repo' is still building in the background \
-             (first build; typically finishes in seconds).\n\n\
-             No hits — the index for this root is not ready, so this is not an empty result.\n\
-             \n\
-             Do NOT re-run `CodebaseSearch` for this root: the first build is still in \
-             progress, so every retry returns this same message.",
-        );
-        assert!(
-            !tool_result_is_usable(&current),
-            "新版预热文案必须被判为不可用（否则闸门关闭，重跑永远补不上）"
-        );
-
-        // 旧版文案（仍在跑的旧构建产物）。
-        let legacy = result(
-            true,
-            "The cross-file search index for '/repo' is still building in the background \
-             (first build; typically finishes in seconds).\nNo hits this turn — this is a cold \
-             index, not an empty result.",
-        );
-        assert!(
-            !tool_result_is_usable(&legacy),
-            "旧版预热文案必须被判为不可用"
-        );
-
-        // 中文 query 的那版文案。
-        let cjk = result(
-            true,
-            "The cross-file search index for '/repo' is still building in the background \
-             (first build; typically finishes in seconds).\nNo hits — and the query itself is \
-             in Chinese, while the index holds English identifiers.",
-        );
-        assert!(
-            !tool_result_is_usable(&cjk),
-            "中文 query 的预热文案必须被判为不可用"
-        );
-    }
-
-    #[test]
-    fn real_hits_are_usable() {
-        assert!(tool_result_is_usable(&result(
-            true,
-            "## src/core/tools/codebase_search.rs (score 8.2)\n..."
-        )));
-    }
-
-    #[test]
-    fn failures_and_empties_are_not_usable() {
-        assert!(!tool_result_is_usable(&result(false, "boom")));
-        assert!(!tool_result_is_usable(&result(true, "   ")));
+    fn blank_output_does_not_hide_a_tool_error() {
+        for output in ["", "  \n  "] {
+            let r = ToolResult {
+                success: false,
+                output: Some(output.to_owned()),
+                error: Some("read denied by policy".to_owned()),
+                data: None,
+                llm_content: Some("  ".to_owned()),
+            };
+            assert_eq!(llm_facing_content(&r), "read denied by policy");
+        }
     }
 }

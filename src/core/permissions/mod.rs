@@ -1,13 +1,5 @@
 //! Permission system for fine-grained access control
 
-pub mod evaluator;
-pub mod manager;
-pub mod rules;
-
-pub use evaluator::PermissionEvaluator;
-pub use manager::PermissionManager;
-pub use rules::*;
-
 // Re-export legacy types for backward compatibility
 pub use legacy::{PermissionHit, SessionPermissionManager};
 

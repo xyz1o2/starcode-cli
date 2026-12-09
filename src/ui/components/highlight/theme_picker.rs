@@ -17,53 +17,23 @@ pub struct ThemeInfo {
 
 /// Available themes
 pub fn available_themes() -> Vec<ThemeInfo> {
-    vec![
-        ThemeInfo {
-            name: "dark".to_string(),
-            description: "Default dark theme".to_string(),
+    crate::ui::themes::ThemeManager::new()
+        .themes()
+        .iter()
+        .map(|theme| ThemeInfo {
+            name: theme.name.clone(),
+            description: match theme.name.as_str() {
+                "dark" => "Default dark theme".to_string(),
+                "light" => "Light theme for bright environments".to_string(),
+                _ => format!("{} color scheme", theme.name),
+            },
             preview_colors: vec![
-                ("Background".to_string(), Color::Black),
-                ("Text".to_string(), Color::White),
-                ("Accent".to_string(), Color::Cyan),
+                ("Background".to_string(), theme.background),
+                ("Text".to_string(), theme.foreground),
+                ("Accent".to_string(), theme.primary),
             ],
-        },
-        ThemeInfo {
-            name: "light".to_string(),
-            description: "Light theme for bright environments".to_string(),
-            preview_colors: vec![
-                ("Background".to_string(), Color::White),
-                ("Text".to_string(), Color::Black),
-                ("Accent".to_string(), Color::Blue),
-            ],
-        },
-        ThemeInfo {
-            name: "monokai".to_string(),
-            description: "Monokai color scheme".to_string(),
-            preview_colors: vec![
-                ("Background".to_string(), Color::Rgb(39, 40, 34)),
-                ("Text".to_string(), Color::Rgb(248, 248, 242)),
-                ("Accent".to_string(), Color::Rgb(166, 226, 46)),
-            ],
-        },
-        ThemeInfo {
-            name: "dracula".to_string(),
-            description: "Dracula color scheme".to_string(),
-            preview_colors: vec![
-                ("Background".to_string(), Color::Rgb(40, 42, 54)),
-                ("Text".to_string(), Color::Rgb(248, 248, 242)),
-                ("Accent".to_string(), Color::Rgb(189, 147, 249)),
-            ],
-        },
-        ThemeInfo {
-            name: "solarized".to_string(),
-            description: "Solarized color scheme".to_string(),
-            preview_colors: vec![
-                ("Background".to_string(), Color::Rgb(0, 43, 54)),
-                ("Text".to_string(), Color::Rgb(131, 148, 150)),
-                ("Accent".to_string(), Color::Rgb(38, 139, 210)),
-            ],
-        },
-    ]
+        })
+        .collect()
 }
 
 /// Render theme picker
@@ -78,6 +48,9 @@ pub fn render_theme_picker(f: &mut Frame, themes: &[ThemeInfo], selected: usize,
 
     f.render_widget(Clear, area);
 
+    // 外壳取当前主题；预览色板（preview_colors）保持各主题固有颜色
+    let cur = crate::ui::themes::theme::ThemeManager::current_theme();
+
     // Theme list
     let items: Vec<ListItem> = themes
         .iter()
@@ -86,7 +59,7 @@ pub fn render_theme_picker(f: &mut Frame, themes: &[ThemeInfo], selected: usize,
                 Span::styled(
                     theme.name.clone(),
                     Style::default()
-                        .fg(Color::White)
+                        .fg(cur.foreground)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -104,11 +77,12 @@ pub fn render_theme_picker(f: &mut Frame, themes: &[ThemeInfo], selected: usize,
                 .title(" Themes ")
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(cur.border)),
         )
         .highlight_style(
             Style::default()
-                .bg(Color::Rgb(40, 40, 60))
+                .bg(cur.selection_bg)
+                .fg(cur.foreground)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▶ ");
@@ -138,7 +112,7 @@ pub fn render_theme_picker(f: &mut Frame, themes: &[ThemeInfo], selected: usize,
             .title(format!(" Preview: {} ", theme.name))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(crate::ui::themes::theme::muted_style()),
+            .border_style(Style::default().fg(cur.border)),
     );
     f.render_widget(preview, chunks[1]);
 }

@@ -29,6 +29,12 @@ where
 pub struct AgentToolParams {
     pub description: String,
     pub prompt: String,
+    /// 主代理显式交接的背景和证据，不隐式复制主会话。
+    #[serde(default)]
+    pub context: Option<String>,
+    /// 本次子任务的范围、排除项及允许的操作。
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(default)]
     pub subagent_type: Option<SubagentType>,
     #[serde(default)]
@@ -58,9 +64,15 @@ pub struct AgentToolParams {
 
 impl From<AgentToolParams> for AgentToolFullInput {
     fn from(p: AgentToolParams) -> Self {
+        let mut prompt = p.prompt;
+        for (heading, value) in [("Caller context", p.context), ("Task scope", p.scope)] {
+            if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+                prompt.push_str(&format!("\n\n## {heading}\n{value}"));
+            }
+        }
         Self {
             description: p.description,
-            prompt: p.prompt,
+            prompt,
             subagent_type: p.subagent_type,
             isolation: p.isolation,
             name: p.name,
@@ -128,7 +140,15 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "The detailed task description for the agent. Be specific about expected output."
+                    "description": "A self-contained task and expected deliverable. Ordinary agents cannot see the main conversation. Include acceptance criteria and require evidence, uncertainties, and unfinished work in the handoff."
+                },
+                "context": {
+                    "type": "string",
+                    "description": "Background explicitly handed off by the caller: relevant user constraints, known evidence with file references, prior attempts, and paths ruled out. Appended to the child's task without copying parent conversation history. Omit only when prompt is already self-contained."
+                },
+                "scope": {
+                    "type": "string",
+                    "description": "Task boundaries: paths or relationships to inspect, excluded work, search breadth, and allowed actions. Explorer is always read-only. This is a task instruction, not a filesystem sandbox or additional permission."
                 },
                 "subagent_type": {
                     "type": "string",
@@ -149,7 +169,7 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model ID on the current provider. Omit or use inherit to keep the parent model; this does not switch providers."
+                    "description": "Model tier (light/balanced/powerful, only if configured) or real model ID on the current provider. In auto mode YOU choose per task: light for bounded lookups, balanced for implementation/review, powerful for difficult reasoning. Omit to use the custom agent's configured model, then the provider's subagent default policy. Use inherit explicitly to keep the parent model. Never guess an unconfigured role or model ID. This does not switch providers or trim context."
                 },
                 "resume": {
                     "type": "string",
@@ -532,6 +552,52 @@ impl ToolInvocation for AgentToolInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegation_brief_reaches_sync_and_background_requests_without_parent_history() {
+        let context = format!("Known evidence: {}", "x".repeat(9000));
+        let scope = "Only inspect src/auth and its direct callers. Exclude UI. Do not edit.";
+        for background in [false, true] {
+            let params: AgentToolParams = serde_json::from_value(json!({
+                "description": "trace auth registration",
+                "prompt": "Locate the live registration and return file:line evidence.",
+                "context": context,
+                "scope": scope,
+                "subagent_type": "explorer",
+                "background": background,
+            }))
+            .expect("valid delegation brief");
+            let input: AgentToolFullInput = params.into();
+            let request = match route_agent_call(&input, false, false) {
+                AgentRoute::SyncNamedAgent { request, .. }
+                | AgentRoute::AsyncAgent { request, .. } => request,
+                other => panic!("unexpected route: {other:?}"),
+            };
+            assert!(
+                request.prompt.contains(&context),
+                "context must not be truncated"
+            );
+            assert!(request.prompt.contains(scope), "scope must reach the child");
+            assert!(request.prompt.contains("Locate the live registration"));
+            assert!(
+                request.parent_messages.is_empty(),
+                "ordinary calls are not forks"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_delegation_prompt_is_unchanged_without_a_brief() {
+        for extra in [json!({}), json!({"context": "  ", "scope": "\n"})] {
+            let mut value = json!({"description": "inspect", "prompt": "original task"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let params: AgentToolParams = serde_json::from_value(value).unwrap();
+            assert_eq!(AgentToolFullInput::from(params).prompt, "original task");
+        }
+    }
 
     #[test]
     fn effort_parameters_accept_all_levels_and_reject_invalid_values() {

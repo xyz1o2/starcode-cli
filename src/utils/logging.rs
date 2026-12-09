@@ -422,16 +422,6 @@ pub fn log_tool_call(tool_name: &str, args: &str) {
     append_debug_log_line(&msg);
 }
 
-/// 记录工具执行结果
-pub fn log_tool_result(tool_name: &str, success: bool, output_len: usize) {
-    let status = if success { "" } else { "" };
-    let msg = format!(
-        "{} TOOL RESULT [{}]: {} bytes",
-        status, tool_name, output_len
-    );
-    append_debug_log_line(&msg);
-}
-
 /// 记录循环检测
 pub fn log_loop_detection(loop_type: &str, iteration: u32) {
     let msg = format!("LOOP DETECTION: {} (iter {})", loop_type, iteration);

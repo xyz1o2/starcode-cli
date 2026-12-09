@@ -161,6 +161,7 @@ fn generate_agent_id() -> String {
 fn build_request(input: &AgentToolFullInput) -> SubAgentRequest {
     SubAgentRequest {
         prompt: input.prompt.clone(),
+        user_input: None,
         max_rounds: input.max_rounds,
         model: input.model.clone(),
         effort: input.effort.clone(),

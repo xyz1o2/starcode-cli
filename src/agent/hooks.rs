@@ -15,10 +15,10 @@ fn hook_result_reason(result: &crate::core::hooks::runner::HookRunResult) -> Str
     format!("exit {:?}", result.exit_code)
 }
 
-/// 项目根目录（进程级缓存，可被 eval/worktree 场景覆盖）。
+/// 项目根目录（进程级缓存，可被会话切换清理）。
 ///
-/// 注意：这是一个进程级全局，默认取启动时的 cwd。多项目/eval 场景下
-/// 应先调用 [`override_project_root`] 切换，避免缓存指向错误目录。
+/// 注意：这是一个进程级全局，默认取启动时的 cwd。多项目/eval 场景下会通过
+/// [`clear_project_root_override`] 在会话移动后回到进程 cwd。
 pub(crate) fn cached_project_root() -> Option<PathBuf> {
     let cached = project_root_override()
         .lock()
@@ -30,13 +30,6 @@ pub(crate) fn cached_project_root() -> Option<PathBuf> {
 fn project_root_override() -> &'static std::sync::Mutex<Option<PathBuf>> {
     static ROOT: OnceLock<std::sync::Mutex<Option<PathBuf>>> = OnceLock::new();
     ROOT.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-/// 覆盖进程级项目根目录缓存（供 eval 夹具副本等场景使用）。
-pub(crate) fn override_project_root(path: PathBuf) {
-    *project_root_override()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(path);
 }
 
 /// Drop an explicit project-root override after the session moves to a new
@@ -384,16 +377,6 @@ pub(crate) async fn run_defined_post_tool_hooks(
     }
 }
 
-pub(crate) async fn run_pre_tool_hooks(
-    user_input: &str,
-    tool_call: &StarToolCall,
-) -> Result<(), String> {
-    let Some(cwd) = cached_project_root() else {
-        return Ok(());
-    };
-    run_pre_tool_hooks_at(&cwd, user_input, tool_call).await
-}
-
 /// 在明确的会话目录执行全局 PreToolUse hooks。
 ///
 /// 子代理不能使用进程级 cwd：worktree 子代理的安全 hook 必须从它自己的
@@ -459,17 +442,6 @@ pub(crate) async fn run_pre_tool_hooks_at(
             Ok(())
         }
     }
-}
-
-pub(crate) async fn run_post_tool_hooks(
-    user_input: &str,
-    tool_call: &StarToolCall,
-    result: &ToolResult,
-) {
-    let Some(cwd) = cached_project_root() else {
-        return;
-    };
-    run_post_tool_hooks_at(&cwd, user_input, tool_call, result).await;
 }
 
 /// 在明确的会话目录执行全局 PostToolUse hooks；与 `run_pre_tool_hooks_at`

@@ -35,6 +35,7 @@ pub(super) fn get_main_palette_items_for_state(state: Option<&ChatState>) -> Vec
             category: Some(i18n::t1("palette.cat.ai")),
             action: PaletteAction::ShowModelMenu,
         },
+        super::subagent_models::entry(Some(i18n::t1("palette.cat.ai"))),
         PaletteItem {
             id: "provider_menu".to_string(),
             label: i18n::t1("palette.label.providers"),
@@ -329,6 +330,7 @@ pub fn get_agent_palette_items() -> Vec<PaletteItem> {
             category: cat.clone(),
             action: PaletteAction::Navigate(PaletteMode::AgentMode),
         },
+        super::subagent_models::entry(cat.clone()),
         PaletteItem {
             id: "list_tools".to_string(),
             label: i18n::t1("palette.label.list_tools"),
@@ -760,7 +762,7 @@ pub(super) fn build_provider_item_flat(
     let label = provider.name.to_string();
 
     let action = if is_configured || uses_manual_base_url {
-        // 已配置的走选项页（Use / Edit / 删除都在那）；需要先填 URL 的本地端点
+        // 已配置的走选项页（编辑 / 删除都在那）；需要先填 URL 的本地端点
         // 也走选项页，那里一次说清还要干什么
         PaletteAction::Navigate(PaletteMode::ProviderOptions(provider.id.to_string()))
     } else {
@@ -848,28 +850,17 @@ pub fn get_provider_options_items(provider_id: &str, configured: &[String]) -> V
         action: PaletteAction::Back,
     }];
 
-    // 已配置：进去就是启用它；没配置：进去就是填表单（endpoint / key / model 一屏）
-    let (primary_label, primary_description, primary_action) = if is_configured {
-        (
-            "Use This Provider".to_string(),
-            "Activate this provider and choose a model".to_string(),
-            PaletteAction::SelectProvider(provider_id.to_string()),
-        )
-    } else {
-        (
-            "Configure This Provider".to_string(),
-            "Type, endpoint URL, API key and model in one form".to_string(),
-            PaletteAction::EditProvider(provider_id.to_string()),
-        )
-    };
-
-    items.push(PaletteItem {
-        id: "use_provider".to_string(),
-        label: primary_label,
-        description: primary_description,
-        category: Some("Connect".to_string()),
-        action: primary_action,
-    });
+    // 已配置的模型可直接选择，不再要求单独启用 provider。
+    // 没配置时仍保留配置入口（endpoint / key / model 一屏）。
+    if !is_configured {
+        items.push(PaletteItem {
+            id: "configure_provider".to_string(),
+            label: "Configure This Provider".to_string(),
+            description: "Type, endpoint URL, API key and model in one form".to_string(),
+            category: Some("Connect".to_string()),
+            action: PaletteAction::EditProvider(provider_id.to_string()),
+        });
+    }
 
     // 增删查改里的"改"：Type / Name / Base URL / API Key / Model 都在表单里改，
     // 取代以前 Set API Key + Set Base URL 两个串行弹窗。
@@ -1078,7 +1069,20 @@ pub(super) fn push_model_refresh_option(
     });
 }
 
-/// 模型面板：**只有模型**（加上空闲时的刷新入口）。
+/// 只凭列表归属（缺失时按名字推测）得到分组键；不参与路由。
+fn model_group(
+    model: &str,
+    model_provider_map: &std::collections::HashMap<String, String>,
+) -> String {
+    normalize_model_group(
+        &model_provider_map
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| infer_provider_from_model(model)),
+    )
+}
+
+/// 模型面板只包含模型；自动刷新状态由渲染器单独绘制。
 ///
 /// 这里曾经平铺着四条与"选一个模型"无关的行：
 ///
@@ -1091,22 +1095,23 @@ pub(super) fn push_model_refresh_option(
 pub fn get_model_palette_items(
     models: &[String],
     current: &str,
-    is_loading: bool,
+    _is_loading: bool,
     model_provider_map: &std::collections::HashMap<String, String>,
-    cache_age_secs: Option<u64>,
+    _cache_age_secs: Option<u64>,
 ) -> Vec<PaletteItem> {
     let mut items = Vec::new();
 
-    push_model_refresh_option(&mut items, is_loading, cache_age_secs);
-
     if models.is_empty() {
-        // 加载中：返回空列表，由 `render_palette` 画一条不可选的 "Loading models..."。
-        if !is_loading && !current.is_empty() {
+        // 首次刷新期间仍能看到当前模型，不因加载状态切换而闪动。
+        if !current.is_empty() {
             items.push(PaletteItem {
                 id: format!("model_{}", current),
                 label: current.to_string(),
-                description: "Current model".to_string(),
-                category: Some("Models".to_string()),
+                description: i18n::t1("palette.desc.current_model"),
+                category: Some(format_provider_name(&model_group(
+                    current,
+                    model_provider_map,
+                ))),
                 action: PaletteAction::SetModel {
                     model: current.to_string(),
                     provider_id: model_provider_map.get(current).cloned(),
@@ -1121,15 +1126,13 @@ pub fn get_model_palette_items(
         std::collections::BTreeMap::new();
 
     for model in models {
-        let provider = model_provider_map.get(model).cloned().unwrap_or_else(|| {
-            // Infer provider from model name
-            infer_provider_from_model(model)
-        });
-        // 兼容层合成的 `claude-code` 与 Anthropic 是同一批 Claude 模型。分组时
-        // 并到 Anthropic 名下，面板里只出现一个 "Anthropic"；选项本身仍然带着
-        // 真实的归属（见下面 `SetModel` 的 `provider_id`），端点/凭证不会被换掉。
-        let group = normalize_model_group(&provider);
+        let group = model_group(model, model_provider_map);
         provider_models.entry(group).or_default().push(model);
+    }
+
+    // 当前模型仅在所属分组内置顶，稳定排序保留其它模型和分组的顺序。
+    for provider_model_list in provider_models.values_mut() {
+        provider_model_list.sort_by_key(|model| model.as_str() != current);
     }
 
     // 合并后同一组里可能出现同 id 的模型（Anthropic 与 Claude Code 都列了
@@ -1182,47 +1185,45 @@ pub fn get_model_palette_items(
     items
 }
 
+// 按模型名前缀猜分组，仅供面板标题使用；`provider_id` 必须取自列表归属。
+const MODEL_NAME_PROVIDER_PREFIXES: &[(&str, &str)] = &[
+    ("gpt-", "openai"),
+    ("o1-", "openai"),
+    ("o3-", "openai"),
+    ("claude-", "anthropic"),
+    ("gemini-", "google"),
+    ("palm-", "google"),
+    ("deepseek-", "deepseek"),
+    ("qwen-", "alibaba"),
+    ("qwq-", "alibaba"),
+    ("glm-", "zhipu"),
+    ("chatglm-", "zhipu"),
+    ("moonshot-", "moonshot"),
+    ("kimi-", "moonshot"),
+    ("doubao-", "bytedance"),
+    ("bytedance-", "bytedance"),
+    ("mistral-", "mistral"),
+    ("mixtral-", "mistral"),
+    ("llama-", "meta"),
+    ("codellama-", "meta"),
+    ("yi-", "01ai"),
+    ("internlm-", "internlm"),
+    ("phi-", "microsoft"),
+    ("amazon-", "amazon"),
+    ("titan-", "amazon"),
+    ("command-", "cohere"),
+    ("c4ai-", "cohere"),
+];
+
 /// Infer provider from model name prefix
 pub(super) fn infer_provider_from_model(model: &str) -> String {
     let model_lower = model.to_lowercase();
-    if model_lower.starts_with("gpt-")
-        || model_lower.starts_with("o1-")
-        || model_lower.starts_with("o3-")
-    {
-        "openai".to_string()
-    } else if model_lower.starts_with("claude-") {
-        "anthropic".to_string()
-    } else if model_lower.starts_with("gemini-") || model_lower.starts_with("palm-") {
-        "google".to_string()
-    } else if model_lower.starts_with("deepseek-") {
-        "deepseek".to_string()
-    } else if model_lower.starts_with("qwen-") || model_lower.starts_with("qwq-") {
-        "alibaba".to_string()
-    } else if model_lower.starts_with("glm-") || model_lower.starts_with("chatglm-") {
-        "zhipu".to_string()
-    } else if model_lower.starts_with("moonshot-") || model_lower.starts_with("kimi-") {
-        "moonshot".to_string()
-    } else if model_lower.starts_with("doubao-") || model_lower.starts_with("bytedance-") {
-        "bytedance".to_string()
-    } else if model_lower.starts_with("mistral-") || model_lower.starts_with("mixtral-") {
-        "mistral".to_string()
-    } else if model_lower.starts_with("llama-") || model_lower.starts_with("codellama-") {
-        "meta".to_string()
-    } else if model_lower.starts_with("yi-") {
-        "01ai".to_string()
-    } else if model_lower.starts_with("internlm-") {
-        "internlm".to_string()
-    } else if model_lower.starts_with("phi-") {
-        "microsoft".to_string()
-    } else if model_lower.starts_with("amazon-") || model_lower.starts_with("titan-") {
-        "amazon".to_string()
-    } else if model_lower.starts_with("command-") || model_lower.starts_with("c4ai-") {
-        "cohere".to_string()
-    } else if model_lower.contains("grok") {
-        "xai".to_string()
-    } else {
-        "other".to_string()
-    }
+    MODEL_NAME_PROVIDER_PREFIXES
+        .iter()
+        .find_map(|(prefix, provider)| model_lower.starts_with(prefix).then_some(*provider))
+        .or_else(|| model_lower.contains("grok").then_some("xai"))
+        .unwrap_or("other")
+        .to_string()
 }
 
 /// 模型面板里用来分组的 provider 名。
