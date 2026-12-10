@@ -104,7 +104,6 @@ mod tests;
 /// 只用来兜住「没有事件但 UI 仍会随时间变化」的情况 —— 状态栏耗时秒数、令牌
 /// 告警衰减、任务面板的 `reload_if_stale()` fs 轮询。真实的事件驱动重绘不受它影响。
 const PERIODIC_TICK_INTERVAL: Duration = Duration::from_millis(1000);
-
 /// 当前是否有动画在跑，决定 `animation_tick` 要不要推进。
 ///
 /// `animation_tick` 驱动 spinner 字形、shimmer 光带、颜色脉动、工具调用 ● 闪烁、
@@ -1149,7 +1148,6 @@ pub async fn run_app(
     state.apply_poor_startup(poor_startup);
     state.virtual_list.mark_all_dirty();
     state.current_status_line = Some(crate::core::i18n::t1("ui.init.loading").to_string());
-    state.startup_animation_tick = Some(0);
     draw_frame_atomically(&mut terminal, &mut state)?;
 
     // ── 启动早期输入捕获 ──
@@ -1186,17 +1184,12 @@ pub async fn run_app(
                 cleanup_terminal();
                 std::process::exit(0);
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
                 let preview = super::early_input::peek_early_input();
                 if preview != last_preview {
-                    // 输入后停止装饰动画；即使清空输入也不重新播放。
-                    state.startup_animation_tick = None;
                     // 把早期输入镜像进真正的输入框，用户看到的就是自己在主界面里打字
                     state.set_user_input(preview.clone());
                     last_preview = preview;
-                }
-                if let Some(tick) = state.startup_animation_tick.as_mut() {
-                    *tick = tick.wrapping_add(1);
                 }
                 draw_frame_atomically(&mut terminal, &mut state)?;
             }
@@ -1218,7 +1211,6 @@ pub async fn run_app(
     // 初始化完成：移除加载提示；model/provider/effort/context 的 active 显示只能等
     // worker 初始 acknowledgement，不能从 Config 或设置文件提前猜测。
     state.current_status_line = None;
-    state.startup_animation_tick = None;
 
     // 抬头由 `ChatState::new()` 建的那条 is_welcome 条目承载，渲染期现算
     // （见 ui::components::welcome_header）。这里不再另塞一条，否则主界面

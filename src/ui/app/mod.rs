@@ -209,25 +209,6 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         scroll,
     );
 
-    // 启动装饰只用欢迎抬头后的留白，不进入聊天记录、滚动测量或渲染缓存。
-    if let Some(tick) = state.startup_animation_tick {
-        let used = total.saturating_sub(scroll).saturating_add(1);
-        let remaining = (chat_content_area.height as usize).saturating_sub(used);
-        if remaining > 0 && state.input.is_empty() {
-            crate::ui::components::startup_animation::render(
-                f,
-                Rect::new(
-                    chat_content_area.x,
-                    chat_content_area.y + used as u16,
-                    chat_content_area.width,
-                    remaining as u16,
-                ),
-                tick,
-                &theme,
-            );
-        }
-    }
-
     // 当前搜索命中行的高亮。画在写入聊天文本**之后**，否则会被内容覆盖。
     if let Some(row) = state.chat_search.current_match() {
         crate::ui::components::chat_search::highlight_current_match(
