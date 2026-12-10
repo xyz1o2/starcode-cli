@@ -60,7 +60,6 @@ tests/*.snap
 # 本次 UI 渲染基线需要随测试代码版本化。
 !tests/snapshots/ui/subagent_models_overview.snap
 !tests/snapshots/ui/subagent_models_policy_zh.snap
-!tests/snapshots/ui/startup_animation_first_frame.snap
 skills-lock.json
 .claude/
 >>>>>>> sc-dev-m
