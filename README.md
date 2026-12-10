@@ -3,7 +3,7 @@
 **[English](#english) · [简体中文](./README.zh-CN.md)**
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.0-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-0.4.0-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-2021-orange" alt="rust edition">
   <img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-blue" alt="license">
   <img src="https://img.shields.io/badge/platform-cross--platform-lightgrey" alt="platform">
@@ -294,7 +294,7 @@ defaults to `aws-lc-rs`, which compiles C and assembly:
 sudo apt-get install -y cmake pkg-config build-essential
 ```
 
-Releases are tag-driven — bump `version` in `Cargo.toml`, then `git tag v0.4.0 && git push origin main --tags`.
+Releases are tag-driven — bump `version` in `Cargo.toml`, then `git tag vX.Y.Z && git push origin main --tags`.
 (详情见 release.yml 工作流与 `cargo build --release`；旧版 `docs/build-release.md` 已删除。)
 
 #### Project structure

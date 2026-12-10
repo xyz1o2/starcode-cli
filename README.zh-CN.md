@@ -3,7 +3,7 @@
 **[English](./README.md) · [简体中文](#简体中文)**
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.0-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-0.4.0-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-2021-orange" alt="rust edition">
   <img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-blue" alt="license">
   <img src="https://img.shields.io/badge/platform-cross--platform-lightgrey" alt="platform">
@@ -19,7 +19,7 @@
 - **交互式 TUI** —— 流式输出、diff 预览、语法高亮、多主题、鼠标操作。
 - **无头模式** —— 脚本驱动单次提问，返回 JSONL 或纯文本。
 - **丰富工具链** —— 文件读/写/编辑/Notebook、Shell、ripgrep 搜索、AST 感知的代码库搜索、git 洞察、子 Agent、待办、定时任务、worktree、MCP 服务器。
-- **权限系统** —— 每个工具调用都可交互确认；Plan 模式把 Agent 限制为只读操作。
+- **权限系统** —— 默认 `auto` 模式只读操作免确认，危险操作仍询问；支持 `default`、`acceptEdits`、`plan` 和 `bypassPermissions`。
 - **项目上下文** —— 自动读取项目里的 `STAR.md` / `STARCODE.md` / `CLAUDE.md` / `AGENTS.md` 作为指令。
 - **会话管理** —— 保存、恢复、管理对话历史。
 - **国际化** —— 支持中文和英文界面。
@@ -195,12 +195,13 @@ starcode git status
 
 ```bash
 starcode --permission-mode auto        # 默认：安全操作免确认，危险操作仍询问
-starcode --permission-mode default     # 执行前询问
+starcode --permission-mode default     # 只读工具免确认，写入与命令执行前询问
+starcode --permission-mode acceptEdits # 文件编辑与只读 Shell 命令也免确认
 starcode --permission-mode plan        # 只读，先规划再动手
-starcode --permission-mode yolo        # 跳过所有权限（危险！）
+starcode --permission-mode bypassPermissions  # 跳过所有权限（危险！）
 ```
 
-`auto`、`default`、`acceptEdits`、`plan`、`bypassPermissions` 都是正式档位；`yolo` 只是 `bypassPermissions` 的别名。
+`auto`、`default`、`acceptEdits`、`plan`、`bypassPermissions` 都是正式档位；`yolo` 只是 `bypassPermissions` 的别名。`Shift+Tab` 可在 TUI 中循环切换模式。`settings.json` 中显式的 `deny` 规则优先于所有模式（包括 `bypassPermissions`）；显式 `ask` 规则除 `bypassPermissions` 外都会强制询问。
 
 `auto` 是默认档位：只读工具免确认；本地护栏判不了的调用交给 **AI 安全分类器**
 裁决（结合对话上下文判断这次操作是不是用户要的）。`sudo`、`rm -rf /`、
@@ -269,6 +270,8 @@ cargo fmt --all -- --check     # CI 硬门禁；门禁以 CLAUDE.md 为准
 cargo clippy --workspace --all-targets   # 非阻塞建议；存量警告较多，CI 不带 -D warnings
 ```
 
+发布由 tag 驱动：先在 `Cargo.toml` 中提升 `version`，再执行 `git tag vX.Y.Z && git push origin main --tags`。
+
 #### 项目结构
 
 ```
@@ -286,6 +289,8 @@ starcode-cli/
 │   ├── ui/             # 终端 UI（ratatui）：状态、组件、服务
 │   └── utils/          # 日志、路径、项目上下文、杂项
 ├── i18n/               # 翻译
+├── .github/workflows/  # ci.yml（检查/测试/构建）+ release.yml（tag → 多平台发布）
+├── docs/               # 对齐基线与设计文档（claude-code-alignment.md 等）
 ├── install.sh / .ps1 / .bat                # 从源码构建安装
 ├── install-binary.sh / .ps1                # 预编译二进制下载安装（README 推荐入口）
 └── Cargo.toml

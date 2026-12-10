@@ -1,7 +1,7 @@
 name: Release
 
 # 发布流程：打 tag → 自动校验/测试 → 8 个平台并行打包 → 汇总校验和并创建 Release。
-# 完整说明见 docs/build-release.md。
+# 完整说明见 README.md 的 Development 章节。
 #
 # 注意：lint（fmt/clippy）故意不在这里做门禁。仓库仍有大量历史 lint 警告
 # （见 CLAUDE.md "常用命令与验证"），把 lint 设为门禁会让任何 tag 都发不出版。
@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '要发布的 tag（例如 v0.3.0）'
+        description: '要发布的 tag（例如 vX.Y.Z）'
         required: true
         type: string
 
