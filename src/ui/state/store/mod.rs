@@ -511,6 +511,8 @@ pub struct ChatState {
     pub sandbox_available: std::cell::OnceCell<bool>,
     /// 动画帧计数器 — 每帧 +1，用于旋转指示器和闪烁效果
     pub animation_tick: u64,
+    /// 仅启动等待阶段存在；初始化完成或用户输入后清除，不参与空闲动画判定。
+    pub(crate) startup_animation_tick: Option<u64>,
     // ============ Smooth Scrolling ============
     /// Scroll velocity for momentum-based scrolling (lines per tick)
     pub scroll_velocity: f64,
@@ -1280,6 +1282,7 @@ impl ChatState {
             sandbox_enabled: SandboxManager::is_available(),
             sandbox_available: std::cell::OnceCell::new(),
             animation_tick: 0,
+            startup_animation_tick: None,
             scroll_velocity: 0.0,
             last_scroll_time: None,
             current_tool_name: None,

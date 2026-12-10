@@ -20,6 +20,7 @@ pub mod palette;
 pub mod permission_modal;
 pub mod provider_form;
 pub mod queued_input;
+pub(crate) mod startup_animation;
 pub mod status_line;
 pub mod status_modal;
 pub mod task_panel;

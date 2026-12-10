@@ -33,6 +33,53 @@ fn confirmation_text(paste: bool) -> String {
 }
 
 #[test]
+fn startup_animation_is_live_and_leaves_no_residue_or_layout_changes() {
+    let mut state = ChatState::test_fixture();
+    let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    let idle = terminal.backend().buffer().clone();
+    let chat_area = state.last_chat_area;
+    let input_area = state.last_input_area;
+    let total = state.total_rendered_lines;
+
+    state.startup_animation_tick = Some(0);
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    let first = terminal.backend().buffer().clone();
+    assert_ne!(first, idle, "启动装饰必须接入真实页面绘制路径");
+    state.startup_animation_tick = Some(1);
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    assert_ne!(terminal.backend().buffer(), &first);
+    assert_eq!(state.last_chat_area, chat_area);
+    assert_eq!(state.last_input_area, input_area);
+    assert_eq!(state.total_rendered_lines, total);
+    for y in input_area.unwrap().y..30 {
+        assert_eq!(row_text(terminal.backend().buffer(), y), row_text(&idle, y));
+    }
+
+    state.startup_animation_tick = None;
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    assert_eq!(terminal.backend().buffer(), &idle);
+}
+
+#[test]
+fn startup_animation_does_not_cover_typed_input_or_small_viewports() {
+    for (width, height, input) in [(24, 10, ""), (80, 16, ""), (80, 30, "hello")] {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text(input);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        let idle = terminal.backend().buffer().clone();
+        state.startup_animation_tick = Some(0);
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        assert_eq!(
+            terminal.backend().buffer(),
+            &idle,
+            "{width}x{height}: {input}"
+        );
+    }
+}
+
+#[test]
 fn inline_confirmation_does_not_overwrite_the_queued_panel_footer() {
     for paste in [false, true] {
         let (state, buffer) = render_confirmation(paste, 24, 2);

@@ -1,0 +1,21 @@
+─── 29x11 ───
+  0│                             │
+  1│                             │
+  2│              o              │
+  3│        .           .        │
+  4│    .                   .    │
+  5│  .         < * >         .  │
+  6│    .                   .    │
+  7│        .           .        │
+  8│              .              │
+  9│                             │
+ 10│                             │
+
+─── styles ───
+  2│0-13 plain · 14 fg:cyan · 15-28 plain│
+  3│0-7 plain · 8 fg:gray · 9-19 plain · 20 fg:gray · 21-28 plain│
+  4│0-3 plain · 4 fg:gray · 5-23 plain · 24 fg:gray · 25-28 plain│
+  5│0-1 plain · 2 fg:gray · 3-11 plain · 12-16 fg:cyan · 17-25 plain · 26 fg:gray · 27-28 plain│
+  6│0-3 plain · 4 fg:gray · 5-23 plain · 24 fg:gray · 25-28 plain│
+  7│0-7 plain · 8 fg:gray · 9-19 plain · 20 fg:gray · 21-28 plain│
+  8│0-13 plain · 14 fg:gray · 15-28 plain│

@@ -1149,7 +1149,8 @@ pub async fn run_app(
     state.apply_poor_startup(poor_startup);
     state.virtual_list.mark_all_dirty();
     state.current_status_line = Some(crate::core::i18n::t1("ui.init.loading").to_string());
-    terminal.draw(|f| super::draw_ui(f, &mut state))?;
+    state.startup_animation_tick = Some(0);
+    draw_frame_atomically(&mut terminal, &mut state)?;
 
     // ── 启动早期输入捕获 ──
     super::early_input::start_capturing();
@@ -1185,14 +1186,19 @@ pub async fn run_app(
                 cleanup_terminal();
                 std::process::exit(0);
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
                 let preview = super::early_input::peek_early_input();
                 if preview != last_preview {
+                    // 输入后停止装饰动画；即使清空输入也不重新播放。
+                    state.startup_animation_tick = None;
                     // 把早期输入镜像进真正的输入框，用户看到的就是自己在主界面里打字
                     state.set_user_input(preview.clone());
                     last_preview = preview;
                 }
-                terminal.draw(|f| super::draw_ui(f, &mut state))?;
+                if let Some(tick) = state.startup_animation_tick.as_mut() {
+                    *tick = tick.wrapping_add(1);
+                }
+                draw_frame_atomically(&mut terminal, &mut state)?;
             }
         }
     };
@@ -1212,6 +1218,7 @@ pub async fn run_app(
     // 初始化完成：移除加载提示；model/provider/effort/context 的 active 显示只能等
     // worker 初始 acknowledgement，不能从 Config 或设置文件提前猜测。
     state.current_status_line = None;
+    state.startup_animation_tick = None;
 
     // 抬头由 `ChatState::new()` 建的那条 is_welcome 条目承载，渲染期现算
     // （见 ui::components::welcome_header）。这里不再另塞一条，否则主界面
