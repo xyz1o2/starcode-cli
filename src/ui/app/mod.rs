@@ -96,16 +96,17 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     // 对话内搜索横条（Ctrl+F）：贴在聊天区正上方，恒 1 行。
     let search_bar_h = crate::ui::components::chat_search::search_bar_height(state);
 
-    // 面板与输入区共用真实视口预算；短终端至少给聊天留三行。
-    // 不分配不足三行的残框，避免布局预留了高度却没有任何可绘制内容。
-    let task_panel_limit = viewport.height.saturating_sub(
+    // 先为聊天保留至少一半的可用高度，辅助面板不能把实际输出压到一行。
+    // 极短终端优先保住输入区；不分配不足三行的 Todo 残框。
+    let content_budget = viewport.height.saturating_sub(
         search_bar_h
             .saturating_add(token_warning_h)
             .saturating_add(spinner_h)
             .saturating_add(queued_panel_h)
-            .saturating_add(footer_h)
-            .saturating_add(3),
+            .saturating_add(footer_h),
     );
+    let chat_reserve = (content_budget / 2).max(3).min(content_budget);
+    let task_panel_limit = content_budget.saturating_sub(chat_reserve);
     let task_panel_h = task_panel_h.min(task_panel_limit);
     let task_panel_h = if task_panel_h >= 3 { task_panel_h } else { 0 };
 
@@ -116,7 +117,9 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         .saturating_add(task_panel_h)
         .saturating_add(queued_panel_h)
         .saturating_add(footer_h);
-    let bg_panel_limit = viewport.height.saturating_sub(fixed_h.saturating_add(1));
+    let bg_panel_limit = viewport
+        .height
+        .saturating_sub(fixed_h.saturating_add(chat_reserve));
     let bg_panel_h =
         crate::ui::components::bg_agent_selector::selector_height_with_limit(state, bg_panel_limit);
 

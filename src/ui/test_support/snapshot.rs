@@ -242,8 +242,8 @@ pub fn capture_lines(w: u16, h: u16, lines: &[Line<'_>]) -> String {
 
 /// 断言某次渲染的输出与基线一致。
 ///
-/// 基线不存在时**写入并通过**（并在输出里提示），基线存在但不同时**失败并给出
-/// unified diff**。确属预期的变更用 `UPDATE_SNAPSHOTS=1` 覆盖。
+/// 基线不存在时写入并失败，必须检查内容后再次运行；已有基线不同时给出
+/// unified diff。确属预期的变更用 `UPDATE_SNAPSHOTS=1` 覆盖。
 pub fn assert_render_named(name: &str, actual: &str) {
     let path = snapshot_path(name);
     let updating = matches!(

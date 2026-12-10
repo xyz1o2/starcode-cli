@@ -267,14 +267,38 @@ pub(crate) fn render_tool_entry_blocks(
     } else if entry.entry_type == ChatEntryType::ToolResult {
         // ToolResult: 显示结果内容
         if let Some(tc) = &entry.tool_call {
-            render_rich_tool_content(
-                entry,
-                tc,
-                tool_inner_width,
-                expanded,
-                _prev_is_confirmation,
-                theme,
-            )
+            // 常驻清单已经显示完整状态，聊天只保留更新回执，避免每次更新铺满视口。
+            // 隐藏面板、队友详情和完整转录仍显示原清单；失败结果不折叠成成功摘要。
+            if state.task_panel.is_visible
+                && state.viewing_agent_task_id.is_none()
+                && !state.is_transcript_mode
+                && crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name)
+                    == "TodoWrite"
+                && entry
+                    .tool_result
+                    .as_ref()
+                    .is_some_and(|result| result.success)
+            {
+                vec![Line::from(
+                    i18n::t1("ui.tasks.updated").replace(
+                        "{count}",
+                        &serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                            .ok()
+                            .and_then(|args| args.get("todos")?.as_array().map(Vec::len))
+                            .unwrap_or(0)
+                            .to_string(),
+                    ),
+                )]
+            } else {
+                render_rich_tool_content(
+                    entry,
+                    tc,
+                    tool_inner_width,
+                    expanded,
+                    _prev_is_confirmation,
+                    theme,
+                )
+            }
         } else if !entry.content.trim().is_empty() {
             crate::ui::utils::render::build_tool_body_block(
                 &entry.content,
@@ -1835,6 +1859,46 @@ mod tests {
             .collect();
         let texts: Vec<_> = texts.iter().map(|line| line.trim_end()).collect();
         assert_eq!(texts, ["  ⎿ ▪ 核查中", "    ▫ 对照说明", "    汇总建议"]);
+    }
+
+    #[test]
+    fn pinned_todo_panel_avoids_repeating_checklist_but_preserves_errors_and_transcripts() {
+        let mut state = ChatState::test_fixture();
+        let mut entry = crate::types::ChatEntry::tool_result(
+            "",
+            todo_call(r#"{"todos":[{"content":"CHECKLIST_SENTINEL","status":"pending"}]}"#),
+            crate::types::ToolResult {
+                success: true,
+                output: None,
+                error: None,
+                data: None,
+                llm_content: None,
+            },
+        );
+        let text = |state: &ChatState, entry: &crate::types::ChatEntry| {
+            render_tool_entry_blocks(state, entry, 0, 52, false, false, false)
+                .into_iter()
+                .flatten()
+                .map(|line| line.to_string())
+                .collect::<String>()
+        };
+        state.task_panel.is_visible = true;
+        let receipt = text(&state, &entry);
+        assert!(!receipt.contains("CHECKLIST_SENTINEL"));
+        assert!(receipt.contains(&i18n::t1("ui.tasks.updated").replace("{count}", "1")));
+        assert!(!receipt.contains(&i18n::t1("ui.tasks.header").replace("{count}", "1")));
+        state.is_transcript_mode = true;
+        assert!(text(&state, &entry).contains("CHECKLIST_SENTINEL"));
+        state.is_transcript_mode = false;
+        state.viewing_agent_task_id = Some("child".into());
+        assert!(text(&state, &entry).contains("CHECKLIST_SENTINEL"));
+        state.viewing_agent_task_id = None;
+        state.task_panel.is_visible = false;
+        assert!(text(&state, &entry).contains("CHECKLIST_SENTINEL"));
+        state.task_panel.is_visible = true;
+        entry.tool_result.as_mut().unwrap().success = false;
+        entry.tool_result.as_mut().unwrap().error = Some("TODO_SAVE_FAILED".into());
+        assert!(text(&state, &entry).contains("TODO_SAVE_FAILED"));
     }
 
     /// 窄宽度下中文标签被截断但不能 panic

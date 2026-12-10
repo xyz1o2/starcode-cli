@@ -91,6 +91,7 @@ pub struct DocumentKey {
     /// 症状是"点了没反应"。
     thinking_manual_override: Vec<(usize, bool)>,
     transcript_mode: bool,
+    todo_panel_visible: bool,
     pending_confirmation_choice: usize,
     confirmation_feedback_mode: bool,
     confirmation_feedback_fingerprint: u64,
@@ -155,6 +156,7 @@ impl DocumentKey {
                 overrides
             },
             transcript_mode: state.is_transcript_mode,
+            todo_panel_visible: state.task_panel.is_visible,
             pending_confirmation_choice: state.pending_confirmation_choice,
             confirmation_feedback_mode: state.confirmation_feedback_mode,
             confirmation_feedback_fingerprint: fnv_text(&state.pending_confirmation_feedback),
@@ -244,6 +246,26 @@ pub fn render_chat_lines(
         return std::rc::Rc::new(lines);
     }
 
+    // 清单显隐会切换 Todo 回执/正文，两层缓存必须同时失效。
+    if state
+        .document_cache
+        .as_ref()
+        .is_some_and(|cache| cache.key.todo_panel_visible != state.task_panel.is_visible)
+    {
+        for (idx, entry) in state.chat_history.iter().enumerate() {
+            if entry.entry_type == ChatEntryType::GroupedToolUse
+                || (entry.entry_type == ChatEntryType::ToolResult
+                    && entry.tool_call.as_ref().is_some_and(|call| {
+                        crate::core::tools::constants::resolve_registered_tool_name(
+                            &call.function.name,
+                        ) == "TodoWrite"
+                    }))
+            {
+                state.rendered_cache.remove(&idx);
+                state.virtual_list.mark_dirty(idx);
+            }
+        }
+    }
     let key = DocumentKey::of(state, area_width);
     if let Some(cache) = &state.document_cache {
         if cache.width == area_width && cache.key == key {
@@ -1721,6 +1743,58 @@ mod teammate_view_tests {
                 ),
             ]
         }
+    }
+
+    /// 面板显隐切换必须刷新文档与条目缓存，完整转录始终保留原始清单。
+    #[test]
+    fn todo_panel_toggle_refreshes_both_chat_caches() {
+        use crate::types::{ChatEntry, StarToolCall, StarToolCallFunction, ToolResult};
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        let call = StarToolCall {
+            id: "todo-cache".into(),
+            call_type: "function".into(),
+            function: StarToolCallFunction {
+                name: "TodoWrite".into(),
+                arguments: r#"{"todos":[{"content":"TODO_CACHE_SENTINEL","status":"pending"}]}"#
+                    .into(),
+            },
+        };
+        state.chat_history = vec![
+            ChatEntry::tool_call("", call.clone()).with_streaming(false),
+            ChatEntry::tool_result(
+                "",
+                call,
+                ToolResult {
+                    success: true,
+                    output: None,
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            ),
+        ];
+        for visible in [true, false, true, false] {
+            state.task_panel.is_visible = visible;
+            let lines = render_chat_lines(&mut state, 60);
+            let text = lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<String>();
+            assert_eq!(text.contains("TODO_CACHE_SENTINEL"), !visible, "{text}");
+            assert!(std::rc::Rc::ptr_eq(
+                &lines,
+                &render_chat_lines(&mut state, 60)
+            ));
+        }
+        state.task_panel.is_visible = true;
+        state.is_transcript_mode = true;
+        state.clear_cache();
+        let text = render_chat_lines(&mut state, 60)
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<String>();
+        assert!(text.contains("TODO_CACHE_SENTINEL"));
     }
 
     #[test]

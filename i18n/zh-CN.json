@@ -497,6 +497,7 @@
   "agent.group.stopped": "{count} 个已停止",
   "tool.done": "完成",
   "ui.tasks.header": "Todo {count}",
+  "ui.tasks.updated": "已更新 {count} 项待办",
   "ui.tasks.summary": "{done} 完成 · {active} 进行中 · {open} 待处理",
   "ui.tasks.goals_header": "目标 {count}",
   "agent.group.tasks_running": "{total} 个后台任务中有 {running} 个正在运行…",

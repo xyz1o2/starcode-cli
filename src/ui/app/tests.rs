@@ -263,6 +263,87 @@ fn subagent_view_hides_main_progress_and_todo_then_restores_them() {
     assert_eq!(state.last_chat_height, main_chat_height);
 }
 
+/// 清单反复更新时，主聊天仍须显示实际正文和工具结果，而不是被重复清单挤走。
+#[test]
+fn repeated_todo_updates_keep_main_chat_output_visible() {
+    use crate::types::{ChatEntry, StarToolCall, StarToolCallFunction, ToolResult};
+    let mut state = ChatState::test_fixture();
+    state.typewriter.enabled = false;
+    state.is_processing = true;
+    state.auto_follow = true;
+    state.chat_history.clear();
+    state.task_panel.task_manager = crate::core::tasks::manager::TaskManager::new();
+    state.task_panel.active_goals.clear();
+    let todos: Vec<_> = (0..40)
+        .map(|index| {
+            let label = format!("TODO_ITEM_{index}");
+            state
+                .task_panel
+                .task_manager
+                .add_task(crate::core::tasks::models::TaskNode::new(label.clone()))
+                .unwrap();
+            serde_json::json!({"content": label, "status": "pending"})
+        })
+        .collect();
+    state.task_panel.is_visible = true;
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    for turn in 0..3 {
+        state
+            .chat_history
+            .push(ChatEntry::assistant("MAIN_REPLY_SENTINEL"));
+        let read = StarToolCall {
+            id: format!("read-{turn}"),
+            call_type: "function".into(),
+            function: StarToolCallFunction {
+                name: "Bash".into(),
+                arguments: r#"{"command":"pwd"}"#.into(),
+            },
+        };
+        let result = ToolResult {
+            success: true,
+            output: Some("MAIN_TOOL_OUTPUT_SENTINEL".into()),
+            error: None,
+            data: None,
+            llm_content: None,
+        };
+        state
+            .chat_history
+            .push(ChatEntry::tool_call("", read.clone()).with_streaming(false));
+        state
+            .chat_history
+            .push(ChatEntry::tool_result("", read, result.clone()));
+        let todo = StarToolCall {
+            id: format!("todo-{turn}"),
+            call_type: "function".into(),
+            function: StarToolCallFunction {
+                name: "TodoWrite".into(),
+                arguments: serde_json::json!({"todos": todos}).to_string(),
+            },
+        };
+        state
+            .chat_history
+            .push(ChatEntry::tool_call("", todo.clone()).with_streaming(false));
+        state
+            .chat_history
+            .push(ChatEntry::tool_result("", todo, result));
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        let area = state.last_chat_area.unwrap();
+        let chat = (area.y..area.bottom())
+            .map(|y| row_text(terminal.backend().buffer(), y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(chat.contains("MAIN_REPLY_SENTINEL"), "turn={turn}: {chat}");
+        assert!(
+            chat.contains("MAIN_TOOL_OUTPUT_SENTINEL"),
+            "turn={turn}: {chat}"
+        );
+        assert!(
+            !chat.contains("TODO_ITEM_39"),
+            "the pinned panel owns the checklist: {chat}"
+        );
+    }
+}
+
 #[test]
 fn compaction_animation_updates_in_the_live_page_and_leaves_no_residue() {
     let mut state = ChatState::test_fixture();
@@ -333,6 +414,30 @@ fn background_panel_leaves_no_residue_across_consecutive_frames() {
     assert!(row_text(terminal.backend().buffer(), panel.y + 1).contains("panel residue sentinel"));
     assert_eq!(state.last_chat_height + panel.height, chat_height);
 
+    // 即使后台任务超过视口容量，也不能把主聊天压缩成一行。
+    let template = state.active_agent_tasks["layout-agent"].clone();
+    for index in 0..30 {
+        let id = format!("layout-agent-{index}");
+        let mut task = template.clone();
+        task.task_id = id.clone();
+        state.active_agent_tasks.insert(id, task);
+    }
+    state.task_panel.is_visible = true;
+    state.task_panel.task_manager = crate::core::tasks::manager::TaskManager::new();
+    state.task_panel.active_goals.clear();
+    for index in 0..10 {
+        state
+            .task_panel
+            .task_manager
+            .add_task(crate::core::tasks::models::TaskNode::new(format!(
+                "Task {index}"
+            )))
+            .unwrap();
+    }
+    terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+    assert!(state.last_chat_height >= chat_height / 2);
+    assert!(state.last_input_area.unwrap().bottom() <= 24);
+    state.task_panel.is_visible = false;
     state.active_agent_tasks.clear();
     terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
     assert_eq!(state.last_bg_selector_area, None);
