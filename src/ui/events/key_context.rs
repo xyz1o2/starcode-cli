@@ -125,6 +125,7 @@ impl KeyContext {
         if state.show_provider_menu
             || state.show_session_menu
             || state.show_mention_hints
+            || state.mention_search.is_pending()
             || state.show_command_hints
         {
             return KeyContext::SuggestionOverlay;

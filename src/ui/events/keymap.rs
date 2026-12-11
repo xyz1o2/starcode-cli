@@ -274,6 +274,7 @@ pub fn map_key(state: &crate::ui::state::ChatState, key: &KeyEvent) -> Option<Ui
     let overlay = state.show_provider_menu
         || state.show_session_menu
         || state.show_mention_hints
+        || state.mention_search.is_pending()
         || state.show_command_hints;
     match key.code {
         KeyCode::Up if overlay => Some(UiAction::SelectPrev),
@@ -284,7 +285,9 @@ pub fn map_key(state: &crate::ui::state::ChatState, key: &KeyEvent) -> Option<Ui
             Some(UiAction::AcceptSuggestion)
         }
         KeyCode::Tab | KeyCode::Char('\t')
-            if state.show_mention_hints || state.show_command_hints =>
+            if state.show_mention_hints
+                || state.mention_search.is_pending()
+                || state.show_command_hints =>
         {
             Some(UiAction::AcceptCompletion)
         }

@@ -115,8 +115,7 @@ pub fn on_input_changed(state: &mut ChatState) {
     if should_suppress_hints(state) {
         state.show_command_hints = false;
         state.command_hints.clear();
-        state.show_mention_hints = false;
-        state.mention_hints.clear();
+        dismiss_mention_hints(state);
         return;
     }
 
@@ -308,6 +307,10 @@ pub fn handle_enter(state: &mut ChatState) -> bool {
         return true;
     }
 
+    if state.mention_search.is_pending() && !state.show_mention_hints {
+        // 首次查询尚未完成，Enter/Tab 不能误提交仍在补全的 @ 输入。
+        return true;
+    }
     if state.show_mention_hints && !state.mention_hints.is_empty() {
         accept_mention_hint(state);
         return true;
@@ -352,6 +355,10 @@ pub fn handle_enter(state: &mut ChatState) -> bool {
 pub fn handle_tab(state: &mut ChatState) -> bool {
     crate::ui::services::plugin_commands::invalidate_changed_root(state);
     discard_literal_command_hints(state);
+    if state.mention_search.is_pending() && !state.show_mention_hints {
+        // 首次查询尚未完成，Enter/Tab 不能误提交仍在补全的 @ 输入。
+        return true;
+    }
     if state.show_mention_hints && !state.mention_hints.is_empty() {
         accept_mention_hint(state);
         return true;
@@ -411,7 +418,24 @@ pub fn handle_tab(state: &mut ChatState) -> bool {
 /// 列出子项）。之前 Enter 选目录会自动展开子项，用户想引用整个目录却
 /// 被迫在弹窗里继续选，感觉是「选文件夹会连带」。
 fn accept_mention_hint(state: &mut ChatState) {
-    let selected = state.mention_hints[state.selected_mention_hint].clone();
+    let valid = last_at_token_start(&state.input).is_some_and(|(at, quoted)| {
+        std::env::current_dir().is_ok_and(|root| {
+            state
+                .mention_search
+                .matches(&root, at_token_frag(&state.input, at, quoted))
+        })
+    });
+    if !valid {
+        refresh_mention_hints(state);
+        return;
+    }
+    let Some(selected) = state
+        .mention_hints
+        .get(state.selected_mention_hint)
+        .cloned()
+    else {
+        return;
+    };
     let display = extract_mention_path(&selected).to_string();
     if display.is_empty() {
         return;
@@ -425,40 +449,139 @@ fn accept_mention_hint(state: &mut ChatState) {
     }
     // 没有 @ token 时提示不可能打开（refresh_mention_hints 只认 @ token），
     // 到这里就是外部直接改了状态，稳妥收场即可。
+    dismiss_mention_hints(state);
+}
+
+/// 关闭候选同时使在途结果失效，防止 Esc/接受目录后后台结果重新打开弹窗。
+pub(crate) fn dismiss_mention_hints(state: &mut ChatState) {
+    state.mention_search.cancel();
     state.show_mention_hints = false;
     state.mention_hints.clear();
+    state.selected_mention_hint = 0;
 }
 
 fn refresh_mention_hints(state: &mut ChatState) {
-    // @ token（含 @" 引号形式）优先：token 可跨空格
     if let Some((at, quoted)) = last_at_token_start(&state.input) {
-        let frag = at_token_frag(&state.input, at, quoted).trim();
-        let hints = crate::ui::services::file_search::search_files(frag);
-        if hints.is_empty() {
-            // 无匹配：关闭弹窗，不提供可选中的占位行
-            state.show_mention_hints = false;
-            state.mention_hints.clear();
-        } else {
-            state.show_mention_hints = true;
-            state.mention_hints = hints;
-            state.selected_mention_hint = 0;
-            state.show_command_hints = false;
+        if let Ok(root) = std::env::current_dir() {
+            let frag = at_token_frag(&state.input, at, quoted);
+            if state.mention_search.request(root, frag) {
+                // 新查询不能继续接受上一个查询的候选；实际匹配在事件批结束后发起。
+                state.show_mention_hints = false;
+                state.mention_hints.clear();
+                state.selected_mention_hint = 0;
+            }
+            return;
         }
-        return;
     }
+    // 只有活跃 @ token 触发搜索，裸 /、转义 @ 和闭合引号不触发。
+    dismiss_mention_hints(state);
+}
 
-    // 走到这里说明没有活跃的 @ token：不再让「末尾 token 恰好含 / 或以 . 开头」
-    // 触发目录弹窗 —— 之前裸 token 回退会在任意段落的词中间敲一个 `/`（甚至就是
-    // 裸 `/`）时把当前词当路径去 search_files，裸 `/` 更是列出文件系统根目录的
-    // 子项，表现为「打到一半突然吐出一个目录列表」。Claude Code 也只有 @ 触发。
-    state.show_mention_hints = false;
-    state.mention_hints.clear();
+/// 事件循环消费后台结果，并在用户未继续输入时刷新新建/删除的文件。
+pub(crate) fn poll_mention_hints(state: &mut ChatState) -> bool {
+    if !state.mention_search.is_active() {
+        return false;
+    }
+    let before = state.show_mention_hints;
+    if should_suppress_hints(state) || last_at_token_start(&state.input).is_none() {
+        dismiss_mention_hints(state);
+        return before;
+    }
+    // cwd 变化也必须使旧项目候选失效。
+    refresh_mention_hints(state);
+    let Some(hints) = state.mention_search.poll(std::time::Instant::now()) else {
+        return before != state.show_mention_hints;
+    };
+    if hints == state.mention_hints {
+        return before != state.show_mention_hints;
+    }
+    let selected = state.mention_hints.get(state.selected_mention_hint);
+    let next_selection = selected
+        .and_then(|path| hints.iter().position(|hint| hint == path))
+        .unwrap_or(0);
+    state.selected_mention_hint = next_selection;
+    state.show_mention_hints = !hints.is_empty();
+    state.mention_hints = hints;
+    if state.show_mention_hints {
+        state.show_command_hints = false;
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::state::ChatState;
+
+    async fn settle_mention_hints(state: &mut ChatState) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                poll_mention_hints(state);
+                if !state.mention_search.is_pending() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("文件候选应在后台完成");
+    }
+
+    #[test]
+    fn pending_file_search_routes_enter_and_tab_without_submitting() {
+        use crate::ui::events::{
+            key_context::KeyContext,
+            keymap::{self, UiAction},
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("See @Cargo");
+        on_input_changed(&mut state);
+        assert!(state.mention_search.is_pending());
+        assert_eq!(KeyContext::of(&state), KeyContext::SuggestionOverlay);
+        assert_eq!(
+            keymap::map_key(&state, &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiAction::AcceptSuggestion)
+        );
+        assert_eq!(
+            keymap::map_key(&state, &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            Some(UiAction::AcceptCompletion)
+        );
+        assert_eq!(
+            keymap::map_key(&state, &KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            None
+        );
+        assert!(handle_enter(&mut state));
+        assert!(handle_tab(&mut state));
+        assert_eq!(state.input, "See @Cargo");
+        dismiss_mention_hints(&mut state);
+        assert!(!state.mention_search.is_pending());
+        assert!(!poll_mention_hints(&mut state));
+        assert!(!state.show_mention_hints);
+    }
+
+    #[tokio::test]
+    async fn refreshing_same_query_preserves_the_selected_path() {
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("@Cargo");
+        on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
+        let selected = state
+            .mention_hints
+            .iter()
+            .position(|hint| hint == "Cargo.toml")
+            .unwrap();
+        state.selected_mention_hint = selected;
+        on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
+        assert_eq!(
+            state.mention_hints[state.selected_mention_hint],
+            "Cargo.toml"
+        );
+        dismiss_mention_hints(&mut state);
+        assert!(!poll_mention_hints(&mut state), "关闭候选不应自动重新激活");
+        assert!(!state.show_mention_hints);
+    }
 
     #[test]
     fn literal_at_markers_do_not_open_or_accept_file_hints() {
@@ -499,11 +622,12 @@ mod tests {
     }
 
     /// `@` 仍然在任意段落可用。
-    #[test]
-    fn at_token_mid_paragraph_still_opens() {
-        let mut state = ChatState::new();
+    #[tokio::test]
+    async fn at_token_mid_paragraph_still_opens() {
+        let mut state = ChatState::test_fixture();
         state.input = "看看 @Cargo".to_string();
         on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
         assert!(state.show_mention_hints, "段落中的 @ 要能打开提示");
         assert!(
             state.mention_hints.iter().any(|h| h.contains("Cargo.toml")),
@@ -513,11 +637,12 @@ mod tests {
     }
 
     /// 目录下钻：`@src/` 列出该目录的直接子项。
-    #[test]
-    fn at_dir_drills_into_children() {
-        let mut state = ChatState::new();
+    #[tokio::test]
+    async fn at_dir_drills_into_children() {
+        let mut state = ChatState::test_fixture();
         state.input = "见 @src/".to_string();
         on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
         assert!(
             state.show_mention_hints && !state.mention_hints.is_empty(),
             "@src/ 应列出子项"
@@ -531,11 +656,12 @@ mod tests {
 
     /// 紧贴文字的 `@`（前面没有空白）也要能触发 —— 发送侧
     /// `at_processor` 解析所有 `@`，UI 触发规则必须一致。
-    #[test]
-    fn at_attached_to_word_still_opens() {
-        let mut state = ChatState::new();
+    #[tokio::test]
+    async fn at_attached_to_word_still_opens() {
+        let mut state = ChatState::test_fixture();
         state.input = "看看@Cargo".to_string();
         on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
         assert!(state.show_mention_hints, "紧贴文字的 @ 要能打开提示");
         assert!(
             state.mention_hints.iter().any(|h| h.contains("Cargo.toml")),
@@ -546,11 +672,12 @@ mod tests {
 
     /// 选中目录 = 只选中目录本身：Enter 后提示关闭、token 定稿为 `@dir/`，
     /// 不自动展开子项（要下钻继续敲 `/`）。
-    #[test]
-    fn accepting_a_dir_selects_the_dir_only() {
-        let mut state = ChatState::new();
+    #[tokio::test]
+    async fn accepting_a_dir_selects_the_dir_only() {
+        let mut state = ChatState::test_fixture();
         state.input = "见 @src".to_string();
         on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
         assert!(state.show_mention_hints, "@src 应列出候选");
         let dir_idx = state
             .mention_hints
@@ -568,15 +695,17 @@ mod tests {
         // 定稿后继续敲 `/` 前的形态不会再弹提示（token 已被后续输入终结的
         // 场景由 last_at_token_start 的空白规则处理；`@src/` 尾斜杠触发下钻）。
         on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
         assert!(state.show_mention_hints, "@src/ 尾斜杠形态应保持下钻能力");
     }
 
     /// 引号形式闭合后 token 终结：继续打字不得再弹提示（乱弹回归）。
-    #[test]
-    fn closed_quoted_token_does_not_reopen_hints() {
-        let mut state = ChatState::new();
+    #[tokio::test]
+    async fn closed_quoted_token_does_not_reopen_hints() {
+        let mut state = ChatState::test_fixture();
         state.input = "读 @\"my file.txt\" 然后总结".to_string();
         on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
         assert!(
             !state.show_mention_hints,
             "闭合的 @\"...\" 不该再激活提示，实际 {:?}",
@@ -585,6 +714,7 @@ mod tests {
         // 未闭合的引号形式仍激活（用真实存在的路径，否则是「无匹配关闭」而非「token 终结」）
         state.input = "读 @\"src".to_string();
         on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
         assert!(state.show_mention_hints, "未闭合的 @\" 仍应激活提示");
     }
 
@@ -650,11 +780,12 @@ mod tests {
         assert_eq!(state.input, "/resume");
     }
 
-    #[test]
-    fn literal_input_still_offers_file_mentions() {
+    #[tokio::test]
+    async fn literal_input_still_offers_file_mentions() {
         let mut state = ChatState::test_fixture();
         state.set_user_input("See @Cargo".into());
         on_input_changed(&mut state);
+        settle_mention_hints(&mut state).await;
         assert!(state.show_mention_hints);
         assert!(state
             .mention_hints

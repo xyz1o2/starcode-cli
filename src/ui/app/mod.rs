@@ -42,7 +42,7 @@ pub struct RenderOutput {
     pub bg_selector_area: Option<Rect>,
 }
 
-fn scroll_to_bottom_area(chat_area: Rect) -> Option<Rect> {
+pub(crate) fn scroll_to_bottom_area(chat_area: Rect) -> Option<Rect> {
     if chat_area.width == 0 || chat_area.height == 0 {
         return None;
     }

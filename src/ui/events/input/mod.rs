@@ -54,8 +54,7 @@ use crate::ui::state::ChatState;
 fn clear_suggestion_overlays(state: &mut ChatState) {
     state.show_command_hints = false;
     state.command_hints.clear();
-    state.show_mention_hints = false;
-    state.mention_hints.clear();
+    crate::ui::services::suggestions::dismiss_mention_hints(state);
 }
 
 /// 关闭 provider / session 两个快捷菜单（薄封装，实现见 `ChatState`）。
@@ -1723,8 +1722,7 @@ async fn handle_text_input(
             state.show_help = false;
             state.show_command_hints = false;
             state.command_hints.clear();
-            state.show_mention_hints = false;
-            state.mention_hints.clear();
+            crate::ui::services::suggestions::dismiss_mention_hints(state);
             // 关闭 modal stack 栈顶（如果有）
             if let Some(closed) = state.pop_modal() {
                 if let crate::ui::state::modal::Modal::ThemePicker { prev_theme } = closed {

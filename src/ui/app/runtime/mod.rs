@@ -476,6 +476,9 @@ pub async fn run_ui_loop(
             }
         }
 
+        if crate::ui::services::suggestions::poll_mention_hints(state) {
+            needs_redraw = true;
+        }
         if crate::ui::services::plugin_commands::poll(state) {
             needs_redraw = true;
         }
@@ -755,7 +758,10 @@ pub async fn run_ui_loop(
         // 空闲且无动画时改为**阻塞等输入事件**，而不是睡一个帧预算再空转一轮 ——
         // 后者配合「恒为真的重绘门」等于 30Hz 满载轮询。
         // 有动画时仍按帧预算节流，让 spinner 保持目标帧率。
-        let wait = if needs_redraw || is_animating(state) {
+        let wait = if state.mention_search.is_pending() {
+            // 本地补全的结果队列不经过 agent channel，等待期间按帧消费完成结果。
+            framerate
+        } else if needs_redraw || is_animating(state) {
             framerate.saturating_sub(last_draw.elapsed())
         } else {
             PERIODIC_TICK_INTERVAL.saturating_sub(last_periodic_tick.elapsed())

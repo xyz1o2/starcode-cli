@@ -12,6 +12,28 @@ pub fn scroll_chat_by_lines(state: &mut ChatState, delta_lines: i32) {
     crate::ui::state::scroll_chat(state, delta_lines);
 }
 
+/// 点击聊天区右下角的「↓ New messages」提示条是否命中。
+///
+/// 矩形与 `app::render_page` 的绘制共用 `scroll_to_bottom_area`，提示条挪位置
+/// 时命中区跟着走；否则会出现「看得见却点不动」或者「点到空白也回底」。
+fn scroll_indicator_hit(state: &ChatState, col: u16, row: u16) -> bool {
+    // 只有 `show_scroll_to_bottom && !auto_follow` 时才画提示条。不画的时候
+    // 这一行属于聊天正文，点击必须照常起选区，不能被这里吃掉。
+    if !state.show_scroll_to_bottom || state.auto_follow {
+        return false;
+    }
+    let Some(chat_area) = state.last_chat_area else {
+        return false;
+    };
+    let Some(area) = crate::ui::app::scroll_to_bottom_area(chat_area) else {
+        return false;
+    };
+    col >= area.x
+        && col < area.x.saturating_add(area.width)
+        && row >= area.y
+        && row < area.y.saturating_add(area.height)
+}
+
 /// 鼠标位置落在**面板列表区**内时，返回那块矩形。
 ///
 /// 面板开着时鼠标事件一律先问这一句：命中就归面板处理，不命中才落回聊天区。
@@ -417,6 +439,13 @@ pub fn handle_mouse_event(state: &mut ChatState, m: MouseEvent) {
                 state.text_selection.clear();
                 return;
             }
+            // 提示条画在聊天区最底一行的**上层**，但 Down 若不先拦下，就会
+            // 落进下面的聊天命中并起选区 —— 表现为点提示条只选中了背后的文字。
+            if scroll_indicator_hit(state, m.column, m.row) {
+                state.auto_follow = true;
+                state.show_scroll_to_bottom = false;
+                return;
+            }
             if let Some((entry_idx, row, col)) = map_mouse_to_chat_position(state, m.column, m.row)
             {
                 // 一律先起选区。thinking / 工具头部的折叠切换延迟到松开且未拖动时
@@ -556,6 +585,68 @@ mod tests {
         state.last_chat_height = 5;
         state.scroll = 50;
         state
+    }
+
+    /// 点击「↓ New messages」提示条 = 回到底部并恢复自动跟随。
+    #[test]
+    fn clicking_new_messages_indicator_jumps_to_bottom() {
+        let chat = Rect::new(0, 0, 80, 24);
+        let mut state = ChatState::test_fixture();
+        state.last_chat_area = Some(chat);
+        // 视口 24 行、内容 30 行：右下角那一行正是提示条的位置。
+        state.last_item_heights = vec![30];
+        state.total_rendered_lines = 30;
+        state.auto_follow = false;
+        state.show_scroll_to_bottom = true;
+        state.scroll = 0;
+
+        let indicator =
+            crate::ui::app::scroll_to_bottom_area(chat).expect("80x24 聊天区应有提示条位置");
+        handle_mouse_event(
+            &mut state,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                indicator.x + 1,
+                indicator.y,
+            ),
+        );
+
+        assert!(state.auto_follow, "点提示条应恢复自动跟随");
+        assert!(!state.show_scroll_to_bottom, "恢复跟随后提示条应消失");
+        assert!(
+            !state.text_selection.is_selecting,
+            "点提示条不应对背后的聊天文字起选区"
+        );
+    }
+
+    /// 提示条没画出来时（已跟随底部），同一坐标必须照常交给聊天区。
+    #[test]
+    fn click_falls_through_when_indicator_is_hidden() {
+        let chat = Rect::new(0, 0, 80, 24);
+        let mut state = ChatState::test_fixture();
+        state.last_chat_area = Some(chat);
+        state.last_item_heights = vec![30];
+        state.total_rendered_lines = 30;
+        // auto_follow 时提示条不绘制，点击不能被提示条命中吃掉。
+        state.auto_follow = true;
+        state.show_scroll_to_bottom = true;
+        state.scroll = 0;
+
+        let indicator =
+            crate::ui::app::scroll_to_bottom_area(chat).expect("80x24 聊天区应有提示条位置");
+        handle_mouse_event(
+            &mut state,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                indicator.x + 1,
+                indicator.y,
+            ),
+        );
+
+        assert!(
+            state.text_selection.is_selecting,
+            "提示条不可见时点击应落回聊天区起选区"
+        );
     }
 
     #[test]

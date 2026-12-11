@@ -59,8 +59,7 @@ fn open(state: &mut ChatState, target: Target) {
             state.quick_menu_origin_palette = from_palette;
             state.show_command_hints = false;
             state.command_hints.clear();
-            state.show_mention_hints = false;
-            state.mention_hints.clear();
+            crate::ui::services::suggestions::dismiss_mention_hints(state);
             state.available_sessions.clear();
             state.selected_session_index = 0;
             state.open_session_menu();
