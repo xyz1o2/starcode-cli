@@ -2675,6 +2675,88 @@ async fn apply_agent_payload(state: &mut ChatState, payload: crate::types::Agent
         .unwrap();
 }
 
+/// 走真实更新入口，确保详情缓存覆盖乱序结果、重复增量、等长快照和清空。
+#[tokio::test]
+async fn teammate_cache_refreshes_for_incremental_results_and_snapshot_replacement() {
+    use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload};
+    use crate::ui::components::chat_history::{render_chat_lines, render_teammate_view};
+
+    let mut state = ChatState::test_fixture();
+    let call = StarToolCall {
+        id: "cached-call".into(),
+        call_type: "function".into(),
+        function: StarToolCallFunction {
+            name: "Read".into(),
+            arguments: r#"{"file_path":"src/lib.rs"}"#.into(),
+        },
+    };
+    let update = || {
+        AgentTaskUpdatePayload::new("cached-agent", "Explore").with_status(AgentTaskStatus::Running)
+    };
+    apply_agent_payload(
+        &mut state,
+        update().with_sub_entries(vec![
+            ChatEntry::assistant("original"),
+            ChatEntry::tool_call("", call.clone()).with_streaming(true),
+            ChatEntry::assistant("later text"),
+        ]),
+    )
+    .await;
+    // 冻结抬头时间，使重复回放的缓存复用断言不依赖墙钟。
+    let info = state.active_agent_tasks.get_mut("cached-agent").unwrap();
+    info.started_at = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    state.enter_teammate_view("cached-agent");
+    state.expanded_tool_call_ids.insert(call.id.clone());
+    let first = render_chat_lines(&mut state, 80);
+    assert_eq!(*first, render_teammate_view(&state, 80).unwrap());
+    let result = ChatEntry::tool_result(
+        "",
+        call.clone(),
+        ToolResult {
+            success: true,
+            output: Some("completed result".into()),
+            error: None,
+            data: None,
+            llm_content: None,
+        },
+    );
+    apply_agent_payload(&mut state, update().with_sub_entries(vec![result.clone()])).await;
+    let completed = render_chat_lines(&mut state, 80);
+    assert_eq!(*completed, render_teammate_view(&state, 80).unwrap());
+    assert_ne!(*first, *completed);
+    assert!(completed
+        .iter()
+        .any(|line| line.to_string().contains("completed result")));
+    // 重复结果不应清空或重建已经匹配的正文。
+    apply_agent_payload(&mut state, update().with_sub_entries(vec![result])).await;
+    assert!(std::rc::Rc::ptr_eq(
+        &completed,
+        &render_chat_lines(&mut state, 80)
+    ));
+
+    // 任务在未被查看时更新，切回后仍必须刷新对应缓存。
+    state.exit_teammate_view();
+    for text in ["new text", "new body"] {
+        apply_agent_payload(
+            &mut state,
+            update().with_sub_entries_snapshot(vec![ChatEntry::assistant(text)]),
+        )
+        .await;
+        state.enter_teammate_view("cached-agent");
+        let lines = render_chat_lines(&mut state, 80);
+        assert_eq!(*lines, render_teammate_view(&state, 80).unwrap());
+        assert!(lines.iter().any(|line| line.to_string().contains(text)));
+        state.exit_teammate_view();
+    }
+    apply_agent_payload(&mut state, update().with_sub_entries_snapshot(Vec::new())).await;
+    state.enter_teammate_view("cached-agent");
+    let empty = render_chat_lines(&mut state, 80);
+    assert_eq!(*empty, render_teammate_view(&state, 80).unwrap());
+    assert!(!empty
+        .iter()
+        .any(|line| line.to_string().contains("new body")));
+}
+
 /// 计数经过真实 chunk/runtime/UI 通道：在途调用不能被已完成次数的零值掩盖。
 #[tokio::test]
 async fn teammate_header_distinguishes_running_tools_from_completed_results() {

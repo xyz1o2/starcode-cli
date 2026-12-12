@@ -135,7 +135,16 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
     } else {
         prior.map(|i| i.sub_entries.clone()).unwrap_or_default()
     };
-    merge_sub_entries(&mut sub_entries, &args.new_sub_entries);
+    let dirty_from = merge_sub_entries(&mut sub_entries, &args.new_sub_entries);
+    // 快照可等长改写或清空正文；增量结果则可能回写较早的调用状态。
+    state.teammate_view_cache.invalidate_from(
+        &args.task_id,
+        if args.sub_entries_is_snapshot {
+            0
+        } else {
+            dirty_from
+        },
+    );
     // 进度 chunk 未携带这些字段时沿用旧值，避免状态行闪回 "Initializing…"
     // 失败终态缺正文时只保留之前的失败原因，不能把成功的工具活动当作错误。
     let last_tool_info = args.last_tool_info.clone().or_else(|| {
@@ -266,12 +275,14 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
 ///
 /// 工具事件按完成顺序到达，而调用按开始顺序记录；直接 append 会让并发结果
 /// 堆在 transcript 尾部。这里只关联带非空 ID 的工具条目，不凭工具名或文本去重。
+/// 返回最早变化的条目下标；重复回放未改动时为 usize::MAX。
 fn merge_sub_entries(
     existing: &mut Vec<crate::types::ChatEntry>,
     incoming: &[crate::types::ChatEntry],
-) {
+) -> usize {
     use crate::types::{ChatEntryType, EntryStatus};
 
+    let mut dirty_from = usize::MAX;
     for entry in incoming {
         let call_id = entry
             .tool_call
@@ -279,6 +290,7 @@ fn merge_sub_entries(
             .map(|call| call.id.as_str())
             .filter(|id| !id.is_empty());
         let Some(call_id) = call_id else {
+            dirty_from = dirty_from.min(existing.len());
             existing.push(entry.clone());
             continue;
         };
@@ -316,8 +328,10 @@ fn merge_sub_entries(
                     } else {
                         EntryStatus::SoftError
                     });
+                    dirty_from = dirty_from.min(insert_pos);
                     existing.insert(insert_pos, call_entry);
                 } else {
+                    dirty_from = dirty_from.min(existing.len());
                     existing.push(entry.clone());
                 }
             }
@@ -344,6 +358,7 @@ fn merge_sub_entries(
                         .tool_result
                         .as_ref()
                         .is_some_and(|result| result.success);
+                    dirty_from = dirty_from.min(call_pos);
                     let tool_call = &mut existing[call_pos];
                     tool_call.is_streaming = Some(false);
                     tool_call.status = Some(if success {
@@ -354,12 +369,17 @@ fn merge_sub_entries(
                     existing.insert(call_pos + 1, entry.clone());
                 } else {
                     // 保留尚未匹配的结果；调用晚到时由 ToolCall 分支插回结果之前。
+                    dirty_from = dirty_from.min(existing.len());
                     existing.push(entry.clone());
                 }
             }
-            _ => existing.push(entry.clone()),
+            _ => {
+                dirty_from = dirty_from.min(existing.len());
+                existing.push(entry.clone());
+            }
         }
     }
+    dirty_from
 }
 
 /// 决定一个**新** Agent 落在哪个 chat_history 条目上，返回该条目索引。

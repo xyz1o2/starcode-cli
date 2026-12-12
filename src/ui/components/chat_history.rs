@@ -67,6 +67,183 @@ impl DocumentCache {
     }
 }
 
+/// 子代理详情按任务保存独立缓存，切换时不丢弃其他任务或主历史的渲染结果。
+/// 每个任务只保留一份布局；条目增量从最早受影响的位置失效。
+#[derive(Debug)]
+pub(crate) struct TeammateViewCache(lru::LruCache<String, TeammateDocument>);
+
+impl Default for TeammateViewCache {
+    fn default() -> Self {
+        Self(lru::LruCache::new(std::num::NonZeroUsize::new(8).unwrap()))
+    }
+}
+
+impl TeammateViewCache {
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn invalidate_from(&mut self, task_id: &str, idx: usize) {
+        if let Some(document) = self.0.peek_mut(task_id) {
+            document.dirty_from = document.dirty_from.min(idx);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct TeammateLayout {
+    width: u16,
+    theme: crate::ui::themes::Theme,
+    transcript: bool,
+    verbose: bool,
+    expanded_tools: std::collections::HashSet<String>,
+    expanded_thinking: bool,
+    cancelling: bool,
+}
+
+impl TeammateLayout {
+    fn of(state: &ChatState, width: u16) -> Self {
+        Self {
+            width,
+            theme: state.theme_manager.current().clone(),
+            transcript: state.is_transcript_mode,
+            verbose: state.ui_verbose,
+            expanded_tools: state.expanded_tool_call_ids.clone(),
+            expanded_thinking: state.is_thinking_expanded(usize::MAX, true),
+            cancelling: state.cancelling_since.is_some(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TeammateEntryCache {
+    lines: Vec<Line<'static>>,
+    // 运行灯、思考标记与耗时可在无正文增量时变化，不能被冻结在缓存中。
+    animation: (Option<Color>, Option<&'static str>, u64),
+}
+
+fn teammate_animation_key(
+    state: &ChatState,
+    entry: &crate::types::ChatEntry,
+) -> (Option<Color>, Option<&'static str>, u64) {
+    if entry.is_streaming != Some(true) {
+        return (None, None, 0);
+    }
+    let color = (entry.entry_type == ChatEntryType::ToolCall).then(|| {
+        super::tool_render::tool_status_color(state, entry, state.theme_manager.current())
+    });
+    let thinking = entry.reasoning_content.is_some();
+    let marker =
+        thinking.then(|| super::common::spinner::get_thinking_marker_frame(state.animation_tick));
+    let elapsed = if thinking {
+        entry
+            .reasoning_started_at
+            .map(|start| start.elapsed().as_secs())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (color, marker, elapsed)
+}
+
+#[derive(Debug)]
+struct TeammateDocument {
+    layout: TeammateLayout,
+    header: Vec<Line<'static>>,
+    entries: Vec<TeammateEntryCache>,
+    lines: std::rc::Rc<Vec<Line<'static>>>,
+    dirty_from: usize,
+}
+
+fn render_cached_teammate_view(
+    state: &mut ChatState,
+    width: u16,
+) -> Option<std::rc::Rc<Vec<Line<'static>>>> {
+    let task_id = state.viewing_agent_task_id.clone()?;
+    let layout = TeammateLayout::of(state, width);
+    let header = render_teammate_header(state, width)?;
+    let info = state.active_agent_tasks.get(&task_id)?;
+    // 暂时移出以同时只读 state；放回时仍按真实访问维护 LRU 顺序。
+    let mut document = state
+        .teammate_view_cache
+        .0
+        .pop(&task_id)
+        .unwrap_or_else(|| TeammateDocument {
+            layout: TeammateLayout::of(state, width),
+            header: Vec::new(),
+            entries: Vec::new(),
+            lines: std::rc::Rc::new(Vec::new()),
+            dirty_from: 0,
+        });
+    if document.layout != layout {
+        document.entries.clear();
+        document.header.clear();
+        document.lines = std::rc::Rc::new(Vec::new());
+        document.layout = layout;
+        document.dirty_from = 0;
+    }
+    let header_changed = document.header != header;
+    let removed_entries = document.entries.len() > info.sub_entries.len();
+    let mut changed_entries = Vec::new();
+    document.entries.truncate(info.sub_entries.len());
+    for (idx, entry) in info.sub_entries.iter().enumerate() {
+        let animation = teammate_animation_key(state, entry);
+        if idx >= document.entries.len()
+            || idx >= document.dirty_from
+            || document.entries[idx].animation != animation
+        {
+            let cached = TeammateEntryCache {
+                lines: render_teammate_entry(state, &info.sub_entries, idx, width),
+                animation,
+            };
+            if idx < document.entries.len() {
+                if document.entries[idx].lines != cached.lines {
+                    changed_entries.push((idx, document.entries[idx].lines.len()));
+                }
+                document.entries[idx] = cached;
+            } else {
+                changed_entries.push((idx, 0));
+                document.entries.push(cached);
+            }
+        }
+    }
+    if header_changed || removed_entries || !changed_entries.is_empty() {
+        // 普通帧只有缓存自己持有 Rc；动画/秒级表头仅替换变化的行，
+        // 不因一盏运行灯换色而深拷贝整份转录。外部持有旧帧时由 Rc 保证快照不变。
+        let lines = std::rc::Rc::make_mut(&mut document.lines);
+        if header_changed {
+            lines.splice(..document.header.len(), header.iter().cloned());
+        }
+        let mut row = header.len();
+        let mut changed = changed_entries.into_iter().peekable();
+        for (idx, entry) in document.entries.iter().enumerate() {
+            if changed
+                .peek()
+                .is_some_and(|(changed_idx, _)| *changed_idx == idx)
+            {
+                let (_, old_len) = changed.next().unwrap();
+                if old_len == entry.lines.len() {
+                    lines[row..row + old_len].clone_from_slice(&entry.lines);
+                } else {
+                    lines.splice(row..row + old_len, entry.lines.iter().cloned());
+                }
+            }
+            row += entry.lines.len();
+        }
+        lines.truncate(row);
+    }
+    document.header = header;
+    document.dirty_from = usize::MAX;
+    let lines = document.lines.clone();
+    state.teammate_view_cache.0.put(task_id, document);
+    if let Some(range) = crate::ui::selection::SelectionRange::resolve(&state.text_selection) {
+        let mut selected = (*lines).clone();
+        crate::ui::selection::apply_highlight(&mut selected, &range, 0);
+        return Some(std::rc::Rc::new(selected));
+    }
+    Some(lines)
+}
+
 /// 判断“这份文档还能不能复用”的指纹。
 ///
 /// 覆盖所有会改变渲染结果、但**不一定**经过 `mark_dirty` 的输入：
@@ -236,14 +413,12 @@ pub fn render_chat_lines(
         state.virtual_list.mark_all_dirty();
         state.rendered_theme = Some(theme);
     }
-    // 后台代理详情视图不缓存：它的行数少，且内容来自 `active_agent_tasks`
-    // （带每秒变化的耗时），放进按 `chat_history` 尺寸分配的缓存里只会互相污染。
+    // 子转录使用独立的有界任务缓存，不能复用主历史的条目下标。
     if state.viewing_agent_task_id.is_some() {
-        let mut lines = build_document(state, area_width);
-        if let Some(range) = crate::ui::selection::SelectionRange::resolve(&state.text_selection) {
-            crate::ui::selection::apply_highlight(&mut lines, &range, 0);
+        if let Some(lines) = render_cached_teammate_view(state, area_width) {
+            return lines;
         }
-        return std::rc::Rc::new(lines);
+        state.exit_teammate_view();
     }
 
     // 清单显隐会切换 Todo 回执/正文，两层缓存必须同时失效。
@@ -287,17 +462,6 @@ pub fn render_chat_lines(
 }
 
 fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> {
-    // 详情视图优先：`viewing_agent_task_id` 有值时整块聊天区换成那个后台代理的输出。
-    // 刻意不走 virtual_list / rendered_cache —— 那两者的下标是按 `chat_history` 尺寸分配的，
-    // 塞进另一份条目列表会互相污染高度缓存。详情视图行数有限，每帧全量渲染即可。
-    if state.viewing_agent_task_id.is_some() {
-        if let Some(lines) = render_teammate_view(state, area_width) {
-            return lines;
-        }
-        // 任务已经不在 active_agent_tasks 里（理论上不会发生，只插不删）——退回主会话
-        state.exit_teammate_view();
-    }
-
     let history_len = state.chat_history.len();
     if history_len == 0 {
         return Vec::new();
@@ -502,10 +666,7 @@ fn delegated_scope_from_main(state: &ChatState, task_id: &str) -> Option<String>
 
 /// 渲染后台代理详情：main 的原始需求范围、统计及子转录共用真实聊天绘制路径。
 /// 找不到任务时退回主会话；子条目继续复用工具与消息的 block 构造器。
-pub(crate) fn render_teammate_view(
-    state: &ChatState,
-    area_width: u16,
-) -> Option<Vec<Line<'static>>> {
+fn render_teammate_header(state: &ChatState, area_width: u16) -> Option<Vec<Line<'static>>> {
     let task_id = state.viewing_agent_task_id.as_deref()?;
     let info = state.active_agent_tasks.get(task_id)?;
     let theme = state.theme_manager.current();
@@ -653,40 +814,63 @@ pub(crate) fn render_teammate_view(
         return Some(lines);
     }
 
-    let wrap_width = area_width.saturating_sub(2) as usize;
-    for (idx, sub) in info.sub_entries.iter().enumerate() {
-        if entry_is_hidden(state, sub) {
-            continue;
-        }
-        if entry_leading_blank_rows(state, &info.sub_entries, idx) > 0 {
-            lines.push(Line::from(""));
-        }
-        let blocks = if super::tool_render::is_tool_entry(sub) {
-            super::tool_render::render_tool_entry_blocks(
-                state,
-                sub,
-                usize::MAX,
-                area_width,
-                false,
-                false,
-                false,
-            )
-        } else {
-            // `usize::MAX` 只用于 thinking 展开态的键；子条目不参与主历史的展开状态，
-            // 传一个不会与真实下标碰撞的哨兵即可。子转录始终显示折叠头（不走隐藏规则）。
-            super::message_render::render_non_tool_entry_blocks(
-                state,
-                sub,
-                usize::MAX,
-                wrap_width,
-                true,
-            )
-        };
-        for b in blocks {
-            lines.extend(b);
-        }
-    }
+    Some(lines)
+}
 
+fn render_teammate_entry(
+    state: &ChatState,
+    entries: &[crate::types::ChatEntry],
+    idx: usize,
+    area_width: u16,
+) -> Vec<Line<'static>> {
+    let sub = &entries[idx];
+    if entry_is_hidden(state, sub) {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if entry_leading_blank_rows(state, entries, idx) > 0 {
+        lines.push(Line::from(""));
+    }
+    let blocks = if super::tool_render::is_tool_entry(sub) {
+        super::tool_render::render_tool_entry_blocks(
+            state,
+            sub,
+            usize::MAX,
+            area_width,
+            false,
+            false,
+            false,
+        )
+    } else {
+        // 子条目不参与主历史的下标、展开态和打字机进度。
+        super::message_render::render_non_tool_entry_blocks(
+            state,
+            sub,
+            usize::MAX,
+            area_width.saturating_sub(2) as usize,
+            true,
+        )
+    };
+    lines.extend(blocks.into_iter().flatten());
+    lines
+}
+
+pub(crate) fn render_teammate_view(
+    state: &ChatState,
+    area_width: u16,
+) -> Option<Vec<Line<'static>>> {
+    let mut lines = render_teammate_header(state, area_width)?;
+    let info = state
+        .active_agent_tasks
+        .get(state.viewing_agent_task_id.as_deref()?)?;
+    for idx in 0..info.sub_entries.len() {
+        lines.extend(render_teammate_entry(
+            state,
+            &info.sub_entries,
+            idx,
+            area_width,
+        ));
+    }
     Some(lines)
 }
 
@@ -2008,6 +2192,160 @@ mod teammate_view_tests {
                 assert_eq!(render_entry_lines(&state, 0, width), main);
             }
         }
+    }
+
+    fn cached_teammate_fixture(id: &str) -> crate::ui::state::store::AgentTaskInfo {
+        let started_at = std::time::Instant::now();
+        crate::ui::state::store::AgentTaskInfo {
+            task_id: id.into(),
+            agent_type: "Explore".into(),
+            description: format!("inspect {id}"),
+            status: crate::types::AgentTaskStatus::Completed,
+            tool_use_count: 0,
+            tokens: 0,
+            is_async: true,
+            is_resolved: true,
+            is_error: false,
+            last_tool_info: None,
+            name: None,
+            task_description: None,
+            started_at,
+            finished_at: Some(started_at + std::time::Duration::from_millis(1200)),
+            sub_entries: vec![crate::types::ChatEntry::assistant("cached response 中文")],
+            entry_idx: 0,
+        }
+    }
+
+    #[test]
+    fn teammate_cache_reuses_long_documents_across_scroll_and_task_switches() {
+        use std::rc::Rc;
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        state.chat_history = vec![crate::types::ChatEntry::assistant("main conversation")];
+        let main = render_chat_lines(&mut state, 80);
+        let generation = state.virtual_list.generation();
+        let mut documents = Vec::new();
+        for id in ["explore-a", "explore-b", "explore-c"] {
+            let mut task = cached_teammate_fixture(id);
+            task.sub_entries = (0..120)
+                .map(|idx| crate::types::ChatEntry::assistant(format!(
+                    "## {id} {idx}\n\nDetails with **markdown** and 中文.\n\n```rust\nlet ready = true;\n```"
+                )))
+                .collect();
+            state.active_agent_tasks.insert(id.into(), task);
+            state.enter_teammate_view(id);
+            let first = render_chat_lines(&mut state, 80);
+            assert_eq!(*first, render_teammate_view(&state, 80).unwrap());
+            for scroll in [0, 12, 150, 75] {
+                state.scroll = scroll;
+                assert!(Rc::ptr_eq(&first, &render_chat_lines(&mut state, 80)));
+            }
+            documents.push((id, first));
+        }
+        for (id, lines) in &documents {
+            state.enter_teammate_view(id);
+            assert!(Rc::ptr_eq(lines, &render_chat_lines(&mut state, 80)));
+        }
+        state.exit_teammate_view();
+        assert_eq!(state.virtual_list.generation(), generation);
+        assert!(Rc::ptr_eq(&main, &render_chat_lines(&mut state, 80)));
+    }
+
+    #[test]
+    fn teammate_cache_tracks_layout_selection_and_bounded_lru() {
+        let mut state = ChatState::test_fixture();
+        for idx in 0..10 {
+            let id = format!("task-{idx}");
+            state
+                .active_agent_tasks
+                .insert(id.clone(), cached_teammate_fixture(&id));
+            state.enter_teammate_view(&id);
+            render_chat_lines(&mut state, 80);
+            if idx == 7 {
+                // 访问最旧条目应刷新 LRU，而不是按创建顺序或随机淘汰。
+                state.enter_teammate_view("task-0");
+                render_chat_lines(&mut state, 80);
+            }
+        }
+        assert_eq!(state.teammate_view_cache.0.len(), 8);
+        assert!(state.teammate_view_cache.0.contains("task-0"));
+        assert!(!state.teammate_view_cache.0.contains("task-1"));
+        assert!(!state.teammate_view_cache.0.contains("task-2"));
+        for width in [24, 96, 44] {
+            for transcript in [false, true] {
+                state.is_transcript_mode = transcript;
+                assert_eq!(
+                    *render_chat_lines(&mut state, width),
+                    render_teammate_view(&state, width).unwrap()
+                );
+            }
+        }
+        assert!(state.theme_manager.set_theme("light"));
+        let lines = render_chat_lines(&mut state, 44);
+        assert_eq!(*lines, render_teammate_view(&state, 44).unwrap());
+        state.text_selection.start = Some((0, 0));
+        state.text_selection.end = Some((0, 2));
+        state.text_selection.start_entry_idx = Some(0);
+        state.text_selection.end_entry_idx = Some(0);
+        assert_ne!(*render_chat_lines(&mut state, 44), *lines);
+        state.enter_teammate_view("task-0");
+        assert!(!state.text_selection.has_selection());
+        state.clear_cache();
+        assert!(state.teammate_view_cache.0.is_empty());
+    }
+
+    #[test]
+    fn teammate_cache_animates_without_copying_static_transcript_lines() {
+        let mut state = ChatState::test_fixture();
+        let mut task = cached_teammate_fixture("animated");
+        let call = crate::types::StarToolCall {
+            id: "live-tool".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Read".into(),
+                arguments: r#"{"file_path":"src/lib.rs"}"#.into(),
+            },
+        };
+        task.sub_entries
+            .push(crate::types::ChatEntry::tool_call("", call).with_streaming(true));
+        task.sub_entries.push(
+            crate::types::ChatEntry::assistant("")
+                .with_reasoning("Inspecting the file")
+                .with_streaming(true),
+        );
+        state.active_agent_tasks.insert("animated".into(), task);
+        state.enter_teammate_view("animated");
+        let first = render_chat_lines(&mut state, 80);
+        let static_row = first
+            .iter()
+            .position(|line| line.to_string().contains("cached response"))
+            .unwrap();
+        let first_marker = first.last().unwrap().to_string();
+        let static_text_ptr = first[static_row].spans[0].content.as_ptr();
+        let document_ptr = std::rc::Rc::as_ptr(&first);
+        drop(first);
+        state.animation_tick = 9;
+        let animated = render_chat_lines(&mut state, 80);
+        assert_eq!(std::rc::Rc::as_ptr(&animated), document_ptr);
+        assert_eq!(
+            animated[static_row].spans[0].content.as_ptr(),
+            static_text_ptr
+        );
+        assert_ne!(animated.last().unwrap().to_string(), first_marker);
+        assert_eq!(*animated, render_teammate_view(&state, 80).unwrap());
+        drop(animated);
+        // 秒级表头更新也不能重排静态正文。
+        state
+            .active_agent_tasks
+            .get_mut("animated")
+            .unwrap()
+            .tool_use_count = 3;
+        let updated = render_chat_lines(&mut state, 80);
+        assert_eq!(
+            updated[static_row].spans[0].content.as_ptr(),
+            static_text_ptr
+        );
+        assert_eq!(*updated, render_teammate_view(&state, 80).unwrap());
     }
 
     #[test]

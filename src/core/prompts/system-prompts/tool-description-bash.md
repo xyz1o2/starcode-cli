@@ -8,7 +8,7 @@ Execute shell command in persistent bash session.
 **Use for**: project-selected tests, compilation/builds, lint/format checks, package install, git ops, system commands.
 **NOT for**: file read/edit/write/search — use `Read`/`Edit`/`Write`/`Grep`/`Glob`.
 
-IMPORTANT: Avoid using this tool to run `find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo` commands, unless explicitly instructed or after you have verified that a dedicated tool cannot accomplish your task. Instead, use the appropriate dedicated tool as this will provide a much better experience for the user:
+IMPORTANT: Use dedicated tools instead of `find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo`, unless explicitly instructed or a dedicated tool cannot accomplish the task:
 
   - File search: Use Glob (NOT find); directory listing: Use LS (NOT ls)
   - Content search: Use Grep (NOT grep or rg)
@@ -16,8 +16,6 @@ IMPORTANT: Avoid using this tool to run `find`, `grep`, `cat`, `head`, `tail`, `
   - Edit files: Use Edit (NOT sed/awk)
   - Write files: Use Write (NOT echo >/cat <<EOF)
   - Communication: Output text directly (NOT echo/printf)
-
-While the Bash tool can do similar things, it's better to use the built-in tools as they provide a better user experience and make it easier to review tool calls and give permission.
 
 # Project verification
 - Read project instructions and build/test/lint configuration before selecting commands; choose checks for the changed scope, available toolchain, and user constraints. Do not assume a language or a default checker.

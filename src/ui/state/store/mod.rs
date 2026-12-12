@@ -351,6 +351,8 @@ pub struct ChatState {
     pub last_rendered_stream_key: HashMap<usize, (usize, usize, usize)>,
     /// 整份聊天文档的扁平行缓存，见 `components::chat_history::DocumentCache`。
     pub document_cache: Option<crate::ui::components::chat_history::DocumentCache>,
+    /// 与主历史分离的子代理详情缓存，按任务 LRU 复用。
+    pub(crate) teammate_view_cache: crate::ui::components::chat_history::TeammateViewCache,
     /// 打字机显示层：只影响“这一刻露出多少字符”，不改 `entry.content`。
     pub typewriter: crate::ui::state::typewriter::TypewriterState,
     // =========================================
@@ -1207,6 +1209,7 @@ impl ChatState {
             rendered_theme: None,
             last_rendered_stream_key: HashMap::new(),
             document_cache: None,
+            teammate_view_cache: Default::default(),
             typewriter: crate::ui::state::typewriter::TypewriterState::new(),
             modal_stack: Vec::new(),
             mcp_modal_servers: Vec::new(),
@@ -1485,6 +1488,7 @@ impl ChatState {
         self.last_rendered_stream_key.clear();
         self.streaming_height_floor.clear();
         self.document_cache = None;
+        self.teammate_view_cache.clear();
         self.virtual_list.mark_all_dirty();
     }
 
@@ -1738,7 +1742,9 @@ impl ChatState {
         if self.subagent_input_target.is_none() && !self.input.is_empty() {
             self.subagent_input_target = Some(task_id.to_string());
         }
-        self.invalidate_render_cache();
+        // 详情文档拥有独立下标和布局 key；切换不丢弃主会话或其他任务的缓存。
+        // 清掉旧坐标选区，防止切换后高亮/复制落到另一份文档。
+        self.text_selection = TextSelection::new();
     }
 
     /// 退出详情视图，回到主会话（对标 `exitTeammateView`）。
@@ -1748,7 +1754,7 @@ impl ChatState {
                 self.paste_in_progress = false;
                 self.paste_end_time = Some(Instant::now());
             }
-            self.invalidate_render_cache();
+            self.text_selection = TextSelection::new();
         }
     }
 
