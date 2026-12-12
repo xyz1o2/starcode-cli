@@ -32,6 +32,7 @@ mod tests {
         bus: Arc<crate::core::confirmation_bus::MessageBus>,
         model: crate::agent::model_switch::ModelSwitchCell,
         deferred: DeferredRuntimeActions,
+        hook_once_ledger: crate::core::hooks::runner::OnceLedger,
     }
 
     impl Harness {
@@ -57,6 +58,7 @@ mod tests {
                     signal: Arc::new(Notify::new()),
                     model: crate::agent::model_switch::new_cell(),
                     deferred: DeferredRuntimeActions::default(),
+                    hook_once_ledger: crate::core::hooks::runner::OnceLedger::new(),
                 },
                 requests,
                 events,
@@ -74,6 +76,7 @@ mod tests {
                 input_intent: crate::types::InputIntent::Literal,
                 current_model_snapshot: "test",
                 project_root: None,
+                hook_once_ledger: &self.hook_once_ledger,
                 abort_flag: &self.abort,
                 steering_queue: &self.queue,
                 steering_signal: &self.signal,
@@ -837,6 +840,7 @@ pub struct StreamingSessionContext<'a> {
     pub images: &'a [crate::types::ImageAttachment],
     pub current_model_snapshot: &'a str,
     pub project_root: Option<&'a Path>,
+    pub hook_once_ledger: &'a crate::core::hooks::runner::OnceLedger,
     pub abort_flag: &'a Arc<std::sync::atomic::AtomicBool>,
     pub steering_queue: &'a Arc<AsyncMessageQueue<(u64, crate::types::UserInput)>>,
     pub steering_signal: &'a Arc<Notify>,
@@ -856,6 +860,7 @@ impl StreamingSessionContext<'_> {
             user_message: self.user_message,
             current_model_snapshot: self.current_model_snapshot,
             project_root: self.project_root,
+            hook_once_ledger: self.hook_once_ledger,
             abort_flag: self.abort_flag,
             steering_queue: self.steering_queue,
             steering_signal: self.steering_signal,

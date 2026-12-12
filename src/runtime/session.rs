@@ -89,6 +89,7 @@ pub struct StreamingRequestContext<'a> {
     pub user_message: &'a str,
     pub current_model_snapshot: &'a str,
     pub project_root: Option<&'a Path>,
+    pub hook_once_ledger: &'a crate::core::hooks::runner::OnceLedger,
     pub abort_flag: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub steering_queue: &'a Arc<AsyncMessageQueue<(u64, crate::types::UserInput)>>,
     pub steering_signal: &'a Arc<Notify>,
@@ -147,6 +148,7 @@ pub async fn handle_streaming_request(
                 context.project_root,
                 context.user_message,
                 "user_abort",
+                context.hook_once_ledger,
             )
             .await;
             let _ = context
@@ -157,8 +159,10 @@ pub async fn handle_streaming_request(
                 })
                 .await;
             crate::runtime::hooks::emit_notification_hook(
+                context.project_root,
                 "Status: operation cancelled by user (ESC)",
                 "user_abort",
+                context.hook_once_ledger,
             )
             .await;
             // Done 由流的拥有者在排空并交还原生上下文后统一发布。
@@ -943,6 +947,7 @@ mod tests {
                 user_message: "lead turn remains active",
                 current_model_snapshot: "model-a",
                 project_root: None,
+                hook_once_ledger: &crate::core::hooks::runner::OnceLedger::new(),
                 abort_flag: &abort_flag,
                 steering_queue: &steering_queue,
                 steering_signal: &steering_signal,
@@ -1005,6 +1010,7 @@ mod tests {
                 user_message: "test",
                 current_model_snapshot: "active-model",
                 project_root: None,
+                hook_once_ledger: &crate::core::hooks::runner::OnceLedger::new(),
                 abort_flag: &abort_flag,
                 steering_queue: &steering_queue,
                 steering_signal: &steering_signal,
@@ -1052,6 +1058,7 @@ mod tests {
                 user_message: "test",
                 current_model_snapshot: "local-model",
                 project_root: None,
+                hook_once_ledger: &crate::core::hooks::runner::OnceLedger::new(),
                 abort_flag: &abort_flag,
                 steering_queue: &steering_queue,
                 steering_signal: &steering_signal,
@@ -1105,6 +1112,7 @@ mod tests {
                 user_message: "test",
                 current_model_snapshot: "active-model",
                 project_root: None,
+                hook_once_ledger: &crate::core::hooks::runner::OnceLedger::new(),
                 abort_flag: &abort_flag,
                 steering_queue: &steering_queue,
                 steering_signal: &steering_signal,
@@ -1153,6 +1161,7 @@ mod tests {
                 user_message: "fixture turn",
                 current_model_snapshot: "active-model",
                 project_root: None,
+                hook_once_ledger: &crate::core::hooks::runner::OnceLedger::new(),
                 abort_flag: &abort_flag,
                 steering_queue: &steering_queue,
                 steering_signal: &steering_signal,
@@ -1194,6 +1203,7 @@ mod tests {
                 user_message: "test",
                 current_model_snapshot: "active-model",
                 project_root: None,
+                hook_once_ledger: &crate::core::hooks::runner::OnceLedger::new(),
                 abort_flag: &abort_flag,
                 steering_queue: &steering_queue,
                 steering_signal: &steering_signal,
@@ -1332,7 +1342,9 @@ pub async fn apply_deferred_runtime_actions(
                 kind: StreamStartKind::Operation,
             })
             .await;
-        let pre_compact_summary = crate::runtime::hooks::run_pre_compact_hooks(project_root).await;
+        let pre_compact_summary =
+            crate::runtime::hooks::run_pre_compact_hooks(project_root, &agent.hook_once_ledger())
+                .await;
         for note in pre_compact_summary.assistant_notes {
             let _ = tx
                 .send(StreamMessage::AssistantNote {

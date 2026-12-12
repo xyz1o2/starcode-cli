@@ -706,7 +706,8 @@ impl Agent {
         }
 
         // After model hook
-        if let Err(reason) = hooks::run_stage_hooks(
+        if let Err(reason) = hooks::run_stage_hooks_scoped(
+            &self.config,
             user_input,
             crate::core::hooks::store::ManagedHookEvent::AfterModel,
             "after_model",
@@ -865,7 +866,8 @@ impl Agent {
                 *request_messages = compact_result.messages;
                 // 压缩完成 —— 外部 harness 靠这个事件知道上下文被裁过
                 // （以及裁了多少），否则它看到的 token 曲线会毫无征兆地掉一截。
-                crate::agent::hooks::run_post_compact_hook(
+                crate::agent::hooks::run_post_compact_hook_scoped(
+                    &self.config,
                     before_tokens,
                     crate::agent::compact::token_counter::count_tokens(request_messages),
                 )
@@ -1029,7 +1031,8 @@ impl Agent {
                 let compact_result = self.compact_manager.compact(messages);
                 if compact_result.was_compacted {
                     *messages = compact_result.messages;
-                    crate::agent::hooks::run_post_compact_hook(
+                    crate::agent::hooks::run_post_compact_hook_scoped(
+                        &self.config,
                         before_tokens,
                         crate::agent::compact::token_counter::count_tokens(messages),
                     )

@@ -80,6 +80,11 @@ impl StarAgent {
         self.inner.config.runtime_agent_hub()
     }
 
+    /// UI 生命周期与每轮内部 Agent 共用同一份 hook 会话账本。
+    pub(crate) fn hook_once_ledger(&self) -> crate::core::hooks::runner::OnceLedger {
+        self.inner.config.hook_once_ledger.clone()
+    }
+
     /// 后台子代理的共享任务注册表，供运行时控制请求定向取消任务。
     pub(crate) fn runtime_subagent_tasks(
         &self,

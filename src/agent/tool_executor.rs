@@ -812,7 +812,8 @@ impl ToolExecutor {
                     _ => "denied by policy".to_string(),
                 };
                 Self::publish_policy_rejection(&bus, tool_name, args).await;
-                crate::agent::hooks::run_permission_denied_hook(
+                crate::agent::hooks::run_permission_denied_hook_scoped(
+                    &self.config,
                     &crate::types::StarToolCall {
                         id: originating_tool_call_id.to_string(),
                         call_type: "function".to_string(),
@@ -869,7 +870,8 @@ impl ToolExecutor {
             tool_name, card_source
         ));
 
-        crate::agent::hooks::run_permission_request_hook(
+        crate::agent::hooks::run_permission_request_hook_scoped(
+            &self.config,
             &crate::types::StarToolCall {
                 id: originating_tool_call_id.to_string(),
                 call_type: "function".to_string(),
@@ -1066,7 +1068,8 @@ impl ToolExecutor {
                     Self::publish_policy_rejection(bus, tool_name, args).await;
                     // 外部 harness 需要区分「被策略拒绝」和「被用户拒绝」——
                     // 前者是配置问题，后者是一次性决定。
-                    crate::agent::hooks::run_permission_denied_hook(
+                    crate::agent::hooks::run_permission_denied_hook_scoped(
+                        &self.config,
                         &crate::types::StarToolCall {
                             id: originating_tool_call_id.to_string(),
                             call_type: "function".to_string(),
@@ -1082,7 +1085,8 @@ impl ToolExecutor {
                 }
                 PolicyDecision::DenyWithReason(reason) => {
                     Self::publish_policy_rejection(bus, tool_name, args).await;
-                    crate::agent::hooks::run_permission_denied_hook(
+                    crate::agent::hooks::run_permission_denied_hook_scoped(
+                        &self.config,
                         &crate::types::StarToolCall {
                             id: originating_tool_call_id.to_string(),
                             call_type: "function".to_string(),
@@ -1272,7 +1276,8 @@ impl ToolExecutor {
 
         // 通知外部 harness「有一个工具在等人批准」—— 它需要 tool_call_id 才能
         // 用 remote inbox 的 `approve_tool` 应答。
-        crate::agent::hooks::run_permission_request_hook(
+        crate::agent::hooks::run_permission_request_hook_scoped(
+            &self.config,
             &crate::types::StarToolCall {
                 id: originating_tool_call_id.to_string(),
                 call_type: "function".to_string(),

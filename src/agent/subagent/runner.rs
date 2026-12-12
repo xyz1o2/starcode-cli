@@ -349,6 +349,8 @@ impl StarAgentRunner {
         let kind = request.subagent_type.as_str().to_owned();
         let project_root = self.project_root();
         let mut configured = (*self.config).clone();
+        // 子代理是独立会话：派生 Config 必须换新的 once 账本，不与父会话共享。
+        configured.reset_hook_once_ledger();
         let custom_configuration = if matches!(
             request.subagent_type,
             crate::core::agents::SubagentType::Custom(_)
@@ -366,7 +368,8 @@ impl StarAgentRunner {
         let definition_hooks = configured.subagent_hooks.clone();
         // 定义内 hooks 是额外的局部行为，不应屏蔽项目/用户级 hooks；两层
         // 都执行，且各自仍由自己的 matcher/blocking 语义决定。
-        crate::agent::hooks::run_subagent_lifecycle_hook(
+        crate::agent::hooks::run_subagent_lifecycle_hook_for_owner(
+            &self.config,
             &project_root,
             ManagedHookEvent::SubagentStart,
             &identity,
@@ -378,7 +381,8 @@ impl StarAgentRunner {
         )
         .await;
         if !definition_hooks.is_empty() {
-            crate::agent::hooks::run_defined_subagent_lifecycle_hook(
+            crate::agent::hooks::run_subagent_lifecycle_hook_scoped(
+                &self.config,
                 &project_root,
                 ManagedHookEvent::SubagentStart,
                 &identity,
@@ -491,7 +495,8 @@ impl StarAgentRunner {
             result = Err(SubAgentError::new(SubAgentErrorKind::Stopped, message));
         }
         let reason = result.as_ref().err().map(ToString::to_string);
-        crate::agent::hooks::run_subagent_lifecycle_hook(
+        crate::agent::hooks::run_subagent_lifecycle_hook_for_owner(
+            &self.config,
             &project_root,
             ManagedHookEvent::SubagentStop,
             &identity,
@@ -507,7 +512,8 @@ impl StarAgentRunner {
         )
         .await;
         if !definition_hooks.is_empty() {
-            crate::agent::hooks::run_defined_subagent_lifecycle_hook(
+            crate::agent::hooks::run_subagent_lifecycle_hook_scoped(
+                &self.config,
                 &project_root,
                 ManagedHookEvent::SubagentStop,
                 &identity,

@@ -18,6 +18,9 @@ pub struct Config {
     pub(crate) target_dir: PathBuf,
     /// 会话切目录后的 hook 根；共享 runner 读取同一值，每次任务启动时冻结。
     session_hook_root: Arc<std::sync::RwLock<PathBuf>>,
+    /// hooks `once` 的会话账本。`Config::clone` 共享同一份（同会话内只跑一次）；
+    /// 子代理派生配置必须调用 `reset_hook_once_ledger` 换成独立账本。
+    pub(crate) hook_once_ledger: crate::core::hooks::runner::OnceLedger,
     pub(crate) debug_mode: bool,
     pub(crate) question: Option<String>,
     pub(crate) core_tools: Option<Vec<String>>,
@@ -285,7 +288,14 @@ impl Config {
                 mode
             },
             runtime_services: None,
+            hook_once_ledger: crate::core::hooks::runner::OnceLedger::new(),
         }
+    }
+
+    /// 子代理派生配置专用：换一份全新的 `once` 账本，使子代理会话独立计数，
+    /// 且不污染（也不被）父会话账本影响。
+    pub(crate) fn reset_hook_once_ledger(&mut self) {
+        self.hook_once_ledger = crate::core::hooks::runner::OnceLedger::new();
     }
 
     // Getters
@@ -342,6 +352,7 @@ impl Config {
         self.cwd = root.clone();
         self.storage = Storage::for_worktree(root.clone());
         self.session_hook_root = Arc::new(std::sync::RwLock::new(root));
+        self.reset_hook_once_ledger();
         let existing = self.runtime_services.clone();
         let bootstrap =
             crate::core::config::runtime_bootstrap::build_runtime_services(self, existing.as_ref())

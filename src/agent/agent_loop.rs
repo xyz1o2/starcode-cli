@@ -696,7 +696,8 @@ impl Agent {
             return Ok(());
         }
 
-        hooks::run_stage_hooks(
+        hooks::run_stage_hooks_scoped(
+            &self.config,
             user_input,
             crate::core::hooks::store::ManagedHookEvent::PreCompact,
             "before_auto_compact",
@@ -878,7 +879,8 @@ impl Agent {
         self.adopt_pending_model_switch().await;
 
         // Tool Selection
-        if let Err(reason) = hooks::run_stage_hooks(
+        if let Err(reason) = hooks::run_stage_hooks_scoped(
+            &self.config,
             user_input,
             crate::core::hooks::store::ManagedHookEvent::BeforeToolSelection,
             "before_tool_selection",
@@ -972,7 +974,8 @@ impl Agent {
         );
 
         // Before model hook
-        if let Err(reason) = hooks::run_stage_hooks(
+        if let Err(reason) = hooks::run_stage_hooks_scoped(
+            &self.config,
             user_input,
             crate::core::hooks::store::ManagedHookEvent::BeforeModel,
             "before_model",

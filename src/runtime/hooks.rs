@@ -1,4 +1,6 @@
-use crate::core::hooks::runner::{run_hooks, HookRunContext, HookRunResult};
+use crate::core::hooks::runner::{
+    run_hooks_scoped as run_hooks, HookRunContext, HookRunResult, OnceLedger,
+};
 use crate::core::hooks::store::{has_enabled_hooks_for_events, ManagedHookEvent};
 use crate::core::plugins::{run_plugin_lifecycle, PluginLifecycleExecution, PluginLifecycleStage};
 use crate::utils::logging::append_debug_log_line;
@@ -10,7 +12,7 @@ pub struct HookExecutionSummary {
     pub blocking_failures: Vec<String>,
 }
 
-pub async fn run_session_start(project_root: Option<&Path>) {
+pub async fn run_session_start(project_root: Option<&Path>, once_ledger: &OnceLedger) {
     let Some(project_root) = project_root else {
         return;
     };
@@ -31,11 +33,16 @@ pub async fn run_session_start(project_root: Option<&Path>) {
             stop_hook_active: false,
             tool_call_id: None,
         },
+        once_ledger,
     )
     .await;
 }
 
-pub async fn run_session_end(project_root: Option<&Path>, stop_reason: &str) {
+pub async fn run_session_end(
+    project_root: Option<&Path>,
+    stop_reason: &str,
+    once_ledger: &OnceLedger,
+) {
     let Some(project_root) = project_root else {
         return;
     };
@@ -53,6 +60,7 @@ pub async fn run_session_end(project_root: Option<&Path>, stop_reason: &str) {
             stop_hook_active: false,
             tool_call_id: None,
         },
+        once_ledger,
     )
     .await;
     log_plugin_lifecycle_results(
@@ -79,6 +87,7 @@ pub async fn has_preflight_hooks(project_root: Option<&Path>) -> bool {
 pub async fn run_preflight_hooks(
     project_root: Option<&Path>,
     user_message: &str,
+    once_ledger: &OnceLedger,
 ) -> HookExecutionSummary {
     let Some(project_root) = project_root else {
         return HookExecutionSummary::default();
@@ -102,6 +111,7 @@ pub async fn run_preflight_hooks(
                 stop_hook_active: false,
                 tool_call_id: None,
             },
+            once_ledger,
         )
         .await
         {
@@ -129,13 +139,20 @@ pub async fn run_preflight_hooks(
                         reason
                     );
                     summary.assistant_notes.push(note.clone());
-                    emit_notification_hook(&note, "hook_failure").await;
+                    emit_notification_hook(Some(project_root), &note, "hook_failure", once_ledger)
+                        .await;
                 }
             }
             Err(err) => {
                 let note = format!("[WARN] Hook engine failed for {}: {}", event.as_str(), err);
                 summary.assistant_notes.push(note.clone());
-                emit_notification_hook(&note, "hook_engine_failure").await;
+                emit_notification_hook(
+                    Some(project_root),
+                    &note,
+                    "hook_engine_failure",
+                    once_ledger,
+                )
+                .await;
             }
         }
     }
@@ -159,6 +176,7 @@ pub async fn run_stop_hooks(
     project_root: Option<&Path>,
     user_message: &str,
     stop_reason: &str,
+    once_ledger: &OnceLedger,
 ) -> Vec<String> {
     let Some(project_root) = project_root else {
         return Vec::new();
@@ -177,6 +195,7 @@ pub async fn run_stop_hooks(
             stop_hook_active: false,
             tool_call_id: None,
         },
+        once_ledger,
     )
     .await;
 
@@ -207,6 +226,7 @@ pub async fn run_stop_hooks(
                 stop_hook_active: false,
                 tool_call_id: None,
             },
+            once_ledger,
         )
         .await;
     }
@@ -214,7 +234,11 @@ pub async fn run_stop_hooks(
     failures
 }
 
-pub async fn run_after_agent_hooks(project_root: Option<&Path>, user_message: &str) -> Vec<String> {
+pub async fn run_after_agent_hooks(
+    project_root: Option<&Path>,
+    user_message: &str,
+    once_ledger: &OnceLedger,
+) -> Vec<String> {
     let Some(project_root) = project_root else {
         return Vec::new();
     };
@@ -233,6 +257,7 @@ pub async fn run_after_agent_hooks(project_root: Option<&Path>, user_message: &s
             stop_hook_active: false,
             tool_call_id: None,
         },
+        once_ledger,
     )
     .await
     {
@@ -252,14 +277,23 @@ pub async fn run_after_agent_hooks(project_root: Option<&Path>, user_message: &s
                 hook_failure_reason(&result)
             );
             assistant_notes.push(note.clone());
-            emit_notification_hook(&note, "after_agent_hook_failure").await;
+            emit_notification_hook(
+                Some(project_root),
+                &note,
+                "after_agent_hook_failure",
+                once_ledger,
+            )
+            .await;
         }
     }
 
     assistant_notes
 }
 
-pub async fn run_pre_compact_hooks(project_root: Option<&Path>) -> HookExecutionSummary {
+pub async fn run_pre_compact_hooks(
+    project_root: Option<&Path>,
+    once_ledger: &OnceLedger,
+) -> HookExecutionSummary {
     let Some(project_root) = project_root else {
         return HookExecutionSummary::default();
     };
@@ -278,6 +312,7 @@ pub async fn run_pre_compact_hooks(project_root: Option<&Path>) -> HookExecution
             stop_hook_active: false,
             tool_call_id: None,
         },
+        once_ledger,
     )
     .await
     {
@@ -303,23 +338,42 @@ pub async fn run_pre_compact_hooks(project_root: Option<&Path>) -> HookExecution
                     reason
                 );
                 summary.assistant_notes.push(note.clone());
-                emit_notification_hook(&note, "pre_compact_hook_failure").await;
+                emit_notification_hook(
+                    Some(project_root),
+                    &note,
+                    "pre_compact_hook_failure",
+                    once_ledger,
+                )
+                .await;
             }
         }
         Err(err) => {
             let note = format!("[WARN] Hook engine failed for PreCompact: {}", err);
             summary.assistant_notes.push(note.clone());
-            emit_notification_hook(&note, "pre_compact_hook_engine_failure").await;
+            emit_notification_hook(
+                Some(project_root),
+                &note,
+                "pre_compact_hook_engine_failure",
+                once_ledger,
+            )
+            .await;
         }
     }
 
     summary
 }
 
-pub async fn emit_notification_hook(message: &str, status: &str) {
-    let cwd = crate::core::utils::paths::current_dir_cached();
+pub async fn emit_notification_hook(
+    project_root: Option<&Path>,
+    message: &str,
+    status: &str,
+    once_ledger: &OnceLedger,
+) {
+    let Some(project_root) = project_root else {
+        return;
+    };
     let _ = run_hooks(
-        cwd,
+        project_root,
         ManagedHookEvent::Notification,
         &HookRunContext {
             user_message: message.to_string(),
@@ -331,6 +385,7 @@ pub async fn emit_notification_hook(message: &str, status: &str) {
             stop_hook_active: false,
             tool_call_id: None,
         },
+        once_ledger,
     )
     .await;
 }
@@ -345,6 +400,111 @@ fn hook_failure_reason(result: &HookRunResult) -> String {
         return result.stderr.clone();
     }
     format!("exit {:?}", result.exit_code)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::core::hooks::store::{save_store, HookStore, ManagedHook};
+
+    /// 两轮 UI 生命周期共用同一账本；新会话不能沿用旧会话的 once 状态。
+    #[tokio::test]
+    async fn runtime_hooks_once_is_shared_across_turns_but_not_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let events = [
+            ManagedHookEvent::SessionStart,
+            ManagedHookEvent::SessionEnd,
+            ManagedHookEvent::UserPromptSubmit,
+            ManagedHookEvent::BeforeAgent,
+            ManagedHookEvent::AfterAgent,
+            ManagedHookEvent::PreCompact,
+            ManagedHookEvent::Stop,
+            ManagedHookEvent::Notification,
+        ];
+        let hooks = events
+            .iter()
+            .map(|event| {
+                serde_json::from_value::<ManagedHook>(serde_json::json!({
+                    "name": format!("once-{}", event.as_str()),
+                    "event": event,
+                    "command": "printf '%s\\n' \"$STAR_HOOK_EVENT\" >> runtime-hooks.log",
+                    "timeout_secs": 5, "blocking": false, "enabled": true,
+                    "created_at": 0, "updated_at": 0, "once": true
+                }))
+                .unwrap()
+            })
+            .collect();
+        save_store(directory.path(), &HookStore { hooks })
+            .await
+            .unwrap();
+        let root = Some(directory.path());
+        let ledger = OnceLedger::new();
+        for _ in 0..2 {
+            let turn_ledger = ledger.clone();
+            run_session_start(root, &turn_ledger).await;
+            assert!(run_preflight_hooks(root, "turn", &turn_ledger)
+                .await
+                .blocking_failures
+                .is_empty());
+            assert!(run_after_agent_hooks(root, "turn", &turn_ledger)
+                .await
+                .is_empty());
+            assert!(run_pre_compact_hooks(root, &turn_ledger)
+                .await
+                .blocking_failures
+                .is_empty());
+            assert!(run_stop_hooks(root, "turn", "user_abort", &turn_ledger)
+                .await
+                .is_empty());
+            emit_notification_hook(root, "notice", "test", &turn_ledger).await;
+            run_session_end(root, "test", &turn_ledger).await;
+        }
+        let log = std::fs::read_to_string(directory.path().join("runtime-hooks.log")).unwrap();
+        for event in events {
+            assert_eq!(
+                log.lines().filter(|line| *line == event.as_str()).count(),
+                1,
+                "{log}"
+            );
+        }
+        let next_session = OnceLedger::new();
+        run_preflight_hooks(root, "new session", &next_session).await;
+        let log = std::fs::read_to_string(directory.path().join("runtime-hooks.log")).unwrap();
+        assert_eq!(
+            log.lines()
+                .filter(|line| *line == "UserPromptSubmit")
+                .count(),
+            2
+        );
+        assert_eq!(log.lines().filter(|line| *line == "BeforeAgent").count(), 2);
+    }
+
+    /// exit 2 和 JSON block 不能只停留在 runner，必须到达 UI 请求阻断摘要。
+    #[tokio::test]
+    async fn preflight_hooks_consume_exit2_and_json_block_decisions() {
+        for command in [
+            "printf 'denied' >&2; exit 2",
+            r#"printf '%s' '{"decision":"block","reason":"denied"}'"#,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let hook = serde_json::from_value::<ManagedHook>(serde_json::json!({
+                "name": "preflight-policy", "event": "UserPromptSubmit",
+                "command": command, "timeout_secs": 5, "blocking": false,
+                "enabled": true, "created_at": 0, "updated_at": 0
+            }))
+            .unwrap();
+            save_store(directory.path(), &HookStore { hooks: vec![hook] })
+                .await
+                .unwrap();
+            let summary =
+                run_preflight_hooks(Some(directory.path()), "request", &OnceLedger::new()).await;
+            assert_eq!(summary.blocking_failures.len(), 1, "{summary:?}");
+            assert!(
+                summary.blocking_failures[0].contains("denied"),
+                "{summary:?}"
+            );
+        }
+    }
 }
 
 fn log_plugin_lifecycle_results(result: Result<Vec<PluginLifecycleExecution>, String>) {

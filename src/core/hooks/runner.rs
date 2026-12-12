@@ -28,6 +28,140 @@ pub struct HookRunResult {
     pub error: Option<String>,
     /// 来自 hook 定义的 `statusMessage`；展示面优先于 `name`。
     pub status_message: Option<String>,
+    /// 解析后的结构化输出（exit 0 的 stdout JSON）。无效/非 JSON 时为默认值。
+    pub output: HookOutput,
+}
+
+/// hook stdout JSON 的可消费子集。仅承载文本/决策，不携带任何改写工具参数
+/// 或权限的字段（`updatedInput`、`permissionDecision: allow` 等一律不解析）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookOutput {
+    /// stdout 是否被成功解析为 JSON 对象。
+    pub parsed_json: bool,
+    /// 顶层 `decision`（原样小写保存，如 "block" / "approve"）。
+    pub decision: Option<String>,
+    /// 顶层 `reason`，或 `hookSpecificOutput.permissionDecisionReason`。
+    pub reason: Option<String>,
+    /// `hookSpecificOutput.additionalContext`。
+    pub additional_context: Option<String>,
+    /// 顶层 `systemMessage`。
+    pub system_message: Option<String>,
+    /// 顶层 `suppressOutput`。
+    pub suppress_output: bool,
+    /// 本次结果是否因 JSON 决策（而非 exit 2）被转为阻断。
+    pub requested_block: bool,
+}
+
+/// 可阻断事件：exit 2 / JSON block/deny 只对这些事件生效；其余为通知类，
+/// 阻断请求被忽略（只记录在 output.requested_block）。
+fn event_can_block(event: &ManagedHookEvent) -> bool {
+    matches!(
+        event,
+        ManagedHookEvent::PreToolUse
+            | ManagedHookEvent::UserPromptSubmit
+            | ManagedHookEvent::Stop
+            | ManagedHookEvent::SubagentStop
+            | ManagedHookEvent::PermissionRequest
+            | ManagedHookEvent::BeforeAgent
+            | ManagedHookEvent::BeforeModel
+            | ManagedHookEvent::BeforeToolSelection
+    )
+}
+
+fn non_empty(v: Option<&serde_json::Value>) -> Option<String> {
+    v.and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 解析 stdout 为 [`HookOutput`]。无效 JSON、非对象、空串都返回默认值。
+fn parse_hook_output(stdout: &str, event: &ManagedHookEvent) -> HookOutput {
+    let text = stdout.trim();
+    if !text.starts_with('{') {
+        return HookOutput::default();
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return HookOutput::default();
+    };
+    let specific = map
+        .get("hookSpecificOutput")
+        .and_then(|v| v.as_object())
+        // 只接受与当前事件匹配（或未声明事件名）的 hookSpecificOutput。
+        .filter(|o| match o.get("hookEventName").and_then(|v| v.as_str()) {
+            Some(name) => name == event.as_str(),
+            None => true,
+        });
+    let decision = non_empty(map.get("decision")).map(|s| s.to_lowercase());
+    let mut reason = non_empty(map.get("reason"));
+    let mut requested_block = decision.as_deref() == Some("block");
+    // PreToolUse 的 permissionDecision: deny 视为阻断；allow/ask/其它不处理。
+    if matches!(event, ManagedHookEvent::PreToolUse) {
+        if let Some(spec) = specific {
+            let pd = non_empty(spec.get("permissionDecision")).map(|s| s.to_lowercase());
+            if pd.as_deref() == Some("deny") {
+                requested_block = true;
+                if let Some(r) = non_empty(spec.get("permissionDecisionReason")) {
+                    reason = Some(r);
+                }
+            }
+        }
+    }
+    HookOutput {
+        parsed_json: true,
+        decision,
+        reason,
+        additional_context: specific.and_then(|o| non_empty(o.get("additionalContext"))),
+        system_message: non_empty(map.get("systemMessage")),
+        suppress_output: map
+            .get("suppressOutput")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        requested_block,
+    }
+}
+
+/// 纯判定：由退出信息得到 (success, blocking, error, output)。
+///
+/// - exit 2：可阻断事件 → success=false、blocking=true，原因取 stderr（回落 stdout）；
+///   不可阻断事件 → 视为普通失败（success=false），blocking 保持 hook 配置值，
+///   不自动升级。
+/// - exit 0 + JSON block/deny：可阻断事件 → success=false、blocking=true，
+///   error=reason；不可阻断事件忽略。
+/// - 其它非零：success=false，blocking 保持配置值（原生 `blocking:true` 语义不变）。
+/// - 非零退出码上的 JSON 不解析（视为无效），避免非零 + JSON 误放行/误阻断。
+fn finalize_outcome(
+    configured_blocking: bool,
+    event: &ManagedHookEvent,
+    exit_ok: bool,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> (bool, bool, Option<String>, HookOutput) {
+    let can_block = event_can_block(event);
+    if exit_ok {
+        let mut output = parse_hook_output(stdout, event);
+        if output.requested_block && can_block {
+            let reason = output
+                .reason
+                .clone()
+                .unwrap_or_else(|| "hook requested block".to_string());
+            return (false, true, Some(reason), output);
+        }
+        if output.requested_block {
+            // 不可阻断事件：保留诉求但不生效。
+            output.requested_block = false;
+        }
+        return (true, configured_blocking, None, output);
+    }
+    if code == Some(2) && can_block {
+        let reason = [stderr, stdout]
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        return (false, true, reason, HookOutput::default());
+    }
+    (false, configured_blocking, None, HookOutput::default())
 }
 
 impl HookRunResult {
@@ -74,6 +208,17 @@ pub async fn run_hooks(
 ) -> Result<Vec<HookRunResult>, String> {
     let hooks = list_hooks(project_root).await?;
     run_defined_hooks(project_root, event, context, &hooks).await
+}
+
+/// 加载项目 hooks，并复用调用方持有的会话账本。
+pub(crate) async fn run_hooks_scoped(
+    project_root: &std::path::Path,
+    event: ManagedHookEvent,
+    context: &HookRunContext,
+    once_ledger: &OnceLedger,
+) -> Result<Vec<HookRunResult>, String> {
+    let hooks = list_hooks(project_root).await?;
+    run_defined_hooks_scoped(project_root, event, context, &hooks, Some(once_ledger)).await
 }
 
 /// 运行显式传入的定义级 hooks，不写入或修改项目配置。
@@ -292,16 +437,27 @@ async fn run_one_hook(
     match output {
         Ok(Ok(out)) => {
             let code = out.status.code();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let (success, final_blocking, error, parsed) = finalize_outcome(
+                blocking,
+                event,
+                out.status.success(),
+                code,
+                &stdout,
+                &stderr,
+            );
             HookRunResult {
                 name: name.to_string(),
                 event: event.clone(),
-                blocking,
-                success: out.status.success(),
+                blocking: final_blocking,
+                success,
                 exit_code: code,
-                stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                error: None,
+                stdout,
+                stderr,
+                error,
                 status_message: None,
+                output: parsed,
             }
         }
         Ok(Err(err)) => HookRunResult {
@@ -314,6 +470,7 @@ async fn run_one_hook(
             stderr: String::new(),
             error: Some(format!("failed to execute hook command: {}", err)),
             status_message: None,
+            output: HookOutput::default(),
         },
         Err(_) => HookRunResult {
             name: name.to_string(),
@@ -325,6 +482,7 @@ async fn run_one_hook(
             stderr: String::new(),
             error: Some(format!("hook timed out after {}s", timeout_secs.max(1))),
             status_message: None,
+            output: HookOutput::default(),
         },
     }
 }
@@ -406,5 +564,147 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── 输出语义测试：真正执行受控脚本（仅 Unix）──
+
+    #[cfg(unix)]
+    async fn run_script(event: ManagedHookEvent, script: &str, blocking: bool) -> HookRunResult {
+        let ctx = HookRunContext {
+            user_message: String::new(),
+            status: "test".to_string(),
+            tool_name: Some("Write".to_string()),
+            tool_arguments: Some("{}".to_string()),
+            tool_success: None,
+            stop_reason: None,
+            stop_hook_active: false,
+            tool_call_id: None,
+        };
+        run_one_hook("t", script, None, 10, blocking, None, None, &event, &ctx).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit2_blocks_blockable_event_even_when_settings_nonblocking() {
+        let r = run_script(
+            ManagedHookEvent::PreToolUse,
+            "echo 'nope' >&2; exit 2",
+            false,
+        )
+        .await;
+        assert!(!r.success);
+        assert!(r.blocking, "{r:?}");
+        assert_eq!(r.exit_code, Some(2));
+        assert_eq!(r.error.as_deref(), Some("nope"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit2_on_non_blockable_event_does_not_upgrade_blocking() {
+        let r = run_script(ManagedHookEvent::Notification, "echo x >&2; exit 2", false).await;
+        assert!(!r.success);
+        assert!(!r.blocking, "{r:?}");
+        assert!(r.error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_blocking_true_nonzero_is_preserved() {
+        let r = run_script(ManagedHookEvent::Notification, "exit 1", true).await;
+        assert!(!r.success);
+        assert!(r.blocking);
+        let r = run_script(ManagedHookEvent::PreToolUse, "exit 1", true).await;
+        assert!(!r.success && r.blocking);
+        let r = run_script(ManagedHookEvent::PreToolUse, "exit 1", false).await;
+        assert!(!r.success && !r.blocking);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit0_json_decision_block_becomes_blocking_with_reason() {
+        let r = run_script(
+            ManagedHookEvent::UserPromptSubmit,
+            r#"printf '%s' '{"decision":"block","reason":"policy"}'"#,
+            false,
+        )
+        .await;
+        assert!(!r.success);
+        assert!(r.blocking);
+        assert_eq!(r.error.as_deref(), Some("policy"));
+        assert!(r.output.requested_block);
+        assert_eq!(r.output.decision.as_deref(), Some("block"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit0_pretooluse_permission_deny_blocks_but_allow_does_not() {
+        let deny = run_script(
+            ManagedHookEvent::PreToolUse,
+            r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"no writes"}}'"#,
+            false,
+        )
+        .await;
+        assert!(!deny.success && deny.blocking);
+        assert_eq!(deny.error.as_deref(), Some("no writes"));
+
+        let allow = run_script(
+            ManagedHookEvent::PreToolUse,
+            r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"x":1}}}'"#,
+            false,
+        )
+        .await;
+        assert!(allow.success && !allow.blocking, "{allow:?}");
+        assert!(allow.error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plain_stdout_and_context_fields_parse() {
+        let plain = run_script(ManagedHookEvent::PreToolUse, "echo hello", false).await;
+        assert!(plain.success && !plain.blocking);
+        assert_eq!(plain.stdout, "hello");
+        assert_eq!(plain.output, HookOutput::default());
+
+        let ctx = run_script(
+            ManagedHookEvent::UserPromptSubmit,
+            r#"printf '%s' '{"systemMessage":"warn","hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"extra"}}'"#,
+            false,
+        )
+        .await;
+        assert!(ctx.success && !ctx.blocking);
+        assert_eq!(ctx.output.system_message.as_deref(), Some("warn"));
+        assert_eq!(ctx.output.additional_context.as_deref(), Some("extra"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_blockable_json_and_nonzero_json_are_ignored() {
+        let n = run_script(
+            ManagedHookEvent::Notification,
+            r#"printf '%s' '{"decision":"block","reason":"x"}'"#,
+            false,
+        )
+        .await;
+        assert!(n.success && !n.blocking, "{n:?}");
+        assert!(!n.output.requested_block);
+
+        let z = run_script(
+            ManagedHookEvent::PreToolUse,
+            r#"printf '%s' '{"decision":"block","reason":"x"}'; exit 1"#,
+            false,
+        )
+        .await;
+        assert!(!z.success && !z.blocking, "{z:?}");
+        assert!(!z.output.parsed_json);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_json_stays_compatible() {
+        let r = run_script(ManagedHookEvent::PreToolUse, "printf '{not json'", false).await;
+        assert!(r.success && !r.blocking);
+        assert_eq!(r.output, HookOutput::default());
+        let r = run_script(ManagedHookEvent::PreToolUse, "printf '[1,2]'", false).await;
+        assert!(r.success && !r.output.parsed_json);
     }
 }

@@ -80,7 +80,8 @@ pub async fn agent_worker(
     });
     let mut bus_rx = Some(message_bus.subscribe());
 
-    crate::runtime::hooks::run_session_start(worker_cwd.as_deref()).await;
+    crate::runtime::hooks::run_session_start(worker_cwd.as_deref(), &agent.hook_once_ledger())
+        .await;
 
     // ── 后台代理进度的常驻转发 ──
     // 会话 sink 只活在一个 turn 内（接收端是那条流的一部分），而后台代理会跑过
@@ -220,7 +221,12 @@ pub async fn agent_worker(
         }
     };
 
-    crate::runtime::hooks::run_session_end(worker_cwd.as_deref(), stop_reason.0).await;
+    crate::runtime::hooks::run_session_end(
+        worker_cwd.as_deref(),
+        stop_reason.0,
+        &agent.hook_once_ledger(),
+    )
+    .await;
     if let Some(response) = stop_reason.1 {
         let _ = response.send(Ok(())).await;
     }

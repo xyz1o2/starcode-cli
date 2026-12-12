@@ -580,10 +580,9 @@ impl Agent {
         user_input: &str,
         tool_call: &StarToolCall,
     ) -> Result<(), String> {
-        hooks::run_pre_tool_hooks_at(self.config.agent_working_dir(), user_input, tool_call)
-            .await?;
-        hooks::run_defined_pre_tool_hooks(
-            self.config.agent_working_dir(),
+        hooks::run_pre_tool_hooks_scoped(&self.config, user_input, tool_call).await?;
+        hooks::run_defined_pre_tool_hooks_scoped(
+            &self.config,
             &self.config.subagent_hooks,
             user_input,
             tool_call,
@@ -654,16 +653,10 @@ impl Agent {
         tool_call: &StarToolCall,
         result: &ToolResult,
     ) {
-        hooks::run_post_tool_hooks_at(
-            self.config.agent_working_dir(),
-            user_input,
-            tool_call,
-            result,
-        )
-        .await;
+        hooks::run_post_tool_hooks_scoped(&self.config, user_input, tool_call, result).await;
         if !self.config.subagent_hooks.is_empty() {
-            hooks::run_defined_post_tool_hooks(
-                self.config.agent_working_dir(),
+            hooks::run_defined_post_tool_hooks_scoped(
+                &self.config,
                 &self.config.subagent_hooks,
                 user_input,
                 tool_call,
@@ -677,7 +670,7 @@ impl Agent {
                 .clone()
                 .or_else(|| result.output.clone())
                 .unwrap_or_else(|| "tool failed".to_string());
-            hooks::run_post_tool_failure_hooks(tool_call, &reason).await;
+            hooks::run_post_tool_failure_hooks_scoped(&self.config, tool_call, &reason).await;
         }
         reflection::maybe_write_reflection_memory(
             self.config.agent_working_dir(),

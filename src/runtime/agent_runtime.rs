@@ -65,6 +65,7 @@ pub async fn process_message(
     ));
 
     let current_model_snapshot = agent.model();
+    let hook_once_ledger = agent.hook_once_ledger();
     let _ = context
         .tx
         .send(StreamMessage::Start {
@@ -86,8 +87,12 @@ pub async fn process_message(
             .await;
     }
 
-    let preflight_summary =
-        crate::runtime::hooks::run_preflight_hooks(context.project_root, message).await;
+    let preflight_summary = crate::runtime::hooks::run_preflight_hooks(
+        context.project_root,
+        message,
+        &hook_once_ledger,
+    )
+    .await;
     for note in preflight_summary.assistant_notes {
         let _ = context
             .tx
@@ -112,8 +117,10 @@ pub async fn process_message(
             })
             .await;
         crate::runtime::hooks::emit_notification_hook(
+            context.project_root,
             "blocking hook failure",
             "hook_blocking_failure",
+            &hook_once_ledger,
         )
         .await;
         let _ = context.tx.send(StreamMessage::Done { message_id }).await;
@@ -149,6 +156,7 @@ pub async fn process_message(
             images: &input.images,
             current_model_snapshot: &current_model_snapshot,
             project_root: context.project_root,
+            hook_once_ledger: &hook_once_ledger,
             abort_flag: &abort_flag,
             steering_queue: context.steering_queue,
             steering_signal: context.steering_signal,
@@ -200,7 +208,13 @@ pub async fn process_message(
 
     agent.reset_abort();
 
-    for note in crate::runtime::hooks::run_after_agent_hooks(context.project_root, message).await {
+    for note in crate::runtime::hooks::run_after_agent_hooks(
+        context.project_root,
+        message,
+        &hook_once_ledger,
+    )
+    .await
+    {
         let _ = context
             .tx
             .send(StreamMessage::AssistantNote {
