@@ -447,7 +447,7 @@ pub(super) fn fit_label(text: &str, budget: usize) -> &str {
 
 /// 取进行中任务的真实描述。模型提供的内容不是固定界面文案，保留原语言；
 /// 不因中文或混合语言丢掉任务信息。固定提示仍由词典提供。
-pub(super) fn in_progress_todo_verb(state: &ChatState) -> Option<String> {
+pub(crate) fn in_progress_todo_verb(state: &ChatState) -> Option<String> {
     use crate::core::tasks::models::TaskStatus;
 
     let graph = &state.task_panel.task_manager.graph;

@@ -2,7 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use crate::types::{AgentTaskStatus, ChatEntryType};
+use crate::types::AgentTaskStatus;
+use crate::ui::components::status_line::{spinner::in_progress_todo_verb, status_suffix};
 use crate::ui::state::ChatState;
 
 const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -39,28 +40,13 @@ fn title_label(text: &str) -> String {
     label
 }
 
-fn task_label(state: &ChatState) -> String {
+/// 有工作时返回简短动作摘要；None 表示空闲，不以原始用户输入充当任务名。
+fn task_label(state: &ChatState) -> Option<String> {
     if state.is_processing || state.is_streaming || state.cancelling_since.is_some() {
-        let user = state
-            .active_message_id
-            .and_then(|id| state.message_start_indices.get(&id))
-            .and_then(|&idx| state.chat_history.get(idx))
-            .filter(|entry| entry.entry_type == ChatEntryType::User);
-        // 部分命令没有请求索引，只在确实忙碌时使用最后一条用户输入。
-        let user = user.or_else(|| {
-            state
-                .chat_history
-                .iter()
-                .rev()
-                .find(|entry| entry.entry_type == ChatEntryType::User)
-        });
-        if let Some(label) = user
-            .map(|entry| title_label(&entry.content))
-            .filter(|s| !s.is_empty())
-        {
-            return label;
-        }
-        return APP_NAME.into();
+        let label = in_progress_todo_verb(state)
+            .or_else(|| status_suffix(state))
+            .unwrap_or_else(|| crate::core::i18n::t1("ui.status.working"));
+        return Some(title_label(&label));
     }
 
     // Background 的 is_resolved 只表示工具已返回，不代表任务已完成。
@@ -80,23 +66,20 @@ fn task_label(state: &ChatState) -> String {
                 .then_with(|| a.task_id.cmp(&b.task_id))
         });
     if let Some(task) = task {
-        for text in [
-            Some(task.description.as_str()),
-            task.task_description.as_deref(),
-            task.name.as_deref(),
-        ] {
+        for text in [Some(task.description.as_str()), task.name.as_deref()] {
             if let Some(label) = text.map(title_label).filter(|s| !s.is_empty()) {
-                return label;
+                return Some(label);
             }
         }
+        return Some(crate::core::i18n::t1("ui.status.working"));
     }
-    APP_NAME.into()
+    None
 }
 
 /// 动画器只跟踪标题和时间；任务变化立即输出，帧变化最多每 250ms 一次。
 pub(super) struct TerminalTitle {
     frame: usize,
-    next_frame: Instant,
+    next_frame: Option<Instant>,
     last_title: String,
 }
 
@@ -104,17 +87,31 @@ impl TerminalTitle {
     pub(super) fn new(now: Instant) -> Self {
         Self {
             frame: 0,
-            next_frame: now + FRAME_INTERVAL,
+            next_frame: Some(now + FRAME_INTERVAL),
             last_title: String::new(),
         }
     }
 
     pub(super) fn update(&mut self, state: &ChatState, now: Instant) -> Option<String> {
-        if now >= self.next_frame {
-            self.frame = (self.frame + 1) % FRAMES.len();
-            self.next_frame = now + FRAME_INTERVAL;
+        let label = task_label(state);
+        if label.is_some() {
+            match self.next_frame {
+                Some(next_frame) if now >= next_frame => {
+                    self.frame = (self.frame + 1) % FRAMES.len();
+                    self.next_frame = Some(now + FRAME_INTERVAL);
+                }
+                None => self.next_frame = Some(now + FRAME_INTERVAL),
+                _ => {}
+            }
+        } else {
+            self.frame = 0;
+            self.next_frame = None;
         }
-        let title = format!("{} {}", FRAMES[self.frame], task_label(state));
+        let title = format!(
+            "{} {}",
+            FRAMES[self.frame],
+            label.as_deref().unwrap_or(APP_NAME)
+        );
         if title == self.last_title {
             return None;
         }
@@ -123,7 +120,9 @@ impl TerminalTitle {
     }
 
     pub(super) fn time_until_next_frame(&self, now: Instant) -> Duration {
-        self.next_frame.saturating_duration_since(now)
+        self.next_frame
+            .map(|next_frame| next_frame.saturating_duration_since(now))
+            .unwrap_or(Duration::MAX)
     }
 }
 
@@ -134,24 +133,62 @@ mod tests {
     use crate::ui::state::store::AgentTaskInfo;
 
     #[test]
-    fn idle_title_animates_without_chat_animation_or_redundant_writes() {
+    fn idle_title_stays_static_without_animation_wakeups_or_redundant_writes() {
         let state = ChatState::test_fixture();
         let now = Instant::now();
         let mut title = TerminalTitle::new(now);
         assert_eq!(title.update(&state, now).as_deref(), Some("⠋ starcode-cli"));
-        assert!(title
-            .update(&state, now + Duration::from_millis(100))
-            .is_none());
-        assert_eq!(title.time_until_next_frame(now), FRAME_INTERVAL);
-        assert_eq!(
-            title.update(&state, now + FRAME_INTERVAL).as_deref(),
-            Some("⠙ starcode-cli")
-        );
+        for elapsed in [
+            Duration::from_millis(100),
+            FRAME_INTERVAL,
+            Duration::from_secs(60),
+        ] {
+            assert!(title.update(&state, now + elapsed).is_none());
+            assert_eq!(title.time_until_next_frame(now + elapsed), Duration::MAX);
+        }
         assert!(!super::super::is_animating(&state));
     }
 
     #[test]
-    fn task_title_uses_active_request_and_restores_after_every_terminal_state() {
+    fn title_animates_only_while_working_and_restarts_after_idle() {
+        let mut state = ChatState::test_fixture();
+        let now = Instant::now();
+        let mut title = TerminalTitle::new(now);
+        title.update(&state, now);
+
+        let started = now + Duration::from_secs(60);
+        state.is_processing = true;
+        assert_eq!(title.update(&state, started).as_deref(), Some("⠋ Working"));
+        assert_eq!(title.time_until_next_frame(started), FRAME_INTERVAL);
+        assert_eq!(
+            title.update(&state, started + FRAME_INTERVAL).as_deref(),
+            Some("⠙ Working")
+        );
+
+        state.is_processing = false;
+        let stopped = started + FRAME_INTERVAL;
+        assert_eq!(
+            title.update(&state, stopped).as_deref(),
+            Some("⠋ starcode-cli")
+        );
+        assert_eq!(title.time_until_next_frame(stopped), Duration::MAX);
+        let restarted = stopped + Duration::from_secs(60);
+        assert!(title.update(&state, restarted).is_none());
+
+        state.is_streaming = true;
+        assert_eq!(
+            title.update(&state, restarted).as_deref(),
+            Some("⠋ Working")
+        );
+        assert_eq!(title.time_until_next_frame(restarted), FRAME_INTERVAL);
+        assert_eq!(
+            title.update(&state, restarted + FRAME_INTERVAL).as_deref(),
+            Some("⠙ Working")
+        );
+    }
+
+    #[test]
+    fn task_title_uses_action_summary_and_restores_after_every_terminal_state() {
         let mut state = ChatState::test_fixture();
         state.chat_history = vec![
             ChatEntry::user("修复编译错误"),
@@ -159,17 +196,24 @@ mod tests {
         ];
         state.active_message_id = Some(7);
         state.message_start_indices.insert(7, 0);
+        let mut node = crate::core::tasks::models::TaskNode::new("修复编译错误".into());
+        node.status = crate::core::tasks::models::TaskStatus::InProgress;
+        node.active_form = Some("运行测试".into());
+        let graph = &mut state.task_panel.task_manager.graph;
+        graph.root_ids = vec![node.id.clone()];
+        graph.nodes.insert(node.id.clone(), node);
+        state.current_status_line = Some("Status: Analyzing task complexity...".into());
         let now = Instant::now();
         let mut title = TerminalTitle::new(now);
         for failed in [false, true] {
             state.is_processing = true;
-            assert_eq!(title.update(&state, now).as_deref(), Some("⠋ 修复编译错误"));
+            assert_eq!(title.update(&state, now).as_deref(), Some("⠋ 运行测试"));
             state.is_processing = false;
             state.last_turn_failed = failed;
             assert_eq!(title.update(&state, now).as_deref(), Some("⠋ starcode-cli"));
         }
         state.is_streaming = true;
-        assert_eq!(title.update(&state, now).as_deref(), Some("⠋ 修复编译错误"));
+        assert_eq!(title.update(&state, now).as_deref(), Some("⠋ 运行测试"));
         state.is_streaming = false;
         state.cancelling_since = Some(now);
         assert!(title.update(&state, now).is_none());
@@ -208,9 +252,9 @@ mod tests {
         state
             .active_agent_tasks
             .insert("a".into(), background_task("a", "运行测试", now));
-        assert_eq!(task_label(&state), "运行测试");
+        assert_eq!(task_label(&state).as_deref(), Some("运行测试"));
         state.active_agent_tasks.get_mut("a").unwrap().status = AgentTaskStatus::Completed;
-        assert_eq!(task_label(&state), "构建应用");
+        assert_eq!(task_label(&state).as_deref(), Some("构建应用"));
         for status in [
             AgentTaskStatus::Completed,
             AgentTaskStatus::Failed,
@@ -218,11 +262,23 @@ mod tests {
             AgentTaskStatus::Killed,
         ] {
             state.active_agent_tasks.get_mut("b").unwrap().status = status;
-            assert_eq!(task_label(&state), APP_NAME);
+            assert_eq!(task_label(&state), None);
         }
         state.active_agent_tasks.get_mut("b").unwrap().status = AgentTaskStatus::Running;
         state.active_agent_tasks.get_mut("b").unwrap().finished_at = Some(now);
-        assert_eq!(task_label(&state), APP_NAME);
+        assert_eq!(task_label(&state), None);
+    }
+
+    #[test]
+    fn task_title_falls_back_to_phase_without_using_raw_user_input() {
+        let mut state = ChatState::test_fixture();
+        state.is_processing = true;
+        state.chat_history.push(ChatEntry::user(
+            "请修复编译错误，保留现有改动并验证相关测试",
+        ));
+        assert_eq!(task_label(&state).as_deref(), Some("Working"));
+        state.current_status_line = Some("Status: Running tests".into());
+        assert_eq!(task_label(&state).as_deref(), Some("Running tests"));
     }
 
     #[test]
@@ -237,6 +293,6 @@ mod tests {
         let mut state = ChatState::test_fixture();
         state.is_processing = true;
         state.chat_history.push(ChatEntry::user(" \n\x07"));
-        assert_eq!(task_label(&state), APP_NAME);
+        assert_eq!(task_label(&state).as_deref(), Some("Working"));
     }
 }

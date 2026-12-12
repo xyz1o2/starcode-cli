@@ -175,7 +175,7 @@ const MAX_STATUS_WIDTH: usize = 40;
 ///
 /// 这一行是它天然的位置：用户盯着的就是这里。带 `Status: ` 前缀的先剥掉——前缀
 /// 在这个上下文里没有信息量，真正起作用的是后面的内容。
-fn status_suffix(state: &ChatState) -> Option<String> {
+pub(crate) fn status_suffix(state: &ChatState) -> Option<String> {
     let raw = state.current_status_line.as_deref()?.trim();
     if raw.is_empty() {
         return None;
