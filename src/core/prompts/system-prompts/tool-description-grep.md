@@ -10,7 +10,7 @@ A powerful search tool built on ripgrep.
 
 **Key params**:
 - `pattern` (alias `query`): the search string. Literal by default; set `regex: true` to treat it as a regular expression.
-- `path` (alias `dir_path`): directory to search
+- `path` (alias `dir_path`): file or directory to search. A file path searches only that file; a directory path searches recursively.
 - `output_mode`: `content` (matching lines, default) | `files_with_matches` (unique paths only) | `count` (matches per file)
 - `search_type`: `text` (file contents, default) | `files` (file names) | `both`. A query starting with `@` means "find files by name".
 - `include_pattern` / `exclude_pattern`: file globs, e.g. `*.rs`, `src/**/*.ts`. A bare pattern matches at any depth; a plain path prefix like `src/tools` matches that whole subtree.

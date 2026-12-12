@@ -127,7 +127,10 @@ impl SearchTool {
             return Ok(ToolResult {
                 success: false,
                 output: None,
-                error: Some(format!("Search path is not a directory: {}", base_dir)),
+                error: Some(format!(
+                    "Search path is not a file or directory: {}",
+                    base_dir
+                )),
                 data: None,
                 llm_content: None,
             });
@@ -740,6 +743,128 @@ mod tests {
         assert!(read_state.contains_key(&crate::core::utils::paths::read_state_key(&source)));
     }
 
+    /// 单文件的相对、绝对路径共用输出语义，不能扩大扫描范围或错误登记 read state。
+    #[tokio::test]
+    async fn explicit_file_paths_support_all_output_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src/nested")).unwrap();
+        let source = temp.path().join("src/needle.rs");
+        std::fs::write(&source, "needle first\nother\nneedle needle second\n").unwrap();
+        std::fs::write(temp.path().join("src/sibling.rs"), "needle sibling\n").unwrap();
+        std::fs::write(temp.path().join("src/nested/needle.rs"), "needle nested\n").unwrap();
+
+        for path in [
+            "src/needle.rs".to_string(),
+            source.to_string_lossy().to_string(),
+        ] {
+            for (mode, expected) in [
+                (
+                    "content",
+                    "2 matches in 1 file for \"needle\"\nsrc/needle.rs\n  1: needle first\n  3: needle needle second",
+                ),
+                ("files_with_matches", "1 file with matches:\nsrc/needle.rs"),
+                ("count", "2 matches in 1 file for \"needle\"\nsrc/needle.rs: 2"),
+            ] {
+                let state = Arc::new(GlobalState::new());
+                let tool = SearchTool::new_with_base_dir(state.clone(), temp.path().to_path_buf());
+                let invocation = tool
+                    .create_invocation(serde_json::json!({
+                        "pattern": "needle",
+                        "path": path,
+                        "include_pattern": "src/*.rs",
+                        "output_mode": mode,
+                        "regex": false
+                    }))
+                    .unwrap();
+                assert_eq!(invocation.tool_locations()[0].path, source);
+                let result = invocation.execute(None, None).await.unwrap();
+                assert!(result.error.is_none(), "{path} {mode}: {:?}", result.error);
+                assert_eq!(result.output, expected, "{path} {mode}");
+                let read_state = state.read_file_state.read().await;
+                assert_eq!(read_state.len(), 1);
+                assert!(read_state.contains_key(&crate::core::utils::paths::read_state_key(&source)));
+            }
+        }
+    }
+
+    /// 缺失路径必须报执行错误，不能退回工作目录搜索或写入 read state。
+    #[tokio::test]
+    async fn missing_search_paths_fail_without_searching_the_working_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("existing.rs"), "needle\n").unwrap();
+        let state = Arc::new(GlobalState::new());
+        let tool = SearchTool::new_with_base_dir(state.clone(), temp.path().to_path_buf());
+        for path in ["missing.rs", "missing/directory"] {
+            for mode in ["content", "files_with_matches", "count"] {
+                let invocation = tool
+                    .create_invocation(serde_json::json!({
+                        "pattern": "needle",
+                        "path": path,
+                        "output_mode": mode
+                    }))
+                    .unwrap();
+                let result = invocation.execute(None, None).await.unwrap();
+                let error = result.error.expect("missing search path must fail");
+                assert_eq!(error.error_type, "execution_error");
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "Search path is not a file or directory: {}",
+                        temp.path().join(path).display()
+                    )
+                );
+                assert!(result.output.is_empty());
+                assert!(state.read_file_state.read().await.is_empty());
+            }
+        }
+    }
+
+    /// 显式目录和默认工作目录仍递归搜索，文件列表去重，count 按匹配行计数。
+    #[tokio::test]
+    async fn directory_paths_keep_all_output_modes_and_default_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src/nested")).unwrap();
+        std::fs::write(
+            temp.path().join("src/a.rs"),
+            "needle first\nneedle second\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/nested/b.rs"), "needle third\n").unwrap();
+        std::fs::write(temp.path().join("outside.rs"), "needle outside\n").unwrap();
+        for (root, path) in [
+            (temp.path().to_path_buf(), Some("src")),
+            (temp.path().join("src"), None),
+        ] {
+            let state = Arc::new(GlobalState::new());
+            let tool = SearchTool::new_with_base_dir(state.clone(), root.clone());
+            for mode in ["content", "files_with_matches", "count"] {
+                let invocation = tool
+                    .create_invocation(serde_json::json!({
+                        "pattern": "needle",
+                        "path": path,
+                        "output_mode": mode
+                    }))
+                    .unwrap();
+                assert_eq!(invocation.tool_locations()[0].path, temp.path().join("src"));
+                let result = invocation.execute(None, None).await.unwrap();
+                assert!(result.error.is_none(), "{:?}", result.error);
+                let prefix = if path.is_some() { "src/" } else { "" };
+                let a = format!("{prefix}a.rs");
+                let b = format!("{prefix}nested/b.rs");
+                let expected = match mode {
+                    "content" => format!(
+                        "3 matches in 2 files for \"needle\"\n{a}\n  1: needle first\n  2: needle second\n{b}\n  1: needle third"
+                    ),
+                    "files_with_matches" => format!("2 files with matches:\n{a}\n{b}"),
+                    "count" => format!("3 matches in 2 files for \"needle\"\n{a}: 2\n{b}: 1"),
+                    _ => unreachable!(),
+                };
+                assert_eq!(result.output, expected, "{root:?} {mode}");
+                assert_eq!(state.read_file_state.read().await.len(), 2);
+            }
+        }
+    }
+
     /// 兼容别名与项目外范围也必须以显式搜索目录为基准，而非进程 cwd。
     #[tokio::test]
     async fn legacy_includes_and_external_scopes_use_the_bound_directory() {
@@ -1029,7 +1154,7 @@ impl BaseDeclarativeTool for SearchTool {
             "properties": {
                 "query": { "type": "string", "description": "The search query (text or file pattern). Use either query or pattern. Treated as a regular expression; unbalanced parentheses are repaired automatically and searched literally (to search for a string as-is, set regex: false)." },
                 "pattern": { "type": "string", "description": "Alias for query, accepted for grep-compatible calls." },
-                "path": { "type": "string", "description": "Directory to search. Supports relative paths, absolute paths, and Windows drive paths such as G:\\\\project when running under WSL." },
+                "path": { "type": "string", "description": "File or directory to search. Supports relative paths, absolute paths, and Windows drive paths such as G:\\\\project when running under WSL." },
                 "dir_path": { "type": "string", "description": "Alias for path, accepted for compatibility with older grep tools." },
                 "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "Output mode. 'content' returns matching lines (bounded: max_results matches, 10 per file, long lines truncated); 'files_with_matches' returns unique file paths only; 'count' returns the number of matches per file." },
                 "search_type": { "type": "string", "enum": ["text", "files", "both"], "description": "Type of search: 'text' for content, 'files' for filenames, 'both' for combined" },

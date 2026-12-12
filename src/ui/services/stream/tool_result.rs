@@ -130,6 +130,21 @@ pub(super) fn handle_tool_result_message(
                         );
                     }
 
+                    // 原始调用壳随即移除；按准确任务 ID 保存范围，不混入统计或短标题。
+                    if let Some(scope) = tool_call.delegated_scope() {
+                        if let Some(entry_idx) =
+                            state.active_agent_tasks.get(agent_id).map(|i| i.entry_idx)
+                        {
+                            if let Some(entry) = state.chat_history.get_mut(entry_idx) {
+                                entry
+                                    .agent_delegated_scopes
+                                    .insert(agent_id.to_owned(), scope);
+                            }
+                            state.rendered_cache.remove(&entry_idx);
+                            state.virtual_list.mark_dirty(entry_idx);
+                        }
+                    }
+
                     // 不再创建重复的 ToolCall 条目 — AgentTask 条目已包含完整信息
                     // 移除已有的 ToolCall streaming 条目
                     if let Some(tc_idx) = state.chat_history.iter().position(|e| {

@@ -412,7 +412,9 @@ pub(super) fn attach_agent_task_entry(state: &mut ChatState, args: &AgentTaskUpd
             .into_iter()
             .collect();
         ids.push(args.task_id.clone());
+        let scopes = std::mem::take(&mut state.chat_history[idx].agent_delegated_scopes);
         state.chat_history[idx] = ChatEntry::agent_group(ids.clone());
+        state.chat_history[idx].agent_delegated_scopes = scopes;
         // 组内既有成员的 entry_idx 仍指向同一索引，无需迁移，
         // 但要确保它们不会再被当作独立条目回写。
         for id in ids {

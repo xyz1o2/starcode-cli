@@ -154,6 +154,9 @@ fn test_task_agent_usage_render() {
     assert!(output.contains("stopping condition"));
     assert!(output.contains("one core question"));
     assert!(output.contains("not an arbitrary file count"));
+    assert!(output.contains("trace the request execution main chain"));
+    assert!(output.contains("stop at that handler"));
+    assert!(output.contains("not whole-file inventories"));
     assert!(output.contains("`code_reviewer`"));
     assert!(output.contains("Max turns reached"));
     assert!(output.contains("a candidate is not a confirmed finding"));
@@ -165,6 +168,12 @@ fn embedded_delegation_prompts_keep_scope_and_review_roles_explicit() {
     let tool = loader::embedded_prompt("tool-description-runagent.md").unwrap();
     let explorer = loader::embedded_prompt("system-prompt-explorer.md").unwrap();
     assert!(tool.contains("one core question"));
+    assert!(tool.contains("Breadth alone is not a reason to delegate"));
+    assert!(!tool.contains("**Use for**: broad cross-file exploration"));
+    assert!(explorer.contains("Before searching"));
+    assert!(explorer.contains("return the scope gap and a proposed narrower question"));
+    assert!(explorer.contains("without tracing downstream subsystems"));
+    assert!(explorer.contains("Do not read the full file and then reread overlapping ranges"));
     assert!(tool.contains("not open-ended bug/security auditing"));
     assert!(tool.contains("Do not automatically increase `max_rounds`"));
     assert!(tool.contains("Agent IDs belong to `TaskOutput`"));

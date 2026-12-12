@@ -2366,6 +2366,139 @@ fn async_launch_result_does_not_reset_progress_or_resurrect_finished_agent() {
     }
 }
 
+/// 覆盖真实后台启动分支：调用壳删除、单任务升级成组和进度重放均不能丢失原始范围。
+#[tokio::test]
+async fn delegated_scope_survives_background_launch_grouping_and_terminal_replay() {
+    use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload};
+
+    for launch_status in ["async_launched", "fork_launched"] {
+        for snapshot_first in [false, true] {
+            let mut state = ChatState::test_fixture();
+            let scope = "只核实发送点与接收点。\n到 handler 为止，不进入 provider。";
+            let prompt = "Exact main requirement; stop at the receiving handler.";
+            for (id, args, expected) in [
+                (
+                    "worker-1",
+                    serde_json::json!({"scope": scope, "prompt": "unused background"}),
+                    scope,
+                ),
+                (
+                    "worker-2",
+                    serde_json::json!({"scope": "  ", "prompt": prompt}),
+                    prompt,
+                ),
+            ] {
+                let mut call = agent_tool_call();
+                call.id = format!("source-{id}");
+                call.function.arguments = args.to_string();
+                state
+                    .chat_history
+                    .push(ChatEntry::tool_call("", call.clone()));
+                if snapshot_first {
+                    apply_agent_payload(
+                        &mut state,
+                        AgentTaskUpdatePayload::new(id, "Explore")
+                            .with_status(AgentTaskStatus::Running)
+                            .with_description("short label")
+                            .with_async(true),
+                    )
+                    .await;
+                }
+                let mut result = async_agent_launch_result();
+                result.data.as_mut().unwrap()["status"] = launch_status.into();
+                result.data.as_mut().unwrap()["agent_id"] = id.into();
+                handle_tool_result_message(&mut state, 42, call, result);
+                assert!(
+                    state
+                        .chat_history
+                        .iter()
+                        .all(|entry| entry.tool_call.is_none()),
+                    "后台启动后原始调用壳已被删除"
+                );
+                let info = &state.active_agent_tasks[id];
+                assert_eq!(
+                    state.chat_history[info.entry_idx]
+                        .agent_delegated_scopes
+                        .get(id)
+                        .map(String::as_str),
+                    Some(expected)
+                );
+            }
+            let idx = state.active_agent_tasks["worker-1"].entry_idx;
+            assert_eq!(idx, state.active_agent_tasks["worker-2"].entry_idx);
+            assert_eq!(
+                state.chat_history[idx].entry_type,
+                ChatEntryType::AgentGroup
+            );
+            assert_eq!(state.chat_history[idx].agent_delegated_scopes.len(), 2);
+
+            for status in [
+                AgentTaskStatus::Running,
+                AgentTaskStatus::Completed,
+                AgentTaskStatus::Completed,
+            ] {
+                apply_agent_payload(
+                    &mut state,
+                    AgentTaskUpdatePayload::new("worker-1", "Explore")
+                        .with_status(status)
+                        .with_description("changed summary")
+                        .with_task_description(Some("changed task description".into()))
+                        .with_async(true)
+                        .with_sub_entries_snapshot(vec![ChatEntry::assistant("progress")]),
+                )
+                .await;
+                assert_eq!(
+                    state.chat_history[idx].agent_delegated_scopes["worker-1"],
+                    scope
+                );
+            }
+            // 新字段可往返保存；旧历史没有该字段仍然可以读取。
+            let mut json = serde_json::to_value(&state.chat_history[idx]).unwrap();
+            let restored: ChatEntry = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(
+                restored.agent_delegated_scopes,
+                state.chat_history[idx].agent_delegated_scopes
+            );
+            state.chat_history[idx] = restored;
+            json.as_object_mut()
+                .unwrap()
+                .remove("agent_delegated_scopes");
+            assert!(serde_json::from_value::<ChatEntry>(json)
+                .unwrap()
+                .agent_delegated_scopes
+                .is_empty());
+
+            for (id, expected, excluded) in
+                [("worker-1", scope, prompt), ("worker-2", prompt, scope)]
+            {
+                state.viewing_agent_task_id = Some(id.into());
+                for width in [24, 44, 96] {
+                    let lines =
+                        crate::ui::components::chat_history::render_teammate_view(&state, width)
+                            .unwrap();
+                    let text: String = lines
+                        .iter()
+                        .flat_map(|line| &line.spans)
+                        .flat_map(|span| span.content.chars())
+                        .filter(|ch| !ch.is_whitespace())
+                        .collect();
+                    let compact = |s: &str| {
+                        s.chars()
+                            .filter(|ch| !ch.is_whitespace())
+                            .collect::<String>()
+                    };
+                    assert!(text.contains(&compact(expected)), "width={width}: {text}");
+                    assert!(
+                        !text.contains(&compact(excluded)),
+                        "不能串用另一个任务的范围"
+                    );
+                    assert!(text.contains("Frommain"), "width={width}: {text}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn async_agent_launch_remaps_indices_before_follow_up_updates() {
     let mut state = ChatState::new();
@@ -2540,6 +2673,151 @@ async fn apply_agent_payload(state: &mut ChatState, payload: crate::types::Agent
     handle_stream_update(state, stream_rx.recv().await.unwrap(), &agent_tx)
         .await
         .unwrap();
+}
+
+/// 计数经过真实 chunk/runtime/UI 通道：在途调用不能被已完成次数的零值掩盖。
+#[tokio::test]
+async fn teammate_header_distinguishes_running_tools_from_completed_results() {
+    use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload};
+
+    let mut state = ChatState::test_fixture();
+    let call = |id: &str| StarToolCall {
+        id: id.into(),
+        call_type: "function".into(),
+        function: StarToolCallFunction {
+            name: "Bash".into(),
+            arguments: r#"{"command":"cargo check"}"#.into(),
+        },
+    };
+    let a = call("running-a");
+    let b = call("running-b");
+    let header = |state: &ChatState| {
+        crate::ui::components::chat_history::render_teammate_view(state, 160).unwrap()[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    };
+    for _ in 0..2 {
+        apply_agent_payload(
+            &mut state,
+            AgentTaskUpdatePayload::new("live-count", "Explore")
+                .with_status(AgentTaskStatus::Running)
+                .with_stats(0, 0)
+                .with_sub_entries(vec![ChatEntry::tool_call("", a.clone())]),
+        )
+        .await;
+    }
+    state.viewing_agent_task_id = Some("live-count".into());
+    assert_eq!(
+        state.active_agent_tasks["live-count"].running_tool_count(),
+        1
+    );
+    assert!(header(&state).contains("Tools completed: 0 · Tools running: 1"));
+    for width in [24, 44, 96] {
+        let lines =
+            crate::ui::components::chat_history::render_teammate_view(&state, width).unwrap();
+        let text = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("Tools running: 1"), "width={width}: {text}");
+        assert!(text.contains("Esc to return"), "width={width}: {text}");
+        // 工具正文使用自身换行策略；这里只约束工具块之前的标题与提示。
+        for line in lines.iter().take_while(|line| !line.spans.is_empty()) {
+            assert!(line.width() <= width as usize, "width={width}: {line:?}");
+        }
+    }
+
+    apply_agent_payload(
+        &mut state,
+        AgentTaskUpdatePayload::new("live-count", "Explore")
+            .with_status(AgentTaskStatus::Running)
+            .with_sub_entries(vec![ChatEntry::tool_call("", b.clone())]),
+    )
+    .await;
+    assert_eq!(
+        state.active_agent_tasks["live-count"].running_tool_count(),
+        2
+    );
+
+    let result = ToolResult {
+        success: false,
+        output: None,
+        error: Some("command failed".into()),
+        data: None,
+        llm_content: None,
+    };
+    // 后发调用先结束，失败结果同样结束一次在途调用；重放不能再增加次数。
+    for _ in 0..2 {
+        apply_agent_payload(
+            &mut state,
+            AgentTaskUpdatePayload::new("live-count", "Explore")
+                .with_status(AgentTaskStatus::Running)
+                .with_stats(1, 0)
+                .with_sub_entries(vec![ChatEntry::tool_result("", b.clone(), result.clone())]),
+        )
+        .await;
+    }
+    assert_eq!(
+        state.active_agent_tasks["live-count"].running_tool_count(),
+        1
+    );
+    assert!(header(&state).contains("Tools completed: 1 · Tools running: 1"));
+
+    apply_agent_payload(
+        &mut state,
+        AgentTaskUpdatePayload::new("live-count", "Explore")
+            .with_status(AgentTaskStatus::Running)
+            .with_stats(2, 0)
+            .with_sub_entries(vec![ChatEntry::tool_result("", a.clone(), result.clone())]),
+    )
+    .await;
+    assert_eq!(
+        state.active_agent_tasks["live-count"].running_tool_count(),
+        0
+    );
+    assert!(header(&state).contains("Tools completed: 2"));
+    assert!(!header(&state).contains("Tools running:"));
+
+    // 结果先于调用到达时，不得把迟到的开始事件恢复成在途状态。
+    apply_agent_payload(
+        &mut state,
+        AgentTaskUpdatePayload::new("live-count", "Explore")
+            .with_status(AgentTaskStatus::Running)
+            .with_stats(3, 0)
+            .with_sub_entries(vec![
+                ChatEntry::tool_result("", call("early-result"), result),
+                ChatEntry::tool_call("", call("early-result")),
+                ChatEntry::tool_call("", call("cancelled")),
+            ]),
+    )
+    .await;
+    assert_eq!(
+        state.active_agent_tasks["live-count"].running_tool_count(),
+        1
+    );
+
+    // 取消后未返回结果的调用不再显示为正在运行。
+    apply_agent_payload(
+        &mut state,
+        AgentTaskUpdatePayload::new("live-count", "Explore")
+            .with_status(AgentTaskStatus::Killed)
+            .with_stats(1, 0),
+    )
+    .await;
+    assert_eq!(
+        state.active_agent_tasks["live-count"].running_tool_count(),
+        0
+    );
+    assert!(!header(&state).contains("Tools running:"));
+    assert!(header(&state).contains("Tools completed: 3"));
 }
 
 #[tokio::test]

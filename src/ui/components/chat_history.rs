@@ -487,12 +487,21 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
 /// `#![allow(dead_code)]` 让它能一直躺在树里不被发现：上面那条 bug 就是这么来的。
 /// 同类待查对象：`interrupted.rs`（6 个函数零调用）、`global_search.rs`、
 /// `theme_picker.rs`、`memory_usage.rs`、`pr_badge.rs`、`cache_pill.rs`。
-///
-/// 渲染某个后台代理的详情视图（对标 teammate view）。
-///
-/// `viewing_agent_task_id` 命中 `active_agent_tasks` 时返回「标题行 + 该任务的 sub_entries」，
-/// 否则返回 `None` 让调用方退回主会话。子条目复用 `tool_render` / `message_render` 的
-/// 同一套 block 构造器，不另写渲染逻辑。
+/// 从主会话中已绑定任务身份的原始派单读取范围，不用短摘要猜测需求。
+fn delegated_scope_from_main(state: &ChatState, task_id: &str) -> Option<String> {
+    state.chat_history.iter().find_map(|entry| {
+        if let Some(scope) = entry.agent_delegated_scopes.get(task_id) {
+            return Some(scope.clone());
+        }
+        if entry.agent_task_id.as_deref() != Some(task_id) {
+            return None;
+        }
+        entry.tool_call.as_ref()?.delegated_scope()
+    })
+}
+
+/// 渲染后台代理详情：main 的原始需求范围、统计及子转录共用真实聊天绘制路径。
+/// 找不到任务时退回主会话；子条目继续复用工具与消息的 block 构造器。
 pub(crate) fn render_teammate_view(
     state: &ChatState,
     area_width: u16,
@@ -502,11 +511,16 @@ pub(crate) fn render_teammate_view(
     let theme = state.theme_manager.current();
 
     let label = info.name.as_deref().unwrap_or(info.agent_type.as_str());
-    let desc = info
-        .task_description
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(info.description.as_str());
+    let delegated_scope = delegated_scope_from_main(state, task_id);
+    let scope_label = crate::core::i18n::t1("ui.agent.from_main");
+    let desc = if delegated_scope.is_some() {
+        scope_label.as_str()
+    } else {
+        info.task_description
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(info.description.as_str())
+    };
 
     let status_color = match info.status {
         crate::types::AgentTaskStatus::Running => theme.warning,
@@ -519,15 +533,20 @@ pub(crate) fn render_teammate_view(
     };
 
     let hint = "Esc to return";
-    // 标题行：⏵ <label> — <desc> · <耗时> · <N tool uses>            Esc to return
-    let tool_uses = info.tool_use_count;
-    let plural = if tool_uses == 1 { "use" } else { "uses" };
-    let stats = format!(
-        "{} · {} tool {}",
+    // 已完成统计与在途调用分开呈现，不能把正在运行的第一条工具显示成零次活动。
+    let completed = crate::core::i18n::t1("ui.agent.tools_completed")
+        .replace("{count}", &info.tool_use_count.to_string());
+    let running_count = info.running_tool_count();
+    let mut stats = format!(
+        "{} · {}",
         super::agent_group_render::format_duration(info.elapsed()),
-        tool_uses,
-        plural,
+        completed,
     );
+    if running_count > 0 {
+        let running = crate::core::i18n::t1("ui.agent.tools_running")
+            .replace("{count}", &running_count.to_string());
+        stats.push_str(&format!(" · {running}"));
+    }
     let display_width = crate::ui::utils::render::display_width;
     let fixed = display_width("⏵ ")
         + display_width(label)
@@ -570,7 +589,43 @@ pub(crate) fn render_teammate_view(
     }
     header.push(Span::styled(hint, Style::default().fg(theme.inactive)));
 
-    let mut lines = vec![Line::from(header), Line::from("")];
+    let header_width: usize = header.iter().map(|span| display_width(&span.content)).sum();
+    let mut lines = if header_width > area_width as usize {
+        // 窄终端优先保留有语义的状态，不能把新增的在途计数裁到屏幕外。
+        let title = format!("⏵ {label} — {desc}");
+        let mut compact = vec![Line::from(Span::styled(
+            crate::ui::utils::render::truncate_to_display_width(&title, area_width as usize),
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        ))];
+        for text in stats.split(" · ").chain(std::iter::once(hint)) {
+            for wrapped in crate::ui::utils::text::wrap_detail(text, area_width.max(1) as usize) {
+                compact.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(theme.inactive),
+                )));
+            }
+        }
+        compact.push(Line::from(""));
+        compact
+    } else {
+        vec![Line::from(header), Line::from("")]
+    };
+
+    if let Some(scope) = delegated_scope {
+        // 需求范围是调用方原文，完整折行；不能被标题截断或由子代理活动替换。
+        for wrapped in crate::ui::utils::text::wrap_detail(
+            &scope,
+            area_width.saturating_sub(2).max(1) as usize,
+        ) {
+            lines.push(Line::from(Span::styled(
+                format!("  {wrapped}"),
+                Style::default().fg(theme.foreground),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
 
     if info.sub_entries.is_empty() {
         let stopped_label = crate::core::i18n::t1("agent.killed");
@@ -2000,6 +2055,48 @@ mod teammate_view_tests {
         state.viewing_agent_task_id = Some("detail-agent".into());
         state.active_agent_tasks.insert("detail-agent".into(), info);
 
+        // 只接受同一任务的原始 Agent 派单，不串用其他任务或查询工具的正文。
+        let original = |task_id: &str, tool: &str, args: serde_json::Value| {
+            let mut entry = crate::types::ChatEntry::tool_call(
+                "",
+                crate::types::StarToolCall {
+                    id: format!("source-{task_id}-{tool}"),
+                    call_type: "function".into(),
+                    function: crate::types::StarToolCallFunction {
+                        name: tool.into(),
+                        arguments: args.to_string(),
+                    },
+                },
+            );
+            entry.agent_task_id = Some(task_id.into());
+            entry
+        };
+        let scope = "Only verify the sender and receiver. Stop at the receiving handler.";
+        state.chat_history = vec![
+            original(
+                "another-agent",
+                "Agent",
+                serde_json::json!({"scope":"unrelated scope"}),
+            ),
+            original(
+                "detail-agent",
+                "TaskOutput",
+                serde_json::json!({"prompt":"query, not a task"}),
+            ),
+            original(
+                "detail-agent",
+                "Agent",
+                serde_json::json!({
+                    "scope": scope,
+                    "prompt": "larger prompt with background",
+                    "description": "inspect a file",
+                }),
+            ),
+        ];
+        assert_eq!(
+            delegated_scope_from_main(&state, "detail-agent").as_deref(),
+            Some(scope)
+        );
         for width in [24, 44, 96] {
             let lines = render_teammate_view(&state, width).expect("teammate detail view");
             let text = lines
@@ -2007,6 +2104,16 @@ mod teammate_view_tests {
                 .flat_map(|line| line.spans.iter())
                 .map(|span| span.content.as_ref())
                 .collect::<String>();
+            assert!(text.contains("From main"), "width={width}: {text}");
+            let compact_text: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+            let compact_scope: String = scope.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(
+                compact_text.contains(&compact_scope),
+                "scope must remain complete at width={width}: {text}"
+            );
+            assert!(!text.contains("larger prompt with background"));
+            assert!(!text.contains("unrelated scope"));
+            assert!(!text.contains("inspect a file"));
             assert_eq!(
                 text.matches("demo:inspect").count(),
                 1,
@@ -2017,5 +2124,21 @@ mod teammate_view_tests {
                 "tool result remains visible at width={width}: {text}"
             );
         }
+        state.chat_history[2] = original(
+            "detail-agent",
+            "Agent",
+            serde_json::json!({
+                "scope": "  ", "prompt": "Exact main requirement, not the short label."
+            }),
+        );
+        assert_eq!(
+            delegated_scope_from_main(&state, "detail-agent").as_deref(),
+            Some("Exact main requirement, not the short label.")
+        );
+        state.chat_history.clear();
+        assert!(delegated_scope_from_main(&state, "detail-agent").is_none());
+        let fallback = render_teammate_view(&state, 160).unwrap()[0].to_string();
+        assert!(fallback.contains("inspect a file"));
+        assert!(!fallback.contains("From main"));
     }
 }

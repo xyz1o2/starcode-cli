@@ -248,6 +248,9 @@ pub struct ChatEntry {
     /// 后台 Agent 的任务描述（backgrounded 状态下替代 "Done" 显示）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_task_description: Option<String>,
+    /// 按任务身份保存原始派单范围；后台启动、分组及历史序列化均保留。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_delegated_scopes: std::collections::BTreeMap<String, String>,
     // ============================================
 }
 
@@ -296,6 +299,7 @@ impl ChatEntry {
             agent_task_ids: None,
             agent_name: None,
             agent_task_description: None,
+            agent_delegated_scopes: std::collections::BTreeMap::new(),
         }
     }
 
@@ -640,6 +644,20 @@ pub struct StarToolCall {
 }
 
 impl StarToolCall {
+    /// 仅从 Agent 原始参数取需求范围；不以短描述或其他工具正文冒充派单。
+    pub(crate) fn delegated_scope(&self) -> Option<String> {
+        if self.function.name != "Agent" {
+            return None;
+        }
+        let args: serde_json::Value = serde_json::from_str(&self.function.arguments).ok()?;
+        ["scope", "prompt"].into_iter().find_map(|key| {
+            args.get(key)
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        })
+    }
+
     /// Ensure `function.arguments` is valid JSON.
     /// Attempts simple repairs (trailing commas, unbalanced braces) on invalid input.
     /// Falls back to `"{}"` if repair fails.

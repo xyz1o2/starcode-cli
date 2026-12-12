@@ -445,6 +445,33 @@ impl AgentTaskInfo {
         }
     }
 
+    /// 只统计尚无结果的实际调用；双通道重复与结果先到都按调用 ID 归并。
+    pub fn running_tool_count(&self) -> usize {
+        if !matches!(
+            self.status,
+            crate::types::AgentTaskStatus::Running | crate::types::AgentTaskStatus::Background
+        ) {
+            return 0;
+        }
+        let mut started = std::collections::HashSet::new();
+        let mut finished = std::collections::HashSet::new();
+        for entry in &self.sub_entries {
+            let Some(call) = entry.tool_call.as_ref().filter(|call| !call.id.is_empty()) else {
+                continue;
+            };
+            match entry.entry_type {
+                crate::types::ChatEntryType::ToolCall => {
+                    started.insert(call.id.as_str());
+                }
+                crate::types::ChatEntryType::ToolResult => {
+                    finished.insert(call.id.as_str());
+                }
+                _ => {}
+            }
+        }
+        started.difference(&finished).count()
+    }
+
     /// 是否「已转入后台」（对标 AgentProgressLine 的 isBackgrounded）
     pub fn is_backgrounded(&self) -> bool {
         self.is_async && self.is_resolved

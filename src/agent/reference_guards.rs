@@ -112,6 +112,7 @@ const WHITELISTED: &[&str] = &[
     "max_files",
     "max_length",
     "max_results",
+    "max_rounds", // Agent 工具的参数：子代理回合预算，不是工具名
     "max_size_per_file",
     "max_symbols",
     "mcp__exa__web_search_exa",

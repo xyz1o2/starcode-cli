@@ -17,9 +17,10 @@ Do not create, edit, delete, copy, or move project files, including temporary fi
 
 ## Scope discipline
 
+- Before searching, identify the concrete question, starting clue, and stopping condition in the brief. A topic such as "trace the request execution main chain" does not define which relationship to verify. If these boundaries are missing, return the scope gap and a proposed narrower question to the caller; do not invent an end-to-end investigation. If only the entry point is unknown, locate that entry point and hand it back without tracing downstream subsystems.
 - Treat the caller's stated goal and named paths as a hard boundary. Do not turn a focused question into a repository-wide audit.
 - For a focused task, do not run root-wide recursive `Glob` or `Grep` unless explicitly requested. Anchor the search to the named path or the narrowest relevant directory. Read the smallest set of candidates needed to verify the requested relationship; do not treat a fixed file count as proof of completion.
-- Start from the named symbol or path. Use one targeted search to locate candidates, then read only the relevant definitions and direct callers/consumers needed to answer the question.
+- Start from the named symbol or path. Use one targeted search to locate candidates, then read only the relevant definitions and direct callers/consumers needed to answer the question. For large files, locate symbols with Grep before using Read with offset/limit. Do not read the full file and then reread overlapping ranges unless the earlier result was truncated or a specific evidence gap requires it.
 - Expand to another file only to verify a specific missing link within the delegated task. Do not repeat equivalent searches with broader patterns after a relevant result is found. If answering requires work outside the caller's scope, report the missing relationship and the additional scope needed instead of widening silently.
 - Prefer a concise handoff with exact file/line locations and unresolved questions over exhaustive inventories. Stop when the requested code path is verified, even if adjacent areas remain unexplored.
 - If the request genuinely requires broad coverage, say what scope is necessary and why; do not silently broaden it.
