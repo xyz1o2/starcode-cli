@@ -92,6 +92,7 @@ fn stalled_processing_secs_without_active_tool(state: &ChatState) -> Option<u64>
 
 mod anchor;
 mod key;
+mod terminal_title;
 
 use anchor::*;
 use key::*;
@@ -302,6 +303,7 @@ pub async fn run_ui_loop(
     // 否则循环变成满载自旋。见循环末尾的等待逻辑。
     let mut key_channel_closed = false;
     let mut stream_channel_closed = false;
+    let mut terminal_title = terminal_title::TerminalTitle::new(Instant::now());
 
     // `/loop` 与 `/remote` 的轮询通道。I/O 在独立任务里做（见
     // `runtime::background::spawn_schedule_pollers`），事件循环只在收到结果时回写
@@ -740,6 +742,12 @@ pub async fn run_ui_loop(
             }
         }
 
+        // 标题动画独立节流；任务结束立即恢复，不把空闲聊天区变成动画重绘。
+        if let Some(title) = terminal_title.update(state, Instant::now()) {
+            let _ =
+                crossterm::execute!(terminal.backend_mut(), crossterm::terminal::SetTitle(title));
+        }
+
         // 先处理流消息再绘制，避免已收到的正文多等一轮。
         if should_draw_ui(
             needs_redraw,
@@ -766,6 +774,7 @@ pub async fn run_ui_loop(
         } else {
             PERIODIC_TICK_INTERVAL.saturating_sub(last_periodic_tick.elapsed())
         };
+        let wait = wait.min(terminal_title.time_until_next_frame(Instant::now()));
         if !wait.is_zero() {
             match wait_for_ui_activity(
                 &mut key_rx,
@@ -912,11 +921,11 @@ fn init_terminal() -> Result<
 
     // Stage 3: Enter alternate screen, enable bracketed paste and mouse capture
     execute!(stdout(), EnterAlternateScreen)?;
-    // 保存原始标题到终端标题栈，设置为 "StarCode"；cleanup_terminal() 里弹栈恢复。
+    // 保存原始标题到终端标题栈；事件循环驱动标题动画，cleanup_terminal() 弹栈恢复。
     // xterm 系标题栈序列（Windows Terminal / iTerm2 / Alacritty / 多数 Linux 终端均支持）；
     // 不支持的终端会静默忽略这两条转义序列，不影响其余初始化。
     let _ = stdout().write_all(b"\x1b[22;0t");
-    let _ = crossterm::execute!(stdout(), crossterm::terminal::SetTitle("StarCode"));
+    let _ = crossterm::execute!(stdout(), crossterm::terminal::SetTitle("⠋ starcode-cli"));
     let _ = crossterm::execute!(stdout(), crossterm::event::EnableBracketedPaste);
     // kitty 键盘协议：Esc 不再需要 crossterm 靠超时判定（立即到达），Shift+Enter /
     // Ctrl+Enter 变成可区分的组合键。必须在 raw mode 与 alternate screen 就位之后

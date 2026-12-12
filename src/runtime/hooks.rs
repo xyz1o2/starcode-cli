@@ -116,7 +116,7 @@ pub async fn run_preflight_hooks(
                         summary.blocking_failures.push(format!(
                             "{}:{} ({})",
                             event.as_str(),
-                            result.name,
+                            result.display_label(),
                             reason
                         ));
                         continue;
@@ -125,7 +125,7 @@ pub async fn run_preflight_hooks(
                     let note = format!(
                         "[WARN] Hook [{}:{}] failed: {}",
                         event.as_str(),
-                        result.name,
+                        result.display_label(),
                         reason
                     );
                     summary.assistant_notes.push(note.clone());
@@ -243,7 +243,7 @@ pub async fn run_after_agent_hooks(project_root: Option<&Path>, user_message: &s
 
             let note = format!(
                 "[WARN] Hook [{}] failed after agent{}: {}",
-                result.name,
+                result.display_label(),
                 if result.blocking {
                     " (blocking=true)"
                 } else {
@@ -289,15 +289,18 @@ pub async fn run_pre_compact_hooks(project_root: Option<&Path>) -> HookExecution
 
                 let reason = hook_failure_reason(&result);
                 if result.blocking {
-                    summary
-                        .blocking_failures
-                        .push(format!("{} ({})", result.name, reason));
+                    summary.blocking_failures.push(format!(
+                        "{} ({})",
+                        result.display_label(),
+                        reason
+                    ));
                     continue;
                 }
 
                 let note = format!(
                     "[WARN] Hook [PreCompact:{}] failed: {}",
-                    result.name, reason
+                    result.display_label(),
+                    reason
                 );
                 summary.assistant_notes.push(note.clone());
                 emit_notification_hook(&note, "pre_compact_hook_failure").await;

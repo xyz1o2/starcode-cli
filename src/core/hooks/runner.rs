@@ -26,6 +26,45 @@ pub struct HookRunResult {
     pub stdout: String,
     pub stderr: String,
     pub error: Option<String>,
+    /// 来自 hook 定义的 `statusMessage`；展示面优先于 `name`。
+    pub status_message: Option<String>,
+}
+
+impl HookRunResult {
+    /// 用户可见的 hook 标签：有 `statusMessage` 用它，否则回落到 hook 名。
+    pub fn display_label(&self) -> &str {
+        self.status_message
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
+/// `once` 的会话级账本：由会话所有者显式持有并传入，不同会话各持一份，
+/// 不存在进程全局状态。克隆共享同一份（同会话内多处调用共用）。
+#[derive(Debug, Clone, Default)]
+pub struct OnceLedger(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl OnceLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn key(event: &ManagedHookEvent, hook: &super::store::ManagedHook) -> String {
+        format!(
+            "{}\0{}\0{}\0{:?}",
+            event.as_str(),
+            hook.name,
+            hook.command,
+            hook.args
+        )
+    }
+
+    /// 首次登记返回 true（应执行）；已登记返回 false（本会话跳过）。
+    fn claim(&self, event: &ManagedHookEvent, hook: &super::store::ManagedHook) -> bool {
+        let mut set = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        set.insert(Self::key(event, hook))
+    }
 }
 
 pub async fn run_hooks(
@@ -43,6 +82,18 @@ pub(crate) async fn run_defined_hooks(
     event: ManagedHookEvent,
     context: &HookRunContext,
     hooks: &[super::store::ManagedHook],
+) -> Result<Vec<HookRunResult>, String> {
+    run_defined_hooks_scoped(project_root, event, context, hooks, None).await
+}
+
+/// 带会话 `once` 账本的版本。`once_ledger` 为 `None` 时没有会话作用域，
+/// `once` hook 退化为每次执行（不伪造跨会话的去重）。
+pub(crate) async fn run_defined_hooks_scoped(
+    project_root: &std::path::Path,
+    event: ManagedHookEvent,
+    context: &HookRunContext,
+    hooks: &[super::store::ManagedHook],
+    once_ledger: Option<&OnceLedger>,
 ) -> Result<Vec<HookRunResult>, String> {
     let selected: Vec<_> = hooks
         .iter()
@@ -63,9 +114,17 @@ pub(crate) async fn run_defined_hooks(
 
     let mut out = Vec::new();
     for hook in selected {
-        let result = run_one_hook(
+        if hook.once {
+            if let Some(ledger) = once_ledger {
+                if !ledger.claim(&event, hook) {
+                    continue;
+                }
+            }
+        }
+        let mut result = run_one_hook(
             &hook.name,
             &hook.command,
+            hook.args.as_deref(),
             hook.timeout_secs,
             hook.blocking,
             hook.working_dir.as_deref().or(Some(project_root)),
@@ -74,6 +133,7 @@ pub(crate) async fn run_defined_hooks(
             context,
         )
         .await;
+        result.status_message = hook.status_message.clone();
         out.push(result);
     }
 
@@ -157,6 +217,7 @@ mod matcher_tests {
 async fn run_one_hook(
     name: &str,
     command: &str,
+    args: Option<&[String]>,
     timeout_secs: u64,
     blocking: bool,
     working_dir: Option<&std::path::Path>,
@@ -164,7 +225,12 @@ async fn run_one_hook(
     event: &ManagedHookEvent,
     context: &HookRunContext,
 ) -> HookRunResult {
-    let mut cmd = if cfg!(target_os = "windows") {
+    // exec form：直接 exec，argv 不经 shell 解释；shell form 保持旧行为。
+    let mut cmd = if let Some(argv) = args {
+        let mut c = tokio::process::Command::new(command);
+        c.args(argv);
+        c
+    } else if cfg!(target_os = "windows") {
         let mut c = tokio::process::Command::new("cmd");
         c.arg("/C").arg(command);
         c
@@ -235,6 +301,7 @@ async fn run_one_hook(
                 stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
                 stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
                 error: None,
+                status_message: None,
             }
         }
         Ok(Err(err)) => HookRunResult {
@@ -246,6 +313,7 @@ async fn run_one_hook(
             stdout: String::new(),
             stderr: String::new(),
             error: Some(format!("failed to execute hook command: {}", err)),
+            status_message: None,
         },
         Err(_) => HookRunResult {
             name: name.to_string(),
@@ -256,6 +324,7 @@ async fn run_one_hook(
             stdout: String::new(),
             stderr: String::new(),
             error: Some(format!("hook timed out after {}s", timeout_secs.max(1))),
+            status_message: None,
         },
     }
 }
@@ -301,6 +370,7 @@ mod tests {
             matcher: None,
             once: false,
             status_message: None,
+            args: None,
         };
 
         let store = crate::core::hooks::store::HookStore { hooks: vec![hook] };

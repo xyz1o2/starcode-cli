@@ -102,11 +102,13 @@ pub(crate) async fn run_stage_hooks_with_call_id(
                 }
                 let reason = hook_result_reason(&result);
                 if result.blocking {
-                    blocking_errors.push(format!("{} ({})", result.name, reason));
+                    blocking_errors.push(format!("{} ({})", result.display_label(), reason));
                 } else {
                     crate::utils::logging::append_debug_log_line(&format!(
                         "[WARN] {} hook [{}] failed: {}",
-                        event_name, result.name, reason
+                        event_name,
+                        result.display_label(),
+                        reason
                     ));
                 }
             }
@@ -228,7 +230,7 @@ pub(crate) async fn run_subagent_lifecycle_hook(
             for result in results.into_iter().filter(|result| !result.success) {
                 crate::utils::logging::append_debug_log_line(&format!(
                     "[WARN] {status} hook [{}] failed: {}",
-                    result.name,
+                    result.display_label(),
                     hook_result_reason(&result)
                 ));
             }
@@ -286,6 +288,7 @@ pub(crate) async fn install_subagent_hook_recorder(project_root: &std::path::Pat
             timeout_secs: 5, blocking: false, enabled: true, created_at: 0, updated_at: 0,
             source: None, working_dir: None,
             matcher: Some("general-purpose".to_owned()), once: false, status_message: None,
+            args: None,
         }).collect();
     save_store(project_root, &HookStore { hooks })
         .await
@@ -332,7 +335,13 @@ pub(crate) async fn run_defined_pre_tool_hooks(
     let blocking_errors = results
         .into_iter()
         .filter(|result| result.blocking && !result.success)
-        .map(|result| format!("{} ({})", result.name, hook_result_reason(&result)))
+        .map(|result| {
+            format!(
+                "{} ({})",
+                result.display_label(),
+                hook_result_reason(&result)
+            )
+        })
         .collect::<Vec<_>>();
     if blocking_errors.is_empty() {
         Ok(())
@@ -415,11 +424,12 @@ pub(crate) async fn run_pre_tool_hooks_at(
                 }
                 let reason = hook_result_reason(&result);
                 if result.blocking {
-                    blocking_errors.push(format!("{} ({})", result.name, reason));
+                    blocking_errors.push(format!("{} ({})", result.display_label(), reason));
                 } else {
                     crate::utils::logging::append_debug_log_line(&format!(
                         "[WARN] PreToolUse hook [{}] failed: {}",
-                        result.name, reason
+                        result.display_label(),
+                        reason
                     ));
                 }
             }

@@ -693,6 +693,17 @@ mod tests {
             .into_iter()
             .flatten()
             .collect();
+        let rendered = lines.iter().map(Line::to_string).collect::<String>();
+        assert!(rendered.contains("[Image #1 · PNG · 686×411]"));
+        assert!(rendered.contains("看看这是什么"));
+        assert!(!rendered.contains(&entry.images[0].data));
+        let theme = state.theme_manager.current();
+        for line in &lines {
+            for span in line.spans.iter().skip(1) {
+                assert_eq!(span.style.fg, Some(theme.user_fg));
+                assert_eq!(span.style.bg, Some(theme.user_message_bg));
+            }
+        }
         crate::ui::test_support::assert_lines_render!("sent_image_metadata", 44, 4, &lines);
     }
 

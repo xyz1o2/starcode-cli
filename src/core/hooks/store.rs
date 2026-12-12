@@ -150,6 +150,10 @@ pub struct ManagedHook {
     /// 展示面（阻塞消息、`/hooks run` 输出）优先用它替代 hook 名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    /// Claude Code 的 exec form：`Some` 时 `command` 是可执行文件、这里是 argv，
+    /// 直接 exec 不经 shell；`None` 保持旧的 shell form（`sh -lc` / `cmd /C`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
 }
 
 /// 按 Claude Code 的 matcher 语义判断某条工具事件是否命中。
@@ -389,6 +393,7 @@ pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String>
             matcher: None,
             once: false,
             status_message: None,
+            args: None,
         });
     }
 
@@ -440,6 +445,7 @@ pub async fn add_hook(
         matcher: None,
         once: false,
         status_message: None,
+        args: None,
     };
 
     store.hooks.push(hook.clone());

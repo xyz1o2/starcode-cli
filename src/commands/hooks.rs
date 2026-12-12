@@ -166,7 +166,7 @@ pub(crate) async fn execute_hooks_command_in(
                 let status = if r.success { "ok" } else { "failed" };
                 lines.push(format!(
                     "- `{}`: {} (exit={:?}, blocking={})",
-                    r.name,
+                    r.display_label(),
                     status,
                     r.exit_code,
                     if r.blocking { "yes" } else { "no" }

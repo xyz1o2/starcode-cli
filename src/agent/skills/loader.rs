@@ -903,6 +903,7 @@ fn parse_custom_hooks(
                     .get("statusMessage")
                     .or_else(|| fields.get("status-message"))
                     .cloned(),
+                args: None,
             });
         }
     }

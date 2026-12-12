@@ -146,16 +146,22 @@ fn convert_handler(
         return Err("command 为空".to_string());
     }
 
-    // CC 的 exec form：有 args 时 command 是可执行文件、args 是参数数组，且不过
-    // shell。StarCode 只有 `sh -c` 一条路，所以这里拼成一条 shell 命令串 ——
-    // 对绝大多数脚本等价，但含空格/引号的路径需要用户自己加引号。
-    let mut full = command.to_string();
-    if let Some(args) = handler.get("args").and_then(|a| a.as_array()) {
-        for arg in args.iter().filter_map(|a| a.as_str()) {
-            full.push(' ');
-            full.push_str(arg);
-        }
-    }
+    // CC 的 exec form：有 args 时 command 是可执行文件、args 是 argv，由 runner
+    // 直接 exec，不经 shell 解释；没有 args 时仍是 shell form。
+    let args = match handler.get("args") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .map(|a| {
+                    a.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "args 只能包含字符串".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err("args 必须是字符串数组".to_string()),
+    };
 
     let timeout_secs = handler
         .get("timeout")
@@ -180,7 +186,7 @@ fn convert_handler(
     Ok(Some(ManagedHook {
         name: format!("settings:{}:{}", event.as_str(), matcher_label),
         event,
-        command: full,
+        command: command.to_string(),
         timeout_secs,
         // CC 里 command hook 默认不阻塞：exit 0 无输出即"无意见"，放行到正常
         // 权限流程。blocking 只在 hook 自己 exit 2 时由 runner 处理。
@@ -193,6 +199,7 @@ fn convert_handler(
         matcher: matcher.clone(),
         once,
         status_message,
+        args,
     }))
 }
 
@@ -204,9 +211,11 @@ pub fn load_settings_hooks(cwd: &Path) -> Vec<ManagedHook> {
     let mut out: Vec<ManagedHook> = Vec::new();
     for path in settings_files(cwd) {
         for hook in parse_settings_file(&path) {
-            let dup = out
-                .iter()
-                .any(|existing| existing.event == hook.event && existing.command == hook.command);
+            let dup = out.iter().any(|existing| {
+                existing.event == hook.event
+                    && existing.command == hook.command
+                    && existing.args == hook.args
+            });
             if !dup {
                 out.push(hook);
             }
@@ -303,17 +312,39 @@ mod tests {
     }
 
     #[test]
-    fn args_are_appended_to_command() {
+    fn args_are_kept_as_exec_argv() {
         let dir = std::env::temp_dir().join(format!("starcode-hooks-args-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         write_settings(
             &dir,
             r#"{"hooks":{"PostToolUse":[{"hooks":[
-                 {"type":"command","command":"node","args":["fmt.js","--fix"]}]}]}}"#,
+                 {"type":"command","command":"node","args":["my fmt.js","--x=\"a b\"","$(id);|"],
+                  "once":true,"statusMessage":"  Formatting  "},
+                 {"type":"command","command":"legacy.sh --flag"}]}]}}"#,
         );
         let hooks = load_settings_hooks(&dir);
-        assert!(hooks.iter().any(|h| h.command == "node fmt.js --fix"));
+        let exec = hooks
+            .iter()
+            .find(|h| h.command == "node")
+            .expect("exec hook");
+        assert_eq!(
+            exec.args.as_deref(),
+            Some(
+                &[
+                    "my fmt.js".to_string(),
+                    "--x=\"a b\"".into(),
+                    "$(id);|".into()
+                ][..]
+            )
+        );
+        assert!(exec.once);
+        assert_eq!(exec.status_message.as_deref(), Some("Formatting"));
+        let legacy = hooks
+            .iter()
+            .find(|h| h.command == "legacy.sh --flag")
+            .expect("shell hook");
+        assert!(legacy.args.is_none() && !legacy.once && legacy.status_message.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
