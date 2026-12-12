@@ -133,8 +133,8 @@ pub fn char_display_width(c: char) -> usize {
 /// 列表标记 `•`、`→ … ▌`、希腊/西里尔字母）每出现一个就多跳一格，造成表格错行、
 /// 缩进歪斜。真正的宽字符（CJK / emoji）两个函数都返回 2，不受影响。
 ///
-/// 性能上只清「本行未被内容覆盖的尾部」，不再先清空整行再写内容，避免每个可见
-/// cell 写两次；宽字符越界仍整字丢弃。
+/// 内容格在写入时重置旧样式，避免 `set_style` 的增量合并残留背景或修饰符；
+/// 行尾单独清空，不预先清整行。宽字符越界仍整字丢弃。
 pub fn write_lines_to_buffer(
     buf: &mut ratatui::buffer::Buffer,
     area: ratatui::layout::Rect,
@@ -165,11 +165,13 @@ pub fn write_lines_to_buffer(
                     break 'spans;
                 }
                 if let Some(cell) = buf.cell_mut((cx, row)) {
+                    cell.reset();
                     cell.set_symbol(grapheme.symbol).set_style(grapheme.style);
                 }
                 // 宽字素的后续格也覆盖旧内容，并继承底色。
                 for offset in 1..w {
                     if let Some(cell) = buf.cell_mut((cx + offset, row)) {
+                        cell.reset();
                         cell.set_char(' ').set_style(grapheme.style);
                     }
                 }
@@ -1801,6 +1803,35 @@ mod tests {
         assert_eq!(buffer[(1, 0)].symbol(), "e\u{301}");
         assert_eq!(buffer[(2, 0)].symbol(), "👩‍💻");
         assert_eq!(buffer[(4, 0)].symbol(), "│");
+    }
+
+    /// 写入普通回执时不能沿用原位置的黑底、反色或暗化，显式背景仍须保留。
+    #[test]
+    fn buffer_writer_replaces_stale_styles_including_wide_continuation_cells() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let area = Rect::new(0, 0, 20, 2);
+        let lines = vec![
+            Line::from(vec![
+                Span::raw("Done 中"),
+                Span::styled("code", Style::default().bg(Color::Blue)),
+            ]),
+            Line::from("No files"),
+        ];
+        let mut clean = Buffer::empty(area);
+        write_lines_to_buffer(&mut clean, area, &lines, 0);
+        let mut dirty = Buffer::empty(area);
+        dirty.set_style(
+            area,
+            Style::default()
+                .fg(Color::Red)
+                .bg(Color::Black)
+                .add_modifier(Modifier::REVERSED | Modifier::ITALIC | Modifier::DIM),
+        );
+        write_lines_to_buffer(&mut dirty, area, &lines, 0);
+        assert_eq!(dirty, clean, "绘制结果不应取决于缓冲区旧样式");
+        assert_eq!(dirty[(0, 0)].bg, Color::Reset);
+        assert_eq!(dirty[(5, 0)].bg, Color::Reset);
+        assert_eq!(dirty[(7, 0)].bg, Color::Blue);
     }
 
     #[test]

@@ -342,7 +342,10 @@ impl ToolInvocation for ReadFileToolInvocation {
 
                 let mut result = match result {
                     Ok(res) => res.map_err(|e| {
-                        Box::new(std::io::Error::other(e)) as Box<dyn std::error::Error>
+                        Box::new(std::io::Error::other(format!(
+                            "Failed to read '{}': {e}",
+                            resolved_path.display()
+                        ))) as Box<dyn std::error::Error>
                     })?,
                     Err(e) => return Err(Box::new(e) as Box<dyn std::error::Error>),
                 };
@@ -669,6 +672,32 @@ mod tests {
             Default::default(),
             false,
         ))
+    }
+
+    /// 缺失文件的原始错误必须包含实际解析路径，不能只留下没有目标的 OS 错误。
+    #[tokio::test]
+    async fn missing_file_error_includes_the_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-evidence.rs");
+        let tool = ReadFileTool::new(
+            test_config(dir.path()).await,
+            test_bus(),
+            Arc::new(GlobalState::new()),
+        );
+        let error = tool
+            .create_invocation(serde_json::json!({
+                "file_path": missing.to_string_lossy(),
+            }))
+            .unwrap()
+            .execute(None, None)
+            .await
+            .unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains(missing.to_string_lossy().as_ref()),
+            "{error}"
+        );
+        assert!(error.contains("Failed to read"), "{error}");
     }
 
     #[tokio::test]

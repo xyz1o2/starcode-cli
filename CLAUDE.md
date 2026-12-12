@@ -73,6 +73,8 @@ UI --AgentRequest--> agent_worker --StreamMessage--> UI
 
 真实聊天绘制路径是 `render_chat_lines` + `write_lines_to_buffer`；修改 UI 前先确认新文件确实被调用。聊天区域始终比终端少一列，因为最后一列给 scrollbar；不要用“是否可滚动”动态决定宽度。
 
+布局变化（展开/收起、transcript、缩放、进出子代理详情）使用 `ChatState::invalidate_render_cache()`，保留打字机已揭示进度；`clear_cache()` 同时清除进度，仅用于替换会话历史等真正的重置。不要在 render 中重置打字机，否则流式正文会重新播放。
+
 Markdown 的解析与增量渲染入口保留在 `src/utils/markdown_parser.rs`；子模块 `markdown_parser/table.rs` 负责列宽、单元格清理与表格绘制，`markdown_parser/safe_boundary.rs` 负责围栏、段落、列表和表格的安全切分判定。公开的 `split_markdown_at_safe_boundary` 仍从父模块导出，steering 与增量渲染共用这组边界规则。
 
 ## 快照测试
@@ -179,6 +181,10 @@ self-tuning 的优先级是 `override > env > default`，仅允许真正按使�
 `StarAgent`（`src/agent/workflows/star_agent.rs`）是 wrapper；核心状态在 `Agent`（`src/agent/agent_core.rs`），包括 tool executor、compact manager、lazy context engine、session messages、token budget 和 stall detector。主循环是 `run_agentic_loop` → `execute_turn`；工具路由、重复检测、nudge 与 compaction 位于 `src/agent/`。
 
 自动模式回合结束时，`agent_run.rs::publish_auto_mode_transcript` 会把会话摘要写入 `config.agent_identity` 对应的 transcript 槽位；发布路径必须用当前 agent 的身份，不能硬编码或跨身份串写。
+
+## 子代理委派
+
+主代理派单与运行时交接规则见 `docs/subagent-delegation.md`。每个子任务只回答一个核心问题，明确入口、必要依赖、排除项、操作权限、验收与停止条件。Explore 负责定位和追踪现有行为，不承接开放式漏洞审查；审查使用有边界的 reviewer 任务。预算耗尽的部分结果仍为未完成，候选不得当成确认结论；继续时缩小剩余问题并复用已有上下文，不原样重跑或自动调大上限。
 
 ## 其他不可忽略的事实
 

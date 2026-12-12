@@ -5,6 +5,6 @@ description: Get task details by ID
 Get complete task details: status, description, subtasks.
 
 **Use for**: viewing full metadata of a specific task.
-**NOT for**: browsing all tasks (use `TaskList`).
+**NOT for**: browsing all managed tasks (use `TaskList`), or retrieving Agent/background Bash output (use `TaskOutput`/`BashTaskOutput` respectively). Pass only IDs returned by the matching task system; an Agent ID is not a managed task ID.
 
 **Params**: `task_id` (required)

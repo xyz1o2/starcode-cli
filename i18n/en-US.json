@@ -1,4 +1,7 @@
 {
+  "agent.error.path_not_found_suggestion": "Verify the file path and working directory. Use one targeted Glob lookup to locate the file; use Grep only within a verified existing path. Do not repeat the same missing path or invent output-file paths; report the missing file if the lookup fails.",
+  "agent.error.task_not_found_suggestion": "Check the exact ID and task namespace. Agent results use TaskOutput, background Bash results use BashTaskOutput, and managed tasks use TaskGet/TaskList. Wait for running agents' completion notifications; do not guess output-file paths. A failed lookup is not proof that an agent produced no output.",
+  "agent.error.target_not_found_suggestion": "Verify the requested target and tool arguments. A missing command, task, or remote resource is not necessarily a missing file. Do not repeat the unchanged request; report the blocker if it cannot be resolved.",
   "agent.mail.stopping": "Agent is stopping; wait for its terminal result, then use Agent with resume.",
   "agent.mail.full": "Agent mailbox is full; no unread message was discarded.",
   "agent.mail.rejected": "Message not delivered to '{target}': {reason}",

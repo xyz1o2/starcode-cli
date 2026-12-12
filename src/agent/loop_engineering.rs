@@ -43,7 +43,7 @@ impl StructuredError {
     pub fn from_tool_output(tool_name: &str, output: &str, error: &str) -> Self {
         let category = Self::categorize_error(tool_name, error);
         let recoverable = Self::is_recoverable(&category);
-        let suggestion = Self::generate_suggestion(&category, error);
+        let suggestion = Self::generate_suggestion(tool_name, &category, error);
         let code_context = Self::extract_code_context(output, error);
 
         StructuredError {
@@ -118,7 +118,11 @@ impl StructuredError {
         }
     }
 
-    fn generate_suggestion(category: &ErrorCategory, error: &str) -> Option<String> {
+    fn generate_suggestion(
+        tool_name: &str,
+        category: &ErrorCategory,
+        error: &str,
+    ) -> Option<String> {
         // 网络失败给网络建议 —— 而且明确说"重试同一个请求不会有别的结果"，别让模型
         // 把同一个 URL 反复抓
         if Self::is_network_error(&error.to_lowercase()) {
@@ -138,7 +142,7 @@ impl StructuredError {
                 Some("Read the test output to understand what failed. Check if your changes broke existing behavior. Run the specific failing test to isolate the issue.".to_string())
             }
             ErrorCategory::NotFound => {
-                Some("Verify the file path exists. Use `Glob` or `Grep` to find the correct path.".to_string())
+                Some(not_found_suggestion(tool_name))
             }
             ErrorCategory::Timeout => {
                 Some("The operation timed out. Try breaking it into smaller steps or increasing the timeout.".to_string())
@@ -475,6 +479,11 @@ impl LoopState {
     /// 当前轮已经计入预算，最后一个可用轮次留给子代理交回已有成果。
     pub(crate) fn is_final_turn(&self) -> bool {
         self.max_turns > 0 && self.turn == self.max_turns
+    }
+
+    /// 在末轮交接前预留两个可用工具轮次收敛，不改变预算或强制提前结束。
+    pub(crate) fn should_warn_scope_convergence(&self) -> bool {
+        !self.force_final_summary && self.max_turns >= 4 && self.turn == self.max_turns - 2
     }
 
     /// 检查是否还有可运行预算。
@@ -1059,6 +1068,19 @@ fn suggest_alternative_tool(tool_name: &str) -> Option<String> {
     }
 }
 
+/// 按工具命名空间提供缺失目标建议，不把任务 ID 或可执行程序当成文件路径。
+fn not_found_suggestion(tool_name: &str) -> String {
+    match crate::core::tools::constants::resolve_registered_tool_name(tool_name) {
+        "BashTaskOutput" | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskOutput" | "TaskStop"
+        | "Agent" => crate::core::i18n::t1("agent.error.task_not_found_suggestion"),
+        "Read" | "ReadManyFiles" | "Edit" | "MultiEdit" | "SmartEdit" | "Write" | "LS" | "Glob"
+        | "Grep" | "NotebookRead" | "NotebookEdit" => {
+            crate::core::i18n::t1("agent.error.path_not_found_suggestion")
+        }
+        _ => crate::core::i18n::t1("agent.error.target_not_found_suggestion"),
+    }
+}
+
 /// 分析工具错误并提供建议
 fn analyze_tool_error(tool_name: &str, error_msg: &str) -> String {
     let error_lower = error_msg.to_lowercase();
@@ -1068,7 +1090,7 @@ fn analyze_tool_error(tool_name: &str, error_msg: &str) -> String {
     }
 
     if error_lower.contains("not found") || error_lower.contains("no such file") {
-        return "Verify the file path exists; use 'glob' to find the correct path".to_string();
+        return not_found_suggestion(tool_name);
     }
 
     if error_lower.contains("timeout") {
@@ -1259,7 +1281,48 @@ mod tests {
     }
 
     #[test]
+    fn scope_convergence_warning_leaves_tools_before_final_handoff() {
+        for max_turns in [0, 1, 2, 3, 4, 12, 50] {
+            let mut state = LoopState::new(max_turns);
+            assert!(!state.should_warn_scope_convergence());
+            for turn in 1..=max_turns {
+                state.next_turn();
+                assert_eq!(
+                    state.should_warn_scope_convergence(),
+                    max_turns >= 4 && turn == max_turns - 2,
+                    "budget={max_turns}, turn={turn}"
+                );
+                if state.should_warn_scope_convergence() {
+                    assert!(!state.is_final_turn());
+                    state.force_final_summary = true;
+                    assert!(!state.should_warn_scope_convergence());
+                    state.force_final_summary = false;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_targets_use_the_matching_tool_namespace() {
+        crate::core::i18n::reset_for_tests();
+        for tool in ["TaskGet", "TaskOutput", "BashTaskOutput", "Agent"] {
+            let error = StructuredError::from_tool_output(tool, "", "Task 'agent-ended' not found");
+            let advice = error.suggestion.unwrap();
+            assert!(advice.contains("TaskOutput"), "{tool}: {advice}");
+            assert!(!advice.contains("Glob"), "{tool}: {advice}");
+            assert!(analyze_tool_error(tool, "not found").contains("TaskOutput"));
+        }
+        let advice = analyze_tool_error("Read", "No such file or directory (os error 2)");
+        assert!(advice.contains("one targeted Glob"));
+        assert!(advice.contains("Do not repeat"));
+        let advice = analyze_tool_error("Bash", "command not found");
+        assert!(!advice.contains("Glob"));
+        assert!(advice.contains("missing command"));
+    }
+
+    #[test]
     fn a_real_missing_file_is_still_reported_as_not_found() {
+        crate::core::i18n::reset_for_tests();
         let err = StructuredError::from_tool_output("Read", "", "no such file or directory");
         assert!(matches!(err.category, ErrorCategory::NotFound));
         assert!(err

@@ -159,8 +159,8 @@ fn render_assistant_entry(
             // thinking 块前不另加空行 — entry 级 leading blank 已提供分隔，
             // 此处再加会叠加成双空行
 
-            // 标签颜色随状态变化（对标 Claude Code：思考中亮、完成后
-            // 降为弱化色）。思考中用 primary + 加粗 + 斜体：
+            // 标签颜色随状态变化：思考中亮、完成后降为弱化色。
+            // 只用强调色与加粗，底色由聊天写入器统一清理，避免标签与提示背景不一致：
             // - primary 各主题都是鲜艳强调色（secondary 在 10/13 套
             //   主题里和 inactive 同色，不能用）
             // - 加粗是主题无关的兜底：就算某主题色值接近，粗细差异
@@ -169,7 +169,7 @@ fn render_assistant_entry(
             let label_style = if is_streaming_now || cancelling {
                 Style::default()
                     .fg(theme.primary)
-                    .add_modifier(Modifier::ITALIC | Modifier::BOLD)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(theme.inactive)
             };
@@ -698,7 +698,7 @@ mod tests {
 
     #[test]
     fn thinking_label_has_no_black_bg() {
-        let mut state = crate::ui::state::ChatState::new();
+        let mut state = ChatState::test_fixture();
         let mut entry = crate::types::ChatEntry::assistant("");
         entry.reasoning_content = Some("hello thinking content here".to_string());
         entry.is_streaming = Some(true);

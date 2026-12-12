@@ -162,7 +162,7 @@ impl TypewriterState {
         })
     }
 
-    /// 清空所有进度（`/clear`、会话切换、重置渲染缓存时调用）。
+    /// 清空所有进度（`/clear`、替换会话历史时调用，不用于布局缓存失效）。
     pub fn reset(&mut self) {
         self.shown.clear();
         self.credit = 0.0;

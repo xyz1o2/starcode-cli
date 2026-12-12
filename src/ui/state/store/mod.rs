@@ -1479,13 +1479,19 @@ impl ChatState {
         self.sync_theme_styles();
     }
 
-    pub fn clear_cache(&mut self) {
+    /// 仅失效布局和绘制缓存，保留已经揭示的正文进度。
+    pub fn invalidate_render_cache(&mut self) {
         self.rendered_cache.clear();
         self.last_rendered_stream_key.clear();
         self.streaming_height_floor.clear();
         self.document_cache = None;
-        self.typewriter.reset();
         self.virtual_list.mark_all_dirty();
+    }
+
+    /// 替换会话历史时同时清除旧条目绑定的打字机进度。
+    pub fn clear_cache(&mut self) {
+        self.invalidate_render_cache();
+        self.typewriter.reset();
     }
 
     /// 会话切换时立即同步任务隔离键，不等待下一次 1Hz tick。
@@ -1591,7 +1597,7 @@ impl ChatState {
         {
             self.thinking_collapse_at = None;
         }
-        self.clear_cache();
+        self.invalidate_render_cache();
         currently_expanded
     }
 
@@ -1605,7 +1611,7 @@ impl ChatState {
             return;
         }
         self.expanded_thinking_indices.insert(entry_idx);
-        self.clear_cache();
+        self.invalidate_render_cache();
     }
 
     /// 标记某个思考块"流式已结束"，等延迟到了再自动收起。
@@ -1636,7 +1642,7 @@ impl ChatState {
         }
         let was_expanded = self.expanded_thinking_indices.remove(&idx);
         if was_expanded {
-            self.clear_cache();
+            self.invalidate_render_cache();
             return true;
         }
         false
@@ -1666,7 +1672,7 @@ impl ChatState {
             self.expanded_thinking_indices
                 .retain(|idx| self.thinking_manual_override.get(idx) == Some(&true));
         }
-        self.clear_cache();
+        self.invalidate_render_cache();
         self.is_transcript_mode
     }
 
@@ -1732,7 +1738,7 @@ impl ChatState {
         if self.subagent_input_target.is_none() && !self.input.is_empty() {
             self.subagent_input_target = Some(task_id.to_string());
         }
-        self.clear_cache();
+        self.invalidate_render_cache();
     }
 
     /// 退出详情视图，回到主会话（对标 `exitTeammateView`）。
@@ -1742,7 +1748,7 @@ impl ChatState {
                 self.paste_in_progress = false;
                 self.paste_end_time = Some(Instant::now());
             }
-            self.clear_cache();
+            self.invalidate_render_cache();
         }
     }
 
@@ -1967,7 +1973,7 @@ impl ChatState {
         } else {
             // Gap in cache, forced to rebuild or panic?
             // For safety, just clear cache if we get out of sync
-            self.clear_cache();
+            self.invalidate_render_cache();
         }
     }
 }

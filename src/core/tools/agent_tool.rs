@@ -140,7 +140,7 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "A self-contained task and expected deliverable. Ordinary agents cannot see the main conversation. Include acceptance criteria and require evidence, uncertainties, and unfinished work in the handoff."
+                    "description": "One core question and one checkable deliverable. Ordinary agents cannot see the main conversation. Include starting paths or symbols, acceptance criteria, stopping condition, and evidence requirements. Require verified facts, unverified candidates, blockers, and unfinished work in the handoff; do not require a bug to be found."
                 },
                 "context": {
                     "type": "string",
@@ -148,7 +148,7 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "scope": {
                     "type": "string",
-                    "description": "Task boundaries: paths or relationships to inspect, excluded work, search breadth, and allowed actions. Explorer is always read-only. This is a task instruction, not a filesystem sandbox or additional permission."
+                    "description": "Task boundaries: starting paths or symbols, included relationships, exclusions, search breadth, and allowed actions. Permit necessary direct dependencies, but require a handoff before expanding to an independent investigation. Explorer locates and traces code, not open-ended bug/security audits. This is a task instruction, not a filesystem sandbox or additional permission."
                 },
                 "subagent_type": {
                     "type": "string",

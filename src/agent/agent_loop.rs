@@ -947,7 +947,12 @@ impl Agent {
         let mut request_messages = messages.clone();
         if final_summary_turn {
             request_messages.push(StarMessage::system(
-                "This is the final turn within your existing turn budget. No tools or further turns are available. Return a concise handoff using only evidence already collected: findings, relevant file paths, uncertainties, and unfinished work. Do not request tools or claim unfinished work is complete. The run will remain marked as turn-limit exceeded.".to_string(),
+                "This is the final turn within your existing turn budget. No tools or further turns are available. Return a concise handoff using only evidence already collected. Separate verified facts with file:line evidence, unverified candidates, blockers, and unfinished work; name the specific missing evidence and any extra scope needed. A candidate is not a confirmed defect. Do not request tools or claim unfinished work is complete. The run will remain marked as turn-limit exceeded.".to_string(),
+            ));
+        } else if self.config.subagent_type.is_some() && loop_state.should_warn_scope_convergence()
+        {
+            request_messages.push(StarMessage::system(
+                "Your delegated task budget is nearly exhausted: two tool-enabled turns remain including this one, followed by a tool-free final handoff. Stop opening new search branches or adjacent investigations. Use these turns only to close a specific evidence gap within the delegated scope; if it cannot fit, return the gap and proposed extra scope now. If the acceptance criteria are met, return your answer now. Keep verified facts separate from unverified candidates and blockers; a supported no-finding result is valid.".to_string(),
             ));
         }
         // build_tool_selection_system_message 目前返回空串；空 system 消息会白占一条

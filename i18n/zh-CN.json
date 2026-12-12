@@ -1,4 +1,7 @@
 {
+  "agent.error.path_not_found_suggestion": "核实文件路径和工作目录，使用一次定向 Glob 定位文件；仅在已确认存在的路径内使用 Grep。不要重复访问相同的缺失路径或猜测输出文件路径；定位失败时报告缺失文件。",
+  "agent.error.task_not_found_suggestion": "核实准确 ID 和任务类型。Agent 结果使用 TaskOutput，后台 Bash 结果使用 BashTaskOutput，任务清单使用 TaskGet/TaskList。运行中的代理应等待完成通知，不要猜测输出文件路径。查询失败不代表代理没有输出。",
+  "agent.error.target_not_found_suggestion": "核实请求目标和工具参数。缺少命令、任务或远程资源不一定是文件不存在。不要原样重复请求；无法解决时报告阻塞项。",
   "agent.mail.stopping": "代理正在停止；请等待终态结果，再通过 Agent 的 resume 参数继续。",
   "agent.mail.full": "代理邮箱已满；未丢弃任何未读消息。",
   "agent.mail.rejected": "未能向“{target}”投递消息：{reason}",

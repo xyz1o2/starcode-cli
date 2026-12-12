@@ -152,6 +152,30 @@ fn test_task_agent_usage_render() {
     assert!(output.contains("`context`"));
     assert!(output.contains("`scope`"));
     assert!(output.contains("stopping condition"));
+    assert!(output.contains("one core question"));
+    assert!(output.contains("not an arbitrary file count"));
+    assert!(output.contains("`code_reviewer`"));
+    assert!(output.contains("Max turns reached"));
+    assert!(output.contains("a candidate is not a confirmed finding"));
+    assert!(output.contains("narrower question"));
+}
+
+#[test]
+fn embedded_delegation_prompts_keep_scope_and_review_roles_explicit() {
+    let tool = loader::embedded_prompt("tool-description-runagent.md").unwrap();
+    let explorer = loader::embedded_prompt("system-prompt-explorer.md").unwrap();
+    assert!(tool.contains("one core question"));
+    assert!(tool.contains("not open-ended bug/security auditing"));
+    assert!(tool.contains("Do not automatically increase `max_rounds`"));
+    assert!(tool.contains("Agent IDs belong to `TaskOutput`"));
+    let bash_output = loader::embedded_prompt("tool-description-bashtaskoutput.md").unwrap();
+    let task_get = loader::embedded_prompt("tool-description-taskget.md").unwrap();
+    assert!(bash_output.contains("Agent/subagent IDs"));
+    assert!(bash_output.contains("do not guess a file path"));
+    assert!(task_get.contains("an Agent ID is not a managed task ID"));
+    assert!(explorer.contains("not an open-ended bug/security auditor"));
+    assert!(explorer.contains("unresolved verification questions"));
+    assert!(explorer.contains("A suspicious branch is a candidate, not a confirmed defect"));
 }
 
 #[test]

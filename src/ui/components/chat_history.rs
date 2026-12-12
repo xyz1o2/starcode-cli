@@ -314,7 +314,7 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
 
     // Clear cache if terminal width changed
     if state.last_terminal_width != area_width {
-        state.clear_cache();
+        state.invalidate_render_cache();
         state.last_terminal_width = area_width;
     }
 
@@ -1097,6 +1097,110 @@ mod typewriter_cache_tests {
             let reused = render_chat_lines(&mut state, width);
             assert!(std::rc::Rc::ptr_eq(&done, &reused), "终态不再消耗动画重绘");
         }
+    }
+
+    #[test]
+    fn thinking_header_uses_terminal_background_through_live_chat_writer() {
+        use ratatui::style::{Color, Modifier};
+        for streaming in [false, true] {
+            for theme in [
+                crate::ui::themes::Theme::default_dark(),
+                crate::ui::themes::Theme::default_light(),
+            ] {
+                let mut state = ChatState::test_fixture();
+                *state.theme_manager.current_mut() = theme;
+                state.typewriter.enabled = false;
+                state.chat_history = vec![crate::types::ChatEntry::assistant("")
+                    .with_reasoning("Checking the implementation")
+                    .with_streaming(streaming)];
+                let lines = render_chat_lines(&mut state, 96);
+                let header = lines
+                    .iter()
+                    .find(|line| {
+                        line.spans.iter().any(|span| {
+                            span.content.contains("Thinking") || span.content.contains("Thought")
+                        })
+                    })
+                    .expect("thinking header");
+                // 相邻同样式的标记与标签会合并，不能按固定 span 数量识别头部。
+                let label = header.spans.first().expect("thinking label");
+                assert_eq!(label.style.bg, None);
+                assert!(!label.style.add_modifier.contains(Modifier::ITALIC));
+                let area = Rect::new(0, 0, 96, 1);
+                let mut buffer = ratatui::buffer::Buffer::empty(area);
+                buffer.set_style(area, ratatui::style::Style::default().bg(Color::Black));
+                crate::ui::utils::render::write_lines_to_buffer(
+                    &mut buffer,
+                    area,
+                    std::slice::from_ref(header),
+                    0,
+                );
+                let label_width = label.width();
+                for x in 0..label_width as u16 {
+                    assert_eq!(buffer[(x, 0)].bg, Color::Reset);
+                    assert!(!buffer[(x, 0)].modifier.contains(Modifier::ITALIC));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_changes_preserve_revealed_streaming_text() {
+        use crate::types::ChatEntry;
+        use crate::ui::events::mouse::try_toggle_on_click;
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = true;
+        state.typewriter.cps = 10.0;
+        state.chat_history =
+            vec![
+                ChatEntry::assistant("Visible answer continues without replay. ".repeat(20))
+                    .with_reasoning("Reasoning details")
+                    .with_streaming(true),
+            ];
+        state.typewriter.advance(&state.chat_history);
+        let first = state
+            .typewriter
+            .preview(0, &state.chat_history[0].content)
+            .into_owned();
+        let shown = state.typewriter.shown(0);
+        assert!(shown.is_some_and(|count| count > 0));
+        let assert_progress = |state: &mut ChatState, width| {
+            render_chat_lines(state, width);
+            assert_eq!(state.typewriter.shown(0), shown);
+            assert_eq!(
+                state.typewriter.preview(0, &state.chat_history[0].content),
+                first
+            );
+        };
+        assert_progress(&mut state, 96);
+        assert!(try_toggle_on_click(&mut state, 0, 0));
+        assert_progress(&mut state, 96);
+        state.typewriter.advance(&state.chat_history);
+        assert!(state.typewriter.shown(0).unwrap() >= shown.unwrap());
+        let shown = state.typewriter.shown(0);
+        let preview = state
+            .typewriter
+            .preview(0, &state.chat_history[0].content)
+            .into_owned();
+        for _ in 0..2 {
+            assert!(try_toggle_on_click(&mut state, 0, 0));
+            state.toggle_transcript_mode();
+            render_chat_lines(&mut state, 44);
+            state.enter_teammate_view("test-agent");
+            state.exit_teammate_view();
+            render_chat_lines(&mut state, 96);
+            assert_eq!(state.typewriter.shown(0), shown);
+            assert_eq!(
+                state.typewriter.preview(0, &state.chat_history[0].content),
+                preview
+            );
+        }
+        state.clear_cache();
+        assert_eq!(
+            state.typewriter.shown(0),
+            None,
+            "session reset clears old progress"
+        );
     }
 
     #[test]

@@ -72,14 +72,14 @@ fn subagent_initial_input(
     } else if !request.parent_messages.is_empty() || !request.parent_pending_context.is_empty() {
         "Parent history was explicitly provided as background; the delegated task below defines your current scope."
     } else {
-        "You have not inherited the caller's conversation. Use the task and explicit caller context below; do not assume access to earlier main-agent messages or tool results."
+        "You have not inherited the caller's conversation. Use only the delegated task and explicit context."
     };
     input.text = format!(
         "## Subagent execution\n\
          Agent type: {}\nWorking directory: {}\nTurn budget: {rounds} (includes the final handoff).\n\
          {context_mode}\n\
-         Follow the delegated scope and exclusions. If essential scope is missing, report the specific gap rather than expanding the task. Task instructions do not grant extra permissions.\n\
-         Return findings with evidence, uncertainties, and unfinished work to the caller. Distinguish a tool error or empty output from a verified no-match result. If tools are disabled for the final handoff, that is budget exhaustion, not proof that earlier results were lost.\n\n\
+         Answer one core question; honor scope/exclusions. Follow direct dependencies only; return missing evidence and proposed extra scope instead of expanding. Stop when acceptance criteria are met; finding no defect is valid. No extra permissions.\n\
+         Report verified facts (file:line), unverified candidates, blockers, unfinished work. A candidate is not a confirmed defect. Tool errors/empty output are not verified no-matches. A tool-free final handoff means budget exhaustion, not lost results.\n\n\
          ## Delegated task\n{}",
         request.subagent_type.as_str(),
         working_dir.display(),
@@ -890,6 +890,11 @@ mod tests {
         assert!(input.text.contains("Agent type: explorer"));
         assert!(input.text.contains("Working directory: /repo/isolated"));
         assert!(input.text.contains("Turn budget: 12"));
+        assert!(input.text.contains("one core question"));
+        assert!(input.text.contains("proposed extra scope"));
+        assert!(input.text.contains("acceptance criteria are met"));
+        assert!(input.text.contains("unverified candidates"));
+        assert!(input.text.contains("A candidate is not a confirmed defect"));
         assert!(input
             .text
             .contains("not inherited the caller's conversation"));
@@ -915,6 +920,25 @@ mod tests {
                 .text
                 .contains("continuing a saved child session")
         );
+    }
+
+    #[test]
+    fn short_delegation_brief_does_not_trigger_complex_task_planning() {
+        let ordinary = SubAgentRequest::new("Locate src/auth.rs");
+        let fork = ordinary.clone().with_parent_context(
+            vec![crate::types::StarMessage::user("background")],
+            Vec::new(),
+        );
+        let mut resumed = ordinary.clone();
+        resumed.resume = Some("agent-ended".into());
+        for request in [ordinary, fork, resumed] {
+            let input = subagent_initial_input(&request, std::path::Path::new("/repo"), 12);
+            assert_ne!(
+                crate::agent::router::Router::classify(&input.text, 0),
+                crate::core::routing::RequestComplexity::Complex,
+                "execution guidance must not turn a short task into a planning request"
+            );
+        }
     }
 
     #[test]
@@ -1410,7 +1434,7 @@ mod tests {
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
-            while requests.len() < 2 {
+            while requests.len() < 4 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
                 let mut buffer = [0; 4096];
@@ -1459,8 +1483,8 @@ mod tests {
                 }
                 requests.push(body_value);
                 let index = requests.len() - 1;
-                let delta = if index == 0 {
-                    serde_json::json!({"tool_calls":[{"index":0,"id":"budget-read","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"handoff-evidence.rs\"}"}}]})
+                let delta = if index < 3 {
+                    serde_json::json!({"tool_calls":[{"index":0,"id":format!("budget-read-{index}"),"type":"function","function":{"name":"Read","arguments":serde_json::json!({"file_path":"handoff-evidence.rs","limit":index + 1}).to_string()}}]})
                 } else {
                     serde_json::json!({"content":"Collected findings in auth.rs; verification unfinished."})
                 };
@@ -1505,7 +1529,7 @@ mod tests {
                     "scope": "Only handoff-evidence.rs, read-only, return file:line evidence.",
                     "subagent_type": "explorer",
                     "background": false,
-                    "max_rounds": 2,
+                    "max_rounds": 4,
                 }))
                 .unwrap();
             let request = match super::super::router::route_agent_call(&params.into(), false, false)
@@ -1533,7 +1557,7 @@ mod tests {
                 Some("Collected findings in auth.rs; verification unfinished.")
             );
             let requests = server.await.unwrap();
-            assert_eq!(requests.len(), 2);
+            assert_eq!(requests.len(), 4);
             let initial = requests[0]["messages"].as_array().unwrap();
             let brief = initial
                 .iter()
@@ -1567,15 +1591,26 @@ mod tests {
                     .is_some_and(|text| text.contains(evidence)),
                 "{tool_result}"
             );
-            assert!(requests[0]["tools"]
-                .as_array()
-                .is_some_and(|tools| !tools.is_empty()));
-            assert!(requests[1]
+            for request in &requests[..3] {
+                assert!(request["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty()));
+            }
+            let has_convergence_warning = |request: &serde_json::Value| {
+                request
+                    .to_string()
+                    .contains("two tool-enabled turns remain")
+            };
+            assert!(!has_convergence_warning(&requests[0]));
+            assert!(has_convergence_warning(&requests[1]));
+            assert!(!has_convergence_warning(&requests[2]));
+            assert!(!has_convergence_warning(&requests[3]));
+            assert!(requests[3]
                 .get("tools")
                 .is_none_or(|tools| tools.as_array().is_none_or(Vec::is_empty)));
-            assert!(requests[1]
-                .to_string()
-                .contains("final turn within your existing turn budget"));
+            let final_request = requests[3].to_string();
+            assert!(final_request.contains("final turn within your existing turn budget"));
+            assert!(final_request.contains("A candidate is not a confirmed defect"));
         })
         .await
         .expect("turn-budget HTTP regression timed out");
