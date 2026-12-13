@@ -18,6 +18,7 @@ use crate::core::confirmation_bus::types::{
     ToolConfirmationResponse, ToolFinished, ToolPolicyRejection, ToolStarted,
 };
 use crate::core::confirmation_bus::MessageBus;
+use crate::core::hooks::runner::HookPermissionDecision;
 use crate::core::permissions::{PermissionHit, SessionPermissionManager};
 use crate::core::policy::{FunctionCall, PolicyDecision};
 use crate::core::state::CachedToolResult;
@@ -111,6 +112,33 @@ fn should_run_invocation_confirmation(
 enum Gate {
     Open,
     Closed(String),
+    Rebuild(Value, GateHookState),
+}
+
+/// 参数改写只允许一次；重建后保留本调用的决策，但重新检查所有硬门禁。
+#[derive(Clone, Copy, Default)]
+struct GateHookState {
+    request_ran: bool,
+    decision: Option<HookPermissionDecision>,
+}
+
+impl GateHookState {
+    fn merge(self, decision: Option<HookPermissionDecision>) -> Option<HookPermissionDecision> {
+        use HookPermissionDecision::{Allow, Ask, Deny};
+        match (self.decision, decision) {
+            (Some(Deny), _) | (_, Some(Deny)) => Some(Deny),
+            (Some(Ask), _) | (_, Some(Ask)) => Some(Ask),
+            (Some(Allow), _) | (_, Some(Allow)) => Some(Allow),
+            _ => None,
+        }
+    }
+}
+
+/// 与最终 gate 区分，Confirm 表示继续等待用户而不是默认放行。
+enum PermissionHookGate {
+    Allow,
+    Confirm,
+    Rebuild(Value, GateHookState),
 }
 
 struct InvocationCommandApproval<'a> {
@@ -155,30 +183,68 @@ impl crate::core::tools::tools::CommandApproval for InvocationCommandApproval<'_
             .tool_registry
             .get_tool("Bash")
             .ok_or("Skill command approval requires the Bash tool")?;
-        let args = serde_json::json!({"command": command, "dir_path": cwd});
-        let invocation = tool
-            .create_invocation(args.clone())
-            .map_err(|error| error.to_string())?;
+        let mut args = serde_json::json!({"command": command, "dir_path": cwd});
+        let mut hook_state = GateHookState::default();
         let identity = tool.permission_cache_identity();
-        match self
-            .executor
-            .pass_gate(GateInput {
-                tool_name: "Bash",
-                args: &args,
-                tool: tool.as_ref(),
-                invocation: invocation.as_ref(),
-                permission_identity: identity.as_deref(),
-                requires_invocation_confirmation: tool.requires_invocation_confirmation(),
-                originating_tool_call_id: self.originating_tool_call_id,
-                abort_signal: signal,
-            })
-            .await
-        {
-            Gate::Open => Ok(crate::core::tools::tools::ApprovedCommand::new(
-                command.to_owned(),
-                cwd.to_owned(),
-            )),
-            Gate::Closed(reason) => Err(reason),
+        loop {
+            args = self
+                .executor
+                .normalize_tool_args("Bash", "Bash", args)
+                .await;
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or("Approved command must contain a command string")?
+                .to_owned();
+            let cwd = match args.get("dir_path") {
+                Some(Value::String(path)) => std::path::PathBuf::from(path),
+                None | Some(Value::Null) => cwd.to_owned(),
+                _ => return Err("Approved command dir_path must be a string".into()),
+            };
+            let cwd = if cwd.is_absolute() {
+                cwd
+            } else {
+                self.executor.config.agent_working_dir().join(cwd)
+            };
+            let cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
+            if let Some(root) = &self.executor.config.agent_working_dir {
+                let root = root.canonicalize().map_err(|error| error.to_string())?;
+                if !cwd.starts_with(root) {
+                    return Err("Working directory escapes the isolated agent worktree".into());
+                }
+            }
+            args["dir_path"] = serde_json::json!(cwd);
+            let invocation = tool
+                .create_invocation(args.clone())
+                .map_err(|error| error.to_string())?;
+            match self
+                .executor
+                .pass_gate_with_hook_state(
+                    GateInput {
+                        tool_name: "Bash",
+                        args: &args,
+                        tool: tool.as_ref(),
+                        invocation: invocation.as_ref(),
+                        permission_identity: identity.as_deref(),
+                        requires_invocation_confirmation: tool.requires_invocation_confirmation(),
+                        originating_tool_call_id: self.originating_tool_call_id,
+                        abort_signal: signal,
+                    },
+                    hook_state,
+                )
+                .await
+            {
+                Gate::Open => {
+                    return Ok(crate::core::tools::tools::ApprovedCommand::new(
+                        command, cwd,
+                    ))
+                }
+                Gate::Closed(reason) => return Err(reason),
+                Gate::Rebuild(input, state) => {
+                    args = input;
+                    hook_state = state;
+                }
+            }
         }
     }
 }
@@ -760,6 +826,70 @@ impl ToolExecutor {
         }
     }
 
+    /// PermissionRequest 的授权只对当前调用生效，不落库。参数变化必须交还
+    /// 执行入口重建 invocation/缓存键，再跑完整门禁，且不重复触发该事件。
+    async fn permission_request_hook(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        tool_call_id: &str,
+        source: &str,
+        must_confirm: bool,
+        state: GateHookState,
+        hook_permission: Option<HookPermissionDecision>,
+    ) -> Result<PermissionHookGate, String> {
+        if state.request_ran {
+            return Ok(PermissionHookGate::Confirm);
+        }
+        let outcome = crate::agent::hooks::run_permission_request_hook_scoped(
+            &self.config,
+            &StarToolCall {
+                id: tool_call_id.to_owned(),
+                call_type: "function".into(),
+                function: crate::types::StarToolCallFunction {
+                    name: tool_name.to_owned(),
+                    arguments: args.to_string(),
+                },
+            },
+            source,
+        )
+        .await?;
+        if outcome.permission_decision == Some(HookPermissionDecision::Deny) {
+            return Err("Tool execution denied by PermissionRequest hook.".into());
+        }
+        if outcome
+            .updated_input
+            .as_ref()
+            .is_some_and(|updated| updated != args)
+        {
+            return Ok(PermissionHookGate::Rebuild(
+                outcome.updated_input.expect("checked updated input"),
+                GateHookState {
+                    request_ran: true,
+                    decision: GateHookState {
+                        decision: hook_permission,
+                        ..state
+                    }
+                    .merge(outcome.permission_decision),
+                },
+            ));
+        }
+        Ok(
+            if outcome.permission_decision == Some(HookPermissionDecision::Allow) && !must_confirm {
+                PermissionHookGate::Allow
+            } else {
+                PermissionHookGate::Confirm
+            },
+        )
+    }
+
+    /// PreToolUse 决策只属于当前调用；消费后不能影响另一个工具或嵌套调用。
+    fn take_hook_permission(&self, tool_call_id: &str) -> Option<HookPermissionDecision> {
+        let decision = self.config.hook_once_ledger.permission(tool_call_id);
+        self.config.hook_once_ledger.clear_permission(tool_call_id);
+        decision
+    }
+
     /// 注册表外工具的门禁：策略检查、用户确认及授权写入。
     /// 没有工具实体可做逐次检查；会话/持久授权按完整工具名隔离。
     /// 确认等待没有超时，只有批准、拒绝或中断等明确结局。
@@ -770,13 +900,41 @@ impl ToolExecutor {
         originating_tool_call_id: &str,
         abort_signal: Option<&tokio_util::sync::CancellationToken>,
     ) -> Gate {
+        self.pass_gate_registryless_with_hook_state(
+            tool_name,
+            args,
+            originating_tool_call_id,
+            abort_signal,
+            GateHookState::default(),
+        )
+        .await
+    }
+
+    async fn pass_gate_registryless_with_hook_state(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        originating_tool_call_id: &str,
+        abort_signal: Option<&tokio_util::sync::CancellationToken>,
+        hook_state: GateHookState,
+    ) -> Gate {
+        let hook_permission = hook_state.merge(self.take_hook_permission(originating_tool_call_id));
+        if hook_permission == Some(HookPermissionDecision::Deny) {
+            return Gate::Closed("Tool execution denied by PreToolUse hook.".into());
+        }
         // 只读硬编码名单命中 → 策略免问。`read_only: Some(true/false)` 告知
         // 策略引擎这个工具的性质（`is_tool_read_only` 对不认识的名字兜底 false。
         let read_only = Self::is_tool_read_only_static(tool_name);
 
         let Some(bus) = self.message_bus.clone() else {
-            // 没有总线（legacy/test 模式）：没人能问，也没人能拒。
-            return Gate::Open;
+            return if hook_permission == Some(HookPermissionDecision::Ask) {
+                Gate::Closed(
+                    "PreToolUse hook requires confirmation, but no confirmation bus is available."
+                        .into(),
+                )
+            } else {
+                Gate::Open
+            };
         };
 
         let _approval_guard = match self.lock_approval(tool_name, None, abort_signal).await {
@@ -841,6 +999,14 @@ impl ToolExecutor {
             ));
         }
 
+        match hook_permission {
+            Some(HookPermissionDecision::Allow) => approved = true,
+            Some(HookPermissionDecision::Ask) => {
+                approved = false;
+                requires_prompt = true;
+            }
+            _ => {}
+        }
         if approved {
             return Gate::Open;
         }
@@ -870,19 +1036,23 @@ impl ToolExecutor {
             tool_name, card_source
         ));
 
-        crate::agent::hooks::run_permission_request_hook_scoped(
-            &self.config,
-            &crate::types::StarToolCall {
-                id: originating_tool_call_id.to_string(),
-                call_type: "function".to_string(),
-                function: crate::types::StarToolCallFunction {
-                    name: tool_name.to_string(),
-                    arguments: args.to_string(),
-                },
-            },
-            card_source,
-        )
-        .await;
+        match self
+            .permission_request_hook(
+                tool_name,
+                args,
+                originating_tool_call_id,
+                card_source,
+                hook_permission == Some(HookPermissionDecision::Ask),
+                hook_state,
+                hook_permission,
+            )
+            .await
+        {
+            Ok(PermissionHookGate::Allow) => return Gate::Open,
+            Ok(PermissionHookGate::Confirm) => {}
+            Ok(PermissionHookGate::Rebuild(input, state)) => return Gate::Rebuild(input, state),
+            Err(reason) => return Gate::Closed(reason),
+        }
 
         let request = ToolConfirmationRequest {
             message_type: MessageBusType::ToolConfirmationRequest,
@@ -990,6 +1160,15 @@ impl ToolExecutor {
     /// 门禁原路径：registry 里的工具走这里（有工具实体可问
     /// `should_confirm_execute` / 能落 permissions identity）。
     async fn pass_gate(&self, input: GateInput<'_>) -> Gate {
+        self.pass_gate_with_hook_state(input, GateHookState::default())
+            .await
+    }
+
+    async fn pass_gate_with_hook_state(
+        &self,
+        input: GateInput<'_>,
+        hook_state: GateHookState,
+    ) -> Gate {
         let GateInput {
             tool_name,
             args,
@@ -1000,6 +1179,10 @@ impl ToolExecutor {
             originating_tool_call_id,
             abort_signal,
         } = input;
+        let hook_permission = hook_state.merge(self.take_hook_permission(originating_tool_call_id));
+        if hook_permission == Some(HookPermissionDecision::Deny) {
+            return Gate::Closed("Tool execution denied by PreToolUse hook.".into());
+        }
         let effective_args = invocation.permission_arguments();
         let args = effective_args.as_ref().unwrap_or(args);
         let tool_context = serde_json::json!({
@@ -1163,6 +1346,21 @@ impl ToolExecutor {
             }
         }
 
+        // Hook allow 只覆盖本次的软确认，不成为会话授权；敏感文件、交互与
+        // 工具逐次确认仍由下面的硬门禁处理。Ask 则必须覆盖已有 grant。
+        match hook_permission {
+            Some(HookPermissionDecision::Allow)
+                if sensitive_hit.is_none() && !tool.requires_user_interaction() =>
+            {
+                approved = true;
+            }
+            Some(HookPermissionDecision::Ask) => {
+                approved = false;
+                requires_prompt = true;
+            }
+            _ => {}
+        }
+
         // 工具自己的逐次检查：它知道参数级/路径级的顾虑（`Edit` 关心未信任目录）。
         //
         // 关键：**工具层与策略层必须共用同一张卡**。
@@ -1187,7 +1385,13 @@ impl ToolExecutor {
         // `EditTool::requires_invocation_confirmation()` 只在 `folder_trust`
         // 打开时为真（默认关闭）。
         let should_confirm = invocation.should_confirm_execute(abort_signal).await;
+        if let Err(error) = &should_confirm {
+            return Gate::Closed(error.to_string());
+        }
         let tool_has_own_card = matches!(&should_confirm, Ok(Some(_)));
+        if requires_invocation_confirmation && tool_has_own_card {
+            approved = false;
+        }
 
         // 已经授权过（会话/持久），而工具要问的又只是「这个工具能不能用」
         // 这一层 → 不再重复问。
@@ -1216,8 +1420,17 @@ impl ToolExecutor {
         }
 
         let Some(bus) = &self.message_bus else {
-            // 没有总线（legacy/test 模式）：没人能问，也没人能拒。
-            return Gate::Open;
+            return if hook_permission == Some(HookPermissionDecision::Ask)
+                || sensitive_hit.is_some()
+                || tool.requires_user_interaction()
+                || (requires_invocation_confirmation && tool_has_own_card)
+            {
+                Gate::Closed(
+                    "Tool requires confirmation, but no confirmation bus is available.".into(),
+                )
+            } else {
+                Gate::Open
+            };
         };
 
         // 卡片来源与详情由同一分支生成，避免无效的默认来源。
@@ -1276,19 +1489,26 @@ impl ToolExecutor {
 
         // 通知外部 harness「有一个工具在等人批准」—— 它需要 tool_call_id 才能
         // 用 remote inbox 的 `approve_tool` 应答。
-        crate::agent::hooks::run_permission_request_hook_scoped(
-            &self.config,
-            &crate::types::StarToolCall {
-                id: originating_tool_call_id.to_string(),
-                call_type: "function".to_string(),
-                function: crate::types::StarToolCallFunction {
-                    name: tool_name.to_string(),
-                    arguments: args.to_string(),
-                },
-            },
-            card_source,
-        )
-        .await;
+        match self
+            .permission_request_hook(
+                tool_name,
+                args,
+                originating_tool_call_id,
+                card_source,
+                hook_permission == Some(HookPermissionDecision::Ask)
+                    || sensitive_hit.is_some()
+                    || tool.requires_user_interaction()
+                    || (requires_invocation_confirmation && tool_has_own_card),
+                hook_state,
+                hook_permission,
+            )
+            .await
+        {
+            Ok(PermissionHookGate::Allow) => return Gate::Open,
+            Ok(PermissionHookGate::Confirm) => {}
+            Ok(PermissionHookGate::Rebuild(input, state)) => return Gate::Rebuild(input, state),
+            Err(reason) => return Gate::Closed(reason),
+        }
 
         let request = ToolConfirmationRequest {
             message_type: MessageBusType::ToolConfirmationRequest,
@@ -1538,7 +1758,7 @@ impl ToolExecutor {
         //   对残缺调用的判定（不进执行队列）是同一个闸门的两面。
         // - 若第一层解出字符串，只接受其中再解析为对象的单层编码形式。
         let raw_args = tool_call.function.arguments.trim();
-        let args: Value = match Self::parse_tool_arguments(raw_args) {
+        let mut args: Value = match Self::parse_tool_arguments(raw_args) {
             Ok(args) => args,
             Err(()) => {
                 let preview: String = raw_args.chars().take(120).collect();
@@ -1565,324 +1785,353 @@ impl ToolExecutor {
                 };
             }
         };
-        let args = self
-            .normalize_tool_args(original_tool_name, name, args)
-            .await;
+        let mut hook_state = GateHookState::default();
+        loop {
+            args = self
+                .normalize_tool_args(original_tool_name, name, args)
+                .await;
+            let mut effective_call = tool_call.clone();
+            effective_call.function.arguments = args.to_string();
+            let tool_call = &effective_call;
 
-        // Check for cancellation before starting
-        if let Some(ref token) = abort_signal {
-            if token.is_cancelled() {
-                return Self::error_result("Tool execution cancelled before start.".into());
+            // Check for cancellation before starting
+            if let Some(ref token) = abort_signal {
+                if token.is_cancelled() {
+                    return Self::error_result("Tool execution cancelled before start.".into());
+                }
             }
-        }
 
-        // 在缓存和任何工具副作用前发现规则。规则确认不会替代下面的权限门禁。
-        if let Some(blocked) = self.scoped_instruction_precheck(name, &args) {
-            return blocked;
-        }
+            // 在缓存和任何工具副作用前发现规则。规则确认不会替代下面的权限门禁。
+            if let Some(blocked) = self.scoped_instruction_precheck(name, &args) {
+                return blocked;
+            }
 
-        // --- Cache Logic: Read ---
-        let is_readonly = self.is_tool_read_only(name);
-        let global_state = self.tool_registry.get_config().runtime_global_state();
-        let cache_key = if is_readonly && self.read_only_tool_cache_enabled {
-            let root = self.config.agent_working_dir();
-            let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-            Some(serde_json::json!([root, name, args]).to_string())
-        } else {
-            None
-        };
+            // --- Cache Logic: Read ---
+            let is_readonly = self.is_tool_read_only(name);
+            let global_state = self.tool_registry.get_config().runtime_global_state();
+            let cache_key = if is_readonly && self.read_only_tool_cache_enabled {
+                let root = self.config.agent_working_dir();
+                let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                Some(serde_json::json!([root, name, args]).to_string())
+            } else {
+                None
+            };
 
-        if let Some(key) = &cache_key {
-            if let Some(state) = &global_state {
-                let cache = state.tool_cache.read().await;
-                if let Some(cached) = cache.get(key) {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis();
-                    let age_ms = now.saturating_sub(cached.timestamp);
-                    if age_ms < Self::CACHE_TTL_MS {
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "Cache Hit: {} (age: {}ms)",
-                            name, age_ms
-                        ));
+            if let Some(key) = &cache_key {
+                if let Some(state) = &global_state {
+                    let cache = state.tool_cache.read().await;
+                    if let Some(cached) = cache.get(key) {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis();
+                        let age_ms = now.saturating_sub(cached.timestamp);
+                        if age_ms < Self::CACHE_TTL_MS {
+                            crate::utils::logging::append_debug_log_line(&format!(
+                                "Cache Hit: {} (age: {}ms)",
+                                name, age_ms
+                            ));
 
-                        if let Some(bus) = &self.message_bus {
-                            let _ = bus
-                                .publish(Message::ToolStarted(ToolStarted {
-                                    message_type: MessageBusType::ToolStarted,
-                                    tool_call_id: tool_call.id.clone(),
-                                    tool_name: name.to_string(),
-                                }))
-                                .await;
+                            if let Some(bus) = &self.message_bus {
+                                let _ = bus
+                                    .publish(Message::ToolStarted(ToolStarted {
+                                        message_type: MessageBusType::ToolStarted,
+                                        tool_call_id: tool_call.id.clone(),
+                                        tool_name: name.to_string(),
+                                    }))
+                                    .await;
+                            }
+
+                            // 命中缓存时 `execute()` 被整个跳过了，而"读过的文件要登记
+                            // 进 read state"正是写在工具 `execute()` 里的副作用。于是同
+                            // 一个 `Read` 第二次命中缓存时：内容返回给模型了，登记却
+                            // 没有发生。配合 5 分钟 TTL，`Read` → `Edit` → `Read` →
+                            // `Edit` 可以无限循环在 `[edit_file_not_read]` 上。
+                            //
+                            // 缓存省的是重复读盘，不是这个登记，所以命中时把它补回来。
+                            // 先 clone 再释放读锁：`rerecord_read_paths` 自己也要拿锁。
+                            let cached_result = cached.result.clone();
+                            drop(cache);
+                            // 缓存只省执行，不能让新规则或当前代理的审批约束失效。
+                            let gate = if let Some(tool) = self.tool_registry.get_tool(name) {
+                                match tool.create_invocation(args.clone()) {
+                                    Ok(mut invocation) => {
+                                        invocation.set_agent_parent_identity(
+                                            self.config.agent_identity.clone(),
+                                        );
+                                        self.pass_gate_with_hook_state(
+                                            GateInput {
+                                                tool_name: name,
+                                                args: &args,
+                                                tool: tool.as_ref(),
+                                                invocation: invocation.as_ref(),
+                                                permission_identity: tool
+                                                    .permission_cache_identity()
+                                                    .as_deref(),
+                                                requires_invocation_confirmation: tool
+                                                    .requires_invocation_confirmation(),
+                                                originating_tool_call_id: &tool_call.id,
+                                                abort_signal: abort_signal.as_ref(),
+                                            },
+                                            hook_state,
+                                        )
+                                        .await
+                                    }
+                                    Err(error) => return Self::error_result(error),
+                                }
+                            } else {
+                                self.pass_gate_registryless_with_hook_state(
+                                    name,
+                                    &args,
+                                    &tool_call.id,
+                                    abort_signal.as_ref(),
+                                    hook_state,
+                                )
+                                .await
+                            };
+                            let result = match gate {
+                                Gate::Rebuild(input, state) => {
+                                    args = input;
+                                    hook_state = state;
+                                    continue;
+                                }
+                                Gate::Closed(reason) => Self::error_result(reason.into()),
+                                Gate::Open => {
+                                    self.rerecord_read_paths(name, &args).await;
+                                    cached_result
+                                }
+                            };
+                            if let Some(bus) = &self.message_bus {
+                                let _ = bus
+                                    .publish(Message::ToolFinished(ToolFinished {
+                                        message_type: MessageBusType::ToolFinished,
+                                        tool_call_id: tool_call.id.clone(),
+                                        tool_name: name.to_string(),
+                                        success: result.success,
+                                    }))
+                                    .await;
+                            }
+                            return result;
+                        }
+                        // else: stale — don't use, fall through to re-execute
+                    }
+                    drop(cache);
+                }
+            }
+            // -------------------------
+
+            // Emit ToolStarted
+            if let Some(bus) = &self.message_bus {
+                let _ = bus
+                    .publish(Message::ToolStarted(ToolStarted {
+                        message_type: MessageBusType::ToolStarted,
+                        tool_call_id: tool_call.id.clone(),
+                        tool_name: name.to_string(),
+                    }))
+                    .await;
+            }
+
+            // Try registry
+            let result = if let Some(tool) = self.tool_registry.get_tool(name) {
+                let permission_identity = tool.permission_cache_identity();
+                let requires_invocation_confirmation = tool.requires_invocation_confirmation();
+                match tool.create_invocation(args.clone()) {
+                    Ok(mut invocation) => {
+                        invocation.set_originating_tool_call(tool_call);
+                        invocation.set_user_invoked(user_invoked);
+                        invocation.set_agent_parent_identity(self.config.agent_identity.clone());
+                        if matches!(name, "Agent" | "Skill" | "WorkflowTool") {
+                            self.attach_agent_parent_context(invocation.as_mut());
+                        }
+                        // 门禁先行：没批准就一步都不许往下走。
+                        match self
+                            .pass_gate_with_hook_state(
+                                GateInput {
+                                    tool_name: name,
+                                    args: &args,
+                                    tool: tool.as_ref(),
+                                    invocation: invocation.as_ref(),
+                                    permission_identity: permission_identity.as_deref(),
+                                    requires_invocation_confirmation,
+                                    originating_tool_call_id: &tool_call.id,
+                                    abort_signal: abort_signal.as_ref(),
+                                },
+                                hook_state,
+                            )
+                            .await
+                        {
+                            Gate::Open => {}
+                            Gate::Closed(reason) => return Self::error_result(reason.into()),
+                            Gate::Rebuild(input, state) => {
+                                args = input;
+                                hook_state = state;
+                                continue;
+                            }
                         }
 
-                        // 命中缓存时 `execute()` 被整个跳过了，而"读过的文件要登记
-                        // 进 read state"正是写在工具 `execute()` 里的副作用。于是同
-                        // 一个 `Read` 第二次命中缓存时：内容返回给模型了，登记却
-                        // 没有发生。配合 5 分钟 TTL，`Read` → `Edit` → `Read` →
-                        // `Edit` 可以无限循环在 `[edit_file_not_read]` 上。
-                        //
-                        // 缓存省的是重复读盘，不是这个登记，所以命中时把它补回来。
-                        // 先 clone 再释放读锁：`rerecord_read_paths` 自己也要拿锁。
-                        let cached_result = cached.result.clone();
-                        drop(cache);
-                        // 缓存只省执行，不能让新规则或当前代理的审批约束失效。
-                        let gate = if let Some(tool) = self.tool_registry.get_tool(name) {
-                            match tool.create_invocation(args.clone()) {
-                                Ok(mut invocation) => {
-                                    invocation.set_agent_parent_identity(
-                                        self.config.agent_identity.clone(),
-                                    );
-                                    self.pass_gate(GateInput {
-                                        tool_name: name,
-                                        args: &args,
-                                        tool: tool.as_ref(),
-                                        invocation: invocation.as_ref(),
-                                        permission_identity: tool
-                                            .permission_cache_identity()
-                                            .as_deref(),
-                                        requires_invocation_confirmation: tool
-                                            .requires_invocation_confirmation(),
-                                        originating_tool_call_id: &tool_call.id,
-                                        abort_signal: abort_signal.as_ref(),
-                                    })
-                                    .await
-                                }
-                                Err(error) => return Self::error_result(error),
-                            }
-                        } else {
-                            self.pass_gate_registryless(
-                                name,
-                                &args,
-                                &tool_call.id,
+                        invocation.set_agent_parent_config(&self.config);
+                        if let Err(reason) = invocation
+                            .preflight(
+                                &InvocationCommandApproval {
+                                    executor: self,
+                                    originating_tool_call_id: &tool_call.id,
+                                },
                                 abort_signal.as_ref(),
                             )
                             .await
-                        };
-                        let result = match gate {
-                            Gate::Closed(reason) => Self::error_result(reason.into()),
-                            Gate::Open => {
-                                self.rerecord_read_paths(name, &args).await;
-                                cached_result
-                            }
-                        };
-                        if let Some(bus) = &self.message_bus {
-                            let _ = bus
-                                .publish(Message::ToolFinished(ToolFinished {
-                                    message_type: MessageBusType::ToolFinished,
-                                    tool_call_id: tool_call.id.clone(),
-                                    tool_name: name.to_string(),
-                                    success: result.success,
-                                }))
-                                .await;
-                        }
-                        return result;
-                    }
-                    // else: stale — don't use, fall through to re-execute
-                }
-                drop(cache);
-            }
-        }
-        // -------------------------
-
-        // Emit ToolStarted
-        if let Some(bus) = &self.message_bus {
-            let _ = bus
-                .publish(Message::ToolStarted(ToolStarted {
-                    message_type: MessageBusType::ToolStarted,
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: name.to_string(),
-                }))
-                .await;
-        }
-
-        // Try registry
-        let result = if let Some(tool) = self.tool_registry.get_tool(name) {
-            let permission_identity = tool.permission_cache_identity();
-            let requires_invocation_confirmation = tool.requires_invocation_confirmation();
-            match tool.create_invocation(args.clone()) {
-                Ok(mut invocation) => {
-                    invocation.set_originating_tool_call(tool_call);
-                    invocation.set_user_invoked(user_invoked);
-                    invocation.set_agent_parent_identity(self.config.agent_identity.clone());
-                    if matches!(name, "Agent" | "Skill" | "WorkflowTool") {
-                        self.attach_agent_parent_context(invocation.as_mut());
-                    }
-                    // 门禁先行：没批准就一步都不许往下走。
-                    match self
-                        .pass_gate(GateInput {
-                            tool_name: name,
-                            args: &args,
-                            tool: tool.as_ref(),
-                            invocation: invocation.as_ref(),
-                            permission_identity: permission_identity.as_deref(),
-                            requires_invocation_confirmation,
-                            originating_tool_call_id: &tool_call.id,
-                            abort_signal: abort_signal.as_ref(),
-                        })
-                        .await
-                    {
-                        Gate::Open => {}
-                        Gate::Closed(reason) => return Self::error_result(reason.into()),
-                    }
-
-                    invocation.set_agent_parent_config(&self.config);
-                    if let Err(reason) = invocation
-                        .preflight(
-                            &InvocationCommandApproval {
-                                executor: self,
-                                originating_tool_call_id: &tool_call.id,
-                            },
-                            abort_signal.as_ref(),
-                        )
-                        .await
-                    {
-                        return Self::error_result(reason.into());
-                    }
-
-                    {
-                        // First execution. The watchdog wraps **only** the tool run:
-                        // it bounds a hung tool, not the time a human spends deciding.
-                        let first_result = match Self::with_watchdog(
-                            name,
-                            invocation.manages_execution_budget(),
-                            invocation.execute(abort_signal.as_ref(), update_output.clone()),
-                        )
-                        .await
                         {
-                            Ok(core_result) => {
-                                let success = core_result.error.is_none();
-                                let error_msg =
-                                    core_result.error.clone().map(|e| e.message.clone());
-                                let output = core_result
-                                    .return_display
-                                    .clone()
-                                    .unwrap_or_else(|| core_result.output.clone());
+                            return Self::error_result(reason.into());
+                        }
 
-                                // 给模型的正文：工具自己的 `llm_content` 优先，
-                                // 没有就退回 `output`。
-                                //
-                                // 曾经这里只取 `output`，而 `llm_content` 被整个
-                                // 丢掉 —— `ToolSearch` 那种"摘要一行、正文另存"的
-                                // 工具，模型收到的只有 `"Found 3 tool(s) for 'exa'"`，
-                                // 工具名和 schema 全丢，于是只能反复瞎猜名字。
-                                // `shell.rs` 里那段注释（"llm_content 根本没人读"）
-                                // 描述的就是这个状态。
-                                let llm_content = core_result
-                                    .llm_content
-                                    .clone()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .or_else(|| Some(output.clone()))
-                                    .filter(|s| !s.trim().is_empty());
+                        {
+                            // First execution. The watchdog wraps **only** the tool run:
+                            // it bounds a hung tool, not the time a human spends deciding.
+                            let first_result = match Self::with_watchdog(
+                                name,
+                                invocation.manages_execution_budget(),
+                                invocation.execute(abort_signal.as_ref(), update_output.clone()),
+                            )
+                            .await
+                            {
+                                Ok(core_result) => {
+                                    let success = core_result.error.is_none();
+                                    let error_msg =
+                                        core_result.error.clone().map(|e| e.message.clone());
+                                    let output = core_result
+                                        .return_display
+                                        .clone()
+                                        .unwrap_or_else(|| core_result.output.clone());
 
-                                // Enrich error with structured error info
-                                if !success {
-                                    if let Some(ref err) = error_msg {
-                                        let structured =
-                                            StructuredError::from_tool_output(name, &output, err);
-                                        let mut data = core_result
-                                            .data
-                                            .clone()
-                                            .unwrap_or_else(|| serde_json::json!({}));
-                                        if let Some(obj) = data.as_object_mut() {
-                                            obj.insert(
-                                                "structured_error".to_string(),
-                                                structured.to_json_value(),
+                                    // 给模型的正文：工具自己的 `llm_content` 优先，
+                                    // 没有就退回 `output`。
+                                    //
+                                    // 曾经这里只取 `output`，而 `llm_content` 被整个
+                                    // 丢掉 —— `ToolSearch` 那种"摘要一行、正文另存"的
+                                    // 工具，模型收到的只有 `"Found 3 tool(s) for 'exa'"`，
+                                    // 工具名和 schema 全丢，于是只能反复瞎猜名字。
+                                    // `shell.rs` 里那段注释（"llm_content 根本没人读"）
+                                    // 描述的就是这个状态。
+                                    let llm_content = core_result
+                                        .llm_content
+                                        .clone()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| Some(output.clone()))
+                                        .filter(|s| !s.trim().is_empty());
+
+                                    // Enrich error with structured error info
+                                    if !success {
+                                        if let Some(ref err) = error_msg {
+                                            let structured = StructuredError::from_tool_output(
+                                                name, &output, err,
                                             );
-                                        }
-                                        let mut display = structured.format_display();
-                                        let details = output.trim_end();
-                                        if !details.trim().is_empty()
-                                            && details.trim() != err.trim()
-                                        {
-                                            display.push('\n');
-                                            display.push_str(details);
-                                        }
-                                        ToolResult {
-                                            success: false,
-                                            output: Some(display),
-                                            error: error_msg,
-                                            data: Some(data),
-                                            llm_content,
+                                            let mut data = core_result
+                                                .data
+                                                .clone()
+                                                .unwrap_or_else(|| serde_json::json!({}));
+                                            if let Some(obj) = data.as_object_mut() {
+                                                obj.insert(
+                                                    "structured_error".to_string(),
+                                                    structured.to_json_value(),
+                                                );
+                                            }
+                                            let mut display = structured.format_display();
+                                            let details = output.trim_end();
+                                            if !details.trim().is_empty()
+                                                && details.trim() != err.trim()
+                                            {
+                                                display.push('\n');
+                                                display.push_str(details);
+                                            }
+                                            ToolResult {
+                                                success: false,
+                                                output: Some(display),
+                                                error: error_msg,
+                                                data: Some(data),
+                                                llm_content,
+                                            }
+                                        } else {
+                                            ToolResult {
+                                                success: false,
+                                                output: Some(output),
+                                                error: error_msg,
+                                                data: core_result.data.clone(),
+                                                llm_content: None,
+                                            }
                                         }
                                     } else {
                                         ToolResult {
-                                            success: false,
+                                            success: true,
                                             output: Some(output),
-                                            error: error_msg,
+                                            error: None,
                                             data: core_result.data.clone(),
-                                            llm_content: None,
+                                            llm_content,
                                         }
                                     }
-                                } else {
-                                    ToolResult {
-                                        success: true,
-                                        output: Some(output),
-                                        error: None,
-                                        data: core_result.data.clone(),
-                                        llm_content,
-                                    }
                                 }
-                            }
-                            Err(e) => return Self::error_result(e),
-                        };
+                                Err(e) => return Self::error_result(e),
+                            };
 
-                        // Check for sandbox restriction and auto-retry without sandbox
-                        if !first_result.success {
-                            if let Some(ref data) = first_result.data {
-                                if let Some(should_retry) = data.get("should_retry_without_sandbox")
-                                {
-                                    if should_retry.as_bool().unwrap_or(false) {
-                                        crate::utils::logging::append_debug_log_line(
+                            // Check for sandbox restriction and auto-retry without sandbox
+                            if !first_result.success {
+                                if let Some(ref data) = first_result.data {
+                                    if let Some(should_retry) =
+                                        data.get("should_retry_without_sandbox")
+                                    {
+                                        if should_retry.as_bool().unwrap_or(false) {
+                                            crate::utils::logging::append_debug_log_line(
                                              &format!("Sandbox restriction detected, retrying without sandbox for {}", name)
                                          );
 
-                                        // Re-execute with sandbox disabled
-                                        let retry_args = if name == "Bash" {
-                                            let mut map =
-                                                args.as_object().cloned().unwrap_or_default();
-                                            map.insert(
-                                                "dangerously_disable_sandbox".to_string(),
-                                                serde_json::json!(true),
-                                            );
-                                            serde_json::Value::Object(map)
-                                        } else {
-                                            args.clone()
-                                        };
+                                            // Re-execute with sandbox disabled
+                                            let retry_args = if name == "Bash" {
+                                                let mut map =
+                                                    args.as_object().cloned().unwrap_or_default();
+                                                map.insert(
+                                                    "dangerously_disable_sandbox".to_string(),
+                                                    serde_json::json!(true),
+                                                );
+                                                serde_json::Value::Object(map)
+                                            } else {
+                                                args.clone()
+                                            };
 
-                                        // Create new invocation with modified args
-                                        if let Some(tool) = self.tool_registry.get_tool(name) {
-                                            if let Ok(retry_invocation) =
-                                                tool.create_invocation(retry_args)
-                                            {
-                                                match Self::with_watchdog(
-                                                    name,
-                                                    retry_invocation.manages_execution_budget(),
-                                                    retry_invocation.execute(
-                                                        abort_signal.as_ref(),
-                                                        update_output,
-                                                    ),
-                                                )
-                                                .await
+                                            // Create new invocation with modified args
+                                            if let Some(tool) = self.tool_registry.get_tool(name) {
+                                                if let Ok(retry_invocation) =
+                                                    tool.create_invocation(retry_args)
                                                 {
-                                                    Ok(retry_result) => {
-                                                        return ToolResult {
-                                                            success: retry_result.error.is_none(),
-                                                            output: Some(
-                                                                retry_result
-                                                                    .return_display
-                                                                    .unwrap_or(retry_result.output),
-                                                            ),
-                                                            error: retry_result
-                                                                .error
-                                                                .map(|e| e.message),
-                                                            data: retry_result.data,
-                                                            llm_content: None,
-                                                        };
-                                                    }
-                                                    Err(e) => {
-                                                        return Self::error_result(e);
+                                                    match Self::with_watchdog(
+                                                        name,
+                                                        retry_invocation.manages_execution_budget(),
+                                                        retry_invocation.execute(
+                                                            abort_signal.as_ref(),
+                                                            update_output,
+                                                        ),
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(retry_result) => {
+                                                            return ToolResult {
+                                                                success: retry_result
+                                                                    .error
+                                                                    .is_none(),
+                                                                output: Some(
+                                                                    retry_result
+                                                                        .return_display
+                                                                        .unwrap_or(
+                                                                            retry_result.output,
+                                                                        ),
+                                                                ),
+                                                                error: retry_result
+                                                                    .error
+                                                                    .map(|e| e.message),
+                                                                data: retry_result.data,
+                                                                llm_content: None,
+                                                            };
+                                                        }
+                                                        Err(e) => {
+                                                            return Self::error_result(e);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1890,95 +2139,107 @@ impl ToolExecutor {
                                     }
                                 }
                             }
-                        }
 
-                        first_result
+                            first_result
+                        }
+                    }
+                    Err(e) => Self::error_result(e),
+                }
+            } else if is_mcp_management_tool(name) || name.starts_with("mcp__") {
+                // registry 之外的工具没有工具实体，但门禁不能缺位：
+                // McpRestartServer（重开连接）与任意远端 mcp__ 工此前一声不吭
+                // 直跑。只读管理工具（is_tool_read_only 名单）照常放行，其余
+                // 走与 pass_gate 同一套「策略 verdict + 用户确认」。
+                match self
+                    .pass_gate_registryless_with_hook_state(
+                        name,
+                        &args,
+                        &tool_call.id,
+                        abort_signal.as_ref(),
+                        hook_state,
+                    )
+                    .await
+                {
+                    Gate::Open => {}
+                    Gate::Closed(reason) => return Self::error_result(reason.into()),
+                    Gate::Rebuild(input, state) => {
+                        args = input;
+                        hook_state = state;
+                        continue;
                     }
                 }
-                Err(e) => Self::error_result(e),
-            }
-        } else if is_mcp_management_tool(name) || name.starts_with("mcp__") {
-            // registry 之外的工具没有工具实体，但门禁不能缺位：
-            // McpRestartServer（重开连接）与任意远端 mcp__ 工此前一声不吭
-            // 直跑。只读管理工具（is_tool_read_only 名单）照常放行，其余
-            // 走与 pass_gate 同一套「策略 verdict + 用户确认」。
-            match self
-                .pass_gate_registryless(name, &args, &tool_call.id, abort_signal.as_ref())
-                .await
-            {
-                Gate::Open => {}
-                Gate::Closed(reason) => return Self::error_result(reason.into()),
-            }
-            if is_mcp_management_tool(name) {
-                execute_mcp_management_tool(&self.tool_registry, name, &args).await
+                if is_mcp_management_tool(name) {
+                    execute_mcp_management_tool(&self.tool_registry, name, &args).await
+                } else {
+                    execute_mcp_dynamic_tool(&self.tool_registry, name, &args).await
+                }
             } else {
-                execute_mcp_dynamic_tool(&self.tool_registry, name, &args).await
-            }
-        } else {
-            Self::error_result(format!("Unknown tool: {}", name).into())
-        };
+                Self::error_result(format!("Unknown tool: {}", name).into())
+            };
 
-        // --- Cache Logic: Write/Invalidate ---
-        if let Some(state) = &global_state {
-            if is_readonly {
-                if let Some(key) = cache_key {
-                    // Is read-only, save result if successful
-                    if result.success {
-                        let mut cache = state.tool_cache.write().await;
-                        let now = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis();
-                        cache.insert(
-                            key,
-                            CachedToolResult {
-                                result: result.clone(),
-                                timestamp: now,
-                            },
-                        );
-                        // Evict oldest entries if over limit
-                        if cache.len() > Self::MAX_CACHE_ENTRIES {
-                            let to_remove: usize = cache.len() - Self::MAX_CACHE_ENTRIES;
-                            let mut entries: Vec<_> = cache.iter().collect();
-                            entries.sort_by_key(|(_, v)| v.timestamp);
-                            let keys_to_remove: Vec<String> = entries
-                                .into_iter()
-                                .take(to_remove)
-                                .map(|(k, _)| k.clone())
-                                .collect();
-                            for k in &keys_to_remove {
-                                cache.remove(k);
+            // --- Cache Logic: Write/Invalidate ---
+            if let Some(state) = &global_state {
+                if is_readonly {
+                    if let Some(key) = cache_key {
+                        // Is read-only, save result if successful
+                        if result.success {
+                            let mut cache = state.tool_cache.write().await;
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis();
+                            cache.insert(
+                                key,
+                                CachedToolResult {
+                                    result: result.clone(),
+                                    timestamp: now,
+                                },
+                            );
+                            // Evict oldest entries if over limit
+                            if cache.len() > Self::MAX_CACHE_ENTRIES {
+                                let to_remove: usize = cache.len() - Self::MAX_CACHE_ENTRIES;
+                                let mut entries: Vec<_> = cache.iter().collect();
+                                entries.sort_by_key(|(_, v)| v.timestamp);
+                                let keys_to_remove: Vec<String> = entries
+                                    .into_iter()
+                                    .take(to_remove)
+                                    .map(|(k, _)| k.clone())
+                                    .collect();
+                                for k in &keys_to_remove {
+                                    cache.remove(k);
+                                }
                             }
                         }
                     }
-                }
-            } else {
-                // Write operation -> Invalidate
-                let mut cache = state.tool_cache.write().await;
-                if !cache.is_empty() {
-                    cache.clear();
-                    crate::utils::logging::append_debug_log_line(
-                        "Cache invalidated due to write operation",
-                    );
+                } else {
+                    // Write operation -> Invalidate
+                    let mut cache = state.tool_cache.write().await;
+                    if !cache.is_empty() {
+                        cache.clear();
+                        crate::utils::logging::append_debug_log_line(
+                            "Cache invalidated due to write operation",
+                        );
+                    }
                 }
             }
-        }
-        // -------------------------------------
+            // -------------------------------------
 
-        // Emit ToolFinished
-        if let Some(bus) = &self.message_bus {
-            let _ = bus
-                .publish(Message::ToolFinished(ToolFinished {
-                    message_type: MessageBusType::ToolFinished,
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: name.to_string(),
-                    success: result.success,
-                }))
-                .await;
-        }
+            // Emit ToolFinished
+            if let Some(bus) = &self.message_bus {
+                let _ = bus
+                    .publish(Message::ToolFinished(ToolFinished {
+                        message_type: MessageBusType::ToolFinished,
+                        tool_call_id: tool_call.id.clone(),
+                        tool_name: name.to_string(),
+                        success: result.success,
+                    }))
+                    .await;
+            }
 
-        result
+            return result;
+        }
     }
+
     fn error_result(e: Box<dyn std::error::Error>) -> ToolResult {
         let error_msg = e.to_string();
         let structured = StructuredError::from_tool_output("unknown", "", &error_msg);
@@ -6568,6 +6829,406 @@ mod tests {
             ))
             .await
             .ok();
+        }
+    }
+
+    fn hook_gate(
+        policy: crate::core::policy::types::PolicyEngineConfig,
+    ) -> (
+        ToolExecutor,
+        Arc<MessageBus>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join(".star")).unwrap();
+        let config = Arc::new(Config::new(crate::core::config::ConfigParameters {
+            target_dir: temp.path().to_path_buf(),
+            cwd: temp.path().to_path_buf(),
+            ..Default::default()
+        }));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(CountingTool { runs: runs.clone() }));
+        let bus = Arc::new(MessageBus::new(
+            crate::core::policy::PolicyEngine::new(policy),
+            false,
+        ));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            Some(bus.clone()),
+            config,
+        );
+        (executor, bus, runs, temp)
+    }
+
+    #[cfg(unix)]
+    async fn hook_install_permission_request(root: &std::path::Path, output: Value) {
+        use crate::core::hooks::store::{save_store, HookStore, ManagedHook};
+        let hook: ManagedHook = serde_json::from_value(json!({
+            "name": "gate-test", "event": "PermissionRequest",
+            "command": format!("printf '%s' '{}'", output),
+            "timeout_secs": 5, "blocking": true, "enabled": true,
+            "created_at": 0, "updated_at": 0, "once": false,
+            "matcher": "CountingTool|mcp__gate__write|SelfPromptingTool|Read"
+        }))
+        .unwrap();
+        save_store(root, &HookStore { hooks: vec![hook] })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hook_pretool_allow_is_call_local_and_never_creates_a_grant() {
+        use std::sync::atomic::Ordering;
+        let (executor, bus, runs, _temp) = hook_gate(Default::default());
+        let call = counting_call();
+        executor
+            .config
+            .hook_once_ledger
+            .set_permission(&call.id, HookPermissionDecision::Allow);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.execute(&call, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(executor.config.hook_once_ledger.permission(&call.id), None);
+        assert_eq!(
+            executor.permission_manager.check_allowed_with_identity(
+                "CountingTool",
+                &json!({}),
+                None
+            ),
+            PermissionHit::None
+        );
+        let mut next = call;
+        next.id = "next-call".into();
+        let responder = tokio::spawn(watch_for_confirmation(
+            bus,
+            crate::types::ToolConfirmationOutcome::Cancel,
+        ));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.execute(&next, None, None),
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert!(!result.success);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn hook_pretool_ask_overrides_policy_allow_and_session_grant() {
+        use std::sync::atomic::Ordering;
+        let (executor, bus, runs, _temp) =
+            hook_gate(crate::core::policy::types::PolicyEngineConfig {
+                default_decision: Some(PolicyDecision::Allow),
+                ..Default::default()
+            });
+        executor
+            .permission_manager
+            .allow_tool_session_with_identity("CountingTool", None);
+        let call = counting_call();
+        executor
+            .config
+            .hook_once_ledger
+            .set_permission(&call.id, HookPermissionDecision::Ask);
+        let responder = tokio::spawn(watch_for_confirmation(
+            bus,
+            crate::types::ToolConfirmationOutcome::Cancel,
+        ));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.execute(&call, None, None),
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert!(!result.success);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.config.hook_once_ledger.permission(&call.id), None);
+        let result = executor.execute(&call, None, None).await;
+        assert!(result.success, "{:?}", result.error);
+    }
+
+    #[tokio::test]
+    async fn hook_pretool_deny_blocks_registered_and_registryless_calls() {
+        use std::sync::atomic::Ordering;
+        let (executor, _bus, runs, _temp) = hook_gate(Default::default());
+        let call = counting_call();
+        executor
+            .config
+            .hook_once_ledger
+            .set_permission(&call.id, HookPermissionDecision::Deny);
+        let result = executor.execute(&call, None, None).await;
+        assert!(!result.success);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.config.hook_once_ledger.permission(&call.id), None);
+        executor
+            .config
+            .hook_once_ledger
+            .set_permission("mcp-call", HookPermissionDecision::Deny);
+        assert!(matches!(
+            executor
+                .pass_gate_registryless("McpListServers", &json!({}), "mcp-call", None)
+                .await,
+            Gate::Closed(_)
+        ));
+        assert_eq!(
+            executor.config.hook_once_ledger.permission("mcp-call"),
+            None
+        );
+        assert!(matches!(
+            executor
+                .pass_gate_registryless("McpListServers", &json!({}), "next-mcp-call", None)
+                .await,
+            Gate::Open
+        ));
+    }
+
+    #[tokio::test]
+    async fn hook_pretool_registryless_allow_and_ask_are_consumed() {
+        let (executor, bus, _runs, _temp) = hook_gate(Default::default());
+        executor
+            .config
+            .hook_once_ledger
+            .set_permission("allow-call", HookPermissionDecision::Allow);
+        assert!(matches!(
+            executor
+                .pass_gate_registryless("mcp__gate__write", &json!({}), "allow-call", None)
+                .await,
+            Gate::Open
+        ));
+        assert_eq!(
+            executor.config.hook_once_ledger.permission("allow-call"),
+            None
+        );
+        assert_eq!(
+            executor.permission_manager.check_allowed_with_identity(
+                "mcp__gate__write",
+                &json!({}),
+                None
+            ),
+            PermissionHit::None
+        );
+        executor
+            .config
+            .hook_once_ledger
+            .set_permission("ask-call", HookPermissionDecision::Ask);
+        let responder = tokio::spawn(watch_for_confirmation(
+            bus,
+            crate::types::ToolConfirmationOutcome::Cancel,
+        ));
+        let gate = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.pass_gate_registryless("McpListServers", &json!({}), "ask-call", None),
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert!(matches!(gate, Gate::Closed(_)));
+        assert_eq!(
+            executor.config.hook_once_ledger.permission("ask-call"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_allow_cannot_bypass_policy_deny_or_plan() {
+        use crate::core::policy::types::{ApprovalMode, PolicyEngineConfig, PolicyRule};
+        let deny = PolicyRule {
+            tool_name: None,
+            args_pattern: None,
+            decision: PolicyDecision::Deny,
+            priority: Some(100),
+            modes: None,
+            allow_redirection: None,
+        };
+        for policy in [
+            PolicyEngineConfig {
+                rules: Some(vec![deny]),
+                ..Default::default()
+            },
+            PolicyEngineConfig {
+                approval_mode: Some(ApprovalMode::Plan),
+                ..Default::default()
+            },
+        ] {
+            let (executor, _bus, runs, _temp) = hook_gate(policy);
+            let call = counting_call();
+            executor
+                .config
+                .hook_once_ledger
+                .set_permission(&call.id, HookPermissionDecision::Allow);
+            let result = executor.execute(&call, None, None).await;
+            assert!(!result.success);
+            assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+            executor
+                .config
+                .hook_once_ledger
+                .set_permission("mcp-call", HookPermissionDecision::Allow);
+            assert!(matches!(
+                executor
+                    .pass_gate_registryless("mcp__gate__write", &json!({}), "mcp-call", None)
+                    .await,
+                Gate::Closed(_)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_permission_request_allow_is_call_local_for_both_gates() {
+        let (executor, bus, runs, temp) = hook_gate(Default::default());
+        hook_install_permission_request(temp.path(), json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}})).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.execute(&counting_call(), None, None),
+        )
+        .await
+        .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert!(matches!(
+            executor
+                .pass_gate_registryless("mcp__gate__write", &json!({}), "mcp-call", None)
+                .await,
+            Gate::Open
+        ));
+        for name in ["CountingTool", "mcp__gate__write"] {
+            assert_eq!(
+                executor
+                    .permission_manager
+                    .check_allowed_with_identity(name, &json!({}), None),
+                PermissionHit::None
+            );
+        }
+        crate::core::hooks::store::save_store(
+            temp.path(),
+            &crate::core::hooks::store::HookStore::default(),
+        )
+        .await
+        .unwrap();
+        let responder = tokio::spawn(watch_for_confirmation(
+            bus,
+            crate::types::ToolConfirmationOutcome::Cancel,
+        ));
+        let mut next = counting_call();
+        next.id = "next-call".into();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.execute(&next, None, None),
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert!(!result.success);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_permission_request_deny_stop_and_updated_input_block_execution() {
+        for output in [
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "deny", "message": "blocked"}}}),
+            json!({"continue": false, "stopReason": "stop gate"}),
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow", "updatedInput": {"path": "changed"}}}}),
+        ] {
+            let (executor, _bus, runs, temp) = hook_gate(Default::default());
+            hook_install_permission_request(temp.path(), output).await;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                executor.execute(&counting_call(), None, None),
+            )
+            .await
+            .unwrap();
+            assert!(!result.success, "{:?}", result);
+            assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(matches!(
+                executor
+                    .pass_gate_registryless("mcp__gate__write", &json!({}), "mcp-call", None)
+                    .await,
+                Gate::Closed(_)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_permission_request_ask_reaches_user_confirmation() {
+        let (executor, bus, runs, temp) = hook_gate(Default::default());
+        hook_install_permission_request(temp.path(), json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "ask"}}})).await;
+        let responder = tokio::spawn(watch_for_confirmation(
+            bus,
+            crate::types::ToolConfirmationOutcome::Cancel,
+        ));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.execute(&counting_call(), None, None),
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert!(!result.success);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_allow_preserves_sensitive_and_tool_forced_confirmation() {
+        for pretool in [false, true] {
+            for sensitive in [false, true] {
+                let (executor, bus, runs, temp) = hook_gate(Default::default());
+                let tool: Arc<dyn crate::core::tools::tools::BaseDeclarativeTool> = if sensitive {
+                    Arc::new(CountingTool { runs: runs.clone() })
+                } else {
+                    Arc::new(SelfPromptingTool { runs: runs.clone() })
+                };
+                let name = if sensitive {
+                    "Read"
+                } else {
+                    "SelfPromptingTool"
+                };
+                let args = if sensitive {
+                    json!({"file_path": temp.path().join(".env")})
+                } else {
+                    json!({})
+                };
+                let invocation = tool.create_invocation(args.clone()).unwrap();
+                if pretool {
+                    executor
+                        .config
+                        .hook_once_ledger
+                        .set_permission("hard-gate", HookPermissionDecision::Allow);
+                }
+                // 即便两次事件都 allow，也不能替敏感路径或逐次确认作决定。
+                hook_install_permission_request(temp.path(), json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}})).await;
+                let responder = tokio::spawn(watch_for_confirmation(
+                    bus,
+                    crate::types::ToolConfirmationOutcome::Cancel,
+                ));
+                let gate = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    executor.pass_gate(GateInput {
+                        tool_name: name,
+                        args: &args,
+                        tool: tool.as_ref(),
+                        invocation: invocation.as_ref(),
+                        permission_identity: None,
+                        requires_invocation_confirmation: tool.requires_invocation_confirmation(),
+                        originating_tool_call_id: "hard-gate",
+                        abort_signal: None,
+                    }),
+                )
+                .await
+                .unwrap();
+                responder.await.unwrap();
+                assert!(matches!(gate, Gate::Closed(_)));
+                assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+            }
         }
     }
 

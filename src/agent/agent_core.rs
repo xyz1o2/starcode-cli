@@ -692,7 +692,6 @@ impl Agent {
     pub async fn change_working_directory(&mut self, path: &std::path::Path) -> Result<(), String> {
         let actual = crate::core::utils::paths::set_current_dir(path)?;
         self.config.set_session_hook_root(actual.clone())?;
-        crate::agent::hooks::clear_project_root_override();
 
         // Memory and project context are resolved per project. Reset the
         // lazy-init marker so the next turn rebuilds the watcher, plugin tools

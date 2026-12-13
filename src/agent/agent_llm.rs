@@ -4,7 +4,7 @@ use crate::agent::loop_engineering::{
 };
 use crate::agent::messaging::AgentEvent;
 use crate::agent::tool_routing::ToolSelection;
-use crate::agent::{hooks, tool_helpers};
+use crate::agent::tool_helpers;
 use crate::llm::retry;
 use crate::types::{StarMessage, StarToolCall, StarUsage};
 use std::time::Instant;
@@ -706,8 +706,8 @@ impl Agent {
         }
 
         // After model hook
-        if let Err(reason) = hooks::run_stage_hooks_scoped(
-            &self.config,
+        if let Err(reason) = self.run_stage_hooks_and_consume(
+            messages,
             user_input,
             crate::core::hooks::store::ManagedHookEvent::AfterModel,
             "after_model",
@@ -1301,7 +1301,7 @@ impl Agent {
 
     /// 用户是否按了中断。退避等待可能长达数十秒，期间必须能被打断，
     /// 否则 Ctrl+C 之后 UI 已经收手了，这里还在傻等。
-    fn is_aborted(&self) -> bool {
+    pub(crate) fn is_aborted(&self) -> bool {
         self.abort_token
             .as_ref()
             .is_some_and(|token| token.is_cancelled())

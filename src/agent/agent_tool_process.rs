@@ -349,7 +349,7 @@ impl Agent {
             // hook 拒绝都阻止本次工具调用。
             let pre_hook_result = self.run_tool_pre_hooks(user_input, tool_call).await;
             match pre_hook_result {
-                Ok(()) => {
+                Ok(prepared) => {
                     // StarLens：首个 Grep 前轻推一次"先回想系统认知"（默认关，不拦截 grep）。
                     if !lens_grep_nudged
                         && crate::core::tools::constants::resolve_registered_tool_name(
@@ -365,7 +365,7 @@ impl Agent {
                         ));
                         lens_grep_nudged = true;
                     }
-                    runnable_tool_calls.push(tool_call.clone());
+                    runnable_tool_calls.push(prepared);
                 }
                 Err(reason) => {
                     // ── Denial Tracking ──
@@ -579,15 +579,25 @@ impl Agent {
         &self,
         user_input: &str,
         tool_call: &StarToolCall,
-    ) -> Result<(), String> {
-        hooks::run_pre_tool_hooks_scoped(&self.config, user_input, tool_call).await?;
-        hooks::run_defined_pre_tool_hooks_scoped(
+    ) -> Result<StarToolCall, String> {
+        let mut outcome = hooks::run_pre_tool_hooks_scoped(&self.config, user_input, tool_call).await?;
+        let mut prepared = tool_call.clone();
+        if let Some(input) = &outcome.updated_input {
+            prepared.function.arguments = input.to_string();
+        }
+        outcome.merge(hooks::run_defined_pre_tool_hooks_scoped(
             &self.config,
             &self.config.subagent_hooks,
             user_input,
-            tool_call,
-        )
-        .await
+            &prepared,
+        ).await?);
+        if let Some(input) = outcome.updated_input {
+            prepared.function.arguments = input.to_string();
+        }
+        if let Some(decision) = outcome.permission_decision {
+            self.config.hook_once_ledger.set_permission(&prepared.id, decision);
+        }
+        Ok(prepared)
     }
 
     /// 用户技能仍走工具 hook 生命周期；前置拒绝不能进入权限门禁或模板预执行。
@@ -596,7 +606,9 @@ impl Agent {
         user_input: &str,
         tool_call: &StarToolCall,
     ) -> ToolResult {
-        if let Err(reason) = self.run_tool_pre_hooks(user_input, tool_call).await {
+        let prepared = match self.run_tool_pre_hooks(user_input, tool_call).await {
+            Ok(prepared) => prepared,
+            Err(reason) => {
             let result = ToolResult {
                 success: false,
                 output: None,
@@ -612,7 +624,9 @@ impl Agent {
             )
             .await;
             return result;
-        }
+            }
+        };
+        let tool_call = &prepared;
         let result = self
             .tool_executor
             .execute_user_skill(tool_call, self.abort_token.clone())

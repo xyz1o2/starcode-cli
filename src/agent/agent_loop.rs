@@ -200,6 +200,7 @@ impl Agent {
         _initial_tool_selection: &ToolSelection,
     ) -> LoopResult {
         let mut current_turn = 0i32;
+        let mut stop_hook_active = false;
         let max_turns = {
             let t = self.config.max_session_turns();
             if t <= 0 {
@@ -251,18 +252,18 @@ impl Agent {
             self.token_budget_tracker.reset_turn();
 
             // Abort check
-            if self
-                .abort_flag
-                .as_ref()
-                .map(|f| f.load(std::sync::atomic::Ordering::SeqCst))
-                .unwrap_or(false)
-            {
+            if self.is_aborted() {
+                let _ = self.consume_hook_results(messages);
                 crate::utils::logging::append_debug_log_line(&format!(
                     "[AGENT] Loop exited: {} (turn={})",
                     StopReason::Aborted,
                     current_turn,
                 ));
                 return Err((messages.clone(), AgentEvent::Done));
+            }
+
+            if let Err(reason) = self.consume_hook_results(messages) {
+                return Err((messages.clone(), AgentEvent::Error(reason)));
             }
 
             // 消费运行中插入的需求（steering）
@@ -362,6 +363,10 @@ impl Agent {
                     "[WARN] Context compression failed: {} — continuing anyway",
                     reason,
                 ));
+            }
+
+            if let Err(reason) = self.consume_hook_results(messages) {
+                return Err((messages.clone(), AgentEvent::Error(reason)));
             }
 
             // Tool Selection and LLM Call
@@ -473,6 +478,11 @@ impl Agent {
                             }
                         }
                     }
+                    match self.run_completion_hooks(user_input, messages, &mut stop_hook_active).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(event) => return Err((messages.clone(), event)),
+                    }
                     // 子任务收尾与投递共用路由锁：有信则续跑，无信则原子关闭寻址。
                     // lead 保持常驻，由同一个到信信号唤醒下一个用户回合。
                     if let (Some(hub), Some(identity)) = (&self.agent_hub, &self.hub_identity) {
@@ -488,12 +498,23 @@ impl Agent {
                     return Ok(messages.clone());
                 }
                 TurnResult::Error(event) => {
+                    let consumed = self.consume_hook_results(messages);
+                    let event = if self.is_aborted() {
+                        AgentEvent::Done
+                    } else if let Err(reason) = consumed {
+                        AgentEvent::Error(reason)
+                    } else {
+                        event
+                    };
                     return Err((messages.clone(), event));
                 }
             }
         }
 
-        // Max turns reached or loop stopped
+        // Max turns reached or loop stopped: clear synchronous decisions before handing back.
+        if let Err(reason) = self.consume_hook_results(messages) {
+            return Err((messages.clone(), AgentEvent::Error(reason)));
+        }
         let stop_reason = match loop_state.budget_stop() {
             Some(LoopBudgetStop::ConsecutiveFailures) => StopReason::ConsecutiveFailures,
             _ => StopReason::MaxTurns,
@@ -879,8 +900,8 @@ impl Agent {
         self.adopt_pending_model_switch().await;
 
         // Tool Selection
-        if let Err(reason) = hooks::run_stage_hooks_scoped(
-            &self.config,
+        if let Err(reason) = self.run_stage_hooks_and_consume(
+            messages,
             user_input,
             crate::core::hooks::store::ManagedHookEvent::BeforeToolSelection,
             "before_tool_selection",
@@ -942,11 +963,21 @@ impl Agent {
             turn_tool_selection.rationale
         ));
 
-        // Prepare request messages
-        // Clone the messages and append tool selection system message.
-        // The repair and normalize steps are applied to ensure consistency,
-        // but we keep the original messages untouched for cache prefix stability.
-        let mut request_messages = messages.clone();
+        // BeforeModel 必须先消费再克隆，additionalContext 属于本次请求。
+        let mut request_messages = match self.prepare_model_messages_with_hooks(
+            messages,
+            user_input,
+            Some(serde_json::json!({
+                "turn": current_turn,
+                "selected_tools": turn_tool_selection.selected_names.iter().cloned().collect::<Vec<_>>(),
+                "shortlist_size": turn_tool_selection.tools.len(),
+            })),
+        ).await {
+            Ok(request) => request,
+            Err(reason) => return TurnResult::Error(AgentEvent::Error(reason)),
+        };
+
+        // Append request-only tool selection notes, leaving the stored prefix untouched.
         if final_summary_turn {
             request_messages.push(StarMessage::system(
                 "This is the final turn within your existing turn budget. No tools or further turns are available. Return a concise handoff using only evidence already collected. Separate verified facts with file:line evidence, unverified candidates, blockers, and unfinished work; name the specific missing evidence and any extra scope needed. A candidate is not a confirmed defect. Do not request tools or claim unfinished work is complete. The run will remain marked as turn-limit exceeded.".to_string(),
@@ -973,23 +1004,6 @@ impl Agent {
             self.client.supports_thinking(),
         );
 
-        // Before model hook
-        if let Err(reason) = hooks::run_stage_hooks_scoped(
-            &self.config,
-            user_input,
-            crate::core::hooks::store::ManagedHookEvent::BeforeModel,
-            "before_model",
-            Some(serde_json::json!({
-                "turn": current_turn,
-                "selected_tools": turn_tool_selection.selected_names.iter().cloned().collect::<Vec<_>>(),
-                "shortlist_size": turn_tool_selection.tools.len(),
-            })),
-        )
-        .await
-        {
-            return TurnResult::Error(AgentEvent::Error(reason));
-        }
-
         // Make LLM call
         crate::utils::logging::append_debug_log_line(&format!(
             "[AGENT] Turn {} calling LLM ({} messages, {} tools)",
@@ -997,6 +1011,7 @@ impl Agent {
             request_messages.len(),
             turn_tool_selection.tools.len()
         ));
+        let model_message_count = messages.len();
         let llm_result = self
             .call_llm(
                 user_input,
@@ -1035,6 +1050,9 @@ impl Agent {
                 reasoning_streamed,
                 was_truncated,
             } => {
+                // AfterModel 已消费，但应放在这次 assistant/tool 响应之后供下一请求读取。
+                let mut model_hook_messages = messages.split_off(model_message_count);
+                let model_hook_context_injected = !model_hook_messages.is_empty();
                 // Store streaming state so agent_run.rs can avoid duplicate emission
                 self.last_content_streamed = content_streamed;
                 self.last_reasoning_streamed = reasoning_streamed;
@@ -1107,11 +1125,18 @@ impl Agent {
                     )
                     .await;
 
-                // If token budget says continue, override Done with Continue
-                if matches!(
+                messages.append(&mut model_hook_messages);
+                // PostToolUse/Failure 即使随本轮 Done 返回也必须消费停止指令。
+                let hook_context_injected = match self.consume_hook_results(messages) {
+                    Ok(injected) => injected,
+                    Err(reason) => return TurnResult::Error(AgentEvent::Error(reason)),
+                };
+
+                // If token budget or hooks say continue, override Done with Continue
+                if (model_hook_context_injected || hook_context_injected || matches!(
                     budget_decision,
                     crate::agent::token_budget::TokenBudgetDecision::Continue { .. }
-                ) && matches!(result, TurnResult::Done)
+                )) && matches!(result, TurnResult::Done)
                 {
                     TurnResult::Continue
                 } else {

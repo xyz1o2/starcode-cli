@@ -279,6 +279,17 @@ impl Agent {
             // 上一回合的 ESC 不能把本回合的流和工具一起废掉。
             self.arm_abort_token();
 
+            // UI preflight 已运行生命周期 hook；此处只消费，不重复触发。
+            let mut input_hook_messages = Vec::new();
+            if let Err(reason) = self.consume_hook_results(&mut input_hook_messages) {
+                close_turn_stream(&mut self.stream_tx);
+                if !self.is_aborted() {
+                    yield AgentEvent::Error(reason);
+                }
+                yield AgentEvent::Done;
+                return;
+            }
+
             // 在惰性事件流中等待技能门禁/预审批，外层 streaming select 此时仍可
             // 处理 ConfirmTool 和 Abort。不能在创建流之前执行，也不能包确认超时。
             let skill_call = match user_skill_call(input_intent, &user_input) {
@@ -315,9 +326,16 @@ impl Agent {
                 }
                 let success = result.success;
                 let content = result.llm_content.clone().or_else(|| result.output.clone()).unwrap_or_default();
+                // 在 ToolFinished yield 前清账，调用方丢弃流也不能遗留停止指令。
+                let hook_outcome = self.consume_hook_results(&mut input_hook_messages);
                 yield AgentEvent::ToolFinished { tool_call, result };
-                if !success || self.abort_token.as_ref().is_some_and(|token| token.is_cancelled()) {
+                if self.is_aborted() || !success || hook_outcome.is_err() {
                     close_turn_stream(&mut self.stream_tx);
+                    if !self.is_aborted() {
+                        if let Err(reason) = hook_outcome {
+                            yield AgentEvent::Error(reason);
+                        }
+                    }
                     yield AgentEvent::Done;
                     return;
                 }
@@ -611,6 +629,7 @@ impl Agent {
             if let Some(message) = messages.last_mut() {
                 message.images.extend(images);
             }
+            messages.append(&mut input_hook_messages);
 
             // 自动权限分类只看历史对话与用户原始请求；不能把 Skill 正文、检索上下文
             // 或系统提醒误当成用户意图，否则会改变 auto 档位对工具调用的授权判断。
@@ -1070,6 +1089,38 @@ mod tests {
                     format!("Skill:{available}")
                 );
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trusted_user_skill_continue_false_ends_without_provider_and_drains_stop() {
+        use crate::core::hooks::store::{save_store, HookStore, ManagedHookEvent};
+        for available in [true, false] {
+            let (directory, mut agent, _) = user_skill_fixture(
+                crate::core::policy::PolicyEngine::new(crate::core::policy::PolicyEngineConfig {
+                    approval_mode: Some(crate::core::policy::ApprovalMode::BypassPermissions),
+                    ..Default::default()
+                }),
+                "---\ndisable-model-invocation: true\n---\nLocal body",
+            );
+            save_store(directory.path(), &HookStore { hooks: vec![skill_hook(
+                ManagedHookEvent::PostToolUse,
+                r#"printf '%s' '{"continue":false,"stopReason":"skill stopped turn"}'"#,
+            )] }).await.unwrap();
+            let skill = if available { "manual-only" } else { "missing-local-skill" };
+            {
+                let mut stream = agent.run_input_stream(crate::types::UserInput::command_eligible(
+                    format!("/{skill} []"),
+                ));
+                assert!(matches!(stream.next().await.unwrap().unwrap(), AgentEvent::ToolStarted { .. }));
+                assert!(matches!(stream.next().await.unwrap().unwrap(), AgentEvent::ToolFinished { .. }));
+                assert!(matches!(stream.next().await.unwrap().unwrap(), AgentEvent::Error(reason) if reason == "skill stopped turn"));
+                assert!(matches!(stream.next().await.unwrap().unwrap(), AgentEvent::Done));
+                assert!(stream.next().await.is_none());
+            }
+            let mut next_messages = Vec::new();
+            assert!(!agent.consume_hook_results(&mut next_messages).unwrap());
         }
     }
 

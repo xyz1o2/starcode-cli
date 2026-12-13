@@ -32,9 +32,15 @@ pub struct HookRunResult {
     pub output: HookOutput,
 }
 
-/// hook stdout JSON 的可消费子集。仅承载文本/决策，不携带任何改写工具参数
-/// 或权限的字段（`updatedInput`、`permissionDecision: allow` 等一律不解析）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPermissionDecision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// 只有成功退出且事件匹配的 JSON 才能影响参数和权限。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookOutput {
     /// stdout 是否被成功解析为 JSON 对象。
     pub parsed_json: bool,
@@ -50,6 +56,28 @@ pub struct HookOutput {
     pub suppress_output: bool,
     /// 本次结果是否因 JSON 决策（而非 exit 2）被转为阻断。
     pub requested_block: bool,
+    pub permission_decision: Option<HookPermissionDecision>,
+    pub updated_input: Option<serde_json::Value>,
+    pub continue_execution: bool,
+    pub stop_reason: Option<String>,
+}
+
+impl Default for HookOutput {
+    fn default() -> Self {
+        Self {
+            parsed_json: false,
+            decision: None,
+            reason: None,
+            additional_context: None,
+            system_message: None,
+            suppress_output: false,
+            requested_block: false,
+            permission_decision: None,
+            updated_input: None,
+            continue_execution: true,
+            stop_reason: None,
+        }
+    }
 }
 
 /// 可阻断事件：exit 2 / JSON block/deny 只对这些事件生效；其余为通知类，
@@ -94,18 +122,49 @@ fn parse_hook_output(stdout: &str, event: &ManagedHookEvent) -> HookOutput {
     let decision = non_empty(map.get("decision")).map(|s| s.to_lowercase());
     let mut reason = non_empty(map.get("reason"));
     let mut requested_block = decision.as_deref() == Some("block");
-    // PreToolUse 的 permissionDecision: deny 视为阻断；allow/ask/其它不处理。
-    if matches!(event, ManagedHookEvent::PreToolUse) {
-        if let Some(spec) = specific {
-            let pd = non_empty(spec.get("permissionDecision")).map(|s| s.to_lowercase());
-            if pd.as_deref() == Some("deny") {
-                requested_block = true;
-                if let Some(r) = non_empty(spec.get("permissionDecisionReason")) {
-                    reason = Some(r);
-                }
+    let mut permission_decision = None;
+    let mut updated_input = None;
+    if let Some(spec) = specific {
+        let permission = match event {
+            ManagedHookEvent::PreToolUse => spec.get("permissionDecision"),
+            ManagedHookEvent::PermissionRequest => {
+                spec.get("decision").and_then(|v| v.get("behavior"))
             }
+            _ => None,
         }
+        .and_then(|v| v.as_str());
+        permission_decision = match permission {
+            Some("allow") => Some(HookPermissionDecision::Allow),
+            Some("ask") => Some(HookPermissionDecision::Ask),
+            Some("deny") => Some(HookPermissionDecision::Deny),
+            _ => None,
+        };
+        if matches!(
+            event,
+            ManagedHookEvent::PreToolUse | ManagedHookEvent::PermissionRequest
+        ) {
+            let fields = if matches!(event, ManagedHookEvent::PermissionRequest) {
+                spec.get("decision")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or(spec)
+            } else {
+                spec
+            };
+            updated_input = fields
+                .get("updatedInput")
+                .filter(|v| v.is_object())
+                .cloned();
+            reason = non_empty(spec.get("permissionDecisionReason"))
+                .or_else(|| non_empty(fields.get("message")))
+                .or(reason);
+        }
+        requested_block |= permission_decision == Some(HookPermissionDecision::Deny);
     }
+    let continue_execution = map
+        .get("continue")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let stop_reason = non_empty(map.get("stopReason"));
     HookOutput {
         parsed_json: true,
         decision,
@@ -117,6 +176,10 @@ fn parse_hook_output(stdout: &str, event: &ManagedHookEvent) -> HookOutput {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         requested_block,
+        permission_decision,
+        updated_input,
+        continue_execution,
+        stop_reason,
     }
 }
 
@@ -140,6 +203,14 @@ fn finalize_outcome(
     let can_block = event_can_block(event);
     if exit_ok {
         let mut output = parse_hook_output(stdout, event);
+        if !output.continue_execution {
+            let reason = output
+                .stop_reason
+                .clone()
+                .or_else(|| output.reason.clone())
+                .unwrap_or_else(|| "Execution stopped by hook".to_string());
+            return (false, true, Some(reason), output);
+        }
         if output.requested_block && can_block {
             let reason = output
                 .reason
@@ -177,11 +248,101 @@ impl HookRunResult {
 /// `once` 的会话级账本：由会话所有者显式持有并传入，不同会话各持一份，
 /// 不存在进程全局状态。克隆共享同一份（同会话内多处调用共用）。
 #[derive(Debug, Clone, Default)]
-pub struct OnceLedger(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+pub struct OnceLedger(std::sync::Arc<HookSession>);
+
+#[derive(Debug, Default)]
+struct HookSession {
+    claimed: std::sync::Mutex<std::collections::HashSet<String>>,
+    results: std::sync::Mutex<Vec<HookRunResult>>,
+    permissions: std::sync::Mutex<std::collections::HashMap<String, HookPermissionDecision>>,
+    background: std::sync::atomic::AtomicUsize,
+    rewake_background: std::sync::atomic::AtomicUsize,
+    changed: tokio::sync::Notify,
+    cancel: tokio_util::sync::CancellationToken,
+}
 
 impl OnceLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn record_results(&self, results: &[HookRunResult]) {
+        self.0
+            .results
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend_from_slice(results);
+        self.0.changed.notify_waiters();
+    }
+
+    pub(crate) fn drain_results_since(&self, start: usize) -> Vec<HookRunResult> {
+        let mut results = self.0.results.lock().unwrap_or_else(|p| p.into_inner());
+        let start = start.min(results.len());
+        results.drain(start..).collect()
+    }
+
+    pub(crate) fn set_permission(&self, id: &str, decision: HookPermissionDecision) {
+        self.0
+            .permissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned(), decision);
+    }
+
+    pub(crate) fn permission(&self, id: &str) -> Option<HookPermissionDecision> {
+        self.0
+            .permissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .copied()
+    }
+
+    pub(crate) fn clear_permission(&self, id: &str) {
+        self.0
+            .permissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+    }
+
+    pub(crate) fn has_background(&self) -> bool {
+        self.0.background.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    pub(crate) async fn wait_for_background(&self) {
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.has_background() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn has_rewake_background(&self) -> bool {
+        self.0
+            .rewake_background
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    }
+
+    pub(crate) async fn wait_for_rewake_background(&self) {
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.has_rewake_background() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn cancel_background(&self) {
+        self.0.cancel.cancel();
     }
 
     fn key(event: &ManagedHookEvent, hook: &super::store::ManagedHook) -> String {
@@ -196,7 +357,7 @@ impl OnceLedger {
 
     /// 首次登记返回 true（应执行）；已登记返回 false（本会话跳过）。
     fn claim(&self, event: &ManagedHookEvent, hook: &super::store::ManagedHook) -> bool {
-        let mut set = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut set = self.0.claimed.lock().unwrap_or_else(|p| p.into_inner());
         set.insert(Self::key(event, hook))
     }
 }
@@ -258,6 +419,7 @@ pub(crate) async fn run_defined_hooks_scoped(
         .collect();
 
     let mut out = Vec::new();
+    let mut current_context = context.clone();
     for hook in selected {
         if hook.once {
             if let Some(ledger) = once_ledger {
@@ -266,22 +428,26 @@ pub(crate) async fn run_defined_hooks_scoped(
                 }
             }
         }
-        let mut result = run_one_hook(
-            &hook.name,
-            &hook.command,
-            hook.args.as_deref(),
-            hook.timeout_secs,
-            hook.blocking,
-            hook.working_dir.as_deref().or(Some(project_root)),
-            hook.source.as_deref(),
-            &event,
-            context,
-        )
-        .await;
-        result.status_message = hook.status_message.clone();
-        out.push(result);
+        let result =
+            run_configured_hook(hook, project_root, &event, &current_context, once_ledger).await;
+        if let Some(result) = result {
+            // 后续同步 handler 看到前一个 handler 改写后的参数。
+            if result.success {
+                if let Some(input) = &result.output.updated_input {
+                    current_context.tool_arguments = Some(input.to_string());
+                }
+            }
+            let stopped = !result.output.continue_execution;
+            out.push(result);
+            if stopped {
+                break;
+            }
+        }
     }
 
+    if let Some(ledger) = once_ledger {
+        ledger.record_results(&out);
+    }
     Ok(out)
 }
 
@@ -359,6 +525,174 @@ mod matcher_tests {
     }
 }
 
+/// 独立进程组确保超时、取消或 future 被丢弃时不会留下脚本子进程。
+struct HookProcessGroup {
+    #[cfg(unix)]
+    id: u32,
+    armed: bool,
+}
+
+impl Drop for HookProcessGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.armed && self.id > 0 && self.id <= i32::MAX as u32 {
+            // 仅操作本 hook 在 spawn 时创建的进程组。
+            unsafe { libc::kill(-(self.id as i32), libc::SIGKILL) };
+        }
+    }
+}
+
+/// 等待方被取消时中止子任务；后台交接时由结果收集器接管所有权。
+struct HookTaskGuard(tokio::task::AbortHandle);
+
+impl Drop for HookTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct BackgroundHookGuard {
+    session: std::sync::Weak<HookSession>,
+    rewake: bool,
+}
+
+impl Drop for BackgroundHookGuard {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.upgrade() {
+            session
+                .background
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if self.rewake {
+                session
+                    .rewake_background
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            session.changed.notify_waiters();
+        }
+    }
+}
+
+impl Drop for HookSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// 后台输出不能影响已经通过的工具门禁；rewake 只把 exit 2 转成反馈。
+fn background_result(mut result: HookRunResult, rewake: bool) -> HookRunResult {
+    result.output.permission_decision = None;
+    result.output.updated_input = None;
+    result.output.continue_execution = true;
+    result.output.stop_reason = None;
+    result.output.requested_block = rewake && result.exit_code == Some(2);
+    result.blocking = result.output.requested_block;
+    if result.blocking {
+        result.success = false;
+        result.error = [result.stderr.as_str(), result.stdout.as_str()]
+            .iter()
+            .map(|text| text.trim())
+            .find(|text| !text.is_empty())
+            .map(str::to_owned)
+            .or_else(|| Some("Background hook requested attention".into()));
+    }
+    result
+}
+
+async fn run_configured_hook(
+    hook: &super::store::ManagedHook,
+    project_root: &std::path::Path,
+    event: &ManagedHookEvent,
+    context: &HookRunContext,
+    ledger: Option<&OnceLedger>,
+) -> Option<HookRunResult> {
+    // /hooks run 没有会话所有者：强制同步，避免结果成为无人消费的后台任务。
+    let configured_async = ledger.is_some() && (hook.run_async || hook.async_rewake);
+    let rewake = hook.async_rewake;
+    let (handoff_tx, mut handoff_rx) = tokio::sync::oneshot::channel();
+    let hook = hook.clone();
+    let root = project_root.to_owned();
+    let event = event.clone();
+    let context = context.clone();
+    let cancel = ledger
+        .map(|ledger| ledger.0.cancel.clone())
+        .unwrap_or_default();
+    let weak = ledger.map(|ledger| std::sync::Arc::downgrade(&ledger.0));
+    let mut task = tokio::spawn(async move {
+        let execute = run_one_hook_inner(
+            &hook.name,
+            &hook.command,
+            hook.args.as_deref(),
+            hook.timeout_secs,
+            hook.blocking,
+            hook.working_dir.as_deref().or(Some(root.as_path())),
+            hook.source.as_deref(),
+            &event,
+            &context,
+            weak.is_some().then_some(handoff_tx),
+            configured_async,
+        );
+        tokio::pin!(execute);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = &mut execute => Some(result),
+        }
+        .map(|mut result| {
+            result.status_message = hook.status_message;
+            result
+        })
+    });
+    let task_guard = HookTaskGuard(task.abort_handle());
+    if let Some(ledger) = ledger {
+        // 同一 poll 中两边都已就绪时必须优先交接，避免快速 async 结果进入门禁。
+        tokio::select! {
+            biased;
+            transfer = &mut handoff_rx => {
+                if transfer.is_err() { return task.await.ok().flatten(); }
+            }
+            result = &mut task => {
+                let result = result.ok().flatten();
+                // handoff 在检查接收端后、检查任务前也可能完成，必须再次确认。
+                if handoff_rx.try_recv().is_ok() {
+                    if let Some(result) = result {
+                        ledger.record_results(&[background_result(result, rewake)]);
+                    }
+                    return None;
+                }
+                return result;
+            }
+        }
+        ledger
+            .0
+            .background
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if rewake {
+            ledger
+                .0
+                .rewake_background
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let guard = BackgroundHookGuard {
+            session: std::sync::Arc::downgrade(&ledger.0),
+            rewake,
+        };
+        let session = std::sync::Arc::downgrade(&ledger.0);
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _task_guard = task_guard;
+            if let Ok(Some(result)) = task.await {
+                if let Some(session) = session.upgrade() {
+                    OnceLedger(session).record_results(&[background_result(result, rewake)]);
+                }
+            }
+        });
+        None
+    } else {
+        task.await.ok().flatten()
+    }
+}
+
+#[cfg(test)]
 async fn run_one_hook(
     name: &str,
     command: &str,
@@ -369,6 +703,35 @@ async fn run_one_hook(
     source: Option<&str>,
     event: &ManagedHookEvent,
     context: &HookRunContext,
+) -> HookRunResult {
+    run_one_hook_inner(
+        name,
+        command,
+        args,
+        timeout_secs,
+        blocking,
+        working_dir,
+        source,
+        event,
+        context,
+        None,
+        false,
+    )
+    .await
+}
+
+async fn run_one_hook_inner(
+    name: &str,
+    command: &str,
+    args: Option<&[String]>,
+    timeout_secs: u64,
+    blocking: bool,
+    working_dir: Option<&std::path::Path>,
+    source: Option<&str>,
+    event: &ManagedHookEvent,
+    context: &HookRunContext,
+    mut handoff: Option<tokio::sync::oneshot::Sender<()>>,
+    configured_async: bool,
 ) -> HookRunResult {
     // exec form：直接 exec，argv 不经 shell 解释；shell form 保持旧行为。
     let mut cmd = if let Some(argv) = args {
@@ -426,13 +789,101 @@ async fn run_one_hook(
     if let Some(source) = source {
         cmd.env("STAR_HOOK_SOURCE", source);
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs.max(1)),
-        cmd.output(),
-    )
+    let input = serde_json::json!({
+        "hook_event_name": event.as_str(),
+        "cwd": working_dir,
+        "prompt": context.user_message,
+        "tool_name": context.tool_name,
+        "tool_input": context.tool_arguments.as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()),
+        "tool_use_id": context.tool_call_id,
+        "tool_success": context.tool_success,
+        "stop_reason": context.stop_reason,
+        "stop_hook_active": context.stop_hook_active,
+    });
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return HookRunResult {
+                name: name.to_owned(),
+                event: event.clone(),
+                blocking,
+                success: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: Some(format!("failed to execute hook command: {error}")),
+                status_message: None,
+                output: HookOutput::default(),
+            }
+        }
+    };
+    let group = HookProcessGroup {
+        #[cfg(unix)]
+        id: child.id().unwrap_or(0),
+        armed: true,
+    };
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    if configured_async {
+        if let Some(handoff) = handoff.take() {
+            let _ = handoff.send(());
+        }
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs.max(1)), async {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let write_input = async {
+            if let Some(mut stdin) = stdin {
+                // 不读 stdin 的老脚本仍可用：BrokenPipe 不覆盖真正的退出结果。
+                let _ = stdin.write_all(format!("{input}\n").as_bytes()).await;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let read_stdout = async {
+            let mut reader = tokio::io::BufReader::new(stdout);
+            let mut bytes = Vec::new();
+            reader.read_until(b'\n', &mut bytes).await?;
+            let handshake = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .is_some_and(|value| {
+                    value.get("async").and_then(|value| value.as_bool()) == Some(true)
+                });
+            if handshake {
+                if let Some(handoff) = handoff.take() {
+                    let _ = handoff.send(());
+                }
+                // 无会话时仍同步等待；首行始终是控制协议，而非最终输出。
+                bytes.clear();
+            }
+            reader.read_to_end(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        };
+        let read_stderr = async {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        };
+        let (_, stdout, stderr) = tokio::try_join!(write_input, read_stdout, read_stderr)?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
     .await;
+    if !matches!(&output, Ok(Ok(_))) {
+        drop(group);
+        let _ = child.kill().await;
+    }
 
     match output {
         Ok(Ok(out)) => {
@@ -529,6 +980,8 @@ mod tests {
             once: false,
             status_message: None,
             args: None,
+            run_async: false,
+            async_rewake: false,
         };
 
         let store = crate::core::hooks::store::HookStore { hooks: vec![hook] };
@@ -696,6 +1149,372 @@ mod tests {
         .await;
         assert!(!z.success && !z.blocking, "{z:?}");
         assert!(!z.output.parsed_json);
+    }
+
+    #[cfg(unix)]
+    fn command_hook(script: &str) -> ManagedHook {
+        serde_json::from_value(serde_json::json!({
+            "name": "controlled-shell", "event": "PreToolUse", "command": "sh",
+            "args": ["-c", script], "timeout_secs": 5, "blocking": false,
+            "enabled": true, "created_at": 0, "updated_at": 0
+        }))
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn command_context() -> HookRunContext {
+        HookRunContext {
+            user_message: String::new(),
+            status: "test".into(),
+            tool_name: Some("Write".into()),
+            tool_arguments: Some("{\"original\":true}".into()),
+            tool_success: None,
+            stop_reason: None,
+            stop_hook_active: false,
+            tool_call_id: None,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_background(ledger: &OnceLedger) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            ledger.wait_for_background(),
+        )
+        .await
+        .expect("background hook did not settle");
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid(path: &std::path::Path) -> i32 {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(text) = tokio::fs::read_to_string(path).await {
+                    if let Ok(pid) = text.trim().parse() {
+                        return pid;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("script did not record its child pid")
+    }
+
+    #[cfg(unix)]
+    async fn assert_process_stopped(pid: i32) {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if unsafe { libc::kill(pid, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    return;
+                }
+                // Linux 的容器 init 可能不立即回收孤儿僵尸；僵尸已不再执行脚本。
+                #[cfg(target_os = "linux")]
+                if let Ok(status) = tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await {
+                    if status
+                        .rsplit_once(')')
+                        .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+                    {
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("hook descendant survived cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_flags_and_stdout_handshake_return_before_completion_and_record_results() {
+        for mode in 0..3 {
+            let directory = tempfile::tempdir().unwrap();
+            let ledger = OnceLedger::new();
+            let handshake = if mode == 2 {
+                "printf '%s\\n' '{\"async\":true}'; "
+            } else {
+                ""
+            };
+            let mut hook = command_hook(&format!(
+                "{handshake}while [ ! -f release ]; do sleep 0.01; done; printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"finished\"}}}}'"
+            ));
+            hook.run_async = mode == 0;
+            hook.async_rewake = mode == 1;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                run_defined_hooks_scoped(
+                    directory.path(),
+                    ManagedHookEvent::PreToolUse,
+                    &command_context(),
+                    &[hook],
+                    Some(&ledger),
+                ),
+            )
+            .await
+            .expect("async hook waited for completion")
+            .unwrap();
+            assert!(result.is_empty());
+            assert!(ledger.has_background());
+            assert!(ledger.drain_results_since(0).is_empty());
+            tokio::fs::write(directory.path().join("release"), b"")
+                .await
+                .unwrap();
+            wait_background(&ledger).await;
+            let results = ledger.drain_results_since(0);
+            assert_eq!(results.len(), 1, "mode {mode}: {results:?}");
+            assert!(results[0].success, "{results:?}");
+            assert_eq!(
+                results[0].output.additional_context.as_deref(),
+                Some("finished")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handshake_is_stripped_for_configured_async_and_unscoped_sync() {
+        for scoped in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ledger = OnceLedger::new();
+            let mut hook = command_hook(
+                r#"printf '%s\n' '{"async":true}'; printf '%s' '{"hookSpecificOutput":{"permissionDecision":"deny","additionalContext":"payload"}}'"#,
+            );
+            hook.run_async = true;
+            let results = run_defined_hooks_scoped(
+                directory.path(),
+                ManagedHookEvent::PreToolUse,
+                &command_context(),
+                &[hook],
+                scoped.then_some(&ledger),
+            )
+            .await
+            .unwrap();
+            let results = if scoped {
+                assert!(results.is_empty());
+                wait_background(&ledger).await;
+                ledger.drain_results_since(0)
+            } else {
+                results
+            };
+            assert_eq!(results.len(), 1);
+            assert_eq!(
+                results[0].output.additional_context.as_deref(),
+                Some("payload")
+            );
+            assert!(!results[0].stdout.contains("async"));
+            assert_eq!(
+                results[0].output.permission_decision,
+                (!scoped).then_some(HookPermissionDecision::Deny)
+            );
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let hook = command_hook("printf '%s\\n' '{\"async\":true}'; sleep 0.1; printf finished");
+        let started = std::time::Instant::now();
+        let results = run_defined_hooks(
+            directory.path(),
+            ManagedHookEvent::PreToolUse,
+            &command_context(),
+            &[hook],
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(80));
+        assert_eq!(results[0].stdout, "finished");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fast_async_results_never_change_permission_arguments_or_continue() {
+        for handshake in [false, true] {
+            for _ in 0..12 {
+                let directory = tempfile::tempdir().unwrap();
+                let ledger = OnceLedger::new();
+                let prefix = if handshake {
+                    "printf '%s\\n' '{\"async\":true}'; "
+                } else {
+                    ""
+                };
+                let mut hook = command_hook(&format!(
+                    r#"{prefix}printf '%s' '{{"continue":false,"stopReason":"stop","decision":"block","hookSpecificOutput":{{"permissionDecision":"deny","updatedInput":{{"changed":true}}}}}}'"#
+                ));
+                hook.run_async = !handshake;
+                hook.blocking = true;
+                let probe = command_hook("printf '%s' \"$STAR_HOOK_TOOL_ARGUMENTS\"");
+                let results = run_defined_hooks_scoped(
+                    directory.path(),
+                    ManagedHookEvent::PreToolUse,
+                    &command_context(),
+                    &[hook, probe],
+                    Some(&ledger),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    results.len(),
+                    1,
+                    "background result entered sync gate: {results:?}"
+                );
+                assert_eq!(results[0].stdout, "{\"original\":true}");
+                wait_background(&ledger).await;
+                let results = ledger.drain_results_since(0);
+                let result = results
+                    .iter()
+                    .find(|result| result.stdout.contains("stopReason"))
+                    .unwrap();
+                assert!(!result.blocking, "{result:?}");
+                assert!(result.output.continue_execution);
+                assert!(result.output.permission_decision.is_none());
+                assert!(result.output.updated_input.is_none());
+                assert!(result.output.stop_reason.is_none());
+                assert!(!result.output.requested_block);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_async_rewake_exit2_requests_background_attention() {
+        for rewake in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ledger = OnceLedger::new();
+            let mut hook = command_hook("printf attention >&2; exit 2");
+            hook.run_async = true;
+            hook.async_rewake = rewake;
+            let result = run_defined_hooks_scoped(
+                directory.path(),
+                ManagedHookEvent::PreToolUse,
+                &command_context(),
+                &[hook],
+                Some(&ledger),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_empty());
+            wait_background(&ledger).await;
+            assert!(!ledger.has_rewake_background());
+            let result = ledger.drain_results_since(0).pop().unwrap();
+            assert_eq!(result.exit_code, Some(2));
+            assert_eq!(result.blocking, rewake);
+            assert_eq!(result.output.requested_block, rewake);
+            if rewake {
+                assert_eq!(result.error.as_deref(), Some("attention"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_and_session_cancel_kill_the_hook_process_group() {
+        for cancel in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let ledger = OnceLedger::new();
+            let mut hook = command_hook("sleep 30 & printf '%s' \"$!\" > child.pid; wait");
+            hook.timeout_secs = 1;
+            hook.run_async = true;
+            run_defined_hooks_scoped(
+                directory.path(),
+                ManagedHookEvent::PreToolUse,
+                &command_context(),
+                &[hook],
+                Some(&ledger),
+            )
+            .await
+            .unwrap();
+            let pid = wait_for_pid(&directory.path().join("child.pid")).await;
+            if cancel {
+                ledger.cancel_background();
+            }
+            wait_background(&ledger).await;
+            assert_process_stopped(pid).await;
+            let results = ledger.drain_results_since(0);
+            if cancel {
+                assert!(results.is_empty());
+            } else {
+                assert!(results[0].error.as_deref().unwrap().contains("timed out"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_waiting_future_aborts_spawned_hook_and_descendants() {
+        let directory = tempfile::tempdir().unwrap();
+        for scoped in [false, true] {
+            let ledger = OnceLedger::new();
+            let hook = command_hook("sleep 30 & printf '%s' \"$!\" > child.pid; wait");
+            let context = command_context();
+            let mut future = Box::pin(run_configured_hook(
+                &hook,
+                directory.path(),
+                &ManagedHookEvent::PreToolUse,
+                &context,
+                scoped.then_some(&ledger),
+            ));
+            let pid_path = directory.path().join("child.pid");
+            let pid = tokio::select! {
+                result = &mut future => panic!("hook completed before cancellation: {result:?}"),
+                pid = wait_for_pid(&pid_path) => pid,
+            };
+            drop(future);
+            assert_process_stopped(pid).await;
+            tokio::fs::remove_file(directory.path().join("child.pid"))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_ownership_and_cancellation_are_session_local() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = OnceLedger::new();
+        let second = OnceLedger::new();
+        let mut blocked = command_hook("sleep 30 & printf '%s' \"$!\" > child.pid; wait");
+        blocked.run_async = true;
+        let mut completed =
+            command_hook("while [ ! -f release ]; do sleep 0.01; done; printf second");
+        completed.run_async = true;
+        for (hook, ledger) in [(blocked, &first), (completed, &second)] {
+            run_defined_hooks_scoped(
+                directory.path(),
+                ManagedHookEvent::PreToolUse,
+                &command_context(),
+                &[hook],
+                Some(ledger),
+            )
+            .await
+            .unwrap();
+        }
+        let pid = wait_for_pid(&directory.path().join("child.pid")).await;
+        first.cancel_background();
+        wait_background(&first).await;
+        assert_process_stopped(pid).await;
+        assert!(second.has_background());
+        tokio::fs::write(directory.path().join("release"), b"")
+            .await
+            .unwrap();
+        wait_background(&second).await;
+        assert!(first.drain_results_since(0).is_empty());
+        assert_eq!(second.drain_results_since(0)[0].stdout, "second");
+
+        let ledger = OnceLedger::new();
+        let mut hook = command_hook("sleep 30 & printf '%s' \"$!\" > last.pid; wait");
+        hook.run_async = true;
+        run_defined_hooks_scoped(
+            directory.path(),
+            ManagedHookEvent::PreToolUse,
+            &command_context(),
+            &[hook],
+            Some(&ledger),
+        )
+        .await
+        .unwrap();
+        let pid = wait_for_pid(&directory.path().join("last.pid")).await;
+        drop(ledger);
+        assert_process_stopped(pid).await;
     }
 
     #[cfg(unix)]

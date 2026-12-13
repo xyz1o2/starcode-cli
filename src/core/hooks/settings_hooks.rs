@@ -200,6 +200,8 @@ fn convert_handler(
         once,
         status_message,
         args,
+        run_async: handler.get("async").and_then(Value::as_bool).unwrap_or(false),
+        async_rewake: handler.get("asyncRewake").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 

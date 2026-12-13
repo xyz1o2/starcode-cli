@@ -154,6 +154,12 @@ pub struct ManagedHook {
     /// 直接 exec 不经 shell；`None` 保持旧的 shell form（`sh -lc` / `cmd /C`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
+    /// 后台命令不参与本次权限/参数决策，完成结果留到 provider 边界消费。
+    #[serde(default, rename = "async")]
+    pub run_async: bool,
+    /// 后台退出码 2 会唤醒当前逻辑回合；不能追溯阻止已执行的工具。
+    #[serde(default, rename = "asyncRewake", alias = "async_rewake")]
+    pub async_rewake: bool,
 }
 
 /// 按 Claude Code 的 matcher 语义判断某条工具事件是否命中。
@@ -394,6 +400,8 @@ pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String>
             once: false,
             status_message: None,
             args: None,
+            run_async: false,
+            async_rewake: false,
         });
     }
 
@@ -446,6 +454,8 @@ pub async fn add_hook(
         once: false,
         status_message: None,
         args: None,
+        run_async: false,
+        async_rewake: false,
     };
 
     store.hooks.push(hook.clone());

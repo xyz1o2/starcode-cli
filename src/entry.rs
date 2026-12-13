@@ -724,6 +724,7 @@ async fn run_headless_stream_json(
     resumed_session_id: Option<&str>,
     snapshot_history: &mut Vec<ChatEntry>,
     restored_usage: Option<crate::types::StarUsage>,
+    result_event: &mut Option<serde_json::Value>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use futures::StreamExt;
 
@@ -901,10 +902,13 @@ async fn run_headless_stream_json(
     if let Some(detail) = error_detail.as_ref() {
         result["error"] = serde_json::Value::String(detail.clone());
     }
-    println!("{}", result);
+    // 生命周期结束并清理后台 hooks 后，调用方才发送终态信号。
+    *result_event = Some(result);
 
-    if unchecked > 0 {
-        return Err(error_detail.unwrap_or_default().into());
+    if is_error {
+        return Err(error_detail
+            .unwrap_or_else(|| "Headless request failed".to_string())
+            .into());
     }
     Ok(())
 }
@@ -1216,6 +1220,7 @@ async fn process_prompt_headless(
         .as_ref()
         .and_then(|resolved| resolved.session.last_usage.clone());
 
+    let project_root = config.target_dir().clone();
     let mut agent = crate::agent::StarAgent::new_with_provider(
         api_key,
         model,
@@ -1249,93 +1254,297 @@ async fn process_prompt_headless(
         eprintln!("MCP 初始化失败（已忽略，MCP 工具不可用）: {}", e);
     }
 
-    // `stream-json` 走自己的路径：边跑边把事件吐出去，而不是等整轮跑完。
-    //
-    // 这条路径必须**先于**下面的非流式分支分流 —— 非流式那条会把除最终
-    // 助手正文以外的事件全丢掉（`Agent::run` 的 `_ => {}`），正是 stream-json
-    // 要提供的东西。
-    if matches!(output_format, HeadlessOutputFormat::StreamJson) {
-        return run_headless_stream_json(
-            &mut agent,
-            prompt,
-            resumed_session_id.as_deref(),
-            &mut snapshot_history,
-            restored_usage,
+    let hook_once_ledger = agent.hook_once_ledger();
+    let hook_output_format = output_format.clone();
+    let hook_session_id = resumed_session_id.clone();
+    let mut result_event = None;
+    let outcome = run_headless_with_hooks(
+        &project_root,
+        prompt,
+        &hook_once_ledger,
+        &hook_output_format,
+        hook_session_id.as_deref(),
+        async {
+            // `stream-json` 走自己的路径：边跑边把事件吐出去，而不是等整轮跑完。
+            //
+            // 这条路径必须**先于**下面的非流式分支分流 —— 非流式那条会把除最终
+            // 助手正文以外的事件全丢掉（`Agent::run` 的 `_ => {}`），正是 stream-json
+            // 要提供的东西。
+            if matches!(output_format, HeadlessOutputFormat::StreamJson) {
+                return run_headless_stream_json(
+                    &mut agent,
+                    prompt,
+                    resumed_session_id.as_deref(),
+                    &mut snapshot_history,
+                    restored_usage,
+                    &mut result_event,
+                )
+                .await;
+            }
+
+            let approval_bus = agent.runtime_message_bus();
+            let unchecked_before = approval_bus
+                .as_ref()
+                .map(|bus| bus.unchecked_action_count())
+                .unwrap_or(0);
+            // Process the user message
+            let (chat_entries, latest_usage) = agent
+                .process_user_message_with_usage(prompt)
+                .await
+                .map_err(|e| e as Box<dyn std::error::Error>)?;
+
+            if let Some(id) = resumed_session_id {
+                snapshot_history.push(ChatEntry::user(prompt));
+                snapshot_history.extend(chat_entries.iter().cloned());
+                let (messages, pending_local_context) = agent.session_context_snapshot();
+                crate::utils::session_manager::save_session_snapshot(
+                    &id,
+                    &snapshot_history,
+                    Some(messages),
+                    Some(pending_local_context),
+                    latest_usage.or(restored_usage),
+                )
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+            }
+
+            match output_format {
+                HeadlessOutputFormat::Jsonl => {
+                    for entry in &chat_entries {
+                        println!("{}", serde_json::to_string(entry)?);
+                    }
+                }
+                // `StreamJson` 在上面就分流走了 —— 到这里说明控制流出错了。
+                HeadlessOutputFormat::StreamJson => {
+                    eprintln!("internal error: stream-json should have been handled earlier");
+                }
+                HeadlessOutputFormat::Text => {
+                    let mut has_assistant = false;
+                    for entry in &chat_entries {
+                        if entry.entry_type == crate::types::ChatEntryType::Assistant
+                            && !entry.content.trim().is_empty()
+                        {
+                            if has_assistant {
+                                println!();
+                            }
+                            println!("{}", entry.content);
+                            has_assistant = true;
+                        }
+                    }
+
+                    if !has_assistant {
+                        for entry in &chat_entries {
+                            if !entry.content.trim().is_empty() {
+                                println!("{}", entry.content);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let unchecked = approval_bus
+                .as_ref()
+                .map(|bus| {
+                    bus.unchecked_action_count()
+                        .saturating_sub(unchecked_before)
+                })
+                .unwrap_or(0);
+            if unchecked > 0 {
+                return Err(crate::core::i18n::t1("ui.confirm.headless_unchecked")
+                    .replace("{count}", &unchecked.to_string())
+                    .into());
+            }
+            Ok(())
+        },
+    )
+    .await;
+    if let Some(result) = result_event {
+        println!("{}", result);
+    }
+    outcome
+}
+
+/// headless 会话只在 CLI 边界触发生命周期，agent 内部只消费账本结果。
+async fn run_headless_with_hooks<F>(
+    project_root: &std::path::Path,
+    prompt: &str,
+    hook_once_ledger: &crate::core::hooks::runner::OnceLedger,
+    output_format: &HeadlessOutputFormat,
+    session_id: Option<&str>,
+    run: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
+{
+    let started = std::time::Instant::now();
+    crate::runtime::hooks::run_session_start(Some(project_root), hook_once_ledger).await;
+    let preflight =
+        crate::runtime::hooks::run_preflight_hooks(Some(project_root), prompt, hook_once_ledger)
+            .await;
+    if !preflight.blocking_failures.is_empty() {
+        // 未进入 agent 的结果消费边界；阻断的停止指令不能串到后续请求。
+        hook_once_ledger.drain_results_since(0);
+        crate::runtime::hooks::run_session_end(
+            Some(project_root),
+            "hook_blocking_failure",
+            hook_once_ledger,
         )
         .await;
+        // 不把原始 hook 输出写到 stdout；流式协议仍以既有 error/result 收尾。
+        let error = "Request blocked due to failing blocking hooks";
+        if matches!(output_format, HeadlessOutputFormat::StreamJson) {
+            println!("{}", serde_json::json!({"type": "error", "content": error}));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "type": "result", "is_error": true,
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "usage": null, "cost_usd": null, "session_id": session_id,
+                    "error": error,
+                })
+            );
+        }
+        return Err(error.into());
     }
 
-    let approval_bus = agent.runtime_message_bus();
-    let unchecked_before = approval_bus
-        .as_ref()
-        .map(|bus| bus.unchecked_action_count())
-        .unwrap_or(0);
-    // Process the user message
-    let (chat_entries, latest_usage) = agent
-        .process_user_message_with_usage(prompt)
-        .await
-        .map_err(|e| e as Box<dyn std::error::Error>)?;
+    // 所有格式和错误/提前返回都收束到同一退出边界，避免跳过后台 hooks 清理。
+    let outcome = run.await;
+    let _ =
+        crate::runtime::hooks::run_after_agent_hooks(Some(project_root), prompt, hook_once_ledger)
+            .await;
+    crate::runtime::hooks::run_session_end(
+        Some(project_root),
+        if outcome.is_ok() {
+            "completed"
+        } else {
+            "error"
+        },
+        hook_once_ledger,
+    )
+    .await;
+    outcome
+}
 
-    if let Some(id) = resumed_session_id {
-        snapshot_history.push(ChatEntry::user(prompt));
-        snapshot_history.extend(chat_entries.iter().cloned());
-        let (messages, pending_local_context) = agent.session_context_snapshot();
-        crate::utils::session_manager::save_session_snapshot(
-            &id,
-            &snapshot_history,
-            Some(messages),
-            Some(pending_local_context),
-            latest_usage.or(restored_usage),
-        )
-        .await
-        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
-    }
+#[cfg(all(test, unix))]
+mod headless_hook_tests {
+    use super::*;
+    use crate::core::hooks::runner::OnceLedger;
+    use crate::core::hooks::store::{save_store, HookStore, ManagedHook, ManagedHookEvent};
 
-    match output_format {
-        HeadlessOutputFormat::Jsonl => {
-            for entry in &chat_entries {
-                println!("{}", serde_json::to_string(entry)?);
-            }
-        }
-        // `StreamJson` 在上面就分流走了 —— 到这里说明控制流出错了。
-        HeadlessOutputFormat::StreamJson => {
-            eprintln!("internal error: stream-json should have been handled earlier");
-        }
-        HeadlessOutputFormat::Text => {
-            let mut has_assistant = false;
-            for entry in &chat_entries {
-                if entry.entry_type == crate::types::ChatEntryType::Assistant
-                    && !entry.content.trim().is_empty()
-                {
-                    if has_assistant {
-                        println!();
-                    }
-                    println!("{}", entry.content);
-                    has_assistant = true;
-                }
-            }
-
-            if !has_assistant {
-                for entry in &chat_entries {
-                    if !entry.content.trim().is_empty() {
-                        println!("{}", entry.content);
-                    }
-                }
-            }
-        }
-    }
-
-    let unchecked = approval_bus
-        .as_ref()
-        .map(|bus| {
-            bus.unchecked_action_count()
-                .saturating_sub(unchecked_before)
+    async fn install_lifecycle_hooks(root: &std::path::Path, blocked: bool) {
+        let mut hooks: Vec<ManagedHook> = [
+            ManagedHookEvent::SessionStart,
+            ManagedHookEvent::UserPromptSubmit,
+            ManagedHookEvent::BeforeAgent,
+            ManagedHookEvent::AfterAgent,
+            ManagedHookEvent::SessionEnd,
+        ]
+        .into_iter()
+        .map(|event| {
+            let stop = blocked && event == ManagedHookEvent::UserPromptSubmit;
+            serde_json::from_value::<ManagedHook>(serde_json::json!({
+                "name": event.as_str(), "event": event,
+                "command": if stop {
+                    "printf '%s\\n' \"$STAR_HOOK_EVENT\" >> lifecycle.log; printf '%s' '{\"continue\":false,\"stopReason\":\"denied\"}'"
+                } else {
+                    "printf '%s\\n' \"$STAR_HOOK_EVENT\" >> lifecycle.log"
+                },
+                "timeout_secs": 5, "blocking": false, "enabled": true,
+                "created_at": 0, "updated_at": 0
+            }))
+            .unwrap()
         })
-        .unwrap_or(0);
-    if unchecked > 0 {
-        return Err(crate::core::i18n::t1("ui.confirm.headless_unchecked")
-            .replace("{count}", &unchecked.to_string())
-            .into());
+        .collect();
+        hooks.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "background", "event": "SessionStart", "command": "sleep 30",
+                "timeout_secs": 30, "blocking": false, "async": true, "enabled": true,
+                "created_at": 0, "updated_at": 0
+            }))
+            .unwrap(),
+        );
+        save_store(root, &HookStore { hooks }).await.unwrap();
     }
-    Ok(())
+
+    #[tokio::test]
+    async fn headless_lifecycle_runs_once_for_each_format_and_cleans_up_on_error() {
+        for output_format in [
+            HeadlessOutputFormat::Jsonl,
+            HeadlessOutputFormat::Text,
+            HeadlessOutputFormat::StreamJson,
+        ] {
+            for fail in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                install_lifecycle_hooks(directory.path(), false).await;
+                let ledger = OnceLedger::new();
+                let result = run_headless_with_hooks(
+                    directory.path(),
+                    "prompt",
+                    &ledger,
+                    &output_format,
+                    None,
+                    async {
+                        assert!(ledger.has_background());
+                        let events =
+                            std::fs::read_to_string(directory.path().join("lifecycle.log"))
+                                .unwrap();
+                        assert_eq!(
+                            events.lines().collect::<Vec<_>>(),
+                            ["SessionStart", "UserPromptSubmit", "BeforeAgent"]
+                        );
+                        if fail {
+                            Err("provider failed".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .await;
+                assert_eq!(result.is_err(), fail);
+                let events =
+                    std::fs::read_to_string(directory.path().join("lifecycle.log")).unwrap();
+                assert_eq!(
+                    events.lines().collect::<Vec<_>>(),
+                    [
+                        "SessionStart",
+                        "UserPromptSubmit",
+                        "BeforeAgent",
+                        "AfterAgent",
+                        "SessionEnd"
+                    ]
+                );
+                assert!(!ledger.has_background());
+                assert!(ledger.drain_results_since(0).is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_blocked_preflight_skips_agent_and_drains_stop_results() {
+        let directory = tempfile::tempdir().unwrap();
+        install_lifecycle_hooks(directory.path(), true).await;
+        let ledger = OnceLedger::new();
+        let result = run_headless_with_hooks(
+            directory.path(),
+            "blocked",
+            &ledger,
+            &HeadlessOutputFormat::Text,
+            None,
+            async { panic!("blocked request reached agent") },
+        )
+        .await;
+        assert!(result.is_err());
+        let events = std::fs::read_to_string(directory.path().join("lifecycle.log")).unwrap();
+        assert_eq!(
+            events.lines().collect::<Vec<_>>(),
+            [
+                "SessionStart",
+                "UserPromptSubmit",
+                "BeforeAgent",
+                "SessionEnd"
+            ]
+        );
+        assert!(ledger.drain_results_since(0).is_empty());
+        assert!(!ledger.has_background());
+    }
 }

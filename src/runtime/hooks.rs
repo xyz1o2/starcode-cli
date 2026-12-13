@@ -44,6 +44,9 @@ pub async fn run_session_end(
     once_ledger: &OnceLedger,
 ) {
     let Some(project_root) = project_root else {
+        once_ledger.cancel_background();
+        once_ledger.wait_for_background().await;
+        once_ledger.drain_results_since(0);
         return;
     };
 
@@ -63,6 +66,10 @@ pub async fn run_session_end(
         once_ledger,
     )
     .await;
+    once_ledger.cancel_background();
+    once_ledger.wait_for_background().await;
+    // SessionEnd 和取消中的后台 hook 仍会记账；等待结束后统一排空。
+    once_ledger.drain_results_since(0);
     log_plugin_lifecycle_results(
         run_plugin_lifecycle(project_root, PluginLifecycleStage::Shutdown).await,
     );
@@ -477,6 +484,70 @@ mod tests {
             2
         );
         assert_eq!(log.lines().filter(|line| *line == "BeforeAgent").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn session_end_cancels_background_hooks_even_without_project_root() {
+        for with_root in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let hook = serde_json::from_value::<ManagedHook>(serde_json::json!({
+                "name": "session-background", "event": "SessionStart", "command": "sh",
+                "args": ["-c", "sleep 30 & printf '%s' \"$!\" > child.pid; wait"],
+                "timeout_secs": 30, "blocking": false, "async": true,
+                "enabled": true, "created_at": 0, "updated_at": 0
+            }))
+            .unwrap();
+            save_store(directory.path(), &HookStore { hooks: vec![hook] })
+                .await
+                .unwrap();
+            let ledger = OnceLedger::new();
+            run_session_start(Some(directory.path()), &ledger).await;
+            let pid: i32 = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    if let Ok(text) =
+                        tokio::fs::read_to_string(directory.path().join("child.pid")).await
+                    {
+                        if let Ok(pid) = text.trim().parse() {
+                            return pid;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(ledger.has_background());
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                run_session_end(with_root.then_some(directory.path()), "test", &ledger),
+            )
+            .await
+            .expect("session end did not clean up hooks");
+            assert!(!ledger.has_background());
+            assert!(ledger.drain_results_since(0).is_empty());
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    if unsafe { libc::kill(pid, 0) } == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    {
+                        return;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Ok(status) = tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await
+                    {
+                        if status
+                            .rsplit_once(')')
+                            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+                        {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("session end left an active descendant");
+        }
     }
 
     /// exit 2 和 JSON block 不能只停留在 runner，必须到达 UI 请求阻断摘要。

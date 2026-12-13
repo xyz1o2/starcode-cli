@@ -188,6 +188,56 @@ fn embedded_delegation_prompts_keep_scope_and_review_roles_explicit() {
 }
 
 #[test]
+fn embedded_delegation_prompts_require_count_and_actionable_handoff() {
+    let usage = loader::embedded_prompt("system-prompt-task-agent-usage.md").unwrap();
+    let tool = loader::embedded_prompt("tool-description-runagent.md").unwrap();
+    let explorer = loader::embedded_prompt("system-prompt-explorer.md").unwrap();
+
+    // 数量是本轮派工决策，不把通常上限误当必须填满的配额。
+    for prompt in [&usage, &tool] {
+        assert!(prompt.contains("exact number being launched"));
+        assert!(prompt.contains("each agent's concrete question and deliverable"));
+        assert!(prompt.contains("two is not a target to fill"));
+        assert!(prompt.contains("main agent's distinct work"));
+    }
+    // 范围不能替代行动目标；普通完成必须交回，而非无限等待下一单。
+    for prompt in [&usage, &tool, &explorer] {
+        assert!(prompt.contains("A file scope alone does not say what to do"));
+        assert!(prompt.contains("end the current run"));
+    }
+    assert!(explorer.contains("return that gap instead of inventing work"));
+    assert!(explorer.contains("do not poll, remain idle waiting for reuse"));
+}
+
+#[test]
+fn embedded_delegation_prompts_distinguish_live_messages_and_resume() {
+    let usage = loader::embedded_prompt("system-prompt-task-agent-usage.md").unwrap();
+    let tool = loader::embedded_prompt("tool-description-runagent.md").unwrap();
+    let explorer = loader::embedded_prompt("system-prompt-explorer.md").unwrap();
+
+    // 成功后的相关追问也可以复用；运行中补令不等于重启或追加预算。
+    for prompt in [&usage, &tool] {
+        assert!(prompt.contains("including after a successful handoff"));
+        assert!(prompt.contains("`SendMessage`"));
+        assert!(
+            prompt.contains("at a later turn, not an immediate interrupt")
+                || prompt.contains("at a later turn, not as an immediate interrupt")
+        );
+        assert!(prompt.contains("latest ended task ID"));
+        assert!(prompt.contains("not a permanently idle worker"));
+        assert!(prompt.contains("does not guarantee"));
+    }
+    assert!(usage.contains("does not grant more budget"));
+    assert!(tool.contains("does not extend the budget"));
+    assert!(!tool.contains("Resume only to resolve a named evidence gap"));
+    assert!(tool.contains("Missing or invalid snapshots are errors"));
+    assert!(explorer.contains("caller-initiated resume from a saved context"));
+    assert!(explorer.contains("Do not repeat the original search unless"));
+    assert!(explorer.contains("code may have changed"));
+    assert!(explorer.contains("Return a concise delta"));
+}
+
+#[test]
 fn test_tool_catalog_render() {
     let output = tool_catalog::render(false);
     assert!(!output.is_empty());

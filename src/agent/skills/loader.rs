@@ -904,6 +904,8 @@ fn parse_custom_hooks(
                     .or_else(|| fields.get("status-message"))
                     .cloned(),
                 args: None,
+                run_async: fields.get("async").is_some_and(|value| value == "true"),
+                async_rewake: fields.get("asyncRewake").is_some_and(|value| value == "true"),
             });
         }
     }
