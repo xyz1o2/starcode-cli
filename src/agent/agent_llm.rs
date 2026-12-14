@@ -786,6 +786,34 @@ impl Agent {
         }
     }
 
+    async fn force_compact_before_send(
+        &self,
+        messages: &mut Vec<StarMessage>,
+        current_turn: i32,
+        before_tokens: usize,
+    ) -> Result<(), String> {
+        if !crate::agent::workflows::context_compression::can_force_compress(messages) {
+            return Ok(());
+        }
+        crate::agent::hooks::run_pre_auto_compact(&self.config, "", current_turn, messages.len())
+            .await?;
+        let result = self
+            .context_compressor
+            .force_compress(messages.clone(), Some(&self.client), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        if result.was_compacted {
+            *messages = result.messages;
+            crate::agent::hooks::run_post_compact_hook_scoped(
+                &self.config,
+                before_tokens,
+                result.new_token_count,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
     // 处理 LLM 错误
     //
     // 分三条路走，别混在一起：
@@ -862,7 +890,9 @@ impl Agent {
         // 预发送 Token 检查
         let context_window = self.context_compressor.context_window();
         let safety_threshold = (context_window as f64 * 0.80) as usize;
-        if estimated_tokens + tool_schema_tokens > safety_threshold {
+        if estimated_tokens + tool_schema_tokens > safety_threshold
+            && crate::agent::context::auto_compact_enabled()
+        {
             crate::utils::logging::append_debug_log_line(&format!(
                 "[WARN] Estimated tokens {} > {} (80% of {}), auto-compressing before send",
                 estimated_tokens + tool_schema_tokens,
@@ -870,48 +900,25 @@ impl Agent {
                 context_window,
             ));
 
-            let before_tokens = estimated_tokens;
-            let compact_result = self.compact_manager.compact(request_messages);
-
-            if compact_result.was_compacted {
-                *request_messages = compact_result.messages;
-                // 压缩完成 —— 外部 harness 靠这个事件知道上下文被裁过
-                // （以及裁了多少），否则它看到的 token 曲线会毫无征兆地掉一截。
-                crate::agent::hooks::run_post_compact_hook_scoped(
+            let mut candidate = self.compact_manager.compact(request_messages);
+            let outcome = if candidate.was_compacted {
+                crate::agent::hooks::apply_compact_candidate(
                     &self.config,
-                    before_tokens,
-                    crate::agent::compact::token_counter::count_tokens(request_messages),
+                    "",
+                    current_turn,
+                    request_messages,
+                    &mut candidate,
                 )
-                .await;
+                .await
             } else {
-                // Clone messages before compression attempt so we can recover on failure
-                let original_messages = request_messages.clone();
-                match self
-                    .context_compressor
-                    .force_compress(request_messages.clone(), Some(&self.client), None)
+                self.force_compact_before_send(request_messages, current_turn, estimated_tokens)
                     .await
-                {
-                    Ok(compression_result) => {
-                        if compression_result.was_compacted {
-                            crate::agent::hooks::run_post_compact_hook_scoped(
-                                &self.config,
-                                before_tokens,
-                                compression_result.new_token_count,
-                            )
-                            .await;
-                        }
-                        *request_messages = compression_result.messages;
-                    }
-                    Err(e) => {
-                        // Don't stop the agent for compression failures
-                        // Restore original messages and continue
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[WARN] Pre-send compression failed: {} — using original messages",
-                            e,
-                        ));
-                        *request_messages = original_messages;
-                    }
-                }
+            };
+            if let Err(error) = outcome {
+                // 保留原始快照；continue:false 由调用方在发送前消费。
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[WARN] Pre-send compression skipped: {error}"
+                ));
             }
         }
 
@@ -1047,15 +1054,20 @@ impl Agent {
                     "[RECOVERY] Attempting context compression and retry",
                 );
                 let before_tokens = recovery_context.current_tokens;
-                let compact_result = self.compact_manager.compact(messages);
+                let mut compact_result = self.compact_manager.compact(messages);
                 if compact_result.was_compacted {
-                    *messages = compact_result.messages;
-                    crate::agent::hooks::run_post_compact_hook_scoped(
+                    if let Err(error) = crate::agent::hooks::apply_compact_candidate(
                         &self.config,
-                        before_tokens,
-                        crate::agent::compact::token_counter::count_tokens(messages),
+                        "",
+                        current_turn,
+                        messages,
+                        &mut compact_result,
                     )
-                    .await;
+                    .await
+                    {
+                        let reason = self.consume_hook_results(messages).err().unwrap_or(error);
+                        return LlmResult::Error(AgentEvent::Error(reason));
+                    }
                     // 对齐 Claude Code：任何压缩（包括 prompt-too-long 的 reactive
                     // 恢复）都要让用户看见。此前这条路径只在日志里留痕，UI 上
                     // 上下文悄悄从 90 万掉到 20 万，用户毫无感知。

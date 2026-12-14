@@ -274,6 +274,19 @@ impl OnceLedger {
         Self::default()
     }
 
+    fn record_background(&self, result: HookRunResult, rewake: bool, manual_compact: bool) {
+        // 手动操作可能已经结束；只保留可见备注，不把迟到的反馈当成下轮输入。
+        if manual_compact {
+            if !result.output.suppress_output {
+                if let Some(note) = result.output.system_message {
+                    self.defer_note(note);
+                }
+            }
+        } else {
+            self.record_results(&[background_result(result, rewake)]);
+        }
+    }
+
     pub(crate) fn record_results(&self, results: &[HookRunResult]) {
         self.0
             .results
@@ -520,15 +533,19 @@ pub(crate) async fn run_with_owner(
 ) -> Result<Vec<HookRunResult>, String> {
     // 压缩事件按触发方式匹配，不要把 manual/auto 伪装成工具名传给脚本。
     let compact_args = match event {
-        ManagedHookEvent::PreCompact | ManagedHookEvent::PostCompact => context.tool_arguments
-            .as_deref().and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok()),
+        ManagedHookEvent::PreCompact | ManagedHookEvent::PostCompact => context
+            .tool_arguments
+            .as_deref()
+            .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok()),
         _ => None,
     };
     let match_query = match event {
-        ManagedHookEvent::PreCompact | ManagedHookEvent::PostCompact => compact_args.as_ref()
+        ManagedHookEvent::PreCompact | ManagedHookEvent::PostCompact => compact_args
+            .as_ref()
             .and_then(|args| args.get("trigger")?.as_str()),
         _ => context.tool_name.as_deref(),
     };
+    let manual_compact = compact_args.is_some() && match_query == Some("manual");
     let selected: Vec<_> = hooks
         .iter()
         .filter(|h| h.enabled && h.event == event)
@@ -541,7 +558,7 @@ pub(crate) async fn run_with_owner(
             ) {
                 subagent_matcher_matches(h.matcher.as_deref(), context.tool_name.as_deref())
             } else {
-                matcher_matches(h.matcher.as_deref(), compact_trigger.as_deref().or(context.tool_name.as_deref()))
+                matcher_matches(h.matcher.as_deref(), match_query)
             }
         })
         .collect();
@@ -556,8 +573,15 @@ pub(crate) async fn run_with_owner(
                 }
             }
         }
-        let result =
-            run_configured_hook(hook, project_root, &event, &current_context, once_ledger).await;
+        let result = run_configured_hook(
+            hook,
+            project_root,
+            &event,
+            &current_context,
+            once_ledger,
+            manual_compact,
+        )
+        .await;
         if let Some(result) = result {
             // 后续同步 handler 看到前一个 handler 改写后的参数。
             if result.success {
@@ -573,7 +597,8 @@ pub(crate) async fn run_with_owner(
         }
     }
 
-    if let Some(ledger) = once_ledger {
+    // 手动压缩的同步结果由本次操作消费，不把停止指令或上下文交给下一轮。
+    if let Some(ledger) = once_ledger.filter(|_| !manual_compact) {
         ledger.record_results(&out);
     }
     Ok(out)
@@ -736,6 +761,7 @@ async fn run_configured_hook(
     event: &ManagedHookEvent,
     context: &HookRunContext,
     ledger: Option<&OnceLedger>,
+    manual_compact: bool,
 ) -> Option<HookRunResult> {
     // /hooks run 没有会话所有者：强制同步，避免结果成为无人消费的后台任务。
     let configured_async = ledger.is_some() && (hook.run_async || hook.async_rewake);
@@ -794,7 +820,7 @@ async fn run_configured_hook(
                 // handoff 在检查接收端后、检查任务前也可能完成，必须再次确认。
                 if handoff_rx.try_recv().is_ok() {
                     if let Some(result) = result {
-                        ledger.record_results(&[background_result(result, rewake)]);
+                        ledger.record_background(result, rewake, manual_compact);
                     }
                     return None;
                 }
@@ -821,7 +847,7 @@ async fn run_configured_hook(
             let _task_guard = task_guard;
             if let Ok(Some(result)) = task.await {
                 if let Some(session) = session.upgrade() {
-                    OnceLedger(session).record_results(&[background_result(result, rewake)]);
+                    OnceLedger(session).record_background(result, rewake, manual_compact);
                 }
             }
         });
@@ -1366,6 +1392,34 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_compact_background_hook_only_defers_visible_notes() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = OnceLedger::new();
+        let mut hook = command_hook(
+            r#"printf '%s' '{"systemMessage":"finished","hookSpecificOutput":{"additionalContext":"private"}}'"#,
+        );
+        hook.event = ManagedHookEvent::PostCompact;
+        hook.matcher = Some("manual".into());
+        hook.run_async = true;
+        let mut context = command_context();
+        context.tool_arguments = Some(r#"{"trigger":"manual"}"#.into());
+        let sync = run_defined_hooks_scoped(
+            root.path(),
+            hook.event.clone(),
+            &context,
+            &[hook],
+            Some(&ledger),
+        )
+        .await
+        .unwrap();
+        assert!(sync.is_empty());
+        wait_background(&ledger).await;
+        assert_eq!(ledger.take_notes(), ["finished"]);
+        assert!(ledger.drain_results_since(0).is_empty());
+    }
+
+    #[cfg(unix)]
     async fn wait_for_pid(path: &std::path::Path) -> i32 {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
@@ -1632,6 +1686,7 @@ mod tests {
                 &ManagedHookEvent::PreToolUse,
                 &context,
                 scoped.then_some(&ledger),
+                false,
             ));
             let pid_path = directory.path().join("child.pid");
             let pid = tokio::select! {

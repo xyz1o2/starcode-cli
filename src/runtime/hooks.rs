@@ -307,23 +307,42 @@ pub async fn run_after_agent_hooks(
     assistant_notes
 }
 
-pub async fn run_pre_compact_hooks(
+pub(crate) async fn run_manual_compact_hooks(
     project_root: Option<&Path>,
     once_ledger: &OnceLedger,
+    instructions: Option<&str>,
+    completed: Option<(usize, usize)>,
 ) -> HookExecutionSummary {
     let Some(project_root) = project_root else {
         return HookExecutionSummary::default();
     };
 
+    let (event, status, details) = match completed {
+        None => (
+            ManagedHookEvent::PreCompact,
+            "before_compress",
+            serde_json::json!({
+                "trigger": "manual", "custom_instructions": instructions,
+            }),
+        ),
+        Some((before, after)) => (
+            ManagedHookEvent::PostCompact,
+            "post_compact",
+            serde_json::json!({
+                "trigger": "manual", "before_tokens": before, "after_tokens": after,
+            }),
+        ),
+    };
+    let event_name = event.as_str();
     let mut summary = HookExecutionSummary::default();
     match run_hooks(
         project_root,
-        ManagedHookEvent::PreCompact,
+        event.clone(),
         &HookRunContext {
             user_message: "manual_compress".to_string(),
-            status: "before_compress".to_string(),
+            status: status.to_string(),
             tool_name: None,
-            tool_arguments: Some(serde_json::json!({"trigger": "manual"}).to_string()),
+            tool_arguments: Some(details.to_string()),
             tool_success: None,
             stop_reason: None,
             stop_hook_active: false,
@@ -335,12 +354,17 @@ pub async fn run_pre_compact_hooks(
     {
         Ok(results) => {
             for result in results {
+                if !result.output.suppress_output {
+                    summary
+                        .assistant_notes
+                        .extend(result.output.system_message.clone());
+                }
                 if result.success {
                     continue;
                 }
 
                 let reason = hook_failure_reason(&result);
-                if result.blocking {
+                if result.blocking && completed.is_none() {
                     summary.blocking_failures.push(format!(
                         "{} ({})",
                         result.display_label(),
@@ -350,7 +374,7 @@ pub async fn run_pre_compact_hooks(
                 }
 
                 let note = format!(
-                    "[WARN] Hook [PreCompact:{}] failed: {}",
+                    "[WARN] Hook [{event_name}:{}] failed: {}",
                     result.display_label(),
                     reason
                 );
@@ -358,27 +382,33 @@ pub async fn run_pre_compact_hooks(
                 emit_notification_hook(
                     Some(project_root),
                     &note,
-                    "pre_compact_hook_failure",
+                    if completed.is_none() {
+                        "pre_compact_hook_failure"
+                    } else {
+                        "post_compact_hook_failure"
+                    },
                     once_ledger,
                 )
                 .await;
             }
         }
         Err(err) => {
-            let note = format!("[WARN] Hook engine failed for PreCompact: {}", err);
+            let note = format!("[WARN] Hook engine failed for {event_name}: {}", err);
             summary.assistant_notes.push(note.clone());
             emit_notification_hook(
                 Some(project_root),
                 &note,
-                "pre_compact_hook_engine_failure",
+                if completed.is_none() {
+                    "pre_compact_hook_engine_failure"
+                } else {
+                    "post_compact_hook_engine_failure"
+                },
                 once_ledger,
             )
             .await;
         }
     }
 
-    summary.assistant_notes.extend(once_ledger.take_notes());
-    once_ledger.discard_manual_compact();
     summary
 }
 
@@ -468,7 +498,7 @@ mod tests {
             assert!(run_after_agent_hooks(root, "turn", &turn_ledger)
                 .await
                 .is_empty());
-            assert!(run_pre_compact_hooks(root, &turn_ledger)
+            assert!(run_manual_compact_hooks(root, &turn_ledger, None, None)
                 .await
                 .blocking_failures
                 .is_empty());

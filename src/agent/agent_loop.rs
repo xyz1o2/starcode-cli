@@ -745,19 +745,6 @@ impl Agent {
             return Ok(());
         }
 
-        hooks::run_stage_hooks_scoped(
-            &self.config,
-            user_input,
-            crate::core::hooks::store::ManagedHookEvent::PreCompact,
-            "before_auto_compact",
-            Some(serde_json::json!({
-                "trigger": "auto",
-                "turn": current_turn,
-                "message_count": messages.len(),
-            })),
-        )
-        .await?;
-
         // 0. 释放前一轮次的工具结果原始数据（防止内存无限增长）
         self.release_stale_tool_results(messages);
 
@@ -765,15 +752,16 @@ impl Agent {
         self.apply_tool_result_budget(messages);
 
         // 2. 执行预测性压缩（估算当前轮次增长是否会超过阈值）
-        if let Some(predictive_result) = self.compact_manager.predictive_compact(messages) {
+        if let Some(mut predictive_result) = self.compact_manager.predictive_compact(messages) {
             if predictive_result.was_compacted {
-                *messages = predictive_result.messages;
-                hooks::run_post_compact_hook_scoped(
+                hooks::apply_compact_candidate(
                     &self.config,
-                    predictive_result.original_token_count,
-                    predictive_result.new_token_count,
+                    user_input,
+                    current_turn,
+                    messages,
+                    &mut predictive_result,
                 )
-                .await;
+                .await?;
                 // 对齐 Claude Code 的压缩延续消息：告诉模型会话因上下文耗尽而
                 // 被接续，直接从摘要之后继续，不要复述摘要。
                 messages.push(StarMessage::system(format!(
@@ -814,6 +802,10 @@ impl Agent {
         // decision 需要 'static 生命周期：静态策略名直接借用，动态策略名用
         // `Box::leak` 兜底会泄漏。策略名集合是封闭的小集合，逐个映射零成本。
         let compression_result = if compact_result.was_compacted {
+            if compact_result.strategy_name == "auto_compact" {
+                hooks::run_pre_auto_compact(&self.config, user_input, current_turn, messages.len())
+                    .await?;
+            }
             let decision: &'static str = match compact_result.strategy_name.as_str() {
                 "tool_output_compact" => "tool_output_compact",
                 "micro_compact" => "micro_compact",
@@ -832,8 +824,16 @@ impl Agent {
         } else {
             tokio::time::timeout(
                 std::time::Duration::from_secs(60),
-                self.context_compressor
-                    .compress_if_needed(messages.clone(), Some(&self.client)),
+                self.context_compressor.compress_if_needed(
+                    messages.clone(),
+                    Some(&self.client),
+                    hooks::run_pre_auto_compact(
+                        &self.config,
+                        user_input,
+                        current_turn,
+                        messages.len(),
+                    ),
+                ),
             )
             .await
             .unwrap_or_else(|_| {
@@ -856,12 +856,17 @@ impl Agent {
 
         if compression_result.was_compacted {
             *messages = compression_result.messages;
-            hooks::run_post_compact_hook_scoped(
-                &self.config,
-                compression_result.original_token_count,
-                compression_result.new_token_count,
-            )
-            .await;
+            if matches!(
+                compression_result.decision,
+                "auto_compact" | "level2_summary"
+            ) {
+                hooks::run_post_compact_hook_scoped(
+                    &self.config,
+                    compression_result.original_token_count,
+                    compression_result.new_token_count,
+                )
+                .await;
+            }
 
             // Insert a natural language message about compression (no system marker prefix)
             // 对齐 Claude Code 的压缩延续消息。

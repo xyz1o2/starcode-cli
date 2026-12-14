@@ -12,6 +12,12 @@ const DEFAULT_CONTEXT_WINDOW: usize = crate::core::context_policy::DEFAULT_CONTE
 const DEFAULT_CHECK_COOLDOWN_SECS: u64 = 60;
 /// Level 1 压缩保留的最近消息数
 const LEVEL1_KEEP_RECENT: usize = 8;
+
+/// 手动压缩与发送前的强制压缩共用此门槛，跳过时不消耗 once。
+pub(crate) fn can_force_compress(messages: &[StarMessage]) -> bool {
+    messages.len() > 5
+}
+
 /// Level 2 压缩保留的最近消息数
 const LEVEL2_KEEP_RECENT: usize = 6;
 
@@ -325,7 +331,7 @@ impl ContextCompressor {
     ) -> Result<CompressionResult, Box<dyn std::error::Error + Send + Sync + 'static>> {
         let total_tokens = self.calculate_tokens(&messages);
 
-        if messages.len() <= 5 {
+        if !can_force_compress(&messages) {
             return Ok(CompressionResult {
                 messages,
                 was_compacted: false,
@@ -395,12 +401,13 @@ impl ContextCompressor {
         })
     }
 
-    /// 检查是否需要压缩，如果需要则执行压缩逻辑
-    pub async fn compress_if_needed(
+    /// 只有跨过冷却、阈值、消息数和一级裁剪后，才真正进入摘要阶段。
+    pub(crate) async fn compress_if_needed(
         &self,
         messages: Vec<StarMessage>,
         client: Option<&StarClient>,
-    ) -> Result<CompressionResult, Box<dyn std::error::Error + Send + Sync + 'static>> {
+        before_summary: impl std::future::Future<Output = Result<(), String>>,
+    ) -> Result<CompressionResult, Box<dyn std::error::Error + Send + Sync>> {
         // 冷却检查: 如果在冷却期内，跳过压缩检查
         if self.is_in_cooldown() {
             let total_tokens = self.calculate_tokens(&messages);
@@ -489,6 +496,7 @@ impl ContextCompressor {
             });
         }
 
+        before_summary.await?;
         // --- Level 2 (Summarization - AU2 8-Section Strategy) ---
         // Use messages_l1 as base (already truncated, might help summarizer too)
         let keep_count = LEVEL2_KEEP_RECENT;

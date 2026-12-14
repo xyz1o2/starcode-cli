@@ -481,10 +481,18 @@ pub(super) async fn handle_compress_request(
             kind: StreamStartKind::Operation,
         })
         .await;
-    match agent
+    let outcome = agent
         .compress_context_with_stats(instructions.as_deref())
-        .await
-    {
+        .await;
+    for content in agent.hook_once_ledger().take_notes() {
+        let _ = tx
+            .send(StreamMessage::AssistantNote {
+                message_id,
+                content,
+            })
+            .await;
+    }
+    match outcome {
         Ok((msg, trace_payload)) => {
             if let Some(payload) = trace_payload {
                 let _ = tx
@@ -984,6 +992,111 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_compact_hooks_share_once_across_idle_and_deferred_requests() {
+        use crate::core::hooks::store::{save_store, HookStore};
+        use crate::runtime::session::{apply_deferred_runtime_actions, DeferredRuntimeActions};
+        use crate::types::StarMessage;
+
+        crate::core::i18n::reset_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let mut agent = StarAgent::new_for_runtime_settings_test().await;
+        let inner: &mut crate::agent::Agent = &mut agent;
+        inner.client =
+            inner
+                .client
+                .clone()
+                .with_inner_for_test(Box::new(crate::llm::MockClient::new(Some(
+                    "test summary".into(),
+                ))));
+        agent
+            .config
+            .set_session_hook_root(root.path().to_owned())
+            .unwrap();
+        let hook = |event: &str, matcher: &str, command: &str| {
+            serde_json::from_value(serde_json::json!({
+                "name": matcher, "event": event, "matcher": matcher, "command": command,
+                "timeout_secs": 5, "blocking": false, "enabled": true, "once": true,
+                "created_at": 0, "updated_at": 0
+            }))
+            .unwrap()
+        };
+        let hooks = vec![
+            hook(
+                "PreCompact",
+                "manual",
+                r#"printf '%s' '{"continue":false,"stopReason":"hold"}'"#,
+            ),
+            hook(
+                "PreCompact",
+                "manual|auto",
+                r#"printf '%s\n' "$STAR_HOOK_TOOL_ARGUMENTS" >> events"#,
+            ),
+            hook(
+                "PostCompact",
+                "^manual$",
+                r#"printf '%s\n' "$STAR_HOOK_TOOL_ARGUMENTS" >> events; printf '%s' '{"systemMessage":"after","hookSpecificOutput":{"additionalContext":"do not leak"}}'"#,
+            ),
+            hook("PostCompact", "auto", "touch wrong-trigger"),
+        ];
+        save_store(root.path(), &HookStore { hooks }).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let request = |message_id| AgentRequest::Compress {
+            message_id,
+            instructions: None,
+        };
+        agent.replace_session_context(vec![StarMessage::user("short")], vec![]);
+        handle_request(&mut agent, &tx, request(1)).await;
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Start { .. })));
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamMessage::Content { .. })
+        ));
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Done { .. })));
+
+        agent.replace_session_context(vec![StarMessage::assistant("history"); 12], vec![]);
+        handle_request(&mut agent, &tx, request(2)).await;
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Start { .. })));
+        let blocked = rx.try_recv().unwrap();
+        assert!(
+            matches!(&blocked, StreamMessage::Error { error, .. } if error.contains("hold")),
+            "{blocked:?}"
+        );
+        assert_eq!(agent.session_messages.len(), 12);
+        assert!(agent.hook_once_ledger().pending_stop().is_none());
+        assert!(!root.path().join("events").exists());
+
+        let mut deferred = DeferredRuntimeActions::default();
+        deferred.pending_compress_request = Some((3, Some("keep tests".into())));
+        apply_deferred_runtime_actions(&mut agent, &mut deferred, &tx).await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamMessage::Start { message_id: 3, .. })
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(StreamMessage::AssistantNote { content, .. }) if content == "after")
+        );
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Trace { .. })));
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamMessage::Content { .. })
+        ));
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Done { .. })));
+        let log = std::fs::read_to_string(root.path().join("events")).unwrap();
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["trigger"], "manual");
+        assert_eq!(events[0]["custom_instructions"], "keep tests");
+        assert_eq!(events[1]["trigger"], "manual");
+        assert!(events[1]["after_tokens"].is_number());
+        assert!(!root.path().join("wrong-trigger").exists());
+        assert!(agent.hook_once_ledger().drain_results_since(0).is_empty());
+    }
 
     #[tokio::test]
     async fn idle_subagent_input_uses_shared_registry_and_preserves_native_payload() {

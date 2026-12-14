@@ -328,6 +328,58 @@ mod scoped_tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn compact_hooks_skip_small_turns_and_match_auto_only_on_summary() {
+        use crate::agent::compact::{CompactConfig, CompactManager};
+        use crate::types::StarMessage;
+        let (root, mut agent) = fixture().await;
+        let mut hooks = Vec::new();
+        for event in [ManagedHookEvent::PreCompact, ManagedHookEvent::PostCompact] {
+            let mut manual = hook(event.clone(), "exit 1");
+            manual.matcher = Some("manual".into());
+            let mut auto = hook(event, "printf '%s' \"$STAR_HOOK_TOOL_ARGUMENTS\"");
+            auto.matcher = Some("^auto$".into());
+            auto.once = true;
+            hooks.extend([manual, auto]);
+        }
+        save_store(root.path(), &HookStore { hooks }).await.unwrap();
+        let ledger = agent.config.hook_once_ledger.clone();
+        let mut messages = vec![StarMessage::user("short")];
+        agent
+            .run_compression_check("test", &mut messages, 1)
+            .await
+            .unwrap();
+        assert!(ledger.drain_results_since(0).is_empty());
+
+        agent.compact_manager = CompactManager::new(CompactConfig {
+            max_tokens: 500,
+            target_tokens: 300,
+            ..Default::default()
+        });
+        // 摘要策略保留全部用户消息，需有可被摘要替换的助手回复。
+        let history = vec![StarMessage::assistant("old context ".repeat(200)); 20];
+        for turn in [2, 3] {
+            let mut messages = history.clone();
+            agent
+                .run_compression_check("test", &mut messages, turn)
+                .await
+                .unwrap();
+            assert!(messages.len() < history.len());
+            let results = ledger.drain_results_since(0);
+            if turn == 3 {
+                assert!(results.is_empty());
+                continue;
+            }
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0].event, ManagedHookEvent::PreCompact);
+            assert_eq!(results[1].event, ManagedHookEvent::PostCompact);
+            for result in results {
+                let args: Value = serde_json::from_str(&result.stdout).unwrap();
+                assert_eq!(args["trigger"], "auto");
+            }
+        }
+    }
+
     fn result(event: ManagedHookEvent) -> HookRunResult {
         HookRunResult {
             background: false,
@@ -994,6 +1046,48 @@ pub(crate) async fn install_subagent_hook_recorder(project_root: &std::path::Pat
     save_store(project_root, &HookStore { hooks })
         .await
         .unwrap();
+}
+
+pub(crate) async fn run_pre_auto_compact(
+    config: &crate::core::config::Config,
+    user_input: &str,
+    current_turn: i32,
+    message_count: usize,
+) -> Result<(), String> {
+    run_stage_hooks_scoped(
+        config,
+        user_input,
+        ManagedHookEvent::PreCompact,
+        "before_auto_compact",
+        Some(serde_json::json!({
+            "trigger": "auto", "turn": current_turn, "message_count": message_count,
+        })),
+    )
+    .await
+}
+
+/// 本地策略只生成候选；在替换会话或请求快照前运行门禁。例行裁剪不属于摘要压缩。
+pub(crate) async fn apply_compact_candidate(
+    config: &crate::core::config::Config,
+    user_input: &str,
+    current_turn: i32,
+    messages: &mut Vec<crate::types::StarMessage>,
+    candidate: &mut crate::agent::compact::CompactResult,
+) -> Result<(), String> {
+    let summary = candidate.strategy_name == "auto_compact";
+    if summary {
+        run_pre_auto_compact(config, user_input, current_turn, messages.len()).await?;
+    }
+    *messages = std::mem::take(&mut candidate.messages);
+    if summary {
+        run_post_compact_hook_scoped(
+            config,
+            candidate.original_token_count,
+            candidate.new_token_count,
+        )
+        .await;
+    }
+    Ok(())
 }
 
 pub(crate) async fn run_post_compact_hook_scoped(

@@ -36,6 +36,27 @@ impl Agent {
             );
         }
 
+        let root = self.config.session_hook_root().ok();
+        let ledger = &self.config.hook_once_ledger;
+        if crate::agent::workflows::context_compression::can_force_compress(&self.session_messages)
+        {
+            let pre = crate::runtime::hooks::run_manual_compact_hooks(
+                root.as_deref(),
+                ledger,
+                instructions,
+                None,
+            )
+            .await;
+            for note in pre.assistant_notes {
+                ledger.defer_note(note);
+            }
+            if !pre.blocking_failures.is_empty() {
+                return Err(crate::core::i18n::t1("hook.compact_blocked")
+                    .replace("{failures}", &pre.blocking_failures.join("\n- "))
+                    .into());
+            }
+        }
+
         let result = self
             .context_compressor
             .force_compress(
@@ -45,6 +66,18 @@ impl Agent {
             )
             .await?;
         self.session_messages = result.messages.clone();
+        if result.was_compacted {
+            let post = crate::runtime::hooks::run_manual_compact_hooks(
+                root.as_deref(),
+                ledger,
+                None,
+                Some((result.original_token_count, result.new_token_count)),
+            )
+            .await;
+            for note in post.assistant_notes {
+                ledger.defer_note(note);
+            }
+        }
         Ok(result)
     }
 

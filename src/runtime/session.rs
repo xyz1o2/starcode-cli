@@ -1333,8 +1333,13 @@ pub async fn apply_deferred_runtime_actions(
     }
 
     if let Some((message_id, instructions)) = deferred.pending_compress_request.take() {
-        crate::runtime::control_requests::handle_compress_request(agent, tx, message_id, instructions)
-            .await;
+        crate::runtime::control_requests::handle_compress_request(
+            agent,
+            tx,
+            message_id,
+            instructions,
+        )
+        .await;
     }
 
     if let Some((kind, message_id, question)) = deferred.pending_generate_note.take() {
