@@ -24,6 +24,7 @@ pub struct Config {
     pub(crate) debug_mode: bool,
     pub(crate) question: Option<String>,
     pub(crate) core_tools: Option<Vec<String>>,
+    pub(crate) subagent_lifecycle: Option<Arc<crate::agent::hooks::SubagentLifecycle>>,
     pub(crate) subagent_hooks: Vec<crate::core::hooks::store::ManagedHook>,
     /// 子代理真实运行目录；仅 worktree 隔离时设置。
     pub(crate) agent_working_dir: Option<PathBuf>,
@@ -147,6 +148,7 @@ impl Config {
             debug_mode: params.debug_mode,
             question: params.question,
             core_tools: params.core_tools,
+            subagent_lifecycle: None,
             subagent_hooks: Vec::new(),
             agent_working_dir: None,
             allowed_tools: params.allowed_tools,
@@ -295,6 +297,11 @@ impl Config {
     /// 子代理派生配置专用：换一份全新的 `once` 账本，使子代理会话独立计数，
     /// 且不污染（也不被）父会话账本影响。
     pub(crate) fn reset_hook_once_ledger(&mut self) {
+        self.subagent_lifecycle = None;
+        self.session_hook_root = Arc::new(std::sync::RwLock::new(
+            self.session_hook_root()
+                .unwrap_or_else(|_| self.target_dir.clone()),
+        ));
         self.hook_once_ledger = crate::core::hooks::runner::OnceLedger::new();
     }
 
@@ -352,7 +359,7 @@ impl Config {
         self.cwd = root.clone();
         self.storage = Storage::for_worktree(root.clone());
         self.session_hook_root = Arc::new(std::sync::RwLock::new(root));
-        self.reset_hook_once_ledger();
+        // runner 在 SubagentStart 前已换账本；重绑定不能丢失启动上下文。
         let existing = self.runtime_services.clone();
         let bootstrap =
             crate::core::config::runtime_bootstrap::build_runtime_services(self, existing.as_ref())

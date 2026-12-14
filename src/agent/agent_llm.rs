@@ -3,8 +3,8 @@ use crate::agent::loop_engineering::{
     AgentError, LoopState, RecoveryAction, RecoveryContext, RecoveryManager,
 };
 use crate::agent::messaging::AgentEvent;
-use crate::agent::tool_routing::ToolSelection;
 use crate::agent::tool_helpers;
+use crate::agent::tool_routing::ToolSelection;
 use crate::llm::retry;
 use crate::types::{StarMessage, StarToolCall, StarUsage};
 use std::time::Instant;
@@ -181,13 +181,23 @@ impl Agent {
         }
         let verbose_debug_logging = crate::utils::logging::is_verbose_debug_logging_enabled();
         let PreparedLlmCall {
-            msgs,
+            mut msgs,
             estimated_tokens,
             context_window,
             prepare_started_at,
         } = self
             .prepare_llm_call(request_messages, turn_tool_selection, current_turn)
             .await;
+
+        // 请求快照可能再次压缩。此处消费 PostCompact，不能等到模型已响应才停止。
+        match self.consume_hook_results(&mut msgs) {
+            Err(reason) => return LlmResult::Error(AgentEvent::Error(reason)),
+            Ok(true) => crate::agent::message_processing::normalize_messages_for_llm(
+                &mut msgs,
+                self.client.supports_thinking(),
+            ),
+            Ok(false) => {}
+        }
 
         // 请求头尚未返回时同样响应取消，不能只在取得流后才监听中断。
         let request_abort = self.abort_token.clone();
@@ -706,19 +716,20 @@ impl Agent {
         }
 
         // After model hook
-        if let Err(reason) = self.run_stage_hooks_and_consume(
-            messages,
-            user_input,
-            crate::core::hooks::store::ManagedHookEvent::AfterModel,
-            "after_model",
-            Some(serde_json::json!({
-                "turn": current_turn,
-                "finish_reason": finish_reason,
-                "tool_calls_count": tool_calls.len(),
-                "has_content": !current_content.is_empty(),
-            })),
-        )
-        .await
+        if let Err(reason) = self
+            .run_stage_hooks_and_consume(
+                messages,
+                user_input,
+                crate::core::hooks::store::ManagedHookEvent::AfterModel,
+                "after_model",
+                Some(serde_json::json!({
+                    "turn": current_turn,
+                    "finish_reason": finish_reason,
+                    "tool_calls_count": tool_calls.len(),
+                    "has_content": !current_content.is_empty(),
+                })),
+            )
+            .await
         {
             return LlmResult::Error(AgentEvent::Error(reason));
         }
@@ -881,6 +892,14 @@ impl Agent {
                     .await
                 {
                     Ok(compression_result) => {
+                        if compression_result.was_compacted {
+                            crate::agent::hooks::run_post_compact_hook_scoped(
+                                &self.config,
+                                before_tokens,
+                                compression_result.new_token_count,
+                            )
+                            .await;
+                        }
                         *request_messages = compression_result.messages;
                     }
                     Err(e) => {

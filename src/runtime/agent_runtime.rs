@@ -124,7 +124,7 @@ pub async fn process_message(
         )
         .await;
         // 本轮未进入 agent 消费边界，不能把停止指令带到下一条用户请求。
-        hook_once_ledger.drain_results_since(0);
+        hook_once_ledger.cancel_pending().await;
         let _ = context.tx.send(StreamMessage::Done { message_id }).await;
         return AgentRuntimeOutcome::Completed;
     }
@@ -208,6 +208,9 @@ pub async fn process_message(
         }
     }
 
+    if abort_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        hook_once_ledger.cancel_pending().await;
+    }
     agent.reset_abort();
 
     for note in crate::runtime::hooks::run_after_agent_hooks(
@@ -226,13 +229,7 @@ pub async fn process_message(
             .await;
     }
 
-    crate::runtime::session::apply_deferred_runtime_actions(
-        agent,
-        &mut deferred,
-        context.tx,
-        context.project_root,
-    )
-    .await;
+    crate::runtime::session::apply_deferred_runtime_actions(agent, &mut deferred, context.tx).await;
 
     if let Some(action) = deferred.pending_checkpoint_action.take() {
         crate::runtime::checkpoints::handle_checkpoint_action(agent, context.tx, action).await;

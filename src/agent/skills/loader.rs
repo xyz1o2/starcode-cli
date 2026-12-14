@@ -898,14 +898,16 @@ fn parse_custom_hooks(
                 source: Some("custom-agent-definition".into()),
                 working_dir: None,
                 matcher: fields.get("matcher").cloned(),
-                once: false,
+                once: fields.get("once").is_some_and(|value| value == "true"),
                 status_message: fields
                     .get("statusMessage")
                     .or_else(|| fields.get("status-message"))
                     .cloned(),
                 args: None,
                 run_async: fields.get("async").is_some_and(|value| value == "true"),
-                async_rewake: fields.get("asyncRewake").is_some_and(|value| value == "true"),
+                async_rewake: fields
+                    .get("asyncRewake")
+                    .is_some_and(|value| value == "true"),
             });
         }
     }
@@ -1293,7 +1295,7 @@ mod tests {
 
     #[test]
     fn custom_agent_fields_and_hooks_are_parsed_without_shell_execution() {
-        let meta = meta_of("tools: Read, Grep\ndisallowedTools: Bash\nmemory: project\nmaxTurns: 9\nhooks:\n  - event: PreToolUse\n    command: printf ok\n    blocking: true\n  - event: PostToolUse\n    command: printf done\n");
+        let meta = meta_of("tools: Read, Grep\ndisallowedTools: Bash\nmemory: project\nmaxTurns: 9\nhooks:\n  - event: PreToolUse\n    command: printf ok\n    blocking: true\n    once: true\n  - event: PostToolUse\n    command: printf done\n");
         assert_eq!(
             meta.tools.as_deref(),
             Some(["Read".to_string(), "Grep".to_string()].as_slice())
@@ -1307,6 +1309,7 @@ mod tests {
             crate::core::hooks::store::ManagedHookEvent::PreToolUse
         );
         assert!(meta.hooks[0].blocking);
+        assert!(meta.hooks[0].once);
         assert_eq!(
             meta.hooks[1].event,
             crate::core::hooks::store::ManagedHookEvent::PostToolUse

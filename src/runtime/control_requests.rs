@@ -180,6 +180,7 @@ pub async fn handle_request(
             handle_compress_request(agent, tx, message_id, instructions).await;
         }
         AgentRequest::ResetSession => {
+            agent.hook_once_ledger().reset_session().await;
             agent.clear_session_context();
         }
         AgentRequest::LensRebuild { message_id, enrich } => {
@@ -249,6 +250,7 @@ pub async fn handle_request(
             messages,
             pending_local_context,
         } => {
+            agent.hook_once_ledger().reset_session().await;
             agent.replace_session_context(messages, pending_local_context);
             let _ = tx.send(StreamMessage::SessionRestoreFinished(Ok(()))).await;
         }
@@ -467,7 +469,7 @@ fn handle_update_provider_config(
 }
 
 /// 压缩上下文并把 Start/Trace/Content/Done/Error 回送 UI。
-async fn handle_compress_request(
+pub(super) async fn handle_compress_request(
     agent: &mut StarAgent,
     tx: &mpsc::Sender<StreamMessage>,
     message_id: u64,

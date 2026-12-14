@@ -144,13 +144,8 @@ pub async fn handle_streaming_request(
                 return StreamingRequestOutcome::Abort;
             }
             deferred.abort_notified = true;
-            crate::runtime::hooks::run_stop_hooks(
-                context.project_root,
-                context.user_message,
-                "user_abort",
-                context.hook_once_ledger,
-            )
-            .await;
+            // ESC 不是正常完成，取消进行中的同步和后台 hook，不再运行 Stop。
+            context.hook_once_ledger.cancel_background();
             let _ = context
                 .tx
                 .send(StreamMessage::AssistantNote {
@@ -554,7 +549,10 @@ pub async fn apply_deferred_context_actions(
     while let Some(action) = deferred.pending_context_actions.pop_front() {
         match action {
             DeferredContextAction::Append { content } => agent.append_session_context(content),
-            DeferredContextAction::Reset => agent.clear_session_context(),
+            DeferredContextAction::Reset => {
+                agent.hook_once_ledger().reset_session().await;
+                agent.clear_session_context();
+            }
             DeferredContextAction::Save {
                 id,
                 history,
@@ -1249,7 +1247,6 @@ pub async fn apply_deferred_runtime_actions(
     agent: &mut StarAgent,
     deferred: &mut DeferredRuntimeActions,
     tx: &mpsc::Sender<StreamMessage>,
-    project_root: Option<&Path>,
 ) {
     if let Some((provider_id, api_key, base_url, is_openai_compatible, model)) =
         deferred.pending_update_provider_config.take()
@@ -1336,69 +1333,8 @@ pub async fn apply_deferred_runtime_actions(
     }
 
     if let Some((message_id, instructions)) = deferred.pending_compress_request.take() {
-        let _ = tx
-            .send(StreamMessage::Start {
-                message_id,
-                kind: StreamStartKind::Operation,
-            })
+        crate::runtime::control_requests::handle_compress_request(agent, tx, message_id, instructions)
             .await;
-        let pre_compact_summary =
-            crate::runtime::hooks::run_pre_compact_hooks(project_root, &agent.hook_once_ledger())
-                .await;
-        for note in pre_compact_summary.assistant_notes {
-            let _ = tx
-                .send(StreamMessage::AssistantNote {
-                    message_id,
-                    content: note,
-                })
-                .await;
-        }
-
-        if !pre_compact_summary.blocking_failures.is_empty() {
-            let _ = tx
-                .send(StreamMessage::Error {
-                    message_id,
-                    error: format!(
-                        "Compression blocked due to failing PreCompact blocking hooks:\n- {}",
-                        pre_compact_summary.blocking_failures.join("\n- ")
-                    ),
-                })
-                .await;
-            let _ = tx.send(StreamMessage::Done { message_id }).await;
-        } else {
-            match agent
-                .compress_context_with_stats(instructions.as_deref())
-                .await
-            {
-                Ok((msg, trace_payload)) => {
-                    if let Some(payload) = trace_payload {
-                        let _ = tx
-                            .send(StreamMessage::Trace {
-                                message_id,
-                                event: "auto_compact".to_string(),
-                                payload,
-                            })
-                            .await;
-                    }
-                    let _ = tx
-                        .send(StreamMessage::Content {
-                            message_id,
-                            content: msg,
-                        })
-                        .await;
-                    let _ = tx.send(StreamMessage::Done { message_id }).await;
-                }
-                Err(e) => {
-                    let _ = tx
-                        .send(StreamMessage::Error {
-                            message_id,
-                            error: e.to_string(),
-                        })
-                        .await;
-                    let _ = tx.send(StreamMessage::Done { message_id }).await;
-                }
-            }
-        }
     }
 
     if let Some((kind, message_id, question)) = deferred.pending_generate_note.take() {

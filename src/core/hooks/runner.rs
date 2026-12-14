@@ -12,12 +12,14 @@ pub struct HookRunContext {
     pub stop_hook_active: bool,
     /// 确认请求的 id —— 外部 harness 用它应答 remote inbox 的 `approve_tool`。
     ///
-    /// 只有 `PermissionRequest` / `PermissionDenied` 这类事件会带；其它事件是 `None`。
+    /// 工具前置、确认和完成审计共用调用 ID。
     pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct HookRunResult {
+    /// 已交接到后台的结果只提供反馈，不代表同步门禁已拒绝调用。
+    pub background: bool,
     pub name: String,
     pub event: ManagedHookEvent,
     pub blocking: bool,
@@ -150,13 +152,18 @@ fn parse_hook_output(stdout: &str, event: &ManagedHookEvent) -> HookOutput {
             } else {
                 spec
             };
-            updated_input = fields
-                .get("updatedInput")
-                .filter(|v| v.is_object())
-                .cloned();
             reason = non_empty(spec.get("permissionDecisionReason"))
                 .or_else(|| non_empty(fields.get("message")))
                 .or(reason);
+            if let Some(input) = fields.get("updatedInput") {
+                if input.is_object() {
+                    updated_input = Some(input.clone());
+                } else {
+                    // 不能把无效改写静默降级成对原参数的 allow。
+                    permission_decision = Some(HookPermissionDecision::Deny);
+                    reason = Some(crate::core::i18n::t1("hook.invalid_updated_input"));
+                }
+            }
         }
         requested_block |= permission_decision == Some(HookPermissionDecision::Deny);
     }
@@ -252,13 +259,14 @@ pub struct OnceLedger(std::sync::Arc<HookSession>);
 
 #[derive(Debug, Default)]
 struct HookSession {
-    claimed: std::sync::Mutex<std::collections::HashSet<String>>,
+    claimed: std::sync::Mutex<std::collections::HashSet<(std::path::PathBuf, String)>>,
     results: std::sync::Mutex<Vec<HookRunResult>>,
     permissions: std::sync::Mutex<std::collections::HashMap<String, HookPermissionDecision>>,
     background: std::sync::atomic::AtomicUsize,
     rewake_background: std::sync::atomic::AtomicUsize,
     changed: tokio::sync::Notify,
-    cancel: tokio_util::sync::CancellationToken,
+    notes: std::sync::Mutex<Vec<String>>,
+    cancel: std::sync::Mutex<tokio_util::sync::CancellationToken>,
 }
 
 impl OnceLedger {
@@ -281,6 +289,21 @@ impl OnceLedger {
         results.drain(start..).collect()
     }
 
+    /// 批内只观察停止请求，等所有工具消息配对后由主循环统一消费输出。
+    pub(crate) fn pending_stop(&self) -> Option<String> {
+        let results = self.0.results.lock().unwrap_or_else(|p| p.into_inner());
+        results.iter().find_map(|result| {
+            (!result.output.continue_execution).then(|| {
+                result
+                    .output
+                    .stop_reason
+                    .clone()
+                    .or_else(|| result.error.clone())
+                    .unwrap_or_else(|| result.display_label().to_owned())
+            })
+        })
+    }
+
     pub(crate) fn set_permission(&self, id: &str, decision: HookPermissionDecision) {
         self.0
             .permissions
@@ -289,6 +312,7 @@ impl OnceLedger {
             .insert(id.to_owned(), decision);
     }
 
+    #[cfg(test)]
     pub(crate) fn permission(&self, id: &str) -> Option<HookPermissionDecision> {
         self.0
             .permissions
@@ -296,14 +320,6 @@ impl OnceLedger {
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .copied()
-    }
-
-    pub(crate) fn clear_permission(&self, id: &str) {
-        self.0
-            .permissions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
     }
 
     pub(crate) fn has_background(&self) -> bool {
@@ -342,7 +358,83 @@ impl OnceLedger {
     }
 
     pub(crate) fn cancel_background(&self) {
-        self.0.cancel.cancel();
+        self.0
+            .cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cancel();
+    }
+
+    /// 取消当前代并等待所有后台收集器退出。保留 once 记录，下一回合使用新令牌。
+    pub(crate) async fn cancel_pending(&self) {
+        self.cancel_background();
+        self.wait_for_background().await;
+        self.drain_results_since(0);
+        self.0
+            .permissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        *self.0.cancel.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+    }
+
+    pub(crate) async fn reset_session(&self) {
+        self.cancel_pending().await;
+        self.0
+            .claimed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.take_notes();
+    }
+
+    /// 没有 UI direct channel 的 headless 调用由 CLI 边界统一投递。
+    pub(crate) fn defer_note(&self, note: String) {
+        self.0
+            .notes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(note);
+    }
+
+    pub(crate) fn take_notes(&self) -> Vec<String> {
+        let mut notes =
+            std::mem::take(&mut *self.0.notes.lock().unwrap_or_else(|p| p.into_inner()));
+        for result in self
+            .0
+            .results
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+        {
+            if !result.output.suppress_output {
+                notes.extend(result.output.system_message.take());
+            }
+        }
+        notes
+    }
+
+    pub(crate) fn discard_terminal_results(&self) {
+        self.0
+            .results
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|r| {
+                !matches!(
+                    r.event,
+                    ManagedHookEvent::AfterAgent
+                        | ManagedHookEvent::Notification
+                        | ManagedHookEvent::StopFailure
+                )
+            });
+    }
+
+    pub(crate) fn take_permission(&self, id: &str) -> Option<HookPermissionDecision> {
+        self.0
+            .permissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id)
     }
 
     fn key(event: &ManagedHookEvent, hook: &super::store::ManagedHook) -> String {
@@ -356,9 +448,14 @@ impl OnceLedger {
     }
 
     /// 首次登记返回 true（应执行）；已登记返回 false（本会话跳过）。
-    fn claim(&self, event: &ManagedHookEvent, hook: &super::store::ManagedHook) -> bool {
+    fn claim_at(
+        &self,
+        root: &std::path::Path,
+        event: &ManagedHookEvent,
+        hook: &super::store::ManagedHook,
+    ) -> bool {
         let mut set = self.0.claimed.lock().unwrap_or_else(|p| p.into_inner());
-        set.insert(Self::key(event, hook))
+        set.insert((root.to_owned(), Self::key(event, hook)))
     }
 }
 
@@ -401,6 +498,37 @@ pub(crate) async fn run_defined_hooks_scoped(
     hooks: &[super::store::ManagedHook],
     once_ledger: Option<&OnceLedger>,
 ) -> Result<Vec<HookRunResult>, String> {
+    run_with_owner(
+        project_root,
+        event,
+        context,
+        hooks,
+        once_ledger,
+        once_ledger,
+    )
+    .await
+}
+
+/// 子代理生命周期用父会话的 once 去重，但结果和子进程只属于执行中的子会话。
+pub(crate) async fn run_with_owner(
+    project_root: &std::path::Path,
+    event: ManagedHookEvent,
+    context: &HookRunContext,
+    hooks: &[super::store::ManagedHook],
+    once_ledger: Option<&OnceLedger>,
+    owner: Option<&OnceLedger>,
+) -> Result<Vec<HookRunResult>, String> {
+    // 压缩事件按触发方式匹配，不要把 manual/auto 伪装成工具名传给脚本。
+    let compact_args = match event {
+        ManagedHookEvent::PreCompact | ManagedHookEvent::PostCompact => context.tool_arguments
+            .as_deref().and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok()),
+        _ => None,
+    };
+    let match_query = match event {
+        ManagedHookEvent::PreCompact | ManagedHookEvent::PostCompact => compact_args.as_ref()
+            .and_then(|args| args.get("trigger")?.as_str()),
+        _ => context.tool_name.as_deref(),
+    };
     let selected: Vec<_> = hooks
         .iter()
         .filter(|h| h.enabled && h.event == event)
@@ -413,7 +541,7 @@ pub(crate) async fn run_defined_hooks_scoped(
             ) {
                 subagent_matcher_matches(h.matcher.as_deref(), context.tool_name.as_deref())
             } else {
-                matcher_matches(h.matcher.as_deref(), context.tool_name.as_deref())
+                matcher_matches(h.matcher.as_deref(), compact_trigger.as_deref().or(context.tool_name.as_deref()))
             }
         })
         .collect();
@@ -422,8 +550,8 @@ pub(crate) async fn run_defined_hooks_scoped(
     let mut current_context = context.clone();
     for hook in selected {
         if hook.once {
-            if let Some(ledger) = once_ledger {
-                if !ledger.claim(&event, hook) {
+            if let Some(ledger) = owner {
+                if !ledger.claim_at(project_root, &event, hook) {
                     continue;
                 }
             }
@@ -574,12 +702,16 @@ impl Drop for BackgroundHookGuard {
 
 impl Drop for HookSession {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.cancel
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .cancel();
     }
 }
 
 /// 后台输出不能影响已经通过的工具门禁；rewake 只把 exit 2 转成反馈。
 fn background_result(mut result: HookRunResult, rewake: bool) -> HookRunResult {
+    result.background = true;
     result.output.permission_decision = None;
     result.output.updated_input = None;
     result.output.continue_execution = true;
@@ -614,7 +746,14 @@ async fn run_configured_hook(
     let event = event.clone();
     let context = context.clone();
     let cancel = ledger
-        .map(|ledger| ledger.0.cancel.clone())
+        .map(|ledger| {
+            ledger
+                .0
+                .cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        })
         .unwrap_or_default();
     let weak = ledger.map(|ledger| std::sync::Arc::downgrade(&ledger.0));
     let mut task = tokio::spawn(async move {
@@ -751,6 +890,8 @@ async fn run_one_hook_inner(
     cmd.env("STAR_HOOK_EVENT", event.as_str());
     cmd.env("STAR_HOOK_STATUS", &context.status);
     cmd.env("STAR_HOOK_MESSAGE", &context.user_message);
+    cmd.env_remove("STAR_HOOK_TOOL_NAME");
+    cmd.env_remove("STAR_HOOK_TOOL_ARGUMENTS");
     if let Some(tool_name) = context.tool_name.as_ref() {
         cmd.env("STAR_HOOK_TOOL_NAME", tool_name);
     }
@@ -760,8 +901,10 @@ async fn run_one_hook_inner(
     // 确认请求的 id —— 外部 harness 拿到它才能用 remote inbox 的
     // `approve_tool` 应答（`message` 字段填的就是这个 id）。
     //
-    // 它只在 `PermissionRequest` / `PermissionDenied` 这类事件上有值；
-    // 其它事件的 `tool_call_id` 是 None，变量不会被设置。
+    // 可选字段不能从启动 CLI 的外层 hook 继承。
+    cmd.env_remove("STAR_HOOK_TOOL_CALL_ID");
+    cmd.env_remove("STAR_HOOK_TOOL_SUCCESS");
+    cmd.env_remove("STAR_HOOK_STOP_REASON");
     if let Some(tool_call_id) = context.tool_call_id.as_ref() {
         cmd.env("STAR_HOOK_TOOL_CALL_ID", tool_call_id);
     }
@@ -808,10 +951,19 @@ async fn run_one_hook_inner(
         "stop_reason": context.stop_reason,
         "stop_hook_active": context.stop_hook_active,
     });
+    let mut input = input;
+    if matches!(
+        event,
+        ManagedHookEvent::SubagentStart | ManagedHookEvent::SubagentStop
+    ) {
+        input["agent_id"] = input["tool_input"]["agent_id"].clone();
+        input["agent_type"] = input["tool_input"]["subagent_type"].clone();
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
             return HookRunResult {
+                background: false,
                 name: name.to_owned(),
                 event: event.clone(),
                 blocking,
@@ -899,6 +1051,7 @@ async fn run_one_hook_inner(
                 &stderr,
             );
             HookRunResult {
+                background: false,
                 name: name.to_string(),
                 event: event.clone(),
                 blocking: final_blocking,
@@ -912,6 +1065,7 @@ async fn run_one_hook_inner(
             }
         }
         Ok(Err(err)) => HookRunResult {
+            background: false,
             name: name.to_string(),
             event: event.clone(),
             blocking,
@@ -924,6 +1078,7 @@ async fn run_one_hook_inner(
             output: HookOutput::default(),
         },
         Err(_) => HookRunResult {
+            background: false,
             name: name.to_string(),
             event: event.clone(),
             blocking,
@@ -1086,6 +1241,31 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some("policy"));
         assert!(r.output.requested_block);
         assert_eq!(r.output.decision.as_deref(), Some("block"));
+    }
+
+    #[test]
+    fn invalid_rewrite_never_authorizes_original_arguments() {
+        for (event, specific) in [
+            (
+                ManagedHookEvent::PreToolUse,
+                serde_json::json!({"permissionDecision":"allow","updatedInput":[]}),
+            ),
+            (
+                ManagedHookEvent::PermissionRequest,
+                serde_json::json!({"decision":{"behavior":"allow","updatedInput":"invalid"}}),
+            ),
+        ] {
+            let text = serde_json::json!({"hookSpecificOutput":specific}).to_string();
+            let (success, blocking, error, output) =
+                finalize_outcome(false, &event, true, Some(0), &text, "");
+            assert!(!success && blocking);
+            assert_eq!(
+                output.permission_decision,
+                Some(HookPermissionDecision::Deny)
+            );
+            assert!(output.updated_input.is_none());
+            assert!(error.unwrap().contains("updatedInput"));
+        }
     }
 
     #[cfg(unix)]
@@ -1463,6 +1643,35 @@ mod tests {
             tokio::fs::remove_file(directory.path().join("child.pid"))
                 .await
                 .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn once_is_scoped_to_session_and_worktree() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let parent = OnceLedger::new();
+        let mut hook = command_hook("printf ran");
+        hook.once = true;
+        for (root, ledger, count) in [
+            (first.path(), parent.clone(), 1),
+            (first.path(), parent.clone(), 0),
+            (second.path(), parent.clone(), 1),
+            (first.path(), parent.clone(), 0),
+            (first.path(), OnceLedger::new(), 1),
+        ] {
+            let results = run_defined_hooks_scoped(
+                root,
+                ManagedHookEvent::PreToolUse,
+                &command_context(),
+                std::slice::from_ref(&hook),
+                Some(&ledger),
+            )
+            .await
+            .unwrap();
+            assert_eq!(results.len(), count);
+            assert!(results.iter().all(|r| r.success && r.stdout == "ran"));
         }
     }
 

@@ -77,8 +77,7 @@ fn parse_settings_file(path: &Path) -> Vec<ManagedHook> {
             continue;
         };
 
-        // StarCode 没有的 CC 事件（PermissionRequest、PostCompact、WorktreeCreate
-        // 等 20 多个）在这里被 parse 拒掉并跳过 —— 记一笔，避免用户以为配错了。
+        // 未支持的事件由 parse 拒绝，记一笔日志，避免用户以为配错了。
         let Some(event) = ManagedHookEvent::parse(event_name) else {
             crate::utils::logging::append_debug_log_line(&format!(
                 "[Hooks] {}: StarCode 暂无事件 `{}`，已跳过",
@@ -200,8 +199,14 @@ fn convert_handler(
         once,
         status_message,
         args,
-        run_async: handler.get("async").and_then(Value::as_bool).unwrap_or(false),
-        async_rewake: handler.get("asyncRewake").and_then(Value::as_bool).unwrap_or(false),
+        run_async: handler
+            .get("async")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        async_rewake: handler
+            .get("asyncRewake")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }))
 }
 

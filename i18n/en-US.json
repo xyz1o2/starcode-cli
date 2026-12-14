@@ -42,6 +42,8 @@
   "workflow.dynamic.invalid_tool_arguments": "Arguments do not match the registered schema for {tool}.",
   "workflow.dynamic.protocol_limit": "Workflow message exceeds 4 MiB; original_bytes={bytes}; artifact={path}",
   "workflow.dynamic.invalid_message": "Invalid workflow message: {error}",
+  "hook.invalid_updated_input": "Hook updatedInput must be a JSON object.",
+  "hook.compact_blocked": "Compression blocked by PreCompact hooks:\n- {failures}",
   "tool.skill.invalid_user_entry": "The user skill entry only accepts the Skill tool.",
   "tool.skill.missing_name": "Missing skill name",
   "tool.skill.not_user_invocable": "Skill `{name}` is not user-invocable",

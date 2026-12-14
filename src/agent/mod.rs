@@ -9,7 +9,7 @@ mod approval;
 pub(crate) mod cache_warning;
 pub mod compact;
 pub(crate) mod context;
-mod hooks;
+pub(crate) mod hooks;
 pub mod loop_engineering;
 mod message_processing;
 pub mod messaging;

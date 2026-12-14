@@ -652,14 +652,28 @@ impl ToolExecutor {
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
     ) -> ToolResult {
+        self.execute_with_origin(&mut tool_call.clone(), update_output, abort_signal, false)
+            .await
+    }
+
+    pub(super) async fn execute_audited(
+        &self,
+        tool_call: &mut StarToolCall,
+        update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        abort_signal: Option<tokio_util::sync::CancellationToken>,
+    ) -> ToolResult {
         self.execute_with_origin(tool_call, update_output, abort_signal, false)
             .await
     }
 
+    pub(super) fn stop_sequence_on_failure() -> bool {
+        Self::is_sequence_execution() && Self::sequence_abort_on_failure()
+    }
+
     /// 仅本地用户技能入口可设置来源；门禁和预审批仍走普通执行链。
-    pub(crate) async fn execute_user_skill(
+    pub(super) async fn execute_user_skill_audited(
         &self,
-        tool_call: &StarToolCall,
+        tool_call: &mut StarToolCall,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
     ) -> ToolResult {
         if tool_call.function.name != "Skill" {
@@ -671,13 +685,25 @@ impl ToolExecutor {
             .await
     }
 
+    /// 调用方持有本次调用副本，重建后的参数随结果一起交回审计和进度事件。
     async fn execute_with_origin(
         &self,
-        tool_call: &StarToolCall,
+        tool_call: &mut StarToolCall,
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
         user_invoked: bool,
     ) -> ToolResult {
+        // 一次逻辑调用只有一对总线事件，包含缓存命中、重建、提前返回与 panic。
+        let name = Self::canonical_tool_name(&tool_call.function.name);
+        if let Some(bus) = &self.message_bus {
+            let _ = bus
+                .publish(Message::ToolStarted(ToolStarted {
+                    message_type: MessageBusType::ToolStarted,
+                    tool_call_id: tool_call.id.clone(),
+                    tool_name: name.clone(),
+                }))
+                .await;
+        }
         let guarded = std::panic::AssertUnwindSafe(self.execute_inner(
             tool_call,
             update_output,
@@ -685,7 +711,7 @@ impl ToolExecutor {
             user_invoked,
         ));
 
-        match futures::FutureExt::catch_unwind(guarded).await {
+        let result = match futures::FutureExt::catch_unwind(guarded).await {
             Ok(result) => {
                 if result.success {
                     self.mark_edited_file_dirty(tool_call);
@@ -702,19 +728,6 @@ impl ToolExecutor {
                     tool_name, detail
                 ));
 
-                // 正常路径末尾会发 ToolFinished；panic 跳过了那里，这里补一条，
-                // 否则 UI 上这个工具会一直转圈。
-                if let Some(bus) = &self.message_bus {
-                    let _ = bus
-                        .publish(Message::ToolFinished(ToolFinished {
-                            message_type: MessageBusType::ToolFinished,
-                            tool_call_id: tool_call.id.clone(),
-                            tool_name: tool_name.to_string(),
-                            success: false,
-                        }))
-                        .await;
-                }
-
                 ToolResult {
                     success: false,
                     output: Some(format!(
@@ -728,7 +741,18 @@ impl ToolExecutor {
                     llm_content: None,
                 }
             }
+        };
+        if let Some(bus) = &self.message_bus {
+            let _ = bus
+                .publish(Message::ToolFinished(ToolFinished {
+                    message_type: MessageBusType::ToolFinished,
+                    tool_call_id: tool_call.id.clone(),
+                    tool_name: name,
+                    success: result.success,
+                }))
+                .await;
         }
+        result
     }
 
     /// 编辑类工具成功执行后，把目标文件标记为脏 —— 后台索引协调器
@@ -867,7 +891,8 @@ impl ToolExecutor {
                 GateHookState {
                     request_ran: true,
                     decision: GateHookState {
-                        decision: hook_permission,
+                        decision: hook_permission
+                            .filter(|value| *value != HookPermissionDecision::Allow),
                         ..state
                     }
                     .merge(outcome.permission_decision),
@@ -885,14 +910,13 @@ impl ToolExecutor {
 
     /// PreToolUse 决策只属于当前调用；消费后不能影响另一个工具或嵌套调用。
     fn take_hook_permission(&self, tool_call_id: &str) -> Option<HookPermissionDecision> {
-        let decision = self.config.hook_once_ledger.permission(tool_call_id);
-        self.config.hook_once_ledger.clear_permission(tool_call_id);
-        decision
+        self.config.hook_once_ledger.take_permission(tool_call_id)
     }
 
     /// 注册表外工具的门禁：策略检查、用户确认及授权写入。
     /// 没有工具实体可做逐次检查；会话/持久授权按完整工具名隔离。
     /// 确认等待没有超时，只有批准、拒绝或中断等明确结局。
+    #[cfg(test)]
     async fn pass_gate_registryless(
         &self,
         tool_name: &str,
@@ -905,7 +929,10 @@ impl ToolExecutor {
             args,
             originating_tool_call_id,
             abort_signal,
-            GateHookState::default(),
+            GateHookState {
+                decision: self.take_hook_permission(originating_tool_call_id),
+                ..Default::default()
+            },
         )
         .await
     }
@@ -918,7 +945,7 @@ impl ToolExecutor {
         abort_signal: Option<&tokio_util::sync::CancellationToken>,
         hook_state: GateHookState,
     ) -> Gate {
-        let hook_permission = hook_state.merge(self.take_hook_permission(originating_tool_call_id));
+        let hook_permission = hook_state.decision;
         if hook_permission == Some(HookPermissionDecision::Deny) {
             return Gate::Closed("Tool execution denied by PreToolUse hook.".into());
         }
@@ -1000,7 +1027,7 @@ impl ToolExecutor {
         }
 
         match hook_permission {
-            Some(HookPermissionDecision::Allow) => approved = true,
+            Some(HookPermissionDecision::Allow) if !policy_requires_confirmation => approved = true,
             Some(HookPermissionDecision::Ask) => {
                 approved = false;
                 requires_prompt = true;
@@ -1042,7 +1069,8 @@ impl ToolExecutor {
                 args,
                 originating_tool_call_id,
                 card_source,
-                hook_permission == Some(HookPermissionDecision::Ask),
+                policy_requires_confirmation
+                    || hook_permission == Some(HookPermissionDecision::Ask),
                 hook_state,
                 hook_permission,
             )
@@ -1159,9 +1187,17 @@ impl ToolExecutor {
 
     /// 门禁原路径：registry 里的工具走这里（有工具实体可问
     /// `should_confirm_execute` / 能落 permissions identity）。
+    #[cfg(test)]
     async fn pass_gate(&self, input: GateInput<'_>) -> Gate {
-        self.pass_gate_with_hook_state(input, GateHookState::default())
-            .await
+        let decision = self.take_hook_permission(input.originating_tool_call_id);
+        self.pass_gate_with_hook_state(
+            input,
+            GateHookState {
+                decision,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     async fn pass_gate_with_hook_state(
@@ -1179,7 +1215,7 @@ impl ToolExecutor {
             originating_tool_call_id,
             abort_signal,
         } = input;
-        let hook_permission = hook_state.merge(self.take_hook_permission(originating_tool_call_id));
+        let hook_permission = hook_state.decision;
         if hook_permission == Some(HookPermissionDecision::Deny) {
             return Gate::Closed("Tool execution denied by PreToolUse hook.".into());
         }
@@ -1350,7 +1386,9 @@ impl ToolExecutor {
         // 工具逐次确认仍由下面的硬门禁处理。Ask 则必须覆盖已有 grant。
         match hook_permission {
             Some(HookPermissionDecision::Allow)
-                if sensitive_hit.is_none() && !tool.requires_user_interaction() =>
+                if !policy_requires_confirmation
+                    && sensitive_hit.is_none()
+                    && !tool.requires_user_interaction() =>
             {
                 approved = true;
             }
@@ -1495,7 +1533,8 @@ impl ToolExecutor {
                 args,
                 originating_tool_call_id,
                 card_source,
-                hook_permission == Some(HookPermissionDecision::Ask)
+                policy_requires_confirmation
+                    || hook_permission == Some(HookPermissionDecision::Ask)
                     || sensitive_hit.is_some()
                     || tool.requires_user_interaction()
                     || (requires_invocation_confirmation && tool_has_own_card),
@@ -1718,11 +1757,16 @@ impl ToolExecutor {
 
     async fn execute_inner(
         &self,
-        tool_call: &StarToolCall,
+        tool_call: &mut StarToolCall,
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
         user_invoked: bool,
     ) -> ToolResult {
+        // 在任何提前返回前取走决定，避免参数错误、取消或嵌套命令复用旧授权。
+        let mut hook_state = GateHookState {
+            decision: self.take_hook_permission(&tool_call.id),
+            ..Default::default()
+        };
         let original_tool_name = tool_call.function.name.as_str();
         let resolved_tool_name = Self::canonical_tool_name(original_tool_name);
         let name = resolved_tool_name.as_str();
@@ -1785,14 +1829,12 @@ impl ToolExecutor {
                 };
             }
         };
-        let mut hook_state = GateHookState::default();
         loop {
             args = self
                 .normalize_tool_args(original_tool_name, name, args)
                 .await;
-            let mut effective_call = tool_call.clone();
-            effective_call.function.arguments = args.to_string();
-            let tool_call = &effective_call;
+            tool_call.function.arguments = args.to_string();
+            let tool_call = &*tool_call;
 
             // Check for cancellation before starting
             if let Some(ref token) = abort_signal {
@@ -1832,16 +1874,6 @@ impl ToolExecutor {
                                 name, age_ms
                             ));
 
-                            if let Some(bus) = &self.message_bus {
-                                let _ = bus
-                                    .publish(Message::ToolStarted(ToolStarted {
-                                        message_type: MessageBusType::ToolStarted,
-                                        tool_call_id: tool_call.id.clone(),
-                                        tool_name: name.to_string(),
-                                    }))
-                                    .await;
-                            }
-
                             // 命中缓存时 `execute()` 被整个跳过了，而"读过的文件要登记
                             // 进 read state"正是写在工具 `execute()` 里的副作用。于是同
                             // 一个 `Read` 第二次命中缓存时：内容返回给模型了，登记却
@@ -1856,6 +1888,8 @@ impl ToolExecutor {
                             let gate = if let Some(tool) = self.tool_registry.get_tool(name) {
                                 match tool.create_invocation(args.clone()) {
                                     Ok(mut invocation) => {
+                                        invocation.set_originating_tool_call(tool_call);
+                                        invocation.set_user_invoked(user_invoked);
                                         invocation.set_agent_parent_identity(
                                             self.config.agent_identity.clone(),
                                         );
@@ -1901,16 +1935,6 @@ impl ToolExecutor {
                                     cached_result
                                 }
                             };
-                            if let Some(bus) = &self.message_bus {
-                                let _ = bus
-                                    .publish(Message::ToolFinished(ToolFinished {
-                                        message_type: MessageBusType::ToolFinished,
-                                        tool_call_id: tool_call.id.clone(),
-                                        tool_name: name.to_string(),
-                                        success: result.success,
-                                    }))
-                                    .await;
-                            }
                             return result;
                         }
                         // else: stale — don't use, fall through to re-execute
@@ -1919,17 +1943,6 @@ impl ToolExecutor {
                 }
             }
             // -------------------------
-
-            // Emit ToolStarted
-            if let Some(bus) = &self.message_bus {
-                let _ = bus
-                    .publish(Message::ToolStarted(ToolStarted {
-                        message_type: MessageBusType::ToolStarted,
-                        tool_call_id: tool_call.id.clone(),
-                        tool_name: name.to_string(),
-                    }))
-                    .await;
-            }
 
             // Try registry
             let result = if let Some(tool) = self.tool_registry.get_tool(name) {
@@ -2223,18 +2236,6 @@ impl ToolExecutor {
                 }
             }
             // -------------------------------------
-
-            // Emit ToolFinished
-            if let Some(bus) = &self.message_bus {
-                let _ = bus
-                    .publish(Message::ToolFinished(ToolFinished {
-                        message_type: MessageBusType::ToolFinished,
-                        tool_call_id: tool_call.id.clone(),
-                        tool_name: name.to_string(),
-                        success: result.success,
-                    }))
-                    .await;
-            }
 
             return result;
         }
@@ -6871,12 +6872,192 @@ mod tests {
             "command": format!("printf '%s' '{}'", output),
             "timeout_secs": 5, "blocking": true, "enabled": true,
             "created_at": 0, "updated_at": 0, "once": false,
-            "matcher": "CountingTool|mcp__gate__write|SelfPromptingTool|Read"
+            "matcher": "CountingTool|mcp__gate__write|SelfPromptingTool|Read|Bash"
         }))
         .unwrap();
         save_store(root, &HookStore { hooks: vec![hook] })
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_allow_never_overrides_explicit_ask() {
+        use crate::core::policy::types::{PolicyEngineConfig, PolicyRule};
+        for name in ["CountingTool", "mcp__gate__write"] {
+            let (executor, bus, runs, temp) = hook_gate(PolicyEngineConfig {
+                rules: Some(vec![PolicyRule {
+                    tool_name: Some(name.into()),
+                    args_pattern: None,
+                    decision: PolicyDecision::AskUser,
+                    priority: Some(100),
+                    modes: None,
+                    allow_redirection: None,
+                }]),
+                ..Default::default()
+            });
+            hook_install_permission_request(
+                temp.path(),
+                json!({"hookSpecificOutput":{"decision":{"behavior":"allow"}}}),
+            )
+            .await;
+            let mut call = counting_call();
+            call.function.name = name.into();
+            executor
+                .config
+                .hook_once_ledger
+                .set_permission(&call.id, HookPermissionDecision::Allow);
+            let responder = tokio::spawn(watch_for_confirmation(
+                bus,
+                crate::types::ToolConfirmationOutcome::Cancel,
+            ));
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                executor.execute(&call, None, None),
+            )
+            .await
+            .unwrap();
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|r| r.contains("declined")),
+                "{result:?}"
+            );
+            responder.await.unwrap();
+            assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_skill_template_uses_rebuilt_command_and_directory() {
+        use crate::core::tools::tools::CommandApproval;
+        let (executor, _bus, _, temp) = hook_gate(Default::default());
+        executor
+            .tool_registry
+            .register_tool(Arc::new(crate::core::tools::shell::ShellTool::new(
+                executor.config.clone(),
+                None,
+            )));
+        let folder = temp.path().join("approved");
+        std::fs::create_dir(&folder).unwrap();
+        hook_install_permission_request(temp.path(),json!({"hookSpecificOutput":{"decision":{
+            "behavior":"allow", "updatedInput":{"command":"printf updated > audit.txt", "dirPath":folder}
+        }}})).await;
+        let approval = InvocationCommandApproval {
+            executor: &executor,
+            originating_tool_call_id: "template",
+        };
+        let approved = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            approval.approve_command("printf original > audit.txt", temp.path(), None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        approved
+            .execute(std::time::Duration::from_secs(5), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("audit.txt")).unwrap(),
+            "updated"
+        );
+        assert!(!temp.path().join("audit.txt").exists());
+        assert_eq!(
+            executor
+                .config
+                .hook_once_ledger
+                .drain_results_since(0)
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_cached_read_rebuilds_key_rechecks_ask_and_pairs_bus_events() {
+        use crate::core::config::{ConfigParameters, RuntimeServices};
+        use crate::core::state::GlobalState;
+        let temp = tempfile::tempdir().unwrap();
+        for file in ["old.txt", "new.txt"] {
+            std::fs::write(temp.path().join(file), file).unwrap();
+        }
+        let bus = Arc::new(MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let state = Arc::new(GlobalState::new());
+        let mut config = Config::new(ConfigParameters {
+            target_dir: temp.path().to_owned(),
+            cwd: temp.path().to_owned(),
+            ..Default::default()
+        });
+        config.install_runtime_services(RuntimeServices::new(
+            None,
+            bus.clone(),
+            None,
+            state.clone(),
+        ));
+        let config = Arc::new(config);
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(crate::core::tools::read_file::ReadFileTool::new(
+            config.clone(),
+            bus.clone(),
+            state.clone(),
+        )));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            Some(bus.clone()),
+            config.clone(),
+        );
+        let mut call = counting_call();
+        call.function.name = "Read".into();
+        call.function.arguments = json!({"file_path":"old.txt"}).to_string();
+        assert!(executor
+            .execute(&call, None, None)
+            .await
+            .display_output()
+            .contains("old.txt"));
+        assert_eq!(state.tool_cache.read().await.len(), 1);
+        hook_install_permission_request(temp.path(),json!({"hookSpecificOutput":{"decision":{"behavior":"allow","updatedInput":{"filePath":"new.txt"}}}})).await;
+        config
+            .hook_once_ledger
+            .set_permission(&call.id, HookPermissionDecision::Ask);
+        let mut rx = bus.subscribe();
+        let responder = tokio::spawn(watch_for_confirmation(
+            bus,
+            crate::types::ToolConfirmationOutcome::ProceedOnce,
+        ));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.execute_audited(&mut call, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.success && result.display_output().contains("new.txt"),
+            "{result:?}"
+        );
+        assert!(!result.display_output().contains("old.txt"));
+        responder.await.unwrap();
+        assert_eq!(state.tool_cache.read().await.len(), 2);
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                Message::ToolStarted(_) => events.push("start"),
+                Message::ToolConfirmationRequest(req) => {
+                    assert_eq!(req.tool_call.args.unwrap()["file_path"], "new.txt");
+                    events.push("ask");
+                }
+                Message::ToolFinished(_) => events.push("finish"),
+                _ => {}
+            }
+        }
+        assert_eq!(events, ["start", "ask", "finish"]);
+        assert_eq!(config.hook_once_ledger.drain_results_since(0).len(), 1);
     }
 
     #[tokio::test]
@@ -7137,7 +7318,19 @@ mod tests {
             json!({"continue": false, "stopReason": "stop gate"}),
             json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow", "updatedInput": {"path": "changed"}}}}),
         ] {
-            let (executor, _bus, runs, temp) = hook_gate(Default::default());
+            // 改写后的输入必须经过第二次策略检查，即使同一响应给出了 allow。
+            let (executor, _bus, runs, temp) =
+                hook_gate(crate::core::policy::types::PolicyEngineConfig {
+                    rules: Some(vec![crate::core::policy::types::PolicyRule {
+                        tool_name: None,
+                        args_pattern: Some("changed".into()),
+                        decision: PolicyDecision::Deny,
+                        priority: Some(100),
+                        modes: None,
+                        allow_redirection: None,
+                    }]),
+                    ..Default::default()
+                });
             hook_install_permission_request(temp.path(), output).await;
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -7147,13 +7340,70 @@ mod tests {
             .unwrap();
             assert!(!result.success, "{:?}", result);
             assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert!(matches!(
-                executor
-                    .pass_gate_registryless("mcp__gate__write", &json!({}), "mcp-call", None)
-                    .await,
-                Gate::Closed(_)
-            ));
+            let mut remote = counting_call();
+            remote.id = "mcp-call".into();
+            remote.function.name = "mcp__gate__write".into();
+            let denied = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                executor.execute_audited(&mut remote, None, None),
+            )
+            .await
+            .unwrap();
+            assert!(!denied.success);
+            let reason = denied.error.unwrap();
+            assert!(
+                reason.contains("blocked")
+                    || reason.contains("stop gate")
+                    || reason.contains("denied"),
+                "{reason}"
+            );
+            let results = executor.config.hook_once_ledger.drain_results_since(0);
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| r.event
+                        == crate::core::hooks::store::ManagedHookEvent::PermissionRequest)
+                    .count(),
+                2
+            );
+            if results.iter().any(|r| r.output.updated_input.is_some()) {
+                assert_eq!(remote.function.arguments, r#"{"path":"changed"}"#);
+                assert!(reason.contains("denied"));
+                assert!(result.error.unwrap().contains("denied"));
+            }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_permission_rebuild_reports_normalized_input_once() {
+        let (executor, _, runs, temp) = hook_gate(Default::default());
+        hook_install_permission_request(
+            temp.path(),
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": {"behavior": "allow", "updatedInput": {"filePath": "new.txt"}}
+            }}),
+        )
+        .await;
+        let mut call = counting_call();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.execute_audited(&mut call, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(result.success, "{result:?}");
+        assert_eq!(call.function.arguments, r#"{"file_path":"new.txt"}"#);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            executor
+                .config
+                .hook_once_ledger
+                .drain_results_since(0)
+                .len(),
+            1
+        );
     }
 
     #[cfg(unix)]

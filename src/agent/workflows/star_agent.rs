@@ -81,6 +81,10 @@ impl StarAgent {
     }
 
     /// UI 生命周期与每轮内部 Agent 共用同一份 hook 会话账本。
+    pub(crate) fn hook_root(&self) -> Option<std::path::PathBuf> {
+        self.inner.config.session_hook_root().ok()
+    }
+
     pub(crate) fn hook_once_ledger(&self) -> crate::core::hooks::runner::OnceLedger {
         self.inner.config.hook_once_ledger.clone()
     }

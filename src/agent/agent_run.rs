@@ -303,7 +303,7 @@ impl Agent {
             };
             // 覆盖属于本条惰性流，不写回会话实例；中断或提前 drop 也不会泄漏。
             let mut turn_thinking_effort = self.thinking_effort.clone();
-            if let Some(tool_call) = skill_call {
+            if let Some(mut tool_call) = skill_call {
                 let mut parent_messages = self.session_messages.clone();
                 push_or_merge_user_message(&mut parent_messages, user_input.clone());
                 self.tool_executor.set_agent_parent_context(&parent_messages);
@@ -320,7 +320,7 @@ impl Agent {
                 // 先发布开始事件，确保后续 provider 失败不能触发整条输入重放，
                 // 否则技能 shell 或 fork 的副作用可能被执行两次。
                 yield AgentEvent::ToolStarted { tool_call: tool_call.clone() };
-                let result = self.execute_user_skill_with_hooks(&user_input, &tool_call).await;
+                let result = self.execute_user_skill_with_hooks(&user_input, &mut tool_call).await;
                 if let Some(effort) = Self::skill_effort(&tool_call, &result) {
                     turn_thinking_effort = effort;
                 }
@@ -846,6 +846,15 @@ impl Agent {
             }
         }
 
+        // 流式纯文本只有 TextDelta；Stop 续跑后只返回最后一轮完成的助手正文。
+        drop(stream);
+        if self.turn_context_handed_back && !self.is_aborted() {
+            if let Some(last) = self.session_messages.last().filter(|message| {
+                message.role == "assistant" && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+            }) {
+                final_response = last.content.clone().unwrap_or_default();
+            }
+        }
         Ok((final_response, latest_usage))
     }
 
@@ -986,6 +995,10 @@ mod tests {
             let hooks = vec![
                 skill_hook(ManagedHookEvent::PreToolUse, "touch pre-ran; exit 2"),
                 skill_hook(ManagedHookEvent::PostToolUse, "touch post-must-not-run"),
+                skill_hook(
+                    ManagedHookEvent::PostToolUseFailure,
+                    "touch failure-must-not-run",
+                ),
             ];
             if definition_level {
                 std::sync::Arc::make_mut(&mut agent.config).subagent_hooks = hooks;
@@ -1019,6 +1032,7 @@ mod tests {
             assert!(directory.path().join("pre-ran").exists());
             assert!(!directory.path().join("must-not-exist").exists());
             assert!(!directory.path().join("post-must-not-run").exists());
+            assert!(!directory.path().join("failure-must-not-run").exists());
             bus.set_approval_mode(ApprovalMode::Default).await;
             let bash = crate::core::policy::FunctionCall {
                 name: "Bash".into(),
@@ -1045,26 +1059,24 @@ mod tests {
                 }),
                 "---\ndisable-model-invocation: true\n---\nLocal body",
             );
-            let command = |path: &str| {
-                format!(
-                    "printf '%s:%s' \"$STAR_HOOK_TOOL_NAME\" \"$STAR_HOOK_TOOL_SUCCESS\" > {path}"
-                )
+            let hooks = |scope: &str| {
+                let command = format!(
+                    r#"IFS= read -r payload && printf '%s|%s|%s|%s\n' '{scope}' "$STAR_HOOK_TOOL_NAME" "$STAR_HOOK_TOOL_SUCCESS" "$payload" >> audit.log"#
+                );
+                vec![
+                    skill_hook(ManagedHookEvent::PostToolUse, &command),
+                    skill_hook(ManagedHookEvent::PostToolUseFailure, &command),
+                ]
             };
             save_store(
                 directory.path(),
                 &HookStore {
-                    hooks: vec![skill_hook(
-                        ManagedHookEvent::PostToolUse,
-                        &command("project-post"),
-                    )],
+                    hooks: hooks("project"),
                 },
             )
             .await
             .unwrap();
-            std::sync::Arc::make_mut(&mut agent.config).subagent_hooks = vec![skill_hook(
-                ManagedHookEvent::PostToolUse,
-                &command("defined-post"),
-            )];
+            std::sync::Arc::make_mut(&mut agent.config).subagent_hooks = hooks("defined");
             let name = if available {
                 "manual-only"
             } else {
@@ -1077,17 +1089,38 @@ mod tests {
                 stream.next().await.unwrap().unwrap(),
                 AgentEvent::ToolStarted { .. }
             ));
-            let AgentEvent::ToolFinished { result, .. } = stream.next().await.unwrap().unwrap()
+            let AgentEvent::ToolFinished { tool_call, result } =
+                stream.next().await.unwrap().unwrap()
             else {
                 panic!("expected skill result");
             };
             assert_eq!(result.success, available, "{result:?}");
             drop(stream);
-            for path in ["project-post", "defined-post"] {
-                assert_eq!(
-                    std::fs::read_to_string(directory.path().join(path)).unwrap(),
-                    format!("Skill:{available}")
-                );
+            let args: serde_json::Value =
+                serde_json::from_str(&tool_call.function.arguments).unwrap();
+            let reason = if available {
+                None
+            } else {
+                Some(result.error.as_ref().or(result.output.as_ref()).unwrap())
+            };
+            let log = std::fs::read_to_string(directory.path().join("audit.log")).unwrap();
+            let mut expected = vec![("project", "PostToolUse"), ("defined", "PostToolUse")];
+            if !available {
+                expected.extend([
+                    ("defined", "PostToolUseFailure"),
+                    ("project", "PostToolUseFailure"),
+                ]);
+            }
+            assert_eq!(log.lines().count(), expected.len(), "{log}");
+            for (line, (scope, event)) in log.lines().zip(expected) {
+                let prefix = format!("{scope}|Skill|{available}|");
+                let payload: serde_json::Value =
+                    serde_json::from_str(line.strip_prefix(&prefix).unwrap()).unwrap();
+                assert_eq!(payload["hook_event_name"], event);
+                assert_eq!(payload["tool_success"], available);
+                assert_eq!(payload["tool_use_id"], tool_call.id);
+                assert_eq!(payload["tool_input"], args);
+                assert_eq!(payload["stop_reason"], serde_json::json!(reason));
             }
         }
     }
@@ -1104,19 +1137,41 @@ mod tests {
                 }),
                 "---\ndisable-model-invocation: true\n---\nLocal body",
             );
-            save_store(directory.path(), &HookStore { hooks: vec![skill_hook(
-                ManagedHookEvent::PostToolUse,
-                r#"printf '%s' '{"continue":false,"stopReason":"skill stopped turn"}'"#,
-            )] }).await.unwrap();
-            let skill = if available { "manual-only" } else { "missing-local-skill" };
+            save_store(
+                directory.path(),
+                &HookStore {
+                    hooks: vec![skill_hook(
+                        ManagedHookEvent::PostToolUse,
+                        r#"printf '%s' '{"continue":false,"stopReason":"skill stopped turn"}'"#,
+                    )],
+                },
+            )
+            .await
+            .unwrap();
+            let skill = if available {
+                "manual-only"
+            } else {
+                "missing-local-skill"
+            };
             {
                 let mut stream = agent.run_input_stream(crate::types::UserInput::command_eligible(
                     format!("/{skill} []"),
                 ));
-                assert!(matches!(stream.next().await.unwrap().unwrap(), AgentEvent::ToolStarted { .. }));
-                assert!(matches!(stream.next().await.unwrap().unwrap(), AgentEvent::ToolFinished { .. }));
-                assert!(matches!(stream.next().await.unwrap().unwrap(), AgentEvent::Error(reason) if reason == "skill stopped turn"));
-                assert!(matches!(stream.next().await.unwrap().unwrap(), AgentEvent::Done));
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    AgentEvent::ToolStarted { .. }
+                ));
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    AgentEvent::ToolFinished { .. }
+                ));
+                assert!(
+                    matches!(stream.next().await.unwrap().unwrap(), AgentEvent::Error(reason) if reason == "skill stopped turn")
+                );
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    AgentEvent::Done
+                ));
                 assert!(stream.next().await.is_none());
             }
             let mut next_messages = Vec::new();

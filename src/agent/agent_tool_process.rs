@@ -341,15 +341,58 @@ impl Agent {
             return;
         }
 
+        use crate::core::hooks::store::{has_enabled_hooks_for_events, ManagedHookEvent};
+        let tool_events = [
+            ManagedHookEvent::PreToolUse,
+            ManagedHookEvent::PermissionRequest,
+            ManagedHookEvent::PermissionDenied,
+            ManagedHookEvent::PostToolUse,
+            ManagedHookEvent::PostToolUseFailure,
+            ManagedHookEvent::SubagentStart,
+            ManagedHookEvent::SubagentStop,
+        ];
+        // 同步 hook 可要求立刻停下。此时一次只启动一个调用，避免后置审计落后于执行。
+        // 没有相关 hook 时保留原有并发，已经提交的并行段由 execute_batch 收齐结果。
+        let serial_hooks = self
+            .config
+            .subagent_hooks
+            .iter()
+            .any(|hook| hook.enabled && tool_events.contains(&hook.event))
+            || match self.config.session_hook_root() {
+                Ok(root) => has_enabled_hooks_for_events(&root, &tool_events)
+                    .await
+                    .unwrap_or(true),
+                Err(_) => true,
+            };
         let mut runnable_tool_calls: Vec<StarToolCall> = Vec::new();
         let mut lens_grep_nudged = false;
+        let mut successful_edit_happened = false;
+        let mut sequence_failed = false;
         for tool_call in tool_calls {
+            if self.is_aborted() {
+                messages.push(StarMessage::tool(
+                    tool_call.id.clone(),
+                    "Tool execution cancelled before start.",
+                ));
+                continue;
+            }
+            if let Some(reason) = self.config.hook_once_ledger.pending_stop() {
+                messages.push(StarMessage::tool(tool_call.id.clone(), reason));
+                continue;
+            }
+            if sequence_failed {
+                messages.push(StarMessage::tool(
+                    tool_call.id.clone(),
+                    "skipped: earlier tool failed in sequence mode",
+                ));
+                continue;
+            }
             // 定义级 hooks 是额外约束，不替换项目/用户级 hooks。先跑
             // 全局安全 hook，再跑代理定义内的局部 hook；任一 blocking
             // hook 拒绝都阻止本次工具调用。
             let pre_hook_result = self.run_tool_pre_hooks(user_input, tool_call).await;
             match pre_hook_result {
-                Ok(prepared) => {
+                Ok(mut prepared) => {
                     // StarLens：首个 Grep 前轻推一次"先回想系统认知"（默认关，不拦截 grep）。
                     if !lens_grep_nudged
                         && crate::core::tools::constants::resolve_registered_tool_name(
@@ -364,6 +407,42 @@ impl Agent {
                                 .to_string(),
                         ));
                         lens_grep_nudged = true;
+                    }
+                    if serial_hooks {
+                        self.emit_tool_starts(std::slice::from_ref(&prepared));
+                        let result = self.execute_audited_tool(&mut prepared).await;
+                        // 回写真实执行入参，不让下轮模型以为改写前的操作已发生。
+                        if let Some(saved) = messages
+                            .iter_mut()
+                            .rev()
+                            .find(|m| m.role == "assistant")
+                            .and_then(|m| m.tool_calls.as_mut())
+                            .and_then(|calls| calls.iter_mut().find(|call| call.id == prepared.id))
+                        {
+                            saved
+                                .function
+                                .arguments
+                                .clone_from(&prepared.function.arguments);
+                        }
+                        sequence_failed = !result.success
+                            && crate::agent::tool_executor::ToolExecutor::stop_sequence_on_failure(
+                            );
+                        verification_required.observe_batch(
+                            std::slice::from_ref(&prepared),
+                            std::slice::from_ref(&result),
+                            skip_verification,
+                        );
+                        self.consume_tool_result(
+                            user_input,
+                            messages,
+                            &prepared,
+                            result,
+                            skip_verification,
+                            verification_required,
+                            loop_state,
+                            &mut successful_edit_happened,
+                        )
+                        .await;
                     }
                     runnable_tool_calls.push(prepared);
                 }
@@ -406,9 +485,12 @@ impl Agent {
         }
 
         if !runnable_tool_calls.is_empty() {
-            let mut successful_edit_happened = false;
-
-            for segment in tool_execution_segments(&runnable_tool_calls) {
+            let segments = if serial_hooks {
+                Vec::new()
+            } else {
+                tool_execution_segments(&runnable_tool_calls)
+            };
+            for segment in segments {
                 match segment {
                     ToolExecutionSegment::Batch(indices) => {
                         let calls = indices
@@ -452,25 +534,6 @@ impl Agent {
                             std::slice::from_ref(&result),
                             skip_verification,
                         );
-                        if result.success
-                            && matches!(
-                                crate::core::tools::constants::resolve_registered_tool_name(
-                                    &tool_call.function.name
-                                ),
-                                "EnterPlanMode" | "ExitPlanMode"
-                            )
-                        {
-                            let mode =
-                                if crate::core::tools::constants::resolve_registered_tool_name(
-                                    &tool_call.function.name,
-                                ) == "ExitPlanMode"
-                                {
-                                    crate::types::ApprovalMode::Default
-                                } else {
-                                    crate::types::ApprovalMode::Plan
-                                };
-                            self.set_approval_mode(mode);
-                        }
                         self.consume_tool_result(
                             user_input,
                             messages,
@@ -580,22 +643,28 @@ impl Agent {
         user_input: &str,
         tool_call: &StarToolCall,
     ) -> Result<StarToolCall, String> {
-        let mut outcome = hooks::run_pre_tool_hooks_scoped(&self.config, user_input, tool_call).await?;
+        let mut outcome =
+            hooks::run_pre_tool_hooks_scoped(&self.config, user_input, tool_call).await?;
         let mut prepared = tool_call.clone();
         if let Some(input) = &outcome.updated_input {
             prepared.function.arguments = input.to_string();
         }
-        outcome.merge(hooks::run_defined_pre_tool_hooks_scoped(
-            &self.config,
-            &self.config.subagent_hooks,
-            user_input,
-            &prepared,
-        ).await?);
+        outcome.merge(
+            hooks::run_defined_pre_tool_hooks_scoped(
+                &self.config,
+                &self.config.subagent_hooks,
+                user_input,
+                &prepared,
+            )
+            .await?,
+        );
         if let Some(input) = outcome.updated_input {
             prepared.function.arguments = input.to_string();
         }
         if let Some(decision) = outcome.permission_decision {
-            self.config.hook_once_ledger.set_permission(&prepared.id, decision);
+            self.config
+                .hook_once_ledger
+                .set_permission(&prepared.id, decision);
         }
         Ok(prepared)
     }
@@ -604,32 +673,32 @@ impl Agent {
     pub(super) async fn execute_user_skill_with_hooks(
         &mut self,
         user_input: &str,
-        tool_call: &StarToolCall,
+        tool_call: &mut StarToolCall,
     ) -> ToolResult {
         let prepared = match self.run_tool_pre_hooks(user_input, tool_call).await {
             Ok(prepared) => prepared,
             Err(reason) => {
-            let result = ToolResult {
-                success: false,
-                output: None,
-                error: Some(reason),
-                data: None,
-                llm_content: None,
-            };
-            reflection::maybe_write_reflection_memory(
-                self.config.agent_working_dir(),
-                user_input,
-                tool_call,
-                &result,
-            )
-            .await;
-            return result;
+                let result = ToolResult {
+                    success: false,
+                    output: None,
+                    error: Some(reason),
+                    data: None,
+                    llm_content: None,
+                };
+                reflection::maybe_write_reflection_memory(
+                    self.config.agent_working_dir(),
+                    user_input,
+                    tool_call,
+                    &result,
+                )
+                .await;
+                return result;
             }
         };
-        let tool_call = &prepared;
+        *tool_call = prepared;
         let result = self
             .tool_executor
-            .execute_user_skill(tool_call, self.abort_token.clone())
+            .execute_user_skill_audited(tool_call, self.abort_token.clone())
             .await;
         self.run_tool_post_hooks(user_input, tool_call, &result)
             .await;
@@ -678,12 +747,7 @@ impl Agent {
             )
             .await;
         }
-        if !result.success {
-            let reason = result
-                .error
-                .clone()
-                .or_else(|| result.output.clone())
-                .unwrap_or_else(|| "tool failed".to_string());
+        if let Some(reason) = hooks::tool_failure_reason(result) {
             hooks::run_post_tool_failure_hooks_scoped(&self.config, tool_call, &reason).await;
         }
         reflection::maybe_write_reflection_memory(
@@ -708,6 +772,15 @@ impl Agent {
         loop_state: &mut LoopState,
         successful_edit_happened: &mut bool,
     ) {
+        if result.success {
+            match crate::core::tools::constants::resolve_registered_tool_name(
+                &tool_call.function.name,
+            ) {
+                "EnterPlanMode" => self.set_approval_mode(crate::types::ApprovalMode::Plan),
+                "ExitPlanMode" => self.set_approval_mode(crate::types::ApprovalMode::Default),
+                _ => {}
+            }
+        }
         self.adopt_skill_effort(tool_call, &result);
         self.emit_tool_finished(tool_call, &result);
         self.emit_event(crate::agent::messaging::AgentEvent::ToolFinished {
@@ -1254,6 +1327,63 @@ mod tests {
                 loop_state,
             )
             .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_stop_pairs_each_call_and_skips_remaining_batch_and_barriers() {
+        use crate::core::hooks::store::{save_store, HookStore, ManagedHook};
+        for (event, status, expected) in [
+            ("PreToolUse", "passed", 0),
+            ("PostToolUse", "passed", 1),
+            ("PostToolUseFailure", "failed", 1),
+        ] {
+            for first in ["Edit", "Bash"] {
+                let root = tempfile::tempdir().unwrap();
+                let (mut agent, _, log) =
+                    verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), status).await;
+                let hook: ManagedHook = serde_json::from_value(serde_json::json!({
+                    "name": "stop-batch", "event": event,
+                    "command": r#"printf '%s\n' "$STAR_HOOK_TOOL_CALL_ID" >> calls.log; printf '%s' '{"continue":false,"stopReason":"enough"}'"#,
+                    "timeout_secs": 5, "blocking": false, "enabled": true,
+                    "created_at": 0, "updated_at": 0
+                })).unwrap();
+                save_store(root.path(), &HookStore { hooks: vec![hook] })
+                    .await
+                    .unwrap();
+                let calls = [
+                    tool_call(1, first),
+                    tool_call(2, "Grep"),
+                    tool_call(3, "Bash"),
+                ];
+                let mut messages = Vec::new();
+                apply_fake_batch(
+                    &mut agent,
+                    &mut tool_helpers::VerificationState::default(),
+                    &mut messages,
+                    &calls,
+                    true,
+                    &mut LoopState::new(10),
+                )
+                .await;
+                assert_eq!(log.lock().unwrap().len(), expected, "{event} {first}");
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("calls.log")).unwrap(),
+                    format!("{}\n", calls[0].id)
+                );
+                let ids: Vec<_> = messages
+                    .iter()
+                    .filter(|m| m.role == "tool")
+                    .map(|m| m.tool_call_id.as_deref().unwrap())
+                    .collect();
+                assert_eq!(ids, calls.each_ref().map(|call| call.id.as_str()));
+                assert_eq!(
+                    agent.consume_hook_results(&mut messages),
+                    Err("enough".into())
+                );
+                assert_eq!(agent.consume_hook_results(&mut messages), Ok(false));
+            }
+        }
     }
 
     #[tokio::test]

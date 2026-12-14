@@ -478,7 +478,10 @@ impl Agent {
                             }
                         }
                     }
-                    match self.run_completion_hooks(user_input, messages, &mut stop_hook_active).await {
+                    match self
+                        .run_completion_hooks(user_input, messages, &mut stop_hook_active)
+                        .await
+                    {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(event) => return Err((messages.clone(), event)),
@@ -573,6 +576,31 @@ impl Agent {
             LlmResult::Retry => "final summary could not complete within the turn budget",
         };
         TurnResult::Error(AgentEvent::Error(format!("Max turns reached; {detail}")))
+    }
+
+    /// 逐个执行带 hook 的调用，进度直接转发给 UI，实际参数交回调用方。
+    pub(super) async fn execute_audited_tool(&self, call: &mut StarToolCall) -> ToolResult {
+        let progress = self.stream_tx.clone().map(|tx| {
+            let name = call.function.name.clone();
+            let id = call.id.clone();
+            let callback: std::sync::Arc<dyn Fn(String) + Send + Sync> =
+                std::sync::Arc::new(move |message| {
+                    let _ = tx.send(crate::types::StreamingChunk::tool_progress(
+                        crate::types::ToolProgress {
+                            tool_name: name.clone(),
+                            tool_call_id: Some(id.clone()),
+                            status: crate::types::ToolProgressStatus::Running,
+                            message,
+                            current: None,
+                            total: None,
+                        },
+                    ));
+                });
+            callback
+        });
+        self.tool_executor
+            .execute_audited(call, progress, self.abort_token.clone())
+            .await
     }
 
     // 执行单个工具（带进度报告）
@@ -740,6 +768,12 @@ impl Agent {
         if let Some(predictive_result) = self.compact_manager.predictive_compact(messages) {
             if predictive_result.was_compacted {
                 *messages = predictive_result.messages;
+                hooks::run_post_compact_hook_scoped(
+                    &self.config,
+                    predictive_result.original_token_count,
+                    predictive_result.new_token_count,
+                )
+                .await;
                 // 对齐 Claude Code 的压缩延续消息：告诉模型会话因上下文耗尽而
                 // 被接续，直接从摘要之后继续，不要复述摘要。
                 messages.push(StarMessage::system(format!(
@@ -822,6 +856,12 @@ impl Agent {
 
         if compression_result.was_compacted {
             *messages = compression_result.messages;
+            hooks::run_post_compact_hook_scoped(
+                &self.config,
+                compression_result.original_token_count,
+                compression_result.new_token_count,
+            )
+            .await;
 
             // Insert a natural language message about compression (no system marker prefix)
             // 对齐 Claude Code 的压缩延续消息。
@@ -900,17 +940,18 @@ impl Agent {
         self.adopt_pending_model_switch().await;
 
         // Tool Selection
-        if let Err(reason) = self.run_stage_hooks_and_consume(
-            messages,
-            user_input,
-            crate::core::hooks::store::ManagedHookEvent::BeforeToolSelection,
-            "before_tool_selection",
-            Some(serde_json::json!({
-                "turn": current_turn,
-                "total_tools": all_tools.len(),
-            })),
-        )
-        .await
+        if let Err(reason) = self
+            .run_stage_hooks_and_consume(
+                messages,
+                user_input,
+                crate::core::hooks::store::ManagedHookEvent::BeforeToolSelection,
+                "before_tool_selection",
+                Some(serde_json::json!({
+                    "turn": current_turn,
+                    "total_tools": all_tools.len(),
+                })),
+            )
+            .await
         {
             return TurnResult::Error(AgentEvent::Error(reason));
         }
@@ -1133,10 +1174,13 @@ impl Agent {
                 };
 
                 // If token budget or hooks say continue, override Done with Continue
-                if (model_hook_context_injected || hook_context_injected || matches!(
-                    budget_decision,
-                    crate::agent::token_budget::TokenBudgetDecision::Continue { .. }
-                )) && matches!(result, TurnResult::Done)
+                if (model_hook_context_injected
+                    || hook_context_injected
+                    || matches!(
+                        budget_decision,
+                        crate::agent::token_budget::TokenBudgetDecision::Continue { .. }
+                    ))
+                    && matches!(result, TurnResult::Done)
                 {
                     TurnResult::Continue
                 } else {

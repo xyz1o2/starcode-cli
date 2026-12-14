@@ -691,6 +691,8 @@ impl Agent {
     /// agent-scoped state in one place.
     pub async fn change_working_directory(&mut self, path: &std::path::Path) -> Result<(), String> {
         let actual = crate::core::utils::paths::set_current_dir(path)?;
+        self.config.hook_once_ledger.cancel_pending().await;
+        self.config.hook_once_ledger.take_notes();
         self.config.set_session_hook_root(actual.clone())?;
 
         // Memory and project context are resolved per project. Reset the

@@ -59,7 +59,7 @@ pub async fn agent_worker(
     let steering_signal = std::sync::Arc::new(tokio::sync::Notify::new());
     agent.set_steering_signal(steering_signal.clone());
 
-    let worker_cwd = std::env::current_dir().ok();
+    let worker_cwd = agent.hook_root();
 
     let message_bus = agent.runtime_message_bus().unwrap_or_else(|| {
         use crate::core::policy::{PolicyEngine, PolicyEngineConfig};
@@ -188,6 +188,7 @@ pub async fn agent_worker(
             break ("ui_channel_closed", None);
         }
 
+        let worker_cwd = agent.hook_root();
         match crate::runtime::agent_runtime::process_message(
             &mut agent,
             crate::runtime::agent_runtime::AgentRuntimeContext {
@@ -221,12 +222,18 @@ pub async fn agent_worker(
         }
     };
 
-    crate::runtime::hooks::run_session_end(
-        worker_cwd.as_deref(),
+    let notes = crate::runtime::hooks::run_session_end(
+        agent.hook_root().as_deref(),
         stop_reason.0,
         &agent.hook_once_ledger(),
     )
     .await;
+    for content in notes {
+        let _ = tx.try_send(StreamMessage::AssistantNote {
+            message_id: 0,
+            content,
+        });
+    }
     if let Some(response) = stop_reason.1 {
         let _ = response.send(Ok(())).await;
     }

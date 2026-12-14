@@ -42,12 +42,13 @@ pub async fn run_session_end(
     project_root: Option<&Path>,
     stop_reason: &str,
     once_ledger: &OnceLedger,
-) {
+) -> Vec<String> {
     let Some(project_root) = project_root else {
         once_ledger.cancel_background();
         once_ledger.wait_for_background().await;
+        let notes = once_ledger.take_notes();
         once_ledger.drain_results_since(0);
-        return;
+        return notes;
     };
 
     let _ = run_hooks(
@@ -69,10 +70,12 @@ pub async fn run_session_end(
     once_ledger.cancel_background();
     once_ledger.wait_for_background().await;
     // SessionEnd 和取消中的后台 hook 仍会记账；等待结束后统一排空。
+    let notes = once_ledger.take_notes();
     once_ledger.drain_results_since(0);
     log_plugin_lifecycle_results(
         run_plugin_lifecycle(project_root, PluginLifecycleStage::Shutdown).await,
     );
+    notes
 }
 
 pub async fn has_preflight_hooks(project_root: Option<&Path>) -> bool {
@@ -105,6 +108,10 @@ pub async fn run_preflight_hooks(
         (ManagedHookEvent::UserPromptSubmit, "submitted"),
         (ManagedHookEvent::BeforeAgent, "before"),
     ] {
+        if let Some(reason) = once_ledger.pending_stop() {
+            summary.blocking_failures.push(reason);
+            break;
+        }
         match run_hooks(
             project_root,
             event.clone(),
@@ -162,28 +169,23 @@ pub async fn run_preflight_hooks(
                 .await;
             }
         }
+        if !summary.blocking_failures.is_empty() {
+            break;
+        }
     }
-
+    if !summary.blocking_failures.is_empty() {
+        summary.assistant_notes.extend(once_ledger.take_notes());
+    }
     summary
 }
 
-/// 停止钩子。
-///
-/// # 为什么返回结果、并且失败时另发一个事件
-///
-/// 之前这里把 `run_hooks` 的结果整个丢掉（`let _ =`）—— 于是 stop hook 失败
-/// （比如脚本退出码非 0、或者它想阻止停止但失败了）这件事**外部完全看不见**。
-///
-/// 现在：
-///
-/// - 返回 `HookRunSummary`，调用方能拿到失败明细；
-/// - 失败时另发 `StopFailure` 事件 —— Claude Code 有这个事件，外部 harness
-///   靠它区分「正常停���」和「停不下来」。
+/// 正常结束运行一次 Stop。协议阻断是续跑请求，不是脚本故障。
 pub async fn run_stop_hooks(
     project_root: Option<&Path>,
     user_message: &str,
     stop_reason: &str,
     once_ledger: &OnceLedger,
+    active: bool,
 ) -> Vec<String> {
     let Some(project_root) = project_root else {
         return Vec::new();
@@ -199,7 +201,7 @@ pub async fn run_stop_hooks(
             tool_arguments: None,
             tool_success: None,
             stop_reason: Some(stop_reason.to_string()),
-            stop_hook_active: false,
+            stop_hook_active: active,
             tool_call_id: None,
         },
         once_ledger,
@@ -210,7 +212,12 @@ pub async fn run_stop_hooks(
     let failures: Vec<String> = match &outcome {
         Ok(results) => results
             .iter()
-            .filter(|r| !r.success)
+            .filter(|r| {
+                !r.success
+                    && r.exit_code != Some(2)
+                    && !r.output.requested_block
+                    && r.output.continue_execution
+            })
             .map(|r| format!("{}: {}", r.name, hook_failure_reason(r)))
             .collect(),
         Err(err) => vec![format!("hook engine failed: {err}")],
@@ -230,7 +237,7 @@ pub async fn run_stop_hooks(
                 tool_arguments: Some(details.to_string()),
                 tool_success: Some(false),
                 stop_reason: Some(stop_reason.to_string()),
-                stop_hook_active: false,
+                stop_hook_active: active,
                 tool_call_id: None,
             },
             once_ledger,
@@ -294,6 +301,9 @@ pub async fn run_after_agent_hooks(
         }
     }
 
+    // 终态通知只展示，不允许停止指令或上下文流入下一条用户消息。
+    assistant_notes.extend(once_ledger.take_notes());
+    once_ledger.discard_terminal_results();
     assistant_notes
 }
 
@@ -313,7 +323,7 @@ pub async fn run_pre_compact_hooks(
             user_message: "manual_compress".to_string(),
             status: "before_compress".to_string(),
             tool_name: None,
-            tool_arguments: None,
+            tool_arguments: Some(serde_json::json!({"trigger": "manual"}).to_string()),
             tool_success: None,
             stop_reason: None,
             stop_hook_active: false,
@@ -367,6 +377,8 @@ pub async fn run_pre_compact_hooks(
         }
     }
 
+    summary.assistant_notes.extend(once_ledger.take_notes());
+    once_ledger.discard_manual_compact();
     summary
 }
 
@@ -460,9 +472,11 @@ mod tests {
                 .await
                 .blocking_failures
                 .is_empty());
-            assert!(run_stop_hooks(root, "turn", "user_abort", &turn_ledger)
-                .await
-                .is_empty());
+            assert!(
+                run_stop_hooks(root, "turn", "completed", &turn_ledger, false)
+                    .await
+                    .is_empty()
+            );
             emit_notification_hook(root, "notice", "test", &turn_ledger).await;
             run_session_end(root, "test", &turn_ledger).await;
         }

@@ -8,9 +8,10 @@
 )]
 
 use clap::{Parser, Subcommand, ValueEnum};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::types::ChatEntry;
+use crate::types::{ChatEntry, StarUsage};
 
 #[derive(Subcommand)]
 enum Commands {
@@ -231,6 +232,39 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let headless = args.prompt.is_some();
+    let output_format = args.output_format.clone();
+    let mut report = HeadlessReport::default();
+    let session = std::sync::OnceLock::<tokio::sync::Notify>::new();
+    let outcome = {
+        let run = run_cli(args, &mut report, &session);
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            Ok(()) = tokio::signal::ctrl_c(), if headless => {
+                // 初始化阶段尚未启动会话；进入生命周期后必须由会话所有者收尾，
+                // 不能直接丢弃持有 agent 流的 future。
+                if let Some(interrupt) = session.get() {
+                    interrupt.notify_one();
+                    run.await
+                } else {
+                    Err(headless_cancelled())
+                }
+            }
+            outcome = &mut run => outcome,
+        }
+    };
+    if headless {
+        report.finish(&output_format, &outcome, |event| println!("{event}"));
+    }
+    outcome
+}
+
+async fn run_cli(
+    args: CliArgs,
+    report: &mut HeadlessReport,
+    session: &std::sync::OnceLock<tokio::sync::Notify>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Change directory if specified
     if args.directory != "." {
         std::env::set_current_dir(&args.directory)?;
@@ -316,10 +350,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         // No API key provided - if in headless mode, exit with error; if interactive, allow to continue but warn
         if args.prompt.is_some() {
-            eprintln!(
-                "Error: API key required. Set STAR_API_KEY environment variable, use --api-key flag, or set \"apiKey\" field in ~/.star/user-settings.json"
-            );
-            std::process::exit(1);
+            return Err("Error: API key required. Set STAR_API_KEY environment variable, use --api-key flag, or set \"apiKey\" field in ~/.star/user-settings.json".into());
         } else {
             // No API key but in interactive mode - set to a placeholder to allow UI to start
             "API_KEY_NOT_SET".to_string()
@@ -501,8 +532,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::utils::logging::append_agent_log_line(
                 "Error: API key required for headless mode.",
             );
-            eprintln!("Error: API key required for headless mode.");
-            std::process::exit(1);
+            return Err("Error: API key required for headless mode.".into());
         }
 
         process_prompt_headless(
@@ -514,11 +544,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             effective_provider_id.clone(),
             config.clone(),
             resumed_session,
-            args.output_format.clone(),
+            args.output_format,
             prompt,
+            report,
+            session,
         )
-        .await
-        .map_err(|e| e as Box<dyn std::error::Error>)?;
+        .await?;
     } else {
         // Interactive mode: initialize terminal first, then agent in background
         let initial_message = args.message.join(" ");
@@ -692,7 +723,73 @@ fn parse_cli_approval_mode(
     })
 }
 
-/// Headless mode: process a single prompt and output results
+/// 终态归 CLI 所有，初始化失败、阻断和中断也共用一个出口。每次收到
+/// 有效用量就更新，不能等 agent 正常返回才保存，也不能用空更新覆盖它。
+struct HeadlessReport {
+    started: std::time::Instant,
+    session_id: Option<String>,
+    model: String,
+    usage: Option<StarUsage>,
+    emitted_error: Option<String>,
+}
+
+impl Default for HeadlessReport {
+    fn default() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            session_id: None,
+            model: String::new(),
+            usage: None,
+            emitted_error: None,
+        }
+    }
+}
+
+impl HeadlessReport {
+    fn observe(&mut self, event: &crate::agent::messaging::AgentEvent) {
+        use crate::agent::messaging::AgentEvent;
+        match event {
+            AgentEvent::StatsUpdate {
+                token_usage: Some(usage),
+            } => self.usage = Some(usage.clone()),
+            AgentEvent::Error(error) => self.emitted_error = Some(error.clone()),
+            _ => {}
+        }
+    }
+
+    fn finish(
+        self,
+        format: &HeadlessOutputFormat,
+        outcome: &Result<(), Box<dyn std::error::Error>>,
+        mut emit: impl FnMut(serde_json::Value),
+    ) {
+        if !matches!(format, HeadlessOutputFormat::StreamJson) {
+            return;
+        }
+        let cost = self
+            .usage
+            .as_ref()
+            .map(|usage| crate::ui::utils::cost::compute_response_cost(usage, &self.model));
+        let mut result = serde_json::json!({
+            "type": "result", "is_error": outcome.is_err(),
+            "duration_ms": self.started.elapsed().as_millis() as u64,
+            "usage": self.usage, "cost_usd": cost, "session_id": self.session_id,
+        });
+        if let Err(error) = outcome {
+            let detail = error.to_string();
+            if self.emitted_error.as_deref() != Some(detail.as_str()) {
+                emit(serde_json::json!({"type": "error", "content": detail}));
+            }
+            result["error"] = detail.into();
+        }
+        emit(result);
+    }
+}
+
+fn headless_cancelled() -> Box<dyn std::error::Error> {
+    crate::core::i18n::t1("ui.confirm.cancelled_interrupt").into()
+}
+
 /// headless 的 `--output-format stream-json` 执行路径。
 ///
 /// # 输出契约
@@ -723,27 +820,11 @@ async fn run_headless_stream_json(
     prompt: &str,
     resumed_session_id: Option<&str>,
     snapshot_history: &mut Vec<ChatEntry>,
-    restored_usage: Option<crate::types::StarUsage>,
-    result_event: &mut Option<serde_json::Value>,
+    report: &mut HeadlessReport,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use futures::StreamExt;
 
-    let started = std::time::Instant::now();
-    // 模型名要在流开始**之前**取走：流持有 `agent` 的可变借用，之后再借
-    // `agent`（算费用、取会话快照）就冲突了。
-    let model_name = agent.get_client().model.clone();
-
-    // 用 `StarAgent` 的**合并流**（`StreamingChunk`），不是 `Agent` 的
-    // `AgentEvent` 流 —— 后者只有 Branch A，缺实时文本增量。
-    //
-    // agent 内部有两条并行分支：Branch A 是 `AgentEvent`（工具轨迹、错误、
-    // 最终消息），Branch B 是 `StreamingChunk` 直接流（逐字文本、思考增量）。
-    // UI 消费的是 `select()` 合并后的结果，headless 必须消费同一个合并流，
-    // 否则外部拿到的只有工具轨迹、没有模型说了什么。
-    // 起一个后台 inbox 消费器 —— headless 没有 UI 事件循环，TUI 那边的
-    // `spawn_schedule_pollers` 在这里不存在。外部 harness 往 inbox 写的
-    // 消息、批准的工具、取消请求，都由它处理。
-    //
+    // headless 没有 UI direct channel，文本增量也走 AgentEvent。
     // 顺带把总线标成"有人能回答"：没有它，等待层会认为没有订阅者而直接
     // 拒绝工具确认，外部 harness 的批准就永远送不到。
     let abort_flag = agent.abort_handle();
@@ -771,9 +852,7 @@ async fn run_headless_stream_json(
         .unwrap_or(0);
     let mut stream = agent.process_user_message_streaming(prompt);
     let mut final_response = String::new();
-    let mut latest_usage: Option<crate::types::StarUsage> = None;
     let mut entries: Vec<ChatEntry> = Vec::new();
-    let mut is_error = false;
     let mut error_detail: Option<String> = None;
     // 从增量累积的助手正文（纯文本回答没有 `Message` 事件）。
     let mut streamed_text = String::new();
@@ -790,27 +869,13 @@ async fn run_headless_stream_json(
                     crate::agent::messaging::AgentEvent::TextDelta(content) => {
                         streamed_text.push_str(content);
                     }
-                    crate::agent::messaging::AgentEvent::StatsUpdate { token_usage } => {
-                        if token_usage.is_some() {
-                            latest_usage = token_usage.clone();
-                        }
-                    }
-                    crate::agent::messaging::AgentEvent::Error(err) => {
-                        is_error = true;
-                        error_detail = Some(err.clone());
-                    }
                     _ => {}
                 }
                 println!("{}", serde_json::to_string(&event)?);
+                report.observe(&event);
             }
             Err(err) => {
-                is_error = true;
                 error_detail = Some(err.to_string());
-                let payload = serde_json::json!({
-                    "type": "error",
-                    "content": err.to_string(),
-                });
-                println!("{}", payload);
                 break;
             }
         }
@@ -826,11 +891,6 @@ async fn run_headless_stream_json(
     if !final_response.trim().is_empty() {
         entries.push(ChatEntry::assistant(final_response.clone()));
     }
-
-    let usage = latest_usage.or(restored_usage);
-    let cost_usd = usage
-        .as_ref()
-        .map(|u| crate::ui::utils::cost::compute_response_cost(u, &model_name));
 
     // 会话落盘：headless 之前只有 `--resume` 时才写。
     //
@@ -852,7 +912,8 @@ async fn run_headless_stream_json(
     let session_id = resumed_session_id.map(str::to_string).or_else(|| {
         persist_new_session.then(|| format!("headless-{}", chrono::Local::now().timestamp()))
     });
-    if let Some(id) = session_id.as_deref() {
+    report.session_id = session_id;
+    if let Some(id) = report.session_id.as_deref() {
         snapshot_history.push(ChatEntry::user(prompt.to_string()));
         snapshot_history.extend(entries.iter().cloned());
         let (messages, pending_local_context) = agent.session_context_snapshot();
@@ -861,7 +922,7 @@ async fn run_headless_stream_json(
             snapshot_history,
             Some(messages),
             Some(pending_local_context),
-            usage.clone(),
+            report.usage.clone(),
         )
         .await;
     }
@@ -873,7 +934,7 @@ async fn run_headless_stream_json(
     // 它必须反映"这一整次 headless 运行"的真实消耗，而不是主 prompt 那一轮。
     let remote_usage = drain_headless_remote_window(&remote_ctx, agent).await;
     if let Some(remote) = remote_usage {
-        latest_usage = Some(remote);
+        report.usage = Some(remote);
     }
 
     let unchecked = remote_ctx
@@ -885,30 +946,12 @@ async fn run_headless_stream_json(
         })
         .unwrap_or(0);
     if unchecked > 0 {
-        is_error = true;
-        error_detail = Some(
-            crate::core::i18n::t1("ui.confirm.headless_unchecked")
-                .replace("{count}", &unchecked.to_string()),
-        );
-    }
-    let mut result = serde_json::json!({
-        "type": "result",
-        "is_error": is_error,
-        "duration_ms": started.elapsed().as_millis() as u64,
-        "usage": usage,
-        "cost_usd": cost_usd,
-        "session_id": session_id,
-    });
-    if let Some(detail) = error_detail.as_ref() {
-        result["error"] = serde_json::Value::String(detail.clone());
-    }
-    // 生命周期结束并清理后台 hooks 后，调用方才发送终态信号。
-    *result_event = Some(result);
-
-    if is_error {
-        return Err(error_detail
-            .unwrap_or_else(|| "Headless request failed".to_string())
+        return Err(crate::core::i18n::t1("ui.confirm.headless_unchecked")
+            .replace("{count}", &unchecked.to_string())
             .into());
+    }
+    if let Some(error) = error_detail.or_else(|| report.emitted_error.clone()) {
+        return Err(error.into());
     }
     Ok(())
 }
@@ -1005,6 +1048,12 @@ async fn drain_headless_remote_once(
                     ),
                 }
             }
+            ACTION_SEND_MESSAGE if ctx.abort_flag.load(Ordering::SeqCst) => RemoteResponse::error(
+                &req.protocol,
+                req.request_id.clone(),
+                ACTION_SEND_MESSAGE,
+                headless_cancelled().to_string(),
+            ),
             ACTION_SEND_MESSAGE => {
                 let (detail, turn_usage) =
                     run_remote_message(agent, ctx.session_id.as_deref(), &req.message).await;
@@ -1058,6 +1107,9 @@ async fn drain_headless_remote_window(
     }
     let mut latest_usage: Option<crate::types::StarUsage> = None;
     for _ in 0..rounds {
+        if ctx.abort_flag.load(Ordering::SeqCst) {
+            break;
+        }
         let (count, usage) = drain_headless_remote_once(ctx, agent).await;
         if usage.is_some() {
             latest_usage = usage;
@@ -1208,7 +1260,9 @@ async fn process_prompt_headless(
     config: Arc<crate::core::config::Config>,
     resumed_session: Option<ResolvedResumeSession>,
     output_format: HeadlessOutputFormat,
-    prompt: String, // 直接接收 prompt 参数
+    prompt: String,
+    report: &mut HeadlessReport,
+    session: &std::sync::OnceLock<tokio::sync::Notify>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let prompt = prompt.trim();
     let resumed_session_id = resumed_session.as_ref().map(|resolved| resolved.id.clone());
@@ -1220,6 +1274,7 @@ async fn process_prompt_headless(
         .as_ref()
         .and_then(|resolved| resolved.session.last_usage.clone());
 
+    report.session_id = resumed_session_id.clone();
     let project_root = config.target_dir().clone();
     let mut agent = crate::agent::StarAgent::new_with_provider(
         api_key,
@@ -1243,9 +1298,18 @@ async fn process_prompt_headless(
         agent.replace_session_context(messages, pending_local_context);
     }
 
+    let interrupt = session.get_or_init(tokio::sync::Notify::new);
     // MCP 挂了不该让整个 headless 运行失败（用户可能根本没配 MCP），但完全
     // 吞掉会让"工具突然不可用"无法排查——把失败记进 agent.log 并在输出里提示。
-    if let Err(e) = agent.initialize_mcp().await {
+    let init = tokio::select! {
+        biased;
+        _ = interrupt.notified() => {
+            agent.abort();
+            return Err(headless_cancelled());
+        }
+        init = agent.initialize_mcp() => init,
+    };
+    if let Err(e) = init {
         let msg = format!(
             "[MCP] headless 初始化失败（继续运行，MCP 工具将不可用）: {}",
             e
@@ -1255,15 +1319,16 @@ async fn process_prompt_headless(
     }
 
     let hook_once_ledger = agent.hook_once_ledger();
-    let hook_output_format = output_format.clone();
-    let hook_session_id = resumed_session_id.clone();
-    let mut result_event = None;
+    let abort = agent.abort_handle();
+    report.model = agent.get_client().model.clone();
+    report.usage = restored_usage.clone();
     let outcome = run_headless_with_hooks(
         &project_root,
         prompt,
         &hook_once_ledger,
-        &hook_output_format,
-        hook_session_id.as_deref(),
+        &abort,
+        interrupt,
+        |note| eprintln!("{note}"),
         async {
             // `stream-json` 走自己的路径：边跑边把事件吐出去，而不是等整轮跑完。
             //
@@ -1276,8 +1341,7 @@ async fn process_prompt_headless(
                     prompt,
                     resumed_session_id.as_deref(),
                     &mut snapshot_history,
-                    restored_usage,
-                    &mut result_event,
+                    report,
                 )
                 .await;
             }
@@ -1293,6 +1357,9 @@ async fn process_prompt_headless(
                 .await
                 .map_err(|e| e as Box<dyn std::error::Error>)?;
 
+            if abort.load(Ordering::SeqCst) {
+                return Err(headless_cancelled());
+            }
             if let Some(id) = resumed_session_id {
                 snapshot_history.push(ChatEntry::user(prompt));
                 snapshot_history.extend(chat_entries.iter().cloned());
@@ -1358,70 +1425,93 @@ async fn process_prompt_headless(
         },
     )
     .await;
-    if let Some(result) = result_event {
-        println!("{}", result);
-    }
+    // 该 agent 不再复用，唤醒最后一轮仍在轮询共享标志的 watcher。
+    agent.abort();
     outcome
 }
 
-/// headless 会话只在 CLI 边界触发生命周期，agent 内部只消费账本结果。
+/// 已启动的 agent 流背后有独立任务；中断时仍须驱动它交还上下文和用量。
+/// 预检阶段则尚无 agent 任务，可以直接中断并跳过 AfterAgent。
 async fn run_headless_with_hooks<F>(
     project_root: &std::path::Path,
     prompt: &str,
-    hook_once_ledger: &crate::core::hooks::runner::OnceLedger,
-    output_format: &HeadlessOutputFormat,
-    session_id: Option<&str>,
+    ledger: &crate::core::hooks::runner::OnceLedger,
+    abort: &AtomicBool,
+    interrupt: &tokio::sync::Notify,
+    mut note: impl FnMut(String),
     run: F,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     F: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
 {
-    let started = std::time::Instant::now();
-    crate::runtime::hooks::run_session_start(Some(project_root), hook_once_ledger).await;
-    let preflight =
-        crate::runtime::hooks::run_preflight_hooks(Some(project_root), prompt, hook_once_ledger)
-            .await;
-    if !preflight.blocking_failures.is_empty() {
-        // 未进入 agent 的结果消费边界；阻断的停止指令不能串到后续请求。
-        hook_once_ledger.drain_results_since(0);
-        crate::runtime::hooks::run_session_end(
-            Some(project_root),
-            "hook_blocking_failure",
-            hook_once_ledger,
-        )
-        .await;
-        // 不把原始 hook 输出写到 stdout；流式协议仍以既有 error/result 收尾。
-        let error = "Request blocked due to failing blocking hooks";
-        if matches!(output_format, HeadlessOutputFormat::StreamJson) {
-            println!("{}", serde_json::json!({"type": "error", "content": error}));
-            println!(
-                "{}",
-                serde_json::json!({
-                    "type": "result", "is_error": true,
-                    "duration_ms": started.elapsed().as_millis() as u64,
-                    "usage": null, "cost_usd": null, "session_id": session_id,
-                    "error": error,
-                })
-            );
-        }
-        return Err(error.into());
-    }
-
-    // 所有格式和错误/提前返回都收束到同一退出边界，避免跳过后台 hooks 清理。
-    let outcome = run.await;
-    let _ =
-        crate::runtime::hooks::run_after_agent_hooks(Some(project_root), prompt, hook_once_ledger)
-            .await;
-    crate::runtime::hooks::run_session_end(
-        Some(project_root),
-        if outcome.is_ok() {
-            "completed"
+    use crate::runtime::hooks;
+    let root = Some(project_root);
+    let preflight = tokio::select! {
+        biased;
+        _ = interrupt.notified() => None,
+        summary = async {
+            hooks::run_session_start(root, ledger).await;
+            hooks::run_preflight_hooks(root, prompt, ledger).await
+        } => Some(summary),
+    };
+    let mut entered = false;
+    let mut outcome = if let Some(summary) = preflight {
+        summary.assistant_notes.into_iter().for_each(&mut note);
+        if summary.blocking_failures.is_empty() {
+            entered = true;
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                _ = interrupt.notified() => {
+                    abort.store(true, Ordering::SeqCst);
+                    ledger.cancel_background();
+                    run.await
+                }
+                result = &mut run => result,
+            }
         } else {
-            "error"
-        },
-        hook_once_ledger,
-    )
-    .await;
+            Err(format!(
+                "Request blocked due to failing blocking hooks:\n- {}",
+                summary.blocking_failures.join("\n- ")
+            )
+            .into())
+        }
+    } else {
+        abort.store(true, Ordering::SeqCst);
+        Err(headless_cancelled())
+    };
+
+    if !entered || abort.load(Ordering::SeqCst) {
+        ledger.take_notes().into_iter().for_each(&mut note);
+        ledger.cancel_pending().await;
+    }
+    if entered {
+        tokio::select! {
+            biased;
+            _ = interrupt.notified() => {
+                abort.store(true, Ordering::SeqCst);
+                ledger.take_notes().into_iter().for_each(&mut note);
+                ledger.cancel_pending().await;
+            }
+            notes = hooks::run_after_agent_hooks(root, prompt, ledger) => {
+                notes.into_iter().for_each(&mut note);
+            }
+        }
+    }
+    let reason = if abort.load(Ordering::SeqCst) {
+        outcome = Err(headless_cancelled());
+        "cancelled"
+    } else if !entered {
+        "hook_blocking_failure"
+    } else if outcome.is_err() {
+        "error"
+    } else {
+        "completed"
+    };
+    hooks::run_session_end(root, reason, ledger)
+        .await
+        .into_iter()
+        .for_each(note);
     outcome
 }
 
@@ -1446,6 +1536,10 @@ mod headless_hook_tests {
                 "name": event.as_str(), "event": event,
                 "command": if stop {
                     "printf '%s\\n' \"$STAR_HOOK_EVENT\" >> lifecycle.log; printf '%s' '{\"continue\":false,\"stopReason\":\"denied\"}'"
+                } else if event == ManagedHookEvent::SessionEnd {
+                    r#"printf '%s\n' "$STAR_HOOK_EVENT" >> lifecycle.log; printf '%s' "$STAR_HOOK_STOP_REASON" > reason; printf '%s' '{"systemMessage":"end"}'"#
+                } else if event == ManagedHookEvent::AfterAgent {
+                    r#"printf '%s\n' "$STAR_HOOK_EVENT" >> lifecycle.log; printf '%s' '{"systemMessage":"after"}'"#
                 } else {
                     "printf '%s\\n' \"$STAR_HOOK_EVENT\" >> lifecycle.log"
                 },
@@ -1477,14 +1571,27 @@ mod headless_hook_tests {
                 let directory = tempfile::tempdir().unwrap();
                 install_lifecycle_hooks(directory.path(), false).await;
                 let ledger = OnceLedger::new();
+                let mut notes = Vec::new();
+                let mut report = HeadlessReport::default();
                 let result = run_headless_with_hooks(
                     directory.path(),
                     "prompt",
                     &ledger,
-                    &output_format,
-                    None,
+                    &AtomicBool::new(false),
+                    &tokio::sync::Notify::new(),
+                    |note| notes.push(note),
                     async {
                         assert!(ledger.has_background());
+                        ledger.defer_note("model".into());
+                        report.observe(&crate::agent::messaging::AgentEvent::StatsUpdate {
+                            token_usage: Some(StarUsage {
+                                total_tokens: 42,
+                                ..Default::default()
+                            }),
+                        });
+                        report.observe(&crate::agent::messaging::AgentEvent::StatsUpdate {
+                            token_usage: None,
+                        });
                         let events =
                             std::fs::read_to_string(directory.path().join("lifecycle.log"))
                                 .unwrap();
@@ -1501,6 +1608,27 @@ mod headless_hook_tests {
                 )
                 .await;
                 assert_eq!(result.is_err(), fail);
+                assert_eq!(notes, ["model", "after", "end"]);
+                assert_eq!(
+                    std::fs::read_to_string(directory.path().join("reason")).unwrap(),
+                    if fail { "error" } else { "completed" }
+                );
+                let mut lines = Vec::new();
+                report.finish(&output_format, &result, |line| lines.push(line));
+                if matches!(output_format, HeadlessOutputFormat::StreamJson) {
+                    assert_eq!(lines.len(), if fail { 2 } else { 1 });
+                    if fail {
+                        assert_eq!(lines[0]["type"], "error");
+                        assert_eq!(lines[0]["content"], "provider failed");
+                    }
+                    let last = lines.last().unwrap();
+                    assert_eq!(last["type"], "result");
+                    assert_eq!(last["is_error"], fail);
+                    assert_eq!(last["usage"]["total_tokens"], 42);
+                    assert!(last["cost_usd"].is_number());
+                } else {
+                    assert!(lines.is_empty());
+                }
                 let events =
                     std::fs::read_to_string(directory.path().join("lifecycle.log")).unwrap();
                 assert_eq!(
@@ -1519,6 +1647,90 @@ mod headless_hook_tests {
         }
     }
 
+    #[test]
+    fn headless_report_does_not_repeat_a_streamed_error() {
+        let mut report = HeadlessReport::default();
+        report.observe(&crate::agent::messaging::AgentEvent::Error("failed".into()));
+        let mut lines = Vec::new();
+        report.finish(
+            &HeadlessOutputFormat::StreamJson,
+            &Err("failed".into()),
+            |line| lines.push(line),
+        );
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["type"], "result");
+        assert_eq!(lines[0]["error"], "failed");
+        assert_eq!(lines[0]["is_error"], true);
+    }
+
+    #[tokio::test]
+    async fn headless_interrupt_drains_agent_and_keeps_usage_before_session_end() {
+        let directory = tempfile::tempdir().unwrap();
+        install_lifecycle_hooks(directory.path(), false).await;
+        let ledger = OnceLedger::new();
+        let abort = AtomicBool::new(false);
+        let interrupt = tokio::sync::Notify::new();
+        let mut report = HeadlessReport::default();
+        let mut notes = Vec::new();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_headless_with_hooks(
+                directory.path(),
+                "prompt",
+                &ledger,
+                &abort,
+                &interrupt,
+                |note| notes.push(note),
+                async {
+                    assert!(ledger.has_background());
+                    interrupt.notify_one();
+                    while !abort.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                    ledger.wait_for_background().await;
+                    ledger.defer_note("drained".into());
+                    report.observe(&crate::agent::messaging::AgentEvent::StatsUpdate {
+                        token_usage: Some(StarUsage {
+                            total_tokens: 17,
+                            ..Default::default()
+                        }),
+                    });
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("interrupt did not drain the agent");
+        assert!(result.is_err());
+        assert_eq!(notes, ["drained", "after", "end"]);
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("reason")).unwrap(),
+            "cancelled"
+        );
+        let events = std::fs::read_to_string(directory.path().join("lifecycle.log")).unwrap();
+        assert_eq!(
+            events.lines().collect::<Vec<_>>(),
+            [
+                "SessionStart",
+                "UserPromptSubmit",
+                "BeforeAgent",
+                "AfterAgent",
+                "SessionEnd"
+            ]
+        );
+        assert!(!ledger.has_background());
+        assert!(ledger.drain_results_since(0).is_empty());
+        let mut lines = Vec::new();
+        report.finish(&HeadlessOutputFormat::StreamJson, &result, |line| {
+            lines.push(line)
+        });
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["type"], "error");
+        assert_eq!(lines[1]["type"], "result");
+        assert_eq!(lines[1]["is_error"], true);
+        assert_eq!(lines[1]["usage"]["total_tokens"], 17);
+    }
+
     #[tokio::test]
     async fn headless_blocked_preflight_skips_agent_and_drains_stop_results() {
         let directory = tempfile::tempdir().unwrap();
@@ -1528,21 +1740,30 @@ mod headless_hook_tests {
             directory.path(),
             "blocked",
             &ledger,
-            &HeadlessOutputFormat::Text,
-            None,
+            &AtomicBool::new(false),
+            &tokio::sync::Notify::new(),
+            |_| {},
             async { panic!("blocked request reached agent") },
         )
         .await;
-        assert!(result.is_err());
+        assert!(result.as_ref().unwrap_err().to_string().contains("denied"));
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("reason")).unwrap(),
+            "hook_blocking_failure"
+        );
+        let mut lines = Vec::new();
+        HeadlessReport::default().finish(&HeadlessOutputFormat::StreamJson, &result, |line| {
+            lines.push(line)
+        });
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["type"], "error");
+        assert_eq!(lines[1]["type"], "result");
+        assert_eq!(lines[1]["error"], lines[0]["content"]);
+        assert!(lines[1]["error"].as_str().unwrap().contains("denied"));
         let events = std::fs::read_to_string(directory.path().join("lifecycle.log")).unwrap();
         assert_eq!(
             events.lines().collect::<Vec<_>>(),
-            [
-                "SessionStart",
-                "UserPromptSubmit",
-                "BeforeAgent",
-                "SessionEnd"
-            ]
+            ["SessionStart", "UserPromptSubmit", "SessionEnd"]
         );
         assert!(ledger.drain_results_since(0).is_empty());
         assert!(!ledger.has_background());

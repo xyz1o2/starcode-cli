@@ -365,38 +365,30 @@ impl StarAgentRunner {
             configured.subagent_hooks.clear();
             Ok(())
         };
-        let definition_hooks = configured.subagent_hooks.clone();
-        // 定义内 hooks 是额外的局部行为，不应屏蔽项目/用户级 hooks；两层
-        // 都执行，且各自仍由自己的 matcher/blocking 语义决定。
-        crate::agent::hooks::run_subagent_lifecycle_hook_for_owner(
-            &self.config,
-            &project_root,
-            ManagedHookEvent::SubagentStart,
-            &identity,
-            &prompt,
-            &kind,
-            "subagent_start",
-            None,
-            None,
-        )
-        .await;
-        if !definition_hooks.is_empty() {
-            crate::agent::hooks::run_subagent_lifecycle_hook_scoped(
-                &self.config,
-                &project_root,
+        let lifecycle = Arc::new(crate::agent::hooks::SubagentLifecycle {
+            parent: self.config.hook_once_ledger.clone(),
+            child: configured.hook_once_ledger.clone(),
+            root: project_root.clone(),
+            id: identity.clone(),
+            prompt,
+            kind,
+            definitions: configured.subagent_hooks.clone(),
+            stop_seen: Default::default(),
+        });
+        configured.subagent_lifecycle = Some(lifecycle.clone());
+        lifecycle
+            .run(
                 ManagedHookEvent::SubagentStart,
-                &identity,
-                &prompt,
-                &kind,
                 "subagent_start",
                 None,
                 None,
-                &definition_hooks,
+                false,
             )
             .await;
-        }
         let mut worktree = None;
-        let mut result = if let Err(error) = custom_configuration {
+        let mut result = if let Some(reason) = lifecycle.child.pending_stop() {
+            Err(SubAgentError::new(SubAgentErrorKind::Stopped, reason))
+        } else if let Err(error) = custom_configuration {
             Err(SubAgentError::new(
                 SubAgentErrorKind::InitializationFailed,
                 error,
@@ -457,6 +449,8 @@ impl StarAgentRunner {
         if let Some(hub) = &self.agent_hub {
             hub.lock().await.close_mailbox(&identity);
         }
+        // 不让后台脚本跨过 worktree 回收边界。
+        lifecycle.child.cancel_pending().await;
         if let Some(worktree) = worktree {
             let note = match worktree.finish().await {
                 Ok(true) => None,
@@ -494,41 +488,25 @@ impl StarAgentRunner {
             };
             result = Err(SubAgentError::new(SubAgentErrorKind::Stopped, message));
         }
-        let reason = result.as_ref().err().map(ToString::to_string);
-        crate::agent::hooks::run_subagent_lifecycle_hook_for_owner(
-            &self.config,
-            &project_root,
-            ManagedHookEvent::SubagentStop,
-            &identity,
-            &prompt,
-            &kind,
-            if stopped {
-                "subagent_stopped"
-            } else {
-                "subagent_stop"
-            },
-            Some(result.is_ok() && !stopped),
-            reason.clone(),
-        )
-        .await;
-        if !definition_hooks.is_empty() {
-            crate::agent::hooks::run_subagent_lifecycle_hook_scoped(
-                &self.config,
-                &project_root,
-                ManagedHookEvent::SubagentStop,
-                &identity,
-                &prompt,
-                &kind,
-                if stopped {
-                    "subagent_stopped"
-                } else {
-                    "subagent_stop"
-                },
-                Some(result.is_ok() && !stopped),
-                reason,
-                &definition_hooks,
-            )
-            .await;
+        if !lifecycle
+            .stop_seen
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            lifecycle
+                .run(
+                    ManagedHookEvent::SubagentStop,
+                    if stopped {
+                        "subagent_stopped"
+                    } else {
+                        "subagent_stop"
+                    },
+                    Some(result.is_ok() && !stopped),
+                    result.as_ref().err().map(ToString::to_string),
+                    false,
+                )
+                .await;
+            // 异常与主动停止只审计，不续跑或将阻断传给父会话。
+            lifecycle.child.cancel_pending().await;
         }
         result
     }
@@ -1622,14 +1600,11 @@ mod tests {
         .expect("turn-budget HTTP regression timed out");
     }
 
-    /// 真实流式入口必须消费自己的邮箱，且不能从配置里的另一个 hub 抢走 lead 来信。
-    #[tokio::test]
-    async fn child_stream_keeps_mailbox_identity_and_injected_hub() {
-        use crate::agent::messaging::{AgentMessage, Delivery, LEAD_IDENTITY};
-        use crate::core::agents::SubagentType;
+    async fn two_child_requests(
+        answer: &'static str,
+    ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1685,14 +1660,97 @@ mod tests {
                 }
                 requests.push(body_value);
                 let body = concat!(
-                    "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"child answer\"}}]}\n\n",
+                    "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{answer}\"}}]}\n\n",
                     "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
                     "data: [DONE]\n\n",
                 );
+                let body = body.replace("{answer}", answer);
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
             requests
         });
+        (endpoint, server)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subagent_stop_hook_restarts_child_once_without_leaking_to_parent() {
+        use crate::core::hooks::store::{save_store, HookStore};
+        let root = tempfile::tempdir().unwrap();
+        let hooks = [
+            ("SubagentStart", r#"printf '%s' '{"hookSpecificOutput":{"additionalContext":"child-start-only"}}'"#),
+            ("SubagentStop", r#"printf '%s\n' "$STAR_HOOK_STOP_HOOK_ACTIVE" >> active.log; printf 'child-recheck' >&2; exit 2"#),
+            ("Stop", "touch unexpected-parent-stop"),
+        ].into_iter().map(|(event, command)| serde_json::from_value(serde_json::json!({
+            "event":event, "name":event, "command":command, "enabled":true,
+            "timeout_secs":5, "created_at":0, "updated_at":0
+        })).unwrap()).collect();
+        save_store(root.path(), &HookStore { hooks }).await.unwrap();
+        let mut config = Config::new(crate::core::config::ConfigParameters {
+            target_dir: root.path().to_owned(),
+            cwd: root.path().to_owned(),
+            core_tools: Some(vec![]),
+            mcp_enabled: Some(false),
+            enable_agents: Some(false),
+            ..Default::default()
+        });
+        config.initialize().await.unwrap();
+        let (endpoint, server) = two_child_requests("child answer after verification").await;
+        let runner = StarAgentRunner::new(
+            StarClient::new(
+                "local-key",
+                Some("local-model".into()),
+                Some(endpoint),
+                Some(true),
+                None,
+            ),
+            Arc::new(config),
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            runner.run(
+                SubAgentRequest::new("inspect")
+                    .with_identity("hook-child")
+                    .with_max_rounds(4),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.output, "child answer after verification");
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let first = requests[0]["messages"].to_string();
+        assert!(first.contains("child-start-only"));
+        assert!(!first.contains("child-recheck"));
+        assert_eq!(
+            requests[1]["messages"]
+                .to_string()
+                .matches("child-recheck")
+                .count(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("active.log")).unwrap(),
+            "false\ntrue\n"
+        );
+        assert!(!root.path().join("unexpected-parent-stop").exists());
+        assert!(runner
+            .config
+            .hook_once_ledger
+            .drain_results_since(0)
+            .is_empty());
+    }
+
+    /// 真实流式入口必须消费自己的邮箱，且不能从配置里的另一个 hub 抢走 lead 来信。
+    #[tokio::test]
+    async fn child_stream_keeps_mailbox_identity_and_injected_hub() {
+        use crate::agent::messaging::{AgentMessage, Delivery, LEAD_IDENTITY};
+        use crate::core::agents::SubagentType;
+        let root = tempfile::tempdir().unwrap();
+        let (endpoint, server) = two_child_requests("child answer").await;
         struct StopServer(tokio::task::AbortHandle);
         impl Drop for StopServer {
             fn drop(&mut self) {

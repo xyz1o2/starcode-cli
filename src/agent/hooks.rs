@@ -1,4 +1,7 @@
-use crate::core::hooks::runner::{HookPermissionDecision, HookRunResult};
+use crate::core::hooks::runner::{
+    HookPermissionDecision, HookRunContext, HookRunResult, OnceLedger,
+};
+use crate::core::hooks::store::{ManagedHook, ManagedHookEvent};
 /// Agent hooks 统一使用显式会话目录和 once 账本，避免父子会话共享进程级状态。
 /// 异步执行由调用方等待；阻断型失败向上传播，通知型失败仅写文件日志。
 use crate::types::{StarToolCall, ToolResult};
@@ -20,8 +23,12 @@ impl ToolHookOutcome {
             (Some(Allow), _) | (_, Some(Allow)) => Some(Allow),
             _ => None,
         };
-        if other.updated_input.is_some() {
-            self.updated_input = other.updated_input;
+        if let Some(input) = other.updated_input {
+            // 后续 handler 换了输入时，旧 allow 不自动授权新参数。限制性决策仍保留。
+            if self.permission_decision == Some(Allow) && other.permission_decision.is_none() {
+                self.permission_decision = None;
+            }
+            self.updated_input = Some(input);
         }
     }
 }
@@ -30,6 +37,9 @@ fn tool_hook_outcome(results: &[HookRunResult], label: &str) -> Result<ToolHookO
     let mut outcome = ToolHookOutcome::default();
     let mut errors = Vec::new();
     for result in results {
+        if !result.output.continue_execution {
+            return Err(hook_result_reason(result));
+        }
         if !result.success && result.blocking {
             errors.push(format!(
                 "{} ({})",
@@ -70,11 +80,22 @@ fn consume_results(
         let blocked = !result.success && result.blocking;
         // additionalContext 即使 suppressOutput 也必须进模型；阻断原因只追加一次。
         let context = output.additional_context.clone().or_else(|| {
-            (result.success && !output.parsed_json && !result.stdout.trim().is_empty()
-                && matches!(result.event, ManagedHookEvent::SessionStart | ManagedHookEvent::UserPromptSubmit))
-                .then(|| result.stdout.clone())
+            (result.success
+                && !output.parsed_json
+                && !result.stdout.trim().is_empty()
+                && matches!(
+                    result.event,
+                    ManagedHookEvent::SessionStart | ManagedHookEvent::UserPromptSubmit
+                ))
+            .then(|| result.stdout.clone())
         });
-        let reason = (blocked && output.continue_execution)
+        // 门禁拒绝已经写入对应 tool_result，不再合成一条重复的用户指令。
+        // asyncRewake 的 exit 2 没有参与门禁，必须保留它的反馈。
+        let reported_by_tool = matches!(
+            result.event,
+            ManagedHookEvent::PreToolUse | ManagedHookEvent::PermissionRequest
+        ) && !result.background;
+        let reason = (blocked && output.continue_execution && !reported_by_tool)
             .then(|| hook_result_reason(&result));
         let context = match (context, reason) {
             (Some(context), Some(reason)) if context.trim() != reason.trim() => {
@@ -85,12 +106,20 @@ fn consume_results(
         };
         if let Some(context) = context.filter(|context| !context.trim().is_empty()) {
             messages.push(crate::types::StarMessage::user(format!(
-                "[Hook {}:{}]\n{}", result.event.as_str(), result.display_label(), context
+                "[Hook {}:{}]\n{}",
+                result.event.as_str(),
+                result.display_label(),
+                context
             )));
             injected = true;
         }
         if !output.continue_execution {
-            stopped = Some(output.stop_reason.clone().unwrap_or_else(|| hook_result_reason(&result)));
+            stopped = Some(
+                output
+                    .stop_reason
+                    .clone()
+                    .unwrap_or_else(|| hook_result_reason(&result)),
+            );
         }
     }
     match stopped {
@@ -116,7 +145,13 @@ impl crate::agent::agent_core::Agent {
         consume_results(
             self.config.hook_once_ledger.drain_results_since(start),
             messages,
-            |note| self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(note)),
+            |note| {
+                if self.stream_tx.is_some() {
+                    self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(note));
+                } else {
+                    self.config.hook_once_ledger.defer_note(note);
+                }
+            },
         )
     }
 
@@ -129,7 +164,8 @@ impl crate::agent::agent_core::Agent {
         status: &str,
         details: Option<Value>,
     ) -> Result<bool, String> {
-        let outcome = run_stage_hooks_scoped(&self.config, user_input, event, status, details).await;
+        let outcome =
+            run_stage_hooks_scoped(&self.config, user_input, event, status, details).await;
         let injected = self.consume_hook_results(messages)?;
         outcome.map(|()| injected)
     }
@@ -142,9 +178,13 @@ impl crate::agent::agent_core::Agent {
         details: Option<Value>,
     ) -> Result<Vec<crate::types::StarMessage>, String> {
         self.run_stage_hooks_and_consume(
-            messages, user_input, crate::core::hooks::store::ManagedHookEvent::BeforeModel,
-            "before_model", details,
-        ).await?;
+            messages,
+            user_input,
+            crate::core::hooks::store::ManagedHookEvent::BeforeModel,
+            "before_model",
+            details,
+        )
+        .await?;
         Ok(messages.clone())
     }
 
@@ -157,51 +197,81 @@ impl crate::agent::agent_core::Agent {
     ) -> Result<bool, crate::agent::messaging::AgentEvent> {
         use crate::agent::messaging::AgentEvent;
         if self.is_aborted() {
-            let _ = self.consume_hook_results(messages);
+            self.config.hook_once_ledger.cancel_pending().await;
             return Err(AgentEvent::Done);
         }
-        let mut injected = self.consume_hook_results(messages).map_err(AgentEvent::Error)?;
+        let mut injected = self
+            .consume_hook_results(messages)
+            .map_err(AgentEvent::Error)?;
         if !injected {
             if let Err(event) = self.wait_for_hook_rewake().await {
-                let _ = self.consume_hook_results(messages);
+                self.config.hook_once_ledger.cancel_pending().await;
                 return Err(event);
             }
-            injected = self.consume_hook_results(messages).map_err(AgentEvent::Error)?;
+            injected = self
+                .consume_hook_results(messages)
+                .map_err(AgentEvent::Error)?;
         }
         if injected {
             return Ok(true);
         }
-        // 阻断失败已进账本，消费器会将原因注入，而非把正常 Stop block 当错误结束。
-        let _ = run_stage_context_scoped(
-            &self.config,
-            crate::core::hooks::store::ManagedHookEvent::Stop,
-            crate::core::hooks::runner::HookRunContext {
-                user_message: user_input.to_owned(),
-                status: "stopped".to_owned(),
-                tool_name: None,
-                tool_arguments: None,
-                tool_success: None,
-                stop_reason: Some("completed".to_owned()),
-                stop_hook_active: *stop_hook_active,
-                tool_call_id: None,
-            },
-        ).await;
+        // 子代理仍处于原来的预算和上下文内；退出后的 runner 只补发未曾到达此处的终态。
+        let stop = async {
+            if let Some(child) = &self.config.subagent_lifecycle {
+                child
+                    .run(
+                        ManagedHookEvent::SubagentStop,
+                        "subagent_stop",
+                        Some(true),
+                        None,
+                        *stop_hook_active,
+                    )
+                    .await;
+            } else {
+                let root = self.config.session_hook_root().ok();
+                crate::runtime::hooks::run_stop_hooks(
+                    root.as_deref(),
+                    user_input,
+                    "completed",
+                    &self.config.hook_once_ledger,
+                    *stop_hook_active,
+                )
+                .await;
+            }
+        };
+        if let Some(token) = &self.abort_token {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {self.config.hook_once_ledger.cancel_pending().await; return Err(AgentEvent::Done);},
+                _ = stop => {}
+            }
+        } else {
+            stop.await;
+        }
+        let before_stop = messages.len();
         if self.is_aborted() {
             // 排空本次同步结果，避免 continue:false 污染下一条用户请求。
-            let _ = self.consume_hook_results(messages);
+            self.config.hook_once_ledger.cancel_pending().await;
             return Err(AgentEvent::Done);
         }
-        injected = self.consume_hook_results(messages).map_err(AgentEvent::Error)?;
+        injected = self
+            .consume_hook_results(messages)
+            .map_err(AgentEvent::Error)?;
         if !injected {
             if let Err(event) = self.wait_for_hook_rewake().await {
-                let _ = self.consume_hook_results(messages);
+                self.config.hook_once_ledger.cancel_pending().await;
                 return Err(event);
             }
-            injected = self.consume_hook_results(messages).map_err(AgentEvent::Error)?;
+            injected = self
+                .consume_hook_results(messages)
+                .map_err(AgentEvent::Error)?;
         }
-        if injected {
-            *stop_hook_active = true;
+        // 脚本即使忽略 stop_hook_active，也不能反复唤醒同一条用户请求。
+        if injected && *stop_hook_active {
+            messages.truncate(before_stop);
+            return Ok(false);
         }
+        *stop_hook_active |= injected;
         Ok(injected)
     }
 
@@ -254,14 +324,23 @@ mod scoped_tests {
             "name": event.as_str(), "event": event, "command": command,
             "timeout_secs": 5, "blocking": false, "enabled": true,
             "created_at": 0, "updated_at": 0
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn result(event: ManagedHookEvent) -> HookRunResult {
         HookRunResult {
-            name: "test".into(), event, blocking: false, success: true,
-            exit_code: Some(0), stdout: String::new(), stderr: String::new(),
-            error: None, status_message: None, output: Default::default(),
+            background: false,
+            name: "test".into(),
+            event,
+            blocking: false,
+            success: true,
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            error: None,
+            status_message: None,
+            output: Default::default(),
         }
     }
 
@@ -279,7 +358,15 @@ mod scoped_tests {
         blocked.output.additional_context = Some("must verify".into());
         assert!(consume_results(vec![blocked], &mut messages, |_| {}).unwrap());
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].content.as_ref().unwrap().matches("must verify").count(), 1);
+        assert_eq!(
+            messages[0]
+                .content
+                .as_ref()
+                .unwrap()
+                .matches("must verify")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -295,11 +382,18 @@ mod scoped_tests {
         hidden.output.system_message = Some("hidden note".into());
         hidden.output.additional_context = Some("hidden context".into());
         hidden.output.suppress_output = true;
-        agent.config.hook_once_ledger.record_results(&[visible, hidden]);
+        agent
+            .config
+            .hook_once_ledger
+            .record_results(&[visible, hidden]);
         let mut messages = Vec::new();
         assert!(agent.consume_hook_results(&mut messages).unwrap());
         assert_eq!(messages.len(), 2);
-        assert!(messages[1].content.as_ref().unwrap().contains("hidden context"));
+        assert!(messages[1]
+            .content
+            .as_ref()
+            .unwrap()
+            .contains("hidden context"));
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
         assert!(!agent.consume_hook_results(&mut messages).unwrap());
@@ -309,14 +403,30 @@ mod scoped_tests {
     #[tokio::test]
     async fn before_model_context_is_visible_in_the_same_request() {
         let (directory, agent) = fixture().await;
-        save_store(directory.path(), &HookStore { hooks: vec![hook(
-            ManagedHookEvent::BeforeModel,
-            r#"printf '%s' '{"hookSpecificOutput":{"additionalContext":"same request"}}'"#,
-        )] }).await.unwrap();
+        save_store(
+            directory.path(),
+            &HookStore {
+                hooks: vec![hook(
+                    ManagedHookEvent::BeforeModel,
+                    r#"printf '%s' '{"hookSpecificOutput":{"additionalContext":"same request"}}'"#,
+                )],
+            },
+        )
+        .await
+        .unwrap();
         let mut messages = vec![crate::types::StarMessage::user("task")];
-        let request = agent.prepare_model_messages_with_hooks(&mut messages, "task", None).await.unwrap();
+        let request = agent
+            .prepare_model_messages_with_hooks(&mut messages, "task", None)
+            .await
+            .unwrap();
         assert_eq!(messages.len(), 2);
-        assert!(request.last().unwrap().content.as_ref().unwrap().contains("same request"));
+        assert!(request
+            .last()
+            .unwrap()
+            .content
+            .as_ref()
+            .unwrap()
+            .contains("same request"));
         assert!(!agent.consume_hook_results(&mut messages).unwrap());
     }
 
@@ -330,34 +440,98 @@ mod scoped_tests {
             let command = format!(
                 "printf '%s\\n' \"$STAR_HOOK_STOP_HOOK_ACTIVE\" >> stop-active.log; if [ \"$STAR_HOOK_STOP_HOOK_ACTIVE\" != true ]; then {block}; fi"
             );
-            save_store(directory.path(), &HookStore { hooks: vec![hook(ManagedHookEvent::Stop, &command)] }).await.unwrap();
+            save_store(
+                directory.path(),
+                &HookStore {
+                    hooks: vec![hook(ManagedHookEvent::Stop, &command)],
+                },
+            )
+            .await
+            .unwrap();
             let mut messages = Vec::new();
             let mut active = false;
-            assert!(agent.run_completion_hooks("task", &mut messages, &mut active).await.unwrap());
+            assert!(agent
+                .run_completion_hooks("task", &mut messages, &mut active)
+                .await
+                .unwrap());
             assert!(active);
             assert_eq!(messages.len(), 1);
-            assert!(messages[0].content.as_ref().unwrap().contains("finish verification"));
-            assert!(!agent.run_completion_hooks("task", &mut messages, &mut active).await.unwrap());
-            assert_eq!(std::fs::read_to_string(directory.path().join("stop-active.log")).unwrap(), "false\ntrue\n");
+            assert!(messages[0]
+                .content
+                .as_ref()
+                .unwrap()
+                .contains("finish verification"));
+            assert!(!agent
+                .run_completion_hooks("task", &mut messages, &mut active)
+                .await
+                .unwrap());
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("stop-active.log")).unwrap(),
+                "false\ntrue\n"
+            );
             let token = tokio_util::sync::CancellationToken::new();
             token.cancel();
             agent.abort_token = Some(token);
-            assert!(matches!(agent.run_completion_hooks("task", &mut messages, &mut active).await, Err(crate::agent::messaging::AgentEvent::Done)));
-            assert_eq!(std::fs::read_to_string(directory.path().join("stop-active.log")).unwrap(), "false\ntrue\n");
+            assert!(matches!(
+                agent
+                    .run_completion_hooks("task", &mut messages, &mut active)
+                    .await,
+                Err(crate::agent::messaging::AgentEvent::Done)
+            ));
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("stop-active.log")).unwrap(),
+                "false\ntrue\n"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn stop_hook_ignoring_active_cannot_loop() {
+        let (directory, agent) = fixture().await;
+        save_store(
+            directory.path(),
+            &HookStore {
+                hooks: vec![hook(ManagedHookEvent::Stop, "printf verify >&2; exit 2")],
+            },
+        )
+        .await
+        .unwrap();
+        let mut active = false;
+        let mut messages = Vec::new();
+        for expected in [true, false] {
+            let restart = agent
+                .run_completion_hooks("task", &mut messages, &mut active)
+                .await;
+            assert_eq!(restart.unwrap(), expected);
+            assert!(active);
+            assert_eq!(messages.len(), 1);
+        }
+        assert!(!agent.consume_hook_results(&mut messages).unwrap());
     }
 
     #[tokio::test]
     async fn continue_false_stops_before_caller_execution_and_does_not_leak() {
         for event in [ManagedHookEvent::BeforeModel, ManagedHookEvent::AfterModel] {
             let (directory, agent) = fixture().await;
-            save_store(directory.path(), &HookStore { hooks: vec![hook(
-                event.clone(), r#"printf '%s' '{"continue":false,"stopReason":"stop this turn"}'"#,
-            )] }).await.unwrap();
+            save_store(
+                directory.path(),
+                &HookStore {
+                    hooks: vec![hook(
+                        event.clone(),
+                        r#"printf '%s' '{"continue":false,"stopReason":"stop this turn"}'"#,
+                    )],
+                },
+            )
+            .await
+            .unwrap();
             let mut messages = Vec::new();
             let mut executed = false;
-            let outcome = agent.run_stage_hooks_and_consume(&mut messages, "task", event, "test", None).await;
-            if outcome.is_ok() { executed = true; }
+            let outcome = agent
+                .run_stage_hooks_and_consume(&mut messages, "task", event, "test", None)
+                .await;
+            if outcome.is_ok() {
+                executed = true;
+            }
             assert_eq!(outcome, Err("stop this turn".into()));
             assert!(!executed);
             assert!(!agent.consume_hook_results(&mut messages).unwrap());
@@ -368,28 +542,77 @@ mod scoped_tests {
     async fn async_rewake_wait_is_cancellable_and_only_context_restarts() {
         for exit_two in [false, true] {
             let (directory, mut agent) = fixture().await;
-            let mut background = hook(ManagedHookEvent::PostToolUse, if exit_two {
-                "printf 'background verify' >&2; exit 2"
-            } else { "true" });
+            let mut background = hook(
+                ManagedHookEvent::PostToolUse,
+                if exit_two {
+                    "printf 'background verify' >&2; exit 2"
+                } else {
+                    "true"
+                },
+            );
             background.async_rewake = true;
-            save_store(directory.path(), &HookStore { hooks: vec![background] }).await.unwrap();
-            run_stage_hooks_scoped(&agent.config, "task", ManagedHookEvent::PostToolUse, "test", None).await.unwrap();
+            save_store(
+                directory.path(),
+                &HookStore {
+                    hooks: vec![background],
+                },
+            )
+            .await
+            .unwrap();
+            run_stage_hooks_scoped(
+                &agent.config,
+                "task",
+                ManagedHookEvent::PostToolUse,
+                "test",
+                None,
+            )
+            .await
+            .unwrap();
             let mut messages = Vec::new();
             let mut active = false;
-            assert_eq!(agent.run_completion_hooks("task", &mut messages, &mut active).await.unwrap(), exit_two);
+            assert_eq!(
+                agent
+                    .run_completion_hooks("task", &mut messages, &mut active)
+                    .await
+                    .unwrap(),
+                exit_two
+            );
             assert_eq!(messages.len(), usize::from(exit_two));
 
             let mut slow = hook(ManagedHookEvent::PostToolUse, "sleep 1");
             slow.async_rewake = true;
-            save_store(directory.path(), &HookStore { hooks: vec![slow] }).await.unwrap();
-            run_stage_hooks_scoped(&agent.config, "task", ManagedHookEvent::PostToolUse, "test", None).await.unwrap();
+            save_store(directory.path(), &HookStore { hooks: vec![slow] })
+                .await
+                .unwrap();
+            run_stage_hooks_scoped(
+                &agent.config,
+                "task",
+                ManagedHookEvent::PostToolUse,
+                "test",
+                None,
+            )
+            .await
+            .unwrap();
             let token = tokio_util::sync::CancellationToken::new();
             agent.abort_token = Some(token.clone());
-            let cancel = async { tokio::task::yield_now().await; token.cancel(); };
-            let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-                tokio::join!(agent.run_completion_hooks("task", &mut messages, &mut active), cancel)
-            }).await.expect("rewake wait must observe abort");
-            assert!(matches!(outcome, Err(crate::agent::messaging::AgentEvent::Done)));
+            let cancel = async {
+                tokio::task::yield_now().await;
+                token.cancel();
+            };
+            let (outcome, ()) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                    tokio::join!(
+                        agent.run_completion_hooks("task", &mut messages, &mut active),
+                        cancel
+                    )
+                })
+                .await
+                .expect("rewake wait must observe abort");
+            assert!(matches!(
+                outcome,
+                Err(crate::agent::messaging::AgentEvent::Done)
+            ));
+            assert!(!agent.config.hook_once_ledger.has_background());
         }
     }
 
@@ -426,7 +649,9 @@ mod scoped_tests {
             },
         };
         for current in [&config, &config.clone()] {
-            run_permission_request_hook_scoped(current, &call, "test").await;
+            run_permission_request_hook_scoped(current, &call, "test")
+                .await
+                .unwrap();
             run_permission_denied_hook_scoped(current, &call, "denied").await;
             run_post_tool_failure_hooks_scoped(current, &call, "failed").await;
         }
@@ -440,8 +665,12 @@ mod scoped_tests {
         );
         let mut child = config.clone();
         child.reset_hook_once_ledger();
-        run_permission_request_hook_scoped(&child, &call, "child").await;
-        run_permission_request_hook_scoped(&config, &call, "parent").await;
+        run_permission_request_hook_scoped(&child, &call, "child")
+            .await
+            .unwrap();
+        run_permission_request_hook_scoped(&config, &call, "parent")
+            .await
+            .unwrap();
         assert_eq!(read_log().lines().count(), 4);
     }
 }
@@ -475,7 +704,20 @@ pub(crate) async fn run_session_hooks(
     context: &crate::core::hooks::runner::HookRunContext,
 ) -> Result<Vec<crate::core::hooks::runner::HookRunResult>, String> {
     let root = config.session_hook_root()?;
-    let hooks = crate::core::hooks::store::list_hooks(&root).await?;
+    let mut hooks = crate::core::hooks::store::list_hooks(&root).await?;
+    // 工具的前、后置事件已有独立的定义级分发，不能在这里再次执行。
+    if matches!(
+        event,
+        ManagedHookEvent::PermissionRequest | ManagedHookEvent::PermissionDenied
+    ) {
+        hooks.extend(
+            config
+                .subagent_hooks
+                .iter()
+                .filter(|h| h.event == event)
+                .cloned(),
+        );
+    }
     let results = crate::core::hooks::runner::run_defined_hooks_scoped(
         &root,
         event,
@@ -540,7 +782,13 @@ async fn run_stage_context_scoped(
             return Ok(());
         }
     };
-    if !hooks_maybe_enabled_for_event(&root, event.clone()).await {
+    if !(event == ManagedHookEvent::PermissionDenied
+        && config
+            .subagent_hooks
+            .iter()
+            .any(|h| h.enabled && h.event == event))
+        && !hooks_maybe_enabled_for_event(&root, event.clone()).await
+    {
         return Ok(());
     }
     let event_name = event.as_str().to_string();
@@ -662,65 +910,70 @@ pub(crate) async fn run_post_tool_failure_hooks_scoped(
     .await;
 }
 
-/// 会话账本版子代理生命周期 hook（项目/用户级）。
-/// `ledger_config` 为生命周期所有者（父会话）的 Config：Start/Stop 都用父账本，
-/// 子代理派生 Config 的账本只服务子代理自己会话内的 hooks。
-pub(crate) async fn run_subagent_lifecycle_hook_for_owner(
-    ledger_config: &crate::core::config::Config,
-    project_root: &std::path::Path,
-    event: crate::core::hooks::store::ManagedHookEvent,
-    agent_id: &str,
-    prompt: &str,
-    subagent_type: &str,
-    status: &str,
-    success: Option<bool>,
-    reason: Option<String>,
-) {
-    let details = serde_json::json!({
-        "agent_id": agent_id,
-        "description": prompt,
-        "subagent_type": subagent_type,
-    });
-    let context = crate::core::hooks::runner::HookRunContext {
-        user_message: prompt.to_owned(),
-        status: status.to_owned(),
-        tool_name: Some(
-            crate::core::agents::SubagentType::from_name(subagent_type)
-                .map(|kind| kind.user_facing_name().to_owned())
-                .unwrap_or_else(|| subagent_type.to_owned()),
-        ),
-        tool_arguments: Some(details.to_string()),
-        tool_success: success,
-        stop_reason: reason,
-        stop_hook_active: false,
-        tool_call_id: None,
-    };
-    let result = match crate::core::hooks::store::list_hooks(project_root).await {
-        Ok(hooks) => {
-            crate::core::hooks::runner::run_defined_hooks_scoped(
-                project_root,
-                event,
-                &context,
-                &hooks,
-                Some(&ledger_config.hook_once_ledger),
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    };
-    match result {
-        Ok(results) => {
-            for result in results.into_iter().filter(|result| !result.success) {
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[WARN] {status} hook [{}] failed: {}",
-                    result.display_label(),
-                    hook_result_reason(&result)
-                ));
+/// 启动时冻结发起目录。父级只负责生命周期 once，输出、异步任务和续跑均归子会话。
+pub(crate) struct SubagentLifecycle {
+    pub root: std::path::PathBuf,
+    pub parent: OnceLedger,
+    pub child: OnceLedger,
+    pub id: String,
+    pub prompt: String,
+    pub kind: String,
+    pub definitions: Vec<ManagedHook>,
+    pub stop_seen: std::sync::atomic::AtomicBool,
+}
+
+impl SubagentLifecycle {
+    pub(crate) async fn run(
+        &self,
+        event: ManagedHookEvent,
+        status: &str,
+        success: Option<bool>,
+        reason: Option<String>,
+        active: bool,
+    ) {
+        let context = HookRunContext {
+            user_message: self.prompt.clone(),
+            status: status.to_owned(),
+            tool_name: Some(
+                crate::core::agents::SubagentType::from_name(&self.kind)
+                    .map(|kind| kind.user_facing_name().to_owned())
+                    .unwrap_or_else(|| self.kind.clone()),
+            ),
+            tool_arguments: Some(
+                serde_json::json!({
+                    "agent_id": self.id, "description": self.prompt, "subagent_type": self.kind,
+                })
+                .to_string(),
+            ),
+            tool_success: success,
+            stop_reason: reason,
+            stop_hook_active: active,
+            tool_call_id: None,
+        };
+        let mut hooks = match crate::core::hooks::store::list_hooks(&self.root).await {
+            Ok(hooks) => hooks,
+            Err(error) => {
+                crate::utils::logging::append_debug_log_line(&format!("[WARN] {status}: {error}"));
+                Vec::new()
             }
+        };
+        hooks.extend(self.definitions.iter().cloned());
+        if event == ManagedHookEvent::SubagentStop {
+            self.stop_seen
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        Err(error) => crate::utils::logging::append_debug_log_line(&format!(
-            "[WARN] {status} hook engine error: {error}"
-        )),
+        if let Err(error) = crate::core::hooks::runner::run_with_owner(
+            &self.root,
+            event,
+            &context,
+            &hooks,
+            Some(&self.child),
+            Some(&self.parent),
+        )
+        .await
+        {
+            crate::utils::logging::append_debug_log_line(&format!("[WARN] {status}: {error}"));
+        }
     }
 }
 
@@ -749,6 +1002,7 @@ pub(crate) async fn run_post_compact_hook_scoped(
     after_tokens: usize,
 ) {
     let details = Some(serde_json::json!({
+        "trigger": "auto",
         "before_tokens": before_tokens,
         "after_tokens": after_tokens,
     }));
@@ -797,6 +1051,17 @@ pub(crate) async fn run_pre_tool_hooks_scoped(
     tool_hook_outcome(&results, "PreToolUse")
 }
 
+pub(super) fn tool_failure_reason(result: &ToolResult) -> Option<String> {
+    (!result.success).then(|| {
+        result
+            .error
+            .as_ref()
+            .or(result.output.as_ref())
+            .cloned()
+            .unwrap_or_else(|| "tool failed".to_owned())
+    })
+}
+
 /// 会话账本版 PostToolUse（失败仅记日志）。
 pub(crate) async fn run_post_tool_hooks_scoped(
     config: &crate::core::config::Config,
@@ -817,7 +1082,7 @@ pub(crate) async fn run_post_tool_hooks_scoped(
         tool_name: Some(tool_call.function.name.clone()),
         tool_arguments: Some(tool_call.function.arguments.clone()),
         tool_success: Some(result.success),
-        stop_reason: result.error.clone(),
+        stop_reason: tool_failure_reason(result),
         stop_hook_active: false,
         tool_call_id: Some(tool_call.id.clone()),
     };
@@ -839,49 +1104,6 @@ pub(crate) async fn run_post_tool_hooks_scoped(
                 tool_call.function.name, err
             ));
         }
-    }
-}
-
-/// 会话账本版子代理生命周期 hook；`ledger_config` 为生命周期所有者的 Config。
-pub(crate) async fn run_subagent_lifecycle_hook_scoped(
-    ledger_config: &crate::core::config::Config,
-    project_root: &std::path::Path,
-    event: crate::core::hooks::store::ManagedHookEvent,
-    agent_id: &str,
-    prompt: &str,
-    subagent_type: &str,
-    status: &str,
-    success: Option<bool>,
-    reason: Option<String>,
-    hooks: &[crate::core::hooks::store::ManagedHook],
-) {
-    let details = serde_json::json!({
-        "agent_id": agent_id,
-        "description": prompt,
-        "subagent_type": subagent_type,
-    });
-    let context = crate::core::hooks::runner::HookRunContext {
-        user_message: prompt.to_owned(),
-        status: status.to_owned(),
-        tool_name: Some(subagent_type.to_owned()),
-        tool_arguments: Some(details.to_string()),
-        tool_success: success,
-        stop_reason: reason,
-        stop_hook_active: false,
-        tool_call_id: None,
-    };
-    if let Err(error) = crate::core::hooks::runner::run_defined_hooks_scoped(
-        project_root,
-        event,
-        &context,
-        hooks,
-        Some(&ledger_config.hook_once_ledger),
-    )
-    .await
-    {
-        crate::utils::logging::append_debug_log_line(&format!(
-            "[WARN] {status} definition hook failed: {error}"
-        ));
     }
 }
 
@@ -936,22 +1158,30 @@ pub(crate) async fn run_defined_post_tool_hooks_scoped(
         tool_name: Some(tool_call.function.name.clone()),
         tool_arguments: Some(tool_call.function.arguments.clone()),
         tool_success: Some(result.success),
-        stop_reason: result.error.clone(),
+        stop_reason: tool_failure_reason(result),
         stop_hook_active: false,
         tool_call_id: Some(tool_call.id.clone()),
     };
-    // 失败事件与成功事件各执行一次，定义级 hook 也能提供恢复上下文。
-    let event = if result.success {
-        crate::core::hooks::store::ManagedHookEvent::PostToolUse
-    } else {
-        crate::core::hooks::store::ManagedHookEvent::PostToolUseFailure
-    };
-    match crate::core::hooks::runner::run_defined_hooks_scoped(
-        &root, event, &context, definitions, Some(&config.hook_once_ledger),
-    ).await {
-        Ok(_) => {},
-        Err(error) => crate::utils::logging::append_debug_log_line(&format!(
-            "[WARN] custom post tool hook failed: {error}"
-        )),
+    use crate::core::hooks::store::ManagedHookEvent::{PostToolUse, PostToolUseFailure};
+    // 完成审计覆盖所有已执行调用，失败时再用同一份调用信息发出失败事件。
+    let mut context = context;
+    for event in std::iter::once(PostToolUse).chain((!result.success).then_some(PostToolUseFailure))
+    {
+        if event == PostToolUseFailure {
+            context.status = "post_tool_use_failure".to_owned();
+        }
+        if let Err(error) = crate::core::hooks::runner::run_defined_hooks_scoped(
+            &root,
+            event,
+            &context,
+            definitions,
+            Some(&config.hook_once_ledger),
+        )
+        .await
+        {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[WARN] custom post tool hook failed: {error}"
+            ));
+        }
     }
 }
