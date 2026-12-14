@@ -993,6 +993,83 @@ mod tests {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
+    #[derive(Debug)]
+    struct FailedSummary;
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmClient for FailedSummary {
+        async fn chat_completion(
+            &self,
+            messages: Vec<crate::types::StarMessage>,
+            _tools: Option<Vec<crate::types::StarTool>>,
+        ) -> Result<crate::types::StarResponse, Box<dyn std::error::Error + Send + Sync>> {
+            let prompt = messages[0].content.as_deref().unwrap();
+            assert!(prompt.contains("preserve migration details"));
+            assert!(prompt.contains("early history"));
+            assert!(!prompt.contains("recent message"));
+            Err("HTTP 503: private provider details".into())
+        }
+
+        fn get_model_info(&self) -> Option<crate::llm::ModelInfo> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_compact_failure_keeps_session_and_emits_only_error_after_start() {
+        use crate::types::StarMessage;
+
+        crate::core::i18n::reset_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let mut agent = StarAgent::new_for_runtime_settings_test().await;
+        let inner: &mut crate::agent::Agent = &mut agent;
+        inner.client = inner
+            .client
+            .clone()
+            .with_inner_for_test(Box::new(FailedSummary));
+        inner
+            .config
+            .set_session_hook_root(root.path().to_owned())
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use crate::core::hooks::store::{save_store, HookStore};
+            let hook = serde_json::from_value(serde_json::json!({
+                "name": "record-post", "event": "PostCompact", "matcher": "manual",
+                "command": "touch post-ran", "timeout_secs": 5, "blocking": false,
+                "enabled": true, "created_at": 0, "updated_at": 0
+            }))
+            .unwrap();
+            save_store(root.path(), &HookStore { hooks: vec![hook] })
+                .await
+                .unwrap();
+        }
+        let mut history = vec![StarMessage::user("early history ".repeat(200))];
+        history.extend(vec![StarMessage::assistant("recent message"); 8]);
+        agent.replace_session_context(history, vec!["pending".into()]);
+        let before = serde_json::to_value(agent.session_context_snapshot()).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let focus = Some("preserve migration details".into());
+        handle_compress_request(&mut agent, &tx, 42, focus).await;
+        assert!(matches!(rx.try_recv(), Ok(StreamMessage::Start { .. })));
+        let StreamMessage::Error { message_id, error } = rx.try_recv().unwrap() else {
+            panic!("expected a compression error without a success trace");
+        };
+        assert_eq!(message_id, 42);
+        let reason = crate::llm::LlmErrorKind::ServerError.label();
+        assert_eq!(
+            error,
+            crate::core::i18n::t1("agent.compact.request_failed").replace("{reason}", &reason)
+        );
+        assert!(!error.contains("private provider details"));
+        assert!(rx.try_recv().is_err());
+        assert!(!root.path().join("post-ran").exists());
+        assert_eq!(
+            serde_json::to_value(agent.session_context_snapshot()).unwrap(),
+            before
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn manual_compact_hooks_share_once_across_idle_and_deferred_requests() {
@@ -1047,7 +1124,8 @@ mod tests {
             message_id,
             instructions: None,
         };
-        agent.replace_session_context(vec![StarMessage::user("short")], vec![]);
+        // 刚好只剩保留段，不能提前消费一次性 PreCompact。
+        agent.replace_session_context(vec![StarMessage::user("short"); 8], vec![]);
         handle_request(&mut agent, &tx, request(1)).await;
         assert!(matches!(rx.recv().await, Some(StreamMessage::Start { .. })));
         assert!(matches!(
@@ -1056,7 +1134,9 @@ mod tests {
         ));
         assert!(matches!(rx.recv().await, Some(StreamMessage::Done { .. })));
 
-        agent.replace_session_context(vec![StarMessage::assistant("history"); 12], vec![]);
+        // 历史正文要足够长，计入续跑提示后仍能实际减少 token。
+        let history = vec![StarMessage::assistant("history ".repeat(100)); 12];
+        agent.replace_session_context(history, vec![]);
         handle_request(&mut agent, &tx, request(2)).await;
         assert!(matches!(rx.recv().await, Some(StreamMessage::Start { .. })));
         let blocked = rx.try_recv().unwrap();

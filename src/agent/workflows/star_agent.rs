@@ -885,6 +885,9 @@ impl StarAgent {
                 None,
             ));
         }
+        if result.decision == "force_skipped_ineffective" {
+            return Ok((crate::core::i18n::t1("agent.compact.no_savings"), None));
+        }
         if !result.was_compacted {
             return Ok((
                 format!(

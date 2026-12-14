@@ -65,8 +65,8 @@ impl Agent {
                 instructions,
             )
             .await?;
-        self.session_messages = result.messages.clone();
         if result.was_compacted {
+            self.session_messages = result.messages.clone();
             let post = crate::runtime::hooks::run_manual_compact_hooks(
                 root.as_deref(),
                 ledger,
