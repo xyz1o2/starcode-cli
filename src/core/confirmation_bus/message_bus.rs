@@ -119,6 +119,11 @@ impl MessageBus {
         policy_engine.set_auto_classifier_for(classifier, transcript_provider);
     }
 
+    /// 没有独立审批模型时撤销上次安装，保留本地权限检查。
+    pub(crate) async fn clear_auto_classifier(&self) {
+        self.policy_engine.write().await.clear_auto_classifier();
+    }
+
     /// auto 分类器统计（诊断用）。
     pub async fn auto_classifier_stats(&self) -> crate::core::auto_mode::service::ClassifierStats {
         self.policy_engine.read().await.auto_classifier_stats()

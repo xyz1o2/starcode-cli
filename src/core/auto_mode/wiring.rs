@@ -34,9 +34,7 @@ fn env_flag(name: &str, default_value: bool) -> bool {
 
 /// 分类器是否启用。
 ///
-/// 默认**启用** —— auto 档位的意义就是"AI 自主判定"。没有分类器时它退回
-/// 本地护栏，只读工具免确认、危险命令弹框，比 `acceptEdits` 宽松但没有
-/// 自主判断能力。
+/// 默认允许装配独立分类模型。没有合适模型时保留本地规则，未决操作交给用户确认。
 ///
 /// `STAR_AUTO_MODE_CLASSIFIER=0` 可以关掉，回到纯本地护栏。
 pub fn classifier_enabled() -> bool {
@@ -47,15 +45,13 @@ pub fn classifier_enabled() -> bool {
 ///
 /// 优先级：
 /// 1. `STAR_AUTO_MODE_CLASSIFIER_MODEL`（显式指定）；
-/// 2. provider 解析出的 `small_fast_model`（"小而快"的副模型）；
-/// 3. `None` —— 用 client 自己的模型。
+/// 2. provider 解析出的 `small_fast_model`（副模型）。
 ///
-/// 分类任务短、频率高，用主模型既慢又贵，所以副模型是首选。
+/// 没有独立模型时返回 `None`，审批请求不得隐式发给主模型。
 pub async fn resolve_classifier_model(client: &crate::llm::client::StarClient) -> Option<String> {
     if let Ok(explicit) = std::env::var(ENV_CLASSIFIER_MODEL) {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+        if !explicit.trim().is_empty() {
+            return independent_model(&explicit, &client.model);
         }
     }
 
@@ -81,21 +77,25 @@ pub async fn resolve_classifier_model(client: &crate::llm::client::StarClient) -
         &settings,
     );
 
-    let selected = select_classifier_model(
+    select_classifier_model(
         resolved.small_fast_model.value.as_deref(),
         resolved.small_fast_model.source.kind,
-    );
-    if selected.is_none() {
-        crate::utils::logging::append_debug_log_line(&format!(
-            "[AutoMode] small_fast_model from {} is not usable as the classifier model — \
-             falling back to the client's own model",
-            resolved.small_fast_model.source.kind
-        ));
-    }
-    selected
+    )
+    .and_then(|candidate| independent_model(&candidate, &client.model))
 }
 
-/// 外部工具的副模型未绑定当前 client 的端点和凭据，保守回退到 client 自身模型。
+/// 兼容网关可能为同一模型添加提供方前缀，比较时也检查末段名称。
+fn independent_model(candidate: &str, main: &str) -> Option<String> {
+    let candidate = candidate.trim();
+    let name = candidate.rsplit('/').next()?;
+    let main_name = main.trim().rsplit('/').next()?;
+    if name.is_empty() || name.eq_ignore_ascii_case(main_name) {
+        return None;
+    }
+    Some(candidate.to_owned())
+}
+
+/// 外部工具的副模型未绑定当前 client 的端点和凭据，跳过该来源。
 /// 显式分类器模型在调用前已处理，不受此过滤影响。
 fn select_classifier_model(candidate: Option<&str>, source_kind: &str) -> Option<String> {
     let candidate = candidate.map(str::trim).filter(|c| !c.is_empty())?;
@@ -120,13 +120,18 @@ pub async fn install_auto_classifier(
     global_state: &Arc<crate::core::state::GlobalState>,
 ) -> bool {
     if !classifier_enabled() {
+        message_bus.clear_auto_classifier().await;
         crate::utils::logging::append_debug_log_line(
             "[AutoMode] LLM classifier disabled by env — using local guardrails only",
         );
         return false;
     }
 
-    let model = resolve_classifier_model(client).await;
+    let Some(model) = resolve_classifier_model(client).await else {
+        // 多轮或子代理可复用总线，不能沿用上一轮装配的分类器。
+        message_bus.clear_auto_classifier().await;
+        return false;
+    };
     let timeout_secs = LlmAutoModeClassifier::timeout_from_env();
 
     // 熔断包装：provider 挂掉时不让每个工具调用都白等一次超时。
@@ -136,7 +141,7 @@ pub async fn install_auto_classifier(
         crate::core::auto_mode::service::CircuitBreakingClassifier::new(
             Arc::new(LlmAutoModeClassifier::new(
                 client.clone(),
-                model.clone(),
+                Some(model.clone()),
                 timeout_secs,
             )),
             breaker_threshold,
@@ -220,8 +225,7 @@ mod tests {
         assert_eq!(picked.as_deref(), Some("small-fast-model"));
     }
 
-    /// 外部工具配置采纳来的副模型：**无法确认**与当前 provider 匹配 →
-    /// 放弃，退回 client 自己的模型（`None`），而不是拿它去撞网关。
+    /// 外部工具配置的副模型无法确认与当前 provider 匹配，跳过装配。
     #[test]
     fn externally_adopted_small_fast_model_is_not_adopted() {
         let picked = select_classifier_model(
@@ -234,13 +238,54 @@ mod tests {
         );
     }
 
-    /// 没有候选（provider 没配副模型）→ `None` = 用 client 自己的模型。
-    ///
-    /// 这是**正常**路径，不是「没有分类器」：分类器照样装上，只是模型名
-    /// 留空，由 client 用当前模型跑分类。
     #[test]
-    fn no_candidate_means_use_the_client_model() {
+    fn classification_requires_an_independent_model() {
         assert_eq!(select_classifier_model(None, pr::SRC_MISSING), None);
+        for candidate in ["", "  ", "main", " MAIN ", "gateway/main", "gateway/"] {
+            assert_eq!(independent_model(candidate, "gateway/main"), None);
+        }
+        assert_eq!(independent_model("gateway/main", "main"), None);
+        assert_eq!(
+            independent_model(" gateway/reviewer ", "gateway/main").as_deref(),
+            Some("gateway/reviewer")
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_a_previous_classifier_restores_manual_or_headless_decisions() {
+        use crate::core::auto_mode::service::{mock_classifier, AutoVerdict};
+        use crate::core::confirmation_bus::MessageBus;
+        use crate::core::policy::{
+            ApprovalMode, FunctionCall, PolicyDecision, PolicyEngine, PolicyEngineConfig,
+        };
+
+        let call = FunctionCall {
+            name: "Bash".into(),
+            args: Some(serde_json::json!({"command": "cargo test --lib"})),
+            read_only: Some(false),
+        };
+        for headless in [false, true] {
+            let engine = PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(ApprovalMode::Auto),
+                non_interactive: Some(headless),
+                ..Default::default()
+            });
+            let bus = MessageBus::new(engine, false);
+            let allow = AutoVerdict::Allow { reason: "ok".into() };
+            bus.set_auto_classifier_for(mock_classifier(vec![allow.clone(), allow]), None)
+                .await;
+            let before = bus.check_tool_policy(&call, None).await;
+            assert_eq!(before.decision, PolicyDecision::Allow);
+            bus.clear_auto_classifier().await;
+            let after = bus.check_tool_policy(&call, None).await;
+            assert!(after.auto_check_failed);
+            if headless {
+                assert!(matches!(after.decision, PolicyDecision::DenyWithReason(_)));
+            } else {
+                assert_eq!(after.decision, PolicyDecision::AskUser);
+            }
+            assert_eq!(bus.auto_classifier_stats().await.total_classifications, 1);
+        }
     }
 
     /// 空串 / 纯空白不算候选。

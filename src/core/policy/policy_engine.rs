@@ -168,6 +168,12 @@ impl PolicyEngine {
         self.auto_transcript = transcript_provider;
     }
 
+    /// 复用策略引擎时同时清理旧的分类器和摘要来源，保留权限规则及统计。
+    pub(crate) fn clear_auto_classifier(&mut self) {
+        self.auto_classifier = None;
+        self.auto_transcript = None;
+    }
+
     /// 分类统计快照（诊断用）。
     pub fn auto_classifier_stats(&self) -> crate::core::auto_mode::service::ClassifierStats {
         self.auto_counter.snapshot()
