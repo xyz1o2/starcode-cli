@@ -56,8 +56,6 @@ pub struct TaskPanel {
     /// 只有这类清单在 agent 停下后仍算"活跃"；agent 写下的残留项在回合结束后
     /// 一律视为过期，5 秒后收起——否则模型收尾没标完的 pending 会让框一直挂着。
     pub user_edited_since_load: bool,
-    /// 仅在 agent 从 idle 进入新回合时允许重新自动显示，普通 tick 不重复触发。
-    was_agent_active: bool,
     /// 上次装载数据时文件的 mtime。渲染每帧比对一次，发现文件更新就自动 reload。
     pub last_loaded_mtime: Option<std::time::SystemTime>,
     /// 项目级 active 目标（`.star/goals.json`）。面板首段显示目标标题和百分比，
@@ -103,7 +101,6 @@ impl TaskPanel {
             auto_hide_at: None,
             tasks_modified_since_load: false,
             user_edited_since_load: false,
-            was_agent_active: false,
             last_loaded_mtime: mtime,
             active_goals,
             last_goals_mtime,
@@ -408,14 +405,14 @@ impl TaskPanel {
         }
     }
 
-    /// 仅在任务修改或新回合开始时自动显示；启动加载与普通 tick 不触发。
+    /// 仅在任务被修改时自动显示；启动加载、普通 tick 与新回合开始都不触发。
     ///
-    /// idle 下残留的 InProgress 仍允许延迟收起，但旧修改不能在下一 tick 把它
-    /// 重开。即使当前已显示或被手动隐藏，也要消费信号和活动边沿，避免延后重放。
-    pub fn auto_show_if_needed(&mut self, agent_active: bool) {
+    /// 用户发出新需求不等于清单被修改：只要还有残留项，按新回合无条件重开
+    /// 会让面板在模型还没调用任何任务工具前就弹出。idle 下残留的 InProgress
+    /// 仍允许延迟收起，但旧修改不能在下一 tick 把它重开。即使当前已显示或被
+    /// 手动隐藏，也要消费信号，避免延后重放。
+    pub fn auto_show_if_needed(&mut self) {
         let tasks_modified = std::mem::take(&mut self.tasks_modified_since_load);
-        let activity_started = agent_active && !self.was_agent_active;
-        self.was_agent_active = agent_active;
         let has_unfinished = self.task_manager.graph.nodes.values().any(|n| {
             matches!(
                 n.status,
@@ -427,7 +424,7 @@ impl TaskPanel {
             self.manually_hidden = false;
             return;
         }
-        if (tasks_modified || activity_started) && !self.is_visible && !self.manually_hidden {
+        if tasks_modified && !self.is_visible && !self.manually_hidden {
             self.is_visible = true;
             // 新事件重开面板时才重置计时；同一批任务收尾期间不能每 tick 续期。
             self.auto_hide_at = None;
@@ -1324,7 +1321,6 @@ mod tests {
             auto_hide_at: None,
             tasks_modified_since_load: false,
             user_edited_since_load: false,
-            was_agent_active: false,
             last_loaded_mtime: None,
             active_goals: Vec::new(),
             last_goals_mtime: None,
@@ -1592,7 +1588,7 @@ mod tests {
 
     /// 只推进真实显隐链路，不调用会读磁盘的 `tick_task_panel`。
     fn tick_visibility(state: &mut crate::ui::state::ChatState) {
-        state.task_panel.auto_show_if_needed(state.is_processing);
+        state.task_panel.auto_show_if_needed();
         state.task_panel.check_auto_hide(state.is_processing);
     }
 
@@ -1665,23 +1661,26 @@ mod tests {
     }
 
     #[test]
-    fn visibility_ticks_allow_new_turns_to_reopen_remaining_work() {
+    fn visibility_ticks_do_not_reopen_remaining_work_on_new_turns() {
         let (mut state, _) = visibility_state(TaskStatus::InProgress);
         state.task_panel.mark_modified();
+        tick_visibility(&mut state);
+        assert!(state.task_panel.is_visible);
+        state.is_processing = false;
+        tick_visibility(&mut state);
+        expire_visibility_timer(&mut state);
         for _ in 0..3 {
             state.is_processing = true;
             for _ in 0..4 {
                 tick_visibility(&mut state);
-                assert!(state.task_panel.is_visible, "新回合可重新显示未完成任务");
+                assert!(
+                    !state.task_panel.is_visible,
+                    "新回合开始不等于清单被修改，不能重开残留任务"
+                );
                 assert!(state.task_panel.auto_hide_at.is_none());
             }
             state.is_processing = false;
             tick_visibility(&mut state);
-            expire_visibility_timer(&mut state);
-            for _ in 0..4 {
-                tick_visibility(&mut state);
-                assert!(!state.task_panel.is_visible);
-            }
         }
     }
 

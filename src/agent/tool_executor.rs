@@ -3933,6 +3933,44 @@ mod tests {
         assert!(state.read_file_state.read().await.contains_key(&key));
     }
 
+    /// 查询改写的结果进入缓存后，CodebaseSearch 工具入口必须实际替换 query。
+    ///
+    /// 这里不调用真实模型：缓存内容就是改写层已经产出的结果，测试只锁住
+    /// 「改写结果 → 工具参数」这条接线，避免搜索基线只验证手工拼出的英文词。
+    #[tokio::test]
+    async fn codebase_search_normalizer_applies_cached_rewrite_terms() {
+        use crate::core::config::ConfigParameters;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = Arc::new(Config::new(ConfigParameters {
+            target_dir: directory.path().to_owned(),
+            cwd: directory.path().to_owned(),
+            ..Default::default()
+        }));
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            None,
+            config,
+        );
+        executor
+            .query_rewrite_cache
+            .write()
+            .unwrap()
+            .insert("错误处理".into(), "handle_error error".into());
+
+        let normalized = executor
+            .normalize_codebase_search_query(json!({
+                "query": "错误处理",
+                "max_results": 10
+            }))
+            .await;
+
+        assert_eq!(normalized["query"], "handle_error error");
+        assert_eq!(normalized["max_results"], 10);
+    }
+
     #[test]
     fn multi_edit_confirmation_lists_each_target_without_replacement_text() {
         let args = json!({"edits": [

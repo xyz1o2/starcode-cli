@@ -271,7 +271,9 @@ mod tests {
                 ..Default::default()
             });
             let bus = MessageBus::new(engine, false);
-            let allow = AutoVerdict::Allow { reason: "ok".into() };
+            let allow = AutoVerdict::Allow {
+                reason: "ok".into(),
+            };
             bus.set_auto_classifier_for(mock_classifier(vec![allow.clone(), allow]), None)
                 .await;
             let before = bus.check_tool_policy(&call, None).await;

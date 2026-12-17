@@ -1,5 +1,5 @@
 use crate::core::permission_rules::{PermissionAction, PermissionRuleEngine};
-use crate::core::policy::settings_rules::{RuleVerdict, SettingsPermissions};
+use crate::core::policy::settings_rules::{PermissionRuleSpec, RuleVerdict, SettingsPermissions};
 use crate::core::policy::types::*;
 use crate::core::{auto_mode::dangerous_patterns, tools::constants};
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,11 @@ pub struct PolicyEngine {
     permission_rule_engine: PermissionRuleEngine,
     /// settings.json `permissions` 段里的 allow/ask/deny 规则
     settings_permissions: SettingsPermissions,
+    /// Auto Mode 期间临时剥离的危险 allow 规则。
+    ///
+    /// 显式 allow 在策略链中优先于分类器；如果不剥离，`Bash(python:*)` 这类
+    /// 规则会绕过 Auto Mode 的本地护栏和 LLM 裁决。离开 Auto Mode 时原样恢复。
+    auto_stripped_allow_rules: Vec<PermissionRuleSpec>,
     /// auto 档位的 LLM 分类器（可选）。
     ///
     /// `None` = 只有本地护栏（0 LLM 开销）。`Some` = 本地护栏判不出来的调用
@@ -134,6 +139,7 @@ impl PolicyEngine {
             scoped_turn_policies: std::collections::HashMap::new(),
             permission_rule_engine: PermissionRuleEngine::new(),
             settings_permissions: SettingsPermissions::default(),
+            auto_stripped_allow_rules: Vec::new(),
             auto_classifier: None,
             auto_transcript: None,
             auto_counter: crate::core::auto_mode::service::ClassifierCounter::default(),
@@ -255,7 +261,7 @@ impl PolicyEngine {
         self.project_dir = cwd.canonicalize().ok();
         let home = dirs::home_dir().unwrap_or_else(|| cwd.to_path_buf());
         self.load_permission_rules(&cwd.to_path_buf(), &home);
-        self.settings_permissions = SettingsPermissions::from_project(cwd);
+        self.replace_settings_permissions(SettingsPermissions::from_project(cwd));
         let legacy = self.permission_rule_engine.get_rules().len();
         if legacy > 0 || !self.settings_permissions.is_empty() {
             crate::utils::logging::append_debug_log_line(&format!(
@@ -273,7 +279,59 @@ impl PolicyEngine {
     }
 
     pub fn set_settings_permissions(&mut self, permissions: SettingsPermissions) {
+        self.replace_settings_permissions(permissions);
+    }
+
+    fn replace_settings_permissions(&mut self, permissions: SettingsPermissions) {
+        // 新快照是完整规则集，不应与上一次模式切换遗留的剥离项混合。
+        self.auto_stripped_allow_rules.clear();
         self.settings_permissions = permissions;
+        if self.approval_mode == ApprovalMode::Auto {
+            self.strip_dangerous_auto_allow_rules();
+        }
+    }
+
+    fn strip_dangerous_auto_allow_rules(&mut self) {
+        let allow = std::mem::take(&mut self.settings_permissions.allow);
+        let (dangerous, safe): (Vec<_>, Vec<_>) = allow
+            .into_iter()
+            .partition(Self::is_dangerous_auto_allow_rule);
+        self.settings_permissions.allow = safe;
+        self.auto_stripped_allow_rules = dangerous;
+    }
+
+    /// 按 settings 规则的实际匹配语义识别 Auto Mode 必须收紧的 allow。
+    ///
+    /// 不能只对 `raw` 做字符串枚举：`Bash`、`Bash(*)`、`*` 和大小写/空白变体
+    /// 都可能覆盖任意调用，而 `PermissionRuleSpec::matches` 会把它们当作有效
+    /// 的全量 allow。若把这类规则留在 settings allow 中，它们会在分类器之前
+    /// 直接放行。
+    fn is_dangerous_auto_allow_rule(rule: &PermissionRuleSpec) -> bool {
+        let tool = rule.tool.trim().to_ascii_lowercase();
+        let blanket_specifier = rule
+            .specifier
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|specifier| specifier == "*");
+
+        if tool == "*"
+            || (matches!(tool.as_str(), "bash" | "shell" | "powershell" | "agent")
+                && blanket_specifier)
+        {
+            return true;
+        }
+
+        let normalized = match rule.specifier.as_deref() {
+            Some(specifier) => format!("{}({})", tool, specifier.trim().replace(" :", ":")),
+            None => tool,
+        };
+        dangerous_patterns::is_dangerous_permission(&normalized)
+    }
+
+    fn restore_dangerous_auto_allow_rules(&mut self) {
+        self.settings_permissions
+            .allow
+            .append(&mut self.auto_stripped_allow_rules);
     }
 
     pub fn load_permission_rules(
@@ -391,7 +449,15 @@ impl PolicyEngine {
     }
 
     pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        let was_auto = self.approval_mode == ApprovalMode::Auto;
+        let is_auto = mode == ApprovalMode::Auto;
         self.approval_mode = mode;
+
+        match (was_auto, is_auto) {
+            (false, true) => self.strip_dangerous_auto_allow_rules(),
+            (true, false) => self.restore_dangerous_auto_allow_rules(),
+            _ => {}
+        }
     }
 
     pub fn get_approval_mode(&self) -> ApprovalMode {
@@ -932,9 +998,37 @@ impl PolicyEngine {
         match (&decision.action, decision.rule_id.is_some()) {
             (PermissionAction::Deny, _) => Some((RuleVerdict::Deny, reason)),
             (PermissionAction::Ask(_), _) => Some((RuleVerdict::Ask, reason)),
-            (PermissionAction::Allow, true) => Some((RuleVerdict::Allow, reason)),
+            (PermissionAction::Allow, true) => {
+                // Auto Mode 下 legacy 的整族 allow 不能绕过本地护栏与分类器。
+                if self.approval_mode == ApprovalMode::Auto
+                    && self.has_dangerous_legacy_allow(tool_name)
+                {
+                    return None;
+                }
+                Some((RuleVerdict::Allow, reason))
+            }
             (PermissionAction::Allow, false) => None,
         }
+    }
+
+    /// Auto Mode 下必须收紧的 legacy allow 规则。
+    ///
+    /// legacy `.star/permissions.json` 的 `tool_pattern` 只能整串匹配（`*` /
+    /// `prefix__*` / 全等），无法表达 `Bash(python:*)` 这类命令前缀限定。因此对
+    /// 可执行任意代码或可派生子代理的工具族做 allow，等价于整族免确认，会直接
+    /// 绕过 Auto Mode 的本地护栏与分类器。这里只做**收紧**：命中时返回 `None`，
+    /// 让判定继续落到分类器 / 确认框，不改变 deny 与 ask 的优先级。
+    fn has_dangerous_legacy_allow(&self, tool_name: &str) -> bool {
+        self.permission_rule_engine
+            .get_rules_for_tool(tool_name)
+            .into_iter()
+            .any(|rule| {
+                rule.action == PermissionAction::Allow
+                    && matches!(
+                        rule.tool_pattern.trim().to_ascii_lowercase().as_str(),
+                        "*" | "bash" | "shell" | "powershell" | "agent"
+                    )
+            })
     }
 
     fn rule_matches(
@@ -1177,6 +1271,116 @@ mod tests {
             approval_mode: Some(mode),
             ..Default::default()
         })
+    }
+
+    fn legacy_allow_rule(tool_pattern: &str) -> crate::core::permission_rules::PermissionRule {
+        crate::core::permission_rules::PermissionRule {
+            id: "rule_0".to_string(),
+            name: tool_pattern.to_string(),
+            tool_pattern: tool_pattern.to_string(),
+            path_pattern: None,
+            action: PermissionAction::Allow,
+            priority: 10,
+            source: crate::core::permission_rules::RuleSource::Project,
+        }
+    }
+
+    /// 回归：legacy `.star/permissions.json` 的整族 allow 在 Auto Mode 下不能免确认。
+    ///
+    /// legacy 的 `tool_pattern` 只能整串匹配（`*` / `prefix__*` / 全等），写不出
+    /// `Bash(python:*)` 这类命令前缀限定，所以一条 `Bash` allow 等于整个 Bash 族
+    /// 免确认，会绕过 Auto Mode 的本地护栏与分类器。
+    #[tokio::test]
+    async fn auto_mode_does_not_let_legacy_blanket_allow_bypass_the_classifier() {
+        let mut engine = engine_in(ApprovalMode::Default);
+        engine
+            .get_permission_rule_engine_mut()
+            .add_rule(legacy_allow_rule("Bash"));
+
+        let dangerous = call("Bash", serde_json::json!({"command": "python script.py"}));
+        assert_eq!(
+            engine.check(&dangerous, None).await.decision,
+            PolicyDecision::Allow,
+            "非 Auto 模式下 legacy allow 仍然直接放行"
+        );
+
+        engine.set_approval_mode(ApprovalMode::Auto);
+        assert_eq!(
+            engine.check(&dangerous, None).await.decision,
+            PolicyDecision::AskUser,
+            "Auto Mode 下 legacy 整族 allow 必须落回分类器/确认框"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_mode_strips_and_restores_dangerous_allow_rules() {
+        let mut engine = engine_in(ApprovalMode::Default);
+        let mut permissions = SettingsPermissions::default();
+        permissions
+            .allow
+            .push(PermissionRuleSpec::parse("Bash(python:*)").expect("parse dangerous rule"));
+        permissions
+            .allow
+            .push(PermissionRuleSpec::parse("bash(python:*)").expect("parse case variant"));
+        permissions
+            .allow
+            .push(PermissionRuleSpec::parse("Bash(*)").expect("parse blanket rule"));
+        permissions
+            .allow
+            .push(PermissionRuleSpec::parse("Bash(git status:*)").expect("parse safe rule"));
+        engine.set_settings_permissions(permissions);
+
+        let dangerous = call("Bash", serde_json::json!({"command": "python script.py"}));
+        let safe = call("Bash", serde_json::json!({"command": "git status"}));
+        assert_eq!(
+            engine.check(&dangerous, None).await.decision,
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            engine.check(&safe, None).await.decision,
+            PolicyDecision::Allow
+        );
+
+        engine.set_approval_mode(ApprovalMode::Auto);
+        assert_eq!(
+            engine.check(&dangerous, None).await.decision,
+            PolicyDecision::AskUser,
+            "危险 allow 规则在 Auto Mode 中不能绕过本地护栏和分类器"
+        );
+        assert_eq!(
+            engine.check(&safe, None).await.decision,
+            PolicyDecision::Allow,
+            "普通显式 allow 规则保持原有语义"
+        );
+
+        engine.set_approval_mode(ApprovalMode::Default);
+        assert_eq!(
+            engine.check(&dangerous, None).await.decision,
+            PolicyDecision::Allow,
+            "退出 Auto Mode 后必须恢复原规则"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_reloaded_in_auto_mode_are_stripped_and_restored() {
+        let mut engine = engine_in(ApprovalMode::Auto);
+        let mut permissions = SettingsPermissions::default();
+        permissions
+            .allow
+            .push(PermissionRuleSpec::parse("Agent(*)").expect("parse dangerous rule"));
+        engine.set_settings_permissions(permissions);
+
+        let agent = call("Agent", serde_json::json!({"prompt": "inspect"}));
+        assert_eq!(
+            engine.check(&agent, None).await.decision,
+            PolicyDecision::AskUser
+        );
+
+        engine.set_approval_mode(ApprovalMode::Default);
+        assert_eq!(
+            engine.check(&agent, None).await.decision,
+            PolicyDecision::Allow
+        );
     }
 
     /// 回归（P0-1）：`default` = CC 的 Manual —— 只读工具免确认。

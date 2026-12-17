@@ -381,7 +381,7 @@ lib 套件 914 全绿，`cargo fmt --check` 绿，本次改动范围内 clippy �
 | **P1** | ~~`STAR_CONFIG_DIR` 环境变量，对应 `CLAUDE_CONFIG_DIR`~~ **已完成**：`global_star_dir()` 已认该变量（2026-11-13 复查时发现基线过期） | ✅ |—|
 | **P1** | ~~`ApprovalMode` 补 `dontAsk`（headless/CI 用）~~ **已完成（2026-11-10）**：`acceptEdits` / `auto` / `bypassPermissions` / `dontAsk` 四档全部独立成档，CC 的五种审批模式对齐完毕 |—| ✅ |
 | **P0** | 核对 UI 快照基线随测试入库，在干净检出中运行串行库测试（§3.2） | `tests/snapshots/ui/` | S |
-| **P0** | 统一项目指令预算的计量，消除后续来源静默丢失（§2.2） | `utils/project_context.rs` | M |
+| **P0** | ~~统一项目指令预算的计量，消除后续来源静默丢失（§2.2）~~ **已完成（2026-12-18）**：合并与单文件路径均按 Unicode 字符计量，截断提示计入预算 | `utils/project_context.rs` | ✅ |
 | **P1** | 评估额外 MCP schema 对首轮请求的开销，验证延迟加载策略 | `agent/tool_routing/helpers.rs` | M |
 | **P1** | `.claude/rules/`、`.star/rules/` 的 `paths:` 条件加载和 `claudeMdExcludes` | `utils/project_context.rs`、`utils/project_context_scoped.rs` | M |
 | **P1** | 补齐 `PostToolBatch`、`ConfigChange`、`InstructionsLoaded` 和 handler `if`，验证事件语义 | `core/hooks/`、`runtime/hooks.rs` | M |

@@ -133,10 +133,12 @@ pub fn is_dangerous_permission(rule: &str) -> bool {
 
 /// 简单的通配符匹配
 fn rule_matches_pattern(rule: &str, pattern: &str) -> bool {
+    let rule = rule.trim();
     if let Some(prefix) = pattern.strip_suffix("(*)") {
-        rule.starts_with(prefix)
+        rule.get(..prefix.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
     } else {
-        rule == pattern
+        rule.eq_ignore_ascii_case(pattern)
     }
 }
 
@@ -201,6 +203,8 @@ mod tests {
         assert!(is_dangerous_permission("Bash(python:*)"));
         assert!(is_dangerous_permission("Bash(sudo:*)"));
         assert!(is_dangerous_permission("Agent(*)"));
+        assert!(is_dangerous_permission(" bash(python:*) "));
+        assert!(is_dangerous_permission("agent(*)"));
         assert!(!is_dangerous_permission("Bash(ls:*)"));
         assert!(!is_dangerous_permission("Read(*)"));
     }

@@ -25,15 +25,5 @@ logs/
 .claude/
 *.snap
 tests/*.snap
-# 本次 UI 渲染基线需要随测试代码版本化。
-!tests/snapshots/ui/subagent_models_overview.snap
-!tests/snapshots/ui/subagent_models_policy_zh.snap
-!tests/snapshots/ui/bash_confirmation_action_first.snap
-!tests/snapshots/ui/expanded_chat_backdrops.snap
-!tests/snapshots/ui/tool_transcript_spacing.snap
-!tests/snapshots/ui/sent_image_metadata.snap
-!tests/snapshots/ui/palette_main.snap
-!tests/snapshots/ui/skill_loaded_collapsed.snap
-!tests/snapshots/ui/skill_loaded_expanded.snap
 skills-lock.json
 .claude/

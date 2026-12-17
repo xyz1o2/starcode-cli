@@ -14,7 +14,7 @@
 //! 这两类恰好是真实使用中最常见的形态，也正是纯词法检索的短板所在。
 
 use super::chunking::CodeChunk;
-use super::search_engine::SearchEngine;
+use super::search_engine::{is_cjk_char, SearchEngine};
 
 /// 构造一条 chunk。
 fn chunk(_path: &str, header: &str, content: &str, start_line: usize) -> CodeChunk {
@@ -95,6 +95,22 @@ fn engine_with_corpus() -> SearchEngine {
     let mut engine = SearchEngine::new();
     for (path, ch) in corpus() {
         engine.add_document(path, vec![ch]);
+    }
+    engine
+}
+
+/// 只有英文代码、**不含任何中文注释**的语料。
+///
+/// 用来验证跨语言召回的硬边界：索引里没有 CJK token 时，中文查询切出来的
+/// 词在倒排表里全部查无此人，共现扩展也没有采样起点，引擎无从召回。
+fn english_only_engine() -> SearchEngine {
+    let mut engine = SearchEngine::new();
+    for (path, ch) in corpus() {
+        let header = ch.context_header.clone().unwrap_or_default();
+        let has_cjk = ch.content.chars().chain(header.chars()).any(is_cjk_char);
+        if !has_cjk {
+            engine.add_document(path, vec![ch]);
+        }
     }
     engine
 }
@@ -205,34 +221,50 @@ fn chinese_query_reaches_chinese_comment() {
     );
 }
 
-/// 中文查询命中**英文标识符** —— 跨语言召回，当前**尚未实现**。
+/// 中文查询在**纯英文索引**里必然零召回 —— 这是词法检索的硬边界，不是缺陷。
 ///
-/// 这是纯字法检索的硬边界：「错误处理」和 `handle_error` 没有任何共同
-/// token，靠分词、切分、融合都跨不过去。要跨过去只有两条路：
-/// - **C1**：LLM 查询改写（把中文提问翻成英文代码关键词）
-/// - **C2**：本地 embedding（语义跨语言）
+/// 索引里没有 CJK token 时，「错误处理」切出的整串/bigram/单字在倒排表里
+/// 全部查无此人，共现扩展也没有采样起点，引擎无从召回。跨语言召回必须由
+/// **改写层**负责（`agent::tool_routing::query_rewrite`：一次极小的 LLM 调用
+/// 把中文需求译成英文标识符，并用仓库真实标识符做词表锚点），引擎不参与。
 ///
-/// 它现在是 `#[ignore]`：等其中一条落地后去掉 ignore 并改成正向断言。
-/// 这样差距写在代码里，而不是散落在某个人的记忆里。
+/// 这条断言锁的是分层契约：一旦有人为了「让某个用例变绿」把 embedding 或
+/// 翻译塞进引擎，纯英文索引上的中文查询就不再是零结果 —— 引擎必须保持纯词法。
+///
+/// 注意：语料里**有**中文注释时，引擎确实可能顺带召回英文标识符 —— 那不是
+/// 跨语言理解，而是共现扩展（`expand_query_terms`）：中文注释所在的 chunk 被
+/// 采样后，chunk 里的 `error` 等英文 token 进入扩展词表，于是命中 `error.rs`。
+/// 那是偶然的、依赖语料形态的桥（同一份语料里 `pub`/`let` 这类通用 token 还会
+/// 把其余文件一并带出来），不构成契约，所以这里只断言硬边界。
 #[test]
-#[ignore = "待实现跨语言召回（C1 LLM 查询改写 / C2 本地 embedding）"]
-fn chinese_query_reaches_english_identifier_yet() {
-    let engine = engine_with_corpus();
-    let (hits, total, detail) = run_cases(&engine);
-    let chinese: Vec<_> = detail.iter().filter(|(q, _, _)| !q.is_ascii()).collect();
-    let chinese_hits = chinese.iter().filter(|(_, ok, _)| *ok).count();
-    assert_eq!(
-        chinese_hits,
-        chinese.len(),
-        "中文查询应全部召回；未命中：{:?}",
-        chinese
-            .iter()
-            .filter(|(_, ok, _)| !*ok)
-            .map(|(q, _, why)| format!("{q}（{why}）"))
-            .collect::<Vec<_>>()
+fn chinese_query_cannot_reach_english_identifiers_without_cjk_in_the_index() {
+    let engine = english_only_engine();
+    assert!(
+        !engine.has_cjk_token(),
+        "前置条件：这份语料必须不含任何 CJK token"
     );
-    println!(
-        "中文召回：{chinese_hits}/{}；总 {hits}/{total}",
-        chinese.len()
+    let results = engine.search("错误处理", 10);
+    assert!(
+        results.is_empty(),
+        "纯英文索引上的中文查询必须零召回，跨语言召回属于改写层；实际结果：{:?}",
+        results.iter().map(|r| &r.file_path).collect::<Vec<_>>()
+    );
+}
+
+/// 改写层产出的英文检索词，引擎必须接得住。
+///
+/// 跨语言召回分两层：改写层把中文需求译成英文标识符（判定与解析见
+/// `agent::tool_routing::query_rewrite` 的 `chinese_requests_need_a_rewrite`
+/// 和 `parses_numbered_and_quoted_answers`），引擎负责对这些词做词法召回。
+/// 这里不真调 LLM：改写结果用改写层会产出的词（`handle_error`）代替，
+/// 验证的是「改写之后引擎接得住」这一环。
+#[test]
+fn rewritten_terms_reach_the_english_identifier() {
+    let engine = engine_with_corpus();
+    let results = engine.search("handle_error error", 10);
+    assert!(
+        results.iter().any(|r| r.file_path.ends_with("error.rs")),
+        "改写出的英文检索词必须能被引擎接住；实际结果：{:?}",
+        results.iter().map(|r| &r.file_path).collect::<Vec<_>>()
     );
 }

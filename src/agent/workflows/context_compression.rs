@@ -310,7 +310,10 @@ impl ContextCompressor {
             let Some((end, _)) = content.char_indices().nth(truncate_len) else {
                 continue;
             };
-            let truncated = format!("{}...\n[Truncated by ContextCompressor L1]", &content[..end]);
+            let truncated = format!(
+                "{}...\n[Truncated by ContextCompressor L1]",
+                &content[..end]
+            );
             if estimate_tokens(&truncated) < estimate_tokens(content) {
                 msg.content = Some(truncated);
                 changed = true;
@@ -610,7 +613,10 @@ mod tests {
         let mut history = vec![StarMessage::system("prefix"); 2];
         history.extend(vec![StarMessage::user("recent"); 8]);
         assert!(!can_force_compress(&history));
-        let skipped = compressor.force_compress(history, None, None).await.unwrap();
+        let skipped = compressor
+            .force_compress(history, None, None)
+            .await
+            .unwrap();
         assert!(!skipped.was_compacted);
         assert_eq!(skipped.messages.len(), 10);
         assert!(compressor
@@ -650,7 +656,10 @@ mod tests {
         assert!(!result.was_compacted);
         assert_eq!(result.decision, "force_skipped_ineffective");
         assert_eq!(result.new_token_count, result.original_token_count);
-        assert_eq!(serde_json::json!(result.messages), serde_json::json!(history));
+        assert_eq!(
+            serde_json::json!(result.messages),
+            serde_json::json!(history)
+        );
     }
 
     #[tokio::test]
@@ -699,7 +708,10 @@ mod tests {
             } else {
                 assert_eq!(result.decision, "level2_failed");
             }
-            assert_eq!(serde_json::json!(result.messages), serde_json::json!(history));
+            assert_eq!(
+                serde_json::json!(result.messages),
+                serde_json::json!(history)
+            );
         }
     }
 

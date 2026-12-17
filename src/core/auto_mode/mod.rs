@@ -34,8 +34,9 @@
 //! - [`classifier::AutoModeClassifier`]（旧的直连实现）自己用 `reqwest` 打
 //!   `/chat/completions`，模型与密钥全部从环境变量读，与 provider 解析脱节。
 //!   它现在只作为历史参考与本地规则来源保留，运行时走的是 `service.rs`。
-//! - [`AutoModeManager`] / [`AutoModeState`] 里的危险权限剥离与恢复
-//!   （`strip_dangerous_rules` / `restore_dangerous_rules`）仍未接线。
+//! - [`AutoModeManager`] / [`AutoModeState`] 仍是历史状态容器；运行时危险
+//!   allow 规则剥离与恢复由 `core::policy::PolicyEngine::set_approval_mode`
+//!   直接接线，旧 manager 不参与当前审批链路。
 pub mod classifier;
 pub mod dangerous_patterns;
 pub mod prompts;

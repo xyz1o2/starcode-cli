@@ -941,6 +941,48 @@ mod tests {
         assert_eq!(prepared.intent, input.intent);
     }
 
+    /// 回归：hub 未接线时 `deliver_message` 必须显式报错，不能假成功、不能写死信。
+    ///
+    /// 生产路径的 `build_runtime_services` 总会接 hub（无既有 runtime 时用
+    /// `new_shared_router()` 兜底），这里覆盖未接线的降级路径：模型必须看到失败，
+    /// 而不是收到"消息已投递"。
+    #[tokio::test]
+    async fn deliver_message_without_hub_fails_explicitly_without_sending() {
+        let output_directory = tempfile::tempdir().unwrap();
+        let config = Config::new(crate::core::config::ConfigParameters {
+            target_dir: output_directory.path().to_owned(),
+            ..Default::default()
+        });
+        let queue = Arc::new(Mutex::new(NotificationQueue::new()));
+        let sync = StarAgentRunner::shared(
+            StarClient::new("", None, None, None, None),
+            Arc::new(config),
+        );
+        // 不调用 `with_agent_hub`，config 也没有安装 runtime services。
+        let runner = AsyncSubagentRunner::new(sync, queue);
+        assert!(runner.sync_runner.agent_hub.is_none());
+
+        let error = match runner
+            .deliver_message(
+                "worker-1",
+                "lead",
+                "hello",
+                "greeting",
+                crate::agent::messaging::HubMessageType::PlainText,
+            )
+            .await
+        {
+            Ok(_) => panic!("hub 未接线时必须报错，不能假成功"),
+            Err(e) => e,
+        };
+
+        let message = error.to_string();
+        assert!(
+            message.contains("hub is not configured"),
+            "错误必须说明 hub 未接线，实际：{message}"
+        );
+    }
+
     #[tokio::test]
     async fn fork_skill_limits_filter_schema_and_execution_without_mutating_siblings() {
         let registry =
@@ -3039,7 +3081,7 @@ pub struct AsyncSubagentRunner {
     name_registry: Arc<Mutex<HashMap<String, String>>>,
     tasks: crate::agent::subagent::tasks::SharedSubagentTasks,
     /// Agent 间消息路由 hub（进程级单例）。`None` = 装配方没接 hub，
-    /// `deliver_message` 退回写文件死信（旧行为），注册/注销跳过。
+    /// `deliver_message` 显式报错（不写死信文件），注册/注销跳过。
     agent_hub: Option<crate::agent::messaging::SharedAgentRouter>,
     #[cfg(test)]
     output_directory: Option<PathBuf>,
@@ -3454,8 +3496,9 @@ impl AsyncSubagentRunner {
     /// 接了 hub（Phase 2 半接线后此处为唯一路径）：走 `AgentRouter::deliver`
     /// —— name / agent_id / `"lead"` 单播，`"*"` 广播，目标未注册时显式
     /// `UnknownTarget`（无死信，设计文档 §3 第三条约束）。
-    /// hub 未接线时退回旧的文件 inbox —— 调用方无人消费，等于死信，仅作
-    /// 兜底使签名不炸，装配层应总是接 hub。
+    /// hub 未接线时**显式报错**：旧实现曾退回写文件 inbox，但全仓库没有
+    /// 消费者，消息发出即消失（死信反模式），因此宁可让模型看到失败也不
+    /// 给假成功。装配层应总是接 hub（见 `AsyncSubagentRunner::new`）。
     pub async fn deliver_message(
         &self,
         from_identity: &str,
@@ -3465,7 +3508,11 @@ impl AsyncSubagentRunner {
         message_type: crate::agent::messaging::HubMessageType,
     ) -> Result<ToolResult, Box<dyn std::error::Error>> {
         let Some(ref hub) = self.agent_hub else {
-            return Err("AgentHub not configured; cannot deliver message".into());
+            return Err(
+                "Messaging hub is not configured in this runtime (agent runner has no hub). \
+                 This session cannot deliver agent-to-agent messages; no message was sent."
+                    .into(),
+            );
         };
 
         let mut msg = crate::agent::messaging::AgentMessage::new(

@@ -526,30 +526,44 @@ fn load_context_files_with_fingerprints(
             trimmed.to_string()
         };
 
-        let added_len = if merged.is_empty() {
-            section.len()
+        let section_chars = section.chars().count();
+        let separator_chars = separator.chars().count();
+        let added_chars = if merged.is_empty() {
+            section_chars
         } else {
-            separator.len() + section.len()
+            separator_chars + section_chars
         };
 
-        if total_chars + added_len > max_chars {
-            // 截断当前 section 以适应限制
+        if total_chars + added_chars > max_chars {
+            // 预算与截断统一按 Unicode 字符计量。`section[..safe_end]` 的索引
+            // 是 UTF-8 字节，因此这里必须用 `char_indices` 换算。
             let remaining = max_chars.saturating_sub(total_chars);
             if remaining > 100 {
-                // 至少需要 100 字符才值得添加
-                if !merged.is_empty() {
-                    merged.push_str(separator);
-                }
-                let safe_end = section
-                    .char_indices()
-                    .nth(remaining)
-                    .map(|(i, _)| i)
-                    .unwrap_or(section.len());
-                merged.push_str(&section[..safe_end]);
-                merged.push_str(&format!(
+                let separator_budget = if merged.is_empty() {
+                    0
+                } else {
+                    separator_chars
+                };
+                let notice = format!(
                     "\n\n... [Truncated at {} chars. Set STAR_PROJECT_CONTEXT_MAX_CHARS to adjust.]",
                     max_chars
-                ));
+                );
+                let notice_chars = notice.chars().count();
+                let section_budget = remaining.saturating_sub(
+                    separator_budget.saturating_add(notice_chars),
+                );
+                if section_budget > 0 {
+                    if !merged.is_empty() {
+                        merged.push_str(separator);
+                    }
+                    let safe_end = section
+                        .char_indices()
+                        .nth(section_budget)
+                        .map(|(i, _)| i)
+                        .unwrap_or(section.len());
+                    merged.push_str(&section[..safe_end]);
+                    merged.push_str(&notice);
+                }
             }
             break;
         }
@@ -558,7 +572,7 @@ fn load_context_files_with_fingerprints(
             merged.push_str(separator);
         }
         merged.push_str(&section);
-        total_chars += added_len;
+        total_chars += added_chars;
     }
 
     if merged.is_empty() {
@@ -570,20 +584,26 @@ fn load_context_files_with_fingerprints(
 
 /// 截断过长的项目上下文，保留前 N 字符
 fn truncate_project_context(content: String, max_chars: usize) -> String {
-    if content.len() <= max_chars {
+    let total_chars = content.chars().count();
+    if total_chars <= max_chars {
         return content;
     }
+    let notice = format!(
+        "\n\n... [Project context truncated to {} chars (total: {}). Set STAR_PROJECT_CONTEXT_MAX_CHARS to adjust.]",
+        max_chars,
+        total_chars
+    );
+    let notice_chars = notice.chars().count();
+    if notice_chars >= max_chars {
+        return content.chars().take(max_chars).collect();
+    }
+    let content_budget = max_chars - notice_chars;
     let safe_end = content
         .char_indices()
-        .nth(max_chars)
+        .nth(content_budget)
         .map(|(i, _)| i)
         .unwrap_or(content.len());
-    format!(
-        "{}\n\n... [Project context truncated to {} chars (total: {}). Set STAR_PROJECT_CONTEXT_MAX_CHARS to adjust.]",
-        &content[..safe_end],
-        max_chars,
-        content.len()
-    )
+    format!("{}{}", &content[..safe_end], notice)
 }
 
 /// 读取项目上下文文件内容（单文件模式，保持向后兼容）
@@ -1203,6 +1223,25 @@ mod tests {
             );
             assert_eq!(warm, cold, "single-file budget={max_chars}");
         }
+    }
+
+    #[test]
+    fn merge_budget_counts_unicode_chars_instead_of_utf8_bytes() {
+        let dir = tmp_dir("unicode-budget");
+        let global = dir.join("GLOBAL.md");
+        let local = dir.join("CLAUDE.local.md");
+        std::fs::write(&global, "全局规则".repeat(30)).unwrap();
+        std::fs::write(&local, "LOCAL_SENTINEL").unwrap();
+
+        // 字符总量明显小于 300，但 UTF-8 字节总量会超过 300。旧实现会在
+        // 第一个来源处提前截断，导致更靠近 CWD 的本地指令整段丢失。
+        let merged = load_context_files_with_fingerprints(&[global, local], 300, &mut Vec::new())
+            .expect("上下文应成功合并");
+
+        assert!(merged.contains("全局规则"), "{merged}");
+        assert!(merged.contains("LOCAL_SENTINEL"), "{merged}");
+        assert!(!merged.contains("Truncated at"), "{merged}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
