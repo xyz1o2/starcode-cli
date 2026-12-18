@@ -279,10 +279,9 @@ pub async fn config_reset(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Co
 }
 
 pub async fn config_export(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
-    let settings_path = dirs::home_dir()
-        .unwrap_or_default()
-        .join(".star")
-        .join("user-settings.json");
+    let settings_path = crate::core::config::storage::Storage::global_state_path(
+        "user-settings.json",
+    );
     if settings_path.exists() {
         let content = std::fs::read_to_string(&settings_path).unwrap_or_default();
         push_msg(

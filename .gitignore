@@ -43,3 +43,8 @@ study_or_copy_projects/
 # Tool data (agent session memory/logs)
 .workbuddy/
 .empryo/
+.claude/
+*.snap
+.agents/
+.image/
+.openidea/

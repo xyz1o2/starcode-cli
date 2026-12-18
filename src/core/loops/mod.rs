@@ -26,7 +26,8 @@ pub struct LoopStore {
 }
 
 pub fn loops_file_path(project_root: &Path) -> PathBuf {
-    project_root.join(".star").join("loops.json")
+    crate::core::config::storage::Storage::new(project_root.to_path_buf())
+        .project_state_path("loops.json")
 }
 
 async fn ensure_parent_dir(path: &Path) -> Result<(), String> {

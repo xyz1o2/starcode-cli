@@ -114,10 +114,8 @@ type ProgressCallback = Arc<dyn Fn(String) + Send + Sync>;
 /// Read the mtime of the Indexer's `index.json` for the given project root.
 /// Returns `None` when the file doesn't exist (project never indexed).
 fn index_mtime(project_root: &Path) -> Option<SystemTime> {
-    let index_path = project_root
-        .join(".star")
-        .join("context")
-        .join("index.json");
+    let index_path = crate::core::config::storage::Storage::new(project_root.to_path_buf())
+        .project_state_path("context/index.json");
     std::fs::metadata(&index_path)
         .and_then(|m| m.modified())
         .ok()

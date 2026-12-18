@@ -85,9 +85,7 @@ async fn show_settings_help(
     let current = settings.ui_language.as_deref().unwrap_or("auto");
     let resolved = i18n::resolve_ui_language(settings.ui_language.as_deref());
     let storage = Storage::new(cwd.clone());
-    let user_settings_path = dirs::home_dir()
-        .map(|home| home.join(".star").join("user-settings.json"))
-        .unwrap_or_else(|| Storage::global_star_dir().join("user-settings.json"));
+    let user_settings_path = Storage::global_state_path("user-settings.json");
     let project_settings_path = storage.workspace_settings_path();
     let system_settings_path = std::env::var("STAR_CLI_SYSTEM_SETTINGS_PATH")
         .map(PathBuf::from)

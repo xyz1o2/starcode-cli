@@ -210,7 +210,10 @@ fn collect_context_files(start_dir: &Path) -> Vec<PathBuf> {
 
     // 1. 用户全局上下文（最低优先级，最先加载）
     if let Some(home) = dirs::home_dir() {
-        files.extend(collect_context_files_in_dir(&home.join(".star"), true));
+        files.extend(collect_context_files_in_dir(
+            &crate::core::config::storage::Storage::global_star_dir(),
+            true,
+        ));
         // CC 的用户层。排在 ~/.star/ 之后。
         let user_claude_md = home.join(".claude").join("CLAUDE.md");
         if user_claude_md.exists() {

@@ -27,7 +27,8 @@ pub fn transcript_enabled_from_env() -> bool {
 }
 
 pub fn default_transcript_path(project_root: &Path) -> PathBuf {
-    project_root.join(".star").join(DEFAULT_TRANSCRIPT_FILE)
+    crate::core::config::storage::Storage::new(project_root.to_path_buf())
+        .project_state_path(DEFAULT_TRANSCRIPT_FILE)
 }
 
 pub fn resolve_transcript_path() -> Option<PathBuf> {

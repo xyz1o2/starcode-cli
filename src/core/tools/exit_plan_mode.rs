@@ -250,7 +250,9 @@ async fn seed_tasks_from_plan(
             let star_dir = tasks_path
                 .parent()
                 .map(|path| path.to_path_buf())
-                .unwrap_or_else(|| cwd.join(".star"));
+                .unwrap_or_else(|| {
+                    crate::core::config::storage::Storage::new(cwd.clone()).star_dir()
+                });
             fs::create_dir_all(&star_dir)?;
             let meta_path = plan_seed_meta_path(&cwd);
 
@@ -645,7 +647,8 @@ fn hash_plan(plan: &str) -> u64 {
 }
 
 fn plan_seed_meta_path(cwd: &Path) -> PathBuf {
-    cwd.join(".star").join("plan_task_seed.json")
+    crate::core::config::storage::Storage::new(cwd.to_path_buf())
+        .project_state_path("plan_task_seed.json")
 }
 
 fn load_plan_seed_meta(path: &Path) -> Option<PlanSeedMeta> {

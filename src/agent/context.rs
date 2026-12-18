@@ -48,10 +48,13 @@ pub(crate) fn append_auto_compact_log(
     let path = std::env::var("STAR_AUTO_COMPACT_LOG_PATH")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| ".star/auto_compact.jsonl".to_string());
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::core::config::storage::Storage::current_project()
+                .project_state_path("auto_compact.jsonl")
+        });
 
-    let p = std::path::PathBuf::from(&path);
-    if let Some(parent) = p.parent() {
+    if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
 
@@ -67,7 +70,7 @@ pub(crate) fn append_auto_compact_log(
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&p)
+        .open(&path)
     {
         use std::io::Write;
         let _ = writeln!(f, "{}", line);

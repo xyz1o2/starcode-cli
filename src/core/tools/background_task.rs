@@ -55,9 +55,8 @@ impl ToolInvocation for BackgroundTaskInvocation {
             // Check if this is a one-shot task that was already completed
             if params.once.unwrap_or(false) {
                 let completion_file = config
-                    .project_root()
-                    .join(".star")
-                    .join("completed_tasks")
+                    .storage()
+                    .project_state_path("completed_tasks")
                     .join(format!(
                         "{}.done",
                         sanitize_filename(&params.task_description)
@@ -98,8 +97,7 @@ impl ToolInvocation for BackgroundTaskInvocation {
                 Ok(()) => {
                     // If one-shot, create completion marker after successful queue
                     if params.once.unwrap_or(false) {
-                        let completion_dir =
-                            config.project_root().join(".star").join("completed_tasks");
+                        let completion_dir = config.storage().project_state_path("completed_tasks");
                         let _ = tokio::fs::create_dir_all(&completion_dir).await;
                         let completion_file = completion_dir.join(format!(
                             "{}.done",

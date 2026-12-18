@@ -188,7 +188,8 @@ fn hook_store_cache_ttl() -> Duration {
 }
 
 pub fn hooks_file_path(project_root: &Path) -> PathBuf {
-    project_root.join(".star").join("hooks.json")
+    crate::core::config::storage::Storage::new(project_root.to_path_buf())
+        .project_state_path("hooks.json")
 }
 
 async fn ensure_parent(path: &Path) -> Result<(), String> {

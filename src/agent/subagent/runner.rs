@@ -341,7 +341,8 @@ impl AsyncSubagentRunner {
             format!("agent-{}", &id[..8])
         };
 
-        let output_file = PathBuf::from(format!(".star/subagent_outputs/{}.txt", agent_id));
+        let output_file = crate::core::config::storage::Storage::current_project()
+            .project_state_path(format!("subagent_outputs/{}.txt", agent_id));
         let out_path = output_file.clone();
         let runner = self.sync_runner.clone();
         let queue = self.notification_queue.clone();
@@ -498,10 +499,8 @@ impl AsyncSubagentRunner {
         _is_protocol: bool,
     ) -> Result<ToolResult, Box<dyn std::error::Error>> {
         // 基础实现：写文件 inbox
-        let inbox_dir = std::env::current_dir()
-            .unwrap_or_default()
-            .join(".star")
-            .join("messages");
+        let inbox_dir = crate::core::config::storage::Storage::current_project()
+            .project_state_path("messages");
 
         if !inbox_dir.exists() {
             tokio::fs::create_dir_all(&inbox_dir).await?;

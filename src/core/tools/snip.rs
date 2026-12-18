@@ -24,7 +24,8 @@ pub struct SnipStore {
 }
 
 fn snips_file_path(project_root: &std::path::Path) -> PathBuf {
-    project_root.join(".star").join("snips.json")
+    crate::core::config::storage::Storage::new(project_root.to_path_buf())
+        .project_state_path("snips.json")
 }
 
 async fn load_store(project_root: &std::path::Path) -> Result<SnipStore, String> {

@@ -41,10 +41,8 @@ async fn share(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
         md.push_str(&format!("**{}**:\n\n{}\n\n---\n\n", role, entry.content));
     }
 
-    let dir = std::env::current_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join(".star")
-        .join("exports");
+    let dir = crate::core::config::storage::Storage::current_project()
+        .project_state_path("exports");
     if !dir.exists() {
         std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create export dir: {}", e))?;
     }

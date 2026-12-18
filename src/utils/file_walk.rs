@@ -38,7 +38,9 @@ pub const VCS_DIRS: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
 /// 全局忽略文件 `~/.star/ignore`，不存在则返回 `None`。
 pub fn global_ignore_file() -> Option<PathBuf> {
     dirs::home_dir()
-        .map(|home| home.join(".star").join("ignore"))
+        .map(|home| {
+            crate::core::config::storage::Storage::global_state_path_for(home, "ignore")
+        })
         .filter(|path| path.exists())
 }
 

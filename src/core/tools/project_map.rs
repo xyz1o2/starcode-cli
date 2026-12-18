@@ -794,9 +794,8 @@ fn truncate_map(map: &str, max_chars: usize) -> String {
 }
 
 fn cache_file_path(root: &Path) -> PathBuf {
-    root.join(".star")
-        .join("context")
-        .join("project_map_cache.json")
+    crate::core::config::storage::Storage::new(root.to_path_buf())
+        .project_state_path("context/project_map_cache.json")
 }
 
 fn load_disk_cache(path: &Path) -> ProjectMapDiskCache {

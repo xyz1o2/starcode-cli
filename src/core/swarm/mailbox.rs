@@ -109,10 +109,7 @@ pub struct MailboxManager {
 impl MailboxManager {
     /// 创建新的 Mailbox 管理器
     pub fn new() -> Self {
-        let base_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star")
-            .join("teams");
+        let base_dir = crate::core::config::storage::Storage::global_state_path("teams");
         Self { base_dir }
     }
 

@@ -7,7 +7,7 @@ use tokio;
 use crate::core::config::json_with_comments::parse_json_with_comments;
 use crate::core::config::models::ProviderSettings;
 use crate::core::config::providers::DEFAULT_OPENAI_BASE_URL;
-use crate::core::utils::paths::find_project_file_upwards;
+use crate::core::config::storage::Storage;
 
 /// Current settings version - increment this when adding new models or changing settings structure
 /// This triggers automatic migration for existing users
@@ -308,12 +308,15 @@ pub struct SettingsManager {
 
 impl SettingsManager {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let home_dir = dirs::home_dir().ok_or("Could not find home directory")?;
-        let user_settings_path = home_dir.join(".star").join("user-settings.json");
-        let cwd = std::env::current_dir()?;
-        let project_settings_path =
-            find_project_file_upwards(&cwd, &[".star/settings.json", ".star/settings.jsonc"])
-                .unwrap_or_else(|| cwd.join(".star").join("settings.json"));
+        let user_settings_path = Storage::global_state_path("user-settings.json");
+        let storage = Storage::current_project();
+        let project_settings_path = [
+            storage.project_state_path("settings.json"),
+            storage.project_state_path("settings.jsonc"),
+        ]
+        .into_iter()
+        .find(|path| path.exists())
+        .unwrap_or_else(|| storage.workspace_settings_path());
 
         let system_settings_path = std::env::var("STAR_CLI_SYSTEM_SETTINGS_PATH")
             .map(PathBuf::from)

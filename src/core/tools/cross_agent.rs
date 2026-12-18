@@ -150,8 +150,7 @@ impl ToolInvocation for SendMessageInvocation {
             }
 
             // 兜底：原有文件 inbox 方式
-            let root = config.project_root();
-            let inbox_dir = root.join(".star").join("messages");
+            let inbox_dir = config.storage().project_state_path("messages");
             if !inbox_dir.exists() {
                 tokio::fs::create_dir_all(&inbox_dir)
                     .await

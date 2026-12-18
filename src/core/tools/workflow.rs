@@ -51,7 +51,7 @@ impl ToolInvocation for WorkflowInvocation {
         let config = self.config.clone();
         let params = self.params.clone();
         Box::pin(async move {
-            let workflows_dir = config.project_root().join(".star").join("workflows");
+            let workflows_dir = config.storage().project_state_path("workflows");
             let workflow_file = workflows_dir.join(format!("{}.json", params.workflow));
 
             if !workflow_file.exists() {

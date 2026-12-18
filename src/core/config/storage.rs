@@ -1,6 +1,6 @@
 use dirs::home_dir;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const OAUTH_FILE: &str = "oauth_creds.json";
 const TMP_DIR_NAME: &str = "tmp";
@@ -19,11 +19,23 @@ impl Storage {
     /// 但**跳过全局的 `~/.star`** —— 它是全局配置目录，不是某个项目的状态目录。
     /// 认错了它，项目的「总是允许」授权就会写进 home，在别的项目里一起放行。
     pub fn new(target_dir: PathBuf) -> Self {
-        let target_dir = crate::core::utils::paths::find_nearest_project_star_dir(&target_dir)
-            .and_then(|star_dir| star_dir.parent().map(|parent| parent.to_path_buf()))
+        let git_root = target_dir
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .map(Path::to_path_buf);
+        let target_dir = git_root
+            .or_else(|| {
+                crate::core::utils::paths::find_nearest_project_star_dir(&target_dir)
+                    .and_then(|star_dir| star_dir.parent().map(Path::to_path_buf))
+            })
             .unwrap_or(target_dir);
 
         Self { target_dir }
+    }
+
+    /// 绑定当前进程工作目录对应的项目。
+    pub fn current_project() -> Self {
+        Self::new(crate::core::utils::paths::current_dir_cached().clone())
     }
 
     pub fn global_star_dir() -> PathBuf {
@@ -34,8 +46,21 @@ impl Storage {
         }
     }
 
+    /// 构造全局 `.star/` 下的路径。
+    pub fn global_state_path(relative_path: impl AsRef<Path>) -> PathBuf {
+        Self::global_star_dir().join(relative_path)
+    }
+
+    /// 在指定 home 目录下构造全局 `.star/` 路径。
+    pub fn global_state_path_for(
+        home_dir: impl AsRef<Path>,
+        relative_path: impl AsRef<Path>,
+    ) -> PathBuf {
+        home_dir.as_ref().join(STAR_DIR).join(relative_path)
+    }
+
     pub fn mcp_oauth_tokens_path() -> PathBuf {
-        Self::global_star_dir().join("mcp-oauth-tokens.json")
+        Self::global_state_path("mcp-oauth-tokens.json")
     }
 
     /// 全局「设置」文件：`~/.star/settings.json`
@@ -53,16 +78,16 @@ impl Storage {
     /// 曾经这个函数没有任何调用方，`settings_rules` 内联拼了一遍同样的路径字符串 ——
     /// 那是真正会腐烂的地方。现在两边都走这里。
     pub fn global_settings_path() -> PathBuf {
-        Self::global_star_dir().join("settings.json")
+        Self::global_state_path("settings.json")
     }
 
     pub fn installation_id_path() -> PathBuf {
-        Self::global_star_dir().join("installation_id")
+        Self::global_state_path("installation_id")
     }
 
     /// 模型列表的磁盘缓存（按 provider 分桶），见 `agent::model_cache`。
     pub fn model_cache_path() -> PathBuf {
-        Self::global_star_dir().join("model-cache.json")
+        Self::global_state_path("model-cache.json")
     }
 
     /// 模型自调覆盖层的持久化落点，见 `core::self_tuning`。
@@ -71,35 +96,35 @@ impl Storage {
     /// 而 `settings.json` 是用户的正式配置。让模型自调写进正式配置文件，
     /// 会把一次会话内的临时决策变成用户的长期设置。
     pub fn self_tuning_path() -> PathBuf {
-        Self::global_star_dir().join("self-tuning.json")
+        Self::global_state_path("self-tuning.json")
     }
 
     pub fn user_commands_dir() -> PathBuf {
-        Self::global_star_dir().join("commands")
+        Self::global_state_path("commands")
     }
 
     pub fn user_skills_dir() -> PathBuf {
-        Self::global_star_dir().join("skills")
+        Self::global_state_path("skills")
     }
 
     pub fn global_memory_file_path() -> PathBuf {
-        Self::global_star_dir().join("memory.md")
+        Self::global_state_path("memory.md")
     }
 
     pub fn user_policies_dir() -> PathBuf {
-        Self::global_star_dir().join("policies")
+        Self::global_state_path("policies")
     }
 
     pub fn user_agents_dir() -> PathBuf {
-        Self::global_star_dir().join("agents")
+        Self::global_state_path("agents")
     }
 
     pub fn global_i18n_dir() -> PathBuf {
-        Self::global_star_dir().join("i18n")
+        Self::global_state_path("i18n")
     }
 
     pub fn global_temp_dir() -> PathBuf {
-        Self::global_star_dir().join(TMP_DIR_NAME)
+        Self::global_state_path(TMP_DIR_NAME)
     }
 
     pub fn global_bin_dir() -> PathBuf {
@@ -110,9 +135,14 @@ impl Storage {
         self.target_dir.join(STAR_DIR)
     }
 
+    /// 构造项目 `.star/` 下的路径。
+    pub fn project_state_path(&self, relative_path: impl AsRef<Path>) -> PathBuf {
+        self.star_dir().join(relative_path)
+    }
+
     /// StarLens 认知层目录 `.star/lens/`。
     pub fn lens_dir(&self) -> PathBuf {
-        self.star_dir().join("lens")
+        self.project_state_path("lens")
     }
 
     /// Whole-Index 根文件（开工前注入模型的那份）。
@@ -131,7 +161,7 @@ impl Storage {
     }
 
     pub fn project_temp_dir(&self) -> PathBuf {
-        self.star_dir().join(TMP_DIR_NAME)
+        self.project_state_path(TMP_DIR_NAME)
     }
 
     pub fn ensure_project_temp_dir_exists(&self) -> std::io::Result<()> {
@@ -139,7 +169,7 @@ impl Storage {
     }
 
     pub fn oauth_creds_path() -> PathBuf {
-        Self::global_star_dir().join(OAUTH_FILE)
+        Self::global_state_path(OAUTH_FILE)
     }
 
     pub fn project_root(&self) -> PathBuf {
@@ -147,31 +177,31 @@ impl Storage {
     }
 
     pub fn history_dir(&self) -> PathBuf {
-        self.star_dir().join("history")
+        self.project_state_path("history")
     }
 
     pub fn workspace_settings_path(&self) -> PathBuf {
-        self.star_dir().join("settings.json")
+        self.project_state_path("settings.json")
     }
 
     pub fn project_mcp_config_path(&self) -> PathBuf {
-        self.star_dir().join("mcp.json")
+        self.project_state_path("mcp.json")
     }
 
     pub fn project_commands_dir(&self) -> PathBuf {
-        self.star_dir().join("commands")
+        self.project_state_path("commands")
     }
 
     pub fn project_skills_dir(&self) -> PathBuf {
-        self.star_dir().join("skills")
+        self.project_state_path("skills")
     }
 
     pub fn project_agents_dir(&self) -> PathBuf {
-        self.star_dir().join("agents")
+        self.project_state_path("agents")
     }
 
     pub fn project_i18n_dir(&self) -> PathBuf {
-        self.star_dir().join("i18n")
+        self.project_state_path("i18n")
     }
 
     pub fn project_temp_checkpoints_dir(&self) -> PathBuf {
@@ -179,7 +209,7 @@ impl Storage {
     }
 
     pub fn extensions_dir(&self) -> PathBuf {
-        self.star_dir().join("extensions")
+        self.project_state_path("extensions")
     }
 
     pub fn extensions_config_path(&self) -> PathBuf {
@@ -192,7 +222,7 @@ impl Storage {
 
     /// 手写权限规则文件（`{"rules":[...]}`），由 `PermissionRuleEngine` 读取。
     pub fn project_permissions_path(&self) -> PathBuf {
-        self.star_dir().join("permissions.json")
+        self.project_state_path("permissions.json")
     }
 
     /// "总是允许"授权签名（JSON 字符串数组）。
@@ -202,7 +232,7 @@ impl Storage {
     /// 就会把手写规则整份覆盖掉，且解析错误被吞掉、用户毫无察觉。
     /// 拆成独立文件后，写入方与读取方各自拥有自己的格式。
     pub fn project_permission_grants_path(&self) -> PathBuf {
-        self.star_dir().join("permission_grants.json")
+        self.project_state_path("permission_grants.json")
     }
 
     /// 会话消息持久化路径，按会话 ID 隔离（对标 Claude Code 的
@@ -211,8 +241,7 @@ impl Storage {
     /// 放在 `sessions/<id>/` 子目录而非 `sessions/<id>.json`，
     /// 避免 session_manager 的 `*.json` 扫描把它误当成 UI 会话。
     pub fn session_messages_path(&self, session_id: &str) -> PathBuf {
-        self.star_dir()
-            .join("sessions")
+        self.project_state_path("sessions")
             .join(session_id)
             .join("messages.json")
     }

@@ -923,9 +923,7 @@ fn resolve_draft_path() -> Option<std::path::PathBuf> {
         cwd.hash(&mut hasher);
         let key = format!("{:016x}", hasher.finish());
         Some(
-            dirs::home_dir()?
-                .join(".star")
-                .join("drafts")
+            crate::core::config::storage::Storage::global_state_path("drafts")
                 .join(format!("{key}.txt")),
         )
     }

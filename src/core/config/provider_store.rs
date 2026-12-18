@@ -90,18 +90,18 @@ fn now_order() -> u64 {
 impl ProviderStore {
     pub fn new() -> Self {
         // Unified Config: Use user-settings.json instead of providers.json
-        let global_config_path = Storage::global_star_dir().join("user-settings.json");
+        let global_config_path = Storage::global_state_path("user-settings.json");
 
-        // Prefer the nearest project-level overrides, similar to opencode's find-up behavior.
-        let project_config_path = std::env::current_dir().ok().and_then(|cwd| {
-            find_project_file_upwards(
-                &cwd,
-                &[
-                    ".star/provider.jsonc",
-                    ".star/provider.json",
-                    ".starcode/config.json",
-                ],
-            )
+        // 项目 `.star` 覆盖使用统一解析后的项目根；保留 `.starcode` 旧配置的向上查找。
+        let project_storage = Storage::current_project();
+        let project_config_path = [
+            project_storage.project_state_path("provider.jsonc"),
+            project_storage.project_state_path("provider.json"),
+        ]
+        .into_iter()
+        .find(|path| path.exists())
+        .or_else(|| {
+            find_project_file_upwards(&project_storage.project_root(), &[".starcode/config.json"])
         });
 
         Self {
@@ -112,7 +112,7 @@ impl ProviderStore {
 
     pub async fn load(&self) -> Result<ProviderConfig, String> {
         let mut config = ProviderConfig::default();
-        let legacy_path = Storage::global_star_dir().join("providers.json");
+        let legacy_path = Storage::global_state_path("providers.json");
         let mut loaded_from_user_settings = false;
 
         // 1. Load Global Config (from user-settings.json)

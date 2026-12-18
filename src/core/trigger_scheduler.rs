@@ -30,10 +30,7 @@ fn triggers_path() -> PathBuf {
             return PathBuf::from(path);
         }
     }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".star")
-        .join("triggers.json")
+    crate::core::config::storage::Storage::current_project().project_state_path("triggers.json")
 }
 
 fn load_triggers() -> Vec<Trigger> {

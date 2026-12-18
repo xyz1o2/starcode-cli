@@ -142,7 +142,7 @@ impl ToolInvocation for GitAutofixPrInvocation {
                 comments_text.chars().take(2000).collect::<String>()
             );
 
-            let fix_file = root.join(".star").join("autofix_context.md");
+            let fix_file = config.storage().project_state_path("autofix_context.md");
             if let Some(parent) = fix_file.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }

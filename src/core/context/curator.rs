@@ -10,7 +10,8 @@ pub struct Curator {
 
 impl Curator {
     pub fn new(project_root: &Path) -> Self {
-        let context_dir = project_root.join(".star").join("context");
+        let context_dir = crate::core::config::storage::Storage::new(project_root.to_path_buf())
+            .project_state_path("context");
         Self { context_dir }
     }
 

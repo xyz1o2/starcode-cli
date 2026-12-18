@@ -675,10 +675,10 @@ impl ToolInvocation for TaskOutputInvocation {
         let task_id = self.params.task_id.clone();
         Box::pin(async move {
             let workspace = config.working_dir();
-            let output_path = workspace
-                .join(".star")
-                .join("task_outputs")
-                .join(format!("{}.json", task_id));
+            let output_path = crate::core::config::storage::Storage::new(workspace.clone())
+                .project_state_path(
+                    std::path::Path::new("task_outputs").join(format!("{}.json", task_id)),
+                );
 
             if !output_path.exists() {
                 let path = TaskManager::task_file_for_workspace(workspace);

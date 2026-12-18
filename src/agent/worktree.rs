@@ -36,7 +36,8 @@ pub struct WorktreeManager {
 
 impl WorktreeManager {
     pub fn new(project_root: &Path) -> Self {
-        let base_dir = project_root.join(".star").join("worktrees");
+        let base_dir = crate::core::config::storage::Storage::new(project_root.to_path_buf())
+            .project_state_path("worktrees");
         Self {
             base_dir,
             worktrees: Vec::new(),

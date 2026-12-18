@@ -18,7 +18,8 @@ pub(crate) fn save_clipboard_image() -> Option<(String, u32, u32)> {
     let mut clipboard = Clipboard::new().ok()?;
     let image_data = clipboard.get_image().ok()?;
     let current_dir = std::env::current_dir().ok()?;
-    let images_dir = current_dir.join(".star").join("images");
+    let images_dir = crate::core::config::storage::Storage::current_project()
+        .project_state_path("images");
     fs::create_dir_all(&images_dir).ok()?;
     let timestamp = Local::now().format("%Y%m%d_%H%M%S");
     let filename = format!("image_{}.png", timestamp);
@@ -66,17 +67,23 @@ pub(crate) fn save_clipboard_image() -> Option<(String, u32, u32)> {
         // Remove the PNG file and use JPEG instead
         let _ = fs::remove_file(&file_path);
         Some((
-            format!(".star/images/image_{}.jpg", timestamp),
+            file_path_for_user(&jpg_path, &current_dir),
             final_width,
             final_height,
         ))
     } else {
         Some((
-            format!(".star/images/{}", filename),
+            file_path_for_user(&file_path, &current_dir),
             final_width,
             final_height,
         ))
     }
+}
+
+fn file_path_for_user(path: &std::path::Path, current_dir: &std::path::Path) -> String {
+    path.strip_prefix(current_dir)
+        .map(|relative| relative.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string_lossy().to_string())
 }
 
 /// 检测文本是否全部为已存在的绝对路径，是则返回路径列表

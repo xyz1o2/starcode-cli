@@ -148,10 +148,7 @@ pub struct PlanManager {
 impl PlanManager {
     /// 创建新的 Plan Manager
     pub fn new() -> Self {
-        let storage_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star")
-            .join("plans");
+        let storage_dir = crate::core::config::storage::Storage::global_state_path("plans");
         Self { storage_dir }
     }
 

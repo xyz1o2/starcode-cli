@@ -412,7 +412,8 @@ impl Marketplace {
     /// Install MCP server via npm
     async fn install_mcp_npm(&self, name: &str, package: &str) -> Result<InstallResult, String> {
         // Add to .star/mcp.json
-        let mcp_config_path = PathBuf::from(".star").join("mcp.json");
+        let mcp_config_path =
+            crate::core::config::storage::Storage::current_project().project_mcp_config_path();
         let mut config: serde_json::Value = if mcp_config_path.exists() {
             let content = std::fs::read_to_string(&mcp_config_path)
                 .map_err(|e| format!("Failed to read mcp.json: {}", e))?;
@@ -493,7 +494,8 @@ impl Marketplace {
 
     /// Remove MCP server from mcp.json
     fn remove_mcp_config(&self, name: &str) -> Result<(), String> {
-        let mcp_config_path = PathBuf::from(".star").join("mcp.json");
+        let mcp_config_path =
+            crate::core::config::storage::Storage::current_project().project_mcp_config_path();
         if !mcp_config_path.exists() {
             return Ok(());
         }

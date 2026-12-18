@@ -130,7 +130,8 @@ pub struct MemoryManager {
 impl MemoryManager {
     /// Create a new memory manager
     pub fn new(project_root: &Path) -> Self {
-        let memory_dir = project_root.join(".star").join("memory");
+        let memory_dir = crate::core::config::storage::Storage::new(project_root.to_path_buf())
+            .project_state_path("memory");
         Self {
             project_root: project_root.to_path_buf(),
             memory_dir,

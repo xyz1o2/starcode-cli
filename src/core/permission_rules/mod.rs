@@ -85,8 +85,12 @@ impl PermissionRuleEngine {
     }
 
     pub fn load_rules_from_files(&mut self, project_dir: &PathBuf, home_dir: &PathBuf) {
-        let project_rules = project_dir.join(".star").join("permissions.json");
-        let user_rules = home_dir.join(".star").join("permissions.json");
+        let project_storage = crate::core::config::storage::Storage::new(project_dir.clone());
+        let project_rules = project_storage.project_state_path("permissions.json");
+        let user_rules = crate::core::config::storage::Storage::global_state_path_for(
+            home_dir,
+            "permissions.json",
+        );
 
         if project_rules.exists() {
             if let Ok(content) = std::fs::read_to_string(&project_rules) {
@@ -103,7 +107,7 @@ impl PermissionRuleEngine {
             }
         }
 
-        let project_toml = project_dir.join(".star").join("permissions.toml");
+        let project_toml = project_storage.project_state_path("permissions.toml");
         if project_toml.exists() {
             if let Ok(content) = std::fs::read_to_string(&project_toml) {
                 if let Err(e) = self.load_rules_from_toml_with_source(&content, RuleSource::Project)
@@ -129,7 +133,10 @@ impl PermissionRuleEngine {
             }
         }
 
-        let user_toml = home_dir.join(".star").join("permissions.toml");
+        let user_toml = crate::core::config::storage::Storage::global_state_path_for(
+            home_dir,
+            "permissions.toml",
+        );
         if user_toml.exists() {
             if let Ok(content) = std::fs::read_to_string(&user_toml) {
                 if let Err(e) = self.load_rules_from_toml_with_source(&content, RuleSource::User) {

@@ -22,23 +22,18 @@ impl ExtensionRegistryManager {
 
     /// Get the global extensions directory (~/.star/extensions)
     pub fn global_extensions_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star")
-            .join("extensions")
+        crate::core::config::storage::Storage::global_state_path("extensions")
     }
 
     /// Get the project extensions directory (.star/extensions)
     pub fn project_extensions_dir() -> PathBuf {
-        PathBuf::from(".star").join("extensions")
+        crate::core::config::storage::Storage::current_project()
+            .project_state_path("extensions")
     }
 
     /// Get the marketplace directory (~/.star/marketplace)
     pub fn marketplace_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star")
-            .join("marketplace")
+        crate::core::config::storage::Storage::global_state_path("marketplace")
     }
 
     /// Load the registry from disk

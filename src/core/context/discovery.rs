@@ -11,16 +11,16 @@ impl ContextFinder {
     }
 
     pub fn has_dynamic_context_candidates(&self, project_root: &Path) -> bool {
-        let project_star_context = project_root.join(".star").join("context");
+        let project_star_context = crate::core::config::storage::Storage::new(project_root.to_path_buf())
+            .project_state_path("context");
         if has_context_files(&project_star_context, true) {
             return true;
         }
 
-        if let Some(user_home) = dirs::home_dir() {
-            let user_contexts_dir = user_home.join(".star").join("contexts");
-            if has_context_files(&user_contexts_dir, false) {
-                return true;
-            }
+        let user_contexts_dir =
+            crate::core::config::storage::Storage::global_state_path("contexts");
+        if has_context_files(&user_contexts_dir, false) {
+            return true;
         }
 
         false
@@ -34,7 +34,8 @@ impl ContextFinder {
 
         // 1. Workspace-scoped contexts live under .star/context. Root-level
         // instruction files like CLAUDE.md are loaded directly by PromptBuilder.
-        let project_star_context = project_root.join(".star").join("context");
+        let project_star_context = crate::core::config::storage::Storage::new(project_root.to_path_buf())
+            .project_state_path("context");
         if project_star_context.exists() {
             let star_contexts = self.find_workspace_contexts(
                 &project_star_context,
@@ -44,15 +45,14 @@ impl ContextFinder {
         }
 
         // 2. User Global
-        if let Some(user_home) = dirs::home_dir() {
-            let user_contexts_dir = user_home.join(".star").join("contexts");
-            if user_contexts_dir.exists() {
-                let user_contexts = self.find_in_dir(
-                    &user_contexts_dir,
-                    ContextSource::UserGlobal(user_contexts_dir.to_string_lossy().to_string()),
-                )?;
-                contexts.extend(user_contexts);
-            }
+        let user_contexts_dir =
+            crate::core::config::storage::Storage::global_state_path("contexts");
+        if user_contexts_dir.exists() {
+            let user_contexts = self.find_in_dir(
+                &user_contexts_dir,
+                ContextSource::UserGlobal(user_contexts_dir.to_string_lossy().to_string()),
+            )?;
+            contexts.extend(user_contexts);
         }
 
         // 3. System (Simplified for now)

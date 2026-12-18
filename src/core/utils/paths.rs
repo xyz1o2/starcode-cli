@@ -334,11 +334,11 @@ pub fn resolve_path(path: &str) -> Result<PathBuf, String> {
 }
 
 pub fn get_mcp_config_path() -> PathBuf {
-    current_project_star_dir().join("mcp.json")
+    crate::core::config::storage::Storage::current_project().project_mcp_config_path()
 }
 
 pub fn project_star_dir(project_root: &Path) -> PathBuf {
-    project_root.join(STAR_DIR)
+    crate::core::config::storage::Storage::new(project_root.to_path_buf()).star_dir()
 }
 
 /// 缓存 find_project_file_upwards 的结果，避免启动时重复遍历目录树
@@ -412,8 +412,7 @@ pub fn find_nearest_project_star_dir(start: &Path) -> Option<PathBuf> {
 }
 
 pub fn current_project_star_dir() -> PathBuf {
-    let cwd = current_dir_cached().clone();
-    find_nearest_project_star_dir(&cwd).unwrap_or_else(|| cwd.join(STAR_DIR))
+    crate::core::config::storage::Storage::current_project().star_dir()
 }
 
 #[cfg(test)]

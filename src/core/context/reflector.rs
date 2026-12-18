@@ -22,10 +22,8 @@ pub struct Reflector {
 impl Reflector {
     pub fn new(project_root: &Path) -> Self {
         // 将学习到的规则存储在 .star/context/learned_rules.md
-        let rules_path = project_root
-            .join(".star")
-            .join("context")
-            .join("learned_rules.md");
+        let rules_path = crate::core::config::storage::Storage::new(project_root.to_path_buf())
+            .project_state_path("context/learned_rules.md");
         Self {
             rules_path,
             cache: Mutex::new(None),

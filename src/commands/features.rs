@@ -1,4 +1,5 @@
 use crate::commands::execution::{CommandContext, CommandResult};
+use crate::core::config::storage::Storage;
 use crate::types::ChatEntry;
 
 fn push_msg(ctx: &mut CommandContext<'_>, content: impl Into<String>) {
@@ -155,8 +156,7 @@ pub async fn wiki(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
                 push_msg(&mut ctx, "Usage: /wiki search <query>");
                 return Ok(());
             }
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            let wiki_path = cwd.join(".star").join("wiki");
+            let wiki_path = Storage::current_project().project_state_path("wiki");
             let manager = crate::core::wiki::WikiManager::new(&wiki_path.to_string_lossy());
             let results = manager.search(&query);
             if results.is_empty() {
@@ -174,8 +174,7 @@ pub async fn wiki(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "Untitled".to_string());
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            let wiki_path = cwd.join(".star").join("wiki");
+            let wiki_path = Storage::current_project().project_state_path("wiki");
             let _ = std::fs::create_dir_all(&wiki_path);
             let mut manager = crate::core::wiki::WikiManager::new(&wiki_path.to_string_lossy());
             let page = manager.create_page(&title, "", vec![]);
@@ -185,8 +184,7 @@ pub async fn wiki(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
             );
         }
         _ => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            let wiki_path = cwd.join(".star").join("wiki");
+            let wiki_path = Storage::current_project().project_state_path("wiki");
             let manager = crate::core::wiki::WikiManager::new(&wiki_path.to_string_lossy());
             if manager.pages.is_empty() {
                 push_msg(

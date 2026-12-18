@@ -10,6 +10,7 @@
 //! - 需要旁路生成、不污染主上下文的走 `AgentRequest::GenerateNote`。
 
 use crate::commands::execution::{CommandContext, CommandResult};
+use crate::core::config::storage::Storage;
 use crate::runtime::messages::AgentRequest;
 use crate::types::ChatEntry;
 use std::path::PathBuf;
@@ -22,7 +23,6 @@ fn push_msg(ctx: &mut CommandContext<'_>, content: impl Into<String>) {
 
 /// `/lens` —— StarLens 代码认知层：`build [--enrich]` / `status`（默认）/ `update`。
 pub async fn lens(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
-    use crate::core::config::storage::Storage;
     use crate::core::context::lens_service;
 
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
@@ -104,9 +104,7 @@ fn on_off(enabled: bool) -> &'static str {
 
 /// 项目 `.star/` 目录（按需创建）
 fn star_dir() -> Result<PathBuf, String> {
-    let dir = std::env::current_dir()
-        .map_err(|e| e.to_string())?
-        .join(".star");
+    let dir = Storage::current_project().star_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -1456,10 +1454,7 @@ pub async fn install_slack_app(mut ctx: CommandContext<'_>, _args: Vec<String>) 
 
 /// `~/.star/teams` 下的 mailbox 目录
 fn teams_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star")
-        .join("teams")
+    Storage::global_state_path("teams")
 }
 
 /// 扫描所有 team 的 inbox，返回 (team, agent, unread, total)
@@ -2144,7 +2139,8 @@ fn render_goals(mgr: &crate::core::goal_tracking::GoalManager, include_done: boo
 
 /// `/job` — 后台作业：读队列（`.star/remote/inbox.jsonl`）与完成标记（`.star/completed_tasks/`）
 pub async fn job(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let storage = Storage::current_project();
+    let cwd = storage.project_root();
     let sub = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
 
     match sub.as_str() {
@@ -2175,7 +2171,7 @@ pub async fn job(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
             push_msg(&mut ctx, out);
         }
         "clear" => {
-            let dir = cwd.join(".star").join("completed_tasks");
+            let dir = storage.project_state_path("completed_tasks");
             let mut removed = 0usize;
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for e in entries.flatten() {
@@ -2234,7 +2230,7 @@ async fn render_jobs(cwd: &std::path::Path) -> String {
         }
     }
 
-    let done_dir = cwd.join(".star").join("completed_tasks");
+    let done_dir = Storage::new(cwd.to_path_buf()).project_state_path("completed_tasks");
     let mut done: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&done_dir) {
         for e in entries.flatten() {
@@ -2702,7 +2698,8 @@ fn store_row(label: &str, path: &std::path::Path, is_dir: bool) -> String {
 
 /// `/memory-stores` — 列出本会话可见的所有记忆/上下文存储
 pub async fn memory_stores(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let storage = Storage::current_project();
+    let cwd = storage.project_root();
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let team = crate::core::team_memory::TeamMemoryConfig::from_env();
 
@@ -2710,12 +2707,12 @@ pub async fn memory_stores(mut ctx: CommandContext<'_>, _args: Vec<String>) -> C
         String::from("## Memory stores\n\n| store | path | size | state |\n|---|---|---|---|\n");
     out.push_str(&store_row(
         "project memory (/memory)",
-        &cwd.join(".star").join("memory.md"),
+        &storage.project_state_path("memory.md"),
         false,
     ));
     out.push_str(&store_row(
         "classified (/local-memory)",
-        &cwd.join(".star").join("memory"),
+        &storage.project_state_path("memory"),
         true,
     ));
     for name in ["STAR.md", "STARCODE.md", "CLAUDE.md", "AGENTS.md"] {
@@ -2733,7 +2730,7 @@ pub async fn memory_stores(mut ctx: CommandContext<'_>, _args: Vec<String>) -> C
     ));
     out.push_str(&store_row(
         "session transcripts",
-        &home.join(".star").join("transcripts"),
+        &Storage::global_state_path("transcripts"),
         true,
     ));
 
@@ -2767,10 +2764,7 @@ fn vault_manager() -> crate::core::secure_storage::SecureStorageManager {
 
 fn vault_path() -> String {
     std::env::var("STAR_SECURE_STORAGE_PATH").unwrap_or_else(|_| {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star")
-            .join("secure_storage.json")
+        Storage::global_state_path("secure_storage.json")
             .display()
             .to_string()
     })
@@ -2943,7 +2937,8 @@ pub async fn vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
 async fn load_all_skills() -> Vec<crate::agent::skills::loader::SkillDefinition> {
     use crate::agent::skills::loader::SkillLoader;
     use crate::core::config::storage::Storage;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let storage = Storage::current_project();
+    let cwd = storage.project_root();
     let storage = Storage::new(cwd);
     let mut all = SkillLoader::load_skills_from_dir(&storage.project_skills_dir()).await;
     all.extend(SkillLoader::load_skills_from_dir(&Storage::user_skills_dir()).await);
@@ -3974,27 +3969,27 @@ pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> 
     );
     out.push_str(&store_row(
         "session transcript",
-        &cwd.join(".star").join("transcript.jsonl"),
+        &storage.project_state_path("transcript.jsonl"),
         false,
     ));
     out.push_str(&store_row(
         "debug logs",
-        &cwd.join(".star").join("logs"),
+        &storage.project_state_path("logs"),
         true,
     ));
     out.push_str(&store_row(
         "file checkpoints",
-        &cwd.join(".star").join("file-history"),
+        &storage.project_state_path("file-history"),
         true,
     ));
     out.push_str(&store_row(
         "project memory",
-        &cwd.join(".star").join("memory.md"),
+        &storage.project_state_path("memory.md"),
         false,
     ));
     out.push_str(&store_row(
         "credential vault",
-        &home.join(".star").join("secure_storage.json"),
+        &Storage::global_state_path("secure_storage.json"),
         false,
     ));
     out.push_str(
@@ -4229,71 +4224,67 @@ fn chrome_limits() -> String {
 
 /// `/artifacts` 认识的产物位置（key、路径、是否目录、说明）
 fn artifact_locations() -> Vec<(&'static str, PathBuf, bool, &'static str)> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let star = cwd.join(".star");
-    let home_star = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star");
+    let storage = Storage::current_project();
     vec![
         (
             "transcript",
-            star.join("transcript.jsonl"),
+            storage.project_state_path("transcript.jsonl"),
             false,
             "full session transcript (JSONL)",
         ),
-        ("logs", star.join("logs"), true, "debug/agent logs"),
+        ("logs", storage.project_state_path("logs"), true, "debug/agent logs"),
         (
             "checkpoints",
-            star.join("file-history"),
+            storage.project_state_path("file-history"),
             true,
             "file snapshots behind /rewind",
         ),
         (
             "team-runs",
-            star.join("agent-teams").join("runs"),
+            storage.project_state_path("agent-teams/runs"),
             true,
             "agent team run records and patches",
         ),
         (
             "agents",
-            star.join("agents"),
+            storage.project_agents_dir(),
             true,
             "project sub-agent definitions",
         ),
-        ("skills", star.join("skills"), true, "project skills"),
+        ("skills", storage.project_skills_dir(), true, "project skills"),
         (
             "commands",
-            star.join("commands"),
+            storage.project_commands_dir(),
             true,
             "project slash commands",
         ),
         (
             "extensions",
-            star.join("extensions"),
+            storage.extensions_dir(),
             true,
             "plugins installed into this project",
         ),
         (
             "user-extensions",
-            home_star.join("extensions"),
+            Storage::global_state_path("extensions"),
             true,
             "plugins installed for your user",
         ),
         (
             "memory",
-            star.join("memory"),
+            storage.project_state_path("memory"),
             true,
             "classified memory store",
         ),
         (
             "reports",
-            star.join("reports"),
+            storage.project_state_path("reports"),
             true,
             "reports written by commands like /perf-issue",
         ),
         (
             "tmp",
-            star.join("tmp"),
+            storage.project_temp_dir(),
             true,
             "scratch space (safe to delete)",
         ),
@@ -4464,7 +4455,7 @@ fn writable(dir: &std::path::Path) -> Result<(), String> {
 
 /// `/torch` — 本地自检：环境、provider、磁盘、外部工具、会话状态。
 pub async fn torch(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let storage = Storage::current_project();
     let mut checks: Vec<Check> = Vec::new();
 
     checks.push(check(
@@ -4548,11 +4539,11 @@ pub async fn torch(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResu
         Err(e) => checks.push(check(false, "mcp config", e.to_string())),
     }
 
-    match writable(&cwd.join(".star")) {
+    match writable(&storage.star_dir()) {
         Ok(()) => checks.push(check(
             true,
             "`.star/` writable",
-            cwd.join(".star").display().to_string(),
+            storage.star_dir().display().to_string(),
         )),
         Err(e) => checks.push(check(false, "`.star/` writable", e)),
     }
@@ -4895,12 +4886,10 @@ fn perf_report_disk(ctx: &CommandContext<'_>) -> String {
             on_off(ctx.state.transcript_enabled)
         )),
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let star = cwd.join(".star");
-        if star.exists() {
-            let (n, b) = dir_stats(&star);
-            out.push_str(&format!("- `.star/`: {} file(s) / {}\n", n, human_bytes(b)));
-        }
+    let star = Storage::current_project().star_dir();
+    if star.exists() {
+        let (n, b) = dir_stats(&star);
+        out.push_str(&format!("- `.star/`: {} file(s) / {}\n", n, human_bytes(b)));
     }
     out
 }
@@ -5295,7 +5284,8 @@ struct Step {
 ///
 /// 每一项都读磁盘或会话状态，不做假勾选；未完成项直接给出对应命令。
 pub async fn onboarding(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let storage = Storage::current_project();
+    let cwd = storage.project_root();
     let mut steps: Vec<Step> = Vec::new();
 
     let store = crate::core::config::provider_store::ProviderStore::new();
@@ -5384,7 +5374,7 @@ async fn onboarding_project_steps(ctx: &CommandContext<'_>, cwd: &std::path::Pat
             .map(|d| d.flatten().filter(|e| e.path().is_file()).count())
             .unwrap_or(0)
     };
-    let agents = count_dir(cwd.join(".star/agents"));
+    let agents = count_dir(storage.project_agents_dir());
     steps.push(Step {
         done: agents > 0,
         title: "Define subagents (optional)",
@@ -5392,7 +5382,7 @@ async fn onboarding_project_steps(ctx: &CommandContext<'_>, cwd: &std::path::Pat
         action: "/agents",
     });
 
-    let skills = count_dir(cwd.join(".star/skills"));
+    let skills = count_dir(storage.project_skills_dir());
     steps.push(Step {
         done: skills > 0,
         title: "Install skills (optional)",
@@ -5732,7 +5722,7 @@ async fn assistant_sources(ctx: &CommandContext<'_>, cwd: &std::path::Path) -> S
             .map(|d| d.flatten().filter(|e| e.path().is_file()).count())
             .unwrap_or(0)
     };
-    let star = cwd.join(".star");
+    let storage = Storage::new(cwd.to_path_buf());
     out.push_str(
         "\n### Capabilities in reach\n\n| capability | state | manage with |\n|---|---|---|\n",
     );
@@ -5750,11 +5740,11 @@ async fn assistant_sources(ctx: &CommandContext<'_>, cwd: &std::path::Path) -> S
     out.push_str(&format!(
         "| subagents | {} definition(s) | `/agents` |\n| skills | {} file(s) | `/skills` |\n\
          | plugins | {} installed, {} error(s) | `/plugin` |\n| memory | {} file(s) | `/memory` |\n",
-        count_files(star.join("agents")),
-        count_files(star.join("skills")),
+        count_files(storage.project_agents_dir()),
+        count_files(storage.project_skills_dir()),
         ctx.state.plugin_installed.len(),
         ctx.state.plugin_errors.len(),
-        count_files(star.join("memory"))
+        count_files(storage.project_state_path("memory"))
     ));
 
     out.push_str(
