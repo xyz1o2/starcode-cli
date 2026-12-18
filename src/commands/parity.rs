@@ -2936,10 +2936,7 @@ pub async fn vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
 /// 载入项目 + 用户目录下的所有 SKILL.md
 async fn load_all_skills() -> Vec<crate::agent::skills::loader::SkillDefinition> {
     use crate::agent::skills::loader::SkillLoader;
-    use crate::core::config::storage::Storage;
     let storage = Storage::current_project();
-    let cwd = storage.project_root();
-    let storage = Storage::new(cwd);
     let mut all = SkillLoader::load_skills_from_dir(&storage.project_skills_dir()).await;
     all.extend(SkillLoader::load_skills_from_dir(&Storage::user_skills_dir()).await);
     all
@@ -3958,7 +3955,7 @@ pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> 
         remote_mcp
     ));
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let storage = Storage::current_project();
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     out.push_str(
         "### Telemetry\n\n\
@@ -5338,6 +5335,7 @@ pub async fn onboarding(mut ctx: CommandContext<'_>, _args: &[String]) -> Comman
 /// 上手清单里与项目相关的步骤（指令文件、MCP、技能/子代理、插件、审批模式）。
 async fn onboarding_project_steps(ctx: &CommandContext<'_>, cwd: &std::path::Path) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
+    let storage = Storage::new(cwd.to_path_buf());
 
     let context_file = crate::utils::project_context::find_project_context_file(cwd);
     steps.push(Step {
@@ -5630,7 +5628,7 @@ async fn agents_platform_teams(storage: &crate::core::config::storage::Storage) 
 ///
 /// 每一行都读真实来源（会话状态、用户设置、磁盘上的指令文件），并给出改它的命令。
 pub async fn assistant(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = Storage::current_project().project_root();
 
     let style = match crate::core::config::settings_manager::SettingsManager::new() {
         Ok(mgr) => mgr
