@@ -1,6 +1,5 @@
 /// 使用统计模块
 ///
-/// 对标claude-code-main的src/utils/stats.ts
 /// 提供使用统计功能
 use std::collections::HashMap;
 
@@ -65,7 +64,7 @@ pub struct ModelUsage {
     pub cache_read_input_tokens: u64,
 }
 
-/// Claude Code使用统计
+/// 使用统计
 #[derive(Debug, Clone, Default)]
 pub struct ClaudeCodeStats {
     /// 总会话数

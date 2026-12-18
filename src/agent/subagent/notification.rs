@@ -1,6 +1,6 @@
 //! 异步 SubAgent 完成通知。
 //!
-//! 对标 CCB 的 `<task-notification>` XML 机制。
+//! `<task-notification>` XML 机制。
 //! 后台 Agent 完成后，TaskNotification 被序列化为 user-role 消息注入主对话。
 
 use crate::types::StarMessage;
@@ -54,7 +54,7 @@ pub struct NotificationUsage {
 }
 
 impl TaskNotification {
-    /// 序列化为 XML（兼容 CCB 标准格式）
+    /// 序列化为 XML（兼容标准格式）
     pub fn to_xml(&self) -> String {
         format!(
             r#"<task-notification>

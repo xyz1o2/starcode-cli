@@ -1,6 +1,6 @@
 //! File history checkpoint manager — save and restore file state by snapshot id.
 //!
-//! API modeled on Claude Code's `src/utils/fileHistory.ts`:
+//! API:
 //! - `track_edit` — back up a file before a write tool modifies it
 //! - `make_snapshot` — capture all tracked files at a turn boundary
 //! - `rewind(snapshot_id)` — restore files to a prior snapshot
@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 pub type CheckpointError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Upper bound on retained snapshots. Older snapshots are evicted once the
-/// cap is reached. Matches Claude Code's `MAX_SNAPSHOTS = 20`.
+/// cap is reached. Matches `MAX_SNAPSHOTS = 20`.
 pub const MAX_SNAPSHOTS: usize = 20;
 
 // ─────────────────────────────────────────────────────────────────────────
-// New API (Claude Code parity)
+// New API
 // ─────────────────────────────────────────────────────────────────────────
 
 /// One file's backup record inside a snapshot.

@@ -141,7 +141,7 @@ impl SearchTool {
         let mut text_scan_stats: Option<ScanStats> = None;
         // 模式被“窄修复”过时的说明（见下面的 try_repair_pattern）。
         let mut pattern_note: Option<String> = None;
-        // dotfile 默认可见 —— 对齐 Claude Code。以前只有 `@` 开头的查询才
+        // dotfile 默认可见。以前只有 `@` 开头的查询才
         // 看得到 `.github/`、`.env.example` 这类真正需要搜的文件。
         let include_hidden_default = true;
         let include_hidden_flag = include_hidden.unwrap_or_else(|| {

@@ -1,6 +1,5 @@
 /// xAI Grok Provider适配器
 ///
-/// 对标claude-code-main的grok/
 /// 支持xAI Grok API
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

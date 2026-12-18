@@ -239,7 +239,6 @@ impl VirtualList {
 
 /// 虚拟消息列表组件
 ///
-/// 对标claude-code-main的VirtualMessageList组件
 /// 优化大量消息时的渲染性能
 use std::collections::VecDeque;
 

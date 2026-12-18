@@ -31,7 +31,7 @@ impl Storage {
 
     /// 全局配置目录。
     ///
-    /// 设了 `STAR_CONFIG_DIR` 环境变量时整体搬迁到这里（对标 Claude Code 的
+    /// 设了 `STAR_CONFIG_DIR` 环境变量时整体搬迁到这里（
     /// `CLAUDE_CONFIG_DIR`：settings、model cache、OAuth、commands/skills 等
     /// 所有全局层文件一起走），为空或未设置时回落 `~/.star`。
     ///
@@ -237,7 +237,7 @@ impl Storage {
     }
 
     /// 所有技能根目录，按优先级排列：原有 Star 项目、用户、扩展层
-    /// 优先于兼容的 Claude 项目、用户层；同一调用 ID 由首个定义决定。
+    /// 优先于兼容的项目、用户层；同一调用 ID 由首个定义决定。
     pub fn skill_roots(&self) -> Vec<PathBuf> {
         self.skill_roots_with_users(Self::user_skills_dir(), Self::user_claude_skills_dir())
     }
@@ -301,7 +301,7 @@ impl Storage {
         self.star_dir().join("permission_grants.json")
     }
 
-    /// 会话消息持久化路径，按会话 ID 隔离（对标 Claude Code 的
+    /// 会话消息持久化路径，按会话 ID 隔离（
     /// `<projectDir>/<sessionId>.jsonl` per-session transcript）。
     /// 新会话 = 新 ID = 空上下文；只有 --resume 才会加载对应文件。
     /// 放在 `sessions/<id>/` 子目录而非 `sessions/<id>.json`，
@@ -372,7 +372,7 @@ mod tests {
     }
 
     /// 会话消息路径必须按会话 ID 隔离：不同会话读写不同文件，
-    /// 否则新会话会继承上一个会话的完整上下文（对标 Claude Code
+    /// 否则新会话会继承上一个会话的完整上下文（
     /// 的 per-session transcript）。
     #[test]
     fn session_messages_paths_are_isolated_per_session() {

@@ -1,6 +1,6 @@
-//! 用户中断提示行（对标 CC 的 `Interrupted · What should Claude do instead?`）。
+//! 用户中断提示行（`Interrupted · What should I do instead?`）。
 //!
-//! 这不是组件，而是**往 `chat_history` 推一条 assistant 条目**的中断标记：CC 在中断后
+//! 这不是组件，而是**往 `chat_history` 推一条 assistant 条目**的中断标记：在中断后
 //! 会在回复末尾留一行暗色小字，告诉用户"这一轮停了，已输出的内容还在，想改方向直接说"。
 //! 缺了它，用户按完 Esc 只看到输入框重新可用，不知道刚才那半句话到底算不算数。
 //!

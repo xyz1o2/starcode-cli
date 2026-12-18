@@ -50,7 +50,7 @@ pub struct Agent {
     pub(crate) tool_schema_len_cache: HashMap<String, usize>,
     /// Session-scoped denial tracker: detects same-tool consecutive denials
     /// and injects system nudge messages to break infinite retry loops.
-    /// Mirrors Claude Code's denialTracking.ts (≥3 consecutive → auto-inject).
+    /// 与连续拒绝跟踪一致（≥3 次连续拒绝 → 自动注入提示）。
     pub(crate) denial_tracker: crate::core::permission_rules::deny_log::DenialTracker,
     /// 异步 SubAgent 通知队列：每轮 turn 开始前消费后台 agent 的完成通知。
     pub(crate) async_notification_queue: Option<Arc<Mutex<NotificationQueue>>>,
@@ -77,7 +77,7 @@ pub struct Agent {
     pub(crate) hub_identity: Option<String>,
     /// 运行中切模型的交接槽（见 `agent::model_switch`）。
     ///
-    /// 用户在 agent 还在跑的时候切模型：改动落在**下一次请求**上（Claude Code
+    /// 用户在 agent 还在跑的时候切模型：改动落在**下一次请求**上（
     /// / OpenCode 的做法），不是等整轮结束。运行时把用户选中的那对
     /// (model, provider) 放进这个槽，回合在每次发请求前取走它。
     ///

@@ -1,5 +1,5 @@
 //! MCP manager modal — view state machine renderer (list → server menu →
-//! tools → tool detail → confirm-remove), mirroring Claude Code's MCPSettings.
+//! tools → tool detail → confirm-remove), mirroring the MCPSettings view.
 
 use super::super::common::modal_shell::*;
 use crate::ui::state::{ChatState, McpView, Modal};
@@ -199,7 +199,7 @@ fn mcp_menu_lines(state: &ChatState, name: &str) -> Vec<Line<'static>> {
         } else if row.connected {
             "connected"
         } else if row.needs_auth {
-            // 对标 Claude Code UnifiedInstalledCell 的 "Enter to auth"
+            // UnifiedInstalledCell 的 "Enter to auth"
             "needs-auth"
         } else {
             "offline"
@@ -216,7 +216,7 @@ fn mcp_menu_lines(state: &ChatState, name: &str) -> Vec<Line<'static>> {
         Some(r) if r.disabled => "Enable server",
         _ => "Disable server",
     };
-    // needs-auth 服务器插入 Authenticate 项（对标 Claude Code "Enter to auth"）
+    // needs-auth 服务器插入 Authenticate 项（"Enter to auth"）
     let mut actions: Vec<String> = vec![
         "View tools".to_string(),
         "Reconnect".to_string(),

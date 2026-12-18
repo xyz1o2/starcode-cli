@@ -1,7 +1,7 @@
 //! `/import` — bring configuration from other terminal coding agents into
 //! StarCode.
 //!
-//! The command follows the same safety model as Claude Code's `/import`:
+//! 该命令采用与内置导入一致的安全模型：
 //! discovery is non-destructive, every write is previewed unless `--yes` is
 //! present, and an existing destination is never silently overwritten. The
 //! importer intentionally imports *configuration*, not credentials:

@@ -1,4 +1,4 @@
-/// FuzzyPicker 通用搜索壳（对标 Claude Code FuzzyPicker<T>）。
+/// FuzzyPicker 通用搜索壳（FuzzyPicker<T>）。
 ///
 /// 提供三个搜索对话框共用的渲染逻辑：
 /// - 响应式布局（预览在右侧/底部）
@@ -30,7 +30,7 @@ pub struct PickerAreas {
     pub preview: Rect,
 }
 
-/// 计算 FuzzyPicker 布局（对标 CCB FuzzyPicker 布局逻辑）。
+/// 计算 FuzzyPicker 布局（FuzzyPicker 布局逻辑）。
 ///
 /// - `preview_threshold`: 预览在右侧的最小终端宽度
 /// - `preview_height`: 预览在底部时的高度
@@ -44,7 +44,7 @@ pub fn compute_layout(
 ) -> (PickerAreas, PreviewPosition, Rect) {
     let preview_on_right = area.width >= preview_threshold;
 
-    // 对标 CCB Pane: paddingTop=1 (空白行) + 分割线 + paddingX=2
+    // Pane: paddingTop=1 (空白行) + 分割线 + paddingX=2
     // 分割线占用 1 行，上方空白 1 行，所以内容从 y+2 开始
     let content_area = Rect {
         x: area.x + 2,
@@ -92,7 +92,7 @@ pub fn compute_layout(
     }
 }
 
-/// 渲染 Pane 分割线（对标 CCB Pane Divider）。
+/// 渲染 Pane 分割线（Pane Divider）。
 ///
 /// 在 area 顶部渲染全宽 `─` 水平线。
 pub fn render_pane_divider(f: &mut Frame, area: Rect, color: Color) {
@@ -108,9 +108,9 @@ pub fn render_pane_divider(f: &mut Frame, area: Rect, color: Color) {
     f.render_widget(divider, divider_area);
 }
 
-/// 渲染搜索输入框（对标 CCB SearchBox）。
+/// 渲染搜索输入框（SearchBox）。
 ///
-/// CCB SearchBox 特点:
+/// SearchBox 特点:
 /// - 前缀字符 `⌖` (U+2316)
 /// - 圆角边框 (borderStyle="round")
 /// - 聚焦时边框为 suggestion 颜色
@@ -124,9 +124,9 @@ pub fn render_search_input(f: &mut Frame, area: Rect, title: &str, query: &str, 
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(theme.input_border));
 
-    // 对标 CCB SearchBox: 前缀 `⌖` + 内容
+    // SearchBox: 前缀 `⌖` + 内容
     let input_line = if query.is_empty() {
-        // placeholder 首字符反色（对标 CCB）
+        // placeholder 首字符反色
         let mut spans = vec![Span::styled("⌖ ", crate::ui::themes::theme::muted_style())];
         if !placeholder.is_empty() {
             let chars: Vec<char> = placeholder.chars().collect();
@@ -155,7 +155,7 @@ pub fn render_search_input(f: &mut Frame, area: Rect, title: &str, query: &str, 
     f.render_widget(input, area);
 }
 
-/// 计算可见窗口（对标 CCB FuzzyPicker windowing）。
+/// 计算可见窗口（FuzzyPicker windowing）。
 ///
 /// 返回 (window_start, visible_count)。
 pub fn compute_window(
@@ -172,7 +172,7 @@ pub fn compute_window(
     (window_start.min(total.saturating_sub(1)), visible_count)
 }
 
-/// 渲染滚动指示器前缀（对标 CCB ListItem 滚动指示器）。
+/// 渲染滚动指示器前缀（ListItem 滚动指示器）。
 ///
 /// 返回 (indicator_span, actual_index)。
 pub fn scroll_indicator(
@@ -199,7 +199,7 @@ pub fn scroll_indicator(
     }
 }
 
-/// 渲染 Byline 快捷键提示（对标 CCB FuzzyPicker byline）。
+/// 渲染 Byline 快捷键提示（FuzzyPicker byline）。
 ///
 /// 使用 ` · ` (middot) 分隔，支持 compact 模式（columns < 120 时缩短标签）。
 pub fn render_byline(f: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
@@ -209,7 +209,7 @@ pub fn render_byline(f: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
         width: area.width,
         height: 1,
     };
-    // 对标 CCB compact 模式: columns < 120 时缩短标签
+    // compact 模式: columns < 120 时缩短标签
     let compact = area.width < 120;
     let mut spans = Vec::new();
     for (i, (key, action)) in hints.iter().enumerate() {
@@ -238,7 +238,7 @@ pub fn render_byline(f: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
     f.render_widget(byline, byline_area);
 }
 
-/// 渲染空状态消息（对标 CCB emptyMessage）。
+/// 渲染空状态消息（emptyMessage）。
 pub fn render_empty_state(f: &mut Frame, area: Rect, block: Block<'_>, message: &str) {
     let empty = Paragraph::new(message)
         .block(block)
@@ -246,7 +246,7 @@ pub fn render_empty_state(f: &mut Frame, area: Rect, block: Block<'_>, message: 
     f.render_widget(empty, area);
 }
 
-/// 渲染带滚动指示器的列表（对标 CCB List + ListItem）。
+/// 渲染带滚动指示器的列表（List + ListItem）。
 ///
 /// `render_item_fn` 接收 (item_ref, is_focused) 返回 Line。
 pub fn render_scrolling_list<T>(
@@ -304,7 +304,7 @@ pub fn render_scrolling_list<T>(
     f.render_stateful_widget(list, area, &mut list_state);
 }
 
-/// 渲染 matchLabel（对标 CCB matchLabel — 空结果时传 ' ' 保留行高防跳）。
+/// 渲染 matchLabel（matchLabel — 空结果时传 ' ' 保留行高防跳）。
 pub fn format_match_label(
     count: usize,
     truncated: bool,

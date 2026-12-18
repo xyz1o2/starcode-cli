@@ -268,7 +268,7 @@ impl Config {
             agent_identity: None,
             child_skill_allowed_tools: Vec::new(),
             headless: params.headless.unwrap_or(false),
-            // 默认档位是 auto（对标 Claude Code 的 auto 模式）。但 auto 免确认写操作，
+            // 默认档位是 auto（auto 模式）。但 auto 免确认写操作，
             // 受信任检查约束：不受信任的目录退回 default，否则"文件夹信任"这道闸门
             // 会被默认档位从后门绕过。
             policy_engine_approval_mode: {
@@ -278,7 +278,7 @@ impl Config {
                 if folder_trust && !trusted {
                     mode = ApprovalMode::Default;
                 }
-                // `permissions.disableBypassPermissionsMode: "disable"`（对标 Claude Code）：
+                // `permissions.disableBypassPermissionsMode: "disable"`：
                 // 设置写了就压过 CLI flag 和 `defaultMode` —— 这是托管的硬锁，
                 // 能被启动 flag 绕过的话就等于没锁。
                 if (params.disable_bypass_mode.unwrap_or(false)

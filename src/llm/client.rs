@@ -156,7 +156,7 @@ fn infer_provider(
     if provider_id == Some("anthropic-compatible") {
         return LlmProvider::Custom("anthropic-compatible".to_string());
     }
-    // 兼容层合成的 Claude Code provider：端点通常是第三方网关（URL 里没有
+    // 兼容层合成的 provider：端点通常是第三方网关（URL 里没有
     // "anthropic" 字样），但协议永远是 Anthropic Messages。交给 URL 推断会落进
     // OpenAI 兼容分支，`/chat/completions` 必然 404。
     if provider_id == Some(crate::core::config::external_configs::CLAUDE_CODE_PROVIDER_ID) {
@@ -1153,7 +1153,7 @@ impl StarClient {
                         crate::llm::error_kind::diagnose(&err_str),
                     )));
                 }
-                // Non-streaming fallback: mirroring claude-code's pattern,
+                // Non-streaming fallback:
                 // when the streaming endpoint fails with a transient error
                 // (timeout, connection drop, gateway 504) fall back to a
                 // synchronous completion call so the user gets a result

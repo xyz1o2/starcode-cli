@@ -1,4 +1,4 @@
-//! parity 命令族 —— ultra（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— ultra（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::approval_label;

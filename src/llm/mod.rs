@@ -130,7 +130,7 @@ pub const API_KEY_SOURCE_PROVIDER_ENV_PREFIX: &str = "provider_env:";
 /// reqwest 的默认 UA 是空的，于是下游网关只能靠**端点 + 其它信号**猜客户端是谁。
 /// 实测在 magpie 上就是这样：starcode 发 `/v1/chat/completions`，因为不带 UA，
 /// 请求被归到 `Python-urllib` 桶里（真正的 Python 客户端也在那个桶），
-/// 和 opencode、Claude Code 混在一起。于是：
+/// 和 opencode 混在一起。于是：
 ///
 /// - 面板上的「可靠性 / 命中率」按客户端聚合时，starcode 的数字失真；
 /// - 用户看到自己的统计被别人的流量稀释，没法判断自己是否健康；

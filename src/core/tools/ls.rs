@@ -206,7 +206,7 @@ impl ListDirTool {
     ) -> Result<CoreToolResult, Box<dyn std::error::Error>> {
         let recursive = recursive.unwrap_or(false);
         let max_depth = max_depth.unwrap_or(3);
-        // dotfile 默认可见 —— 对齐 Claude Code。`.github/workflows`、
+        // dotfile 默认可见：`.github/workflows`、
         // `.env.example` 这类文件本来就是要看的。
         let include_hidden = include_hidden.unwrap_or(true);
 

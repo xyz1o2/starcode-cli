@@ -1,7 +1,7 @@
 //! `/team-onboarding` — turn a project's recent local history into a concrete
 //! onboarding brief a teammate can paste as their first message.
 //!
-//! Claude Code's command asks a model to read the last 30 days of sessions. We
+//! 该命令让模型读取最近 30 天的会话记录。
 //! keep the same shape but derive the factual parts locally: project stack and
 //! commands come from marker files, while command/MCP/tool/file frequency comes
 //! from the shared [`crate::commands::activity`] scanner. The output is a normal

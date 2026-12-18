@@ -1,6 +1,6 @@
 //! 把 `.star/` 自动写进本仓库的 `.git/info/exclude`。
 //!
-//! 对标 Claude Code 对 `.claude/settings.local.json` 的处理：它第一次替
+//! 对 `.claude/settings.local.json` 的处理：它第一次替
 //! 用户写入本地配置时，会顺手把路径写进**全局 git excludes**，让用户的
 //! `git status` 永远干净（用户无感知、也不会误提交机器状态）。
 //! starcode 的 `.star/` 是同样的东西：agent 的索引快照、语义引擎、日志、

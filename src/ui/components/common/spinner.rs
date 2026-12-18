@@ -67,7 +67,7 @@ pub fn render_loading_spinner(tick: u64) -> Span<'static> {
     )
 }
 
-/// 渲染处理中 spinner — Claude Code 风格随机动词
+/// 渲染处理中 spinner — 随机动词
 pub fn render_processing_spinner(tick: u64) -> Span<'static> {
     let verb = crate::ui::components::status_line::random_spinner_verb();
     // 原固定赤陶色改为主题 primary（活动指示语义）。
@@ -75,7 +75,7 @@ pub fn render_processing_spinner(tick: u64) -> Span<'static> {
     render_spinner_with_text(tick, &format!("{}...", verb), color)
 }
 
-/// 渲染思考中 spinner — Claude Code 风格赤陶色
+/// 渲染思考中 spinner — 赤陶色
 pub fn render_thinking_spinner(tick: u64) -> Span<'static> {
     let verb = crate::ui::components::status_line::random_spinner_verb();
     // 思考中使用 thinking_fg，与思考块配色一致。

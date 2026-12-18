@@ -263,7 +263,7 @@ pub struct ShellToolParams {
     #[serde(default)]
     pub dangerously_disable_sandbox: bool,
     /// Run the command in the background: return a task id immediately
-    /// (对标 Claude Code Bash 的 run_in_background).
+    /// (Bash 的 run_in_background).
     #[serde(default)]
     pub run_in_background: Option<bool>,
 }
@@ -1324,7 +1324,7 @@ impl ShellToolInvocation {
             let rx: crate::core::tools::bash_tasks::SharedRx =
                 Arc::new(tokio::sync::Mutex::new(rx));
 
-            // 对标 CC 的 run_in_background：立即返回任务 id，进程继续跑。
+            // run_in_background：立即返回任务 id，进程继续跑。
             if params.run_in_background.unwrap_or(false) {
                 let child = child_slot
                     .lock()
@@ -1447,7 +1447,7 @@ impl ShellToolInvocation {
                             && started_at.elapsed() >= Duration::from_secs(shell_timeout_secs)
                             && status.is_none()
                         {
-                            // 对标 CC：总时长超时不杀进程，转后台让出主线程，
+                            // 总时长超时不杀进程，转后台让出主线程，
                             // 由 bash_tasks watcher 继续治理并回报完成通知。
                             let handle = crate::core::tools::bash_tasks::attach_running_with_origin(
                                 &config,

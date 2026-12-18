@@ -1,4 +1,4 @@
-//! 轻量会话内触发器（对标 Claude Code /schedule、/triggers）。
+//! 轻量会话内触发器（/schedule、/triggers）。
 //!
 //! 本工程没有完整的 cron 引擎，这里覆盖"给未来的自己发一条消息"的核心语义：
 //! - `add_trigger` 把一个一次性消息持久化到 `.star/triggers.json`，并记录到期时间戳；

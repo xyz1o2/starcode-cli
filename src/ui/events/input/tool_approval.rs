@@ -132,7 +132,7 @@ pub(super) async fn handle_tool_approval(
                 }
             } else {
                 match key.code {
-                    // Tab: 切换到反馈输入模式（对标 Claude Code "Tab to provide feedback"）
+                    // Tab: 切换到反馈输入模式（"Tab to provide feedback"）
                     KeyCode::Tab => {
                         state.confirmation_feedback_mode = true;
                         if let Some(idx) = state.pending_confirmation_entry_idx {
@@ -141,7 +141,7 @@ pub(super) async fn handle_tool_approval(
                     }
                     // 输入区的模式切换键不能批准当前请求；批准统一由 Enter 提交。
                     KeyCode::BackTab => {}
-                    // Ctrl+E: 切换权限解释区 / Ctrl+D: 切换 debug 详情（Claude Code 风格）
+                    // Ctrl+E: 切换权限解释区 / Ctrl+D: 切换 debug 详情
                     KeyCode::Char('e') | KeyCode::Char('E')
                         if key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {

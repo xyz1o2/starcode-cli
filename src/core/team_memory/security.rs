@@ -1,6 +1,5 @@
 /// 安全守卫
 ///
-/// 对标claude-code-main的teamMemSecretGuard.ts
 /// 确保团队记忆不包含敏感信息
 use super::TeamMemoryError;
 

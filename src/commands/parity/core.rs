@@ -1,4 +1,4 @@
-//! parity 命令族 —— core（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— core（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::runtime::messages::AgentRequest;
@@ -128,7 +128,7 @@ pub(crate) fn redact(name: &str, value: &str) -> String {
 // Session / environment
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// `/env` — 有效环境变量与运行诊断（对标 Claude Code /env）。
+/// `/env` — 有效环境变量与运行诊断（/env）。
 pub async fn env(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     let mut out = String::from("# Environment\n\n## Runtime\n");
     out.push_str(&format!(
@@ -439,7 +439,7 @@ pub async fn history(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     Ok(())
 }
 
-/// `/mode` — 切换权限/审批模式（对标 Claude Code /mode）。
+/// `/mode` — 切换权限/审批模式（/mode）。
 /// 无参数展示当前模式与可选项；带参数复用 `/permissions` 的切换实现。
 ///
 /// 别名不再在这里私养一份：全部走 `approval_mode_from_str` 这份统一口径
@@ -483,7 +483,7 @@ pub async fn mode(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
     crate::commands::permissions::run(ctx, vec![mapped]).await
 }
 
-/// `/output-style` — 设置输出风格（对标 Claude Code /output-style）。
+/// `/output-style` — 设置输出风格（/output-style）。
 /// 无参数打开选择面板；带参数直接写入用户设置。
 pub async fn output_style(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if args.is_empty() {
@@ -557,7 +557,7 @@ pub(crate) fn session_key(ctx: &CommandContext<'_>) -> String {
         .unwrap_or_else(|| "current".to_string())
 }
 
-/// `/tag` — 给当前会话打标签（对标 Claude Code /tag）。
+/// `/tag` — 给当前会话打标签（/tag）。
 /// 无参数列出；`<name>` 添加；`remove <name>` / `clear`。
 pub async fn tag(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let key = session_key(&ctx);
@@ -741,7 +741,7 @@ pub(crate) fn parse_toggle(args: &[String], current: bool) -> Result<bool, Strin
     }
 }
 
-/// `/poor` — 省电模式（对标 Claude Code poor mode）。
+/// `/poor` — 省电模式（poor mode）。
 ///
 /// **它到底做了什么**：关掉本地的主动建议。
 ///
@@ -1027,7 +1027,7 @@ pub async fn tui(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
     Ok(())
 }
 
-/// `/network [on|off|toggle]` — 离线/网络开关（对标 Claude Code /network）。
+/// `/network [on|off|toggle]` — 离线/网络开关（/network）。
 /// 开启后 LLM 发送入口与 Web 工具（WebSearch/WebFetch）拒绝网络请求，
 /// 状态栏显示 OFFLINE 指示。
 pub async fn network(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
@@ -1074,7 +1074,7 @@ pub async fn network(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
 // Attachments / context
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// `/attach <path>...` — 把文件挂到下一条消息上（对标 Claude Code /attach）。
+/// `/attach <path>...` — 把文件挂到下一条消息上（/attach）。
 /// 走与拖拽/粘贴同一套 paste-segment 机制：输入框里只留占位符，
 /// 发送时才展开为内容。
 pub async fn attach(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {

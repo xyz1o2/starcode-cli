@@ -7,7 +7,7 @@ use crate::core::tools::tools::{
 use crate::types::{AskUserAnswer, AskUserQuestionItem};
 
 /// 把整包答案格式化成给模型的文本与界面摘要。
-/// 对标 Claude Code：`User has answered your questions: "q"="a, b" ...`。
+/// `User has answered your questions: "q"="a, b" ...`。
 fn format_user_answers(answers: &[AskUserAnswer]) -> (String, String) {
     let mut llm_content = String::from("User has answered your questions:\n\n");
     for answer in answers {

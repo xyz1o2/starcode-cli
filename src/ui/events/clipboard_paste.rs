@@ -6,10 +6,10 @@ use arboard::Clipboard;
 use image::ImageFormat;
 use std::fs;
 
-/// Maximum image dimensions (matching Claude Code's IMAGE_MAX_WIDTH/HEIGHT)
+/// Maximum image dimensions.
 const IMAGE_MAX_WIDTH: u32 = 2000;
 const IMAGE_MAX_HEIGHT: u32 = 2000;
-/// Maximum file size in bytes (5MB, matching Claude Code's API limit)
+/// Maximum file size in bytes (5MB API limit).
 const IMAGE_MAX_SIZE_BYTES: u64 = 5 * 1024 * 1024 / 4 * 3;
 
 pub(crate) fn save_clipboard_image() -> Option<(String, u32, u32)> {
@@ -1301,7 +1301,7 @@ pub(crate) fn insert_file_paste_block(state: &mut ChatState, paths: Vec<String>)
 pub(super) const PASTE_ENTER_GUARD_MS: u64 = 350;
 pub(super) const RAPID_PASTE_KEY_INTERVAL_MS: u64 = 60;
 /// Character count threshold — long single-line pastes also become paste blocks
-/// (matching Claude Code's PASTE_THRESHOLD = 800 with margin)
+/// 粘贴阈值：超过该长度的内容折叠为文件引用。
 pub(crate) const PASTE_CHAR_THRESHOLD: usize = 1000;
 
 pub(super) fn reset_main_textarea(state: &mut ChatState) {

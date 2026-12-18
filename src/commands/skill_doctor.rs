@@ -1,8 +1,8 @@
 //! `/skill-doctor` — validate locally authored skill files.
 //!
-//! Claude Code's version reports how much of the context window loaded skills
+//! 报告已加载的 skill 占用了多少上下文窗口。
 //! consume. StarCode deliberately does not auto-inject `.star/skills` into the
-//! model context yet (see `docs/claude-code-alignment.md`), so reporting a
+//! 模型实际已注入的 skill（见架构基线文档），
 //! context cost here would be fiction. What *is* real and useful is the
 //! authoring contract: required frontmatter, name/description, body, duplicate
 //! names, disabled skills, and size warnings. The report says explicitly that

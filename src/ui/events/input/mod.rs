@@ -62,7 +62,7 @@ fn close_quick_menus(state: &mut ChatState) {
     state.close_quick_menus();
 }
 
-/// 压入 kill ring（容量 10，Claude Code readline 风格）
+/// 压入 kill ring（容量 10，readline 风格）
 fn push_kill(state: &mut ChatState, text: String) {
     if text.is_empty() {
         return;
@@ -94,7 +94,7 @@ fn yank_from_ring(state: &mut ChatState, idx: usize) {
     crate::ui::services::suggestions::on_input_changed(state);
 }
 
-/// 把排队中的输入全部取回输入框 —— 对标 Claude Code 的 `popAllEditable`
+/// 把排队中的输入全部取回输入框 —— `popAllEditable`
 /// （`src/utils/messageQueueManager.ts`）：多条按入队顺序用换行拼接，输入框里
 /// 已有的内容接在最后，光标留在末尾。返回是否真的取回了内容。
 ///
@@ -574,7 +574,7 @@ async fn handle_model_confirmation(
 }
 
 /// Shift+Tab（`TogglePlanMode`）：Auto → Default → AcceptEdits → Plan → BypassPermissions → Auto
-/// （对标 app:cycleMode / CC 的 shift+tab）。
+/// （与 app:cycleMode / shift+tab 一致）。
 ///
 /// `handle_key_event` 里有一个**排在它前面**的调用点（必须抢在两个行内确认之前），
 /// 注册表分发器里也有一份 —— 两者共用这个函数，避免同一套模式循环写两遍。
@@ -761,7 +761,7 @@ pub async fn dispatch_global_binding(
             }
             Ok(true)
         }
-        // Ctrl+O：全局切换 transcript / verbose 输出（对标 Claude Code 的
+        // Ctrl+O：全局切换 transcript / verbose 输出（
         // app:toggleTranscript，同为 Global 作用域）。必须早于 handle_overlay_input，
         // 否则又会退回到「只有任务面板可见时才生效」的老行为。
         GlobalBinding::ToggleTranscript => {
@@ -787,7 +787,7 @@ pub async fn dispatch_global_binding(
             );
             Ok(true)
         }
-        // Ctrl+T：任务面板（对标 app:toggleTodos）。Ctrl+B 不在此列 —— Claude Code
+        // Ctrl+T：任务面板（对应 app:toggleTodos）。Ctrl+B 不在此列 ——
         // 把它留给 task:background（仅前台有任务可转后台时才拦截），空闲时归输入框。
         GlobalBinding::ToggleTasks => {
             state.task_panel.toggle_visibility();
@@ -797,12 +797,12 @@ pub async fn dispatch_global_binding(
             }
             Ok(true)
         }
-        // Ctrl+Shift+F：全局搜索（对标 Claude Code app:globalSearch）
+        // Ctrl+Shift+F：全局搜索（app:globalSearch）
         GlobalBinding::GlobalSearch => {
             state.open_global_search();
             Ok(true)
         }
-        // Ctrl+F：对话内搜索（对标 Claude Code conversation search）。
+        // Ctrl+F：对话内搜索（conversation search）。
         // 与 Ctrl+Shift+F 的区别：那个搜仓库里的文件，这个搜已经发生过的对话 ——
         // 长会话里"刚才那条命令到底写的什么"只能靠它。
         GlobalBinding::SearchChat => {
@@ -816,12 +816,12 @@ pub async fn dispatch_global_binding(
             }
             Ok(true)
         }
-        // Ctrl+Shift+P：快速打开文件（对标 Claude Code app:quickOpen）
+        // Ctrl+Shift+P：快速打开文件（app:quickOpen）
         GlobalBinding::QuickOpen => {
             state.open_quick_open();
             Ok(true)
         }
-        // Ctrl+R：历史搜索（对标 Claude Code history:search）
+        // Ctrl+R：历史搜索（history:search）
         GlobalBinding::HistorySearch => {
             if state.is_awaiting_confirmation || state.is_palette_open() {
                 return Ok(false);
@@ -1202,11 +1202,11 @@ pub async fn handle_key_event(
         }
     }
 
-    // Ctrl+B 有意不绑定：Claude Code 把它留给 `task:background`（Task 作用域），且只在
+    // Ctrl+B 有意不绑定：把它留给 `task:background`（Task 作用域），且只在
     // 真有前台任务可转后台时才吃掉这个键，空闲时让它落回 readline 的 backward-char。
     // starcode 目前没有「把正在跑的前台任务转后台」的运行时能力（run_in_background 只在
     // 工具描述里许诺过，Rust 侧没有实现），所以这里同样不拦截，交给 textarea 当左移光标用。
-    // 任务面板改由 Ctrl+T 切换（对标 app:toggleTodos）。
+    // 任务面板改由 Ctrl+T 切换（对应 app:toggleTodos）。
 
     // ── 上下文查表分发 ──
     //
@@ -1739,7 +1739,7 @@ async fn handle_text_input(
                 close_quick_menus(state);
             }
 
-            // Claude Code 风格：无任何覆盖层时，双击 Esc 清空输入并存入历史。
+            // 无任何覆盖层时，双击 Esc 清空输入并存入历史。
             //
             // 「有没有覆盖层」由 `KeyContext` 判定（取代手写的 `has_overlay_active()`
             // 清单）：任务面板与 vim 不算覆盖层，其余都算。
@@ -1822,7 +1822,7 @@ async fn handle_text_input(
             state.show_help = !state.show_help;
         }
         KeyCode::Char('?') if !state.is_palette_open() && !state.is_input_modal_open() => {
-            // ? when input is empty: show help (like Claude Code)
+            // ? when input is empty: show help
             if state.viewing_agent_task_id.is_none()
                 && state.textarea.lines().iter().all(|l| l.is_empty())
             {

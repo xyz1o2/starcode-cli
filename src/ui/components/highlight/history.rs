@@ -83,7 +83,7 @@ pub fn search_history(history: &[(String, String)], query: &str) -> Vec<HistoryE
 
 /// Render history search dialog
 ///
-/// 对标 CCB HistorySearchDialog: 响应式布局 —
+/// HistorySearchDialog: 响应式布局 —
 /// columns >= 100 时预览在右侧，否则在底部。
 pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Rect) {
     use super::fuzzy_picker;
@@ -93,13 +93,13 @@ pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Re
     // 取当前绘制作用域的主题，所有语义色均来自它
     let theme = crate::ui::themes::theme::ThemeManager::current_theme();
 
-    // Pane 分割线（对标 CCB Pane Divider）
+    // Pane 分割线（Pane Divider）
     fuzzy_picker::render_pane_divider(f, area, theme.border);
 
-    // 计算布局（对标 CCB FuzzyPicker 布局）
+    // 计算布局（FuzzyPicker 布局）
     let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 100, 6);
 
-    // Search input（对标 CCB SearchBox）
+    // Search input（SearchBox）
     fuzzy_picker::render_search_input(
         f,
         areas.search,
@@ -108,7 +108,7 @@ pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Re
         "Filter history…",
     );
 
-    // Results list（对标 CCB FuzzyPicker List + ListItem）
+    // Results list（FuzzyPicker List + ListItem）
     let match_label =
         fuzzy_picker::format_match_label(state.results.len(), false, false, "prompts");
     let results_block = Block::default()
@@ -148,7 +148,7 @@ pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Re
         );
     }
 
-    // Preview（对标 CCB HistorySearchDialog renderPreview — 圆角边框）
+    // Preview（HistorySearchDialog renderPreview — 圆角边框）
     let selected = state.results.get(state.selected_index);
     let preview_lines: Vec<Line> = if let Some(entry) = selected {
         entry
@@ -174,7 +174,7 @@ pub fn render_history_search(f: &mut Frame, state: &HistorySearchState, area: Re
     );
     f.render_widget(preview, areas.preview);
 
-    // Byline（对标 CCB FuzzyPicker byline）
+    // Byline（FuzzyPicker byline）
     fuzzy_picker::render_byline(
         f,
         area,

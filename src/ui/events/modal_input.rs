@@ -2,7 +2,7 @@
 //!
 //! `handle_modal_key` is called FIRST from `handle_key_event`; when a modal is
 //! on the stack it consumes the key. Esc pops one view/modal level, matching
-//! Claude Code's "Esc goes back one view, closes at the outermost" rule.
+//! 's "Esc goes back one view, closes at the outermost" rule.
 
 use crate::runtime::messages::AgentRequest;
 use crate::ui::state::modal::{
@@ -354,7 +354,7 @@ async fn handle_mcp(
                     }
                     idx if Some(idx) == auth_idx => {
                         // Authenticate：从错误信息提取授权 URL 并打开浏览器
-                        // （对标 Claude Code "Enter to auth"）
+                        // （"Enter to auth"）
                         let url = row
                             .as_ref()
                             .and_then(|r| r.error.as_deref())
@@ -690,7 +690,7 @@ async fn handle_plugins(
 
     // 确认浮层优先
     if let Some(confirm) = state.plugin_confirm.clone() {
-        // scope 选择浮层（对标 Claude Code scope 菜单）：u=user / p=project
+        // scope 选择浮层（scope 菜单）：u=user / p=project
         if let PluginConfirmKind::InstallScope { plugin } = &confirm.kind {
             match key.code {
                 Esc => state.plugin_confirm = None,
@@ -742,7 +742,7 @@ async fn handle_plugins(
         return Ok(true);
     }
 
-    // 插件详情页按键（对标 Claude Code 详情视图）：Esc 返回，Enter/i 安装
+    // 插件详情页按键（详情视图）：Esc 返回，Enter/i 安装
     if let Some((mp_name, plugin)) = state.plugin_detail.clone() {
         match key.code {
             Esc => state.plugin_detail = None,
@@ -772,7 +772,7 @@ async fn handle_plugins(
 
     match key.code {
         Esc => {
-            // 对标 Claude Code：搜索模式下 Esc 先清搜索，再按才退出弹窗
+            // 搜索模式下 Esc 先清搜索，再按才退出弹窗
             if matches!(tab, PluginTab::Discover) && !state.plugin_search.is_empty() {
                 state.plugin_search.clear();
                 state.plugin_index = 0;
@@ -818,7 +818,7 @@ async fn handle_plugins(
                 state.plugin_index = (state.plugin_index + 1) % list_len;
             }
         }
-        // Discover tab：Space 勾选/取消当前行（对标 Claude Code 批量安装多选）
+        // Discover tab：Space 勾选/取消当前行（批量安装多选）
         Char(' ') if matches!(tab, PluginTab::Discover) => {
             let indices = state.filtered_discover_indices();
             if let Some(&di) = indices.get(state.plugin_index) {
@@ -904,7 +904,7 @@ async fn handle_plugins(
         }
         Enter => match tab {
             PluginTab::Discover => {
-                // 对标 Claude Code：Enter 进插件详情页（版本/作者/安装入口）
+                // Enter 进插件详情页（版本/作者/安装入口）
                 let indices = state.filtered_discover_indices();
                 if let Some(&di) = indices.get(state.plugin_index) {
                     if let Some(row) = state.plugin_discover.get(di).cloned() {
@@ -956,7 +956,7 @@ async fn handle_plugins(
     Ok(true)
 }
 
-/// 全局搜索弹窗键盘处理（对标 Claude Code GlobalSearchDialog）。
+/// 全局搜索弹窗键盘处理（GlobalSearchDialog）。
 ///
 /// - Up/Down/Ctrl+P/Ctrl+N: 导航结果
 /// - 字符输入: 更新 query 并触发 ripgrep 搜索
@@ -988,7 +988,7 @@ async fn handle_global_search(
             state.global_search_state.move_down();
         }
         Enter => {
-            // 对标 CCB: Enter 打开外部编辑器（暂无，插入 file:line）
+            // Enter 打开外部编辑器（暂无，插入 file:line）
             if let Some(result) = state.global_search_state.selected_result().cloned() {
                 let insert = format!("{}:{} ", result.file, result.line_number);
                 if !state.input.is_empty() && !state.input.ends_with(' ') {
@@ -999,7 +999,7 @@ async fn handle_global_search(
             }
         }
         Tab => {
-            // 对标 CCB: Tab 插入 mention 格式 @file#Lline
+            // Tab 插入 mention 格式 @file#Lline
             if let Some(result) = state.global_search_state.selected_result().cloned() {
                 let insert = format!("@{}#L{} ", result.file, result.line_number);
                 if !state.input.is_empty() && !state.input.ends_with(' ') {
@@ -1010,7 +1010,7 @@ async fn handle_global_search(
             }
         }
         BackTab => {
-            // 对标 CCB: Shift+Tab 插入纯路径 file:line
+            // Shift+Tab 插入纯路径 file:line
             if let Some(result) = state.global_search_state.selected_result().cloned() {
                 let insert = format!("{}:{} ", result.file, result.line_number);
                 if !state.input.is_empty() && !state.input.ends_with(' ') {
@@ -1037,7 +1037,7 @@ async fn handle_global_search(
 
 /// 触发全局搜索：先同步更新界面，再把 ripgrep 交给 worker 后台执行。
 ///
-/// 对标 CCB: 在 ripgrep 返回前先过滤现有结果，避免空白闪烁。
+/// 在 ripgrep 返回前先过滤现有结果，避免空白闪烁。
 fn trigger_global_search(state: &mut ChatState, agent_tx: &mpsc::Sender<AgentRequest>) {
     let query = state.global_search_state.query.clone();
     state.global_search_state.cancel_active_request();
@@ -1047,7 +1047,7 @@ fn trigger_global_search(state: &mut ChatState, agent_tx: &mpsc::Sender<AgentReq
         return;
     }
 
-    // 客户端预过滤（对标 CCB: filter existing results while rg walks）
+    // 客户端预过滤（filter existing results while rg walks）
     let query_lower = query.to_lowercase();
     state.global_search_state.results.retain(|r| {
         r.content.to_lowercase().contains(&query_lower)
@@ -1070,7 +1070,7 @@ fn trigger_global_search(state: &mut ChatState, agent_tx: &mpsc::Sender<AgentReq
     }
 }
 
-/// 快速打开弹窗键盘处理（对标 Claude Code QuickOpenDialog）。
+/// 快速打开弹窗键盘处理（QuickOpenDialog）。
 ///
 /// - Up/Down: 导航文件列表
 /// - 字符输入: 更新 query 并触发 fd 搜索
@@ -1137,7 +1137,7 @@ fn trigger_quick_open_search(state: &mut ChatState) {
         return;
     }
 
-    // 客户端预过滤（对标 CCB: filter existing results while fd walks）
+    // 客户端预过滤（filter existing results while fd walks）
     let query_lower = query.to_lowercase();
     state.quick_open_state.files.retain(|f| {
         f.path.to_lowercase().contains(&query_lower) || f.name.to_lowercase().contains(&query_lower)
@@ -1147,7 +1147,7 @@ fn trigger_quick_open_search(state: &mut ChatState) {
     state.quick_open_state.start_search(query, cwd, 20);
 }
 
-/// 历史搜索弹窗键盘处理（对标 Claude Code HistorySearchDialog）。
+/// 历史搜索弹窗键盘处理（HistorySearchDialog）。
 ///
 /// - Up/Down: 导航历史条目
 /// - 字符输入: 更新 query 并过滤历史

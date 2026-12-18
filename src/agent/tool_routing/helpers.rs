@@ -165,7 +165,7 @@ pub(crate) const CORE_TOOL_NAMES: &[&str] = &[
     "TaskList",
     "TaskGet",
     // Background bash governance: the shortlist must contain the pair that
-    // takes care of tasks moved to the background (CC keeps TaskOutput/KillShell
+    // takes care of tasks moved to the background (keeps TaskOutput/KillShell
     // always visible, otherwise the model has no entry point to poll/stop them).
     // 本仓库的 `TaskOutput` 名字已被 task_management 占用，取 BashTaskOutput。
     "BashTaskOutput",
@@ -173,9 +173,8 @@ pub(crate) const CORE_TOOL_NAMES: &[&str] = &[
     // Discovery of long-tail tools (git/web/team/cron...) — always visible
     // so the agent can find any tool it doesn't know about by name.
     "ToolSearch",
-    // 子代理派发：CC 的 CORE_TOOLS 白名单明确包含 AGENT_TOOL_NAME（见
-    // study_or_copy_projects/claude-code-main src/constants/tools.ts「Agent &
-    // interaction」段）。不常驻的后果是真实的：模型从 ToolSearch 的**描述**
+    // 子代理派发：CORE_TOOLS 白名单明确包含 AGENT_TOOL_NAME。不常驻的后果是真实的：
+    // 模型从 ToolSearch 的**描述**
     // 得知 Agent 存在并宣布"派出 4 个子智能体"，但 schema 不在当轮 tools
     // 数组里 —— 它反复 ToolSearch(select:Agent) 拿到的仍只是描述，最后用
     // bash(true) 空转占位等 Agent 出现，直到空响应被用户打断。描述能进
@@ -289,7 +288,7 @@ fn select_tools_for_turn_with_limit(
 ///
 /// **缓存稳定性约束**：tools 数组位于 prompt 缓存前缀中，会话中途一变，
 /// 整段前缀失效、全部上下文按未缓存价格重算。因此 k 默认**不随轮次变化**——
-/// 同一条用户消息的所有轮次拿到完全相同的 tools 数组（对标 Claude Code v3
+/// 同一条用户消息的所有轮次拿到完全相同的 tools 数组（v3
 /// 「延迟工具始终不进入 API tools 数组」的稳定性目标）。
 ///
 /// 旧行为（首轮 14 / 后续 24）会在第 2 轮必然触发一次缓存未命中；
@@ -514,7 +513,7 @@ mod tests {
         }
     }
 
-    /// Agent 工具必须常驻短名单 —— 对标 CC 的 CORE_TOOLS 白名单（含
+    /// Agent 工具必须常驻短名单 —— CORE_TOOLS 白名单（含
     /// AGENT_TOOL_NAME）。
     ///
     /// 回归（真实事故 2026-11-13）：用户要求「开多智能体分析」，模型从

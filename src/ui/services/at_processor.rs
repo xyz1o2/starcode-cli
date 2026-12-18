@@ -166,7 +166,7 @@ fn extract_at_path(input: &str, at_char_pos: usize) -> (usize, String) {
     let mut path_chars = Vec::new();
     let mut i = at_char_pos + 1; // Skip @
 
-    // 引号形式 @"path with spaces"：内容原样取到闭合引号（对标 Claude Code）
+    // 引号形式 @"path with spaces"：内容原样取到闭合引号
     if char_indices.get(i).map(|(_, c)| *c) == Some('"') {
         i += 1;
         while i < char_indices.len() {

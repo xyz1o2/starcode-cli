@@ -1185,7 +1185,7 @@ pub async fn index_rebuild(mut ctx: CommandContext<'_>, _args: Vec<String>) -> C
     Ok(())
 }
 
-// ── Conversation: export / diff / files / rewind / rename (Claude Code parity) ──
+// ── Conversation: export / diff / files / rewind / rename (parity) ──
 
 /// /export — 导出当前对话为 Markdown 文件（或复制到剪贴板：/export clipboard）
 pub async fn export_conversation(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
@@ -1337,7 +1337,7 @@ pub async fn files_in_context(mut ctx: CommandContext<'_>, _args: Vec<String>) -
     Ok(())
 }
 
-/// /rewind — 文件历史快照回退（对标 Claude Code 的 /rewind）
+/// /rewind — 文件历史快照回退（/rewind）
 ///   /rewind                 列出最近 10 个快照，提示用 /rewind <id> 回退
 ///   /rewind latest           回退到最近一个快照（= /undo）
 ///   /rewind <snapshot_id>    回退到指定快照
@@ -1451,7 +1451,7 @@ pub async fn rename_session(ctx: CommandContext<'_>, args: Vec<String>) -> Comma
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Claude Code parity commands (add-dir / effort / fast / fork / summary / recap)
+// parity commands (add-dir / effort / fast / fork / summary / recap)
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// 把一个目录加入会话的额外工作目录（/add-dir 共用逻辑，
@@ -1507,7 +1507,7 @@ pub fn add_working_dir_to_state(
     ))
 }
 
-/// /add-dir — 追加工作目录（对标 Claude Code）。带参数直接加入；
+/// /add-dir — 追加工作目录。带参数直接加入；
 /// 无参数弹出路径输入框。
 pub async fn add_dir(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if args.is_empty() {
@@ -1904,7 +1904,7 @@ pub async fn list_agents(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
     Ok(())
 }
 
-/// /effort — 设置思考努力档位（对标 Claude Code effort）。
+/// /effort — 设置思考努力档位（effort）。
 /// 无参数打开 ThinkingEffort 选择面板；带参数直接设置。
 pub async fn effort(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if args.is_empty() {
@@ -1966,12 +1966,12 @@ pub async fn effort(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
     Ok(())
 }
 
-/// /fast — 快速模式开关（对标 Claude Code fast mode）：
+/// /fast — 快速模式开关（fast mode）：
 /// 开启时切换到同一 provider 的轻量模型，关闭时精确恢复原模型/provider。
 /// 会话级开关：通过 session-only revisioned runtime mutation 生效，不写设置文件。
 ///
 /// 选谁当「轻量模型」有两条路，先看显式配置再看名字猜：
-/// 1. `STAR_SMALL_FAST_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` / Claude Code
+/// 1. `STAR_SMALL_FAST_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` /
 ///    `settings.json` 的 `ANTHROPIC_SMALL_FAST_MODEL`（见 `provider_resolution`）。
 ///    用户点名了就照办，不用猜。
 /// 2. 都没配，才退回按名字含 `mini` / `flash` / `lite` 之类的启发式猜。
@@ -2430,7 +2430,7 @@ mod runtime_settings_tests {
     }
 }
 
-/// /fork — 把当前会话复制为一个新会话快照（对标 Claude Code fork）。
+/// /fork — 把当前会话复制为一个新会话快照（fork）。
 /// 可带 <prompt>：快照保存后立即在当前会话中以该提示继续。
 pub async fn fork(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let history: Vec<ChatEntry> = ctx
@@ -2503,7 +2503,7 @@ fn subtask_description(task: &str) -> String {
     }
 }
 
-/// `/subtask <task>` — fork 当前会话到后台子代理（对标 Claude Code subtask）。
+/// `/subtask <task>` — fork 当前会话到后台子代理（subtask）。
 ///
 /// 命令层没有 `StarAgent`，所以启动动作交给 worker：worker 取出当前
 /// provider 上下文和运行时通知队列，创建一个继承完整会话的后台 Fork。
@@ -2623,13 +2623,13 @@ pub(crate) async fn request_note(
     Ok(())
 }
 
-/// /summary — 生成并展示会话摘要（对标 Claude Code 手动 Session Memory 提取）
+/// /summary — 生成并展示会话摘要（手动 Session Memory 提取）
 pub async fn summary_cmd(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     let mut ctx = ctx;
     request_note(&mut ctx, crate::runtime::messages::NoteKind::Summary, None).await
 }
 
-/// /recap — 一句话会话回顾（对标 Claude Code away-summary；别名 /away /catchup）
+/// /recap — 一句话会话回顾（away-summary；别名 /away /catchup）
 pub async fn recap(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     let mut ctx = ctx;
     request_note(&mut ctx, crate::runtime::messages::NoteKind::Recap, None).await

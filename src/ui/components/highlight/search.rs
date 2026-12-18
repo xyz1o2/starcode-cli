@@ -111,7 +111,7 @@ impl GlobalSearchState {
 
 /// Execute a cancellable ripgrep search, returning `None` when superseded.
 ///
-/// 对标 Claude Code GlobalSearchDialog：
+/// GlobalSearchDialog：
 /// - `--json --line-number --ignore-case --max-count {MAX_MATCHES_PER_FILE} --fixed-strings`
 /// - 搜索整个工作区，包含尚未被 Git 跟踪的新文件
 /// - `rg` 不可用时使用内嵌后端，不让搜索功能静默失效
@@ -246,7 +246,7 @@ async fn execute_native_search(
     Some((results, truncated))
 }
 
-/// 将新结果合并到已有结果中（追加 + 去重，对标 Claude Code 的 append+dedup 策略）。
+/// 将新结果合并到已有结果中（追加 + 去重，append+dedup 策略）。
 pub fn merge_results(existing: &mut Vec<SearchResult>, new_results: Vec<SearchResult>) {
     use std::collections::HashSet;
     let mut seen: HashSet<String> = existing
@@ -261,7 +261,7 @@ pub fn merge_results(existing: &mut Vec<SearchResult>, new_results: Vec<SearchRe
     }
 }
 
-/// 路径截断：保留两端（对标 CCB truncatePathMiddle）。
+/// 路径截断：保留两端（truncatePathMiddle）。
 ///
 /// 当路径过长时，保留目录开头和文件名，中间用 `...` 连接。
 /// 例如: `/very/long/path/to/file.rs` → `/very/.../file.rs`
@@ -579,25 +579,25 @@ pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
 
 /// Render the global search dialog
 ///
-/// 对标 CCB GlobalSearchDialog: 响应式布局 —
+/// GlobalSearchDialog: 响应式布局 —
 /// columns >= 140 时预览在右侧，否则在底部。
 pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect) {
     use super::fuzzy_picker;
 
     f.render_widget(Clear, area);
 
-    // Pane 分割线（对标 CCB Pane Divider）
+    // Pane 分割线（Pane Divider）
     // 取当前绘制作用域的主题，所有语义色均来自它
     let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     fuzzy_picker::render_pane_divider(f, area, theme.border);
 
-    // 计算布局（对标 CCB FuzzyPicker 布局）
+    // 计算布局（FuzzyPicker 布局）
     let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 140, 5);
 
-    // Search input（对标 CCB SearchBox）
+    // Search input（SearchBox）
     fuzzy_picker::render_search_input(f, areas.search, "Search", &state.query, "Type to search…");
 
-    // Results list（对标 CCB FuzzyPicker List + ListItem）
+    // Results list（FuzzyPicker List + ListItem）
     let match_label = fuzzy_picker::format_match_label(
         state.results.len(),
         state.truncated,
@@ -643,7 +643,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
         );
     }
 
-    // Preview（对标 CCB FuzzyPicker renderPreview）
+    // Preview（FuzzyPicker renderPreview）
     let preview_lines = if let Some(result) = state.selected_result() {
         vec![
             Line::from(vec![Span::styled(
@@ -665,7 +665,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     );
     f.render_widget(preview, areas.preview);
 
-    // Byline（对标 CCB FuzzyPicker byline）
+    // Byline（FuzzyPicker byline）
     fuzzy_picker::render_byline(
         f,
         area,

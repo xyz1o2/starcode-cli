@@ -8,7 +8,7 @@
 //!
 //! 为什么已经发出过内容的流不能整条重试：TextDelta 已经铺进 UI 的
 //! ChatEntry，重发会把同一段正文再铺一遍 —— 表现为文字重复而不是恢复。
-//! 只重试"零 chunk"的失败（init 失败与首 chunk 断流），这与 Claude Code
+//! 只重试"零 chunk"的失败（init 失败与首 chunk 断流），这与
 //! 的"首请求失败可安全重来"行为一致。
 
 use crate::llm::error_kind::{diagnose, LlmErrorKind};
@@ -49,7 +49,7 @@ impl StreamRetryPolicy {
         }
 
         // Unknown 与 agent 循环同口径：认不出的错误可退避重试（对标
-        // Claude Code `shouldRetry` 的粗判），不做上下文压缩。
+        // `shouldRetry` 的粗判），不做上下文压缩。
         let retry_eligible = matches!(
             kind,
             LlmErrorKind::Network

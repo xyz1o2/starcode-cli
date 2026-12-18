@@ -292,10 +292,10 @@ async fn run_cli(
         .await
         .map_err(|e| e as Box<dyn std::error::Error>)?;
 
-    // settings.json `env` block 注入（对标 Claude Code）。时机：此处在 tokio
+    // settings.json `env` block 注入。时机：此处在 tokio
     // worker 铺开之前，set_var 无并发读者；后续所有 `std::env::var("STAR_…")`
     // 的启动期读取（provider 解析、日志、上下文窗口……）都能看到它。运行中
-    // 不再二次注入 —— CC 也是启动读 + 文件改动写回的语义，本仓库的运行中
+    // 不再二次注入 —— 也是启动读 + 文件改动写回的语义，本仓库的运行中
     // 覆盖走 self_tuning 的 RwLock 表。
     let env_applied = settings_manager.apply_env_block().await;
     if env_applied > 0 {
@@ -378,7 +378,7 @@ async fn run_cli(
             err
         })?)
     } else {
-        // settings.json 里的 `permissions.defaultMode`（对标 Claude Code）。
+        // settings.json 里的 `permissions.defaultMode`。
         // 优先级低于 CLI flag，高于内置默认值。
         crate::core::policy::SettingsPermissions::from_project(&cwd)
             .default_mode
@@ -386,7 +386,7 @@ async fn run_cli(
             .and_then(crate::core::policy::approval_mode_from_str)
     };
 
-    // `--continue` 是 `--resume latest` 的别名（对标 CC 的 `-c`）。
+    // `--continue` 是 `--resume latest` 的别名（`-c`）。
     // 之前只有 `-r`，而"接着上次继续"恰恰是最常用的那条路径 —— 用户被迫先知道
     // 自己的 session id 才能续上。
     let requested_resume = if args.continue_session {

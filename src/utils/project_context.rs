@@ -11,8 +11,8 @@ const PROJECT_CONTEXT_CACHE_TTL_SECS: u64 = 30;
 /// 注入到 system prompt 的 CLAUDE.md / STAR.md 最大字符数
 const DEFAULT_PROJECT_CONTEXT_MAX_CHARS: usize = 8000;
 
-/// `@path` 导入的最大展开深度（对标 Claude Code：imports 不能无限嵌套，
-/// CC 用 5 层）。
+/// `@path` 导入的最大展开深度（imports 不能无限嵌套，
+/// 外部工具用 5 层）。
 const MAX_IMPORT_DEPTH: usize = 5;
 
 // ── Context file candidates (priority order) ──
@@ -157,10 +157,10 @@ fn find_project_root(start_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// 单个目录内按加载顺序收集**全部**上下文文件（对标 Claude Code）
+/// 单个目录内按加载顺序收集**全部**上下文文件
 ///
 /// 与 `find_context_file_in_dir` 的区别：后者是「首个命中」，只用于判断
-/// 「这个目录算不算项目根」和单文件展示；这里必须收全部，因为 CC 是**拼接**
+/// 「这个目录算不算项目根」和单文件展示；这里必须收全部，因为外部工具是**拼接**
 /// 语义而非**遮蔽**语义 —— 一层目录里的 CLAUDE.md 不会让同目录的
 /// CLAUDE.local.md 失效。
 ///
@@ -170,9 +170,9 @@ fn find_project_root(start_dir: &Path) -> Option<PathBuf> {
 /// 两处刻意的偏差，都写在这里以免后来人「修正」回去：
 /// 1. `STAR.md` / `STARCODE.md` 是 StarCode 自有指令，排在 `CLAUDE.md` **之前**
 ///    而不是遮蔽它。旧实现用 first-hit 导致同时存在 STARCODE.md 和 CLAUDE.md 时
-///    只读前者，而 CC 会读 CLAUDE.md —— 同一个仓库两边看到不同指令。
+/// 只读前者，而外部工具会读 CLAUDE.md —— 同一个仓库两边看到不同指令。
 /// 2. `AGENTS.md` 的收不收由调用方全局判定（见 `collect_context_files`），
-///    CC 的规则是「CWD 或其任一上层存在 CLAUDE.md / CLAUDE.local.md 就不读
+/// 外部工具的规则是「CWD 或其任一上层存在 CLAUDE.md / CLAUDE.local.md 就不读
 ///    AGENTS.md」，这是跨目录的全局判断，不是每目录各自决定。
 fn collect_context_files_in_dir(dir: &Path, include_agents: bool) -> Vec<PathBuf> {
     // AGENTS.override.md 存在即独占该目录 —— StarCode 既有语义，保留。
@@ -188,7 +188,7 @@ fn collect_context_files_in_dir(dir: &Path, include_agents: bool) -> Vec<PathBuf
             files.push(p);
         }
     }
-    // CC 原生位置：根目录 CLAUDE.md 与 .claude/CLAUDE.md 等价，两者都收。
+    // 外部工具原生位置：根目录 CLAUDE.md 与 .claude/CLAUDE.md 等价，两者都收。
     let claude_md = dir.join("CLAUDE.md");
     if claude_md.exists() {
         files.push(claude_md);
@@ -197,7 +197,7 @@ fn collect_context_files_in_dir(dir: &Path, include_agents: bool) -> Vec<PathBuf
     if claude_dir_md.exists() {
         files.push(claude_dir_md);
     }
-    // 个人层：同目录内排在 CLAUDE.md 之后（CC 语义）。
+    // 个人层：同目录内排在 CLAUDE.md 之后（语义）。
     let claude_local_md = dir.join("CLAUDE.local.md");
     if claude_local_md.exists() {
         files.push(claude_local_md);
@@ -216,13 +216,13 @@ fn collect_context_files_in_dir(dir: &Path, include_agents: bool) -> Vec<PathBuf
     files
 }
 
-/// 收集多级上下文文件路径（对标 Claude Code 的 getClaudeMds）
+/// 收集多级上下文文件路径（getClaudeMds）
 ///
-/// 加载顺序（CC 语义）：
+/// 加载顺序（语义）：
 /// 1. 用户全局：`~/.star/*` 与 `~/.claude/CLAUDE.md`
 /// 2. 项目各层目录，**从文件系统根向下到 CWD**
 ///
-/// 关键：CC 是**拼接**不是**覆盖** —— 所有层的内容全部进 context，顺序从根到
+/// 关键：外部工具是**拼接**不是**覆盖** —— 所有层的内容全部进 context，顺序从根到
 /// CWD，越靠近启动目录的越晚读到（因此事实上「最后读的赢」）。
 /// 旧实现把 `collect_context_files` 的返回顺序写成「从高到低」但循环实际是
 /// CWD 优先，等于反着来。
@@ -236,7 +236,7 @@ fn collect_context_files_with_home(start_dir: &Path, home: Option<&Path>) -> Vec
     // 1. 用户全局上下文（最低优先级，最先加载）
     if let Some(home) = home {
         files.extend(collect_context_files_in_dir(&home.join(".star"), true));
-        // CC 的用户层。排在 ~/.star/ 之后。
+        // 外部工具的用户层。排在 ~/.star/ 之后。
         let user_claude_md = home.join(".claude").join("CLAUDE.md");
         if user_claude_md.exists() {
             files.push(user_claude_md);
@@ -275,7 +275,7 @@ fn collect_context_files_with_home(start_dir: &Path, home: Option<&Path>) -> Vec
         }
     }
 
-    // CC 默认语义：只要 CWD 或其任一上层存在 CLAUDE.md / .claude/CLAUDE.md /
+    // 外部工具默认语义：只要 CWD 或其任一上层存在 CLAUDE.md / .claude/CLAUDE.md /
     // CLAUDE.local.md，就完全不读 AGENTS.md。注意 `~/.claude/CLAUDE.md`
     // 与 managed CLAUDE.md **不计入**这个判定（上面已在项目目录外处理）。
     let has_claude_md = dirs.iter().any(|d| {
@@ -298,23 +298,23 @@ fn collect_context_files_with_home(start_dir: &Path, home: Option<&Path>) -> Vec
     files
 }
 
-/// `@path` 导入展开（对标 Claude Code 的 `@imports`）。
+/// `@path` 导入展开（`@imports`）。
 ///
-/// CC 语义：CLAUDE.md 里的 `@path/to/file` 行会把目标文件内容就地展开进
+/// 语义：CLAUDE.md 里的 `@path/to/file` 行会把目标文件内容就地展开进
 /// context —— 用户用它把过长的一段指令（比如 API 速查）拆成单独文件管理。
 /// 之前这里按字面量把 `@path` 原样送进 system prompt，模型只会看到一行
 /// 看不懂的引用。
 ///
-/// 展开规则（抄 CC 的既有约定，见官方 memory 文档）：
+/// 展开规则（抄外部工具的既有约定，见官方 memory 文档）：
 /// - 相对路径相对**该文件所在目录**解析；`~/` 解析到 home；
-/// - `.md(x)` 全文注入；其它扩展名（代码文件）CC 只摘 symbols，这里
+/// - `.md(x)` 全文注入；其它扩展名（代码文件）外部工具只摘 symbols，这里
 ///   简化为**整段注入 + 截断到 100 行** —— 语义等价于「有开头有正文」，
 ///   且不需要 tree-sitter 依赖；
 /// - 代码围栏（```）内不展开 —— 那是给人看的示例，不是导入；
 /// - 递归：导入的文件里还可以再 `@import`，深度上限 [`MAX_IMPORT_DEPTH`]，
 ///   超深的行保留原样；
 /// - 环检测：同一次展开里已访问过的文件不再展开（避免 a→b→a 死循环）；
-/// - 目标不存在 / 读不出来：保留原行（CC 的失败方向也是「当没看见」，
+/// - 目标不存在 / 读不出来：保留原行（外部工具的失败方向也是「当没看见」，
 ///   不应让一行坏 import 毁掉整个 CLAUDE.md）。
 #[cfg(test)]
 fn expand_imports(
@@ -430,7 +430,7 @@ fn import_target_of(line: &str) -> Option<&str> {
     if rest.is_empty() || rest.chars().next()? == '@' {
         return None;
     }
-    // 路径部分到第一个空白为止 —— CC 的 `@import` 没有行内注释语法，
+    // 路径部分到第一个空白为止 —— 外部工具的 `@import` 没有行内注释语法，
     // `@path 之后的多余内容` 取第一个 token，其余原样保留。
     rest.split_whitespace().next()
 }
@@ -446,7 +446,7 @@ fn resolve_import_path(base_dir: &Path, target: &str) -> PathBuf {
 
 /// 读取并合并多级上下文文件内容
 ///
-/// 合并策略（对标 Claude Code）：
+/// 合并策略：
 /// - 全部文件内容按 `collect_context_files` 给出的顺序拼接，每段标注来源
 /// - 顺序是「文件系统根 → CWD」，所以**越晚出现的（越靠近 CWD）越优先**
 /// - 总字符数受 STAR_PROJECT_CONTEXT_MAX_CHARS 限制
@@ -476,7 +476,7 @@ fn load_context_files_with_fingerprints(
             Err(_) => continue,
         };
 
-        // `@import` 展开（对标 Claude Code）。跨文件的环检测共享一个 seen：
+        // `@import` 展开。跨文件的环检测共享一个 seen：
         // 根文件收了 `@sub.md`、sub.md 又收根文件时，第二次命中走 stop 分支。
         let base_dir = path
             .parent()
@@ -665,7 +665,7 @@ fn load_single_context_file(
     content
 }
 
-/// 加载多级合并的项目上下文（对标 Claude Code 的 getClaudeMds）
+/// 加载多级合并的项目上下文（getClaudeMds）
 ///
 /// 合并顺序：
 /// 1. ~/.star/STAR.md (用户全局偏好)
@@ -803,7 +803,7 @@ mod tests {
     #[test]
     fn starcode_md_no_longer_shadows_claude_md() {
         // 语义分歧的核心：旧实现 first-hit 时 STARCODE.md 会顶掉 CLAUDE.md，
-        // 导致同一个仓库 StarCode 与 CC 读到不同指令。
+        // 导致同一个仓库 StarCode 与外部工具读到不同指令。
         let dir = tmp_dir("no-shadow");
         std::fs::write(dir.join("STARCODE.md"), "s").unwrap();
         std::fs::write(dir.join("CLAUDE.md"), "c").unwrap();
@@ -845,7 +845,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ── `@import` 展开（对标 Claude Code 的 `@imports`）──
+    // ── `@import` 展开（`@imports`）──
 
     #[test]
     fn import_expands_markdown_content() {

@@ -51,7 +51,7 @@ impl SkillTool {
             description.push_str(" Includes custom skills loaded from project/user .star/agents.");
         }
 
-        // 统一 catalog 提供 Star 与 Claude 兼容目录中的 prompt 技能。
+        // 统一 catalog 提供 Star 与兼容目录中的 prompt 技能。
         // 只展示模型可调用的定义，调用 ID 与实际查找保持一致。
         let user_skills = list_model_callable_skills(&config.target_dir().clone());
         if !user_skills.is_empty() {
@@ -944,14 +944,14 @@ fn list_model_callable_skills(
 /// 三个字段有运行时含义（其余字段要么是纯展示，要么本次不实现）：
 ///
 /// - `allowed-tools` / `disallowed-tools` → 策略引擎的 per-turn 表。
-///   **只到下一条用户消息为止**（Claude Code 语义：grant clears when you
+/// **只到下一条用户消息为止**（语义：grant clears when you
 ///   send your next message）。写入的是 `PolicyEngine`，判定走
 ///   `PolicyEngine::check` —— 与用户写在 `settings.json` 里的 `allow` 规则
 ///   同一个入口，不会绕过 deny 规则。
 ///
 /// - `model` → 发布一次模型切换。`execute_turn` 在每次 provider 请求前
 ///   drain 这个槽，所以效果是「本轮剩余部分用新模型」。
-///   `inherit` 表示保持当前模型（Claude Code 的约定）。
+/// `inherit` 表示保持当前模型（约定）。
 ///
 /// - `effort` → 随工具结果交回当前 Agent，只覆盖当前逻辑回合；不写进程全局值。
 ///
@@ -989,7 +989,7 @@ async fn apply_skill_runtime_effects(
     // ── model ────────────────────────────────────────────────────
     if let Some(model) = meta.model.as_deref() {
         let trimmed = model.trim();
-        // `inherit` = 保持当前模型（Claude Code 的约定）。
+        // `inherit` = 保持当前模型（约定）。
         if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("inherit") {
             if let Some(cell) = model_switch_cell {
                 crate::agent::model_switch::publish(
@@ -1014,7 +1014,7 @@ async fn apply_skill_runtime_effects(
 
 /// 在隔离子代理里跑一个 skill（`context: fork`）。
 ///
-/// Claude Code 语义：
+/// 语义：
 /// - skill 正文成为子代理的 prompt；子代理**看不到**当前对话历史，
 ///   所以 skill 必须自成一体。
 /// - `agent` 指定子代理类型（默认 general-purpose）。
@@ -1138,7 +1138,7 @@ async fn run_skill_forked(
 
 /// 把 frontmatter 里的 agent 名归一成 `SubagentType` 的 snake_case slug。
 ///
-/// Claude Code 那边写的是 `Explore` / `Plan` / `general-purpose` 这种
+/// 那边写的是 `Explore` / `Plan` / `general-purpose` 这种
 /// 展示名，这里要转成 serde 能认的 slug（`explorer` / `general_purpose`）。
 /// 归一本身收敛在 `SubagentType::from_name`（枚举自己是身份的唯一事实来源）；
 /// 这里只保留"未识别时透传原名"的兜底，自定义 agent 靠它往下走。
@@ -1452,7 +1452,7 @@ mod frontmatter_effects {
 
     /// `agent:` 字段 → 子代理类型。
     ///
-    /// CC 那边写的是展示名（`Explore` / `Plan` / `general-purpose`），
+    /// 那边写的是展示名（`Explore` / `Plan` / `general-purpose`），
     /// 这里要归一成 `SubagentType` 的 serde slug。
     #[test]
     fn the_agent_field_maps_to_a_subagent_type() {
@@ -1472,7 +1472,7 @@ mod frontmatter_effects {
         assert!(parsed.is_ok(), "归一后的 slug 必须是合法变体");
     }
 
-    /// `model: inherit` → 不换模型（CC 的约定）。
+    /// `model: inherit` → 不换模型（约定）。
     #[tokio::test]
     async fn model_inherit_does_not_switch() {
         let cell = crate::agent::model_switch::new_cell();

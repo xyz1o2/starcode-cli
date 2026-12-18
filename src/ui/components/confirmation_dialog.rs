@@ -11,7 +11,7 @@ pub use crate::runtime::confirmation_bridge::build_confirmation_from_tool_call;
 
 /// 确认卡的调色板 —— **从当前主题取色**，不再写死一套 RGB。
 ///
-/// 以前这里是一组 Claude Code 暗色主题的硬编码 RGB（紫蓝/亮绿/亮红…），
+/// 以前这里是一组暗色主题的硬编码 RGB（紫蓝/亮绿/亮红…），
 /// 用户切到 monokai 等别的主题时，确认卡是屏幕上唯一不换装的组件。
 /// 现在每个 render 函数从 `ChatState.theme_manager` 拿 `Theme`，把六个语义
 /// 槽位（强调 / 成功 / 错误 / 次要 / 弱化 / 更弱）映射到主题字段：
@@ -406,7 +406,7 @@ pub fn build_confirmation_card_block(
                         Style::default().fg(palette.secondary),
                     ),
                 ]));
-                // 审批前必须看得到将写入什么 —— CC 在这里给完整 diff。
+                // 审批前必须看得到将写入什么 —— 在这里给完整 diff。
                 // 只给 `path (+N -M)` 的话，用户只能盲批，"要不要看"这个问题就没了。
                 lines.extend(render_edit_diff_preview(diff, wrap_width, theme));
             }
@@ -590,7 +590,7 @@ pub fn build_confirmation_card_block(
         Style::default().fg(theme.foreground),
     )));
 
-    // ── Options (Claude Code style) ──
+    // ── Options (style) ──
     let option = |choice: usize, label: &str| -> Line<'static> {
         let selected = selected_choice == choice;
         let indicator = if selected {
@@ -774,7 +774,7 @@ pub fn build_ask_user_question_card(
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     // Extract owned data to satisfy 'static lifetime
-    // 一次调用可带多个问题，但一次只展示一个（对标 Claude Code：逐问引导）。
+    // 一次调用可带多个问题，但一次只展示一个（逐问引导）。
     let (item, questions_len) =
         if let ConfirmationDetails::AskUserQuestion { questions } = &confirmation.details {
             (questions.get(question_index), questions.len())

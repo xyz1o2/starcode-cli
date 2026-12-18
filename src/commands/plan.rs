@@ -1,6 +1,6 @@
 /// `/plan [task]` —— 进入 Plan 模式；带任务描述时顺手让 agent 先出一份计划。
 ///
-/// 对标 Claude Code 的 `/plan`：无参数只切换模式（状态栏立即可见），**不**偷偷
+/// `/plan`：无参数只切换模式（状态栏立即可见），**不**偷偷
 /// 消耗一个模型回合 —— 用户只是想"接下来别改文件"，不是让我现在就开始分析。
 /// 带参数才额外发一条 planning prompt。
 use crate::commands::execution::{CommandContext, CommandResult};

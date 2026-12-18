@@ -1,4 +1,4 @@
-//! parity 命令族 —— diag（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— diag（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::approval_label;
@@ -2151,5 +2151,5 @@ mod tests {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Command gaps（对标 Claude Code 的命令面补齐）
+// Command gaps（命令面补齐）
 // ═══════════════════════════════════════════════════════════════════════════

@@ -106,7 +106,7 @@ pub(crate) fn normalize_messages_for_llm(messages: &mut Vec<StarMessage>, suppor
                 // 不再显示 "Thinking..." 避免歧义。
                 m.content = Some(String::new());
             } else {
-                // Claude Code 风格：使用随机动词而非固定的 "Processing..."
+                // 使用随机动词而非固定的 "Processing..."
                 let verb = crate::ui::components::status_line::random_spinner_verb();
                 let placeholder = match m.role.as_str() {
                     "tool" => format!("⏳ {}...", verb),

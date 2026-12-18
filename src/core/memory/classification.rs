@@ -1,6 +1,5 @@
 //! 记忆四类型分类模块
 //!
-//! 对标 Claude Code 的 project-memory.mdx：
 //! - user: 用户偏好和反馈
 //! - feedback: 代码审查反馈
 //! - project: 项目特定知识

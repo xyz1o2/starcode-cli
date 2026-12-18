@@ -82,7 +82,7 @@ pub struct PolicyEngine {
     /// - `session_allowances` = 整个会话（「总是允许」）
     /// - `turn_grants` = 只到下一条用户消息为止
     ///
-    /// Claude Code 的语义（<https://code.claude.com/docs/en/skills>）：
+    /// 语义（<https://code.claude.com/docs/en/skills>）：
     /// "The grant clears when you send your next message, even though the skill
     /// content stays in context; invoking the skill again re-applies it for that turn."
     ///
@@ -372,7 +372,7 @@ impl PolicyEngine {
     ///
     /// 只影响**本轮** —— 下一条用户消息进来时由 [`Self::clear_turn_grants`] 清掉。
     ///
-    /// `allowed-tools` 是**免确认放行**，不是"限制可用工具集"（Claude Code
+    /// `allowed-tools` 是**免确认放行**，不是"限制可用工具集"（
     /// 语义）：不在名单里的工具仍然可用，只是照常走审批。
     /// `disallowed-tools` 才是真的从可用池里移除。
     pub fn apply_turn_tool_policy(&mut self, allowed: &[String], disallowed: &[String]) {
@@ -510,8 +510,8 @@ impl PolicyEngine {
         }
         match self.approval_mode {
             ApprovalMode::Default => {
-                // 默认档位也放行只读命令 —— 对标 Claude Code：
-                // *"Claude Code recognizes a built-in set of Bash commands as
+                // 默认档位也放行只读命令 ——
+                // *"recognizes a built-in set of Bash commands as
                 // read-only and runs them without a permission prompt in every
                 // mode"*。
                 //
@@ -549,7 +549,7 @@ impl PolicyEngine {
                 AutoVerdict::Undecided
             }
             ApprovalMode::Auto => {
-                // auto 模式 = 本地护栏 + LLM 分类器（对标 Claude Code yoloClassifier）：
+                // auto 模式 = 本地护栏 + LLM 分类器（yoloClassifier）：
                 // 只读已由上面的快路径处理；普通项目编辑在此校验实际路径。
                 // 灾难性命令和系统路径硬拒，其余风险交给模型。
                 match tool_name {
@@ -1384,7 +1384,7 @@ mod tests {
         );
     }
 
-    /// 回归（P0-1）：`default` = CC 的 Manual —— 只读工具免确认。
+    /// 回归（P0-1）：`default` = Manual —— 只读工具免确认。
     ///
     /// 修复前 `default_decision = AskUser` 会把 Read/Grep/Glob 也弹框，用户跑一个
     /// 任务被打断十几次；headless 更糟：`non_interactive` 把 AskUser 翻成 Deny，
@@ -1460,7 +1460,7 @@ mod tests {
         }
     }
 
-    /// `dontAsk` 档（对标 Claude Code）：只读照常放行，会弹确认的一律直接拒。
+    /// `dontAsk` 档：只读照常放行，会弹确认的一律直接拒。
     #[tokio::test]
     async fn dont_ask_mode_allows_read_only_and_denies_the_rest() {
         let engine = engine_in(ApprovalMode::DontAsk);
@@ -1642,7 +1642,7 @@ mod tests {
         }
     }
 
-    /// `default` 档位也放行只读命令 —— 对标 Claude Code：
+    /// `default` 档位也放行只读命令 ——
     /// *"runs them without a permission prompt in every mode"*。
     ///
     /// 之前只读命令只挂在 `acceptEdits` 上，于是默认档里连 `ls` / `cat` /
@@ -1715,7 +1715,7 @@ mod tests {
         );
     }
 
-    /// auto 模式（对标 Claude Code 的 auto / yoloClassifier 本地层）：
+    /// auto 模式（auto / yoloClassifier 本地层）：
     /// 只读工具在 auto 下免确认 —— 0 LLM 开销，本地护栏直接放行。
     #[tokio::test]
     async fn auto_mode_allows_read_only_tools_without_asking() {
@@ -1738,7 +1738,7 @@ mod tests {
 
     /// auto 模式的护栏必须真的拦得住 —— 这是它比 bypassPermissions 强的地方。
     ///
-    /// 分层语义（对标 Claude Code）：灾难性命令本地**硬拒**（DenyWithReason）；
+    /// 分层语义：灾难性命令本地**硬拒**（DenyWithReason）；
     /// 有风险但可恢复的（sudo / curl|bash / git push --force）不再静默拒，
     /// 交给分类器，分类器不可用时**弹确认框** —— 用户就在屏幕前。
     /// 无论哪条路，都绝不能 Allow。
@@ -2481,7 +2481,7 @@ mod turn_grant_tests {
 
     /// 不在 `allowed-tools` 里的工具**照常**走审批。
     ///
-    /// `allowed-tools` 是「免确认」，不是「限制可用工具集」（CC 语义）。
+    /// `allowed-tools` 是「免确认」，不是「限制可用工具集」（语义）。
     #[tokio::test]
     async fn tools_outside_the_grant_still_ask() {
         let mut engine = engine_with(SettingsPermissions::default());
@@ -2544,7 +2544,7 @@ mod turn_grant_tests {
 
     /// 下一条用户消息 → 本轮授权清空。
     ///
-    /// CC 语义："The grant clears when you send your next message."
+    /// 语义："The grant clears when you send your next message."
     /// 不清的话，上一条消息的 skill 授权会漏到下一条。
     #[tokio::test]
     async fn the_grant_clears_with_the_next_user_message() {

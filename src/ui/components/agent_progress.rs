@@ -1,6 +1,5 @@
 /// Agent进度行组件
 ///
-/// 对标claude-code-main的AgentProgressLine组件
 /// 显示Agent执行进度
 use ratatui::{
     style::{Color, Modifier, Style},

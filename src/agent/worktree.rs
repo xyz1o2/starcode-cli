@@ -1,6 +1,5 @@
 //! Worktree 隔离模块
 //!
-//! 对标 Claude Code 的 worktree-isolation.mdx：
 //! - Git worktree 创建和管理
 //! - EnterWorktreeTool / ExitWorktreeTool
 //! - 安全防护（防止主工作区污染）

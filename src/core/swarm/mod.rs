@@ -1,4 +1,4 @@
-//! Swarm 模块（对标 Claude Code 的 Agent Teams / Swarm）
+//! Swarm 模块（Agent Teams / Swarm）
 //!
 //! 实现团队协作的完整生命周期：
 //! - TeamCreate/Delete: 团队创建和销毁

@@ -46,14 +46,14 @@ pub enum ApprovalMode {
     Default, // Ask for permission
     #[serde(rename = "acceptEdits")]
     AcceptEdits, // Accept file edits automatically
-    // 对标 Claude Code：官方模式名是 `bypassPermissions`，serde rename 就是它。
+    // 官方模式名是 `bypassPermissions`，serde rename 就是它。
     // `alias = "yolo"` 兼容本项目早期落盘的会话记录 / settings —— 读得到旧值，
     // 写出去的永远是官方名。
     #[serde(rename = "bypassPermissions", alias = "yolo")]
     BypassPermissions, // Skip permission
     #[serde(rename = "plan")]
     Plan, // Plan mode (read-only)
-    // 对标 Claude Code：`dontAsk` —— 不弹任何确认，会弹的一律直接拒。
+    // `dontAsk` —— 不弹任何确认，会弹的一律直接拒。
     // 给 CI / headless 用：比 bypassPermissions 收得紧（不是全放行，
     // 是「没人回答得了我，就别问」），allow 规则与只读操作仍然可用。
     #[serde(rename = "dontAsk")]

@@ -1,7 +1,7 @@
-//! 主界面顶部的欢迎抬头（对标 Claude Code 的 `CondensedLogo`）。
+//! 主界面顶部的欢迎抬头（`CondensedLogo`）。
 //!
 //! 布局：左侧一个 3 行标记，右侧三行信息 —— 名称+版本 / 当前模型 / 工作目录。
-//! 标记刻意不沿用 Claude Code 的吉祥物，也不用旧启动画面的大号块字 LOGO：
+//! 标记刻意不沿用吉祥物，也不用旧启动画面的大号块字 LOGO：
 //! 那个 LOGO 只在 splash 里出现，而 splash 已经删掉了。
 //!
 //! 抬头是渲染期从 `ChatState` 现算的，不是启动时拼好的字符串 ——
@@ -138,7 +138,7 @@ pub fn refresh_if_stale(state: &mut ChatState) {
 ///
 /// 只要模型有思考开关就一直显示，包括默认的 Off。原来 Off 返回 `None`，而 Off 恰好是
 /// 默认值 —— 于是没人动过档位时抬头里根本没有这一格，用户自然会问"调思考深度的 UI 在
-/// 哪"。对标 Claude Code：档位常驻显示，只在模型不支持思考时才隐藏。
+/// 哪"。档位常驻显示，只在模型不支持思考时才隐藏。
 fn effort_label(effort: &crate::types::ThinkingEffort, model: &str) -> Option<String> {
     if !crate::core::config::models::supports_thinking_ui(model) {
         return None;

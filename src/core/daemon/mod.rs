@@ -1,6 +1,5 @@
 /// Daemon模式增强
 ///
-/// 对标claude-code-main的src/daemon/
 /// 长驻后台进程管理，支持Worker注册、状态监控和任务调度
 pub mod worker_registry;
 

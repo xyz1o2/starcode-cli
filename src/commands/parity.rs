@@ -1,4 +1,4 @@
-//! 对标 Claude Code 的补齐命令实现。
+//! 补齐命令实现。
 //!
 //! 这些命令此前只在 [`crate::commands::system::ALL_COMMANDS`] 里声明
 //! （category = "Pending"），执行时返回占位提示。本模块把它们逐个接到

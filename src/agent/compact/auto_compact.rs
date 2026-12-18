@@ -400,7 +400,7 @@ impl AutoCompactManager {
         crate::agent::message_processing::push_leading_system_messages(&mut result, messages);
 
         // 添加摘要消息。摘要后的 user 消息原文会被保留在后面，所以
-        // recent_messages_preserved = true（对齐 CC：细节在后面而不是全在摘要里）。
+        // recent_messages_preserved = true（细节在后面而不是全在摘要里）。
         let recent_preserved = messages[split_idx..]
             .iter()
             .any(|m| m.role == "user" || m.role == "assistant");

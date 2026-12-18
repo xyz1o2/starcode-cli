@@ -76,19 +76,19 @@ pub struct UserSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_filtering: Option<crate::core::config::config_types::FileFiltering>,
 
-    // 声明式环境变量注入（对标 CC 的 env block；与 ProjectSettings.env 同语义，
+    // 声明式环境变量注入（env block；与 ProjectSettings.env 同语义，
     // 优先级低于项目级 —— 见 SettingsManager::apply_env_block 的合并顺序）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<HashMap<String, String>>,
 
-    /// `/poor` 省电模式开关（对标 Claude Code poor mode）。
+    /// `/poor` 省电模式开关（poor mode）。
     ///
     /// **它只管一件事**：把本地的主动建议（`proactive_suggestions`）关掉。
     /// 它**不**控制记忆抽取，也不减少任何后台模型调用 —— 本仓库里根本
     /// 没有自动记忆提取任务（`MemoryExtractor` / `BudgetModeManager` 都没有
     /// 生产消费者），写「跳过记忆提取」是文案在撒谎。
     ///
-    /// 语义与 Claude Code 对齐：poor 打开时主动建议**暂时**关闭，用户自己
+    /// 语义与外部工具一致：poor 打开时主动建议**暂时**关闭，用户自己
     /// 在 `/proactive` 里做的选择在 poor 关闭后要**恢复** —— 所以这里存的是
     /// 用户的**偏好**，而不是 poor 派生出来的有效值。
     #[serde(alias = "poorMode")]
@@ -188,11 +188,11 @@ pub struct ProjectSettings {
     #[serde(alias = "mcpServers", alias = "mcp_servers")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<HashMap<String, serde_json::Value>>,
-    /// 声明式环境变量注入（对标 Claude Code settings.json 的 `env` block）。
+    /// 声明式环境变量注入（settings.json 的 `env` block）。
     ///
     /// 写法：`{"env": {"STAR_MODEL": "…"}}`。加载时机在 main.rs 早期 ——
     /// tokio worker 尚未铺开，`std::env::set_var` 的竞态窗口为空；注入规则
-    /// 对齐 CC：project > user > shell 继承值（settings 值覆盖链上层），
+    /// project > user > shell 继承值（settings 值覆盖链上层），
     /// 只能设置/覆盖、不能 unset（要清掉置空串）；`STAR_LOG_DIR` 等
     /// `STAR_*` 之外的变量同样允许（shell 环境的全量行为由调用方决定）。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -475,9 +475,9 @@ impl SettingsManager {
         Ok(())
     }
 
-    /// 把 settings.json 的 `env` block 注入进程环境（对标 Claude Code）。
+    /// 把 settings.json 的 `env` block 注入进程环境。
     ///
-    /// 合并顺序（CC 语义）：project > user > shell 继承值 —— 同名键高层胜出；
+    /// 合并顺序（语义）：project > user > shell 继承值 —— 同名键高层胜出；
     /// **只能设置/覆盖，不能 unset**：删除块里的条目不改回环境，想清掉就置空串。
     ///
     /// 调用时机：`main.rs` 早期，SettingsManager 初始化后、Config/agent 构建
@@ -507,7 +507,7 @@ impl SettingsManager {
         let mut applied = 0;
         for (key, value) in merged {
             // 安全约束：不覆盖极少数会破坏进程内状态的键
-            // （对齐 CLAUDE_CODE_CONFIG_DIR 被排除在同名单外的做法）。
+            // （参照配置目录环境变量被排除在同名单外的做法）。
             if matches!(key.as_str(), "PATH" | "HOME" | "PWD") {
                 continue;
             }
@@ -730,9 +730,9 @@ pub async fn get_settings_manager(
 mod env_block_tests {
     use super::*;
 
-    /// env block 语义（对标 CC）：块里声明的变量进 UserSettings/ProjectSettings
+    /// env block 语义：块里声明的变量进 UserSettings/ProjectSettings
     /// 的 `env` 字段 —— 序列化保留键顺序不重要，类型是 `HashMap<String,String>`，
-    /// 于是 settings.json 里写数字/布尔会因反序列化失败整文件退默认（CC 同样
+    /// 于是 settings.json 里写数字/布尔会因反序列化失败整文件退默认（外部工具同样
     /// 只接受字符串值）。这里锁：字段存在、Round-trip 不丢、坏类型可被
     /// `parse_json_with_comments` 的调用方决定降级（不panic）。
     #[test]

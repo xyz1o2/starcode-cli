@@ -1,6 +1,5 @@
 /// 类型定义模块
 ///
-/// 对标claude-code-main的src/types/
 pub mod command;
 pub mod image_attachment;
 pub mod message;
@@ -83,7 +82,7 @@ pub enum EntryStatus {
     Pending,    // 等待中
     /// 软失败：工具执行报错但回合仍在继续，红 提级按「回合终结性」门控 ——
     /// 正常收尾保持灰化折叠显示，回合出错（Error）时提级回红（见
-    /// `stream::handle_error_message`）。对标 Claude Code：工具失败不阻断回合时
+    /// `stream::handle_error_message`）。工具失败不阻断回合时
     /// 只折叠呈现，不抢视觉焦点。
     SoftError,
 }
@@ -1250,7 +1249,7 @@ pub enum StreamingChunkType {
     // ============================================
     // ============ Agent 任务 UI ============
     AgentTaskUpdate, // Agent 任务生命周期更新
-    /// 隐式 team 成员快照（对标 CC 的 ListAgents 列 live teammates）。
+    /// 隐式 team 成员快照（ListAgents 列 live teammates）。
     /// `content` 字段携带 `AgentTeamMember` JSON 数组；None 组合仍是合法载荷。
     AgentTeamSnapshot,
     // ============================================
@@ -1263,8 +1262,8 @@ pub enum ApprovalMode {
     Default, // 默认模式：写操作与命令需要确认，只读工具免确认 (Build)
     AcceptEdits,       // 接受编辑：文件改动与只读命令免确认，其余仍问
     Plan,              // Plan 模式：只读研究/规划，禁止非只读工具
-    BypassPermissions, // 全放行（对标 Claude Code bypassPermissions，旧名 YOLO）
-    DontAsk,           // 不问直接拒（对标 Claude Code dontAsk，CI/headless 用）
+    BypassPermissions, // 全放行（bypassPermissions，旧名 YOLO）
+    DontAsk,           // 不问直接拒（dontAsk，CI/headless 用）
     Auto,              // auto 模式：AI 分类器驱动，默认档位
 }
 
@@ -1367,7 +1366,7 @@ impl ThinkingEffort {
 
     /// 从字符串解析档位（skill frontmatter 的 `effort` 字段用）。
     ///
-    /// CC 的取值：`low` / `medium` / `high` / `xhigh` / `max`。
+    /// 取值：`low` / `medium` / `high` / `xhigh` / `max`。
     /// 认 `inherit`（保持当前）—— 返回 `None`。
     pub fn parse_skill_effort(raw: &str) -> Option<Self> {
         match raw.trim().to_lowercase().as_str() {
@@ -1394,10 +1393,10 @@ impl ThinkingEffort {
         }
     }
 
-    /// 状态栏/抬头用的档位符号（对标 Claude Code `constants/figures.ts`：
+    /// 状态栏/抬头用的档位符号（`constants/figures.ts`：
     /// `EFFORT_LOW='○' EFFORT_MEDIUM='◐' EFFORT_HIGH='●'`）。
     ///
-    /// Claude Code 没有 Off 这一档，所以空心圈在那边是 low；这里 Off 用虚线圈
+    /// 没有 Off 这一档，所以空心圈在那边是 low；这里 Off 用虚线圈
     /// `◌`，把"关掉"和"低"区分开。Xhigh 是本市面通用刻度之上的旗舰扩展档，
     /// 用实心菱形 `◆` 表示比 `●` 更进一步；Max 是 provider 白名单档（标环
     /// `◇` —— 比 `◆` 更"空"一点，提示它通常会被 clamp 降档）。
@@ -1420,7 +1419,7 @@ impl ThinkingEffort {
         format!("{} {}", self.symbol(), self.as_str())
     }
 
-    /// 一行式档位提示，例如 `◐ medium · /effort`（对标 Claude Code 的
+    /// 一行式档位提示，例如 `◐ medium · /effort`（
     /// `getEffortNotificationText`）。
     ///
     /// Alt+T、`/effort`、命令面板三条路径都用它，措辞才不会各说一套。
@@ -1567,7 +1566,7 @@ pub enum ConfirmationDetails {
         prompt: String,
     },
     AskUserQuestion {
-        /// 一次调用携带的多个问题（对标 Claude Code 的 `questions` 数组，一次至多 4 个）。
+        /// 一次调用携带的多个问题（`questions` 数组，一次至多 4 个）。
         /// 旧的单问调用在构造时包成单元素数组。
         questions: Vec<AskUserQuestionItem>,
     },
@@ -1575,7 +1574,7 @@ pub enum ConfirmationDetails {
 
 /// 向用户提问选项里的一次调用中的一个疑问项。
 ///
-/// 对标 Claude Code：一次 AskUserQuestion 调用可以带多个问题，逐个引导用户
+/// 一次 AskUserQuestion 调用可以带多个问题，逐个引导用户
 /// 回答；每个问题可以有自己的多选/单选语义和选项集。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AskUserQuestionItem {
@@ -1624,7 +1623,7 @@ pub enum UserChoice {
 
 /// 多问题回答载荷里单个问题的答案。
 ///
-/// 对标 Claude Code 的 `answers` 记录（问题文本 → 选项 label，
+/// `answers` 记录（问题文本 → 选项 label，
 /// 多选用逗号拼接），这里保留数组形式以保留多选语义。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AskUserAnswer {
@@ -1648,14 +1647,14 @@ pub enum ToolConfirmationOutcome {
     },
     /// User answered a multi-question AskUserQuestion call —
     /// one entry per question, carrying each question's own selections.
-    /// 对标 Claude Code 的结构化 answers（问题 → 答案）。
+    /// 结构化 answers（问题 → 答案）。
     UserAnswers {
         answers: Vec<AskUserAnswer>,
     },
 }
 // ============ 确认类型定义完成 ============
 
-/// 只读"查询类"工具：命中后可免确认直接执行（对标 Claude Code 的只读工具集）。
+/// 只读"查询类"工具：命中后可免确认直接执行（只读工具集）。
 ///
 /// 名单里也收 **会话内状态管理** 工具（`TodoWrite` / `TaskUpdate` 这族）：
 /// 它们改的是进程内任务清单，不碰文件系统、不走网络 —— 每次都被弹确认
@@ -1698,20 +1697,20 @@ pub fn is_safe_query_tool(tool_name: &str) -> bool {
     )
 }
 
-/// 文件改动类工具 —— `acceptEdits` 模式下免确认（对标 CC：读 + 文件编辑）。
+/// 文件改动类工具 —— `acceptEdits` 模式下免确认（读 + 文件编辑）。
 pub fn is_file_edit_tool(tool_name: &str) -> bool {
     crate::core::tools::constants::is_edit_tool_name(tool_name)
 }
 
 /// 只读 shell 命令 —— **所有审批模式**下都免确认。
 ///
-/// 对标 Claude Code 的 "read-only commands"：*Claude Code recognizes a built-in
+/// "read-only commands"：*recognizes a built-in
 /// set of Bash commands as read-only and runs them without a permission prompt
 /// in **every mode***。
 ///
 /// 之前这条只挂在 `acceptEdits` 模式上，于是 `default` 模式里连 `ls` / `cat` /
 /// `git status` 都要弹确认 —— 用户每轮都被问"就看一下目录也要批？"，正是
-/// Claude Code 新版本把 auto 模式设为默认后大家抱怨的点。
+/// 新版本把 auto 模式设为默认后大家抱怨的点。
 ///
 /// 三条硬性拒绝条件，因为它们都能把"只读"变成写入：
 /// - 重定向 `>` / `<`：能改文件

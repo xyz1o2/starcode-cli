@@ -1,4 +1,4 @@
-//! Plugin marketplaces (Claude Code style).
+//! Plugin marketplaces.
 //!
 //! A marketplace is a git repo or local directory containing
 //! `.claude-plugin/marketplace.json` that lists installable plugins.
@@ -10,7 +10,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// 官方默认 marketplace（对标 Claude Code 的 claude-plugins-official）。
+/// 官方默认 marketplace（claude-plugins-official）。
 pub const DEFAULT_MARKETPLACE_NAME: &str = "claude-plugins-official";
 pub const DEFAULT_MARKETPLACE_SOURCE: &str =
     "https://github.com/anthropics/claude-plugins-official";
@@ -488,7 +488,7 @@ pub async fn list_marketplace_plugins(
 }
 
 /// 统一安装入口：按归一化后的 source 形态分流到 local / git / git+子目录。
-/// `scope`: "project"（默认）或 "user"（对标 Claude Code 安装范围）。
+/// `scope`: "project"（默认）或 "user"（安装范围）。
 pub async fn install_marketplace_plugin(
     project_root: &Path,
     plugin: &MarketplacePlugin,
@@ -571,7 +571,7 @@ pub async fn install_marketplace_plugin(
     }
 }
 
-/// 对标 Claude Code 的启动检查（officialMarketplaceStartupCheck）：
+/// 启动检查（officialMarketplaceStartupCheck）：
 /// 若默认官方 marketplace 尚未注册，则自动添加（git clone）。
 ///
 /// - 调用方（UI 后台任务）仅在缺失时触发，因此每次打开弹窗都会重试，
@@ -590,7 +590,7 @@ pub async fn ensure_default_marketplace(project_root: &Path) -> Result<Option<St
         return Ok(None);
     }
 
-    // 对标 Claude Code：GCS 镜像优先（~3.5MB zip，不依赖 git/GitHub），
+    // GCS 镜像优先（~3.5MB zip，不依赖 git/GitHub），
     // 失败才回落 git clone
     match fetch_official_marketplace_from_gcs(project_root).await {
         Ok(sha_opt) => {

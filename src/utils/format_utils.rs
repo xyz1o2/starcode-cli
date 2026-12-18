@@ -1,6 +1,5 @@
 //! 格式化工具
 //!
-//! 对标claude-code-main的src/utils/format.ts
 
 /// 格式化文件大小
 pub fn format_file_size(bytes: u64) -> String {

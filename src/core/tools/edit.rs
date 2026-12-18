@@ -20,7 +20,7 @@ pub struct EditToolParams {
     #[serde(rename = "expected_replacements")]
     pub expected_replacements: Option<usize>,
     /// 为 true 时替换文件中的所有匹配项，跳过 expected_replacements 数量校验。
-    /// 对标 Claude Code 的 Edit.replace_all —— tool-description-edit.md 里承诺了该参数。
+    /// Edit.replace_all —— tool-description-edit.md 里承诺了该参数。
     #[serde(default, rename = "replace_all")]
     pub replace_all: Option<bool>,
     pub instruction: Option<String>,

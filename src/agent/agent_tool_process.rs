@@ -159,7 +159,7 @@ impl Agent {
             }
 
             // 不再合成 "Reading/Editing xxx" 之类的文字说明：
-            // UI 的 ⏺ 工具行已完整显示工具名与参数，合成文字会与之重复（对标 Claude Code）
+            // UI 的 ⏺ 工具行已完整显示工具名与参数，合成文字会与之重复
 
             // 模型产生了有效的工具调用 — 重置 nudge 计数器
             // 只有连续的空响应才会累积计数防止无限循环
@@ -449,7 +449,7 @@ impl Agent {
                 Err(reason) => {
                     // ── Denial Tracking ──
                     // Detect same-tool consecutive denials (≥3 → auto-inject
-                    // nudge). Mirrors Claude Code's denialTracking.ts.
+                    // nudge). 与连续拒绝跟踪一致。
                     if let Some(nudge_msg) = self
                         .denial_tracker
                         .record_denial(&tool_call.function.name, &reason)

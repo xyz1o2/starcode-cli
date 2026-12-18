@@ -2,7 +2,7 @@ use crate::core::config::external_configs::{self, ExternalTool};
 use crate::core::config::models::ProviderSettings;
 use serde::{Deserialize, Serialize};
 
-/// 兼容层合成的 Claude Code provider（见 `external_configs`）。
+/// 兼容层合成的 provider（见 `external_configs`）。
 pub use crate::core::config::external_configs::CLAUDE_CODE_PROVIDER_ID;
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -44,12 +44,12 @@ pub const ALL_PROVIDERS: &[ProviderMetadata] = &[
         api_key_env_var: Some("ANTHROPIC_API_KEY"),
         requires_api_key: true,
     },
-    // 兼容层合成的 provider：模型 / 端点 / 凭证全部来自 Claude Code 自己的
+    // 兼容层合成的 provider：模型 / 端点 / 凭证全部来自外部工具自己的
     // `~/.claude/settings.json`（以及它注入的 `ANTHROPIC_*` 变量），starcode
     // 这边不落库、不必再抄一遍。见 `external_configs`。
     //
-    // 没有 `default_base_url`：端点是 CC 配的那个（可能是第三方网关），
-    // 给个官方默认值只会在 CC 没写 base_url 时把人骗到 api.anthropic.com。
+    // 没有 `default_base_url`：端点是外部工具配的那个（可能是第三方网关），
+    // 给个官方默认值只会在外部工具没写 base_url 时把人骗到 api.anthropic.com。
     ProviderMetadata {
         id: external_configs::CLAUDE_CODE_PROVIDER_ID,
         name: "Claude Code",
@@ -374,7 +374,7 @@ pub fn provider_requires_manual_base_url(provider_id: &str) -> bool {
             | "anthropic-compatible"
             | "ollama"
             | "lmstudio"
-            // 端点来自 Claude Code 的配置，没有内建默认值可用。
+            // 端点来自外部工具的配置，没有内建默认值可用。
             | external_configs::CLAUDE_CODE_PROVIDER_ID,
         ) => true,
         // Zen 的 base_url 由网关固定（多协议共用一个根地址），不需要用户手填。
@@ -413,7 +413,7 @@ pub fn provider_openai_compatible_mode(provider_id: &str) -> Option<bool> {
     if normalize_provider_id(provider_id).as_deref() == Some("anthropic-compatible") {
         return Some(false);
     }
-    // Claude Code 只会说 Anthropic Messages 协议（`/v1/messages`），哪怕它的
+    // 外部工具只会说 Anthropic Messages 协议（`/v1/messages`），哪怕它的
     // base_url 指向第三方网关。按 OpenAI 兼容发出去必然 404。
     if normalize_provider_id(provider_id).as_deref()
         == Some(external_configs::CLAUDE_CODE_PROVIDER_ID)
@@ -568,11 +568,11 @@ fn provider_is_configured_with_env_state(
     has_api_key || has_saved_base_url || is_active
 }
 
-/// 兼容层（Claude Code）当前是否有一份**能用**的配置：既有模型，也有凭证。
+/// 兼容层当前是否有一份**能用**的配置：既有模型，也有凭证。
 ///
 /// 「能出现在面板里」和「能真的发请求」是两个问题（见
 /// [`provider_has_usable_credentials`]），这里回答后者 —— 只有模型没有 key 的
-/// settings.json 不该让 `claude-code` 显得可用。
+/// settings.json 不该让兼容层 provider 显得可用。
 pub fn claude_code_profile_available() -> bool {
     external_configs::load()
         .adopted()
@@ -623,7 +623,7 @@ pub fn provider_has_usable_credentials(
             return true;
         }
     }
-    // 凭证可能来自 Claude Code 的配置文件而不是环境变量，普通判据看不到。
+    // 凭证可能来自外部工具的配置文件而不是环境变量，普通判据看不到。
     if provider_matches_id(provider_id, external_configs::CLAUDE_CODE_PROVIDER_ID)
         && claude_code_profile_available()
     {
@@ -714,7 +714,7 @@ pub fn api_key_env_candidates(provider_id: &str) -> Vec<&'static str> {
     // Additional env var aliases for popular CLI tools
     match pid.as_str() {
         "anthropic" => push_env_var(&mut vars, "CLAUDE_API_KEY"),
-        // 内建条目给的候选是 `ANTHROPIC_AUTH_TOKEN`（CC 接第三方网关时用的那个）；
+        // 内建条目给的候选是 `ANTHROPIC_AUTH_TOKEN`（外部工具接第三方网关时用的那个）；
         // 官方 key 与历史别名一并收下，两种配法都能用。
         "claude-code" => {
             push_env_var(&mut vars, "ANTHROPIC_API_KEY");
@@ -808,7 +808,7 @@ impl ScopedApiKeyEnvRemoval {
             }
         }
         // 这两个是全局兜底路径（resolve_runtime_api_key_with_source 的最后一跳、
-        // CC 网关令牌），一并摘掉。
+        // 外部工具网关令牌），一并摘掉。
         for var in ["STAR_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
             if let Ok(value) = std::env::var(var) {
                 saved.push((var.to_string(), value));
@@ -1395,9 +1395,9 @@ mod tests {
         }
     }
 
-    /// `claude-code` 是兼容层合成的 provider，两件事必须固定住：
+    /// 兼容层合成的 provider，两件事必须固定住：
     /// 端点必须留给外部配置（不能悄悄回落到 api.anthropic.com），
-    /// 协议必须锁成 Anthropic Messages（CC 只会说这一种）。
+    /// 协议必须锁成 Anthropic Messages（外部工具只会说这一种）。
     #[test]
     fn the_claude_code_provider_defers_its_endpoint_and_speaks_anthropic() {
         let meta = get_provider_by_id(CLAUDE_CODE_PROVIDER_ID).expect("必须注册为内建 provider");
@@ -1416,7 +1416,7 @@ mod tests {
         );
     }
 
-    /// AUTH_TOKEN 是 CC 接第三方网关时的键，官方 key 与历史别名也要认。
+    /// AUTH_TOKEN 是外部工具接第三方网关时的键，官方 key 与历史别名也要认。
     #[test]
     fn the_claude_code_provider_accepts_the_claude_code_env_names() {
         let candidates = api_key_env_candidates(CLAUDE_CODE_PROVIDER_ID);

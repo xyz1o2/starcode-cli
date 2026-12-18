@@ -25,7 +25,7 @@ pub const SRC_USER_SETTINGS_BASE_URL: &str = "user_settings.base_url";
 pub const SRC_CLI_STAR_API_KEY: &str = "cli.STAR_API_KEY";
 pub const SRC_ENV_STAR_API_KEY: &str = "env.STAR_API_KEY";
 pub const SRC_ENV_ANTHROPIC_API_KEY: &str = "env.ANTHROPIC_API_KEY";
-/// Claude Code 接第三方网关时用的是 `ANTHROPIC_AUTH_TOKEN`，不是 `API_KEY` ——
+/// 外部工具接第三方网关时用的是 `ANTHROPIC_AUTH_TOKEN`，不是 `API_KEY` ——
 /// 同一个 shell 里两个都可能存在，前者才是生效的那个。
 pub const SRC_ENV_ANTHROPIC_AUTH_TOKEN: &str = "env.ANTHROPIC_AUTH_TOKEN";
 pub const SRC_PROVIDER_STORE_API_KEY: &str = "provider_store.api_key";
@@ -38,7 +38,7 @@ pub const SRC_RUNTIME_DEFAULT_OPENAI_COMPATIBLE: &str = "runtime_default.openai_
 
 /// 兼容层贡献的 SourceRef。命名沿用「来源_字段」，与上面那批保持一致。
 pub const SRC_CLAUDE_CODE_MODEL: &str = "claude_code.model";
-/// provider 归属来自 Claude Code 的配置（`claude-code` 这个内建 provider）。
+/// provider 归属来自外部工具的配置（兼容层合成的内建 provider）。
 pub const SRC_CLAUDE_CODE_PROVIDER: &str = "claude_code.provider";
 pub const SRC_CLAUDE_CODE_BASE_URL: &str = "claude_code.base_url";
 pub const SRC_CLAUDE_CODE_API_KEY: &str = "claude_code.api_key";
@@ -92,7 +92,7 @@ impl<'a> AdoptedExternalProfile<'a> {
 /// 取兼容层里某个字段的值，连同它的 SourceRef。
 ///
 /// 字段缺失时返回 `None`，调用方继续沿自己的优先级链往下找 —— **不**去另一个
-/// 工具那里借：Claude Code 的模型配 Codex 的网关，那种组合两边都不认。
+/// 工具那里借：外部工具的模型配 Codex 的网关，那种组合两边都不认。
 fn adopted(external: &ExternalConfigs, field: ExternalField) -> Option<(String, SourceRef)> {
     let profile = external.adopted()?;
     let value = profile.get(field)?.trim();
@@ -178,7 +178,7 @@ struct EnvSnapshot {
     star_api_key: Option<String>,
     star_openai_compatible: Option<String>,
     star_small_fast_model: Option<String>,
-    // Claude Code compatible env vars
+    // 兼容环境变量
     anthropic_model: Option<String>,
     anthropic_base_url: Option<String>,
     anthropic_api_key: Option<String>,
@@ -194,7 +194,7 @@ impl EnvSnapshot {
             star_api_key: std::env::var("STAR_API_KEY").ok(),
             star_openai_compatible: std::env::var("STAR_OPENAI_COMPATIBLE").ok(),
             star_small_fast_model: std::env::var("STAR_SMALL_FAST_MODEL").ok(),
-            // Claude Code compatible env vars (fallback when STAR_* not set)
+            // 兼容环境变量（`STAR_*` 未设置时的回退）
             anthropic_model: std::env::var("ANTHROPIC_MODEL").ok(),
             anthropic_base_url: std::env::var("ANTHROPIC_BASE_URL").ok(),
             anthropic_api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
@@ -296,9 +296,9 @@ fn resolve_effective_provider_id(
         return (Some(provider_id), SourceRef::new(SRC_SESSION_PROVIDER));
     }
 
-    // 模型来自 Claude Code 的配置文件：那份文件是**成套**的（模型、端点、凭证
-    // 出自同一份 settings），归属就该记到 `claude-code` 头上。不这么做就会出现
-    // 「模型是 CC 的、provider 写着用户自配的网关」—— 面板与 `--model` 都解释不通。
+    // 模型来自外部工具的配置文件：那份文件是**成套**的（模型、端点、凭证
+    // 出自同一份 settings），归属就该记到兼容层 provider 头上。不这么做就会出现
+    // 「模型是外部工具的、provider 写着用户自配的网关」—— 面板与 `--model` 都解释不通。
     //
     // 只认配置文件、不认 `ANTHROPIC_MODEL` 环境变量：后者常常是残留（从别的
     // 工具继承来的一个 shell 变量），并不代表端点与凭证也属于同一套；那种情况
@@ -320,7 +320,7 @@ fn resolve_effective_provider_id(
     }
 
     // 一个 provider 都没配过、但 shell 里导出了 `ANTHROPIC_MODEL`：这时没有别的
-    // 归属可写，`claude-code` 是唯一能解释这组配置的 id。
+    // 归属可写，兼容层 provider id 是唯一能解释这组配置的 id。
     if model.source.kind == SRC_ENV_ANTHROPIC_MODEL {
         if let Some(provider_id) = external_configs::ExternalTool::ClaudeCode.provider_id() {
             return (
@@ -352,7 +352,7 @@ fn resolve_model(
         return ResolvedValue::present(model, SourceRef::new(SRC_ENV_STAR_MODEL));
     }
 
-    // Claude Code compatible env var (fallback)
+    // 兼容环境变量（回退）
     if let Some(model) = trimmed_non_empty(env.anthropic_model.clone()) {
         return ResolvedValue::present(model, SourceRef::new(SRC_ENV_ANTHROPIC_MODEL));
     }
@@ -371,7 +371,7 @@ fn resolve_model(
         return ResolvedValue::present(model, SourceRef::new(SRC_PROVIDER_STORE_ACTIVE_MODEL));
     }
 
-    // Claude Code / Codex 的配置文件（fallback），见 `external_configs`。
+    // 外部工具 / Codex 的配置文件（回退），见 `external_configs`。
     if let Some((model, source)) = adopted(external, ExternalField::Model) {
         return ResolvedValue::present(model, source);
     }
@@ -419,7 +419,7 @@ fn resolve_base_url(
         return ResolvedValue::present(base_url, SourceRef::new(SRC_ENV_STAR_BASE_URL));
     }
 
-    // Claude Code compatible env var (fallback)
+    // 兼容环境变量（回退）
     if let Some(base_url) = trimmed_non_empty(env.anthropic_base_url.clone()) {
         return ResolvedValue::present(base_url, SourceRef::new(SRC_ENV_ANTHROPIC_BASE_URL));
     }
@@ -430,7 +430,7 @@ fn resolve_base_url(
         return ResolvedValue::present(base_url, SourceRef::new(SRC_PROVIDER_STORE_BASE_URL));
     }
 
-    // Claude Code / Codex 的配置文件（fallback），见 `external_configs`。
+    // 外部工具 / Codex 的配置文件（回退），见 `external_configs`。
     // 排在 provider store 之下、provider 内建默认之上：用户显式存过的端点比
     // 「别的工具顺手留下的文件」更像当前意图，而内建默认（api.anthropic.com
     // 之类）只是兜底元数据，不该盖掉一个真的配好的网关。
@@ -467,7 +467,7 @@ fn resolve_api_key(
     }
 
     if let Some(provider_id) = provider_id {
-        // `claude-code` 的凭证来自 CC 那套变量。这里刻意读**快照**而不是
+        // 兼容层 provider 的凭证来自那套变量。这里刻意读**快照**而不是
         // `std::env`：本函数其余部分都吃 `EnvSnapshot`，单测才能精确控制
         // 「这个 shell 到底导出了什么」；直接摸进程环境会让用例被跑测试那台
         // 机器的 shell 影响（真实事故：本机导出了 ANTHROPIC_AUTH_TOKEN，
@@ -507,9 +507,9 @@ fn resolve_api_key(
         return ResolvedValue::present(api_key, SourceRef::new(SRC_ENV_STAR_API_KEY));
     }
 
-    // Claude Code compatible env var (fallback)
+    // 兼容环境变量（回退）
     //
-    // AUTH_TOKEN 在前：CC 接第三方网关时导出的是它，同一 shell 里的
+    // AUTH_TOKEN 在前：外部工具接第三方网关时导出的是它，同一 shell 里的
     // ANTHROPIC_API_KEY 往往还是 Anthropic 官方那把旧 key，先认它必然 401。
     if let Some(api_key) = providers::normalize_api_key_value(env.anthropic_auth_token.clone()) {
         return ResolvedValue::present(api_key, SourceRef::new(SRC_ENV_ANTHROPIC_AUTH_TOKEN));
@@ -519,7 +519,7 @@ fn resolve_api_key(
         return ResolvedValue::present(api_key, SourceRef::new(SRC_ENV_ANTHROPIC_API_KEY));
     }
 
-    // Claude Code 的 `ANTHROPIC_AUTH_TOKEN` / Codex 的 `auth.json`（fallback），
+    // 外部工具的 `ANTHROPIC_AUTH_TOKEN` / Codex 的 `auth.json`（回退），
     // 见 `external_configs`。端点和 key 一律来自被采纳的那一个工具。
     if let Some((api_key, source)) = adopted(external, ExternalField::ApiKey) {
         if let Some(normalized) = providers::normalize_api_key_value(Some(api_key)) {
@@ -668,7 +668,7 @@ mod tests {
         }
     }
 
-    /// 全部照抄在 Claude Code 里配置过的人，starcode 必须能直接起 ——
+    /// 全部照抄在外部工具里配置过的人，starcode 必须能直接起 ——
     /// 这就是这次兼容要解决的问题。
     #[test]
     fn claude_code_settings_supply_a_usable_configuration() {
@@ -781,7 +781,7 @@ mod tests {
     /// / `STAR_API_KEY` / `--model` 都在更上面，用户随时能钉死。
     ///
     /// 三条链（model / base_url / api_key）必须停在**同一档**：只让其中两条越过
-    /// provider store，就会出现「Claude 的模型 + Claude 的网关 + store 里的旧 key」
+    /// provider store，就会出现「外部工具的模型 + 外部工具的网关 + store 里的旧 key」
     /// 这种两边都不认的组合。
     #[test]
     fn the_provider_store_outranks_the_compat_layer() {
@@ -859,7 +859,7 @@ mod tests {
         assert_eq!(resolution.api_key.source.kind, SRC_PROVIDER_STORE_API_KEY);
     }
 
-    /// 两个工具都配了模型时只采纳 Claude Code 那一套 —— 端点与 key
+    /// 两个工具都配了模型时只采纳外部工具那一套 —— 端点与 key
     /// 必须跟模型同源，否则拼出来的东西两边都不认。
     #[test]
     fn an_adopted_profile_never_mixes_the_two_tools() {
@@ -887,8 +887,8 @@ mod tests {
         assert_eq!(resolution.api_key.value, None);
     }
 
-    /// Claude Code 只配了端点、没配模型时不采纳，于是 Codex 那套
-    /// （模型 + 端点 + key 齐全）整体接管 —— 而不是 Claude 的端点
+    /// 外部工具只配了端点、没配模型时不采纳，于是 Codex 那套
+    /// （模型 + 端点 + key 齐全）整体接管 —— 而不是外部工具的端点
     /// 配 Codex 的模型。
     #[test]
     fn a_model_less_claude_profile_defers_to_a_complete_codex_profile() {
@@ -973,7 +973,7 @@ mod tests {
             default_model: Some("user-settings-model".to_string()),
             ..Default::default()
         };
-        // 只配了模型的 Claude Code —— 端点与 key 它压根没写。
+        // 只配了模型的外部工具 —— 端点与 key 它压根没写。
         let external = ExternalConfigs {
             claude: Some(ClaudeCodeConfig {
                 model: Some("claude-sonnet-4-5".to_string()),
@@ -1054,8 +1054,8 @@ mod tests {
         assert_eq!(resolution.provider_id, None);
     }
 
-    /// 采纳了 Claude Code 的配置，provider 归属就该落在 `claude-code` 上 ——
-    /// 模型、端点、凭证全是 CC 的，provider 一栏却写别的，面板解释不通。
+    /// 采纳了外部工具的配置，provider 归属就该落在兼容层上 ——
+    /// 模型、端点、凭证全是外部工具的，provider 一栏却写别的，面板解释不通。
     #[test]
     fn an_adopted_claude_profile_owns_the_provider_slot() {
         let resolution = resolve(
@@ -1091,7 +1091,7 @@ mod tests {
         );
     }
 
-    /// 一个 provider 都没配、只有 `ANTHROPIC_*` 环境变量时，`claude-code` 是
+    /// 一个 provider 都没配、只有 `ANTHROPIC_*` 环境变量时，兼容层 provider 是
     /// 唯一能解释这组配置的归属。
     #[test]
     fn anthropic_env_vars_alone_attribute_to_the_claude_code_provider() {
@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(resolution.api_key.source.kind, SRC_ENV_ANTHROPIC_AUTH_TOKEN);
     }
 
-    /// `ANTHROPIC_AUTH_TOKEN` 才是 CC 接第三方网关时用的那个；同一 shell 里
+    /// `ANTHROPIC_AUTH_TOKEN` 才是外部工具接第三方网关时用的那个；同一 shell 里
     /// 往往还留着一把过期的 `ANTHROPIC_API_KEY`，先认它必然 401。
     #[test]
     fn auth_token_wins_over_the_stale_api_key_in_the_snapshot() {

@@ -1,4 +1,4 @@
-/// `/permissions` —— 审批模式 + Claude Code 口径的权限规则（allow / ask / deny）。
+/// `/permissions` —— 审批模式 + 统一口径的权限规则（allow / ask / deny）。
 ///
 /// 规则的解析和判定在 [`crate::core::policy::settings_rules`]；这里只做两件事：
 /// 把磁盘上的规则渲染出来，以及把用户加的规则写进项目级 `.star/settings.local.json`。
@@ -445,7 +445,7 @@ fn usage_for_bucket(verb: &str) -> String {
     )
 }
 
-/// 用户按 Claude Code 的口径打 `bash` / `read`，落盘时统一成注册表里的写法。
+/// 用户按统一口径打 `bash` / `read`，落盘时统一成注册表里的写法。
 ///
 /// 注册名是 PascalCase，但用户手输常常是全小写 —— 折叠大小写后统一归到
 /// 注册名，落盘的规则才匹配得到工具调用。
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(normalize_tool_name("bash"), "Bash");
         assert_eq!(normalize_tool_name("Read"), "Read");
         assert_eq!(normalize_tool_name("todowrite"), "TodoWrite");
-        // 对标 CC：内置工具名即唯一名，不再维护 `view_file` → `Read` 这类别名表，
+        // 内置工具名即唯一名，不再维护 `view_file` → `Read` 这类别名表，
         // 所以旧写法会原样落盘（规则匹配不到任何调用，用户能立刻看出来）。
         assert_eq!(normalize_tool_name("view_file"), "view_file");
         // 未知名字原样保留：MCP 的 `mcp__server` 之类不在内建表里。

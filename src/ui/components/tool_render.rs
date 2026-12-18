@@ -224,7 +224,7 @@ pub(crate) fn render_tool_entry_blocks(
                 format!("{}({})", tool_name, args_str)
             };
 
-            // 按终端宽度截断（对标 Claude Code wrap="truncate-end"）
+            // 按终端宽度截断（wrap="truncate-end"）
             let display_args = if !state.ui_verbose {
                 let truncated = crate::ui::utils::render::truncate_to_display_width(
                     &full_line,
@@ -454,7 +454,7 @@ fn summarize_object_inline(obj: &serde_json::Map<String, serde_json::Value>) -> 
     parts.join(", ")
 }
 
-/// MCP 动态工具调用行的参数摘要（对标 CC 的 MCP 工具展示：只亮出"调什么"）。
+/// MCP 动态工具调用行的参数摘要（MCP 工具展示：只亮出"调什么"）。
 ///
 /// 外部 server 的参数名没有规范，但常见的"主谓键"就那几个：query / url /
 /// path / tool_name / prompt / id / uri / repo / pr。命中其一 → 调用行直显
@@ -528,7 +528,7 @@ fn build_tool_argument_display(
     // 那串 snake_case 别名既不是注册名（`canonical_tool_name` 原样返回），
     // 也过不了执行器的 `get_tool()` —— 是改名时漏掉的残留。
     let name = crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name);
-    // verbose 模式不截断、不缩短路径（对标 Claude Code verbose 显示）
+    // verbose 模式不截断、不缩短路径（verbose 显示）
     let lim = |n: usize| if verbose { usize::MAX } else { n };
     let shorten = |p: &str| {
         if verbose {
@@ -680,14 +680,14 @@ fn build_tool_argument_display(
             }
         }
         "TodoWrite" => {
-            // 对标 CC：调用行只显示工具名，参数以 "N items" 摘要挂在 extra_info
+            // 调用行只显示工具名，参数以 "N items" 摘要挂在 extra_info
             if let Some(todos) = obj.get("todos").and_then(|v| v.as_array()) {
                 extra_info.push(format!("{} items", todos.len()));
             }
             String::new()
         }
         "Agent" => {
-            // 对标 CC：子代理调用行只显示 description，不倾倒 prompt 全文
+            // 子代理调用行只显示 description，不倾倒 prompt 全文
             let desc = get_str(&["description"]).unwrap_or_default();
             if let Some(kind) = get_str(&["subagent_type", "agent_type"]) {
                 extra_info.push(format!("type: {}", kind));
@@ -697,7 +697,7 @@ fn build_tool_argument_display(
         "LS" => get_str(&["directory", "path"])
             .map(|p| shorten(&p))
             .unwrap_or_else(|| ".".to_string()),
-        // CodebaseSearch: 摘要显示搜索词本身，不带键名（对标 Claude Code 的
+        // CodebaseSearch: 摘要显示搜索词本身，不带键名（
         // `Grep(pattern)` 形态：`CodebaseSearch(不动)`）。turn 是内部回合数，
         // 对用户是噪声，不再显示。
         //
@@ -753,7 +753,7 @@ fn build_tool_argument_display(
     (summary, extra_info)
 }
 
-/// TodoWrite 结果块：把 args 里的 todos 渲染成清单（对标 Claude Code TaskListV2::TaskItem）。
+/// TodoWrite 结果块：把 args 里的 todos 渲染成清单（TaskListV2::TaskItem）。
 /// completed `` + 删除线暗色；in_progress `▪` 高亮加粗（优先显示 activeForm）；
 /// pending `▫` 默认色。args 解析不出条目时返回空，由调用方回退到通用渲染。
 fn render_todo_checklist(
@@ -930,7 +930,7 @@ fn render_rich_tool_content(
     // 模型偶尔写成 `webfetch`/`WEBFETCH` —— 解析后仍是注册名 `WebFetch`。
     let name = crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name);
 
-    // ===== TodoWrite：结果块直接渲染 todos 清单（对标 Claude Code TaskListV2） =====
+    // ===== TodoWrite：结果块直接渲染 todos 清单（TaskListV2） =====
     if name == "TodoWrite" {
         if let Some(tr) = &entry.tool_result {
             if tr.success {
@@ -1802,7 +1802,7 @@ mod tests {
         }
     }
 
-    /// 三种状态按 CC TaskListV2 渲染：pending ▫、in_progress ▪ + activeForm、
+    /// 三种状态按 TaskListV2 渲染：pending ▫、in_progress ▪ + activeForm、
     /// completed + 删除线
     #[test]
     fn todo_checklist_renders_cc_styling() {
@@ -2836,7 +2836,7 @@ mod tests {
     /// 完全 identical —— 根因是补跑沿用了首查的 query。所以补跑的 `· retry`
     /// 后缀必须守住。
     ///
-    /// 摘要形态（对标 Claude Code 的参数直显风格）：
+    /// 摘要形态（参数直显风格）：
     /// 首查 `codebase search(auth flow)`，补跑 `codebase search(auth flow · retry)`。
     /// `turn=` 是内部回合数，只对排障者有意义，已不再显示。
     #[test]

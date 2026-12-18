@@ -88,7 +88,7 @@ pub async fn handle_command(
         }
         "resume" => chat::resume_cmd(ctx, args).await,
         "restore" => utility::undo(ctx, args).await,
-        // /mcp 无参数：打开 MCP 管理弹窗（对标 Claude Code 的 /mcp 设置界面）
+        // /mcp 无参数：打开 MCP 管理弹窗（/mcp 设置界面）
         "mcp" => {
             if args.is_empty() {
                 ctx.state.open_mcp_modal();
@@ -148,7 +148,7 @@ pub async fn handle_command(
         "forget" => compat::forget(ctx, args).await,
         "todos" => compat::tasks(ctx, args).await,
         "tools" => tools::tools(ctx, args).await,
-        // /model 无参数：打开交互式模型选择器（对标 Claude Code /model）。
+        // /model 无参数：打开交互式模型选择器（/model）。
         // 走 clap 的话 bare `/model` 会命中 "missing subcommand"，把一段 usage 报错
         // 塞进聊天记录 —— 而 /model 印出来的提示恰恰是「用 model picker」。
         // 单参数且不是 list/use 时按模型名处理，兑现同一句提示里的 `/model <name>`。
@@ -191,7 +191,7 @@ pub async fn handle_command(
             let args = system::default_subcommand_args("hooks", args);
             hooks_wrapper(ctx, args).await
         }
-        // /plugin 无参数：打开插件管理弹窗（对标 Claude Code /plugin）；
+        // /plugin 无参数：打开插件管理弹窗（/plugin）；
         // 带子命令（install/remove/...）仍走文本命令
         "plugin" => {
             if args.is_empty() {
@@ -356,21 +356,21 @@ async fn dispatch_extended_commands(
     }
 }
 
-/// Conversation / Claude Code parity 命令与别名。
+/// Conversation / parity 命令与别名。
 async fn dispatch_parity_commands(
     name: &str,
     args: &[String],
     ctx: CommandContext<'_>,
 ) -> Option<CommandResult> {
     match name {
-        // ── Conversation (Claude Code parity) ───────────────────
+        // ── Conversation (parity) ───────────────────
         "export" => Some(extended::export_conversation(ctx, args.to_vec()).await),
         "import" => Some(import::run(ctx, args.to_vec()).await),
         "diff" => Some(extended::diff_top(ctx, args.to_vec()).await),
         "files" => Some(extended::files_in_context(ctx, args.to_vec()).await),
         "rewind" | "checkpoint" => Some(extended::rewind(ctx, args.to_vec()).await),
         "rename" => Some(extended::rename_session(ctx, args.to_vec()).await),
-        // ── Claude Code parity: newly implemented commands ──────
+        // ── parity: newly implemented commands ──────
         "add-dir" => Some(extended::add_dir(ctx, args.to_vec()).await),
         "cd" => Some(extended::cd(ctx, args.to_vec()).await),
         "branch" => Some(extended::branch_conversation(ctx, args.to_vec()).await),
@@ -384,7 +384,7 @@ async fn dispatch_parity_commands(
         "fork" => Some(extended::fork(ctx, args.to_vec()).await),
         "summary" => Some(extended::summary_cmd(ctx, args.to_vec()).await),
         "recap" | "away" | "catchup" => Some(extended::recap(ctx, args.to_vec()).await),
-        // ── 对标 Claude Code：parity.rs 里补齐的实现 ─────────────────────
+        // ── parity.rs 里补齐的实现 ─────────────────────
         "env" => Some(parity::env(ctx, args.to_vec()).await),
         "lens" => Some(parity::lens(ctx, args.to_vec()).await),
         "release-notes" => Some(parity::release_notes(ctx, args.to_vec()).await),
@@ -449,7 +449,7 @@ async fn dispatch_parity_commands(
         "btw" => Some(parity::btw(ctx, args).await),
         "think-back" => Some(parity::think_back(ctx, args).await),
         "weekly-report" => Some(parity::weekly_report(ctx, args).await),
-        // ── 对标 Claude Code 的别名 / 补齐命令（command gaps）─────────────
+        // ── 别名 / 补齐命令（command gaps）─────────────
         "continue" => Some(chat::continue_cmd(ctx, args.to_vec()).await),
         "quit" => Some(core::exit(ctx, args.to_vec()).await),
         "hist" => Some(parity::history(ctx, args.to_vec()).await),

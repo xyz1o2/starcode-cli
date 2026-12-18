@@ -1,4 +1,4 @@
-//! 工具结果预算控制（对标 Claude Code 的 applyToolResultBudget）
+//! 工具结果预算控制（applyToolResultBudget）
 //!
 //! 每个工具通过 `max_result_size_chars` 声明输出上限。
 //! 超出上限的结果被截断，完整内容持久化到磁盘，
@@ -68,7 +68,7 @@ pub struct BudgetResult {
     pub original_size: usize,
 }
 
-/// 应用工具结果预算（对标 Claude Code 的 applyToolResultBudget）
+/// 应用工具结果预算（applyToolResultBudget）
 ///
 /// 如果输出超过限制：
 /// 1. 将完整内容持久化到磁盘

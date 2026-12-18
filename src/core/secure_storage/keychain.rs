@@ -1,6 +1,5 @@
 /// 钥匙串存储
 ///
-/// 对标claude-code-main的macOsKeychainStorage.ts
 use super::types::{SecureStorage, StorageError};
 
 /// `errSecItemNotFound` 的 OSStatus 值。

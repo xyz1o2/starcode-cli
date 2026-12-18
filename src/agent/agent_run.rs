@@ -265,7 +265,7 @@ impl Agent {
             // 清空上一条消息留下的**本轮**工具策略。
             //
             // skill 的 `allowed-tools` / `disallowed-tools` 只到下一条用户消息为止
-            // （Claude Code 语义：grant clears when you send your next message）。
+            // （语义：grant clears when you send your next message）。
             // 不清的话，上一条消息的 skill 授权会漏到下一条 —— 那条消息
             // 可能压根没调用过任何 skill。
             if let Some(bus) = self.runtime_message_bus() {
@@ -575,7 +575,7 @@ impl Agent {
             // auto-plan 与 plan-mode 提醒都是"每轮可能变化"的内容，不能进 system
             // 数组：整个 system 数组就是 Anthropic 的缓存前缀（rig 只在最后一块
             // system 上打断点），而 plan 文本每轮不同，放进去等于每轮击穿一次
-            // 4 万字符的前缀。对标 Claude Code 的
+            // 4 万字符的前缀。
             // system-reminder-plan-mode-is-active.md —— 它也是挂在 user 侧的
             // <system-reminder> 里，而不是 system prompt。
             //
@@ -605,7 +605,7 @@ impl Agent {
                 turn_extras.push(reminder);
             }
 
-            // 当轮上下文跟在用户输入后面（对标 Claude Code 的 <system-reminder> 位置：
+            // 当轮上下文跟在用户输入后面（<system-reminder> 位置：
             // 用户的话先说完，附加上下文再跟上），这样 system 前缀保持稳定。
             // `!command` 攒下的输出排在最前面 —— 它是"用户在问之前做过的事"。
             let mut turn_message = String::new();

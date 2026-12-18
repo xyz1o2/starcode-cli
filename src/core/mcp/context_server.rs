@@ -2,7 +2,7 @@
 //
 // P4 improvement (docs/context-engine-ace-benchmark.zh-CN.md):
 // Exposes StarCode CLI's context engine as an MCP server so external agents
-// (Claude Code, Cursor, Codex, etc.) can use semantic search and call chain
+// (Cursor, Codex, etc.) can use semantic search and call chain
 // tracing via the MCP protocol.
 //
 // Architecture:

@@ -132,7 +132,7 @@ pub async fn list_plugins(project_root: &Path) -> Result<Vec<PluginEntry>, Strin
 }
 
 pub async fn resolve_installed_plugins(project_root: &Path) -> Result<Vec<ResolvedPlugin>, String> {
-    // 合并两个安装范围（对标 Claude Code）：project 优先于 user（同名覆盖）
+    // 合并两个安装范围：project 优先于 user（同名覆盖）
     let mut entries: Vec<PluginEntry> = Vec::new();
     for scope in [SCOPE_USER, SCOPE_PROJECT] {
         let mut list = load_manifest_scoped(project_root, scope).await?.plugins;
@@ -786,7 +786,7 @@ pub async fn update_plugin(
 }
 
 pub async fn remove_plugin(project_root: &Path, plugin_name: &str) -> Result<bool, String> {
-    // 范围感知卸载（对标 Claude Code）：project 优先，其次 user
+    // 范围感知卸载：project 优先，其次 user
     let mut removed_any = false;
     for scope in [SCOPE_PROJECT, SCOPE_USER] {
         let plugin_path = plugins_dir_scoped(project_root, scope).join(plugin_name);

@@ -1083,7 +1083,7 @@ pub async fn handle_stream_update(
 
             state.token_count = tokens;
             if let Some(ref u) = usage {
-                // 回合累计（对标 CC `↓ Xk tokens`）：一条 StatsUpdate 就是一次真实
+                // 回合累计（`↓ Xk tokens`）：一条 StatsUpdate 就是一次真实
                 // provider 响应，逐响应累加；不能拿 token_usage 整体替换盖过来——
                 // 那个只是最近一次响应的上下文口径。
                 state.turn_tokens = state.turn_tokens.saturating_add(u.total_tokens);
@@ -1228,7 +1228,7 @@ pub async fn handle_stream_update(
         } => {}
         StreamMessage::PluginOpResult { message } => {
             // 插件市场后台操作完成：清 pending、回填消息并刷新列表。
-            // 批量安装时聚合进度（对标 Claude Code 批量安装的逐项状态）：
+            // 批量安装时聚合进度（批量安装的逐项状态）：
             // 每个结果计一次进度，全部完成才刷新列表
             state.plugin_op_pending = false;
             state.plugin_loading = false;
@@ -1316,7 +1316,7 @@ pub async fn handle_stream_update(
             };
         }
         StreamMessage::AgentTeamUpdate(members) => {
-            // 隐式 team 快照（对标 CC 的 /list-agents 列 live teammates）。
+            // 隐式 team 快照（/list-agents 列 live teammates）。
             // None = hub 缺席 → 清空快照；Some = 全量刷新。
             state.agent_team_snapshot = members;
         }
@@ -1645,7 +1645,7 @@ pub async fn handle_stream_update(
 
 /// 同一批并发 Agent 的归组时间窗。
 ///
-/// 对标 Claude Code 把同一条 assistant 消息里的多个 Agent tool_use 合并成
+/// 把同一条 assistant 消息里的多个 Agent tool_use 合并成
 /// 一个 group 渲染；这里用「相邻启动」近似「同一批并发」。
 const AGENT_GROUP_WINDOW_MS: i64 = 3000;
 
@@ -1971,7 +1971,7 @@ async fn handle_error_message(
     // - 换 provider → Ctrl+P → Providers
     //
     // 弹窗唯一多出来的东西是"抢焦点"：它打断正在输入的下一条消息，而错误
-    // 本身并没有因为多了个模态而更容易被看到。参考 Claude Code：API 失败
+    // 本身并没有因为多了个模态而更容易被看到。API 失败
     // 只在消息流里提示。
 
     // 状态栏只放一行精简信息：标签 + 下一步提示；原始错误全文另进 chat_history

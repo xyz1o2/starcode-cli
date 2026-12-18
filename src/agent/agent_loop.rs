@@ -150,7 +150,7 @@ impl Agent {
     /// 取走运行中切进来的模型选择，套到本回合的 client 上。
     ///
     /// 用户在 agent 还在跑的时候切模型：改动落在**下一次请求**上 ——
-    /// 对标 Claude Code（"/model … applies the change without waiting for the
+    /// （"/model … applies the change without waiting for the
     /// current response to finish"）与 OpenCode（"changes admitted after the
     /// provider-turn boundary apply to the next provider turn"）。既不是等整轮
     /// 结束，也不是打断当前请求。
@@ -411,7 +411,7 @@ impl Agent {
                     continue;
                 }
                 TurnResult::Done => {
-                    // 唤醒重试（对标 CC agent teams：「messaging a stuck teammate
+                    // 唤醒重试（agent teams：「messaging a stuck teammate
                     // wakes it to retry immediately」）。带 hub 身份的 agent 在
                     // turn 收尾时若邮箱里躺着未消费的消息，绝不能就此收工 ——
                     // 把下一条消息当新 turn 的输入继续跑，而不是把收掉 turn 的
@@ -421,7 +421,7 @@ impl Agent {
                     {
                         continue;
                     }
-                    // 后台 SubAgent 还在跑时不能收工（对标 CC 2.1.196：派出的
+                    // 后台 SubAgent 还在跑时不能收工（2.1.196：派出的
                     // 后台任务完成时会通知，主循环必须活着等通知）。模型说 Done
                     // 只代表它此刻没别的事可做 —— `<task-notification>` 只在
                     // run_agentic_loop 每轮 turn 开头注入（drain_for_next_turn），
@@ -735,7 +735,7 @@ impl Agent {
         messages: &mut Vec<StarMessage>,
         current_turn: i32,
     ) -> Result<(), String> {
-        // 对齐 Claude Code：`autoCompactEnabled`（/autocompact off）关掉的是
+        // `autoCompactEnabled`（/autocompact off）关掉的是
         // **整个**自动压缩——预测性、常规、后备全部跳过，只留手动 /compact 和
         // prompt-too-long 的 reactive 恢复。此前这个开关只管 legacy 摘要路径，
         // 用户关了自动压缩上下文照样被压，属于行为正确性 bug。
@@ -762,7 +762,7 @@ impl Agent {
                     &mut predictive_result,
                 )
                 .await?;
-                // 对齐 Claude Code 的压缩延续消息：告诉模型会话因上下文耗尽而
+                // 压缩延续消息：告诉模型会话因上下文耗尽而
                 // 被接续，直接从摘要之后继续，不要复述摘要。
                 messages.push(StarMessage::system(format!(
                     "Context was preemptively compressed using '{}' based on predicted growth. \
@@ -780,7 +780,7 @@ impl Agent {
                     predictive_result.strategy_name,
                 ));
 
-                // 通知 UI：auto-compact 发生（对标 Claude Code 的实时提示）
+                // 通知 UI：auto-compact 发生（实时提示）
                 self.emit_event(crate::agent::messaging::AgentEvent::Trace {
                     event: "auto_compact".to_string(),
                     payload: serde_json::json!({
@@ -869,7 +869,7 @@ impl Agent {
             }
 
             // Insert a natural language message about compression (no system marker prefix)
-            // 对齐 Claude Code 的压缩延续消息。
+            // 压缩延续消息。
             messages.push(StarMessage::system(format!(
                 "Context was compressed using '{}' to fit within the token budget. \
                  Original: {} tokens → Now: {} tokens. {}",
@@ -898,10 +898,10 @@ impl Agent {
                 )).await;
             }
 
-            // 通知 UI：auto-compact 发生（对标 Claude Code 的实时提示）。
+            // 通知 UI：auto-compact 发生（实时提示）。
             // 只有真正的上下文摘要压缩才打扰用户 —— tool_output_compact /
             // micro_compact / snip_compact 是每轮可能跑的例行裁剪，每轮弹一条
-            // 「Context compacted」是噪声（Claude Code 对微压缩也不出提示）。
+            // 「Context compacted」是噪声（对微压缩也不出提示）。
             if compression_result.decision == "auto_compact" {
                 self.emit_event(crate::agent::messaging::AgentEvent::Trace {
                     event: "auto_compact".to_string(),
@@ -940,7 +940,7 @@ impl Agent {
         _history_len: usize,
     ) -> TurnResult {
         // 运行中切模型：用户在 agent 还在跑的时候换了模型，这个改动落在
-        // **下一次请求**上（Claude Code / OpenCode 的做法），不是等整轮结束。
+        // **下一次请求**上（/ OpenCode 的做法），不是等整轮结束。
         // 位置在工具选择之前 —— 模型变了，工具短名单和 thinking 判定都该按新模型算。
         self.adopt_pending_model_switch().await;
 
@@ -1205,7 +1205,7 @@ pub(crate) enum TurnResult {
     Error(AgentEvent),
 }
 
-/// 唤醒重试的判定（对标 CC agent teams：「messaging a stuck teammate wakes it
+/// 唤醒重试的判定（agent teams：「messaging a stuck teammate wakes it
 /// to retry immediately」）—— turn 收尾时邮箱里是否躺着未消费的消息。
 ///
 /// 独立成函数是为了可测：hub / identity 两个 Option 组合出四种罢工姿势，
@@ -1232,7 +1232,7 @@ pub(crate) async fn hub_has_pending_mail(
 
 /// Agent 停止原因。
 ///
-/// 只保留循环实际会产生的分支；不再保留没有构造点的 Claude Code 终止条件枚举，
+/// 只保留循环实际会产生的分支；不再保留没有构造点的终止条件枚举，
 /// 避免读取方误以为这些状态会被发出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopReason {
@@ -1342,7 +1342,7 @@ mod tests {
         }
     }
 
-    /// 唤醒重试四象限（cab 对标 CC：stuck teammate 被 SendMessage 即唤醒重试）。
+    /// 唤醒重试四象限（cab stuck teammate 被 SendMessage 即唤醒重试）。
     #[tokio::test]
     async fn wakeup_retry_gates_on_identity_and_pending_mail() {
         // 无 hub / 无身份 → 不续跑

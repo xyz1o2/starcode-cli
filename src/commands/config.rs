@@ -22,7 +22,7 @@ Usage:
   /config export [path]           Write a redacted config snapshot
   /config import <path>           Import preferences from a snapshot";
 
-/// `/config` — Claude Code-style configuration command.
+/// `/config` — 配置管理命令。
 ///
 /// The subcommands are declared in `ALL_COMMANDS`, so they must do what their
 /// descriptions say. Before this dispatcher existed `/config set` silently fell
@@ -209,7 +209,7 @@ pub(crate) fn apply_config_value(
 
 /// Turn `/config set` arguments into `(key, value)` pairs.
 ///
-/// Both Claude Code's `key=value` form and the more discoverable
+/// 同时支持 `key=value` 写法与更易发现的交互式界面。
 /// `set key value` form are accepted. Values may contain spaces in the latter
 /// form (`/config set model my model` stays one value); the `=` form must quote
 /// by the shell rather than being split here.

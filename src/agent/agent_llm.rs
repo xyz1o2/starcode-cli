@@ -299,7 +299,7 @@ impl Agent {
         let mut first_model_chunk_seen = false;
         // 预算耗尽：停止把 reasoning 转发给 UI / 累积进历史，但**不中断请求**。
         let mut thinking_limit_reached = false;
-        // 流式停滞检测（类似 Claude Code 的 stall detection）：
+        // 流式停滞检测（类似 stall detection）：
         // - stall_threshold: 10s 无事件视为一次 stall
         // - idle_timeout: 300s 无事件则终止；保留环境变量覆盖，容纳推理模型首字等待
         let stall_threshold = crate::agent::stream_stall::stall_threshold();
@@ -1010,7 +1010,7 @@ impl Agent {
         // ── 2. 可重试类：真正的退避重试，退避期间有可见反馈 ──
         // 只覆盖"等一会儿就能好"的错误。限流交给下面的 RecoveryManager ——
         // 它还会顺手切 provider，比单纯等待强。
-        // Unknown 一并进退避（对标 Claude Code `shouldRetry`：能连上、有
+        // Unknown 一并进退避（`shouldRetry`：能连上、有
         // 结构化响应体的错误按 `status >= 500` 粗判可重试；认不出 ≠ 终止）。
         // 反例记录：曾把反代 554 空回复按 Unknown 裸放进恢复了阶梯 —— 零
         // 间隔打完重试预算，直接 "Recovery gave up"。退避间隔才是网关恢复
@@ -1068,7 +1068,7 @@ impl Agent {
                         let reason = self.consume_hook_results(messages).err().unwrap_or(error);
                         return LlmResult::Error(AgentEvent::Error(reason));
                     }
-                    // 对齐 Claude Code：任何压缩（包括 prompt-too-long 的 reactive
+                    // 任何压缩（包括 prompt-too-long 的 reactive
                     // 恢复）都要让用户看见。此前这条路径只在日志里留痕，UI 上
                     // 上下文悄悄从 90 万掉到 20 万，用户毫无感知。
                     self.emit_event(crate::agent::messaging::AgentEvent::Trace {
@@ -1098,7 +1098,7 @@ impl Agent {
                         current, new_max
                     ));
                 }
-                // Claude Code 模式：注入 continue-where-you-left-off 提示
+                // 模式：注入 continue-where-you-left-off 提示
                 messages.push(StarMessage::system(
                     "Continue where you left off. Your previous response was truncated. \
                      Pick up exactly where you stopped and complete the remaining work concisely."
@@ -1275,7 +1275,7 @@ impl Agent {
         completed && !self.is_aborted()
     }
 
-    /// 回退生效时通过 Trace 事件通知 UI（对标 Claude Code 显示 fallback 提示）。
+    /// 回退生效时通过 Trace 事件通知 UI（显示 fallback 提示）。
     /// 仅报告，不影响回退本身的成功与否。
     fn emit_fallback_event(&self, original_error: &str, model: &str, base_url: Option<&str>) {
         crate::utils::logging::append_debug_log_line(&format!(

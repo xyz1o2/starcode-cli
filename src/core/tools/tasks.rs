@@ -1,11 +1,10 @@
-//! `TodoWrite` 工具 —— 对标 Claude Code 的 TodoWriteTool。
+//! `TodoWrite` 工具。
 //!
-//! 参照 `study_or_copy_projects/claude-code-main/packages/builtin-tools/src/tools/TodoWriteTool`：
 //!
 //! - 输入是**强类型的 todos 数组** `{content, status, activeForm}`，`deny_unknown_fields`
 //!   严格校验。形状不对就报错回给模型让它自己重试 —— 不做任何"字符串里解 JSON"
-//!   的兜底（CC 的 strictObject 哲学：宁可报错也不猜）。
-//! - 每次调用**整表替换**当前清单；全部 completed 时清单清空（对齐 CC 的
+//! 的兜底（strictObject 哲学：宁可报错也不猜）。
+//! - 每次调用**整表替换**当前清单；全部 completed 时清单清空（
 //!   `newTodos = allDone ? [] : todos`）。
 //! - 持久化仍复用 `TaskManager`/`TaskGraph`（`.star/tasks*.json`），task panel 的
 //!   `reload()` 路径因此保持不变；`activeForm` 存进 [`TaskNode::active_form`]。
@@ -21,7 +20,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// CC 只允许三种状态；Blocked/Skipped 属于共享任务清单（task_* 工具族），不进 checklist。
+/// 只允许三种状态；Blocked/Skipped 属于共享任务清单（task_* 工具族），不进 checklist。
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
@@ -37,7 +36,7 @@ pub struct TodoItemInput {
     pub content: String,
     pub status: TodoStatus,
     /// 进行时："Running tests"（面板/转圈在 in_progress 时显示）。
-    /// schema 按 CC 声明 camelCase `activeForm`，这里两种拼法都收。
+    /// schema 按外部工具声明 camelCase `activeForm`，这里两种拼法都收。
     #[serde(alias = "activeForm")]
     pub active_form: String,
 }
@@ -387,7 +386,7 @@ impl ToolInvocation for TodoWriteInvocation {
             })?
             .map_err(|e| Box::new(std::io::Error::other(e)) as Box<dyn std::error::Error>)?;
 
-            // 对齐 CC 的 tool_result 文案：确认写入 + 敦促继续用清单跟踪进度
+            // tool_result 文案：确认写入 + 敦促继续用清单跟踪进度
             Ok(ToolResult {
                 llm_content: None,
                 return_display: None,
@@ -582,7 +581,7 @@ mod tests {
         }
     }
 
-    /// CC 形态（camelCase activeForm）原样通过
+    /// 形态（camelCase activeForm）原样通过
     #[test]
     fn parses_cc_shaped_payload() {
         let params = json!({
@@ -724,7 +723,7 @@ mod tests {
         assert_eq!(second.active_form.as_deref(), Some("doing b"));
     }
 
-    /// 全部 completed → 清单清空（CC：newTodos = allDone ? [] : todos）
+    /// 全部 completed → 清单清空（newTodos = allDone ? [] : todos）
     #[test]
     fn all_completed_clears_graph() {
         let params = parse_todo_write_params(&json!({

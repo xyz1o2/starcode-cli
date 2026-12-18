@@ -2,7 +2,6 @@ use super::CompactConfig;
 
 /// 压缩警告钩子
 ///
-/// 对标claude-code-main的compactWarningHook.ts
 /// 在压缩即将发生时发出警告
 pub struct CompactWarningHook {
     /// 是否启用警告

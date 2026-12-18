@@ -311,7 +311,7 @@ impl PromptBuilder {
     ///   当日日期 / final override rules——可变，但有自己的缓存断点；变了只失效这一块，
     ///   静态前缀继续命中。
     ///
-    /// 对标 Claude Code 的 `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` 分界。
+    /// `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` 分界。
     ///
     /// `.star/SYSTEM.md` 可以整体替换这里生成的内容，`.star/APPEND_SYSTEM.md` 可以在
     /// 准静态块后面追加 —— 见 [`read_prompt_override`]。
@@ -517,7 +517,7 @@ impl PromptBuilder {
         // （见 [`PromptBuilder::build_turn_context`]）。日期放在第二条 system，
         // 当工具定义、静态指南与配置不变时，第一条缓存前缀可复用。
 
-        // ── Assemble messages：缓存边界（对标 Claude Code 的 __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__）──
+        // ── Assemble messages：缓存边界（__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__）──
         //
         // Anthropic 按 breakpoint 做前缀缓存。rig 只会在 system 数组**最后一块**上
         // 打断点，且不会动既有块上已有的标记（`apply_system_cache_control` 只补缺）。
@@ -577,8 +577,8 @@ impl PromptBuilder {
     /// 构造"当轮上下文"—— 每条用户消息都会变、因此**不能**进 system prompt 的那部分
     ///
     /// 复杂度提示会在 Simple/Medium/Complex 之间来回跳，检索出来的动态上下文更是每问
-    /// 一次就换一批。这两样只要放进 system 数组，缓存前缀就每轮都被击穿。对标 Claude
-    /// Code 的做法：挂到当轮 user 消息上，用 `<system-reminder>` 包起来。
+    /// 一次就换一批。这两样只要放进 system 数组，缓存前缀就每轮都被击穿。做法：
+    /// 挂到当轮 user 消息上，用 `<system-reminder>` 包起来。
     ///
     /// **Git 快照也在这里**（原来在 system 里）：`git status` 的文件数每 300s TTL
     /// 就会变一次，一变就击穿整个 system 前缀。放到 user 侧后 system 逐字节恒定。

@@ -1,6 +1,6 @@
 /// Agent 并发任务组渲染组件
 ///
-/// 对标 Claude Code 的 `renderGroupedAgentToolUse`，实现多 Agent 并发展示：
+/// `renderGroupedAgentToolUse`，实现多 Agent 并发展示：
 /// - 头部汇总行：全部完成/异步/运行中
 /// - 每个 Agent 两行进度：AgentProgressLine 风格
 /// - 嵌套抑制：内部消息不显示展开提示
@@ -13,7 +13,7 @@ use crate::ui::themes::theme::Theme;
 
 /// 渲染多个 Agent 并发任务组
 ///
-/// 返回格式（对标 Claude Code）：
+/// 返回格式：
 /// ```text
 /// Running 3 agents…
 /// ├─ AgentType (description) · 12 tool uses · 10k tokens
@@ -363,7 +363,7 @@ fn wrap_group_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>>
 
 /// 渲染单个 Agent 进度行（两行）
 ///
-/// 对标 Claude Code 的 AgentProgressLine：
+/// AgentProgressLine：
 /// 第一行: `├─ AgentType (description) · N tool uses · Nk tokens`
 /// 第二行: `│  ⎿  Initializing… / LastToolInfo / Done`
 fn render_agent_progress_lines(

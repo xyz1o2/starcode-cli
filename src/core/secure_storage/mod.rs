@@ -1,6 +1,5 @@
 /// 安全存储系统
 ///
-/// 对标claude-code-main的src/utils/secureStorage/
 /// 提供安全的凭证存储功能
 pub mod fallback;
 pub mod keychain;

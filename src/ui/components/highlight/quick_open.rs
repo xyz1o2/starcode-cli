@@ -1,6 +1,6 @@
 /// Quick open dialog — fuzzy file finder with preview.
 ///
-/// 对标 Claude Code QuickOpenDialog: 三区域布局（搜索框 / 文件列表 / 预览）。
+/// QuickOpenDialog: 三区域布局（搜索框 / 文件列表 / 预览）。
 use ratatui::{
     layout::Rect,
     style::Style,
@@ -170,22 +170,22 @@ pub async fn search_files(
 
 /// Render quick open dialog
 ///
-/// 对标 CCB QuickOpenDialog: 响应式布局 —
+/// QuickOpenDialog: 响应式布局 —
 /// columns >= 120 时预览在右侧，否则在底部。
 pub fn render_quick_open(f: &mut Frame, state: &QuickOpenState, area: Rect) {
     use super::fuzzy_picker;
 
     f.render_widget(Clear, area);
 
-    // Pane 分割线（对标 CCB Pane Divider）
+    // Pane 分割线（Pane Divider）
     // 取当前绘制作用域的主题，所有语义色均来自它
     let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     fuzzy_picker::render_pane_divider(f, area, theme.border);
 
-    // 计算布局（对标 CCB FuzzyPicker 布局）
+    // 计算布局（FuzzyPicker 布局）
     let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 120, 5);
 
-    // Search input（对标 CCB SearchBox）
+    // Search input（SearchBox）
     fuzzy_picker::render_search_input(
         f,
         areas.search,
@@ -194,7 +194,7 @@ pub fn render_quick_open(f: &mut Frame, state: &QuickOpenState, area: Rect) {
         "Type to search files…",
     );
 
-    // File list（对标 CCB FuzzyPicker List + ListItem）
+    // File list（FuzzyPicker List + ListItem）
     let match_label = fuzzy_picker::format_match_label(state.files.len(), false, false, "files");
     let files_block = Block::default()
         .title(format!(" Files ({}) ", match_label))
@@ -226,7 +226,7 @@ pub fn render_quick_open(f: &mut Frame, state: &QuickOpenState, area: Rect) {
         );
     }
 
-    // Preview（对标 CCB FuzzyPicker renderPreview）
+    // Preview（FuzzyPicker renderPreview）
     let preview_lines = if let Some(file) = state.selected_file() {
         vec![
             Line::from(Span::styled(
@@ -251,7 +251,7 @@ pub fn render_quick_open(f: &mut Frame, state: &QuickOpenState, area: Rect) {
     );
     f.render_widget(preview, areas.preview);
 
-    // Byline（对标 CCB FuzzyPicker byline）
+    // Byline（FuzzyPicker byline）
     fuzzy_picker::render_byline(
         f,
         area,

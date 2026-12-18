@@ -80,7 +80,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// 门闸有**两道**：策略层（兜底 `AskUser` / 规则 / 授权）与工具层
 /// （`should_confirm_execute`）。这两道问的是同一件事 —— 「这次调用要不要
-/// 放行」。Claude Code 只有**一道**门：官方 issue #37518 里明确说，
+/// 放行」。只有**一道**门：官方 issue #37518 里明确说，
 /// VS Code 扩展多出来的那道「看 diff 再批准」是
 /// *"an additional approval gate that runs **independently** of your allow
 /// rules"*，并且指出 CLI 版本没有这个问题。

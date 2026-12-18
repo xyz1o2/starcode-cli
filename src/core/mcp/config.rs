@@ -3,11 +3,11 @@
 //! # 为什么不止一个文件
 //!
 //! starcode 原来只读 `.star/mcp.json`（项目级）。但绝大多数 MCP server 是
-//! **用户级**的 —— 用户在 Claude Code / Cursor / Codex 里配一次，到哪都能用。
+//! **用户级**的 —— 用户在 Cursor / Codex 等工具里配一次，到哪都能用。
 //! 只读项目级文件的后果是：用户明明配了 `exa`，`ToolSearch` 却永远搜不到
 //! `mcp__exa__*`，因为这些 server 压根没进 registry。
 //!
-//! 对标 Claude Code 的三档作用域（见 `docs/claude-code-alignment.md` §1.7）：
+//! 三档作用域（见 `docs/claude-code-alignment.md` §1.7）：
 //!
 //! | 作用域 | 文件 | 谁写的 |
 //! |---|---|---|
@@ -15,19 +15,19 @@
 //! | user | `~/.claude.json` 的 `mcpServers` / `~/.star/mcp.json` | 用户自己 |
 //! | local | `.mcp.json` 里 `projects.<path>.mcpServers` | 用户自己，绑定当前目录 |
 //!
-//! 合并顺序 = 覆盖顺序：**project 覆盖 user 覆盖 local**（与 Claude Code 一致：
+//! 合并顺序 = 覆盖顺序：**project 覆盖 user 覆盖 local**（
 //! 项目里的配置最具体，优先级最高）。
 //!
 //! # 为什么读 `~/.claude.json`
 //!
-//! 用户已经在 Claude Code 里配好的 server，不该要求他再配一遍。`~/.claude.json`
-//! 里的 `mcpServers` 就是那个"用户级"作用域。读它同时也让 starcode 和 Claude
-//! Code 看到同一批 server —— 两边工具名一致（`mcp__<server>__<tool>`），
+//! 用户已经在外部工具里配好的 server，不该要求他再配一遍。`~/.claude.json`
+//! 里的 `mcpServers` 就是那个"用户级"作用域。读它同时也让 starcode 和外部工具
+//! 看到同一批 server —— 两边工具名一致（`mcp__<server>__<tool>`），
 //! 互相可调用。
 //!
-//! 读法很保守：只取 `mcpServers` 顶格键，**不碰** `projects`（那是 CC 的会话
-//! 状态，结构和 CC 自己的私有格式耦合很深，且含大量与 MCP 无关的字段）。
-//! 需要项目级的 server 时，用 `.mcp.json` —— 那才是 CC 认的项目级位置。
+//! 读法很保守：只取 `mcpServers` 顶格键，**不碰** `projects`（那是外部工具的会话
+//! 状态，结构和外部工具自己的私有格式耦合很深，且含大量与 MCP 无关的字段）。
+//! 需要项目级的 server 时，用 `.mcp.json` —— 那才是外部工具认的项目级位置。
 
 use crate::core::mcp::types::McpError;
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ pub struct WindsurfMcpServer {
 /// 一次读取的来源。诊断信息用 —— 用户得知道 server 到底是从哪来的。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpConfigScope {
-    /// 项目根的 `.mcp.json`（CC 认的项目级位置）
+    /// 项目根的 `.mcp.json`（外部工具认的项目级位置）
     ProjectDotMcp,
     /// 项目自己的 `.star/mcp.json`（starcode 自有位置）
     ProjectStar,
@@ -93,9 +93,9 @@ fn user_star_mcp_path() -> PathBuf {
     crate::core::config::storage::Storage::global_star_dir().join("mcp.json")
 }
 
-/// 项目根的 `.mcp.json`：Claude Code 认的项目级位置。
+/// 项目根的 `.mcp.json`：外部工具认的项目级位置。
 ///
-/// 刻意**不**向上找：CC 只看项目根那一个文件。往上找会让 monorepo 里
+/// 刻意**不**向上找：外部工具只看项目根那一个文件。往上找会让 monorepo 里
 /// 父目录的 server 渗进子项目，作用域就说不清了。
 fn project_dot_mcp_path() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
@@ -112,8 +112,8 @@ fn user_claude_json_path() -> Option<PathBuf> {
 
 /// `~/.claude.json` 里我们只认 `mcpServers` 顶格键。
 ///
-/// 刻意只认这一个键：这个文件是 CC 的全局状态，`projects` 里塞着会话历史、
-/// 缓存标志等大量与 MCP 无关的结构，而且 CC 自己会改它的格式。认它的代价
+/// 刻意只认这一个键：这个文件是外部工具的全局状态，`projects` 里塞着会话历史、
+/// 缓存标志等大量与 MCP 无关的结构，而且外部工具自己会改它的格式。认它的代价
 /// 远大于收益 —— 用户级 server 就该放 `mcpServers`。
 #[derive(Debug, Deserialize)]
 struct ClaudeJsonMcpRoot {
@@ -158,7 +158,7 @@ pub async fn load_project_mcp_config() -> Result<WindsurfMcpConfig, McpError> {
 
 /// 读**所有**作用域合并后的 MCP 配置。
 ///
-/// 合并顺序 = 覆盖顺序，与 Claude Code 一致：
+/// 合并顺序 = 覆盖顺序，
 /// `user (~/.claude.json)` → `user (~/.star/mcp.json)` → `project (.mcp.json)`
 /// → `project (.star/mcp.json)`。越靠后优先级越高 —— 项目配置最具体。
 ///

@@ -1,4 +1,4 @@
-//! Swarm Mailbox 系统（对标 Claude Code 的 teammateMailbox）
+//! Swarm Mailbox 系统（teammateMailbox）
 //!
 //! 实现团队成员间的异步消息传递：
 //! - 按 teammate name 寻址

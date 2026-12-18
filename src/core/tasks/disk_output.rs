@@ -1,6 +1,5 @@
 /// 磁盘输出管理
 ///
-/// 对标claude-code-main的src/utils/task/diskOutput.ts
 /// 管理任务输出的磁盘存储
 use std::path::PathBuf;
 

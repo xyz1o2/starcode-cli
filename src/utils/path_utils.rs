@@ -1,6 +1,5 @@
 /// 路径工具
 ///
-/// 对标claude-code-main的src/utils/path.ts
 use std::path::{Path, PathBuf};
 
 /// 规范化路径

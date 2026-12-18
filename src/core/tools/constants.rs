@@ -77,10 +77,10 @@ pub enum ToolName {
     TaskUpdate,
     TaskOutput,
     TaskStop,
-    /// 后台 bash 治理（对标 CC 的 TaskOutput；本仓库 TaskOutput 已被任务
+    /// 后台 bash 治理（TaskOutput；本仓库 TaskOutput 已被任务
     /// 系统占用，改名避开）。配套 `KillShell`。
     BashTaskOutput,
-    /// 停掉一个后台 bash 任务（对标 CC 的 TaskStop/KillShell）。
+    /// 停掉一个后台 bash 任务（TaskStop/KillShell）。
     KillShell,
 
     // 调度
@@ -215,8 +215,8 @@ impl ToolName {
 
     /// 从字符串解析工具名称。
     ///
-    /// 对标 Claude Code：内置工具名即唯一名，`from_str` 只认注册名本身，
-    /// 不收任何别名（CC 的别名也仅限于它自己改名留下来的 legacy 名）。
+    /// 内置工具名即唯一名，`from_str` 只认注册名本身，
+    /// 不收任何别名（别名也仅限于它自己改名留下来的 legacy 名）。
     /// LLM 只会发出 schema 里的注册名；用户输入的大小写漂移由
     /// `commands::permissions::normalize_tool_name` 的兜底归一处理。
     pub fn from_str(s: &str) -> Option<Self> {
@@ -600,7 +600,7 @@ mod alias_tests {
 
     #[test]
     fn registered_names_are_their_own_canonical_form() {
-        // 对标 CC：内置工具名即唯一名，canonical_tool_name 对注册名是恒等变换
+        // 内置工具名即唯一名，canonical_tool_name 对注册名是恒等变换
         assert_eq!(canonical_tool_name("Read"), "Read");
         assert_eq!(canonical_tool_name("Write"), "Write");
         assert_eq!(canonical_tool_name("Edit"), "Edit");
@@ -669,7 +669,7 @@ mod alias_tests {
         assert!(!is_read_only_tool_name("Write"));
     }
 
-    /// 工具名统一用 PascalCase（对标 Claude Code）。
+    /// 工具名统一用 PascalCase。
     ///
     /// 这条不变量不是为了好看：LLM 靠工具名识别工具，snake_case 与
     /// PascalCase 混排会让模型在 `multi_edit` / `MultiEdit` 之间摇摆，

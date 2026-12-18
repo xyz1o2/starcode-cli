@@ -591,7 +591,7 @@ mod tests {
 }
 
 pub async fn clear(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
-    // Show confirmation before clearing (like Claude Code)
+    // 清空前先确认。
     if ctx.state.chat_history.iter().any(|e| !e.is_welcome) {
         ctx.state.pending_clear_name = if args.is_empty() {
             None
@@ -711,7 +711,7 @@ pub async fn status(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResul
     Ok(())
 }
 
-/// `/status` 的 **Setting sources** 段（对标 CC `/status` 的同名一行）。
+/// `/status` 的 **Setting sources** 段（`/status` 的同名一行）。
 ///
 /// 存在的理由不是"列个路径好看"，而是 StarCode 的全局层**有两个** settings 文件名：
 /// `user-settings.json` 管 model/provider/凭据，`settings.json` 管 `permissions`

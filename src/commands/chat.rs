@@ -124,7 +124,7 @@ pub(crate) async fn request_session_save(
 
 /// Save the conversation before `/clear` removes it from the UI.
 ///
-/// Claude Code keeps the previous conversation resumable; StarCode otherwise
+/// 保留上一条会话，方便随时恢复；StarCode 否则
 /// only persists on exit, so clearing an unsaved session would lose it. The
 /// label from `/clear <name>` becomes the session ID, while a bare `/clear`
 /// reuses the active ID or creates a timestamped one.
@@ -627,7 +627,7 @@ pub async fn resume_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
     resume(ctx, &args).await
 }
 
-/// `/continue` —— 接着**最近**一次会话继续（对标 CC 的 `/continue` 与 `--continue`）。
+/// `/continue` —— 接着**最近**一次会话继续（`/continue` 与 `--continue`）。
 ///
 /// 与 `/resume` 的分工：`/resume` 无参数时开菜单（要挑），`/continue` 无参数时直接
 /// 接上最近的那个。此前 `/continue` 的描述写着"resume the current conversation"，

@@ -226,7 +226,7 @@ pub async fn handle_streaming_request(
             StreamingRequestOutcome::Continue
         }
         Some(AgentRequest::UpdateRuntimeSettings(mutation)) => {
-            // 运行中切模型：改动落在**下一次请求**上（Claude Code / OpenCode 的
+            // 运行中切模型：改动落在**下一次请求**上（/ OpenCode 的
             // 做法），不是等整轮结束。
             //
             // 原来这里只把 mutation 排队，轮末才生效 —— 于是"切不动"：一轮跑得
@@ -969,7 +969,7 @@ mod tests {
     }
 
     /// 运行中切模型：改动要被递进共享槽 —— 运行中的回合靠它在下一次请求前换上
-    /// 新模型（Claude Code / OpenCode 的做法）。原来这里只排队等轮末生效，于是
+    /// 新模型（/ OpenCode 的做法）。原来这里只排队等轮末生效，于是
     /// "切不动"：一轮跑得久、或者卡住时，切换就一直不落地。
     #[tokio::test]
     async fn a_model_change_during_a_turn_reaches_the_running_turn() {

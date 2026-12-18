@@ -7,7 +7,7 @@
 //! 所以本目录下的代码**从来不会被编译**。它描述的是"hook 脚本跑到哪一步了"
 //! 这类内部进度事件，与 `store::ManagedHookEvent`（hook 的**触发点**）是两回事。
 //!
-//! 留着它是个陷阱：审查时看到 `HookEventType` 里列了 22 个 Claude Code 事件，
+//! 留着它是个陷阱：审查时看到 `HookEventType` 里列了 22 个兼容事件，
 //! 很容易得出"事件覆盖了 22 个"的结论 —— 而实际生效的只有
 //! `store::ManagedHookEvent` 里的那些（见 docs/harness-integration.md，已删除，git 历史可取回）。
 //!
@@ -15,7 +15,6 @@
 
 /// Hook事件系统
 /// 
-/// 对标claude-code-main的src/utils/hooks/hookEvents.ts
 /// 提供Hook执行事件的广播和处理
 
 pub mod events;

@@ -807,7 +807,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         sub_commands: &[],
     },
     SlashCommand {
-        // 主名用带连字符的 `pr-comments`（对标 Claude Code），下划线写法留作别名；
+        // 主名用带连字符的 `pr-comments`，下划线写法留作别名；
         // 两者在 `handle_command` 里本来就分派到同一个 `compat::pr_comments`。
         name: "pr-comments",
         alt_names: &["pr_comments"],
@@ -1180,7 +1180,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "doctor",
-        // Official Claude Code alias.
+        // Official alias.
         alt_names: &["checkup"],
         description: "诊断环境与配置问题",
         category: "Debug",
@@ -1321,7 +1321,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     // === Config Subcommands ===
     SlashCommand {
         name: "config",
-        // Official Claude Code alias: `/settings` opens the same command.
+        // Official alias: `/settings` opens the same command.
         alt_names: &["settings"],
         description: "Configuration management",
         category: "Config",
@@ -1673,7 +1673,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         category: "Tools",
         sub_commands: &[],
     },
-    // === 对标 Claude Code 的命令集（Claude Code parity） ===
+    // === 命令集（parity） ===
     // 这一段最初只是声明（category = "Pending"，执行时返回"未实现"提示），
     // 现已全部接到 parity.rs / extended.rs 的真实实现并归入对应分类。
     // 新增声明但还没实现的命令，仍可先写 category = "Pending"：
@@ -1776,7 +1776,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         category: "Config",
         sub_commands: &[],
     },
-    // === 对标 Claude Code 的别名 / 补齐命令（command gaps） ===
+    // === 别名 / 补齐命令（command gaps） ===
     SlashCommand {
         name: "continue",
         alt_names: &[],
@@ -2471,7 +2471,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     },
 ];
 
-/// 是否为"已声明待实现"命令（对标 Claude Code 命令集占位）。
+/// 是否为"已声明待实现"命令（命令集占位）。
 /// 实现某命令后把它在 ALL_COMMANDS 里的 category 从 "Pending" 改掉即可。
 pub fn is_declared_pending(name: &str) -> bool {
     ALL_COMMANDS
@@ -2480,7 +2480,7 @@ pub fn is_declared_pending(name: &str) -> bool {
 }
 
 /// Bare subcommand-style commands should do something useful instead of
-/// printing a clap "subcommand required" error. Claude Code opens a manager for
+/// printing a clap "subcommand required" error. opens a manager for
 /// these; our text-mode equivalent is the read-only listing (or memory view).
 pub(crate) fn default_subcommand_args(name: &str, args: Vec<String>) -> Vec<String> {
     if !args.is_empty() {
@@ -2555,14 +2555,14 @@ pub fn parse_command(input: &str) -> Option<ParsedCommand> {
             // Keep the *original* remainder instead of re-joining split words.
             // Re-joining collapsed runs of spaces and kept quotes attached, so
             // `/memory add "fact  with  spaces"` could never reach the command
-            // intact even though Claude Code treats the trailing text as arguments.
+            // intact even though treats the trailing text as arguments.
             let args = remainder_after_words(without_slash, consumed_parts).to_string();
             ParsedCommand { path, args }
         })
         .or_else(|| resolve_unique_prefix(without_slash))
 }
 
-/// 前缀唯一化兜底（对标 Claude Code：部分命令名也能解析）。
+/// 前缀唯一化兜底（部分命令名也能解析）。
 ///
 /// 精确匹配失败时（用户敲 `/mem` 就回车），在**顶层**命令表里找名字以该
 /// 片段为前缀的命令：唯一命中直接解析成它，多个命中保持 None（提交路径
@@ -2807,7 +2807,7 @@ fn command_candidates(input: &str) -> (String, Vec<&'static SlashCommand>) {
     let partial = parts.get(consumed).unwrap_or(&"");
     let partial_lower = partial.to_lowercase();
 
-    // 加权 fuzzy 匹配排序（对标 Claude Code fuse.js 权重）：
+    // 加权 fuzzy 匹配排序（fuse.js 权重）：
     // 精确名 1000 > 前缀 800 > 名称分段 600 > alias 500/450 > 子序列 300 > 描述词 100
     let mut scored: Vec<(i32, &'static SlashCommand)> = current_commands
         .iter()
@@ -3103,7 +3103,7 @@ pub fn get_command_hints(input: &str) -> Vec<String> {
         .collect()
 }
 
-/// 加权 fuzzy 评分；None 表示不匹配。权重参考 Claude Code 的 fuse.js 配置
+/// 加权 fuzzy 评分；None 表示不匹配。权重fuse.js 配置
 /// （commandName 3 > name-parts/aliases 2 > description words 0.5）。
 pub(crate) fn fuzzy_score(cmd: &SlashCommand, query: &str) -> Option<i32> {
     fuzzy_score_parts(cmd.name, cmd.alt_names, cmd.description, query)
@@ -3574,7 +3574,7 @@ mod tests {
         }
     }
 
-    /// 裸 `/memory`、`/agents`、`/hooks`、`/skills` 在 Claude Code 里都会打开
+    /// 裸 `/memory`、`/agents`、`/hooks`、`/skills` 在外部工具里都会打开
     /// 对应的管理界面，至少不能掉进 clap 的 "subcommand required" 报错。
     #[test]
     fn bare_subcommand_commands_get_a_safe_default() {
@@ -3600,7 +3600,7 @@ mod tests {
         );
     }
 
-    /// Claude Code 的主要 `/` 指令必须都能被解析到，而且别名要落到真实 handler
+    /// 主要 `/` 指令必须都能被解析到，而且别名要落到真实 handler
     /// 对应的规范名上。否则补全里看得见、输入后却报 Unknown command。
     #[test]
     fn main_claude_code_commands_resolve_to_canonical_names() {
@@ -3756,7 +3756,7 @@ mod tests {
         );
     }
 
-    /// Claude Code 把命令名之后的原文当作参数；引号要成组，多个空格不能被压平。
+    /// 把命令名之后的原文当作参数；引号要成组，多个空格不能被压平。
     #[test]
     fn command_arguments_preserve_quotes_and_spacing() {
         assert_eq!(

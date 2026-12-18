@@ -1536,7 +1536,7 @@ mod tests {
         );
     }
 
-    /// `claude-code` 是兼容层合成的实现细节，Providers 页只留 Anthropic。
+    /// 兼容层是合成实现细节，Providers 页只留 Anthropic。
     #[test]
     fn providers_panel_does_not_list_a_separate_claude_code_row() {
         let items = get_provider_palette_items(&[], &[]);
@@ -1583,8 +1583,8 @@ mod tests {
         }
     }
 
-    /// Claude Code 加载到的模型在模型面板里归到 Anthropic 分组，但归属不变 ——
-    /// 选中时仍然带着 `claude-code`，端点与凭证不会被换掉。
+    /// 外部工具加载到的模型在模型面板里归到 Anthropic 分组，但归属不变 ——
+    /// 选中时仍然带着兼容层归属，端点与凭证不会被换掉。
     #[test]
     fn claude_code_models_are_grouped_under_anthropic() {
         let models = vec!["claude-opus-5".to_string(), "claude-sonnet-5".to_string()];
@@ -1718,7 +1718,7 @@ mod tests {
     /// 回归：去重键必须是 (provider, model) 这一对。
     ///
     /// 两个 provider 可以合法地提供同名模型（同一个模型名挂在不同 base_url 下，
-    /// OpenClaude 为此专门把 profileId 编进了选项 value）。只用模型名做键，两条
+    /// 为此需要把 profileId 编进选项 value）。只用模型名做键，两条
     /// 会被去重成一个，另一个永远选不到 —— 于是"我明明看到它却选不上"。
     /// 回归：没填密钥的 provider 必须**留在列表里并被标出来**，不能消失。
     ///

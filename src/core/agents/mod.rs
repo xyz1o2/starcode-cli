@@ -136,7 +136,7 @@ pub struct SubAgentResult {
     pub output: String,
     /// 执行过程中产生的所有条目（包括 ToolCall、Assistant 消息等）
     pub entries: Vec<crate::types::ChatEntry>,
-    /// 工具调用次数（口径同 Claude Code `calculateAgentStats`：数 tool_result）
+    /// 工具调用次数（口径同 `calculateAgentStats`：数 tool_result）
     pub tool_use_count: u32,
     /// 累计 token 用量
     pub total_tokens: u32,

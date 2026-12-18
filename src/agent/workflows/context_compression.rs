@@ -33,7 +33,7 @@ pub(crate) fn can_force_compress(messages: &[StarMessage]) -> bool {
     summary_range(messages, LEVEL1_KEEP_RECENT).is_some()
 }
 
-/// 对齐 Claude Code 的 `formatCompactSummary`：剥掉 `<analysis>` 草稿块
+/// `formatCompactSummary`：剥掉 `<analysis>` 草稿块
 /// （它只用于提升摘要质量，写完后没有信息价值），把 `<summary>` 块替换为
 /// 可读的 `Summary:` 标题，并清理多余空行。
 pub(crate) fn format_compact_summary(summary: &str) -> String {
@@ -79,9 +79,9 @@ fn extract_tag_block(text: &str, tag: &str) -> Option<String> {
     Some(text[start..end].to_string())
 }
 
-/// 对齐 Claude Code 的 `getCompactUserSummaryMessage`：压缩后的延续消息。
+/// `getCompactUserSummaryMessage`：压缩后的延续消息。
 ///
-/// `recent_messages_preserved` 对应 CC 的同名参数——保留了最近消息时告诉模型
+/// `recent_messages_preserved` 对应同名参数——保留了最近消息时告诉模型
 /// "Recent messages are preserved verbatim"，让它知道细节在后面而不是全在摘要里。
 pub(crate) fn compact_continuation_message(
     summary: &str,
@@ -109,7 +109,7 @@ pub(crate) fn compact_continuation_message(
 }
 
 /// 压缩注入消息的**直接续跑指令**部分，供已有 "Context was compressed…" 格式
-/// 的注入点复用（那些消息自带压缩元信息，只需要补上 CC 的续跑指令）。
+/// 的注入点复用（那些消息自带压缩元信息，只需要补上续跑指令）。
 pub(crate) fn compact_continuation_message_suffix() -> &'static str {
     "Continue the conversation from where it left off without asking the user any further \
      questions. Resume directly — do not acknowledge the summary, do not recap what was \
@@ -444,7 +444,7 @@ impl ContextCompressor {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(self.min_tokens);
 
-        // 对齐 Claude Code：threshold = window − autocompact buffer（CC 是固定的
+        // threshold = window − autocompact buffer（是固定的
         // 13_000）。这里 buffer 按窗口大小分档（10K–50K），同时保留比例下限作为
         // 大窗口时的保守地板。buffer 可用 STAR_COMPRESSION_BUFFER_TOKENS 覆盖。
         let buffer_tokens = std::env::var("STAR_COMPRESSION_BUFFER_TOKENS")
@@ -748,7 +748,7 @@ mod tests {
         assert_eq!(prompt, build_summary_prompt(SUMMARY_PROMPT, HISTORY, None));
     }
 
-    // ---- 对齐 Claude Code：formatCompactSummary / 延续消息 ----
+    // ---- formatCompactSummary / 延续消息 ----
 
     #[test]
     fn format_compact_summary_strips_analysis_and_promotes_summary_tag() {
