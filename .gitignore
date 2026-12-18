@@ -9,6 +9,8 @@ target/
 Thumbs.db
 .vscode/
 .idea/
+.openidea/
+anti-slop/
 *.swp
 *.swo
 # Logs
