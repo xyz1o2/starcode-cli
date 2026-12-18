@@ -1369,7 +1369,7 @@ impl StarAgent {
     ///
     /// 失败不中断整个初始化：插件的 MCP 配错了不该让其它 server 也起不来。
     async fn load_plugin_mcp_servers(&self, manager: &crate::core::mcp::MCPManager) {
-        let project_root = self.inner.config.target_dir().clone();
+        let project_root = self.inner.config.project_root().clone();
         let servers = match crate::core::plugins::discover_plugin_mcp_servers(&project_root).await {
             Ok(servers) => servers,
             Err(error) => {

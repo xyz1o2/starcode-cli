@@ -864,7 +864,7 @@ impl Agent {
     /// `.star/goals.json`，模型对它毫无感知 —— 这就是「goal 指令没实现好」
     /// 的根子：设了目标，agent 照样不知道要往哪个方向推进。
     fn render_active_goals(cwd: &std::path::Path) -> Option<String> {
-        let path = cwd.join(".star").join("goals.json");
+        let path = crate::core::goal_tracking::persistence::project_goals_path(cwd);
         if !path.exists() {
             return None;
         }

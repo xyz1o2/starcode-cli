@@ -266,7 +266,7 @@ pub fn attach_running_with_origin(
 ) -> Arc<BashTaskHandle> {
     let task_id = next_task_id();
     let output_path = config
-        .target_dir()
+        .project_root()
         .join(".star")
         .join("bash_outputs")
         .join(format!("{}.txt", task_id));

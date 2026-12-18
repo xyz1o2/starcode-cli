@@ -136,7 +136,7 @@ impl Config {
         // 这里只取这一个布尔 —— defaultMode 的解析在 main.rs 的启动路径，
         // 两处各读各的，合流点在下面的 `policy_engine_approval_mode`。
         let settings_permissions =
-            crate::core::policy::SettingsPermissions::from_project(&params.target_dir);
+            crate::core::policy::SettingsPermissions::from_project(storage.project_root_ref());
 
         Self {
             trusted_folders_manager,
@@ -382,7 +382,7 @@ impl Config {
         &self.target_dir
     }
     pub fn project_root(&self) -> &PathBuf {
-        &self.target_dir
+        self.storage.project_root_ref()
     }
     pub fn debug_mode(&self) -> bool {
         self.debug_mode

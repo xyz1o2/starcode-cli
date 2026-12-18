@@ -11,25 +11,65 @@
 //! 所以这里定义一个 trait：策略层只认这个接口，具体实现可以是真模型，也可以是
 //! 测试里的假分类器。**依赖方向是单向的**：策略层 → trait ← 实现。
 //!
-//! # 与 [`crate::core::auto_mode::classifier`] 的关系
-//!
-//! `classifier.rs` 里的 [`crate::core::auto_mode::classifier::AutoModeClassifier`]
-//! 是**旧的直连实现**：它自己用 `reqwest` 打 `/chat/completions`，模型、base_url、
-//! api_key 全部从环境变量读，与本项目的 provider 解析（`ProviderStore` /
-//! user settings / `small_fast_model` 副模型）**完全脱节** —— 用户配的网关和密钥
-//! 它一个都不认。
-//!
-//! 本模块是它的替代品：走 [`crate::llm::client::StarClient`]，因此复用同一套
-//! provider 解析、鉴权、错误分类与超时。`classifier.rs` 保留作历史参考与
-//! 本地规则来源（[`crate::core::auto_mode::dangerous_patterns`]）。
+//! 本模块是权限判定链路上的唯一分类器实现：走
+//! [`crate::llm::client::StarClient`]，复用项目统一的 provider 解析、鉴权、错误
+//! 分类与超时。危险命令和系统路径的本地护栏位于
+//! [`crate::core::auto_mode::dangerous_patterns`]。
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::core::auto_mode::classifier::{ClassifierDecision, ClassifierResult, ClassifierStage};
 use crate::types::{StarMessage, StarToolCall};
+
+/// 分类器决策。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ClassifierDecision {
+    Allow,
+    Deny,
+    Ask,
+}
+
+impl std::fmt::Display for ClassifierDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClassifierDecision::Allow => write!(f, "allow"),
+            ClassifierDecision::Deny => write!(f, "deny"),
+            ClassifierDecision::Ask => write!(f, "ask"),
+        }
+    }
+}
+
+/// 分类阶段。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ClassifierStage {
+    Fast,
+    Thinking,
+}
+
+impl std::fmt::Display for ClassifierStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClassifierStage::Fast => write!(f, "fast"),
+            ClassifierStage::Thinking => write!(f, "thinking"),
+        }
+    }
+}
+
+/// 分类结果的统一诊断结构。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ClassifierResult {
+    pub decision: ClassifierDecision,
+    pub reason: String,
+    pub stage: ClassifierStage,
+    pub thinking: Option<String>,
+    pub model: String,
+    pub latency_ms: f64,
+    pub fallback: bool,
+    pub unavailable: bool,
+    pub transcript_too_long: bool,
+}
 
 /// 分类器的裁决结果 —— 策略层真正消费的东西。
 ///

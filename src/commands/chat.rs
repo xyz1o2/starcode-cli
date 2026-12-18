@@ -41,8 +41,8 @@ async fn share(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
         md.push_str(&format!("**{}**:\n\n{}\n\n---\n\n", role, entry.content));
     }
 
-    let dir = std::env::current_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let dir = crate::core::utils::paths::resolve_project_root(&cwd)
         .join(".star")
         .join("exports");
     if !dir.exists() {

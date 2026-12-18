@@ -300,6 +300,7 @@ pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> 
     ));
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     out.push_str(
         "### Telemetry\n\n\

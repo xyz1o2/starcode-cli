@@ -224,10 +224,10 @@ impl PolicyEngine {
         let verdict = classifier.classify(&request).await;
         let latency_ms = started.elapsed().as_millis() as f64;
 
-        let result = crate::core::auto_mode::classifier::ClassifierResult {
+        let result = crate::core::auto_mode::service::ClassifierResult {
             decision: verdict.decision(),
             reason: verdict.reason().to_string(),
-            stage: crate::core::auto_mode::classifier::ClassifierStage::Thinking,
+            stage: crate::core::auto_mode::service::ClassifierStage::Thinking,
             thinking: None,
             model: "auto-classifier".to_string(),
             latency_ms,
@@ -258,10 +258,11 @@ impl PolicyEngine {
 
     /// 装载 `.star/permissions.json`（旧格式）+ settings.json 的 `permissions` 段（新格式）。
     pub fn load_project_permissions(&mut self, cwd: &std::path::Path) {
-        self.project_dir = cwd.canonicalize().ok();
-        let home = dirs::home_dir().unwrap_or_else(|| cwd.to_path_buf());
-        self.load_permission_rules(&cwd.to_path_buf(), &home);
-        self.replace_settings_permissions(SettingsPermissions::from_project(cwd));
+        let project_root = crate::core::utils::paths::resolve_project_root(cwd);
+        self.project_dir = project_root.canonicalize().ok();
+        let home = dirs::home_dir().unwrap_or_else(|| project_root.clone());
+        self.load_permission_rules(&project_root, &home);
+        self.replace_settings_permissions(SettingsPermissions::from_project(&project_root));
         let legacy = self.permission_rule_engine.get_rules().len();
         if legacy > 0 || !self.settings_permissions.is_empty() {
             crate::utils::logging::append_debug_log_line(&format!(

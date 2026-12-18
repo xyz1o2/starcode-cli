@@ -109,6 +109,7 @@ impl ImportEnv {
         let home = dirs::home_dir().ok_or("Could not resolve the home directory.")?;
         let project_root = std::env::current_dir()
             .map_err(|error| format!("Could not resolve the working directory: {error}"))?;
+        let project_root = crate::core::utils::paths::resolve_project_root(&project_root);
         let codex_home = std::env::var_os("CODEX_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)

@@ -15,13 +15,11 @@ pub struct Storage {
 impl Storage {
     /// 解析项目状态目录。
     ///
-    /// 从工作目录上溯找项目自己的 `.star`（子目录要能继承仓库根的状态），
-    /// 但**跳过全局的 `~/.star`** —— 它是全局配置目录，不是某个项目的状态目录。
-    /// 认错了它，项目的「总是允许」授权就会写进 home，在别的项目里一起放行。
+    /// 优先使用最近的 Git 根，避免从子目录启动时在每层各建一个 `.star`；非 Git
+    /// 目录再从工作目录上溯找项目自己的 `.star`。全局的 `~/.star` 会被排除，
+    /// 因为它是全局配置目录，不是某个项目的状态目录。
     pub fn new(target_dir: PathBuf) -> Self {
-        let target_dir = crate::core::utils::paths::find_nearest_project_star_dir(&target_dir)
-            .and_then(|star_dir| star_dir.parent().map(|parent| parent.to_path_buf()))
-            .unwrap_or(target_dir);
+        let target_dir = crate::core::utils::paths::resolve_project_root(&target_dir);
 
         Self { target_dir }
     }
@@ -182,6 +180,10 @@ impl Storage {
         self.target_dir.clone()
     }
 
+    pub fn project_root_ref(&self) -> &PathBuf {
+        &self.target_dir
+    }
+
     pub fn history_dir(&self) -> PathBuf {
         self.star_dir().join("history")
     }
@@ -338,7 +340,7 @@ mod tests {
 
     /// 回归：项目状态目录不能是全局的 `~/.star`。
     ///
-    /// `Storage` 会从工作目录上溯找 `.star`，好让子目录继承仓库根的状态。但
+    /// `Storage` 会优先归一到 Git 根，并在非 Git 项目里上溯找 `.star`。但
     /// 项目建在 home 之下时（Linux 的 `~/code/foo` 尤其常见），上溯会直接撞上
     /// `~/.star` —— 那是全局配置目录。于是：
     ///

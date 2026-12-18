@@ -165,7 +165,9 @@ fn default_created_at() -> i64 {
 }
 
 pub fn remote_dir(project_root: &Path) -> PathBuf {
-    project_root.join(".star").join("remote")
+    crate::core::utils::paths::resolve_project_root(project_root)
+        .join(".star")
+        .join("remote")
 }
 
 pub fn inbox_file_path(project_root: &Path) -> PathBuf {

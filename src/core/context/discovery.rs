@@ -17,6 +17,7 @@ impl ContextFinder {
     }
 
     pub fn has_dynamic_context_candidates(&self, project_root: &Path) -> bool {
+        let project_root = crate::core::utils::paths::resolve_project_root(project_root);
         let project_star_context = project_root.join(".star").join("context");
         if has_context_files(&project_star_context, true) {
             return true;
@@ -36,6 +37,7 @@ impl ContextFinder {
         &self,
         project_root: &Path,
     ) -> Result<Vec<ContextDefinition>, Box<dyn std::error::Error>> {
+        let project_root = crate::core::utils::paths::resolve_project_root(project_root);
         let mut contexts = Vec::new();
 
         // 1. Workspace-scoped contexts live under .star/context. Root-level

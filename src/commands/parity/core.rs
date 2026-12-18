@@ -95,9 +95,8 @@ pub(crate) fn on_off(enabled: bool) -> &'static str {
 
 /// 项目 `.star/` 目录（按需创建）
 pub(crate) fn star_dir() -> Result<PathBuf, String> {
-    let dir = std::env::current_dir()
-        .map_err(|e| e.to_string())?
-        .join(".star");
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let dir = crate::core::utils::paths::resolve_project_root(&cwd).join(".star");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }

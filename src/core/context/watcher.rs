@@ -70,6 +70,7 @@ type IndexError = Box<dyn std::error::Error + Send + Sync>;
 
 /// 现存根解析符号链接；已删除根仍按绝对、词法规范化路径匹配注销记录。
 pub fn normalized_root(root: &Path) -> PathBuf {
+    let root = crate::core::utils::paths::resolve_project_root(root);
     if let Ok(root) = root.canonicalize() {
         return root;
     }

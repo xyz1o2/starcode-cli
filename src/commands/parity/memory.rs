@@ -225,6 +225,7 @@ pub(crate) fn store_row(label: &str, path: &std::path::Path, is_dir: bool) -> St
 /// `/memory-stores` — 列出本会话可见的所有记忆/上下文存储
 pub async fn memory_stores(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let team = crate::core::team_memory::TeamMemoryConfig::from_env();
 

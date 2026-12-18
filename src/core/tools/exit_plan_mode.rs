@@ -287,7 +287,7 @@ async fn seed_tasks_from_plan(
 
     let plan_hash = hash_plan(plan);
     let plan_title = derive_plan_title(&parsed);
-    let cwd = config.working_dir().clone();
+    let project_root = config.project_root().clone();
     let parsed_for_seed = parsed.clone();
     let tasks_path = TaskManager::task_file_for_config(config);
 
@@ -296,9 +296,9 @@ async fn seed_tasks_from_plan(
             let star_dir = tasks_path
                 .parent()
                 .map(|path| path.to_path_buf())
-                .unwrap_or_else(|| cwd.join(".star"));
+                .unwrap_or_else(|| project_root.join(".star"));
             fs::create_dir_all(&star_dir)?;
-            let meta_path = plan_seed_meta_path(&cwd);
+            let meta_path = plan_seed_meta_path(&project_root);
 
             let mut manager =
                 TaskManager::load_from_file(&tasks_path).unwrap_or_else(|_| TaskManager::new());
@@ -689,7 +689,9 @@ fn hash_plan(plan: &str) -> u64 {
 }
 
 fn plan_seed_meta_path(cwd: &Path) -> PathBuf {
-    cwd.join(".star").join("plan_task_seed.json")
+    crate::core::utils::paths::resolve_project_root(cwd)
+        .join(".star")
+        .join("plan_task_seed.json")
 }
 
 fn load_plan_seed_meta(path: &Path) -> Option<PlanSeedMeta> {

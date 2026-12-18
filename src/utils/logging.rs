@@ -18,19 +18,6 @@ pub fn is_log_enabled() -> bool {
     })
 }
 
-fn find_project_root() -> Option<PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    for _ in 0..16 {
-        if dir.join("Cargo.toml").is_file() || dir.join(".git").is_dir() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
-}
-
 fn log_dir() -> PathBuf {
     static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
     LOG_DIR
@@ -40,9 +27,6 @@ fn log_dir() -> PathBuf {
                 if !p.is_empty() {
                     return PathBuf::from(p);
                 }
-            }
-            if let Some(project_root) = find_project_root() {
-                return project_root.join(".star").join("logs");
             }
             current_project_star_dir().join("logs")
         })

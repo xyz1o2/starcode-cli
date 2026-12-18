@@ -21,6 +21,7 @@ pub struct Reflector {
 
 impl Reflector {
     pub fn new(project_root: &Path) -> Self {
+        let project_root = crate::core::utils::paths::resolve_project_root(project_root);
         // 将学习到的规则存储在 .star/context/learned_rules.md
         let rules_path = project_root
             .join(".star")

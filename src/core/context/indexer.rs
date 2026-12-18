@@ -145,10 +145,11 @@ pub struct Indexer {
 
 impl Indexer {
     pub fn new(project_root: &Path) -> Self {
+        let project_root = crate::core::utils::paths::resolve_project_root(project_root);
         let context_dir = project_root.join(".star").join("context");
         let index_file = context_dir.join("index.json");
         Self {
-            project_root: project_root.to_path_buf(),
+            project_root,
             index_file,
         }
     }

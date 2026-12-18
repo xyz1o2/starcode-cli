@@ -27,13 +27,14 @@ pub async fn execute_memory_command(ctx: CommandContext<'_>, cmd: MemoryCommand)
 }
 
 pub(crate) fn memory_file_path(root: &Path) -> PathBuf {
-    root.join(".star").join("memory.md")
+    crate::core::utils::paths::resolve_project_root(root)
+        .join(".star")
+        .join("memory.md")
 }
 
 fn current_memory_path() -> Result<PathBuf, String> {
-    Ok(memory_file_path(
-        &std::env::current_dir().map_err(|e| e.to_string())?,
-    ))
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    Ok(memory_file_path(&cwd))
 }
 
 /// One memory entry, in the same `- [timestamp] fact` shape the confirmation

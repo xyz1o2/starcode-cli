@@ -40,11 +40,13 @@ impl MemoryTool {
     }
 
     fn memory_file_path(&self) -> PathBuf {
-        self.base_dir.join(".star").join("memory.md")
+        crate::core::utils::paths::resolve_project_root(&self.base_dir)
+            .join(".star")
+            .join("memory.md")
     }
 
     async fn get_memory_file_path(&self) -> Result<PathBuf, String> {
-        let path = self.base_dir.join(".star");
+        let path = crate::core::utils::paths::resolve_project_root(&self.base_dir).join(".star");
         if !path.exists() {
             fs::create_dir_all(&path).await.map_err(|e| e.to_string())?;
         }

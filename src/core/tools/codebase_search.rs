@@ -648,7 +648,9 @@ impl ToolInvocation for CodebaseSearchInvocation {
             .max_symbols
             .unwrap_or(DEFAULT_STRUCTURE_SYMBOL_LIMIT)
             .clamp(1, 5);
-        let cache = self.tool.search_cache.clone();
+        // 显式指定子目录时只构建内存引擎。持久化索引属于项目根，不能因为一次
+        // scoped 查询就在子目录创建 `.star/context/index.json`。
+        let cache = path.is_none().then(|| self.tool.search_cache.clone()).flatten();
 
         Box::pin(async move {
             let root_path = resolve_codebase_search_root(&self.tool.config, path.as_deref());
@@ -1677,11 +1679,12 @@ fn resolve_codebase_search_root(
     config: &Arc<crate::core::config::Config>,
     path: Option<&str>,
 ) -> PathBuf {
+    let project_root = config.project_root().to_path_buf();
     let requested = path
         .map(|value| {
             crate::core::utils::paths::resolve_tool_path(config.agent_working_dir(), value)
         })
-        .unwrap_or_else(|| config.agent_working_dir().to_path_buf());
+        .unwrap_or_else(|| project_root.clone());
 
     if requested.is_dir() {
         return requested;
@@ -1691,10 +1694,10 @@ fn resolve_codebase_search_root(
         return requested
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| config.agent_working_dir().to_path_buf());
+            .unwrap_or(project_root.clone());
     }
 
-    config.agent_working_dir().to_path_buf()
+    project_root
 }
 
 fn format_ripgrep_fallback(query: &str, root: &std::path::Path) -> String {

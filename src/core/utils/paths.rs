@@ -395,7 +395,7 @@ pub fn get_mcp_config_path() -> PathBuf {
 }
 
 pub fn project_star_dir(project_root: &Path) -> PathBuf {
-    project_root.join(STAR_DIR)
+    resolve_project_root(project_root).join(STAR_DIR)
 }
 
 /// 缓存 find_project_file_upwards 的结果，避免启动时重复遍历目录树
@@ -473,9 +473,33 @@ pub fn find_nearest_project_star_dir(start: &Path) -> Option<PathBuf> {
         .filter(|found| found != &global && found != &legacy_global)
 }
 
+/// 解析项目状态根。
+///
+/// Git 根是有明确边界的项目根，优先于某个子目录里偶然存在的 `.star`。这样从
+/// `src/`、`src/core/` 等子目录启动时，后台索引、任务清单和缓存仍然落在仓库根。
+/// 非 Git 目录没有可靠的根标记时，才沿用最近已有的项目 `.star`；两者都没有则
+/// 使用传入目录，首次写入会在这里创建状态目录。
+pub fn resolve_project_root(start: &Path) -> PathBuf {
+    let start_dir = if start.is_file() {
+        start.parent().unwrap_or(start)
+    } else {
+        start
+    };
+
+    if let Some(git_marker) = find_project_file_upwards(start_dir, &[".git"]) {
+        if let Some(root) = git_marker.parent() {
+            return root.to_path_buf();
+        }
+    }
+
+    find_nearest_project_star_dir(start_dir)
+        .and_then(|star_dir| star_dir.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| start_dir.to_path_buf())
+}
+
 pub fn current_project_star_dir() -> PathBuf {
     let cwd = current_dir_cached().clone();
-    find_nearest_project_star_dir(&cwd).unwrap_or_else(|| cwd.join(STAR_DIR))
+    resolve_project_root(&cwd).join(STAR_DIR)
 }
 
 #[cfg(test)]

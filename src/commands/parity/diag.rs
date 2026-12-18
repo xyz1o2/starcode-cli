@@ -238,6 +238,7 @@ pub(crate) fn render_tool_call(entry: &ChatEntry, back: usize) -> String {
 /// `/artifacts` 认识的产物位置（key、路径、是否目录、说明）
 pub(crate) fn artifact_locations() -> Vec<(&'static str, PathBuf, bool, &'static str)> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
     let star = cwd.join(".star");
     let home_star = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -478,6 +479,7 @@ pub(crate) fn writable(dir: &std::path::Path) -> Result<(), String> {
 /// `/torch` — 本地自检：环境、provider、磁盘、外部工具、会话状态。
 pub async fn torch(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
     let mut checks: Vec<Check> = Vec::new();
 
     checks.push(check(
@@ -907,6 +909,7 @@ pub(crate) fn perf_report_disk(ctx: &CommandContext<'_>) -> String {
         )),
     }
     if let Ok(cwd) = std::env::current_dir() {
+        let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
         let star = cwd.join(".star");
         if star.exists() {
             let (n, b) = dir_stats(&star);
@@ -1175,6 +1178,7 @@ pub(crate) fn verification_section(verifiers: &[Verifier]) -> String {
 /// - `run`：把命令交给主回路，由 agent 用 Bash 工具依次执行（不阻塞 UI）。
 pub async fn init_verifiers(mut ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
     let verifiers = detect_verifiers(&cwd);
     let sub = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
 
@@ -1314,6 +1318,7 @@ pub(crate) struct Step {
 /// 每一项都读磁盘或会话状态，不做假勾选；未完成项直接给出对应命令。
 pub async fn onboarding(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
     let mut steps: Vec<Step> = Vec::new();
 
     let store = crate::core::config::provider_store::ProviderStore::new();
@@ -1368,9 +1373,10 @@ pub(crate) async fn onboarding_project_steps(
     ctx: &CommandContext<'_>,
     cwd: &std::path::Path,
 ) -> Vec<Step> {
+    let cwd = crate::core::utils::paths::resolve_project_root(cwd);
     let mut steps: Vec<Step> = Vec::new();
 
-    let context_file = crate::utils::project_context::find_project_context_file(cwd);
+    let context_file = crate::utils::project_context::find_project_context_file(&cwd);
     steps.push(Step {
         done: context_file.is_some(),
         title: "Describe the project",
@@ -1528,6 +1534,7 @@ pub(crate) fn agent_defs_in(dir: &std::path::Path) -> Vec<(String, String)> {
 /// `.star/agent-teams/runs`）；没有云端平台，也没有远端注册表。
 pub async fn agents_platform(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
     let storage = crate::core::config::storage::Storage::new(cwd.clone());
 
     let project = agent_defs_in(&storage.star_dir().join("agents"));
@@ -1664,6 +1671,7 @@ pub(crate) async fn agents_platform_teams(
 /// 每一行都读真实来源（会话状态、用户设置、磁盘上的指令文件），并给出改它的命令。
 pub async fn assistant(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
 
     let style = match crate::core::config::settings_manager::SettingsManager::new() {
         Ok(mgr) => mgr
@@ -1729,8 +1737,9 @@ pub async fn assistant(mut ctx: CommandContext<'_>, _args: &[String]) -> Command
 
 /// 助手的指令来源与可用能力（都按磁盘实况统计）。
 pub(crate) async fn assistant_sources(ctx: &CommandContext<'_>, cwd: &std::path::Path) -> String {
+    let cwd = crate::core::utils::paths::resolve_project_root(cwd);
     let mut out = String::from("\n### Instruction sources\n\n");
-    let paths = crate::utils::project_context::get_context_file_paths(cwd);
+    let paths = crate::utils::project_context::get_context_file_paths(&cwd);
     if paths.is_empty() {
         out.push_str("No STAR.md / STARCODE.md / CLAUDE.md found — run `/init` to create one.\n");
     } else {
@@ -1741,7 +1750,7 @@ pub(crate) async fn assistant_sources(ctx: &CommandContext<'_>, cwd: &std::path:
                 .unwrap_or_else(|_| "—".to_string());
             out.push_str(&format!("| `{}` | {} |\n", p.display(), size));
         }
-        let merged = crate::utils::project_context::load_merged_project_context(cwd)
+        let merged = crate::utils::project_context::load_merged_project_context(&cwd)
             .map(|t| t.chars().count())
             .unwrap_or(0);
         out.push_str(&format!(

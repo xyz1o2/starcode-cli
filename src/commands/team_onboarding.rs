@@ -505,7 +505,8 @@ pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     }
 
     let options = parse_options(&args)?;
-    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let root = crate::core::utils::paths::resolve_project_root(&cwd);
     let cutoff = if options.days == 0 {
         None
     } else {

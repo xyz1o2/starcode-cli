@@ -128,9 +128,10 @@ impl ContextEngine {
     }
 
     pub fn init_project_components(&mut self, project_path: &Path) {
-        self.reflector = Some(Reflector::new(project_path));
-        self.curator = Some(Curator::new(project_path));
-        self.indexer = Some(Indexer::new(project_path));
+        let project_root = crate::core::utils::paths::resolve_project_root(project_path);
+        self.reflector = Some(Reflector::new(&project_root));
+        self.curator = Some(Curator::new(&project_root));
+        self.indexer = Some(Indexer::new(&project_root));
     }
 
     /// 启动后台维护任务 (清理临时文件、归档规则)

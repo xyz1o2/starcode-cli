@@ -807,7 +807,8 @@ fn truncate_map(map: &str, max_chars: usize) -> String {
 }
 
 fn cache_file_path(root: &Path) -> PathBuf {
-    root.join(".star")
+    crate::core::utils::paths::resolve_project_root(root)
+        .join(".star")
         .join("context")
         .join("project_map_cache.json")
 }

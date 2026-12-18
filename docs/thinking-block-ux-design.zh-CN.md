@@ -248,7 +248,7 @@ match name {
 | 匹配点归一 | `src/agent/{streaming_executor,enhanced_executor,tool_enhanced,cache_warning,loop_engineering,sensitive_paths,reflection,agent_tool_process,tool_routing/helpers,subagent/progress}.rs` |
 | | `src/runtime/{session,stream_chunks}.rs` |
 | | `src/ui/{components/tool_render,components/format,components/confirmation_dialog,services/stream/tool_result,state/store/mod}.rs` |
-| | `src/core/{auto_mode/classifier,policy/policy_engine,policy/settings_rules,config/runtime_bootstrap/agent_runtime}.rs` |
+| | `src/core/{auto_mode/service,policy/policy_engine,policy/settings_rules,config/runtime_bootstrap/agent_runtime}.rs` |
 | | `src/commands/permissions.rs`（`normalize_tool_name` 改为委托统一入口） |
 | | `src/types/mod.rs`（`is_safe_query_tool` 内部归一） |
 
@@ -256,7 +256,7 @@ match name {
 
 - `is_safe_query_tool` 的文档声称"调用方已归一"，但策略引擎拿到的是**模型原样发出的名字** → 只读工具因大小写不同而被当成"要确认的工具"。现在函数内部归一。
 - `settings_rules.rs` 自带一个 `canonical()` 包装，用的是不折叠大小写的 `canonical_tool_name` → 注释说"大小写漂移在这里抹平"，实际没抹平。改用统一入口。
-- `auto_mode/classifier.rs` 的注释说"入口已由 canonical_tool_name 归一"，但它的调用方并没有归一 → 现在函数内部归一。
+- Auto Mode 分类器现在统一走 `auto_mode/service.rs`，分类请求使用统一的工具注册名。
 
 ## 11. 守卫
 

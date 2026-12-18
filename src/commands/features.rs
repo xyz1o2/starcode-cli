@@ -155,7 +155,9 @@ pub(crate) async fn wiki_in(
     let mut iter = args.into_iter();
     let sub = iter.next().unwrap_or_else(|| "list".to_string());
     let rest: Vec<String> = iter.collect();
-    let wiki_path = cwd.join(".star").join("wiki");
+    let wiki_path = crate::core::utils::paths::resolve_project_root(cwd)
+        .join(".star")
+        .join("wiki");
 
     match sub.as_str() {
         // 分支名曾经写成 "Grep"，而帮助文案写的是 `search` —— 用户照着提示敲

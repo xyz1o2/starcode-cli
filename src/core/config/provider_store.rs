@@ -6,7 +6,6 @@ use crate::core::config::json_with_comments::parse_json_with_comments;
 use crate::core::config::models::{ProviderConfig, ProviderSettings};
 use crate::core::config::settings_manager::UserSettings;
 use crate::core::config::storage::Storage;
-use crate::core::utils::paths::find_project_file_upwards;
 
 pub struct ProviderStore {
     global_config_path: PathBuf,
@@ -99,16 +98,17 @@ impl ProviderStore {
         // Unified Config: Use user-settings.json instead of providers.json
         let global_config_path = Storage::global_star_dir().join("user-settings.json");
 
-        // Prefer the nearest project-level overrides, similar to opencode's find-up behavior.
+        // 项目覆盖只从归一化后的根目录读取，避免子目录里的 `.star` 抢占仓库配置。
         let project_config_path = std::env::current_dir().ok().and_then(|cwd| {
-            find_project_file_upwards(
-                &cwd,
-                &[
-                    ".star/provider.jsonc",
-                    ".star/provider.json",
-                    ".starcode/config.json",
-                ],
-            )
+            let project_root = crate::core::utils::paths::resolve_project_root(&cwd);
+            [
+                ".star/provider.jsonc",
+                ".star/provider.json",
+                ".starcode/config.json",
+            ]
+            .into_iter()
+            .map(|relative| project_root.join(relative))
+            .find(|path| path.exists())
         });
 
         Self {

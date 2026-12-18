@@ -7,7 +7,6 @@ use tokio;
 use crate::core::config::json_with_comments::parse_json_with_comments;
 use crate::core::config::models::ProviderSettings;
 use crate::core::config::providers::DEFAULT_OPENAI_BASE_URL;
-use crate::core::utils::paths::find_project_file_upwards;
 
 /// Current settings version - increment this when adding new models or changing settings structure
 /// This triggers automatic migration for existing users
@@ -291,9 +290,15 @@ impl SettingsManager {
             None => home_dir.join(".star").join("user-settings.json"),
         };
         let cwd = std::env::current_dir()?;
-        let project_settings_path =
-            find_project_file_upwards(&cwd, &[".star/settings.json", ".star/settings.jsonc"])
-                .unwrap_or_else(|| cwd.join(".star").join("settings.json"));
+        let project_root = crate::core::utils::paths::resolve_project_root(&cwd);
+        let project_star = project_root.join(".star");
+        let project_settings_path = [
+            project_star.join("settings.json"),
+            project_star.join("settings.jsonc"),
+        ]
+            .into_iter()
+            .find(|path| path.exists())
+            .unwrap_or_else(|| project_star.join("settings.json"));
 
         let system_settings_path = std::env::var("STAR_CLI_SYSTEM_SETTINGS_PATH")
             .map(PathBuf::from)

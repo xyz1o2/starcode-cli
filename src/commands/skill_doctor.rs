@@ -193,6 +193,7 @@ fn has_complete_frontmatter(content: &str) -> bool {
 }
 
 fn diagnose_roots(cwd: &Path, include_user: bool) -> (Vec<SkillDiagnosis>, Vec<String>) {
+    let cwd = crate::core::utils::paths::resolve_project_root(cwd);
     let mut roots: Vec<(&'static str, PathBuf)> =
         vec![("project", cwd.join(".star").join("skills"))];
     if include_user {

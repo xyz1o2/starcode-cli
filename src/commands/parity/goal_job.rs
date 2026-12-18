@@ -474,6 +474,7 @@ pub(crate) fn render_goals(
 /// `/job` — 后台作业：读队列（`.star/remote/inbox.jsonl`）与完成标记（`.star/completed_tasks/`）
 pub async fn job(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
     let sub = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
 
     match sub.as_str() {
@@ -531,7 +532,8 @@ pub async fn job(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
 
 /// 渲染队列中的作业与完成标记
 pub(crate) async fn render_jobs(cwd: &std::path::Path) -> String {
-    let inbox = crate::core::remote::inbox_file_path(cwd);
+    let project_root = crate::core::utils::paths::resolve_project_root(cwd);
+    let inbox = crate::core::remote::inbox_file_path(&project_root);
     let mut out = String::from("## Background jobs\n\n");
 
     let raw = tokio::fs::read_to_string(&inbox).await.unwrap_or_default();
@@ -563,7 +565,7 @@ pub(crate) async fn render_jobs(cwd: &std::path::Path) -> String {
         }
     }
 
-    let done_dir = cwd.join(".star").join("completed_tasks");
+    let done_dir = project_root.join(".star").join("completed_tasks");
     let mut done: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&done_dir) {
         for e in entries.flatten() {

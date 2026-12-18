@@ -66,24 +66,11 @@ pub fn db_path(root: &Path) -> PathBuf {
 ///
 /// 结构查询与 RepoMap 经常从 `repo/agent` 这种子目录发起；如果直接把
 /// 参数当 root，就会生成 `repo/agent/.star/context/callgraph.db`，同一个项目
-/// 每个子目录各有一份图。向上找到 `.git` 后统一使用仓库根，和 Storage 的
-/// monorepo 语义保持一致；非 Git 目录则保留传入目录。
+/// 每个子目录各有一份图。向上找到 `.git` 后统一使用仓库根；非 Git 目录沿用
+/// Storage 的规则，继承最近已有的项目 `.star`，否则保留传入目录。
 pub(crate) fn project_root(root: &Path) -> PathBuf {
-    let start = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut current = start.clone();
-    loop {
-        let dot_git = current.join(".git");
-        if dot_git.is_dir() || dot_git.is_file() {
-            return current;
-        }
-        let Some(parent) = current.parent() else {
-            return start;
-        };
-        if parent == current {
-            return start;
-        }
-        current = parent.to_path_buf();
-    }
+    let resolved = crate::core::utils::paths::resolve_project_root(root);
+    resolved.canonicalize().unwrap_or(resolved)
 }
 
 /// 一次同步的可观测结果（日志与测试共用）。

@@ -129,6 +129,7 @@ pub struct MemoryManager {
 impl MemoryManager {
     /// Create a new memory manager
     pub fn new(project_root: &Path) -> Self {
+        let project_root = crate::core::utils::paths::resolve_project_root(project_root);
         let memory_dir = project_root.join(".star").join("memory");
         Self { memory_dir }
     }

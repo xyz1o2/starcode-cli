@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 /// 解析目标与循环共用的项目状态目录，不创建目录或迁移已有文件。
 ///
-/// Storage 优先继承最近的现有项目 `.star`；全新 Git 项目还没有状态目录时，
-/// 回退到最近的 Git 根，避免首次从子目录访问就把状态固定在子目录。
+/// Storage 优先使用 Git 根；非 Git 目录才继承最近的现有项目 `.star`。
+/// 因此从子目录访问时不会把状态固定在当前目录。
 pub(crate) fn project_state_dir(cwd: &Path) -> PathBuf {
     let storage = Storage::new(cwd.to_path_buf());
     let state_dir = storage.star_dir();
@@ -129,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_nested_state_is_not_migrated_or_overwritten() {
+    fn git_root_state_takes_precedence_over_nested_state_directories() {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("nested");
         let child = nested.join("src");
@@ -142,7 +142,7 @@ mod tests {
         std::fs::write(&outer_path, "outer state").unwrap();
         std::fs::write(&nested_path, "nested state").unwrap();
 
-        assert_eq!(project_goals_path(&child), nested_path);
+        assert_eq!(project_goals_path(&child), outer_path);
         assert_eq!(std::fs::read_to_string(outer_path).unwrap(), "outer state");
         assert_eq!(
             std::fs::read_to_string(nested_path).unwrap(),

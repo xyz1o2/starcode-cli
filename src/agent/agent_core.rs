@@ -301,9 +301,11 @@ impl Agent {
 
         // 2. ContextEngine 初始化
         {
-            let cwd = self.config.agent_working_dir().to_path_buf();
+            let project_root = crate::core::utils::paths::resolve_project_root(
+                self.config.agent_working_dir(),
+            );
             crate::utils::logging::append_agent_log_line("[INIT-LAZY] init_project_components...");
-            self.context_engine.init_project_components(&cwd);
+            self.context_engine.init_project_components(&project_root);
 
             // 后台索引协调器：watcher + 低优先级增量重建（免阻塞，见 watcher.rs）。
             // 注入语义引擎缓存后启动，Edit/Write 的脏标记与文件监听统一由此驱动。
@@ -330,7 +332,7 @@ impl Agent {
             // 放后台没有任何语义损失：重建本来就是后台增量做的，早 10 秒开始
             // 只早 10 秒就绪；真用到索引时（CodebaseSearch）它要么已经建好，
             // 要么如实返回 "index is building"，与同步等待的结果一致。
-            let root = cwd.clone();
+            let root = project_root.clone();
             let _ = std::thread::Builder::new()
                 .name("star-index-watch-setup".into())
                 .spawn(move || {
@@ -342,7 +344,10 @@ impl Agent {
                     }
                 });
 
-            if self.context_engine.has_dynamic_context_candidates(&cwd) {
+            if self
+                .context_engine
+                .has_dynamic_context_candidates(&project_root)
+            {
                 crate::utils::logging::append_agent_log_line("[INIT-LAZY] prewarm_index_cache...");
                 self.context_engine.prewarm_index_cache();
             }
@@ -371,7 +376,7 @@ impl Agent {
                 tool_registry.register_tool(Arc::new(cached_tool));
             }
 
-            crate::core::tools::project_map::spawn_project_map_prewarm(cwd);
+            crate::core::tools::project_map::spawn_project_map_prewarm(project_root);
         }
 
         crate::utils::logging::append_agent_log_line("[INIT-LAZY] install_auto_classifier...");
@@ -667,7 +672,7 @@ impl Agent {
             return;
         };
 
-        match crate::core::plugins::discover_plugin_tools(self.config.target_dir()).await {
+        match crate::core::plugins::discover_plugin_tools(self.config.project_root()).await {
             Ok(resolved_tools) => {
                 let declarative_tools =
                     crate::core::plugins::build_plugin_declarative_tools(resolved_tools);
