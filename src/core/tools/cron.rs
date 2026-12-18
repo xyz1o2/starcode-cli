@@ -56,7 +56,7 @@ impl ToolInvocation for CronCreateInvocation {
         let params = self.params.clone();
         Box::pin(async move {
             match crate::core::loops::add_task(
-                &config.project_root(),
+                config.project_root(),
                 params.name.clone(),
                 params.interval_minutes,
                 params.prompt.clone(),
@@ -91,7 +91,7 @@ impl ToolInvocation for CronCreateInvocation {
 
 impl BaseDeclarativeTool for CronCreateTool {
     fn name(&self) -> &str {
-        "cron_create"
+        "CronCreate"
     }
 
     fn display_name(&self) -> &str {
@@ -181,7 +181,7 @@ impl ToolInvocation for CronListInvocation {
     > {
         let config = self.config.clone();
         Box::pin(async move {
-            match crate::core::loops::list_tasks(&config.project_root()).await {
+            match crate::core::loops::list_tasks(config.project_root()).await {
                 Ok(tasks) => {
                     if tasks.is_empty() {
                         Ok(ToolResult {
@@ -228,7 +228,7 @@ impl ToolInvocation for CronListInvocation {
 
 impl BaseDeclarativeTool for CronListTool {
     fn name(&self) -> &str {
-        "cron_list"
+        "CronList"
     }
 
     fn display_name(&self) -> &str {
@@ -311,7 +311,7 @@ impl ToolInvocation for CronDeleteInvocation {
         let config = self.config.clone();
         let name = self.params.name.clone();
         Box::pin(async move {
-            match crate::core::loops::remove_task(&config.project_root(), &name).await {
+            match crate::core::loops::remove_task(config.project_root(), &name).await {
                 Ok(true) => Ok(ToolResult {
                     llm_content: Some(format!("Loop task '{}' deleted.", name)),
                     return_display: Some(format!("Loop task '{}' deleted", name)),
@@ -346,7 +346,7 @@ impl ToolInvocation for CronDeleteInvocation {
 
 impl BaseDeclarativeTool for CronDeleteTool {
     fn name(&self) -> &str {
-        "cron_delete"
+        "CronDelete"
     }
 
     fn display_name(&self) -> &str {

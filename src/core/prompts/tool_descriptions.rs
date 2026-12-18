@@ -22,20 +22,20 @@
 use std::sync::OnceLock;
 
 /// 工具注册名 → `tool-description-*.md` 文件名键 的映射。
-/// 多个工具可共享同一份描述（如 Read/read_many_files → readfile）。
+/// 描述键按实际 schema 区分，避免单文件读取与批量读取的参数说明互相污染。
 fn tool_description_key_map() -> &'static std::collections::HashMap<&'static str, &'static str> {
     static MAP: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {
         let mut m = std::collections::HashMap::new();
         // 文件操作
         m.insert("Read", "readfile");
-        m.insert("read_many_files", "readfile");
+        m.insert("ReadManyFiles", "readmanyfiles");
         m.insert("Edit", "edit");
         m.insert("Write", "write");
-        m.insert("multi_edit", "multiedit");
-        m.insert("smart_edit", "smartedit");
-        m.insert("notebook_edit", "notebookedit");
-        m.insert("next_edit", "nextedit");
+        m.insert("MultiEdit", "multiedit");
+        m.insert("SmartEdit", "smartedit");
+        m.insert("NotebookEdit", "notebookedit");
+        m.insert("NextEdit", "nextedit");
         // 搜索/导航
         // 键必须是**磁盘上的文件名**（`tool-description-<key>.md`），不是工具注册名。
         // 这五个原来写成了 `"Grep" => "Grep"` 这样的注册名，而文件叫
@@ -45,66 +45,69 @@ fn tool_description_key_map() -> &'static std::collections::HashMap<&'static str
         // 传进来的 key 是小写化后的文件名）。
         m.insert("Grep", "grep");
         m.insert("Glob", "glob");
-        m.insert("ListDir", "ls");
+        m.insert("LS", "ls");
         m.insert("CodebaseSearch", "codebase_search");
         m.insert("ProjectMap", "projectmap");
-        m.insert("CodeGraph", "code_graph");
-        m.insert("tool_search", "toolsearch");
-        m.insert("get_diagnostics", "getdiagnostics");
+        m.insert("RepoMap", "repomap");
+        m.insert("ToolSearch", "toolsearch");
         // 执行
         m.insert("Bash", "bash");
-        m.insert("run_tests", "runtests");
-        m.insert("background_task", "backgroundtask");
-        m.insert("monitor", "monitor");
-        m.insert("wait", "wait");
+        m.insert("BackgroundTask", "backgroundtask");
+        m.insert("Monitor", "monitor");
+        m.insert("Wait", "wait");
+        // 后台 bash 任务治理（对标 CC 的 TaskOutput / KillShell；
+        // TaskOutput 名字已被任务管理系统占用，取 BashTaskOutput 避开）
+        m.insert("BashTaskOutput", "bashtaskoutput");
+        m.insert("KillShell", "killshell");
         // 任务管理
         m.insert("TodoWrite", "managetasks");
-        m.insert("task_get", "taskget");
-        m.insert("task_list", "tasklist");
-        m.insert("task_update", "taskupdate");
-        m.insert("task_output", "taskoutput");
+        m.insert("TaskGet", "taskget");
+        m.insert("TaskList", "tasklist");
+        m.insert("TaskUpdate", "taskupdate");
+        m.insert("TaskOutput", "taskoutput");
+        m.insert("TaskStop", "taskstop");
         // 代理/技能
         m.insert("Agent", "runagent");
-        m.insert("skill", "skill");
-        m.insert("brief", "brief");
-        m.insert("workflow", "workflow");
+        m.insert("Skill", "skill");
+        m.insert("Brief", "brief");
+        m.insert("WorkflowTool", "workflow");
         // 记忆
-        m.insert("memory", "savememory");
+        m.insert("Memory", "savememory");
         // Git/GitHub
-        m.insert("git_insight", "gitinsight");
-        m.insert("git_rewind", "gitrewind");
-        m.insert("git_commit_attribution", "gitcommitattribution");
-        m.insert("git_autofix_pr", "gitautofixpr");
-        m.insert("git_pr_subscribe", "gitprsubscribe");
-        m.insert("gh_pr_comments", "ghprcomments");
-        m.insert("suggest_pr", "suggestpr");
+        m.insert("GitInsight", "gitinsight");
+        m.insert("GitRewind", "gitrewind");
+        m.insert("GitCommitAttribution", "gitcommitattribution");
+        m.insert("GitAutofixPr", "gitautofixpr");
+        m.insert("GitPrSubscribe", "gitprsubscribe");
+        m.insert("GhPrComments", "ghprcomments");
+        m.insert("SuggestPr", "suggestpr");
         // Web
         m.insert("WebSearch", "websearch");
         m.insert("WebFetch", "webfetch");
         // MCP
-        m.insert("mcp_list_resources", "mcplistresources");
-        m.insert("mcp_read_resource", "mcpreadresource");
-        m.insert("mcp_search_tools", "mcpsearch");
+        m.insert("McpListResources", "mcplistresources");
+        m.insert("McpReadResource", "mcpreadresource");
+        m.insert("McpSearchTools", "mcpsearch");
         // 模式切换
-        m.insert("enter_plan_mode", "enterplanmode");
-        m.insert("exit_plan_mode", "exitplanmode");
-        m.insert("enter_worktree", "enterworktree");
-        m.insert("exit_worktree", "exitworktree");
+        m.insert("EnterPlanMode", "enterplanmode");
+        m.insert("ExitPlanMode", "exitplanmode");
+        m.insert("EnterWorktree", "enterworktree");
+        m.insert("ExitWorktree", "exitworktree");
         // 其他
-        m.insert("ask_user_question", "askuserquestion");
-        m.insert("snip", "snip");
-        m.insert("self_config", "selfconfig");
-        m.insert("send_message", "sendmessage");
-        m.insert("cron_create", "cron");
-        m.insert("cron_list", "cron");
-        m.insert("cron_delete", "cron");
+        m.insert("AskUserQuestion", "askuserquestion");
+        m.insert("Snip", "snip");
+        m.insert("SelfConfig", "selfconfig");
+        m.insert("SendMessage", "sendmessage");
+        m.insert("CronCreate", "cron");
+        m.insert("CronList", "cron");
+        m.insert("CronDelete", "cron");
         // 扩展工具集
-        m.insert("wait", "wait");
+        m.insert("Wait", "wait");
         m.insert("LSP", "lsp");
-        m.insert("mcp_auth", "mcp_auth");
-        m.insert("notebook_read", "notebook_read");
-        m.insert("remote_trigger", "remote_trigger");
-        m.insert("schedule_wakeup", "schedule_wakeup");
+        m.insert("McpAuth", "mcp_auth");
+        m.insert("NotebookRead", "notebook_read");
+        m.insert("RemoteTrigger", "remote_trigger");
+        m.insert("ScheduleWakeup", "schedule_wakeup");
         m
     })
 }
@@ -147,7 +150,7 @@ pub fn tool_description_filename(tool_name: &str) -> Option<String> {
     tool_description_key(tool_name).map(|key| format!("tool-description-{}.md", key))
 }
 
-/// 该工具在 frontmatter 里**主张的职责槽**（`routing:` 字段）。
+/// 该工具在 frontmatter 里**主张的职责槽**（`routing:` 字段，多个槽用逗号分隔）。
 ///
 /// 这是"这个活儿归谁"的**声明端**。权威名单在
 /// [`crate::core::prompts::routing_matrix::ROUTING_MATRIX`]；这里的取值必须与之一致，
@@ -163,7 +166,7 @@ pub fn resolve_tool_routing(tool_name: &str) -> Option<String> {
 /// 列出**磁盘上**所有声明了 `routing:` 的描述文件：
 /// `[(文件名, 槽 id, 映射到该文件的工具注册名…)]`。
 ///
-/// 一个描述文件可以服务多个工具（如 `readfile` 同时喂 `Read` 和 `read_many_files`），
+/// 一个描述文件可以服务多个工具（如 `cron` 同时描述三个调度工具），
 /// 所以第三项是列表（已排序——`tool_description_key_map` 是 HashMap，迭代序不稳定）。
 /// 拿不到任何注册名的条目由测试判为孤儿描述。
 pub fn declared_routing_claims() -> Vec<(String, String, Vec<String>)> {
@@ -189,8 +192,14 @@ pub fn declared_routing_claims() -> Vec<(String, String, Vec<String>)> {
                 .map(|(k, _)| (*k).to_string())
                 .collect();
             tools.sort();
-            Some((filename, routing, tools))
+            Some(
+                routing
+                    .split(',')
+                    .map(|id| (filename.clone(), id.trim().to_string(), tools.clone()))
+                    .collect::<Vec<_>>(),
+            )
         })
+        .flatten()
         .collect()
 }
 
@@ -205,7 +214,11 @@ pub fn resolve_tool_description(tool_name: &str) -> Option<String> {
 }
 
 /// 去掉 frontmatter 注释块的正文。
-fn strip_frontmatter(content: &str) -> &str {
+///
+/// `pub(crate)`：`prompt_builder` 组装 Core Tool Usage Guides bundle 时也要剥掉
+/// frontmatter（它是给注册表读的元数据，进模型上下文纯属浪费），两处必须同一份
+/// 实现——两份实现曾导致测试按剥后计长、生产按原文计长，静默截断被测试掩掉。
+pub(crate) fn strip_frontmatter(content: &str) -> &str {
     if content.trim_start().starts_with("<!--") {
         content
             .split_once("-->")
@@ -218,7 +231,7 @@ fn strip_frontmatter(content: &str) -> &str {
 
 /// 加载工具的完整使用说明正文（`tool-description-*.md` 去掉 frontmatter）。
 ///
-/// 供 `tool_search` 的 `select:<name>` 模式动态加载：长尾工具不常驻系统提示词，
+/// 供 `ToolSearch` 的 `select:<name>` 模式动态加载：长尾工具不常驻系统提示词，
 /// 模型发现工具时随结果拿到详细用法 —— 使用说明走 tool result（消息尾部），
 /// 不触碰 prompt 缓存前缀。
 pub fn resolve_tool_body(tool_name: &str) -> Option<String> {
@@ -261,11 +274,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_read_guidance_matches_its_own_schema_and_route() {
+        assert_eq!(
+            tool_description_filename("ReadManyFiles").as_deref(),
+            Some("tool-description-readmanyfiles.md")
+        );
+        assert_eq!(
+            resolve_tool_routing("ReadManyFiles").as_deref(),
+            Some("read-known-text-batch")
+        );
+        let body = resolve_tool_body("ReadManyFiles").expect("batch read guide");
+        let description =
+            resolve_tool_description("ReadManyFiles").expect("batch read description");
+        assert!(body.contains("`file_paths` (required)"));
+        assert!(body.contains("omitted means full contents"));
+        assert!(!body.contains("`items`"));
+        assert!(description.contains("small text files"));
+        assert!(super::super::routing_matrix::render_workflow_markdown().contains("ReadManyFiles"));
+    }
+
+    #[test]
     fn tool_body_strips_frontmatter_and_returns_prose() {
         let body = resolve_tool_body("Edit").expect("Edit 必须有使用说明");
         assert!(!body.contains("<!--"), "正文不得包含 frontmatter");
         assert!(
-            body.contains("`Write`") && body.contains("`multi_edit`"),
+            body.contains("`Write`") && body.contains("`MultiEdit`"),
             "正文应是工具指引原文，而非空壳"
         );
     }
@@ -274,6 +307,78 @@ mod tests {
     fn tool_body_todos_use_managetasks_file() {
         let body = resolve_tool_body("TodoWrite").expect("TodoWrite 映射到 managetasks");
         assert!(!body.is_empty());
+    }
+
+    #[test]
+    fn codebase_search_claims_lexical_and_structure_routes() {
+        let claims: Vec<String> = declared_routing_claims()
+            .into_iter()
+            .filter(|(file, _, _)| file == "tool-description-codebase_search.md")
+            .map(|(_, routing, tools)| {
+                assert_eq!(tools, vec!["CodebaseSearch".to_string()]);
+                routing
+            })
+            .collect();
+        assert_eq!(claims, vec!["ranked-cross-file-locate", "call-structure"]);
+    }
+
+    #[test]
+    fn code_graph_has_no_prompt_mapping_or_embedded_description() {
+        assert!(tool_description_filename("CodeGraph").is_none());
+        assert!(resolve_tool_description("CodeGraph").is_none());
+        assert!(resolve_tool_body("CodeGraph").is_none());
+        assert!(super::super::SystemPrompts::get("tool-description-code_graph.md").is_none());
+    }
+
+    #[test]
+    fn retired_verification_tools_have_no_prompt_mapping_or_embedded_description() {
+        for (tool, key) in [
+            ("GetDiagnostics", "getdiagnostics"),
+            ("RunTests", "runtests"),
+        ] {
+            assert!(tool_description_filename(tool).is_none());
+            assert!(resolve_tool_description(tool).is_none());
+            assert!(resolve_tool_body(tool).is_none());
+            assert!(resolve_tool_routing(tool).is_none());
+            assert!(
+                super::super::SystemPrompts::get(&format!("tool-description-{key}.md")).is_none()
+            );
+            let active = std::collections::HashSet::from([tool.to_string()]);
+            assert!(!description_key_matches_active_tools(key, &active));
+        }
+    }
+
+    #[test]
+    fn bash_verification_guidance_uses_project_configuration_and_actual_results() {
+        let description = resolve_tool_description("Bash").expect("Bash description");
+        assert!(description.contains("builds, tests, and lint"));
+        let body = resolve_tool_body("Bash").expect("Bash guide");
+        for expected in [
+            "Read project instructions and build/test/lint configuration",
+            "Do not assume a language",
+            "no fixed check-before-test order",
+            "actual exit codes",
+            "checks not run with reasons",
+            "obtain the final result",
+            "Never invent a successful result",
+        ] {
+            assert!(
+                body.contains(expected),
+                "Bash guide missing {expected}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_navigation_guides_use_codebase_search_for_structure() {
+        for tool in ["CodebaseSearch", "ProjectMap", "RepoMap"] {
+            let body = resolve_tool_body(tool).expect("导航工具必须有使用说明");
+            assert!(body.contains("structure"), "{tool} 必须说明结构查询模式");
+            assert!(
+                !body.contains("CodeGraph"),
+                "{tool} 不应再指示调用独立结构工具"
+            );
+        }
     }
 
     #[test]

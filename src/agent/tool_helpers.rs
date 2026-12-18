@@ -1,31 +1,28 @@
 use crate::agent::tool_executor::ToolExecutor;
-use crate::agent::tool_routing::{is_edit_tool_name, is_validation_tool_name};
+use crate::agent::tool_routing::is_edit_tool_name;
 use crate::types::{StarToolCall, ToolResult};
 use std::sync::Arc;
 
-/// 这次工具调用算不算"给出了可用结果"。
+/// 工具结果里**给模型看**的那份正文。
 ///
-/// 只用于驱动 `codebase_search_attempted` 这类**一次性闸门**。区别很重要：
-/// 冷启动时 `CodebaseSearch` 第一次调用几乎必然返回 `Warming`——空结果 + 一句
-/// "稍后重跑"。把它算成"已搜过"的话，闸门就永久关上了，工具自己给的重跑建议
-/// 被自家 flag 当场否掉，这次搜索永远补不上。
+/// 工具结果有两个通道：
+/// - `output` —— 给人看的摘要（UI 把它渲染成折叠结果里的一行）；
+/// - `llm_content` —— 给模型看的完整正文（工具名清单、参数 schema、使用说明）。
 ///
-/// 认输（`success == false`）当然也不算——错误不代表拿到了答案。
-pub(crate) fn tool_result_is_usable(result: &ToolResult) -> bool {
-    if !result.success {
-        return false;
-    }
-    let text = result.output.as_deref().unwrap_or_default();
-    if text.trim().is_empty() {
-        return false;
-    }
-    // 索引还在预热：内容是解释性文字而非检索结果。
-    const COLD_MARKERS: &[&str] = &[
-        "is still building",
-        "is building in the background",
-        "no hits this turn",
-    ];
-    !COLD_MARKERS.iter().any(|m| text.contains(m))
+/// 两者**不同时**只发 `output` 等于把发现结果整个丢掉：`ToolSearch` 就是
+/// 这个形状 —— 它给 UI 的是一句 "Found 3 tool(s) for 'exa'"，给模型的才是
+/// 那三个工具名和 schema。模型拿不到后者就只能反复瞎猜工具名。
+///
+/// 这里是唯一的取值口：所有把工具结果写进对话的地方都必须走它，否则某条
+/// 路径漏掉 `llm_content`，同样的 bug 就会从别的入口复现。
+pub(crate) fn llm_facing_content(result: &ToolResult) -> String {
+    result
+        .llm_content
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| result.output.clone().filter(|s| !s.trim().is_empty()))
+        .or_else(|| result.error.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn execute_single_tool_with_progress<'a>(
@@ -55,23 +52,46 @@ pub(crate) fn execute_single_tool_with_progress<'a>(
             output: None,
             error: Some("tool executor returned no result".to_string()),
             data: None,
+            llm_content: None,
         })
     };
 
     (progress_rx, future)
 }
 
-pub(crate) fn update_verification_state(
-    tool_call: &StarToolCall,
-    result: &ToolResult,
-    verification_required: &mut bool,
-    skip_verification: bool,
-) {
-    if is_edit_tool_name(&tool_call.function.name) && result.success && !skip_verification {
-        *verification_required = true;
+/// 仅追踪每代成功编辑是否已提醒验证，不记录或推断验证通过。
+#[derive(Debug, Default)]
+pub(crate) struct VerificationState {
+    edit_generation: u64,
+    reminded_generation: u64,
+}
+
+impl VerificationState {
+    /// 待处理的是提醒，不是尚未运行或尚未通过的检查。
+    pub(crate) fn is_pending(&self) -> bool {
+        self.edit_generation > self.reminded_generation
     }
-    if is_validation_tool_name(&tool_call.function.name) {
-        *verification_required = false;
+
+    pub(crate) fn record_reminder(&mut self) {
+        self.reminded_generation = self.edit_generation;
+    }
+
+    /// 只观察成功编辑；并发段中的 Bash 无法按返回顺序证明覆盖关系。
+    /// 命令选择、实际执行结果与验证范围由模型根据仓库说明判断。
+    pub(crate) fn observe_batch(
+        &mut self,
+        calls: &[StarToolCall],
+        results: &[ToolResult],
+        skip_verification: bool,
+    ) {
+        if skip_verification {
+            return;
+        }
+        for (call, result) in calls.iter().zip(results) {
+            if is_edit_tool_name(&call.function.name) && result.success {
+                self.edit_generation += 1;
+            }
+        }
     }
 }
 
@@ -248,6 +268,94 @@ fn may_start_tag_line(prefix: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn call(name: &str, arguments: serde_json::Value) -> StarToolCall {
+        StarToolCall {
+            id: name.into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: name.into(),
+                arguments: arguments.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn verification_reminder_is_once_per_successful_edit_generation() {
+        let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
+        let mut state = VerificationState::default();
+        state.observe_batch(
+            std::slice::from_ref(&edit),
+            &[result(false, "edit denied")],
+            false,
+        );
+        assert!(!state.is_pending());
+        state.observe_batch(
+            std::slice::from_ref(&edit),
+            &[result(true, "edited")],
+            false,
+        );
+        assert!(state.is_pending());
+        state.record_reminder();
+        assert!(!state.is_pending());
+        state.observe_batch(&[edit], &[result(true, "edited again")], false);
+        assert!(state.is_pending());
+        assert_eq!(state.edit_generation, 2);
+    }
+
+    #[test]
+    fn concurrent_edit_and_check_still_require_a_reminder() {
+        let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
+        let check = call("Bash", serde_json::json!({"command":"cargo check --lib"}));
+        for calls in [vec![edit.clone(), check.clone()], vec![check, edit]] {
+            let mut state = VerificationState::default();
+            state.observe_batch(&calls, &[result(true, "ok"), result(true, "ok")], false);
+            assert!(
+                state.is_pending(),
+                "command results must not be interpreted as verification coverage"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_results_do_not_infer_verification_or_consume_reminders() {
+        let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
+        for command in [
+            "cargo check --workspace --all-targets --locked",
+            "cargo test --lib -- --test-threads=1",
+            "npm test",
+            "go test ./...",
+            "python -m pytest",
+            "cargo test || true",
+            "cargo test &",
+            "cargo test --no-run",
+        ] {
+            for success in [true, false] {
+                let mut state = VerificationState::default();
+                state.observe_batch(
+                    std::slice::from_ref(&edit),
+                    &[result(true, "edited")],
+                    false,
+                );
+                state.observe_batch(
+                    &[call("Bash", serde_json::json!({"command":command}))],
+                    &[result(success, "command output")],
+                    false,
+                );
+                assert!(state.is_pending(), "{command}: success={success}");
+                state.record_reminder();
+                assert!(!state.is_pending());
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_verification_does_not_create_a_reminder() {
+        let edit = call("Edit", serde_json::json!({"file_path":"src/lib.rs"}));
+        let mut state = VerificationState::default();
+        state.observe_batch(&[edit], &[result(true, "edited")], true);
+        assert!(!state.is_pending());
+    }
+
     /// 模拟流式：逐片喂入并拼接输出，最后 flush。
     fn sanitize_stream(chunks: &[&str]) -> String {
         let mut sanitizer = ReasoningSanitizer::default();
@@ -344,7 +452,7 @@ mod tests {
         assert_eq!(out, "用户想要修复这个 bug");
     }
 
-    // ── tool_result_is_usable ──────────────────────────────────────────────
+    // ── shared fixtures ────────────────────────────────────────────────────
 
     fn result(success: bool, output: &str) -> ToolResult {
         ToolResult {
@@ -352,37 +460,63 @@ mod tests {
             output: Some(output.to_string()),
             error: None,
             data: None,
+            llm_content: None,
         }
     }
 
-    /// 回归：`codebase_search_attempted` 曾是"调用过"语义，于是冷启动那次
-    /// Warming 空结果把闸门永久关上，工具自己给的"稍后重跑"被自家 flag 否掉。
+    // ── llm_facing_content ─────────────────────────────────────────────────
+
+    /// 回归：`ToolSearch` 给 UI 的是一句摘要，给模型的才是工具名和 schema。
+    /// 只发 `output` 的话，模型永远看不到搜到了什么。
     #[test]
-    fn warming_result_is_not_usable() {
-        let warming = result(
-            true,
-            "The cross-file search index for '/repo' is still building in the background \
-             (first build; typically finishes in seconds).\nNo hits this turn — this is a cold \
-             index, not an empty result. Re-run `CodebaseSearch` with the same keywords once \
-             before giving up on it.",
-        );
-        assert!(
-            !tool_result_is_usable(&warming),
-            "预热空结果不能让闸门关闭，否则那次重跑永远补不上"
+    fn llm_content_wins_over_the_human_facing_summary() {
+        let mut r = result(true, "Found 3 tool(s) for 'exa'");
+        r.llm_content = Some("1. **mcp__exa__web_search_exa** — Search the web".to_string());
+        assert_eq!(
+            llm_facing_content(&r),
+            "1. **mcp__exa__web_search_exa** — Search the web"
         );
     }
 
+    /// 没有 `llm_content` 时退回 `output` —— 大多数工具两个通道是同一份内容。
     #[test]
-    fn real_hits_are_usable() {
-        assert!(tool_result_is_usable(&result(
-            true,
-            "## src/core/tools/codebase_search.rs (score 8.2)\n..."
-        )));
+    fn output_is_the_fallback_when_there_is_no_llm_content() {
+        let r = result(true, "plain output");
+        assert_eq!(llm_facing_content(&r), "plain output");
+    }
+
+    /// 空的 `llm_content` 等于没有 —— 不能让模型收到一个空消息。
+    #[test]
+    fn a_blank_llm_content_falls_back_to_output() {
+        let mut r = result(true, "plain output");
+        r.llm_content = Some("   \n  ".to_string());
+        assert_eq!(llm_facing_content(&r), "plain output");
+    }
+
+    /// 两条通道都空时退回错误信息。
+    #[test]
+    fn the_error_is_the_last_resort() {
+        let r = ToolResult {
+            success: false,
+            output: None,
+            error: Some("boom".to_string()),
+            data: None,
+            llm_content: None,
+        };
+        assert_eq!(llm_facing_content(&r), "boom");
     }
 
     #[test]
-    fn failures_and_empties_are_not_usable() {
-        assert!(!tool_result_is_usable(&result(false, "boom")));
-        assert!(!tool_result_is_usable(&result(true, "   ")));
+    fn blank_output_does_not_hide_a_tool_error() {
+        for output in ["", "  \n  "] {
+            let r = ToolResult {
+                success: false,
+                output: Some(output.to_owned()),
+                error: Some("read denied by policy".to_owned()),
+                data: None,
+                llm_content: Some("  ".to_owned()),
+            };
+            assert_eq!(llm_facing_content(&r), "read denied by policy");
+        }
     }
 }

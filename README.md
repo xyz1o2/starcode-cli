@@ -3,9 +3,9 @@
 **[English](#english) · [简体中文](./README.zh-CN.md)**
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.0-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-0.4.0-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-2021-orange" alt="rust edition">
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
+  <img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-blue" alt="license">
   <img src="https://img.shields.io/badge/platform-cross--platform-lightgrey" alt="platform">
 </p>
 
@@ -19,7 +19,7 @@ A conversational AI coding agent that runs in your terminal — written in 100% 
 - **Interactive TUI** — streaming responses, diffs, syntax highlighting, themes, mouse support.
 - **Headless Mode** — drive a prompt from a script and get JSONL or plain text back.
 - **Rich Toolchain** — read/write/edit/notebook tools, shell, ripgrep search, AST-aware codebase search, git insight, sub-agents, todos, cron, worktrees, MCP servers.
-- **Permissions** — read-only tools run without prompts; edits and commands are confirmed interactively (with the diff shown before you approve); `acceptEdits` and `plan` modes trade prompting for automation.
+- **Permissions** — `auto` (the default) runs safe operations without prompts while still asking before dangerous commands and system-path writes; `default`, `acceptEdits`, `plan` and `bypassPermissions` give finer control.
 - **Project Context** — instructions are picked up from `STAR.md` / `STARCODE.md` / `CLAUDE.md` / `AGENTS.md` in your project.
 - **Sessions** — save, resume, and manage conversation history.
 - **Internationalization** — English and Chinese UI.
@@ -27,7 +27,42 @@ A conversational AI coding agent that runs in your terminal — written in 100% 
 
 ### Installation
 
-#### From Source (Recommended)
+#### Pre-built Binaries (Recommended)
+
+**Linux / WSL / macOS**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/xyz1o2/starcode-cli/dev-m/install-binary.sh | sh
+```
+
+**Windows** (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/xyz1o2/starcode-cli/dev-m/install-binary.ps1 | iex
+```
+
+The script detects your platform, downloads the matching archive from the latest release, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and installs `starcode-cli` into `~/.cargo/bin` (Windows: `%USERPROFILE%\.cargo\bin`) with the `sc` / `starcode` aliases next to it.
+
+| Platform          | Archive                                                        |
+| ----------------- | -------------------------------------------------------------- |
+| Linux x86_64      | `x86_64-unknown-linux-gnu`, or `x86_64-unknown-linux-musl` (static — also runs on Alpine) |
+| Linux ARM64       | `aarch64-unknown-linux-gnu`, or `aarch64-unknown-linux-musl` (static) |
+| macOS Intel       | `x86_64-apple-darwin`                                          |
+| macOS Apple Silicon | `aarch64-apple-darwin`                                       |
+| Windows x64       | `x86_64-pc-windows-msvc.zip`                                   |
+| Windows ARM64     | `aarch64-pc-windows-msvc.zip`                                  |
+
+> **WSL:** the script installs into the Linux side — `~/.cargo/bin` lands on the WSL `PATH`, not the Windows one.
+
+If `~/.cargo/bin` is not on your `PATH` yet:
+
+```bash
+echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.bashrc   # zsh: ~/.zshrc
+```
+
+To pin a specific version instead of latest, download its archive from the [Releases](https://github.com/xyz1o2/starcode-cli/releases) page, extract it, and put `starcode-cli` (`starcode-cli.exe` on Windows) on your `PATH`.
+
+#### From Source
 
 ```bash
 git clone https://github.com/xyz1o2/starcode-cli.git
@@ -46,28 +81,13 @@ starcode-cli
 
 > Note: `cargo build --release` on its own only gives you the `starcode-cli` name — the `sc` / `starcode` aliases are created by the install script.
 
+> **WSL note:** if a brand-new terminal says `cargo 不在 PATH` (cargo not on PATH) right after a Rust install succeeded, run `source ~/.cargo/env` or add `$HOME/.cargo/bin` to PATH — rustup only wires the PATH for future shells via your rc files.
+
 #### Using Cargo
 
 ```bash
 cargo install --git https://github.com/xyz1o2/starcode-cli.git starcode-cli
 ```
-
-#### Pre-built Binaries
-
-Download the latest release for your platform from the [Releases](https://github.com/xyz1o2/starcode-cli/releases) page. Each release ships archives for Linux (x64/ARM64, glibc and static musl), macOS (Intel/Apple Silicon), and Windows (x64/ARM64), plus a `SHA256SUMS.txt`.
-
-```bash
-# Linux (x86_64)
-curl -fsSL -O https://github.com/xyz1o2/starcode-cli/releases/latest/download/starcode-cli-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf starcode-cli-x86_64-unknown-linux-gnu.tar.gz
-install -m755 starcode-cli-x86_64-unknown-linux-gnu/starcode-cli ~/.cargo/bin/
-```
-
-On Alpine or any musl-only distro, use the `x86_64-unknown-linux-musl` build instead — it is statically linked and needs no glibc.
-
-On Windows, download the `.zip` and move `starcode-cli.exe` onto your `PATH`.
-
-See [docs/build-release.md](docs/build-release.md) for the full platform matrix and how releases are produced.
 
 ### Quick Start
 
@@ -135,7 +155,7 @@ Searched from the current directory **upwards** to the project root (`.jsonc` wi
 
 #### Project instructions
 
-StarCode reads instructions from the first existing of `STAR.md`, `STARCODE.md`, `CLAUDE.md`, `AGENTS.md` at the project root (truncated to 8000 chars). Use `starcode init` to scaffold a `STAR.md`.
+StarCode merges instructions from the project root and parent directories, in this order: `STAR.md`, `STARCODE.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, and (when no `CLAUDE.md` is present) `AGENTS.md`. `AGENTS.override.md` in a directory replaces the other candidates in that directory. Total injected context is capped at 8000 characters by default (`STAR_PROJECT_CONTEXT_MAX_CHARS` overrides it). Use `starcode init` to scaffold an `AGENTS.md`.
 
 ### Commands
 
@@ -176,15 +196,36 @@ starcode git status
 #### Permission modes
 
 ```bash
+starcode --permission-mode auto        # default: safe ops run free, dangerous ones still ask
 starcode --permission-mode default     # read-only tools run free; writes and commands ask
 starcode --permission-mode acceptEdits # also run file edits and read-only shell commands
 starcode --permission-mode plan        # read-only; plans before touching anything
-starcode --permission-mode yolo        # bypass all permissions (dangerous!)
+starcode --permission-mode bypassPermissions  # run everything without asking (dangerous!)
 ```
 
-`Shift+Tab` cycles the mode in the TUI. `bypassPermissions` is an alias for `yolo`.
-An explicit `deny` rule in `settings.json` beats every mode, including `yolo`; an
-explicit `ask` rule still forces a prompt in `default` and `acceptEdits`.
+`Shift+Tab` cycles the mode in the TUI. `yolo` is an accepted alias for
+`bypassPermissions`. An explicit `deny` rule in `settings.json` beats every mode,
+including `bypassPermissions`; an explicit `ask` rule still forces a prompt in
+every mode except `bypassPermissions`.
+
+`auto` is the default. Read-only tools run without a prompt; anything the local
+guardrails cannot judge goes to an **AI safety classifier** that decides
+allow / deny / ask, with the conversation as context. `sudo`, `rm -rf /`,
+`curl … | bash`, `git push --force` and writes to system paths are blocked
+locally and never reach the model. If the classifier is unavailable, unsure, or
+the model contradicts itself, the action falls back to asking you. Untrusted
+folders fall back to `default`.
+
+| Env | Effect |
+|---|---|
+| `STAR_AUTO_MODE_CLASSIFIER=0` | Disable the classifier; keep local guardrails only |
+| `STAR_AUTO_MODE_CLASSIFIER_MODEL` | Model to classify with (default: the configured `small_fast_model`) |
+| `STAR_AUTO_MODE_CLASSIFIER_TIMEOUT` | Per-call timeout in seconds (default: 10) |
+| `STAR_AUTO_MODE_CLASSIFIER_BREAKER_THRESHOLD` | Consecutive failures before the circuit breaker opens (default: 3) |
+| `STAR_AUTO_MODE_CLASSIFIER_BREAKER_COOLDOWN` | Breaker cooldown in seconds (default: 60) |
+
+`/permissions classifier` shows how many calls were allowed, denied, or escalated
+to you.
 
 #### Slash commands in the TUI
 
@@ -196,9 +237,9 @@ Roughly 300 slash commands are available, grouped into Automation, Tools, Sessio
 | ----------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `Read` / `Write` / `Edit` / `MultiEdit` / `SmartEdit` | File reading and precise editing (SmartEdit repairs malformed edits with an LLM pass) |
 | `NotebookRead` / `NotebookEdit`                       | Jupyter notebook support                                                              |
-| `Bash`                                                | Shell execution with sandboxing and timeouts                                          |
+| `Bash`                                                | Shell execution, including project-selected builds, tests, and lint checks             |
 | `Grep` / `Glob`                                       | ripgrep-backed search and file patterns                                               |
-| `CodebaseSearch`                                      | AST-aware semantic search over the codebase                                           |
+| `CodebaseSearch`                                      | AST-aware lexical search over the codebase (BM25-style + RRF fusion)              |
 | `Agent` / `SendMessage`                               | Spawn and steer sub-agents                                                            |
 | `TodoWrite` / `TaskGet`                               | Task and todo tracking                                                                |
 | `WebFetch`                                            | Fetch and analyze web pages                                                           |
@@ -208,10 +249,15 @@ Roughly 300 slash commands are available, grouped into Automation, Tools, Sessio
 | `CronCreate` / `CronList` / `CronDelete`              | Scheduled tasks                                                                       |
 | `BackgroundTask` / `ScheduleWakeup` / `RemoteTrigger` | Background and deferred execution                                                     |
 | `Memory`                                              | Persistent agent memory                                                               |
-| `GetDiagnostics` / `RunTests` / `ProjectMap`          | LSP diagnostics, test runner, project overview                                        |
+| `ProjectMap`                                         | Project overview                                                                      |
 | `Skill` / `ToolSearch`                                | Skill invocation and tool discovery                                                   |
 
 Plus any tools contributed by configured MCP servers.
+
+For verification, the agent reads project instructions and build/test/lint configuration,
+selects commands relevant to the changed scope, and runs them through `Bash`. No language
+or check-before-test order is imposed. It reports commands, actual exit codes, scope, and
+checks not run with reasons; unavailable or unfinished checks are not passes.
 
 ### MCP Support
 
@@ -223,18 +269,23 @@ starcode mcp list
 starcode mcp remove filesystem
 ```
 
+`starcode mcp serve` exposes a narrow read-only MCP server (`search_code` and
+`trace_call_chain`) for external harnesses; it is not the full agent tool set.
+Outbound MCP calls use cancellable request handles with a 60-second default
+timeout; an in-flight request can be cancelled by id via `notifications/cancelled`.
+
 ### Development
 
 ```bash
 cargo check --all-targets      # fastest correctness gate — use while iterating
 cargo build --release          # → target/release/starcode-cli
-cargo test --lib -- --test-threads=1   # unit tests live inside src/
+cargo test --workspace --lib -- --test-threads=1   # unit tests live inside src/; gates in CLAUDE.md
 ```
 
-`cargo fmt --all -- --check` is a **blocking** CI gate and is currently green.
-`cargo clippy` still carries ~470 warnings on pre-existing code, so it runs in CI
-without `-D warnings` — keep your own changes warning-free rather than assuming a
-green run.
+`cargo fmt --all -- --check` is a **blocking** CI gate; see CLAUDE.md for the
+authoritative gate list. `cargo clippy --workspace --all-targets` is advisory only:
+the repository has a large pre-existing warning backlog, so CI does not use
+`-D warnings`. Keep your own changes warning-free rather than assuming a green run.
 
 Building needs `cmake`, `pkg-config`, and a C compiler on Linux, because `rustls`
 defaults to `aws-lc-rs`, which compiles C and assembly:
@@ -243,8 +294,8 @@ defaults to `aws-lc-rs`, which compiles C and assembly:
 sudo apt-get install -y cmake pkg-config build-essential
 ```
 
-Releases are tag-driven — bump `version` in `Cargo.toml`, then `git tag v0.4.0 && git push origin main --tags`.
-Full details in [docs/build-release.md](docs/build-release.md).
+Releases are tag-driven — bump `version` in `Cargo.toml`, then `git tag vX.Y.Z && git push origin main --tags`.
+(详情见 release.yml 工作流与 `cargo build --release`；旧版 `docs/build-release.md` 已删除。)
 
 #### Project structure
 
@@ -264,8 +315,9 @@ starcode-cli/
 │   └── utils/          # logging, paths, project context, misc
 ├── i18n/               # translations
 ├── .github/workflows/  # ci.yml (check/test/build) + release.yml (tag → 多平台发布)
-├── docs/build-release.md   # 构建与发布说明
-├── install.sh / .ps1 / .bat
+├── docs/               # 对齐基线与设计文档（claude-code-alignment.md 等）
+├── install.sh / .ps1 / .bat                # 从源码构建安装
+├── install-binary.sh / .ps1                # 预编译二进制下载安装（README 推荐入口）
 └── Cargo.toml
 ```
 

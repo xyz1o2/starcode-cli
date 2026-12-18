@@ -56,9 +56,10 @@ fn format_tokens(count: u32) -> String {
 pub fn render_agent_progress_line(
     progress: &AgentProgress,
     is_last: bool,
-    theme_color: Color,
-    description_color: Option<Color>,
+    _theme_color: Color,
+    _description_color: Option<Color>,
 ) -> Line<'static> {
+    let theme = crate::ui::themes::ThemeManager::current_theme();
     let tree_char = if is_last { "└─" } else { "├─" };
     let is_backgrounded = progress.is_async && progress.is_resolved;
 
@@ -74,7 +75,7 @@ pub fn render_agent_progress_line(
             .as_deref()
             .unwrap_or("Running in the background")
     } else {
-        &crate::core::i18n::t("ui.progress.done", "完成", "Done")
+        &crate::core::i18n::t1("ui.progress.done")
     };
 
     let mut spans = Vec::new();
@@ -82,7 +83,7 @@ pub fn render_agent_progress_line(
     // 树形字符
     spans.push(Span::styled(
         format!("   {} ", tree_char),
-        Style::default().fg(Color::DarkGray),
+        crate::ui::themes::theme::muted_style(),
     ));
 
     // Agent类型/名称
@@ -95,28 +96,28 @@ pub fn render_agent_progress_line(
         spans.push(Span::styled(
             display_name.to_string(),
             Style::default()
-                .fg(Color::White)
+                .fg(theme.foreground)
                 .add_modifier(Modifier::BOLD),
         ));
 
-        if let (Some(name), Some(desc)) = (&progress.name, &progress.description) {
+        if let (Some(_name), Some(desc)) = (&progress.name, &progress.description) {
             spans.push(Span::styled(
                 format!(": {}", desc),
-                Style::default().fg(Color::DarkGray),
+                crate::ui::themes::theme::muted_style(),
             ));
         }
     } else {
         spans.push(Span::styled(
             progress.agent_type.clone(),
             Style::default()
-                .fg(Color::White)
+                .fg(theme.foreground)
                 .add_modifier(Modifier::BOLD),
         ));
 
         if let Some(desc) = &progress.description {
             spans.push(Span::styled(
                 format!(" ({})", desc),
-                Style::default().fg(Color::DarkGray),
+                crate::ui::themes::theme::muted_style(),
             ));
         }
     }
@@ -124,12 +125,12 @@ pub fn render_agent_progress_line(
     // 状态文本
     let status_color = if progress.is_resolved {
         if progress.is_error {
-            Color::Red
+            theme.error
         } else {
-            Color::Green
+            theme.success
         }
     } else {
-        Color::Yellow
+        theme.warning
     };
 
     spans.push(Span::styled(
@@ -141,7 +142,7 @@ pub fn render_agent_progress_line(
     if progress.tool_use_count > 0 {
         spans.push(Span::styled(
             format!(" · {} tools", progress.tool_use_count),
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         ));
     }
 
@@ -149,7 +150,7 @@ pub fn render_agent_progress_line(
     if let Some(tokens) = progress.tokens {
         spans.push(Span::styled(
             format!(" · {} tokens", format_tokens(tokens)),
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         ));
     }
 

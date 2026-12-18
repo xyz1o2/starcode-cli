@@ -1,5 +1,6 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PaletteMode {
+    #[default]
     Main,
     /// `/` 打开的命令面板。与 `Main` 共用同一个窗口、配色和选中行为，
     /// 只是条目来源换成 slash 命令（`commands::system::command_palette_items`）。
@@ -18,6 +19,15 @@ pub enum PaletteMode {
     Help,
     Model,
     AgentMode,
+    /// 子代理设置概要，不切换主会话模型。
+    SubagentModels,
+    /// 单独选择子代理默认策略，与档位绑定分开。
+    SubagentModelPolicy,
+    /// 配置轻量 / 均衡 / 高阶能力档位对应的真实模型。
+    SubagentModelRole {
+        provider_id: String,
+        role: String,
+    },
     ThinkingEffort,
     ContextWindow,
     Theme,
@@ -38,7 +48,7 @@ pub struct PaletteItem {
     pub description: String,
     /// 分组标题。`None` = 不参与分组，渲染时平铺且不带任何标题行。
     ///
-    /// 导航类条目（`.. Back`）和面板级操作项都用 `None`：给它们套一个
+    /// 导航类条目（`Back`）和面板级操作项都用 `None`：给它们套一个
     /// "Other" 之类的兜底标题，会凭空造出一个语义为空的分组层级，
     /// 让用户找一个真正的条目时先穿过无意义的标题。
     pub category: Option<String>,
@@ -77,6 +87,19 @@ pub enum PaletteAction {
         provider_id: Option<String>,
     },
     SetAgentMode(String),
+    SetSubagentModelDefault {
+        provider_id: String,
+        model: String,
+    },
+    SetSubagentModelRole {
+        provider_id: String,
+        role: String,
+        model: Option<String>,
+    },
+    InputSubagentModelRole {
+        provider_id: String,
+        role: String,
+    },
     SetThinkingEffort(crate::types::ThinkingEffort),
     SetContextWindow(crate::core::context_policy::ContextWindowSelection),
     /// 打开精确 context capacity 的输入框；解析由 ContextWindowSelection 共用实现负责。
@@ -114,6 +137,10 @@ pub enum PaletteAction {
 #[derive(Debug, Clone)]
 pub enum InputContext {
     ContextWindow,
+    SubagentModelRole {
+        provider_id: String,
+        role: String,
+    },
     /// 单面板"新增 provider"表单。数据在 `ChatState::provider_form` 里，
     /// 这里只是 input-modal 走哪种提交逻辑的标记。
     ProviderForm,
@@ -121,12 +148,6 @@ pub enum InputContext {
     MarketplaceSource,
     /// /add-dir 无参数：录入要追加的工作目录路径
     AddWorkingDir,
-}
-
-impl Default for PaletteMode {
-    fn default() -> Self {
-        Self::Main
-    }
 }
 
 /// "新增 provider" 单面板表单的编辑状态。
@@ -153,6 +174,8 @@ pub struct ProviderFormState {
     pub action_index: usize,
     /// 编辑模式：正在改的 provider id。`None` 是新增。
     pub editing_id: Option<String>,
+    /// 模型发现与多选；模型字段不再接受自由文本。
+    pub model_picker: super::provider_models::ProviderModelPicker,
     /// 校验错误，显示在面板底部
     pub error: Option<String>,
 }
@@ -172,6 +195,7 @@ impl ProviderFormState {
             // 默认落在 Save 上：填完五个字段后通常就是要保存
             action_index: 1,
             editing_id: None,
+            model_picker: Default::default(),
             error: None,
         }
     }
@@ -200,6 +224,21 @@ impl ProviderFormState {
         self.values.get(4).map(String::as_str).unwrap_or("")
     }
 
+    pub fn selected_models(&self) -> Vec<String> {
+        crate::core::config::models::split_model_names(self.model())
+    }
+
+    /// 勾选顺序就是默认候选优先级，显示排序不能重排持久化配置。
+    pub fn toggle_model(&mut self, model: &str) {
+        let mut selected = self.selected_models();
+        if selected.iter().any(|id| id == model) {
+            selected.retain(|id| id != model);
+        } else {
+            selected.push(model.to_string());
+        }
+        self.values[4] = selected.join(", ");
+    }
+
     /// ←/→ 切换类型；循环。只在 Type 字段获得焦点时调用。
     pub fn cycle_type(&mut self, forward: bool) {
         // `provider_type()` 返回的已经是类型串（"anthropic-compatible" 之类），
@@ -218,6 +257,8 @@ impl ProviderFormState {
             (idx + len - 1) % len
         };
         self.values[0] = PROVIDER_FORM_TYPES[next].to_string();
+        let selected = self.selected_models();
+        self.model_picker.invalidate(&selected);
     }
 }
 
@@ -264,9 +305,5 @@ pub const PROVIDER_FORM_FIELDS: &[(&str, &str, bool)] = &[
         true,
     ),
     ("API Key", "Leave empty to skip", true),
-    (
-        "Models",
-        "Comma / newline separated · first is the default · leave empty to auto-fetch",
-        true,
-    ),
+    ("Models", "", false),
 ];

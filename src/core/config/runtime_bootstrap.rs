@@ -66,13 +66,46 @@ pub async fn build_runtime_services(
             }
         });
 
+    // lead 的 Agent 与 SkillTool 共用模型切换槽；子代理槽独立，避免竞争消费。
+    let model_switch_cell = crate::agent::model_switch::new_cell();
+
+    // Agent 间消息路由 hub（进程级单例）：与 notification_queue 同样的共享
+    // 方式 —— 挂上 RuntimeServices 后经 config 的 Arc clone 流向所有子代理。
+    // 见 docs/agent-messaging-design.zh-CN.md §4/§6 Phase 2。
+    let agent_hub = existing_runtime
+        .and_then(|runtime| runtime.agent_hub())
+        .unwrap_or_else(crate::agent::messaging::new_shared_router);
+    let agent_hub_for_registry = agent_hub.clone();
+    // AgentMail 局域网装配（入站 listener + 自动发现）在这里统一启动：
+    // 交互与 headless 两条路径都会经过 build_runtime_services，headless
+    // 不会发 InitAgentMail，若只在 UI 请求里装配就会收不到跨机来信。
+    // 幂等且默认关闭，失败只记日志（见 remote::start_mail_surface）。
+    let agent_hub_for_mail = agent_hub.clone();
+    let subagent_tasks = existing_runtime
+        .map(|runtime| runtime.subagent_tasks())
+        .unwrap_or_default();
+    // 统一运行注册表也随 RuntimeServices 跨重建/子代理传递，避免父子运行身份断裂。
+    let run_registry = existing_runtime
+        .map(|runtime| runtime.run_registry())
+        .unwrap_or_default();
+    let mcp_requests = existing_runtime
+        .map(|runtime| runtime.mcp_requests())
+        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())));
+
     let mut registry_config = config.clone();
-    registry_config.install_runtime_services(RuntimeServices::new(
-        None,
-        message_bus.clone(),
-        mcp_manager.clone(),
-        global_state.clone(),
-    ));
+    registry_config.install_runtime_services(
+        RuntimeServices::new(
+            None,
+            message_bus.clone(),
+            mcp_manager.clone(),
+            global_state.clone(),
+        )
+        .with_model_switch_cell(model_switch_cell.clone())
+        .with_agent_hub(agent_hub_for_registry)
+        .with_subagent_tasks(subagent_tasks.clone())
+        .with_run_registry(run_registry.clone())
+        .with_mcp_requests(mcp_requests.clone()),
+    );
     let registry_config = Arc::new(registry_config);
 
     let tool_registry = build_core_tool_registry(
@@ -84,9 +117,13 @@ pub async fn build_runtime_services(
     .await?;
 
     // 后台 SubAgent 通知队列（全局共享，供 AgentTool 写入、主 Agent 每轮消费）
-    let notification_queue = Arc::new(tokio::sync::Mutex::new(
-        crate::agent::subagent::notification::NotificationQueue::new(),
-    ));
+    let notification_queue = existing_runtime
+        .and_then(|runtime| runtime.notification_queue())
+        .unwrap_or_else(|| {
+            Arc::new(tokio::sync::Mutex::new(
+                crate::agent::subagent::notification::NotificationQueue::new(),
+            ))
+        });
 
     // Re-install services with the notification queue attached (retains built registry)
     let mut services = RuntimeServices::new(
@@ -95,7 +132,16 @@ pub async fn build_runtime_services(
         mcp_manager,
         global_state,
     );
-    services = services.with_notification_queue(notification_queue);
+    services = services
+        .with_notification_queue(notification_queue)
+        .with_model_switch_cell(model_switch_cell)
+        .with_agent_hub(agent_hub)
+        .with_subagent_tasks(subagent_tasks)
+        .with_run_registry(run_registry)
+        .with_mcp_requests(mcp_requests);
+
+    // 启动 AgentMail 局域网装配（幂等；默认关闭，不起任何 socket）。
+    crate::agent::messaging::remote::start_mail_surface(agent_hub_for_mail).await;
 
     Ok(RuntimeBootstrapArtifacts { services })
 }
@@ -146,6 +192,81 @@ fn apply_tool_registry_layer(
             client.expect("StarClient is required for agent runtime tool assembly"),
         ),
     }
+}
+
+/// 仅供测试：完整两层装配（CoreRuntime + AgentRuntime），Agent 层用空 StarClient。
+///
+/// 生产路径分两次走（`build_core_tool_registry` → `build_agent_runtime_artifacts`），
+/// 中间隔着 RuntimeServices 的接线；测试只关心最终 registry 的完整视图。
+#[cfg(test)]
+pub(crate) async fn build_two_layer_registry_for_tests() -> Arc<ToolRegistry> {
+    use crate::core::config::ConfigParameters;
+
+    let bus = Arc::new(MessageBus::new(
+        PolicyEngine::new(PolicyEngineConfig::default()),
+        false,
+    ));
+    let gs = Arc::new(GlobalState::new());
+    let model_switch_cell = crate::agent::model_switch::new_cell();
+
+    let mut config = Config::new(ConfigParameters::default());
+    config.install_runtime_services(
+        RuntimeServices::new(None, bus.clone(), None, gs.clone())
+            .with_model_switch_cell(model_switch_cell)
+            .with_agent_hub(crate::agent::messaging::new_shared_router()),
+    );
+    let config = Arc::new(config);
+
+    let registry = build_core_tool_registry(&config, config.clone(), bus.clone(), gs.clone())
+        .await
+        .expect("core tool registry should build in tests");
+    let client = StarClient::new("", None, None, None, None);
+    agent_runtime::register_agent_runtime_tools(&registry, &config, &bus, &gs, &client);
+    registry
+}
+
+/// 子代理重装工具前先分离注册映射，避免覆盖父级或兄弟的客户端和 runner。
+pub(crate) fn isolate_agent_tool_registry(config: Arc<Config>) -> Arc<Config> {
+    let inherited = config
+        .runtime_tool_registry()
+        .expect("ToolRegistry not initialized");
+    let services = config
+        .runtime_services
+        .as_ref()
+        .expect("RuntimeServices not initialized");
+    let mut local = (*config).clone();
+    let registry_config = inherited.get_config();
+    let same_agent = registry_config.recursion_depth == config.recursion_depth
+        && registry_config.agent_identity == config.agent_identity;
+    // 同一子代理每条消息会重建循环 Agent；保留它自己的槽，Skill 和循环才能读同一份。
+    let model_switch_cell = if same_agent {
+        config
+            .runtime_model_switch_cell()
+            .unwrap_or_else(crate::agent::model_switch::new_cell)
+    } else {
+        crate::agent::model_switch::new_cell()
+    };
+    let services = (**services)
+        .clone()
+        .with_tool_registry(None)
+        .with_model_switch_cell(model_switch_cell);
+    local.install_runtime_services(services.clone());
+    // 注册表自己的配置不持有注册表，避免 Arc 循环；工具使用下面安装后的配置。
+    let registry = Arc::new(inherited.fork_for_agent(Arc::new(local.clone())));
+    local.install_runtime_services(services.with_tool_registry(Some(registry.clone())));
+    let local = Arc::new(local);
+    core_runtime::register_core_runtime_tools(
+        &registry,
+        &local,
+        &local,
+        &local
+            .runtime_message_bus()
+            .expect("message bus is inherited"),
+        &local
+            .runtime_global_state()
+            .expect("global state is inherited"),
+    );
+    local
 }
 
 pub fn build_agent_runtime_artifacts(

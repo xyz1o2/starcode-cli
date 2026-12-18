@@ -227,9 +227,9 @@ impl ClassifiedMemoryManager {
 
         // 简单解析 MEMORY.md 中的索引
         for line in content.lines() {
-            if line.starts_with("- ") {
+            if let Some(rest) = line.strip_prefix("- ") {
                 // 格式: - [type] title (id)
-                let parts: Vec<&str> = line[2..].splitn(3, ' ').collect();
+                let parts: Vec<&str> = rest.splitn(3, ' ').collect();
                 if parts.len() >= 3 {
                     let mem_type =
                         MemoryType::from_str(parts[0].trim_matches(|c| c == '[' || c == ']'))

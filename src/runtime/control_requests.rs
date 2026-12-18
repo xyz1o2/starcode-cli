@@ -1,6 +1,8 @@
+use crate::agent::messaging::MailWakeupSignal;
 use crate::agent::StarAgent;
 use crate::runtime::messages::{
-    AgentRequest, PendingCheckpointAction, RuntimeSettingsMutation, StreamMessage, StreamStartKind,
+    AgentRequest, InitAgentMailResult, PendingCheckpointAction, RuntimeSettingsMutation,
+    StreamMessage, StreamStartKind,
 };
 use crate::utils::logging::append_debug_log_line;
 use futures::FutureExt;
@@ -13,11 +15,40 @@ pub async fn handle_request(
     request: AgentRequest,
 ) -> Option<PendingCheckpointAction> {
     match request {
-        AgentRequest::UpdateGitStatus(status) => {
-            let _ = tx.send(StreamMessage::UpdateGitStatus(status)).await;
+        AgentRequest::UpdateGitStatus { cwd, status } => {
+            let _ = tx
+                .send(StreamMessage::UpdateGitStatus { cwd, status })
+                .await;
         }
         AgentRequest::Abort => {
             agent.abort();
+        }
+        AgentRequest::SendSubagentInput {
+            task_id,
+            message_id,
+            input,
+            response,
+        } => {
+            let result = match agent.runtime_subagent_tasks() {
+                Some(tasks) => tasks.lock().await.send_input(&task_id, message_id, input),
+                None => Err("Background task registry unavailable".to_string()),
+            };
+            // 回执仅报告入队结果，调用方未取走回执不能阻塞控制面。
+            let _ = response.try_send(result);
+        }
+        AgentRequest::StopBackgroundAgent { task_id } => {
+            let result = agent.request_stop_background_agent(&task_id).await;
+            let _ = tx
+                .send(StreamMessage::BackgroundAgentStopResult { task_id, result })
+                .await;
+        }
+        AgentRequest::WithdrawMessage { message_id } => {
+            let _ = tx
+                .send(StreamMessage::MessageWithdrawal {
+                    message_id,
+                    withdrawn: false,
+                })
+                .await;
         }
         AgentRequest::Shutdown { response } => {
             // worker 在空闲状态截获此请求，经过唯一的 SessionEnd epilogue 后才确认。
@@ -46,102 +77,7 @@ pub async fn handle_request(
             return Some(PendingCheckpointAction::Restore { message_id, id });
         }
         AgentRequest::ListModels { force } => {
-            append_debug_log_line(&format!(
-                "[DEBUG] Worker: Handling ListModels request (force={})",
-                force
-            ));
-            // `/models` 可能触发网络请求（最长 8 秒超时），如果在主循环中 await，
-            // 这段时间内用户发送的 UpdateRuntimeSettings / UpdateProviderConfig 等
-            // 控制请求都会被积压在 channel 里，导致“切换模型卡住”。因此把列表拉取
-            // 放到后台任务，主循环立即继续处理后续请求。
-            let client = agent.client.clone();
-            let tx = tx.clone();
-            // 这个 spawn 的结果**必须**回到 UI —— `awaiting_models` 只在收到
-            // `ModelsList` / `ModelsError` 时清掉。所以下面必须保证任何退出路径
-            // 都发得出消息：panic 被 catch 住并补一条 `ModelsError`。
-            //
-            // 以前裸 `tokio::spawn` + `match`：future 一旦 panic，JoinHandle 没人
-            // await，**一条日志、一条消息都没有**，UI 那边 `awaiting_models` 就永远
-            // 停在 true，模型面板的转圈停不下来。真实事故：日志里出现
-            // `[ListModels] Client state: …` 却再也没有后续，而进程本身活得很好。
-            tokio::spawn(async move {
-                // 整条链路的**硬上限**。
-                //
-                // `active_fetch_timeout()` 只罩住了 `/models` 这一次网络请求。围绕它的
-                // 还有 `ProviderStore::load()`（读 user-settings.json + 从 cwd 往上找
-                // 项目级覆盖）、上下文窗口缓存灌盘、模型列表落盘 —— 这些**都没有超时**。
-                // 在 WSL 的 `/mnt/h` 上，任何一次文件 I/O 卡住，整条链路就永远不返回：
-                // 真实事故里日志停在 `[ListModels] Client state: …` 之后 70 多秒毫无
-                // 动静，而进程本身活得好好的（`base_url=https://api.apinex.bond`，8 秒
-                // 的网络超时早该生效了，卡的是别处）。
-                //
-                // 所以把"拉一次模型列表"整体圈进一个 deadline：超时也要**带着已经拿到的
-                // 结果回去**，而不是让 UI 干等。
-                let reply = AssertUnwindSafe(async {
-                    match tokio::time::timeout(
-                        crate::agent::model_list::whole_list_timeout(),
-                        crate::agent::model_list::list_models_with_mode(&client, force),
-                    )
-                    .await
-                    {
-                        Ok(inner) => inner,
-                        Err(_) => {
-                            append_debug_log_line(&format!(
-                                "[DEBUG] Worker: ListModels exceeded the whole-request \
-                                 deadline ({}s); returning whatever was gathered",
-                                crate::agent::model_list::whole_list_timeout().as_secs()
-                            ));
-                            // 超时不是"没有结果"：把磁盘缓存里的那份交回去，面板照样
-                            // 有东西看。拿不到才让调用方去显示错误。
-                            Ok(crate::agent::model_list::stale_snapshot_for(&client))
-                        }
-                    }
-                })
-                .catch_unwind()
-                .await;
-                match reply {
-                    Ok(Ok(result)) => {
-                        append_debug_log_line(&format!(
-                            "[DEBUG] Worker: ListModels success, count={}, cache_age={:?}",
-                            result.models.len(),
-                            result.cache_age_secs
-                        ));
-                        // 列表是刚从 store 扇出来的，所以顺手把 provider 名单也
-                        // 同步一次，两者必须看到同一份配置。
-                        //
-                        // 不发的话，UI 手里的 `configured_providers` 会停在启动那一刻：
-                        // 外部工具（cc switch 之类）直接改配置新增的 provider，它的模型
-                        // 会出现在列表里、归属也写得清清楚楚，但 `ChatState::
-                        // provider_is_live` 却判它是已死的 —— 于是那个本来能用的模型
-                        // 反而不被采信，退到当前 provider 上。这就是"刚加完 provider
-                        // 就切不过去"的来源。
-                        let store = crate::core::config::provider_store::ProviderStore::new();
-                        let ids = store.configured_provider_ids().await.unwrap_or_default();
-                        let _ = tx.send(StreamMessage::ConfiguredProviders(ids)).await;
-                        let _ = tx
-                            .send(StreamMessage::ModelsList {
-                                models: result.models,
-                                cache_age_secs: result.cache_age_secs,
-                            })
-                            .await;
-                    }
-                    Ok(Err(e)) => {
-                        append_debug_log_line(&format!("[DEBUG] Worker: ListModels failed: {}", e));
-                        let _ = tx.send(StreamMessage::ModelsError(e)).await;
-                    }
-                    Err(_) => {
-                        append_debug_log_line(
-                            "[DEBUG] Worker: ListModels panicked; replying with ModelsError so \
-                             the UI stops waiting",
-                        );
-                        let _ = tx
-                            .send(StreamMessage::ModelsError(
-                                "Model list request failed unexpectedly.".to_string(),
-                            ))
-                            .await;
-                    }
-                }
-            });
+            handle_list_models_request(agent, tx, force).await;
         }
         AgentRequest::PluginToolsRefresh => {
             agent.refresh_plugin_tools().await;
@@ -180,20 +116,8 @@ pub async fn handle_request(
             is_openai_compatible,
             model,
         } => {
-            let key_preview = api_key.as_ref().map(|k| {
-                if k.len() > 8 {
-                    format!("{}...{}", &k[..4], &k[k.len() - 4..])
-                } else if k == "API_KEY_NOT_SET" {
-                    "API_KEY_NOT_SET".to_string()
-                } else {
-                    "***".to_string()
-                }
-            });
-            append_debug_log_line(&format!(
-                "[Worker] UpdateProviderConfig: provider={:?}, api_key={:?}, base_url={:?}, openai_compatible={:?}, model={:?}",
-                provider_id, key_preview, base_url, is_openai_compatible, model
-            ));
-            agent.update_provider_config(
+            handle_update_provider_config(
+                agent,
                 provider_id,
                 api_key,
                 base_url,
@@ -209,14 +133,18 @@ pub async fn handle_request(
         AgentRequest::AppendContext { content } => {
             agent.append_session_context(content);
         }
-        AgentRequest::SendMessage { .. } => {
-            // Handled in worker main loop
-        }
-        AgentRequest::ToggleYoloMode => {
-            let new_mode = agent.toggle_yolo_mode();
-            let _ = tx
-                .send(StreamMessage::ApprovalModeChanged { mode: new_mode })
+        AgentRequest::RunSubtask {
+            task,
+            description,
+            response,
+        } => {
+            let result = agent
+                .spawn_forked_background_subtask(task, description)
                 .await;
+            let _ = response.send(result).await;
+        }
+        AgentRequest::SendMessage { .. } | AgentRequest::SendUserInput { .. } => {
+            // Handled in worker main loop
         }
         AgentRequest::SetApprovalMode(mode) => {
             agent.set_approval_mode(mode.clone());
@@ -229,6 +157,14 @@ pub async fn handle_request(
                 count
             ));
         }
+        AgentRequest::GetAutoClassifierStats { response } => {
+            // PolicyEngine 活在 MessageBus 里，统计只能从那儿取。
+            let stats = agent
+                .policy_auto_classifier_stats()
+                .await
+                .unwrap_or_else(crate::core::auto_mode::service::ClassifierStats::default);
+            let _ = response.send(Ok(stats)).await;
+        }
         AgentRequest::SetThinkingEffort(effort) => {
             apply_runtime_settings_and_persist(
                 agent,
@@ -237,84 +173,18 @@ pub async fn handle_request(
             )
             .await;
         }
-        AgentRequest::Compress { message_id } => {
-            let _ = tx
-                .send(StreamMessage::Start {
-                    message_id,
-                    kind: StreamStartKind::Operation,
-                })
-                .await;
-            match agent.compress_context().await {
-                Ok(msg) => {
-                    let _ = tx
-                        .send(StreamMessage::Content {
-                            message_id,
-                            content: msg,
-                        })
-                        .await;
-                    let _ = tx.send(StreamMessage::Done { message_id }).await;
-                }
-                Err(e) => {
-                    let _ = tx
-                        .send(StreamMessage::Error {
-                            message_id,
-                            error: e.to_string(),
-                        })
-                        .await;
-                }
-            }
+        AgentRequest::Compress {
+            message_id,
+            instructions,
+        } => {
+            handle_compress_request(agent, tx, message_id, instructions).await;
         }
         AgentRequest::ResetSession => {
+            agent.hook_once_ledger().reset_session().await;
             agent.clear_session_context();
         }
         AgentRequest::LensRebuild { message_id, enrich } => {
-            let _ = tx
-                .send(StreamMessage::Start {
-                    message_id,
-                    kind: StreamStartKind::Operation,
-                })
-                .await;
-            let storage = crate::core::config::storage::Storage::new(
-                std::env::current_dir().unwrap_or_default(),
-            );
-            let profile = crate::core::context::lens_service::scope_profile();
-            let outcome = if enrich {
-                let client = agent.get_client();
-                crate::core::context::lens_service::rebuild_enriched(&storage, profile, &client)
-                    .await
-                    .map(|(r, n)| {
-                        format!(
-                            "# StarLens build (enriched)\n\n- indexed: {}\n- enriched (F/R/S): {}\n- observed: {}\n- excluded: {}",
-                            r.stats.indexed, n, r.stats.observed, r.stats.excluded
-                        )
-                    })
-            } else {
-                crate::core::context::lens_service::rebuild(&storage, profile).map(|r| {
-                    format!(
-                        "# StarLens build\n\n- indexed: {}\n- observed: {}\n- excluded: {}",
-                        r.stats.indexed, r.stats.observed, r.stats.excluded
-                    )
-                })
-            };
-            match outcome {
-                Ok(msg) => {
-                    let _ = tx
-                        .send(StreamMessage::Content {
-                            message_id,
-                            content: msg,
-                        })
-                        .await;
-                    let _ = tx.send(StreamMessage::Done { message_id }).await;
-                }
-                Err(e) => {
-                    let _ = tx
-                        .send(StreamMessage::Error {
-                            message_id,
-                            error: e.to_string(),
-                        })
-                        .await;
-                }
-            }
+            handle_lens_rebuild(agent, tx, message_id, enrich).await;
         }
         AgentRequest::LoadConfiguredProviders => {
             // 这里只加载 provider 菜单元数据。启动时的 model/provider 已在构造 StarAgent
@@ -323,6 +193,9 @@ pub async fn handle_request(
             let store = crate::core::config::provider_store::ProviderStore::new();
             let ids = store.configured_provider_ids().await.unwrap_or_default();
             let _ = tx.send(StreamMessage::ConfiguredProviders(ids)).await;
+        }
+        AgentRequest::InitAgentMail { response } => {
+            handle_init_agent_mail(agent, response).await;
         }
         AgentRequest::ToolConfirmationResponse {
             tool_calls,
@@ -376,10 +249,14 @@ pub async fn handle_request(
         AgentRequest::RestoreSession {
             messages,
             pending_local_context,
-            response,
         } => {
+            agent.hook_once_ledger().reset_session().await;
             agent.replace_session_context(messages, pending_local_context);
-            let _ = response.send(Ok(())).await;
+            let _ = tx.send(StreamMessage::SessionRestoreFinished(Ok(()))).await;
+        }
+        AgentRequest::ChangeWorkingDirectory { path, response } => {
+            let result = agent.change_working_directory(&path).await;
+            let _ = response.send(result).await;
         }
         AgentRequest::GenerateNote {
             kind,
@@ -390,7 +267,7 @@ pub async fn handle_request(
             // 结果经 NoteGenerated 回 UI（session.rs 的 deferred 路径同样直等）。
             let content = match agent.generate_note(kind, question).await {
                 Ok(text) => text,
-                Err(e) => format!("⚠️ {}", e),
+                Err(e) => format!("{}", e),
             };
             let _ = tx
                 .send(StreamMessage::NoteGenerated {
@@ -417,6 +294,322 @@ pub async fn handle_request(
 
 /// 发送已被后续排队更新完全覆盖的确认。此路径刻意不调用 agent 的应用入口，
 /// 也绝不能启动 settings 文件持久化。
+/// 拉取模型列表并把结果回送 UI；超时或 panic 都必须给出终态消息。
+async fn handle_list_models_request(
+    agent: &mut StarAgent,
+    tx: &mpsc::Sender<StreamMessage>,
+    force: bool,
+) {
+    append_debug_log_line(&format!(
+        "[DEBUG] Worker: Handling ListModels request (force={})",
+        force
+    ));
+    // `/models` 可能触发网络请求（最长 8 秒超时），如果在主循环中 await，
+    // 这段时间内用户发送的 UpdateRuntimeSettings / UpdateProviderConfig 等
+    // 控制请求都会被积压在 channel 里，导致“切换模型卡住”。因此把列表拉取
+    // 放到后台任务，主循环立即继续处理后续请求。
+    let client = agent.client.clone();
+    let tx_in_task = tx.clone();
+    // 这个 spawn 的结果**必须**回到 UI —— `awaiting_models` 只在收到
+    // `ModelsList` / `ModelsError` 时清掉。所以下面必须保证任何退出路径
+    // 都发得出消息：panic 被 catch 住并补一条 `ModelsError`。
+    //
+    // 以前裸 `tokio::spawn` + `match`：future 一旦 panic，JoinHandle 没人
+    // await，**一条日志、一条消息都没有**，UI 那边 `awaiting_models` 就永远
+    // 停在 true，模型面板的转圈停不下来。真实事故：日志里出现
+    // `[ListModels] Client state: …` 却再也没有后续，而进程本身活得很好。
+    //
+    // spawn 结束时把「列表非空」带回外层：外层据此重算上下文策略
+    // （agent 不允许跨 spawn 持有 &mut 引用，见下方 refresh_targets 处注释）。
+    let (fetch_tx, mut fetch_rx) = tokio::sync::oneshot::channel::<bool>();
+    tokio::spawn(async move {
+        // 整条链路的**硬上限**。
+        //
+        // `active_fetch_timeout()` 只罩住了 `/models` 这一次网络请求。围绕它的
+        // 还有 `ProviderStore::load()`（读 user-settings.json + 从 cwd 往上找
+        // 项目级覆盖）、上下文窗口缓存灌盘、模型列表落盘 —— 这些**都没有超时**。
+        // 在 WSL 的 `/mnt/h` 上，任何一次文件 I/O 卡住，整条链路就永远不返回：
+        // 真实事故里日志停在 `[ListModels] Client state: …` 之后 70 多秒毫无
+        // 动静，而进程本身活得好好的（`base_url=https://api.apinex.bond`，8 秒
+        // 的网络超时早该生效了，卡的是别处）。
+        //
+        // 所以把"拉一次模型列表"整体圈进一个 deadline：超时也要**带着已经拿到的
+        // 结果回去**，而不是让 UI 干等。
+        let reply = AssertUnwindSafe(async {
+            match tokio::time::timeout(
+                crate::agent::model_list::whole_list_timeout(),
+                crate::agent::model_list::list_models_with_mode(&client, force),
+            )
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => {
+                    append_debug_log_line(&format!(
+                        "[DEBUG] Worker: ListModels exceeded the whole-request \
+                                 deadline ({}s); returning whatever was gathered",
+                        crate::agent::model_list::whole_list_timeout().as_secs()
+                    ));
+                    // 超时不是"没有结果"：把磁盘缓存里的那份交回去，面板照样
+                    // 有东西看。拿不到才让调用方去显示错误。
+                    Ok(crate::agent::model_list::stale_snapshot_for(&client))
+                }
+            }
+        })
+        .catch_unwind()
+        .await;
+        match reply {
+            Ok(Ok(result)) => {
+                append_debug_log_line(&format!(
+                    "[DEBUG] Worker: ListModels success, count={}, cache_age={:?}",
+                    result.models.len(),
+                    result.cache_age_secs
+                ));
+                // 列表是刚从 store 扇出来的，所以顺手把 provider 名单也
+                // 同步一次，两者必须看到同一份配置。
+                //
+                // 不发的话，UI 手里的 `configured_providers` 会停在启动那一刻：
+                // 外部工具（cc switch 之类）直接改配置新增的 provider，它的模型
+                // 会出现在列表里、归属也写得清清楚楚，但 `ChatState::
+                // provider_is_live` 却判它是已死的 —— 于是那个本来能用的模型
+                // 反而不被采信，退到当前 provider 上。这就是"刚加完 provider
+                // 就切不过去"的来源。
+                let store = crate::core::config::provider_store::ProviderStore::new();
+                let ids = store.configured_provider_ids().await.unwrap_or_default();
+                let _ = tx_in_task
+                    .send(StreamMessage::ConfiguredProviders(ids))
+                    .await;
+                // 模型能力的目录缓存（context_window / safe cap）在
+                // `list_models_with_mode` 内已经更新。外层（spawn 之外）
+                // 会在拿到非空列表时重算上下文策略。缓存命中路径
+                // （`cache_age_secs` 有值）同样算"有结果"。
+                let has_models = !result.models.is_empty() || result.cache_age_secs.is_some();
+                let _ = tx_in_task
+                    .send(StreamMessage::ModelsList {
+                        models: result.models,
+                        cache_age_secs: result.cache_age_secs,
+                    })
+                    .await;
+                let _ = fetch_tx.send(has_models);
+            }
+            Ok(Err(e)) => {
+                append_debug_log_line(&format!("[DEBUG] Worker: ListModels failed: {}", e));
+                let _ = tx_in_task.send(StreamMessage::ModelsError(e)).await;
+            }
+            Err(_) => {
+                append_debug_log_line(
+                    "[DEBUG] Worker: ListModels panicked; replying with ModelsError so \
+                             the UI stops waiting",
+                );
+                let _ = tx_in_task
+                    .send(StreamMessage::ModelsError(
+                        "Model list request failed unexpectedly.".to_string(),
+                    ))
+                    .await;
+                let _ = fetch_tx.send(false);
+            }
+        }
+    });
+
+    // 模型能力的目录缓存（context_window / safe cap）已由
+    // `list_models_with_mode` 灌进内存。若会话的上下文策略还停在
+    // built-in fallback（缓存冷时 `StarAgent::new` 算不出真实窗口），
+    // 现在重算一次，让压缩阈值对齐模型的真实上下文 —— 不然 1M 模型
+    // 会按 200K 的默认窗口收窄压缩预算，真正需要的压缩反而迟来。
+    //
+    // 发全 None 的 mutation 即可：`apply_runtime_settings` 对
+    // `context_window: None` 保留 requested 选择、按新 evidence 重算
+    // policy，并把 ack 发回 UI。revision 是 legacy 0（不占 UI 的单调
+    // 序列）、persistence 会话限定（不覆写用户的设置文件）。
+    //
+    // 拉取在后台跑，外层不阻塞地探一次结果：没回来就跳过 —— 拉到之后
+    // 用户随便发一条消息，后续 ListModels（面板/其他路径）还会再走到这。
+    // 典型时序下本地缓存几乎立即命中，几乎每次都能赶上。
+    if let Ok(has_models) = fetch_rx.try_recv() {
+        if has_models {
+            apply_runtime_settings_and_persist(
+                agent,
+                tx,
+                RuntimeSettingsMutation {
+                    ui_revision: RuntimeSettingsMutation::LEGACY_UI_REVISION,
+                    persistence:
+                        crate::runtime::messages::RuntimeSettingsPersistencePolicy::SessionOnly,
+                    model: None,
+                    context_window: None,
+                    thinking_effort: None,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// 更新 provider 配置并记录脱敏日志。
+fn handle_update_provider_config(
+    agent: &mut StarAgent,
+    provider_id: Option<String>,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    is_openai_compatible: Option<bool>,
+    model: Option<String>,
+) {
+    let key_preview = api_key.as_ref().map(|k| {
+        if k.len() > 8 {
+            format!("{}...{}", &k[..4], &k[k.len() - 4..])
+        } else if k == "API_KEY_NOT_SET" {
+            "API_KEY_NOT_SET".to_string()
+        } else {
+            "***".to_string()
+        }
+    });
+    append_debug_log_line(&format!(
+                "[Worker] UpdateProviderConfig: provider={:?}, api_key={:?}, base_url={:?}, openai_compatible={:?}, model={:?}",
+                provider_id, key_preview, base_url, is_openai_compatible, model
+            ));
+    agent.update_provider_config(provider_id, api_key, base_url, is_openai_compatible, model);
+}
+
+/// 压缩上下文并把 Start/Trace/Content/Done/Error 回送 UI。
+pub(super) async fn handle_compress_request(
+    agent: &mut StarAgent,
+    tx: &mpsc::Sender<StreamMessage>,
+    message_id: u64,
+    instructions: Option<String>,
+) {
+    let _ = tx
+        .send(StreamMessage::Start {
+            message_id,
+            kind: StreamStartKind::Operation,
+        })
+        .await;
+    let outcome = agent
+        .compress_context_with_stats(instructions.as_deref())
+        .await;
+    for content in agent.hook_once_ledger().take_notes() {
+        let _ = tx
+            .send(StreamMessage::AssistantNote {
+                message_id,
+                content,
+            })
+            .await;
+    }
+    match outcome {
+        Ok((msg, trace_payload)) => {
+            if let Some(payload) = trace_payload {
+                let _ = tx
+                    .send(StreamMessage::Trace {
+                        message_id,
+                        event: "auto_compact".to_string(),
+                        payload,
+                    })
+                    .await;
+            }
+            let _ = tx
+                .send(StreamMessage::Content {
+                    message_id,
+                    content: msg,
+                })
+                .await;
+            let _ = tx.send(StreamMessage::Done { message_id }).await;
+        }
+        Err(e) => {
+            let _ = tx
+                .send(StreamMessage::Error {
+                    message_id,
+                    error: e.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
+/// 重建 StarLens 索引并把结果/Done/Error 回送 UI。
+async fn handle_lens_rebuild(
+    agent: &mut StarAgent,
+    tx: &mpsc::Sender<StreamMessage>,
+    message_id: u64,
+    enrich: bool,
+) {
+    let _ = tx
+        .send(StreamMessage::Start {
+            message_id,
+            kind: StreamStartKind::Operation,
+        })
+        .await;
+    let storage =
+        crate::core::config::storage::Storage::new(std::env::current_dir().unwrap_or_default());
+    let profile = crate::core::context::lens_service::scope_profile();
+    let outcome = if enrich {
+        let client = agent.get_client();
+        crate::core::context::lens_service::rebuild_enriched(&storage, profile, &client)
+                    .await
+                    .map(|(r, n)| {
+                        format!(
+                            "# StarLens build (enriched)\n\n- indexed: {}\n- enriched (F/R/S): {}\n- observed: {}\n- excluded: {}",
+                            r.stats.indexed, n, r.stats.observed, r.stats.excluded
+                        )
+                    })
+    } else {
+        crate::core::context::lens_service::rebuild(&storage, profile).map(|r| {
+            format!(
+                "# StarLens build\n\n- indexed: {}\n- observed: {}\n- excluded: {}",
+                r.stats.indexed, r.stats.observed, r.stats.excluded
+            )
+        })
+    };
+    match outcome {
+        Ok(msg) => {
+            let _ = tx
+                .send(StreamMessage::Content {
+                    message_id,
+                    content: msg,
+                })
+                .await;
+            let _ = tx.send(StreamMessage::Done { message_id }).await;
+        }
+        Err(e) => {
+            let _ = tx
+                .send(StreamMessage::Error {
+                    message_id,
+                    error: e.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
+/// 启动 AgentMail listener 并回送绑定地址/唤醒信号/peers。
+async fn handle_init_agent_mail(
+    agent: &StarAgent,
+    response: tokio::sync::mpsc::Sender<Result<InitAgentMailResult, String>>,
+) {
+    // AgentMail 装配（listener + 局域网发现）统一走
+    // `start_mail_surface`：幂等，headless 路径已在 build_runtime_services
+    // 里调过，这里拿到的是同一份状态。默认关闭；开了也只是回环绑定 ——
+    // 安全闸门在 MailServerConfig::is_safe_to_start 里，非回环无密钥直接
+    // 拒绝启动。失败不致命：单机/局域网互通是增量能力，折日志即可。
+    // 到信信号属于现有 hub，不能另建一个没有投递者的 UI 信号。
+    let wakeup = match agent.agent_hub() {
+        Some(hub) => hub.lock().await.wakeup_signal(),
+        None => MailWakeupSignal::new(),
+    };
+    let result = match agent.agent_hub() {
+        None => Err("hub missing".to_string()),
+        Some(hub) => {
+            let surface = crate::agent::messaging::remote::start_mail_surface(hub).await;
+            surface.bound.ok_or_else(|| {
+                "listener not started (STAR_AGENT_MAIL_ENABLED unset or unsafe config)".to_string()
+            })
+        }
+    };
+    let peers = crate::agent::messaging::remote::PeerMailClient::from_env().peer_base_urls();
+    let result = InitAgentMailResult {
+        bound: result.ok(),
+        wakeup,
+        peers,
+    };
+    let _ = response.send(Ok(result)).await;
+}
+
 pub(crate) async fn acknowledge_superseded_runtime_settings(
     agent: &StarAgent,
     tx: &mpsc::Sender<StreamMessage>,
@@ -649,7 +842,7 @@ async fn handle_tool_confirmation_response(
                 .await;
 
             let default_timeout_secs = match tool_call.function.name.as_str() {
-                "smart_edit" | "skill" => 240,
+                "SmartEdit" | "Skill" => 240,
                 "Bash" | "shell" => 120,
                 _ => 180,
             };
@@ -691,6 +884,7 @@ async fn handle_tool_confirmation_response(
                         output: None,
                         error: Some(e.to_string()),
                         data: None,
+                        llm_content: None,
                     };
                     agent.append_tool_result_message(tool_call, &result);
                     let _ = tx
@@ -716,6 +910,7 @@ async fn handle_tool_confirmation_response(
                         data: Some(serde_json::json!({
                             "error_type": "timeout"
                         })),
+                        llm_content: None,
                     };
                     agent.append_tool_result_message(tool_call, &result);
                     let _ = tx
@@ -769,7 +964,7 @@ async fn handle_confirm_tool(
     let message_bus = agent.runtime_message_bus().unwrap_or_else(|| {
         use crate::core::policy::{PolicyEngine, PolicyEngineConfig};
         // 同 worker.rs 的兜底：规则和审批模式都要带上，否则 runtime 缺席时
-        // 用户选的 yolo/plan 会退化成逐次询问。
+        // 用户选的 bypassPermissions/plan 会退化成逐次询问。
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let approval_mode = agent.policy_approval_mode();
         std::sync::Arc::new(crate::core::confirmation_bus::MessageBus::new(
@@ -797,6 +992,296 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
+
+    #[derive(Debug)]
+    struct FailedSummary;
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmClient for FailedSummary {
+        async fn chat_completion(
+            &self,
+            messages: Vec<crate::types::StarMessage>,
+            _tools: Option<Vec<crate::types::StarTool>>,
+        ) -> Result<crate::types::StarResponse, Box<dyn std::error::Error + Send + Sync>> {
+            let prompt = messages[0].content.as_deref().unwrap();
+            assert!(prompt.contains("preserve migration details"));
+            assert!(prompt.contains("early history"));
+            assert!(!prompt.contains("recent message"));
+            Err("HTTP 503: private provider details".into())
+        }
+
+        fn get_model_info(&self) -> Option<crate::llm::ModelInfo> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_compact_failure_keeps_session_and_emits_only_error_after_start() {
+        use crate::types::StarMessage;
+
+        crate::core::i18n::reset_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let mut agent = StarAgent::new_for_runtime_settings_test().await;
+        let inner: &mut crate::agent::Agent = &mut agent;
+        inner.client = inner
+            .client
+            .clone()
+            .with_inner_for_test(Box::new(FailedSummary));
+        inner
+            .config
+            .set_session_hook_root(root.path().to_owned())
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use crate::core::hooks::store::{save_store, HookStore};
+            let hook = serde_json::from_value(serde_json::json!({
+                "name": "record-post", "event": "PostCompact", "matcher": "manual",
+                "command": "touch post-ran", "timeout_secs": 5, "blocking": false,
+                "enabled": true, "created_at": 0, "updated_at": 0
+            }))
+            .unwrap();
+            save_store(root.path(), &HookStore { hooks: vec![hook] })
+                .await
+                .unwrap();
+        }
+        let mut history = vec![StarMessage::user("early history ".repeat(200))];
+        history.extend(vec![StarMessage::assistant("recent message"); 8]);
+        agent.replace_session_context(history, vec!["pending".into()]);
+        let before = serde_json::to_value(agent.session_context_snapshot()).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let focus = Some("preserve migration details".into());
+        handle_compress_request(&mut agent, &tx, 42, focus).await;
+        assert!(matches!(rx.try_recv(), Ok(StreamMessage::Start { .. })));
+        let StreamMessage::Error { message_id, error } = rx.try_recv().unwrap() else {
+            panic!("expected a compression error without a success trace");
+        };
+        assert_eq!(message_id, 42);
+        let reason = crate::llm::LlmErrorKind::ServerError.label();
+        assert_eq!(
+            error,
+            crate::core::i18n::t1("agent.compact.request_failed").replace("{reason}", &reason)
+        );
+        assert!(!error.contains("private provider details"));
+        assert!(rx.try_recv().is_err());
+        assert!(!root.path().join("post-ran").exists());
+        assert_eq!(
+            serde_json::to_value(agent.session_context_snapshot()).unwrap(),
+            before
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_compact_hooks_share_once_across_idle_and_deferred_requests() {
+        use crate::core::hooks::store::{save_store, HookStore};
+        use crate::runtime::session::{apply_deferred_runtime_actions, DeferredRuntimeActions};
+        use crate::types::StarMessage;
+
+        crate::core::i18n::reset_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let mut agent = StarAgent::new_for_runtime_settings_test().await;
+        let inner: &mut crate::agent::Agent = &mut agent;
+        inner.client =
+            inner
+                .client
+                .clone()
+                .with_inner_for_test(Box::new(crate::llm::MockClient::new(Some(
+                    "test summary".into(),
+                ))));
+        agent
+            .config
+            .set_session_hook_root(root.path().to_owned())
+            .unwrap();
+        let hook = |event: &str, matcher: &str, command: &str| {
+            serde_json::from_value(serde_json::json!({
+                "name": matcher, "event": event, "matcher": matcher, "command": command,
+                "timeout_secs": 5, "blocking": false, "enabled": true, "once": true,
+                "created_at": 0, "updated_at": 0
+            }))
+            .unwrap()
+        };
+        let hooks = vec![
+            hook(
+                "PreCompact",
+                "manual",
+                r#"printf '%s' '{"continue":false,"stopReason":"hold"}'"#,
+            ),
+            hook(
+                "PreCompact",
+                "manual|auto",
+                r#"printf '%s\n' "$STAR_HOOK_TOOL_ARGUMENTS" >> events"#,
+            ),
+            hook(
+                "PostCompact",
+                "^manual$",
+                r#"printf '%s\n' "$STAR_HOOK_TOOL_ARGUMENTS" >> events; printf '%s' '{"systemMessage":"after","hookSpecificOutput":{"additionalContext":"do not leak"}}'"#,
+            ),
+            hook("PostCompact", "auto", "touch wrong-trigger"),
+        ];
+        save_store(root.path(), &HookStore { hooks }).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let request = |message_id| AgentRequest::Compress {
+            message_id,
+            instructions: None,
+        };
+        // 刚好只剩保留段，不能提前消费一次性 PreCompact。
+        agent.replace_session_context(vec![StarMessage::user("short"); 8], vec![]);
+        handle_request(&mut agent, &tx, request(1)).await;
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Start { .. })));
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamMessage::Content { .. })
+        ));
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Done { .. })));
+
+        // 历史正文要足够长，计入续跑提示后仍能实际减少 token。
+        let history = vec![StarMessage::assistant("history ".repeat(100)); 12];
+        agent.replace_session_context(history, vec![]);
+        handle_request(&mut agent, &tx, request(2)).await;
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Start { .. })));
+        let blocked = rx.try_recv().unwrap();
+        assert!(
+            matches!(&blocked, StreamMessage::Error { error, .. } if error.contains("hold")),
+            "{blocked:?}"
+        );
+        assert_eq!(agent.session_messages.len(), 12);
+        assert!(agent.hook_once_ledger().pending_stop().is_none());
+        assert!(!root.path().join("events").exists());
+
+        let mut deferred = DeferredRuntimeActions::default();
+        deferred.pending_compress_request = Some((3, Some("keep tests".into())));
+        apply_deferred_runtime_actions(&mut agent, &mut deferred, &tx).await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamMessage::Start { message_id: 3, .. })
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(StreamMessage::AssistantNote { content, .. }) if content == "after")
+        );
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Trace { .. })));
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamMessage::Content { .. })
+        ));
+        assert!(matches!(rx.recv().await, Some(StreamMessage::Done { .. })));
+        let log = std::fs::read_to_string(root.path().join("events")).unwrap();
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["trigger"], "manual");
+        assert_eq!(events[0]["custom_instructions"], "keep tests");
+        assert_eq!(events[1]["trigger"], "manual");
+        assert!(events[1]["after_tokens"].is_number());
+        assert!(!root.path().join("wrong-trigger").exists());
+        assert!(agent.hook_once_ledger().drain_results_since(0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_subagent_input_uses_shared_registry_and_preserves_native_payload() {
+        use crate::agent::messaging::AsyncMessageQueue;
+        use crate::core::config::{Config, ConfigParameters};
+        use crate::types::{ImageAttachment, InputIntent, UserInput};
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        for with_registry in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = Config::new(ConfigParameters {
+                target_dir: directory.path().to_owned(),
+                core_tools: Some(Vec::new()),
+                mcp_enabled: Some(false),
+                enable_agents: Some(false),
+                ..Default::default()
+            });
+            config.initialize().await.unwrap();
+            let mut agent = StarAgent::new(
+                "test-api-key",
+                Some("test-model".into()),
+                Some("http://127.0.0.1:9".to_string()),
+                None,
+                None,
+                Some(Arc::new(config)),
+            )
+            .await
+            .unwrap();
+            if !with_registry {
+                // 先正常构造 agent，再模拟控制面服务缺失，避免夹具先在工具装配时 panic。
+                let mut config = (*agent.config).clone();
+                config.runtime_services = None;
+                agent.config = Arc::new(config);
+            }
+            let tasks = agent.runtime_subagent_tasks();
+            let control = if let Some(tasks) = tasks.as_ref() {
+                let mut registry = tasks.lock().await;
+                registry.register("child", "native input".into(), "unused.txt".into());
+                Some(registry.input_control("child").unwrap())
+            } else {
+                None
+            };
+            let parent_queue = Arc::new(AsyncMessageQueue::new());
+            parent_queue.enqueue((99, "parent only".into())).unwrap();
+            let parent_signal = Arc::new(tokio::sync::Notify::new());
+            agent.set_steering_queue(parent_queue.clone());
+            agent.set_steering_signal(parent_signal.clone());
+            let snapshot = agent.session_context_snapshot();
+            let (tx, mut events) = mpsc::channel(1);
+            let input = UserInput {
+                text: "/literal !body @child".into(),
+                intent: InputIntent::Literal,
+                images: vec![ImageAttachment {
+                    media_type: "image/png".into(),
+                    data: "child-image".into(),
+                    width: 2,
+                    height: 3,
+                }],
+            };
+            for task_id in ["child", "missing"] {
+                let (response, mut reply) = mpsc::channel(1);
+                assert!(tokio::time::timeout(
+                    Duration::from_secs(2),
+                    handle_request(
+                        &mut agent,
+                        &tx,
+                        AgentRequest::SendSubagentInput {
+                            task_id: task_id.into(),
+                            message_id: 42,
+                            input: input.clone(),
+                            response,
+                        },
+                    ),
+                )
+                .await
+                .expect("空闲控制面不应等待子代理运行")
+                .is_none());
+                let result = reply.try_recv().expect("必须及时返回入队回执");
+                if with_registry && task_id == "child" {
+                    assert_eq!(result, Ok(()));
+                    let control = control.as_ref().unwrap();
+                    assert_eq!(control.queue.try_next(), Some((42, input.clone())));
+                    assert!(control.queue.try_next().is_none());
+                    assert!(control.signal.notified().now_or_never().is_some());
+                } else {
+                    let error = result.expect_err("无注册表或无效 ID 必须拒绝");
+                    assert!(error.contains(if with_registry {
+                        "not found"
+                    } else {
+                        "unavailable"
+                    }));
+                }
+            }
+            assert_eq!(parent_queue.try_next(), Some((99, "parent only".into())));
+            assert!(parent_queue.try_next().is_none());
+            assert!(parent_signal.notified().now_or_never().is_none());
+            assert!(!agent.abort_handle().load(Ordering::SeqCst));
+            assert_eq!(
+                serde_json::to_value(agent.session_context_snapshot()).unwrap(),
+                serde_json::to_value(snapshot).unwrap(),
+            );
+            assert!(events.try_recv().is_err());
+        }
+    }
 
     #[tokio::test]
     async fn superseded_settings_acknowledgement_emits_no_persistence_event() {

@@ -67,7 +67,7 @@ impl SkillStorage {
         self.skills.retain(|_, skill| {
             skill
                 .last_used_at
-                .map_or(true, |last_used| last_used > cutoff)
+                .is_none_or(|last_used| last_used > cutoff)
         });
     }
 }

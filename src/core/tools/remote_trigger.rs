@@ -3,7 +3,6 @@ use crate::core::tools::tools::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 #[derive(Clone, Default)]
 pub struct RemoteTriggerTool;
@@ -187,7 +186,7 @@ impl ToolInvocation for RemoteTriggerInvocation {
 
 impl BaseDeclarativeTool for RemoteTriggerTool {
     fn name(&self) -> &str {
-        "remote_trigger"
+        "RemoteTrigger"
     }
 
     fn display_name(&self) -> &str {

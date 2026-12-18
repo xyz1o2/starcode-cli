@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::store::{matcher_matches, ManagedHook, ManagedHookEvent};
+use super::store::{ManagedHook, ManagedHookEvent};
 
 /// CC 对 `command` 类 hook 的默认超时（秒）。`runner.rs` 另有 1000ms 下限。
 const DEFAULT_COMMAND_HOOK_TIMEOUT_SECS: u64 = 600;
@@ -77,8 +77,7 @@ fn parse_settings_file(path: &Path) -> Vec<ManagedHook> {
             continue;
         };
 
-        // StarCode 没有的 CC 事件（PermissionRequest、PostCompact、WorktreeCreate
-        // 等 20 多个）在这里被 parse 拒掉并跳过 —— 记一笔，避免用户以为配错了。
+        // 未支持的事件由 parse 拒绝，记一笔日志，避免用户以为配错了。
         let Some(event) = ManagedHookEvent::parse(event_name) else {
             crate::utils::logging::append_debug_log_line(&format!(
                 "[Hooks] {}: StarCode 暂无事件 `{}`，已跳过",
@@ -146,16 +145,22 @@ fn convert_handler(
         return Err("command 为空".to_string());
     }
 
-    // CC 的 exec form：有 args 时 command 是可执行文件、args 是参数数组，且不过
-    // shell。StarCode 只有 `sh -c` 一条路，所以这里拼成一条 shell 命令串 ——
-    // 对绝大多数脚本等价，但含空格/引号的路径需要用户自己加引号。
-    let mut full = command.to_string();
-    if let Some(args) = handler.get("args").and_then(|a| a.as_array()) {
-        for arg in args.iter().filter_map(|a| a.as_str()) {
-            full.push(' ');
-            full.push_str(arg);
-        }
-    }
+    // CC 的 exec form：有 args 时 command 是可执行文件、args 是 argv，由 runner
+    // 直接 exec，不经 shell 解释；没有 args 时仍是 shell form。
+    let args = match handler.get("args") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .map(|a| {
+                    a.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "args 只能包含字符串".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err("args 必须是字符串数组".to_string()),
+    };
 
     let timeout_secs = handler
         .get("timeout")
@@ -164,11 +169,23 @@ fn convert_handler(
         .map(|t| t as u64)
         .unwrap_or(DEFAULT_COMMAND_HOOK_TIMEOUT_SECS);
 
+    // CC 的 `once`：只在本会话第一次命中时执行（runner.rs 负责记状态）。
+    let once = handler
+        .get("once")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // CC 的 `statusMessage`：执行时展示给用户的一行说明；空白串视为没配。
+    let status_message = handler
+        .get("statusMessage")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let matcher_label = matcher.as_deref().unwrap_or("*");
     Ok(Some(ManagedHook {
         name: format!("settings:{}:{}", event.as_str(), matcher_label),
         event,
-        command: full,
+        command: command.to_string(),
         timeout_secs,
         // CC 里 command hook 默认不阻塞：exit 0 无输出即"无意见"，放行到正常
         // 权限流程。blocking 只在 hook 自己 exit 2 时由 runner 处理。
@@ -179,6 +196,17 @@ fn convert_handler(
         source: Some(path.display().to_string()),
         working_dir: None,
         matcher: matcher.clone(),
+        once,
+        status_message,
+        args,
+        run_async: handler
+            .get("async")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        async_rewake: handler
+            .get("asyncRewake")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }))
 }
 
@@ -190,9 +218,11 @@ pub fn load_settings_hooks(cwd: &Path) -> Vec<ManagedHook> {
     let mut out: Vec<ManagedHook> = Vec::new();
     for path in settings_files(cwd) {
         for hook in parse_settings_file(&path) {
-            let dup = out
-                .iter()
-                .any(|existing| existing.event == hook.event && existing.command == hook.command);
+            let dup = out.iter().any(|existing| {
+                existing.event == hook.event
+                    && existing.command == hook.command
+                    && existing.args == hook.args
+            });
             if !dup {
                 out.push(hook);
             }
@@ -204,6 +234,7 @@ pub fn load_settings_hooks(cwd: &Path) -> Vec<ManagedHook> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::hooks::store::matcher_matches;
 
     #[test]
     fn matcher_wildcard_and_absent_match_everything() {
@@ -288,17 +319,39 @@ mod tests {
     }
 
     #[test]
-    fn args_are_appended_to_command() {
+    fn args_are_kept_as_exec_argv() {
         let dir = std::env::temp_dir().join(format!("starcode-hooks-args-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         write_settings(
             &dir,
             r#"{"hooks":{"PostToolUse":[{"hooks":[
-                 {"type":"command","command":"node","args":["fmt.js","--fix"]}]}]}}"#,
+                 {"type":"command","command":"node","args":["my fmt.js","--x=\"a b\"","$(id);|"],
+                  "once":true,"statusMessage":"  Formatting  "},
+                 {"type":"command","command":"legacy.sh --flag"}]}]}}"#,
         );
         let hooks = load_settings_hooks(&dir);
-        assert!(hooks.iter().any(|h| h.command == "node fmt.js --fix"));
+        let exec = hooks
+            .iter()
+            .find(|h| h.command == "node")
+            .expect("exec hook");
+        assert_eq!(
+            exec.args.as_deref(),
+            Some(
+                &[
+                    "my fmt.js".to_string(),
+                    "--x=\"a b\"".into(),
+                    "$(id);|".into()
+                ][..]
+            )
+        );
+        assert!(exec.once);
+        assert_eq!(exec.status_message.as_deref(), Some("Formatting"));
+        let legacy = hooks
+            .iter()
+            .find(|h| h.command == "legacy.sh --flag")
+            .expect("shell hook");
+        assert!(legacy.args.is_none() && !legacy.once && legacy.status_message.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -307,21 +360,65 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("starcode-hooks-ev-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // 用一个**真的**不存在的��件名 —— 断言的是「未知事件被跳过，
+        // 且不连累同文件的合法条目」这件事本身，不是「哪个事件名不存在」。
+        //
+        // 早先这里写的是 `PermissionRequest`，那是在 PermissionRequest 还不
+        // 支持的年代写的；事件补齐之后它变成了合法事件，断言就翻了。
         write_settings(
             &dir,
-            r#"{"hooks":{"PermissionRequest":[{"hooks":[
+            r#"{"hooks":{"NoSuchEvent":[{"hooks":[
                  {"type":"command","command":"nope.sh"}]}],
                      "PreToolUse":[{"hooks":[{"type":"command","command":"ok.sh"}]}]}}"#,
         );
         let hooks = load_settings_hooks(&dir);
         assert!(
             !hooks.iter().any(|h| h.command == "nope.sh"),
-            "StarCode 没有 PermissionRequest 事件，应跳过"
+            "未知事件名应被跳过"
         );
         assert!(
             hooks.iter().any(|h| h.command == "ok.sh"),
             "同文件里的合法事件不该被坏条目连累"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 补齐的 Claude Code 兼容事件必须真的能被 settings.json 认出来 ——
+    /// 它们之前只存在于一个不参与编译的文件里，看着像支持，实际不是。
+    #[test]
+    fn claude_code_compatible_events_are_loadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "starcode-hooks-cc-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_settings(
+            &dir,
+            r#"{"hooks":{
+                 "PermissionRequest":[{"hooks":[{"type":"command","command":"perm.sh"}]}],
+                 "PermissionDenied":[{"hooks":[{"type":"command","command":"denied.sh"}]}],
+                 "PostToolUseFailure":[{"hooks":[{"type":"command","command":"fail.sh"}]}],
+                 "StopFailure":[{"hooks":[{"type":"command","command":"stopfail.sh"}]}],
+                 "SubagentStart":[{"hooks":[{"type":"command","command":"substart.sh"}]}],
+                 "PostCompact":[{"hooks":[{"type":"command","command":"compact.sh"}]}]
+               }}"#,
+        );
+        let hooks = load_settings_hooks(&dir);
+        for command in [
+            "perm.sh",
+            "denied.sh",
+            "fail.sh",
+            "stopfail.sh",
+            "substart.sh",
+            "compact.sh",
+        ] {
+            assert!(
+                hooks.iter().any(|h| h.command == command),
+                "事件 {command} 没被加载：{hooks:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

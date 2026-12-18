@@ -1,7 +1,8 @@
 [package]
 name = "starcode-cli"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
 default-run = "starcode-cli"
 
 [[bin]]
@@ -31,7 +32,7 @@ serde_json = "1.0"
 # osc52: 打开 crossterm 的 `clipboard::CopyToClipboard`。SSH/WSL 下 `arboard` 写的是
 #       远端剪贴板（必然不是用户想要的那个），OSC 52 由本地终端程序接收，才是那条路。
 crossterm = { version = "0.29", features = ["use-dev-tty", "bracketed-paste", "osc52"] }
-ratatui = "0.30"
+ratatui = { version = "0.30", features = ["layout-cache"] }
 
 # Third-party widgets
 # 0.13 起默认 feature `crossterm` 即 crossterm 0.29；`crossterm_0_28` 是降级用的可选项。
@@ -46,6 +47,14 @@ pulldown-cmark = "0.13"
 # File operations
 tokio-util = "0.7"
 walkdir = "2.5"
+
+# AgentMail 局域网互通（agent/messaging/remote.rs）：hyper 1.x 服务器 + body 工具
+# + TokioIo 适配（hyper-util 把 tokio TcpStream 适配给 hyper 1.x 的 rt trait）。
+# 均已在依赖树里（reqwest 传递依赖），声明直接版本以稳定 BUILD。
+hyper = { version = "1.12", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
 
 # Environment variables
 dotenvy = "0.15"
@@ -107,9 +116,6 @@ base64 = "0.23"
 # Random jitter for retry logic
 rand = "0.10"
 
-# Error handling
-anyhow = "1.0"
-
 # Lazy static initialization
 once_cell = "1.21"
 
@@ -118,6 +124,10 @@ parking_lot = "0.12"
 
 # LRU cache for query result caching
 lru = "0.18"
+
+# CallGraph persistence. `bundled` 自带 sqlite3 源码，Windows 上不依赖系统安装，
+# 也不需要探测 DLL —— 见 docs/callgraph-persistence-design.zh-CN.md §9。
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 # JSON Schema validation
 jsonschema = "0.58"
@@ -136,7 +146,10 @@ arboard = "3.6"
 zeroize = { version = "1.9", features = ["derive"] }
 rust-embed = "8.13"
 lsp-types = "0.97"
-image = "0.25"
+# 只用 PNG/JPEG（剪贴板截图保存）。default-features 会拽进 AVIF 编码器
+# （ravif → rav1e → av-scenechange），其 build script 在 seccomp 沙箱里跑不了
+# —— blaze 装载 workspace 就死在这。关掉用不到的格式。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 html2text = "0.17"
 readability-rust = "0.1.0"
 scraper = "0.27"
@@ -170,7 +183,16 @@ thread-priority = "3.1"
 # Multi-provider LLM support (unified provider abstraction)
 # rig-core provides core provider abstractions without heavy companion dependencies
 # Disable default features to reduce dependencies (no epub, pdf, rayon, websocket, etc.)
-rig-core = { version = "0.42", default-features = false, features = ["derive", "reqwest", "rustls"] }
+rig-core = { version = "0.46", default-features = false, features = ["derive", "reqwest", "rustls"] }
+rig-reqwest = { version = "0.46", default-features = false, features = ["rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+# 工作流在取消、超时或执行 future 被丢弃时回收独立进程组。
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 凭据写入直接调用系统 API，避免秘密进入 security 子进程 argv。
+security-framework = "3.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_SystemServices"] }

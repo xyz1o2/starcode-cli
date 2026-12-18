@@ -4,7 +4,7 @@ use crate::core::config::storage::Storage;
 use crate::core::config::trusted_folders::TrustedFolders;
 use crate::core::policy::ApprovalMode;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const DEFAULT_TRUNCATE_TOOL_OUTPUT_THRESHOLD: usize = 4_000_000;
@@ -16,9 +16,18 @@ pub struct Config {
     pub(crate) resume_session: bool,
     pub(crate) sandbox: Option<SandboxConfig>,
     pub(crate) target_dir: PathBuf,
+    /// 会话切目录后的 hook 根；共享 runner 读取同一值，每次任务启动时冻结。
+    session_hook_root: Arc<std::sync::RwLock<PathBuf>>,
+    /// hooks `once` 的会话账本。`Config::clone` 共享同一份（同会话内只跑一次）；
+    /// 子代理派生配置必须调用 `reset_hook_once_ledger` 换成独立账本。
+    pub(crate) hook_once_ledger: crate::core::hooks::runner::OnceLedger,
     pub(crate) debug_mode: bool,
     pub(crate) question: Option<String>,
     pub(crate) core_tools: Option<Vec<String>>,
+    pub(crate) subagent_lifecycle: Option<Arc<crate::agent::hooks::SubagentLifecycle>>,
+    pub(crate) subagent_hooks: Vec<crate::core::hooks::store::ManagedHook>,
+    /// 子代理真实运行目录；仅 worktree 隔离时设置。
+    pub(crate) agent_working_dir: Option<PathBuf>,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) exclude_tools: Option<Vec<String>>,
     pub(crate) tool_discovery_command: Option<String>,
@@ -85,7 +94,7 @@ pub struct Config {
     pub(crate) shell_tool_inactivity_timeout: u64,
     pub(crate) fake_responses: Option<String>,
     pub(crate) record_responses: Option<String>,
-    pub(crate) disable_yolo_mode: bool,
+    pub(crate) disable_bypass_mode: bool,
     pub(crate) pending_include_directories: Vec<String>,
     pub(crate) enable_hooks: bool,
     pub(crate) hooks: Option<HashMap<String, Vec<HookDefinition>>>,
@@ -98,6 +107,20 @@ pub struct Config {
     pub(crate) experimental_jit_context: bool,
     pub(crate) file_filtering: FileFiltering,
     pub recursion_depth: usize,
+    /// 子代理运行类型；用于选择专用提示，不随共享注册表串到其他代理。
+    pub(crate) subagent_type: Option<crate::core::agents::SubagentType>,
+    /// 本 agent 在消息 hub 里的身份（mailbox 键）。
+    ///
+    /// `None` = lead（主 agent，hub 侧固定身份 `"lead"`）。runner 派生
+    /// 子 agent 时在这里填子 agent 的身份（`agent-xxxx` / name），
+    /// `SendMessage` 工具据此确认发件人，worker 才不用老老实实自报家门。
+    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §4/§6 Phase 3/4。
+    pub agent_identity: Option<String>,
+    /// 当前子代理回合由 fork Skill 注入的免确认工具集合。
+    ///
+    /// 这是 child-local 的配置快照；不能放进共享 PolicyEngine 的普通回合
+    /// grant，否则 agent_run 清理下一条消息时会误清或串到父/兄弟代理。
+    pub(crate) child_skill_allowed_tools: Vec<String>,
     /// `-p` 单次执行（headless）：没有 UI 订阅确认总线。
     pub headless: bool,
     pub policy_engine_approval_mode: ApprovalMode,
@@ -109,16 +132,25 @@ impl Config {
     pub fn new(params: ConfigParameters) -> Self {
         let storage = Storage::new(params.target_dir.clone());
         let trusted_folders_manager = TrustedFolders::new().ok();
+        // `permissions` 段的托管开关（`disableBypassPermissionsMode`）。
+        // 这里只取这一个布尔 —— defaultMode 的解析在 main.rs 的启动路径，
+        // 两处各读各的，合流点在下面的 `policy_engine_approval_mode`。
+        let settings_permissions =
+            crate::core::policy::SettingsPermissions::from_project(storage.project_root_ref());
 
         Self {
             trusted_folders_manager,
             session_id: params.session_id,
             resume_session: params.resume_session,
             sandbox: params.sandbox,
+            session_hook_root: Arc::new(std::sync::RwLock::new(params.target_dir.clone())),
             target_dir: params.target_dir,
             debug_mode: params.debug_mode,
             question: params.question,
             core_tools: params.core_tools,
+            subagent_lifecycle: None,
+            subagent_hooks: Vec::new(),
+            agent_working_dir: None,
             allowed_tools: params.allowed_tools,
             exclude_tools: params.exclude_tools,
             tool_discovery_command: params.tool_discovery_command,
@@ -193,8 +225,8 @@ impl Config {
             storage,
             use_write_todos: params.use_write_todos.unwrap_or(true),
             output_settings: params.output.unwrap_or_default(),
-            codebase_investigator_settings: params.codebase_investigator_settings.unwrap_or_else(
-                || CodebaseInvestigatorSettings {
+            codebase_investigator_settings: params.codebase_investigator_settings.unwrap_or(
+                CodebaseInvestigatorSettings {
                     enabled: Some(true),
                     max_num_turns: Some(10),
                     max_time_minutes: Some(3),
@@ -202,8 +234,8 @@ impl Config {
                     model: None,
                 },
             ),
-            introspection_agent_settings: params.introspection_agent_settings.unwrap_or_else(
-                || IntrospectionAgentSettings {
+            introspection_agent_settings: params.introspection_agent_settings.unwrap_or(
+                IntrospectionAgentSettings {
                     enabled: Some(false),
                 },
             ),
@@ -214,7 +246,7 @@ impl Config {
                 * 1000,
             fake_responses: params.fake_responses,
             record_responses: params.record_responses,
-            disable_yolo_mode: params.disable_yolo_mode.unwrap_or(false),
+            disable_bypass_mode: params.disable_bypass_mode.unwrap_or(false),
             pending_include_directories: vec![],
             enable_hooks: params.enable_hooks.unwrap_or(false),
             hooks: params.hooks,
@@ -225,22 +257,77 @@ impl Config {
             skills_support: params.skills_support.unwrap_or(true),
             disabled_skills: params.disabled_skills.unwrap_or_default(),
             experimental_jit_context: params.experimental_jit_context.unwrap_or(false),
-            file_filtering: params.file_filtering.unwrap_or_else(|| FileFiltering {
+            file_filtering: params.file_filtering.unwrap_or(FileFiltering {
                 respect_git_ignore: Some(true),
                 respect_star_ignore: Some(true),
                 enable_recursive_file_search: Some(true),
                 disable_fuzzy_search: Some(false),
             }),
             recursion_depth: params.recursion_depth.unwrap_or(0),
+            subagent_type: None,
+            agent_identity: None,
+            child_skill_allowed_tools: Vec::new(),
             headless: params.headless.unwrap_or(false),
-            policy_engine_approval_mode: params.approval_mode.unwrap_or(ApprovalMode::Default),
+            // 默认档位是 auto（对标 Claude Code 的 auto 模式）。但 auto 免确认写操作，
+            // 受信任检查约束：不受信任的目录退回 default，否则"文件夹信任"这道闸门
+            // 会被默认档位从后门绕过。
+            policy_engine_approval_mode: {
+                let mut mode = params.approval_mode.unwrap_or(ApprovalMode::Auto);
+                let folder_trust = params.folder_trust.unwrap_or(false);
+                let trusted = params.trusted_folder.unwrap_or(false);
+                if folder_trust && !trusted {
+                    mode = ApprovalMode::Default;
+                }
+                // `permissions.disableBypassPermissionsMode: "disable"`（对标 Claude Code）：
+                // 设置写了就压过 CLI flag 和 `defaultMode` —— 这是托管的硬锁，
+                // 能被启动 flag 绕过的话就等于没锁。
+                if (params.disable_bypass_mode.unwrap_or(false)
+                    || settings_permissions.disable_bypass_permissions_mode)
+                    && mode == ApprovalMode::BypassPermissions
+                {
+                    mode = ApprovalMode::Default;
+                }
+                mode
+            },
             runtime_services: None,
+            hook_once_ledger: crate::core::hooks::runner::OnceLedger::new(),
         }
+    }
+
+    /// 子代理派生配置专用：换一份全新的 `once` 账本，使子代理会话独立计数，
+    /// 且不污染（也不被）父会话账本影响。
+    pub(crate) fn reset_hook_once_ledger(&mut self) {
+        self.subagent_lifecycle = None;
+        self.session_hook_root = Arc::new(std::sync::RwLock::new(
+            self.session_hook_root()
+                .unwrap_or_else(|_| self.target_dir.clone()),
+        ));
+        self.hook_once_ledger = crate::core::hooks::runner::OnceLedger::new();
     }
 
     // Getters
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// 当前运行 owner 的 agent 部分：子代理取自身身份，lead 使用 hub 侧固定身份。
+    /// 与 `RunId::same_owner` 的 session+agent 语义保持一致。
+    pub fn agent_identity_or_lead(&self) -> &str {
+        self.agent_identity.as_deref().unwrap_or("lead")
+    }
+
+    /// 构造当前配置的统一运行身份。
+    pub(crate) fn run_identity(
+        &self,
+        run_id: impl Into<String>,
+        originating_tool_call_id: Option<String>,
+    ) -> crate::core::run_identity::RunId {
+        crate::core::run_identity::RunId::root(
+            run_id,
+            self.session_id(),
+            self.agent_identity_or_lead(),
+            originating_tool_call_id,
+        )
     }
     /// 是否通过 `--resume` 选择了已有会话；canonical 上下文由启动器显式安装。
     pub fn is_resume_session(&self) -> bool {
@@ -249,11 +336,53 @@ impl Config {
     pub fn sandbox(&self) -> Option<&SandboxConfig> {
         self.sandbox.as_ref()
     }
+    pub(crate) fn session_hook_root(&self) -> Result<PathBuf, String> {
+        self.session_hook_root
+            .read()
+            .map(|root| root.clone())
+            .map_err(|_| "Session hook directory lock poisoned".to_owned())
+    }
+
+    pub(crate) fn set_session_hook_root(&self, root: PathBuf) -> Result<(), String> {
+        let mut current = self
+            .session_hook_root
+            .write()
+            .map_err(|_| "Session hook directory lock poisoned".to_owned())?;
+        *current = root;
+        Ok(())
+    }
+
+    /// 子代理目录独立于进程 cwd；工具必须重新绑定到这个配置快照。
+    pub(crate) async fn rebind_subagent_directory(&mut self, root: PathBuf) -> Result<(), String> {
+        self.agent_working_dir = Some(root.clone());
+        self.target_dir = root.clone();
+        self.cwd = root.clone();
+        self.storage = Storage::for_worktree(root.clone());
+        self.session_hook_root = Arc::new(std::sync::RwLock::new(root));
+        // runner 在 SubagentStart 前已换账本；重绑定不能丢失启动上下文。
+        let existing = self.runtime_services.clone();
+        let bootstrap =
+            crate::core::config::runtime_bootstrap::build_runtime_services(self, existing.as_ref())
+                .await
+                .map_err(|error| {
+                    format!("Failed to bind subagent tools to working directory: {error}")
+                })?;
+        // 工具读取工作树的状态；任务会话快照由 runner 显式写回发起项目。
+        self.install_runtime_services(bootstrap.services);
+        Ok(())
+    }
+
+    pub(crate) fn agent_working_dir(&self) -> &Path {
+        self.agent_working_dir
+            .as_deref()
+            .unwrap_or(&self.target_dir)
+    }
+
     pub fn target_dir(&self) -> &PathBuf {
         &self.target_dir
     }
     pub fn project_root(&self) -> &PathBuf {
-        &self.target_dir
+        self.storage.project_root_ref()
     }
     pub fn debug_mode(&self) -> bool {
         self.debug_mode
@@ -425,9 +554,6 @@ impl Config {
     pub fn record_responses(&self) -> Option<&String> {
         self.record_responses.as_ref()
     }
-    pub fn disable_yolo_mode(&self) -> bool {
-        self.disable_yolo_mode
-    }
     pub fn enable_hooks(&self) -> bool {
         self.enable_hooks
     }
@@ -476,6 +602,7 @@ impl Config {
         &mut self,
         mode: ApprovalMode,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        // 不受信任的目录只允许 default —— auto 免确认写操作，bypassPermissions 连护栏都没有。
         if !self.is_trusted_folder() && mode != ApprovalMode::Default {
             return Err("Cannot enable privileged approval modes in an untrusted folder.".into());
         }
@@ -489,8 +616,8 @@ impl Config {
             true
         }
     }
-    pub fn is_yolo_mode_disabled(&self) -> bool {
-        self.disable_yolo_mode || !self.is_trusted_folder()
+    pub fn is_bypass_mode_disabled(&self) -> bool {
+        self.disable_bypass_mode || !self.is_trusted_folder()
     }
 
     /// headless（`-p`）下没有 UI 订阅消息总线：需要确认的工具没人应答。
@@ -604,6 +731,14 @@ impl Config {
             .as_ref()
             .map(|services| services.global_state())
     }
+    /// 运行中切模型的 lead 共享槽（Agent 与 SkillTool 共用）。
+    pub(crate) fn runtime_model_switch_cell(
+        &self,
+    ) -> Option<crate::agent::model_switch::ModelSwitchCell> {
+        self.runtime_services
+            .as_ref()
+            .and_then(|services| services.model_switch_cell())
+    }
     pub(crate) fn runtime_notification_queue(
         &self,
     ) -> Option<Arc<tokio::sync::Mutex<crate::agent::subagent::notification::NotificationQueue>>>
@@ -612,6 +747,41 @@ impl Config {
             .as_ref()
             .and_then(|services| services.notification_queue())
     }
+    /// Agent 间消息路由 hub（进程级单例，lead 与 worker 共享）。
+    pub(crate) fn runtime_agent_hub(&self) -> Option<crate::agent::messaging::SharedAgentRouter> {
+        self.runtime_services
+            .as_ref()
+            .and_then(|services| services.agent_hub())
+    }
+    pub(crate) fn runtime_subagent_tasks(
+        &self,
+    ) -> Option<crate::agent::subagent::tasks::SharedSubagentTasks> {
+        self.runtime_services
+            .as_ref()
+            .map(|services| services.subagent_tasks())
+    }
+
+    /// 统一运行注册表；所有长运行工作共用身份与停止语义。
+    pub(crate) fn runtime_run_registry(&self) -> Option<crate::core::run_identity::RunRegistry> {
+        self.runtime_services
+            .as_ref()
+            .map(|services| services.run_registry())
+    }
+
+    pub(crate) fn runtime_mcp_requests(
+        &self,
+    ) -> Option<
+        Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<String, (String, crate::core::mcp::request::RequestId)>,
+            >,
+        >,
+    > {
+        self.runtime_services
+            .as_ref()
+            .map(|services| services.mcp_requests())
+    }
+
     pub fn install_runtime_services(&mut self, runtime_services: RuntimeServices) {
         self.runtime_services = Some(Arc::new(runtime_services));
     }

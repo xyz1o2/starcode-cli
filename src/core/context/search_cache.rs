@@ -1,7 +1,7 @@
 // ── Search Engine Cache Manager ──────────────────────────────────────────────
 //
 // Replaces the global static Mutex caches that were in codebase_search.
-// Uses parking_lot::RwLock (no poisoning) + LRU eviction for bounded memory.
+// Uses parking_lot::RwLock (no poisoning) + true LRU eviction for bounded memory.
 //
 // Architecture decision: caches are owned by ContextEngine and passed to
 // semantic search functions via Arc. When None (standalone/test), caching
@@ -10,9 +10,10 @@
 use super::search_engine::SearchEngine;
 use lru::LruCache;
 use parking_lot::RwLock;
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Cached search engine with validity signal (mtime of index.json).
@@ -23,9 +24,12 @@ pub struct CachedSearchEngine {
 }
 
 /// Maximum number of cached search engines (one per project + budget profile).
-const MAX_CACHED_ENGINES: usize = 3;
+///
+/// 之前是 3，且淘汰是随机的：多项目/多 profile 切换时热点引擎会被无辜踢出，
+/// 下一次检索只能全量重建。改成 LRU + 6 个槽位后热点常驻。
+const MAX_CACHED_ENGINES: usize = 6;
 /// Maximum number of cached query results.
-const MAX_CACHED_QUERIES: usize = 64;
+const MAX_CACHED_QUERIES: usize = 256;
 
 /// 引擎的轻量元信息（不克隆整个引擎），供状态展示与预算核算。
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +37,12 @@ pub struct EngineMeta {
     pub doc_count: usize,
     pub total_bytes: u64,
     pub index_mtime: Option<SystemTime>,
+    /// 索引里是否存在任何 CJK token。
+    ///
+    /// 触发侧的语言闸门要靠它判断"中文关键词有没有可能命中这个代码库"：
+    /// 索引里一个中文 token 都没有时，中文关键词是**数学上**零命中，
+    /// 发过去只会白烧一轮。
+    pub has_cjk_token: bool,
 }
 
 /// `patch_engine` 的结果。
@@ -56,15 +66,76 @@ pub enum PatchOutcome {
 /// correct behaviour for caches where data can always be rebuilt.
 pub struct SearchEngineCacheManager {
     /// Cached pre-built SearchEngines, keyed by (canonical_project_root, budget_profile_key).
-    engine_cache: RwLock<HashMap<(PathBuf, String), CachedSearchEngine>>,
+    ///
+    /// 必须是真正的 LRU：`get_engine` 命中会把条目提到队首，热点项目不会被
+    /// 随机淘汰。原先的 HashMap + `iter().next()` 淘汰等同于随机丢弃。
+    engine_cache: RwLock<LruCache<(PathBuf, String), CachedSearchEngine>>,
     /// LRU query result cache, keyed by (canonical_root, query, index_mtime).
     query_cache: RwLock<LruCache<(PathBuf, String, Option<SystemTime>), String>>,
+    revision: AtomicU64,
+}
+
+/// 进程级共享的搜索引擎缓存。
+///
+/// 以前 `SearchEngineCacheManager` 在 `ContextEngine::new()` 里创建，
+/// 而 `CodebaseSearchTool` 在 runtime_bootstrap 里**独立**创建自己的一份 ——
+/// 两边不是同一个对象。于是：
+/// - watcher 把建好的索引写进 **它那份** cache
+/// - `CodebaseSearchTool` 去读 **自己那份**（永远是空的）
+///
+/// 结果是 `with_cache` 零调用者、`search_cache` 恒为 `None`，
+/// `resolve_engine` 每次都走「无缓存 → 同步全量构建」——
+/// 每次检索重建 851 个文件、10 MB，实测 11 秒；
+/// 而 serve-stale-while-rebuild、增量索引、`is_engine_ready` 全部形同虚设。
+///
+/// 改成进程级单例后，watcher 与工具指向同一个 manager，
+/// 索引只建一次，两边都能读到。
+static SHARED_SEARCH_CACHE: std::sync::LazyLock<Arc<SearchEngineCacheManager>> =
+    std::sync::LazyLock::new(|| Arc::new(SearchEngineCacheManager::new()));
+
+/// 取进程级共享的搜索引擎缓存。
+pub fn shared_search_cache() -> Arc<SearchEngineCacheManager> {
+    SHARED_SEARCH_CACHE.clone()
+}
+
+/// 某个项目根下已缓存的引擎里是否存在 CJK token。
+///
+/// 返回 `None` = 该项目还没有缓存好的引擎（冷启动）—— 调用方应据此**放行**：
+/// "不知道"不等于"不匹配"，据此拦截会把一次本该成功的检索也毙掉。
+///
+/// 只看**内容**不看 mtime：语言构成是代码库的属性，不是某个 revision 的属性。
+/// 索引过期时用旧引擎的判断照样成立。
+pub fn shared_root_has_cjk_token(root: &Path) -> Option<bool> {
+    shared_search_cache().root_has_cjk_token(root)
+}
+
+/// 某个项目根下，这组检索词在索引里的**覆盖率**（0.0 = 一个都没出现过）。
+///
+/// 用途：自动触发的语言闸门。它此前只问"索引里有没有**任何**中文 token" ——
+/// 项目里有一两处中文注释就放行，于是中文 query 照发，必然零命中。
+/// 覆盖率问的是**这组词本身**在不在倒排表里，是能命中的必要条件。
+///
+/// 返回 `None` = 该项目还没有缓存好的引擎（冷启动）—— 调用方据此放行：
+/// "不知道"不等于"不匹配"。
+pub fn shared_root_term_coverage(root: &Path, terms: &[String]) -> Option<f64> {
+    shared_search_cache().root_term_coverage(root, terms)
+}
+
+/// 某个项目根下最常见的标识符（词表锚点，给查询改写用）。
+///
+/// 返回 `None` = 该项目还没有缓存好的引擎（冷启动）—— 此时改写提示里
+/// 没有词表锚点，退回"纯猜"，但仍能工作（只是命中率低）。
+pub fn shared_root_identifier_vocabulary(root: &Path, limit: usize) -> Option<Vec<String>> {
+    shared_search_cache().root_identifier_vocabulary(root, limit)
 }
 
 impl SearchEngineCacheManager {
     pub fn new() -> Self {
         Self {
-            engine_cache: RwLock::new(HashMap::new()),
+            engine_cache: RwLock::new(LruCache::new(
+                NonZeroUsize::new(MAX_CACHED_ENGINES).unwrap(),
+            )),
+            revision: AtomicU64::new(0),
             query_cache: RwLock::new(LruCache::new(
                 NonZeroUsize::new(MAX_CACHED_QUERIES).unwrap(),
             )),
@@ -77,7 +148,9 @@ impl SearchEngineCacheManager {
         key: &(PathBuf, String),
         current_mtime: Option<SystemTime>,
     ) -> Option<SearchEngine> {
-        let cache = self.engine_cache.read();
+        // LruCache::get 需要 &mut，命中即提到最近使用端。搜索结果重建成本很高，
+        // 这里的写锁代价远小于一次全量索引。
+        let mut cache = self.engine_cache.write();
         cache.get(key).and_then(|cached| {
             if cached.index_mtime == current_mtime && current_mtime.is_some() {
                 Some(cached.engine.clone())
@@ -95,18 +168,85 @@ impl SearchEngineCacheManager {
     ) -> Option<(SearchEngine, Option<SystemTime>)> {
         let cache = self.engine_cache.read();
         cache
-            .get(key)
+            .peek(key)
             .map(|cached| (cached.engine.clone(), cached.index_mtime))
     }
 
     /// 引擎的元信息快照（不克隆引擎本体）。
     pub fn engine_meta(&self, key: &(PathBuf, String)) -> Option<EngineMeta> {
         let cache = self.engine_cache.read();
-        cache.get(key).map(|cached| EngineMeta {
+        cache.peek(key).map(|cached| EngineMeta {
             doc_count: cached.engine.doc_count(),
             total_bytes: cached.engine.total_bytes(),
             index_mtime: cached.index_mtime,
+            has_cjk_token: cached.engine.has_cjk_token(),
         })
+    }
+
+    /// 某个项目根下已缓存的引擎里是否存在 CJK token。
+    ///
+    /// 返回 `None` = 该项目还没有缓存好的引擎（冷启动）—— 调用方应据此**放行**：
+    /// "不知道"不等于"不匹配"，据此拦截会把一次本该成功的检索也毙掉。
+    ///
+    /// 只看**内容**不看 mtime：语言构成是代码库的属性，不是某个 revision 的属性。
+    /// 索引过期时用旧引擎的判断照样成立。
+    pub fn root_has_cjk_token(&self, root: &Path) -> Option<bool> {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let cache = self.engine_cache.read();
+        let mut seen = false;
+        let mut has_cjk = false;
+        for ((path, _), cached) in cache.iter() {
+            if *path == canonical {
+                seen = true;
+                has_cjk |= cached.engine.has_cjk_token();
+            }
+        }
+        seen.then_some(has_cjk)
+    }
+
+    /// 某组检索词在这个项目根的索引里的覆盖率（0.0~1.0）。
+    ///
+    /// 与 [`Self::root_has_cjk_token`] 同样的"冷启动返回 `None`"约定：
+    /// 没有引擎就不知道覆盖率，此时不该据此拦下检索。
+    pub fn root_term_coverage(&self, root: &Path, terms: &[String]) -> Option<f64> {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let cache = self.engine_cache.read();
+        let mut coverage: Option<f64> = None;
+        for ((path, _), cached) in cache.iter() {
+            if *path == canonical {
+                // 只看内容不看 mtime：词在不在索引里是代码库的属性。
+                let current = cached.engine.term_coverage(terms);
+                coverage = Some(coverage.map_or(current, |prev| prev.max(current)));
+            }
+        }
+        coverage
+    }
+
+    /// 这个项目根的标识符词表（给查询改写当锚点）。
+    ///
+    /// 与覆盖率同样的"冷启动返回 `None`"约定。
+    pub fn root_identifier_vocabulary(&self, root: &Path, limit: usize) -> Option<Vec<String>> {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let cache = self.engine_cache.read();
+        let mut vocabulary: Option<Vec<String>> = None;
+        for ((path, _), cached) in cache.iter() {
+            if *path == canonical {
+                let current = cached.engine.identifier_vocabulary(limit);
+                vocabulary = Some(match vocabulary {
+                    Some(mut prev) => {
+                        for token in current {
+                            if !prev.contains(&token) {
+                                prev.push(token);
+                            }
+                        }
+                        prev.truncate(limit);
+                        prev
+                    }
+                    None => current,
+                });
+            }
+        }
+        vocabulary
     }
 
     /// 在写锁内对一个已缓存引擎施加增量补丁。
@@ -127,28 +267,86 @@ impl SearchEngineCacheManager {
     where
         F: FnOnce(&mut SearchEngine) -> bool,
     {
-        let mut cache = self.engine_cache.write();
-        let Some(cached) = cache.get_mut(key) else {
-            return PatchOutcome::Missing;
+        // 补丁只修改私有副本；回调 panic 时不留下部分更新的共享引擎。
+        let (mut cached, revision) = {
+            let cache = self.engine_cache.read();
+            let Some(cached) = cache.peek(key) else {
+                return PatchOutcome::Missing;
+            };
+            if cached.index_mtime != expected_mtime {
+                return PatchOutcome::Stale;
+            }
+            (cached.clone(), self.revision())
         };
-        if cached.index_mtime != expected_mtime {
+        let _changed = f(&mut cached.engine);
+        let mut cache = self.engine_cache.write();
+        if self.revision() != revision {
             return PatchOutcome::Stale;
         }
-        let _changed = f(&mut cached.engine);
         cached.index_mtime = new_mtime;
+        cache.put(key.clone(), cached);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.clear_root_queries(&key.0);
         PatchOutcome::Applied
     }
 
     /// Store a search engine in the cache. Evicts oldest entry if at capacity.
     pub fn put_engine(&self, key: (PathBuf, String), cached: CachedSearchEngine) {
         let mut cache = self.engine_cache.write();
-        if cache.len() >= MAX_CACHED_ENGINES && !cache.contains_key(&key) {
-            // Evict a random entry (simple FIFO via drain)
-            if let Some(oldest_key) = cache.iter().next().map(|(k, _)| k.clone()) {
-                cache.remove(&oldest_key);
+        // LruCache 自己负责淘汰最久未用的条目，不再手工随机丢一个。
+        cache.put(key.clone(), cached);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.clear_root_queries(&key.0);
+    }
+
+    fn clear_root_queries(&self, root: &Path) {
+        let mut queries = self.query_cache.write();
+        let keys: Vec<_> = queries
+            .iter()
+            .filter(|(key, _)| key.0 == root)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            queries.pop(&key);
+        }
+    }
+
+    /// 编辑发生后立即失效结果和引擎令牌，不等 index.json 写盘。
+    pub fn invalidate_root(&self, root: &Path) {
+        let mut engines = self.engine_cache.write();
+        for ((path, _), cached) in engines.iter_mut() {
+            if path == root {
+                cached.index_mtime = None;
             }
         }
-        cache.insert(key, cached);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.clear_root_queries(root);
+    }
+
+    /// 根注销时释放其引擎及结果，不影响其他根。
+    pub fn remove_root(&self, root: &Path) {
+        let mut engines = self.engine_cache.write();
+        engines.retain(|(path, _), _| path != root);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.clear_root_queries(root);
+    }
+
+    /// 查询计算期间若发生失效，禁止把旧结果重新塞回缓存。
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// 仅发布基于同一缓存修订计算出的查询。
+    pub fn put_query_if_revision(
+        &self,
+        key: (PathBuf, String, Option<SystemTime>),
+        output: String,
+        revision: u64,
+    ) {
+        let mut queries = self.query_cache.write();
+        if self.revision() == revision {
+            queries.put(key, output);
+        }
     }
 
     /// Look up a cached query result.
@@ -198,6 +396,81 @@ mod tests {
 
     fn key(name: &str) -> (PathBuf, String) {
         (PathBuf::from(name), "f1b1t1".to_string())
+    }
+
+    /// 触发侧语言闸门的数据源：缓存里有没有中文 token。
+    ///
+    /// 判据错了，两个方向都会出事：
+    /// - 说"有中文"而实际没有 → 闸门放行 → 中文查询继续白打（事故原样）；
+    /// - 说"没有中文"而实际有 → 闸门拦下 → 中文代码库里的中文注释搜不到。
+    #[test]
+    fn root_has_cjk_token_reports_the_index_language() {
+        let cache = SearchEngineCacheManager::new();
+        // 用真实目录：生产路径上缓存的键是 **canonical** 路径，
+        // 查��也是 canonical —— 键与查法不一致就会永远查不到。
+        let dir = std::env::temp_dir().join("starcode_lang_gate_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+
+        // 还没缓存引擎 → 不知道（None），调用方据此放行。
+        assert_eq!(
+            cache.root_has_cjk_token(&dir),
+            None,
+            "没有缓存引擎时必须报 None，不能谎报'没有中文'"
+        );
+
+        // 纯英文索引。
+        cache.put_engine(
+            (canonical.clone(), "f1b1t1".to_string()),
+            CachedSearchEngine {
+                engine: test_engine(&["a.rs"]),
+                index_mtime: Some(SystemTime::now()),
+            },
+        );
+        assert_eq!(
+            cache.root_has_cjk_token(&dir),
+            Some(false),
+            "纯英文索引必须报 false"
+        );
+
+        // 另一个项目根不受影响。
+        assert_eq!(
+            cache.root_has_cjk_token(Path::new("/proj/other")),
+            None,
+            "别的项目根不该命中本项目的引擎"
+        );
+    }
+
+    #[test]
+    fn root_has_cjk_token_detects_chinese_content() {
+        let cache = SearchEngineCacheManager::new();
+        let dir = std::env::temp_dir().join("starcode_lang_gate_cjk_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+
+        let mut engine = SearchEngine::new();
+        engine.add_document(
+            "a.rs".to_string(),
+            vec![CodeChunk {
+                content: "// 错误处理入口".to_string(),
+                start_line: 1,
+                end_line: 1,
+                context_header: None,
+            }],
+        );
+        cache.put_engine(
+            (canonical, "f1b1t1".to_string()),
+            CachedSearchEngine {
+                engine,
+                index_mtime: Some(SystemTime::now()),
+            },
+        );
+
+        assert_eq!(
+            cache.root_has_cjk_token(&dir),
+            Some(true),
+            "含中文注释的索引必须报 true"
+        );
     }
 
     /// 本设计最隐蔽的正确性点：**无操作补丁也必须盖 mtime**。
@@ -272,6 +545,94 @@ mod tests {
 
     /// mtime 为 None（index.json 从未写过）时 `get_engine` 不应命中 ——
     /// 没有令牌就没有并发校验，此时必须回退全量重建。
+    #[test]
+    fn root_invalidation_removes_same_query_and_engine_for_only_that_root() {
+        let cache = SearchEngineCacheManager::new();
+        let root_a = PathBuf::from("/project/a");
+        let root_b = PathBuf::from("/project/b");
+        let t0 = SystemTime::now();
+        for root in [&root_a, &root_b] {
+            let key = (root.clone(), "engine".to_string());
+            cache.put_engine(
+                key,
+                CachedSearchEngine {
+                    engine: test_engine(&["src.rs"]),
+                    index_mtime: Some(t0),
+                },
+            );
+            cache.put_query(
+                (root.clone(), "same query".into(), Some(t0)),
+                format!("{} old", root.display()),
+            );
+        }
+
+        cache.invalidate_root(&root_a);
+
+        assert_eq!(
+            cache.get_query(&(root_a.clone(), "same query".into(), Some(t0))),
+            None
+        );
+        assert!(cache
+            .get_engine(&(root_a, "engine".into()), Some(t0))
+            .is_none());
+        assert_eq!(
+            cache
+                .get_query(&(root_b.clone(), "same query".into(), Some(t0)))
+                .as_deref(),
+            Some("/project/b old")
+        );
+        assert!(cache
+            .get_engine(&(root_b, "engine".into()), Some(t0))
+            .is_some());
+    }
+
+    #[test]
+    fn query_computed_before_invalidation_cannot_be_published_afterward() {
+        let cache = SearchEngineCacheManager::new();
+        let root = PathBuf::from("/project/revision");
+        let revision = cache.revision();
+        cache.invalidate_root(&root);
+        cache.put_query_if_revision((root.clone(), "q".into(), None), "old".into(), revision);
+        assert_eq!(cache.get_query(&(root, "q".into(), None)), None);
+    }
+
+    /// 热点引擎不能被随机淘汰：引擎缓存必须是真正的 LRU。
+    #[test]
+    fn engine_cache_evicts_least_recently_used_not_hot_entries() {
+        let cache = SearchEngineCacheManager::new();
+        let mtime = Some(SystemTime::now());
+
+        for i in 0..MAX_CACHED_ENGINES {
+            cache.put_engine(
+                key(&format!("/proj/{i}")),
+                CachedSearchEngine {
+                    engine: test_engine(&["a.rs"]),
+                    index_mtime: mtime,
+                },
+            );
+        }
+
+        // 0 号刚被访问，成为最近使用项。
+        assert!(cache.get_engine(&key("/proj/0"), mtime).is_some());
+
+        // 再插入一项触发淘汰：被淘汰的应当是最久未用的 1 号，而不是 0 号。
+        cache.put_engine(
+            key(&format!("/proj/{}", MAX_CACHED_ENGINES)),
+            CachedSearchEngine {
+                engine: test_engine(&["a.rs"]),
+                index_mtime: mtime,
+            },
+        );
+        assert!(
+            cache.get_engine(&key("/proj/0"), mtime).is_some(),
+            "最近访问的引擎必须留在缓存里"
+        );
+        assert!(
+            cache.get_engine(&key("/proj/1"), mtime).is_none(),
+            "最久未用的引擎应当被淘汰"
+        );
+    }
+
     #[test]
     fn engine_without_mtime_never_hits() {
         let cache = SearchEngineCacheManager::new();

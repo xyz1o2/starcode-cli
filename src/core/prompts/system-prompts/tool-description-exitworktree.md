@@ -2,14 +2,13 @@
 name: 'Tool Description: ExitWorktree'
 description: Remove isolated Git worktree
 -->
-Remove worktree. Discards changes by default, `keep_changes=true` to merge.
+Remove a registered secondary Git worktree only if it is clean and its HEAD is contained in the main worktree's HEAD. The tool does not merge commits or discard local files.
 
-**Use for**: cleaning up after worktree work.
-**NOT for**: worktree already removed, still working in it.
+**Use for**: cleaning up a worktree after its changes have been integrated into the main worktree.
+**NOT for**: preserving or merging uncommitted work; save or integrate changes explicitly before removal.
 
-**Params**: `path` (required), `keep_changes` (default: false)
+**Params**: path (required), keep_changes (optional compatibility flag; neither value permits discarding changes).
 
 **Rules**:
-- Default discards all uncommitted changes
-- Requires user confirmation
-- Verify work complete before exiting
+- Inspect the worktree first. Uncommitted, untracked or ignored files and unintegrated commits cause removal to fail without deletion.
+- Do not claim the tool merged changes or silently retry with a force removal.

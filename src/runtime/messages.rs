@@ -35,6 +35,30 @@ pub enum RuntimeSettingsPersistencePolicy {
     SessionOnly,
 }
 
+/// `AgentRequest::InitAgentMail` 的结果回传（UI 事件循环保存唤醒信号，
+/// 空闲时 `wait_mail` 醒来注入消费提示）。
+#[derive(Clone)]
+pub struct InitAgentMailResult {
+    /// listener 已绑定的地址；disabled / 失败时为 None。
+    pub bound: Option<std::net::SocketAddr>,
+    /// 到信唤醒信号（lead / 广播收到信时 notify）。
+    pub wakeup: crate::agent::messaging::MailWakeupSignal,
+    /// 本进程配置的出站 peers（`/agent-mail` 状态展示用）。
+    pub peers: Vec<String>,
+}
+
+/// 隐式 team 的一个成员快照（对标 CC：`ListAgents` 列 live teammates）。
+/// `identity` 即 hub 的 mailbox 键 —— SendMessage 的 target_agent 照抄它。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTeamMember {
+    pub identity: String,
+    /// `agent_id`（`agent-xxxx` 形态的稳定 ID）。
+    pub agent_id: String,
+    /// running / completed —— register/unregister 的写照。
+    pub status: String,
+    pub mailbox_pending: usize,
+}
+
 /// UI 发给 worker 的原子运行时设置变更。`ui_revision` 由 UI 单调递增，
 /// worker 据此保留流式期间的 FIFO 顺序并让 UI 丢弃过时确认。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,10 +216,17 @@ pub enum StreamMessage {
     Done {
         message_id: u64,
     },
+    /// 只有运行时确实从待消费队列移除后，UI 才能声称撤回成功。
+    MessageWithdrawal {
+        message_id: u64,
+        withdrawn: bool,
+    },
     Error {
         message_id: u64,
         error: String,
     },
+    /// 会话原生上下文已切换（或被拒绝）；与旧回合输出走同一条 FIFO 流。
+    SessionRestoreFinished(Result<(), String>),
     RestoreCheckpointApplied {
         message_id: u64,
         checkpoint_id: String,
@@ -210,6 +241,14 @@ pub enum StreamMessage {
         /// 没有它就分不清"这张卡对应的工具已经结束了"。
         originating_tool_call_id: Option<String>,
         confirmation: crate::types::ToolConfirmation,
+    },
+    ToolApprovalRecorded {
+        /// 与待确认卡关联的 bus correlation id，不可用当前 active 卡推断。
+        correlation_id: String,
+        originating_tool_call_id: Option<String>,
+        persisted: bool,
+        requested_persist: bool,
+        error: Option<String>,
     },
     ModelsList {
         models: Vec<crate::types::ModelInfo>,
@@ -231,6 +270,9 @@ pub enum StreamMessage {
         mode: crate::types::ApprovalMode,
     },
     ConfiguredProviders(Vec<String>),
+    /// 隐式 team 成员快照（spawn / 终态 / 收递消息后由 runtime 推一条全量）。
+    /// `None` = hub 缺席（清空本地快照）；`Some(vec)` = 当前全部成员。
+    AgentTeamUpdate(Option<Vec<AgentTeamMember>>),
     CurrentModelChanged {
         model: String,
         provider_id: Option<String>,
@@ -248,14 +290,25 @@ pub enum StreamMessage {
         au2_compressed: bool,
         token_usage: Option<crate::types::StarUsage>,
     },
-    UpdateGitStatus(String),
+    /// 查询目录随结果一起传递，接收端必须丢弃切目录前排队的旧状态。
+    UpdateGitStatus {
+        cwd: std::path::PathBuf,
+        status: String,
+    },
     StatusUpdate {
+        message_id: u64,
+        status: String,
+    },
+    /// 有上限的模型重试进度；与普通阶段状态独立展示。
+    RetryStatus {
         message_id: u64,
         status: String,
     },
     /// Agent 任务生命周期更新（启动/进度/完成）
     AgentTaskUpdate {
         message_id: u64,
+        /// 派生任务的真实工具调用身份；旧生产者可以不提供。
+        originating_tool_call_id: Option<String>,
         task_id: String,
         agent_type: String,
         description: String,
@@ -270,8 +323,16 @@ pub enum StreamMessage {
         name: Option<String>,
         /// 后台运行时替代 "Done" 的描述
         task_description: Option<String>,
-        /// 新增的子消息（追加到现有列表）
+        /// 后端报告的终态耗时。
+        duration_ms: Option<u64>,
+        /// 子消息；默认增量追加，完整累计快照由下面的标志区分。
         new_sub_entries: Vec<ChatEntry>,
+        sub_entries_is_snapshot: bool,
+    },
+    /// 后台子代理停止请求处理结果。
+    BackgroundAgentStopResult {
+        task_id: String,
+        result: Result<bool, String>,
     },
     /// 插件市场后台操作完成：`None` 表示无需提示的成功（如已注册过）
     PluginOpResult {
@@ -316,6 +377,21 @@ pub enum AgentRequest {
         message_id: u64,
         message: String,
     },
+    SendUserInput {
+        message_id: u64,
+        input: crate::types::UserInput,
+    },
+    /// 将原生用户输入送入指定子代理，不触发父代理回合；回执仅表示已入队。
+    SendSubagentInput {
+        task_id: String,
+        message_id: u64,
+        input: crate::types::UserInput,
+        response: tokio::sync::mpsc::Sender<Result<(), String>>,
+    },
+    /// 撤回尚在 steering 队列里的消息；已进入模型请求的消息不可撤回。
+    WithdrawMessage {
+        message_id: u64,
+    },
     /// 请求模型列表。`force = false`（打开面板等隐式触发）走缓存优先的便宜路径；
     /// `force = true`（面板里的 `⟳`）跳过缓存并扇出到所有已配置 provider。
     /// 详见 `agent::model_list` 的模块说明。
@@ -334,6 +410,10 @@ pub enum AgentRequest {
     /// 并且只会在该逻辑回合结束后才影响下一条用户消息。
     UpdateRuntimeSettings(RuntimeSettingsMutation),
     Abort,
+    /// 定向取消一个后台代理，不中断主代理的当前回合。
+    StopBackgroundAgent {
+        task_id: String,
+    },
     ListCheckpoints {
         message_id: u64,
     },
@@ -363,17 +443,36 @@ pub enum AgentRequest {
     AppendContext {
         content: String,
     },
-    ToggleYoloMode,
     SetApprovalMode(crate::types::ApprovalMode),
     /// 重新读取磁盘上的权限规则（`/permissions allow|deny|ask|remove` 改完 settings 之后）。
     /// PolicyEngine 活在 MessageBus 里，UI 侧改不到，只能靠这条消息让运行时自己重载。
     ReloadPermissions,
+    /// 取 auto 档位分类器的统计快照（`/permissions classifier`）。
+    ///
+    /// PolicyEngine 活在 MessageBus 里，UI 侧读不到它的计数器，所以走
+    /// 「请求 — 回传」这条路：命令层发请求，worker 侧读出统计再回给 UI。
+    GetAutoClassifierStats {
+        response: tokio::sync::mpsc::Sender<
+            Result<crate::core::auto_mode::service::ClassifierStats, String>,
+        >,
+    },
     /// 思考力度档位（Alt+T / `/effort` / 命令面板）。UI 侧只改显示，
     /// 真正让它作用到请求上要靠这条消息落到 `llm::thinking`。
     SetThinkingEffort(crate::types::ThinkingEffort),
     LoadConfiguredProviders,
+    /// AgentMail：按 env 配置拉起入站邮箱 listener（`STAR_AGENT_MAIL_*`）。
+    ///
+    /// 由 UI 事件循环启动时发一次。worker 侧拿 hub +读 env，listener 生命
+    /// 周期挂在进程 —— 结果经 `[AgentMail]` 日志可见。成功时把 listener 绑
+    /// 定地址与到信唤醒信号回传 UI（Phase 6 IdleNotification 联动用）。
+    InitAgentMail {
+        response: tokio::sync::mpsc::Sender<Result<InitAgentMailResult, String>>,
+    },
     Compress {
         message_id: u64,
+        /// Optional `/compact <instructions>` focus text. `None` keeps the
+        /// ordinary summary prompt used by automatic compaction.
+        instructions: Option<String>,
     },
     ResetSession,
     /// StarLens：重建代码认知索引并落盘。`enrich=true` 时用模型补 F/R/S（消耗 token）。
@@ -381,7 +480,11 @@ pub enum AgentRequest {
         message_id: u64,
         enrich: bool,
     },
-    UpdateGitStatus(String),
+    /// 查询目录随结果一起传递，接收端必须丢弃切目录前排队的旧状态。
+    UpdateGitStatus {
+        cwd: std::path::PathBuf,
+        status: String,
+    },
     ToolConfirmationResponse {
         tool_calls: Vec<StarToolCall>,
         message_id: u64,
@@ -406,6 +509,12 @@ pub enum AgentRequest {
     RestoreSession {
         messages: Vec<crate::types::StarMessage>,
         pending_local_context: Vec<String>,
+    },
+    /// Move the session to another working directory. Handled on the agent
+    /// worker so the OS cwd, cached path, memory manager and project-scoped
+    /// resources change as one operation.
+    ChangeWorkingDirectory {
+        path: std::path::PathBuf,
         response: tokio::sync::mpsc::Sender<Result<(), String>>,
     },
     /// 完成已排队的会话操作后结束 worker。用于 TUI 退出时等待终态快照和 session-end hooks。
@@ -419,6 +528,17 @@ pub enum AgentRequest {
         message_id: u64,
         /// /btw 的问题；/summary、/recap 为 `None`
         question: Option<String>,
+    },
+    /// `/subtask <task>`：在 worker 侧 fork 当前会话并启动后台子代理。
+    ///
+    /// 启动动作需要 `StarAgent` 的 client/config 与会话上下文，命令层拿不到
+    /// 这些资源；因此请求交给 worker，并通过 response 回传启动结果。
+    RunSubtask {
+        task: String,
+        description: String,
+        response: tokio::sync::mpsc::Sender<
+            Result<crate::agent::subagent::runner::AsyncLaunchResult, String>,
+        >,
     },
     /// 插件市场后台操作（git clone / 删除仓库目录等耗时操作，避免阻塞 UI 事件循环）
     PluginOp {

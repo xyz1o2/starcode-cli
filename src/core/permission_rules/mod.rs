@@ -274,8 +274,7 @@ impl PermissionRuleEngine {
         if pattern == "*" {
             return true;
         }
-        if pattern.ends_with("__*") {
-            let prefix = &pattern[..pattern.len() - 3];
+        if let Some(prefix) = pattern.strip_suffix("__*") {
             return tool.starts_with(&format!("{}__", prefix)) || tool == prefix;
         }
         pattern == tool
@@ -288,7 +287,7 @@ impl PermissionRuleEngine {
 
     fn extract_path_from_args(&self, tool: &str, args: &serde_json::Value) -> Option<String> {
         match tool {
-            "Edit" | "smart_edit" | "Write" | "Read" | "read_many_files" => args
+            "Edit" | "SmartEdit" | "Write" | "Read" | "ReadManyFiles" => args
                 .get("path")
                 .or_else(|| args.get("file_path"))
                 .or_else(|| args.get("target_file"))

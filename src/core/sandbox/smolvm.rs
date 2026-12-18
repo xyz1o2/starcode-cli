@@ -99,7 +99,7 @@ impl SmolVMRuntime {
     /// Get installation help
     pub fn get_installation_help() -> Vec<String> {
         let mut help = vec![
-            "📦 SmolVM requires installing Python packages and backend".to_string(),
+            "SmolVM requires installing Python packages and backend".to_string(),
             "".to_string(),
             "Installation steps:".to_string(),
             "  pip install smolvm".to_string(),

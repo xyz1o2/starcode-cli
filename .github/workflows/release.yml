@@ -1,11 +1,11 @@
 name: Release
 
 # 发布流程：打 tag → 自动校验/测试 → 8 个平台并行打包 → 汇总校验和并创建 Release。
-# 完整说明见 docs/build-release.md。
+# 完整说明见 README.md 的 Development 章节。
 #
-# 注意：lint（fmt/clippy）故意不在这里做门禁。本仓库当前有大量历史 lint 债务
-# （见 CLAUDE.md "Gate state"），把 lint 设为门禁会让任何 tag 都发不出版。
-# lint 债务在 ci.yml 里以非阻断方式跟踪。
+# 注意：lint（fmt/clippy）故意不在这里做门禁。仓库仍有大量历史 lint 警告
+# （见 CLAUDE.md "常用命令与验证"），把 lint 设为门禁会让任何 tag 都发不出版。
+# lint 状态在 ci.yml 里以非阻断方式跟踪。
 
 on:
   push:
@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '要发布的 tag（例如 v0.3.0）'
+        description: '要发布的 tag（例如 vX.Y.Z）'
         required: true
         type: string
 
@@ -93,7 +93,10 @@ jobs:
 
   build:
     name: 打包 ${{ matrix.target }}
-    needs: test
+    # validate 必须列直接依赖：needs 上下文只暴露**直接**依赖的 outputs，
+    # 间接依赖（validate 经 test）的 outputs 取出来是空串，打包出来的
+    # 产物名就会变成 `starcode-cli--<target>`（版本号位空掉）。
+    needs: [test, validate]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -115,11 +118,14 @@ jobs:
             os: ubuntu-latest
             native: false
           # ---- macOS ----
-          # macos-latest 已经是 arm64，所以 x86_64 用 macos-13 原生构建，
-          # 避免交叉编译带来的 SDK/链接问题。
+          # macos-13（Intel runner）排队极久——Intel runner 池持续缩容，
+          # 实测 30+ 分钟仍 queued、runner 都分配不到。x86_64 改在
+          # macos-14（arm64）上交叉编译：Apple clang 跨 -arch 用同一个
+          # macOS SDK，无需额外工具链；产物 Intel Mac 原生可跑，arm64
+          # Mac 也能通过 Rosetta 2 跑。
           - target: x86_64-apple-darwin
-            os: macos-13
-            native: true
+            os: macos-14
+            native: false
           - target: aarch64-apple-darwin
             os: macos-14
             native: true
@@ -153,6 +159,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake pkg-config build-essential
 
       # ---- Linux 交叉编译：cargo-zigbuild 用 zig cc 统一解决 gnu/musl 交叉链接器 ----
+      # taiki-e/install-action@cargo-zigbuild 只下 cargo-zigbuild 本体，不含 zig。
+      # 缺 zig 时 cargo zigbuild 立刻报 "Failed to find zig / cannot find binary
+      # path"，三个 Linux 交叉 target 全挂。zig 必须单独装一步。
+      # 注意：install-action 的 tool 列表里没有 zig（@zig 是无效 ref，GitHub
+      # 会解析所有 action 引用、连被 if 跳过的步骤也会让 job 整体失败），
+      # 所以这里用专门的 setup-zig action。
+      - name: 安装 zig（cargo-zigbuild 的链接器后端）
+        if: runner.os == 'Linux' && !matrix.native
+        uses: mlugg/setup-zig@v2
+
       - name: 安装 cargo-zigbuild
         if: runner.os == 'Linux' && !matrix.native
         uses: taiki-e/install-action@cargo-zigbuild
@@ -169,6 +185,16 @@ jobs:
       - name: 编译 release（Windows 交叉）
         if: runner.os == 'Windows' && !matrix.native
         run: cargo xwin build --release --locked --bin starcode-cli --target ${{ matrix.target }}
+
+      # ---- macOS 交叉：arm64 runner 上编 x86_64 ----
+      # rustc+Apple clang 跨 -arch 编译不需要额外 SDK；只有 C 依赖需要
+      # 显式告诉目标架构：aws-lc-sys 等走 cmake，CMAKE_OSX_ARCHITECTURES
+      # 让它们的 C 代码也编成 x86_64。
+      - name: 编译 release（macOS 交叉）
+        if: runner.os == 'macOS' && !matrix.native
+        env:
+          CMAKE_OSX_ARCHITECTURES: ${{ matrix.target == 'x86_64-apple-darwin' && 'x86_64' || 'arm64' }}
+        run: cargo build --release --locked --bin starcode-cli --target ${{ matrix.target }}
 
       - name: 编译 release（原生）
         if: matrix.native

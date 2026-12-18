@@ -6,11 +6,11 @@ use crate::core::config::json_with_comments::parse_json_with_comments;
 use crate::core::config::models::{ProviderConfig, ProviderSettings};
 use crate::core::config::settings_manager::UserSettings;
 use crate::core::config::storage::Storage;
-use crate::core::utils::paths::find_project_file_upwards;
 
 pub struct ProviderStore {
     global_config_path: PathBuf,
     project_config_path: Option<PathBuf>,
+    legacy_config_path: PathBuf,
 }
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {
@@ -87,24 +87,53 @@ fn now_order() -> u64 {
         .unwrap_or(0)
 }
 
+impl Default for ProviderStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProviderStore {
     pub fn new() -> Self {
         // Unified Config: Use user-settings.json instead of providers.json
-        let global_config_path = Storage::global_state_path("user-settings.json");
+        let global_config_path = Storage::global_star_dir().join("user-settings.json");
 
-        // 项目 `.star` 覆盖使用统一解析后的项目根；保留 `.starcode` 旧配置的向上查找。
-        let project_storage = Storage::current_project();
-        let project_config_path = [
-            project_storage.project_state_path("provider.jsonc"),
-            project_storage.project_state_path("provider.json"),
-        ]
-        .into_iter()
-        .find(|path| path.exists())
-        .or_else(|| {
-            find_project_file_upwards(&project_storage.project_root(), &[".starcode/config.json"])
+        // 项目覆盖只从归一化后的根目录读取，避免子目录里的 `.star` 抢占仓库配置。
+        let project_config_path = std::env::current_dir().ok().and_then(|cwd| {
+            let project_root = crate::core::utils::paths::resolve_project_root(&cwd);
+            [
+                ".star/provider.jsonc",
+                ".star/provider.json",
+                ".starcode/config.json",
+            ]
+            .into_iter()
+            .map(|relative| project_root.join(relative))
+            .find(|path| path.exists())
         });
 
         Self {
+            global_config_path,
+            project_config_path,
+            legacy_config_path: Storage::global_star_dir().join("providers.json"),
+        }
+    }
+
+    /// 指定配置文件路径构造 store —— **只给测试用**。
+    ///
+    /// 端到端测试要真的走一遍「写配置 → 读配置 → 改候选集 → 再读」的完整
+    /// 流程（`ProviderSettings` 上的纯函数测不到序列化那一层），但它不能碰
+    /// 用户真实的 `~/.star/user-settings.json`，也不能靠改 `HOME` 来隔离 ——
+    /// `set_var` 在多线程测试里会漏给同进程里的其它用例。
+    ///
+    /// 所以这里给一条显式的路径注入口子：测试写自己的临时目录，串行跑，
+    /// 互不干扰，也不用动进程环境。
+    #[cfg(test)]
+    pub(crate) fn with_paths(
+        global_config_path: std::path::PathBuf,
+        project_config_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            legacy_config_path: global_config_path.with_file_name("providers.json"),
             global_config_path,
             project_config_path,
         }
@@ -112,7 +141,7 @@ impl ProviderStore {
 
     pub async fn load(&self) -> Result<ProviderConfig, String> {
         let mut config = ProviderConfig::default();
-        let legacy_path = Storage::global_state_path("providers.json");
+        let legacy_path = &self.legacy_config_path;
         let mut loaded_from_user_settings = false;
 
         // 1. Load Global Config (from user-settings.json)
@@ -121,35 +150,35 @@ impl ProviderStore {
                 .await
                 .map_err(|e| format!("Failed to read global config: {}", e))?;
 
-            // Try to parse as UserSettings (Unified Config)
-            if let Ok(user_settings) = parse_json_with_comments::<UserSettings>(&content) {
-                if let Some(providers) = user_settings.providers {
-                    config.providers = providers;
-                    loaded_from_user_settings = true;
-                }
-                config.active_provider_id = user_settings.active_provider_id;
-                config.active_model = user_settings.active_model;
-            } else {
-                // Fallback: Try to parse as old ProviderConfig (providers.json format)
-                if let Ok(old_config) = parse_json_with_comments::<ProviderConfig>(&content) {
-                    config = old_config;
-                    loaded_from_user_settings = true;
-                } else {
-                    // 两种格式都解析失败：文件存在但内容坏了。不能静默继续——
-                    // 否则用户只会看到 "API key required"，不知道配置文件本身
-                    // 已经损坏。记录到 agent.log，让 /doctor 与日志能指出来。
-                    crate::utils::logging::append_agent_log_line(&format!(
-                        "[CONFIG] Failed to parse {}: not valid as user-settings or providers.json. Provider config reset to defaults.",
-                        self.global_config_path.display()
-                    ));
-                }
+            // 旧版三个字段均为统一设置的子集；二次宽松解析会吞掉其它设置的类型错误。
+            let user_settings = parse_json_with_comments::<UserSettings>(&content).map_err(|_| {
+                format!("Failed to parse global config {}: invalid user-settings or provider config", self.global_config_path.display())
+            })?;
+            if let Some(providers) = user_settings.providers {
+                config.providers = providers;
+                loaded_from_user_settings = true;
             }
+            config.active_provider_id = user_settings.active_provider_id;
+            config.active_model = user_settings.active_model;
         }
 
         // 2. Migration: If no providers loaded from user-settings, try legacy providers.json
         if !loaded_from_user_settings && legacy_path.exists() {
-            if let Ok(content) = fs::read_to_string(&legacy_path).await {
-                if let Ok(legacy_config) = parse_json_with_comments::<ProviderConfig>(&content) {
+            let content = fs::read_to_string(legacy_path).await.map_err(|e| {
+                format!(
+                    "Failed to read legacy provider config {}: {e}",
+                    legacy_path.display()
+                )
+            })?;
+            {
+                let legacy_config =
+                    parse_json_with_comments::<ProviderConfig>(&content).map_err(|_| {
+                        format!(
+                            "Failed to parse legacy provider config {}",
+                            legacy_path.display()
+                        )
+                    })?;
+                {
                     // Merge legacy config
                     config.providers = legacy_config.providers;
                     if config.active_provider_id.is_none() {
@@ -160,10 +189,17 @@ impl ProviderStore {
                     }
 
                     // Auto-save to user-settings.json to complete migration
-                    let _ = self.save(&config).await;
+                    self.save(&config).await?;
 
-                    // Rename legacy file to avoid confusion/re-reading
-                    let _ = fs::rename(&legacy_path, legacy_path.with_extension("json.bak")).await;
+                    // 新配置保存成功后才移走旧文件，失败时保留可恢复来源。
+                    fs::rename(legacy_path, legacy_path.with_extension("json.bak"))
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "Failed to archive legacy provider config {}: {e}",
+                                legacy_path.display()
+                            )
+                        })?;
                 }
             }
         }
@@ -175,7 +211,11 @@ impl ProviderStore {
                     .await
                     .map_err(|e| format!("Failed to read project config: {}", e))?;
 
-                if let Ok(project_config) = parse_json_with_comments::<ProviderConfig>(&content) {
+                let project_config =
+                    parse_json_with_comments::<ProviderConfig>(&content).map_err(|_| {
+                        format!("Failed to parse project provider config {}", path.display())
+                    })?;
+                {
                     // Merge active_provider_id
                     if let Some(id) = project_config.active_provider_id {
                         config.active_provider_id = Some(id);
@@ -192,6 +232,7 @@ impl ProviderStore {
                             api_key: None,
                             base_url: None,
                             selected_model: None,
+                            default_model: None,
                             models: None,
                             name: None,
                             description: None,
@@ -246,6 +287,31 @@ impl ProviderStore {
                 }
             }
         }
+        // ── 一次性迁移：给老配置补 `default_model` ──
+        //
+        // `default_model` 是"候选列表的头"，`selected_model` 是"当前正在用的
+        // 模型"。升级前这两个角色由同一个字段兼任，于是用户在 `/models` 面板里
+        // 选了列表里的第二项，声明的默认模型就从候选列表里消失了（见
+        // `ProviderSettings::default_model` 的注释）。
+        //
+        // 迁移把老配置里的 `selected_model` 抄一份进 `default_model`，抄完
+        // 这个 provider 的列表头就**固定**下来，再也不跟着 `selected_model` 走。
+        //
+        // 判据是 `default_model` 为空 —— 迁移过一次之后它非空，就不会再跑。
+        // 这里**不能**用"读取时回落"代替迁移：回落会让列表头继续跟着
+        // `selected_model` 变，等于什么都没修。
+        //
+        // 迁移**只在内存里做，不落盘**：`load()` 是读操作，让它写文件会让
+        // 任何一次"读一下配置"都变成"改一下配置"（连测试跑一遍都会动用户的
+        // 配置文件）。真正需要落盘的是下一次写操作 —— 那时 `default_model`
+        // 已经在内存里了，会被一起写下去。迁移是幂等的推导，漏写一次不影响
+        // 正确性：下次 `load()` 还会再推导一遍。
+        for settings in config.providers.values_mut() {
+            if settings.default_model.is_none() {
+                settings.default_model = normalize_model_name(settings.selected_model.clone());
+            }
+        }
+
         if needs_save {
             let _ = self.save(&config).await;
         }
@@ -277,13 +343,19 @@ impl ProviderStore {
                                 api_key: None,
                                 base_url: None,
                                 selected_model: None,
+                                default_model: None,
                                 models: None,
                                 name: None,
                                 description: None,
                                 r#type: None,
                                 order: None,
                             });
-                    settings.selected_model = Some(active_model);
+                    settings.selected_model = Some(active_model.clone());
+                    // 补种的同时给候选列表一个头 —— 老配置的列表头就是
+                    // `selected_model`，不补的话候选列表会是空的。
+                    if settings.default_model.is_none() {
+                        settings.default_model = Some(active_model);
+                    }
                     let _ = self.save(&config).await;
                 }
             }
@@ -300,23 +372,12 @@ impl ProviderStore {
             let content = fs::read_to_string(&self.global_config_path)
                 .await
                 .map_err(|e| format!("Failed to read global config: {}", e))?;
-            parse_json_with_comments::<UserSettings>(&content).unwrap_or_else(|_| UserSettings {
-                api_key: None,
-                base_url: None,
-                default_model: None,
-                models: None,
-                settings_version: Some(2),
-                is_openai_compatible: Some(true),
-                providers: None,
-                active_provider_id: None,
-                active_model: None,
-                sandbox: None,
-                ui_language: None,
-                thinking_effort: None,
-                output_style: None,
-                context_window: None,
-                file_filtering: None,
-            })
+            parse_json_with_comments::<UserSettings>(&content).map_err(|_| {
+                format!(
+                    "Failed to parse global config {}: refusing to overwrite invalid settings",
+                    self.global_config_path.display()
+                )
+            })?
         } else {
             // Default if not exists
             UserSettings {
@@ -335,6 +396,10 @@ impl ProviderStore {
                 output_style: None,
                 context_window: None,
                 file_filtering: None,
+                env: None,
+                poor_mode: None,
+                proactive_suggestions: None,
+                subagent_models: None,
             }
         };
 
@@ -388,6 +453,7 @@ impl ProviderStore {
                     api_key: None,
                     base_url: None,
                     selected_model: None,
+                    default_model: None,
                     models: None,
                     name: None,
                     description: None,
@@ -408,6 +474,7 @@ impl ProviderStore {
                     api_key: None,
                     base_url: None,
                     selected_model: None,
+                    default_model: None,
                     models: None,
                     name: None,
                     description: None,
@@ -438,6 +505,7 @@ impl ProviderStore {
                     api_key: None,
                     base_url: None,
                     selected_model: None,
+                    default_model: None,
                     models: None,
                     name: None,
                     description: None,
@@ -473,12 +541,15 @@ impl ProviderStore {
                     api_key: None,
                     base_url: None,
                     selected_model: None,
+                    default_model: None,
                     models: None,
                     name: None,
                     description: None,
                     r#type: None,
                     order: None,
                 });
+            // 同 `set_active_provider_and_model`：只改当前选中项，不动候选列表。
+            // 老配置的 `default_model` 已由 `load()` 的一次性迁移补好。
             settings.selected_model = normalize_model_name(Some(model.to_string()));
         }
         self.save(&config).await
@@ -501,12 +572,23 @@ impl ProviderStore {
                     api_key: None,
                     base_url: None,
                     selected_model: None,
+                    default_model: None,
                     models: None,
                     name: None,
                     description: None,
                     r#type: None,
                     order: None,
                 });
+        // 只改「当前选中项」，**不动** `default_model` / `models` ——
+        // 候选列表是用户声明的，改一次当前选中不该把它改没了。
+        //
+        // 修复前这里写的是 `selected_model`，而 `selected_model` 同时兼任
+        // 「候选列表首项」—— 于是用户在面板里选了第二项，首项（用户声明的默认
+        // 模型）就从列表里消失，保存一次之后彻底丢失。
+        //
+        // 老配置没有 `default_model`：**上面那次 `load()` 已经迁移过了**
+        // （见 `load()` 里的一次性迁移），所以这里不需要、也不应该再补种 ——
+        // 那会把耦合又装回去。
         settings.selected_model = normalize_model_name(Some(model.to_string()));
         self.save(&config).await
     }
@@ -524,7 +606,22 @@ impl ProviderStore {
 
     pub async fn configured_provider_ids(&self) -> Result<Vec<String>, String> {
         let config = self.load().await?;
-        Ok(Self::configured_provider_ids_from(&config))
+        let mut ids = Self::configured_provider_ids_from(&config);
+
+        // 兼容层合成的 `claude-code` 不在 store 里，但采纳到配置时它确实可用，
+        // 面板必须看得见 —— 否则「模型变量进了提供商」这件事在 UI 上等于没发生。
+        //
+        // 只加在**这个**入口，不加进 `configured_provider_ids_from`：那个纯函数
+        // 是给单测盯着排序用的，让它去读 `~/.claude/settings.json` 就等于让用例
+        // 依赖跑测试那台机器上装没装 Claude Code。
+        let virtual_id = crate::core::config::providers::CLAUDE_CODE_PROVIDER_ID;
+        if crate::core::config::providers::claude_code_profile_available()
+            && !ids.iter().any(|id| id == virtual_id)
+        {
+            ids.insert(0, virtual_id.to_string());
+        }
+
+        Ok(ids)
     }
 
     /// 已经加载好的配置里，哪些 provider 算数、按什么顺序排。
@@ -585,9 +682,9 @@ impl ProviderStore {
     }
 
     /// 解决 id 冲突：和内置 id 或已存在的自定义 key 撞了就追加 `-2` / `-3` ……
-    pub async fn resolve_unique_provider_id(&self, base_id: &str) -> String {
-        let config = self.load().await.unwrap_or_default();
-        resolve_provider_id_conflicts(base_id, &config)
+    pub async fn resolve_unique_provider_id(&self, base_id: &str) -> Result<String, String> {
+        let config = self.load().await?;
+        Ok(resolve_provider_id_conflicts(base_id, &config))
     }
 
     /// 一次 load+save 写完一个自定义 provider 的全部字段。
@@ -602,7 +699,7 @@ impl ProviderStore {
         provider_type: &str,
         base_url: Option<&str>,
         api_key: Option<&str>,
-        selected_model: Option<&str>,
+        default_model: Option<&str>,
     ) -> Result<(), String> {
         let mut config = self.load().await?;
         let settings =
@@ -613,6 +710,7 @@ impl ProviderStore {
                     api_key: None,
                     base_url: None,
                     selected_model: None,
+                    default_model: None,
                     models: None,
                     name: None,
                     description: None,
@@ -624,7 +722,10 @@ impl ProviderStore {
         settings.r#type = Some(provider_type.to_string());
         settings.base_url = normalize_optional_string(base_url.map(str::to_string));
         settings.api_key = normalize_api_key(api_key.map(str::to_string));
-        settings.selected_model = normalize_model_name(selected_model.map(str::to_string));
+        // 这一步写的是**候选列表的头**（`default_model`），不是"当前选中项"
+        // （`selected_model`）。后者由 `set_candidate_models` 一并落盘 ——
+        // 用户在 `/models` 面板里选的模型不该被"编辑 provider"这个动作改掉。
+        settings.default_model = normalize_model_name(default_model.map(str::to_string));
         // 只有在还没有 order 的情况下打时间戳：重新配置一个已存在的 provider
         // 不该改变它在列表里的位置。
         if settings.order.is_none() {
@@ -694,6 +795,121 @@ mod tests {
     use super::*;
     use crate::core::config::models::ProviderConfig;
 
+    #[tokio::test]
+    async fn malformed_configs_report_paths_without_content_and_are_not_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("user-settings.json");
+        let project = root.path().join("project.jsonc");
+        let store = ProviderStore::with_paths(global.clone(), Some(project.clone()));
+        assert!(store.load().await.unwrap().providers.is_empty());
+        let malformed = r#"{"api_key":"private-test-marker", broken}"#;
+        fs::write(&global, malformed).await.unwrap();
+        let error = store.load().await.unwrap_err();
+        assert!(error.contains(&global.display().to_string()));
+        assert!(!error.contains("private-test-marker"));
+        assert!(store.save(&ProviderConfig::default()).await.is_err());
+        assert_eq!(fs::read_to_string(&global).await.unwrap(), malformed);
+        fs::write(&global, "{\"providers\":{}}").await.unwrap();
+        fs::write(&project, malformed).await.unwrap();
+        let error = store.load().await.unwrap_err();
+        assert!(error.contains(&project.display().to_string()));
+        assert!(!error.contains("private-test-marker"));
+        fs::remove_file(&project).await.unwrap();
+        fs::write(&store.legacy_config_path, malformed)
+            .await
+            .unwrap();
+        // providers 已在新格式中声明时，不读取过期旧文件。
+        assert!(store.load().await.is_ok());
+        fs::remove_file(&global).await.unwrap();
+        let error = store.load().await.unwrap_err();
+        assert!(error.contains("legacy provider config"));
+        assert!(!error.contains("private-test-marker"));
+        assert_eq!(
+            fs::read_to_string(&store.legacy_config_path).await.unwrap(),
+            malformed
+        );
+        fs::remove_file(&store.legacy_config_path).await.unwrap();
+        fs::create_dir(&global).await.unwrap();
+        assert!(store
+            .load()
+            .await
+            .unwrap_err()
+            .contains("Failed to read global config"));
+    }
+
+    #[tokio::test]
+    async fn invalid_settings_types_cannot_fall_back_to_empty_provider_config() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("user-settings.json");
+        let store = ProviderStore::with_paths(global.clone(), None);
+        for content in [
+            r#"{"api_key":17}"#,
+            r#"{"context_window":"invalid"}"#,
+            r#"{"providers":{},"env":{"SECRET":"private-test-marker"},"poor_mode":123}"#,
+        ] {
+            fs::write(&global, content).await.unwrap();
+            let error = store.load().await.unwrap_err();
+            assert!(error.contains(&global.display().to_string()));
+            assert!(!error.contains("private-test-marker"));
+            assert!(store
+                .resolve_unique_provider_id("new-provider")
+                .await
+                .is_err());
+            assert!(store.save(&ProviderConfig::default()).await.is_err());
+            assert_eq!(fs::read_to_string(&global).await.unwrap(), content);
+        }
+        fs::write(
+            &global,
+            r#"{"providers":{},"activeProviderId":"openai","activeModel":"legacy-model"}"#,
+        )
+        .await
+        .unwrap();
+        let loaded = store.load().await.unwrap();
+        assert_eq!(loaded.active_provider_id.as_deref(), Some("openai"));
+        assert_eq!(loaded.active_model.as_deref(), Some("legacy-model"));
+    }
+
+    #[tokio::test]
+    async fn jsonc_and_legacy_provider_configs_still_load() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("user-settings.json");
+        let project = root.path().join("project.jsonc");
+        let store = ProviderStore::with_paths(global.clone(), Some(project.clone()));
+        fs::write(
+            &global,
+            "// settings\n{\"providers\":{},\"active_model\":\"global\"}",
+        )
+        .await
+        .unwrap();
+        fs::write(&project, "/* override */ {\"active_model\":\"project\"}")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load().await.unwrap().active_model.as_deref(),
+            Some("project")
+        );
+        fs::remove_file(&global).await.unwrap();
+        fs::remove_file(&project).await.unwrap();
+        fs::write(
+            &store.legacy_config_path,
+            "{\"providers\":{},\"active_model\":\"legacy\"}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.load().await.unwrap().active_model.as_deref(),
+            Some("legacy")
+        );
+    }
+
+    /// RAII guard 复用 providers.rs 的 [`crate::core::config::providers::
+    /// ScopedApiKeyEnvRemoval`]：`configured_provider_ids_from` 会把「内建**且
+    /// 已配置**」的 provider 附加到列表尾部，而"已配置"可以由
+    /// `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 等真实环境变量成立（产品功能）。
+    /// 开发机上这些变量经常设着 —— 断言列表内容必然失败（left 里多出
+    /// anthropic/openai）。测试要"这台机器没配过内建 provider"的前提，只能造。
+    use crate::core::config::providers::ScopedApiKeyEnvRemoval;
+
     /// 回归：`configured_provider_ids` 必须在多次调用之间给出**完全相同**的顺序。
     ///
     /// `config.providers` 是 HashMap，同 `order` 的那批 provider 的迭代顺序随机；
@@ -702,6 +918,13 @@ mod tests {
     /// 配置），顺序一抖，面板上的 provider 就会自己跳位。
     #[test]
     fn configured_provider_ids_are_stable_across_repeated_reads() {
+        // 摘掉真实的 key 环境变量：否则内建的 anthropic/openai 会因 env 凭证
+        // 被判"已配置"、附加进列表尾部，断言必然失败（见 guard 注释）。
+        let _env = ScopedApiKeyEnvRemoval::new(&[
+            "anthropic".to_string(),
+            "claude-code".to_string(),
+            "openai".to_string(),
+        ]);
         // 三个 provider 同一个 order —— 正好落在"必须靠 id 兜底"的那一档。
         let mut providers = std::collections::HashMap::new();
         for id in ["zeta", "alpha", "mid"] {
@@ -738,6 +961,12 @@ mod tests {
     /// 回归：刚加的 provider 必须排在最前（`order` 更大），不能被 id 兜底打乱。
     #[test]
     fn a_newer_provider_still_outranks_the_older_ones() {
+        // 同上：摘掉内建 provider 的 env 凭证，避免它们被附加进列表尾部。
+        let _env = ScopedApiKeyEnvRemoval::new(&[
+            "anthropic".to_string(),
+            "claude-code".to_string(),
+            "openai".to_string(),
+        ]);
         let mut providers = std::collections::HashMap::new();
         for (id, order) in [("alpha", 1), ("zeta", 2), ("mid", 1)] {
             providers.insert(
@@ -833,5 +1062,218 @@ mod tests {
             resolve_provider_id_conflicts("fresh-id", &config),
             "fresh-id"
         );
+    }
+
+    // ---- 端到端：候选列表 vs 当前选中项（走真实磁盘）----
+
+    /// 迁移的结果必须在下一次**写操作**时落到磁盘。
+    ///
+    /// `load()` 是读操作，不该写用户的文件；但迁移的结果不能只活在内存里 ——
+    /// 否则下次启动又是老配置，列表头又变回 `selected_model`。所以：读的时候
+    /// 只在内存里推导，写的时候顺手带出去。
+    #[tokio::test]
+    async fn the_default_model_migration_lands_on_the_next_write() {
+        let dir = std::env::temp_dir().join(format!("star-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("user-settings.json");
+
+        // 写一份**老配置**：没有 default_model
+        let legacy = serde_json::json!({
+            "providers": {
+                "e2e": {
+                    "api_key": "k",
+                    "base_url": "http://x/v1",
+                    "selected_model": "alpha",
+                    "models": {},
+                    "name": "e2e",
+                    "type": "openai-compatible"
+                }
+            },
+            "active_provider_id": "e2e",
+            "active_model": "alpha"
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).expect("write legacy");
+
+        let store = ProviderStore::with_paths(path.clone(), None);
+
+        // 读 —— 不该写盘
+        let loaded = store.load().await.expect("load");
+        assert_eq!(
+            loaded.providers["e2e"].default_model.as_deref(),
+            Some("alpha"),
+            "读的时候应当已经在内存里推导出列表头"
+        );
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk.contains("default_model"),
+            "load() 是读操作，不该改用户的文件"
+        );
+
+        // 写 —— 迁移的结果要跟着落盘
+        store
+            .set_active_provider_and_model("e2e", "beta")
+            .await
+            .expect("write");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("default_model"),
+            "下一次写操作必须把迁移结果落盘: {after}"
+        );
+        let reloaded: ProviderConfig = serde_json::from_str(&after).expect("config parses back");
+        assert_eq!(
+            reloaded.providers["e2e"].default_model.as_deref(),
+            Some("alpha"),
+            "落盘后列表头仍是 alpha —— 当前选中项改了，列表头不该跟着改"
+        );
+        assert_eq!(
+            reloaded.providers["e2e"].selected_model.as_deref(),
+            Some("beta"),
+            "当前选中项确实改了"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端复现用户报告的场景，全程走真实文件：
+    ///
+    /// 1. 只配 url + apikey，不配模型；
+    /// 2. 在 `/models` 面板里选了 provider 的一个模型（写入 `selected_model`）；
+    /// 3. 打开编辑 provider —— Model 字段必须显示这个模型，**不能变成"默认的"**；
+    /// 4. 原样保存 —— 候选集不能被这次编辑弄丢。
+    ///
+    /// 修复前第 3 步会显示成别的（`selected_model` 一度兼任"候选列表首项"，
+    /// 而 `models` 里存的又是"除首项之外"，两头对不上）。
+    #[tokio::test]
+    async fn editing_a_provider_keeps_the_model_the_user_picked() {
+        let dir = std::env::temp_dir().join(format!("star-provider-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("user-settings.json");
+
+        let store = ProviderStore::with_paths(path.clone(), None);
+
+        // 1. 只配 url + apikey
+        store
+            .add_custom_provider(
+                "e2e",
+                Some("E2E"),
+                "openai-compatible",
+                Some("http://x/v1"),
+                Some("k"),
+                None,
+            )
+            .await
+            .expect("provider created");
+
+        // 2. 在模型面板里选了一个模型
+        store
+            .set_active_provider_and_model("e2e", "alpha")
+            .await
+            .expect("model selected");
+
+        // 3. 打开编辑表单 —— Model 字段显示的就是用户选的那个
+        let settings = store
+            .load()
+            .await
+            .expect("load")
+            .providers
+            .get("e2e")
+            .cloned()
+            .expect("provider exists");
+        let candidates = settings.candidate_models();
+        assert_eq!(
+            candidates,
+            vec!["alpha".to_string()],
+            "编辑表单必须显示用户选中的模型，而不是某个默认值"
+        );
+
+        // 4. 原样保存 —— 候选集与当前选中都不该变
+        let text = candidates.join(", ");
+        store
+            .set_candidate_models("e2e", &text)
+            .await
+            .expect("save models");
+
+        let after = store
+            .load()
+            .await
+            .expect("load")
+            .providers
+            .get("e2e")
+            .cloned()
+            .expect("provider exists");
+        assert_eq!(
+            after.candidate_models(),
+            vec!["alpha".to_string()],
+            "编辑保存之后候选集必须原样还在"
+        );
+        // 关键：候选列表头必须仍然是 alpha —— 它既是列表的头，也是当前选中项。
+        // 修复前 `selected_model` 兼任两个角色，面板里选中别的模型之后，
+        // 列表头就被改写掉了。
+        assert_eq!(
+            after.default_model.as_deref(),
+            Some("alpha"),
+            "候选列表的头必须独立于当前选中项"
+        );
+        assert_eq!(
+            after.selected_model.as_deref(),
+            Some("alpha"),
+            "编辑保存不该改掉当前选中的模型"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 候选列表里有多个模型时，在面板里选了其中一个，**其余的必须还在列表里**。
+    ///
+    /// 这是用户报告的"编辑 provider 时它把我选中的回显示成默认的了"的另一半 ——
+    /// 修复前，首项会在面板选中动作之后从候选列表里消失。
+    #[tokio::test]
+    async fn picking_one_candidate_does_not_erase_the_others() {
+        let dir = std::env::temp_dir().join(format!("star-provider-e2e2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("user-settings.json");
+
+        let store = ProviderStore::with_paths(path.clone(), None);
+        store
+            .add_custom_provider(
+                "e2e",
+                Some("E2E"),
+                "openai-compatible",
+                Some("http://x/v1"),
+                Some("k"),
+                None,
+            )
+            .await
+            .expect("provider created");
+        // 表单里写了两个候选
+        store
+            .set_candidate_models("e2e", "zeta, alpha")
+            .await
+            .expect("candidates saved");
+
+        // 面板里选了第二个
+        store
+            .set_active_provider_and_model("e2e", "alpha")
+            .await
+            .expect("model selected");
+
+        let settings = store
+            .load()
+            .await
+            .expect("load")
+            .providers
+            .get("e2e")
+            .cloned()
+            .expect("provider exists");
+        assert_eq!(
+            settings.candidate_models(),
+            vec!["zeta".to_string(), "alpha".to_string()],
+            "面板里选了其中一个之后，其余候选必须还在"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

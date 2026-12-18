@@ -95,7 +95,10 @@ pub async fn handle_stream_chunk(
         }
         StreamingChunkType::ToolResult => {
             if let (Some(tool_call), Some(tool_result)) = (chunk.tool_call, chunk.tool_result) {
-                if tool_call.function.name == "TodoWrite" {
+                if crate::core::tools::constants::resolve_registered_tool_name(
+                    &tool_call.function.name,
+                ) == "TodoWrite"
+                {
                     let _ = tx.send(StreamMessage::ReloadTasks).await;
                 }
                 let _ = tx
@@ -124,16 +127,12 @@ pub async fn handle_stream_chunk(
                 } else {
                     let prefix = match progress.status {
                         crate::types::ToolProgressStatus::Starting => {
-                            i18n::t("ui.status.starting", "状态：", "Status: ")
+                            i18n::t1("ui.status.starting")
                         }
-                        crate::types::ToolProgressStatus::Running => {
-                            i18n::t("ui.status.running", "状态：", "Status: ")
-                        }
-                        crate::types::ToolProgressStatus::Completed => {
-                            i18n::t("ui.status.done", "完成：", "Done: ")
-                        }
+                        crate::types::ToolProgressStatus::Running => i18n::t1("ui.status.running"),
+                        crate::types::ToolProgressStatus::Completed => i18n::t1("ui.status.done"),
                         crate::types::ToolProgressStatus::Failed => {
-                            i18n::t("ui.status.error", "异常：", "Error: ")
+                            i18n::t1("ui.status.error_prefix")
                         }
                     };
 
@@ -190,12 +189,14 @@ pub async fn handle_stream_chunk(
                 let _ = tx
                     .send(StreamMessage::AgentTaskUpdate {
                         message_id,
+                        originating_tool_call_id: chunk.tool_call.map(|call| call.id),
                         task_id,
                         agent_type,
                         description,
                         status,
                         tool_use_count: chunk.agent_tool_use_count.unwrap_or(0),
                         tokens: chunk.agent_tokens.unwrap_or(0),
+                        duration_ms: chunk.agent_duration_ms,
                         is_async: chunk.agent_is_async.unwrap_or(false),
                         is_resolved: chunk.agent_is_resolved.unwrap_or(false),
                         is_error: chunk.agent_is_error.unwrap_or(false),
@@ -203,9 +204,20 @@ pub async fn handle_stream_chunk(
                         name: chunk.agent_name,
                         task_description: chunk.agent_task_description,
                         new_sub_entries: chunk.agent_new_sub_entries.unwrap_or_default(),
+                        sub_entries_is_snapshot: chunk
+                            .agent_sub_entries_is_snapshot
+                            .unwrap_or(false),
                     })
                     .await;
             }
+        }
+        StreamingChunkType::AgentTeamSnapshot => {
+            // content 携带 AgentTeamMember 的 JSON 数组；解析失败按 hub 缺席
+            // 处理（清空快照），而不是静默显示上一帧的陈局成员。
+            let members = chunk.content.as_deref().and_then(|c| {
+                serde_json::from_str::<Vec<crate::runtime::messages::AgentTeamMember>>(c).ok()
+            });
+            let _ = tx.send(StreamMessage::AgentTeamUpdate(members)).await;
         }
     }
     false

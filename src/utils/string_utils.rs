@@ -117,11 +117,7 @@ pub fn is_not_blank(s: &str) -> bool {
 
 /// 移除前缀
 pub fn remove_prefix<'a>(s: &'a str, prefix: &str) -> &'a str {
-    if s.starts_with(prefix) {
-        &s[prefix.len()..]
-    } else {
-        s
-    }
+    s.strip_prefix(prefix).unwrap_or(s)
 }
 
 /// 移除后缀
@@ -229,10 +225,13 @@ mod tests {
 
     #[test]
     fn emoji_are_not_split_either() {
-        // 4 字节字符，落在任何非 4 的倍数上都会 panic。
-        let s = "🌟🌟🌟";
-        assert_eq!(truncate(s, 1), "🌟");
-        assert_eq!(truncate_chars(s, 2), "🌟🌟...");
+        // 4 字节字符，落在任何非 4 的倍数上都不能从字节中间切开。
+        let s = "😀🚀🦀";
+        assert_eq!(truncate(s, 0), "");
+        assert_eq!(truncate(s, 1), "😀");
+        assert_eq!(truncate(s, 2), "😀🚀");
+        assert_eq!(truncate_chars(s, 2), "😀🚀...");
+        assert_eq!(truncate_chars(s, 3), s);
     }
 
     #[test]

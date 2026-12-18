@@ -1,0 +1,13 @@
+─── 32x5 ───
+  0│╭Goals 3───────────────────────╮│
+  1││  0% Review launch plan       ││
+  2││ 40% 修复底部面板可读性       ││
+  3││ 95% Ship release             ││
+  4│╰──────────────────────────────╯│
+
+─── styles ───
+  0│0 fg:darkgray,bg:black · 1-7 bold,fg:cyan,bg:black · 8-31 fg:darkgray,bg:black│
+  1│0 fg:darkgray,bg:black · 1-5 fg:cyan,bg:black · 6-30 fg:white,bg:black · 31 fg:darkgray,bg:black│
+  2│0 fg:darkgray,bg:black · 1-5 fg:cyan,bg:black · 6-30 fg:white,bg:black · 31 fg:darkgray,bg:black│
+  3│0 fg:darkgray,bg:black · 1-5 fg:cyan,bg:black · 6-30 fg:white,bg:black · 31 fg:darkgray,bg:black│
+  4│0-31 fg:darkgray,bg:black│

@@ -140,10 +140,7 @@ pub fn maybe_rtk_wrap(raw_command: &str) -> Option<String> {
     }
 
     // Extract the first word (the command name)
-    let first_word = match trimmed.split_whitespace().next() {
-        Some(w) => w,
-        None => return None,
-    };
+    let first_word = trimmed.split_whitespace().next()?;
 
     // Resolve common aliases (e.g. `python -m pytest ...` → treat as pytest)
     let effective_cmd = resolve_command_alias(trimmed, first_word);

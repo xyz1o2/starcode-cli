@@ -36,27 +36,10 @@ fn prompt_cache_enabled() -> bool {
     })
 }
 
-// ── Git 快照缓存 ──
-//
-// 之前每构建一次 system prompt 就 fork 4 个 git 子进程（rev-parse ×2 / status / log），
-// 每条用户消息一次。更要命的是 `git status --short` 的行数在 coding agent 里几乎每次
-// 编辑之后都会变，而它落在 system 消息里 —— 等于每轮都把 prompt 缓存前缀改掉一截，
-// 于是那 4 万多字符的 system prompt 每轮都在按原价重新计费。
-//
-// 这里加一层 TTL 缓存，默认 300 秒，**正好是 Anthropic ephemeral 缓存的存活时间**：
-// 同一个缓存窗口内 git 段落逐字节相同，缓存前缀不会因为「刚改了个文件」而失效；
-// 窗口过期时缓存本来就要重建，那一刻刷新 git 信息不损失任何东西。
-// 用 STAR_PROMPT_GIT_SNAPSHOT_SECS 调整（0 = 关掉缓存，每次都真跑 git）。
+// Git 状态放在 user 侧，每轮刷新；只缓存可选的最近提交，不能把
+// 「A 不是仓库」缓存 300 秒而错过新建的 B/C 或目录切换。
+// STAR_PROMPT_GIT_SNAPSHOT_SECS=0 关闭最近提交缓存。
 const GIT_SNAPSHOT_TTL_SECS: u64 = 300;
-
-/// 一次 git 探测的结果（分支 / 工作区状态 / 最近提交）
-#[derive(Clone, Default)]
-struct GitSnapshot {
-    is_repo: bool,
-    branch: Option<String>,
-    status: Option<String>,
-    recent_commits: Option<String>,
-}
 
 fn git_snapshot_ttl() -> Duration {
     Duration::from_secs(
@@ -67,66 +50,59 @@ fn git_snapshot_ttl() -> Duration {
     )
 }
 
-fn git_snapshot_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, GitSnapshot)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, GitSnapshot)>>> = OnceLock::new();
+type RecentCommitsCache = HashMap<PathBuf, (Instant, Option<String>)>;
+
+fn git_snapshot_cache() -> &'static Mutex<RecentCommitsCache> {
+    static CACHE: OnceLock<Mutex<RecentCommitsCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 真正去跑 git 的那一层（4 个子进程，只在缓存未命中时执行）
-fn probe_git_snapshot(cwd: &Path) -> GitSnapshot {
-    let run = |args: &[&str]| -> Option<String> {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-    };
-
-    let is_repo = run(&["rev-parse", "--is-inside-work-tree"]).is_some();
-    if !is_repo {
-        return GitSnapshot::default();
-    }
-
-    GitSnapshot {
-        is_repo: true,
-        branch: run(&["rev-parse", "--abbrev-ref", "HEAD"]).map(|s| s.trim().to_string()),
-        // 只报「几个文件改了」而不是文件名列表：既省 token，也让这一段在
-        // 同一批改动里更容易保持逐字节稳定。
-        status: run(&["status", "--short"]).map(|s| {
-            let changed = s.lines().filter(|l| !l.trim().is_empty()).count();
-            if changed == 0 {
-                "(clean)".to_string()
-            } else {
-                format!("{} files changed", changed)
-            }
-        }),
-        recent_commits: run(&["log", "--oneline", "-5"]).map(|s| s.trim().to_string()),
-    }
-}
-
-/// 带 TTL 的 git 快照；同一个 cwd 在 TTL 内复用上一次的结果
-fn cached_git_snapshot(cwd: &Path) -> GitSnapshot {
+async fn cached_recent_commits(cwd: &Path) -> Option<String> {
     let ttl = git_snapshot_ttl();
-    if ttl.is_zero() {
-        return probe_git_snapshot(cwd);
-    }
-
-    let key = cwd.to_path_buf();
     if let Ok(cache) = git_snapshot_cache().lock() {
-        if let Some((checked_at, snapshot)) = cache.get(&key) {
+        if let Some((checked_at, commits)) = cache.get(cwd) {
             if checked_at.elapsed() < ttl {
-                return snapshot.clone();
+                return commits.clone();
             }
         }
     }
 
-    let snapshot = probe_git_snapshot(cwd);
-    if let Ok(mut cache) = git_snapshot_cache().lock() {
-        cache.insert(key, (Instant::now(), snapshot.clone()));
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(["log", "--oneline", "-5"])
+        .current_dir(cwd)
+        .kill_on_drop(true);
+    crate::agent::worktree::clear_git_repository_env(&mut command);
+    let output = tokio::time::timeout(Duration::from_secs(2), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    let commits = output
+        .status
+        .success()
+        .then(|| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .chars()
+                .take(1200)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+    if !ttl.is_zero() {
+        if let Ok(mut cache) = git_snapshot_cache().lock() {
+            if cache.len() >= 32 {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(path, _)| path.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(cwd.to_path_buf(), (Instant::now(), commits.clone()));
+        }
     }
-    snapshot
+    commits
 }
 
 // ── System prompt 逃生口（对标 pi 的 SYSTEM.md / APPEND_SYSTEM.md）──
@@ -169,9 +145,14 @@ fn read_prompt_override(cwd: &Path, env_key: &str, filename: &str) -> Option<Str
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PromptMode {
+    /// 运行时目前只构造 Agent/Explorer；Interactive 分支保留给交互式 prompt bundle。
+    #[allow(dead_code)]
     Interactive,
     Agent,
+    /// 运行时目前用 Agent 承载 plan 模式；显式 Plan 分支保留给 prompt bundle 变体。
+    #[allow(dead_code)]
     Plan,
+    Explorer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -204,9 +185,9 @@ pub struct PromptBuilder;
 impl PromptBuilder {
     /// 动态加载 Prompt Bundle：按模式取核心工具的使用说明。
     ///
-    /// 刻意**不接收**当轮短名单 —— bundle 正文是 `CORE_TOOL_NAMES` 的纯函数，
-    /// 与 `active_tools` 无关，这样"发现一个新工具"才不会击穿缓存前缀。
-    fn load_selective_system_prompts(mode: PromptMode) -> Option<String> {
+    /// 刻意**不接收**当轮短名单：指南清单由 `CORE_TOOL_NAMES` 决定，
+    /// 正文由 loader 按 mtime 读取；新增工具发现不应改动这份清单。
+    fn load_selective_system_prompts(_mode: PromptMode) -> Option<String> {
         let enabled = cached_system_prompts_dir_enabled();
 
         if !enabled {
@@ -216,50 +197,20 @@ impl PromptBuilder {
         let max_chars = cached_system_prompts_max_chars();
         let max_file_chars = cached_system_prompts_max_file_chars();
 
-        let cache_key = build_bundle_cache_key(mode, max_chars, max_file_chars);
-        if let Some(cached) = system_prompt_bundle_cache()
-            .lock()
-            .expect("system prompt bundle cache lock poisoned")
-            .get(&cache_key)
-            .cloned()
-        {
-            return cached;
+        // Loader 已按 mtime 缓存每份外部指南；不要再用只含 mode/cap 的
+        // bundle 缓存遮住它的热更新和 /break-cache 显式失效。
+        let (bundle, dropped) = assemble_core_bundle(
+            &Self::core_tool_description_filenames(),
+            max_chars,
+            max_file_chars,
+        );
+        if !dropped.is_empty() {
+            // 静默截断曾把 toolsearch / write 指南整份丢出系统提示词，
+            // 而模型对此毫无线索。cap 太紧时至少留下可诊断的痕迹。
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[Prompt] Core tool guides dropped by char cap ({max_chars}): {dropped:?}"
+            ));
         }
-
-        let mut out = String::new();
-        out.push_str("\n\n# Core Tool Usage Guides\n");
-
-        let selected_filenames = Self::core_tool_description_filenames();
-
-        for filename in selected_filenames {
-            if out.len() >= max_chars {
-                break;
-            }
-
-            if let Some(file_content) = crate::core::prompts::loader::try_load_prompt(&filename) {
-                let content = if file_content.len() > max_file_chars {
-                    let safe_end = file_content
-                        .char_indices()
-                        .nth(max_file_chars)
-                        .map(|(i, _)| i)
-                        .unwrap_or(file_content.len());
-                    &file_content[..safe_end]
-                } else {
-                    file_content.as_str()
-                };
-
-                out.push_str(&format!("\n--- START OF {} ---\n", filename));
-                out.push_str(content.trim());
-                out.push_str(&format!("\n--- END OF {} ---", filename));
-            }
-        }
-
-        let bundle = if out.len() > 100 { Some(out) } else { None };
-
-        system_prompt_bundle_cache()
-            .lock()
-            .expect("system prompt bundle cache lock poisoned")
-            .insert(cache_key, bundle.clone());
 
         bundle
     }
@@ -268,12 +219,15 @@ impl PromptBuilder {
     /// - 模板类文件（scope-strategy / complexity-strategies / token-budget-warning /
     ///   conversation-summary / auto-plan-injection / planner-system 等）都在各自的
     ///   渲染点单独加载，原文进 system 纯属噪音；
-    /// - 长尾工具的使用说明由 `tool_search` 的 `select:<name>` 模式动态加载，
+    /// - 长尾工具的使用说明由 `ToolSearch` 的 `select:<name>` 模式动态加载，
     ///   随 tool result 下发（消息尾部），不进缓存前缀 —— 若按短名单 active 过滤，
     ///   每发现一个工具 system 前缀就漂移一次，击穿 prompt 缓存。
     ///
     /// 纯函数：只依赖内嵌文件清单与核心工具常量，会话内恒定 → 缓存前缀稳定。
-    fn core_tool_description_filenames() -> Vec<String> {
+    ///
+    /// `pub(crate)`：`prompts::reference_guards` 的测试要复刻它来核验 bundle
+    /// 的引用闭包，不复制实现。
+    pub(crate) fn core_tool_description_filenames() -> Vec<String> {
         let core_tools: HashSet<String> = crate::agent::tool_routing::CORE_TOOL_NAMES
             .iter()
             .map(|s| s.to_string())
@@ -344,28 +298,27 @@ impl PromptBuilder {
 
     /// Build system messages with prompt cache optimization.
     ///
-    /// # 缓存前缀必须逐字节稳定
+    /// # 缓存边界：静态块 + 准静态块
     ///
-    /// Anthropic 的 prompt cache 是**前缀**缓存，而 rig 只在 system 数组的最后一块上
-    /// 打断点（`apply_system_cache_control` → `system.last_mut()`），所以**整个 system
-    /// 数组都属于被缓存的前缀**：其中任何一个字节变了，这一整段（本项目约 4 万字符）
-    /// 就要按原价重算。
+    /// Anthropic 的 prompt cache 是**前缀**缓存，rig 只在 system 数组最后一块上
+    /// 打断点（`apply_system_cache_control` → `system.last_mut()`），但**保留**
+    /// 既有块上已有的标记。这里于是拆成两条：
     ///
-    /// 因此这里只往 system 里放"一个缓存窗口内不会变"的东西：
+    /// - **静态块**（带 cache_control）：身份 / 模式提示 / 安全策略 / reminders /
+    ///   平台信息 / 工具目录 / Core Tool Usage Guides bundle——只在配置或外部
+    ///   提示词内容不变时逐字节恒定；
+    /// - **准静态块**：项目指令（STAR.md）/ StarLens / 输出风格 / scope 策略 /
+    ///   当日日期 / final override rules——可变，但有自己的缓存断点；变了只失效这一块，
+    ///   静态前缀继续命中。
     ///
-    /// - 静态段：身份 / 模式提示 / 安全策略 / reminders / 平台信息 / 工具目录 /
-    ///   扩展提示包 / final override rules；
-    /// - 准静态段：项目指令（STAR.md，改了会变但不会每轮变）+ git 快照
-    ///   （TTL 300s ≈ 缓存存活时间，见 [`cached_git_snapshot`]）。
-    ///
-    /// 真正每轮都变的东西（`complexity_hint`、检索出来的动态上下文）不再进 system，
-    /// 由调用方挂到当轮 user 消息上 —— 见 [`PromptBuilder::build_turn_context`]。
+    /// 对标 Claude Code 的 `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` 分界。
     ///
     /// `.star/SYSTEM.md` 可以整体替换这里生成的内容，`.star/APPEND_SYSTEM.md` 可以在
-    /// 后面追加 —— 见 [`read_prompt_override`]。
+    /// 准静态块后面追加 —— 见 [`read_prompt_override`]。
     ///
     /// If `STAR_PROMPT_CACHE_ENABLED=0`, the messages are plain system messages
     /// without cache_control.
+    #[cfg(test)]
     pub fn build_cached_system_messages(
         mode: PromptMode,
         today: &str,
@@ -377,20 +330,50 @@ impl PromptBuilder {
         include_extended_bundle: bool,
         output_style: Option<&str>,
     ) -> Vec<crate::types::StarMessage> {
+        Self::build_cached_system_messages_with_instruction_mode(
+            mode,
+            today,
+            platform,
+            cwd,
+            active_files,
+            project_context_override,
+            is_thinking_model,
+            include_extended_bundle,
+            output_style,
+        )
+        .0
+    }
+
+    /// Return the automatic instruction mode chosen by the same override lookup
+    /// that builds the prompt. Tool execution must not rediscover a different mode.
+    pub(crate) fn build_cached_system_messages_with_instruction_mode(
+        mode: PromptMode,
+        today: &str,
+        platform: &str,
+        cwd: &str,
+        active_files: Option<&[String]>,
+        project_context_override: Option<String>,
+        is_thinking_model: bool,
+        include_extended_bundle: bool,
+        output_style: Option<&str>,
+    ) -> (Vec<crate::types::StarMessage>, bool) {
         let cwd_path = std::path::Path::new(cwd);
+        let automatic_instructions = project_context_override.is_none();
 
         // SYSTEM.md 整体替换：命中就直接返回，连 git / 扩展包 / 项目指令都不用去读。
         if let Some(replacement) =
             read_prompt_override(cwd_path, "STAR_SYSTEM_PROMPT_FILE", "SYSTEM.md")
         {
-            return vec![Self::finish_system_message(cwd_path, replacement)];
+            let msg = Self::finish_dynamic_message(cwd_path, replacement)
+                .expect("SYSTEM.md override 已在 read_prompt_override 校验非空");
+            return (vec![msg], false);
         }
 
         let flags = PromptFlags::from_env();
 
-        // ── 准静态段（跟着静态段一起进缓存前缀）──
-        // 这些内容会变，但不是每轮都变；跟静态段放在同一条 system 消息里，
-        // 变的时候重建一次缓存即可，比每轮都变要划算得多。
+        // ── 准静态段：进第二条 system 消息（自带缓存断点，不污染静态前缀）──
+        // 这些内容会变，但不是每轮都变；放在准静态块里，变的时候只重建这一块的
+        // 缓存条目，静态前缀不受影响。
         let mut semi_static_parts: Vec<String> = Vec::new();
 
         if let Some(ctx) = project_context_override {
@@ -470,7 +453,7 @@ impl PromptBuilder {
         // These parts MUST NOT change between turns to maximize cache hits.
         let mut static_parts: Vec<String> = Vec::new();
 
-        if flags.include_core_identity {
+        if flags.include_core_identity && mode != PromptMode::Explorer {
             static_parts.push(prompts::core_identity::render(is_thinking_model));
         }
 
@@ -483,6 +466,11 @@ impl PromptBuilder {
                 static_parts.push(prompts::agent_mode::render(is_thinking_model));
                 maybe_push_key_scenarios(&mut static_parts, is_thinking_model);
             }
+            PromptMode::Explorer => {
+                static_parts.push(crate::core::prompts::loader::load_prompt(
+                    "system-prompt-explorer.md",
+                ));
+            }
         }
 
         if flags.include_security_policy {
@@ -492,22 +480,24 @@ impl PromptBuilder {
             }
         }
 
-        let reminders = prompts::reminders::render(is_thinking_model);
-        if !reminders.trim().is_empty() {
-            static_parts.push(reminders);
+        if mode != PromptMode::Explorer {
+            let reminders = prompts::reminders::render(is_thinking_model);
+            if !reminders.trim().is_empty() {
+                static_parts.push(reminders);
+            }
         }
 
-        // Static env info (platform, shell — does NOT change between turns)
+        // Static env info (project path, platform, shell; date lives after the breakpoint)
         let shell = prompts::env_info::detect_shell();
         static_parts.push(prompts::env_info::render_static_env_info(
-            today, platform, cwd, &shell,
+            platform, cwd, &shell,
         ));
 
-        if flags.include_tool_catalog {
+        if flags.include_tool_catalog && mode != PromptMode::Explorer {
             static_parts.push(prompts::tool_catalog::render(is_thinking_model));
         }
 
-        if include_extended_bundle {
+        if include_extended_bundle && mode != PromptMode::Explorer {
             if let Some(bundle) = Self::load_selective_system_prompts(mode) {
                 if !bundle.trim().is_empty() {
                     static_parts.push(bundle);
@@ -515,41 +505,73 @@ impl PromptBuilder {
             }
         }
 
-        // ── Git 快照（准静态：TTL 内逐字节稳定）──
-        let git = cached_git_snapshot(cwd_path);
-        if git.is_repo {
-            semi_static_parts.push(prompts::env_info::render_dynamic_git_info(
-                git.branch.as_deref(),
-                git.status.as_deref(),
-                git.recent_commits.as_deref(),
-            ));
+        // ── Git 快照：已移出 system ──
+        //
+        // 它曾经是「准静态段」的一部分，靠 300s TTL 让它在缓存窗口内逐字节稳定。
+        // 但 TTL 只保证**窗口内**稳定，窗口一过 `git status` 的文件数一变，
+        // 整段 system prompt（约 4 万字符）就要按原价重算 —— 实测在 magpie 上
+        // 这会把命中率从 ~99% 打到 ~1%（上游的前缀缓存是 tools → system →
+        // messages 的整体，system 一动，tools 断点也一起废掉）。
+        //
+        // 所以 git 信息现在跟复杂度提示、检索上下文一样，挂在当轮 user 消息上
+        // （见 [`PromptBuilder::build_turn_context`]）。日期放在第二条 system，
+        // 当工具定义、静态指南与配置不变时，第一条缓存前缀可复用。
+
+        // ── Assemble messages：缓存边界（对标 Claude Code 的 __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__）──
+        //
+        // Anthropic 按 breakpoint 做前缀缓存。rig 只会在 system 数组**最后一块**上
+        // 打断点，且不会动既有块上已有的标记（`apply_system_cache_control` 只补缺）。
+        // 因此：静态段（身份/模式指引/安全策略/reminders/环境信息/工具目录/核心工具指南）
+        // 单独成块并打 cache_control，准静态段（STAR.md/输出风格/LENS/scope 等）放第二条。
+        // 准静态块里改一个字节，只失效准静态块自己的缓存条目，整个静态前缀继续命中；
+        // rig 仍会在末尾补一个断点给准静态块。
+        //
+        // 旧行为是两段拼成**一条**：rig 的断点落在整体末尾，准静态改动 ==
+        // 整个静态前缀（连带 tools 断点）一起失效。
+        //
+        // final override rules 压在准静态块最后，保持"最后读到"的位置优势。
+        let static_content = static_parts.join("\n\n");
+        let mut dynamic_parts = semi_static_parts;
+        dynamic_parts.push(format!("### Session Date\n\nCurrent date: {today}"));
+        dynamic_parts.push(final_override_rules());
+        let dynamic_content = dynamic_parts.join("\n\n");
+
+        let mut msgs = vec![Self::cached_static_message(static_content)];
+        if let Some(dynamic_msg) = Self::finish_dynamic_message(cwd_path, dynamic_content) {
+            msgs.push(dynamic_msg);
         }
-
-        // ── Assemble messages ──
-        // 静态 + 准静态合成**一条** system 消息：rig 只会在 system 数组最后一块上打
-        // 缓存断点，拆成两条并不会让前面那条单独进缓存，反而白白多一条消息。
-        // final override rules 压在最后，保持"最后读到"的位置优势。
-        let mut parts = static_parts;
-        parts.append(&mut semi_static_parts);
-        parts.push(final_override_rules());
-
-        vec![Self::finish_system_message(cwd_path, parts.join("\n\n"))]
+        (msgs, automatic_instructions)
     }
 
-    /// 收尾：追加 `APPEND_SYSTEM.md`，再按开关决定是否打缓存标记
-    fn finish_system_message(cwd: &Path, mut content: String) -> crate::types::StarMessage {
+    /// 静态块：打 cache_control（缓存按钮），不追加用户覆盖。
+    fn cached_static_message(content: String) -> crate::types::StarMessage {
+        if prompt_cache_enabled() {
+            crate::types::StarMessage::cached_system(content)
+        } else {
+            crate::types::StarMessage::system(content)
+        }
+    }
+
+    /// 准静态块：追加 `APPEND_SYSTEM.md`（用户追加覆盖跟动态内容走，一动只失效
+    /// 这一块）；为空（无项目指令、无 git 快照、无 output style…）则不发第二条。
+    fn finish_dynamic_message(
+        cwd: &Path,
+        mut content: String,
+    ) -> Option<crate::types::StarMessage> {
         if let Some(appended) =
             read_prompt_override(cwd, "STAR_APPEND_SYSTEM_PROMPT_FILE", "APPEND_SYSTEM.md")
         {
             content.push_str("\n\n");
             content.push_str(&appended);
         }
-
-        if prompt_cache_enabled() {
+        if content.trim().is_empty() {
+            return None;
+        }
+        Some(if prompt_cache_enabled() {
             crate::types::StarMessage::cached_system(content)
         } else {
             crate::types::StarMessage::system(content)
-        }
+        })
     }
 
     /// 构造"当轮上下文"—— 每条用户消息都会变、因此**不能**进 system prompt 的那部分
@@ -558,12 +580,17 @@ impl PromptBuilder {
     /// 一次就换一批。这两样只要放进 system 数组，缓存前缀就每轮都被击穿。对标 Claude
     /// Code 的做法：挂到当轮 user 消息上，用 `<system-reminder>` 包起来。
     ///
+    /// **Git 快照也在这里**（原来在 system 里）：`git status` 的文件数每 300s TTL
+    /// 就会变一次，一变就击穿整个 system 前缀。放到 user 侧后 system 逐字节恒定。
+    ///
     /// 返回 `None` 表示这一轮没有额外上下文，调用方直接发原始输入即可。
     /// 总长度受 `STAR_TURN_CONTEXT_MAX_CHARS` 限制（默认 4000），避免长会话里
     /// 一轮一轮堆积。
     pub fn build_turn_context(
         dynamic_context: Option<&str>,
         complexity_hint: Option<&str>,
+        git_snapshot: Option<&str>,
+        goals_context: Option<&str>,
     ) -> Option<String> {
         let mut blocks: Vec<String> = Vec::new();
 
@@ -573,8 +600,14 @@ impl PromptBuilder {
                 hint
             ));
         }
+        if let Some(goals) = goals_context.map(str::trim).filter(|s| !s.is_empty()) {
+            blocks.push(goals.to_string());
+        }
         if let Some(ctx) = dynamic_context.map(str::trim).filter(|s| !s.is_empty()) {
             blocks.push(format!("### Retrieved Project Context\n\n{}", ctx));
+        }
+        if let Some(git) = git_snapshot.map(str::trim).filter(|s| !s.is_empty()) {
+            blocks.push(git.to_string());
         }
 
         if blocks.is_empty() {
@@ -599,11 +632,138 @@ impl PromptBuilder {
 
         Some(format!("<system-reminder>\n{}\n</system-reminder>", body))
     }
+
+    /// 渲染当轮的 git 快照文本（供 [`PromptBuilder::build_turn_context`] 使用）。
+    ///
+    /// 单独成函数是因为它要读 cwd，而 `build_turn_context` 的其余输入都是纯字符串。
+    pub async fn render_git_snapshot(cwd: &Path) -> Option<String> {
+        use crate::core::services::git_workspace::{
+            format_workspace_git_status, get_workspace_git_status,
+        };
+
+        let workspace = match get_workspace_git_status(cwd).await {
+            Ok(workspace) => workspace,
+            Err(reason) => return Some(format!("# Git Status\nUnavailable: {reason}")),
+        };
+        if workspace.repositories.is_empty() && workspace.errors.is_empty() && !workspace.truncated
+        {
+            return None;
+        }
+        let mut parts = vec![format!(
+            "# Git Status\n{}",
+            format_workspace_git_status(cwd, &workspace)
+        )];
+        if !workspace.repositories.is_empty() {
+            parts.push("Git repositories are independent. Run Git commands in the named repository (for example, git -C <path> status); never combine their staging or commits.".to_string());
+        }
+        let canonical_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let log_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        for repository in &workspace.repositories {
+            let label = repository
+                .root
+                .strip_prefix(&canonical_cwd)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(&repository.root)
+                .display();
+            let status = &repository.status;
+            let working_tree = if status.has_staged || status.has_modified || status.has_untracked {
+                "has changes"
+            } else {
+                "(clean)"
+            };
+            parts.push(format!(
+                "## Repository: {label}\n  Current branch: {}\n  Working tree: {working_tree}",
+                status.branch
+            ));
+            if let Ok(Some(commits)) =
+                tokio::time::timeout_at(log_deadline, cached_recent_commits(&repository.root)).await
+            {
+                parts.push(format!("  Recent commits:\n{commits}"));
+            }
+        }
+        if workspace.truncated {
+            parts.push("Repository discovery was limited; specify a narrower directory to inspect remaining repositories.".to_string());
+        }
+        for (path, reason) in &workspace.errors {
+            parts.push(format!(
+                "Git status unavailable for {}: {}",
+                path.display(),
+                reason.chars().take(256).collect::<String>()
+            ));
+        }
+        Some(parts.join("\n\n"))
+    }
 }
 
-fn system_prompt_bundle_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// 进缓存 system message 的静态段文件（interactive 用 system-prompt.md，
+/// Agent/Plan 用 system-prompt-agent-mode.md，两者都要算进引用守卫的输入）。
+/// 与各 `render` 函数的加载点一一对应——新增静态段时必须同步更新这里。
+/// `reference_guards` 的引用守卫以此为输入。
+#[cfg(test)]
+pub(crate) const BUNDLE_STATIC_FILE_NAMES: &[&str] = &[
+    "system-prompt.md",
+    "system-prompt-agent-mode.md",
+    "system-prompt-explorer.md",
+    "system-prompt-core-identity.md",
+    "system-prompt-key-scenarios.md",
+    "system-prompt-reminders.md",
+    "system-prompt-security-policy.md",
+    "system-prompt-tool-guidance.md",
+    "system-prompt-task-agent-usage.md",
+    "final-override-rules.md",
+];
+
+/// 纯函数：按 cap 装填 Core Tool Usage Guides bundle。
+///
+/// **生产与测试共用同一段装填逻辑**——两份算法曾导致"测试剥掉 frontmatter 后算账、
+/// 生产按原文计长"，于是 cap 先撞在生产侧，而 `default_max_chars_covers_all_core_guides`
+/// 照常绿灯，`toolsearch` / `write` 两份指南被静默截掉。
+///
+/// frontmatter（给注册表读的元数据）进模型上下文纯属浪费，这里一律剥掉。
+/// 返回 `(bundle, 因 cap 被丢弃的文件)`。
+fn assemble_core_bundle(
+    files: &[String],
+    max_chars: usize,
+    max_file_chars: usize,
+) -> (Option<String>, Vec<String>) {
+    let mut out = String::new();
+    out.push_str("\n\n# Core Tool Usage Guides\n");
+    let mut dropped: Vec<String> = Vec::new();
+
+    for filename in files {
+        let Some(file_content) = crate::core::prompts::loader::try_load_prompt(filename) else {
+            continue;
+        };
+        let body = crate::core::prompts::tool_descriptions::strip_frontmatter(&file_content);
+        let start = format!("\n--- START OF {} ---\n", filename);
+        let end = format!("\n--- END OF {} ---", filename);
+        let available = max_chars.saturating_sub(out.len() + start.len() + end.len());
+        if available == 0 || (max_file_chars == 0 && !body.trim().is_empty()) {
+            dropped.push(filename.clone());
+            continue;
+        }
+        let limit = max_file_chars.min(available);
+        let content = if body.len() > limit {
+            let safe_end = body.floor_char_boundary(limit);
+            &body[..safe_end]
+        } else {
+            body
+        };
+        if content.trim().is_empty() {
+            dropped.push(filename.clone());
+            continue;
+        }
+        if body.trim().len() > content.trim().len() {
+            dropped.push(format!("{filename} (truncated)"));
+        }
+        out.push_str(&start);
+        out.push_str(content.trim());
+        out.push_str(&end);
+    }
+
+    let bundle = if out.len() > 100 { Some(out) } else { None };
+    (bundle, dropped)
 }
 
 fn system_prompts_dir_enabled_from_env(raw: Option<String>) -> bool {
@@ -629,11 +789,10 @@ fn cached_system_prompts_max_chars() -> usize {
         std::env::var("STAR_SYSTEM_PROMPTS_MAX_CHARS")
             .ok()
             .and_then(|v| v.parse().ok())
-            // 必须容得下 CORE_TOOL_NAMES 全部 14 份指南（当前合计约 19.3k 字节）。
-            // 以前默认 15_000 会按文件名序静默截断尾部，把 CodebaseSearch / Write /
-            // tool_search 的使用指南整份丢出系统提示词——而 schema 描述又是
-            // frontmatter 里的一行短句，模型于是对这几个工具既看不到详情也无人解释。
-            .unwrap_or(24_000)
+            // 正文和文件边界标记共同占用预算（见 assemble_core_bundle）。
+            // 批读与诊断有独立指南，不能因其加入而挤掉后面的工具发现、写入说明。
+            // 默认保留少量余量；小上下文模型仍可通过环境变量显式缩减。
+            .unwrap_or(36_000)
     })
 }
 
@@ -643,19 +802,9 @@ fn cached_system_prompts_max_file_chars() -> usize {
         std::env::var("STAR_SYSTEM_PROMPTS_MAX_FILE_CHARS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(6_000)
+            // 默认由总预算限制，避免独立的固定阈值截断仍能装入 bundle 的指南。
+            .unwrap_or_else(cached_system_prompts_max_chars)
     })
-}
-
-/// Bundle 缓存 key。
-///
-/// **刻意不含 `active_tools`**：bundle 的正文由 [`PromptBuilder::core_tool_description_filenames`]
-/// 决定，而那份清单是纯函数——只看 `CORE_TOOL_NAMES`，与当轮短名单无关
-/// （见 `core_tool_description_filenames` 的注释：按短名单过滤会让"发现一个新工具"
-/// 击穿一次缓存前缀）。既然正文不随短名单变，把短名单拼进 key 就只是让每次工具
-/// 路由结果变动都白白重建一份约 2.5 万字符的字符串。
-fn build_bundle_cache_key(mode: PromptMode, max_chars: usize, max_file_chars: usize) -> String {
-    format!("mode={mode:?};max_chars={max_chars};max_file_chars={max_file_chars}")
 }
 
 fn should_skip_embedded_prompt_file(filename: &str) -> bool {
@@ -752,16 +901,125 @@ fn maybe_push_key_scenarios(parts: &mut Vec<String>, is_thinking_model: bool) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn workspace_snapshot_keeps_sibling_repositories_separate_and_status_fresh() {
+        let parent = tempfile::tempdir().unwrap();
+        for (name, branch) in [("B", "backend"), ("C", "frontend")] {
+            let root = parent.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let mut command = tokio::process::Command::new("git");
+            command.args(["init", "-b", branch]).arg(&root);
+            crate::agent::worktree::clear_git_repository_env(&mut command);
+            assert!(command.output().await.unwrap().status.success());
+        }
+        let first = PromptBuilder::render_git_snapshot(parent.path())
+            .await
+            .unwrap();
+        assert!(first.contains("## Repository: B"), "{first}");
+        assert!(first.contains("## Repository: C"), "{first}");
+        assert!(first.contains("backend"), "{first}");
+        assert!(first.contains("frontend"), "{first}");
+        assert!(first.contains("repositories are independent"), "{first}");
+        std::fs::write(parent.path().join("B/new.txt"), "change").unwrap();
+        let changed = PromptBuilder::render_git_snapshot(parent.path())
+            .await
+            .unwrap();
+        assert!(changed.contains("Working tree: has changes"), "{changed}");
+        let only_b = PromptBuilder::render_git_snapshot(&parent.path().join("B"))
+            .await
+            .unwrap();
+        assert!(only_b.contains("backend"), "{only_b}");
+        assert!(!only_b.contains("frontend"), "{only_b}");
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_for_plain_directory_is_empty() {
+        let parent = tempfile::tempdir().unwrap();
+        assert!(PromptBuilder::render_git_snapshot(parent.path())
+            .await
+            .is_none());
+    }
+
+    #[test]
+    fn instruction_mode_follows_actual_prompt_override_selection() {
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    if let Some(value) = value {
+                        std::env::set_var(name, value);
+                    } else {
+                        std::env::remove_var(name);
+                    }
+                }
+            }
+        }
+        let names = [
+            "STAR_SYSTEM_PROMPT_FILE",
+            "STAR_APPEND_SYSTEM_PROMPT_FILE",
+            "STAR_CONFIG_DIR",
+        ];
+        let _restore = RestoreEnv(
+            names
+                .iter()
+                .map(|&name| (name, std::env::var_os(name)))
+                .collect(),
+        );
+        let project = tempfile::tempdir().unwrap();
+        let global = tempfile::tempdir().unwrap();
+        std::env::remove_var("STAR_SYSTEM_PROMPT_FILE");
+        std::env::remove_var("STAR_APPEND_SYSTEM_PROMPT_FILE");
+        std::env::set_var("STAR_CONFIG_DIR", global.path());
+        std::fs::create_dir(project.path().join(".star")).unwrap();
+        let cwd = project.path().to_string_lossy();
+        let build = |override_context| {
+            PromptBuilder::build_cached_system_messages_with_instruction_mode(
+                PromptMode::Agent,
+                "2026-12-07",
+                "linux",
+                &cwd,
+                None,
+                override_context,
+                false,
+                false,
+                None,
+            )
+        };
+        assert!(build(None).1);
+        let (messages, automatic) = build(Some("explicit rules".into()));
+        assert!(!automatic);
+        assert!(messages.iter().any(|m| m
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("explicit rules")));
+        let system = project.path().join(".star/SYSTEM.md");
+        std::fs::write(&system, "replacement prompt").unwrap();
+        let (messages, automatic) = build(None);
+        assert!(!automatic);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content.as_deref(), Some("replacement prompt"));
+        // An empty/unreadable candidate is not an active override.
+        std::fs::write(system, " \n ").unwrap();
+        assert!(build(None).1);
+    }
+
     #[test]
     fn turn_context_is_none_when_nothing_to_say() {
-        assert!(PromptBuilder::build_turn_context(None, None).is_none());
-        assert!(PromptBuilder::build_turn_context(Some("  "), Some("\n")).is_none());
+        assert!(PromptBuilder::build_turn_context(None, None, None, None).is_none());
+        assert!(PromptBuilder::build_turn_context(Some("  "), Some("\n"), None, None).is_none());
+        assert!(PromptBuilder::build_turn_context(None, None, Some("  "), None).is_none());
     }
 
     #[test]
     fn turn_context_wraps_blocks_in_system_reminder() {
-        let out = PromptBuilder::build_turn_context(Some("retrieved doc"), Some("plan first"))
-            .expect("both blocks present");
+        let out = PromptBuilder::build_turn_context(
+            Some("retrieved doc"),
+            Some("plan first"),
+            None,
+            None,
+        )
+        .expect("both blocks present");
         assert!(out.starts_with("<system-reminder>"));
         assert!(out.ends_with("</system-reminder>"));
         // 复杂度提示排在检索上下文之前
@@ -770,14 +1028,180 @@ mod tests {
         assert!(hint_at < ctx_at);
     }
 
+    /// git 快照必须挂在 user 侧 —— 它进 system 就会每 300s 击穿整个缓存前缀。
+    #[test]
+    fn turn_context_carries_the_git_snapshot() {
+        let out = PromptBuilder::build_turn_context(
+            None,
+            None,
+            Some("# Git Status\n  Current branch: dev-m"),
+            None,
+        )
+        .expect("git snapshot present");
+        assert!(out.starts_with("<system-reminder>"));
+        assert!(out.contains("Current branch: dev-m"));
+    }
+
+    #[test]
+    fn explorer_prompt_replaces_editing_and_delegation_guidance() {
+        let cwd = tempfile::tempdir().unwrap();
+        let msgs = PromptBuilder::build_cached_system_messages(
+            PromptMode::Explorer,
+            "2026-11-16",
+            "linux",
+            &cwd.path().to_string_lossy(),
+            None,
+            Some("project instructions".into()),
+            true,
+            true,
+            None,
+        );
+        let prompt = msgs
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(prompt.contains("# Explore existing code"));
+        assert!(prompt.contains("## Scope discipline"));
+        assert!(prompt.contains("within the delegated task"));
+        assert!(prompt.contains("Ordinary calls have no parent conversation"));
+        assert!(prompt.contains("reserved final turn"));
+        assert!(!prompt.contains("at most five candidate files"));
+        assert!(prompt.contains("very thorough"));
+        assert!(prompt.contains("file_path:line_number"));
+        assert!(prompt.contains("project instructions"));
+        assert!(!prompt.contains("## Editing"));
+        assert!(!prompt.contains("# Core Tool Usage Guides"));
+        assert!(!prompt.contains("STAR CLI - AGENT MODE"));
+    }
+
+    /// system prompt 里不能再出现 git 段落 —— 它是每 300s 变一次的那一段。
+    #[test]
+    fn system_prompt_excludes_the_git_snapshot() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let msgs = PromptBuilder::build_cached_system_messages(
+            PromptMode::Agent,
+            "2026-10-24",
+            "linux",
+            &cwd_str,
+            None,
+            None,
+            true,
+            true,
+            None,
+        );
+        for msg in &msgs {
+            assert!(
+                !msg.content
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("# Git Status"),
+                "git 快照必须留在 user 侧；它进 system 会击穿整个缓存前缀"
+            );
+        }
+    }
+
+    /// 缓存边界拆成两条：静态前缀与准静态后缀分块，静态块打 cache_control。
+    /// 准静态块内容变了（STAR.md/输出风格），静态前缀的缓存条目不该失效。
+    #[test]
+    fn system_message_is_split_into_static_and_dynamic_at_the_cache_boundary() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let msgs = PromptBuilder::build_cached_system_messages(
+            PromptMode::Agent,
+            "2026-10-24",
+            "linux",
+            &cwd_str,
+            None,
+            Some("SENTINEL_DYNAMIC_MARKER_42".to_string()),
+            true,
+            true,
+            None,
+        );
+
+        assert_eq!(msgs.len(), 2, "应拆成 [静态块, 准静态块]");
+        let static_block = msgs[0].content.as_deref().unwrap_or_default();
+        let dynamic_block = msgs[1].content.as_deref().unwrap_or_default();
+
+        assert!(
+            !static_block.contains("SENTINEL_DYNAMIC_MARKER_42"),
+            "准静态内容（项目指令）漏进了静态前缀"
+        );
+        assert!(
+            dynamic_block.contains("SENTINEL_DYNAMIC_MARKER_42"),
+            "准静态块没有带上项目指令"
+        );
+        assert!(
+            static_block.contains("STAR CLI") || static_block.contains("SYSTEM PROMPT"),
+            "静态块应包含核心身份段"
+        );
+        assert!(
+            !static_block.contains("2026-10-24"),
+            "日期不能进静态缓存前缀"
+        );
+        assert!(dynamic_block.contains("Current date: 2026-10-24"));
+    }
+
+    /// 末位准静态块允许为空（无项目指令/无 git/无 output style…）——
+    /// 此时不应发送第二条 system 消息。
+    #[test]
+    fn empty_dynamic_block_is_omitted() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let msgs = PromptBuilder::build_cached_system_messages(
+            PromptMode::Agent,
+            "2026-10-24",
+            "linux",
+            &cwd_str,
+            None,
+            None,
+            true,
+            true,
+            None,
+        );
+        assert!(!msgs.is_empty(), "至少要有静态块");
+        for msg in &msgs {
+            assert!(
+                !msg.content.as_deref().unwrap_or_default().trim().is_empty(),
+                "不该出现空的 system 消息"
+            );
+        }
+    }
+
     #[test]
     fn turn_context_respects_char_budget() {
         // 不动环境变量：默认上限 4000，直接喂一段更长的进去。
         // （单测并行跑，set_var 会漏给同文件里的其它测试。）
         let long = "x".repeat(9000);
-        let out = PromptBuilder::build_turn_context(Some(&long), None).unwrap();
+        let out = PromptBuilder::build_turn_context(Some(&long), None, None, None).unwrap();
         assert!(out.contains("turn context truncated"));
         assert!(out.chars().count() < 5000);
+    }
+
+    /// 活跃目标块（`/goal`）排在检索上下文之前：模型应先知道"往哪去"，再看
+    /// "现在有什么材料"。这个顺序约束对应 agent_run.rs::render_active_goals
+    /// 的注入位次。
+    #[test]
+    fn turn_context_carries_goals_before_retrieved_context() {
+        let out = PromptBuilder::build_turn_context(
+            Some("retrieved doc"),
+            None,
+            None,
+            Some("## Active Goals (set via /goal)\n\n- **ship it** — 40%"),
+        )
+        .expect("goals block present");
+        assert!(out.contains("Active Goals"));
+        assert!(out.contains("ship it"));
+        let goals_at = out.find("Active Goals").unwrap();
+        let ctx_at = out.find("retrieved doc").unwrap();
+        assert!(goals_at < ctx_at, "目标块必须在检索上下文之前");
+    }
+
+    /// 空白目标块视同无目标：不被当成有效 block 触发 <system-reminder>。
+    #[test]
+    fn turn_context_ignores_blank_goals() {
+        assert!(PromptBuilder::build_turn_context(None, None, None, Some("  ")).is_none());
     }
 
     /// Bundle 只收核心工具的使用说明正文：会话内恒定 → 缓存前缀稳定。
@@ -815,35 +1239,57 @@ mod tests {
         assert_eq!(files, PromptBuilder::core_tool_description_filenames());
     }
 
+    #[test]
+    fn limited_bundle_never_exceeds_cap_or_splits_utf8() {
+        let files = vec!["tool-description-runagent.md".to_string()];
+        let cap = 180;
+        let (bundle, dropped) = assemble_core_bundle(&files, cap, cap);
+        let bundle = bundle.expect("small bundle should include truncated guide");
+        assert!(bundle.len() <= cap, "{} > {cap}", bundle.len());
+        assert!(bundle.contains("--- END OF tool-description-runagent.md ---"));
+        assert!(dropped.iter().any(|item| item.contains("truncated")));
+    }
+
     /// 回归 F1：bundle 的 15k 字符上限曾按文件名序静默截断尾部，
     /// 把 CodebaseSearch / Write 等核心工具的使用指南整份丢掉，
     /// 而它们给模型的 schema 描述只有 frontmatter 里一行短句。
-    /// 这里断言默认 cap 容得下全部核心指南，避免 cap 再次悄悄变窄。
+    /// 这里断言：用**生产同一段装填逻辑**装默认 cap，一份都不许掉。
     #[test]
     fn default_max_chars_covers_all_core_guides() {
         let files = PromptBuilder::core_tool_description_filenames();
         let cap = cached_system_prompts_max_chars();
+        let file_cap = cached_system_prompts_max_file_chars();
 
-        let mut total = "\n\n# Core Tool Usage Guides\n".len();
-        let mut dropped = Vec::new();
-        for f in &files {
-            if total >= cap {
-                dropped.push(f.clone());
-                continue;
-            }
-            let body = crate::core::prompts::loader::try_load_prompt(f).unwrap_or_default();
-            let body = if body.trim_start().starts_with("<!--") {
-                body.split_once("-->").map(|(_, r)| r).unwrap_or(&body)
-            } else {
-                &body
-            };
-            total += body.len().min(cached_system_prompts_max_file_chars());
-        }
+        let (bundle, dropped) = assemble_core_bundle(&files, cap, file_cap);
+        let bundle = bundle.expect("bundle should assemble from core guides");
+        assert!(
+            bundle.len() <= cap,
+            "bundle 超出配置上限：{} > {cap}",
+            bundle.len()
+        );
 
         assert!(
             dropped.is_empty(),
-            "默认 cap {cap} 装不下全部 {} 份核心指南，末尾被丢弃：{dropped:?}",
+            "默认 cap {cap} 装不下全部 {} 份核心指南，被丢弃：{dropped:?}",
             files.len()
+        );
+        // 2026-11 回归点：装填逻辑曾按含 frontmatter 的原文计长，
+        // `tool-description-toolsearch.md` 和 `tool-description-write.md` 被静默截掉。
+        for must in [
+            "tool-description-toolsearch.md",
+            "tool-description-write.md",
+            "tool-description-bash.md",
+        ] {
+            assert!(
+                bundle.contains(&format!("--- START OF {must} ---")),
+                "bundle 里没有 {must}\n{bundle}"
+            );
+        }
+        // frontmatter（注册表元数据）不该进模型上下文。
+        assert!(
+            !bundle.contains("<!--"),
+            "bundle 里不该出现 frontmatter 注释块"
         );
     }
 }
+// (appended below the existing tests module via edit)

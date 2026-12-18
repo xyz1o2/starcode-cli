@@ -6,10 +6,10 @@
 /// - Syntax-highlighted preview
 /// - Keyboard navigation
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    layout::Rect,
+    style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 use std::{path::Path, process::Stdio};
@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 pub use crate::runtime::messages::GlobalSearchMatch as SearchResult;
 
 /// Global search state
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GlobalSearchState {
     pub query: String,
     pub results: Vec<SearchResult>,
@@ -29,7 +29,7 @@ pub struct GlobalSearchState {
     pub search_error: Option<String>,
     /// 当前生效搜索的全局唯一标识；关闭或替换弹窗会使旧请求失效。
     pub active_request_id: Option<u64>,
-    /// 当前 ripgrep 子进程的取消令牌，归 UI 状态所有。
+    /// 当前 `rg` 子进程的取消令牌，归 UI 状态所有。
     cancel_token: Option<CancellationToken>,
     /// 结果是否被截断（达到 MAX_TOTAL_MATCHES）
     pub truncated: bool,
@@ -42,16 +42,7 @@ const MAX_TOTAL_MATCHES: usize = 500;
 
 impl GlobalSearchState {
     pub fn new() -> Self {
-        Self {
-            query: String::new(),
-            results: Vec::new(),
-            selected_index: 0,
-            is_searching: false,
-            search_error: None,
-            active_request_id: None,
-            cancel_token: None,
-            truncated: false,
-        }
+        Self::default()
     }
 
     pub fn reset(&mut self) {
@@ -73,7 +64,7 @@ impl GlobalSearchState {
         token
     }
 
-    /// 使当前请求失效，并让正在运行的 ripgrep 子进程及时退出。
+    /// 使当前请求失效，并让正在运行的 `rg` 子进程及时退出。
     pub fn cancel_active_request(&mut self) {
         if let Some(token) = self.cancel_token.take() {
             token.cancel();
@@ -120,8 +111,10 @@ impl GlobalSearchState {
 
 /// Execute a cancellable ripgrep search, returning `None` when superseded.
 ///
-/// 对标 Claude Code GlobalSearchDialog:
-/// - `-n --no-heading -i -m {MAX_MATCHES_PER_FILE} -F -e query`
+/// 对标 Claude Code GlobalSearchDialog：
+/// - `--json --line-number --ignore-case --max-count {MAX_MATCHES_PER_FILE} --fixed-strings`
+/// - 搜索整个工作区，包含尚未被 Git 跟踪的新文件
+/// - `rg` 不可用时使用内嵌后端，不让搜索功能静默失效
 /// - 结果去重（key = "file:line"）
 /// - 达到 MAX_TOTAL_MATCHES 时截断
 pub async fn execute_search(
@@ -137,23 +130,23 @@ pub async fn execute_search(
     let mut command = tokio::process::Command::new("rg");
     command
         .args([
-            "--line-number",
-            "--no-heading",
-            "-i",
-            "-m",
+            "--json",
+            "--ignore-case",
+            "--max-count",
             &max_per_file,
-            "-F",
+            "--fixed-strings",
             "-e",
             query,
+            ".",
         ])
-        .arg(cwd)
+        .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(_) => return Some((Vec::new(), false)),
+        Err(_) => return execute_native_search(query, cwd, cancellation).await,
     };
     let stdout = child.stdout.take();
     let stdout_task = tokio::spawn(async move {
@@ -164,28 +157,92 @@ pub async fn execute_search(
         bytes
     });
 
-    tokio::select! {
-        result = child.wait() => {
-            if result.is_err() {
+    let status = tokio::select! {
+        result = child.wait() => match result {
+            Ok(status) => status,
+            Err(_) => {
                 let _ = stdout_task.await;
-                return Some((Vec::new(), false));
+                return execute_native_search(query, cwd, cancellation).await;
             }
-        }
+        },
         _ = cancellation.cancelled() => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = stdout_task.await;
             return None;
         }
-    }
+    };
 
     let stdout = stdout_task.await.unwrap_or_default();
     if cancellation.is_cancelled() {
         return None;
     }
+    // Exit code 1 means "no matches"; other failures use the built-in backend.
+    if status.code() != Some(0) && status.code() != Some(1) {
+        return execute_native_search(query, cwd, cancellation).await;
+    }
     let stdout = String::from_utf8_lossy(&stdout);
-    let results = parse_rg_output(stdout.trim(), MAX_TOTAL_MATCHES);
+    let results = parse_rg_json_output(&stdout, MAX_TOTAL_MATCHES);
     let truncated = results.len() >= MAX_TOTAL_MATCHES;
+    Some((results, truncated))
+}
+
+/// 在 `rg` 不可用或子进程失败时，使用内嵌的 Rust grep 后端。
+///
+/// 这不是调用外部二进制，因此不会因为用户没有安装 ripgrep 而失效。
+async fn execute_native_search(
+    query: &str,
+    cwd: &Path,
+    cancellation: &CancellationToken,
+) -> Option<(Vec<SearchResult>, bool)> {
+    let query = query.to_string();
+    let cwd = cwd.to_path_buf();
+    let search_cwd = cwd.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let config = crate::core::tools::ripgrep::RipgrepConfig {
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            max_results: Some(MAX_TOTAL_MATCHES as u32),
+            file_types: None,
+            exclude_patterns: None,
+            include_patterns: None,
+            include_base: None,
+            include_hidden: true,
+            max_file_size: Some(2 * 1024 * 1024),
+        };
+        crate::core::tools::ripgrep::search_with_ripgrep_stats(
+            &query,
+            &search_cwd.to_string_lossy(),
+            config,
+        )
+        .map(|(matches, stats)| (matches, stats.hit_limit))
+        .map_err(|error| error.to_string())
+    })
+    .await;
+
+    if cancellation.is_cancelled() {
+        return None;
+    }
+
+    let (matches, truncated) = result.ok()?.ok()?;
+    let results = matches
+        .into_iter()
+        .map(|matched| {
+            let file = Path::new(&matched.file)
+                .strip_prefix(&cwd)
+                .unwrap_or(Path::new(&matched.file))
+                .to_string_lossy()
+                .trim_start_matches(std::path::MAIN_SEPARATOR)
+                .to_string();
+            SearchResult {
+                file,
+                line_number: matched.line.unwrap_or_default() as usize,
+                content: matched.text.unwrap_or_default(),
+                score: 0,
+            }
+        })
+        .collect();
     Some((results, truncated))
 }
 
@@ -209,42 +266,94 @@ pub fn merge_results(existing: &mut Vec<SearchResult>, new_results: Vec<SearchRe
 /// 当路径过长时，保留目录开头和文件名，中间用 `...` 连接。
 /// 例如: `/very/long/path/to/file.rs` → `/very/.../file.rs`
 pub fn truncate_path_middle(path: &str, max_width: usize) -> String {
-    if path.len() <= max_width || max_width < 5 {
+    use crate::ui::utils::render::{char_display_width, display_width};
+
+    if display_width(path) <= max_width {
         return path.to_string();
+    }
+    if max_width <= 3 {
+        return ".".repeat(max_width);
     }
     // 找到最后一个 / 分隔目录和文件名
     let last_sep = path.rfind('/').unwrap_or(0);
-    let file_name = &path[last_sep..];
-    let dir_part = &path[..last_sep];
-    // 如果文件名本身就够长，截断文件名
-    if file_name.len() >= max_width.saturating_sub(3) {
-        let start = file_name.len().saturating_sub(max_width.saturating_sub(3));
+    let (dir_part, file_name) = path.split_at(last_sep);
+    let budget = max_width - 3;
+    let file_width = display_width(file_name);
+    // 按终端列宽预算选择字符边界，不能把字节偏移当成字符偏移。
+    if file_width >= budget {
+        let mut start = file_name.len();
+        let mut width = 0;
+        for (index, ch) in file_name.char_indices().rev() {
+            width += char_display_width(ch);
+            if width > budget {
+                break;
+            }
+            start = index;
+        }
         return format!("...{}", &file_name[start..]);
     }
     // 保留目录开头 + ... + 文件名
-    let dir_budget = max_width.saturating_sub(file_name.len()).saturating_sub(3);
-    format!("{}...{}", &dir_part[..dir_budget], file_name)
+    let dir_budget = budget - file_width;
+    let mut end = 0;
+    let mut width = 0;
+    for (index, ch) in dir_part.char_indices() {
+        width += char_display_width(ch);
+        if width > dir_budget {
+            break;
+        }
+        end = index + ch.len_utf8();
+    }
+    format!("{}...{}", &dir_part[..end], file_name)
 }
 
-/// Parse ripgrep output into SearchResult entries
-fn parse_rg_output(output: &str, max_results: usize) -> Vec<SearchResult> {
+/// Parse `rg --json` output into search results.
+///
+/// 使用 JSON 而不是 `file:line:text`，避免 Windows 盘符和合法的冒号文件名
+/// 被误当成字段分隔符。`rg` 的其它事件（begin/end/summary）会被忽略。
+fn parse_rg_json_output(output: &str, max_results: usize) -> Vec<SearchResult> {
     let mut results = Vec::new();
 
-    for line in output.lines().take(max_results) {
-        // Format: file:line:content
-        let parts: Vec<&str> = line.splitn(3, ':').collect();
-        if parts.len() >= 3 {
-            let file = parts[0].to_string();
-            let line_number = parts[1].parse().unwrap_or(0);
-            let content = parts[2].to_string();
-
-            results.push(SearchResult {
-                file,
-                line_number,
-                content,
-                score: 0,
-            });
+    for line in output.lines() {
+        if results.len() >= max_results {
+            break;
         }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if event.get("type").and_then(serde_json::Value::as_str) != Some("match") {
+            continue;
+        }
+        let Some(data) = event.get("data") else {
+            continue;
+        };
+        let Some(file) = data
+            .get("path")
+            .and_then(|path| path.get("text"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let Some(line_number) = data
+            .get("line_number")
+            .and_then(serde_json::Value::as_u64)
+            .map(|line| line as usize)
+        else {
+            continue;
+        };
+        let content = data
+            .get("lines")
+            .and_then(|lines| lines.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+
+        results.push(SearchResult {
+            file: file.to_string(),
+            line_number,
+            content,
+            score: 0,
+        });
     }
 
     results
@@ -260,6 +369,24 @@ mod tests {
             line_number,
             content: content.to_string(),
             score: 0,
+        }
+    }
+
+    #[test]
+    fn default_and_new_create_an_idle_search_state() {
+        for mut state in [GlobalSearchState::default(), GlobalSearchState::new()] {
+            assert!(state.query.is_empty());
+            assert!(state.results.is_empty());
+            assert_eq!(state.selected_index, 0);
+            assert!(!state.is_searching);
+            assert_eq!(state.search_error, None);
+            assert_eq!(state.active_request_id, None);
+            assert!(!state.truncated);
+
+            let token = state.begin_request(1);
+            state.reset();
+            assert!(token.is_cancelled());
+            assert!(!state.is_searching);
         }
     }
 
@@ -309,6 +436,73 @@ mod tests {
         assert_eq!(results[1].content, "first");
     }
 
+    #[test]
+    fn json_parser_preserves_colons_in_paths() {
+        let output = serde_json::json!({
+            "type": "match",
+            "data": {
+                "path": {"text": "src/a:b.rs"},
+                "lines": {"text": "fn needle() {}\n"},
+                "line_number": 7
+            }
+        })
+        .to_string();
+
+        let results = parse_rg_json_output(&output, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].file, "src/a:b.rs");
+        assert_eq!(results[0].line_number, 7);
+        assert_eq!(results[0].content, "fn needle() {}");
+    }
+
+    #[test]
+    fn path_truncation_uses_character_boundaries_and_display_width() {
+        use crate::ui::utils::render::display_width;
+
+        assert_eq!(
+            truncate_path_middle("/🙂🙂🙂/file.rs", 14),
+            "/🙂.../file.rs"
+        );
+        assert_eq!(truncate_path_middle("🙂🙂🙂.rs", 8), "...🙂.rs");
+        assert_eq!(truncate_path_middle("src/🙂.rs", 10), "src/🙂.rs");
+        assert_eq!(
+            truncate_path_middle("/alpha/beta/file.rs", 18),
+            "/alpha/.../file.rs"
+        );
+
+        for path in ["/🙂🙂🙂/文件.rs", "🙂🙂🙂.rs", "src/short.rs", ""] {
+            for width in 0..=24 {
+                let truncated = truncate_path_middle(path, width);
+                assert!(display_width(&truncated) <= width);
+            }
+        }
+    }
+
+    #[test]
+    fn query_highlights_preserve_unicode_text_and_original_offsets() {
+        for (text, query, expected_matches) in [
+            ("KNeedle", "needle", vec!["Needle"]),
+            ("KK", "k", vec!["K", "K"]),
+            ("K", "K", vec!["K"]),
+            ("İneedle", "needle", vec!["needle"]),
+            ("a.b axb A.B ", "a.b", vec!["a.b", "A.B"]),
+            ("", "", vec![]),
+            ("text", "", vec![]),
+            ("text", "absent", vec![]),
+            ("", "needle", vec![]),
+        ] {
+            let spans = highlight_query_matches(text, query);
+            let restored: String = spans.iter().map(|span| span.content.as_ref()).collect();
+            assert_eq!(restored, text);
+            let highlighted: Vec<&str> = spans
+                .iter()
+                .filter(|span| span.style.bg.is_some())
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(highlighted, expected_matches);
+        }
+    }
+
     #[tokio::test]
     async fn pre_cancelled_search_returns_no_result() {
         let token = CancellationToken::new();
@@ -317,45 +511,67 @@ mod tests {
             .await
             .is_none());
     }
+
+    #[tokio::test]
+    async fn non_git_directory_uses_the_embedded_search_backend() {
+        let directory = tempfile::tempdir().expect("create temporary directory");
+        std::fs::write(
+            directory.path().join("note.txt"),
+            "native fallback needle\n",
+        )
+        .expect("write search fixture");
+        let token = CancellationToken::new();
+
+        let (results, truncated) = execute_native_search("needle", directory.path(), &token)
+            .await
+            .expect("native search should complete");
+        assert!(!truncated);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].file, "note.txt");
+        assert_eq!(results[0].line_number, 1);
+    }
 }
 
-/// 高亮文本中的 query 匹配（对标 CCB highlightMatch — inverse video）。
-///
-/// 返回 Vec<Span>，匹配部分用 REVERSED 样式高亮。
+/// 高亮文本中的 query 匹配，普通文字和命中均使用主题语义色。
 pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
+    let theme = crate::ui::themes::ThemeManager::current_theme();
+    let base = Style::default().fg(theme.foreground);
     if query.is_empty() || text.is_empty() {
-        return vec![Span::raw(text.to_string())];
+        return vec![Span::styled(text.to_string(), base)];
     }
 
-    let query_lower = query.to_lowercase();
-    let text_lower = text.to_lowercase();
+    // 与搜索后端一样做字面量、大小写不敏感匹配；偏移始终来自原文，
+    // 避免 Unicode 大小写转换改变字节长度后切进字符内部。
+    let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(true)
+        .build()
+    else {
+        return vec![Span::styled(text.to_string(), base)];
+    };
     let mut spans = Vec::new();
     let mut last_end = 0;
 
-    // 查找所有匹配位置
-    let mut search_start = 0;
-    while let Some(pos) = text_lower[search_start..].find(&query_lower) {
-        let abs_pos = search_start + pos;
+    for matched in pattern.find_iter(text) {
         // 匹配前的普通文本
-        if abs_pos > last_end {
-            spans.push(Span::raw(text[last_end..abs_pos].to_string()));
+        if matched.start() > last_end {
+            spans.push(Span::styled(
+                text[last_end..matched.start()].to_string(),
+                base,
+            ));
         }
-        // 匹配部分 — inverse video 高亮
-        let match_end = abs_pos + query.len();
         spans.push(Span::styled(
-            text[abs_pos..match_end].to_string(),
-            Style::default().add_modifier(Modifier::REVERSED),
+            matched.as_str().to_string(),
+            base.bg(theme.selection_bg),
         ));
-        last_end = match_end;
-        search_start = match_end;
+        last_end = matched.end();
     }
     // 剩余普通文本
     if last_end < text.len() {
-        spans.push(Span::raw(text[last_end..].to_string()));
+        spans.push(Span::styled(text[last_end..].to_string(), base));
     }
 
     if spans.is_empty() {
-        vec![Span::raw(text.to_string())]
+        vec![Span::styled(text.to_string(), base)]
     } else {
         spans
     }
@@ -371,7 +587,9 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     f.render_widget(Clear, area);
 
     // Pane 分割线（对标 CCB Pane Divider）
-    fuzzy_picker::render_pane_divider(f, area, Color::Cyan);
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+    fuzzy_picker::render_pane_divider(f, area, theme.border);
 
     // 计算布局（对标 CCB FuzzyPicker 布局）
     let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 140, 5);
@@ -389,7 +607,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     let results_block = Block::default()
         .title(format!(" Results ({}) ", match_label))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_style(Style::default().fg(theme.border));
 
     if state.results.is_empty() {
         let empty_msg = if state.is_searching {
@@ -409,19 +627,15 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
             &state.results,
             state.selected_index,
             |result, _is_focused| {
-                let file_name = std::path::Path::new(&result.file)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| result.file.clone());
                 let mut spans = vec![];
                 let path_display = truncate_path_middle(&result.file, 40);
                 spans.push(Span::styled(
                     format!("{}:", path_display),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.warning),
                 ));
                 spans.push(Span::styled(
                     format!("{} ", result.line_number),
-                    Style::default().fg(Color::Green),
+                    Style::default().fg(theme.success),
                 ));
                 spans.extend(highlight_query_matches(result.content.trim_start(), &query));
                 Line::from(spans)
@@ -434,7 +648,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
         vec![
             Line::from(vec![Span::styled(
                 format!("{}:{}", result.file, result.line_number),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(theme.info),
             )]),
             Line::from(highlight_query_matches(
                 result.content.trim_start(),
@@ -447,7 +661,7 @@ pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect
     let preview = Paragraph::new(preview_lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray)),
+            .border_style(Style::default().fg(theme.border)),
     );
     f.render_widget(preview, areas.preview);
 

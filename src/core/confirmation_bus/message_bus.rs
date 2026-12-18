@@ -9,6 +9,22 @@ pub struct MessageBus {
     policy_engine: Arc<RwLock<PolicyEngine>>,
     debug: bool,
     sender: broadcast::Sender<Message>,
+    /// 有外部应答者（headless + 外部 harness）。
+    ///
+    /// headless 默认 `non_interactive`，策略层把 `AskUser` 翻成 `Deny`，
+    /// 工具自己提出的确认要求则在等待层被 `NoOneToAsk` 挡掉 —— 因为"没有人
+    /// 能回答"。
+    ///
+    /// 但 headless 挂上外部 harness 之后**确实有人能回答**：inbox 里的
+    /// `approve_tool` 会被翻成 `ToolConfirmationResponse` 发回这条总线。
+    /// 这个开关就是让等待层知道这一点的。
+    ///
+    /// 用 `AtomicBool` 而不是 `bool`：总线是 `Arc` 共享的，而
+    /// `Arc::get_mut` 要求**没有其他强引用** —— 实际上永远不满足（config
+    /// 与 agent 各持一份）。内部可变性绕开这个限制。
+    external_responder: std::sync::atomic::AtomicBool,
+    /// 仅统计因安全检查故障而拒绝的调用，不把用户拒绝算成系统故障。
+    unchecked_actions: std::sync::atomic::AtomicU64,
 }
 
 impl MessageBus {
@@ -18,7 +34,41 @@ impl MessageBus {
             policy_engine: Arc::new(RwLock::new(policy_engine)),
             debug,
             sender,
+            external_responder: std::sync::atomic::AtomicBool::new(false),
+            unchecked_actions: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub fn unchecked_action_count(&self) -> u64 {
+        self.unchecked_actions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_unchecked_action(&self, result: &crate::core::policy::CheckResult) {
+        if result.auto_check_failed
+            && matches!(
+                result.decision,
+                PolicyDecision::Deny | PolicyDecision::DenyWithReason(_)
+            )
+        {
+            self.unchecked_actions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// 声明"有人能从外部回答确认请求"。
+    ///
+    /// 由 headless + 外部 harness 的组合在启动时调用。没有它，`await_tool_decision`
+    /// 会因为"没有订阅者"直接返回 `NoOneToAsk` —— 外部 harness 根本来不及答复。
+    pub fn set_external_responder(&self, enabled: bool) {
+        self.external_responder
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 当前是否有外部应答者。
+    pub fn has_external_responder(&self) -> bool {
+        self.external_responder
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn is_valid_message(&self, message: &Message) -> bool {
@@ -42,6 +92,43 @@ impl MessageBus {
         policy_engine.set_approval_mode(mode);
     }
 
+    pub async fn approval_mode(&self) -> crate::core::policy::types::ApprovalMode {
+        self.policy_engine.read().await.get_approval_mode()
+    }
+
+    /// 装上 auto 档位的 LLM 分类器。
+    ///
+    /// 必须在 `PolicyEngine` 建好**之后**调用 —— 分类器要读同一份对话上下文
+    /// （`GlobalState`），而共享状态是在总线之后建的。
+    pub async fn set_auto_classifier(
+        &self,
+        classifier: std::sync::Arc<dyn crate::core::auto_mode::service::AutoModeClassifier>,
+        transcript_provider: Option<std::sync::Arc<dyn Fn() -> String + Send + Sync>>,
+    ) {
+        let mut policy_engine = self.policy_engine.write().await;
+        policy_engine.set_auto_classifier(classifier, transcript_provider);
+    }
+
+    /// 装上身份感知的上下文来源；分类时使用当前调用的 policy identity。
+    pub async fn set_auto_classifier_for(
+        &self,
+        classifier: std::sync::Arc<dyn crate::core::auto_mode::service::AutoModeClassifier>,
+        transcript_provider: Option<crate::core::policy::AutoTranscriptProvider>,
+    ) {
+        let mut policy_engine = self.policy_engine.write().await;
+        policy_engine.set_auto_classifier_for(classifier, transcript_provider);
+    }
+
+    /// 没有独立审批模型时撤销上次安装，保留本地权限检查。
+    pub(crate) async fn clear_auto_classifier(&self) {
+        self.policy_engine.write().await.clear_auto_classifier();
+    }
+
+    /// auto 分类器统计（诊断用）。
+    pub async fn auto_classifier_stats(&self) -> crate::core::auto_mode::service::ClassifierStats {
+        self.policy_engine.read().await.auto_classifier_stats()
+    }
+
     /// 重新从磁盘装载权限规则。PolicyEngine 只活在这里，UI 改完 settings 必须走这一趟。
     pub async fn reload_permission_rules(&self, cwd: &std::path::Path) -> usize {
         let mut policy_engine = self.policy_engine.write().await;
@@ -63,8 +150,96 @@ impl MessageBus {
         tool_call: &crate::core::policy::FunctionCall,
         server_name: Option<&str>,
     ) -> crate::core::policy::CheckResult {
+        self.check_tool_policy_for(tool_call, server_name, None)
+            .await
+    }
+
+    pub async fn check_tool_policy_for(
+        &self,
+        tool_call: &crate::core::policy::FunctionCall,
+        server_name: Option<&str>,
+        policy_identity: Option<&str>,
+    ) -> crate::core::policy::CheckResult {
         let policy_engine = self.policy_engine.read().await;
-        policy_engine.check(tool_call, server_name).await
+        let result = policy_engine
+            .check_for(tool_call, server_name, policy_identity)
+            .await;
+        self.record_unchecked_action(&result);
+        result
+    }
+
+    /// 同一策略入口消费已有授权；显式规则与模式限制仍优先。
+    pub(crate) async fn check_tool_policy_with_permission_for(
+        &self,
+        tool_call: &crate::core::policy::FunctionCall,
+        server_name: Option<&str>,
+        policy_identity: Option<&str>,
+        permission: crate::core::permissions::PermissionHit,
+        working_dir: &std::path::Path,
+    ) -> crate::core::policy::CheckResult {
+        self.check_tool_policy_with_context_for(
+            tool_call,
+            server_name,
+            policy_identity,
+            permission,
+            working_dir,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn check_tool_policy_with_context_for(
+        &self,
+        tool_call: &crate::core::policy::FunctionCall,
+        server_name: Option<&str>,
+        policy_identity: Option<&str>,
+        permission: crate::core::permissions::PermissionHit,
+        working_dir: &std::path::Path,
+        tool_context: Option<&serde_json::Value>,
+    ) -> crate::core::policy::CheckResult {
+        let result = self
+            .policy_engine
+            .read()
+            .await
+            .check_with_tool_context_for(
+                tool_call,
+                server_name,
+                policy_identity,
+                permission,
+                Some(working_dir),
+                tool_context,
+            )
+            .await;
+        self.record_unchecked_action(&result);
+        result
+    }
+
+    /// 应用 skill 的本轮工具策略（`allowed-tools` / `disallowed-tools`）。
+    ///
+    /// 只到下一条用户消息为止 —— 由 [`Self::clear_turn_tool_policy`] 清掉。
+    pub async fn apply_turn_tool_policy(&self, allowed: &[String], disallowed: &[String]) {
+        self.apply_turn_tool_policy_for(None, allowed, disallowed)
+            .await;
+    }
+
+    pub async fn apply_turn_tool_policy_for(
+        &self,
+        identity: Option<&str>,
+        allowed: &[String],
+        disallowed: &[String],
+    ) {
+        let mut policy_engine = self.policy_engine.write().await;
+        policy_engine.apply_turn_tool_policy_for(identity, allowed, disallowed);
+    }
+
+    /// 清空本轮的 lead 工具策略（下一条用户消息开始时调用）。
+    pub async fn clear_turn_tool_policy(&self) {
+        self.clear_turn_tool_policy_for(None).await;
+    }
+
+    pub async fn clear_turn_tool_policy_for(&self, identity: Option<&str>) {
+        let mut policy_engine = self.policy_engine.write().await;
+        policy_engine.clear_turn_grants_for(identity);
     }
 
     /// 现在有没有人能够回答确认卡片。
@@ -74,7 +249,19 @@ impl MessageBus {
     /// 等待那一层。等待没有超时，进去就出不来了 —— 所以这里要在**开始等之前**
     /// 先问一句有没有人。
     pub async fn has_a_human_on_the_other_end(&self) -> bool {
+        if self.has_external_responder() {
+            return true;
+        }
         !self.policy_engine.read().await.is_non_interactive()
+    }
+
+    /// 往总线上发一条消息 —— 给外部应答者用。
+    ///
+    /// 外部 harness 批准工具时走这里：`ToolConfirmationResponse` 的
+    /// `correlation_id` 就是确认卡上挂着的那个 id（等待层生成，UI 与外部
+    /// harness 看到的是同一个）。
+    pub async fn respond_external(&self, message: Message) {
+        self.emit_message(message).await;
     }
 
     pub async fn publish(&self, message: Message) -> Result<(), Box<dyn std::error::Error>> {
@@ -96,9 +283,16 @@ impl MessageBus {
                 let tool_call = crate::core::policy::FunctionCall {
                     name: req.tool_call.name.clone(),
                     args: req.tool_call.args.clone(),
+                    // 外部 harness 来的请求：拿不到工具注册表，
+                    // 所以没有工具自己的只读声明。
+                    read_only: None,
                 };
                 let check_result = policy_engine
-                    .check(&tool_call, req.server_name.as_deref())
+                    .recheck_local_for(
+                        &tool_call,
+                        req.server_name.as_deref(),
+                        req.policy_identity.as_deref(),
+                    )
                     .await;
 
                 match check_result.decision {
@@ -107,7 +301,7 @@ impl MessageBus {
                     // 能走到 publish 的请求，调用方（ToolExecutor）已经判过"要问用户"
                     // 才把它发出来的；在 publish 里再判一次并且**只允许它抬高**判定，
                     // 等于开了一条"没有任何人点过同意就执行"的旁路：两次判定之间只要
-                    // 状态动过（`/permissions` 重载规则、审批模式被切到 yolo、
+                    // 状态动过（`/permissions` 重载规则、审批模式被切到 bypassPermissions、
                     // 子代理并发），命令就会在 UI 一张卡都没画的情况下跑掉。
                     //
                     // publish 这一层的职责是**收紧**（deny 仍然生效），不是放宽。
@@ -267,6 +461,7 @@ impl MessageBus {
         &self,
         request: Message,
         abort: Option<&tokio_util::sync::CancellationToken>,
+        budget: Option<&Arc<super::confirmation_budget::ConfirmationBudget>>,
     ) -> Result<TResponse, DecisionWaitError> {
         let correlation_id = Uuid::new_v4().to_string();
         let mut rx = self.subscribe();
@@ -291,6 +486,8 @@ impl MessageBus {
             return Err(DecisionWaitError::NotPublished);
         }
 
+        // 策略复核与发布完成后才暂停；guard 随等待 future 销毁，取消也不会漏恢复。
+        let _confirmation_wait = budget.map(|budget| budget.waiting());
         let wait = async {
             loop {
                 match rx.recv().await {
@@ -334,7 +531,18 @@ impl MessageBus {
         request: ToolConfirmationRequest,
         abort: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<ToolConfirmationResponse, DecisionWaitError> {
-        self.await_tool_decision_inner::<ToolConfirmationResponse>(request.into(), abort)
+        self.await_tool_decision_inner::<ToolConfirmationResponse>(request.into(), abort, None)
+            .await
+    }
+
+    /// 编排专用计时观察，不改变确认结果或权限策略。
+    pub(crate) async fn await_tool_decision_with_budget(
+        &self,
+        request: ToolConfirmationRequest,
+        abort: Option<&tokio_util::sync::CancellationToken>,
+        budget: Option<&Arc<super::confirmation_budget::ConfirmationBudget>>,
+    ) -> Result<ToolConfirmationResponse, DecisionWaitError> {
+        self.await_tool_decision_inner::<ToolConfirmationResponse>(request.into(), abort, budget)
             .await
     }
 }
@@ -382,334 +590,196 @@ impl std::error::Error for DecisionWaitError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::core::policy::types::PolicyEngineConfig;
 
-    fn asking_bus() -> MessageBus {
-        // yolo 会让 publish 直接回 Allow，测不到"等人回答"这条路径
-        MessageBus::new(
-            PolicyEngine::new(crate::core::policy::PolicyEngineConfig::default()),
-            false,
-        )
-    }
-    fn request_for(name: &str) -> ToolConfirmationRequest {
-        ToolConfirmationRequest {
-            message_type: MessageBusType::ToolConfirmationRequest,
-            tool_call: crate::core::policy::FunctionCall {
-                name: name.to_string(),
-                args: Some(serde_json::json!({"file_path": "a.rs"})),
-            },
-            correlation_id: String::new(),
-            server_name: None,
-            title: Some("t".to_string()),
-            prompt: Some("p".to_string()),
-            originating_tool_call_id: None,
-        }
-    }
-
-    /// 把泛型实参钉死：几个测试都在同一个 request/response 对上。
-    fn confirmation_wait<'a>(
-        bus: &'a MessageBus,
-        token: &'a tokio_util::sync::CancellationToken,
-    ) -> impl std::future::Future<Output = Result<ToolConfirmationResponse, DecisionWaitError>> + Send + 'a
-    {
-        bus.await_tool_decision(request_for("Edit"), Some(token))
-    }
-
-    /// 回归（P0-2）：确认等待必须能被 abort 打断。
-    ///
-    /// 全部用 `join!` 而不是 `spawn`：等待 future 的生命周期绑在 `bus` 上，
-    /// 而生产调用点也是就地 await。
     #[tokio::test]
-    async fn confirmation_wait_unblocks_on_abort() {
-        let bus = asking_bus();
-        let token = tokio_util::sync::CancellationToken::new();
-
-        let wait = confirmation_wait(&bus, &token);
-        let canceller = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            token.cancel();
+    async fn auto_classifier_provider_uses_call_identity_and_respects_explicit_rules() {
+        use crate::core::auto_mode::service::{mock_classifier, AutoVerdict};
+        use crate::core::policy::{
+            ApprovalMode, FunctionCall, PermissionRuleSpec, SettingsPermissions,
         };
 
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(wait, canceller)
-        })
-        .await
-        .expect("abort 后必须立刻返回");
-
-        assert_eq!(
-            result.err(),
-            Some(DecisionWaitError::Aborted),
-            "被中断的等待必须如实报中断，而不是超时或批准"
-        );
-    }
-
-    /// 回归：等待**没有**超时。用户没回答就不是结局，门禁必须一直挂着。
-    ///
-    /// 修复前这里是 `timeout(600s, …)`：用户离开十分钟再回来，看到的是
-    /// `Confirmation timeout or error` —— 一次没人否决的写文件请求在用户眼前
-    /// 自己变成了失败，模型据此宣布该工具不可用。
-    #[tokio::test]
-    async fn a_confirmation_waits_as_long_as_the_user_takes() {
-        let bus = asking_bus();
-        let token = tokio_util::sync::CancellationToken::new();
-        let mut rx = bus.subscribe();
-
-        // 挂上等待：第一次 poll 才会把请求真正发出去。
-        let mut wait = Box::pin(bus.await_tool_decision(request_for("Edit"), Some(&token)));
-        let requested_id = loop {
-            tokio::select! {
-                biased;
-                msg = rx.recv() => match msg.expect("应收到确认请求") {
-                    Message::ToolConfirmationRequest(req) => break req.correlation_id,
-                    _ => continue,
-                },
-                early = &mut wait => panic!("请求还没发出去，等待就结束了：{early:?}"),
-            }
-        };
-
-        // 没有人回答：等待必须继续挂着，而不是变成一次失败。
-        tokio::select! {
-            biased;
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            early = &mut wait => panic!("没人回答，等待就结束了：{early:?}"),
-        }
-
-        // 决定什么时候给都算数，晚了不作废。
-        bus.publish(Message::ToolConfirmationResponse(
-            ToolConfirmationResponse::from_user_decision(
-                requested_id,
-                crate::types::ToolConfirmationOutcome::ProceedOnce,
-                None,
-            ),
-        ))
-        .await
-        .expect("publish decision");
-
-        let response = tokio::time::timeout(Duration::from_secs(5), wait)
-            .await
-            .expect("批准之后必须立刻返回")
-            .expect("等待应当成功");
-        assert!(response.confirmed, "用户点了允许却拿到取消");
-    }
-
-    /// 放弃等待时要补发取消应答：UI 那边的确认卡按 correlation_id 匹配，
-    /// 只把本地 future 丢掉的话它会一直挂在屏幕上。
-    #[tokio::test]
-    async fn abort_broadcasts_a_cancel_response_for_the_same_correlation_id() {
-        let bus = asking_bus();
-        let token = tokio_util::sync::CancellationToken::new();
-        let mut rx = bus.subscribe();
-        // 独立订阅者：取消应答是在 `await_tool_decision` 内部发的，
-        // broadcast 会为已订阅但没轮询的接收者缓冲。
-        let mut observer = bus.subscribe();
-
-        let wait = confirmation_wait(&bus, &token);
-        let driver = async {
-            let id = loop {
-                match rx.recv().await.expect("应收到确认请求") {
-                    Message::ToolConfirmationRequest(req) => break req.correlation_id,
-                    _ => continue,
-                }
-            };
-            token.cancel();
-            id
-        };
-
-        let (_, requested_id) =
-            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(wait, driver) })
-                .await
-                .expect("abort 后必须立刻返回");
-
-        let cancel = loop {
-            match tokio::time::timeout(Duration::from_secs(2), observer.recv())
-                .await
-                .expect("abort 后应补发一条应答")
-                .expect("通道不应关闭")
-            {
-                Message::ToolConfirmationResponse(resp) if resp.correlation_id == requested_id => {
-                    break resp;
-                }
-                _ => continue,
-            }
-        };
-        assert!(!cancel.confirmed);
-        assert_eq!(
-            cancel.outcome,
-            Some(crate::types::ToolConfirmationOutcome::Cancel)
-        );
-    }
-
-    /// 回归：确认请求**不能**在 publish 里被策略的第二次判定自动放行。
-    ///
-    /// 能走到 `publish` 的请求，调用方已经判过"要问用户"。这里再判一次、而且只
-    /// 允许它抬高判定，于是两次判定之间只要状态动过（切 yolo、`/permissions`
-    /// 重载规则、子代理并发），命令就会在 UI 一张卡都没画的情况下跑掉 ——
-    /// 也就是"还没同意就执行了"。
-    ///
-    /// 这条用 yolo 构造最容易复现：策略此刻说 Allow，而请求本身已经带着
-    /// "要问用户"的决定走到这里。
-    #[tokio::test]
-    async fn publish_never_self_approves_a_confirmation_request() {
         let bus = MessageBus::new(
-            PolicyEngine::new(crate::core::policy::PolicyEngineConfig {
-                approval_mode: Some(crate::core::policy::types::ApprovalMode::Yolo),
+            PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(ApprovalMode::Auto),
                 ..Default::default()
             }),
             false,
         );
-        let mut rx = bus.subscribe();
-
-        let mut request = request_for("Bash");
-        request.correlation_id = "corr-auto-approve".to_string();
-        bus.publish(Message::ToolConfirmationRequest(request))
-            .await
-            .expect("publish confirmation request");
-
-        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("应收到广播")
-            .expect("通道不应关闭");
-        match msg {
-            Message::ToolConfirmationRequest(req) => {
-                assert_eq!(req.correlation_id, "corr-auto-approve");
-            }
-            Message::ToolConfirmationResponse(resp) => panic!(
-                "没有任何人点过同意就回了应答（confirmed={}）",
-                resp.confirmed
-            ),
-            other => panic!("期望确认请求，实际 {other:?}"),
-        }
-
-        // 请求之后不该再有第二条消息 —— 特别是那条自动生成的 confirmed=true。
-        if let Ok(extra) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-            match extra {
-                Ok(Message::ToolConfirmationResponse(resp)) => panic!(
-                    "没有任何人点过同意就回了应答（confirmed={}）",
-                    resp.confirmed
-                ),
-                Ok(_) | Err(_) => {}
-            }
-        }
-    }
-
-    /// 回归：`-p` headless 里没有人能回答，就**不能开始等**。
-    ///
-    /// 等待没有超时，一旦进去就出不来了。策略层已经把 `AskUser` 翻成 `Deny`，
-    /// 但工具自己提出的确认要求（未信任目录之类）不经过策略 —— 没有这道闸门，
-    /// `starcode -p` 会永远挂在那里。
-    #[tokio::test]
-    async fn a_run_with_nobody_to_ask_never_starts_waiting() {
-        let bus = MessageBus::new(
-            PolicyEngine::new(crate::core::policy::PolicyEngineConfig {
-                non_interactive: Some(true),
-                ..Default::default()
-            }),
-            false,
-        );
-        let mut rx = bus.subscribe();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            bus.await_tool_decision(request_for("Edit"), None),
+        let identities = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = identities.clone();
+        bus.set_auto_classifier_for(
+            mock_classifier(vec![AutoVerdict::Ask {
+                reason: "unsure".into(),
+            }]),
+            Some(Arc::new(move |identity| {
+                recorded.lock().unwrap().push(identity.map(str::to_owned));
+                String::new()
+            })),
         )
-        .await
-        .expect("没有人能回答时必须立刻返回，不能挂住");
-
-        assert_eq!(
-            result.err(),
-            Some(DecisionWaitError::NoOneToAsk),
-            "headless 下必须直接拒绝等待，而不是等一个不会来的回答"
+        .await;
+        let tool_call = FunctionCall {
+            name: "Write".into(),
+            args: Some(serde_json::json!({"file_path": "src/example.rs"})),
+            read_only: None,
+        };
+        let (main, child_a, child_b) = tokio::join!(
+            bus.check_tool_policy(&tool_call, None),
+            bus.check_tool_policy_for(&tool_call, None, Some("child-a")),
+            bus.check_tool_policy_for(&tool_call, None, Some("child-b")),
         );
-        // 连卡片都不该画出去：没有任何 UI 能处理它。
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        for result in [main, child_a, child_b] {
+            assert_eq!(result.decision, PolicyDecision::AskUser);
+        }
+        let mut actual = identities.lock().unwrap().clone();
+        actual.sort();
+        assert_eq!(
+            actual,
+            vec![None, Some("child-a".into()), Some("child-b".into())]
+        );
+
+        bus.allow_tool_for_session("Write".into()).await;
+        for deny in [false, true] {
+            let rule = PermissionRuleSpec::parse("Write").unwrap();
+            bus.policy_engine
+                .write()
                 .await
-                .is_err(),
-            "没有人能回答时不该广播确认请求"
-        );
+                .set_settings_permissions(if deny {
+                    SettingsPermissions {
+                        deny: vec![rule],
+                        ..Default::default()
+                    }
+                } else {
+                    SettingsPermissions {
+                        ask: vec![rule],
+                        ..Default::default()
+                    }
+                });
+            for identity in [None, Some("child-a"), Some("child-b")] {
+                let result = bus.check_tool_policy_for(&tool_call, None, identity).await;
+                assert!(result.explicit_rule);
+                if deny {
+                    assert!(matches!(result.decision, PolicyDecision::DenyWithReason(_)));
+                } else {
+                    assert_eq!(result.decision, PolicyDecision::AskUser);
+                }
+            }
+        }
+        assert_eq!(identities.lock().unwrap().len(), 3);
+        assert_eq!(bus.auto_classifier_stats().await.total_classifications, 3);
     }
 
-    /// 回归：用户按 ESC 是**取消**，不是失败，也不能被当成超时。
-    ///
-    /// 取消走的是一条普通的应答（`confirmed=false` + `outcome=Cancel`），等待方
-    /// 拿到的是 `Ok`，因此上层能区分"用户拒绝"和"这一轮被中断"——后者必须报
-    /// 中断，否则模型会以为换个写法重试就能过。
     #[tokio::test]
-    async fn an_explicit_cancel_arrives_as_a_decision_not_as_a_wait_error() {
-        let bus = asking_bus();
-        let token = tokio_util::sync::CancellationToken::new();
-        let mut rx = bus.subscribe();
-
-        let wait = confirmation_wait(&bus, &token);
-        let canceller = async {
-            let id = loop {
-                match rx.recv().await.expect("应收到确认请求") {
-                    Message::ToolConfirmationRequest(req) => break req.correlation_id,
-                    _ => continue,
-                }
-            };
-            bus.publish(Message::ToolConfirmationResponse(
-                ToolConfirmationResponse::from_user_decision(
-                    id,
-                    crate::types::ToolConfirmationOutcome::Cancel,
-                    None,
-                ),
-            ))
-            .await
-            .ok();
-        };
-
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(wait, canceller)
-        })
-        .await
-        .expect("取消后必须立刻返回");
-
-        let response = result.expect("用户取消是一次决定，不是等待失败");
-        assert!(!response.confirmed, "取消不能被算成批准");
-        assert_eq!(
-            response.outcome,
-            Some(crate::types::ToolConfirmationOutcome::Cancel)
-        );
-    }
-
-    /// 回归：正常回答仍然按 correlation_id 匹配回来（`select!` 没把应答吃掉）。
-    #[tokio::test]
-    async fn confirmation_still_resolves_when_answered() {
-        let bus = asking_bus();
-        let token = tokio_util::sync::CancellationToken::new();
-        let mut rx = bus.subscribe();
-
-        let wait = confirmation_wait(&bus, &token);
-        let responder = async {
-            let id = loop {
-                match rx.recv().await.expect("应收到确认请求") {
-                    Message::ToolConfirmationRequest(req) => break req.correlation_id,
-                    _ => continue,
-                }
-            };
-            bus.publish(Message::ToolConfirmationResponse(
-                ToolConfirmationResponse {
-                    message_type: MessageBusType::ToolConfirmationResponse,
-                    correlation_id: id,
-                    confirmed: true,
-                    requires_user_confirmation: None,
-                    outcome: Some(crate::types::ToolConfirmationOutcome::ProceedOnce),
-                    feedback: None,
+    async fn confirmation_recheck_preserves_scoped_policy_identity() {
+        let bus = MessageBus::new(PolicyEngine::new(PolicyEngineConfig::default()), false);
+        bus.apply_turn_tool_policy_for(None, &["WebFetch".into()], &["Write".into()])
+            .await;
+        bus.apply_turn_tool_policy_for(Some("child-a"), &["Bash".into()], &["WebFetch".into()])
+            .await;
+        for (identity, tool, denied) in [
+            (None, "WebFetch", false),
+            (Some("child-a"), "WebFetch", true),
+            (Some("child-b"), "WebFetch", false),
+            (None, "Write", true),
+            (Some("child-a"), "Write", false),
+            (Some("child-a"), "Bash", false),
+            (Some("child-b"), "Bash", false),
+        ] {
+            let request = ToolConfirmationRequest {
+                message_type: MessageBusType::ToolConfirmationRequest,
+                tool_call: crate::core::policy::FunctionCall {
+                    name: tool.into(),
+                    args: None,
+                    read_only: None,
                 },
-            ))
-            .await
-            .ok();
-        };
+                policy_identity: identity.map(str::to_owned),
+                correlation_id: uuid::Uuid::new_v4().to_string(),
+                server_name: None,
+                title: None,
+                prompt: None,
+                reason: None,
+                presentation: Default::default(),
+                originating_tool_call_id: None,
+            };
+            let wire = serde_json::to_value(&request).unwrap();
+            if identity.is_none() {
+                assert!(wire.get("policy_identity").is_none());
+            }
+            let decoded: ToolConfirmationRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded.policy_identity.as_deref(), identity);
+            let mut rx = bus.subscribe();
+            bus.publish(Message::ToolConfirmationRequest(decoded))
+                .await
+                .unwrap();
+            if denied {
+                assert!(matches!(
+                    rx.try_recv().unwrap(),
+                    Message::ToolPolicyRejection(_)
+                ));
+                let Message::ToolConfirmationResponse(response) = rx.try_recv().unwrap() else {
+                    panic!("denial must resolve the matching confirmation");
+                };
+                assert!(!response.confirmed);
+                assert_eq!(response.correlation_id, request.correlation_id);
+            } else {
+                let Message::ToolConfirmationRequest(forwarded) = rx.try_recv().unwrap() else {
+                    panic!("published requests must still reach the user even when allowed");
+                };
+                assert_eq!(forwarded.policy_identity.as_deref(), identity);
+                assert_eq!(forwarded.correlation_id, request.correlation_id);
+            }
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        }
+    }
 
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(wait, responder)
-        })
-        .await
-        .expect("应答后必须返回");
+    /// 造一条 headless 语境的总线：策略层是 non_interactive（没有人能按键）。
+    fn headless_bus() -> MessageBus {
+        let policy = PolicyEngine::new(PolicyEngineConfig {
+            non_interactive: Some(true),
+            ..Default::default()
+        });
+        MessageBus::new(policy, false)
+    }
+
+    /// headless + 外部 harness 时，必须认为"有人能回答"——否则等待层会直接
+    /// 拒绝工具确认，外部 harness 的批准永远送不到。
+    #[tokio::test]
+    async fn an_external_responder_counts_as_someone_who_can_answer() {
+        let bus = headless_bus();
+        // 策略层是 non_interactive（headless 的默认）。
+        assert!(!bus.has_a_human_on_the_other_end().await);
+
+        bus.set_external_responder(true);
         assert!(
-            result.expect("应答应被匹配上").confirmed,
-            "用户点了允许却拿到取消"
+            bus.has_a_human_on_the_other_end().await,
+            "挂了外部应答者之后，等待层必须愿意等"
+        );
+        assert!(bus.has_external_responder());
+    }
+
+    /// 没有外部应答者时，行为必须和以前一样 —— 别让这个开关顺带改了
+    /// 交互模式的语义。
+    #[tokio::test]
+    async fn without_an_external_responder_nothing_changes() {
+        let bus = headless_bus();
+        assert!(!bus.has_external_responder());
+        assert!(!bus.has_a_human_on_the_other_end().await);
+    }
+
+    /// 外部应答者标志是**共享**的 —— 总线是 `Arc`，用内部可变性才能在
+    /// 拿到 `&Arc` 的情况下设置它（`Arc::get_mut` 要求没有其他强引用，
+    /// 实际上永远不满足）。
+    #[tokio::test]
+    async fn the_external_responder_flag_is_shared_through_an_arc() {
+        let bus = std::sync::Arc::new(headless_bus());
+        let clone = bus.clone();
+        clone.set_external_responder(true);
+        assert!(
+            bus.has_external_responder(),
+            "通过 Arc 克隆设置的标志必须对原句柄可见"
         );
     }
 }

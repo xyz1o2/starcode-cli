@@ -146,7 +146,7 @@ impl ToolInvocation for SnipInvocation {
                     let content = params.content.clone().unwrap_or_default();
                     let language = params.language.clone();
 
-                    let mut store = match load_store(&root).await {
+                    let mut store = match load_store(root).await {
                         Ok(s) => s,
                         Err(e) => {
                             return Ok(ToolResult {
@@ -177,7 +177,7 @@ impl ToolInvocation for SnipInvocation {
                         });
                     }
 
-                    if let Err(e) = save_store(&root, &store).await {
+                    if let Err(e) = save_store(root, &store).await {
                         return Ok(ToolResult {
                             error: Some(ToolError {
                                 error_type: "snip_error".to_string(),
@@ -211,7 +211,7 @@ impl ToolInvocation for SnipInvocation {
                             })
                         }
                     };
-                    let store = match load_store(&root).await {
+                    let store = match load_store(root).await {
                         Ok(s) => s,
                         Err(e) => {
                             return Ok(ToolResult {
@@ -248,7 +248,7 @@ impl ToolInvocation for SnipInvocation {
                     }
                 }
                 "list" => {
-                    let store = match load_store(&root).await {
+                    let store = match load_store(root).await {
                         Ok(s) => s,
                         Err(e) => {
                             return Ok(ToolResult {
@@ -312,7 +312,7 @@ impl ToolInvocation for SnipInvocation {
                             })
                         }
                     };
-                    let mut store = match load_store(&root).await {
+                    let mut store = match load_store(root).await {
                         Ok(s) => s,
                         Err(e) => {
                             return Ok(ToolResult {
@@ -338,7 +338,7 @@ impl ToolInvocation for SnipInvocation {
                             ..Default::default()
                         });
                     }
-                    if let Err(e) = save_store(&root, &store).await {
+                    if let Err(e) = save_store(root, &store).await {
                         return Ok(ToolResult {
                             error: Some(ToolError {
                                 error_type: "snip_error".to_string(),
@@ -372,7 +372,7 @@ impl ToolInvocation for SnipInvocation {
 
 impl BaseDeclarativeTool for SnipTool {
     fn name(&self) -> &str {
-        "snip"
+        "Snip"
     }
 
     fn display_name(&self) -> &str {

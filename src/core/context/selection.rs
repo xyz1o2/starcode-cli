@@ -21,6 +21,12 @@ const SIGNAL_LOW: f64 = 0.5; // metric score below this → emit improvement hin
 
 pub struct ContextMatcher;
 
+impl Default for ContextMatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ContextMatcher {
     pub fn new() -> Self {
         Self
@@ -398,19 +404,19 @@ impl ContextMatcher {
         if score.score > RECOMMEND_STRONG {
             score
                 .recommendations
-                .push("✅ Strongly recommended context".to_string());
+                .push("Strongly recommended context".to_string());
         } else if score.score > RECOMMEND_GOOD {
             score
                 .recommendations
-                .push("⚡ Recommended context".to_string());
+                .push("Recommended context".to_string());
         } else if score.score > RECOMMEND_WEAK {
             score
                 .recommendations
-                .push("ℹ️ Consider using this context".to_string());
+                .push("ℹConsider using this context".to_string());
         } else {
             score
                 .recommendations
-                .push("❌ Low match, consider other context".to_string());
+                .push("Low match, consider other context".to_string());
         }
 
         // 添加具体建议

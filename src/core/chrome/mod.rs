@@ -6,7 +6,7 @@
 //! - 网络监控
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// Chrome MCP 配置
 #[derive(Debug, Clone, Serialize, Deserialize)]

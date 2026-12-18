@@ -1,11 +1,16 @@
+mod chat_stream_compat;
 pub mod client;
 pub mod error_kind;
 pub mod message_pipeline;
 mod mock;
 mod openai_compatible;
+pub mod prompt_cache_ext;
+pub mod protocol_error;
 pub mod providers;
+pub mod retry;
 pub mod rig_adapter;
 pub mod thinking;
+mod vision_bridge;
 
 pub use crate::core::config::models::ModelInfo;
 pub use error_kind::{diagnose, mentions_status_code, retry_after_secs, LlmErrorKind};
@@ -13,14 +18,13 @@ pub use mock::MockClient;
 pub use openai_compatible::OpenAiCompatibleClient;
 pub use providers::{BedrockProvider, GeminiProvider, GrokProvider, VertexProvider};
 
-use crate::types::{StarMessage, StarResponse, StarTool, StarToolCall, StarUsage};
+use crate::types::{StarMessage, StarResponse, StarTool, StarToolCall, StarUsage, ThinkingEffort};
 use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
 use std::pin::Pin;
-use std::time::Duration;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // ─────────────────────────────────────────────────────────────────────
@@ -119,11 +123,33 @@ pub const API_KEY_SOURCE_ENV_STAR: &str = "env:STAR_API_KEY";
 pub const API_KEY_SOURCE_UNKNOWN: &str = "unknown";
 pub const API_KEY_SOURCE_PROVIDER_ENV_PREFIX: &str = "provider_env:";
 
+/// 本项目的 User-Agent。
+///
+/// # 为什么必须显式设置
+///
+/// reqwest 的默认 UA 是空的，于是下游网关只能靠**端点 + 其它信号**猜客户端是谁。
+/// 实测在 magpie 上就是这样：starcode 发 `/v1/chat/completions`，因为不带 UA，
+/// 请求被归到 `Python-urllib` 桶里（真正的 Python 客户端也在那个桶），
+/// 和 opencode、Claude Code 混在一起。于是：
+///
+/// - 面板上的「可靠性 / 命中率」按客户端聚合时，starcode 的数字失真；
+/// - 用户看到自己的统计被别人的流量稀释，没法判断自己是否健康；
+/// - 排查问题时无法区分「这是 starcode 发的」还是「这是脚本发的」。
+///
+/// 带上 UA 之后，网关能精确归类，统计口径才对得上。
+///
+/// 格式沿用常见惯例 `name/version`，网关通常按第一段识别客户端。
+pub const USER_AGENT: &str = concat!("starcode-cli/", env!("CARGO_PKG_VERSION"));
+
 /// Shared HTTP client builder for all LLM providers.
 /// Forces HTTP/1.1 (SSE over HTTP/2 is unreliable on many LLM APIs)
 /// and enables gzip/brotli decompression.
 pub fn build_http_client(timeout_secs: u64, connect_timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    // 库测试只访问本机模拟服务；环境代理会继续持有上游连接，破坏取消断言。
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder
         .http1_only()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .connect_timeout(std::time::Duration::from_secs(connect_timeout_secs))
@@ -131,8 +157,27 @@ pub fn build_http_client(timeout_secs: u64, connect_timeout_secs: u64) -> reqwes
         .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
         .tcp_keepalive(std::time::Duration::from_secs(TCP_KEEPALIVE_SECS))
         .tcp_nodelay(true)
+        .user_agent(USER_AGENT)
         .build()
         .unwrap_or_default()
+}
+
+/// 构造带本项目 User-Agent 的 HTTP client，供 rig 的 client 注入。
+///
+/// # 为什么必须注入而不是让 rig 自建
+///
+/// rig 的 `ClientBuilder::build()` 默认用 `reqwest::Client::default()` ——
+/// 没有 User-Agent，也没有超时。下游网关于是只能靠端点猜客户端是谁：
+/// 实测在 magpie 上，starcode 的请求因为不带 UA 被归到 `Python-urllib` 桶，
+/// 和真正的 Python 客户端混在一起，面板上的统计口径直接失真。
+///
+/// 同时 rig 默认**没有超时**，一次卡死的请求会挂到 TCP 层超时（可到数分钟）。
+/// 注入我们自己建的 client 就同时解决了这两件事：UA 正确、超时可配。
+///
+/// 复用了 [`build_http_client`] 的全部传输配置（HTTP/1.1、连接池、keepalive），
+/// 所以 rig 路径和非 rig 路径（`list_models`）行为一致。
+pub fn build_rig_http_client() -> reqwest::Client {
+    build_http_client(default_timeout(), default_connect_timeout())
 }
 
 fn default_timeout() -> u64 {
@@ -228,6 +273,10 @@ pub struct LlmConfig {
     pub base_url: Option<String>,
     #[zeroize(skip)]
     pub model: String,
+    /// provider store 里的 id（`local` / `opencode`…），能力缓存键用它。
+    /// 缺省 None：查不到声明值，落回 env / 硬编码兜底。
+    #[zeroize(skip)]
+    pub provider_id: Option<String>,
 }
 
 /// 用户显式配置了可用的 base_url 时，请求必须发往那里。
@@ -276,6 +325,7 @@ pub fn create_client(config: LlmConfig) -> Box<dyn LlmClient> {
         config.api_key.clone()
     };
 
+    let provider_id = config.provider_id.clone();
     match &config.provider {
         LlmProvider::OpenAi => match explicit_url {
             Some(u) => Box::new(rig_adapter::RigAdapter::openai_with_base_url(
@@ -315,21 +365,27 @@ pub fn create_client(config: LlmConfig) -> Box<dyn LlmClient> {
                 config.model.clone(),
             )),
         },
-        LlmProvider::MiniMax => Box::new(rig_adapter::RigAdapter::openai_compatible(
-            api_key.clone(),
-            config.model.clone(),
-            explicit_url
-                .clone()
-                .unwrap_or_else(|| MINIMAX_DEFAULT_BASE_URL.to_string()),
-            "minimax".to_string(),
+        LlmProvider::MiniMax => Box::new(rig_adapter::RigAdapter::with_provider_id(
+            rig_adapter::RigAdapter::openai_compatible(
+                api_key.clone(),
+                config.model.clone(),
+                explicit_url
+                    .clone()
+                    .unwrap_or_else(|| MINIMAX_DEFAULT_BASE_URL.to_string()),
+                "minimax".to_string(),
+            ),
+            provider_id,
         )),
-        LlmProvider::Xiaomi => Box::new(rig_adapter::RigAdapter::openai_compatible(
-            api_key.clone(),
-            config.model.clone(),
-            explicit_url
-                .clone()
-                .unwrap_or_else(|| XIAOMI_DEFAULT_BASE_URL.to_string()),
-            "xiaomi".to_string(),
+        LlmProvider::Xiaomi => Box::new(rig_adapter::RigAdapter::with_provider_id(
+            rig_adapter::RigAdapter::openai_compatible(
+                api_key.clone(),
+                config.model.clone(),
+                explicit_url
+                    .clone()
+                    .unwrap_or_else(|| XIAOMI_DEFAULT_BASE_URL.to_string()),
+                "xiaomi".to_string(),
+            ),
+            provider_id,
         )),
         LlmProvider::Mock => Box::new(MockClient::new(None)),
         LlmProvider::Custom(name) => {
@@ -346,17 +402,45 @@ pub fn create_client(config: LlmConfig) -> Box<dyn LlmClient> {
                     )),
                 }
             } else {
-                Box::new(rig_adapter::RigAdapter::openai_compatible(
-                    api_key.clone(),
-                    config.model.clone(),
-                    // 注意这里**不能**换成 explicit_url：OpenAiCompatible 的
-                    // base_url 是 String 而非 Option，没有地址时 rig 会拿到空串，
-                    // 构建出一个指向 "" 的客户端。保持原有行为，缺失地址由
-                    // client.rs 的 PLACEHOLDER 告警负责报出来。
-                    base_url.unwrap_or_default(),
-                    name.clone(),
+                Box::new(rig_adapter::RigAdapter::with_provider_id(
+                    rig_adapter::RigAdapter::openai_compatible(
+                        api_key.clone(),
+                        config.model.clone(),
+                        // 注意这里**不能**换成 explicit_url：OpenAiCompatible 的
+                        // base_url 是 String 而非 Option，没有地址时 rig 会拿到空串，
+                        // 构建出一个指向 "" 的客户端。保持原有行为，缺失地址由
+                        // client.rs 的 PLACEHOLDER 告警负责报出来。
+                        base_url.unwrap_or_default(),
+                        name.clone(),
+                    ),
+                    provider_id,
                 ))
             }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlmRequestOptions {
+    /// 本次 provider 请求使用的冻结思考力度。
+    pub thinking_effort: Option<ThinkingEffort>,
+}
+
+impl LlmRequestOptions {
+    /// 这次请求真正使用的思考力度。
+    ///
+    /// - `Some(effort)`：调用方**显式**指定（含 `Off`），原样使用。
+    ///   显式 Off 不能重新继承全局档位；能否关闭服务端推理由 provider 方言决定。
+    /// - `None`：调用方没指定 → 在**此刻**解析一次全局档位
+    ///   （本轮 > 会话 > `STAR_THINKING_EFFORT` > `Off`）。
+    ///
+    /// 调用方应当**只解析一次**并把结果带过整条链（流式请求 + 它的非流式
+    /// fallback）。否则中途改了会话档位，同一次回答的两次请求会带不同的档位，
+    /// 用户看到的思考深度与实际请求不一致。
+    pub fn resolve_thinking_effort(&self) -> ThinkingEffort {
+        match self.thinking_effort.as_ref() {
+            Some(effort) => effort.clone(),
+            None => thinking::current_effort(),
         }
     }
 }
@@ -369,6 +453,15 @@ pub trait LlmClient: Send + Sync + std::fmt::Debug {
         tools: Option<Vec<StarTool>>,
     ) -> Result<StarResponse, Box<dyn Error + Send + Sync>>;
 
+    async fn chat_completion_with_options(
+        &self,
+        messages: Vec<StarMessage>,
+        tools: Option<Vec<StarTool>>,
+        _options: &LlmRequestOptions,
+    ) -> Result<StarResponse, Box<dyn Error + Send + Sync>> {
+        self.chat_completion(messages, tools).await
+    }
+
     async fn chat_stream_events(
         &self,
         _messages: Vec<StarMessage>,
@@ -376,6 +469,16 @@ pub trait LlmClient: Send + Sync + std::fmt::Debug {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, LlmError>> + Send + Sync>>, LlmError>
     {
         Err(LlmError::NotImplemented("chat_stream_events".to_string()))
+    }
+
+    async fn chat_stream_events_with_options(
+        &self,
+        messages: Vec<StarMessage>,
+        tools: Option<Vec<StarTool>>,
+        _options: &LlmRequestOptions,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, LlmError>> + Send + Sync>>, LlmError>
+    {
+        self.chat_stream_events(messages, tools).await
     }
 
     fn get_model_info(&self) -> Option<ModelInfo>;
@@ -391,6 +494,7 @@ mod create_client_tests {
             api_key: "test-key".to_string(),
             base_url: base_url.map(str::to_string),
             model: "deepseek-v4.1-flash:free".to_string(),
+            provider_id: None,
         }
     }
 

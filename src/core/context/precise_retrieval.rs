@@ -11,7 +11,7 @@ impl PreciseRetriever {
     }
 
     /// Retrieve context for editing a specific function
-    pub fn for_edit(&self, function_name: &str, file_path: &str) -> RetrievalResult {
+    pub fn for_edit(&self, function_name: &str, _file_path: &str) -> RetrievalResult {
         let mut result = RetrievalResult::default();
 
         // 1. Get the function definition

@@ -165,7 +165,7 @@ async fn handle_connection(
     reader.read_line(&mut request_line).await?;
 
     // Parse CONNECT request
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 || parts[0] != "CONNECT" {
         stream
             .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")

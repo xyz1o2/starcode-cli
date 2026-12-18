@@ -7,7 +7,7 @@
 //! ```text
 //! handle_modal_key → Shift+Tab → /clear 确认 → 粘贴确认 → Ctrl+P → …
 //!   → handle_overlay_input → bg-agent 选择器 → vim → handle_input_modal
-//!   → keymap → handle_paste → 模型确认 → LogSelector → ErrorOverlay → 主 match
+//!   → keymap → handle_paste → 模型确认 → LogSelector → 主 match
 //! ```
 //!
 //! 「现在是什么模式」这个判断被**重复推导**了十几次，且各层清单互不一致：
@@ -54,7 +54,7 @@ pub enum KeyContext {
     Help,
     /// 主题选择器（Enter 应用 / Esc 回滚）
     ThemePicker,
-    /// 只读展示型对话框（Settings 状态、LogSelector、ErrorOverlay …）
+    /// 只读展示型对话框（Settings 状态、LogSelector …）
     ReadOnlyDialog,
     /// 后台代理选择器：↑/↓/Enter/Esc
     BgAgentSelector,
@@ -76,6 +76,17 @@ impl KeyContext {
         // 模态栈优先。输入框同样是栈上的一个 `Modal::InputModal`，不再是平行的
         // flag —— 曾经两个真相源靠手工同步，异步 ModelsList 一打穿就出现
         // 「面板画得出来、按键却全被隐形输入框吞掉」。
+        // Tool approval outranks a stale/hidden input modal. A permission card can
+        // coexist briefly with an input modal while the async stream settles; if
+        // InputModal wins here, ↑/↓/Enter are routed into the hidden textarea and
+        // the visible permission choices appear frozen until a mouse click changes
+        // focus.
+        if state.is_awaiting_confirmation
+            && (state.is_input_modal_open()
+                || matches!(state.top_modal(), None | Some(Modal::PermissionConfirm)))
+        {
+            return KeyContext::ToolConfirmation;
+        }
         if state.is_input_modal_open() {
             return KeyContext::InputModal;
         }
@@ -88,14 +99,10 @@ impl KeyContext {
                 | Modal::CompressionStatus
                 | Modal::ContextViz
                 | Modal::StatusModal
-                | Modal::LogSelector
-                | Modal::ErrorOverlay,
+                | Modal::LogSelector,
             ) => return KeyContext::ReadOnlyDialog,
             Some(_) => return KeyContext::Modal,
             None => {}
-        }
-        if state.is_awaiting_confirmation {
-            return KeyContext::ToolConfirmation;
         }
         // 帮助浮层排在模态之后：draw_ui 里 help 先画、模态后画，模态在上面，
         // 判定必须与绘制顺序一致，否则顶层窗口的按键会落到下一层去。
@@ -111,15 +118,20 @@ impl KeyContext {
         if state.bg_agent_selection.is_some() {
             return KeyContext::BgAgentSelector;
         }
-        if state.task_panel.is_visible {
+        // 编辑任务时键盘归面板；常驻展示时让位给输入框上方的补全列表。
+        if state.task_panel.is_visible && state.task_panel.is_editing() {
             return KeyContext::TaskPanel;
         }
         if state.show_provider_menu
             || state.show_session_menu
             || state.show_mention_hints
+            || state.mention_search.is_pending()
             || state.show_command_hints
         {
             return KeyContext::SuggestionOverlay;
+        }
+        if state.task_panel.is_visible {
+            return KeyContext::TaskPanel;
         }
         if state.vim_enabled {
             return KeyContext::Vim;
@@ -194,6 +206,16 @@ mod tests {
     }
 
     #[test]
+    fn suggestions_outrank_visible_panel_but_not_task_editing() {
+        let mut state = ChatState::test_fixture();
+        state.task_panel.is_visible = true;
+        state.show_command_hints = true;
+        assert_eq!(KeyContext::of(&state), KeyContext::SuggestionOverlay);
+        state.task_panel.editing_task_id = Some("task-test".into());
+        assert_eq!(KeyContext::of(&state), KeyContext::TaskPanel);
+    }
+
+    #[test]
     fn palette_is_its_own_context_and_is_exclusive() {
         let mut state = ChatState::new();
         state.open_palette(crate::ui::state::palette::PaletteMode::Main);
@@ -212,6 +234,14 @@ mod tests {
         state.open_palette(crate::ui::state::palette::PaletteMode::Main);
         assert!(state.is_input_modal_open());
         assert_eq!(KeyContext::of(&state), KeyContext::InputModal);
+    }
+
+    #[test]
+    fn tool_confirmation_wins_over_a_stale_input_modal() {
+        let mut state = ChatState::new();
+        state.enter_input_modal();
+        state.is_awaiting_confirmation = true;
+        assert_eq!(KeyContext::of(&state), KeyContext::ToolConfirmation);
     }
 
     #[test]

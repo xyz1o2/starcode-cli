@@ -4,7 +4,7 @@
 use super::super::common::modal_shell::*;
 use crate::ui::state::{ChatState, McpView, Modal};
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 
@@ -13,6 +13,7 @@ pub fn render_mcp_modal(
     area: ratatui::prelude::Rect,
     state: &ChatState,
 ) {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let Some(Modal::Mcp { view }) = state.top_modal() else {
         return;
     };
@@ -28,14 +29,13 @@ pub fn render_mcp_modal(
     );
     let (body, footer) = with_footer(inner);
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    match &view {
-        McpView::List => lines = mcp_list_lines(state, body.height),
-        McpView::ServerMenu { name } => lines = mcp_menu_lines(state, name),
-        McpView::Tools { name } => lines = mcp_tools_lines(state, name, body.height),
-        McpView::ToolDetail { name, index } => lines = mcp_detail_lines(state, name, *index),
-        McpView::ConfirmRemove { name } => lines = mcp_confirm_lines(name),
-    }
+    let lines = match &view {
+        McpView::List => mcp_list_lines(state, body.height),
+        McpView::ServerMenu { name } => mcp_menu_lines(state, name),
+        McpView::Tools { name } => mcp_tools_lines(state, name, body.height),
+        McpView::ToolDetail { name, index } => mcp_detail_lines(state, name, *index),
+        McpView::ConfirmRemove { name } => mcp_confirm_lines(name),
+    };
     render_body(f, body, lines);
 
     let hints: &[(&str, &str)] = match &view {
@@ -65,36 +65,37 @@ fn mcp_title(view: &McpView) -> String {
 }
 
 fn mcp_list_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let mut lines = Vec::new();
 
     if state.mcp_modal_loading {
         lines.push(Line::from(Span::styled(
             "  Loading MCP servers…",
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         )));
         return lines;
     }
     if let Some(err) = &state.mcp_modal_error {
         lines.push(Line::from(Span::styled(
-            format!("  ⚠ {}", err),
-            Style::default().fg(Color::Yellow),
+            format!("  {}", err),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().warning),
         )));
     }
     if let Some(msg) = &state.mcp_modal_action_msg {
         lines.push(Line::from(Span::styled(
             format!("  ℹ {}", msg),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().primary),
         )));
     }
     if state.mcp_modal_servers.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No MCP servers configured.",
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "  Add one with /mcp add <name> … (press N)",
-            Style::default().fg(Color::Gray),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().subtle),
         )));
         return lines;
     }
@@ -108,15 +109,21 @@ fn mcp_list_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
         let mut spans = vec![Span::raw(" ")];
         spans.extend(status_spans(row.connected, row.disabled));
         spans.push(Span::styled(
-            format!(" {:<18}", truncate_str(&row.name, 18)),
+            format!(
+                " {:<18}",
+                crate::ui::utils::text::truncate_display(&row.name, 18)
+            ),
             style,
         ));
         spans.push(Span::styled(
-            format!(" {:<6}", truncate_str(&row.transport, 6)),
+            format!(
+                " {:<6}",
+                crate::ui::utils::text::truncate_display(&row.transport, 6)
+            ),
             if selected {
                 style
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().subtle)
             },
         ));
         let status_text = if row.disabled {
@@ -129,11 +136,11 @@ fn mcp_list_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
         spans.push(Span::styled(
             format!(" {}", status_text),
             if row.disabled {
-                Style::default().fg(Color::DarkGray)
+                crate::ui::themes::theme::muted_style()
             } else if row.connected {
-                Style::default().fg(Color::Green)
+                Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().success)
             } else {
-                Style::default().fg(Color::Red)
+                Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().error)
             },
         ));
         lines.push(Line::from(spans));
@@ -156,12 +163,13 @@ fn mcp_list_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
             connected,
             enabled
         ),
-        Style::default().fg(Color::DarkGray),
+        crate::ui::themes::theme::muted_style(),
     )));
     lines
 }
 
 fn mcp_menu_lines(state: &ChatState, name: &str) -> Vec<Line<'static>> {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let row = state
         .mcp_modal_servers
         .iter()
@@ -172,15 +180,19 @@ fn mcp_menu_lines(state: &ChatState, name: &str) -> Vec<Line<'static>> {
     if let Some(msg) = &state.mcp_modal_action_msg {
         lines.push(Line::from(Span::styled(
             format!("  ℹ {}", msg),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().primary),
         )));
     }
     if let Some(row) = &row {
         let mut spans = vec![Span::raw("  ")];
         spans.extend(status_spans(row.connected, row.disabled));
         spans.push(Span::styled(
-            format!(" {} · {} · ", row.transport, truncate_str(&row.command, 40)),
-            Style::default().fg(Color::Gray),
+            format!(
+                " {} · {} · ",
+                row.transport,
+                crate::ui::utils::text::truncate_display(&row.command, 40)
+            ),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().subtle),
         ));
         let st = if row.disabled {
             "disabled"
@@ -194,7 +206,7 @@ fn mcp_menu_lines(state: &ChatState, name: &str) -> Vec<Line<'static>> {
         };
         spans.push(Span::styled(
             st.to_string(),
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         ));
         lines.push(Line::from(spans));
         lines.push(Line::from(""));
@@ -214,7 +226,7 @@ fn mcp_menu_lines(state: &ChatState, name: &str) -> Vec<Line<'static>> {
         actions.push("Authenticate… (opens browser)".to_string());
     }
     actions.push("Remove server…".to_string());
-    actions.push(".. Back".to_string());
+    actions.push("← Back".to_string());
     for (i, label) in actions.iter().enumerate() {
         let style = row_style(i, state.mcp_modal_menu_index);
         lines.push(Line::from(vec![
@@ -226,29 +238,30 @@ fn mcp_menu_lines(state: &ChatState, name: &str) -> Vec<Line<'static>> {
 }
 
 fn mcp_tools_lines(state: &ChatState, name: &str, body_h: u16) -> Vec<Line<'static>> {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled(
         format!("  Server: {}", name),
-        Style::default().fg(Color::DarkGray),
+        crate::ui::themes::theme::muted_style(),
     )));
 
     if state.mcp_modal_loading {
         lines.push(Line::from(Span::styled(
             "  Discovering tools…",
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         )));
         return lines;
     }
     if let Some(err) = &state.mcp_modal_error {
         lines.push(Line::from(Span::styled(
-            format!("  ⚠ {}", err),
-            Style::default().fg(Color::Yellow),
+            format!("  {}", err),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().warning),
         )));
     }
     if state.mcp_modal_tools.is_empty() {
         lines.push(Line::from(Span::styled(
             "  (no tools)",
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         )));
         return lines;
     }
@@ -260,13 +273,20 @@ fn mcp_tools_lines(state: &ChatState, name: &str, body_h: u16) -> Vec<Line<'stat
         let style = row_style(i, state.mcp_modal_index);
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled(format!("{:<26}", truncate_str(&tool.name, 26)), style),
             Span::styled(
-                truncate_str(&tool.description, 46),
+                format!(
+                    "{:<26}",
+                    crate::ui::utils::text::truncate_display(&tool.name, 26)
+                ),
+                style,
+            ),
+            Span::styled(
+                crate::ui::utils::text::truncate_display(&tool.description, 46),
                 if i == state.mcp_modal_index {
                     style
                 } else {
-                    Style::default().fg(Color::Gray)
+                    Style::default()
+                        .fg(crate::ui::themes::theme::ThemeManager::current_theme().subtle)
                 },
             ),
         ]));
@@ -275,6 +295,7 @@ fn mcp_tools_lines(state: &ChatState, name: &str, body_h: u16) -> Vec<Line<'stat
 }
 
 fn mcp_detail_lines(state: &ChatState, _name: &str, index: usize) -> Vec<Line<'static>> {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let mut lines = Vec::new();
     let Some(tool) = state.mcp_modal_tools.get(index) else {
         return lines;
@@ -283,7 +304,7 @@ fn mcp_detail_lines(state: &ChatState, _name: &str, index: usize) -> Vec<Line<'s
     lines.push(Line::from(Span::styled(
         format!("  {}", tool.name),
         Style::default()
-            .fg(Color::Cyan)
+            .fg(crate::ui::themes::theme::ThemeManager::current_theme().primary)
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(""));
@@ -291,20 +312,21 @@ fn mcp_detail_lines(state: &ChatState, _name: &str, index: usize) -> Vec<Line<'s
         for seg in tool.description.lines().take(4) {
             lines.push(Line::from(Span::styled(
                 format!("  {}", seg),
-                Style::default().fg(Color::White),
+                Style::default()
+                    .fg(crate::ui::themes::theme::ThemeManager::current_theme().foreground),
             )));
         }
         lines.push(Line::from(""));
     }
     lines.push(Line::from(Span::styled(
         "  Input Schema:",
-        Style::default().fg(Color::DarkGray),
+        crate::ui::themes::theme::muted_style(),
     )));
     let schema = serde_json::to_string_pretty(&tool.input_schema).unwrap_or_else(|_| "{}".into());
     for seg in schema.lines() {
         lines.push(Line::from(Span::styled(
             format!("  {}", seg),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().subtle),
         )));
     }
     lines
@@ -314,21 +336,12 @@ fn mcp_confirm_lines(name: &str) -> Vec<Line<'static>> {
     vec![
         Line::from(Span::styled(
             format!("  Remove MCP server '{}' from the project config?", name),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().warning),
         )),
         Line::from(""),
         Line::from(Span::styled(
             "  This cannot be undone (re-add with /mcp add).",
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         )),
     ]
-}
-
-fn truncate_str(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(max.saturating_sub(1)).collect();
-        format!("{}…", cut)
-    }
 }

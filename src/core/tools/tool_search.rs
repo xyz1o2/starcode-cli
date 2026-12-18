@@ -1,4 +1,4 @@
-//! `tool_search`：长尾工具的发现入口。
+//! `ToolSearch`：长尾工具的发现入口。
 //!
 //! 对标 Claude Code 的 `SearchExtraTools`，补齐三处差距：
 //! 1. **分词加权检索**。旧实现拿整条 query 去做子串匹配，"find a tool to create a
@@ -13,6 +13,7 @@
 //! （`turn_active_tools` 只用于自动触发与 JSON fallback），模型报得出名字就能调用，
 //! 所以把 schema 交出去就够了，无需再加一层转发。
 
+use crate::core::config::Config;
 use crate::core::tools::tools::{
     BaseDeclarativeTool, Kind, ToolInvocation, ToolLocation, ToolResult,
 };
@@ -54,7 +55,7 @@ fn discovered_state() -> &'static Mutex<DiscoveredTools> {
     STATE.get_or_init(|| Mutex::new(DiscoveredTools::default()))
 }
 
-/// 记录本次会话中被 `tool_search` 命中的工具名（按发现顺序，重复项提升到最新）。
+/// 记录本次会话中被 `ToolSearch` 命中的工具名（按发现顺序，重复项提升到最新）。
 pub fn record_discovered_tools(names: &[String]) {
     let Ok(mut state) = discovered_state().lock() else {
         return;
@@ -175,6 +176,44 @@ fn query_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// 判断 `haystack` 是否包含 `needle` 这个**词**（而非任意子串）。
+///
+/// 为什么要词边界：短 token 的裸子串匹配会把毫不相干的工具拉进来。
+/// `exa` 是 `exact` / `example` / `execute` 的子串 —— 查 "exa" 时，
+/// 凡是描述里带 "exact" 的工具全都得分 1.0，真实答案被淹在噪声里。
+/// 短 token（≤3 字符）必须落在词边界上才算命中。
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.len() > 3 {
+        return haystack.contains(needle);
+    }
+    let mut from = 0usize;
+    while let Some(idx) = haystack[from..].find(needle) {
+        let start = from + idx;
+        let end = start + needle.len();
+        let before_ok = start == 0
+            || !haystack[..start]
+                .chars()
+                .next_back()
+                .map(|c| c.is_alphanumeric())
+                .unwrap_or(false);
+        let after_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .map(|c| c.is_alphanumeric())
+                .unwrap_or(false);
+        if before_ok && after_ok {
+            return true;
+        }
+        // 继续找下一个出现位置。
+        from = start + 1;
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
 /// 给单个工具打分。字段权重对齐参考设计：名称 3.0 > 描述 1.0。
 fn score_entry(name: &str, description: &str, tokens: &[String]) -> f64 {
     if tokens.is_empty() {
@@ -192,7 +231,7 @@ fn score_entry(name: &str, description: &str, tokens: &[String]) -> f64 {
         } else if token.len() >= 3 && name_lower.contains(token.as_str()) {
             score += 1.5;
         }
-        if desc_lower.contains(token.as_str()) {
+        if contains_word(&desc_lower, token) {
             score += 1.0;
         }
     }
@@ -212,19 +251,75 @@ struct Hit {
     usage_body: Option<String>,
 }
 
+#[derive(Clone)]
+struct SearchFilter {
+    recursion_depth: usize,
+    core_tools: Option<Vec<String>>,
+    exclude_tools: Option<Vec<String>>,
+}
+
 pub struct ToolSearchTool {
     registry: Arc<ToolRegistry>,
+    filter: Option<SearchFilter>,
 }
 
 impl ToolSearchTool {
+    /// 保留无配置构造，兼容已有调用的全量发现行为。
     pub fn new(registry: Arc<ToolRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            filter: None,
+        }
+    }
+
+    /// 按当前代理的配置复制过滤快照，不持有可能反向引用注册表的 `Config`。
+    pub fn with_config(registry: Arc<ToolRegistry>, config: Arc<Config>) -> Self {
+        Self {
+            registry,
+            filter: Some(SearchFilter {
+                recursion_depth: config.recursion_depth,
+                core_tools: config.core_tools().map(ToOwned::to_owned),
+                exclude_tools: config.exclude_tools().map(ToOwned::to_owned),
+            }),
+        }
+    }
+
+    fn is_tool_visible(&self, name: &str) -> bool {
+        let Some(filter) = &self.filter else {
+            return true;
+        };
+        if filter.recursion_depth > 0 && name.eq_ignore_ascii_case("Skill") {
+            return false;
+        }
+        if filter
+            .exclude_tools
+            .as_deref()
+            .is_some_and(|tools| tools.iter().any(|tool| tool.eq_ignore_ascii_case(name)))
+        {
+            return false;
+        }
+        filter
+            .core_tools
+            .as_deref()
+            .is_none_or(|tools| tools.iter().any(|tool| tool.eq_ignore_ascii_case(name)))
+    }
+
+    // 子代理的注册表仍含父工具，必须在排序或宽松匹配之前过滤。
+    fn visible_tool_entries(&self) -> Vec<(String, String, serde_json::Value)> {
+        self.registry
+            .get_all_tool_entries()
+            .into_iter()
+            .filter(|(name, _, _)| self.is_tool_visible(name))
+            .collect()
     }
 
     /// `select:<name>` 模式：精确取一个工具（经 `get_tool` 走 canonical 别名解析），
     /// 并动态加载其完整使用说明正文。
     fn select_tool(&self, name: &str) -> Option<Hit> {
         let tool = self.registry.get_tool(name)?;
+        if !self.is_tool_visible(tool.name()) {
+            return None;
+        }
         Some(Hit {
             name: tool.name().to_string(),
             description: tool.description().to_string(),
@@ -233,10 +328,63 @@ impl ToolSearchTool {
         })
     }
 
+    /// `select:<name>` 模式的宽松解析：精确名字找不到时，按"唯一后缀匹配"再试一次。
+    ///
+    /// 为什么需要：MCP 工具的注册名是 `mcp__<server>__<tool>`，模型却只记得
+    /// `<server>` 和 `<tool>` 两段（`select:web_search` / `select:exa`）。
+    /// 精确匹配必然落空，于是模型收到 "No such tool" —— 检索其实是对的，
+    /// 只是名字没拼全。
+    ///
+    /// 只在**唯一**匹配时才认：命中多个就说明模型指的是哪一个并不确定，
+    /// 这时必须把候选列出来让模型选，而不是替它挑一个。
+    fn select_tool_lenient(&self, name: &str) -> SelectOutcome {
+        if let Some(hit) = self.select_tool(name) {
+            return SelectOutcome::Found(hit);
+        }
+
+        let wanted = name.to_lowercase();
+        // 折叠下划线后的候选：模型可能照着旧的下划线写法来 select。
+        // 只作为兜底，且要求唯一命中 —— 多个候选时仍然列出来让模型选。
+        let wanted_folded = wanted.replace('_', "");
+        let candidates: Vec<Hit> = self
+            .visible_tool_entries()
+            .into_iter()
+            .filter(|(tool_name, _, _)| {
+                let tool_name = tool_name.to_lowercase();
+                tool_name == wanted
+                    || tool_name.ends_with(&format!("__{}", wanted))
+                    || tool_name.ends_with(&format!("_{}", wanted))
+                    || tool_name.replace('_', "") == wanted_folded
+            })
+            .map(|(tool_name, description, schema)| Hit {
+                name: tool_name,
+                description,
+                schema,
+                usage_body: None,
+            })
+            .collect();
+
+        match candidates.len() {
+            0 => SelectOutcome::NotFound,
+            1 => SelectOutcome::Found(candidates.into_iter().next().unwrap()),
+            _ => SelectOutcome::Ambiguous(candidates),
+        }
+    }
+
     /// 关键词模式：分词打分，按分数降序、同分按名称升序。
     fn search_ranked(&self, query: &str, max_results: usize) -> Vec<Hit> {
-        rank_entries(self.registry.get_all_tool_entries(), query, max_results)
+        rank_entries(self.visible_tool_entries(), query, max_results)
     }
+}
+
+/// `select:` 模式的解析结果。
+enum SelectOutcome {
+    /// 唯一命中。
+    Found(Hit),
+    /// 没有匹配。
+    NotFound,
+    /// 多个候选 —— 名字不完整，交给模型选。
+    Ambiguous(Vec<Hit>),
 }
 
 /// 打分与排序的纯函数部分：不依赖 `ToolRegistry`，便于单元测试。
@@ -277,6 +425,7 @@ impl Clone for ToolSearchTool {
     fn clone(&self) -> Self {
         Self {
             registry: self.registry.clone(),
+            filter: self.filter.clone(),
         }
     }
 }
@@ -305,7 +454,7 @@ fn render_schema(schema: &serde_json::Value) -> String {
 
 impl BaseDeclarativeTool for ToolSearchTool {
     fn name(&self) -> &str {
-        "tool_search"
+        "ToolSearch"
     }
 
     fn display_name(&self) -> &str {
@@ -316,7 +465,10 @@ impl BaseDeclarativeTool for ToolSearchTool {
         "Discover tools that are not in the current tool list (built-in long-tail tools and MCP \
          tools). Two query modes: plain keywords (\"rename a git branch\") return a ranked list \
          with JSON schemas for the top matches; `select:<tool_name>` returns the full parameter \
-         schema for one tool. Any tool returned here can be called directly by name."
+         schema for one tool. Any tool returned here can be called directly by name. \
+         MCP server tools are named `mcp__<server>__<tool>`: search by the server name \
+         (\"exa\") or the tool name (\"web_search_exa\") and call the full name the result shows; \
+         `select:` also accepts the trailing part when it identifies exactly one tool."
     }
 
     fn kind(&self) -> Kind {
@@ -365,53 +517,89 @@ pub struct ToolSearchInvocation {
 
 impl ToolSearchInvocation {
     /// 组装 `select:<name>` 模式的结果。
-    fn render_select(hit: Option<Hit>, wanted: &str) -> ToolResult {
-        let Some(hit) = hit else {
-            let message = format!(
-                "No tool named `{}` is registered. Retry with plain keywords to search by \
-                 capability.",
-                wanted
-            );
-            return ToolResult {
-                llm_content: Some(message.clone()),
-                return_display: Some(format!("No such tool: {}", wanted)),
-                output: message,
-                error: None,
-                data: Some(serde_json::json!({
-                    "mode": "select",
-                    "matched_tools": [],
-                    "total": 0,
-                    "query": wanted,
-                })),
-            };
-        };
-
-        record_discovered_tools(std::slice::from_ref(&hit.name));
-        let mut output = format!(
-            "**{}** — {}{}\n\nCall it directly by name; no further discovery step is needed.",
-            hit.name,
-            hit.description,
-            render_schema(&hit.schema)
-        );
-        if let Some(body) = &hit.usage_body {
-            output.push_str("\n\n--- Usage guide ---\n");
-            output.push_str(body);
-        }
-        ToolResult {
-            llm_content: Some(output.clone()),
-            return_display: Some(format!("Tool schema: {}", hit.name)),
-            output,
-            error: None,
-            data: Some(serde_json::json!({
-                "mode": "select",
-                "matched_tools": [{
-                    "name": hit.name,
-                    "description": hit.description,
-                    "parameter_schema": hit.schema,
-                }],
-                "total": 1,
-                "query": wanted,
-            })),
+    fn render_select(outcome: SelectOutcome, wanted: &str) -> ToolResult {
+        match outcome {
+            SelectOutcome::NotFound => {
+                let message = format!(
+                    "No tool named `{}` is registered. Retry with plain keywords to search by \
+                     capability.",
+                    wanted
+                );
+                ToolResult {
+                    llm_content: Some(message.clone()),
+                    return_display: Some(format!("No such tool: {}", wanted)),
+                    output: message,
+                    error: None,
+                    data: Some(serde_json::json!({
+                        "mode": "select",
+                        "matched_tools": [],
+                        "total": 0,
+                        "query": wanted,
+                    })),
+                }
+            }
+            SelectOutcome::Ambiguous(candidates) => {
+                // 名字不完整且命中多个：把候选列出来，别替模型挑。
+                // MCP 工具的注册名是 `mcp__<server>__<tool>`，模型常常只记得
+                // 后半段 —— 猜一个比列出来更糟。
+                let names: Vec<String> = candidates.iter().map(|c| c.name.clone()).collect();
+                let mut output = format!(
+                    "`{}` matches {} registered tools. Use the full name:\n",
+                    wanted,
+                    candidates.len()
+                );
+                for name in &names {
+                    output.push_str(&format!("- {}\n", name));
+                }
+                output.push_str(
+                    "\nCall one of them directly by its full name, or query \
+                                `select:<full_name>` to load its schema.",
+                );
+                ToolResult {
+                    llm_content: Some(output.clone()),
+                    return_display: Some(format!("Ambiguous tool name: {}", wanted)),
+                    output,
+                    error: None,
+                    data: Some(serde_json::json!({
+                        "mode": "select_ambiguous",
+                        "matched_tools": names
+                            .iter()
+                            .map(|n| serde_json::json!({"name": n}))
+                            .collect::<Vec<_>>(),
+                        "total": candidates.len(),
+                        "query": wanted,
+                    })),
+                }
+            }
+            SelectOutcome::Found(hit) => {
+                record_discovered_tools(std::slice::from_ref(&hit.name));
+                let mut output = format!(
+                    "**{}** — {}{}\n\nCall it directly by name; no further discovery step is needed.",
+                    hit.name,
+                    hit.description,
+                    render_schema(&hit.schema)
+                );
+                if let Some(body) = &hit.usage_body {
+                    output.push_str("\n\n--- Usage guide ---\n");
+                    output.push_str(body);
+                }
+                ToolResult {
+                    llm_content: Some(output.clone()),
+                    return_display: Some(format!("Tool schema: {}", hit.name)),
+                    output,
+                    error: None,
+                    data: Some(serde_json::json!({
+                        "mode": "select",
+                        "matched_tools": [{
+                            "name": hit.name,
+                            "description": hit.description,
+                            "parameter_schema": hit.schema,
+                        }],
+                        "total": 1,
+                        "query": wanted,
+                    })),
+                }
+            }
         }
     }
 
@@ -546,13 +734,12 @@ impl ToolInvocation for ToolSearchInvocation {
         let max_results = self.params.max_results.unwrap_or(DEFAULT_MAX_RESULTS);
 
         Box::pin(async move {
-            // `select:<name>` 走精确查找，其余一律当关键词处理。
+            // `select:<name>` 走精确查找（名字不完整时退到唯一后缀匹配），
+            // 其余一律当关键词处理。
             // 前缀大小写不敏感：模型偶尔会写成 `Select:`。
             if let Some(wanted) = strip_select_prefix(&query) {
-                return Ok(ToolSearchInvocation::render_select(
-                    tool.select_tool(wanted),
-                    wanted,
-                ));
+                let outcome = tool.select_tool_lenient(wanted);
+                return Ok(ToolSearchInvocation::render_select(outcome, wanted));
             }
             let hits = tool.search_ranked(&query, max_results);
             Ok(ToolSearchInvocation::render_keyword(hits, &query))
@@ -585,7 +772,7 @@ mod tests {
         vec![
             entry("git_branch", "Create, rename or delete a git branch."),
             entry(
-                "git_rewind",
+                "GitRewind",
                 "Restore the working tree to an earlier checkpoint.",
             ),
             entry(
@@ -595,6 +782,193 @@ mod tests {
             entry("Grep", "Search file contents with a regular expression."),
             entry("cron", "Schedule a recurring prompt."),
         ]
+    }
+
+    /// 构造一个指向临时目录的 `Config`（`ToolRegistry` 需要它，但不读它）。
+    fn test_config() -> Arc<crate::core::config::Config> {
+        // `TempDir::keep` 让目录活到进程结束 —— `Config` 只持有路径，
+        // 但临时目录若在此处被 drop，路径就指向了不存在的地方。
+        let temp = tempfile::tempdir()
+            .expect("create temporary directory")
+            .keep();
+        let mut params = crate::core::config::ConfigParameters::default();
+        params.target_dir = temp.clone();
+        params.cwd = temp.clone();
+        Arc::new(crate::core::config::Config::new(params))
+    }
+
+    /// 一个最小的 MCP 风格工具，用来验证 registry 里的 `mcp__<server>__<tool>`
+    /// 名字能被 `select:` 模式解析。
+    pub(super) struct FakeMcpTool {
+        name: String,
+        description: String,
+    }
+
+    impl FakeMcpTool {
+        pub(super) fn new(name: &str, description: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                description: description.to_string(),
+            }
+        }
+    }
+
+    impl BaseDeclarativeTool for FakeMcpTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn display_name(&self) -> &str {
+            &self.name
+        }
+
+        fn description(&self) -> &str {
+            &self.description
+        }
+
+        fn kind(&self) -> Kind {
+            Kind::Read
+        }
+
+        fn is_read_only(&self) -> bool {
+            true
+        }
+
+        fn parameter_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            })
+        }
+
+        fn create_invocation(
+            &self,
+            _params: serde_json::Value,
+        ) -> Result<Box<dyn ToolInvocation>, Box<dyn std::error::Error + Send + Sync>> {
+            unimplemented!("测试辅助工具不执行")
+        }
+    }
+
+    /// 子代理发现范围取决于自己的配置，父注册表仍可保留全部工具。
+    #[test]
+    fn child_search_and_select_respect_the_whitelist_without_changing_the_parent() {
+        let parent_config = test_config();
+        let parent_registry = Arc::new(ToolRegistry::new(parent_config.clone()));
+        for name in ["Read", "Write", "Bash", "ToolSearch"] {
+            parent_registry.register_tool(Arc::new(FakeMcpTool::new(name, "Test capability.")));
+        }
+        let mut child_config = (*parent_config).clone();
+        child_config.recursion_depth = 1;
+        child_config.core_tools = Some(vec!["read".to_string(), "toolsearch".to_string()]);
+        child_config.exclude_tools = Some(Vec::new());
+        let child_config = Arc::new(child_config);
+        let child_registry = Arc::new(parent_registry.fork_for_agent(child_config.clone()));
+        let tool = ToolSearchTool::with_config(child_registry, child_config);
+
+        assert!(tool.search_ranked("Write Bash", 10).is_empty());
+        // 先过滤再截断：不可见工具即使参与同分排序，也不能挤掉 Read。
+        let hits = tool.search_ranked("Read Write Bash", 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Read");
+        for name in ["Write", "write", "Bash"] {
+            assert!(
+                matches!(tool.select_tool_lenient(name), SelectOutcome::NotFound),
+                "子代理不得发现 {name}"
+            );
+        }
+        for name in ["Read", "read", "ToolSearch"] {
+            assert!(
+                matches!(tool.select_tool_lenient(name), SelectOutcome::Found(_)),
+                "子代理应能发现 {name}"
+            );
+        }
+        assert_eq!(parent_registry.get_all_tool_entries().len(), 4);
+        assert!(parent_registry.get_tool("Write").is_some());
+        assert!(parent_registry.get_tool("Bash").is_some());
+        let parent_tool = ToolSearchTool::new(parent_registry);
+        assert!(matches!(
+            parent_tool.select_tool_lenient("Write"),
+            SelectOutcome::Found(_)
+        ));
+    }
+
+    /// 无白名单时保留主代理行为；排除项和子代理 Skill 限制始终生效。
+    #[test]
+    fn configured_search_applies_exclusions_and_recursion_limits() {
+        let base_config = test_config();
+        let registry = Arc::new(ToolRegistry::new(base_config.clone()));
+        for name in ["Read", "Write", "Skill", "ToolSearch"] {
+            registry.register_tool(Arc::new(FakeMcpTool::new(name, "Test capability.")));
+        }
+        let cases = [
+            (
+                0,
+                None,
+                vec![],
+                vec!["Read", "Write", "Skill", "ToolSearch"],
+            ),
+            (0, None, vec!["wRiTe"], vec!["Read", "Skill", "ToolSearch"]),
+            (1, None, vec![], vec!["Read", "Write", "ToolSearch"]),
+            (
+                1,
+                Some(vec!["Read", "Write", "Skill", "ToolSearch"]),
+                vec!["wRiTe", "ToolSearch"],
+                vec!["Read"],
+            ),
+            (1, Some(vec!["Read"]), vec![], vec!["Read"]),
+            (1, Some(vec![]), vec![], vec![]),
+        ];
+        for (depth, whitelist, exclusions, expected) in cases {
+            let mut config = (*base_config).clone();
+            config.recursion_depth = depth;
+            config.core_tools =
+                whitelist.map(|names| names.into_iter().map(String::from).collect());
+            config.exclude_tools = Some(exclusions.into_iter().map(String::from).collect());
+            let tool = ToolSearchTool::with_config(registry.clone(), Arc::new(config));
+            let mut hits: Vec<String> = tool
+                .search_ranked("Read Write Skill ToolSearch", 10)
+                .into_iter()
+                .map(|hit| hit.name)
+                .collect();
+            hits.sort();
+            let mut expected_sorted = expected.clone();
+            expected_sorted.sort();
+            assert_eq!(hits, expected_sorted, "recursion_depth={depth}");
+            for name in ["Read", "Write", "Skill", "ToolSearch"] {
+                assert_eq!(
+                    matches!(tool.select_tool_lenient(name), SelectOutcome::Found(_)),
+                    expected.contains(&name),
+                    "recursion_depth={depth}, tool={name}"
+                );
+            }
+        }
+    }
+
+    /// 宽松匹配只统计可见候选，避免禁用工具泄漏到歧义列表。
+    #[test]
+    fn lenient_select_filters_candidates_before_resolving_ambiguity() {
+        let mut config = (*test_config()).clone();
+        config.recursion_depth = 1;
+        config.core_tools = Some(vec![
+            "mcp__allowed__search".to_string(),
+            "mcp__blocked__search".to_string(),
+        ]);
+        config.exclude_tools = Some(vec!["mcp__blocked__search".to_string()]);
+        let config = Arc::new(config);
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        for name in ["mcp__allowed__search", "mcp__blocked__search"] {
+            registry.register_tool(Arc::new(FakeMcpTool::new(name, "Search capability.")));
+        }
+        let tool = ToolSearchTool::with_config(registry, config);
+        match tool.select_tool_lenient("search") {
+            SelectOutcome::Found(hit) => assert_eq!(hit.name, "mcp__allowed__search"),
+            _ => panic!("过滤后应仅命中允许的 MCP 工具"),
+        }
+        assert!(matches!(
+            tool.select_tool_lenient("mcp__blocked__search"),
+            SelectOutcome::NotFound
+        ));
     }
 
     #[test]
@@ -713,7 +1087,7 @@ mod tests {
             schema,
             usage_body: Some("Create or rename branches with `command`.".to_string()),
         };
-        let result = ToolSearchInvocation::render_select(Some(hit), "git_branch");
+        let result = ToolSearchInvocation::render_select(SelectOutcome::Found(hit), "git_branch");
         assert!(result.output.contains("```json"));
         assert!(result.output.contains("\"target\""));
         // 动态加载：select 模式必须把使用说明正文带回来。
@@ -740,10 +1114,113 @@ mod tests {
         let _guard = sticky_guard();
         reset_discovered_tools();
 
-        let result = ToolSearchInvocation::render_select(None, "no_such_tool");
+        let result = ToolSearchInvocation::render_select(SelectOutcome::NotFound, "no_such_tool");
         assert!(result.error.is_none());
         assert!(result.output.contains("no_such_tool"));
         assert_eq!(result.data.expect("data present")["total"], 0);
+    }
+
+    /// 回归：`select:<name>` 以前只接受**完整注册名**。MCP 工具的注册名是
+    /// `mcp__<server>__<tool>`，模型只记得后半段，于是必然 "No such tool"。
+    /// 现在名字不完整时按唯一后缀匹配救回来。
+    #[test]
+    fn select_mode_resolves_a_partial_mcp_tool_name() {
+        let _guard = sticky_guard();
+        reset_discovered_tools();
+
+        let registry = Arc::new(crate::core::tools::ToolRegistry::new(test_config()));
+        registry.register_tool(Arc::new(
+            crate::core::tools::tool_search::tests::FakeMcpTool::new(
+                "mcp__exa__web_search_exa",
+                "Search the web with Exa.",
+            ),
+        ));
+
+        let tool = ToolSearchTool::new(registry.clone());
+        let outcome = tool.select_tool_lenient("web_search_exa");
+        match outcome {
+            SelectOutcome::Found(hit) => {
+                assert_eq!(hit.name, "mcp__exa__web_search_exa");
+            }
+            other => panic!(
+                "expected a unique match, got {:?}",
+                match other {
+                    SelectOutcome::NotFound => "not found",
+                    SelectOutcome::Ambiguous(_) => "ambiguous",
+                    SelectOutcome::Found(_) => unreachable!(),
+                }
+            ),
+        }
+    }
+
+    /// 多个候选时**不替模型挑**：把候选列出来让它选。
+    #[test]
+    fn select_mode_lists_candidates_when_the_name_is_ambiguous() {
+        let _guard = sticky_guard();
+        reset_discovered_tools();
+
+        let registry = Arc::new(crate::core::tools::ToolRegistry::new(test_config()));
+        registry.register_tool(Arc::new(
+            crate::core::tools::tool_search::tests::FakeMcpTool::new(
+                "mcp__exa__search",
+                "Search with Exa.",
+            ),
+        ));
+        registry.register_tool(Arc::new(
+            crate::core::tools::tool_search::tests::FakeMcpTool::new(
+                "mcp__other__search",
+                "Search with something else.",
+            ),
+        ));
+
+        let tool = ToolSearchTool::new(registry.clone());
+        let outcome = tool.select_tool_lenient("search");
+        let candidate_count = match &outcome {
+            SelectOutcome::Ambiguous(candidates) => candidates.len(),
+            _ => panic!("expected ambiguous outcome"),
+        };
+        assert_eq!(candidate_count, 2);
+
+        let result = ToolSearchInvocation::render_select(outcome, "search");
+        assert!(result.output.contains("mcp__exa__search"));
+        assert!(result.output.contains("mcp__other__search"));
+    }
+
+    /// 回归：短 token 的裸子串匹配会把 "exact" / "example" 当成 "exa" 的命中，
+    /// 真实答案被噪声淹没。短 token 必须落在词边界上。
+    #[test]
+    fn short_tokens_only_match_on_word_boundaries() {
+        // "exact" 里的 "exa" 不是词 —— 不得算命中。
+        assert!(!contains_word("use the exact string", "exa"));
+        assert!(!contains_word("example of usage", "exa"));
+        // 独立成词的 "exa" 才算命中。
+        assert!(contains_word("exa search", "exa"));
+        assert!(contains_word("search with exa.", "exa"));
+        // 长 token 仍然是普通子串匹配。
+        assert!(contains_word("web_search_exa", "search"));
+        // 下划线是词分隔符，所以 "web_search_exa" 里的 "exa" 确实是一个词 ——
+        // 这正是 `mcp__exa__web_search_exa` 能被 "exa" 搜到的原因。
+        assert!(contains_word("web_search_exa", "exa"));
+        assert!(contains_word("mcp__exa__web_search_exa", "exa"));
+    }
+
+    /// 回归：MCP server 名在工具名里（`mcp__exa__web_search_exa`），
+    /// 查 "exa" 必须命中它，而不是被 "exact" 之类的噪声挤掉。
+    #[test]
+    fn a_mcp_server_name_is_searchable() {
+        let entries = vec![
+            entry(
+                "mcp__exa__web_search_exa",
+                "Search the web and return page content.",
+            ),
+            entry("CodebaseSearch", "Find the exact string in the codebase."),
+        ];
+        let hits = rank_entries(entries, "exa", 10);
+        assert_eq!(
+            hits.first().map(|h| h.name.as_str()),
+            Some("mcp__exa__web_search_exa"),
+            "server 名必须能直接搜到"
+        );
     }
 
     /// 缓存稳定性的核心不变量：消息进行中发现的工具不会立刻改变短名单，

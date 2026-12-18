@@ -88,8 +88,8 @@ impl ToolInvocation for GlobToolInvocation {
         let mut description = format!("'{}'", self.params.pattern);
 
         if let Some(dir_path) = &self.params.dir_path {
-            let search_dir = resolve_tool_path(self.config.target_dir(), dir_path);
-            let relative_path = make_relative(&search_dir, self.config.target_dir());
+            let search_dir = resolve_tool_path(self.config.agent_working_dir(), dir_path);
+            let relative_path = make_relative(&search_dir, self.config.agent_working_dir());
             description.push_str(&format!(
                 " within {}",
                 shorten_path(&relative_path.to_string_lossy(), 80)
@@ -127,9 +127,9 @@ impl ToolInvocation for GlobToolInvocation {
         let config = self.config.clone();
         let pattern = &self.params.pattern;
         let search_dir = if let Some(dir) = &self.params.dir_path {
-            resolve_tool_path(config.target_dir(), dir)
+            resolve_tool_path(config.agent_working_dir(), dir)
         } else {
-            config.target_dir().to_path_buf()
+            config.agent_working_dir().to_path_buf()
         };
 
         let path_to_check = search_dir.join(pattern);
@@ -177,7 +177,7 @@ impl ToolInvocation for GlobToolInvocation {
         >,
     > {
         let config = self.config.clone();
-        let base_dir = config.target_dir().clone();
+        let base_dir = config.agent_working_dir().to_path_buf();
         let params = self.params.clone();
         let signal = signal.cloned();
         let global_state = self.global_state.clone();
@@ -197,9 +197,9 @@ impl ToolInvocation for GlobToolInvocation {
 
             let result = tokio::task::spawn_blocking(move || {
                 let search_dir = if let Some(dir_path) = &params.dir_path {
-                    resolve_tool_path(config.target_dir(), dir_path)
+                    resolve_tool_path(config.agent_working_dir(), dir_path)
                 } else {
-                    config.target_dir().clone()
+                    config.agent_working_dir().to_path_buf()
                 };
 
                 let pattern = params.pattern.clone();
@@ -336,12 +336,12 @@ impl ToolInvocation for GlobToolInvocation {
                                 .unwrap_or_default()
                                 .as_millis();
                             let mut state = global_state.read_file_state.write().await;
-                            let base_dir = base_dir.as_path();
+                            let base_dir = base_dir;
                             for path in &paths {
                                 // 键必须和 Edit 查表时一致（read_state_key），否则
                                 // glob 浏览过的文件仍会被 [edit_file_not_read] 拦下。
                                 let resolved =
-                                    crate::core::utils::paths::resolve_tool_path(base_dir, path);
+                                    crate::core::utils::paths::resolve_tool_path(&base_dir, path);
                                 let key = crate::core::utils::paths::read_state_key(&resolved);
                                 state.entry(key).or_insert(ReadFileState {
                                     content: String::new(),
@@ -428,9 +428,9 @@ impl GlobMatchTool {
         }
 
         let search_dir = if let Some(dir_path) = &params.dir_path {
-            resolve_tool_path(self.config.target_dir(), dir_path)
+            resolve_tool_path(self.config.agent_working_dir(), dir_path)
         } else {
-            self.config.target_dir().clone()
+            self.config.agent_working_dir().to_path_buf()
         };
 
         if !search_dir.exists() {
@@ -539,4 +539,92 @@ fn format_glob_display(base_dir: &Path, paths: &[String], count: usize) -> Strin
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::tools::tools::ToolInvocation;
+
+    async fn test_config(dir: &Path) -> Arc<crate::core::config::Config> {
+        let mut parameters = crate::core::config::ConfigParameters::default();
+        parameters.model = "test-model".to_string();
+        parameters.core_tools = Some(Vec::new());
+        parameters.mcp_enabled = Some(false);
+        parameters.enable_agents = Some(false);
+        // Glob 的搜索根是 `target_dir`，不是 `cwd`。
+        parameters.target_dir = dir.to_path_buf();
+        let mut config = crate::core::config::Config::new(parameters);
+        config.cwd = dir.to_path_buf();
+        config
+            .initialize()
+            .await
+            .expect("test config must initialize");
+        Arc::new(config)
+    }
+
+    async fn run_glob(dir: &Path, pattern: &str) -> ToolResult {
+        let config = test_config(dir).await;
+        let invocation = GlobToolInvocation::new(
+            config,
+            GlobToolParams {
+                pattern: pattern.to_string(),
+                dir_path: None,
+                case_sensitive: None,
+                respect_git_ignore: None,
+                respect_star_ignore: None,
+            },
+            Arc::new(GlobalState::new()),
+        );
+        invocation.execute(None, None).await.expect("glob runs")
+    }
+
+    /// 命中时：`data` 必须是**真实文件列表**，UI 的折叠摘要靠它计数。
+    ///
+    /// 以前 UI 数的是 `output` 的非空行数，于是"找到 1 个文件"会被写成
+    /// "Found 2 files"（正文有头部 + 路径两行），展开却只有 1 个路径。
+    #[tokio::test]
+    async fn a_hit_carries_the_real_file_list_in_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.svg"), "<svg/>").expect("write svg");
+        std::fs::write(dir.path().join("b.svg"), "<svg/>").expect("write svg");
+        std::fs::write(dir.path().join("note.txt"), "x").expect("write txt");
+
+        let result = run_glob(dir.path(), "*.svg").await;
+
+        assert!(result.error.is_none(), "glob should succeed");
+        let paths = result
+            .data
+            .as_ref()
+            .and_then(|data| data.as_array())
+            .expect("data must be the found file list");
+        assert_eq!(paths.len(), 2, "only the two svg files match");
+        for path in paths {
+            assert!(path.as_str().unwrap_or_default().ends_with(".svg"));
+        }
+    }
+
+    /// 空结果：`output` 是一行 "No files found matching ..."。
+    ///
+    /// 这行曾经被 UI 当成"1 个文件"，于是折叠态写 "Found 1 file"、
+    /// 展开却是"没找到"，显示和输出记录对不上。
+    #[tokio::test]
+    async fn an_empty_result_says_no_files_and_lists_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("note.txt"), "x").expect("write txt");
+
+        let result = run_glob(dir.path(), "*.svg").await;
+
+        assert!(result.error.is_none(), "an empty match is not an error");
+        assert!(
+            result.output.starts_with("No files found"),
+            "expected an explicit no-files message, got: {:?}",
+            result.output
+        );
+        assert!(
+            result.data.is_none(),
+            "no match means no file list, got: {:?}",
+            result.data
+        );
+    }
 }

@@ -3,7 +3,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, Paragraph},
+    widgets::{Gauge, Paragraph},
     Frame,
 };
 
@@ -57,17 +57,20 @@ pub fn render_context_visualization(f: &mut Frame, breakdown: &TokenBreakdown, a
         ])
         .split(area);
 
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+
     // Title
     let pct = breakdown.usage_percent();
     let title_color = if pct >= 90.0 {
-        Color::Red
+        theme.error
     } else if pct >= 75.0 {
-        Color::Yellow
+        theme.warning
     } else {
-        Color::Green
+        theme.success
     };
     let title = Line::from(vec![
-        Span::styled(" Context Window: ", Style::default().fg(Color::White)),
+        Span::styled(" Context Window: ", Style::default().fg(theme.foreground)),
         Span::styled(
             format!("{}/{}", breakdown.format_total(), breakdown.format_max()),
             Style::default()
@@ -76,19 +79,19 @@ pub fn render_context_visualization(f: &mut Frame, breakdown: &TokenBreakdown, a
         ),
         Span::styled(
             format!(" ({:.1}%)", pct),
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         ),
     ]);
     f.render_widget(Paragraph::new(title), chunks[0]);
 
     // Progress bar
-    let ratio = (pct / 100.0).min(1.0) as f64;
+    let ratio = (pct / 100.0).min(1.0);
     let bar_color = if pct >= 90.0 {
-        Color::Red
+        theme.error
     } else if pct >= 75.0 {
-        Color::Yellow
+        theme.warning
     } else {
-        Color::Green
+        theme.success
     };
     let gauge = Gauge::default()
         .ratio(ratio)
@@ -101,25 +104,25 @@ pub fn render_context_visualization(f: &mut Frame, breakdown: &TokenBreakdown, a
             "System",
             breakdown.system_prompt,
             breakdown.total,
-            Color::Cyan,
+            theme.info,
         ),
         breakdown_line(
             "Conversation",
             breakdown.conversation,
             breakdown.total,
-            Color::White,
+            theme.foreground,
         ),
         breakdown_line(
             "Tool Outputs",
             breakdown.tool_outputs,
             breakdown.total,
-            Color::Yellow,
+            theme.warning,
         ),
         breakdown_line(
             "Context Files",
             breakdown.context_files,
             breakdown.total,
-            Color::Green,
+            theme.success,
         ),
     ];
     f.render_widget(Paragraph::new(breakdown_lines), chunks[2]);
@@ -134,7 +137,7 @@ fn breakdown_line(label: &str, tokens: u32, total: u32, color: Color) -> Line<'s
     Line::from(vec![
         Span::styled(
             format!("  {:<15}", label),
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         ),
         Span::styled(
             format!("{:>8}", format_tokens(tokens)),
@@ -142,7 +145,7 @@ fn breakdown_line(label: &str, tokens: u32, total: u32, color: Color) -> Line<'s
         ),
         Span::styled(
             format!("  ({:.1}%)", pct),
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         ),
     ])
 }

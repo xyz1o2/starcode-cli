@@ -4,6 +4,37 @@ use crate::runtime::messages::{AgentRequest, StreamMessage};
 use crate::utils::logging::append_debug_log_line;
 use tokio::sync::mpsc;
 
+/// 主流结束后后台任务仍可能询问权限或撤销确认；空闲 worker 必须持续转发。
+/// 同一个 receiver 在空闲与流式处理间移交，避免重复订阅造成重复卡片。
+async fn receive_idle_request(
+    rx: &mut mpsc::Receiver<AgentRequest>,
+    bus_rx: &mut Option<
+        tokio::sync::broadcast::Receiver<crate::core::confirmation_bus::types::Message>,
+    >,
+    tx: &mpsc::Sender<StreamMessage>,
+) -> Option<AgentRequest> {
+    loop {
+        tokio::select! {
+            // 控制请求优先，避免繁忙总线阻塞批准、取消或退出。
+            biased;
+            _ = tx.closed() => return None,
+            request = rx.recv() => return request,
+            message = async {
+                match bus_rx {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match message {
+                Ok(message) => crate::runtime::confirmation_bridge::relay_confirmation_bus_message(
+                    tx, 0, message,
+                ).await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => *bus_rx = None,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+            }
+        }
+    }
+}
+
 /// Agent worker — processes requests from the UI and sends stream messages back.
 ///
 /// Architecture:
@@ -28,12 +59,12 @@ pub async fn agent_worker(
     let steering_signal = std::sync::Arc::new(tokio::sync::Notify::new());
     agent.set_steering_signal(steering_signal.clone());
 
-    let worker_cwd = std::env::current_dir().ok();
+    let worker_cwd = agent.hook_root();
 
     let message_bus = agent.runtime_message_bus().unwrap_or_else(|| {
         use crate::core::policy::{PolicyEngine, PolicyEngineConfig};
         // 兜底路径要同时带上**权限规则**和**审批模式**：前者不装规则会静默失效，
-        // 后者不传的话用户选的 yolo/plan 在 runtime 缺席时会悄悄退回逐次询问。
+        // 后者不传的话用户选的 bypassPermissions/plan 在 runtime 缺席时会悄悄退回逐次询问。
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let approval_mode = agent.policy_approval_mode();
         std::sync::Arc::new(crate::core::confirmation_bus::MessageBus::new(
@@ -49,7 +80,8 @@ pub async fn agent_worker(
     });
     let mut bus_rx = Some(message_bus.subscribe());
 
-    crate::runtime::hooks::run_session_start(worker_cwd.as_deref()).await;
+    crate::runtime::hooks::run_session_start(worker_cwd.as_deref(), &agent.hook_once_ledger())
+        .await;
 
     // ── 后台代理进度的常驻转发 ──
     // 会话 sink 只活在一个 turn 内（接收端是那条流的一部分），而后台代理会跑过
@@ -62,11 +94,12 @@ pub async fn agent_worker(
         let fwd_tx = tx.clone();
         tokio::spawn(async move {
             while let Some(chunk) = bg_rx.recv().await {
-                // 只转发 Agent 任务更新：其余类型都属于某个具体 turn 的流，
-                // 用一个假的 message_id 混进 UI 只会错位。
+                // 只转发 Agent 任务更新与 team 快照：其余类型都属于某个具体
+                // turn 的流，用一个假的 message_id 混进 UI 只会错位。
                 if !matches!(
                     chunk.chunk_type,
                     crate::types::StreamingChunkType::AgentTaskUpdate
+                        | crate::types::StreamingChunkType::AgentTeamSnapshot
                 ) {
                     continue;
                 }
@@ -107,7 +140,7 @@ pub async fn agent_worker(
         } else {
             // Wait for UI requests
             append_debug_log_line("[Worker] Waiting for message on rx...");
-            match rx.recv().await {
+            match receive_idle_request(&mut rx, &mut bus_rx, &tx).await {
                 Some(AgentRequest::SendMessage {
                     message_id,
                     message,
@@ -117,7 +150,10 @@ pub async fn agent_worker(
                         message_id,
                         message.len()
                     ));
-                    Some((message_id, message))
+                    Some((message_id, message.into()))
+                }
+                Some(AgentRequest::SendUserInput { message_id, input }) => {
+                    Some((message_id, input))
                 }
                 Some(AgentRequest::Shutdown { response }) => {
                     append_debug_log_line("[Worker] Received Shutdown while idle");
@@ -139,9 +175,10 @@ pub async fn agent_worker(
             }
         };
 
-        let Some((message_id, message)) = next_message else {
+        let Some((message_id, input)) = next_message else {
             continue;
         };
+        let message = input;
 
         append_debug_log_line(&format!("[Worker] Processing message id={}", message_id));
 
@@ -151,6 +188,7 @@ pub async fn agent_worker(
             break ("ui_channel_closed", None);
         }
 
+        let worker_cwd = agent.hook_root();
         match crate::runtime::agent_runtime::process_message(
             &mut agent,
             crate::runtime::agent_runtime::AgentRuntimeContext {
@@ -184,9 +222,115 @@ pub async fn agent_worker(
         }
     };
 
-    crate::runtime::hooks::run_session_end(worker_cwd.as_deref(), stop_reason.0).await;
+    let notes = crate::runtime::hooks::run_session_end(
+        agent.hook_root().as_deref(),
+        stop_reason.0,
+        &agent.hook_once_ledger(),
+    )
+    .await;
+    for content in notes {
+        let _ = tx.try_send(StreamMessage::AssistantNote {
+            message_id: 0,
+            content,
+        });
+    }
     if let Some(response) = stop_reason.1 {
         let _ = response.send(Ok(())).await;
     }
     append_debug_log_line(&format!("[Worker] Exited: {}", stop_reason.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::confirmation_bus::types::{
+        Message, MessageBusType, ToolConfirmationRequest, ToolConfirmationResponse,
+    };
+
+    #[tokio::test]
+    async fn idle_worker_relays_background_approval_and_cancellation() {
+        let (bus_tx, receiver) = tokio::sync::broadcast::channel(8);
+        let mut bus_rx = Some(receiver);
+        let (request_tx, mut request_rx) = mpsc::channel(4);
+        let (stream_tx, mut stream_rx) = mpsc::channel(4);
+        let wait = receive_idle_request(&mut request_rx, &mut bus_rx, &stream_tx);
+        let interaction = async {
+            bus_tx
+                .send(Message::ToolConfirmationRequest(ToolConfirmationRequest {
+                    message_type: MessageBusType::ToolConfirmationRequest,
+                    tool_call: crate::core::policy::FunctionCall {
+                        name: "PluginAction".into(),
+                        args: Some(serde_json::json!({})),
+                        read_only: None,
+                    },
+                    policy_identity: None,
+                    correlation_id: "background-approval".into(),
+                    server_name: None,
+                    title: None,
+                    prompt: None,
+                    reason: None,
+                    presentation: Default::default(),
+                    originating_tool_call_id: Some("child-call".into()),
+                }))
+                .unwrap();
+            assert!(
+                matches!(stream_rx.recv().await, Some(StreamMessage::ToolConfirmationRequest {
+                message_id: 0, ref tool_call_id, ..
+            }) if tool_call_id == "background-approval")
+            );
+            bus_tx
+                .send(Message::ToolConfirmationResponse(
+                    ToolConfirmationResponse::from_user_decision(
+                        "background-approval".into(),
+                        crate::types::ToolConfirmationOutcome::Cancel,
+                        None,
+                    ),
+                ))
+                .unwrap();
+            assert!(matches!(stream_rx.recv().await, Some(StreamMessage::Trace {
+                ref event, ref payload, ..
+            }) if event == "tool_confirmation_cancelled" && payload["correlation_id"] == "background-approval"));
+            request_tx
+                .send(AgentRequest::EmitStatus("ready".into()))
+                .await
+                .unwrap();
+        };
+        let (request, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(wait, interaction)
+        })
+        .await
+        .expect("background approval must be forwarded while idle");
+        assert!(matches!(request, Some(AgentRequest::EmitStatus(status)) if status == "ready"));
+    }
+
+    #[tokio::test]
+    async fn idle_worker_handles_closed_bus_and_ui_without_spinning() {
+        let (bus_tx, receiver) = tokio::sync::broadcast::channel(1);
+        let mut bus_rx = Some(receiver);
+        drop(bus_tx);
+        let (request_tx, mut request_rx) = mpsc::channel(1);
+        let (stream_tx, mut stream_rx) = mpsc::channel(1);
+        let interaction = async {
+            tokio::task::yield_now().await;
+            request_tx
+                .send(AgentRequest::EmitStatus("ready".into()))
+                .await
+                .unwrap();
+        };
+        let (request, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                receive_idle_request(&mut request_rx, &mut bus_rx, &stream_tx),
+                interaction
+            )
+        })
+        .await
+        .expect("closed bus must not block requests");
+        assert!(matches!(request, Some(AgentRequest::EmitStatus(_))));
+        stream_rx.close();
+        assert!(
+            receive_idle_request(&mut request_rx, &mut bus_rx, &stream_tx)
+                .await
+                .is_none()
+        );
+    }
 }

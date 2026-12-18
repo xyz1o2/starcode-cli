@@ -1,43 +1,20 @@
 use crate::types::StarMessage;
 use std::collections::HashSet;
 
-/// Estimate total character count of all messages.
-pub(crate) fn estimate_messages_chars(messages: &[StarMessage]) -> usize {
-    let mut total = 0;
-    for m in messages {
-        total += m.content.as_deref().map(|s| s.len()).unwrap_or(0);
-        if let Some(ref tool_calls) = m.tool_calls {
-            for tc in tool_calls {
-                total += tc.function.arguments.len();
-                total += tc.function.name.len();
-            }
-        }
-    }
-    total
+/// 前导 system 消息的数量。
+///
+/// system 前缀可能不止一条：静态块（带 cache_control）+ 准静态块，见
+/// `PromptBuilder::build_cached_system_messages`。压缩/裁剪逻辑必须**整段**
+/// 保留——只认 `messages[0]` 会把准静态块（项目指令 / final rules）压进摘要
+/// 或直接丢掉。
+pub(crate) fn leading_system_count(messages: &[StarMessage]) -> usize {
+    messages.iter().take_while(|m| m.role == "system").count()
 }
 
-/// Find the split point in non_system_msgs to preserve `fraction` of total chars.
-/// Returns the index in non_system_msgs at which to start keeping messages.
-pub(crate) fn find_compress_split_point(
-    non_system_msgs: &[StarMessage],
-    fraction: f64,
-) -> Option<usize> {
-    let total = estimate_messages_chars(non_system_msgs);
-    let target = (total as f64 * (1.0 - fraction)) as usize;
-    let mut accumulated = 0;
-    for (i, m) in non_system_msgs.iter().enumerate() {
-        accumulated += m.content.as_deref().map(|s| s.len()).unwrap_or(0);
-        if let Some(ref tool_calls) = m.tool_calls {
-            for tc in tool_calls {
-                accumulated += tc.function.arguments.len();
-                accumulated += tc.function.name.len();
-            }
-        }
-        if accumulated >= target {
-            return Some(i);
-        }
-    }
-    None
+/// 把前导 system 消息**整段**追加进 `out`。
+pub(crate) fn push_leading_system_messages(out: &mut Vec<StarMessage>, messages: &[StarMessage]) {
+    let n = leading_system_count(messages);
+    out.extend_from_slice(&messages[..n]);
 }
 
 /// Normalize messages for LLM API - ensure empty messages have placeholders
@@ -123,10 +100,10 @@ pub(crate) fn normalize_messages_for_llm(messages: &mut Vec<StarMessage>, suppor
                 continue;
             }
             if has_tool_calls {
-                m.content = Some("🔧 Executing tool...".to_string());
+                m.content = Some("Executing tool...".to_string());
             } else if m.role == "assistant" {
                 // 助理消息空内容但可能有 reasoning_content，留空让思考块渲染即可。
-                // 不再显示 "💭 Thinking..." 避免歧义。
+                // 不再显示 "Thinking..." 避免歧义。
                 m.content = Some(String::new());
             } else {
                 // Claude Code 风格：使用随机动词而非固定的 "Processing..."
@@ -170,20 +147,29 @@ pub(crate) fn repair_tool_message_sequence(messages: &mut Vec<StarMessage>) {
         if pending_ids.is_empty() {
             return;
         }
+        let missing: Vec<&String> = pending_ids
+            .iter()
+            .filter(|id| !responded.contains(*id))
+            .collect();
+        // 常态（该段全部 tool call 都已有响应）**完全静默**。
+        //
+        // 旧实现每逢分界都打两行：先「检测到 N 个未响应的工具」（N 实际上是
+        // 本段全部 tool call 数，措辞就是错的），再给每个工具打一行
+        // 「已有响应」。行数随会话历史线性膨胀：实测一个 5.7 分钟、多轮
+        // 工具调用的会话里 100 检测行 + 100 行，占整份日志 37%。
+        // 真正异常（确实有 id 缺响应）时才打点：一行汇总 + 每个缺失 id 一行。
+        if missing.is_empty() {
+            return;
+        }
         crate::utils::logging::append_debug_log_line(&format!(
-            "🔧 [工具序列管理] 检测到 {} 个未响应的工具",
-            pending_ids.len()
+            "[工具序列管理] 补齐 tool 响应: {}/{} 缺失，注入合成 tool 消息（其余 {} 个已有响应）",
+            missing.len(),
+            pending_ids.len(),
+            pending_ids.len() - missing.len()
         ));
-        for id in pending_ids {
-            if responded.contains(id) {
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "  ✓ 工具 {} 已有响应，继续处理",
-                    id
-                ));
-                continue;
-            }
+        for id in missing {
             crate::utils::logging::append_debug_log_line(&format!(
-                "  ⚠️  Tool {} missing response, adding synthetic tool message",
+                "   Tool {} missing response, adding synthetic tool message",
                 id
             ));
             out.push(StarMessage::tool(id.clone(), "[System] Tool call did not return a result. It may have been interrupted, timed out, or encountered an error. Please retry or check tool parameters."));
@@ -358,6 +344,74 @@ mod tests {
             messages[0].content.as_deref(),
             Some("正常消息"),
             "带内部标记前缀的旧消息应被整条删除"
+        );
+    }
+
+    fn tool_call(id: &str, name: &str) -> crate::types::StarToolCall {
+        crate::types::StarToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: crate::types::StarToolCallFunction {
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            },
+        }
+    }
+
+    /// 全部 tool call 都已有响应时，序列补齐必须**零改动、零注入** ——
+    /// 日志同理（常态完全静默）。旧版本会在这里打「检测到 N 个未响应的工具」
+    /// + 每个工具一行 ，把单会话日志吃掉 37%。
+    #[test]
+    fn repair_tool_sequence_is_silent_passthrough_when_all_responded() {
+        let mut messages = vec![
+            StarMessage::user("先读配置"),
+            StarMessage::assistant_with_tool_calls(vec![
+                tool_call("call_a", "Read"),
+                tool_call("call_b", "Grep"),
+            ]),
+            StarMessage::tool("call_b", "结果 B"),
+            StarMessage::tool("call_a", "结果 A"),
+            StarMessage::assistant("好了"),
+        ];
+
+        repair_tool_message_sequence(&mut messages);
+
+        assert_eq!(messages.len(), 5, "没有任何消息被增删");
+        for msg in &messages {
+            let body = msg.content.as_deref().unwrap_or_default();
+            assert!(
+                !body.contains("Tool call did not return"),
+                "完整响应历史里不得合成占位 tool 消息: {body:?}"
+            );
+        }
+    }
+
+    /// 确实缺响应的 id 才补合成 tool 消息，已有响应的原样保留。
+    #[test]
+    fn repair_tool_sequence_injects_synthetic_only_for_missing() {
+        let mut messages = vec![
+            StarMessage::user("改这行"),
+            StarMessage::assistant_with_tool_calls(vec![
+                tool_call("call_ok", "Read"),
+                tool_call("call_gone", "Edit"),
+            ]),
+            StarMessage::tool("call_ok", "结果"),
+            StarMessage::assistant("下一步"),
+        ];
+
+        repair_tool_message_sequence(&mut messages);
+
+        assert_eq!(messages.len(), 5, "只为缺失的一个 id 注入占位消息");
+        let synthetic = &messages[3];
+        assert_eq!(
+            synthetic.tool_call_id.as_deref(),
+            Some("call_gone"),
+            "占位消息应挂在缺失的 id 上"
+        );
+        let body = synthetic.content.as_deref().unwrap_or_default();
+        assert!(
+            body.contains("Tool call did not return"),
+            "缺失响应应有提示占位文本: {body:?}"
         );
     }
 }

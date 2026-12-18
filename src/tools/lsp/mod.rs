@@ -8,16 +8,29 @@ use crate::tools::lsp::client::LspClient;
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct LspTool {
     clients: Arc<tokio::sync::Mutex<HashMap<String, LspClient>>>,
+    root_dir: PathBuf,
+}
+
+impl Default for LspTool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LspTool {
     pub fn new() -> Self {
+        Self::with_root_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    pub fn with_root_dir(root_dir: PathBuf) -> Self {
         Self {
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            root_dir,
         }
     }
 
@@ -88,7 +101,7 @@ impl LspTool {
         let env_var_name = format!("STAR_LSP_SERVER_{}", language.to_uppercase());
         let cmd = std::env::var(&env_var_name).unwrap_or(cmd);
 
-        match LspClient::new(&cmd, &args).await {
+        match LspClient::new_with_root(&cmd, &args, self.root_dir.clone()).await {
             Ok(client) => {
                 clients.insert(language.to_string(), client);
                 Ok(())
@@ -96,7 +109,7 @@ impl LspTool {
             Err(e) => {
                 let hint = Self::get_install_hint(language);
                 Err(format!(
-                    "LSP server '{}' failed to start: {}. \n\n💡 Installation Hint: {}",
+                    "LSP server '{}' failed to start: {}. \n\nInstallation Hint: {}",
                     cmd, e, hint
                 ))
             }
@@ -171,12 +184,18 @@ impl BaseDeclarativeTool for LspTool {
             tool: self.clone_box(),
         }))
     }
+
+    // 全部动作都是查询（diagnostics/definition/references/hover/…），无写入。
+    fn is_read_only(&self) -> bool {
+        true
+    }
 }
 
 impl LspTool {
     fn clone_box(&self) -> Arc<LspTool> {
         Arc::new(LspTool {
             clients: self.clients.clone(),
+            root_dir: self.root_dir.clone(),
         })
     }
 }
@@ -232,14 +251,6 @@ impl ToolInvocation for LspInvocation {
                 if let Some(lang) = LspTool::detect_language(path) {
                     target_languages.push(lang);
                 }
-            } else if action == "workspace_symbol" {
-                // For workspace symbol, we might want to search in all active clients or default to rust?
-                // For now, let's try to infer from project files or default to rust if nothing else.
-                // Or simply search in all initialized clients?
-                // Let's assume the user has opened some files and thus initialized some clients.
-                // But if no clients are initialized, we can't do much without a file path to hint the language.
-                // TODO: Scan project root for files to detect languages?
-                // For simplicity: If no file_path, check active clients.
             }
 
             // Ensure clients are running (if file_path provided)
@@ -533,7 +544,7 @@ impl ToolInvocation for LspInvocation {
                                             "  [{}] {} (line {})\n",
                                             kind, sym.name, sym.range.start.line
                                         ));
-                                        // TODO: Recursively print children if needed? For now just top level or flat list.
+                                        // 当前只列顶层符号；需要子符号时再递归展开。
                                     }
                                 } else {
                                     output.push_str(&format!(
@@ -585,27 +596,26 @@ impl ToolInvocation for LspInvocation {
                         let target_path = file_path_str.unwrap_or("");
 
                         for (u, diags) in diagnostics.iter() {
-                            if target_path.is_empty() || u.path().as_str().contains(target_path) {
-                                if !diags.is_empty() {
-                                    found_any = true;
+                            if (target_path.is_empty() || u.path().as_str().contains(target_path))
+                                && !diags.is_empty()
+                            {
+                                found_any = true;
+                                output.push_str(&format!(
+                                    "Language: {} | File: {}\n",
+                                    lang,
+                                    u.as_str()
+                                ));
+                                for d in diags {
+                                    let severity = format!(
+                                        "{:?}",
+                                        d.severity.unwrap_or(lsp_types::DiagnosticSeverity::HINT)
+                                    );
                                     output.push_str(&format!(
-                                        "Language: {} | File: {}\n",
-                                        lang,
-                                        u.as_str()
+                                        "  [{}] {}: {}\n",
+                                        severity,
+                                        d.range.start.line + 1,
+                                        d.message
                                     ));
-                                    for d in diags {
-                                        let severity = format!(
-                                            "{:?}",
-                                            d.severity
-                                                .unwrap_or(lsp_types::DiagnosticSeverity::HINT)
-                                        );
-                                        output.push_str(&format!(
-                                            "  [{}] {}: {}\n",
-                                            severity,
-                                            d.range.start.line + 1,
-                                            d.message
-                                        ));
-                                    }
                                 }
                             }
                         }

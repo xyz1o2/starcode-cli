@@ -2,7 +2,7 @@
 ///
 /// 对标claude-code-main的src/utils/task/diskOutput.ts
 /// 管理任务输出的磁盘存储
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// 磁盘输出管理器
 pub struct DiskOutputManager {

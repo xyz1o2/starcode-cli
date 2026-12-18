@@ -1,5 +1,6 @@
 pub mod activity_tracker;
 pub mod call_graph;
+pub mod call_graph_db;
 pub mod chunking;
 pub mod curator;
 pub mod discovery;
@@ -19,7 +20,10 @@ pub mod lens_service;
 pub mod management;
 pub mod precise_retrieval;
 pub mod reflector;
+pub mod repo_map;
 pub mod reranker;
+#[cfg(test)]
+pub mod retrieval_baseline;
 pub mod search_cache;
 pub mod search_engine;
 pub mod selection;

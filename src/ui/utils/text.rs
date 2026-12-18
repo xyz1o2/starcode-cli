@@ -5,6 +5,126 @@ pub fn is_status_text(s: &str) -> bool {
         .any(|prefix| t.starts_with(prefix))
 }
 
+// ── 选区相关的列宽换算 ────────────────────────────────────────────────────
+//
+// 选区要同时回答两个问题："屏幕上第 N 列是哪个字符"和"这一段字符占几列"。
+// 以前这两个换算分散在三处（state/store.rs、components/chat_history.rs 各写一份），
+// 而且口径不完全一致：有的按字符累加，有的按整个 span 的宽度切。
+// 结果就是中文/框线字符（Ambiguous 宽度）一出现，高亮范围和复制出来的文本就对不上。
+//
+// 这里定一份口径：**列宽一律按 `render::char_display_width` 算**，也就是
+// ratatui 分配缓冲区格子的那套规则（见 render::display_width 的注释）。
+
+/// 按**显示宽度**截断，超出部分用 `…` 收尾。
+///
+/// 这是全 UI 唯一该用的截断函数。以前每个组件自己写一份 `truncate_str`，
+/// 至少四种实现：
+/// - 字节切片 `&s[..n]`（`collapsed_group` / `confirmation_dialog`）——
+///   切点落在多字节字符中间直接 panic；
+/// - 按字符数切（三个 modal + `command_suggestions`）——CJK 实际占 2 列，
+///   长度会算少一倍；
+/// - 按显示宽度切（`agent_task_render`）——只有这一种是对的。
+///
+/// 省略号也统一成 `…`（`...` 占 3 列，`…` 占 1 列）。
+pub fn truncate_display(text: &str, max_width: usize) -> String {
+    crate::ui::utils::render::truncate_to_display_width(text, max_width)
+}
+
+/// 按终端列宽折行，保留段落和空行；超窄视口仍保留完整宽字符。
+pub fn wrap_detail(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        let mut used = 0;
+        for ch in paragraph.chars() {
+            let ch_width = crate::ui::utils::render::char_display_width(ch);
+            if !current.is_empty() && used + ch_width > width {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(ch);
+            used += ch_width;
+        }
+        lines.push(current);
+    }
+    lines
+}
+
+/// 一行渲染结果里的纯文本（去掉所有样式）。
+pub fn line_plain_text(line: &ratatui::text::Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>()
+}
+
+/// 把可视列号（鼠标坐标）换算成字符下标。
+///
+/// 可视列 ≠ 字符下标：CJK 汉字、emoji 占 2 列。选区复制必须走这个换算，
+/// 否则中文只会复制到一半。
+pub fn char_index_at_visual_col(text: &str, visual_col: usize) -> usize {
+    let mut width = 0usize;
+    for (i, ch) in text.chars().enumerate() {
+        if width >= visual_col {
+            return i;
+        }
+        width += crate::ui::utils::render::char_display_width(ch);
+    }
+    text.chars().count()
+}
+
+/// 按可视宽度把一行切成三段：前缀 / 选中段 / 后缀。
+///
+/// - `start_width`：前缀占多少**可视列**
+/// - `end_width`：前缀 + 选中段一共占多少可视列
+///
+/// 切点落在宽字符中间时，整个宽字符归到后一段（宁可多给半个字，也不要把
+/// 一个汉字劈成两半 —— 半个汉字进剪贴板是没法用的）。
+pub fn split_by_width(
+    text: &str,
+    start_width: usize,
+    end_width: usize,
+) -> (String, String, String) {
+    let mut prefix = String::new();
+    let mut middle = String::new();
+    let mut suffix = String::new();
+    let mut current_width = 0usize;
+
+    // 起点就在本段开头时**没有前缀**，必须直接进选中段。
+    //
+    // 以前这里一律 `in_prefix = true`，而 `in_middle` 只在前缀分支里被置位 ——
+    // 于是 `start_width == 0` 时 `in_middle` 永远是 false，整段文字都掉进
+    // suffix，选中段恒为空。选区起点落在某个 span 开头时（最常见的情形），
+    // 屏幕上一点高亮都不会出现，拖选看着像"没生效"。
+    let mut in_middle = start_width == 0;
+    let mut in_prefix = !in_middle;
+
+    for ch in text.chars() {
+        let ch_width = crate::ui::utils::render::char_display_width(ch).max(1);
+
+        if in_prefix && current_width < start_width {
+            prefix.push(ch);
+            current_width += ch_width;
+            if current_width >= start_width {
+                in_prefix = false;
+                in_middle = true;
+            }
+        } else if in_middle && current_width < end_width {
+            middle.push(ch);
+            current_width += ch_width;
+            if current_width >= end_width {
+                in_middle = false;
+            }
+        } else {
+            suffix.push(ch);
+            current_width += ch_width;
+        }
+    }
+
+    (prefix, middle, suffix)
+}
+
 pub fn strip_tool_running_prefix(s: &str) -> String {
     let t = s.trim();
     for prefix in crate::core::i18n::running_prefixes() {
@@ -16,7 +136,7 @@ pub fn strip_tool_running_prefix(s: &str) -> String {
 }
 
 pub fn input_placeholder_text() -> String {
-    crate::core::i18n::t("ui.input.placeholder", "询问 Star…", "Ask Star…")
+    crate::core::i18n::t1("ui.input.placeholder")
 }
 
 pub fn strip_system_reminder_blocks_inplace(s: &mut String) {
@@ -54,12 +174,24 @@ pub fn strip_system_reminder_blocks_inplace(s: &mut String) {
 }
 
 pub fn sanitize_for_tui(input: &str) -> String {
+    sanitize_tui_text(input, false)
+}
+
+/// 工具输出保留可解析的 SGR 颜色和字体样式，但不保留终端控制指令。
+pub(crate) fn sanitize_tool_output(input: &str) -> String {
+    sanitize_tui_text(input, true)
+}
+
+fn sanitize_tui_text(input: &str, preserve_sgr: bool) -> String {
     if input.is_empty() {
         return String::new();
     }
 
-    // First, strip all ANSI escape sequences to prevent screen corruption
-    let cleaned = crate::ui::utils::render::strip_ansi_codes(input);
+    let cleaned = if preserve_sgr {
+        crate::ui::utils::render::strip_ansi_controls(input)
+    } else {
+        crate::ui::utils::render::strip_ansi_codes(input)
+    };
 
     let mut out = String::with_capacity(cleaned.len());
     let mut prev_was_cr = false;
@@ -87,11 +219,8 @@ pub fn sanitize_for_tui(input: &str) -> String {
                 prev_was_cr = false;
                 last_was_newline = false;
             }
-            // 零宽空格和其他不可见的空白字符转换为普通空格
-            // 这样 split_whitespace() 能正确分割，避免单词挤在一起
+            // 普通不可见空白统一为空格；连接符必须保留，否则会拆散 emoji 和文字字形。
             '\u{200B}' | // Zero-width space
-            '\u{200C}' | // Zero-width non-joiner
-            '\u{200D}' | // Zero-width joiner
             '\u{FEFF}' | // Zero-width no-break space (BOM)
             '\u{00A0}' | // Non-breaking space
             '\u{202F}' | // Narrow no-break space
@@ -101,6 +230,11 @@ pub fn sanitize_for_tui(input: &str) -> String {
                 out.push(' ');
                 prev_was_cr = false;
                 last_was_newline = false;
+            }
+            // 上方已过滤非 SGR 序列；保留 ESC 供样式解析器消费，不直接写终端。
+            '\x1b' if preserve_sgr => {
+                out.push(ch);
+                prev_was_cr = false;
             }
             c if c.is_control() => {
                 // Skip other control characters
@@ -114,10 +248,49 @@ pub fn sanitize_for_tui(input: &str) -> String {
         }
     }
 
-    strip_system_reminder_blocks_inplace(&mut out);
-    strip_dsml_blocks_inplace(&mut out);
-    strip_xml_tags_inplace(&mut out);
-    out
+    strip_internal_markup_outside_code(&out)
+}
+
+/// 内部提示和工具协议只从普通正文中清理，代码示例必须保留原文。
+///
+/// 使用 Markdown 解析器的源偏移识别代码范围，覆盖缩进代码、嵌套围栏、
+/// 尚未闭合的流式围栏和行内代码，避免手写围栏判断与实际解析结果不一致。
+fn strip_internal_markup_outside_code(text: &str) -> String {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+
+    let mut result = String::with_capacity(text.len());
+    let mut copied_until = 0;
+    let mut code_start = None;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        let protected = match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                code_start = Some(range.start);
+                None
+            }
+            Event::End(TagEnd::CodeBlock) => code_start.take().map(|start| start..range.end),
+            Event::Code(_) => Some(range),
+            _ => None,
+        };
+        if let Some(range) = protected {
+            let mut prose = text[copied_until..range.start].to_owned();
+            strip_system_reminder_blocks_inplace(&mut prose);
+            strip_dsml_blocks_inplace(&mut prose);
+            strip_xml_tags_inplace(&mut prose);
+            result.push_str(&prose);
+            result.push_str(&text[range.clone()]);
+            copied_until = range.end;
+        }
+    }
+    let mut prose = text[copied_until..].to_owned();
+    strip_system_reminder_blocks_inplace(&mut prose);
+    strip_dsml_blocks_inplace(&mut prose);
+    strip_xml_tags_inplace(&mut prose);
+    result.push_str(&prose);
+    result
 }
 
 /// Strip XML/HTML tags that LLMs sometimes generate in thinking content.
@@ -125,8 +298,6 @@ pub fn sanitize_for_tui(input: &str) -> String {
 /// being displayed as raw text in the UI.
 fn strip_xml_tags_inplace(s: &mut String) {
     let mut result = String::with_capacity(s.len());
-    let mut in_tag = false;
-    let mut tag_start = 0;
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
 
@@ -143,8 +314,6 @@ fn strip_xml_tags_inplace(s: &mut String) {
                 || remaining.starts_with("<tool")
                 || remaining.starts_with("<system")
             {
-                in_tag = true;
-                tag_start = i;
                 // Skip to end of tag
                 while i < chars.len() && chars[i] != '>' {
                     i += 1;
@@ -152,7 +321,6 @@ fn strip_xml_tags_inplace(s: &mut String) {
                 if i < chars.len() {
                     i += 1; // Skip '>'
                 }
-                in_tag = false;
                 continue;
             }
         }
@@ -208,9 +376,9 @@ pub fn inject_elapsed_into_tool_first_line(content: String, elapsed: Option<Stri
     };
     if let Some(pos) = content.find('\n') {
         let (first, rest) = content.split_at(pos);
-        // Star CLI 风格：✓ tool_name 或 × tool_name
-        let updated = if first.starts_with("✓ ") {
-            first.replacen("✓ ", &format!("✓({}) ", e), 1)
+        // Star CLI 风格：tool_name 或 × tool_name
+        let updated = if first.starts_with("") {
+            first.replacen("", &format!("({}) ", e), 1)
         } else if first.starts_with("× ") {
             first.replacen("× ", &format!("×({}) ", e), 1)
         } else {
@@ -219,8 +387,8 @@ pub fn inject_elapsed_into_tool_first_line(content: String, elapsed: Option<Stri
         let mut out = updated;
         out.push_str(rest);
         out
-    } else if content.starts_with("✓ ") {
-        content.replacen("✓ ", &format!("✓({}) ", e), 1)
+    } else if content.starts_with("") {
+        content.replacen("", &format!("({}) ", e), 1)
     } else if content.starts_with("× ") {
         content.replacen("× ", &format!("×({}) ", e), 1)
     } else {
@@ -384,5 +552,120 @@ pub fn find_last_split_point(s: &str, max_chars: usize) -> usize {
         }
     } else {
         last_boundary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_wrap_preserves_cjk_and_blank_lines() {
+        let lines = wrap_detail("错误原因\n\ntail", 4);
+        assert_eq!(lines, vec!["错误", "原因", "", "tail"]);
+        assert_eq!(wrap_detail("中", 0), vec!["中"]);
+    }
+
+    /// 截断不能切碎宽字符，也不能 panic。
+    ///
+    /// 回归：以前每个组件自己写一份 `truncate_str`，其中两处是**字节切片**
+    /// （`&s[..n]`），切点落在多字节字符中间直接 panic —— 中文描述、中文路径
+    /// 都会踩到。
+    #[test]
+    fn truncate_display_never_splits_a_multibyte_char() {
+        let cjk = "研究 src/hooks 目录下的组件实现";
+        for width in 0..=40 {
+            let out = truncate_display(cjk, width);
+            // 极窄宽度下用 1 列的 `…`，宽一点则是 `...`；两种省略号都要剥掉。
+            let kept = out.trim_end_matches("...").trim_end_matches('…');
+            assert!(cjk.starts_with(kept), "宽度 {width}：{out}");
+        }
+    }
+
+    /// 截断按**显示列**算，不是字符数：中文一个字占 2 列。
+    #[test]
+    fn truncate_display_counts_display_columns() {
+        // 6 个汉字 = 12 列
+        assert_eq!(crate::ui::utils::render::display_width("中文测试文本"), 12);
+        let out = truncate_display("中文测试文本", 5);
+        assert!(
+            crate::ui::utils::render::display_width(&out) <= 6,
+            "实际：{out}"
+        );
+    }
+
+    /// 短文本原样返回，不加省略号。
+    #[test]
+    fn truncate_display_keeps_short_input_intact() {
+        assert_eq!(truncate_display("abc", 10), "abc");
+    }
+
+    #[test]
+    fn tool_sanitizer_preserves_sgr_without_terminal_controls() {
+        let raw = "\x1b[1mfailed\x1b[0m \x1b[32mgreen\x1b[0m\x1b[2J\x1b[?25l\x1b]0;title\x07\r\nnext\tline\x07";
+        let clean = sanitize_tool_output(raw);
+        assert_eq!(
+            clean,
+            "\x1b[1mfailed\x1b[0m \x1b[32mgreen\x1b[0m\nnext    line"
+        );
+        assert_eq!(sanitize_for_tui(raw), "failed green\nnext    line");
+        let spans = crate::ui::utils::render::parse_ansi_text(&clean);
+        assert!(spans[0]
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD));
+        assert_eq!(spans[2].style.fg, Some(ratatui::style::Color::Green));
+        for sequence in ["\x1b[31", "\x1b[1 q", "\x1b[57442;1:3u", "\x1b]broken"] {
+            let clean = sanitize_tool_output(&format!("safe{sequence}"));
+            assert_eq!(clean, "safe", "{sequence:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_html_svg_and_inline_code() {
+        let samples = [
+            "```html\n<div><span>中文</span></div>\n```",
+            "```svg\n<svg><text>图</text></svg>\n```",
+            "~~~xml\n<tool>example</tool>\n~~~",
+            "```html\n<div>streaming</div>",
+            "    <div>indented</div>\n",
+            "inline `</div>` example",
+        ];
+        for sample in samples {
+            assert_eq!(sanitize_for_tui(sample), sample);
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_joiners_and_diagram_spacing() {
+        let diagram = "```text\n┌───────┐\n│👩‍💻   │\n└───────┘\n```";
+        assert_eq!(sanitize_for_tui(diagram), diagram);
+        assert_eq!(
+            sanitize_for_tui("e\u{301} a\u{200c}b"),
+            "e\u{301} a\u{200c}b"
+        );
+    }
+
+    #[test]
+    fn sanitize_removes_internal_markup_but_keeps_neighboring_code() {
+        let open = format!("<{}>", "system-reminder");
+        let close = format!("</{}>", "system-reminder");
+        let raw = format!("{open}\nhidden\n{close}\n\n```html\n<div>visible</div>\n```\n");
+        let out = sanitize_for_tui(&raw);
+        assert!(!out.contains("hidden"));
+        assert!(out.contains("<div>visible</div>"));
+    }
+
+    /// harness 注入的 system-reminder 块不能漏到 UI 文本里。
+    #[test]
+    fn sanitize_for_tui_strips_system_reminder_blocks() {
+        let open = format!("<{}>", "system-reminder");
+        let close = format!("</{}>", "system-reminder");
+        let raw = format!("before\n{open}\nHidden harness prompt\n{close}\nafter");
+        let out = sanitize_for_tui(&raw);
+        assert!(!out.contains("Hidden harness prompt"));
+        assert!(!out.contains("system-reminder"));
+        assert!(out.contains("before"));
+        assert!(out.contains("after"));
     }
 }

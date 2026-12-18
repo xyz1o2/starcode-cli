@@ -47,7 +47,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
             },
             SlashCommand {
                 name: "resume",
-                alt_names: &[],
+                alt_names: &["load"],
                 description: "Restore saved session",
                 category: "Session",
                 sub_commands: &[],
@@ -84,6 +84,13 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         alt_names: &[],
         description: "Export conversation to markdown file or clipboard",
         category: "Session",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "import",
+        alt_names: &[],
+        description: "Preview or import config from Codex, Gemini CLI, or Cursor",
+        category: "Config",
         sub_commands: &[],
     },
     SlashCommand {
@@ -180,7 +187,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "init",
         alt_names: &[],
-        description: "Initialize a new STARCODE.md file with codebase documentation",
+        description: "Analyze the repository to create or improve project guidance (/init --help)",
         category: "Config",
         sub_commands: &[],
     },
@@ -194,27 +201,70 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "loop",
         alt_names: &[],
-        description: "Scheduled task management",
+        description: "Schedule /loop [interval] [prompt]; fixed local fallback without interval (/loop --help)",
         category: "Automation",
         sub_commands: &[
             SlashCommand {
                 name: "add",
                 alt_names: &[],
-                description: "Create scheduled task",
+                description: "Run a prompt on a schedule",
                 category: "Automation",
                 sub_commands: &[],
             },
             SlashCommand {
                 name: "list",
                 alt_names: &[],
-                description: "List scheduled tasks",
+                description: "Show tasks and next run times",
                 category: "Automation",
                 sub_commands: &[],
             },
             SlashCommand {
                 name: "remove",
                 alt_names: &[],
-                description: "Delete scheduled task",
+                description: "Delete a task by name",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "pause",
+                alt_names: &[],
+                description: "Pause future runs without interrupting the current turn",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "resume",
+                alt_names: &[],
+                description: "Resume a task after a full interval",
+                category: "Automation",
+                sub_commands: &[],
+            },
+        ],
+    },
+    SlashCommand {
+        name: "goal-loop",
+        alt_names: &[],
+        description: "Loop the agent on a goal until it is done",
+        category: "Automation",
+        sub_commands: &[
+            SlashCommand {
+                name: "start",
+                alt_names: &[],
+                description: "Start looping on a goal (id prefix or new title)",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "list",
+                alt_names: &[],
+                description: "List goal loops",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "stop",
+                alt_names: &[],
+                description: "Remove a goal loop by name",
                 category: "Automation",
                 sub_commands: &[],
             },
@@ -355,6 +405,20 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
                 sub_commands: &[],
             },
             SlashCommand {
+                name: "inspect",
+                alt_names: &[],
+                description: "Inspect a plugin in detail",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "validate",
+                alt_names: &[],
+                description: "Validate plugin runtime manifests",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
                 name: "install",
                 alt_names: &[],
                 description: "Install plugin from local or Git source",
@@ -365,6 +429,55 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
                 name: "remove",
                 alt_names: &[],
                 description: "Remove plugin",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "enable",
+                alt_names: &[],
+                description: "Enable an installed plugin",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "disable",
+                alt_names: &[],
+                description: "Disable an installed plugin",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "update",
+                alt_names: &[],
+                description: "Update installed plugins",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "run",
+                alt_names: &[],
+                description: "Run a plugin-provided slash command",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "hooks",
+                alt_names: &[],
+                description: "List plugin-provided hooks",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "commands",
+                alt_names: &[],
+                description: "List plugin-provided slash commands",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "tools",
+                alt_names: &[],
+                description: "List plugin-provided agent tools",
                 category: "Automation",
                 sub_commands: &[],
             },
@@ -408,6 +521,49 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
                 name: "delete",
                 alt_names: &[],
                 description: "Delete custom Skill",
+                category: "Automation",
+                sub_commands: &[],
+            },
+        ],
+    },
+    SlashCommand {
+        name: "skill-doctor",
+        alt_names: &[],
+        description: "Validate project skill files and report authoring issues",
+        category: "Automation",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "agent-mail",
+        alt_names: &[],
+        description: "Agent-to-agent mail status and peer probe",
+        category: "Automation",
+        sub_commands: &[
+            SlashCommand {
+                name: "status",
+                alt_names: &[],
+                description: "Show listener / peers configuration",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "probe",
+                alt_names: &[],
+                description: "Probe each peer's well-known agent-mail card",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "agents",
+                alt_names: &[],
+                description: "List implicit-team members and unread mail",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "discover",
+                alt_names: &[],
+                description: "List LAN peers seen via multicast beacons",
                 category: "Automation",
                 sub_commands: &[],
             },
@@ -516,9 +672,9 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         ],
     },
     SlashCommand {
-        name: "compress",
-        alt_names: &["compact"],
-        description: "Compress conversation context",
+        name: "compact",
+        alt_names: &[],
+        description: "Clear conversation history but keep a summary in context",
         category: "Utility",
         sub_commands: &[],
     },
@@ -612,6 +768,13 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         name: "run",
         alt_names: &[],
         description: "Launch and drive the project app",
+        category: "Tools",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "verify",
+        alt_names: &[],
+        description: "Drive the real app or service and verify the change with evidence",
         category: "Tools",
         sub_commands: &[],
     },
@@ -781,6 +944,13 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         ],
     },
     SlashCommand {
+        name: "fewer-permission-prompts",
+        alt_names: &[],
+        description: "Suggest a safe project allowlist from recent read-only tool calls",
+        category: "Security",
+        sub_commands: &[],
+    },
+    SlashCommand {
         name: "hooks",
         alt_names: &[],
         description: "Hook management and testing",
@@ -907,16 +1077,29 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         alt_names: &["model"],
         description: "Switch model",
         category: "Configuration",
-        sub_commands: &[],
-    },
-    SlashCommand {
-        name: "settings",
-        // `config` 不放在这里当别名：它自己就是一条顶层命令（带 get/set/... 子命令），
-        // 重复声明会让 /help 把同一个名字列两次。
-        alt_names: &[],
-        description: "Open settings editor",
-        category: "Configuration",
-        sub_commands: &[],
+        sub_commands: &[
+            SlashCommand {
+                name: "list",
+                alt_names: &[],
+                description: "List available models",
+                category: "Configuration",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "use",
+                alt_names: &[],
+                description: "Select a model by name",
+                category: "Configuration",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "help",
+                alt_names: &[],
+                description: "Show model command help",
+                category: "Configuration",
+                sub_commands: &[],
+            },
+        ],
     },
     SlashCommand {
         name: "lang",
@@ -997,7 +1180,8 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "doctor",
-        alt_names: &[],
+        // Official Claude Code alias.
+        alt_names: &["checkup"],
         description: "诊断环境与配置问题",
         category: "Debug",
         sub_commands: &[],
@@ -1137,7 +1321,8 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     // === Config Subcommands ===
     SlashCommand {
         name: "config",
-        alt_names: &[],
+        // Official Claude Code alias: `/settings` opens the same command.
+        alt_names: &["settings"],
         description: "Configuration management",
         category: "Config",
         sub_commands: &[
@@ -1149,23 +1334,44 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
                 sub_commands: &[],
             },
             SlashCommand {
+                name: "get",
+                alt_names: &[],
+                description: "Show one config value",
+                category: "Config",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "lang",
+                alt_names: &["language"],
+                description: "View or switch UI language",
+                category: "Config",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "help",
+                alt_names: &[],
+                description: "Show the /config usage",
+                category: "Config",
+                sub_commands: &[],
+            },
+            SlashCommand {
                 name: "set",
                 alt_names: &[],
-                description: "Set config value (key value)",
+                description: "Set config value (key value or key=value)",
                 category: "Config",
                 sub_commands: &[],
             },
             SlashCommand {
                 name: "reset",
                 alt_names: &[],
-                description: "Reset to defaults",
+                description: "Reset preferences (keeps credentials)",
                 category: "Config",
                 sub_commands: &[],
             },
             SlashCommand {
                 name: "export",
                 alt_names: &[],
-                description: "Export config",
+                description: "Export a redacted config snapshot",
                 category: "Config",
                 sub_commands: &[],
             },
@@ -1355,8 +1561,6 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         category: "Utility",
         sub_commands: &[],
     },
-    // `/compact` 已由 `compress` 的 alt_names 覆盖（两者分派到同一个 `utility::compress`），
-    // 独立声明只会让它在 /help 与补全里各出现两次。
     SlashCommand {
         name: "cost-breakdown",
         alt_names: &[],
@@ -1479,6 +1683,55 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         alt_names: &[],
         description: "Add an extra working directory to the session",
         category: "Session",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "cd",
+        alt_names: &[],
+        description: "Move this session to a new working directory, keeping the conversation",
+        category: "Session",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "branch",
+        alt_names: &[],
+        description: "Branch the current conversation and switch into the new branch",
+        category: "Session",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "list-agents",
+        alt_names: &[],
+        description: "List subagents and background agents with their status",
+        category: "Automation",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "subtask",
+        alt_names: &[],
+        description: "Fork this conversation into a background subagent",
+        category: "Automation",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "reload-skills",
+        alt_names: &[],
+        description: "Rescan project and user skills and report added or removed ones",
+        category: "Automation",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "team-onboarding",
+        alt_names: &[],
+        description: "Build a team onboarding guide from recent local history",
+        category: "Automation",
+        sub_commands: &[],
+    },
+    SlashCommand {
+        name: "autocompact",
+        alt_names: &[],
+        description: "Show or set the automatic compaction threshold",
+        category: "Config",
         sub_commands: &[],
     },
     SlashCommand {
@@ -1829,7 +2082,11 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "poor",
         alt_names: &[],
-        description: "Toggle poor mode (skip memory extraction and prompt suggestions)",
+        // 只有这一句是真的：poor 关掉的是**本地的主动建议**。
+        // 旧的描述写着 "skip memory extraction and prompt suggestions" ——
+        // 记忆抽取在本仓库根本没有生产消费者，而 prompt suggestions 是本地
+        // 规则（不发模型请求），所以那句话承诺了两件兑现不了的事。
+        description: "Toggle poor mode (turns off proactive suggestions)",
         category: "Config",
         sub_commands: &[],
     },
@@ -2089,9 +2346,30 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "goal",
         alt_names: &[],
-        description: "Set or view the current goal",
+        description: "Set, view or clear the project-persistent compatibility goal (/goal --help)",
         category: "Automation",
-        sub_commands: &[],
+        sub_commands: &[
+            SlashCommand {
+                name: "view",
+                alt_names: &[],
+                description: "View only the explicitly set current goal (local alias)",
+                category: "Automation",
+                sub_commands: &[],
+            },
+            SlashCommand {
+                name: "clear",
+                alt_names: &["stop", "off", "reset", "none", "cancel"],
+                description: "Clear only the current goal; use clear all to cancel all unfinished goals",
+                category: "Automation",
+                sub_commands: &[SlashCommand {
+                    name: "all",
+                    alt_names: &[],
+                    description: "Cancel all unfinished goals without deleting completed or cancelled history",
+                    category: "Automation",
+                    sub_commands: &[],
+                }],
+            },
+        ],
     },
     SlashCommand {
         name: "autonomy",
@@ -2201,6 +2479,21 @@ pub fn is_declared_pending(name: &str) -> bool {
         .any(|c| c.name == name && c.category == "Pending")
 }
 
+/// Bare subcommand-style commands should do something useful instead of
+/// printing a clap "subcommand required" error. Claude Code opens a manager for
+/// these; our text-mode equivalent is the read-only listing (or memory view).
+pub(crate) fn default_subcommand_args(name: &str, args: Vec<String>) -> Vec<String> {
+    if !args.is_empty() {
+        return args;
+    }
+    let default = match name {
+        "memory" => "show",
+        "agents" | "hooks" | "skills" => "list",
+        _ => return args,
+    };
+    vec![default.to_string()]
+}
+
 /// 命令解析结果
 #[derive(Debug, Clone)]
 pub struct ParsedCommand {
@@ -2234,9 +2527,13 @@ pub fn parse_command(input: &str) -> Option<ParsedCommand> {
 
         // 如果主名称没匹配，尝试别名
         if matched.is_none() {
-            matched = current_commands
-                .iter()
-                .find(|cmd| cmd.alt_names.contains(part));
+            matched = current_commands.iter().find(|cmd| {
+                // goal 清除别名仅接受无参数形式，避免 stop all 被规范化为批量取消。
+                let goal_clear_with_args = path.first().is_some_and(|name| name == "goal")
+                    && cmd.name == "clear"
+                    && idx + 1 < parts.len();
+                cmd.alt_names.contains(part) && !goal_clear_with_args
+            });
         }
 
         if let Some(cmd) = matched {
@@ -2253,14 +2550,205 @@ pub fn parse_command(input: &str) -> Option<ParsedCommand> {
         }
     }
 
-    found_command.map(|cmd| {
-        let args = parts
-            .get(consumed_parts..)
-            .map(|s| s.join(" "))
-            .unwrap_or_default();
+    found_command
+        .map(|_cmd| {
+            // Keep the *original* remainder instead of re-joining split words.
+            // Re-joining collapsed runs of spaces and kept quotes attached, so
+            // `/memory add "fact  with  spaces"` could never reach the command
+            // intact even though Claude Code treats the trailing text as arguments.
+            let args = remainder_after_words(without_slash, consumed_parts).to_string();
+            ParsedCommand { path, args }
+        })
+        .or_else(|| resolve_unique_prefix(without_slash))
+}
 
-        ParsedCommand { path, args }
-    })
+/// 前缀唯一化兜底（对标 Claude Code：部分命令名也能解析）。
+///
+/// 精确匹配失败时（用户敲 `/mem` 就回车），在**顶层**命令表里找名字以该
+/// 片段为前缀的命令：唯一命中直接解析成它，多个命中保持 None（提交路径
+/// 会给出 "did you mean" 提示，浮层照常列出候选）。只处理第一个片段 ——
+/// 子命令层级的前缀歧义交给浮层选择，不在这里猜。
+fn resolve_unique_prefix(input: &str) -> Option<ParsedCommand> {
+    let first = input.split_whitespace().next()?;
+    let matches: Vec<&SlashCommand> = ALL_COMMANDS
+        .iter()
+        .filter(|cmd| cmd.name.starts_with(first))
+        .collect();
+    match matches.as_slice() {
+        [cmd] => Some(ParsedCommand {
+            path: vec![cmd.name.to_string()],
+            args: remainder_after_words(input, 1).to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// Return the substring after the first `words` whitespace-delimited words,
+/// preserving the original spacing and quoting of the remainder.
+fn remainder_after_words(input: &str, words: usize) -> &str {
+    let mut remaining = input;
+    for _ in 0..words {
+        remaining = remaining.trim_start();
+        match remaining.find(char::is_whitespace) {
+            Some(index) => remaining = &remaining[index..],
+            None => return "",
+        }
+    }
+    remaining.trim_start()
+}
+
+/// Split command arguments the way a shell would for the common cases:
+/// whitespace separates tokens, single/double quotes group text, and an empty
+/// quoted string is a real (empty) argument. Backslashes are left alone so
+/// Windows paths such as `C:\work\file.rs` survive.
+///
+/// A quote in the middle of a word only opens a quoted section when a matching
+/// closing quote exists. Natural-language args such as `/memory add don't
+/// forget users' notes` therefore keep their apostrophes instead of treating
+/// the rest of the line as an unterminated shell quote.
+pub fn split_command_args(args: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut token_started = false;
+
+    for (index, ch) in args.char_indices() {
+        match quote {
+            Some(delimiter) if ch == delimiter => {
+                quote = None;
+                token_started = true;
+            }
+            Some(_) => {
+                current.push(ch);
+                token_started = true;
+            }
+            None if ch == '\'' || ch == '"' => {
+                let rest = &args[index + ch.len_utf8()..];
+                let previous = current.chars().next_back();
+                // An apostrophe inside a word is almost always a contraction
+                // (`don't`, `user's`) rather than the start of a quoted arg.
+                // Allow it only after an assignment/separator, or at token start.
+                let can_open = ch == '"'
+                    || previous.is_none()
+                    || matches!(previous, Some('=') | Some(':') | Some(','));
+                if rest.contains(ch) && (!token_started || can_open) {
+                    quote = Some(ch);
+                } else {
+                    // No closing quote: keep it as literal text instead of
+                    // swallowing the rest of the line.
+                    current.push(ch);
+                }
+                token_started = true;
+            }
+            None if ch.is_whitespace() => {
+                if token_started {
+                    result.push(std::mem::take(&mut current));
+                    token_started = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                token_started = true;
+            }
+        }
+    }
+
+    if token_started {
+        result.push(current);
+    }
+    result
+}
+
+/// Convert a parsed command into the argument vector `handle_command` expects.
+///
+/// Subcommand path segments (`config set`) are arguments too, because dispatch
+/// only looks at `path[0]`. The raw trailing text is quote-aware.
+pub fn parsed_command_args(parsed: &ParsedCommand) -> Vec<String> {
+    let mut args = parsed.path[1..].to_vec();
+    args.extend(split_command_args(&parsed.args));
+    args
+}
+
+/// Resolve a command path (`["config", "set"]`) against `ALL_COMMANDS`.
+///
+/// Both canonical names and aliases are accepted at every level, so
+/// `/help new` finds `clear` and `/help ?` finds `help`.
+pub(crate) fn find_command_path(
+    parts: &[String],
+) -> Option<(&'static SlashCommand, Vec<&'static str>)> {
+    if parts.is_empty() {
+        return None;
+    }
+
+    let mut current = ALL_COMMANDS;
+    let mut found = None;
+    let mut path = Vec::new();
+
+    for part in parts {
+        let matched = current.iter().find(|cmd| {
+            cmd.name.eq_ignore_ascii_case(part)
+                || cmd
+                    .alt_names
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(part))
+        })?;
+        found = Some(matched);
+        path.push(matched.name);
+        current = matched.sub_commands;
+    }
+
+    found.map(|cmd| (cmd, path))
+}
+
+/// Detailed help for one command. Previously `/help <command>` ignored the
+/// argument and just reopened the palette, so there was no way to ask what a
+/// command does or which subcommands it has.
+pub(crate) fn render_command_help(cmd: &SlashCommand, path: &[&str]) -> String {
+    let usage_path = if path.is_empty() {
+        cmd.name.to_string()
+    } else {
+        path.join(" ")
+    };
+    let mut lines = vec![
+        format!("# /{}", usage_path),
+        String::new(),
+        cmd.description.to_string(),
+        String::new(),
+        format!("**Category:** {}", cmd.category),
+        format!(
+            "**Usage:** `/{}{}`",
+            usage_path,
+            if cmd.sub_commands.is_empty() {
+                " [args]"
+            } else {
+                " <subcommand>"
+            }
+        ),
+    ];
+
+    if !cmd.alt_names.is_empty() {
+        lines.push(format!(
+            "**Aliases:** {}",
+            cmd.alt_names
+                .iter()
+                .map(|alias| format!("`/{}`", alias))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    if !cmd.sub_commands.is_empty() {
+        lines.push(String::new());
+        lines.push("**Subcommands:**".to_string());
+        for sub in cmd.sub_commands {
+            lines.push(format!(
+                "- `/{} {}` — {}",
+                usage_path, sub.name, sub.description
+            ));
+        }
+    }
+
+    lines.join("\n")
 }
 
 fn format_command_hint(prefix: &str, cmd: &SlashCommand) -> String {
@@ -2290,7 +2778,11 @@ fn command_candidates(input: &str) -> (String, Vec<&'static SlashCommand>) {
     let mut consumed = 0;
 
     for (idx, part) in parts.iter().enumerate() {
-        let matched = current_commands.iter().find(|cmd| cmd.name == *part);
+        // Mirror parse_command: aliases are real command spellings, so
+        // `/remember ` must descend into memory's subcommands too.
+        let matched = current_commands
+            .iter()
+            .find(|cmd| cmd.name == *part || cmd.alt_names.iter().any(|alias| alias == part));
 
         if let Some(cmd) = matched {
             consumed = idx + 1;
@@ -2323,12 +2815,7 @@ fn command_candidates(input: &str) -> (String, Vec<&'static SlashCommand>) {
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0));
 
-    if scored.is_empty() {
-        // 没有模糊命中时退回"当前层级全部命令"。
-        (prefix, current_commands.iter().collect())
-    } else {
-        (prefix, scored.into_iter().map(|(_, cmd)| cmd).collect())
-    }
+    (prefix, scored.into_iter().map(|(_, cmd)| cmd).collect())
 }
 
 /// 命令面板（Ctrl+P 同款窗口）里的命令条目。
@@ -2360,6 +2847,250 @@ pub fn command_palette_items(input: &str) -> Vec<crate::ui::state::PaletteItem> 
         .collect()
 }
 
+/// 参数占位的声明式表：`命令路径` → `参数说明`。
+///
+/// 以前这张表写死在 `command_argument_hint` 的 match 里，提示文案、浮层和输入框
+/// 内联灰字各自维护一份。声明搬到数据后，新增命令只需加一行，三条提示路径
+/// （浮层、`command_usage`、插件弱提示）共用同一份真相源。
+const ARGUMENT_HINTS: &[(&str, &str)] = &[
+    ("resume", "[session]"),
+    ("chat resume", "[session]"),
+    ("chat save", "[name]"),
+    ("chat share", "[name]"),
+    ("chat delete", "<session>"),
+    ("goal", "[<condition>|view|clear [all]]"),
+    ("loop", "[<interval>] [<prompt...>]"),
+    ("loop add", "<name> <minutes> <prompt...>"),
+    ("loop remove", "<name>"),
+    ("loop pause", "<name>"),
+    ("loop resume", "<name>"),
+    ("models", "[list|use|<name>|help]"),
+];
+
+/// 沿输入解析命中的最深命令节点，返回（`a b` 形式的路径，节点）。
+///
+/// 别名与大小写折叠沿用原逻辑：`/remember ` 也要能下钻到 memory 的子命令。
+fn resolve_command_node(input: &str) -> Option<(String, &'static SlashCommand)> {
+    let mut current = ALL_COMMANDS;
+    let mut path = Vec::new();
+    let mut matched = None;
+    for part in input.strip_prefix('/')?.split_whitespace() {
+        let Some(cmd) = current.iter().find(|cmd| {
+            cmd.name.eq_ignore_ascii_case(part)
+                || cmd
+                    .alt_names
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(part))
+        }) else {
+            break;
+        };
+        path.push(cmd.name);
+        matched = Some(cmd);
+        if cmd.sub_commands.is_empty() {
+            break;
+        }
+        current = cmd.sub_commands;
+    }
+    matched.map(|cmd| (path.join(" "), cmd))
+}
+
+/// 声明表优先；未声明的父命令退化为子命令清单，叶子命令没有参数提示。
+fn declared_arguments(path: &str, cmd: &SlashCommand) -> Option<String> {
+    if let Some((_, arguments)) = ARGUMENT_HINTS.iter().find(|(name, _)| *name == path) {
+        return Some((*arguments).to_string());
+    }
+    if cmd.sub_commands.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[{}]",
+        cmd.sub_commands
+            .iter()
+            .map(|child| child.name)
+            .collect::<Vec<_>>()
+            .join("|")
+    ))
+}
+
+/// 完整命令名的用法串，例如 `/loop add <name> <minutes> <prompt...>`。
+///
+/// 输入框内联灰字提示直接消费它（去掉已输入前缀后接在光标后），所以提示内容
+/// 不再由渲染层各自拼装。
+pub fn command_usage(input: &str) -> Option<String> {
+    let (path, cmd) = resolve_command_node(input)?;
+    Some(match declared_arguments(&path, cmd) {
+        Some(arguments) => format!("/{path} {arguments}"),
+        None => format!("/{path}"),
+    })
+}
+
+/// 命令名完整后显示最近匹配节点的用法，参数和子命令都只是说明，不进入默认选中列表。
+pub fn command_argument_hint(input: &str) -> Option<String> {
+    let (path, cmd) = resolve_command_node(input)?;
+    let detail = if path == "resume" || path == "chat resume" {
+        crate::core::i18n::t1("ui.command.resume_hint")
+    } else {
+        cmd.description.to_string()
+    };
+    let usage = command_usage(input)?;
+    Some(
+        crate::core::i18n::t1("ui.command.argument_hint")
+            .replace("{usage}", &usage)
+            .replace("{detail}", &detail)
+            .replace("{command}", &path),
+    )
+}
+
+/// 插件候选只保留展示元数据，不携带可执行载荷。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginCommandCandidate {
+    pub name: String,
+    pub description: String,
+}
+
+// 分发表仍接受但静态发现表未声明的兼容入口，不能被插件候选冒名。
+const LEGACY_DISPATCH_NAMES: &[&str] = &[
+    "agent-create",
+    "agent-delete",
+    "agent-list",
+    "agent-switch",
+    "compact-ext",
+    "config-export",
+    "config-ext",
+    "config-import",
+    "config-reset",
+    "config-set",
+    "config-show",
+    "debug-log",
+    "debug-perf",
+    "debug-state",
+    "debug-tokens",
+    "debug-tools",
+    "deep-link",
+    "feature-flags",
+    "git-blame",
+    "git-branch",
+    "git-diff",
+    "git-log",
+    "git-merge",
+    "git-rebase",
+    "git-stash",
+    "git-status",
+    "git-tag",
+    "mdm",
+    "notifications",
+    "remote-settings",
+    "session-delete",
+    "session-export",
+    "session-list",
+    "session-resume",
+    "session-title",
+    "suggestions",
+    "wiki",
+    "workflow-create",
+    "workflow-edit",
+    "workflow-list",
+    "workflow-run",
+];
+
+/// 与提交分流保持一致：内置精确名、别名、唯一前缀和兼容入口均不能被插件占用。
+pub(crate) fn can_dispatch_plugin_command(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.chars().any(char::is_whitespace)
+        && !LEGACY_DISPATCH_NAMES.contains(&name)
+        && parse_command(&format!("/{name}")).is_none()
+}
+
+fn usable_plugin_candidates(plugins: &[PluginCommandCandidate]) -> Vec<&PluginCommandCandidate> {
+    let mut counts = HashMap::new();
+    for plugin in plugins {
+        *counts.entry(plugin.name.as_str()).or_insert(0usize) += 1;
+    }
+    plugins
+        .iter()
+        .filter(|plugin| {
+            counts.get(plugin.name.as_str()) == Some(&1)
+                && can_dispatch_plugin_command(&plugin.name)
+        })
+        .collect()
+}
+
+/// 插件命令名完整后也只显示说明，沿用内置命令的弱提示文案。
+pub(crate) fn command_argument_hint_with_plugins(
+    input: &str,
+    plugins: &[PluginCommandCandidate],
+) -> Option<String> {
+    command_argument_hint(input).or_else(|| {
+        let name = input.strip_prefix('/')?.split_whitespace().next()?;
+        let usable = usable_plugin_candidates(plugins);
+        let plugin = usable.iter().find(|plugin| plugin.name == name)?;
+        Some(
+            crate::core::i18n::t1("ui.command.argument_hint")
+                .replace("{usage}", &format!("/{name}"))
+                .replace("{detail}", &plugin.description.replace(['\r', '\n'], " "))
+                .replace("{command}", name),
+        )
+    })
+}
+
+pub(crate) fn get_command_hints_with_plugins(
+    input: &str,
+    plugins: &[PluginCommandCandidate],
+) -> Vec<String> {
+    command_palette_items_with_plugins(input, plugins)
+        .into_iter()
+        .map(|item| format!("{} - {}", item.label, item.description))
+        .collect()
+}
+
+pub(crate) fn command_palette_items_with_plugins(
+    input: &str,
+    plugins: &[PluginCommandCandidate],
+) -> Vec<crate::ui::state::PaletteItem> {
+    let Some(query) = input.strip_prefix('/') else {
+        return Vec::new();
+    };
+    let usable = usable_plugin_candidates(plugins);
+    if query
+        .split_whitespace()
+        .next()
+        .is_some_and(|name| usable.iter().any(|plugin| plugin.name == name))
+    {
+        // 动态命令是叶子；再次 Enter 必须落到提交，参数也不能被补全覆盖。
+        return Vec::new();
+    }
+    let mut items = command_palette_items(input);
+    if !query.is_empty() && query.chars().any(char::is_whitespace) {
+        return items;
+    }
+    let query = query.to_lowercase();
+    let mut dynamic: Vec<_> = usable
+        .into_iter()
+        .filter_map(|plugin| {
+            fuzzy_score_parts(&plugin.name, &[], &plugin.description, &query).map(|score| {
+                (
+                    score,
+                    crate::ui::state::PaletteItem {
+                        id: format!("plugin_command_{}", plugin.name),
+                        label: format!("/{}", plugin.name),
+                        description: plugin.description.replace(['\r', '\n'], " "),
+                        category: Some("Automation".to_string()),
+                        action: crate::ui::state::PaletteAction::TypeCommand(format!(
+                            "/{} ",
+                            plugin.name
+                        )),
+                    },
+                )
+            })
+        })
+        .collect();
+    dynamic.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
+    // 静态项保持既有排序与优先级；动态项内部复用相同评分。
+    items.extend(dynamic.into_iter().map(|(_, item)| item));
+    items
+}
+
 /// 获取命令补全提示
 pub fn get_command_hints(input: &str) -> Vec<String> {
     let (prefix, candidates) = command_candidates(input);
@@ -2375,10 +3106,14 @@ pub fn get_command_hints(input: &str) -> Vec<String> {
 /// 加权 fuzzy 评分；None 表示不匹配。权重参考 Claude Code 的 fuse.js 配置
 /// （commandName 3 > name-parts/aliases 2 > description words 0.5）。
 pub(crate) fn fuzzy_score(cmd: &SlashCommand, query: &str) -> Option<i32> {
+    fuzzy_score_parts(cmd.name, cmd.alt_names, cmd.description, query)
+}
+
+fn fuzzy_score_parts(name: &str, aliases: &[&str], description: &str, query: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    let name = cmd.name.to_lowercase();
+    let name = name.to_lowercase();
     let q = query.to_lowercase();
 
     if name == q {
@@ -2393,7 +3128,7 @@ pub(crate) fn fuzzy_score(cmd: &SlashCommand, query: &str) -> Option<i32> {
         return Some(600);
     }
     // alias 精确 > alias 前缀
-    for a in cmd.alt_names {
+    for a in aliases {
         let a = a.to_lowercase();
         if a == q {
             return Some(500);
@@ -2407,8 +3142,7 @@ pub(crate) fn fuzzy_score(cmd: &SlashCommand, query: &str) -> Option<i32> {
         return Some(300 - (gaps as i32).min(200));
     }
     // 描述词前缀
-    if cmd
-        .description
+    if description
         .to_lowercase()
         .split_whitespace()
         .any(|w| w.starts_with(&q))
@@ -2476,6 +3210,23 @@ pub fn get_categorized_commands() -> HashMap<&'static str, Vec<&'static SlashCom
     categorized
 }
 
+/// 命令的**本地化**描述。
+///
+/// `SlashCommand::description` 是 `&'static str`，没法直接放 `i18n::t1(...)`
+/// 的结果（词典在运行时才装载）。把整张表改成 `String` 改动太大 ——
+/// 所以只给需要本地化的命令开一个例外，其余命令照旧用静态串。
+///
+/// 目前只有 `/poor` 与 `/proactive` 走这条路：它们的描述曾经**承诺了兑现
+/// 不了的事**（"skip memory extraction"），文案得跟着行为一起改，而改了
+/// 就该跟着界面语言一起变。
+pub fn command_description(cmd: &SlashCommand) -> String {
+    match cmd.name {
+        "poor" => crate::core::i18n::t1("cmd.poor.description"),
+        "proactive" => crate::core::i18n::t1("cmd.proactive.description"),
+        _ => cmd.description.to_string(),
+    }
+}
+
 /// 格式化帮助信息
 pub fn format_help() -> String {
     let mut help_text = " Starcode CLI - 可用命令\n\n".to_string();
@@ -2492,7 +3243,9 @@ pub fn format_help() -> String {
                 };
                 help_text.push_str(&format!(
                     "  /{}{} - {}\n",
-                    cmd.name, aliases, cmd.description
+                    cmd.name,
+                    aliases,
+                    command_description(cmd)
                 ));
 
                 // 显示子命令
@@ -2518,6 +3271,220 @@ pub fn format_help() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dynamic_command(name: &str, description: &str) -> PluginCommandCandidate {
+        PluginCommandCandidate {
+            name: name.to_string(),
+            description: description.to_string(),
+        }
+    }
+
+    #[test]
+    fn loop_completion_explains_arguments_and_actions() {
+        crate::core::i18n::reset_for_tests();
+
+        assert!(command_argument_hint("/loop")
+            .unwrap()
+            .contains("[<interval>] [<prompt...>]"));
+        assert!(command_argument_hint("/goal")
+            .unwrap()
+            .contains("[<condition>|view|clear [all]]"));
+        for (input, expected) in [
+            ("/goal", vec![]),
+            ("/goal view", vec!["view"]),
+            ("/goal stop", vec!["clear"]),
+            ("/goal clear all", vec!["clear", "all"]),
+            ("/goal stop all", vec!["stop", "all"]),
+            ("/goal off all", vec!["off", "all"]),
+            ("/goal reset all", vec!["reset", "all"]),
+            ("/goal none all", vec!["none", "all"]),
+            ("/goal cancel all", vec!["cancel", "all"]),
+            ("/loop", vec![]),
+            ("/loop 5m check", vec!["5m", "check"]),
+        ] {
+            let parsed = parse_command(input).unwrap();
+            assert_eq!(parsed_command_args(&parsed), expected, "{input}");
+        }
+        let hints = get_command_hints("/loop ");
+        assert_eq!(
+            hints,
+            [
+                "/loop add - Run a prompt on a schedule",
+                "/loop list - Show tasks and next run times",
+                "/loop remove - Delete a task by name",
+                "/loop pause - Pause future runs without interrupting the current turn",
+                "/loop resume - Resume a task after a full interval",
+            ]
+        );
+        let add_hint = command_argument_hint("/loop add").unwrap();
+        assert!(
+            add_hint.contains("<name> <minutes> <prompt...>"),
+            "{add_hint}"
+        );
+        let remove_hint = command_argument_hint("/loop remove").unwrap();
+        assert!(remove_hint.contains("<name>"), "{remove_hint}");
+    }
+
+    #[test]
+    fn dynamic_plugin_completion_appears_in_hints_and_palette() {
+        let plugins = [dynamic_command("fixture-check", "Inspect fixture metadata")];
+        let hints = get_command_hints_with_plugins("/fixture-c", &plugins);
+        assert_eq!(hints, ["/fixture-check - Inspect fixture metadata"]);
+        let palette = command_palette_items_with_plugins("/fixture-c", &plugins);
+        assert_eq!(palette.len(), 1);
+        assert_eq!(palette[0].label, "/fixture-check");
+        assert_eq!(palette[0].description, "Inspect fixture metadata");
+        assert!(matches!(
+            &palette[0].action,
+            crate::ui::state::PaletteAction::TypeCommand(command) if command == "/fixture-check "
+        ));
+        assert!(get_command_hints_with_plugins("/", &plugins)
+            .iter()
+            .any(|hint| hint.starts_with("/fixture-check - ")));
+    }
+
+    #[test]
+    fn dynamic_plugin_completion_respects_executable_names_and_ambiguity() {
+        let plugins = [
+            dynamic_command("compact", "Do not shadow an alias"),
+            dynamic_command("help", "Do not shadow a builtin"),
+            dynamic_command("mem", "Do not shadow unique-prefix dispatch"),
+            dynamic_command("git-status", "Do not shadow a legacy dispatcher"),
+            dynamic_command("fixture-clash", "First ambiguous provider"),
+            dynamic_command("fixture-clash", "Second ambiguous provider"),
+            dynamic_command("fixture-safe", "Safe plugin command"),
+        ];
+        let hints = get_command_hints_with_plugins("/", &plugins);
+        assert!(!hints.iter().any(|hint| hint.contains("Do not shadow")));
+        assert!(!hints.iter().any(|hint| hint.contains("ambiguous provider")));
+        assert!(hints
+            .iter()
+            .any(|hint| hint.starts_with("/fixture-safe - ")));
+        let palette = command_palette_items_with_plugins("/", &plugins);
+        assert!(!palette.iter().any(|item| item.label == "/fixture-clash"));
+        assert!(palette.iter().any(|item| item.label == "/fixture-safe"));
+    }
+
+    #[test]
+    fn dynamic_plugin_completion_reserves_every_literal_dispatch_arm() {
+        let source = include_str!("mod.rs");
+        let body = source
+            .split("pub async fn handle_command(")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        for line in body.lines().filter(|line| line.starts_with("        \"")) {
+            let pattern = line
+                .split("=>")
+                .next()
+                .unwrap()
+                .split(" if ")
+                .next()
+                .unwrap();
+            for name in pattern.split('"').skip(1).step_by(2) {
+                let plugin = dynamic_command(name, "Must not shadow dispatcher");
+                assert!(usable_plugin_candidates(&[plugin]).is_empty(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_plugin_completion_preserves_leaves_arguments_and_command_levels() {
+        let plugins = [
+            dynamic_command("fixture-check", "Inspect fixture metadata"),
+            dynamic_command("fixture-child", "Related command"),
+        ];
+        for input in [
+            "/fixture-check",
+            "/fixture-check ",
+            "/fixture-check --path \"a b\"",
+            "/mcp fixture-c",
+            "/zzzzzzzzzz",
+        ] {
+            assert!(
+                get_command_hints_with_plugins(input, &plugins).is_empty(),
+                "{input}"
+            );
+            assert!(
+                command_palette_items_with_plugins(input, &plugins).is_empty(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_subcommands_match_the_executable_clap_commands() {
+        let executable =
+            <crate::commands::plugin::PluginCommand as clap::Subcommand>::augment_subcommands(
+                clap::Command::new("plugin"),
+            );
+        let expected: std::collections::BTreeSet<_> = executable
+            .get_subcommands()
+            .map(|command| command.get_name())
+            .collect();
+        let plugin = ALL_COMMANDS
+            .iter()
+            .find(|command| command.name == "plugin")
+            .expect("plugin command is declared");
+        let declared: std::collections::BTreeSet<_> = plugin
+            .sub_commands
+            .iter()
+            .map(|command| command.name)
+            .collect();
+        assert_eq!(
+            declared, expected,
+            "executable plugin commands must be discoverable"
+        );
+    }
+
+    #[test]
+    fn plugin_runtime_entry_points_appear_in_completion_and_help() {
+        let hints = get_command_hints("/plugin ");
+        let palette = command_palette_items("/plugin ");
+        let (plugin, path) =
+            find_command_path(&["plugin".to_string()]).expect("plugin command is declared");
+        let help = render_command_help(plugin, &path);
+        for name in [
+            "inspect", "validate", "enable", "disable", "update", "run", "hooks", "commands",
+            "tools",
+        ] {
+            let command = format!("/plugin {name}");
+            assert!(
+                hints
+                    .iter()
+                    .any(|hint| hint.starts_with(&format!("{command} - "))),
+                "missing hint: {command}"
+            );
+            assert!(
+                palette.iter().any(|item| item.label == command),
+                "missing palette entry: {command}"
+            );
+            assert!(
+                help.contains(&format!("`{command}`")),
+                "missing help: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_run_preserves_arguments_without_completing_them() {
+        for input in [
+            "/plugin run",
+            "/plugin run custom-check --fix",
+            "/plugin commands example-plugin",
+        ] {
+            assert!(get_command_hints(input).is_empty(), "input={input}");
+            assert!(command_palette_items(input).is_empty(), "input={input}");
+        }
+        let parsed = parse_command("/plugin run custom-check --fix").expect("plugin run parses");
+        assert_eq!(parsed.path, vec!["plugin", "run"]);
+        assert_eq!(
+            parsed_command_args(&parsed),
+            vec!["run", "custom-check", "--fix"]
+        );
+    }
 
     /// `format_help` 只遍历 `HELP_CATEGORIES` 白名单，分类拼错的命令会从 /help 里消失
     /// （命令仍可用、仍能补全，只是没人找得到）。这条断言把那种静默丢失变成编译后立刻失败。
@@ -2560,6 +3527,35 @@ mod tests {
         );
     }
 
+    /// 声明在 `ALL_COMMANDS` 却没有 dispatch 的命令会出现在 `/help` 与补全里，
+    /// 输入时却报 `Unknown command`。这里嵌入顶层 dispatch 源码做静态检查：
+    /// 每个名字（或别名）都必须出现在一个非注释、带 `=>` 的 match 行里。
+    #[test]
+    fn every_top_level_command_has_a_dispatch_literal() {
+        const DISPATCH_SOURCE: &str = include_str!("mod.rs");
+        let missing: Vec<&str> = ALL_COMMANDS
+            .iter()
+            .filter(|command| {
+                let labels = std::iter::once(command.name).chain(command.alt_names.iter().copied());
+                !labels.into_iter().any(|label| {
+                    let literal = format!("\"{}\"", label);
+                    DISPATCH_SOURCE.lines().any(|line| {
+                        let trimmed = line.trim_start();
+                        !trimmed.starts_with("//")
+                            && line.contains(&literal)
+                            && (line.contains("=>") || line.contains("simple_command_wrapper"))
+                    })
+                })
+            })
+            .map(|command| command.name)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "declared but not dispatched in commands/mod.rs: {:?}",
+            missing
+        );
+    }
+
     /// 曾经被误放进 `/chat` 的 sub_commands 里的那批命令必须留在顶层：`chat::run`
     /// 只认 save/resume/list/delete/share，放在那里既补全出死路径又在 /help 里隐身。
     #[test]
@@ -2576,6 +3572,297 @@ mod tests {
                 name
             );
         }
+    }
+
+    /// 裸 `/memory`、`/agents`、`/hooks`、`/skills` 在 Claude Code 里都会打开
+    /// 对应的管理界面，至少不能掉进 clap 的 "subcommand required" 报错。
+    #[test]
+    fn bare_subcommand_commands_get_a_safe_default() {
+        assert_eq!(
+            default_subcommand_args("memory", Vec::new()),
+            vec!["show".to_string()]
+        );
+        for name in ["agents", "hooks", "skills"] {
+            assert_eq!(
+                default_subcommand_args(name, Vec::new()),
+                vec!["list".to_string()],
+                "{name}"
+            );
+        }
+        assert_eq!(
+            default_subcommand_args("agents", vec!["create".to_string()]),
+            vec!["create".to_string()],
+            "explicit args must pass through untouched"
+        );
+        assert!(
+            default_subcommand_args("model", Vec::new()).is_empty(),
+            "commands without a default stay untouched"
+        );
+    }
+
+    /// Claude Code 的主要 `/` 指令必须都能被解析到，而且别名要落到真实 handler
+    /// 对应的规范名上。否则补全里看得见、输入后却报 Unknown command。
+    #[test]
+    fn main_claude_code_commands_resolve_to_canonical_names() {
+        let cases = [
+            ("/help", "help"),
+            ("/clear", "clear"),
+            ("/new", "clear"),
+            ("/reset", "clear"),
+            ("/compact", "compact"),
+            ("/config", "config"),
+            ("/settings", "config"),
+            ("/model", "models"),
+            ("/permissions", "permissions"),
+            ("/memory", "memory"),
+            ("/init", "init"),
+            ("/status", "status"),
+            ("/cost", "cost"),
+            ("/usage", "cost"),
+            ("/context", "context"),
+            ("/doctor", "doctor"),
+            ("/checkup", "doctor"),
+            ("/review", "review"),
+            ("/plan", "plan"),
+            ("/resume", "resume"),
+            ("/export", "export"),
+            ("/import", "import"),
+            ("/rewind", "rewind"),
+            ("/agents", "agents"),
+            ("/hooks", "hooks"),
+            ("/skills", "skills"),
+            ("/plugin", "plugin"),
+            ("/theme", "theme"),
+            ("/login", "login"),
+            ("/logout", "logout"),
+            ("/add-dir", "add-dir"),
+            ("/cd", "cd"),
+            ("/branch", "branch"),
+            ("/list-agents", "list-agents"),
+            ("/reload-skills", "reload-skills"),
+            ("/autocompact", "autocompact"),
+            ("/todos", "tasks"),
+            ("/continue", "continue"),
+            ("/fork", "fork"),
+            ("/recap", "recap"),
+            ("/summary", "summary"),
+            ("/output-style", "output-style"),
+            ("/effort", "effort"),
+            ("/fast", "fast"),
+            ("/goal", "goal"),
+            ("/insights", "insights"),
+            ("/tui", "tui"),
+            ("/bug", "bug"),
+            ("/feedback", "feedback"),
+            ("/release-notes", "release-notes"),
+            ("/statusline", "statusline"),
+            ("/pr-comments", "pr-comments"),
+            ("/security-review", "security-review"),
+            ("/simplify", "simplify"),
+            ("/run", "run"),
+            ("/tasks", "tasks"),
+            ("/workflows", "workflows"),
+            ("/bashes", "bashes"),
+            ("/lint", "lint"),
+            ("/upgrade", "upgrade"),
+            ("/ide", "ide"),
+            ("/teleport", "teleport"),
+            ("/sandbox", "sandbox"),
+            ("/schedule", "schedule"),
+            ("/tag", "tag"),
+            ("/keybindings", "keybindings"),
+            ("/reload-plugins", "reload-plugins"),
+            ("/env", "env"),
+            ("/history", "history"),
+            ("/mode", "mode"),
+            ("/quit", "quit"),
+            ("/copy", "copy"),
+            ("/diff", "diff"),
+            ("/files", "files"),
+            ("/rename", "rename"),
+            ("/mcp", "mcp"),
+        ];
+
+        for (input, canonical) in cases {
+            let parsed =
+                parse_command(input).unwrap_or_else(|| panic!("`{input}` is not recognized"));
+            assert_eq!(
+                parsed.path.first().map(String::as_str),
+                Some(canonical),
+                "`{input}` must dispatch as `/{canonical}`"
+            );
+        }
+    }
+
+    /// 部分命令名的前缀唯一化：`/comp` + Enter 应解析成 `/compact`，
+    /// 而不是报 Unknown command。
+    #[test]
+    fn partial_command_names_resolve_by_unique_prefix() {
+        // /comp 在顶层命令里是唯一前缀（compact）
+        let parsed = parse_command("/comp focus on API").expect("unique prefix must resolve");
+        assert_eq!(parsed.path, vec!["compact".to_string()]);
+        assert_eq!(parsed.args, "focus on API");
+
+        // 无参形态
+        let parsed = parse_command("/comp").expect("unique prefix must resolve");
+        assert_eq!(parsed.path, vec!["compact".to_string()]);
+        assert_eq!(parsed.args, "");
+
+        // /mem 是已声明的独立命令（alias of /memory），精确匹配优先于前缀
+        let parsed = parse_command("/mem").expect("exact match must win");
+        assert_eq!(parsed.path, vec!["mem".to_string()]);
+
+        // 多个命中（前缀歧义）：不猜，交给浮层选择 / "did you mean" 提示
+        assert!(
+            parse_command("/re").is_none(),
+            "ambiguous prefix must not guess"
+        );
+        // 完全不匹配：同样 None
+        assert!(parse_command("/zzz").is_none());
+    }
+
+    #[test]
+    fn unique_prefix_preserves_raw_argument_spacing() {
+        for tail in [
+            r#""focus  on API" """#,
+            "\"focus\ton API\"\t''",
+            "",
+            "plain  words",
+        ] {
+            let full = parse_command(&format!("/compact {tail}")).expect("完整命令应解析");
+            let prefix = parse_command(&format!("/comp {tail}")).expect("唯一前缀应解析");
+            assert_eq!(prefix.path, full.path);
+            assert_eq!(prefix.args, full.args, "原始参数必须保留：{tail:?}");
+            assert_eq!(parsed_command_args(&prefix), parsed_command_args(&full));
+        }
+    }
+
+    /// `/branch` is now a top-level conversation command, while `/git branch`
+    /// must keep resolving to the nested Git command instead of being shadowed.
+    #[test]
+    fn conversation_branch_does_not_shadow_git_branch() {
+        let conversation = parse_command("/branch try-a-different-approach").unwrap();
+        assert_eq!(
+            conversation.path,
+            vec!["branch".to_string()],
+            "`/branch` must dispatch to the conversation branch command"
+        );
+
+        let git = parse_command("/git branch").unwrap();
+        assert_eq!(
+            git.path,
+            vec!["git".to_string(), "branch".to_string()],
+            "`/git branch` must keep resolving to the nested Git command"
+        );
+    }
+
+    /// Claude Code 把命令名之后的原文当作参数；引号要成组，多个空格不能被压平。
+    #[test]
+    fn command_arguments_preserve_quotes_and_spacing() {
+        assert_eq!(
+            split_command_args("one  two"),
+            vec!["one".to_string(), "two".to_string()]
+        );
+        assert_eq!(
+            split_command_args("\"fact  with  spaces\" tail"),
+            vec!["fact  with  spaces".to_string(), "tail".to_string()]
+        );
+        assert_eq!(
+            split_command_args("'single quoted' C:\\work\\file.rs"),
+            vec!["single quoted".to_string(), "C:\\work\\file.rs".to_string()]
+        );
+        assert_eq!(
+            split_command_args("\"\""),
+            vec![String::new()],
+            "an explicitly empty argument must not disappear"
+        );
+        assert_eq!(
+            split_command_args("unclosed \"rest of text"),
+            vec![
+                "unclosed".to_string(),
+                "\"rest".to_string(),
+                "of".to_string(),
+                "text".to_string()
+            ],
+            "an unmatched quote must stay literal instead of eating the line"
+        );
+        assert_eq!(
+            split_command_args("don't break the user's API"),
+            vec![
+                "don't".to_string(),
+                "break".to_string(),
+                "the".to_string(),
+                "user's".to_string(),
+                "API".to_string()
+            ],
+            "apostrophes in contractions and possessives are not shell quotes"
+        );
+        assert_eq!(
+            split_command_args("output=\"two words\""),
+            vec!["output=two words".to_string()],
+            "quoted values still group, including after ="
+        );
+
+        let parsed = parse_command("/config set model gpt-5").unwrap();
+        assert_eq!(parsed.path, vec!["config", "set"]);
+        assert_eq!(parsed.args, "model gpt-5");
+        assert_eq!(
+            parsed_command_args(&parsed),
+            vec!["set".to_string(), "model".to_string(), "gpt-5".to_string()]
+        );
+
+        let parsed = parse_command("/memory add \"fact  with  spaces\"").unwrap();
+        assert_eq!(
+            parsed_command_args(&parsed),
+            vec!["add".to_string(), "fact  with  spaces".to_string()],
+            "memory text must reach the writer exactly as typed"
+        );
+
+        let parsed = parse_command("/export \"my notes.md\"").unwrap();
+        assert_eq!(parsed.path, vec!["export"]);
+        assert_eq!(
+            parsed_command_args(&parsed),
+            vec!["my notes.md".to_string()]
+        );
+    }
+
+    /// 补全和解析必须用同一套别名规则：`/remember ` 是 `/memory` 的别名，
+    /// 应该继续提示 show/add/refresh，而不是把 "remember" 当模糊搜索词。
+    #[test]
+    fn completion_descends_through_aliases() {
+        let (prefix, candidates) = command_candidates("/remember ");
+        assert_eq!(prefix, "/remember ");
+        let names: Vec<&str> = candidates.iter().map(|cmd| cmd.name).collect();
+        assert!(names.contains(&"add"), "got: {names:?}");
+        assert!(names.contains(&"show"), "got: {names:?}");
+
+        let (prefix, candidates) = command_candidates("/config ");
+        assert_eq!(prefix, "/config ");
+        let names: Vec<&str> = candidates.iter().map(|cmd| cmd.name).collect();
+        assert!(names.contains(&"get"), "got: {names:?}");
+        assert!(names.contains(&"set"), "got: {names:?}");
+    }
+
+    /// 子命令路径也要按别名解析，`/help new` 才能看到 `/clear` 的说明，
+    /// `/config set` 也才能被 `/help config set` 找到。
+    #[test]
+    fn command_paths_follow_aliases_and_subcommands() {
+        let parts = vec!["new".to_string()];
+        let (command, path) = find_command_path(&parts).expect("alias resolves");
+        assert_eq!(command.name, "clear");
+        assert_eq!(path, vec!["clear"]);
+
+        let parts = vec!["config".to_string(), "set".to_string()];
+        let (command, path) = find_command_path(&parts).expect("nested subcommand resolves");
+        assert_eq!(command.name, "set");
+        assert_eq!(path, vec!["config", "set"]);
+
+        let parts = vec![
+            "config".to_string(),
+            "definitely-not-a-subcommand".to_string(),
+        ];
+        assert!(find_command_path(&parts).is_none());
+        assert!(find_command_path(&[]).is_none());
     }
 
     /// `category: "Pending"` 是"已声明未实现"的哨兵；本轮补齐后不应再有残留。
@@ -2602,5 +3889,26 @@ mod tests {
             !ALL_COMMANDS.iter().any(|c| c.name == "eval"),
             "`/eval` 仍被声明但没有 handler，/help 与补全会把它列出来",
         );
+    }
+
+    /// `/agent-mail`（Phase 5.4b）：声明必须指向真实 handler —— `commands/mod.rs`
+    /// 的 match 里有 `"agent-mail" => parity::agent_mail` 分支，且它的子命令
+    /// `status` / `probe` / `agents` / `discover` 能被 handler 消化。
+    /// 防 /eval 式悬空回归。
+    #[test]
+    fn agent_mail_is_declared_and_dispatched() {
+        let cmd = ALL_COMMANDS
+            .iter()
+            .find(|c| c.name == "agent-mail")
+            .expect("`/agent-mail` should be declared in ALL_COMMANDS (Phase 5.4b)");
+        assert_eq!(cmd.category, "Automation");
+        // format_help 只打印 HELP_CATEGORIES 里的分类（§ 模块顶注释：承重白名单）。
+        assert!(
+            HELP_CATEGORIES.contains(&cmd.category),
+            "category '{}' is not in HELP_CATEGORIES — the command would be invisible in /help",
+            cmd.category
+        );
+        let sub_names: Vec<&str> = cmd.sub_commands.iter().map(|s| s.name).collect();
+        assert_eq!(sub_names, vec!["status", "probe", "agents", "discover"]);
     }
 }

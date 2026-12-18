@@ -123,19 +123,15 @@ pub struct ErrorPattern {
 
 /// Memory manager - handles loading and saving memory
 pub struct MemoryManager {
-    project_root: PathBuf,
     memory_dir: PathBuf,
 }
 
 impl MemoryManager {
     /// Create a new memory manager
     pub fn new(project_root: &Path) -> Self {
-        let memory_dir = crate::core::config::storage::Storage::new(project_root.to_path_buf())
-            .project_state_path("memory");
-        Self {
-            project_root: project_root.to_path_buf(),
-            memory_dir,
-        }
+        let project_root = crate::core::utils::paths::resolve_project_root(project_root);
+        let memory_dir = project_root.join(".star").join("memory");
+        Self { memory_dir }
     }
 
     /// Ensure memory directory exists
@@ -384,7 +380,6 @@ pub fn format_memory_summary(summary: &MemorySummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[tokio::test]
     async fn test_memory_roundtrip() {

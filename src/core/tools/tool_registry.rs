@@ -23,6 +23,26 @@ impl ToolRegistry {
         }
     }
 
+    /// 子代理继承已有工具实例，但注册映射与 schema 缓存独立。
+    /// 后续按子配置重装 Agent/Workflow 等工具时，不能覆盖父或兄弟的 runner。
+    pub(crate) fn fork_for_agent(&self, config: Arc<crate::core::config::Config>) -> Self {
+        let tools = self
+            .all_known_tools
+            .read()
+            .expect("tool registry lock poisoned");
+        let plugin_names = self
+            .plugin_tool_names
+            .read()
+            .expect("plugin tool names lock poisoned");
+        Self {
+            all_known_tools: RwLock::new(tools.clone()),
+            plugin_tool_names: RwLock::new(plugin_names.clone()),
+            generation: AtomicU64::new(self.generation()),
+            cached_function_declarations: RwLock::new(None),
+            config,
+        }
+    }
+
     pub fn register_tool(&self, tool: Arc<dyn BaseDeclarativeTool>) {
         let mut map = self.all_known_tools.write().unwrap();
         let name = tool.name().to_string();
@@ -110,8 +130,23 @@ impl ToolRegistry {
         })
     }
 
-    pub fn sort_tools(&self) {
-        // 目前不做排序；必要时可在 get_function_declarations 中排序
+    /// 当前可用的 **skill 名字**（`Skill` 工具管着的那批）。
+    ///
+    /// 自动触发器要用它判断「这个 skill 存不存在」—— 内置 skill 下线后，
+    /// 无条件调 `Skill(skill="analyzer")` 只会白跑一轮再报
+    /// 「No suitable agent」（现场：ARTEX 的会话里每次分析都触发一次
+    /// analyzer skill，然后失败）。
+    ///
+    /// 拿不到 `Skill` 工具（没注册 / 被禁用）时返回空列表 —— 调用方据此
+    /// 判定「一个 skill 都没有」，于是所有 skill 类触发器都不触发。
+    pub fn available_skill_names(&self) -> Vec<String> {
+        let Some(tool) = self.get_tool("Skill") else {
+            return Vec::new();
+        };
+        match tool.extras() {
+            Some(crate::core::tools::tools::ToolExtras::SkillNames(names)) => names,
+            None => Vec::new(),
+        }
     }
 
     pub fn generation(&self) -> u64 {

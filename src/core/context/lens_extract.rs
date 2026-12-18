@@ -43,22 +43,6 @@ fn lang_bucket(ext: &str) -> String {
     }
 }
 
-/// ext → tree-sitter Language（镜像 call-graph 的解析器集合，保持本模块自洽）。
-fn ts_language(ext: &str) -> Option<tree_sitter::Language> {
-    match ext {
-        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
-        "py" | "pyi" => Some(tree_sitter_python::LANGUAGE.into()),
-        "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
-        "ts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        "go" => Some(tree_sitter_go::LANGUAGE.into()),
-        "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
-        "cpp" | "hpp" | "cc" | "cxx" | "hxx" => Some(tree_sitter_cpp::LANGUAGE.into()),
-        "java" => Some(tree_sitter_java::LANGUAGE.into()),
-        _ => None,
-    }
-}
-
 /// 产出结构骨架：object/sha/role/lang/symbols/imports/a_api 已填；
 /// f_role/r_related/s_signals 留空，等 cheap model 管线填。
 pub fn extract_structural(
@@ -86,7 +70,7 @@ pub fn extract_structural(
 
 /// 用 tree-sitter 抽符号名与 API 签名。无对应 grammar 时返回空。
 fn extract_symbols_and_api(path: &str, content: &str, ext: &str) -> (Vec<String>, Vec<String>) {
-    let Some(lang) = ts_language(ext) else {
+    let Some(lang) = symbol::language_for_file(ext) else {
         return (Vec::new(), Vec::new());
     };
     let mut base: symbol::SymbolId = 0;

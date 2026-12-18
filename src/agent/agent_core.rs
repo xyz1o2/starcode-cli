@@ -18,6 +18,10 @@ pub struct Agent {
     pub(crate) compact_manager: crate::agent::compact::CompactManager,
     pub(crate) context_engine: crate::core::context::engine::ContextEngine,
     pub(crate) session_messages: Vec<StarMessage>,
+    /// 本次内部循环是否已交回上下文；异常退出时不得发布旧会话为新快照。
+    pub(crate) turn_context_handed_back: bool,
+    #[cfg(test)]
+    pub(crate) panic_loop_before_handoff: bool,
     /// `!command` 跑出来的输出，等下一条用户消息一起发出去
     ///
     /// 不直接 push 成一条独立的 user 消息：Anthropic 要求 user/assistant 交替，
@@ -50,6 +54,36 @@ pub struct Agent {
     pub(crate) denial_tracker: crate::core::permission_rules::deny_log::DenialTracker,
     /// 异步 SubAgent 通知队列：每轮 turn 开始前消费后台 agent 的完成通知。
     pub(crate) async_notification_queue: Option<Arc<Mutex<NotificationQueue>>>,
+    /// 运行中插入的需求（steering）。
+    ///
+    /// 用户在 agent 还在跑的时候又提了一条要求，这条要进**当前这一轮**的对话，
+    /// 而不是等本轮跑完才发出去 —— 否则 agent 可能已经沿着错误的方向跑完了，
+    /// 用户还得再等一整轮才看得到自己的补充被采纳。
+    ///
+    /// runtime 侧（`runtime/session.rs`）把回合期间收到的 `SendMessage` 收进这个
+    /// 队列；这里在每轮 turn 开始时消费，把它们作为 user 消息插进对话。
+    pub(crate) steering_queue:
+        Option<Arc<crate::agent::messaging::AsyncMessageQueue<(u64, crate::types::UserInput)>>>,
+    /// 入队唤醒信号只结束等待，不消费消息；正文仍在 turn 边界注入。
+    pub(crate) steering_signal: Option<Arc<tokio::sync::Notify>>,
+    /// Agent 间消息 hub：`SendMessage` 投递进来的邮箱。
+    ///
+    /// lead 与 worker 跑的是同一份 `agent_loop.rs`，所以 drain 注入写一次两个
+    /// 身份同时受益 —— 子 agent 自己每个 turn 开头也会消费发给它的消息。
+    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §4/§6 Phase 3。
+    pub(crate) agent_hub: Option<crate::agent::messaging::SharedAgentRouter>,
+    /// 本 agent 在 [`Self::agent_hub`] 里的身份（mailbox 键）。
+    /// `None` = not addressable（无 hub / 尚未委派身份），drain 跳过。
+    pub(crate) hub_identity: Option<String>,
+    /// 运行中切模型的交接槽（见 `agent::model_switch`）。
+    ///
+    /// 用户在 agent 还在跑的时候切模型：改动落在**下一次请求**上（Claude Code
+    /// / OpenCode 的做法），不是等整轮结束。运行时把用户选中的那对
+    /// (model, provider) 放进这个槽，回合在每次发请求前取走它。
+    ///
+    /// 长寿命 agent 与每回合派生的 fresh agent **共用同一个槽** —— 运行时够不到
+    /// 任何一个（回合跑起来之后 `StarAgent` 被独占借出），槽就是唯一的通道。
+    pub(crate) model_switch_cell: crate::agent::model_switch::ModelSwitchCell,
     /// Current task complexity level (Simple/Medium/Complex) set by the router.
     /// Used to dynamically adjust thinking limits and other parameters.
     pub(crate) task_complexity: crate::core::routing::RequestComplexity,
@@ -59,31 +93,78 @@ pub struct Agent {
     pub(crate) context_engine_initialized: bool,
     /// Token预算跟踪器
     pub(crate) token_budget_tracker: crate::agent::token_budget::TokenBudgetTracker,
-    /// 流式停滞检测器
-    pub(crate) stream_stall_detector: crate::agent::stream_stall::StreamStallDetector,
     /// Reactive Compact管理器
     pub(crate) reactive_compact_manager:
         crate::agent::compact::reactive_compact::ReactiveCompactManager,
     /// 当前逻辑回合冻结的上下文策略。由顶层 `StarAgent` 在开始用户回合前安装。
     pub(crate) context_policy: crate::core::context_policy::ResolvedContextPolicy,
-    /// 当前逻辑回合冻结的思考力度。后续 LLM request-options 迁移会消费它。
+    /// 当前逻辑回合冻结的思考力度，并随每次 provider request 显式传递。
     pub(crate) thinking_effort: crate::types::ThinkingEffort,
     /// 模型回退管理器：跨 turn 存活，处理 STAR_FALLBACK_MODELS / STAR_FALLBACK_BASE_URLS
     /// 等列表式回退配置（单值 STAR_FALLBACK_MODEL / STAR_FALLBACK_BASE_URL 仍由
     /// agent_llm.rs 优先生效）。
     pub(crate) model_fallback: crate::agent::model_fallback::ModelFallbackManager,
-    /// 会话级日期（YYYY-MM-DD），首次 `run_stream` 时固定，之后整场会话不再变。
-    ///
-    /// 它进 system prompt，而 system 数组整体就是 Anthropic 的缓存前缀。若每轮重取
-    /// `Local::now()`，一场跨零点的会话会在 00:00 把整段前缀（约 4 万字符）按原价
-    /// 重算一次 —— 为了一行日期赔上整个缓存。空串 = 尚未固定。
-    pub(crate) session_today: String,
+}
+
+/// 这一层 agent 是否消费后台 SubAgent 的完成通知。
+///
+/// 只有 **lead**（`recursion_depth == 0`）消费。
+///
+/// 通知队列是进程级单例，lead 与所有子代理共享同一个实例。若子代理也
+/// drain，主 agent 的 `<task-notification>` 会被子代理偷进自己的上下文 ——
+/// lead 在下一轮 turn 开头 drain 时队列已经空了，汇总永远不发生。
+///
+/// （本次事故：主 agent turn 2 即退出，3 个后台 Explore 的结果既没回到
+/// 主对话，也没留在队列里 —— 通知被并发跑的子代理 drain 掉了。）
+///
+/// 子代理派出的**再下一层**后台代理结果仍会正常回到队列，只是由 lead
+/// 取走 —— 队列是共享的，消费权是单一的。
+fn consumes_subagent_notifications(recursion_depth: usize) -> bool {
+    recursion_depth == 0
+}
+
+/// 等待后台子代理的结果。
+///
+/// 调用方必须按这个区分下一步：有通知或新输入才继续下一轮；
+/// `TimedOut` 必须收工 —— 否则会死循环（超时后继续，模型又
+/// Done，in-flight 还在，又等、又超时……）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundWaitOutcome {
+    /// 终态通知已入队，下一轮 turn 开头会被 drain 注入。
+    GotNotifications,
+    /// 用户补充或邮箱来信待处理，返回 turn 边界处理，不提前取走输入。
+    GotInput,
+    /// 等待超时，或在等的过程中队列被别的消费者取空了 —— 没有可汇总的。
+    TimedOut,
+    /// 用户中断了。
+    Aborted,
+}
+
+/// 队列状态 → 等待是否该结束。`None` = 还得继续等。
+///
+/// 独立成函数是为了可测：等待的三种结局（有通知 / 没得等了 / 超时）
+/// 各有一条判据，不必真的等 600 秒才能验证。
+fn background_wait_signal(queue: &mut NotificationQueue) -> Option<BackgroundWaitOutcome> {
+    if queue.pending_count() > 0 {
+        return Some(BackgroundWaitOutcome::GotNotifications);
+    }
+    if !queue.has_inflight() {
+        // 没有在跑的了但也没有通知 —— 队列被别的消费者拿走了，
+        // 没有可汇总的东西，收工。
+        return Some(BackgroundWaitOutcome::TimedOut);
+    }
+    None
 }
 
 impl Agent {
     pub fn new(client: StarClient, config: Arc<Config>) -> Self {
         crate::utils::logging::append_agent_log_line("[INIT] Agent::new starting...");
 
+        let config = if config.recursion_depth > 0 {
+            crate::core::config::runtime_bootstrap::isolate_agent_tool_registry(config)
+        } else {
+            config
+        };
         crate::utils::logging::append_agent_log_line("[INIT] build_agent_runtime_artifacts...");
         let runtime =
             crate::core::config::runtime_bootstrap::build_agent_runtime_artifacts(&client, &config);
@@ -91,7 +172,7 @@ impl Agent {
             "[INIT] build_agent_runtime_artifacts completed",
         );
 
-        let tool_registry = runtime.tool_registry.clone();
+        let _tool_registry = runtime.tool_registry.clone();
 
         crate::utils::logging::append_agent_log_line("[INIT] ToolExecutor::new...");
         let tool_executor = ToolExecutor::new(
@@ -101,6 +182,13 @@ impl Agent {
             config.clone(),
         );
         crate::utils::logging::append_agent_log_line("[INIT] ToolExecutor::new completed");
+
+        // lead 与 SkillTool 共用模型切换槽；子代理使用独立槽，不能消费 lead 请求。
+        //
+        // 在结构体字面量之前取出来：`config` 会被 move 进 `Agent`。
+        let model_switch_cell = config
+            .runtime_model_switch_cell()
+            .unwrap_or_else(crate::agent::model_switch::new_cell);
 
         // ContextEngine: 延迟初始化，不在构造函数中做任何 I/O
         let context_engine = crate::core::context::engine::ContextEngine::new();
@@ -118,8 +206,8 @@ impl Agent {
         let compact_manager = crate::agent::compact::CompactManager::new(
             crate::agent::compact::CompactConfig::from_context_policy(&context_policy),
         );
-        let compact_config = compact_manager.config().clone();
 
+        let memory_manager = crate::core::memory::MemoryManager::new(config.agent_working_dir());
         let mut agent = Self {
             client,
             config,
@@ -129,6 +217,9 @@ impl Agent {
             compact_manager,
             context_engine,
             session_messages: Vec::new(),
+            turn_context_handed_back: false,
+            #[cfg(test)]
+            panic_loop_before_handoff: false,
             pending_local_context: Vec::new(),
             abort_flag: None,
             abort_token: None,
@@ -141,19 +232,20 @@ impl Agent {
             tool_schema_len_cache: HashMap::new(),
             denial_tracker: crate::core::permission_rules::deny_log::DenialTracker::new(),
             async_notification_queue: None,
+            steering_queue: None,
+            steering_signal: None,
+            agent_hub: None,
+            hub_identity: None,
+            model_switch_cell,
             task_complexity: crate::core::routing::RequestComplexity::Medium,
-            memory_manager: crate::core::memory::MemoryManager::new(
-                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            ),
+            memory_manager,
             context_engine_initialized: false,
             token_budget_tracker: crate::agent::token_budget::TokenBudgetTracker::new(),
-            stream_stall_detector: crate::agent::stream_stall::StreamStallDetector::new(),
             reactive_compact_manager:
-                crate::agent::compact::reactive_compact::ReactiveCompactManager::new(compact_config),
+                crate::agent::compact::reactive_compact::ReactiveCompactManager::new(),
             context_policy,
             thinking_effort: crate::types::ThinkingEffort::default(),
             model_fallback: crate::agent::model_fallback::ModelFallbackManager::new(),
-            session_today: String::new(),
         };
         // 原生会话由启动解析器或 UI→worker RestoreSession 显式安装。
         // 不在构造期间读取旧 sidecar，避免它覆盖用户明确选择的 canonical JSON 会话。
@@ -163,8 +255,32 @@ impl Agent {
         crate::utils::logging::append_agent_log_line("[INIT] Agent::new completed");
 
         // 连接后台 SubAgent 通知队列（若 runtime 已初始化）
-        if let Some(queue) = agent.config.runtime_notification_queue() {
-            agent.set_notification_queue(queue);
+        //
+        // **只有 lead（recursion_depth == 0）接队列。** 队列是进程级单例，
+        // 子代理共享同一个实例；若子代理也 drain，主 agent 的
+        // `<task-notification>` 会被子代理偷进自己的上下文 —— 主 agent
+        // 的 turn 开头 drain 时队列已空，汇总永远不发生（本次事故：
+        // 3 个后台 Explore 的结果既没回到主对话，也没留在队列里）。
+        //
+        // 子代理自己的后台子代理结果仍会正常回到队列，只是由 lead 取走。
+        if consumes_subagent_notifications(agent.config.recursion_depth) {
+            if let Some(queue) = agent.config.runtime_notification_queue() {
+                agent.set_notification_queue(queue);
+            }
+        } else {
+            crate::utils::logging::append_agent_log_line(
+                "[INIT] Sub-agent skips notification queue (lead-only consumer)",
+            );
+        }
+
+        // 同一核心按配置身份连接邮箱；只有主会话使用 lead 默认身份。
+        if let Some(hub) = agent.config.runtime_agent_hub() {
+            let identity = agent
+                .config
+                .agent_identity
+                .clone()
+                .unwrap_or_else(|| crate::agent::messaging::LEAD_IDENTITY.to_owned());
+            agent.set_agent_hub(hub, identity);
         }
 
         agent
@@ -184,15 +300,22 @@ impl Agent {
         self.refresh_plugin_tools().await;
 
         // 2. ContextEngine 初始化
-        if let Ok(cwd) = std::env::current_dir() {
+        {
+            let project_root = crate::core::utils::paths::resolve_project_root(
+                self.config.agent_working_dir(),
+            );
             crate::utils::logging::append_agent_log_line("[INIT-LAZY] init_project_components...");
-            self.context_engine.init_project_components(&cwd);
+            self.context_engine.init_project_components(&project_root);
 
             // 后台索引协调器：watcher + 低优先级增量重建（免阻塞，见 watcher.rs）。
             // 注入语义引擎缓存后启动，Edit/Write 的脏标记与文件监听统一由此驱动。
-            crate::core::context::watcher::set_engine_cache(
-                self.context_engine.search_cache.clone(),
-            );
+            // 注入**进程级共享**的缓存：watcher 把建好的索引写进它，
+            // `CodebaseSearchTool` 读的是同一个对象。
+            //
+            // 以前这里注入的是 `self.context_engine.search_cache` —— 而工具在
+            // runtime_bootstrap 里**独立**创建了自己的一份。两边不是同一个
+            // 对象，于是 watcher 建好的索引工具永远读不到，每次检索都退回
+            // 同步全量重建。
 
             // 装 watcher + 请求首轮重建**必须**离开这条关键路径。
             //
@@ -209,22 +332,41 @@ impl Agent {
             // 放后台没有任何语义损失：重建本来就是后台增量做的，早 10 秒开始
             // 只早 10 秒就绪；真用到索引时（CodebaseSearch）它要么已经建好，
             // 要么如实返回 "index is building"，与同步等待的结果一致。
-            let root = cwd.clone();
+            let root = project_root.clone();
             let _ = std::thread::Builder::new()
                 .name("star-index-watch-setup".into())
                 .spawn(move || {
-                    crate::core::context::watcher::ensure_started(&root);
-                    // 仅启动 watcher 不会触发首轮构建（ensure_started 不插脏标记）。
-                    // 冷启动时必须主动请求一次，否则首次 CodebaseSearch 只能拿到
-                    // 空引擎并返回 "index is building"，且本轮不会有任何重建发生。
-                    crate::core::context::watcher::request_refresh(&root);
+                    if let Err(error) = crate::core::context::watcher::request_refresh(&root) {
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "[Context] watcher startup failed for {}: {error}",
+                            root.display()
+                        ));
+                    }
                 });
 
-            if self.context_engine.has_dynamic_context_candidates(&cwd) {
+            if self
+                .context_engine
+                .has_dynamic_context_candidates(&project_root)
+            {
                 crate::utils::logging::append_agent_log_line("[INIT-LAZY] prewarm_index_cache...");
                 self.context_engine.prewarm_index_cache();
             }
 
+            // 工具必须与 watcher 读**同一个**缓存对象。
+            //
+            // 这里的 `with_cache(...)` 是会**覆盖** `runtime_bootstrap` 里那个
+            // 工具的（`register_tool` 按名字覆盖），所以它传的缓存必须是
+            // 共享单例 —— 否则等于用"读另一份缓存"的工具把那个好工具顶掉。
+            //
+            // 事故原样：这里曾经传 `self.context_engine.search_cache`，
+            // 而 ContextEngine 当时持有的是一份**独立**实例，于是
+            // watcher 写进共享单例、工具读独立实例 —— 索引明明建好了
+            // （ARTEX 日志：`semantic engine updated in background: full
+            // rebuild, 639 files in 4.34s`），查询却一直回 "still building"，
+            // 模型连着 11 次重试后给用户写了"索引构建卡住"的错误结论。
+            //
+            // 现在 `context_engine.search_cache` 本身就是共享单例，
+            // 两边不可能分家。
             if let Some(tool_registry) = self.runtime_tool_registry() {
                 let cached_tool =
                     crate::core::tools::codebase_search::CodebaseSearchTool::with_cache(
@@ -234,10 +376,35 @@ impl Agent {
                 tool_registry.register_tool(Arc::new(cached_tool));
             }
 
-            crate::core::tools::project_map::spawn_project_map_prewarm(cwd);
+            crate::core::tools::project_map::spawn_project_map_prewarm(project_root);
         }
 
+        crate::utils::logging::append_agent_log_line("[INIT-LAZY] install_auto_classifier...");
+        self.install_auto_classifier().await;
+
         crate::utils::logging::append_agent_log_line("[INIT-LAZY] completed");
+    }
+
+    /// 把 auto 档位的 LLM 分类器装进策略引擎。
+    ///
+    /// 放在 lazy_init 而不是构造期：这里才有 client（分类器要调模型），
+    /// 而且构造期不做 I/O —— 分类器装配要读 provider store。
+    ///
+    /// 装配失败（没 provider / 被环境变量关掉）不影响主流程：auto 档位
+    /// 退回纯本地护栏，仍然工作，只是不再自主判定。
+    async fn install_auto_classifier(&mut self) {
+        let Some(message_bus) = self.runtime_message_bus() else {
+            return;
+        };
+        let Some(global_state) = self.runtime_global_state() else {
+            return;
+        };
+        crate::core::auto_mode::wiring::install_auto_classifier(
+            &self.client,
+            &message_bus,
+            &global_state,
+        )
+        .await;
     }
 
     pub fn set_abort_flag(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
@@ -320,6 +487,139 @@ impl Agent {
         self.async_notification_queue = Some(queue);
     }
 
+    /// 通知队列里是否已有就绪未注入的终态通知。
+    ///
+    /// Done 分支（agent_loop.rs）用它在收工前把队列里的结果捞进对话。
+    pub(crate) async fn has_ready_subagent_notifications(&self) -> bool {
+        match &self.async_notification_queue {
+            Some(q) => q.lock().await.pending_count() > 0,
+            None => false,
+        }
+    }
+
+    pub(crate) async fn pending_subagent_notification_count(&self) -> usize {
+        match &self.async_notification_queue {
+            Some(q) => q.lock().await.pending_count(),
+            None => 0,
+        }
+    }
+
+    /// 是否还有已 spawn 未终态的后台子代理。
+    pub(crate) async fn has_inflight_subagents(&self) -> bool {
+        match &self.async_notification_queue {
+            Some(q) => q.lock().await.has_inflight(),
+            None => false,
+        }
+    }
+
+    /// 等到后台终态或新输入；steering 用信号立即唤醒，邮箱用轮询兜底。
+    /// 新输入和通知均留在原队列，返回后由 turn 边界统一消费。
+    ///
+    /// 不在这里消费通知 —— 醒来后由 Done 分支 `continue` 进下一轮 turn 开头
+    /// 的 drain 统一注入，保持「通知只在 turn 边界进对话」的既有不变量。
+    ///
+    /// 超时兜底（默认 600s，`STAR_BG_WAIT_TIMEOUT_SECS` 可调）：子代理卡死
+    /// 或通知丢失时不能把主循环永久挂住 —— 等待只是收尾的延迟，不是死锁。
+    /// abort 标志置位时立即返回，让外层的 abort 检查正常退出。
+    ///
+    /// **返回值是必需的**：调用方必须区分「等到了结果，继续下一轮让模型
+    /// 汇总」与「超时了，收工别再等」。不区分就会死循环 —— 超时后
+    /// `continue` 进下一轮，模型看到没变化的对话又 Done，in-flight 还在，
+    /// 于是又等、又超时、又 continue……
+    pub(crate) async fn wait_for_background_subagents(&self) -> BackgroundWaitOutcome {
+        const DEFAULT_BG_WAIT_TIMEOUT_SECS: u64 = 600;
+        let timeout_secs = std::env::var("STAR_BG_WAIT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_BG_WAIT_TIMEOUT_SECS);
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+        // 500ms 轮询：实现简单且足够快（终态本就以秒计）。子代理跑完的信号
+        // 是队列终态入队（in-flight 移除），这里只等状态翻转，不碰队列内容。
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            // notify_one 会保留一个许可；队列检查覆盖先入队，许可覆盖检查后入队。
+            // 空许可只导致重新检查，不能凭空启动下一次 provider 请求。
+            let input_ready = async {
+                if let Some(signal) = &self.steering_signal {
+                    signal.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(input_ready);
+            if self
+                .abort_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                return BackgroundWaitOutcome::Aborted;
+            }
+            if self
+                .steering_queue
+                .as_ref()
+                .is_some_and(|queue| !queue.is_empty())
+            {
+                return BackgroundWaitOutcome::GotInput;
+            }
+            if let (Some(hub), Some(identity)) = (&self.agent_hub, &self.hub_identity) {
+                if hub.lock().await.pending_count(identity) > 0 {
+                    return BackgroundWaitOutcome::GotInput;
+                }
+            }
+            let Some(ref q) = self.async_notification_queue else {
+                return BackgroundWaitOutcome::TimedOut;
+            };
+            let outcome = {
+                let mut guard = q.lock().await;
+                background_wait_signal(&mut guard)
+            };
+            if let Some(outcome) = outcome {
+                return outcome;
+            }
+            tokio::select! {
+                _ = &mut input_ready => {}
+                _ = interval.tick() => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    crate::utils::logging::append_agent_log_line(&format!(
+                        "[AGENT] background subagent wait timed out after {}s; proceeding without their results",
+                        timeout_secs,
+                    ));
+                    // 放弃这些 in-flight 条目：等待超时后若它们还活着，下一轮
+                    // 又会认为「还有人在跑」→ 又等 → 又超时 → 死循环。
+                    // 等待超时阈值与 in-flight 过期阈值是**两个独立的数**
+                    // （STAR_BG_WAIT_TIMEOUT_SECS vs 固定 600s），谁小谁先到，
+                    // 所以这里必须显式放弃，不能指望过期清理兜底。
+                    if let Some(ref q) = self.async_notification_queue {
+                        q.lock().await.abandon_inflight();
+                    }
+                    return BackgroundWaitOutcome::TimedOut;
+                }
+            }
+        }
+    }
+
+    /// 注入 steering 队列：运行中插入的需求从这里进对话。
+    pub fn set_steering_queue(
+        &mut self,
+        queue: Arc<crate::agent::messaging::AsyncMessageQueue<(u64, crate::types::UserInput)>>,
+    ) {
+        self.steering_queue = Some(queue);
+    }
+
+    /// 注入 Agent 间消息 hub，并登记本 agent 的身份（mailbox 键）。
+    ///
+    /// lead 用 [`LEAD_IDENTITY`]（`"lead"`），命名 worker 用它的 name，
+    /// 匿名后台 worker 用 agent_id。见 `docs/agent-messaging-design.zh-CN.md` §4。
+    pub fn set_agent_hub(
+        &mut self,
+        hub: crate::agent::messaging::SharedAgentRouter,
+        identity: impl Into<String>,
+    ) {
+        self.agent_hub = Some(hub);
+        self.hub_identity = Some(identity.into());
+    }
+
     pub fn set_approval_mode(&mut self, mode: crate::types::ApprovalMode) {
         crate::utils::logging::append_debug_log_line(&format!(
             "[AGENT] Approval mode changed: {:?}",
@@ -346,7 +646,7 @@ impl Agent {
                 Ok(tools) => {
                     for tool in tools {
                         let registered_name =
-                            format!("mcp__{}__{}", server_name, tool.name.as_str());
+                            crate::core::mcp::mcp_tool_name(&server_name, tool.name.as_str());
                         tool_registry.register_tool(Arc::new(
                             crate::tools::mcp_tool::McpToolWrapper::new(
                                 mcp_manager.clone(),
@@ -372,7 +672,7 @@ impl Agent {
             return;
         };
 
-        match crate::core::plugins::discover_plugin_tools(self.config.target_dir()).await {
+        match crate::core::plugins::discover_plugin_tools(self.config.project_root()).await {
             Ok(resolved_tools) => {
                 let declarative_tools =
                     crate::core::plugins::build_plugin_declarative_tools(resolved_tools);
@@ -389,6 +689,30 @@ impl Agent {
                 ));
             }
         }
+    }
+
+    /// Move the agent to a new project root after the UI has validated the
+    /// path. This runs on the worker thread and updates all process-scoped and
+    /// agent-scoped state in one place.
+    pub async fn change_working_directory(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let actual = crate::core::utils::paths::set_current_dir(path)?;
+        self.config.hook_once_ledger.cancel_pending().await;
+        self.config.hook_once_ledger.take_notes();
+        self.config.set_session_hook_root(actual.clone())?;
+
+        // Memory and project context are resolved per project. Reset the
+        // lazy-init marker so the next turn rebuilds the watcher, plugin tools
+        // and context components against the new root.
+        self.memory_manager = crate::core::memory::MemoryManager::new(&actual);
+        self.context_engine_initialized = false;
+        self.tool_schema_len_cache.clear();
+        self.refresh_plugin_tools().await;
+
+        crate::utils::logging::append_agent_log_line(&format!(
+            "[CWD] Session moved to {}",
+            actual.display()
+        ));
+        Ok(())
     }
 
     pub fn model(&self) -> String {
@@ -448,11 +772,13 @@ impl Agent {
         let compact_config =
             crate::agent::compact::CompactConfig::from_context_policy(&context_policy);
         self.context_compressor = ContextCompressor::from_context_policy(&context_policy);
-        self.compact_manager = crate::agent::compact::CompactManager::new(compact_config.clone());
+        self.compact_manager = crate::agent::compact::CompactManager::new(compact_config);
         self.reactive_compact_manager =
-            crate::agent::compact::reactive_compact::ReactiveCompactManager::new(compact_config);
+            crate::agent::compact::reactive_compact::ReactiveCompactManager::new();
         self.context_policy = context_policy;
-        self.thinking_effort = thinking_effort;
+        self.thinking_effort = thinking_effort.clone();
+        self.tool_executor
+            .set_agent_parent_thinking_effort(thinking_effort);
     }
 
     pub fn context_policy(&self) -> &crate::core::context_policy::ResolvedContextPolicy {
@@ -468,18 +794,428 @@ impl Agent {
         &mut self,
         tool_calls: Vec<crate::types::StarToolCall>,
     ) -> Vec<crate::types::ToolResult> {
+        if tool_calls.iter().any(|call| {
+            matches!(
+                crate::core::tools::constants::resolve_registered_tool_name(&call.function.name),
+                "Agent" | "Skill" | "WorkflowTool"
+            )
+        }) {
+            self.tool_executor
+                .set_agent_parent_context(&self.session_messages);
+            self.tool_executor.set_agent_parent_client(&self.client);
+        }
         if tool_calls.len() > 1 {
             self.streaming_executor
-                .execute_partitioned(tool_calls, None)
+                .execute_partitioned(tool_calls, self.abort_token.clone())
                 .await
         } else {
             self.tool_executor
-                .execute_batch(tool_calls, None, None)
+                .execute_batch(tool_calls, None, self.abort_token.clone())
                 .await
         }
     }
 
-    pub fn is_yolo_mode_disabled(&self) -> bool {
-        self.config.is_yolo_mode_disabled()
+    pub fn is_bypass_mode_disabled(&self) -> bool {
+        self.config.is_bypass_mode_disabled()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn child_model_switches_cannot_consume_lead_or_sibling_requests() {
+        use crate::agent::model_switch::{new_cell, publish, take, PendingModelSwitch};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(crate::core::config::ConfigParameters {
+            target_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let registry = Arc::new(crate::core::tools::ToolRegistry::new(Arc::new(
+            config.clone(),
+        )));
+        let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::policy_engine::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let lead_cell = new_cell();
+        config.install_runtime_services(
+            crate::core::config::RuntimeServices::new(
+                Some(registry),
+                bus,
+                None,
+                Arc::new(crate::core::state::GlobalState::new()),
+            )
+            .with_model_switch_cell(lead_cell.clone()),
+        );
+        let client = StarClient::new("", None, None, None, None);
+        let lead = Agent::new(client.clone(), Arc::new(config.clone()));
+        let lead_registry = lead.runtime_tool_registry().unwrap();
+        let lead_runner = lead_registry.get_tool("Agent").unwrap();
+        let lead_workflow = lead_registry.get_tool("WorkflowTool").unwrap();
+        let lead_generation = lead_registry.generation();
+        config.recursion_depth = 1;
+        let first = Agent::new(client.clone(), Arc::new(config.clone()));
+        let second = Agent::new(client, Arc::new(config));
+        let first_registry = first.runtime_tool_registry().unwrap();
+        let second_registry = second.runtime_tool_registry().unwrap();
+        assert!(!Arc::ptr_eq(&lead_registry, &first_registry));
+        assert!(!Arc::ptr_eq(&first_registry, &second_registry));
+        assert!(Arc::ptr_eq(
+            &lead_runner,
+            &lead_registry.get_tool("Agent").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &lead_workflow,
+            &lead_registry.get_tool("WorkflowTool").unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            &lead_runner,
+            &first_registry.get_tool("Agent").unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            &first_registry.get_tool("Agent").unwrap(),
+            &second_registry.get_tool("Agent").unwrap()
+        ));
+        assert_eq!(lead_registry.generation(), lead_generation);
+        assert_eq!(first_registry.get_config().recursion_depth, 1);
+        assert!(Arc::ptr_eq(
+            &lead.config.runtime_message_bus().unwrap(),
+            &first.config.runtime_message_bus().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &first.model_switch_cell,
+            &first.config.runtime_model_switch_cell().unwrap()
+        ));
+        let fresh_loop = Agent::new(first.client.clone(), first.config.clone());
+        assert!(Arc::ptr_eq(
+            &first.model_switch_cell,
+            &fresh_loop.model_switch_cell
+        ));
+        assert!(Arc::ptr_eq(
+            &fresh_loop.model_switch_cell,
+            &fresh_loop.config.runtime_model_switch_cell().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&lead.model_switch_cell, &lead_cell));
+        publish(
+            &lead_cell,
+            PendingModelSwitch {
+                model: "lead-next".into(),
+                provider_id: None,
+            },
+        )
+        .await;
+        publish(
+            &first.model_switch_cell,
+            PendingModelSwitch {
+                model: "first-next".into(),
+                provider_id: None,
+            },
+        )
+        .await;
+        assert!(take(&second.model_switch_cell).await.is_none());
+        assert_eq!(
+            take(&first.model_switch_cell).await.unwrap().model,
+            "first-next"
+        );
+        assert!(take(&first.model_switch_cell).await.is_none());
+        assert_eq!(
+            take(&lead.model_switch_cell).await.unwrap().model,
+            "lead-next"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_agent_restrictions_survive_registry_isolation() {
+        use crate::core::{
+            agents::{SubAgentRequest, SubagentType},
+            config::{ConfigParameters, RuntimeServices},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join(".star/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("isolation-fixture.md"), "---\nname: isolation-fixture\ntools: Read, Write, Bash\ndisallowedTools: Bash\n---\nInspect only.\n").unwrap();
+        let mut config = Config::new(ConfigParameters {
+            target_dir: dir.path().to_owned(),
+            core_tools: Some(vec!["Read".into(), "Write".into(), "Bash".into()]),
+            exclude_tools: Some(vec!["Write".into()]),
+            ..Default::default()
+        });
+        let registry = Arc::new(crate::core::tools::ToolRegistry::new(Arc::new(
+            config.clone(),
+        )));
+        let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        config.install_runtime_services(RuntimeServices::new(
+            Some(registry),
+            bus,
+            None,
+            Arc::new(crate::core::state::GlobalState::new()),
+        ));
+        let client = StarClient::new("", None, None, None, None);
+        let lead = Agent::new(client.clone(), Arc::new(config.clone()));
+        let parent_registry = lead.runtime_tool_registry().unwrap();
+        config.recursion_depth = 1;
+        let mut request = SubAgentRequest::new("inspect");
+        request.subagent_type = SubagentType::Custom("isolation-fixture".into());
+        crate::agent::skills::custom::configure_custom_agent(&mut request, &mut config, dir.path())
+            .await
+            .unwrap();
+        let mut child = Agent::new(client, Arc::new(config));
+        let definitions = child.tool_executor.get_tool_definitions();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].function.name, "Read");
+        for name in ["Write", "Bash"] {
+            let result = child
+                .execute_tool_calls(vec![crate::types::StarToolCall {
+                    id: format!("restricted-{name}"),
+                    call_type: "function".into(),
+                    function: crate::types::StarToolCallFunction {
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    },
+                }])
+                .await;
+            assert!(!result[0].success);
+            assert!(result[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("unavailable for this sub-agent"));
+            assert!(parent_registry.get_tool(name).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn public_tool_batches_receive_the_current_abort_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(crate::core::config::ConfigParameters {
+            target_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let registry = Arc::new(crate::core::tools::ToolRegistry::new(Arc::new(
+            config.clone(),
+        )));
+        let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::policy_engine::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        config.install_runtime_services(crate::core::config::RuntimeServices::new(
+            Some(registry),
+            bus,
+            None,
+            Arc::new(crate::core::state::GlobalState::new()),
+        ));
+        let mut agent = Agent::new(
+            StarClient::new("", None, None, None, None),
+            Arc::new(config),
+        );
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        agent.abort_token = Some(token);
+        for count in [1, 2] {
+            let calls = (0..count)
+                .map(|i| crate::types::StarToolCall {
+                    id: format!("cancelled-{i}"),
+                    call_type: "function".into(),
+                    function: crate::types::StarToolCallFunction {
+                        name: "Read".into(),
+                        arguments: "{}".into(),
+                    },
+                })
+                .collect();
+            let results = agent.execute_tool_calls(calls).await;
+            assert_eq!(results.len(), count);
+            for result in results {
+                assert!(!result.success);
+                assert!(result
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("cancelled"));
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_lead_consumes_background_subagent_notifications() {
+        // lead 消费 —— 主 agent 必须能拿到 `<task-notification>`。
+        assert!(consumes_subagent_notifications(0));
+
+        // 子代理不消费。通知队列是进程级单例，子代理 drain 一次，主 agent
+        // 的通知就没了（本次事故的根因）。
+        assert!(!consumes_subagent_notifications(1));
+        assert!(!consumes_subagent_notifications(2));
+        assert!(!consumes_subagent_notifications(3));
+    }
+
+    fn waiting_agent(root: &std::path::Path) -> Agent {
+        let mut config = Config::new(crate::core::config::ConfigParameters {
+            target_dir: root.to_path_buf(),
+            ..Default::default()
+        });
+        let registry = Arc::new(crate::core::tools::ToolRegistry::new(Arc::new(
+            config.clone(),
+        )));
+        let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::policy_engine::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        config.install_runtime_services(crate::core::config::RuntimeServices::new(
+            Some(registry),
+            bus,
+            None,
+            Arc::new(crate::core::state::GlobalState::new()),
+        ));
+        let mut agent = Agent::new(
+            StarClient::new("", None, None, None, None),
+            Arc::new(config),
+        );
+        let mut notifications = NotificationQueue::new();
+        notifications.mark_spawned("still-running");
+        agent.set_notification_queue(Arc::new(Mutex::new(notifications)));
+        agent.set_steering_queue(Arc::new(crate::agent::messaging::AsyncMessageQueue::new()));
+        agent.steering_signal = Some(Arc::new(tokio::sync::Notify::new()));
+        agent
+    }
+
+    #[tokio::test]
+    async fn background_wait_handles_input_queued_before_wait_without_consuming_it() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = waiting_agent(root.path());
+        let queue = agent.steering_queue.as_ref().unwrap();
+        queue
+            .enqueue((42, "Focus on registration".to_string().into()))
+            .unwrap();
+        assert_eq!(
+            agent.wait_for_background_subagents().await,
+            BackgroundWaitOutcome::GotInput
+        );
+        assert_eq!(queue.try_next().unwrap().0, 42);
+        assert!(agent.has_inflight_subagents().await);
+    }
+
+    #[tokio::test]
+    async fn background_wait_wakes_for_steering_and_ignores_stale_notify() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = waiting_agent(root.path());
+        let signal = agent.steering_signal.as_ref().unwrap();
+        signal.notify_one();
+        let wait = agent.wait_for_background_subagents();
+        tokio::pin!(wait);
+        // 空许可不能凭空触发一次 provider turn；轮询进入真正等待后再投递输入。
+        assert!(futures::poll!(&mut wait).is_pending());
+        tokio::task::yield_now().await;
+        assert!(futures::poll!(&mut wait).is_pending());
+        agent
+            .steering_queue
+            .as_ref()
+            .unwrap()
+            .enqueue((43, "Stop investigating unrelated files".to_string().into()))
+            .unwrap();
+        signal.notify_one();
+        let outcome = tokio::time::timeout(std::time::Duration::from_millis(100), &mut wait)
+            .await
+            .expect("Notify should wake before the 500ms fallback tick");
+        assert_eq!(outcome, BackgroundWaitOutcome::GotInput);
+        assert_eq!(
+            agent.steering_queue.as_ref().unwrap().try_next().unwrap().0,
+            43
+        );
+    }
+
+    #[tokio::test]
+    async fn background_wait_handles_mail_and_abort_without_abandoning_children() {
+        let root = tempfile::tempdir().unwrap();
+        let mut agent = waiting_agent(root.path());
+        let hub = Arc::new(Mutex::new(crate::agent::messaging::AgentRouter::new()));
+        agent.set_agent_hub(hub.clone(), "lead");
+        // 使用真实投递 API，等待只观察当前身份邮箱，不提前消费来信。
+        hub.lock().await.register_entry("worker", "worker", None);
+        hub.lock().await.register_entry("lead", "lead", None);
+        hub.lock().await.deliver(
+            crate::agent::messaging::AgentMessage::new("worker", "Findings ready", "result"),
+            "lead",
+            "worker",
+        );
+        assert_eq!(
+            agent.wait_for_background_subagents().await,
+            BackgroundWaitOutcome::GotInput
+        );
+        assert_eq!(hub.lock().await.pending_count("lead"), 1);
+        agent.abort_flag = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        assert_eq!(
+            agent.wait_for_background_subagents().await,
+            BackgroundWaitOutcome::Aborted
+        );
+        assert!(agent.has_inflight_subagents().await);
+    }
+
+    fn completed(task_id: &str) -> crate::agent::subagent::notification::TaskNotification {
+        crate::agent::subagent::notification::TaskNotification {
+            task_id: task_id.to_string(),
+            tool_use_id: None,
+            run_id: None,
+            status: crate::agent::subagent::notification::NotificationStatus::Completed,
+            summary: "done".to_string(),
+            result: "result".to_string(),
+            usage: crate::agent::subagent::notification::NotificationUsage {
+                total_tokens: 1,
+                tool_uses: 1,
+                duration_ms: 1,
+            },
+            entries: Vec::new(),
+            agent_type: None,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn the_lead_keeps_waiting_while_a_subagent_is_still_running() {
+        // 子代理还在跑 → 还得等（返回 None = 继续等）。
+        let mut q = NotificationQueue::new();
+        q.mark_spawned("agent-live");
+        assert_eq!(background_wait_signal(&mut q), None);
+    }
+
+    #[test]
+    fn the_wait_ends_when_a_notification_arrives() {
+        // 终态入队 → 等待结束，下一轮 drain 会注入，模型可以汇总。
+        let mut q = NotificationQueue::new();
+        q.mark_spawned("agent-live");
+        q.enqueue(completed("agent-live"));
+        assert_eq!(
+            background_wait_signal(&mut q),
+            Some(BackgroundWaitOutcome::GotNotifications)
+        );
+    }
+
+    #[test]
+    fn the_wait_gives_up_when_nothing_is_running_and_nothing_is_pending() {
+        // 没有在跑的、也没有通知可取 → 没有可汇总的东西，收工。
+        //
+        // 这一条是**死循环的闸门**：若这里返回 None（继续等），调用方会
+        // `continue` 进下一轮，模型又 Done → 又等 → 又超时 → 无限循环。
+        let mut q = NotificationQueue::new();
+        assert_eq!(
+            background_wait_signal(&mut q),
+            Some(BackgroundWaitOutcome::TimedOut)
+        );
+    }
+
+    #[test]
+    fn a_drained_queue_ends_the_wait_instead_of_looping_forever() {
+        // 通知被别的消费者取走了 → 队列空、也没有在跑的 → 收工。
+        let mut q = NotificationQueue::new();
+        q.mark_spawned("agent-live");
+        q.enqueue(completed("agent-live"));
+        let _drained = q.drain_for_next_turn();
+        assert_eq!(
+            background_wait_signal(&mut q),
+            Some(BackgroundWaitOutcome::TimedOut)
+        );
     }
 }

@@ -6,6 +6,12 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct MonitorTool;
 
+impl Default for MonitorTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MonitorTool {
     pub fn new() -> Self {
         Self
@@ -180,7 +186,7 @@ impl ToolInvocation for MonitorInvocation {
 
 impl BaseDeclarativeTool for MonitorTool {
     fn name(&self) -> &str {
-        "monitor"
+        "Monitor"
     }
 
     fn display_name(&self) -> &str {

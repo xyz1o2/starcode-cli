@@ -12,7 +12,7 @@ pub use gemini::{GeminiConfig, GeminiProvider};
 pub use grok::{GrokConfig, GrokProvider};
 pub use vertex::{VertexConfig, VertexProvider};
 
-use crate::llm::{LlmClient, LlmConfig, LlmError, LlmEvent, LlmProvider};
+use crate::llm::{LlmClient, LlmError};
 
 /// Provider工厂
 ///

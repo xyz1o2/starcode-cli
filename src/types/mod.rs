@@ -2,7 +2,9 @@
 ///
 /// 对标claude-code-main的src/types/
 pub mod command;
+pub mod image_attachment;
 pub mod message;
+pub use image_attachment::{ImageAttachment, InputIntent, UserInput};
 pub mod permissions;
 pub mod tools;
 
@@ -24,6 +26,35 @@ pub struct ToolResult {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+    /// 给模型看的正文，与 `output` 分离。
+    ///
+    /// `output` 是**给人看**的摘要：UI 把它渲染成那一行折叠结果，模型不该读它。
+    /// `llm_content` 是**给模型看**的完整正文：工具名列表、参数 schema、使用说明。
+    ///
+    /// 曾经这两个通道只有 `output` 一条，于是 `ToolSearch` 这类"摘要一行、
+    /// 正文另存"的工具，模型只收到 `"Found 3 tool(s) for 'exa'"` —— 工具名和
+    /// schema 全丢，模型只能反复瞎猜工具名。`llm_content` 存在却没人读，
+    /// 等于把发现工具的唯一途径堵死了。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_content: Option<String>,
+}
+
+impl ToolResult {
+    /// 展示正文保留失败输出和错误摘要；已含摘要时不重复添加。
+    pub(crate) fn display_output(&self) -> std::borrow::Cow<'_, str> {
+        let output = self.output.as_deref().unwrap_or("");
+        if self.success {
+            return std::borrow::Cow::Borrowed(output);
+        }
+        let error = self.error.as_deref().unwrap_or("");
+        if output.trim().is_empty() {
+            std::borrow::Cow::Borrowed(error)
+        } else if error.trim().is_empty() || output.contains(error) {
+            std::borrow::Cow::Borrowed(output)
+        } else {
+            std::borrow::Cow::Owned(format!("{error}\n{output}"))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +81,11 @@ pub enum EntryStatus {
     Cancelled,  // 已取消
     InProgress, // 进行中
     Pending,    // 等待中
+    /// 软失败：工具执行报错但回合仍在继续，红 提级按「回合终结性」门控 ——
+    /// 正常收尾保持灰化折叠显示，回合出错（Error）时提级回红（见
+    /// `stream::handle_error_message`）。对标 Claude Code：工具失败不阻断回合时
+    /// 只折叠呈现，不抢视觉焦点。
+    SoftError,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +128,7 @@ pub enum AgentTaskStatus {
     Failed,
     Background, // 异步后台运行
     Rejected,   // 用户拒绝授权（对标 renderToolUseRejectedMessage）
+    Killed,     // 主动停止，区别于执行失败
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +136,10 @@ pub struct ChatEntry {
     #[serde(rename = "type")]
     pub entry_type: ChatEntryType,
     pub content: String,
+    #[serde(default)]
+    pub input_intent: InputIntent,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
     pub timestamp: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<StarToolCall>>,
@@ -111,12 +152,26 @@ pub struct ChatEntry {
     // 工具确认信息（用于内联确认卡片）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<ToolConfirmation>,
+    /// 确认卡对应的 bus correlation id，用于匹配迟到的授权保存回执。
+    #[serde(skip)]
+    pub confirmation_correlation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     /// Frozen elapsed ms when reasoning finished — prevents timer from ticking
     /// on completed thinking blocks while new blocks are still streaming.
     #[serde(skip)]
     pub reasoning_finished_elapsed_ms: Option<u128>,
+    /// 思考结束时保留最后显示的动画帧；历史恢复时使用默认静态标记。
+    #[serde(skip)]
+    pub reasoning_finished_marker: Option<String>,
+    /// 思考块**开始**的时刻，用于流式期间的实时计时（"Thinking 5s…"）。
+    ///
+    /// 为什么不能用 `reasoning_finished_elapsed_ms`：那是结束时刻冻结的值，
+    /// 流式期间它还是 `None`，于是进行中的思考块没有耗时可显示。而回合级的
+    /// `state.thinking_started_at` 也不够用 —— 一轮里可能有多个思考块
+    /// （工具调用前后各一个），它们各自的开始时刻不同。
+    #[serde(skip)]
+    pub reasoning_started_at: Option<std::time::Instant>,
     // Transient welcome header — never persisted to session files
     #[serde(skip)]
     pub is_welcome: bool,
@@ -193,6 +248,9 @@ pub struct ChatEntry {
     /// 后台 Agent 的任务描述（backgrounded 状态下替代 "Done" 显示）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_task_description: Option<String>,
+    /// 按任务身份保存原始派单范围；后台启动、分组及历史序列化均保留。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_delegated_scopes: std::collections::BTreeMap<String, String>,
     // ============================================
 }
 
@@ -201,14 +259,19 @@ impl ChatEntry {
         Self {
             entry_type,
             content,
+            input_intent: InputIntent::Literal,
+            images: Vec::new(),
             timestamp: Utc::now(),
             tool_calls: None,
             tool_call: None,
             tool_result: None,
             is_streaming: None,
             confirmation: None,
+            confirmation_correlation_id: None,
             reasoning_content: None,
             reasoning_finished_elapsed_ms: None,
+            reasoning_finished_marker: None,
+            reasoning_started_at: None,
             is_welcome: false,
             // 新增字段
             collapsed_entries: None,
@@ -236,6 +299,7 @@ impl ChatEntry {
             agent_task_ids: None,
             agent_name: None,
             agent_task_description: None,
+            agent_delegated_scopes: std::collections::BTreeMap::new(),
         }
     }
 
@@ -268,6 +332,15 @@ impl ChatEntry {
         entry.tool_call = Some(tool_call);
         entry.tool_result = Some(tool_result);
         entry
+    }
+
+    /// 失败的工具结果在到达时就置为软失败，避免回合中途闪一帧红 又在
+    /// Done 后变暗 —— 提级只发生在回合走到 Error（`handle_error_message`）时。
+    pub fn with_soft_error_on_failure(mut self, tool_result: &ToolResult) -> Self {
+        if !tool_result.success {
+            self.status = Some(EntryStatus::SoftError);
+        }
+        self
     }
 
     pub fn with_streaming(mut self, is_streaming: bool) -> Self {
@@ -419,9 +492,10 @@ impl ChatEntry {
 
     pub fn get_status_icon(&self) -> &'static str {
         match &self.status {
-            Some(EntryStatus::Success) => "✓",
-            Some(EntryStatus::Error) => "✗",
-            Some(EntryStatus::Warning) => "⚠",
+            Some(EntryStatus::Success) => "",
+            Some(EntryStatus::Error) => "",
+            Some(EntryStatus::SoftError) => "",
+            Some(EntryStatus::Warning) => "",
             Some(EntryStatus::Cancelled) => "⊘",
             Some(EntryStatus::InProgress) => "●",
             Some(EntryStatus::Pending) => "○",
@@ -433,6 +507,7 @@ impl ChatEntry {
         match &self.status {
             Some(EntryStatus::Success) => ratatui::style::Color::Green,
             Some(EntryStatus::Error) => ratatui::style::Color::Red,
+            Some(EntryStatus::SoftError) => ratatui::style::Color::DarkGray,
             Some(EntryStatus::Warning) => ratatui::style::Color::Yellow,
             Some(EntryStatus::Cancelled) => ratatui::style::Color::DarkGray,
             Some(EntryStatus::InProgress) => ratatui::style::Color::Blue,
@@ -444,6 +519,8 @@ impl ChatEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StarMessage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
     pub role: String,
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -456,7 +533,13 @@ pub struct StarMessage {
     /// When set to `{"type": "ephemeral"}`, this content block will be
     /// cached server-side for reuse across turns, reducing input token
     /// costs by 30-50% for repeated system prompts.
-    /// Providers that don't support cache_control will silently ignore it.
+    ///
+    /// 这个字段**不参与请求构造** —— 请求侧的断点由两条路径各自打：
+    /// Anthropic 走 rig 的 `with_prompt_caching()`，OpenAI 兼容走
+    /// `llm::prompt_cache_ext::PromptCacheExt`。所以「provider 不支持」不是
+    /// 「静默忽略」，而是「根本没发出去」。
+    ///
+    /// 它保留下来是为了让 prompt builder 一侧能区分静态段与准静态段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<serde_json::Value>,
 }
@@ -470,6 +553,7 @@ impl StarMessage {
             tool_calls: None,
             tool_call_id: None,
             cache_control: None,
+            images: Vec::new(),
         }
     }
 
@@ -524,6 +608,7 @@ impl StarMessage {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             cache_control: None,
+            images: Vec::new(),
         }
     }
 }
@@ -559,6 +644,20 @@ pub struct StarToolCall {
 }
 
 impl StarToolCall {
+    /// 仅从 Agent 原始参数取需求范围；不以短描述或其他工具正文冒充派单。
+    pub(crate) fn delegated_scope(&self) -> Option<String> {
+        if self.function.name != "Agent" {
+            return None;
+        }
+        let args: serde_json::Value = serde_json::from_str(&self.function.arguments).ok()?;
+        ["scope", "prompt"].into_iter().find_map(|key| {
+            args.get(key)
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        })
+    }
+
     /// Ensure `function.arguments` is valid JSON.
     /// Attempts simple repairs (trailing commas, unbalanced braces) on invalid input.
     /// Falls back to `"{}"` if repair fails.
@@ -592,10 +691,8 @@ fn sanitize_tool_arguments(raw: &str) -> String {
 
     // Repair attempt 1: strip trailing commas (common LLM error)
     let no_trailing = trimmed.replace(",}", "}").replace(",]", "]");
-    if no_trailing != trimmed {
-        if serde_json::from_str::<serde_json::Value>(&no_trailing).is_ok() {
-            return no_trailing;
-        }
+    if no_trailing != trimmed && serde_json::from_str::<serde_json::Value>(&no_trailing).is_ok() {
+        return no_trailing;
     }
 
     // Repair attempt 2: balance braces — append missing closing chars
@@ -660,6 +757,46 @@ pub struct StarUsage {
     /// cache telemetry, so callers must use this provenance flag before warning users.
     #[serde(default)]
     pub cache_telemetry_reported: bool,
+}
+
+/// 计算 prompt cache 命中率（0-100）。
+///
+/// # 为什么不能直接相除
+///
+/// 两种 provider 的 `prompt_tokens` 语义相反：
+///
+/// - **Anthropic**：`input_tokens` **不含**缓存读，缓存读是额外的 `cache_read_input_tokens`。
+/// - **OpenAI / DeepSeek / 聚合网关**：`prompt_tokens` **已含**缓存命中
+///   （`prompt_tokens_details.cached_tokens` 是它的子集）。
+///
+/// 直接拿 `cache_read / prompt_tokens` 在 Anthropic 侧会算出大于 100% 的值，在
+/// OpenAI 侧才是对的。唯一的跨 provider 分母是「输入侧总量」：
+///
+/// ```text
+/// input_side = total_tokens - completion_tokens
+/// ```
+///
+/// Anthropic 侧它恰等于 `input + cache_read + cache_creation`，OpenAI 侧退回
+/// `prompt_tokens`。这也是状态栏 `input_context_tokens` 用的同一个表达式。
+///
+/// provider 没有上报缓存遥测时返回 `None` —— 零计数无法区分「没缓存」和
+/// 「这个 adapter 根本不报缓存」，不该编一个命中率出来。
+pub fn cache_hit_rate(usage: &StarUsage) -> Option<f64> {
+    if !usage.cache_telemetry_reported {
+        return None;
+    }
+    let input_side = usage.total_tokens.saturating_sub(usage.completion_tokens);
+    let denominator = if input_side > 0 {
+        input_side
+    } else if usage.prompt_tokens > 0 {
+        usage.prompt_tokens
+    } else {
+        usage.total_tokens
+    };
+    if denominator == 0 {
+        return None;
+    }
+    Some((usage.cache_read_tokens as f64 / denominator as f64) * 100.0)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -734,6 +871,12 @@ pub struct StreamingChunk {
     pub agent_task_description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_new_sub_entries: Option<Vec<ChatEntry>>,
+    /// 为 true 时子条目是同一任务的完整累计快照；旧生产者缺省为增量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_sub_entries_is_snapshot: Option<bool>,
+    /// 后端报告的终态耗时；旧生产者可以不提供。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_duration_ms: Option<u64>,
     // ============================================
 }
 
@@ -852,6 +995,29 @@ impl StreamingChunk {
 
     /// Agent 任务更新
     pub fn agent_task_update(payload: AgentTaskUpdatePayload) -> Self {
+        let originating_tool_call_id = payload.originating_tool_call_id.clone().or_else(|| {
+            payload
+                .run_id
+                .as_ref()
+                .and_then(|run| run.originating_tool_call_id.clone())
+        });
+        // runtime/stream_chunks.rs 不归本任务修改，run_id 借既有 task_description
+        // 字段透传到 UI；marker 使用不可见 Unicode 包裹，UI 侧会解码并剥离。
+        let identity_marker = payload.run_id.as_ref().map(|_| {
+            let value = serde_json::json!({
+                "originating_tool_call_id": payload.originating_tool_call_id.clone(),
+                "run_id": payload.run_id.clone(),
+            });
+            format!(
+                "\u{2063}starcode-run-identity:{}\u{2064}",
+                serde_json::to_string(&value)
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            )
+        });
         Self {
             chunk_type: StreamingChunkType::AgentTaskUpdate,
             agent_task_id: Some(payload.task_id),
@@ -860,17 +1026,34 @@ impl StreamingChunk {
             agent_status: Some(payload.status),
             agent_tool_use_count: Some(payload.tool_use_count),
             agent_tokens: Some(payload.tokens),
+            agent_duration_ms: payload.duration_ms,
             agent_is_async: Some(payload.is_async),
             agent_is_resolved: Some(payload.is_resolved),
             agent_is_error: Some(payload.is_error),
             agent_last_tool_info: payload.last_tool_info,
             agent_name: payload.name,
-            agent_task_description: payload.task_description,
+            agent_task_description: match (payload.task_description, identity_marker.clone()) {
+                (Some(desc), Some(marker)) => Some(format!("{desc}{marker}")),
+                (Some(desc), None) => Some(desc),
+                (None, Some(marker)) => Some(marker),
+                (None, None) => None,
+            },
+            agent_sub_entries_is_snapshot: payload.sub_entries_is_snapshot.then_some(true),
             agent_new_sub_entries: if payload.new_sub_entries.is_empty() {
                 None
             } else {
                 Some(payload.new_sub_entries)
             },
+            // 身份编码在既有字段中：runtime/stream_chunks.rs 不归本任务修改，
+            // 因此保留旧 `tool_call` 传递链路的同时，让 UI 能恢复 run_id。
+            tool_call: originating_tool_call_id.map(|id| StarToolCall {
+                id,
+                call_type: "function".to_string(),
+                function: StarToolCallFunction {
+                    name: "AgentTaskNotification".to_string(),
+                    arguments: identity_marker.unwrap_or_default(),
+                },
+            }),
             ..Default::default()
         }
     }
@@ -898,8 +1081,16 @@ pub struct AgentTaskUpdatePayload {
     pub name: Option<String>,
     /// 后台运行时替代 "Done" 的描述
     pub task_description: Option<String>,
-    /// 本次新增的子条目（增量）
+    /// 后端报告的终态耗时；缺省时使用 UI 观察到的运行区间。
+    pub duration_ms: Option<u64>,
+    /// 默认是本次新增的子条目；完整快照由 sub_entries_is_snapshot 显式标记。
     pub new_sub_entries: Vec<ChatEntry>,
+    /// 同一任务的完整累计 transcript，替换旧正文而不是再次追加。
+    pub sub_entries_is_snapshot: bool,
+    /// 派生任务的真实工具调用 id；通知必须继承它才能回绑原工具记录。
+    pub originating_tool_call_id: Option<String>,
+    /// 统一运行身份；用于通知透传与回绑。
+    pub run_id: Option<crate::core::run_identity::RunId>,
 }
 
 impl AgentTaskUpdatePayload {
@@ -922,6 +1113,7 @@ impl AgentTaskUpdatePayload {
             AgentTaskStatus::Completed
                 | AgentTaskStatus::Failed
                 | AgentTaskStatus::Rejected
+                | AgentTaskStatus::Killed
                 | AgentTaskStatus::Background
         );
         self.is_error = matches!(status, AgentTaskStatus::Failed | AgentTaskStatus::Rejected);
@@ -932,6 +1124,11 @@ impl AgentTaskUpdatePayload {
     pub fn with_stats(mut self, tool_use_count: u32, tokens: u32) -> Self {
         self.tool_use_count = tool_use_count;
         self.tokens = tokens;
+        self
+    }
+
+    pub fn with_duration_ms(mut self, duration_ms: u64) -> Self {
+        self.duration_ms = Some(duration_ms);
         self
     }
 
@@ -955,8 +1152,17 @@ impl AgentTaskUpdatePayload {
         self
     }
 
+    /// 追加独立事件；同文的不同事件也必须保留。
     pub fn with_sub_entries(mut self, entries: Vec<ChatEntry>) -> Self {
         self.new_sub_entries = entries;
+        self.sub_entries_is_snapshot = false;
+        self
+    }
+
+    /// 提供同一任务的完整累计快照；空快照也表示清空，而不是无更新。
+    pub fn with_sub_entries_snapshot(mut self, entries: Vec<ChatEntry>) -> Self {
+        self.new_sub_entries = entries;
+        self.sub_entries_is_snapshot = true;
         self
     }
 
@@ -968,6 +1174,21 @@ impl AgentTaskUpdatePayload {
 
     pub fn with_error(mut self, is_error: bool) -> Self {
         self.is_error = is_error;
+        self
+    }
+
+    /// 绑定派生任务的发起工具调用 id；先写显式 id，避免依赖 run 内嵌字段。
+    pub fn with_originating_tool_call_id(
+        mut self,
+        originating_tool_call_id: Option<String>,
+    ) -> Self {
+        self.originating_tool_call_id = originating_tool_call_id.filter(|id| !id.trim().is_empty());
+        self
+    }
+
+    /// 绑定统一运行身份。
+    pub fn with_run_id(mut self, run_id: Option<crate::core::run_identity::RunId>) -> Self {
+        self.run_id = run_id;
         self
     }
 }
@@ -1003,6 +1224,7 @@ pub enum ToolProgressStatus {
 // ============ 进度信息结构完成 ============
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum StreamingChunkType {
     #[default]
     Content,
@@ -1028,7 +1250,10 @@ pub enum StreamingChunkType {
     // ============================================
     // ============ Agent 任务 UI ============
     AgentTaskUpdate, // Agent 任务生命周期更新
-                     // ============================================
+    /// 隐式 team 成员快照（对标 CC 的 ListAgents 列 live teammates）。
+    /// `content` 字段携带 `AgentTeamMember` JSON 数组；None 组合仍是合法载荷。
+    AgentTeamSnapshot,
+    // ============================================
 }
 
 // ============ UX 改进: ApprovalMode（审批模式）============
@@ -1036,55 +1261,136 @@ pub enum StreamingChunkType {
 pub enum ApprovalMode {
     #[default]
     Default, // 默认模式：写操作与命令需要确认，只读工具免确认 (Build)
-    AcceptEdits, // 接受编辑：文件改动与只读命令免确认，其余仍问
-    Plan,        // Plan 模式：只读研究/规划，禁止非只读工具
-    Yolo,        // YOLO 模式：所有操作自动执行（危险！）
+    AcceptEdits,       // 接受编辑：文件改动与只读命令免确认，其余仍问
+    Plan,              // Plan 模式：只读研究/规划，禁止非只读工具
+    BypassPermissions, // 全放行（对标 Claude Code bypassPermissions，旧名 YOLO）
+    DontAsk,           // 不问直接拒（对标 Claude Code dontAsk，CI/headless 用）
+    Auto,              // auto 模式：AI 分类器驱动，默认档位
+}
+
+impl ApprovalMode {
+    /// 档位的**规范 slug** —— 与 `approval_mode_from_str` 的别名口径互通。
+    ///
+    /// 真源在 policy 侧（[`crate::core::policy::types::ApprovalMode::as_str`]），
+    /// 那边带 serde、是 settings 里序列化的那个；session 侧只是转一道。
+    /// 两个枚举各写一份字面量时，加档位就会漏掉一处。
+    pub fn as_str(&self) -> &'static str {
+        crate::core::policy::types::ApprovalMode::from(self.clone()).as_str()
+    }
+
+    /// 档位的**显示标签**（面向用户）。
+    pub fn label(&self) -> &'static str {
+        crate::core::policy::types::ApprovalMode::from(self.clone()).label()
+    }
+
+    /// 中文标签（中文界面用）。
+    ///
+    /// 英文档位名保留在括号里 —— 用户在英文文档、命令行 `--permission-mode`
+    /// 里看到的就是那些名字，中文标签不该把它们藏起来。
+    pub fn label_zh(&self) -> &'static str {
+        crate::core::policy::types::ApprovalMode::from(self.clone()).label_zh()
+    }
+}
+
+/// session 侧的审批档位 → policy 侧的同名档位。
+///
+/// 两个枚举是分开的（session 要给 UI 显示，policy 要给规则引擎），
+/// 转换只在这里做一次 —— 三个兜底构造点各写一遍 `match` 早晚会漂。
+impl From<ApprovalMode> for crate::core::policy::types::ApprovalMode {
+    fn from(mode: ApprovalMode) -> Self {
+        match mode {
+            ApprovalMode::Default => crate::core::policy::types::ApprovalMode::Default,
+            ApprovalMode::AcceptEdits => crate::core::policy::types::ApprovalMode::AcceptEdits,
+            ApprovalMode::Plan => crate::core::policy::types::ApprovalMode::Plan,
+            ApprovalMode::BypassPermissions => {
+                crate::core::policy::types::ApprovalMode::BypassPermissions
+            }
+            ApprovalMode::DontAsk => crate::core::policy::types::ApprovalMode::DontAsk,
+            ApprovalMode::Auto => crate::core::policy::types::ApprovalMode::Auto,
+        }
+    }
+}
+
+/// policy 侧的审批档位 → session 侧的同名档位。
+impl From<crate::core::policy::types::ApprovalMode> for ApprovalMode {
+    fn from(mode: crate::core::policy::types::ApprovalMode) -> Self {
+        match mode {
+            crate::core::policy::types::ApprovalMode::Default => ApprovalMode::Default,
+            crate::core::policy::types::ApprovalMode::AcceptEdits => ApprovalMode::AcceptEdits,
+            crate::core::policy::types::ApprovalMode::Plan => ApprovalMode::Plan,
+            crate::core::policy::types::ApprovalMode::BypassPermissions => {
+                ApprovalMode::BypassPermissions
+            }
+            crate::core::policy::types::ApprovalMode::DontAsk => ApprovalMode::DontAsk,
+            crate::core::policy::types::ApprovalMode::Auto => ApprovalMode::Auto,
+        }
+    }
 }
 
 // ============ UX 改进: ThinkingEffort（思考努力级别）============
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum ThinkingEffort {
-    Off,    // 禁用思考
+    #[default]
+    Off, // 禁用思考
+    Auto,   // 自动：按每次请求的本地任务特征选择档位
     Low,    // 低努力：快速简单思考
     Medium, // 中等努力：平衡思考
     High,   // 高努力：深度思考
     Xhigh,  // 超高努力：旗舰模型扩展档（对标 OpenAI/Anthropic 的 xhigh）
-}
-
-impl Default for ThinkingEffort {
-    fn default() -> Self {
-        Self::Off
-    }
+    Max,    // 最大努力：provider 声明支持才发原词，否则 clamp 降档
 }
 
 impl ThinkingEffort {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Auto => "auto",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
             Self::Xhigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::Off => "Off",
+            Self::Auto => "Auto",
             Self::Low => "Low",
             Self::Medium => "Medium",
             Self::High => "High",
             Self::Xhigh => "Xhigh",
+            Self::Max => "Max",
+        }
+    }
+
+    /// 从字符串解析档位（skill frontmatter 的 `effort` 字段用）。
+    ///
+    /// CC 的取值：`low` / `medium` / `high` / `xhigh` / `max`。
+    /// 认 `inherit`（保持当前）—— 返回 `None`。
+    pub fn parse_skill_effort(raw: &str) -> Option<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
+            "low" => Some(Self::Low),
+            "medium" | "default" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            _ => None,
         }
     }
 
     pub fn next(&self) -> Self {
         match self {
-            Self::Off => Self::Low,
+            Self::Off => Self::Auto,
+            Self::Auto => Self::Low,
             Self::Low => Self::Medium,
             Self::Medium => Self::High,
             Self::High => Self::Xhigh,
-            Self::Xhigh => Self::Off,
+            Self::Xhigh => Self::Max,
+            Self::Max => Self::Off,
         }
     }
 
@@ -1093,14 +1399,17 @@ impl ThinkingEffort {
     ///
     /// Claude Code 没有 Off 这一档，所以空心圈在那边是 low；这里 Off 用虚线圈
     /// `◌`，把"关掉"和"低"区分开。Xhigh 是本市面通用刻度之上的旗舰扩展档，
-    /// 用实心菱形 `◆` 表示比 `●` 更进一步。
+    /// 用实心菱形 `◆` 表示比 `●` 更进一步；Max 是 provider 白名单档（标环
+    /// `◇` —— 比 `◆` 更"空"一点，提示它通常会被 clamp 降档）。
     pub fn symbol(&self) -> &'static str {
         match self {
             Self::Off => "◌",
+            Self::Auto => "◎",
             Self::Low => "○",
             Self::Medium => "◐",
             Self::High => "●",
             Self::Xhigh => "◆",
+            Self::Max => "◇",
         }
     }
 
@@ -1121,6 +1430,77 @@ impl ThinkingEffort {
 }
 
 // ============ UX 改进: 工具确认相关类型 ============
+/// 确认卡的展示来源；不参与权限判定，也不改变授权范围。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConfirmationPresentation {
+    /// 自动审批转为人工确认，原始诊断仍保存在 `reason` 中供展开查看。
+    #[serde(default)]
+    pub auto_fallback: bool,
+    /// 工具自身的安全提示，独立于命令展示，不能被自动审批诊断覆盖。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmationOutcomeState {
+    /// 尚未裁决；`outcome` 为 `None` 时的唯一合法状态。
+    #[default]
+    Pending,
+    Queued,
+    AllowedOnce,
+    AllowedSession,
+    AllowedAlways,
+    Persisting,
+    Persisted,
+    PersistFailed,
+    Rejected,
+    Cancelled,
+    Superseded,
+    Answered,
+    /// 其他写入方提供的自定义文案；只保留文本，不猜测语义。
+    Other,
+}
+
+impl ConfirmationOutcomeState {
+    /// 用户确实点了「允许」才算放行。保存失败/排队/取消都不能穿放行标记。
+    pub fn is_allowed_approval(self) -> bool {
+        matches!(
+            self,
+            Self::AllowedOnce | Self::AllowedSession | Self::AllowedAlways | Self::Persisted
+        )
+    }
+
+    /// 这些结果只复述用户刚选过的权限范围，不占历史行。
+    pub fn is_silent_receipt(self) -> bool {
+        matches!(
+            self,
+            Self::AllowedOnce | Self::AllowedSession | Self::AllowedAlways | Self::Persisted
+        )
+    }
+
+    /// 用户已经做过授权裁决，包括保存失败/提交中这类附带信息。
+    /// 用于判断回执是否需要复述待审批标题；不能用于显示成功态。
+    pub fn is_approval_receipt(self) -> bool {
+        matches!(
+            self,
+            Self::AllowedOnce
+                | Self::AllowedSession
+                | Self::AllowedAlways
+                | Self::Persisted
+                | Self::Persisting
+                | Self::PersistFailed
+        )
+    }
+}
+
+impl ToolConfirmation {
+    /// 裁决状态是唯一真相源。展示文案只负责显示，不参与语义判断。
+    pub fn resolved_outcome_state(&self) -> ConfirmationOutcomeState {
+        self.outcome_state
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolConfirmation {
     pub tool_name: String,
@@ -1129,6 +1509,20 @@ pub struct ToolConfirmation {
     pub is_dangerous: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// 裁决的结构化语义。展示文案仍留在 `outcome`，渲染与后续状态判断
+    /// 只读这里，不再对本地化字符串做大小写/子串猜测。
+    #[serde(default)]
+    pub outcome_state: ConfirmationOutcomeState,
+    /// **为什么这次被问** —— 卡片上的一行说明，回应「有时候要同意有时候不用」
+    /// 的困惑：用户看得出这次拦截来自哪一层，才不会把几种弹框混成一个谜。
+    ///
+    /// 由 `pass_gate` 按 `card_source` 填人话，`confirmation_bridge` 透传；
+    /// 工具警告可与 Auto 回退原因并存；`None` 表示没有额外的权限层说明。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 老会话没有展示元数据时保留原始原因，不靠本地化文案推断来源。
+    #[serde(default)]
+    pub presentation: ConfirmationPresentation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1173,17 +1567,39 @@ pub enum ConfirmationDetails {
         prompt: String,
     },
     AskUserQuestion {
-        question: String,
-        header: Option<String>,
-        options: Vec<AskUserQuestionOption>,
-        multi_select: bool,
+        /// 一次调用携带的多个问题（对标 Claude Code 的 `questions` 数组，一次至多 4 个）。
+        /// 旧的单问调用在构造时包成单元素数组。
+        questions: Vec<AskUserQuestionItem>,
     },
 }
 
-/// 向用户提问的选项
+/// 向用户提问选项里的一次调用中的一个疑问项。
+///
+/// 对标 Claude Code：一次 AskUserQuestion 调用可以带多个问题，逐个引导用户
+/// 回答；每个问题可以有自己的多选/单选语义和选项集。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AskUserQuestionItem {
+    pub question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub options: Vec<AskUserQuestionOption>,
+    #[serde(
+        default,
+        rename = "multiSelect",
+        alias = "multi_select",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub multi_select: bool,
+}
+
+/// 向用户提问的选项
+///
+/// `description` 容错默认空串：一些 LLM 只给 label 不给描述，反序列化直接失败
+/// 会让整个问题丢掉，比少一段描述更糟。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AskUserQuestionOption {
     pub label: String,
+    #[serde(default)]
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
@@ -1206,6 +1622,18 @@ pub enum UserChoice {
     Cancel,      // 取消
 }
 
+/// 多问题回答载荷里单个问题的答案。
+///
+/// 对标 Claude Code 的 `answers` 记录（问题文本 → 选项 label，
+/// 多选用逗号拼接），这里保留数组形式以保留多选语义。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AskUserAnswer {
+    pub question: String,
+    pub selected: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_input: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ToolConfirmationOutcome {
     ProceedOnce,
@@ -1218,28 +1646,55 @@ pub enum ToolConfirmationOutcome {
         answers: Vec<String>,
         text_input: Option<String>,
     },
+    /// User answered a multi-question AskUserQuestion call —
+    /// one entry per question, carrying each question's own selections.
+    /// 对标 Claude Code 的结构化 answers（问题 → 答案）。
+    UserAnswers {
+        answers: Vec<AskUserAnswer>,
+    },
 }
 // ============ 确认类型定义完成 ============
 
 /// 只读"查询类"工具：命中后可免确认直接执行（对标 Claude Code 的只读工具集）。
 ///
-/// 只认注册名 —— 调用方在进入策略引擎前已由 `canonical_tool_name` 归一。
+/// 名单里也收 **会话内状态管理** 工具（`TodoWrite` / `TaskUpdate` 这族）：
+/// 它们改的是进程内任务清单，不碰文件系统、不走网络 —— 每次都被弹确认
+/// 会让「记个待办」这种最小操作也要用户点头（日志现场：TodoWrite/TaskUpdate
+/// 合计被问了近 20 次，一半还是分类器超时后才问出来的）。
+///
+/// 名字先归一到**注册名**再比对 —— 策略引擎拿到的是模型原样发出的名字
+/// （`read` / `bash` 这类全小写写法都出现过），不归一的话只读工具会因为
+/// 大小写不同而被当成"要确认的工具"。
+///
+/// 只认注册名 —— 旧的下划线写法不是别名，是拼错的名字。
 pub fn is_safe_query_tool(tool_name: &str) -> bool {
     matches!(
-        tool_name,
+        crate::core::tools::constants::resolve_registered_tool_name(tool_name),
         "Read"
-            | "read_many_files"
-            | "ListDir"
+            | "ReadManyFiles"
+            | "LS"
             | "Glob"
             | "Grep"
             | "CodebaseSearch"
-            | "gh_pr_comments"
+            | "ToolSearch"
+            | "GhPrComments"
             | "TodoWrite"
-            | "mcp_list_servers"
-            | "mcp_list_tools"
-            | "mcp_search_tools"
-            | "mcp_tool_info"
-            | "mcp_refresh"
+            | "TaskGet"
+            | "TaskList"
+            | "TaskUpdate"
+            | "TaskOutput"
+            | "McpListServers"
+            | "McpListTools"
+            | "McpSearchTools"
+            | "McpToolInfo"
+            | "McpRefresh"
+            // 资源与提示词四件：列/读远端服务器暴露的静态内容，纯读
+            // （McpListResources / McpReadResource 的实现层已是 `is_read_only
+            // == true`，这里同步口径，让 Plan 档与 Auto 本地白名单同样认得）。
+            | "McpListResources"
+            | "McpReadResource"
+            | "McpListPrompts"
+            | "McpGetPrompt"
     )
 }
 
@@ -1248,10 +1703,15 @@ pub fn is_file_edit_tool(tool_name: &str) -> bool {
     crate::core::tools::constants::is_edit_tool_name(tool_name)
 }
 
-/// `acceptEdits` 模式下免确认的**只读** shell 命令。
+/// 只读 shell 命令 —— **所有审批模式**下都免确认。
 ///
-/// 刻意比 CC 的 "common filesystem commands" 保守：只放行纯读命令，少放行的代价
-/// 只是多一次确认，不会凭空多出一个风险面。
+/// 对标 Claude Code 的 "read-only commands"：*Claude Code recognizes a built-in
+/// set of Bash commands as read-only and runs them without a permission prompt
+/// in **every mode***。
+///
+/// 之前这条只挂在 `acceptEdits` 模式上，于是 `default` 模式里连 `ls` / `cat` /
+/// `git status` 都要弹确认 —— 用户每轮都被问"就看一下目录也要批？"，正是
+/// Claude Code 新版本把 auto 模式设为默认后大家抱怨的点。
 ///
 /// 三条硬性拒绝条件，因为它们都能把"只读"变成写入：
 /// - 重定向 `>` / `<`：能改文件
@@ -1293,8 +1753,53 @@ pub fn is_readonly_fs_command(tool_name: &str, args: &serde_json::Value) -> bool
                 .next()
                 .unwrap_or(program)
                 .trim_end_matches(".exe");
-            READONLY_FS_COMMANDS.contains(&program)
+            if READONLY_FS_COMMANDS.contains(&program) {
+                return true;
+            }
+            // `git` 单独放行不行 —— 它下面既有 `status` 也有 `push`/`reset --hard`。
+            is_readonly_git_command(segment)
         })
+}
+
+/// `git` 的**只读**子命令。
+///
+/// `git status` / `git log` / `git diff` 是纯读；`git push` / `git reset --hard`
+/// / `git clean -fd` 会写、会删 —— 所以 `git` 不能整条放行，只能按子命令挑。
+///
+/// 只放行"看"的子命令：`commit`/`push`/`reset`/`clean`/`checkout`/`merge`/
+/// `rebase`/`stash`/`tag`/`branch` 一律不放行（`git branch -d` 会删分支）。
+const READONLY_GIT_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "log",
+    "diff",
+    "show",
+    "blame",
+    "describe",
+    "shortlog",
+    "ls-files",
+    "rev-parse",
+    "cat-file",
+    "grep",
+    "whatchanged",
+    "annotate",
+];
+
+/// `git` 命令是否只读（只放行上面的子命令白名单）。
+fn is_readonly_git_command(segment: &str) -> bool {
+    let mut words = segment.split_whitespace();
+    let program = words.next().unwrap_or_default();
+    let program = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .trim_end_matches(".exe");
+    if program != "git" {
+        return false;
+    }
+    match words.next() {
+        Some(sub) => READONLY_GIT_SUBCOMMANDS.contains(&sub),
+        None => false,
+    }
 }
 
 /// Model information with provider details
@@ -1307,9 +1812,26 @@ pub struct ModelInfo {
     /// 模型的上下文窗口大小（tokens），从 API /models 端点提取（如果提供商返回）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
-    /// 模型是否支持 thinking/reasoning 功能
+    /// 模型单次响应的最大输出 token 数（`max_output_tokens` / `maxOutputTokens`）。
+    /// 0 表示 provider 未声明 —— 不许猜。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_output_tokens: u32,
+    /// 模型是否支持 reasoning（provider 显式声明，来自 `reasoning` /
+    /// `supportsReasoning` 字段）。缺省时由模型名启发式兜底，声明值优先。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    /// provider 声明支持的 reasoning 档位（`supported_reasoning_levels` /
+    /// `reasoning.supportedEfforts`）。空 = provider 没说，档位判定回落启发式。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
+    /// 模型是否支持 thinking/reasoning —— UI 展示用，声明值派生
+    /// （`supports_reasoning`），缺省走模型名启发式。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_thinking: Option<bool>,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 impl ModelInfo {
@@ -1319,6 +1841,9 @@ impl ModelInfo {
             provider: provider.into(),
             display_name: None,
             context_window: None,
+            max_output_tokens: 0,
+            supports_reasoning: None,
+            supported_efforts: Vec::new(),
             supports_thinking: None,
         }
     }
@@ -1333,8 +1858,23 @@ impl ModelInfo {
         self
     }
 
+    pub fn with_max_output_tokens(mut self, tokens: u32) -> Self {
+        self.max_output_tokens = tokens;
+        self
+    }
+
     pub fn with_supports_thinking(mut self, supports: bool) -> Self {
         self.supports_thinking = Some(supports);
+        self
+    }
+
+    pub fn with_supports_reasoning(mut self, supports: bool) -> Self {
+        self.supports_reasoning = Some(supports);
+        self
+    }
+
+    pub fn with_supported_efforts(mut self, efforts: Vec<String>) -> Self {
+        self.supported_efforts = efforts;
         self
     }
 
@@ -1353,7 +1893,97 @@ impl ModelInfo {
 }
 
 #[cfg(test)]
+mod confirmation_outcome_state_tests {
+    use super::*;
+
+    fn conf(outcome: Option<&str>) -> ToolConfirmation {
+        ToolConfirmation {
+            tool_name: "Bash".into(),
+            operation_type: ConfirmationType::Generic,
+            details: ConfirmationDetails::Generic {
+                title: "Permission required: Bash".into(),
+                prompt: "ls".into(),
+            },
+            is_dangerous: false,
+            outcome: outcome.map(str::to_string),
+            outcome_state: Default::default(),
+            reason: None,
+            presentation: Default::default(),
+        }
+    }
+
+    #[test]
+    fn explicit_state_wins_over_any_display_text() {
+        let mut confirmation = conf(Some("anything at all"));
+        confirmation.outcome_state = ConfirmationOutcomeState::Cancelled;
+        assert_eq!(
+            confirmation.resolved_outcome_state(),
+            ConfirmationOutcomeState::Cancelled
+        );
+    }
+
+    #[test]
+    fn display_text_never_infers_semantics() {
+        assert_eq!(
+            conf(Some("please cancel my subscription")).resolved_outcome_state(),
+            ConfirmationOutcomeState::Pending
+        );
+        assert_eq!(
+            conf(Some("Allowed but not really")).resolved_outcome_state(),
+            ConfirmationOutcomeState::Pending
+        );
+        assert_eq!(
+            conf(None).resolved_outcome_state(),
+            ConfirmationOutcomeState::Pending
+        );
+    }
+
+    #[test]
+    fn outcome_state_survives_serialization() {
+        let mut confirmation = conf(Some("anything"));
+        confirmation.outcome_state = ConfirmationOutcomeState::AllowedSession;
+        let json = serde_json::to_string(&confirmation).unwrap();
+        let restored: ToolConfirmation = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored.resolved_outcome_state(),
+            ConfirmationOutcomeState::AllowedSession
+        );
+    }
+}
+
+#[cfg(test)]
+mod tool_result_display_tests {
+    use super::ToolResult;
+
+    #[test]
+    fn failed_output_keeps_details_without_losing_or_repeating_the_error() {
+        let mut result = ToolResult {
+            success: false,
+            output: Some("compiler diagnostics".into()),
+            error: Some("Exit code: 1".into()),
+            data: None,
+            llm_content: None,
+        };
+        assert_eq!(
+            result.display_output(),
+            "Exit code: 1\ncompiler diagnostics"
+        );
+        result.output = Some("Exit code: 1\ncompiler diagnostics".into());
+        assert_eq!(
+            result.display_output(),
+            "Exit code: 1\ncompiler diagnostics"
+        );
+        result.output = Some("  ".into());
+        assert_eq!(result.display_output(), "Exit code: 1");
+        result.success = true;
+        result.output = Some("normal output".into());
+        assert_eq!(result.display_output(), "normal output");
+    }
+}
+
+#[cfg(test)]
 mod thinking_effort_tests {
+    use super::ApprovalMode;
     use super::ThinkingEffort;
 
     #[test]
@@ -1361,9 +1991,12 @@ mod thinking_effort_tests {
         // 四档的符号必须互不相同，否则状态栏上看不出按 Alt+T 到底动没动
         let gears = [
             ThinkingEffort::Off,
+            ThinkingEffort::Auto,
             ThinkingEffort::Low,
             ThinkingEffort::Medium,
             ThinkingEffort::High,
+            ThinkingEffort::Xhigh,
+            ThinkingEffort::Max,
         ];
         let mut symbols: Vec<&str> = gears.iter().map(|g| g.symbol()).collect();
         symbols.sort_unstable();
@@ -1384,11 +2017,87 @@ mod thinking_effort_tests {
     #[test]
     fn cycling_all_gears_returns_to_the_start() {
         let mut gear = ThinkingEffort::Off;
-        for _ in 0..5 {
+        for _ in 0..7 {
             gear = gear.next();
         }
         assert!(matches!(gear, ThinkingEffort::Off));
-        // High 的下一档必须是新增的 Xhigh，不能跳回 Off
+        // 刻度不跳档：High → Xhigh → Max 逐级上升，Max 之后才回到 Off
+        assert!(matches!(ThinkingEffort::Off.next(), ThinkingEffort::Auto));
+        assert!(matches!(ThinkingEffort::Auto.next(), ThinkingEffort::Low));
         assert!(matches!(ThinkingEffort::High.next(), ThinkingEffort::Xhigh));
+        assert!(matches!(ThinkingEffort::Xhigh.next(), ThinkingEffort::Max));
+    }
+
+    /// 验证命令统一走 Bash，不再通过旧工具名获得只读豁免。
+    #[test]
+    fn retired_verification_tools_are_not_safe_queries() {
+        for name in ["GetDiagnostics", "RunTests", "Bash"] {
+            assert!(!crate::types::is_safe_query_tool(name));
+            assert!(!crate::core::tools::constants::is_read_only_tool_name(name));
+        }
+    }
+
+    /// 审批档位的 slug 必须**唯一** —— 加上 `Auto` 档位之后，
+    /// "auto" 这个名字曾经同时指 `Default`（旧显示名）和新的 auto 档位。
+    ///
+    /// 断言的是"两两不同"，而不是逐个写死期望值：将来再加档位时，
+    /// 忘了给新档位一个 slug，这��测试会立刻指出重复的那个。
+    #[test]
+    fn approval_mode_slugs_are_unique() {
+        let modes = [
+            ApprovalMode::Default,
+            ApprovalMode::AcceptEdits,
+            ApprovalMode::Plan,
+            ApprovalMode::BypassPermissions,
+            ApprovalMode::DontAsk,
+            ApprovalMode::Auto,
+        ];
+
+        let mut slugs: Vec<&str> = modes.iter().map(|m| m.as_str()).collect();
+        let total = slugs.len();
+        slugs.sort_unstable();
+        slugs.dedup();
+        assert_eq!(slugs.len(), total, "审批档位的 slug 必须互不相同");
+    }
+
+    /// 显示标签同样必须唯一 —— 同一个词不能指两个档位。
+    #[test]
+    fn approval_mode_labels_are_unique() {
+        let modes = [
+            ApprovalMode::Default,
+            ApprovalMode::AcceptEdits,
+            ApprovalMode::Plan,
+            ApprovalMode::BypassPermissions,
+            ApprovalMode::DontAsk,
+            ApprovalMode::Auto,
+        ];
+
+        let mut labels: Vec<&str> = modes.iter().map(|m| m.label()).collect();
+        let total = labels.len();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), total, "审批档位的显示标签必须互不相同");
+    }
+
+    /// slug 必须能被 `approval_mode_from_str` 解析回来 —— 那是设置项、
+    /// 命令行与 `/permissions` 共用的别名口径，两边对不上就有一边失效。
+    #[test]
+    fn approval_mode_slugs_round_trip_through_the_alias_parser() {
+        for mode in [
+            ApprovalMode::Default,
+            ApprovalMode::AcceptEdits,
+            ApprovalMode::Plan,
+            ApprovalMode::BypassPermissions,
+            ApprovalMode::DontAsk,
+            ApprovalMode::Auto,
+        ] {
+            let policy_mode: crate::core::policy::types::ApprovalMode = mode.clone().into();
+            assert_eq!(
+                crate::core::policy::approval_mode_from_str(mode.as_str()),
+                Some(policy_mode),
+                "{} 的 slug 解析不回来",
+                mode.as_str()
+            );
+        }
     }
 }

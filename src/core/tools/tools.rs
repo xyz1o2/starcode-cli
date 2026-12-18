@@ -17,6 +17,15 @@ pub enum LocationType {
     Execute,
 }
 
+/// 工具额外暴露的可查询信息。
+///
+/// 见 [`BaseDeclarativeTool::extras`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolExtras {
+    /// `Skill` 工具管着的 skill 名字（用户自定义 agent + 用户 SKILL.md）。
+    SkillNames(Vec<String>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     Read,
@@ -89,9 +98,89 @@ pub enum ConfirmationType {
     Ask,
 }
 
+/// 工具执行前的命令审批入口；批准值只能由执行器构造。
+#[async_trait::async_trait]
+pub trait CommandApproval: Send + Sync {
+    async fn approve_command(
+        &self,
+        command: &str,
+        cwd: &std::path::Path,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<ApprovedCommand, String>;
+}
+
+/// 命令、工作目录与审批结果绑定，不允许执行阶段重新解析模板。
+#[derive(Debug, Clone)]
+pub struct ApprovedCommand {
+    command: String,
+    cwd: std::path::PathBuf,
+}
+
+impl ApprovedCommand {
+    pub(crate) fn new(command: String, cwd: std::path::PathBuf) -> Self {
+        Self { command, cwd }
+    }
+
+    pub async fn execute(
+        &self,
+        timeout: std::time::Duration,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<String, String> {
+        crate::core::tools::shell::run_controlled_command(&self.command, &self.cwd, timeout, signal)
+            .await
+    }
+}
+
 pub trait ToolInvocation: Send + Sync {
+    /// 绑定真实工具调用身份，供派生任务的 UI 去重使用，不来自模型参数。
+    fn set_originating_tool_call(&mut self, _call: &crate::types::StarToolCall) {}
+
+    /// 由执行器注入本地用户调用来源；不得从模型工具参数恢复。
+    fn set_user_invoked(&mut self, _user_invoked: bool) {}
+
+    /// 具备独立有效执行预算的编排器可替代外层 watchdog；普通工具始终使用默认值。
+    fn manages_execution_budget(&self) -> bool {
+        false
+    }
+
+    /// 准备与审批不计入执行 watchdog；默认工具无需准备。
+    fn preflight<'a>(
+        &'a mut self,
+        _approval: &'a dyn CommandApproval,
+        _signal: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// 真实调用方的目录与工具范围，不使用共享注册表里的旧配置。
+    fn set_agent_parent_config(&mut self, _config: &crate::core::config::Config) {}
+
+    /// 执行器提供真实调用方的结构化历史，只有 Agent 的 fork 路径消费。
+    /// 不从模型参数反序列化，避免伪造父会话或污染共享工具注册表。
+    fn set_agent_parent_context(&mut self, _messages: Arc<Vec<crate::types::StarMessage>>) {}
+
+    /// 从真实调用方继承当前客户端；共享注册表中的启动快照可能已经过时。
+    fn set_agent_parent_client(&mut self, _client: &crate::llm::client::StarClient) {}
+
+    /// 从真实调用方继承当前逻辑回合冻结的思考力度。
+    fn set_agent_parent_thinking_effort(&mut self, _effort: crate::types::ThinkingEffort) {}
+
+    /// 从真实调用方继承消息 hub 中的发件身份。
+    fn set_agent_parent_identity(&mut self, _identity: Option<String>) {}
+
     fn get_description(&self) -> String;
     fn tool_locations(&self) -> Vec<ToolLocation>;
+
+    /// 执行前冻结的实际参数；策略、确认卡和授权签名必须查看同一份调用。
+    /// 默认沿用模型参数，不由工具名称猜测隐含命令。
+    fn permission_arguments(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// 额外的分类证据，不代表用户授权，也不能进入远端工具的参数正文。
+    fn classification_context(&self) -> Option<serde_json::Value> {
+        None
+    }
     fn should_confirm_execute(
         &self,
         _abort_signal: Option<&tokio_util::sync::CancellationToken>,
@@ -143,6 +232,23 @@ pub trait BaseDeclarativeTool: Send + Sync {
 
     fn is_read_only(&self) -> bool {
         false
+    }
+
+    /// 必须由用户现场决定，不能用分类器或通用授权代替交互。
+    fn requires_user_interaction(&self) -> bool {
+        false
+    }
+
+    /// 这个工具**额外提供**的可查询信息（默认没有）。
+    ///
+    /// 注册表里存的是 `Arc<dyn BaseDeclarativeTool>`，有些查询需要工具
+    /// **自己**才知道的信息 —— 比如「`Skill` 工具管着哪些 skill 名」。
+    /// 不给 `as_any`（那要 80 多个实现都改）也不靠 `name()` 猜（那拿不到
+    /// 列表），于是用这个可选钩子：只有需要暴露额外信息的工具才实现它。
+    ///
+    /// 当前唯一的使用者：`Skill` 工具 → `SkillExtras::SkillNames`。
+    fn extras(&self) -> Option<ToolExtras> {
+        None
     }
 
     fn permission_cache_identity(&self) -> Option<String> {

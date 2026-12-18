@@ -27,6 +27,9 @@
 //! 自动判断猜错时用 `STAR_THINKING_DIALECT` 强制指定方言，
 //! `STAR_THINKING_EFFORT` 仍然作为没设过会话档位时的默认值。
 
+mod auto_effort;
+pub use auto_effort::resolve_effort_for_request;
+
 use crate::types::ThinkingEffort;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -39,25 +42,43 @@ pub const ENV_STAR_THINKING_DIALECT: &str = "STAR_THINKING_DIALECT";
 /// 处理 `AgentRequest::SetThinkingEffort` 时，读取方是构造请求时。
 static SESSION_EFFORT: AtomicU8 = AtomicU8::new(UNSET);
 
+/// **本轮**思考力度（skill 的 `effort` frontmatter 字段）。
+///
+/// 与 `SESSION_EFFORT` 的区别是**生命周期**：
+/// - `SESSION_EFFORT` = 整个会话（用户 `/effort` 选的）
+/// - `TURN_EFFORT` = 只到下一条用户消息为止
+///
+/// Claude Code 语义（<https://code.claude.com/docs/en/skills>）：
+/// "Effort level for the rest of the current turn. Overrides the session
+/// effort level, but not the `CLAUDE_CODE_EFFORT_LEVEL` environment variable."
+///
+/// 写方是 skill 执行；清空在下一条用户消息开始时（与 `allowed-tools`
+/// 的 per-turn 表同一个时机）。
+static TURN_EFFORT: AtomicU8 = AtomicU8::new(UNSET);
+
 const UNSET: u8 = 0;
 
 fn encode(effort: &ThinkingEffort) -> u8 {
     match effort {
         ThinkingEffort::Off => 1,
+        ThinkingEffort::Auto => 7,
         ThinkingEffort::Low => 2,
         ThinkingEffort::Medium => 3,
         ThinkingEffort::High => 4,
         ThinkingEffort::Xhigh => 5,
+        ThinkingEffort::Max => 6,
     }
 }
 
 fn decode(raw: u8) -> Option<ThinkingEffort> {
     match raw {
         1 => Some(ThinkingEffort::Off),
+        7 => Some(ThinkingEffort::Auto),
         2 => Some(ThinkingEffort::Low),
         3 => Some(ThinkingEffort::Medium),
         4 => Some(ThinkingEffort::High),
         5 => Some(ThinkingEffort::Xhigh),
+        6 => Some(ThinkingEffort::Max),
         _ => None,
     }
 }
@@ -72,16 +93,36 @@ pub fn parse_effort(raw: &str) -> Option<ThinkingEffort> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "disable" | "disabled" | "false" | "0" => Some(ThinkingEffort::Off),
         "low" | "minimal" | "think" => Some(ThinkingEffort::Low),
-        "medium" | "mid" | "auto" | "on" | "true" => Some(ThinkingEffort::Medium),
+        "auto" => Some(ThinkingEffort::Auto),
+        "medium" | "mid" | "on" | "true" => Some(ThinkingEffort::Medium),
         "high" => Some(ThinkingEffort::High),
-        // xhigh / max / ultrathink 都归到最高扩展档（对标各家旗舰档位词表）
-        "xhigh" | "max" | "ultra" | "ultrathink" => Some(ThinkingEffort::Xhigh),
+        // xhigh / ultrathink 归扩展档；max 是独立档（对标 CC 的 `max`），
+        // 仅在 provider 声明白名单里原词下发，否则 clamp 降档。
+        "xhigh" | "ultra" | "ultrathink" => Some(ThinkingEffort::Xhigh),
+        "max" => Some(ThinkingEffort::Max),
         _ => None,
     }
 }
 
-/// 当前生效档位：会话设置 > `STAR_THINKING_EFFORT` > `Off`。
+/// 设置**本轮**档位（skill 的 `effort` 字段）。
+pub fn set_turn_effort(effort: &ThinkingEffort) {
+    TURN_EFFORT.store(encode(effort), Ordering::Relaxed);
+}
+
+/// 清空本轮档位（下一条用户消息开始时调用）。
+pub fn clear_turn_effort() {
+    TURN_EFFORT.store(UNSET, Ordering::Relaxed);
+}
+
+/// 当前生效档位：本轮 > 会话设置 > `STAR_THINKING_EFFORT` > `Off`。
+///
+/// 本轮优先级最高 —— skill 是在**当前**这次任务里显式要求的，
+/// 应当压过用户之前的会话级选择（但压不过环境变量之外的东西：
+/// 环境变量是全局默认值，会话设置本来就压它）。
 pub fn current_effort() -> ThinkingEffort {
+    if let Some(effort) = decode(TURN_EFFORT.load(Ordering::Relaxed)) {
+        return effort;
+    }
     if let Some(effort) = decode(SESSION_EFFORT.load(Ordering::Relaxed)) {
         return effort;
     }
@@ -89,6 +130,33 @@ pub fn current_effort() -> ThinkingEffort {
         .ok()
         .and_then(|raw| parse_effort(&raw))
         .unwrap_or_default()
+}
+
+/// 测试临时覆盖全局档位，退出作用域（含 panic）时还原原始未设置状态。
+/// 库测试仍需串行运行，避免其他读者观察到临时值。
+#[cfg(test)]
+pub(crate) struct TestEffortGuard {
+    session: u8,
+    turn: u8,
+}
+
+#[cfg(test)]
+impl TestEffortGuard {
+    pub(crate) fn new(effort: &ThinkingEffort) -> Self {
+        let guard = Self {
+            session: SESSION_EFFORT.swap(encode(effort), Ordering::Relaxed),
+            turn: TURN_EFFORT.swap(UNSET, Ordering::Relaxed),
+        };
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEffortGuard {
+    fn drop(&mut self) {
+        SESSION_EFFORT.store(self.session, Ordering::Relaxed);
+        TURN_EFFORT.store(self.turn, Ordering::Relaxed);
+    }
 }
 
 // ── provider 画像与方言 ────────────────────────────────────────────
@@ -110,6 +178,10 @@ pub struct ProviderProfile<'a> {
     pub model: &'a str,
     pub base_url: Option<&'a str>,
     pub provider_name: Option<&'a str>,
+    /// provider store 里的 id（`local` / `opencode`…）。能力缓存
+    /// （`/models` 声明的 max_output_tokens、reasoning 档位）按
+    /// provider + model 查询，缺这个键就查不到声明值。
+    pub provider_id: Option<&'a str>,
 }
 
 /// 各家开思考的字段长得完全不一样，只能挑一种发。
@@ -270,13 +342,15 @@ pub fn resolve_dialect(profile: &ProviderProfile<'_>) -> ThinkingDialect {
 
 // ── 档位 → 参数 ───────────────────────────────────────────────────
 
-/// `low` / `medium` / `high` / `xhigh` 四个词。`Off` 不会走到这里（调用点已判空）。
+/// 五档词表。`Off` 不会走到这里（调用点已判空）。
 fn effort_word(effort: &ThinkingEffort) -> &'static str {
     match effort {
         ThinkingEffort::Off | ThinkingEffort::Low => "low",
-        ThinkingEffort::Medium => "medium",
+        // Auto 在请求入口解析；直接调用方言编码时保留 Medium 降级。
+        ThinkingEffort::Auto | ThinkingEffort::Medium => "medium",
         ThinkingEffort::High => "high",
         ThinkingEffort::Xhigh => "xhigh",
+        ThinkingEffort::Max => "max",
     }
 }
 
@@ -307,12 +381,48 @@ fn supports_xhigh(kind: ProviderKind, model: &str) -> bool {
     }
 }
 
-/// 发到请求体里的最终档位词：`Xhigh` 在不支持的模型上自动降为 `high`。
-fn effective_word(kind: ProviderKind, model: &str, effort: &ThinkingEffort) -> &'static str {
+/// 发到请求体里的最终档位词。
+///
+/// 扩展档（`xhigh` / `max`）在 provider 不认时逐级 clamp —— 宁可降档也不要
+/// 整轮 400。判定顺序是声明优先：`/models` 给出过 `supported_reasoning_levels`
+/// 白名单就照它判（`ProviderProfile.provider_id` 是入库键），没给过才落到
+/// 模型名启发式。clamp 阶梯：max → xhigh → high。
+fn effective_word(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -> &'static str {
     match effort {
-        ThinkingEffort::Xhigh if !supports_xhigh(kind, model) => "high",
+        ThinkingEffort::Max if !supports_effort_for(profile, effort) => "xhigh",
+        ThinkingEffort::Xhigh if !supports_effort_for(profile, effort) => "high",
         other => effort_word(other),
     }
+}
+
+/// 该档位对当前 provider + model 是否合法。
+///
+/// 声明列表优先：provider 在 `/models` 里报过档位白名单时，白名单就是答案
+/// —— 声明里没有的就是不认，不再按模型名猜。白名单缺席才走启发式
+/// （`supports_xhigh`）。
+fn supports_effort_for(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -> bool {
+    let capability = profile.provider_id.and_then(|pid| {
+        crate::agent::model_catalog::get_cached_reasoning_capability(Some(pid), profile.model)
+    });
+    if let Some(capability) = capability {
+        if !capability.efforts.is_empty() {
+            // 白名单里存的是 provider 的原词，比对大小写不敏感。
+            let word = effort_word(effort);
+            return capability
+                .efforts
+                .iter()
+                .any(|declared| declared.eq_ignore_ascii_case(word));
+        }
+        // 声明了能力但没给档位表：二进制场景（只说"支持思考"），
+        // low/medium/high 一律认，扩展档仍走启发式。
+        return match effort {
+            ThinkingEffort::Max | ThinkingEffort::Xhigh => {
+                supports_xhigh(profile.kind, profile.model)
+            }
+            _ => true,
+        };
+    }
+    supports_xhigh(profile.kind, profile.model)
 }
 
 /// `(budget_tokens, max_tokens)`。`budget_tokens` 必须小于 `max_tokens`，
@@ -321,9 +431,13 @@ fn effective_word(kind: ProviderKind, model: &str, effort: &ThinkingEffort) -> &
 fn budget_ladder(effort: &ThinkingEffort) -> (u64, u64) {
     match effort {
         ThinkingEffort::Off | ThinkingEffort::Low => (4_096, 16_384),
-        ThinkingEffort::Medium => (10_000, 24_576),
+        ThinkingEffort::Auto | ThinkingEffort::Medium => (10_000, 24_576),
         ThinkingEffort::High => (24_576, 32_000),
         ThinkingEffort::Xhigh => (30_720, 32_000),
+        // Max 档：预算顶格。这里的 (budget, max_tokens) 只在 AnthropicBudget
+        // 方言消费 —— 32000 上限是老一代模型的握手线；声明 max_output_tokens
+        // 更大的模型由 request 构造层（declared > budget 的 raise 分支）放大。
+        ThinkingEffort::Max => (30_720, 32_000),
     }
 }
 
@@ -363,7 +477,7 @@ pub fn thinking_params(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -
                     .insert("thinking".to_string(), json!({ "type": "adaptive" }));
                 params.extra.insert(
                     "output_config".to_string(),
-                    json!({ "effort": effective_word(profile.kind, profile.model, effort) }),
+                    json!({ "effort": effective_word(profile, effort) }),
                 );
             }
         }
@@ -381,7 +495,7 @@ pub fn thinking_params(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -
             if on {
                 params.extra.insert(
                     "reasoning_effort".to_string(),
-                    json!(effective_word(profile.kind, profile.model, effort)),
+                    json!(effective_word(profile, effort)),
                 );
             }
         }
@@ -389,7 +503,7 @@ pub fn thinking_params(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -
             if on {
                 params.extra.insert(
                     "reasoning".to_string(),
-                    json!({ "effort": effective_word(profile.kind, profile.model, effort) }),
+                    json!({ "effort": effective_word(profile, effort) }),
                 );
             }
         }
@@ -428,12 +542,77 @@ mod tests {
             model,
             base_url: if host.is_empty() { None } else { Some(host) },
             provider_name: None,
+            provider_id: None,
         }
     }
 
     fn params(kind: ProviderKind, model: &str, host: &str, effort: ThinkingEffort) -> Value {
         let p = profile(kind, model, host);
         Value::Object(thinking_params(&p, &effort).extra)
+    }
+
+    /// 带 provider_id 的画像：声明白名单按 provider + model 入库，
+    /// 测试要能命中缓存键。名字带前缀避免撞上其它测试的入库条目。
+    fn seed_declared(model: &str, efforts: &[&str]) -> String {
+        let provider_id = format!("thinking-test-{model}");
+        crate::agent::model_catalog::for_testing_seed_reasoning_capability(
+            Some(&provider_id),
+            model,
+            true,
+            efforts.iter().map(|e| e.to_string()).collect(),
+        );
+        provider_id
+    }
+
+    fn declared_profile<'a>(kind: ProviderKind, model: &'a str) -> ProviderProfile<'a> {
+        ProviderProfile {
+            kind,
+            model,
+            base_url: None,
+            provider_name: None,
+            // 测试里 provider_id 与 model 一一对应（seed_declared 命名规则）
+            provider_id: Some(Box::leak(format!("thinking-test-{model}").into_boxed_str())),
+        }
+    }
+
+    #[test]
+    fn max_is_sent_verbatim_only_when_the_provider_declares_it() {
+        let _guard = SERIAL.lock().unwrap();
+        let _pid = seed_declared("decl-max-model", &["low", "high", "max"]);
+        let p = declared_profile(ProviderKind::Compatible, "decl-max-model");
+        // 声明了 max：原词下发
+        assert_eq!(
+            effective_word(&p, &ThinkingEffort::Max),
+            "max",
+            "declared max must be sent verbatim"
+        );
+        // 同一 provider 声明细表里没有 xhigh：clamp 到 high
+        assert_eq!(
+            effective_word(&p, &ThinkingEffort::Xhigh),
+            "high",
+            "undeclared xhigh must clamp per the ladder"
+        );
+        assert_eq!(effective_word(&p, &ThinkingEffort::Medium), "medium");
+    }
+
+    #[test]
+    fn an_undeclared_max_clamps_to_xhigh_then_high() {
+        let _guard = SERIAL.lock().unwrap();
+        // 无声明列表（启发式）：非旗舰模型两个扩展档都 clamp
+        let p = profile(ProviderKind::Compatible, "some-普通的-model", "");
+        assert_eq!(effective_word(&p, &ThinkingEffort::Max), "xhigh");
+        assert_eq!(effective_word(&p, &ThinkingEffort::Xhigh), "high");
+    }
+
+    #[test]
+    fn declared_bool_without_levels_treats_low_medium_high_as_legal() {
+        let _guard = SERIAL.lock().unwrap();
+        let _pid = seed_declared("decl-bool-model", &[]);
+        let p = declared_profile(ProviderKind::Compatible, "decl-bool-model");
+        // 声明了 reasoning 但没给档位表：低档全认，扩展档走启发式
+        assert_eq!(effective_word(&p, &ThinkingEffort::Low), "low");
+        assert_eq!(effective_word(&p, &ThinkingEffort::High), "high");
+        assert_eq!(effective_word(&p, &ThinkingEffort::Max), "xhigh");
     }
 
     #[test]
@@ -446,9 +625,27 @@ mod tests {
     }
 
     #[test]
+    fn every_effort_survives_encoding_including_max() {
+        for effort in [
+            ThinkingEffort::Off,
+            ThinkingEffort::Auto,
+            ThinkingEffort::Low,
+            ThinkingEffort::Medium,
+            ThinkingEffort::High,
+            ThinkingEffort::Xhigh,
+            ThinkingEffort::Max,
+        ] {
+            assert_eq!(decode(encode(&effort)), Some(effort));
+        }
+        assert_eq!(decode(UNSET), None);
+        assert_eq!(decode(u8::MAX), None);
+    }
+
+    #[test]
     fn effort_strings_parse_the_way_the_commands_spell_them() {
         assert_eq!(parse_effort("OFF"), Some(ThinkingEffort::Off));
         assert_eq!(parse_effort(" none "), Some(ThinkingEffort::Off));
+        assert_eq!(parse_effort("AUTO"), Some(ThinkingEffort::Auto));
         assert_eq!(parse_effort("medium"), Some(ThinkingEffort::Medium));
         assert_eq!(parse_effort("high"), Some(ThinkingEffort::High));
         assert_eq!(parse_effort("xhigh"), Some(ThinkingEffort::Xhigh));

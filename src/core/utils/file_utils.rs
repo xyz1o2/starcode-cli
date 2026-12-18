@@ -246,7 +246,7 @@ pub async fn read_file_with_encoding_async(path: &Path) -> std::io::Result<Strin
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || read_file_with_encoding_io(&path))
         .await
-        .map_err(|join_err| std::io::Error::new(std::io::ErrorKind::Other, join_err.to_string()))?
+        .map_err(|join_err| std::io::Error::other(join_err.to_string()))?
 }
 
 /// 读取文件并自动检测编码
@@ -284,7 +284,7 @@ pub fn process_file_read_blocking(
 
     // If user specifies a limit, use it directly (line-based)
     // If user doesn't specify, use dynamic char-based limit
-    let (end_line, is_token_limited) = if let Some(user_limit) = limit {
+    let (end_line, _is_token_limited) = if let Some(user_limit) = limit {
         // User explicitly specified line limit — use it directly
         let end = (offset + user_limit).min(total_lines);
         (end, false)

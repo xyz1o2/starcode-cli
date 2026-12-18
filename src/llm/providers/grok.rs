@@ -3,16 +3,12 @@
 /// 对标claude-code-main的grok/
 /// 支持xAI Grok API
 use async_trait::async_trait;
-use futures::Stream;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
-use std::pin::Pin;
 
-use super::{LlmClient, LlmConfig, LlmError, LlmEvent, LlmProvider};
+use super::{LlmClient, LlmError};
 use crate::llm::ModelInfo;
-use crate::types::{
-    StarChoice, StarMessage, StarResponse, StarTool, StarToolCall, StarToolCallFunction, StarUsage,
-};
+use crate::types::{StarChoice, StarMessage, StarResponse, StarTool, StarUsage};
 
 /// Grok配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,7 +86,7 @@ impl LlmClient for GrokProvider {
     async fn chat_completion(
         &self,
         messages: Vec<StarMessage>,
-        tools: Option<Vec<StarTool>>,
+        _tools: Option<Vec<StarTool>>,
     ) -> Result<StarResponse, Box<dyn Error + Send + Sync>> {
         let url = format!("{}/v1/chat/completions", self.config.api_endpoint);
 
@@ -104,7 +100,7 @@ impl LlmClient for GrokProvider {
             })
             .collect();
 
-        let mut request_body = serde_json::json!({
+        let request_body = serde_json::json!({
             "model": self.config.model,
             "messages": messages_json,
             "max_tokens": self.config.max_tokens,

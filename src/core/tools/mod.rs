@@ -4,13 +4,12 @@
 pub mod agent_tool;
 pub mod ask_user_question;
 pub mod background_task;
+pub mod bash_tasks;
 pub mod brief;
-pub mod code_graph_tool;
 pub mod codebase_search;
 pub mod constants;
 pub mod cron;
 pub mod cross_agent;
-pub mod diagnostics;
 pub mod diff_options;
 pub mod edit;
 pub mod enter_plan_mode;
@@ -23,14 +22,9 @@ pub mod git_pr_subscribe;
 pub mod git_rewind;
 mod git_utils;
 pub mod glob;
-/// GrepTool：ensure_fallback_core_tools 的兜底实现（主实现是 crate::tools::search::SearchTool）。
-pub mod grep;
 pub mod ls;
 pub mod mcp_auth;
 pub mod mcp_resources;
-/// MemoryTool 结构体已废弃未注册（实现见 crate::tools::memory），
-/// 但 get_global_memory_file_path 等路径辅助函数仍被 agent::context 使用。
-pub mod memory_tool;
 pub mod modifiable_tool;
 pub mod monitor;
 pub mod multi_edit;
@@ -41,10 +35,11 @@ pub mod read_file;
 pub mod read_many;
 pub mod readability_safe;
 pub mod remote_trigger;
+pub mod repo_map_tool;
 pub mod result_budget;
 pub mod ripgrep;
 pub mod rtk;
-pub mod run_tests;
+pub mod runtime_supervisor;
 pub mod schedule_wakeup;
 pub mod self_config;
 pub mod shell;
@@ -54,6 +49,8 @@ pub mod snip;
 pub mod suggest_pr;
 pub mod task_management;
 pub mod tasks;
+#[cfg(test)]
+pub mod tool_name_consistency;
 pub mod tool_registry;
 pub mod tool_search;
 pub mod tools;

@@ -1,0 +1,43 @@
+─── 80x24 ───
+  0│                                                                                │
+  1│                                                                                │
+  2│                                                                                │
+  3│  ╭ Subagent models ─────────────────────────────────────────────────────────╮  │
+  4│  │Filter                                                                    │  │
+  5│  │Provider: local · Main model unchanged                                    │  │
+  6│  │Select a setting and press Enter to change it.                            │  │
+  7│  │  Selection policy                                                        │  │
+  8│  │    Inherit parent model                                                  │  │
+  9│  │  Tier models                                                             │  │
+ 10│  │    Light: aws-quick/smart                                                │  │
+ 11│  │    Balanced: aws-quick/balanced                                          │  │
+ 12│  │    Powerful: aws-quick/advanced                                          │  │
+ 13│  │  ← Back   Esc                                                            │  │
+ 14│  │Use the parent model unless the agent has its own default                 │  │
+ 15│  │                                                                          │  │
+ 16│  │                                                                          │  │
+ 17│  │Up/Down Move · Enter Change · Esc Back                                    │  │
+ 18│  ╰──────────────────────────────────────────────────────────────────────────╯  │
+ 19│                                                                                │
+ 20│                                                                                │
+ 21│                                                                                │
+ 22│                                                                                │
+ 23│                                                                                │
+
+─── styles ───
+  3│0-1 plain · 2 fg:darkgray · 3-19 fg:rgb(153,153,153) · 20-77 fg:darkgray · 78-79 plain│
+  4│0-1 plain · 2 fg:darkgray · 3-8 fg:rgb(80,80,80) · 9 reversed,fg:white · 10-76 plain · 77 fg:darkgray · 78-79 plain│
+  5│0-1 plain · 2 fg:darkgray · 3-76 fg:rgb(153,153,153) · 77 fg:darkgray · 78-79 plain│
+  6│0-1 plain · 2 fg:darkgray · 3-76 fg:rgb(153,153,153) · 77 fg:darkgray · 78-79 plain│
+  7│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-20 fg:rgb(153,153,153) · 21-76 plain · 77 fg:darkgray · 78-79 plain│
+  8│0-1 plain · 2 fg:darkgray · 3-6 bold,bg:rgb(38,79,120) · 7-26 bold,fg:white,bg:rgb(38,79,120) · 27-76 bold,bg:rgb(38,79,120) · 77 fg:darkgray · 78-79 plain│
+  9│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-15 fg:rgb(153,153,153) · 16-76 plain · 77 fg:darkgray · 78-79 plain│
+ 10│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-28 fg:white · 29-76 plain · 77 fg:darkgray · 78-79 plain│
+ 11│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-34 fg:white · 35-76 plain · 77 fg:darkgray · 78-79 plain│
+ 12│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-34 fg:white · 35-76 plain · 77 fg:darkgray · 78-79 plain│
+ 13│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-10 fg:white · 11-12 plain · 13-17 bold,fg:white,bg:rgb(80,80,80) · 18-76 plain · 77 fg:darkgray · 78-79 plain│
+ 14│0-1 plain · 2 fg:darkgray · 3-76 fg:rgb(153,153,153) · 77 fg:darkgray · 78-79 plain│
+ 15│0-1 plain · 2 fg:darkgray · 3-76 fg:rgb(153,153,153) · 77 fg:darkgray · 78-79 plain│
+ 16│0-1 plain · 2 fg:darkgray · 3-76 fg:rgb(153,153,153) · 77 fg:darkgray · 78-79 plain│
+ 17│0-1 plain · 2 fg:darkgray · 3-76 fg:rgb(80,80,80) · 77 fg:darkgray · 78-79 plain│
+ 18│0-1 plain · 2-77 fg:darkgray · 78-79 plain│

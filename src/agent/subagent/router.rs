@@ -3,9 +3,7 @@
 //! 对标 CCB sub-agents.mdx §路由规则 + coordinator-and-swarm.mdx §AgentTool 分流。
 //! 纯决策函数：根据参数和上下文返回 AgentRoute，不执行任何副作用。
 
-use crate::core::agents::{
-    AgentExecutionMode, AgentIsolation, AgentToolFullInput, SubAgentRequest, SubagentType,
-};
+use crate::core::agents::{AgentToolFullInput, SubAgentRequest, SubagentType};
 
 // ── AgentRoute ───────────────────────────────────────────────────────────
 
@@ -31,7 +29,7 @@ pub enum AgentRoute {
         agent_id: String,
         request: SubAgentRequest,
     },
-    /// Fork Agent — 继承父上下文 + exact tools，并行探索分支
+    /// Fork Agent — 继承父会话消息的后台分支
     ForkAgent {
         agent_id: String,
         request: ForkRequest,
@@ -43,10 +41,6 @@ pub enum AgentRoute {
 pub struct ForkRequest {
     /// 基础请求
     pub base: SubAgentRequest,
-    /// 父 Agent 的对话历史（用于继承上下文）
-    pub parent_messages: Vec<crate::types::StarMessage>,
-    /// 父 Agent 的活跃工具名称列表
-    pub parent_tool_names: Vec<String>,
     /// Fork 描述（用于 UI 显示）
     pub description: String,
 }
@@ -78,11 +72,11 @@ fn should_fork(input: &AgentToolFullInput) -> bool {
     if input.description.to_lowercase().contains("fork") {
         return true;
     }
-    // 检查 isolation 是否为 Worktree（fork 的一种形式）
-    if input.isolation == Some(AgentIsolation::Worktree) {
-        return true;
-    }
     false
+}
+
+fn fork_requested(input: &AgentToolFullInput, enabled: bool) -> bool {
+    enabled && input.resume.is_none() && input.subagent_type.is_none() && should_fork(input)
 }
 
 // ── 核心分流函数 ─────────────────────────────────────────────────────────
@@ -106,16 +100,28 @@ pub fn route_agent_call(
         };
     }
 
-    // 规则 2：Fork Agent — 省略 subagent_type + fork gate 启用时走此路径
-    if is_fork_agent_enabled() && should_fork(input) {
+    // 只有未指定专用类型的调用才可 fork，避免把 Explorer 等类型悄悄改成分支。
+    if fork_requested(input, is_fork_agent_enabled()) {
         return AgentRoute::ForkAgent {
             agent_id: generate_agent_id(),
             request: ForkRequest {
                 base: build_request(input),
-                parent_messages: Vec::new(),   // 由调用方填充
-                parent_tool_names: Vec::new(), // 由调用方填充
                 description: input.description.clone(),
             },
+        };
+    }
+
+    // 规则 2.5：Explore 默认后台（对标 CC 2.1.196「Subagents now run in the
+    // background by default … and is notified when they finish」—— 检索类
+    // 子代理一次性、可并行、结果自足，阻塞主线程没有收益；前台等待只在
+    // 调用方显式 `background=false` 时保留）。
+    if matches!(input.subagent_type.as_ref(), Some(SubagentType::Explorer))
+        && input.background.unwrap_or(true)
+    {
+        return AgentRoute::AsyncAgent {
+            agent_id: generate_agent_id(),
+            request: build_request(input),
+            name: input.name.clone(),
         };
     }
 
@@ -149,17 +155,29 @@ pub fn route_agent_call(
 
 fn generate_agent_id() -> String {
     let id = uuid::Uuid::new_v4().to_string();
-    format!("agent-{}", &id[..8])
+    format!("agent-{id}")
 }
 
 fn build_request(input: &AgentToolFullInput) -> SubAgentRequest {
     SubAgentRequest {
         prompt: input.prompt.clone(),
+        user_input: None,
         max_rounds: input.max_rounds,
+        model: input.model.clone(),
+        effort: input.effort.clone(),
+        resume: input.resume.clone(),
+        isolation: input.isolation.clone(),
         subagent_type: input
             .subagent_type
             .clone()
             .unwrap_or(SubagentType::GeneralPurpose),
+        parent_messages: Vec::new(),
+        parent_pending_context: Vec::new(),
+        identity: None,
+        parent_depth: input.parent_depth,
+        disallowed_tools: Vec::new(),
+        allowed_tools: Vec::new(),
+        parent_tools: None,
     }
 }
 
@@ -175,8 +193,27 @@ mod tests {
             name: None,
             isolation: None,
             model: None,
+            effort: None,
+            resume: None,
             background: None,
             max_rounds: None,
+            parent_depth: 0,
+        }
+    }
+
+    #[test]
+    fn fork_gate_never_overrides_an_explicit_agent_type() {
+        let mut input = default_input();
+        input.description = "fork investigation".into();
+        assert!(!fork_requested(&input, false));
+        assert!(fork_requested(&input, true));
+        for kind in [
+            SubagentType::Explorer,
+            SubagentType::GeneralPurpose,
+            SubagentType::Editor,
+        ] {
+            input.subagent_type = Some(kind);
+            assert!(!fork_requested(&input, true));
         }
     }
 
@@ -194,16 +231,32 @@ mod tests {
 
     /// 回归：`subagent_type` 必须一路透到 `SubAgentRequest`，runner 靠它
     /// 派发 explorer 到 `run_explore`。丢在路由上 explorer 就退回通用 agent。
+    ///
+    /// 规则 2.5（CC 2.1.196）之后 explorer 默认后台 —— 要走同步分支得显式
+    /// `background=false`，这里两个分支都锁： subtype 透传不因路由切换丢
+    /// （后台分支的请求同样带 Explorer）。
     #[test]
     fn request_carries_subagent_type_through_route() {
         let mut input = default_input();
         input.subagent_type = Some(SubagentType::Explorer);
-        let route = route_agent_call(&input, false, false);
-        match route {
+
+        // 默认（后台）分支：AsyncAgent 的 request 同样透传 subtype
+        let async_route = route_agent_call(&input, false, false);
+        match async_route {
+            AgentRoute::AsyncAgent { request, .. } => {
+                assert_eq!(request.subagent_type, SubagentType::Explorer);
+            }
+            _ => panic!("explorer default must route to AsyncAgent"),
+        }
+
+        // 显式同步分支
+        input.background = Some(false);
+        let sync_route = route_agent_call(&input, false, false);
+        match sync_route {
             AgentRoute::SyncNamedAgent { request, .. } => {
                 assert_eq!(request.subagent_type, SubagentType::Explorer);
             }
-            _ => panic!("explorer input must route to SyncNamedAgent"),
+            _ => panic!("explorer with background=false must route to SyncNamedAgent"),
         }
     }
 
@@ -249,6 +302,66 @@ mod tests {
                 subagent_type: SubagentType::CodeReviewer,
                 ..
             }
+        ));
+    }
+
+    /// 对标 CC 2.1.178「隐式 team」：Agent 的 `name` 参数即注册进隐式 team 的
+    /// 可寻址名。路由侧的保证是：**带 background 的调用把 name 原样带出**，
+    /// `AgentTool` 据此 `with_identity(name)` → `config.agent_identity`，因此
+    /// SendMessage 的 name 寻址、worker 内部回话用的发件人、hub 注册键三者同源。
+    /// 没有 name 的后台 spawn 继续匿名（identity None，回落 agent_id）。
+    #[test]
+    fn named_background_spawn_carries_name_for_hub_addressing() {
+        let mut input = default_input();
+        input.background = Some(true);
+        input.name = Some("researcher".to_string());
+
+        match route_agent_call(&input, false, false) {
+            AgentRoute::AsyncAgent { request, name, .. } => {
+                assert_eq!(name.as_deref(), Some("researcher"));
+                // request.identity 由 AgentTool 设置（见 agent_tool.rs AsyncAgent 分支）；
+                // 这里锁定路由只对 background 生效、name 不被路由层吞掉。
+                assert!(
+                    request.identity.is_none(),
+                    "路由层不注入 identity（由 AgentTool 决定）"
+                );
+            }
+            other => panic!("expected AsyncAgent, got {:?}", other),
+        }
+    }
+
+    /// 对标 CC 2.1.196「Subagents now run in the background by default」里
+    /// 检索类子代理的那一半：Explorer **默认后台**（规则 2.5），显式
+    /// `background=false` 才回落同步；非 Explorer 类型同步默认不变。
+    #[test]
+    fn explorer_defaults_to_background_but_respects_explicit_sync() {
+        // Explorer 无 background 参数 → 后台
+        let mut input = default_input();
+        input.subagent_type = Some(SubagentType::Explorer);
+        assert!(matches!(
+            route_agent_call(&input, false, false),
+            AgentRoute::AsyncAgent { .. }
+        ));
+
+        // 显式 background=false → 保留同步等待
+        input.background = Some(false);
+        assert!(matches!(
+            route_agent_call(&input, false, false),
+            AgentRoute::SyncNamedAgent { .. }
+        ));
+
+        // 显式 background=true → 后台（与规则 3 一致）
+        input.background = Some(true);
+        assert!(matches!(
+            route_agent_call(&input, false, false),
+            AgentRoute::AsyncAgent { .. }
+        ));
+
+        // 非 Explorer 默认不动：general-purpose 无 background 还是同步
+        let default = default_input();
+        assert!(matches!(
+            route_agent_call(&default, false, false),
+            AgentRoute::SyncNamedAgent { .. }
         ));
     }
 }

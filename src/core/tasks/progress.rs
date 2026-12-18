@@ -35,8 +35,6 @@ struct ProgressRecord {
     last_activity: Option<String>,
     /// 摘要
     summary: Option<String>,
-    /// 最后更新时间
-    last_updated: u64,
 }
 
 impl TaskProgressTracker {
@@ -54,7 +52,6 @@ impl TaskProgressTracker {
             token_count: update.token_count,
             last_activity: update.last_activity,
             summary: update.summary,
-            last_updated: Self::current_time_ms(),
         };
         self.progress.insert(update.task_id, record);
     }
@@ -68,14 +65,6 @@ impl TaskProgressTracker {
             last_activity: r.last_activity.clone(),
             summary: r.summary.clone(),
         })
-    }
-
-    /// 获取当前时间（毫秒）
-    fn current_time_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
     }
 }
 

@@ -111,8 +111,6 @@ pub struct TaskFramework {
     tasks: HashMap<String, TaskStateBase>,
     /// 最大显示时间（毫秒）
     max_display_ms: u64,
-    /// 面板宽限期（毫秒）
-    panel_grace_ms: u64,
 }
 
 impl TaskFramework {
@@ -121,7 +119,6 @@ impl TaskFramework {
         Self {
             tasks: HashMap::new(),
             max_display_ms: 3000,
-            panel_grace_ms: 30000,
         }
     }
 

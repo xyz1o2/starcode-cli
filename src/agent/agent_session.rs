@@ -18,6 +18,7 @@ impl Agent {
 
     pub async fn force_compress_session_messages(
         &mut self,
+        instructions: Option<&str>,
     ) -> Result<
         crate::agent::workflows::context_compression::CompressionResult,
         Box<dyn std::error::Error + Send + Sync>,
@@ -35,11 +36,48 @@ impl Agent {
             );
         }
 
+        let root = self.config.session_hook_root().ok();
+        let ledger = &self.config.hook_once_ledger;
+        if crate::agent::workflows::context_compression::can_force_compress(&self.session_messages)
+        {
+            let pre = crate::runtime::hooks::run_manual_compact_hooks(
+                root.as_deref(),
+                ledger,
+                instructions,
+                None,
+            )
+            .await;
+            for note in pre.assistant_notes {
+                ledger.defer_note(note);
+            }
+            if !pre.blocking_failures.is_empty() {
+                return Err(crate::core::i18n::t1("hook.compact_blocked")
+                    .replace("{failures}", &pre.blocking_failures.join("\n- "))
+                    .into());
+            }
+        }
+
         let result = self
             .context_compressor
-            .force_compress(self.session_messages.clone(), Some(&self.client))
+            .force_compress(
+                self.session_messages.clone(),
+                Some(&self.client),
+                instructions,
+            )
             .await?;
-        self.session_messages = result.messages.clone();
+        if result.was_compacted {
+            self.session_messages = result.messages.clone();
+            let post = crate::runtime::hooks::run_manual_compact_hooks(
+                root.as_deref(),
+                ledger,
+                None,
+                Some((result.original_token_count, result.new_token_count)),
+            )
+            .await;
+            for note in post.assistant_notes {
+                ledger.defer_note(note);
+            }
+        }
         Ok(result)
     }
 
@@ -60,11 +98,9 @@ impl Agent {
             ]));
         self.session_messages.push(StarMessage::tool(
             tool_call.id.clone(),
-            tool_result
-                .output
-                .clone()
-                .or_else(|| tool_result.error.clone())
-                .unwrap_or_default(),
+            // `llm_content` 优先：那是工具写给模型的那份正文（`output` 只是
+            // 给 UI 看的摘要）。两者不同时只发 `output` 等于把结果丢掉。
+            crate::agent::tool_helpers::llm_facing_content(tool_result),
         ));
     }
 }

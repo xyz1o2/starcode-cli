@@ -1,128 +1,266 @@
-//! 后台索引协调器：watcher（notify）+ 防抖 + 低优先级增量重建。
-//!
-//! 设计目标（对标 Augment ACE / Cursor 的实时索引，且绝不阻塞前台）：
-//! - **零阻塞**：所有索引工作跑在 `THREAD_PRIORITY_LOWEST` 后台线程，
-//!   前台（首任务、用户输入）永远优先。
-//! - **防抖合并**：watcher 事件与 agent 编辑钩子统一汇入脏集合，
-//!   300ms 内的连续变更合并为一次重建。
-//! - **增量重建**：重建入口是 `Indexer::index_project()` —— 得益于
-//!   (size, mtime) 快速跳过，它天然只读变更文件。
-//! - **单一事实源**：agent 的 Edit/Write 打脏、codebase_search 发现
-//!   引擎过期、watcher 文件事件，三条路径都汇入同一个重建队列。
+//! 按规范化根管理索引监听和重建；注册表只登记资源，不持锁执行 I/O。
+//! 每根独立 dirty、generation 与 worker 句柄；最多三个监听根和一个重建。
+//! worker 退出由守卫公布，panic 不捕获；Indexer 的污染锁错误原样传播。
 
 use crate::core::context::indexer::Indexer;
+use crate::core::context::search_cache::shared_search_cache;
 use notify::Watcher as _;
-use parking_lot::{Condvar, Mutex};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, LazyLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// 重建防抖窗口：窗口内的连续变更合并为一次。
 const DEBOUNCE: Duration = Duration::from_millis(300);
+const MAX_ROOTS: usize = 3;
+const IDLE_TTL: Duration = Duration::from_secs(300);
+const MAX_EVENT_QUEUE: usize = 1024;
 
-/// 把当前线程降为后台优先级（Windows: THREAD_PRIORITY_LOWEST；
-/// 其它平台按 thread-priority crate 的映射）。
-/// 索引是纯粹的后台工作，必须给前台（首任务、用户交互）让路。
+static ROOTS: LazyLock<std::sync::Mutex<HashMap<PathBuf, Arc<IndexCoordinator>>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+// 包含同步降级路径，所有根共享同一个重建配额；Indexer 仍拥有磁盘 I/O 锁。
+static REBUILD_SLOT: LazyLock<std::sync::Mutex<()>> = LazyLock::new(|| std::sync::Mutex::new(()));
+
+struct CoordInner {
+    dirty: HashSet<String>,
+    last_used: Instant,
+    retry_at: Instant,
+    failures: u32,
+    error: Option<String>,
+    worker: Option<JoinHandle<()>>,
+}
+
+struct IndexCoordinator {
+    inner: Mutex<CoordInner>,
+    stop: AtomicBool,
+    started: AtomicBool,
+    ready: AtomicBool,
+    rebuilding: AtomicBool,
+    failed: AtomicBool,
+    generation: AtomicU64,
+    dirty_epoch: AtomicU64,
+}
+
+impl IndexCoordinator {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(CoordInner {
+                dirty: HashSet::new(),
+                last_used: Instant::now(),
+                retry_at: Instant::now(),
+                failures: 0,
+                error: None,
+                worker: None,
+            }),
+            stop: AtomicBool::new(false),
+            started: AtomicBool::new(true),
+            ready: AtomicBool::new(false),
+            rebuilding: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            dirty_epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+type IndexError = Box<dyn std::error::Error + Send + Sync>;
+
+/// 现存根解析符号链接；已删除根仍按绝对、词法规范化路径匹配注销记录。
+pub fn normalized_root(root: &Path) -> PathBuf {
+    let root = crate::core::utils::paths::resolve_project_root(root);
+    if let Ok(root) = root.canonicalize() {
+        return root;
+    }
+    let absolute = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .expect("current directory is required for relative index roots")
+            .join(root)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// 将索引工作线程降为后台优先级。
 pub fn lower_current_thread_priority() {
     let _ = thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Min);
 }
 
-struct CoordInner {
-    /// 待重建的相对/绝对文件路径（仅供日志与状态展示；重建本身是全量入口的增量执行）
-    dirty: HashSet<String>,
-    project_root: Option<PathBuf>,
+fn lookup(root: &Path) -> Result<Option<Arc<IndexCoordinator>>, IndexError> {
+    let roots = ROOTS
+        .lock()
+        .map_err(|_| std::io::Error::other("index registry lock poisoned"))?;
+    Ok(roots.get(&normalized_root(root)).cloned())
 }
 
-/// 全局索引协调器。
-pub struct IndexCoordinator {
-    inner: Mutex<CoordInner>,
-    /// 脏集合变化信号（worker 从 recv_timeout 醒来后检查）
-    dirty_signal: Condvar,
-    generation: AtomicU64,
-    ready: AtomicBool,
-    started: AtomicBool,
-    rebuilding: AtomicBool,
-    last_rebuild_failed: AtomicBool,
-    /// 语义搜索引擎缓存（agent_core lazy_init 时注入）
-    engine_cache: Mutex<Option<Arc<crate::core::context::search_cache::SearchEngineCacheManager>>>,
+fn record_failure(coord: &IndexCoordinator, error: String) {
+    coord.failed.store(true, Ordering::SeqCst);
+    coord.ready.store(false, Ordering::SeqCst);
+    let mut inner = coord.inner.lock();
+    inner.failures = inner.failures.saturating_add(1);
+    inner.retry_at = Instant::now() + Duration::from_secs(1_u64 << inner.failures.min(6));
+    inner.error = Some(error.clone());
+    crate::utils::logging::append_debug_log_line(&format!(
+        "[Context] index worker failed: {error}"
+    ));
 }
 
-static COORDINATOR: OnceLock<IndexCoordinator> = OnceLock::new();
-
-fn coordinator() -> &'static IndexCoordinator {
-    COORDINATOR.get_or_init(|| IndexCoordinator {
-        inner: Mutex::new(CoordInner {
-            dirty: HashSet::new(),
-            project_root: None,
-        }),
-        dirty_signal: Condvar::new(),
-        generation: AtomicU64::new(0),
-        ready: AtomicBool::new(false),
-        started: AtomicBool::new(false),
-        rebuilding: AtomicBool::new(false),
-        last_rebuild_failed: AtomicBool::new(false),
-        engine_cache: Mutex::new(None),
-    })
+/// 不捕获 unwind；守卫只发布退出事实，不重用 panic 栈上的资源。
+struct WorkerExit(Arc<IndexCoordinator>);
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        if !self.0.stop.load(Ordering::SeqCst) && !self.0.failed.load(Ordering::SeqCst) {
+            record_failure(&self.0, "index worker exited unexpectedly".into());
+        }
+        self.0.rebuilding.store(false, Ordering::SeqCst);
+        self.0.started.store(false, Ordering::SeqCst);
+    }
 }
 
-/// 注入语义搜索引擎缓存（`agent_core::lazy_init` 调用一次）。
-pub fn set_engine_cache(cache: Arc<crate::core::context::search_cache::SearchEngineCacheManager>) {
-    *coordinator().engine_cache.lock() = Some(cache);
+fn retire(coord: &IndexCoordinator) {
+    coord.stop.store(true, Ordering::SeqCst);
+    coord.ready.store(false, Ordering::SeqCst);
 }
 
-/// 标记文件已变更（agent 的 Edit/Write/multi_edit 成功后调用）。
-/// 若协调器尚未启动，以文件所在工作目录惰性启动。
-pub fn mark_files_dirty(paths: impl IntoIterator<Item = String>) {
-    let coord = coordinator();
-    let root = {
-        let mut inner = coord.inner.lock();
-        if inner.project_root.is_none() {
-            if let Ok(cwd) = std::env::current_dir() {
-                inner.project_root = Some(cwd);
+/// 按 root 幂等启动。容量不足返回 false，由查询方走受控同步降级。
+/// 注册和启动占位在同一个锁边界内；目录扫描和 worker 等待都在锁外。
+pub fn ensure_started(project_root: &Path) -> Result<bool, IndexError> {
+    let root = normalized_root(project_root);
+    if !root.is_dir() {
+        return Ok(false);
+    }
+    let coord = {
+        let mut roots = ROOTS
+            .lock()
+            .map_err(|_| std::io::Error::other("index registry lock poisoned"))?;
+        // 退出中的线程仍计入容量，不能靠快速注销/启动突破资源上限。
+        roots.retain(|path, coord| {
+            let inner = coord.inner.lock();
+            if !path.is_dir() || inner.last_used.elapsed() > IDLE_TTL {
+                retire(coord);
             }
+            let finished = inner.worker.as_ref().is_some_and(JoinHandle::is_finished);
+            !(coord.stop.load(Ordering::SeqCst) && finished)
+        });
+        if let Some(coord) = roots.get(&root) {
+            let mut inner = coord.inner.lock();
+            inner.last_used = Instant::now();
+            if coord.started.load(Ordering::SeqCst) {
+                return Ok(!coord.stop.load(Ordering::SeqCst));
+            }
+            if inner
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+                || Instant::now() < inner.retry_at
+            {
+                return Ok(false);
+            }
+            // 旧句柄已结束，创建完整的新协调器、监听器和队列，而非复用 panic 状态。
+        } else if roots.len() >= MAX_ROOTS {
+            return Ok(false);
         }
-        for p in paths {
-            inner.dirty.insert(p);
-        }
-        coord.dirty_signal.notify_one();
-        inner.project_root.clone()
+        let coord = Arc::new(IndexCoordinator::new());
+        roots.insert(root.clone(), coord.clone());
+        coord
     };
-    if let Some(root) = root {
-        ensure_started(&root);
-    }
-}
-
-/// 请求一次完整增量刷新（codebase_search 发现引擎过期时调用）。
-/// 防抖合并，不会叠加执行。
-pub fn request_refresh(project_root: &Path) {
-    let coord = coordinator();
-    {
-        let mut inner = coord.inner.lock();
-        if inner.project_root.is_none() {
-            inner.project_root = Some(project_root.to_path_buf());
+    let worker_coord = coord.clone();
+    let worker_root = root.clone();
+    let worker = std::thread::Builder::new()
+        .name("star-index-worker".into())
+        .spawn(move || {
+            let _exit = WorkerExit(worker_coord.clone());
+            if let Err(error) = run_worker(&worker_root, &worker_coord) {
+                record_failure(&worker_coord, error.to_string());
+            }
+        });
+    match worker {
+        Ok(worker) => {
+            coord.inner.lock().worker = Some(worker);
+            Ok(true)
         }
-        inner.dirty.insert("\0refresh-all".to_string());
-    }
-    ensure_started(project_root);
-
-    // 必须在 worker 线程 spawn 之后再 notify —— parking_lot 的 Condvar
-    // 不缓存 notify：在线程启动前发出的通知会被静默丢弃，worker 永远
-    // 收不到首轮重建信号，索引一直不构建，查询也就一直返回 Warming。
-    {
-        let inner = coord.inner.lock();
-        coord.dirty_signal.notify_one();
+        Err(error) => {
+            record_failure(&coord, error.to_string());
+            coord.started.store(false, Ordering::SeqCst);
+            Err(error.into())
+        }
     }
 }
 
-/// 已注册的目录 watch 集合。
-///
-/// 以前这里是 `std::mem::forget(watcher)` —— 整个 watcher 被泄漏掉，换取「它
-/// 一直活着」，代价是**没人能再碰它**：既不能在新建目录时补 watch，也不能在
-/// 目录删除时回收。改成 `Arc<Mutex<…>>` 之后 worker 线程拿得到它，增删目录才
-/// 维护得动。
+/// 注销只发停止信号，不在调用线程等待重建；worker 独占并释放监听器。
+pub fn unregister_root(root: &Path) -> Result<(), IndexError> {
+    let root = normalized_root(root);
+    if let Some(coord) = lookup(&root)? {
+        retire(&coord);
+    }
+    shared_search_cache().remove_root(&root);
+    Ok(())
+}
+
+/// 查询只对仍有健康 worker 的根使用 stale/warming，失败原因不会被隐藏。
+pub fn is_healthy(root: &Path) -> Result<bool, IndexError> {
+    let Some(coord) = lookup(root)? else {
+        return Ok(false);
+    };
+    let mut inner = coord.inner.lock();
+    inner.last_used = Instant::now();
+    Ok(coord.started.load(Ordering::SeqCst)
+        && !coord.failed.load(Ordering::SeqCst)
+        && !coord.stop.load(Ordering::SeqCst)
+        && !inner.worker.as_ref().is_some_and(JoinHandle::is_finished))
+}
+
+/// 文件变更显式归属指定根，不从进程 cwd 猜测。
+pub fn mark_files_dirty(
+    root: &Path,
+    paths: impl IntoIterator<Item = String>,
+) -> Result<(), IndexError> {
+    let root = normalized_root(root);
+    shared_search_cache().invalidate_root(&root);
+    let _ = ensure_started(&root)?;
+    if let Some(coord) = lookup(&root)? {
+        let mut inner = coord.inner.lock();
+        inner.dirty.extend(paths);
+        coord.dirty_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    crate::core::context::call_graph_db::invalidate(&root);
+    Ok(())
+}
+
+/// 为指定根排刷新；不清空失败状态，也不把失败重试无限推迟。
+pub fn request_refresh(root: &Path) -> Result<bool, IndexError> {
+    if !ensure_started(root)? {
+        return Ok(false);
+    }
+    if let Some(coord) = lookup(root)? {
+        coord.inner.lock().dirty.insert("\0refresh-all".into());
+    }
+    is_healthy(root)
+}
+
+/// 同步降级和后台重建共享有界执行配额；污染后明确报错，不恢复锁。
+pub(crate) fn with_rebuild_slot<T>(
+    work: impl FnOnce() -> Result<T, IndexError>,
+) -> Result<T, IndexError> {
+    let _slot = REBUILD_SLOT
+        .lock()
+        .map_err(|_| std::io::Error::other("index rebuild slot lock poisoned"))?;
+    work()
+}
+
 struct DirWatches {
     watcher: notify::RecommendedWatcher,
     /// 已注册目录（绝对路径），用于去重。
@@ -217,277 +355,181 @@ fn add_watch_tree(watches: &Arc<Mutex<DirWatches>>, dir: &Path) {
     }
 }
 
-/// 启动 watcher + 重建 worker（幂等）。
-pub fn ensure_started(project_root: &Path) {
-    let coord = coordinator();
-    if coord.started.swap(true, Ordering::SeqCst) {
-        return;
-    }
-
-    {
-        let mut inner = coord.inner.lock();
-        if inner.project_root.is_none() {
-            inner.project_root = Some(project_root.to_path_buf());
+fn run_worker(root: &Path, coord: &Arc<IndexCoordinator>) -> Result<(), IndexError> {
+    lower_current_thread_priority();
+    let _ = crate::utils::git_self_exclude::ensure_star_excluded(root);
+    let (tx, rx) = mpsc::sync_channel(MAX_EVENT_QUEUE);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let callback_overflow = overflow.clone();
+    let watcher = notify::recommended_watcher(move |event| {
+        if tx.try_send(event).is_err() {
+            callback_overflow.store(true, Ordering::SeqCst);
         }
-    }
-
-    let root = project_root.to_path_buf();
-
-    // ── watcher：文件系统事件 → 脏集合 ─────────────────────────────────
-    // notify 的 recommended_watcher 在独立内部线程回调，这里只把
-    // 变更路径塞进脏集合，完全不碰索引。
-    let (tx, rx): (Sender<notify::Result<notify::Event>>, Receiver<_>) = mpsc::channel();
-    let watcher_result = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        // channel 满了就丢弃（下一轮全量增量重建会补上），绝不阻塞回调线程
-        let _ = tx.send(res);
-    });
-    let Ok(watcher) = watcher_result else {
-        crate::utils::logging::append_debug_log_line(
-            "[Context] notify watcher init failed; falling back to query-triggered refresh",
-        );
-        coord.started.store(false, Ordering::SeqCst);
-        return;
-    };
-
+    })?;
     let watches = Arc::new(Mutex::new(DirWatches {
         watcher,
         watched: HashSet::new(),
     }));
-
-    // 注册必须在 spawn worker **之前**做完：worker 一起来就可能收到事件并需要
-    // 访问 `watches`，顺序反了会出现「worker 已在跑、watch 却还没建好」的窗口。
-    let registered = register_indexed_dirs(&watches, &root);
-
-    // ── 重建 worker：防抖合并 + 低优先级增量重建 ────────────────────────
-    let worker_watches = Arc::clone(&watches);
-    std::thread::Builder::new()
-        .name("star-index-worker".into())
-        .spawn(move || rebuild_worker_loop(root, rx, worker_watches))
-        .map(|_| ())
-        .unwrap_or_else(|e| {
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[Context] index worker spawn failed: {}",
-                e
-            ));
-            coordinator().started.store(false, Ordering::SeqCst);
-        });
-
-    crate::utils::logging::append_debug_log_line(&format!(
-        "[Context] index coordinator started (watching {}, {} dirs)",
-        project_root.display(),
-        registered
-    ));
-}
-
-/// worker 主循环：收集事件 → 防抖 → 增量重建。
-/// notify 事件的接收超时就是防抖窗口 —— 窗口内新事件持续刷新，
-/// 静默满 300ms 才执行一次重建。
-fn rebuild_worker_loop(
-    root: PathBuf,
-    rx: Receiver<notify::Result<notify::Event>>,
-    watches: Arc<Mutex<DirWatches>>,
-) {
-    lower_current_thread_priority();
-    let coord = coordinator();
-    let filter = build_event_filter(&root);
-
+    register_indexed_dirs(&watches, root);
+    if !watches.lock().watched.contains(root) {
+        return Err(std::io::Error::other("index root watch registration failed").into());
+    }
+    let filter = build_event_filter(root);
+    let mut pending_since = None;
     loop {
-        // 收集一批事件
-        let mut got_event = false;
-        loop {
-            match rx.try_recv() {
-                Ok(Ok(event)) => {
-                    got_event = true;
-                    // 目录增删要维护 watch 集合：注册是 NonRecursive 的，
-                    // 所以没人会替我们递归下去。
-                    match event.kind {
-                        notify::EventKind::Create(_) => {
-                            for path in &event.paths {
-                                if path.is_dir() && !filter.is_ignored(path) {
-                                    add_watch_tree(&watches, path);
-                                }
-                            }
-                        }
-                        notify::EventKind::Remove(_) => {
-                            for path in &event.paths {
-                                watches.lock().remove_subtree(path);
-                            }
-                        }
-                        _ => {}
+        if coord.stop.load(Ordering::SeqCst) || !root.is_dir() {
+            retire(coord);
+            shared_search_cache().remove_root(root);
+            return Ok(());
+        }
+        if coord.inner.lock().last_used.elapsed() > IDLE_TTL {
+            retire(coord);
+            return Ok(());
+        }
+        collect_events(root, coord, &rx, &watches, &filter)?;
+        if overflow.swap(false, Ordering::SeqCst) {
+            shared_search_cache().invalidate_root(root);
+            let mut inner = coord.inner.lock();
+            inner.dirty.insert("\0refresh-all".into());
+            coord.dirty_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        let pending = !coord.inner.lock().dirty.is_empty();
+        if pending && pending_since.is_none() {
+            pending_since = Some(Instant::now());
+        }
+        if pending_since.is_some_and(|since| since.elapsed() >= DEBOUNCE) {
+            let can_retry = Instant::now() >= coord.inner.lock().retry_at;
+            if can_retry {
+                let dirty = std::mem::take(&mut coord.inner.lock().dirty);
+                let epoch = coord.dirty_epoch.load(Ordering::SeqCst);
+                coord.rebuilding.store(true, Ordering::SeqCst);
+                let result = with_rebuild_slot(|| {
+                    if coord.stop.load(Ordering::SeqCst) {
+                        return Ok(false);
                     }
-                    let mut inner = coord.inner.lock();
-                    for path in event.paths {
-                        if let Ok(rel) = path.strip_prefix(&root) {
-                            let rel = rel.to_string_lossy().replace('\\', "/");
-                            // 索引自身的持久化文件不进脏集合，否则重建→写盘→事件→重建 死循环
-                            if rel.starts_with(".star/") {
-                                continue;
-                            }
-                            // 事件过滤：没有这一层，跑一次 `cargo build` 会灌进
-                            // 几千个 `target/` 事件，每轮防抖窗口都被它们刷新，
-                            // 重建被无限推迟（甚至永远不触发）。
-                            if filter.is_ignored(&path) {
-                                continue;
-                            }
-                            inner.dirty.insert(rel);
-                        } else {
-                            inner.dirty.insert("\0refresh-all".to_string());
+                    let index = Indexer::new(root).index_project()?;
+                    if index.truncated {
+                        return Ok(false);
+                    }
+                    crate::core::tools::codebase_search::update_engine_in_cache(
+                        root,
+                        &shared_search_cache(),
+                        &index,
+                        None,
+                    )?;
+                    Ok(true)
+                });
+                coord.rebuilding.store(false, Ordering::SeqCst);
+                match result {
+                    Ok(true) => {
+                        let mut inner = coord.inner.lock();
+                        inner.failures = 0;
+                        inner.error = None;
+                        inner.retry_at = Instant::now();
+                        coord.failed.store(false, Ordering::SeqCst);
+                        coord.ready.store(true, Ordering::SeqCst);
+                        coord.generation.fetch_add(1, Ordering::SeqCst);
+                        if coord.dirty_epoch.load(Ordering::SeqCst) != epoch {
+                            shared_search_cache().invalidate_root(root);
                         }
                     }
-                    if matches!(event.kind, notify::EventKind::Remove(_)) {
-                        coord.dirty_signal.notify_one();
+                    Ok(false) => {
+                        coord.inner.lock().dirty.extend(dirty);
+                    }
+                    Err(error) => {
+                        shared_search_cache().invalidate_root(root);
+                        record_failure(coord, error.to_string());
+                        coord.inner.lock().dirty.extend(dirty);
                     }
                 }
-                Ok(Err(err)) => {
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[Context] watch event error: {}",
-                        err
-                    ));
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return,
+                pending_since = None;
             }
         }
-        if got_event {
-            coord.dirty_signal.notify_one();
-        }
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+}
 
-        // 防抖等待：静默满 DEBOUNCE 才动手
-        let has_pending = {
-            let mut inner = coord.inner.lock();
-            if !inner.dirty.is_empty() {
-                true
-            } else {
-                // 等待脏信号或超时（超时后同样检查，watcher 事件由本线程自己收）
-                let _ = coord.dirty_signal.wait_for(&mut inner, DEBOUNCE);
-                !inner.dirty.is_empty()
+fn collect_events(
+    root: &Path,
+    coord: &IndexCoordinator,
+    rx: &Receiver<notify::Result<notify::Event>>,
+    watches: &Arc<Mutex<DirWatches>>,
+    filter: &EventFilter,
+) -> Result<(), IndexError> {
+    // 每轮有界排空，持续事件风暴也不能饿死停止检查与重建。
+    for _ in 0..MAX_EVENT_QUEUE {
+        let event = match rx.try_recv() {
+            Ok(event) => event?,
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(std::io::Error::other("index event channel closed").into())
             }
         };
-
-        if has_pending {
-            let snapshot: Vec<String> = {
-                let mut inner = coord.inner.lock();
-                std::mem::take(&mut inner.dirty).into_iter().collect()
+        if !matches!(
+            event.kind,
+            notify::EventKind::Create(_)
+                | notify::EventKind::Modify(_)
+                | notify::EventKind::Remove(_)
+        ) {
+            continue;
+        }
+        let mut dirty = Vec::new();
+        for path in event.paths {
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
             };
-            run_incremental_rebuild(&root, &snapshot);
-        }
-    }
-}
-
-/// 增量重建：indexer（(size,mtime) 快速跳过）→ 语义引擎增量更新 → 状态翻转。
-fn run_incremental_rebuild(root: &Path, dirty: &[String]) {
-    let coord = coordinator();
-    if coord.rebuilding.swap(true, Ordering::SeqCst) {
-        // 上一轮还在跑：把这一轮的脏路径原样放回去，下一轮再处理。
-        requeue_dirty_paths(dirty);
-        return;
-    }
-
-    let started_at = Instant::now();
-    lower_current_thread_priority();
-
-    // 1. 文件索引增量更新（(size,mtime) 未变的文件零读取）
-    let indexer = Indexer::new(root);
-    let index_result = indexer.index_project();
-
-    match &index_result {
-        Ok(result) => {
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[Context] incremental reindex: {} changed, {} removed, {} total ({:?}) in {:?}",
-                result.new_blobs.len(),
-                result.removed_blobs.len(),
-                result.total_files,
-                dirty.first(),
-                started_at.elapsed()
-            ));
-        }
-        Err(err) => {
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[Context] incremental reindex failed: {}",
-                err
-            ));
-        }
-    }
-
-    // 2. 语义搜索引擎增量更新（有缓存管理器时）
-    //
-    // 锁纪律：先把 `Arc` clone 出来、**让 guard 落出作用域**，再调
-    // `update_engine_in_cache`。那条路径内部要回调 `engine_meta` /
-    // `patch_engine`，两者取的是同一把锁 —— 攥着 guard 去调就是自死锁。
-    let cache = coord.engine_cache.lock().clone();
-    if let Some(cache) = cache {
-        match &index_result {
-            Ok(result) => {
-                match crate::core::tools::codebase_search::update_engine_in_cache(
-                    root, &cache, result, None,
-                ) {
-                    Ok(outcome) => {
-                        // `FullRebuild` 是**成功**，不是失败 —— 变化太大时
-                        // 逐条补不如重建，这是预期路径。误报成失败会让
-                        // resolve_engine 平白禁用 Warming 快路径。
-                        let detail = match &outcome {
-                            crate::core::tools::codebase_search::UpdateOutcome::Patched {
-                                changed,
-                            } => format!("patched {} ops", changed),
-                            crate::core::tools::codebase_search::UpdateOutcome::FullRebuild {
-                                files,
-                            } => format!("full rebuild, {} files", files),
-                        };
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[Context] semantic engine updated in background: {} in {:?}",
-                            detail,
-                            started_at.elapsed()
-                        ));
-                        coord.last_rebuild_failed.store(false, Ordering::SeqCst);
-                    }
-                    Err(err) => {
-                        crate::utils::logging::append_debug_log_line(&format!(
-                            "[Context] background engine update failed: {}",
-                            err
-                        ));
-                        coord.last_rebuild_failed.store(true, Ordering::SeqCst);
-                    }
-                }
+            if relative.as_os_str().is_empty() || filter.is_ignored(&path) {
+                continue;
             }
-            Err(err) => {
-                // 文件索引都没跑成功，拿不到权威变更集 —— 不能凭脏集合
-                // 去猜引擎要改什么。下一轮事件会重新触发。
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[Context] semantic engine update skipped (index failed): {}",
-                    err
-                ));
+            if matches!(event.kind, notify::EventKind::Create(_)) && path.is_dir() {
+                add_watch_tree(watches, &path);
             }
+            if matches!(event.kind, notify::EventKind::Remove(_)) {
+                watches.lock().remove_subtree(&path);
+            }
+            dirty.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+        if !dirty.is_empty() {
+            shared_search_cache().invalidate_root(root);
+            crate::core::context::call_graph_db::invalidate(root);
+            coord.inner.lock().dirty.extend(dirty);
+            coord.dirty_epoch.fetch_add(1, Ordering::SeqCst);
         }
     }
-
-    coord.generation.fetch_add(1, Ordering::SeqCst);
-    coord.ready.store(true, Ordering::SeqCst);
-    coord.rebuilding.store(false, Ordering::SeqCst);
-    coord.dirty_signal.notify_one();
+    Ok(())
 }
 
-/// 重建进行中时，把这一轮的脏路径**原样**放回队列。
-///
-/// 这里以前插 `"\0refresh-all"` 哨兵。增量补丁上线后那是脚枪：哨兵的含义是
-/// "无条件全量重建"，而回队的往往只是补丁窗口内到达的普通编辑 —— 用哨兵会把
-/// 它们误升级成一次全量。下一轮本来就会从 `index_project()` 重新推导权威变更集，
-/// 把实际路径还回去就够了。
-///
-/// 哨兵只保留给两处真正需要全量的场景：[`request_refresh`]（引擎已被判定过期）
-/// 与 root 之外的事件。
-fn requeue_dirty_paths(paths: &[String]) {
-    let mut inner = coordinator().inner.lock();
-    for path in paths {
-        inner.dirty.insert(path.clone());
-    }
+/// 指定根的可观察状态，包含退出、失败、重建及代数。
+pub fn status_text(root: &Path) -> Result<String, IndexError> {
+    let Some(coord) = lookup(root)? else {
+        return Ok("index: off".into());
+    };
+    let inner = coord.inner.lock();
+    let state = if coord.failed.load(Ordering::SeqCst) {
+        "failed"
+    } else if !coord.started.load(Ordering::SeqCst) {
+        "exited"
+    } else if coord.stop.load(Ordering::SeqCst) {
+        "stopping"
+    } else if coord.rebuilding.load(Ordering::SeqCst) {
+        "rebuilding"
+    } else if coord.ready.load(Ordering::SeqCst) {
+        "ready"
+    } else {
+        "warming"
+    };
+    Ok(format!(
+        "index: {state} (gen {}, {} dirty){}",
+        coord.generation.load(Ordering::SeqCst),
+        inner.dirty.len(),
+        inner
+            .error
+            .as_ref()
+            .map(|e| format!(" {e}"))
+            .unwrap_or_default()
+    ))
 }
 
-/// watcher 事件过滤器：只有"可能进入索引"的路径才配进脏集合。
-///
-/// 口径与 `utils::file_walk` 完全一致（`.gitignore` + `.starignore` +
-/// `~/.star/ignore` + VCS 目录 + `.star/`），不另起一套 —— 否则"遍历时看不到
-/// 的文件"和"能触发重建的文件"会分叉，出现"事件一直在来但索引永远不变"
-/// 或反过来的怪状。
 struct EventFilter {
     matcher: ignore::gitignore::Gitignore,
 }
@@ -528,47 +570,6 @@ fn build_event_filter(root: &Path) -> EventFilter {
             .build()
             .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty()),
     }
-}
-
-/// 协调器是否已启动（查询路径据此决定冷启动策略）。
-pub fn is_started() -> bool {
-    coordinator().started.load(Ordering::SeqCst)
-}
-
-/// 语义引擎是否就绪（供查询路径决定是否提示 warming）。
-pub fn is_engine_ready() -> bool {
-    coordinator().ready.load(Ordering::SeqCst)
-}
-
-/// 是否有后台重建正在进行。
-pub fn is_rebuilding() -> bool {
-    coordinator().rebuilding.load(Ordering::SeqCst)
-}
-
-/// 上次后台重建是否失败（失败时查询路径应回退同步构建，避免死循环 warming）。
-pub fn last_rebuild_failed() -> bool {
-    coordinator().last_rebuild_failed.load(Ordering::SeqCst)
-}
-
-/// 状态摘要（日志/状态行用）。
-pub fn status_text() -> String {
-    let coord = coordinator();
-    let dirty_len = coord.inner.lock().dirty.len();
-    let state = if coord.rebuilding.load(Ordering::SeqCst) {
-        "rebuilding"
-    } else if coord.ready.load(Ordering::SeqCst) {
-        "ready"
-    } else if coord.started.load(Ordering::SeqCst) {
-        "warming"
-    } else {
-        "off"
-    };
-    format!(
-        "index: {} (gen {}, {} dirty)",
-        state,
-        coord.generation.load(Ordering::SeqCst),
-        dirty_len
-    )
 }
 
 #[cfg(test)]
@@ -615,6 +616,19 @@ mod tests {
     /// 以前这里是 `watch(root, Recursive)`：整棵树的每个目录都注册一遍 ——
     /// 本仓库 `target/` 下有 6,000+ 个，而它们的事件随后会被 `EventFilter`
     /// 丢掉。注册量 6,600 而有用的一百多个，慢盘上就是那 80 多秒。
+    #[test]
+    fn root_normalization_collapses_parent_segments_and_resolves_existing_aliases() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let nested = dir.path().join("src").join("..");
+        assert_eq!(normalized_root(&nested), normalized_root(dir.path()));
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(dir.path(), &alias).expect("symlink fixture");
+            assert_eq!(normalized_root(&alias), normalized_root(dir.path()));
+        }
+    }
+
     #[test]
     fn ignored_directories_never_get_a_watch() {
         let dir = repo_fixture();
@@ -708,67 +722,6 @@ mod tests {
         );
         // 幂等：同一个路径不会重复注册。
         assert!(!watches.lock().add(&missing));
-    }
-
-    /// 涉及全局协调器脏集合的测试共用这一把锁。
-    ///
-    /// 协调器是 `OnceLock` 单例，`request_refresh` / `mark_files_dirty` /
-    /// `requeue_dirty_paths` 写的是同一个 `HashSet`。并行测试里只要两个用例
-    /// 同时碰它，一个用例合法插入的哨兵就会落进另一个用例的断言里 ——
-    /// 那是测试间的竞争，不是被测代码的 bug。串行化这一组用例即可消除它。
-    static DIRTY_SET_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
-    #[test]
-    fn mark_dirty_starts_coordinator_and_collects_paths() {
-        let _guard = DIRTY_SET_TEST_LOCK.lock();
-        let dir = tempfile::tempdir().unwrap();
-        let coord = coordinator();
-        // 全局协调器可能被并行测试先播种过 root（engine/semantic 查询路径
-        // 也会 request_refresh），因此这里不断言 root 归属，只验证：
-        // 1) 幂等启动 2) 脏集合收集到标记文件。
-        request_refresh(dir.path());
-        coord.inner.lock().dirty.clear();
-
-        mark_files_dirty(vec![dir.path().join("a.rs").to_string_lossy().to_string()]);
-
-        let inner = coord.inner.lock();
-        assert!(coord.started.load(Ordering::SeqCst));
-        assert!(
-            inner.dirty.iter().any(|p| p.ends_with("a.rs")),
-            "脏集合应包含标记的文件"
-        );
-    }
-
-    #[test]
-    fn status_text_reflects_state() {
-        let s = status_text();
-        assert!(s.starts_with("index:"));
-    }
-
-    /// 重建进行中回队的必须是**实际路径**，不是哨兵。
-    ///
-    /// 用哨兵会把补丁窗口内到达的普通编辑误升级成一次全量重建 ——
-    /// 这是增量补丁上线后才出现的脚枪。
-    #[test]
-    fn requeue_keeps_paths_verbatim_and_adds_no_sentinel() {
-        // 必须和 `mark_dirty_starts_coordinator_and_collects_paths` 共用同一把锁：
-        // 那个用例会调 `request_refresh`（合法地插哨兵）。不串行化的话，
-        // 它的哨兵会落进本用例的断言里 —— 那是测试间竞争，不是被测代码的 bug。
-        let _guard = DIRTY_SET_TEST_LOCK.lock();
-        let coord = coordinator();
-
-        coord.inner.lock().dirty.clear();
-
-        requeue_dirty_paths(&["src/a.rs".to_string(), "src/b.rs".to_string()]);
-
-        let inner = coord.inner.lock();
-        assert!(inner.dirty.contains("src/a.rs"));
-        assert!(inner.dirty.contains("src/b.rs"));
-        assert!(
-            !inner.dirty.iter().any(|p| p.starts_with('\0')),
-            "回队不得注入哨兵，否则普通编辑会被误升级为全量重建：{:?}",
-            inner.dirty
-        );
     }
 
     /// 事件过滤必须复用 `utils::file_walk` 的忽略口径 —— 否则"遍历时看不到

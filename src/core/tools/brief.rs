@@ -6,6 +6,12 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct BriefTool;
 
+impl Default for BriefTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BriefTool {
     pub fn new() -> Self {
         Self
@@ -100,7 +106,7 @@ impl ToolInvocation for BriefInvocation {
 
 impl BaseDeclarativeTool for BriefTool {
     fn name(&self) -> &str {
-        "brief"
+        "Brief"
     }
 
     fn display_name(&self) -> &str {

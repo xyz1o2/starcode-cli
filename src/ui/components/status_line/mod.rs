@@ -6,14 +6,69 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph},
     Frame,
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
+pub mod bar;
 pub mod git;
+pub mod spinner;
+
+pub use spinner::random_spinner_verb;
+
+use spinner::{
+    in_progress_todo_verb, latest_active_tool_started_at, shimmer_segments, spinner_color,
+    tool_stall_intensity, warmup_intensity,
+};
 
 const SEP: &str = " │ ";
 
 fn sep() -> Span<'static> {
-    Span::styled(SEP, Style::default().fg(Color::DarkGray))
+    Span::styled(SEP, crate::ui::themes::theme::muted_style())
+}
+
+/// 审批模式的**状态栏指示段**（对标 Claude Code 的 mode indicator）。
+///
+/// # 为什么提到这里
+///
+/// 此前 `bar.rs` 与 `mod.rs` 各抄了一份**逐字相同**的 match —— 改一个档位
+/// 要改两处，漏一处就出现两种状态栏。这段是唯一真源。
+///
+/// 文案用 `ApprovalMode::label()`，与设置面板、`/permissions` 同一套措辞；
+/// 档位名本身由 `ApprovalMode::as_str()` 提供，不再各写一份。
+pub(crate) fn approval_mode_span(
+    mode: &ApprovalMode,
+    theme: &crate::ui::themes::theme::Theme,
+) -> Span<'static> {
+    let (text, style) = match mode {
+        ApprovalMode::Default => (
+            format!("⏵⏵ {}", mode.as_str()),
+            Style::default().fg(theme.subtle),
+        ),
+        ApprovalMode::AcceptEdits => (
+            "⏵⏵ accept-edits".to_string(),
+            Style::default().fg(theme.success),
+        ),
+        ApprovalMode::Plan => ("⏸ plan".to_string(), Style::default().fg(theme.info)),
+        ApprovalMode::BypassPermissions => (
+            // 对标 Claude Code 的状态栏文案。
+            "⏵⏵ bypass permissions on".to_string(),
+            Style::default()
+                .fg(theme.error)
+                .add_modifier(Modifier::BOLD),
+        ),
+        ApprovalMode::DontAsk => (
+            // dontAsk 档：不适用 CC 的状态栏 emoji（那是交互档位的），用 强调
+            // 「会拦」。颜色与 bypass 同为警示红但不加粗。
+            "dont-ask".to_string(),
+            Style::default().fg(theme.error),
+        ),
+        ApprovalMode::Auto => (
+            "auto".to_string(),
+            Style::default()
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD),
+        ),
+    };
+    Span::styled(text, style)
 }
 
 /// UI 只用 worker acknowledgement 中的 policy 计算 active context 比例；启动前不能
@@ -47,530 +102,6 @@ fn parse_count_after(s: &str, keyword: &str) -> Option<u32> {
         .and_then(|n| n.parse().ok())
 }
 
-/// spinner 字形：会转的十帧 braille。
-///
-/// 此前是 `●`/`○` 正反交替。两态、整圈 8 帧 ≈ 300ms，在终端里读起来是「抖」
-/// 而不是「转」；更糟的是 `○` 那个空心圈本身传达的是"空闲"，而它恰恰是
-/// "正在干活"时最常停住的那一帧。
-///
-/// 换 braille 还有一层安全性：`●`/`○` 是 East Asian **Ambiguous** 宽度类，
-/// 当初要小心翼翼正是怕 CJK 终端里变成双宽、与单宽字符交替时把整行文字推来推去
-/// （Alternating wide/narrow glyphs move subsequent text）。braille pattern
-/// (U+2800..U+28FF) 是 **Neutral**，任何终端下都是单宽，比被替换掉的两个字符
-/// 更不容易出问题。
-const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-/// spinner 动词表。
-///
-/// 这一版直接采用 Claude Code 真实的 187 条（随 source map 泄露的 `getSpinnerVerbs`
-/// 全量），而不是此前那份「数量对齐、内容自造」的 200 条：程序化比对下来两者只有
-/// 49 条重合。那份表里有 16 个 Napping/Snoozing/Loafing 类的闲置动词（真实表只有
-/// Dilly-dallying 一个）、13 个 Reading/Compiling/Indexing 类的字面任务词（真实表刻意
-/// 不用——那是在编造一个并不存在的具体动作），外加 14 条重复项把 `hash % len` 的分布
-/// 打歪。
-///
-/// 换回真实表有两个实际收益：动词池的中心是「煞有介事地干活」而不是「闲着」，
-/// 一轮四分钟的长等待配 `Napping` 读起来像玩笑；以及 `Thinking` 在场——那是唯一
-/// 在任何时刻都不会说错的词。
-const SPINNER_VERBS: &[&str] = &[
-    "Accomplishing",
-    "Actioning",
-    "Actualizing",
-    "Architecting",
-    "Baking",
-    "Beaming",
-    "Beboppin'",
-    "Befuddling",
-    "Billowing",
-    "Blanching",
-    "Bloviating",
-    "Boogieing",
-    "Boondoggling",
-    "Booping",
-    "Bootstrapping",
-    "Brewing",
-    "Bunning",
-    "Burrowing",
-    "Calculating",
-    "Canoodling",
-    "Caramelizing",
-    "Cascading",
-    "Catapulting",
-    "Cerebrating",
-    "Channeling",
-    "Channelling",
-    "Choreographing",
-    "Churning",
-    "Clauding",
-    "Coalescing",
-    "Cogitating",
-    "Combobulating",
-    "Composing",
-    "Computing",
-    "Concocting",
-    "Considering",
-    "Contemplating",
-    "Cooking",
-    "Crafting",
-    "Creating",
-    "Crunching",
-    "Crystallizing",
-    "Cultivating",
-    "Deciphering",
-    "Deliberating",
-    "Determining",
-    "Dilly-dallying",
-    "Discombobulating",
-    "Doing",
-    "Doodling",
-    "Drizzling",
-    "Ebbing",
-    "Effecting",
-    "Elucidating",
-    "Embellishing",
-    "Enchanting",
-    "Envisioning",
-    "Evaporating",
-    "Fermenting",
-    "Fiddle-faddling",
-    "Finagling",
-    "Flambéing",
-    "Flibbertigibbeting",
-    "Flowing",
-    "Flummoxing",
-    "Fluttering",
-    "Forging",
-    "Forming",
-    "Frolicking",
-    "Frosting",
-    "Gallivanting",
-    "Galloping",
-    "Garnishing",
-    "Generating",
-    "Gesticulating",
-    "Germinating",
-    "Gitifying",
-    "Grooving",
-    "Gusting",
-    "Harmonizing",
-    "Hashing",
-    "Hatching",
-    "Herding",
-    "Honking",
-    "Hullaballooing",
-    "Hyperspacing",
-    "Ideating",
-    "Imagining",
-    "Improvising",
-    "Incubating",
-    "Inferring",
-    "Infusing",
-    "Ionizing",
-    "Jitterbugging",
-    "Julienning",
-    "Kneading",
-    "Leavening",
-    "Levitating",
-    "Lollygagging",
-    "Manifesting",
-    "Marinating",
-    "Meandering",
-    "Metamorphosing",
-    "Misting",
-    "Moonwalking",
-    "Moseying",
-    "Mulling",
-    "Mustering",
-    "Musing",
-    "Nebulizing",
-    "Nesting",
-    "Newspapering",
-    "Noodling",
-    "Nucleating",
-    "Orbiting",
-    "Orchestrating",
-    "Osmosing",
-    "Perambulating",
-    "Percolating",
-    "Perusing",
-    "Philosophising",
-    "Photosynthesizing",
-    "Pollinating",
-    "Pondering",
-    "Pontificating",
-    "Pouncing",
-    "Precipitating",
-    "Prestidigitating",
-    "Processing",
-    "Proofing",
-    "Propagating",
-    "Puttering",
-    "Puzzling",
-    "Quantumizing",
-    "Razzle-dazzling",
-    "Razzmatazzing",
-    "Recombobulating",
-    "Reticulating",
-    "Roosting",
-    "Ruminating",
-    "Sautéing",
-    "Scampering",
-    "Schlepping",
-    "Scurrying",
-    "Seasoning",
-    "Shenaniganing",
-    "Shimmying",
-    "Simmering",
-    "Skedaddling",
-    "Sketching",
-    "Slithering",
-    "Smooshing",
-    "Sock-hopping",
-    "Spelunking",
-    "Spinning",
-    "Sprouting",
-    "Stewing",
-    "Sublimating",
-    "Swirling",
-    "Swooping",
-    "Symbioting",
-    "Synthesizing",
-    "Tempering",
-    "Thinking",
-    "Thundering",
-    "Tinkering",
-    "Tomfoolering",
-    "Topsy-turvying",
-    "Transfiguring",
-    "Transmuting",
-    "Twisting",
-    "Undulating",
-    "Unfurling",
-    "Unravelling",
-    "Vibing",
-    "Waddling",
-    "Wandering",
-    "Warping",
-    "Whatchamacalliting",
-    "Whirlpooling",
-    "Whirring",
-    "Whisking",
-    "Wibbling",
-    "Working",
-    "Wrangling",
-    "Zesting",
-    "Zigzagging",
-];
-
-/// 返回一个随机动词（用于 Claude Code 风格的 thinking spinner）
-pub fn random_spinner_verb() -> &'static str {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .hash(&mut hasher);
-    let idx = hasher.finish() as usize % SPINNER_VERBS.len();
-    SPINNER_VERBS[idx]
-}
-
-/// 静默多久之后开始"变暖"（秒）。
-///
-/// 对标 Claude Code v2.1.138 的 changelog："the spinner now warms to amber after
-/// 10 seconds to signal Claude is still working"。语义是**安慰**——告诉用户模型
-/// 还在算，不是在报警。
-///
-/// 此前这里是 3 秒、且直接插值到错误红。5 秒就变红的后果是它恒定触发：思考段落
-/// 之间静默几十秒是常态，首 token 等一分钟更常见，于是整轮几乎全程红字加一句
-/// "press Ctrl+C to cancel"。红色一旦成了默认状态就不再携带任何信息 —— 用户既
-/// 分不清"在跑"和"卡死"，也会在真正卡死时不再当回事。
-const WARMUP_THRESHOLD_SECS: u64 = 10;
-/// 变暖到满格所需时间（秒）。10s 起、25s 满，之后一直保持。
-const WARMUP_TRANSITION_SECS: u64 = 15;
-
-/// 工具执行 stall 阈值（秒）。
-///
-/// 工具确有硬上限（`control_requests.rs` 的 240/120/180 分档），所以工具侧可以
-/// 保留真正的报警：超过 60 秒仍未结束才算异常。
-const TOOL_STALL_WARN_SECS: u64 = 30;
-const TOOL_STALL_FULL_SECS: u64 = 60;
-
-/// 当前正在执行的工具迟迟不结束时，报警强度 0.0–1.0。无工具时恒为 0。
-fn tool_stall_intensity(tool_started_at: Option<std::time::Instant>, animation_tick: u64) -> f64 {
-    let Some(started) = tool_started_at else {
-        return 0.0;
-    };
-    let elapsed = started.elapsed().as_secs();
-    if elapsed < TOOL_STALL_WARN_SECS {
-        return 0.0;
-    }
-    let span = (TOOL_STALL_FULL_SECS - TOOL_STALL_WARN_SECS).max(1) as f64;
-    let progress = ((elapsed - TOOL_STALL_WARN_SECS) as f64 / span).min(1.0);
-    let pulse = (animation_tick as f64 * 0.15).sin() * 0.1;
-    (progress + pulse).clamp(0.0, 1.0)
-}
-
-/// 等待模型出下一个 token 时的"变暖"强度 0.0–1.0。
-///
-/// 只表示"还在等"，不表示"出问题"。这是本轮修复的核心：把长等待从报警通道
-/// 挪进安抚通道，红色重新留给真正的异常。
-fn warmup_intensity(last_token_time: Option<std::time::Instant>, animation_tick: u64) -> f64 {
-    let Some(last) = last_token_time else {
-        return 0.0;
-    };
-    let silent = last.elapsed().as_secs();
-    if silent < WARMUP_THRESHOLD_SECS {
-        return 0.0;
-    }
-    let progress =
-        ((silent - WARMUP_THRESHOLD_SECS) as f64 / WARMUP_TRANSITION_SECS as f64).min(1.0);
-    let pulse = (animation_tick as f64 * 0.1).sin() * 0.08;
-    (progress + pulse).clamp(0.0, 1.0)
-}
-
-/// Interpolate between two colors based on factor (0.0 = a, 1.0 = b)
-fn lerp_color(a: Color, b: Color, factor: f64) -> Color {
-    let factor = factor.clamp(0.0, 1.0);
-    match (a, b) {
-        (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => Color::Rgb(
-            (ar as f64 + (br as f64 - ar as f64) * factor) as u8,
-            (ag as f64 + (bg as f64 - ag as f64) * factor) as u8,
-            (ab as f64 + (bb as f64 - ab as f64) * factor) as u8,
-        ),
-        _ => b,
-    }
-}
-
-/// 呼吸脉动：在 0.7–1.0 之间明暗循环，给静息状态一点生命感。
-fn pulse_color(base: Color, tick: u64, speed: u64) -> Color {
-    let phase = (tick / speed) % 6;
-    let intensity = match phase {
-        0 => 0.7,
-        1 => 0.85,
-        2 => 1.0,
-        3 => 1.0,
-        4 => 0.85,
-        _ => 0.7,
-    };
-    match base {
-        Color::Rgb(r, g, b) => Color::Rgb(
-            (r as f64 * intensity) as u8,
-            (g as f64 * intensity) as u8,
-            (b as f64 * intensity) as u8,
-        ),
-        _ => base,
-    }
-}
-
-/// Build a progress bar string for long operations (shows elapsed / expected)
-fn progress_bar_str(tick: u64, width: usize) -> String {
-    let pos = (tick as usize / 2) % (width * 2);
-    let actual_pos = if pos >= width { width * 2 - pos } else { pos };
-    let mut bar = String::with_capacity(width);
-    for i in 0..width {
-        if i == actual_pos {
-            bar.push('█');
-        } else if i == actual_pos.saturating_sub(1) || i == actual_pos + 1 {
-            bar.push('▓');
-        } else {
-            bar.push('░');
-        }
-    }
-    bar
-}
-
-/// 返回仍在执行的工具中最后开始的时间，作为工具状态的权威来源。
-fn latest_active_tool_started_at(state: &ChatState) -> Option<std::time::Instant> {
-    state.tool_started_at.values().max().copied()
-}
-
-/// spinner 字形的颜色。
-///
-/// 三段语义，和 Claude Code 对齐：
-/// - 正常：主题色 + 轻微脉动
-/// - 变暖（静默 ≥10s，无工具在跑）：琥珀色，含义是"还在算"
-/// - 报警（有工具超 60s 未结束）：错误红，含义才是"可能卡住"
-///
-/// 顺序很重要：工具报警压过变暖。反过来会让"正在跑一个 4 分钟的构建"显示成
-/// 琥珀安抚色，而那个构建恰恰是最该让人知道它在占着资源的情况。
-fn spinner_color(base_color: Color, warmup: f64, stall: f64, animation_tick: u64) -> Color {
-    const WARM_COLOR: Color = Color::Rgb(222, 160, 40);
-    const STALLED_COLOR: Color = Color::Rgb(171, 43, 63); // ERROR_RED from Claude Code
-
-    // 顺序即优先级：工具报警压过变暖。反过来会让"正在跑一个 4 分钟的构建"显示成
-    // 琥珀安抚色，而那个构建恰恰是最该让人知道它在占着资源的情况。
-    if stall > 0.0 {
-        lerp_color(base_color, STALLED_COLOR, stall)
-    } else if warmup > 0.0 {
-        lerp_color(base_color, WARM_COLOR, warmup)
-    } else {
-        pulse_color(base_color, animation_tick, 3)
-    }
-}
-
-/// 文字类 span 的颜色：只有工具真报警时才偏红，变暖不参与。
-///
-/// 变暖只染 spinner 字形 —— 整行文字一起变琥珀会和确认卡、错误提示撞色，
-/// 反而削弱了 spinner 本身的信号强度。
-fn text_color(normal: Color, stall: f64) -> Color {
-    if stall > 0.0 {
-        lerp_color(normal, Color::Rgb(171, 43, 63), stall * 0.7)
-    } else {
-        normal
-    }
-}
-
-/// 流光光带的半宽（列）：光带总宽 `2 * HALF + 1`，对标 Claude Code 的
-/// `glimmerIndex ± 1`（GlimmerMessage.tsx）。
-const SHIMMER_BAND_HALF_WIDTH: i64 = 1;
-
-/// 两次扫光之间的间隔（列）：周期取 `文本宽度 + GAP`，光带走到文本之外的
-/// 那段时间就是间隔。对标 Claude Code 的 `cycleLength = width + 20`。
-const SHIMMER_GAP_COLUMNS: i64 = 20;
-
-/// 光带每前进一列要经过的动画帧数。
-///
-/// `animation_tick` 每绘制一帧 +1，帧间隔 33–50ms（见 runtime.rs 的
-/// target_framerate），4 帧 ≈ 165–200ms，对上 Claude Code 的 200ms
-/// （`glimmerSpeed`，50ms 时钟下每 4 帧走一列）。
-const SHIMMER_TICKS_PER_COLUMN: u64 = 4;
-
-/// Render a shimmer effect on a text string.
-/// Returns a vector of (text, is_shimmer) segments.
-///
-/// 对标 Claude Code 的 GlimmerMessage：高亮是一条 3 列宽的窄光带，从右向左
-/// 扫过文字，扫出去之后停一会儿再从右边进来。
-///
-/// 按**显示列**切分而不是按字符数：CJK 字符占 2 列，按字符数算光带在中文里
-/// 会走得比看起来快一倍；更要紧的是，之前这里的光带宽 10 个字符，遇到
-/// 「正在完善前端页面」这种 8 字短语时整条几乎永远被点亮 —— 看上去就是不动。
-fn shimmer_segments(text: &str, animation_tick: u64) -> Vec<(&str, bool)> {
-    let total_width = text.width() as i64;
-    if total_width == 0 {
-        return vec![];
-    }
-
-    // 光带中心从 total_width + GAP/2 递减到负值，走完一圈重新开始
-    let cycle_len = total_width + SHIMMER_GAP_COLUMNS;
-    let step = (animation_tick / SHIMMER_TICKS_PER_COLUMN) as i64;
-    let center = total_width + SHIMMER_GAP_COLUMNS / 2 - step.rem_euclid(cycle_len);
-    let band_start = center - SHIMMER_BAND_HALF_WIDTH;
-    let band_end = center + SHIMMER_BAND_HALF_WIDTH;
-
-    // 光带完全在文本之外：整条按暗色渲染（这就是两次扫光之间的间隔）
-    if band_start >= total_width || band_end < 0 {
-        return vec![(text, false)];
-    }
-
-    // 按列位置把字符分到 before / shimmer / after 三段。col 单调递增，
-    // 所以两个字节游标只需各自向前推进。
-    let mut col = 0i64;
-    let mut before_end = 0usize;
-    let mut shimmer_end = 0usize;
-    for (byte_idx, ch) in text.char_indices() {
-        let ch_width = ch.width().unwrap_or(0) as i64;
-        let ch_end = byte_idx + ch.len_utf8();
-        if col + ch_width <= band_start {
-            before_end = ch_end;
-            shimmer_end = ch_end;
-        } else if col <= band_end {
-            shimmer_end = ch_end;
-        }
-        col += ch_width;
-    }
-
-    let mut segments = Vec::with_capacity(3);
-    if before_end > 0 {
-        segments.push((&text[..before_end], false));
-    }
-    if shimmer_end > before_end {
-        segments.push((&text[before_end..shimmer_end], true));
-    }
-    if shimmer_end < text.len() {
-        segments.push((&text[shimmer_end..], false));
-    }
-
-    segments
-}
-
-/// spinner 动词的最大显示宽度（列）。
-///
-/// Claude Code 靠 SpinnerAnimationRow 的逐段宽度门控来保护右侧的耗时/token
-/// 后缀，我们这行没有门控，所以在源头卡一刀：太长的 todo 文案不进 spinner。
-const MAX_TODO_VERB_WIDTH: usize = 32;
-
-/// 本轮对话固定使用的随机动词。
-///
-/// 对标 Claude Code：动词在 spinner 挂载时抽一次就定下来
-/// （`const [randomVerb] = useState(() => sample(getSpinnerVerbs()))`），整轮
-/// 不再变 —— 那一行的动感来自文字上扫过的流光，不是来自换词。之前这里写的是
-/// `SPINNER_VERBS[elapsed / 5 % len]`，每 5 秒跳一个词，反而不像参照实现。
-///
-/// 这里没有"挂载"可挂，就拿每轮递增的 `active_message_id` 当种子：轮内稳定，
-/// 换轮换词。哈希一遍是为了让相邻两轮不至于按 SPINNER_VERBS 的顺序往下念。
-fn turn_spinner_verb(state: &ChatState) -> &'static str {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    state.active_message_id.unwrap_or(0).hash(&mut hasher);
-    SPINNER_VERBS[hasher.finish() as usize % SPINNER_VERBS.len()]
-}
-
-/// 这段文字能不能当界面文案用。
-///
-/// 判据是"每个字符都不超过 1 列，且至少有一个 ASCII 字母"：宽字符（CJK、
-/// emoji）直接排除，`Flambéing` 这种带变音符号的拉丁词照收 —— 参照实现的
-/// 动词表里就有。
-fn is_latin_phrase(text: &str) -> bool {
-    text.chars().all(|c| c.width().unwrap_or(0) <= 1)
-        && text.chars().any(|c| c.is_ascii_alphabetic())
-}
-
-/// 取进行中 todo 的进行时描述当 spinner 动词，取不到就返回 None。
-///
-/// Claude Code 是无条件用的（`currentTodo?.activeForm ?? currentTodo?.subject`），
-/// 因为它的 activeForm 被 schema 约束成英文现在进行时（"Running tests"）。我们的
-/// 模型跟着对话语言走，中文会话里写出来的是「正在完善前端页面」—— 直接塞进状态行
-/// 就成了一句钉死的中文，既违反"界面文案用英文"，也让这行看起来卡住了。所以只收
-/// 英文短语，其余回落到动词池。
-fn in_progress_todo_verb(state: &ChatState) -> Option<String> {
-    use crate::core::tasks::models::TaskStatus;
-
-    let graph = &state.task_panel.task_manager.graph;
-    // 按 root_ids 的顺序找第一个进行中的任务，和清单里看到的顺序一致
-    // （对标 `tasksV2.find(...)`）。root_ids 里没有就退回到全表扫描，
-    // 保证子任务也能命中。
-    let node = graph
-        .root_ids
-        .iter()
-        .filter_map(|id| graph.nodes.get(id))
-        .find(|n| n.status == TaskStatus::InProgress)
-        .or_else(|| {
-            graph
-                .nodes
-                .values()
-                .filter(|n| n.status == TaskStatus::InProgress)
-                .min_by_key(|n| (n.created_at, n.id.clone()))
-        })?;
-
-    let text = node
-        .active_form
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| node.title.trim());
-
-    // 模型有时自己带了省略号，而这行后面还会再补一个「… 」
-    let text = text.trim_end_matches(['…', '.', ' ']);
-    if text.is_empty() || !is_latin_phrase(text) || text.width() > MAX_TODO_VERB_WIDTH {
-        return None;
-    }
-    Some(text.to_string())
-}
-
 /// 状态行上显示打断提示的最小宽度，避免在窄终端挤掉核心状态。
 const INTERRUPT_HINT_MIN_WIDTH: u16 = 72;
 
@@ -584,7 +115,9 @@ const INTERRUPT_HINT_MIN_WIDTH: u16 = 72;
 /// 所以这不是能力问题而是文案问题。这里统一采用 Claude Code 的写法：小写
 /// `esc`，放在行尾当 footer 提示（官方 statusline 文档把 `esc to interrupt`
 /// 归在 "footer keyboard hints" 一类）。
-const INTERRUPT_HINT: &str = "esc to interrupt";
+fn interrupt_hint() -> String {
+    crate::core::i18n::t1("ui.status.interrupt_hint")
+}
 
 /// 这批状态文案和 spinner 动词说的是同一件事，显示出来只会变成两层废话。
 /// 真正带信息量的（preflight、checkpoint、取消、卡住）不在此列。
@@ -642,7 +175,7 @@ const MAX_STATUS_WIDTH: usize = 40;
 ///
 /// 这一行是它天然的位置：用户盯着的就是这里。带 `Status: ` 前缀的先剥掉——前缀
 /// 在这个上下文里没有信息量，真正起作用的是后面的内容。
-fn status_suffix(state: &ChatState) -> Option<String> {
+pub(crate) fn status_suffix(state: &ChatState) -> Option<String> {
     let raw = state.current_status_line.as_deref()?.trim();
     if raw.is_empty() {
         return None;
@@ -681,7 +214,7 @@ const META_SEP: &str = " · ";
 
 /// 按优先级把元数据装进括号里，装不下就**整组**丢弃。
 ///
-/// `groups` 已经按优先级从高到低排好。每一组的代价是 `META_SEP` 加正文宽度；
+/// `groups` 已经按优先级从高到低排好。首组只占正文宽度，后续才计分隔符；
 /// 装不下的跳过而不是截断——于是窄屏退场的是"有工具名"/"有实时状态"这种语义，
 /// 不会在行尾留下 `· Verbose outp…` 这样的半个单词。
 ///
@@ -691,7 +224,12 @@ fn fit_meta_groups(groups: &[(Color, String)], budget: usize) -> Vec<Span<'stati
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
     for (color, text) in groups {
-        let need = text.width() + META_SEP.width();
+        let need = text.width()
+            + if spans.is_empty() {
+                0
+            } else {
+                META_SEP.width()
+            };
         if used + need > budget {
             continue;
         }
@@ -705,16 +243,123 @@ fn fit_meta_groups(groups: &[(Color, String)], budget: usize) -> Vec<Span<'stati
 }
 
 fn meta_sep() -> Span<'static> {
-    Span::styled(META_SEP, Style::default().fg(Color::DarkGray))
+    Span::styled(META_SEP, crate::ui::themes::theme::muted_style())
+}
+
+/// 等待用户操作是静态的行动提示，不复用处理中的转圈、流光或中断指引。
+/// 标题优先使用完整短语；按键提示优先于整轮用时和用量。
+fn confirmation_status_lines(state: &ChatState, width: u16) -> Vec<Line<'static>> {
+    let is_question = state
+        .pending_confirmation_entry_idx
+        .and_then(|idx| state.chat_history.get(idx))
+        .and_then(|entry| entry.confirmation.as_ref())
+        .is_some_and(|confirmation| {
+            matches!(
+                confirmation.operation_type,
+                crate::types::ConfirmationType::AskUserQuestion
+            )
+        });
+    let (title, short, tiny, hint) = if is_question {
+        (
+            crate::core::i18n::t1("ui.status.waiting_for_answer"),
+            crate::core::i18n::t1("ui.status.answer_needed"),
+            crate::core::i18n::t1("ui.status.answer_short"),
+            crate::core::i18n::t1("ui.status.answer_hint"),
+        )
+    } else {
+        (
+            crate::core::i18n::t1("ui.status.waiting_for_approval"),
+            crate::core::i18n::t1("ui.status.approval_needed"),
+            crate::core::i18n::t1("ui.status.approval_short"),
+            if state.confirmation_feedback_mode {
+                crate::core::i18n::t1("ui.status.feedback_hint")
+            } else {
+                crate::core::i18n::t1("ui.status.approval_hint")
+            },
+        )
+    };
+    let theme = state.theme_manager.current();
+    let prefix = match width {
+        0 => "",
+        1 => "!",
+        2 => " !",
+        _ => " ! ",
+    };
+    let budget = (width as usize).saturating_sub(prefix.width());
+    let labels = [&title, &short, &tiny];
+    let label = labels
+        .into_iter()
+        .find(|label| label.width() + 3 + hint.width() <= budget)
+        .or_else(|| labels.into_iter().find(|label| label.width() <= budget))
+        .map(String::as_str)
+        .unwrap_or_else(|| spinner::fit_label(&tiny, budget));
+    let emphasis = Style::default()
+        .fg(theme.warning)
+        .add_modifier(Modifier::BOLD);
+    let mut spans = vec![
+        Span::styled(prefix, emphasis),
+        Span::styled(label.to_string(), emphasis),
+    ];
+    let elapsed = state
+        .processing_started_at
+        .map(|start| start.elapsed().as_secs())
+        .unwrap_or(0);
+    let clock =
+        crate::core::i18n::t1("ui.status.turn_elapsed").replace("{time}", &format_elapsed(elapsed));
+    let groups = [(theme.secondary, hint), (theme.secondary, clock)];
+    let used: usize = spans.iter().map(Span::width).sum();
+    let meta = fit_meta_groups(&groups, (width as usize).saturating_sub(used + 3));
+    if !meta.is_empty() {
+        spans.push(Span::styled(" (", Style::default().fg(theme.secondary)));
+        spans.extend(meta);
+        spans.push(Span::styled(")", Style::default().fg(theme.secondary)));
+    }
+    vec![Line::from(""), Line::from(spans)]
+}
+
+/// 压缩沿用固定的两行进度区；宽屏显示收拢动画，窄屏退为单列 ASCII spinner。
+fn compaction_status_lines(state: &ChatState, width: u16) -> Vec<Line<'static>> {
+    use crate::ui::components::common::spinner::{get_ascii_spinner_frame, get_compaction_frame};
+
+    let theme = state.theme_manager.current();
+    let label = crate::core::i18n::t1("ui.compaction.working");
+    let animation = if width as usize >= label.width() + 14 {
+        get_compaction_frame(state.animation_tick)
+    } else {
+        get_ascii_spinner_frame(state.animation_tick / 3)
+    };
+    let prefix = match width {
+        0 => String::new(),
+        1 => animation.to_string(),
+        2 => format!(" {animation}"),
+        _ => format!(" {animation} "),
+    };
+    let elapsed = state
+        .compaction_started_at
+        .map(|start| start.elapsed().as_secs())
+        .unwrap_or(0);
+    let clock = format!(" ({})", format_elapsed(elapsed));
+    let budget = (width as usize).saturating_sub(prefix.width());
+    // 优先保留完整阶段；时钟和中断提示只能使用剩余空间。
+    let title = spinner::fit_label(&label, budget);
+    let mut spans = vec![
+        Span::styled(prefix, Style::default().fg(theme.primary)),
+        Span::styled(title.to_string(), Style::default().fg(theme.primary)),
+    ];
+    let mut remaining = budget.saturating_sub(title.width());
+    if clock.width() <= remaining {
+        remaining -= clock.width();
+        spans.push(Span::styled(clock, Style::default().fg(theme.secondary)));
+    }
+    let hint = format!(" · {}", interrupt_hint());
+    if width >= INTERRUPT_HINT_MIN_WIDTH && hint.width() <= remaining {
+        spans.push(Span::styled(hint, Style::default().fg(theme.inactive)));
+    }
+    vec![Line::from(""), Line::from(spans)]
 }
 
 /// 工具名在状态行里的显示上限（字符数）。
 const TOOL_NAME_MAX_CHARS: usize = 30;
-
-/// 回合进行多久之后才开始报 token 用量（秒）。
-///
-/// 对标 Claude Code：30 秒之前用户还不关心上下文，数字反而挤掉动词。
-const TOKEN_DISPLAY_AFTER_SECS: u64 = 30;
 
 /// Render a spinner line above the input area.
 ///
@@ -727,35 +372,83 @@ const TOKEN_DISPLAY_AFTER_SECS: u64 = 30;
 /// 动词是主角（主题强调色 + 流光），括号里全部退到 `secondary`，提示退到
 /// `inactive`。元数据装不下时整组丢弃，绝不切出半个单词。
 pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::text::Line<'static>> {
+    let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
+    // 这些阶段、重试与审批进度属于主会话，不能冒充当前子代理的活动。
+    if state.viewing_agent_task_id.is_some() {
+        return vec![];
+    }
+    if state.pending_session_restore.is_some() && !state.is_awaiting_confirmation {
+        return vec![Line::from(Span::styled(
+            crate::ui::utils::render::truncate_to_display_width(
+                &crate::core::i18n::t1("ui.session.restore.loading"),
+                width as usize,
+            ),
+            crate::ui::themes::theme::muted_style(),
+        ))];
+    }
+    if state.is_awaiting_confirmation {
+        return confirmation_status_lines(state, width);
+    }
     if !state.is_processing {
         return vec![];
+    }
+    if state.compaction_started_at.is_some() && state.cancelling_since.is_none() {
+        return compaction_status_lines(state, width);
     }
     let elapsed = state
         .processing_started_at
         .map(|t| t.elapsed().as_secs())
         .unwrap_or(0);
 
-    let spinner = BRAILLE_SPINNER[state.animation_tick as usize % BRAILLE_SPINNER.len()];
+    let spinner = crate::ui::components::common::spinner::get_spinner_frame(state.animation_tick);
 
-    // 对标 Claude Code Spinner 的动词优先级：
-    // `overrideMessage ?? currentTodo?.activeForm ?? currentTodo?.subject ?? randomVerb`。
-    // 区别只在于 todo 文案要先过一遍英文/长度筛（见 in_progress_todo_verb），
-    // 筛不过就用本轮固定的随机动词。
+    // 真实阶段与任务描述优先；没有可靠阶段时使用中性文案，不猜测正在做什么。
     let todo_verb = in_progress_todo_verb(state);
-    let verb: &str = match todo_verb {
-        Some(ref v) => v,
-        None => turn_spinner_verb(state),
+    let live_status =
+        status_suffix(state).map(|text| text.trim_end_matches(['.', '…', ' ']).to_string());
+    let fallback = crate::core::i18n::t1("ui.status.working");
+    let verb = live_status
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .or(todo_verb.as_deref())
+        .unwrap_or(&fallback);
+    let duration = format_elapsed(elapsed);
+    let elapsed_long = crate::core::i18n::t1("ui.status.turn_elapsed").replace("{time}", &duration);
+    let elapsed_short =
+        crate::core::i18n::t1("ui.status.turn_elapsed_short").replace("{time}", &duration);
+    let elapsed_text = if 3 + verb.width() + 1 + 3 + elapsed_long.width() <= width as usize {
+        elapsed_long
+    } else if 3 + verb.width() + 1 + 3 + elapsed_short.width() <= width as usize {
+        elapsed_short
+    } else {
+        duration
     };
+    let interrupt_hint = interrupt_hint();
+    // 在标题裁剪前去重，不能因窄屏截断又冒出第二个工具名。
+    let title_has_tool = state.current_tool_name.as_ref().is_some_and(|name| {
+        let display = crate::ui::utils::format::tool_display_name(name);
+        verb == name
+            || verb == display
+            || verb.strip_prefix("Running ").is_some_and(|label| {
+                label == display
+                    || label
+                        .strip_prefix(&display)
+                        .is_some_and(|rest| rest.starts_with(" (") || rest.starts_with(" · "))
+            })
+    });
 
     // 两个信号各司其职：`warmup` 是"还在算"，`stall` 是"工具可能卡住"。
     // 工具 ID 而不是显示标签才是权威来源——并行工具完成时不能把兄弟项藏掉。
     let current_tool_started = latest_active_tool_started_at(state);
-    let stall = if state.is_streaming {
+    let stall = if state.is_streaming && !state.is_awaiting_confirmation {
         tool_stall_intensity(current_tool_started, state.animation_tick)
     } else {
         0.0
     };
-    let warmup = if state.is_streaming && current_tool_started.is_none() {
+    let warmup = if state.is_streaming
+        && !state.is_awaiting_confirmation
+        && current_tool_started.is_none()
+    {
         warmup_intensity(state.last_token_time, state.animation_tick)
     } else {
         0.0
@@ -769,28 +462,60 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
     // —— 起点即终点，那套写了三段注释论证的安抚通道在真实主题下一个像素都不会
     // 变（`a_slow_turn_warms_to_amber_and_never_to_red` 之所以是绿的，是因为它
     // 传进去的 base 是 `Rgb(10,10,10)` 而不是 `theme.warning`）。
-    let spinner_color = spinner_color(theme.primary, warmup, stall, state.animation_tick);
+    // 仅由耗时推导出的 stall 不是执行错误，只复用温和的变暖通道。
+    let spinner_color = spinner_color(theme.primary, warmup.max(stall), 0.0, state.animation_tick);
     // 元数据一律 `secondary` 退后。此前工具名独占 `info` 蓝并自带脉动，于是全行
     // 最亮的东西既不是动词也不是时钟，而是一个 trivia。
-    let meta_color = text_color(theme.secondary, stall);
+    let meta_color = theme.secondary;
 
+    let spinner_prefix = match width {
+        0 => String::new(),
+        1 => spinner.to_string(),
+        2 => format!(" {spinner}"),
+        _ => format!(" {spinner} "),
+    };
+    let status_indent_width = spinner_prefix.width();
+    let body_budget = (width as usize).saturating_sub(status_indent_width);
+    // 操作提示只能使用剩余空间，不应挤掉完整阶段或时钟。
+    let show_hint = width >= INTERRUPT_HINT_MIN_WIDTH
+        && status_indent_width
+            + verb.width()
+            + 1
+            + 3
+            + elapsed_text.width()
+            + META_SEP.width()
+            + interrupt_hint.width()
+            <= width as usize;
+    let hint_width = if show_hint {
+        META_SEP.width() + interrupt_hint.width()
+    } else {
+        0
+    };
+    let clock_width = 3 + elapsed_text.width() + hint_width;
+    // 至少能容纳一个标题列与省略号时才为时钟预留括号空间。
+    let reserved = if body_budget >= clock_width + 2 {
+        clock_width
+    } else {
+        0
+    };
+    let verb = spinner::fit_label(verb, body_budget.saturating_sub(1 + reserved));
     let mut spans = vec![Span::styled(
-        format!(" {} ", spinner),
+        spinner_prefix,
         Style::default().fg(spinner_color),
     )];
 
     // 动词是这一行的主角：主题强调色 + 全行唯一的流光。
     for (text, is_shimmer) in shimmer_segments(verb, state.animation_tick) {
-        let color = if stall > 0.5 {
-            lerp_color(theme.primary, theme.error, stall * 0.5)
-        } else if is_shimmer {
+        let color = if is_shimmer {
             theme.primary_shimmer
         } else {
             theme.primary
         };
         spans.push(Span::styled(text.to_string(), Style::default().fg(color)));
     }
-    spans.push(Span::styled("…", Style::default().fg(theme.primary)));
+    if body_budget > 0 {
+        spans.push(Span::styled("…", Style::default().fg(theme.primary)));
+    }
 
     // 元数据按优先级从高到低排。括号让它们读成"附注"而不是句子的一部分 ——
     // `Spelunking… 18s · Verbose output: OFF` 里，通知和耗时挤在同一串 `·` 里，
@@ -799,12 +524,19 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
 
     // 1) 时钟：这行唯一恒定不变的东西，回答"还卡着吗"。只跟着「真报警」变色 ——
     //    回合时长本身不是异常信号，一个四分钟的构建不该因为"超过 15 秒"就变红。
-    groups.push((meta_color, format_elapsed(elapsed)));
+    groups.push((meta_color, elapsed_text));
 
     // 2) 当前工具。静默等待确认时工具名后面不再追加任何按键提示：Esc 的用法在行尾
     //    已经写明了，再补一句 Ctrl+C 只会让人以为两者不等价。
-    if let Some(tool_name) = state.current_tool_name.as_ref() {
-        let chars: Vec<char> = tool_name.chars().collect();
+    if state.tool_started_at.len() > 1 {
+        groups.push((
+            meta_color,
+            crate::core::i18n::t1("ui.status.tools_running")
+                .replace("{count}", &state.tool_started_at.len().to_string()),
+        ));
+    } else if let Some(tool_name) = state.current_tool_name.as_ref().filter(|_| !title_has_tool) {
+        let display = crate::ui::utils::format::tool_display_name(tool_name);
+        let chars: Vec<char> = display.chars().collect();
         let short: String = chars.iter().take(TOOL_NAME_MAX_CHARS).collect();
         groups.push((
             meta_color,
@@ -814,16 +546,6 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
                 short
             },
         ));
-    }
-
-    // 3) 实时状态。`current_status_line` 上约有 40 处写入，其中混着两类东西：
-    //    "现在成立"的状态（preflight / checkpoint / 卡住）和"刚刚发生过的通知"
-    //    （Copied / Theme: X / Verbose output: ON）。两者都往这一行里塞，
-    //    于是 Ctrl+O 的提示会和回合计时并排显示成 `18s · Verbose output: OFF`
-    //    —— 一条过期通知占据了实时状态的位置。通知侧已迁到 `push_toast`，
-    //    这里只留真正描述"现在"的那部分。
-    if let Some(status) = status_suffix(state) {
-        groups.push((meta_color, status));
     }
 
     // 4) 思考结束后的回顾标签（对标 Claude Code `thought for Xs`），驻留 2 秒
@@ -842,37 +564,22 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         }
     }
 
-    // 5) token 用量（紧凑模式）。prompt_tokens 优先，provider 只报 total_tokens
-    //    时退回它——两者与 token_count 同源，不搞第二套 `↓` 格式。
-    //    对标 Claude Code：30 秒之前用户还不关心上下文，数字反而挤掉动词。
-    if state.token_count > 0 && elapsed >= TOKEN_DISPLAY_AFTER_SECS {
-        if let Some(usage) = state.token_usage.as_ref() {
-            let tokens = if usage.prompt_tokens > 0 {
-                usage.prompt_tokens
-            } else {
-                usage.total_tokens
-            };
-            if tokens > 0 {
-                let color = if stall > 0.5 {
-                    lerp_color(theme.secondary, theme.error, stall * 0.3)
-                } else {
-                    theme.secondary
-                };
-                groups.push((color, format!("{} tokens", format_token_count(tokens))));
-            }
-        }
+    // 5) token 用量（对标 Claude Code `↓ 8.7k tokens`）：回合累计口径 ——
+    //    逐响应 total_tokens 求和（prompt+completion+cache），工具循环里每完成一
+    //    轮就涨一格，随回合实时变化。`token_usage` 是最近一次响应的上下文口径，
+    //    由 token_warning_line 负责，两套数字不混用。
+    if state.turn_tokens > 0 {
+        let color = theme.secondary;
+        groups.push((
+            color,
+            crate::core::i18n::t1("ui.status.turn_tokens")
+                .replace("{count}", &format_token_count(state.turn_tokens)),
+        ));
     }
 
-    // 预算：行首缩进 1 + 字形 1 + 空格 1 + 动词 + "…" 1 + 空格 1 + "(" 1 + ")" 1
-    let lead_width = 6 + verb.width();
-    let show_hint = width >= INTERRUPT_HINT_MIN_WIDTH;
-    let fixed = lead_width
-        + 2
-        + if show_hint {
-            META_SEP.width() + INTERRUPT_HINT.width()
-        } else {
-            0
-        };
+    // 从已经构建的标题精确计宽；仅为括号与操作提示预留，首组不多算分隔符。
+    let lead_width: usize = spans.iter().map(Span::width).sum();
+    let fixed = lead_width + 3 + hint_width;
     let meta = fit_meta_groups(&groups, (width as usize).saturating_sub(fixed));
 
     if !meta.is_empty() {
@@ -885,7 +592,7 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         if show_hint {
             spans.push(meta_sep());
             spans.push(Span::styled(
-                INTERRUPT_HINT,
+                interrupt_hint,
                 Style::default().fg(theme.inactive),
             ));
         }
@@ -895,18 +602,35 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
     // 对标 Claude Code：spinner 行只显示动词 + 耗时，不显示模型名。
     // 模型名由底部状态栏（build_status_spans 的 "⊙ model"）负责展示。
 
-    vec![
-        ratatui::text::Line::from(""),
-        ratatui::text::Line::from(spans),
-    ]
+    // 复用固定留白行，正文与 spinner 的动词对齐；缩进也计入窄屏宽度预算。
+    let retry_line = state
+        .active_retry_status
+        .as_deref()
+        .filter(|_| !state.is_awaiting_confirmation && state.cancelling_since.is_none())
+        .map(|status| {
+            let indent_width = status_indent_width.min(width as usize);
+            let text = crate::ui::utils::render::truncate_to_display_width(
+                status,
+                (width as usize).saturating_sub(indent_width),
+            );
+            Line::from(Span::styled(
+                format!("{}{text}", " ".repeat(indent_width)),
+                Style::default().fg(theme.warning),
+            ))
+        })
+        .unwrap_or_else(|| Line::from(""));
+    vec![retry_line, ratatui::text::Line::from(spans)]
 }
 
 /// Render a token usage warning line above the input area.
 /// 仅在 worker 已确认真实 capacity 后显示上下文占用提醒。
 pub fn token_warning_line(state: &ChatState) -> Vec<ratatui::text::Line<'static>> {
-    let auto_compact_enabled = std::env::var("STAR_ENABLE_AUTO_COMPACT")
-        .map(|value| !matches!(value.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
-        .unwrap_or(true);
+    if state.viewing_agent_task_id.is_some() {
+        return vec![];
+    }
+    // 与压缩主路径同源：self_tuning overlay（/autocompact 写入）> env > 默认开。
+    // 此前只读 env，`/autocompact off` 之后状态栏仍显示 auto-compact 开。
+    let auto_compact_enabled = crate::agent::context::auto_compact_enabled();
     let theme = state.theme_manager.current();
 
     let tokens = match &state.token_usage {
@@ -944,7 +668,7 @@ pub fn token_warning_line(state: &ChatState) -> Vec<ratatui::text::Line<'static>
         if auto_compact_enabled {
             (
                 format!(
-                    "Context {:.0}% used · compact target {}",
+                    "Context {:.0}% used · compact target {} · /clear (or /new) to start fresh",
                     pct_used,
                     crate::core::context_policy::format_context_window(
                         policy.compact_target_tokens
@@ -955,24 +679,27 @@ pub fn token_warning_line(state: &ChatState) -> Vec<ratatui::text::Line<'static>
         } else {
             (
                 format!(
-                    "Context low ({:.0}% remaining) · Run /compact to compact & continue",
+                    "Context low ({:.0}% remaining) · Run /compact to compact & continue · /clear (or /new) to start fresh",
                     pct_remaining
                 ),
                 theme.error,
             )
         }
     } else if auto_compact_enabled {
+        // 对齐 Claude Code 的 "Autocompact will trigger soon" 提示措辞：
+        // 告诉用户压缩即将发生、会丢弃旧消息，并给出去手动 /compact 保内容的出口。
+        // 压缩一旦触发旧消息就没了，所以同时给出 /clear（别名 /new）这条"不压缩、
+        // 直接开新会话"的出口 —— 两者是不同取舍，用户需要都看得到。
         (
-            format!(
-                "Context {:.0}% used · compact begins near {}",
-                pct_used,
-                crate::core::context_policy::format_context_window(policy.compact_max_tokens)
-            ),
+            "Autocompact will trigger soon · discards older messages · /compact to control what gets kept · /clear (or /new) to start fresh".to_string(),
             theme.warning,
         )
     } else {
         (
-            format!("Context {:.0}% used · consider running /compact", pct_used),
+            format!(
+                "Context {:.0}% used · consider running /compact · /clear (or /new) to start fresh",
+                pct_used
+            ),
             theme.warning,
         )
     };
@@ -988,12 +715,19 @@ pub fn status_line_text(state: &ChatState) -> String {
     if let Some(ref line) = state.current_status_line {
         line.clone()
     } else {
-        let model = if state.current_model.is_empty() {
+        let (model, pending) = status_model(state);
+        let model = if model.is_empty() {
             "..."
         } else {
-            state.current_model.as_str()
+            model.as_str()
         };
-        format!("⊙ {}", model)
+        if pending {
+            // 待生效的切换：显示用户选中的那个并标出来，别让状态栏还停在旧模型上
+            // —— 那看起来就是"切了没反应"。
+            format!("⊙ {} ⏳", model)
+        } else {
+            format!("⊙ {}", model)
+        }
     }
 }
 
@@ -1026,10 +760,14 @@ fn input_context_tokens(usage: &crate::types::StarUsage) -> u32 {
     }
 }
 
-/// 为 provider 明确上报的缓存计数生成状态栏文本；不计算跨 provider 的百分比。
+/// 为 provider 明确上报的缓存计数生成状态栏文本。
+///
+/// 命中率由 [`crate::types::cache_hit_rate`] 计算，用的是跨 provider 的分母
+/// （输入侧总量），不是 `cache_read / prompt_tokens` —— 后者在 Anthropic 侧
+/// 语义不同，会算出 >100% 的值。
 fn format_cache_telemetry(usage: Option<&crate::types::StarUsage>) -> Option<String> {
     let usage = usage.filter(|usage| usage.cache_telemetry_reported)?;
-    let mut parts = Vec::with_capacity(2);
+    let mut parts = Vec::with_capacity(3);
     if usage.cache_read_tokens > 0 {
         parts.push(format!(
             "read {}",
@@ -1042,7 +780,10 @@ fn format_cache_telemetry(usage: Option<&crate::types::StarUsage>) -> Option<Str
             format_token_count(usage.cache_creation_tokens)
         ));
     }
-    (!parts.is_empty()).then(|| format!("Cache {}", parts.join(" · ")))
+    if let Some(rate) = crate::types::cache_hit_rate(usage) {
+        parts.push(format!("{rate:.0}%"));
+    }
+    (!parts.is_empty()).then(|| format!("◈ {}", parts.join(" · ")))
 }
 
 fn format_elapsed(secs: u64) -> String {
@@ -1068,17 +809,77 @@ fn turn_elapsed_secs(state: &ChatState) -> Option<u64> {
 
 /// Build the styled status line as a Vec<Line> for full-page rendering.
 pub fn build_status_lines(state: &ChatState, width: u16) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let exit_hint_active = state
+        .last_ctrl_c
+        .is_some_and(|pressed| pressed.elapsed() <= std::time::Duration::from_millis(1500));
+    if exit_hint_active {
+        lines.push(Line::from(Span::styled(
+            crate::core::i18n::t1("ui.status.ctrl_c_exit"),
+            crate::ui::themes::theme::muted_style(),
+        )));
+    }
+
+    // ── 模型切换确认框：必须**一直**看得见 ──────────────────────────────
+    //
+    // 它原先只写进 `current_status_line`，而那一行只在**回合进行中**渲染
+    // （`processing_spinner_line` 在 `is_processing` 为假时返回空行）。于是空闲
+    // 状态下按回车选模型 → 面板关掉 → 屏幕上什么都不出现 → 用户看到的现象就是
+    // "切不动"，只能重开面板再按一次回车。
+    if state.pending_model_confirmation {
+        let model = state
+            .pending_model_change
+            .as_ref()
+            .map(|pending| pending.model.clone())
+            .unwrap_or_default();
+        let theme = state.theme_manager.current();
+        lines.push(Line::from(vec![
+            Span::styled(" ", Style::default().fg(theme.warning)),
+            Span::styled(
+                crate::core::i18n::t1("ui.model.confirm_switch").replace("{0}", &model),
+                Style::default().fg(theme.warning),
+            ),
+        ]));
+    }
+
     let spans: Vec<Span> = build_status_spans(state, width);
     if spans.is_empty() {
-        return vec![Line::from("")];
+        lines.push(Line::from(""));
+    } else {
+        lines.push(Line::from(spans));
     }
-    vec![Line::from(spans)]
+    lines
+}
+
+/// 状态栏要显示的模型，以及它是否**待生效**。
+///
+/// worker 回执之前 `current_model` 还是旧模型。这时状态栏若照旧显示旧模型，
+/// 用户看到的现象就是"选了半天没反应" —— "切不动"的观感大半来自这里，而不是
+/// 切换真的没生效。所以有待生效的模型切换时显示**用户选的那个**并标上 ⏳；
+/// 回执到了（生效或被拒）队列就空了，状态栏自动回到实际值。
+pub fn status_model(state: &ChatState) -> (String, bool) {
+    let pending = state
+        .pending_runtime_settings
+        .iter()
+        .rev()
+        .find_map(|mutation| {
+            mutation
+                .model
+                .as_ref()
+                .map(|selection| selection.model.clone())
+        });
+    match pending {
+        Some(model) if model != state.current_model => (model, true),
+        _ => (state.current_model.clone(), false),
+    }
 }
 
 /// Build the styled spans for the status bar (shared by both renderers).
 /// Width-aware: narrow terminals progressively hide less important sections
 /// (Claude Code hides token counts / countdowns below 60 columns).
 fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
+    let viewing_main = state.viewing_agent_task_id.is_none();
     let compact = width < 60;
     let minimal = width < 40;
     let mut spans: Vec<Span> = Vec::new();
@@ -1087,10 +888,11 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     let theme = state.theme_manager.current();
 
     // ── 1. Model  ⊙ model-name ──────────────────────────────────────────────
-    let model = if state.current_model.is_empty() {
+    let (model_text, model_pending) = status_model(state);
+    let model = if model_text.is_empty() {
         "..."
     } else {
-        &state.current_model
+        &model_text
     };
     let model_color = theme.success; // 使用主题的 success 颜色
     spans.push(Span::styled(" ⊙ ", Style::default().fg(model_color)));
@@ -1098,6 +900,11 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
         model.to_string(),
         Style::default().fg(model_color),
     ));
+    if model_pending {
+        // 待生效：worker 回执之前显示的是用户选的那个模型，旁边标出来 ——
+        // 否则状态栏还显示旧模型，用户看到的现象就是"切了没反应"。
+        spans.push(Span::styled(" ⏳", Style::default().fg(theme.warning)));
+    }
 
     // ── 2. Directory  ▸ dirname ──────────────────────────────────────────────
     if !minimal {
@@ -1112,7 +919,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
         spans.push(Span::styled(dir_name, Style::default().fg(dir_color)));
     }
 
-    // ── 3. Git  ⎇ branch  ↑N / ↓N / ✗ / ✓ ─────────────────────────────────
+    // ── 3. Git  ⎇ branch  ↑N / ↓N / / ─────────────────────────────────
     if !minimal {
         if let Some(branch) = &state.git_branch {
             let git_color = theme.success; // 使用主题的 success 颜色
@@ -1125,7 +932,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
                 let (ahead, behind) = parse_ahead_behind(status_str);
 
                 if dirty {
-                    spans.push(Span::styled(" ✗", Style::default().fg(theme.warning)));
+                    spans.push(Span::styled(" ", Style::default().fg(theme.warning)));
                 }
                 if let Some(a) = ahead {
                     spans.push(Span::styled(
@@ -1140,14 +947,14 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
                     ));
                 }
                 if !dirty && ahead.is_none() && behind.is_none() {
-                    spans.push(Span::styled(" ✓", Style::default().fg(git_color)));
+                    spans.push(Span::styled(" ", Style::default().fg(git_color)));
                 }
             }
         }
     }
 
-    // ── 4. Tokens  ⚡ 23.4k in / 5.2k out · 41.1% ────────────────────────
-    if !compact {
+    // ── 4. Tokens  23.4k in / 5.2k out · 41.1% ────────────────────────
+    if !compact && viewing_main {
         spans.push(sep());
         match &state.token_usage {
             Some(usage) if usage.prompt_tokens > 0 || usage.total_tokens > 0 => {
@@ -1189,11 +996,11 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
                     } else {
                         Style::default().fg(token_color)
                     };
-                    spans.push(Span::styled("⚡ ", icon_style));
+                    spans.push(Span::styled("", icon_style));
                     spans.push(Span::styled(token_label, Style::default().fg(token_color)));
                 } else {
                     let dim = theme.inactive;
-                    spans.push(Span::styled("⚡ ", Style::default().fg(dim)));
+                    spans.push(Span::styled("", Style::default().fg(dim)));
                     spans.push(Span::styled(
                         format_token_count(tokens),
                         Style::default().fg(dim),
@@ -1205,7 +1012,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
                 // 根据聊天历史估算。新回合不再清空 token_usage，故基线一旦建立，
                 // 本分支在整个会话里都不会再被命中——估算与真实不再来回横跳。
                 // 真正的清空只发生在 /clear（见 ui/events/input.rs），届时历史为空，
-                // estimated 为 0，显示「⚡ —」。
+                // estimated 为 0，显示「—」。
                 let estimated: u32 = state
                     .chat_history
                     .iter()
@@ -1229,7 +1036,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
                             }
                         };
                         let dim = theme.inactive;
-                        spans.push(Span::styled("⚡ ", Style::default().fg(dim)));
+                        spans.push(Span::styled("", Style::default().fg(dim)));
                         spans.push(Span::styled(
                             format!(
                                 "{}/{} ({:.1}%)",
@@ -1241,7 +1048,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
                         ));
                     } else {
                         let dim = theme.inactive;
-                        spans.push(Span::styled("⚡ ", Style::default().fg(dim)));
+                        spans.push(Span::styled("", Style::default().fg(dim)));
                         spans.push(Span::styled(
                             format!("~{}", format_token_count(estimated)),
                             Style::default().fg(dim),
@@ -1249,7 +1056,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
                     }
                 } else {
                     let dim = theme.inactive;
-                    spans.push(Span::styled("⚡ ", Style::default().fg(dim)));
+                    spans.push(Span::styled("", Style::default().fg(dim)));
                     spans.push(Span::styled("—", Style::default().fg(dim)));
                 }
             }
@@ -1266,7 +1073,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     // 有没有在干活"毫无关系的数：用户看到它在跳，就把它当成了回合计时器，于是一
     // 个卡住的回合看起来像"还在运行"，而真正在跑的回合反倒没有任何指示 —— 界面
     // 上唯一在动的东西在说谎。
-    if !compact {
+    if !compact && viewing_main {
         let elapsed_secs = turn_elapsed_secs(state)
             .unwrap_or_else(|| state.session_started_at.elapsed().as_secs());
         let elapsed = format_elapsed(elapsed_secs);
@@ -1291,7 +1098,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     // ── 5b. Provider cache telemetry ────────────────────────────────────────
     // Cache tokens do not share a provider-independent denominator with prompt tokens,
     // so render the raw explicitly-reported values rather than inventing a hit percentage.
-    if !compact {
+    if !compact && viewing_main {
         if let Some(cache_label) = format_cache_telemetry(state.token_usage.as_ref()) {
             spans.push(sep());
             spans.push(Span::styled(
@@ -1304,34 +1111,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     // ── 6. Approval mode (always visible,对标 Claude Code mode indicator) ────
     {
         spans.push(sep());
-        match state.approval_mode {
-            ApprovalMode::Default => {
-                spans.push(Span::styled(
-                    "⏵⏵ default",
-                    Style::default().fg(theme.subtle),
-                ));
-            }
-            ApprovalMode::AcceptEdits => {
-                spans.push(Span::styled(
-                    "⏵⏵ accept-edits",
-                    Style::default().fg(Color::LightGreen),
-                ));
-            }
-            ApprovalMode::Plan => {
-                spans.push(Span::styled(
-                    "⏸ plan",
-                    Style::default().fg(Color::Rgb(0, 102, 102)),
-                ));
-            }
-            ApprovalMode::Yolo => {
-                spans.push(Span::styled(
-                    "⏵⏵ yolo",
-                    Style::default()
-                        .fg(theme.error)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-        }
+        spans.push(approval_mode_span(&state.approval_mode, theme));
     }
 
     // ── 6b. Thinking effort ──────────────────────────────────────────────────
@@ -1351,7 +1131,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     if state.fast_mode {
         spans.push(sep());
         spans.push(Span::styled(
-            "⚡fast",
+            "fast",
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
@@ -1386,17 +1166,6 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
         ));
     }
 
-    // ── 6c. Compact summary indicator ────────────────────────────────────────
-    if !compact && state.au2_compressed {
-        spans.push(sep());
-        spans.push(Span::styled(
-            "[COMPACTED]",
-            Style::default()
-                .fg(theme.info)
-                .add_modifier(Modifier::ITALIC),
-        ));
-    }
-
     // ── 7. Sandbox indicator (only when unavailable — warning state) ──────────
     if state.sandbox_enabled {
         // 探测结果缓存：Windows 上首次探测要 spawn `wsl` 子进程（300ms~2s），
@@ -1411,11 +1180,11 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     }
 
     // ── 8. Tasks summary (when panel is hidden) ──────────────────────────────
-    if !compact && !state.task_panel.is_visible {
+    if !compact && viewing_main && !state.task_panel.is_visible {
         if let Some(summary) = state.task_panel.get_summary() {
             let task_color = theme.info; // 使用主题的 info 颜色
             spans.push(sep());
-            spans.push(Span::styled("☐ ", Style::default().fg(task_color)));
+            spans.push(Span::styled("", Style::default().fg(task_color)));
             spans.push(Span::styled(summary, Style::default().fg(task_color)));
         }
     }
@@ -1427,7 +1196,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
             let lang_color = theme.secondary;
             spans.push(sep());
             spans.push(Span::styled(
-                format!("🌐 {}", lang_code),
+                lang_code.to_string(),
                 Style::default().fg(lang_color),
             ));
         }
@@ -1448,590 +1217,4 @@ pub fn render_status_bar(f: &mut Frame, state: &ChatState, area: Rect) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::themes::ThemeManager;
-
-    /// 把分段还原成"高亮起止列"，方便断言光带位置。
-    fn shimmer_columns(text: &str, tick: u64) -> Option<(usize, usize)> {
-        let mut col = 0usize;
-        let mut found: Option<(usize, usize)> = None;
-        for (seg, is_shimmer) in shimmer_segments(text, tick) {
-            let w = seg.width();
-            if is_shimmer {
-                found = Some((col, col + w));
-            }
-            col += w;
-        }
-        found
-    }
-
-    #[test]
-    fn shimmer_segments_rejoin_into_the_original_text() {
-        // 三段拼回去必须和原文一字不差，否则状态行会漏字或重字
-        let text = "Percolating";
-        for tick in
-            0..(text.width() as u64 + SHIMMER_GAP_COLUMNS as u64 + 4) * SHIMMER_TICKS_PER_COLUMN
-        {
-            let joined: String = shimmer_segments(text, tick)
-                .into_iter()
-                .map(|(s, _)| s)
-                .collect();
-            assert_eq!(joined, text, "tick {} 拼接结果不一致", tick);
-        }
-    }
-
-    #[test]
-    fn shimmer_band_is_narrow_and_moves() {
-        // 光带宽度对标 Claude Code 的 glimmerIndex ± 1（3 列），并且要真的在走。
-        // 之前的实现是 10 字符宽、从左侧长出来，短动词上整条几乎永远点亮。
-        let text = "Percolating";
-        let max_band = (2 * SHIMMER_BAND_HALF_WIDTH + 1) as usize;
-        let mut seen = std::collections::BTreeSet::new();
-        for step in 0..(text.width() + SHIMMER_GAP_COLUMNS as usize) {
-            let tick = step as u64 * SHIMMER_TICKS_PER_COLUMN;
-            if let Some((start, end)) = shimmer_columns(text, tick) {
-                assert!(
-                    end - start <= max_band,
-                    "step {} 光带宽度 {} 超过 {}",
-                    step,
-                    end - start,
-                    max_band
-                );
-                seen.insert(start);
-            }
-        }
-        assert!(seen.len() > 3, "光带没有移动，只出现在 {:?}", seen);
-    }
-
-    #[test]
-    fn shimmer_leaves_the_text_dark_between_sweeps() {
-        // 扫光之间要有间隔：至少有一帧整条都不高亮
-        let text = "Working";
-        let all_dark = (0..(text.width() + SHIMMER_GAP_COLUMNS as usize))
-            .any(|step| shimmer_columns(text, step as u64 * SHIMMER_TICKS_PER_COLUMN).is_none());
-        assert!(all_dark, "整个周期里都有高亮，缺少扫光间隔");
-    }
-
-    #[test]
-    fn shimmer_splits_wide_characters_by_column_not_by_char() {
-        // CJK 一个字占 2 列，光带宽 3 列 → 最多同时覆盖 2 个字
-        let text = "正在完善前端页面";
-        for step in 0..(text.width() + SHIMMER_GAP_COLUMNS as usize) {
-            if let Some((start, end)) =
-                shimmer_columns(text, step as u64 * SHIMMER_TICKS_PER_COLUMN)
-            {
-                assert!(end - start <= 4, "step {} 高亮了 {} 列", step, end - start);
-            }
-        }
-    }
-
-    #[test]
-    fn shimmer_handles_empty_text() {
-        assert!(shimmer_segments("", 0).is_empty());
-    }
-
-    #[test]
-    fn latin_phrases_pass_the_ui_text_gate() {
-        // 参照实现的动词表里有 Flambéing / Sautéing，带变音符号的拉丁词要放行
-        assert!(is_latin_phrase("Running tests"));
-        assert!(is_latin_phrase("Flambéing"));
-        assert!(is_latin_phrase("Wiring up the /login flow"));
-    }
-
-    #[test]
-    fn wide_script_fails_the_ui_text_gate() {
-        // 这条就是 bug 现场：中文 activeForm 不能进状态行
-        assert!(!is_latin_phrase("正在完善前端页面"));
-        assert!(!is_latin_phrase("Fixing 前端页面"));
-        assert!(!is_latin_phrase("🚀 shipping"));
-        // 没有字母的纯符号也不算文案
-        assert!(!is_latin_phrase("---"));
-        assert!(!is_latin_phrase(""));
-    }
-
-    #[test]
-    fn cache_telemetry_shows_raw_counts_without_percentage() {
-        let read_only = crate::types::StarUsage {
-            cache_read_tokens: 12_345,
-            cache_telemetry_reported: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            format_cache_telemetry(Some(&read_only)).as_deref(),
-            Some("Cache read 12.3k")
-        );
-
-        let write_only = crate::types::StarUsage {
-            cache_creation_tokens: 100,
-            cache_telemetry_reported: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            format_cache_telemetry(Some(&write_only)).as_deref(),
-            Some("Cache write 100")
-        );
-        assert!(format_cache_telemetry(None).is_none());
-        assert!(format_cache_telemetry(Some(&crate::types::StarUsage::default())).is_none());
-    }
-
-    #[test]
-    fn input_context_tokens_counts_anthropic_cache_read_and_creation() {
-        // Anthropic：input_tokens 不含缓存读，total = input + read + creation + output。
-        // 上下文占用必须三者相加，只取 prompt_tokens 会系统性低估。
-        let anthropic = crate::types::StarUsage {
-            prompt_tokens: 8_000,
-            completion_tokens: 1_200,
-            total_tokens: 8_000 + 40_000 + 500 + 1_200,
-            cache_read_tokens: 40_000,
-            cache_creation_tokens: 500,
-            cache_telemetry_reported: true,
-        };
-        assert_eq!(input_context_tokens(&anthropic), 48_500);
-    }
-
-    #[test]
-    fn input_context_tokens_does_not_double_count_openai_cached_tokens() {
-        // OpenAI/DeepSeek：prompt_tokens 已含缓存命中，cached_tokens 是其子集。
-        // 仍然三项相加会把同一批 token 算两遍，必须走 total - completion。
-        let openai = crate::types::StarUsage {
-            prompt_tokens: 50_000,
-            completion_tokens: 900,
-            total_tokens: 50_900,
-            cache_read_tokens: 45_000,
-            cache_creation_tokens: 0,
-            cache_telemetry_reported: true,
-        };
-        assert_eq!(input_context_tokens(&openai), 50_000);
-    }
-
-    #[test]
-    fn input_context_tokens_falls_back_when_total_omits_input() {
-        // 只零散上报的 provider：total 与 completion 相等时回退 prompt_tokens，
-        // 全空时兜底 total_tokens，绝不让状态栏凭空归零。
-        let partial = crate::types::StarUsage {
-            prompt_tokens: 7_000,
-            completion_tokens: 7_000,
-            total_tokens: 7_000,
-            ..Default::default()
-        };
-        assert_eq!(input_context_tokens(&partial), 7_000);
-
-        let total_only = crate::types::StarUsage {
-            total_tokens: 333,
-            ..Default::default()
-        };
-        assert_eq!(input_context_tokens(&total_only), 333);
-    }
-
-    /// 回归：变暖通道必须真的有地方可走。
-    ///
-    /// `spinner_color` 的基色此前取 `theme.warning`，而 13 套主题里 warning 全是
-    /// `Yellow` 或琥珀，变暖目标色又恰好是琥珀 `Rgb(222,160,40)` —— 起点即终点，
-    /// "静默 10 秒变暖"在任何真实主题下都不会产生任何可见变化。
-    ///
-    /// 上一条 `a_slow_turn_warms_to_amber_and_never_to_red` 之所以是绿的，是因为它
-    /// 喂进去的 base 是 `Rgb(10,10,10)`，绕开了这个 bug。这里直接拿真实主题值当
-    /// 基色断言"确实变了"，免得它再回来一次。
-    #[test]
-    fn warmup_actually_moves_the_spinner_in_a_real_theme() {
-        let manager = ThemeManager::new();
-        let theme = manager.current();
-
-        // 冷态与暖态必须可区分。暖态取 40 秒静默（满格）。
-        let cold = spinner_color(theme.primary, 0.0, 0.0, 0);
-        let warm = spinner_color(theme.primary, 1.0, 0.0, 0);
-        assert_ne!(
-            cold, warm,
-            "spinner 必须真的从基色走到琥珀；两者相同说明变暖通道断了"
-        );
-        assert_eq!(warm, Color::Rgb(222, 160, 40));
-    }
-
-    /// 回归：`current_status_line` 里的**通知**不该出现在活动 spinner 行上。
-    ///
-    /// 该字段上混着两类东西："现在成立"的状态，和"刚刚发生过的通知"
-    /// （`Copied` / `Theme: X` / **Verbose output: ON**）。两类都往这一行里塞，
-    /// 于是 Ctrl+O 的提示会占住一个 `·` 分隔位、与回合计时并排显示成
-    /// `18s · Verbose output: OFF` —— 一条过期通知伪装成了"现在正在发生的事"，
-    /// 而且和左侧的耗时读起来像同一句话的两个宾语。
-    ///
-    /// 通知侧已迁到 `push_toast`（见 `input.rs` 的 `ToggleTranscript`）；这里守的是
-    /// 渲染侧那道拦网，好让尚未迁移的写入点（`Copied`、`Theme:`、
-    /// `Press Esc again to …`）同样不漏。真状态必须照常显示。
-    #[test]
-    fn notifications_never_leak_into_the_live_line() {
-        let mut state = ChatState::new();
-        state.is_processing = true;
-        state.processing_started_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(18));
-
-        // 对照：真状态要显示。
-        state.current_status_line = Some("Status: running preflight checks".to_string());
-        let live: String = processing_spinner_line(&state, 120)[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(live.contains("running preflight checks"), "{live:?}");
-
-        // 通知类文案：一条都不许漏进来。
-        for notification in [
-            "Verbose output: OFF",
-            "Copied",
-            "Theme: Dracula",
-            "Press Esc again to clear input",
-            "Press Ctrl+C again to exit",
-            "Switching to model gpt-4o…",
-        ] {
-            state.current_status_line = Some(notification.to_string());
-            let line: String = processing_spinner_line(&state, 120)[1]
-                .spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect();
-            assert!(
-                !line.contains(notification),
-                "通知 {notification:?} 又漏回活动行了：{line:?}"
-            );
-        }
-    }
-
-    /// 回归：元数据装不下时**整组**丢弃，不切出半个单词。
-    ///
-    /// 此前是逐段 `width - 24` 截断，窄屏必然切出 `Verbose outp…` 这种残词。
-    /// 分组之后退场的是"有工具名"/"有实时状态"这种语义。
-    #[test]
-    fn narrow_terminals_drop_whole_meta_groups_never_half_a_word() {
-        let mut state = ChatState::new();
-        state.is_processing = true;
-        state.processing_started_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(64));
-        state.current_tool_name = Some("Bash".to_string());
-        state.current_status_line = Some("Status: running preflight checks".to_string());
-
-        // 宽屏：两段都在。
-        let wide = processing_spinner_line(&state, 120);
-        let wide_text: String = wide[1].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(wide_text.contains("Bash"), "{wide_text:?}");
-        assert!(wide_text.contains("preflight"), "{wide_text:?}");
-
-        // 逐级收窄：任何一段都不许出现被切断的残词，且任何宽度下都不许溢出。
-        let status = "running preflight checks";
-        for width in 40..120u16 {
-            let line = processing_spinner_line(&state, width);
-            let text: String = line[1].spans.iter().map(|s| s.content.as_ref()).collect();
-            assert!(
-                text.width() <= width as usize,
-                "{width} 列下渲染了 {} 列，会溢出：{text:?}",
-                text.width()
-            );
-            // 出现即整段：` · ` 分隔符 + 完整文案。绝不会是半截。
-            let present = text.contains(status);
-            assert_eq!(
-                present,
-                text.contains(&format!(" · {status}")),
-                "{width} 列下实时状态只该整段在或整段不在：{text:?}"
-            );
-            assert!(
-                !text.contains("..."),
-                "{width} 列下不该出现旧的逐段截断标记：{text:?}"
-            );
-            // 动词和时钟在任何宽度下都必须还在
-            assert!(
-                text.contains("Combobulating") || text.contains('…'),
-                "{width} 列下动词不该消失：{text:?}"
-            );
-            assert!(text.contains("1m 4s"), "{width} 列下时钟不该消失：{text:?}");
-        }
-    }
-
-    #[test]
-    fn active_tool_timestamp_does_not_depend_on_display_label() {
-        let mut state = ChatState::new();
-        let older = std::time::Instant::now() - std::time::Duration::from_secs(20);
-        let newer = std::time::Instant::now() - std::time::Duration::from_secs(5);
-        state.tool_started_at.insert("older".to_string(), older);
-        state.tool_started_at.insert("newer".to_string(), newer);
-
-        assert!(state.current_tool_name.is_none());
-        assert_eq!(latest_active_tool_started_at(&state), Some(newer));
-    }
-
-    #[test]
-    fn interrupt_hint_requires_a_wide_active_request() {
-        let mut state = ChatState::new();
-        assert!(processing_spinner_line(&state, 120).is_empty());
-
-        state.is_processing = true;
-        let wide: String = processing_spinner_line(&state, INTERRUPT_HINT_MIN_WIDTH)[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(wide.contains("esc to interrupt"));
-
-        // 窄终端只丢提示，动词和耗时必须还在。
-        let narrow: String = processing_spinner_line(&state, INTERRUPT_HINT_MIN_WIDTH - 1)[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(!narrow.contains("esc to interrupt"));
-        assert!(
-            narrow.contains('…'),
-            "窄终端不该把动词和耗时一起丢掉：{narrow:?}"
-        );
-    }
-
-    /// 回归：状态栏那个秒数在回合进行中必须是**本回合**耗时。
-    ///
-    /// 它此前固定显示会话年龄（`session_started_at`），也就是"这个进程开了多久"。
-    /// 那是一个跟"现在有没有在干活"毫无关系的数，却是界面上唯一一直在动的东西：
-    /// 用户自然把它读成回合计时器 —— 于是"任务还在运行中"和"什么都没有发生"这两
-    /// 种真实状态，在界面上长得一模一样。
-    #[test]
-    fn elapsed_counter_tracks_the_turn_while_processing() {
-        let mut state = ChatState::new();
-        // 会话已经开了很久，但这一回合刚开始。
-        state.session_started_at = std::time::Instant::now() - std::time::Duration::from_secs(3600);
-        state.processing_started_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(7));
-
-        assert_eq!(turn_elapsed_secs(&state), None, "空闲时没有回合计时");
-
-        state.is_processing = true;
-        assert_eq!(
-            turn_elapsed_secs(&state),
-            Some(7),
-            "回合进行中必须报本回合耗时，而不是一小时前的会话年龄"
-        );
-
-        // 回合结束：回合计时让位给会话年龄，不能把 7s 继续挂在那里。
-        state.is_processing = false;
-        assert_eq!(turn_elapsed_secs(&state), None);
-    }
-
-    /// 回归：整行只允许存在**一个**中断提示，且措辞统一为 `esc to interrupt`。
-    ///
-    /// 修复前同一行上并存三套说法——`Esc to interrupt` 和两处
-    /// `press Ctrl+C to cancel`——它们互斥显示，切换条件是"思考是否超过 20 秒"
-    /// 和"工具是否 stall"，与功能无关。两个键其实都发 `AgentRequest::Abort`，
-    /// 所以用户实际只需要知道一个。
-    #[test]
-    fn spinner_line_carries_one_interrupt_hint_in_one_wording() {
-        for (label, tool, thinking) in [
-            ("idle", None, false),
-            ("thinking", None, true),
-            ("running tool", Some("Bash"), false),
-            ("stalled tool", Some("Bash"), true),
-        ] {
-            let mut state = ChatState::new();
-            state.is_processing = true;
-            state.current_tool_name = tool.map(|t| t.to_string());
-            if thinking {
-                state.thinking_started_at =
-                    Some(std::time::Instant::now() - std::time::Duration::from_secs(300));
-            }
-            if let Some(name) = tool {
-                state.tool_started_at.insert(
-                    name.to_string(),
-                    std::time::Instant::now() - std::time::Duration::from_secs(90),
-                );
-            }
-
-            let text: String = processing_spinner_line(&state, 120)[1]
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect();
-
-            assert_eq!(
-                text.matches("esc to interrupt").count(),
-                1,
-                "{label}: 中断提示必须恰好出现一次，实际 {text:?}"
-            );
-            assert!(
-                !text.contains("Ctrl+C"),
-                "{label}: 不该再出现 Ctrl+C 提示，实际 {text:?}"
-            );
-            assert!(
-                !text.contains("Esc to interrupt"),
-                "{label}: 大写 Esc 的旧措辞应已废弃，实际 {text:?}"
-            );
-        }
-    }
-
-    /// 回归：长时间静默是"还在算"，不是"卡住了"。
-    ///
-    /// 此前 stall 判定 3 秒起跳、5 秒插值到满红，并附带一句
-    /// `press Ctrl+C to cancel`。思考段落之间静默几十秒是常态，首 token 等一分钟
-    /// 更常见，于是整轮几乎全程红字 —— 红色成了默认状态，也就不再携带信息，
-    /// 用户既分不清"在跑"和"卡死"，真卡死时也不会当回事。
-    ///
-    /// 对标 Claude Code v2.1.138 changelog："the spinner now warms to amber after
-    /// 10 seconds to signal Claude is still working"。关键是**琥珀**，且只染
-    /// spinner 字形，不染文字。
-    #[test]
-    fn a_slow_turn_warms_to_amber_and_never_to_red() {
-        let base = Color::Rgb(10, 10, 10);
-        const WARM: Color = Color::Rgb(222, 160, 40);
-        const STALLED: Color = Color::Rgb(171, 43, 63);
-
-        // 未到阈值：保持主题色。
-        assert_eq!(
-            warmup_intensity(
-                Some(std::time::Instant::now() - std::time::Duration::from_secs(5)),
-                0,
-            ),
-            0.0
-        );
-
-        // 稳态插值点上是纯琥珀色。
-        let warming = warmup_intensity(
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(40)),
-            0,
-        );
-        assert!(warming > 0.9, "40 秒静默应接近满格，实际 {warming}");
-        assert_eq!(spinner_color(base, warming, 0.0, 0), WARM);
-
-        // 静默 5 分钟依然是琥珀，不是红：变暖强度会饱和，不会继续往红走。
-        let long_wait = warmup_intensity(
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(300)),
-            0,
-        );
-        assert!(long_wait > 0.9, "变暖强度应饱和：{long_wait}");
-        assert_eq!(spinner_color(base, long_wait, 0.0, 0), WARM);
-        assert_ne!(spinner_color(base, long_wait, 0.0, 0), STALLED);
-
-        // 文字 span 完全不参与变暖，只在工具真报警时偏红。
-        assert_eq!(text_color(base, 0.0), base);
-        assert_eq!(text_color(base, 1.0), text_color(base, 1.0));
-        let alarmed_text = text_color(base, 1.0);
-        assert_ne!(alarmed_text, base, "工具报警时文字也应当偏红");
-        assert_ne!(
-            alarmed_text, STALLED,
-            "文字只跟着偏移 70%，不与 spinner 字形一样染满红 —— 整行全红会盖掉动词本身"
-        );
-    }
-
-    /// 反向保证：工具超时仍然是真报警，且压过变暖。
-    #[test]
-    fn a_tool_that_never_finishes_still_turns_red() {
-        let base = Color::Rgb(10, 10, 10);
-        const STALLED: Color = Color::Rgb(171, 43, 63);
-
-        let running = tool_stall_intensity(
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(5)),
-            0,
-        );
-        assert_eq!(running, 0.0, "工具刚起步不该报警");
-
-        let overdue = tool_stall_intensity(
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(120)),
-            0,
-        );
-        assert!(
-            overdue > 0.9,
-            "120 秒未结束的工具应满格报警，实际 {overdue}"
-        );
-        // 工具报警优先于变暖：正在跑一个四分钟的构建恰恰最该让人知道它在占资源。
-        assert_eq!(spinner_color(base, 1.0, overdue, 0), STALLED);
-    }
-
-    /// 回归：`current_status_line` 此前全仓 40+ 处写入、零处渲染。
-    ///
-    /// 它是这一行天然的位置——用户盯着的就是这里。现在带信息量的状态（preflight、
-    /// checkpoint、取消、卡住）会显示出来，而与动词重复的 `Status: processing`
-    /// 一类直接吞掉，否则这行会变成两层废话。
-    #[test]
-    fn current_status_line_reaches_the_spinner_row() {
-        let mut state = ChatState::new();
-        state.current_status_line = Some("Status: running preflight checks".to_string());
-
-        // 不处理时这一行整体缺席，状态不该被塞进别处。
-        assert!(processing_spinner_line(&state, 120).is_empty());
-
-        state.is_processing = true;
-        let text: String = processing_spinner_line(&state, 120)[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(
-            text.contains("running preflight checks"),
-            "状态必须真的显示出来，实际 {text:?}"
-        );
-        assert!(
-            !text.contains("Status: "),
-            "前缀在这个上下文里没有信息量，应当剥掉，实际 {text:?}"
-        );
-
-        // 与动词重复的泛化状态不显示。
-        state.current_status_line = Some("Status: processing request".to_string());
-        let text: String = processing_spinner_line(&state, 120)[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(
-            !text.to_lowercase().contains("processing"),
-            "与动词重复的状态应当吞掉，实际 {text:?}"
-        );
-    }
-
-    /// 回归：动词表换成 Claude Code 真实的那份之后，池子里不再有闲置/字面任务词。
-    ///
-    /// 旧表 200 条里塞了 16 个 Napping/Snoozing/Loafing 类的闲置动词和 13 个
-    /// Reading/Compiling/Indexing 类的字面任务词（后者是在编造一个并不存在的具体
-    /// 动作），还有 14 条重复把 `hash % len` 的分布打歪。
-    #[test]
-    fn verb_table_matches_the_real_claude_code_list() {
-        const REMOVED: &[&str] = &[
-            "Napping",
-            "Snoozing",
-            "Dozing",
-            "Dreaming",
-            "Lazing",
-            "Loafing",
-            "Lounging",
-            "Lolling",
-            "Resting",
-            "Reclining",
-            "Sprawling",
-            "Futzing",
-            "Dawdling",
-            "Pottering",
-            "Twiddling",
-            "Reading",
-            "Writing",
-            "Compiling",
-            "Executing",
-            "Searching",
-            "Indexing",
-            "Debugging",
-            "Planning",
-            "Reasoning",
-            "Validating",
-            "Optimizing",
-            "Analyzing",
-        ];
-        for verb in REMOVED {
-            assert!(!SPINNER_VERBS.contains(verb), "`{verb}` 不该出现在动词表里");
-        }
-
-        // `Thinking` 是唯一在任何时刻都不会说错的词，必须在。
-        assert!(
-            SPINNER_VERBS.contains(&"Thinking"),
-            "Thinking 必须留在动词表里"
-        );
-
-        // 不允许重复项：重复会按出现次数加权，打歪 `hash % len` 的分布。
-        let mut seen = std::collections::HashSet::new();
-        for verb in SPINNER_VERBS {
-            assert!(seen.insert(*verb), "`{verb}` 重复了");
-        }
-
-        assert_eq!(SPINNER_VERBS.len(), 187, "应与 Claude Code 真实表等长");
-    }
-}
+mod tests;

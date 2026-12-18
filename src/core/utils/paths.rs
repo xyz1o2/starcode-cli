@@ -2,7 +2,7 @@ use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 pub const STAR_DIR: &str = ".star";
 pub const GOOGLE_ACCOUNTS_FILENAME: &str = "google_accounts.json";
@@ -89,9 +89,66 @@ pub fn is_subpath(path: &Path, base: &Path) -> bool {
     path.starts_with(base)
 }
 
+static CURRENT_DIR_CACHE: OnceLock<RwLock<&'static PathBuf>> = OnceLock::new();
+
+fn current_dir_cache() -> &'static RwLock<&'static PathBuf> {
+    CURRENT_DIR_CACHE.get_or_init(|| {
+        let initial = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        RwLock::new(Box::leak(Box::new(initial)))
+    })
+}
+
+/// Process working directory, cached for callers that need a cheap `&'static`
+/// path on hot rendering/tool paths.
+///
+/// The cache is intentionally mutable: `/cd` changes the process directory
+/// while the TUI is running, and every tool, hook and status-line read must see
+/// the new root immediately. `set_current_dir` is the only supported way to
+/// change it; it keeps the OS directory and this cache in lockstep.
 pub fn current_dir_cached() -> &'static PathBuf {
-    static CWD: OnceLock<PathBuf> = OnceLock::new();
-    CWD.get_or_init(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    *current_dir_cache()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Change the process working directory and refresh every path cache that is
+/// derived from it.
+///
+/// Changes are serialized because the process directory is global. Tests that
+/// only need path resolution should call the pure helpers instead of moving the
+/// real process directory.
+pub fn set_current_dir(path: &Path) -> Result<PathBuf, String> {
+    static CHANGE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CHANGE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    std::env::set_current_dir(path).map_err(|error| {
+        format!(
+            "Failed to change directory to {}: {}",
+            path.display(),
+            error
+        )
+    })?;
+
+    // `current_dir` resolves the final path (including platform-specific
+    // normalization). If it unexpectedly fails after a successful chdir, keep
+    // the caller-supplied path rather than leaving the cache stale.
+    let actual = std::env::current_dir().unwrap_or_else(|_| path.to_path_buf());
+    let leaked: &'static PathBuf = Box::leak(Box::new(actual.clone()));
+    *current_dir_cache()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = leaked;
+
+    // `.star` discovery and project-file lookups cache results by starting
+    // directory. Old-project entries are still valid for their own keys, but
+    // clearing them keeps a moved session from inheriting stale ancestor state.
+    PROJECT_FILE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+
+    Ok(actual)
 }
 
 pub fn normalize_cross_platform_path(raw_path: &str) -> PathBuf {
@@ -334,11 +391,11 @@ pub fn resolve_path(path: &str) -> Result<PathBuf, String> {
 }
 
 pub fn get_mcp_config_path() -> PathBuf {
-    crate::core::config::storage::Storage::current_project().project_mcp_config_path()
+    current_project_star_dir().join("mcp.json")
 }
 
 pub fn project_star_dir(project_root: &Path) -> PathBuf {
-    crate::core::config::storage::Storage::new(project_root.to_path_buf()).star_dir()
+    resolve_project_root(project_root).join(STAR_DIR)
 }
 
 /// 缓存 find_project_file_upwards 的结果，避免启动时重复遍历目录树
@@ -406,13 +463,43 @@ pub fn find_nearest_existing_star_dir(start: &Path) -> Option<PathBuf> {
 ///
 /// 授权的爆炸半径必须是当前项目，所以这里把全局目录排除掉：找不到项目自己的
 /// `.star` 就用 `start` 本身，让项目在自己的目录下建一个。
+///
+/// 全局目录的口径见 `Storage::global_star_dir()`；重定向后默认的 `~/.star`
+/// 仍可能留有旧版全局状态，所以两个位置都必须排除。
 pub fn find_nearest_project_star_dir(start: &Path) -> Option<PathBuf> {
-    let global = dirs::home_dir().map(|home| home.join(STAR_DIR));
-    find_nearest_existing_star_dir(start).filter(|found| Some(found) != global.as_ref())
+    let global = crate::core::config::storage::Storage::global_star_dir();
+    let legacy_global = crate::core::config::storage::Storage::default_global_star_dir();
+    find_nearest_existing_star_dir(start)
+        .filter(|found| found != &global && found != &legacy_global)
+}
+
+/// 解析项目状态根。
+///
+/// Git 根是有明确边界的项目根，优先于某个子目录里偶然存在的 `.star`。这样从
+/// `src/`、`src/core/` 等子目录启动时，后台索引、任务清单和缓存仍然落在仓库根。
+/// 非 Git 目录没有可靠的根标记时，才沿用最近已有的项目 `.star`；两者都没有则
+/// 使用传入目录，首次写入会在这里创建状态目录。
+pub fn resolve_project_root(start: &Path) -> PathBuf {
+    let start_dir = if start.is_file() {
+        start.parent().unwrap_or(start)
+    } else {
+        start
+    };
+
+    if let Some(git_marker) = find_project_file_upwards(start_dir, &[".git"]) {
+        if let Some(root) = git_marker.parent() {
+            return root.to_path_buf();
+        }
+    }
+
+    find_nearest_project_star_dir(start_dir)
+        .and_then(|star_dir| star_dir.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| start_dir.to_path_buf())
 }
 
 pub fn current_project_star_dir() -> PathBuf {
-    crate::core::config::storage::Storage::current_project().star_dir()
+    let cwd = current_dir_cached().clone();
+    resolve_project_root(&cwd).join(STAR_DIR)
 }
 
 #[cfg(test)]

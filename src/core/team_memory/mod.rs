@@ -9,7 +9,6 @@ pub use scanner::SecretScanner;
 pub use security::SecurityGuard;
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// 团队记忆配置
 #[derive(Debug, Clone)]

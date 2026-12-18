@@ -407,34 +407,87 @@ impl ToolInvocation for PluginToolInvocation {
 fn plugin_tool_confirmation_title(spec: &ResolvedPluginTool) -> String {
     match spec.required_permission {
         PluginToolPermission::ReadOnly => {
-            format!("允许插件只读工具 `{}` 执行", spec.name)
+            crate::core::i18n::t1("tool.plugin.confirmation.title.readonly")
         }
         PluginToolPermission::WorkspaceWrite => {
-            format!("允许插件工具 `{}` 写入工作区", spec.name)
+            crate::core::i18n::t1("tool.plugin.confirmation.title.workspace_write")
         }
         PluginToolPermission::DangerFullAccess => {
-            format!("允许插件工具 `{}` 完全访问本地环境", spec.name)
+            crate::core::i18n::t1("tool.plugin.confirmation.title.full_access")
         }
     }
+    .replace("{name}", &spec.name)
 }
 
 fn plugin_tool_confirmation_prompt(spec: &ResolvedPluginTool, params: &Value) -> String {
-    let input_preview = truncate_chars(
-        &serde_json::to_string_pretty(params).unwrap_or_else(|_| params.to_string()),
-        3000,
-    );
+    fn compact_value(value: &Value) -> String {
+        match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Null => "null".to_string(),
+            Value::Array(items) => {
+                if items.is_empty() {
+                    "[]".to_string()
+                } else {
+                    let preview = truncate_chars(
+                        &items
+                            .iter()
+                            .map(compact_value)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        160,
+                    );
+                    format!("{} 项：{}", items.len(), preview)
+                }
+            }
+            Value::Object(fields) => {
+                if fields.is_empty() {
+                    "{}".to_string()
+                } else {
+                    let preview = truncate_chars(
+                        &fields
+                            .iter()
+                            .map(|(key, value)| format!("{key}={}", compact_value(value)))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        160,
+                    );
+                    format!("{{ {preview} }}")
+                }
+            }
+        }
+    }
 
-    format!(
-        "插件 `{plugin}` 请求执行工具 `{tool}`。\n\n- source: {source}\n- required_permission: {permission}\n- working_dir: {working_dir}\n- command: {command}\n- grant_policy: {grant_policy}\n\n输入参数:\n{input}",
-        plugin = spec.plugin_name,
-        tool = spec.name,
-        source = spec.source,
-        permission = spec.required_permission.as_str(),
-        working_dir = spec.working_dir.display(),
-        command = render_command(&spec.command, &spec.args),
-        grant_policy = plugin_tool_grant_policy(spec.required_permission),
-        input = input_preview,
-    )
+    let risk = match spec.required_permission {
+        PluginToolPermission::ReadOnly => {
+            crate::core::i18n::t1("tool.plugin.confirmation.risk.readonly")
+        }
+        PluginToolPermission::WorkspaceWrite => {
+            crate::core::i18n::t1("tool.plugin.confirmation.risk.workspace_write")
+        }
+        PluginToolPermission::DangerFullAccess => {
+            crate::core::i18n::t1("tool.plugin.confirmation.risk.full_access")
+        }
+    };
+    let command = truncate_chars(&render_command(&spec.command, &spec.args), 180);
+    let input = if params.is_null() {
+        crate::core::i18n::t1("tool.plugin.confirmation.no_params")
+    } else {
+        compact_value(params)
+    };
+
+    crate::core::i18n::t1("tool.plugin.confirmation.prompt")
+        .replace("{plugin}", &spec.plugin_name)
+        .replace("{tool}", &spec.name)
+        .replace("{risk}", &risk)
+        .replace("{working_dir}", &spec.working_dir.display().to_string())
+        .replace("{command}", &command)
+        .replace(
+            "{grant_policy}",
+            &plugin_tool_grant_policy(spec.required_permission),
+        )
+        .replace("{input}", &truncate_chars(&input, 240))
 }
 
 fn plugin_tool_timeout_secs() -> u64 {
@@ -488,14 +541,16 @@ fn normalize_plugin_tool_outcome(
     }
 }
 
-fn plugin_tool_grant_policy(permission: PluginToolPermission) -> &'static str {
+fn plugin_tool_grant_policy(permission: PluginToolPermission) -> String {
     match permission {
-        PluginToolPermission::ReadOnly => "支持一次、本会话、永久授权",
+        PluginToolPermission::ReadOnly => {
+            crate::core::i18n::t1("tool.plugin.confirmation.grant.readonly")
+        }
         PluginToolPermission::WorkspaceWrite => {
-            "支持一次、本会话授权；“永久允许”会自动降级为“本会话允许”"
+            crate::core::i18n::t1("tool.plugin.confirmation.grant.workspace_write")
         }
         PluginToolPermission::DangerFullAccess => {
-            "仅支持一次或“相同请求本会话允许”；“本会话允许/永久允许”都会自动降级"
+            crate::core::i18n::t1("tool.plugin.confirmation.grant.full_access")
         }
     }
 }

@@ -40,7 +40,9 @@ fn external_prompt_dirs() -> Vec<PathBuf> {
 
     if let Ok(cwd) = std::env::current_dir() {
         dirs.push(
-            crate::core::config::storage::Storage::new(cwd).project_state_path("prompts"),
+            crate::core::utils::paths::resolve_project_root(&cwd)
+                .join(".star")
+                .join("prompts"),
         );
     }
 

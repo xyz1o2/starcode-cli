@@ -3,14 +3,12 @@
 /// 对标claude-code-main的vertex.ts
 /// 支持Google Cloud Vertex AI服务调用Claude模型
 use async_trait::async_trait;
-use futures::Stream;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
-use std::pin::Pin;
 
-use super::{LlmClient, LlmConfig, LlmError, LlmEvent, LlmProvider};
+use super::{LlmClient, LlmError};
 use crate::llm::ModelInfo;
-use crate::types::{StarChoice, StarMessage, StarResponse, StarTool, StarToolCall, StarUsage};
+use crate::types::{StarChoice, StarMessage, StarResponse, StarTool, StarUsage};
 
 /// Vertex AI配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,7 +114,7 @@ impl LlmClient for VertexProvider {
     async fn chat_completion(
         &self,
         messages: Vec<StarMessage>,
-        tools: Option<Vec<StarTool>>,
+        _tools: Option<Vec<StarTool>>,
     ) -> Result<StarResponse, Box<dyn Error + Send + Sync>> {
         let access_token = self.get_access_token().await?;
 

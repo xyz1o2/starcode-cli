@@ -1,10 +1,9 @@
-//! LLM 错误分类 —— 一份口径，三处使用。
+//! LLM 错误分类 —— 一份口径，两处使用。
 //!
 //! 之前 401/402 的判断写在 `client.rs` 里（还是两份重复的），
-//! `agent_llm::handle_llm_error` 自己又按子串猜一遍 `AgentError`，
-//! UI 的 `error_overlay::classify_error` 再猜第三遍。结果是同一个 402
-//! 在三处得到三种结论：client 给了友好提示、恢复层当成通用流式错误去
-//! 压缩上下文重试、UI 归到 ProviderError 并显示"可重试"。
+//! `agent_llm::handle_llm_error` 自己又按子串猜一遍 `AgentError`。
+//! 结果是同一个 402 在两处得到两种结论：client 给了友好提示、恢复层当成
+//! 通用流式错误去压缩上下文重试。
 //!
 //! 这里把分类收在一处：**能重试的**（限流 / 过载 / 5xx / 网络抖动）和
 //! **重试也没用的**（认证 / 欠费 / 请求本身非法）必须分开 —— 对着一个
@@ -14,8 +13,10 @@
 //! 拿不到结构化的 status code。所以顺序有讲究 —— 先判精确的状态码和
 //! 厂商文案，最后才落到宽泛的网络关键词上。
 
+use crate::llm::protocol_error::{self, ProtocolError, ProtocolErrorCode};
+
 /// LLM 调用失败的类别。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LlmErrorKind {
     /// 401 / 403 —— key 不对或没权限。重试无意义。
     Auth,
@@ -29,132 +30,108 @@ pub enum LlmErrorKind {
     ServerError,
     /// 连接失败 / 超时 / DNS / 连接被重置 —— 本地或链路问题。重试有效。
     Network,
+    /// 已发起流请求，但在等待窗口内没有收到 provider 事件。
+    StreamTimeout,
+    /// 思考阶段超过上限及宽限期，仍没有可用正文或工具调用。
+    ThinkingTimeout,
     /// 上下文超限 —— 靠压缩而不是重试解决。
     ContextWindow,
+    /// 请求里的**输出** token 上限超过模型允许值 —— provider 返回 400
+    /// invalid_request_error，文案形如
+    /// `max_tokens: 250000 > 64000, which is the maximum number of tokens allowed for this model`。
+    ///
+    /// 与 [`LlmErrorKind::ContextWindow`] 是两回事：那是**输入**装不下，
+    /// 要压缩上下文；这里是**请求参数**越界，只能调小请求的上限。
+    OutputLimit,
     /// 400 / 422 —— 请求本身非法（工具 schema、参数越界等）。重试无意义。
     BadRequest,
-    /// 认不出来。当作可重试（一次），但不做上下文压缩。
+    /// 认不出来 —— 反代/网关的非标准状态码与文案都在此类（早期版本曾以此
+    /// 为据给每个站点补关键词，后废弃：认不出的错误没有枚举完备性，比对标
+    /// 的 `shouldRetry` 的 `status >= 500` 粗判差一个量级）。处理与 Network
+    /// 同通道：进退避重试，不做上下文压缩。
     Unknown,
 }
 
-/// 错误文本里是否**作为一个独立的 token** 出现了某个 HTTP 状态码。
-///
-/// # 为什么要卡边界
-///
-/// 早先这里直接 `contains("401")` / `contains("403")`，而 provider 错误文本
-/// 是自由文本，里面到处是数字：毫秒数、token 数、端口号、请求 ID、字节偏移。
-/// 于是
-///
-/// ```text
-/// "operation timed out after 40130ms"   // 含 "401" → 被判成 Auth
-/// "prompt is too long: 250403 tokens"   // 含 "403" → 被判成 Auth
-/// "error sending request for url (https://api.example.com:4013/v1)"
-/// ```
-///
-/// 全部落进 `Auth`。而 `Auth` 是**终止类**（见 [`LlmErrorKind::is_terminal`]）：
-/// agent 立刻停止重试，并把一条网络超时渲染成"The API key was rejected"。
-/// 用户被指向 `/provider` 去换一个完全正确的 key —— 既没人能修，也没人知道
-/// 真正该看的是超时。这比误报本身更糟。
-///
-/// 判定规则：出现位置的前后都不能是字母或数字。JSON 里的 `"code":"403"`
-/// 两侧是引号，仍然算命中。
-pub fn mentions_status_code(error: &str, code: u16) -> bool {
-    let lower = error.to_lowercase();
-    let needle = code.to_string();
-    let bytes = lower.as_bytes();
-    let mut search_from = 0usize;
-
-    while let Some(rel) = lower[search_from..].find(&needle) {
-        let start = search_from + rel;
-        let end = start + needle.len();
-        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if before_ok && after_ok {
-            return true;
-        }
-        // 不是独立 token（"40130" 里的 "401"），从下一个字节继续找。
-        search_from = start + 1;
-        if search_from >= lower.len() {
-            break;
-        }
-    }
-    false
-}
+// 状态码 token 判定属于协议层，已搬到 `protocol_error.rs`。这里重导出，
+// 保持 `llm::mentions_status_code` 这个既有调用面不变（client.rs / fallback）。
+pub use crate::llm::protocol_error::mentions_status_code;
 
 impl LlmErrorKind {
-    /// 按子串分类。调用方传原始错误文本即可，大小写不敏感。
+    /// 协议码 → 处置类别的直接映射。
+    ///
+    /// 返回 `None` 的不是"重复分类"，而是**协议层无法单独定级**：
+    /// `InvalidRequest` 要靠文案分成 ContextWindow 或 BadRequest，
+    /// `MediaTooLarge` 交给媒体恢复流程（它不该进重试阶梯）。
+    fn from_protocol_code(code: ProtocolErrorCode) -> Option<Self> {
+        Some(match code {
+            ProtocolErrorCode::ContextLengthExceeded => Self::ContextWindow,
+            ProtocolErrorCode::OutputLimitExceeded => Self::OutputLimit,
+            ProtocolErrorCode::RateLimitExceeded => Self::RateLimit,
+            ProtocolErrorCode::InsufficientQuota => Self::Quota,
+            ProtocolErrorCode::AuthenticationFailed | ProtocolErrorCode::PermissionDenied => {
+                Self::Auth
+            }
+            ProtocolErrorCode::Overloaded => Self::Overloaded,
+            ProtocolErrorCode::ServiceUnavailable | ProtocolErrorCode::ServerError => {
+                Self::ServerError
+            }
+            ProtocolErrorCode::InvalidRequest | ProtocolErrorCode::MediaTooLarge => return None,
+        })
+    }
+
+    /// 按协议码 + 文案分类。调用方传原始错误文本即可。
+    ///
+    /// 协议码（`ProtocolErrorCode`）只回答"provider 说了什么"，本类型回答
+    /// "agent 怎么处置"（能否重试 / UI 标签 / 下一步提示）。两者是**协议层
+    /// 与处置层**的关系，不是重复：`InvalidRequest` 要靠文案分成 ContextWindow
+    /// 或 BadRequest，`MediaTooLarge` 属于媒体恢复流程而非重试阶梯。
     pub fn classify(error: &str) -> Self {
         let lower = error.to_lowercase();
+        let protocol = ProtocolError::parse(error);
+        // `code` 已含 HTTP 状态码兜底；`text_code` 已含裸文本里的状态码 token。
+        // 两条路径都归到 protocol_error.rs，这里不再单独判 status。
+        let code = protocol.as_ref().and_then(|p| p.code);
+        let text_code = protocol_error::detect_code_from_text(&lower);
 
-        // ── 先判"重试也没用"的，这些必须优先于宽泛的网络关键词 ──
-        // 欠费文案各家不同：OpenAI 是 insufficient_quota，DeepSeek 是
-        // Insufficient Balance，硅基/阿里系常见 arrearage（欠费）。
-        if mentions_status_code(&lower, 402)
-            || lower.contains("payment required")
-            || lower.contains("insufficient balance")
-            || lower.contains("insufficient_quota")
-            || lower.contains("insufficient quota")
-            || lower.contains("exceeded your current quota")
-            || lower.contains("arrearage")
-            || lower.contains("billing")
-            || lower.contains("credit balance")
-            || lower.contains("out of credit")
-        {
-            return Self::Quota;
-        }
-        if mentions_status_code(&lower, 401)
-            || mentions_status_code(&lower, 403)
-            || lower.contains("unauthorized")
-            || lower.contains("incorrect api key")
-            || lower.contains("invalid api key")
-            || lower.contains("invalid_api_key")
-            || lower.contains("authentication")
-            || lower.contains("permission denied")
-        {
-            return Self::Auth;
+        // 终止类：协议码或文案命中即停。文案优先于协议码 —— OpenAI 会用
+        // 429 承载欠费，"credit balance" 这类词比码更能说明重试无效。
+        let terminal = [text_code, code].into_iter().flatten().find(|c| {
+            matches!(
+                c,
+                ProtocolErrorCode::InsufficientQuota
+                    | ProtocolErrorCode::AuthenticationFailed
+                    | ProtocolErrorCode::PermissionDenied
+            )
+        });
+        if let Some(code) = terminal {
+            return Self::from_protocol_code(code).expect("terminal codes are decisive");
         }
 
-        // ── 可退避重试的 ──
-        if mentions_status_code(&lower, 429)
-            || lower.contains("rate limit")
-            || lower.contains("rate_limit")
+        // 输出上限越界必须排在 ContextWindow 之前：同一份
+        // `context_length_exceeded` 码可能配着 `max_tokens` 越界的文案。
+        if [code, text_code]
+            .into_iter()
+            .flatten()
+            .any(|c| c == ProtocolErrorCode::OutputLimitExceeded)
         {
-            return Self::RateLimit;
-        }
-        if lower.contains("too many requests") {
-            return Self::RateLimit;
-        }
-        if mentions_status_code(&lower, 529)
-            || lower.contains("overloaded")
-            || lower.contains("capacity")
-        {
-            return Self::Overloaded;
+            return Self::OutputLimit;
         }
 
-        // ── 上下文超限：在 5xx 之前判，"context_length_exceeded" 常伴 400 ──
-        if lower.contains("context window exceeds")
-            || lower.contains("context_length_exceeded")
-            || lower.contains("context length")
-            || lower.contains("maximum context")
-            || lower.contains("too many tokens")
-            || lower.contains("prompt is too long")
-        {
-            return Self::ContextWindow;
+        // 协议码直接定级（限流 / 过载 / 5xx / 上下文超限 / 鉴权 / 配额）。
+        if let Some(kind) = code.and_then(Self::from_protocol_code) {
+            return kind;
+        }
+        if let Some(kind) = text_code.and_then(Self::from_protocol_code) {
+            return kind;
         }
 
-        if mentions_status_code(&lower, 500)
-            || mentions_status_code(&lower, 502)
-            || mentions_status_code(&lower, 503)
-            || mentions_status_code(&lower, 504)
-            || lower.contains("internal server error")
-            || lower.contains("bad gateway")
-            || lower.contains("service unavailable")
-            || lower.contains("gateway timeout")
-        {
-            return Self::ServerError;
+        // 本地 / 链路错误 —— 不属于协议码表。
+        if lower.contains("thinking timeout") {
+            return Self::ThinkingTimeout;
         }
-
-        // ── 网络层：放在状态码之后，避免吞掉带 "timeout" 字样的 504 ──
+        if lower.contains("stream idle timeout") {
+            return Self::StreamTimeout;
+        }
         if lower.contains("timed out")
             || lower.contains("timeout")
             || lower.contains("connection reset")
@@ -173,10 +150,12 @@ impl LlmErrorKind {
             return Self::Network;
         }
 
-        if mentions_status_code(&lower, 400)
-            || mentions_status_code(&lower, 422)
-            || lower.contains("invalid_request")
-            || lower.contains("bad request")
+        // `InvalidRequest` 不单独定级：上下文超限与请求非法都用它，要靠
+        // 前面的文案标记区分。到这里还没分辨出来，就当普通非法请求。
+        if [code, text_code]
+            .into_iter()
+            .flatten()
+            .any(|c| c == ProtocolErrorCode::InvalidRequest)
         {
             return Self::BadRequest;
         }
@@ -188,7 +167,13 @@ impl LlmErrorKind {
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
-            Self::RateLimit | Self::Overloaded | Self::ServerError | Self::Network | Self::Unknown
+            Self::RateLimit
+                | Self::Overloaded
+                | Self::ServerError
+                | Self::Network
+                | Self::StreamTimeout
+                | Self::ThinkingTimeout
+                | Self::Unknown
         )
     }
 
@@ -198,23 +183,30 @@ impl LlmErrorKind {
     }
 
     /// 给 UI 和日志用的短标签。
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
+            Self::ThinkingTimeout => return crate::core::i18n::t1("llm.error.thinking_timeout"),
             Self::Auth => "Auth Error",
             Self::Quota => "Quota / Billing",
             Self::RateLimit => "Rate Limit",
             Self::Overloaded => "Provider Overloaded",
             Self::ServerError => "Provider Error",
             Self::Network => "Network Error",
+            Self::StreamTimeout => "Stream Timeout",
             Self::ContextWindow => "Context Overflow",
+            Self::OutputLimit => "Output Limit",
             Self::BadRequest => "Bad Request",
             Self::Unknown => "Error",
         }
+        .to_string()
     }
 
     /// 下一步该做什么。终止类错误必须有，否则用户只看到一串状态码。
-    pub fn hint(self) -> Option<&'static str> {
+    pub fn hint(self) -> Option<String> {
         match self {
+            Self::ThinkingTimeout => {
+                return Some(crate::core::i18n::t1("llm.error.thinking_timeout_hint"));
+            }
             Self::Auth => Some(
                 "The API key was rejected. Check it with `/provider` or set STAR_API_KEY, \
                  then retry.",
@@ -234,6 +226,9 @@ impl LlmErrorKind {
             Self::ServerError => {
                 Some("The provider returned a server error. The agent retries with backoff.")
             }
+            Self::StreamTimeout => Some(
+                "No provider event arrived within the stream idle limit. The provider may be thinking or the gateway may be buffering. Adjust STAR_STREAM_IDLE_SECS or retry with another model.",
+            ),
             Self::Network => Some(
                 "Could not reach the provider. Check connectivity/proxy \
                  (HTTPS_PROXY) and STAR_BASE_URL.",
@@ -242,25 +237,128 @@ impl LlmErrorKind {
                 "The request exceeded the context window. Run `/compact`, or lower \
                  STAR_CONTEXT_WINDOW.",
             ),
+            Self::OutputLimit => Some(
+                "The request asked for more output tokens than the model allows. Lower \
+                 STAR_MAX_TOKENS, or let the agent answer in smaller pieces.",
+            ),
             Self::BadRequest => Some(
                 "The provider rejected the request as malformed — usually an unsupported \
                  parameter or tool schema for this model.",
             ),
             Self::Unknown => None,
         }
+        .map(str::to_string)
     }
 }
 
+/// 从多层包装的错误里剥出服务器返回的 message（对标 Claude Code 的
+/// `API Error: <服务器消息>`）。
+///
+/// 错误到达用户面前时已经穿了两层本地壳：rig 的
+/// `rig openai stream error: ProviderResponseError: {json}` 和适配层的
+/// `Provider error: {…}`。这两层是工具链的错，不是服务器的错 —— 用户要看的是
+/// JSON 里 `error.message` 那一句。剥壳顺序：先找服务器 JSON 的 `error.message`
+/// / `message`，剥不出再退回剥本地壳前缀，都失败就原样返回。
+///
+/// 只读不诊断：分类仍走 `classify`（它要的是全文，状态码可能在壳里）。
+pub fn server_message(error: &str) -> String {
+    let mut current = error.trim();
+
+    // ① 服务器 JSON：{"error":{"message":"…"}} 或 {"message":"…"}。
+    //    从每个 `{` 起做括号配对（跳过字符串字面量），截出完整 JSON 再解析，
+    //    第一个解析成功的胜出 —— 壳前缀里不会有 `{`，通常第一个就命中。
+    for (start, ch) in current.char_indices() {
+        if ch != '{' {
+            continue;
+        }
+        let Some(end) = matching_brace(current, start) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&current[start..=end]) else {
+            continue;
+        };
+        let msg = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .or_else(|| v.get("message").and_then(|m| m.as_str()));
+        if let Some(msg) = msg {
+            if !msg.trim().is_empty() {
+                return msg.trim().to_string();
+            }
+        }
+    }
+
+    // ② 剥本地壳前缀（适配层 / rig 层），剩下的就是 rig 透传的原文
+    const SHELL_PREFIXES: [&str; 3] = [
+        "Provider error: ",
+        "rig openai stream error: ",
+        "ProviderResponseError: ",
+    ];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for prefix in SHELL_PREFIXES {
+            if let Some(rest) = current.strip_prefix(prefix) {
+                current = rest.trim_start();
+                changed = true;
+            }
+        }
+    }
+    current.to_string()
+}
+
+/// 从 `start`（必须指向 `{`）做括号配对，返回配对 `}` 的字节下标。
+/// 字符串字面量内的括号与转义引号不计入。
+fn matching_brace(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    debug_assert_eq!(bytes[start], b'{');
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// 把原始错误包成"标签 + 下一步 + 原文"。用户看到的就是这一段。
+///
+/// 展示口径对标 Claude Code 的 `API Error: <服务器消息>`：正文只放服务器
+/// 返回的 message（`server_message` 剥掉工具壳），完整原文留给 debug 日志，
+/// 不再怼在用户脸上。
 pub fn diagnose(error: &str) -> String {
     let kind = LlmErrorKind::classify(error);
     let mut out = format!("{}: ", kind.label());
     match kind.hint() {
-        Some(hint) => out.push_str(hint),
+        Some(hint) => out.push_str(&hint),
         None => out.push_str("The model call failed."),
     }
-    out.push_str("\n\nOriginal error: ");
-    out.push_str(error);
+    let server = server_message(error);
+    if !server.is_empty() && !out.contains(&server) {
+        out.push_str("\n\n");
+        out.push_str(&server);
+    }
     out
 }
 
@@ -296,6 +394,19 @@ pub fn retry_after_secs(error: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stream_timeout_is_not_a_connection_failure() {
+        let error = "Stream idle timeout after 30.0s without a provider event";
+        assert_eq!(
+            super::LlmErrorKind::classify(error),
+            super::LlmErrorKind::StreamTimeout
+        );
+        assert!(super::LlmErrorKind::classify(error).is_retryable());
+        let message = super::diagnose(error);
+        assert!(!message.contains("Could not reach"));
+        assert!(message.contains("STAR_STREAM_IDLE_SECS"));
+    }
+
     use super::*;
 
     #[test]
@@ -440,6 +551,116 @@ mod tests {
     fn diagnose_keeps_the_original_text() {
         let out = diagnose("HTTP 402 Insufficient Balance");
         assert!(out.starts_with("Quota / Billing:"));
-        assert!(out.contains("Original error: HTTP 402 Insufficient Balance"));
+        // 无壳可剥：原文就是服务器 message，直接出现在正文里
+        assert!(out.contains("Insufficient Balance"));
+    }
+
+    /// 真实回归（glowp 554）：正文只放服务器 message，本地工具壳
+    /// （Provider error / rig openai stream error / ProviderResponseError）
+    /// 不得出现在用户面前 —— 完整原文进 debug 日志即可。
+    #[test]
+    fn diagnose_strips_tool_shows_server_message() {
+        let err = r#"Provider error: rig openai stream error: ProviderResponseError: {"error":{"message":"glowp: 554 : refused with no details (an empty reply, often from a firewall or proxy in front of the API rather than the API itself) (554: you can retry your request)","type":"api_error"}}"#;
+        let out = diagnose(err);
+        assert!(out.starts_with("Error: "));
+        assert!(
+            out.contains("glowp: 554 : refused with no details"),
+            "应显示服务器 message，实际：{out}"
+        );
+        assert!(!out.contains("rig openai stream error"), "工具壳不外露");
+        assert!(!out.contains("ProviderResponseError"), "工具壳不外露");
+        assert!(!out.contains("Original error:"), "原文不再怼给用户");
+    }
+
+    /// 剥壳函数：JSON message / 裸前缀 / 无壳三种形态。
+    #[test]
+    fn server_message_extracts_from_wrapped_forms() {
+        // 标准形态：{"error":{"message":…}}
+        assert_eq!(
+            server_message(
+                r#"Provider error: rig openai stream error: ProviderResponseError: {"error":{"message":"boom happened","type":"api_error"}}"#
+            ),
+            "boom happened"
+        );
+        // 顶层 message 形态（部分网关这么发）
+        assert_eq!(
+            server_message(r#"{"message":"upstream timeout"}"#),
+            "upstream timeout"
+        );
+        // 无 JSON：只剥本地壳前缀
+        assert_eq!(
+            server_message("Provider error: rig openai stream error: status 502 Bad Gateway"),
+            "status 502 Bad Gateway"
+        );
+        // 完全无壳：原样返回
+        assert_eq!(
+            server_message("HTTP 402 Insufficient Balance"),
+            "HTTP 402 Insufficient Balance"
+        );
+    }
+
+    /// 协议码足以定级时，不依赖任何文案措辞。
+    #[test]
+    fn protocol_codes_classify_without_matching_wording() {
+        for (err, want) in [
+            (
+                r#"{"error":{"code":"overloaded_error"}}"#,
+                LlmErrorKind::Overloaded,
+            ),
+            (
+                r#"{"error":{"code":"insufficient_quota"}}"#,
+                LlmErrorKind::Quota,
+            ),
+            (
+                r#"{"error":{"code":"context_length_exceeded"}}"#,
+                LlmErrorKind::ContextWindow,
+            ),
+            (
+                r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+                LlmErrorKind::RateLimit,
+            ),
+            (
+                r#"{"error":{"type":"service_unavailable"}}"#,
+                LlmErrorKind::ServerError,
+            ),
+            (
+                r#"{"error":{"code":"max_output_tokens"}}"#,
+                LlmErrorKind::OutputLimit,
+            ),
+        ] {
+            assert_eq!(LlmErrorKind::classify(err), want, "for {err}");
+        }
+    }
+
+    /// 终止类文案优先于可重试的协议码；不足以定级的码退回文案。
+    #[test]
+    fn terminal_wording_beats_a_generic_protocol_code() {
+        let err = r#"{"error":{"code":"rate_limit_exceeded","message":"Your credit balance is too low"}}"#;
+        assert_eq!(LlmErrorKind::classify(err), LlmErrorKind::Quota);
+
+        // invalid_request_error 既表示上下文超限也表示参数非法，要看文案
+        let err = r#"{"error":{"code":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#;
+        assert_eq!(LlmErrorKind::classify(err), LlmErrorKind::ContextWindow);
+    }
+
+    /// OpenAI 的输入/输出超限共用 context_length_exceeded，只有文案双信号能区分。
+    #[test]
+    fn output_overflow_beats_a_context_length_code() {
+        let err = r#"{"error":{"code":"context_length_exceeded","message":"max_tokens: 250000 > 64000, which is the maximum number of tokens allowed for this model"}}"#;
+        assert_eq!(LlmErrorKind::classify(err), LlmErrorKind::OutputLimit);
+    }
+
+    #[test]
+    fn gateway_empty_reply_is_retryable_not_terminal() {
+        // 真实回归：反代/网关在 API 前面直接断连，返回非标准状态码（实测
+        // glowp 发 554），文案明说 "you can retry your request"。统一口径下
+        // 不为任何站点枚举状态码 —— 而是 Unknown 走与 Network 同一条退避
+        // 通道（见 backoff_retry），认不出的错误也以退避间隔重试而不是
+        // 零间隔打完重试预算。
+        let err = r#"Provider error: rig openai stream error: ProviderResponseError: {"error":{"message":"glowp: 554 : refused with no details (an empty reply, often from a firewall or proxy in front of the API rather than the API itself) (554: you can retry your request)","type":"api_error"}}"#;
+        let kind = LlmErrorKind::classify(err);
+        assert_eq!(kind, LlmErrorKind::Unknown);
+        assert!(kind.is_retryable(), "554 empty reply must stay retryable");
+        assert!(!kind.is_terminal());
     }
 }

@@ -7,6 +7,12 @@ pub struct JitContextLoader;
 /// to avoid blowing the context window.
 const MAX_OUTPUT_CHARS: usize = 4096;
 
+impl Default for JitContextLoader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl JitContextLoader {
     pub fn new() -> Self {
         Self
@@ -30,8 +36,7 @@ impl JitContextLoader {
             let start = trimmed
                 .char_indices()
                 .map(|(i, _)| i)
-                .filter(|&i| i >= start)
-                .next()
+                .find(|&i| i >= start)
                 .unwrap_or(start);
             format!("[... truncated ...]\n{}", &trimmed[start..])
         } else {

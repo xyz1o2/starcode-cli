@@ -111,6 +111,24 @@ const MAX_CALL_NAME_DEPTH: usize = 4;
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
+/// 按扩展名选择 Tree-sitter 语言，是分块、符号概览、StarLens 与调用图的共享入口。
+///
+/// 内存调用图与持久化同步也共用这一处映射，避免支持的语言集合漂移。
+pub fn language_for_file(ext: &str) -> Option<Language> {
+    match ext {
+        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
+        "py" | "pyi" => Some(tree_sitter_python::LANGUAGE.into()),
+        "js" | "jsx" | "mjs" | "cjs" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        "ts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        "go" => Some(tree_sitter_go::LANGUAGE.into()),
+        "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
+        "cpp" | "hpp" | "cc" | "cxx" | "hxx" => Some(tree_sitter_cpp::LANGUAGE.into()),
+        "java" => Some(tree_sitter_java::LANGUAGE.into()),
+        _ => None,
+    }
+}
+
 /// Extract all symbol definitions and call edges from source using Tree-sitter.
 ///
 /// Returns `None` if tree-sitter is unavailable for the language or parsing fails.
@@ -162,7 +180,7 @@ fn walk_for_symbols(
         if let Some(name) = extract_def_name(node, source) {
             let start_line = byte_to_line(source, node.start_byte());
             let end_line = byte_to_line(source, node.end_byte());
-            let signature = node_text_first_line(&node, source);
+            let signature = node_text_first_line(node, source);
 
             symbols.push(SymbolDef {
                 id: *next_id,
@@ -293,7 +311,7 @@ fn extract_property_name(node: &Node, source: &str) -> Option<String> {
 
     // Fallback: last named child
     let children: Vec<Node> = node.named_children(&mut node.walk()).collect();
-    children.last().map(|c| node_text(&c, source).to_string())
+    children.last().map(|c| node_text(c, source).to_string())
 }
 
 // ── Text helpers ──────────────────────────────────────────────────────────────
@@ -320,5 +338,46 @@ fn node_text_first_line<'a>(node: &Node<'a>, source: &'a str) -> String {
 
 fn byte_to_line(source: &str, byte_offset: usize) -> usize {
     let prefix = &source[..byte_offset.min(source.len())];
-    prefix.lines().count().max(1)
+    // 不能数 `lines()`：定义从行首开始时 prefix 以 '\n' 结尾，`lines()` 会
+    // 少算一行（旧实现因此让所有 start_line 都小 1，explore 截源码会错位）。
+    prefix.bytes().filter(|byte| *byte == b'\n').count() + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 行号必须是 **1-based**，且 start/end 正好框住定义体。
+    ///
+    /// explore 的源码片段直接按 `start_line..=end_line` 截取；差一行就会
+    /// 把上一行注释或下一行代码带进来。
+    #[test]
+    fn symbol_lines_are_one_based_and_match_the_source() {
+        let source = "// header\n\nfn first() {}\n\nfn second() {\n    first();\n}\n";
+        let language: Language = tree_sitter_rust::LANGUAGE.into();
+        let mut next_id = 0;
+        let file = extract_symbols(source, "a.rs", "rs", &language, &mut next_id).unwrap();
+
+        let first = file
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "first")
+            .expect("first");
+        assert_eq!(
+            (first.start_line, first.end_line),
+            (3, 3),
+            "first 应在第 3 行"
+        );
+
+        let second = file
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "second")
+            .expect("second");
+        assert_eq!(
+            (second.start_line, second.end_line),
+            (5, 7),
+            "second 应在 5..=7 行"
+        );
+    }
 }

@@ -27,6 +27,12 @@ struct CachedCompactResult {
     message_count: usize,
 }
 
+impl Default for CachedMicroCompactStrategy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CachedMicroCompactStrategy {
     pub fn new() -> Self {
         Self {
@@ -301,8 +307,8 @@ impl CompactStrategy for CachedMicroCompactStrategy {
     fn can_apply(&self, messages: &[StarMessage], _token_count: usize) -> bool {
         // 检查是否有工具消息或长助手消息
         messages.iter().any(|m| {
-            (m.role == "tool" && m.content.as_ref().map_or(false, |c| c.len() > 500))
-                || (m.role == "assistant" && m.content.as_ref().map_or(false, |c| c.len() > 1000))
+            (m.role == "tool" && m.content.as_ref().is_some_and(|c| c.len() > 500))
+                || (m.role == "assistant" && m.content.as_ref().is_some_and(|c| c.len() > 1000))
         })
     }
 

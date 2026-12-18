@@ -7,6 +7,12 @@ use std::collections::HashMap;
 #[derive(Clone)]
 pub struct SkillTool;
 
+impl Default for SkillTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SkillTool {
     pub fn new() -> Self {
         Self
@@ -82,7 +88,7 @@ impl ToolInvocation for SkillInvocation {
 
 impl BaseDeclarativeTool for SkillTool {
     fn name(&self) -> &str {
-        "skill"
+        "Skill"
     }
 
     fn display_name(&self) -> &str {

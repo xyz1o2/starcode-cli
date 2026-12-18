@@ -7,7 +7,6 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
 
 /// Fork 配置
 #[derive(Debug, Clone, Serialize, Deserialize)]

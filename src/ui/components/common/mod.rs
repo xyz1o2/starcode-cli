@@ -6,10 +6,42 @@ pub mod progress;
 pub mod spinner;
 pub mod tooltip;
 
+pub use divider::{render_separator, render_titled_separator};
+
 use ratatui::{
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
+    widgets::Paragraph,
+    Frame,
 };
+
+/// 渲染一组行到指定区域。
+///
+/// ratatui 0.30 起纯文本块统一用 `Paragraph` 渲染；集中在这里，避免每个组件
+/// 重复构造并 move 掉 widget。聊天正文仍走 `write_lines_to_buffer` 直接写 buffer。
+pub fn render_lines<'a, T>(frame: &mut Frame<'_>, area: Rect, content: T)
+where
+    T: Into<ratatui::text::Text<'a>>,
+{
+    frame.render_widget(Paragraph::new(content), area);
+}
+
+/// 折叠态的展开提示行。
+///
+/// **样式**统一在这里，**措辞**由调用方给 —— thinking 块走 i18n，工具块写死。
+///
+/// 两套按键是真实存在的差异，不要合并成同一个字符串：
+/// - 工具块：**Tab**（见 `events/input.rs` 的 `KeyCode::Tab`）
+/// - thinking / 子代理块：**Ctrl+O**
+///
+/// 以前这三处各写一遍 `Line::from(Span::styled(...))`，连缩进和括号都不一致。
+pub fn expand_hint(text: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_string(),
+        crate::ui::themes::theme::muted_dim_style(),
+    ))
+}
 
 /// 通用的确认/取消按钮样式
 pub fn render_action_buttons(
@@ -18,6 +50,8 @@ pub fn render_action_buttons(
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut spans = Vec::new();
+    // 无状态入口：取当前绘制作用域主题。
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
 
     for (i, (key, label)) in actions.iter().enumerate() {
         if i > 0 {
@@ -26,12 +60,13 @@ pub fn render_action_buttons(
 
         let is_selected = i == selected;
         let style = if is_selected {
+            // 选中按钮：selection_bg + foreground，不固定黑白蓝。
             Style::default()
-                .fg(Color::White)
-                .bg(Color::Blue)
+                .fg(theme.foreground)
+                .bg(theme.selection_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            theme.subtle_style()
         };
 
         spans.push(Span::styled(format!(" {} ", key), style));
@@ -40,10 +75,10 @@ pub fn render_action_buttons(
             label.to_string(),
             if is_selected {
                 Style::default()
-                    .fg(Color::White)
+                    .fg(theme.foreground)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
+                theme.subtle_style()
             },
         ));
     }
@@ -52,50 +87,28 @@ pub fn render_action_buttons(
     lines
 }
 
-/// 渲染分隔线
-pub fn render_separator(width: usize, color: Color) -> Line<'static> {
-    Line::from(Span::styled("─".repeat(width), Style::default().fg(color)))
-}
-
-/// 渲染带标题的分隔线
-pub fn render_titled_separator(title: &str, width: usize, color: Color) -> Line<'static> {
-    let title_len = title.len();
-    let separator_len = width.saturating_sub(title_len + 4); // 两边各2个空格
-
-    Line::from(vec![
-        Span::styled("─".repeat(separator_len / 2), Style::default().fg(color)),
-        Span::styled("  ", Style::default()),
-        Span::styled(
-            title.to_string(),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  ", Style::default()),
-        Span::styled(
-            "─".repeat(separator_len - separator_len / 2),
-            Style::default().fg(color),
-        ),
-    ])
-}
-
 /// 渲染状态图标
 pub fn render_status_icon(status: &str) -> Span<'static> {
+    // 状态语义：success/error/warning/info 分别取主题对应字段，保持区分。
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     match status {
-        "success" | "✓" => Span::styled("✓", Style::default().fg(Color::Green)),
-        "error" | "✗" => Span::styled("✗", Style::default().fg(Color::Red)),
-        "warning" | "⚠" => Span::styled("⚠", Style::default().fg(Color::Yellow)),
-        "info" | "ℹ" => Span::styled("ℹ", Style::default().fg(Color::Blue)),
-        "loading" | "●" => Span::styled("●", Style::default().fg(Color::Blue)),
-        "pending" | "○" => Span::styled("○", Style::default().fg(Color::DarkGray)),
-        _ => Span::styled("·", Style::default().fg(Color::DarkGray)),
+        "success" => Span::styled("", Style::default().fg(theme.success)),
+        "error" => Span::styled("", Style::default().fg(theme.error)),
+        "warning" => Span::styled("", Style::default().fg(theme.warning)),
+        "info" | "ℹ" => Span::styled("ℹ", Style::default().fg(theme.info)),
+        "loading" | "●" => Span::styled("●", Style::default().fg(theme.info)),
+        "pending" | "○" => Span::styled("○", crate::ui::themes::theme::muted_style()),
+        _ => Span::styled("·", crate::ui::themes::theme::muted_style()),
     }
 }
 
 /// 渲染标签
 pub fn render_label(text: &str, color: Color) -> Span<'static> {
+    // 前景取主题 background，保证在任意调用方给定的底色上与主题反差一致。
     Span::styled(
         format!(" {} ", text),
         Style::default()
-            .fg(Color::White)
+            .fg(crate::ui::themes::theme::ThemeManager::current_theme().background)
             .bg(color)
             .add_modifier(Modifier::BOLD),
     )
@@ -141,16 +154,12 @@ pub fn render_timestamp(timestamp: &chrono::DateTime<chrono::Utc>) -> Span<'stat
         format!("{}d ago", duration.num_days())
     };
 
-    Span::styled(time_str, Style::default().fg(Color::DarkGray))
+    Span::styled(time_str, crate::ui::themes::theme::muted_style())
 }
 
 /// 渲染截断文本
 pub fn render_truncated_text(text: &str, max_len: usize) -> String {
-    if text.len() <= max_len {
-        text.to_string()
-    } else {
-        format!("{}...", &text[..max_len.saturating_sub(3)])
-    }
+    crate::ui::utils::text::truncate_display(text, max_len)
 }
 
 /// 渲染换行文本

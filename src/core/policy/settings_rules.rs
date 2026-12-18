@@ -14,7 +14,7 @@
 //! }
 //! ```
 //!
-//! 判定优先级 deny > ask > allow：deny 连 yolo 模式都挡得住，这是有意的 ——
+//! 判定优先级 deny > ask > allow：deny 连 bypassPermissions 都挡得住，这是有意的 ——
 //! 用户写下 deny 是为了兜住"任何情况下都别碰"，而不是给一个能被模式覆盖的建议。
 //!
 //! 与 Claude Code 的一处**故意偏差**：allow 规则匹配 shell 命令时，`&&`/`||`/`;`/
@@ -117,6 +117,17 @@ impl PermissionRuleSpec {
         if let Some(domain) = spec.strip_prefix("domain:") {
             return url_domain_matches(domain, args);
         }
+        if canonical(tool) == "MultiEdit" {
+            let Some(paths) = super::project_edit::targets("MultiEdit", args) else {
+                return false;
+            };
+            // 拒绝/询问覆盖任一文件即生效；allow 必须覆盖整个批次。
+            return if strict {
+                paths.iter().all(|path| path_specifier_matches(spec, path))
+            } else {
+                paths.iter().any(|path| path_specifier_matches(spec, path))
+            };
+        }
         if let Some(path) = extract_path_arg(args) {
             return path_specifier_matches(spec, &path);
         }
@@ -125,24 +136,26 @@ impl PermissionRuleSpec {
     }
 }
 
+/// 工具名归一：大小写漂移在**这里**抹平，规则与调用用同一个口径。
+///
+/// 用 `resolve_registered_tool_name`（忽略大小写、返回注册名），而不是
+/// `canonical_tool_name`（只认精确注册名）—— 后者对 `bash` 这类全小写写法
+/// 原样返回，"大小写漂移在这里抹平"就成了空话。
 fn canonical(tool: &str) -> String {
-    crate::core::tools::constants::canonical_tool_name(tool)
+    crate::core::tools::constants::resolve_registered_tool_name(tool).to_string()
 }
 
 /// 工具族：用户按 Claude Code 的口径写 `Read` / `Edit`，得覆盖 StarCode 里做同一件事的
-/// 全部注册工具名。否则 `deny: ["Edit(./secrets/**)"]` 会被 `smart_edit` 从旁边绕过去。
-/// 方向是单向的 —— `Read` 覆盖 `read_many_files`，反过来不成立。
+/// 全部注册工具名。否则 `deny: ["Edit(./secrets/**)"]` 会被 `SmartEdit` 从旁边绕过去。
+/// 方向是单向的 —— `Read` 覆盖 `ReadManyFiles`，反过来不成立。
 ///
 /// 对标 Claude Code：只列注册名。别名移除后不再有 `view_file` / `str_replace_editor` /
 /// `create_file` 之类的幽灵名经过这里，族成员全部是 schema 里真实存在的工具。
 const TOOL_FAMILIES: &[(&str, &[&str])] = &[
-    (
-        "Read",
-        &["read_many_files", "notebook_read", "Glob", "ListDir"],
-    ),
+    ("Read", &["ReadManyFiles", "NotebookRead", "Glob", "LS"]),
     (
         "Edit",
-        &["smart_edit", "multi_edit", "notebook_edit", "next_edit"],
+        &["SmartEdit", "MultiEdit", "NotebookEdit", "NextEdit"],
     ),
 ];
 
@@ -417,8 +430,12 @@ pub struct SettingsPermissions {
     pub deny: Vec<PermissionRuleSpec>,
     pub ask: Vec<PermissionRuleSpec>,
     pub allow: Vec<PermissionRuleSpec>,
-    /// `defaultMode`：default | acceptEdits | plan | bypassPermissions
+    /// `defaultMode`：default | acceptEdits | plan | bypassPermissions | dontAsk | auto
     pub default_mode: Option<String>,
+    /// `disableBypassPermissionsMode`（对标 Claude Code 同名设置）：任何层只要
+    /// 写了 `"disable"`，`bypassPermissions` 档位在本项目就整体失效 —— CLI flag
+    /// 和 `defaultMode` 都压不住。托管/团队锁场景用。
+    pub disable_bypass_permissions_mode: bool,
     /// `additionalDirectories`：允许越出 cwd 访问的目录
     pub additional_directories: Vec<String>,
 }
@@ -461,7 +478,7 @@ impl SettingsPermissions {
     /// 规则（allow/ask/deny）取并集，各层都安全 —— 项目里写 deny 只会更安全。
     /// 但 `defaultMode` 是覆盖语义：签入版本库的 `.star/settings.json`
     /// 一旦写了 `bypassPermissions`，任何人 clone 下来就自动获得免确认权限，
-    /// 而 `is_yolo_mode_disabled()` 在这条启动路径上根本没被调用。
+    /// 而 `is_bypass_mode_disabled()` 在这条启动路径上根本没被调用。
     /// 因此把可提交的 `settings.json` 标为不可信，只允许个人层
     /// （`settings.local.json`、全局 `~/.star/`、`STAR_PERMISSIONS_FILE`）
     /// 决定审批模式。
@@ -533,6 +550,20 @@ impl SettingsPermissions {
                 ));
             }
         }
+        // 对标 Claude Code 的 `permissions.disableBypassPermissionsMode`。
+        // 任何层（含可提交的项目层）都能设 —— 它只会**收紧**权限，与 allow/deny
+        // 规则同属"加规则只会更安全"的那一类，所以不做 trust 分级。
+        if let Some(v) = pick(
+            perms,
+            &[
+                "disableBypassPermissionsMode",
+                "disable_bypass_permissions_mode",
+            ],
+        ) {
+            if v.as_str() == Some("disable") {
+                self.disable_bypass_permissions_mode = true;
+            }
+        }
         if let Some(dirs) = pick(perms, &["additionalDirectories", "additional_directories"])
             .and_then(|v| v.as_array())
         {
@@ -594,13 +625,39 @@ fn push_rules(out: &mut Vec<PermissionRuleSpec>, value: Option<&Value>) {
 }
 
 /// `defaultMode` / `/permissions <mode>` / `--permission-mode` 共用的一套别名口径。
+///
+/// 规范形态由 [`ApprovalMode::as_str`] 定义，这里只额外接受几个常见别名
+/// （`ask` / `bypassPermissions` / `dontAsk` …）。
+///
+/// 之所以要走一遍 `as_str()` 而不是直接 match 字面量：档位增加时，
+/// 规范名与解析口径必须一起变 —— 否则就出现"设置里写 `auto` 但解析不出来"
+/// 这种只在某个用户身上复现的坑。
 pub fn approval_mode_from_str(raw: &str) -> Option<ApprovalMode> {
     let normalized = raw.trim().to_ascii_lowercase().replace(['-', '_'], "");
+
+    // 规范名优先（`as_str()` 的直接形态，含 acceptEdits 这种驼峰）。
+    for mode in [
+        ApprovalMode::Default,
+        ApprovalMode::AcceptEdits,
+        ApprovalMode::Plan,
+        ApprovalMode::BypassPermissions,
+        ApprovalMode::DontAsk,
+        ApprovalMode::Auto,
+    ] {
+        if mode.as_str().to_ascii_lowercase() == normalized {
+            return Some(mode);
+        }
+    }
+
     match normalized.as_str() {
-        "default" | "ask" => Some(ApprovalMode::Default),
-        "acceptedits" => Some(ApprovalMode::AcceptEdits),
-        "plan" | "readonly" => Some(ApprovalMode::Plan),
-        "yolo" | "bypasspermissions" | "dangerouslyskippermissions" => Some(ApprovalMode::Yolo),
+        "ask" => Some(ApprovalMode::Default),
+        "readonly" => Some(ApprovalMode::Plan),
+        // 对标 Claude Code：官方名 `bypassPermissions`；`yolo` 是本项目早期
+        // 用的旧名、`--dangerously-skip-permissions` 是 CC 的 flag —— 都作别名。
+        "bypasspermissions" | "dangerouslyskippermissions" | "yolo" | "bypass" => {
+            Some(ApprovalMode::BypassPermissions)
+        }
+        "autoconfirm" | "autoapprove" => Some(ApprovalMode::Auto),
         _ => None,
     }
 }
@@ -825,13 +882,13 @@ mod tests {
     fn tool_aliases_and_wildcards_resolve() {
         let p = perms(&[], &[], &["Read(.env)", "Edit(secrets/**)"]);
         assert!(p
-            .evaluate("read_many_files", &json!({"file_path": ".env"}))
+            .evaluate("ReadManyFiles", &json!({"file_path": ".env"}))
             .is_some());
         assert!(p
-            .evaluate("smart_edit", &json!({"file_path": "secrets/key.pem"}))
+            .evaluate("SmartEdit", &json!({"file_path": "secrets/key.pem"}))
             .is_some());
-        // 反向不成立：写 `read_many_files` 不该顺带覆盖 `Read`
-        let narrow = perms(&[], &[], &["read_many_files(.env)"]);
+        // 反向不成立：写 `ReadManyFiles` 不该顺带覆盖 `Read`
+        let narrow = perms(&[], &[], &["ReadManyFiles(.env)"]);
         assert!(narrow
             .evaluate("Read", &json!({"file_path": ".env"}))
             .is_none());
@@ -893,16 +950,82 @@ mod tests {
         );
         assert_eq!(
             approval_mode_from_str("bypassPermissions"),
-            Some(ApprovalMode::Yolo)
+            Some(ApprovalMode::BypassPermissions)
         );
         assert_eq!(approval_mode_from_str("nonsense"), None);
     }
 
-    /// 回归：签入版本库的 `.star/settings.json` 不能把审批模式抬到 yolo。
+    /// 每个档位的规范名必须能被解析回来 —— `as_str()` 是真源，
+    /// 解析器必须认它。两个地方各写一份字面量时，加档位就会漏掉一处。
+    #[test]
+    fn every_approval_mode_round_trips_through_its_canonical_name() {
+        for mode in [
+            ApprovalMode::Default,
+            ApprovalMode::AcceptEdits,
+            ApprovalMode::Plan,
+            ApprovalMode::BypassPermissions,
+            ApprovalMode::Auto,
+        ] {
+            assert_eq!(
+                approval_mode_from_str(mode.as_str()),
+                Some(mode.clone()),
+                "{} 解析不回来",
+                mode.as_str()
+            );
+        }
+    }
+
+    /// 规范名必须与 serde 的 `rename` 一致 —— 落盘的 settings 用 serde 的名字，
+    /// 解析器用 `as_str()`，两者对不上就会出现"写进文件读不出来"。
+    #[test]
+    fn the_canonical_name_matches_the_serialized_name() {
+        for mode in [
+            ApprovalMode::Default,
+            ApprovalMode::AcceptEdits,
+            ApprovalMode::Plan,
+            ApprovalMode::BypassPermissions,
+            ApprovalMode::Auto,
+        ] {
+            let serialized = serde_json::to_string(&mode).expect("serialize");
+            assert_eq!(
+                serialized,
+                format!("\"{}\"", mode.as_str()),
+                "{} 的 serde 名字与 as_str 不一致",
+                mode.as_str()
+            );
+        }
+    }
+
+    /// 档位名必须唯一 —— 加上 auto 档位之后，"auto" 一度同时指
+    /// `Default`（旧显示名）与新的 auto 档位。
+    #[test]
+    fn the_approval_mode_names_are_unique() {
+        let modes = [
+            ApprovalMode::Default,
+            ApprovalMode::AcceptEdits,
+            ApprovalMode::Plan,
+            ApprovalMode::BypassPermissions,
+            ApprovalMode::Auto,
+        ];
+
+        let mut names: Vec<&str> = modes.iter().map(|m| m.as_str()).collect();
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), total, "审批档位的名字必须互不相同");
+
+        let mut labels: Vec<&str> = modes.iter().map(|m| m.label()).collect();
+        let total = labels.len();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), total, "审批档位的显示标签必须互不相同");
+    }
+
+    /// 回归：签入版本库的 `.star/settings.json` 不能把审批模式抬到 bypassPermissions。
     ///
     /// `defaultMode` 是覆盖语义，而项目层文件会随仓库分发 ——
     /// 一个 `bypassPermissions` 就让每个 clone 下来的人自动免确认，
-    /// 且这条启动路径上 `is_yolo_mode_disabled()` 根本没被调用。
+    /// 且这条启动路径上 `is_bypass_mode_disabled()` 根本没被调用。
     /// 可提交层只允许加规则（deny 只会更安全），不允许放宽审批。
     #[test]
     fn untrusted_project_layer_cannot_escalate_the_approval_mode() {
@@ -918,6 +1041,35 @@ mod tests {
         let mut trusted = SettingsPermissions::default();
         trusted.merge_json_with_trust(&settings, true);
         assert_eq!(trusted.default_mode.as_deref(), Some("bypassPermissions"));
+    }
+
+    /// 对标 Claude Code 的 `permissions.disableBypassPermissionsMode`：
+    /// 任何层写 `"disable"` 都把开关置位 —— 包括可提交的项目层。
+    /// 它只会收紧权限（跟 deny 规则同类），所以不做 trust 分级；
+    /// 取值不是 `"disable"` 时不开（保留 CC 只认这一个值的口径）。
+    #[test]
+    fn disable_bypass_permissions_mode_is_read_from_any_layer() {
+        let mut trusted = SettingsPermissions::default();
+        trusted.merge_json(&json!({
+            "permissions": {"disableBypassPermissionsMode": "disable"}
+        }));
+        assert!(trusted.disable_bypass_permissions_mode);
+
+        let mut untrusted = SettingsPermissions::default();
+        untrusted.merge_json_with_trust(
+            &json!({"permissions": {"disableBypassPermissionsMode": "disable"}}),
+            false,
+        );
+        assert!(
+            untrusted.disable_bypass_permissions_mode,
+            "托管锁是收紧项，不可信层也要生效"
+        );
+
+        let mut other_value = SettingsPermissions::default();
+        other_value.merge_json(&json!({
+            "permissions": {"disableBypassPermissionsMode": "allow"}
+        }));
+        assert!(!other_value.disable_bypass_permissions_mode);
     }
 
     /// 反向保证：不可信层写 deny 规则仍然生效 —— 那是让它更安全，不是放宽。

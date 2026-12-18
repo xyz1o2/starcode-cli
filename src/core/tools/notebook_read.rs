@@ -54,7 +54,7 @@ impl ToolInvocation for NotebookReadInvocation {
     }
 
     fn tool_locations(&self) -> Vec<ToolLocation> {
-        let path = self.config.target_dir().join(&self.params.file_path);
+        let path = self.config.agent_working_dir().join(&self.params.file_path);
         vec![ToolLocation {
             path,
             location_type: crate::core::tools::tools::LocationType::Read,
@@ -84,7 +84,7 @@ impl ToolInvocation for NotebookReadInvocation {
         let file_path_str = params.file_path.clone();
 
         Box::pin(async move {
-            let path = config.target_dir().join(&file_path_str);
+            let path = config.agent_working_dir().join(&file_path_str);
 
             if !path.exists() {
                 return Ok(ToolResult {
@@ -201,9 +201,9 @@ impl ToolInvocation for NotebookReadInvocation {
                 output.push_str("--------------------------------------------------\n");
             }
 
-            // 登记 read state，否则紧随其后的 `notebook_edit` 必然被
+            // 登记 read state，否则紧随其后的 `NotebookEdit` 必然被
             // `[edit_file_not_read]` 拦下 —— 而"先 notebook_read 再 notebook_edit"
-            // 正是 `notebook_edit` 的工具说明要求模型走的路径。
+            // 正是 `NotebookEdit` 的工具说明要求模型走的路径。
             //
             // 登记的是**原始 JSON 文本**而不是上面拼给人看的转储：`Edit`/`Write`
             // 之后会用存下来的 content 和磁盘内容比对来判断文件是否被改过，
@@ -263,7 +263,7 @@ impl NotebookReadTool {
 
 impl BaseDeclarativeTool for NotebookReadTool {
     fn name(&self) -> &str {
-        "notebook_read"
+        "NotebookRead"
     }
 
     fn display_name(&self) -> &str {
@@ -306,6 +306,10 @@ impl BaseDeclarativeTool for NotebookReadTool {
             self.global_state.clone(),
         )))
     }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -330,7 +334,7 @@ mod tests {
     }
 
     async fn harness(
-        tag: &str,
+        _tag: &str,
     ) -> (
         tempfile::TempDir,
         Arc<crate::core::config::Config>,
@@ -385,9 +389,9 @@ mod tests {
         assert!(out.contains("Format: v4.5"), "nbformat 要报出来：{out}");
     }
 
-    /// 回归：读完之后必须登记 read state，否则紧随其后的 `notebook_edit`
+    /// 回归：读完之后必须登记 read state，否则紧随其后的 `NotebookEdit`
     /// 必然被 `[edit_file_not_read]` 拦下 —— 而"先 notebook_read 再
-    /// notebook_edit"正是 `notebook_edit` 的工具说明要求模型走的路径。
+    /// notebook_edit"正是 `NotebookEdit` 的工具说明要求模型走的路径。
     ///
     /// 修复前 `NotebookReadTool` 压根没有 `GlobalState`，这条路径 100% 走不通。
     #[tokio::test]

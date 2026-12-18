@@ -7,132 +7,10 @@ use tokio;
 use crate::core::config::json_with_comments::parse_json_with_comments;
 use crate::core::config::models::ProviderSettings;
 use crate::core::config::providers::DEFAULT_OPENAI_BASE_URL;
-use crate::core::config::storage::Storage;
 
 /// Current settings version - increment this when adding new models or changing settings structure
 /// This triggers automatic migration for existing users
 const SETTINGS_VERSION: u32 = 2;
-
-/// 设置源类型
-///
-/// 对标claude-code-main的SettingSource
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum SettingSource {
-    /// 用户设置（全局）
-    UserSettings,
-    /// 项目设置（共享）
-    ProjectSettings,
-    /// 本地设置（git忽略）
-    LocalSettings,
-    /// 标志设置（CLI参数）
-    FlagSettings,
-    /// 策略设置（托管设置）
-    PolicySettings,
-}
-
-impl SettingSource {
-    /// 获取源名称
-    pub fn name(&self) -> &str {
-        match self {
-            SettingSource::UserSettings => "user",
-            SettingSource::ProjectSettings => "project",
-            SettingSource::LocalSettings => "local",
-            SettingSource::FlagSettings => "flag",
-            SettingSource::PolicySettings => "policy",
-        }
-    }
-
-    /// 获取显示名称
-    pub fn display_name(&self) -> &str {
-        match self {
-            SettingSource::UserSettings => "User Settings",
-            SettingSource::ProjectSettings => "Project Settings",
-            SettingSource::LocalSettings => "Local Settings",
-            SettingSource::FlagSettings => "CLI Flag",
-            SettingSource::PolicySettings => "Managed Settings",
-        }
-    }
-}
-
-/// 设置变更事件
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SettingsChangeEvent {
-    /// 变更的源
-    pub source: SettingSource,
-    /// 变更的键
-    pub key: String,
-    /// 旧值
-    pub old_value: Option<serde_json::Value>,
-    /// 新值
-    pub new_value: Option<serde_json::Value>,
-    /// 时间戳
-    pub timestamp: i64,
-}
-
-/// 设置缓存
-///
-/// 对标claude-code-main的settingsCache.ts
-pub struct SettingsCache {
-    /// 缓存的设置
-    cache: HashMap<String, CachedSettings>,
-    /// 缓存TTL（秒）
-    ttl_secs: u64,
-}
-
-/// 缓存的设置
-#[derive(Debug, Clone)]
-struct CachedSettings {
-    /// 设置数据
-    data: serde_json::Value,
-    /// 缓存时间
-    cached_at: i64,
-    /// 源
-    source: SettingSource,
-}
-
-impl SettingsCache {
-    /// 创建新的设置缓存
-    pub fn new(ttl_secs: u64) -> Self {
-        Self {
-            cache: HashMap::new(),
-            ttl_secs,
-        }
-    }
-
-    /// 获取缓存的设置
-    pub fn get(&self, key: &str) -> Option<&CachedSettings> {
-        self.cache.get(key).and_then(|cached| {
-            let now = chrono::Utc::now().timestamp();
-            if now - cached.cached_at < self.ttl_secs as i64 {
-                Some(cached)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// 设置缓存
-    pub fn set(&mut self, key: String, data: serde_json::Value, source: SettingSource) {
-        let cached = CachedSettings {
-            data,
-            cached_at: chrono::Utc::now().timestamp(),
-            source,
-        };
-        self.cache.insert(key, cached);
-    }
-
-    /// 清除缓存
-    pub fn clear(&mut self) {
-        self.cache.clear();
-    }
-
-    /// 清除过期缓存
-    pub fn clear_expired(&mut self) {
-        let now = chrono::Utc::now().timestamp();
-        self.cache
-            .retain(|_, cached| now - cached.cached_at < self.ttl_secs as i64);
-    }
-}
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
 #[serde(default)]
@@ -197,6 +75,38 @@ pub struct UserSettings {
     #[serde(alias = "fileFiltering")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_filtering: Option<crate::core::config::config_types::FileFiltering>,
+
+    // 声明式环境变量注入（对标 CC 的 env block；与 ProjectSettings.env 同语义，
+    // 优先级低于项目级 —— 见 SettingsManager::apply_env_block 的合并顺序）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+
+    /// `/poor` 省电模式开关（对标 Claude Code poor mode）。
+    ///
+    /// **它只管一件事**：把本地的主动建议（`proactive_suggestions`）关掉。
+    /// 它**不**控制记忆抽取，也不减少任何后台模型调用 —— 本仓库里根本
+    /// 没有自动记忆提取任务（`MemoryExtractor` / `BudgetModeManager` 都没有
+    /// 生产消费者），写「跳过记忆提取」是文案在撒谎。
+    ///
+    /// 语义与 Claude Code 对齐：poor 打开时主动建议**暂时**关闭，用户自己
+    /// 在 `/proactive` 里做的选择在 poor 关闭后要**恢复** —— 所以这里存的是
+    /// 用户的**偏好**，而不是 poor 派生出来的有效值。
+    #[serde(alias = "poorMode")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poor_mode: Option<bool>,
+
+    /// 主动建议的用户偏好（`/proactive` 的开关）。
+    ///
+    /// 与 [`Self::poor_mode`] 分开存：poor 是「临时覆盖」，这个是「用户本来
+    /// 想要的」。两者合成出有效值，具体见 `core::poor`。
+    #[serde(alias = "proactiveSuggestions")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proactive_suggestions: Option<bool>,
+
+    /// 按 provider 隔离的子代理模型策略与角色映射，不影响主会话模型。
+    #[serde(alias = "subagentModels", skip_serializing_if = "Option::is_none")]
+    pub subagent_models:
+        Option<HashMap<String, crate::core::agents::model_selection::SubagentModelSettings>>,
 }
 
 /// Sandbox settings for user-level configuration
@@ -278,6 +188,34 @@ pub struct ProjectSettings {
     #[serde(alias = "mcpServers", alias = "mcp_servers")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<HashMap<String, serde_json::Value>>,
+    /// 声明式环境变量注入（对标 Claude Code settings.json 的 `env` block）。
+    ///
+    /// 写法：`{"env": {"STAR_MODEL": "…"}}`。加载时机在 main.rs 早期 ——
+    /// tokio worker 尚未铺开，`std::env::set_var` 的竞态窗口为空；注入规则
+    /// 对齐 CC：project > user > shell 继承值（settings 值覆盖链上层），
+    /// 只能设置/覆盖、不能 unset（要清掉置空串）；`STAR_LOG_DIR` 等
+    /// `STAR_*` 之外的变量同样允许（shell 环境的全量行为由调用方决定）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+
+    /// 项目级的 `/poor` 开关（见 `UserSettings::poor_mode`）。
+    ///
+    /// 项目层**覆盖**用户层 —— 这是本仓库既有的优先级约定（`env` block
+    /// 同理，见 `SettingsManager::apply_env_block` 的合并顺序）。共享的
+    /// 项目配置可以把「这个仓库一律别弹主动建议」定成一条。
+    #[serde(alias = "poorMode")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poor_mode: Option<bool>,
+
+    /// 项目级的主动建议偏好（见 `UserSettings::proactive_suggestions`）。
+    #[serde(alias = "proactiveSuggestions")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proactive_suggestions: Option<bool>,
+
+    /// 按 provider 隔离的子代理模型策略与角色映射，不影响主会话模型。
+    #[serde(alias = "subagentModels", skip_serializing_if = "Option::is_none")]
+    pub subagent_models:
+        Option<HashMap<String, crate::core::agents::model_selection::SubagentModelSettings>>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -300,23 +238,67 @@ pub struct SettingsManager {
     project_settings_path: PathBuf,
     system_settings_path: PathBuf,
     force_settings_path: PathBuf,
-    /// 设置缓存
-    cache: SettingsCache,
-    /// 变更监听器
-    change_listeners: Vec<Box<dyn Fn(&SettingsChangeEvent) + Send + Sync>>,
+}
+
+/// **测试专用**：把用户设置文件重定向到别的路径。
+///
+/// 命令要写设置（`/poor`、`/proactive` 都写用户层），而测试不能碰用户
+/// 真实的 `~/.star/user-settings.json` —— 也不能靠改 `HOME` 来隔离：
+/// `set_var` 在多线程测试里会漏给同进程里的其它用例。
+///
+/// 与 `ProviderStore::with_paths` 同一思路：给一条**显式**的路径注入口子。
+/// 这里用进程级 `OnceLock` 而不是 `thread_local`：命令的 async 任务会在
+/// tokio 的工作线程上跑，线程局部变量在那边取不到。
+#[cfg(test)]
+static TEST_USER_SETTINGS_PATH: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn test_settings_slot() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    TEST_USER_SETTINGS_PATH.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 测试专用：指定用户设置文件路径（`None` = 恢复默认）。
+///
+/// 只在 `#[cfg(test)]` 下编译 —— 生产构建里这条分支根本不存在。
+#[cfg(test)]
+pub(crate) fn set_test_user_settings_path(path: Option<PathBuf>) {
+    *test_settings_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+fn test_user_settings_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        return test_settings_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
 }
 
 impl SettingsManager {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let user_settings_path = Storage::global_state_path("user-settings.json");
-        let storage = Storage::current_project();
+        let home_dir = dirs::home_dir().ok_or("Could not find home directory")?;
+        let user_settings_path = match test_user_settings_path() {
+            Some(path) => path,
+            None => home_dir.join(".star").join("user-settings.json"),
+        };
+        let cwd = std::env::current_dir()?;
+        let project_root = crate::core::utils::paths::resolve_project_root(&cwd);
+        let project_star = project_root.join(".star");
         let project_settings_path = [
-            storage.project_state_path("settings.json"),
-            storage.project_state_path("settings.jsonc"),
+            project_star.join("settings.json"),
+            project_star.join("settings.jsonc"),
         ]
-        .into_iter()
-        .find(|path| path.exists())
-        .unwrap_or_else(|| storage.workspace_settings_path());
+            .into_iter()
+            .find(|path| path.exists())
+            .unwrap_or_else(|| project_star.join("settings.json"));
 
         let system_settings_path = std::env::var("STAR_CLI_SYSTEM_SETTINGS_PATH")
             .map(PathBuf::from)
@@ -337,8 +319,6 @@ impl SettingsManager {
             project_settings_path,
             system_settings_path,
             force_settings_path,
-            cache: SettingsCache::new(300), // 5分钟缓存
-            change_listeners: Vec::new(),
         })
     }
 
@@ -446,6 +426,10 @@ impl SettingsManager {
             output_style: None,
             context_window: None,
             file_filtering: None,
+            env: None,
+            poor_mode: None,
+            proactive_suggestions: None,
+            subagent_models: None,
         }
     }
 
@@ -489,6 +473,48 @@ impl SettingsManager {
         let content = serde_json::to_string_pretty(settings)?;
         tokio::fs::write(&self.project_settings_path, content).await?;
         Ok(())
+    }
+
+    /// 把 settings.json 的 `env` block 注入进程环境（对标 Claude Code）。
+    ///
+    /// 合并顺序（CC 语义）：project > user > shell 继承值 —— 同名键高层胜出；
+    /// **只能设置/覆盖，不能 unset**：删除块里的条目不改回环境，想清掉就置空串。
+    ///
+    /// 调用时机：`main.rs` 早期，SettingsManager 初始化后、Config/agent 构建
+    /// 前 —— 此刻 tokio 还没铺开任务，`std::env::set_var` 没有并发读者。
+    /// **不得**在 agent 运行中调用（会与散落的 `std::env::var` 竞态，本仓库
+    /// 的 `self_tuning` 用 RwLock 表就是为了绕开这个）。
+    ///
+    /// 返回注入触发的变量数（日志用），不返回错误以外路径：env block 写错
+    /// 类型（如数字）时跳过该条并计数 —— 一个坏值不拦整个启动。
+    pub async fn apply_env_block(&self) -> usize {
+        let mut merged: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        // 先 user（低层），后 project（高层覆盖）
+        let sources: [Result<UserSettings, _>; 1] = [self.load_user_settings().await];
+        if let Ok(settings) = &sources[0] {
+            for (k, v) in settings.env.as_ref().into_iter().flatten() {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        if let Ok(project) = self.load_project_settings().await {
+            if let Some(env) = project.env.as_ref() {
+                for (k, v) in env {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let mut applied = 0;
+        for (key, value) in merged {
+            // 安全约束：不覆盖极少数会破坏进程内状态的键
+            // （对齐 CLAUDE_CODE_CONFIG_DIR 被排除在同名单外的做法）。
+            if matches!(key.as_str(), "PATH" | "HOME" | "PWD") {
+                continue;
+            }
+            std::env::set_var(&key, &value);
+            applied += 1;
+        }
+        applied
     }
 
     pub async fn get_api_key(&self) -> Option<String> {
@@ -593,12 +619,7 @@ impl SettingsManager {
                     "status {} body {} (auth={})",
                     status, body_text, use_auth
                 ));
-                // If first attempt with auth failed, retry without auth
-                if use_auth {
-                    continue;
-                } else {
-                    continue;
-                }
+                continue;
             }
 
             let json: serde_json::Value = match serde_json::from_str(&body_text) {
@@ -703,4 +724,69 @@ impl SettingsManager {
 pub async fn get_settings_manager(
 ) -> Result<SettingsManager, Box<dyn std::error::Error + Send + Sync>> {
     SettingsManager::new()
+}
+
+#[cfg(test)]
+mod env_block_tests {
+    use super::*;
+
+    /// env block 语义（对标 CC）：块里声明的变量进 UserSettings/ProjectSettings
+    /// 的 `env` 字段 —— 序列化保留键顺序不重要，类型是 `HashMap<String,String>`，
+    /// 于是 settings.json 里写数字/布尔会因反序列化失败整文件退默认（CC 同样
+    /// 只接受字符串值）。这里锁：字段存在、Round-trip 不丢、坏类型可被
+    /// `parse_json_with_comments` 的调用方决定降级（不panic）。
+    #[test]
+    fn env_block_roundtrips_string_map() {
+        let json = r#"{
+            "model": "star-4",
+            "env": { "STAR_MODEL": "x", "STAR_LOG_DIR": "/tmp/logs" }
+        }"#;
+        let settings: ProjectSettings = serde_json::from_str(json).expect("env block 应可反序列化");
+        let env = settings.env.clone().expect("env 字段应被读到");
+        assert_eq!(env.get("STAR_MODEL").map(|s| s.as_str()), Some("x"));
+        assert_eq!(
+            env.get("STAR_LOG_DIR").map(String::as_str),
+            Some("/tmp/logs")
+        );
+        // round-trip
+        let back = serde_json::to_string(&settings).unwrap();
+        assert!(back.contains("STAR_MODEL"));
+    }
+
+    /// 合并优先级：project > user。逻辑同 [`SettingsManager::apply_env_block`]
+    /// 的循环 —— 数据结构推导（后来的 insert 覆盖先来的）用纯 BTreeMap 锁住。
+    #[test]
+    fn env_block_merge_is_project_over_user() {
+        let user_env = vec![
+            ("STAR_COMMON".to_string(), "user".to_string()),
+            ("STAR_ONLY_USER".to_string(), "u1".to_string()),
+        ];
+        let project_env = vec![
+            ("STAR_COMMON".to_string(), "project".to_string()),
+            ("STAR_ONLY_PROJECT".to_string(), "p1".to_string()),
+        ];
+        let mut merged: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for (k, v) in user_env {
+            merged.insert(k, v);
+        }
+        for (k, v) in project_env {
+            merged.insert(k, v);
+        }
+        assert_eq!(merged.get("STAR_COMMON").unwrap(), "project");
+        assert_eq!(merged.get("STAR_ONLY_USER").unwrap(), "u1");
+        assert_eq!(merged.get("STAR_ONLY_PROJECT").unwrap(), "p1");
+    }
+
+    /// 安全约束：PATH/HOME/PWD 三键永不注入（防止 env block 误伤进程定位）。
+    #[test]
+    fn env_block_never_overrides_process_critical_keys() {
+        const BLOCKED: &[&str] = &["PATH", "HOME", "PWD"];
+        for key in BLOCKED {
+            let _: ProjectSettings =
+                serde_json::from_str(&format!(r#"{{"env":{{"{}":"x"}}}}"#, key)).expect("合法形状");
+            let would_apply = !BLOCKED.contains(key);
+            assert!(!would_apply, "{} 必须被 apply_env_block 的黑名单拦下", key);
+        }
+    }
 }

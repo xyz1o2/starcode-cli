@@ -3,14 +3,12 @@
 /// 对标claude-code-main的gemini/
 /// 支持Google Gemini API
 use async_trait::async_trait;
-use futures::Stream;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
-use std::pin::Pin;
 
-use super::{LlmClient, LlmConfig, LlmError, LlmEvent, LlmProvider};
+use super::{LlmClient, LlmError};
 use crate::llm::ModelInfo;
-use crate::types::{StarChoice, StarMessage, StarResponse, StarTool, StarToolCall, StarUsage};
+use crate::types::{StarChoice, StarMessage, StarResponse, StarTool, StarUsage};
 
 /// Gemini配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,7 +95,7 @@ impl LlmClient for GeminiProvider {
     async fn chat_completion(
         &self,
         messages: Vec<StarMessage>,
-        tools: Option<Vec<StarTool>>,
+        _tools: Option<Vec<StarTool>>,
     ) -> Result<StarResponse, Box<dyn Error + Send + Sync>> {
         let url = self.get_api_url("generateContent");
 
@@ -118,7 +116,7 @@ impl LlmClient for GeminiProvider {
             })
             .collect();
 
-        let mut request_body = serde_json::json!({
+        let request_body = serde_json::json!({
             "contents": contents,
             "generationConfig": {
                 "maxOutputTokens": self.config.max_output_tokens,

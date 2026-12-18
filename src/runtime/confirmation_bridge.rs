@@ -3,6 +3,14 @@ use crate::core::i18n;
 use crate::runtime::messages::StreamMessage;
 use tokio::sync::mpsc;
 
+mod ask_user_question;
+mod tool_confirmation;
+use ask_user_question::build_ask_user_question_confirmation;
+pub use tool_confirmation::build_confirmation_from_tool_call;
+
+#[cfg(test)]
+mod tests;
+
 pub async fn relay_confirmation_bus_message(
     tx: &mpsc::Sender<StreamMessage>,
     message_id: u64,
@@ -14,8 +22,24 @@ pub async fn relay_confirmation_bus_message(
             let args_json = serde_json::to_string(&args_value).unwrap_or_else(|_| "{}".to_string());
 
             // ask_user_question gets its own confirmation type with parsed options
-            let mut confirmation = if req.tool_call.name == "ask_user_question" {
-                build_ask_user_question_confirmation(&args_value)
+            let mut confirmation = if req.tool_call.name == "AskUserQuestion" {
+                match build_ask_user_question_confirmation(&args_value) {
+                    Ok(confirmation) => confirmation,
+                    Err(error) => crate::types::ToolConfirmation {
+                        tool_name: req.tool_call.name.clone(),
+                        operation_type: crate::types::ConfirmationType::AskUserQuestion,
+                        details: crate::types::ConfirmationDetails::AskUserQuestion {
+                            questions: vec![],
+                        },
+                        is_dangerous: false,
+                        // 正常 executor 已在 create_invocation 拒绝；旧/外部坏请求
+                        // 只能展示失败记录，不能变成一个可批准的 permission 卡。
+                        outcome: Some(format!("Invalid AskUserQuestion: {error}")),
+                        outcome_state: crate::types::ConfirmationOutcomeState::Rejected,
+                        reason: None,
+                        presentation: Default::default(),
+                    },
+                }
             } else {
                 let synthetic_tool_call = crate::types::StarToolCall {
                     id: req.correlation_id.clone(),
@@ -26,13 +50,24 @@ pub async fn relay_confirmation_bus_message(
                     },
                 };
 
-                crate::ui::components::confirmation_dialog::build_confirmation_from_tool_call(
-                    &synthetic_tool_call,
-                )
-                .await
+                build_confirmation_from_tool_call(&synthetic_tool_call).await
             };
 
-            if !matches!(
+            // Bash 的动作参数已经结构化，不能被说明段落覆盖成 Generic。
+            let is_bash =
+                crate::core::tools::constants::resolve_registered_tool_name(&req.tool_call.name)
+                    == "Bash";
+            confirmation.presentation = req.presentation.clone();
+            if is_bash {
+                // 兼容旧请求：没有展示元数据时仍完整保留原工具提示，不能吞掉安全信息。
+                if confirmation.presentation.tool_warning.is_none()
+                    && !confirmation.presentation.auto_fallback
+                    && req.reason.is_none()
+                {
+                    confirmation.presentation.tool_warning =
+                        req.prompt.clone().or(req.title.clone());
+                }
+            } else if !matches!(
                 confirmation.operation_type,
                 crate::types::ConfirmationType::AskUserQuestion
             ) {
@@ -69,6 +104,8 @@ pub async fn relay_confirmation_bus_message(
             }
 
             confirmation.tool_name = req.tool_call.name.clone();
+            // 权限层原因原样保留，不能用泛用 Auto 提示冒充分类器的实际结果。
+            confirmation.reason = req.reason.clone();
             let _ = tx
                 .send(StreamMessage::ToolConfirmationRequest {
                     message_id,
@@ -91,17 +128,10 @@ pub async fn relay_confirmation_bus_message(
                 },
             };
 
-            let mut confirmation =
-                crate::ui::components::confirmation_dialog::build_confirmation_from_tool_call(
-                    &synthetic_tool_call,
-                )
-                .await;
+            let mut confirmation = build_confirmation_from_tool_call(&synthetic_tool_call).await;
             confirmation.tool_name = rej.tool_call.name.clone();
-            confirmation.outcome = Some(i18n::t(
-                "ui.tool.policy_rejected",
-                "Denied (policy)",
-                "Denied (policy)",
-            ));
+            confirmation.outcome = Some(i18n::t1("ui.tool.policy_rejected"));
+            confirmation.outcome_state = crate::types::ConfirmationOutcomeState::Rejected;
 
             let _ = tx
                 .send(StreamMessage::ToolConfirmationRequest {
@@ -109,6 +139,30 @@ pub async fn relay_confirmation_bus_message(
                     tool_call_id,
                     originating_tool_call_id: None,
                     confirmation,
+                })
+                .await;
+        }
+        Message::ToolConfirmationResponse(response) if !response.confirmed => {
+            // bus 在 waiter 中断/拒绝时广播精确 correlation；它不属于当前主流。
+            // 不依赖转发时的 message_id，避免误取消并发子代理的另一张审批卡。
+            let _ = tx
+                .send(StreamMessage::Trace {
+                    message_id,
+                    event: "tool_confirmation_cancelled".to_string(),
+                    payload: serde_json::json!({
+                        "correlation_id": response.correlation_id,
+                    }),
+                })
+                .await;
+        }
+        Message::ToolApprovalRecorded(receipt) => {
+            let _ = tx
+                .send(StreamMessage::ToolApprovalRecorded {
+                    correlation_id: receipt.correlation_id,
+                    originating_tool_call_id: receipt.originating_tool_call_id,
+                    persisted: receipt.persisted,
+                    requested_persist: receipt.requested_persist,
+                    error: receipt.error,
                 })
                 .await;
         }
@@ -122,65 +176,5 @@ pub async fn relay_confirmation_bus_message(
                 .await;
         }
         _ => {}
-    }
-}
-
-/// Build a ToolConfirmation for the ask_user_question tool directly from
-/// its parsed JSON arguments, bypassing the generic tool-call dialog builder.
-fn build_ask_user_question_confirmation(
-    args: &serde_json::Value,
-) -> crate::types::ToolConfirmation {
-    use crate::types::{AskUserQuestionOption, ConfirmationDetails, ConfirmationType};
-
-    let question = args
-        .get("question")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let header = args
-        .get("header")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let multi_select = args
-        .get("multiSelect")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let options: Vec<AskUserQuestionOption> = args
-        .get("options")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|opt| AskUserQuestionOption {
-                    label: opt
-                        .get("label")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    description: opt
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    preview: opt
-                        .get("preview")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    crate::types::ToolConfirmation {
-        tool_name: "ask_user_question".to_string(),
-        operation_type: ConfirmationType::AskUserQuestion,
-        details: ConfirmationDetails::AskUserQuestion {
-            question,
-            header,
-            options,
-            multi_select,
-        },
-        is_dangerous: false,
-        outcome: None,
     }
 }

@@ -36,7 +36,10 @@ fn recent_changes_cache() -> &'static Mutex<HashMap<String, GitCacheEntry>> {
 /// 一次就给全了 —— 分支名就在输出第一行 `## `。
 const GIT_POLL_BUDGET: Duration = Duration::from_secs(10);
 
-/// 跑一条 git 命令，最多给 `budget`。
+/// 跑一条 git 命令，最多给 `budget`。失败时把**原因**带回来 —— 以前 `None`
+/// 把「进程起不来 / git 退出非零 / 超时」三种完全不同的问题混成一种，调用方
+/// 只能打一句 `Status query failed`，排查新-api 这类「目录根本不是仓库」时
+/// 什么线索都拿不到（实测就是连续 3 个无原因失败）。
 ///
 /// **`kill_on_drop(true)` 是这里的关键，不是保险起见。** tokio 的默认值是
 /// `false`：也就是说 `tokio::time::timeout` 超时只是把 future 丢掉，**子进程
@@ -44,21 +47,54 @@ const GIT_POLL_BUDGET: Duration = Duration::from_secs(10);
 /// 超时都留下一个仍在扫整个工作区的 `git status`，而轮询几秒后又启新的。几个
 /// 并存的 `git status` 抢同一块慢 I/O —— 这就是「首次特别慢」不但没修好、还会
 /// 越拖越长、且日志里反复出现 `status --porcelain timed out` 的原因。
-async fn run_git(cwd: &Path, args: &[&str], budget: Duration) -> Option<std::process::Output> {
+pub(super) async fn run_git(
+    cwd: &Path,
+    args: &[&str],
+    budget: Duration,
+) -> Result<std::process::Output, String> {
     let mut command = tokio::process::Command::new("git");
     command.args(args).current_dir(cwd).kill_on_drop(true);
+    // 查询必须以 cwd 为准，不继承父进程的仓库/索引/配置重定向。
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
 
     match tokio::time::timeout(budget, command.output()).await {
-        Ok(Ok(output)) if output.status.success() => Some(output),
-        Ok(Ok(_)) => None,
-        Ok(Err(_)) => None,
+        Ok(Ok(output)) if output.status.success() => Ok(output),
+        Ok(Ok(output)) => {
+            // Git 可能输出多行诊断；末行的 filesystem boundary 提示不包含
+            // 首行的 not-a-repository 原因。保留限长全文，避免普通目录被误记为故障。
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let diagnostic: String = stderr.trim().chars().take(2048).collect();
+            Err(format!(
+                "`git {}` 失败 ({}){}",
+                args.join(" "),
+                output.status.code().unwrap_or(-1),
+                if diagnostic.is_empty() {
+                    String::from("，stderr 为空")
+                } else {
+                    format!(": {diagnostic}")
+                }
+            ))
+        }
+        Ok(Err(err)) => Err(format!("git 进程启动失败: {err}")),
         Err(_) => {
             crate::utils::logging::append_debug_log_line(&format!(
                 "[GIT] `git {}` timed out after {}s",
                 args.join(" "),
                 budget.as_secs()
             ));
-            None
+            Err(format!(
+                "`git {}` 超时（{}s）",
+                args.join(" "),
+                budget.as_secs()
+            ))
         }
     }
 }
@@ -74,7 +110,7 @@ fn branch_name(header: &str) -> String {
 
 /// 解析 `git status --porcelain --branch` 的输出。
 ///
-/// 返回 `None` = 「这里不是工作树」，调用方据此停止轮询，而不是上报一个空白分支。
+/// 返回 `None` = 没有可解析的工作树状态，不应上报一个空白分支。
 fn parse_status_output(stdout: &str) -> Option<GitStatus> {
     let mut status = GitStatus::default();
     let mut saw_branch_header = false;
@@ -111,14 +147,30 @@ fn parse_status_output(stdout: &str) -> Option<GitStatus> {
     Some(status)
 }
 
-pub async fn get_git_status<P: AsRef<Path>>(cwd: P) -> Option<GitStatus> {
+/// 查询一次 git 状态。
+///
+/// - `Ok(Some)`：正常工作树分支状态；
+/// - `Ok(None)`：git 成功但输出没有 `##` 分支头 —— 解析层认定的「不是工作树」；
+/// - `Err(reason)`：起进程 / git 退出非零 / 超时，原因原文带回，调用方据此
+///   可以打 `Status query failed (attempt N): <reason>`，不再是无解释的三连。
+pub async fn get_git_status<P: AsRef<Path>>(cwd: P) -> Result<Option<GitStatus>, String> {
     let output = run_git(
         cwd.as_ref(),
         &["status", "--porcelain", "--branch"],
         GIT_POLL_BUDGET,
     )
     .await?;
-    parse_status_output(&String::from_utf8_lossy(&output.stdout))
+    Ok(parse_status_output(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// 判别 Git 的「不是仓库」错误，区别于权限、所有权和 I/O 失败。
+/// 名称保持兼容；这里只描述当前查询，不代表未来轮询必须停止。
+/// 普通目录后来可能新建子仓库，也可能通过 `/cd` 进入仓库。
+pub fn is_permanently_not_a_repo(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("not a git repository") || r.contains("not in a git repository")
 }
 
 pub fn get_file_history(path: &Path, n: usize) -> Option<String> {
@@ -195,16 +247,9 @@ pub fn get_recent_changes(n: usize) -> Option<String> {
 }
 
 pub async fn detect_repo_root(cwd: &Path) -> Option<PathBuf> {
-    let output = tokio::process::Command::new("git")
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .current_dir(cwd)
-        .output()
+    let output = run_git(cwd, &["rev-parse", "--show-toplevel"], GIT_POLL_BUDGET)
         .await
         .ok()?;
-    if !output.status.success() {
-        return None;
-    }
 
     let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if root.is_empty() {
@@ -459,6 +504,36 @@ mod tests {
         assert!(parse_status_output("").is_none());
         assert!(parse_status_output("fatal: not a git repository\n").is_none());
         assert!(parse_status_output(" M src/main.rs\n").is_none());
+    }
+
+    #[tokio::test]
+    async fn non_repository_diagnostic_remains_classifiable_at_filesystem_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let reason = run_git(
+            directory.path(),
+            &["rev-parse", "--show-toplevel"],
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("plain directory is not a repository");
+        assert!(is_permanently_not_a_repo(&reason), "{reason}");
+    }
+
+    /// 非仓库错误必须能识别为正常空状态；其它故障不能误判。
+    /// 这里不决定轮询生命周期：目录以后仍可新建仓库或切换。
+    #[test]
+    fn permanent_not_a_repo_classification() {
+        assert!(is_permanently_not_a_repo(
+            "`git status --porcelain --branch` 失败 (128): fatal: not a git repository (or any of the parent directories): .git"
+        ));
+        assert!(is_permanently_not_a_repo("fatal: not in a git repository"));
+        assert!(!is_permanently_not_a_repo(
+            "`git status --porcelain --branch` 超时（10s）"
+        ));
+        assert!(!is_permanently_not_a_repo(
+            "fatal: detected dubious ownership in repository at '/repo'"
+        ));
+        assert!(!is_permanently_not_a_repo(""));
     }
 }
 

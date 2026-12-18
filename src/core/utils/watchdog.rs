@@ -74,7 +74,7 @@ impl Watchdog {
                         let delay = now - last;
                         anr_count.fetch_add(1, Ordering::Relaxed);
                         crate::utils::logging::append_debug_log_line(&format!(
-                            "⚠️ [ANR Detected] Main thread unresponsive for {} ms (Threshold: {} ms)",
+                            "[ANR Detected] Main thread unresponsive for {} ms (Threshold: {} ms)",
                             delay, timeout_threshold_ms
                         ));
                     }

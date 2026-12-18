@@ -4,6 +4,12 @@ use super::types::ContextLayer;
 
 pub struct ContextManager;
 
+impl Default for ContextManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ContextManager {
     pub fn new() -> Self {
         Self
@@ -71,11 +77,11 @@ impl ContextManager {
             merged.push_str("## Technology Stack\n\n");
             merged.push_str("This project uses the following technologies:\n\n");
             for tech in &tech_stacks {
-                merged.push_str(&format!("- ✅ {}\n", tech));
+                merged.push_str(&format!("- {}\n", tech));
             }
 
             // 兼容性说明
-            merged.push_str("\n");
+            merged.push('\n');
             merged.push_str("**Compatibility Notes:**\n");
             merged.push_str("- All tech stacks listed above are confirmed in this project\n");
             merged.push_str(&format!(
@@ -95,7 +101,7 @@ impl ContextManager {
                 merged.push_str(&format!("{}. {}\n", idx + 1, conv));
                 merged.push_str(&format!("   *Source: {}*\n", source));
             }
-            merged.push_str("\n");
+            merged.push('\n');
         }
 
         // 3. 架构指南（叠加）

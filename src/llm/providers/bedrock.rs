@@ -3,16 +3,12 @@
 /// 对标claude-code-main的bedrockClient.ts
 /// 支持AWS Bedrock服务调用Claude模型
 use async_trait::async_trait;
-use futures::Stream;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
-use std::pin::Pin;
 
-use super::{LlmClient, LlmConfig, LlmError, LlmEvent, LlmProvider};
+use super::{LlmClient, LlmError};
 use crate::llm::ModelInfo;
-use crate::types::{
-    StarChoice, StarMessage, StarResponse, StarTool, StarToolCall, StarToolCallFunction, StarUsage,
-};
+use crate::types::{StarChoice, StarMessage, StarResponse, StarTool, StarUsage};
 
 /// AWS Bedrock配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,7 +90,7 @@ impl LlmClient for BedrockProvider {
     async fn chat_completion(
         &self,
         messages: Vec<StarMessage>,
-        tools: Option<Vec<StarTool>>,
+        _tools: Option<Vec<StarTool>>,
     ) -> Result<StarResponse, Box<dyn Error + Send + Sync>> {
         let url = format!(
             "https://bedrock-runtime.{}.amazonaws.com/model/{}/invoke",

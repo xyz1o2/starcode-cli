@@ -10,6 +10,12 @@ pub enum DeepLinkAction {
     RunCommand(String),
 }
 
+impl Default for DeepLinkHandler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DeepLinkHandler {
     pub fn new() -> Self {
         Self {

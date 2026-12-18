@@ -1,9 +1,24 @@
 use crate::agent::messaging::queue::AsyncMessageQueue;
 use crate::agent::messaging::AgentEvent;
+
+/// 一轮运行的完整结果 —— 给 headless 的 `stream-json` 输出用。
+///
+/// 事件流是**额外**的通道：`entries` 仍然只有最终助手正文（和
+/// `process_user_message_with_usage` 一致），而 `events` 带上了工具轨迹、
+/// 逐字增量、token 用量、错误分类 —— 这些以前在 `Agent::run` 里被丢掉了。
+#[derive(Debug, Clone)]
+pub struct AgentRunOutcome {
+    /// 最终对话条目（目前只有一条 assistant）。
+    pub entries: Vec<ChatEntry>,
+    /// 最后一次上报的 token 用量。
+    pub usage: Option<crate::types::StarUsage>,
+    /// 全部事件，按发生顺序。
+    pub events: Vec<AgentEvent>,
+}
 use crate::agent::Agent;
 use crate::core::config::Config;
 use crate::core::context_policy::{
-    ContextWindowEvidence, ContextWindowSelection, ResolvedContextPolicy, RuntimeSettingOutcome,
+    ContextWindowEvidence, ResolvedContextPolicy, RuntimeSettingOutcome,
 };
 use crate::core::state::{FileSnapshot, ReadFileState};
 use crate::llm::client::StarClient;
@@ -17,7 +32,6 @@ use crate::types::{
     ChatEntry, StarMessage, StarUsage, StreamingChunk, StreamingChunkType, ToolResult,
 };
 use futures::Stream;
-use sha2::{Digest, Sha256};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -43,7 +57,7 @@ pub struct StarAgent {
     approval_mode_lock: Arc<Mutex<ApprovalMode>>,
     fallback_mcp_manager: Option<Arc<crate::core::mcp::MCPManager>>,
     is_mcp_initialized: Arc<AtomicBool>,
-    steering_queue: Option<Arc<AsyncMessageQueue<(u64, String)>>>,
+    steering_queue: Option<Arc<AsyncMessageQueue<(u64, crate::types::UserInput)>>>,
     steering_signal: Option<Arc<Notify>>,
     /// 最近一次被用户请求的值；即使 provider 将实际容量降级，也不能改写它。
     requested_runtime_settings: RequestedRuntimeSettings,
@@ -61,20 +75,191 @@ impl StarAgent {
         self.client.clone()
     }
 
-    fn initial_approval_mode(config: &Config) -> ApprovalMode {
-        match config.approval_mode() {
-            crate::core::policy::ApprovalMode::Default => ApprovalMode::Default,
-            crate::core::policy::ApprovalMode::AcceptEdits => ApprovalMode::AcceptEdits,
-            crate::core::policy::ApprovalMode::Plan => ApprovalMode::Plan,
-            crate::core::policy::ApprovalMode::Yolo => ApprovalMode::Yolo,
+    /// 运行时服务里的 Agent 间消息 hub 句柄（AgentMail listener 装配用）。
+    pub fn agent_hub(&self) -> Option<crate::agent::messaging::SharedAgentRouter> {
+        self.inner.config.runtime_agent_hub()
+    }
+
+    /// UI 生命周期与每轮内部 Agent 共用同一份 hook 会话账本。
+    pub(crate) fn hook_root(&self) -> Option<std::path::PathBuf> {
+        self.inner.config.session_hook_root().ok()
+    }
+
+    pub(crate) fn hook_once_ledger(&self) -> crate::core::hooks::runner::OnceLedger {
+        self.inner.config.hook_once_ledger.clone()
+    }
+
+    /// 后台子代理的共享任务注册表，供运行时控制请求定向取消任务。
+    pub(crate) fn runtime_subagent_tasks(
+        &self,
+    ) -> Option<crate::agent::subagent::tasks::SharedSubagentTasks> {
+        self.inner.config.runtime_subagent_tasks()
+    }
+
+    /// 直接投递完整用户输入；成功仅表示入队，不启动或中断主代理回合。
+    pub async fn send_subagent_input(
+        &self,
+        task_id: &str,
+        message_id: u64,
+        input: crate::types::UserInput,
+    ) -> Result<(), String> {
+        let tasks = self
+            .runtime_subagent_tasks()
+            .ok_or_else(|| "Background task registry unavailable".to_owned())?;
+        let result = tasks.lock().await.send_input(task_id, message_id, input);
+        result
+    }
+
+    /// 从已结束执行的原生快照恢复；返回新的执行 ID，旧 ID 始终保持关闭。
+    pub async fn resume_background_subagent(
+        &self,
+        task_id: &str,
+        input: crate::types::UserInput,
+        description: String,
+    ) -> Result<crate::agent::subagent::runner::AsyncLaunchResult, String> {
+        if input.text.trim().is_empty() && input.images.is_empty() {
+            return Err("Subagent input cannot be empty".into());
         }
+        let config = self.inner.config.clone();
+        let queue = config
+            .runtime_notification_queue()
+            .ok_or_else(|| "Subagent resume requires a runtime notification queue".to_owned())?;
+        if let Some(tasks) = config.runtime_subagent_tasks() {
+            if tasks
+                .lock()
+                .await
+                .get(task_id)
+                .is_some_and(|task| task.status.is_none())
+            {
+                return Err("Cannot resume a running agent".into());
+            }
+        }
+        let runner = Arc::new(crate::agent::subagent::runner::StarAgentRunner::new(
+            self.client.clone(),
+            config.clone(),
+        ));
+        let mut options = crate::core::agents::AgentToolFullInput {
+            prompt: input.text.clone(),
+            description: description.clone(),
+            resume: Some(task_id.to_owned()),
+            background: Some(true),
+            parent_depth: config.recursion_depth,
+            subagent_type: None,
+            name: None,
+            model: None,
+            effort: None,
+            isolation: None,
+            max_rounds: None,
+        };
+        runner
+            .resolve_resume_type(&mut options)
+            .await
+            .map_err(|error| error.to_string())?;
+        crate::agent::skills::custom::apply_definition_defaults(
+            &mut options,
+            &runner.project_root(),
+        )?;
+        if options.effort.is_none() {
+            options.effort = Some(self.turn_runtime_snapshot.thinking_effort.clone());
+        }
+        let crate::agent::subagent::router::AgentRoute::AsyncAgent { mut request, .. } =
+            crate::agent::subagent::router::route_agent_call(&options, false, false)
+        else {
+            return Err("Subagent resume did not resolve to a background execution".into());
+        };
+        request.parent_tools = config.core_tools().map(<[String]>::to_vec);
+        let request = request.with_user_input(input);
+        let label = request.subagent_type.user_facing_name().to_owned();
+        Ok(
+            crate::agent::subagent::runner::AsyncSubagentRunner::new(runner, queue)
+                .spawn_background(request, None, description, label)
+                .await,
+        )
+    }
+
+    /// 请求停止单个后台任务，不影响 lead agent 的当前回合。
+    ///
+    /// Bash 后台任务与子代理共用控制入口，但走各自的注册表；两者都只发停止请求，
+    /// 终态仍由后续通知发布。
+    pub(crate) async fn request_stop_background_agent(
+        &self,
+        task_id: &str,
+    ) -> Result<bool, String> {
+        let config = &self.inner.config;
+        if let Some(rest) = task_id.strip_prefix("mcp:") {
+            let Some((server, id_text)) = rest.rsplit_once(':') else {
+                return Err(format!("Invalid MCP task id: {task_id}"));
+            };
+            let Ok(id) = id_text.parse::<crate::core::mcp::request::RequestId>() else {
+                return Err(format!("Invalid MCP request id: {task_id}"));
+            };
+            let Some(manager) = config.runtime_mcp_manager() else {
+                return Err("MCP manager unavailable".to_string());
+            };
+            let outcome = manager.cancel_request(server, id).await;
+            if let Some(requests) = config.runtime_mcp_requests() {
+                requests
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(task_id);
+            }
+            return Ok(matches!(
+                outcome,
+                crate::core::mcp::request::CancelOutcome::Sent { .. }
+            ));
+        }
+        if crate::core::tools::bash_tasks::is_bash_task_id(task_id) {
+            let owner = config.run_identity(task_id, None);
+            return crate::core::tools::bash_tasks::request_stop_bash_task(task_id, &owner).await;
+        }
+        let tasks = self
+            .runtime_subagent_tasks()
+            .ok_or_else(|| "Background task registry unavailable".to_string())?;
+        let result = tasks.lock().await.request_stop(task_id);
+        result
+    }
+
+    /// `/subtask`：fork 当前会话并放到后台执行。
+    ///
+    /// 与普通 AgentTool 后台任务的区别是父会话的 `StarMessage` 会被完整
+    /// 安装到子代理，而不是把历史截断成一段 prompt。子代理使用同一份
+    /// client/provider 与运行时通知队列，因此结果会通过现有的
+    /// `<task-notification>` 通道回到下一轮对话，UI 也能收到 AgentTaskUpdate。
+    pub async fn spawn_forked_background_subtask(
+        &self,
+        task: String,
+        description: String,
+    ) -> Result<crate::agent::subagent::runner::AsyncLaunchResult, String> {
+        let config = self.inner.config.clone();
+        let notification_queue = config.runtime_notification_queue().ok_or_else(|| {
+            "Subtask requires an initialized runtime notification queue.".to_string()
+        })?;
+
+        let (messages, pending_context) = self.session_context_snapshot();
+        let request = crate::core::agents::SubAgentRequest::new(task)
+            .with_parent_context(messages, pending_context)
+            .with_effort(self.turn_runtime_snapshot.thinking_effort.clone());
+        let runner = Arc::new(crate::agent::subagent::runner::StarAgentRunner::new(
+            self.client.clone(),
+            config,
+        ));
+        let async_runner =
+            crate::agent::subagent::runner::AsyncSubagentRunner::new(runner, notification_queue);
+
+        Ok(async_runner
+            .spawn_background(request, None, description, "Fork".to_string())
+            .await)
+    }
+
+    fn initial_approval_mode(config: &Config) -> ApprovalMode {
+        config.approval_mode().clone().into()
     }
 
     /// 当前生效的审批模式。
     ///
     /// 存在的理由：`runtime_message_bus()` 返回 None 时的兜底构造要重新建一个
     /// `PolicyEngine`，而 `PolicyEngineConfig::default()` 只会给出 `Default` ——
-    /// 用户选了 yolo/plan，runtime 一缺席确认判断就悄悄退回逐次询问。
+    /// 用户选了 bypassPermissions/plan，runtime 一缺席确认判断就悄悄退回逐次询问。
     pub fn approval_mode(&self) -> ApprovalMode {
         self.approval_mode_lock
             .lock()
@@ -87,15 +272,27 @@ impl StarAgent {
     /// 两个枚举是分开的（session 要给 UI 显示，policy 要给规则引擎），转换只在这里
     /// 做一次，避免三个兜底构造点各写一遍 match。
     pub fn policy_approval_mode(&self) -> crate::core::policy::ApprovalMode {
-        match self.approval_mode() {
-            ApprovalMode::Plan => crate::core::policy::ApprovalMode::Plan,
-            ApprovalMode::Yolo => crate::core::policy::ApprovalMode::Yolo,
-            ApprovalMode::AcceptEdits => crate::core::policy::ApprovalMode::AcceptEdits,
-            ApprovalMode::Default => crate::core::policy::ApprovalMode::Default,
-        }
+        self.approval_mode().into()
     }
 
-    const MAX_RECURSION_DEPTH: usize = 3;
+    /// auto 档位分类器的统计快照。
+    ///
+    /// PolicyEngine 活在 MessageBus 里，所以要走它才拿得到计数器。
+    /// 没有总线时返回 `None` —— 调用方据此显示"不可用"，而不是显示全零
+    /// （全零会被误读成"分类了一次都没有"，而真实情况是根本没接线）。
+    pub async fn policy_auto_classifier_stats(
+        &self,
+    ) -> Option<crate::core::auto_mode::service::ClassifierStats> {
+        let bus = self.runtime_message_bus()?;
+        Some(bus.auto_classifier_stats().await)
+    }
+
+    /// 子代理能到达的最大深度。
+    ///
+    /// 与 `agent::subagent::runner::MAX_SUBAGENT_DEPTH` 同值 —— 派生处
+    /// （runner）与构造处（这里）必须同一条线，否则超限会被包装成
+    /// `InitializationFailed` 而不是 `RecursionLimitExceeded`。
+    const MAX_RECURSION_DEPTH: usize = crate::agent::subagent::runner::MAX_SUBAGENT_DEPTH;
 
     pub async fn new(
         api_key: &str,
@@ -409,6 +606,16 @@ impl StarAgent {
         self.turn_runtime_snapshot.clone()
     }
 
+    pub(crate) fn set_turn_thinking_effort(&mut self, effort: crate::types::ThinkingEffort) {
+        self.inner.thinking_effort = effort.clone();
+        self.inner
+            .tool_executor
+            .set_agent_parent_thinking_effort(effort.clone());
+        self.requested_runtime_settings.thinking_effort = effort.clone();
+        self.active_runtime_settings.thinking_effort = effort.clone();
+        self.turn_runtime_snapshot.thinking_effort = effort;
+    }
+
     /// 解析并验证一个模型/provider 选择，然后同步长期 Agent 与外层 client。
     /// 不能把未知 provider 静默降级为当前 provider，否则 acknowledgement 会谎报
     /// 完整模型切换已经生效。
@@ -485,7 +692,36 @@ impl StarAgent {
                 model
             ));
         }
+        self.warm_model_capabilities().await;
         Ok(())
+    }
+
+    /// 模型切换生效后预热能力缓存。
+    ///
+    /// `/models` 声明的上下文窗口与 max_output_tokens 是状态栏、压缩策略和
+    /// 请求构造（Anthropic 显式 max_tokens）的输入，而这些消费方读的是
+    /// `model_catalog` 的缓存键 —— 不预热的话，切换后的第一轮请求全部按
+    /// 兜底值发，直到用户恰好打开过模型面板才被填上。预热失败只降级：
+    /// 拉不到列表就返回，缺声明值走 env / 硬编码兜底，不许把切换本身判失败。
+    async fn warm_model_capabilities(&self) {
+        match crate::agent::model_list::list_models_with_mode(&self.client, false).await {
+            Ok(result) => {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[SetModel] capability cache warmed: {} models (age {:?})",
+                    result.models.len(),
+                    result
+                        .cache_age_secs
+                        .map(std::time::Duration::from_secs)
+                        .map(|d| format!("{d:?}"))
+                        .unwrap_or_else(|| "fresh".to_string()),
+                ));
+            }
+            Err(e) => {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[SetModel] capability cache warm skipped: {e}"
+                ));
+            }
+        }
     }
 
     /// 为兼容旧调用点立即应用模型选择；新的 UI 路径应使用
@@ -495,88 +731,45 @@ impl StarAgent {
         self.client = self.inner.get_client();
     }
 
+    /// 解析并安装一次模型选择。
+    ///
+    /// 解析规则只有一份（`agent::model_switch::resolve`）—— 运行中切模型走的是
+    /// 同一套，两条路径给出的 base_url / key 必须一致，否则"运行中切过去"和
+    /// "轮末切过去"会落在不同的 provider 上。
     pub async fn set_model_with_provider(&mut self, model: &str, provider_id: Option<&str>) {
-        if let Some(pid) = provider_id {
-            let store = crate::core::config::provider_store::ProviderStore::new();
-            let config = store.load().await.unwrap_or_default();
-
-            // Try exact match first, then case-insensitive fallback
-            let settings = config.providers.get(pid).or_else(|| {
-                config.providers.iter().find_map(|(k, v)| {
-                    if k.eq_ignore_ascii_case(pid) {
-                        Some(v)
-                    } else {
-                        None
-                    }
-                })
-            });
-            let (base_url, api_key) = if let Some(settings) = settings {
-                // Use the provider's configured base_url, falling back to the
-                // current client's URL rather than a hardcoded default. This
-                // prevents OpenAI's URL from being injected for custom providers.
-                let url = settings
-                    .base_url
-                    .clone()
-                    .or_else(|| {
-                        crate::core::config::providers::get_provider_by_id(pid)
-                            .and_then(|m| m.default_base_url)
-                            .map(|s| s.to_string())
-                    })
-                    .unwrap_or_else(|| self.client.base_url.clone());
-                let key = crate::core::config::providers::resolve_runtime_api_key(
-                    Some(pid),
-                    settings.api_key.clone(),
-                )
-                .unwrap_or_else(|| self.client.api_key.clone());
-                (url, key)
-            } else if let Some(meta) = crate::core::config::providers::get_provider_by_id(pid) {
-                let url = meta
-                    .default_base_url
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| self.client.base_url.clone());
-                let key = crate::core::config::providers::resolve_runtime_api_key(Some(pid), None)
-                    .unwrap_or_else(|| self.client.api_key.clone());
-                (url, key)
-            } else {
-                // 既没有该 provider 的配置、也没有内建元数据：只改模型名，不切 provider。
-                //
-                // 走到这里说明 `apply_model_selection` 的校验和这里的查找对"这个
-                // provider 存不存在"给出了不同答案（它查的是 `eq_ignore_ascii_case`
-                // 加内建表，这里是 `get(pid)` 加同样的大小写兜底）。静默只 set_model
-                // 的话，请求会继续发往上一次那个 provider —— 表现为"切了没反应"。
-                // 所以必须留痕。
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[SetModel] provider '{}' has neither stored config nor built-in metadata; \
-                     setting model '{}' WITHOUT switching provider",
-                    pid, model
-                ));
-                self.inner.set_model(model);
-                self.client = self.inner.get_client();
-                return;
+        let resolved =
+            match crate::agent::model_switch::resolve(model, provider_id, &self.client).await {
+                Ok(resolved) => resolved,
+                Err(reason) => {
+                    // 到这里说明 provider 既没有配置也没有内建元数据 —— 上游的
+                    // `apply_model_selection` 已经拒过这种 provider，这里只改模型名。
+                    crate::utils::logging::append_debug_log_line(&format!(
+                        "[SetModel] {}; setting model '{}' WITHOUT switching provider",
+                        reason, model
+                    ));
+                    self.inner.set_model(model);
+                    self.client = self.inner.get_client();
+                    return;
+                }
             };
 
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[SetModel] Switching to model={}, provider={}, base_url={}",
-                model, pid, base_url
-            ));
+        crate::utils::logging::append_debug_log_line(&format!(
+            "[SetModel] Switching to model={}, provider={:?}, base_url={}",
+            resolved.model, resolved.provider_id, resolved.base_url
+        ));
 
-            let is_openai_compatible =
-                crate::core::config::providers::resolve_openai_compatible_mode(
-                    pid,
-                    settings.and_then(|settings| settings.r#type.as_deref()),
-                );
+        if resolved.switch_provider {
             self.inner.switch_provider(
-                model,
-                &base_url,
-                &api_key,
-                is_openai_compatible,
-                Some(pid.to_string()),
+                &resolved.model,
+                &resolved.base_url,
+                &resolved.api_key,
+                resolved.is_openai_compatible,
+                resolved.provider_id.clone(),
             );
-            self.client = self.inner.get_client();
         } else {
-            self.inner.set_model(model);
-            self.client = self.inner.get_client();
+            self.inner.set_model(&resolved.model);
         }
+        self.client = self.inner.get_client();
     }
 
     pub async fn process_user_message(
@@ -597,6 +790,51 @@ impl StarAgent {
         Ok((vec![ChatEntry::assistant(text)], usage))
     }
 
+    /// 跑一轮并把**全部事件**带回来 —— headless 的 `--output-format stream-json`
+    /// 用它把 agent 的完整过程（工具轨迹、逐字增量、token 用量、错误）吐给外部
+    /// harness。
+    ///
+    /// 返回的 `ChatEntry` 仍然只有最终助手正文（和 `process_user_message_with_usage`
+    /// 一致），事件流是额外的通道 —— 两者不互相取代。
+    pub async fn process_user_message_collecting_events(
+        &mut self,
+        prompt: &str,
+    ) -> Result<AgentRunOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let outcome = self.inner.run_collecting_events(prompt).await?;
+        Ok(AgentRunOutcome {
+            entries: vec![ChatEntry::assistant(outcome.final_response.clone())],
+            usage: outcome.usage.clone(),
+            events: outcome.events,
+        })
+    }
+
+    /// 跑一轮并把**事件流**交给调用方 —— headless 的 `--output-format stream-json`
+    /// 用它边跑边输出，而不是等整轮跑完再一次性吐。
+    ///
+    /// # 为什么不用 [`Self::process_user_message_stream`]（合并流）
+    ///
+    /// 那个把 Branch A（`AgentEvent`）和 Branch B（`StreamingChunk` 直接流）
+    /// 用 `select()` 合并。`select()` 要等**两个分支都结束**才返回，而
+    /// Branch B 的接收端只有在所有 sender 被 drop 时才结束。`run_stream` 现在
+    /// 会在回合结束时释放 sender；headless 不需要 UI 的 direct channel，
+    /// 因此直接走 Branch A 更简单，也不会与 UI sink 争用。
+    ///
+    /// 缺的那部分（实时文本 / 思考增量）由
+    /// `agent_llm.rs` 在**没有 UI 通道时**补发 `AgentEvent::TextDelta` /
+    /// `ReasoningDelta` 补上 —— 事件流因此是完整的。
+    pub fn process_user_message_streaming<'a>(
+        &'a mut self,
+        prompt: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn futures::Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.inner.run_stream(prompt.to_string())
+    }
+
     pub async fn execute_tool(
         &mut self,
         tool_call: &StarToolCall,
@@ -607,6 +845,7 @@ impl StarAgent {
             output: None,
             error: Some("tool executor returned no result".to_string()),
             data: None,
+            llm_content: None,
         }))
     }
 
@@ -621,23 +860,72 @@ impl StarAgent {
 
     pub async fn compress_context(
         &mut self,
+        instructions: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let result = self.inner.force_compress_session_messages().await?;
+        Ok(self.compress_context_with_stats(instructions).await?.0)
+    }
+
+    /// 与 [`Self::compress_context`] 走同一条压缩路径，但额外返回 `auto_compact`
+    /// trace payload（没有真正压缩时为 `None`）。
+    ///
+    /// 手动 `/compact` 此前只回一行文本，UI 既不弹 toast 也不写
+    /// 压缩摘要行，用户看到那行字之后什么都没发生。这里把压缩前后的 token 与
+    /// 实际策略交给运行时发 trace，复用自动压缩那套可见反馈。
+    pub async fn compress_context_with_stats(
+        &mut self,
+        instructions: Option<&str>,
+    ) -> Result<(String, Option<serde_json::Value>), Box<dyn std::error::Error + Send + Sync>> {
+        let result = self
+            .inner
+            .force_compress_session_messages(instructions)
+            .await?;
         if result.messages.is_empty() {
-            return Ok("Session context is empty; no compression needed.".to_string());
-        }
-        if !result.was_compacted {
-            return Ok(format!(
-                "No compression needed: current context is about {} tokens.",
-                result.new_token_count
+            return Ok((
+                "Session context is empty; no compression needed.".to_string(),
+                None,
             ));
         }
-        Ok(format!(
-            "Context compressed: tokens {} -> {}, message count {}.",
+        if result.decision == "force_skipped_ineffective" {
+            return Ok((crate::core::i18n::t1("agent.compact.no_savings"), None));
+        }
+        if !result.was_compacted {
+            return Ok((
+                format!(
+                    "No compression needed: current context is about {} tokens.",
+                    result.new_token_count
+                ),
+                None,
+            ));
+        }
+        let payload = Self::compression_trace_payload(
             result.original_token_count,
             result.new_token_count,
-            result.messages.len()
+            result.decision,
+        );
+        Ok((
+            format!(
+                "Context compressed: tokens {} -> {}, message count {}.",
+                result.original_token_count,
+                result.new_token_count,
+                result.messages.len()
+            ),
+            payload,
         ))
+    }
+
+    /// 压缩完成事件的 payload；字段与自动压缩路径保持一致，UI 的
+    /// `auto_compact` 分支据此弹 toast 并把摘要行写进聊天历史。
+    fn compression_trace_payload(
+        tokens_before: usize,
+        tokens_after: usize,
+        strategy: &str,
+    ) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "on": true,
+            "tokens_before": tokens_before,
+            "tokens_after": tokens_after,
+            "strategy": strategy,
+        }))
     }
 
     /// /summary、/recap、/btw：对当前会话消息做一次旁路 LLM 生成（对标 Claude Code
@@ -796,6 +1084,12 @@ impl StarAgent {
         crate::agent::abort::abort(&self.abort_flag);
     }
 
+    /// 后台任务控制与内部执行循环使用同一标志，避免两层中断状态分离。
+    pub(crate) fn bind_abort_handle(&mut self, flag: Arc<AtomicBool>) {
+        self.abort_flag = flag.clone();
+        self.inner.set_abort_flag(flag);
+    }
+
     pub fn abort_handle(&self) -> Arc<AtomicBool> {
         self.abort_flag.clone()
     }
@@ -804,9 +1098,24 @@ impl StarAgent {
         crate::agent::abort::reset_abort(&self.abort_flag);
     }
 
+    /// 运行时消息总线（工具确认的应答通道）。
+    ///
+    /// headless 挂外部 harness 时，外部 harness 批准工具要往这条总线上发
+    /// `ToolConfirmationResponse` —— 没有它，等待层会认为"没人能回答"而直接
+    /// 拒绝。
+    pub fn runtime_message_bus(
+        &self,
+    ) -> Option<std::sync::Arc<crate::core::confirmation_bus::MessageBus>> {
+        self.inner.runtime_message_bus()
+    }
+
     pub fn clear_session_context(&mut self) {
         self.inner.clear_session_messages();
         self.abort_flag.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn turn_context_handed_back(&self) -> bool {
+        self.inner.turn_context_handed_back
     }
 
     /// 取得 worker 所有的原生 provider 上下文与尚未注入的本地命令输出。
@@ -849,6 +1158,23 @@ impl StarAgent {
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
+        self.process_user_input_stream(prompt.to_string().into())
+            .await
+    }
+
+    pub async fn process_user_input_stream(
+        &mut self,
+        input: crate::types::UserInput,
+    ) -> Result<
+        Pin<
+            Box<
+                dyn Stream<Item = Result<StreamingChunk, Box<dyn std::error::Error + Send + Sync>>>
+                    + Send
+                    + '_,
+            >,
+        >,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         // Create a direct-to-UI channel so that thinking / text deltas
         // emitted during the LLM stream reach the UI in real-time, without
         // waiting for the agent loop to finish.
@@ -862,7 +1188,7 @@ impl StarAgent {
             crate::agent::subagent::progress::set_ui_sink(stream_tx);
         }
 
-        let event_stream = self.inner.run_stream(prompt.to_string());
+        let event_stream = self.inner.run_input_stream(input);
 
         // Branch A: AgentEvent → StreamingChunk (tool calls, final messages, etc.)
         // Branch B is always active (we just set stream_tx above), so skip
@@ -933,11 +1259,13 @@ impl StarAgent {
                         Some(StreamingChunk::error(err))
                     }
                     AgentEvent::TurnFinished | AgentEvent::Done => {
+                        // Done 要等 direct channel 中已排队的后台任务终态/文本
+                        // 全部送出后才发；否则 UI 收到 Done 就停读，尾部进度丢失。
                         streamed_text_buf.clear();
-                        Some(StreamingChunk::done())
+                        None
                     }
                     AgentEvent::StatsUpdate { token_usage } => {
-                        let tokens = token_usage.as_ref().map(|u: &StarUsage| u.total_tokens as u32).unwrap_or(0);
+                        let tokens = token_usage.as_ref().map(|u: &StarUsage| u.total_tokens).unwrap_or(0);
                         Some(StreamingChunk {
                             chunk_type: StreamingChunkType::TokenCount,
                             token_count: Some(tokens),
@@ -961,17 +1289,35 @@ impl StarAgent {
             |c: StreamingChunk| -> Result<StreamingChunk, Box<dyn std::error::Error + Send + Sync>> { Ok(c) },
         );
 
-        // Merge: whichever branch produces first gets yielded next.
-        // Both are Pin<Box<...>> (Unpin) so select() is happy.
-        Ok(Box::pin(futures::stream::select(
-            event_chunks,
-            Box::pin(direct_stream),
+        // 两路全部结束后才发 Done：确保 direct channel 中排队的终态更新
+        // 不会因 UI 提前停止读流而丢失。
+        let merged = futures::stream::select(event_chunks, Box::pin(direct_stream));
+        Ok(Box::pin(futures::StreamExt::chain(
+            merged,
+            futures::stream::once(async { Ok(StreamingChunk::done()) }),
         )))
     }
 
     pub async fn initialize_mcp(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(manager) = self.inner.runtime_mcp_manager() {
             manager.initialize_mcp_servers().await?;
+            // 插件带来的 MCP server —— 必须在 `discover_all()` **之前**注册，
+            // 否则它们的工具不会进 registry，`ToolSearch` 搜不到。
+            //
+            // 现场（用户报告）：`/plugin` 装了 exa，`ToolSearch` 也搜到了
+            // 「exa web search」，但真正调用时模型挑的是别的 MCP server
+            // （`mcp__chrome-devtools__navigate_page`）—— exa 的工具
+            // 压根没进 registry。
+            //
+            // 根因：`discover_plugin_mcp_servers()`（读插件 manifest 的
+            // `mcpServers`）与 `initialize_plugin_mcp_servers()`（把解析结果
+            // 注册进 manager）**各自都写好了，但都没有调用者**。插件的
+            // MCP server 从来没接进运行时。
+            //
+            // 这与 Claude Code 的同类缺陷一致（issue #86154：
+            // "claude mcp list reports Connected, but ToolSearch finds no
+            // mcp__* tools"）。
+            self.load_plugin_mcp_servers(manager.as_ref()).await;
             let errs = manager.discover_all().await;
             self.inner.refresh_mcp_tools().await;
             self.is_mcp_initialized.store(true, Ordering::SeqCst);
@@ -993,6 +1339,10 @@ impl StarAgent {
         }
 
         if let Some(manager) = &self.fallback_mcp_manager {
+            // 插件 MCP server 同样必须在 `discover_all()` 之前注册。
+            // 以前只有上面的 runtime manager 分支做了这一步，走 fallback 的
+            // 会话里插件的工具不存在 —— 与 `ecf28da` 修掉的主路径故障同型。
+            self.load_plugin_mcp_servers(manager.as_ref()).await;
             let errs = manager.discover_all().await;
             self.is_mcp_initialized.store(true, Ordering::SeqCst);
             self.inner.refresh_mcp_tools().await;
@@ -1008,6 +1358,42 @@ impl StarAgent {
             }
         } else {
             Err("MCP initialization failed".into())
+        }
+    }
+
+    /// 把**插件**声明的 MCP server 注册进 manager。
+    ///
+    /// 插件的 MCP 配置来自插件自己的 manifest（`.star-plugin/plugin.json`
+    /// 等）的 `mcpServers` 字段 —— 与 `.mcp.json` / `.star/mcp.json` 是
+    /// **不同的来源**，运行时以前只读后者，所以插件的 server 永远进不来。
+    ///
+    /// 失败不中断整个初始化：插件的 MCP 配错了不该让其它 server 也起不来。
+    async fn load_plugin_mcp_servers(&self, manager: &crate::core::mcp::MCPManager) {
+        let project_root = self.inner.config.project_root().clone();
+        let servers = match crate::core::plugins::discover_plugin_mcp_servers(&project_root).await {
+            Ok(servers) => servers,
+            Err(error) => {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[MCP] plugin MCP discovery failed: {error}"
+                ));
+                return;
+            }
+        };
+        if servers.is_empty() {
+            return;
+        }
+        match manager.initialize_plugin_mcp_servers(servers).await {
+            Ok(()) => {
+                crate::utils::logging::append_debug_log_line("[MCP] plugin MCP servers registered")
+            }
+            // 除 debug 日志外升级为 warn：这是一条用户可感知的功能缺口
+            // （"/plugin 显示已装但调不着"），只留在 debug 日志里排障成本太高。
+            Err(error) => {
+                log::warn!("failed to register plugin MCP servers: {error}");
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[MCP] failed to register plugin MCP servers: {error}"
+                ));
+            }
         }
     }
 
@@ -1132,52 +1518,13 @@ impl StarAgent {
         }
     }
 
-    pub fn toggle_yolo_mode(&mut self) -> crate::types::ApprovalMode {
-        if self.inner.is_yolo_mode_disabled() {
-            {
-                let mut mode = self
-                    .approval_mode_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *mode = ApprovalMode::Default;
-            }
-            self.inner.set_approval_mode(ApprovalMode::Default);
-            if let Some(bus) = self.inner.runtime_message_bus() {
-                crate::agent::approval::set_approval_mode(
-                    ApprovalMode::Default,
-                    &self.approval_mode_lock,
-                    &bus,
-                );
-            }
-            return ApprovalMode::Default;
-        }
-
-        if let Some(bus) = self.inner.runtime_message_bus() {
-            let mode = crate::agent::approval::toggle_yolo_mode(&self.approval_mode_lock, &bus);
-            self.inner.set_approval_mode(mode.clone());
-            return mode;
-        }
-
-        let mut mode = self
-            .approval_mode_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let new_mode = if *mode == ApprovalMode::Yolo {
-            ApprovalMode::Default
-        } else {
-            ApprovalMode::Yolo
-        };
-        *mode = new_mode.clone();
-        self.inner.set_approval_mode(new_mode.clone());
-        new_mode
-    }
-
     pub fn set_approval_mode(&mut self, mode: crate::types::ApprovalMode) {
-        let safe_mode = if self.inner.is_yolo_mode_disabled() && mode == ApprovalMode::Yolo {
-            ApprovalMode::Default
-        } else {
-            mode
-        };
+        let safe_mode =
+            if self.inner.is_bypass_mode_disabled() && mode == ApprovalMode::BypassPermissions {
+                ApprovalMode::Default
+            } else {
+                mode
+            };
 
         // Sync mode to inner agent for plan mode reminder injection
         self.inner.set_approval_mode(safe_mode.clone());
@@ -1208,12 +1555,27 @@ impl StarAgent {
         mode
     }
 
-    pub fn set_steering_queue(&mut self, queue: Arc<AsyncMessageQueue<(u64, String)>>) {
-        self.steering_queue = Some(queue);
+    pub fn set_steering_queue(
+        &mut self,
+        queue: Arc<AsyncMessageQueue<(u64, crate::types::UserInput)>>,
+    ) {
+        self.steering_queue = Some(queue.clone());
+        // 真正跑工具循环的是 `inner`（每条用户消息再派生一个 fresh Agent），
+        // 队列必须一路传下去，否则运行中插入的需求没人消费。
+        self.inner.set_steering_queue(queue);
     }
 
     pub fn set_steering_signal(&mut self, signal: Arc<Notify>) {
-        self.steering_signal = Some(signal);
+        self.steering_signal = Some(signal.clone());
+        self.inner.steering_signal = Some(signal);
+    }
+
+    /// 运行中切模型的交接槽（见 `agent::model_switch`）。
+    ///
+    /// 回合跑起来之后 `StarAgent` 被独占借出，运行时够不到 agent 的 client ——
+    /// 靠这个槽把用户选中的模型递进去。
+    pub fn model_switch_cell(&self) -> crate::agent::model_switch::ModelSwitchCell {
+        self.inner.model_switch_cell.clone()
     }
 
     #[cfg(test)]
@@ -1255,6 +1617,39 @@ impl StarAgent {
 mod tests {
     use super::*;
     use crate::runtime::messages::RuntimeSettingsPersistencePolicy;
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn merged_stream_drains_direct_updates_before_done() {
+        let event_chunks =
+            futures::stream::iter(vec![Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                StreamingChunk::content("answer"),
+            )]);
+        let direct_chunks =
+            futures::stream::iter(vec![Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                StreamingChunk::agent_task_update(
+                    crate::types::AgentTaskUpdatePayload::new("child", "Explore")
+                        .with_status(crate::types::AgentTaskStatus::Completed),
+                ),
+            )]);
+        let stream = futures::stream::select(event_chunks, direct_chunks)
+            .chain(futures::stream::once(async { Ok(StreamingChunk::done()) }));
+        futures::pin_mut!(stream);
+        let mut types = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            types.push(chunk.unwrap().chunk_type);
+        }
+        assert_eq!(types.len(), 3);
+        assert!(matches!(
+            types[0],
+            StreamingChunkType::Content | StreamingChunkType::AgentTaskUpdate
+        ));
+        assert!(matches!(
+            types[1],
+            StreamingChunkType::Content | StreamingChunkType::AgentTaskUpdate
+        ));
+        assert!(matches!(types[2], StreamingChunkType::Done));
+    }
 
     /// 回归：启动时 client 必须带着 provider id。
     ///
@@ -1305,6 +1700,39 @@ mod tests {
             agent.client.provider_id, None,
             "空白 provider id 应当按“没有 provider”处理"
         );
+    }
+
+    #[tokio::test]
+    async fn steering_signal_reaches_the_inner_agent() {
+        let mut agent = StarAgent::new_for_runtime_settings_test().await;
+        let signal = Arc::new(Notify::new());
+        agent.set_steering_signal(signal.clone());
+        assert!(Arc::ptr_eq(
+            agent.inner.steering_signal.as_ref().unwrap(),
+            &signal
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_background_agent_routes_bash_tasks_with_current_owner() {
+        let agent = StarAgent::new_for_runtime_settings_test().await;
+        let task_id = "bash-agent-stop-route";
+        let owner = agent.inner.config.run_identity(task_id, None);
+        let handle =
+            crate::core::tools::bash_tasks::register_running_test_bash_task(task_id, &owner);
+
+        assert!(agent.request_stop_background_agent(task_id).await.unwrap());
+        assert!(handle.is_running());
+        assert!(matches!(
+            crate::core::tools::bash_tasks::bash_run_registry()
+                .with_record(task_id, &owner, |record| record.control.clone())
+                .unwrap(),
+            crate::core::run_identity::ControlState::Signalled {
+                signal: crate::core::run_identity::StopSignal::Term,
+                ..
+            }
+        ));
+        crate::core::tools::bash_tasks::unregister_test_bash_task(task_id);
     }
 
     #[tokio::test]

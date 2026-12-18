@@ -13,10 +13,10 @@ pub fn estimate_text_tokens(text: &str) -> usize {
 
     if avg_bytes_per_char <= 1.5 {
         // 主要是 ASCII 字符
-        (char_count + 3) / 4
+        char_count.div_ceil(4)
     } else {
         // 主要是多字节字符（如中文）
-        (char_count + 1) / 2
+        char_count.div_ceil(2)
     }
 }
 
@@ -47,6 +47,13 @@ pub fn count_message_tokens(msg: &StarMessage) -> usize {
         tokens += estimate_text_tokens(content);
     }
 
+    // 图像预算按像素保守估算；不能把 Base64 当文本计数，也不能把图片当零成本。
+    // 实际计费随模型变化，最终用 provider 的 usage 校正。
+    for image in &msg.images {
+        let pixels = u64::from(image.width) * u64::from(image.height);
+        tokens += pixels.div_ceil(750).max(85) as usize;
+    }
+
     // 推理内容 token
     if let Some(reasoning) = &msg.reasoning_content {
         tokens += estimate_text_tokens(reasoning);
@@ -74,15 +81,12 @@ pub fn count_message_tokens(msg: &StarMessage) -> usize {
 
 /// 计算消息列表的总 token 数量
 pub fn count_tokens(messages: &[StarMessage]) -> usize {
-    messages.iter().map(|msg| count_message_tokens(msg)).sum()
+    messages.iter().map(count_message_tokens).sum()
 }
 
 /// 计算消息列表中指定范围的 token 数量
 pub fn count_tokens_range(messages: &[StarMessage], start: usize, end: usize) -> usize {
-    messages[start..end]
-        .iter()
-        .map(|msg| count_message_tokens(msg))
-        .sum()
+    messages[start..end].iter().map(count_message_tokens).sum()
 }
 
 /// 查找第一个超过指定 token 数量的消息索引

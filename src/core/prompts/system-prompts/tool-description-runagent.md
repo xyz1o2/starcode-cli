@@ -1,42 +1,35 @@
 <!--
 name: 'Tool Description: RunAgent'
-description: Launch autonomous SubAgent
+description: Delegate a self-contained task with explicit context and scope to a specialized agent; ordinary agents do not inherit this conversation
 -->
-Launch a new agent to handle complex, multi-step tasks autonomously.
+Launch a specialized agent for a distinct, multi-step task. Each agent type has its own capabilities and available tools.
 
-The Agent tool launches specialized agents (subprocesses) that autonomously handle complex tasks. Each agent type has specific capabilities and tools available to it.
+**Use for**: a bounded question that requires cross-file evidence, or a distinct multi-step deliverable you can run concurrently. Breadth alone is not a reason to delegate.
+**NOT for**: reading a known file, a single symbol lookup, or duplicating work you are already doing.
 
-**Use for**: broad searches, complex refactors, multi-file operations, research tasks.
-**NOT for**: simple single-step tasks, precise sequential control needed, reading specific files (use Read), searching for specific classes/functions (use Grep/Glob).
+Prefer direct work and normally keep at most two sub-agents active. Split only by distinct deliverables, not by file or search query. Before launching, state the exact number being launched, each agent's concrete question and deliverable, and the main agent's distinct work or dependency. Include already-running agents when choosing the smallest useful number; two is not a target to fill. Separate child context does not grant extra provider account quota.
 
 **Available agent types** (`subagent_type`):
-- `general_purpose` (default): researching complex questions, searching code, and executing multi-step tasks
-- `explorer`: fast codebase exploration — finding files by pattern, searching code for keywords
-- `analyzer`: focused analysis of one question or component
+- `general_purpose` (default): research and multi-step tasks
+- `explorer`: read-only code location and tracing of existing behavior, not open-ended bug/security auditing or vulnerability verification; defaults to background execution. Specify search breadth ("quick", "medium", or "very thorough") and the paths or relationships to investigate.
+- `analyzer`: focused analysis
 - `editor`: targeted code edits
-- `code_reviewer`: reviewing changes for correctness and quality
+- `code_reviewer`: reviewing code changes
 
-**Usage notes**:
-- Always include a short description (3-5 words) summarizing what the agent will do
-- When the agent is done, it will return a single message back to you. The result returned by the agent is NOT visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result.
-- You can optionally run agents in the background using `background: true`. When an agent runs in the background, you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.
-- **Foreground vs background**: Use foreground (default) when you need the agent's results before you can proceed. Use background when you have genuinely independent work to do in parallel.
-- To continue a previously spawned agent, use SendMessage with the agent's ID or name as the `to` field. The agent resumes with its full context preserved. Each Agent invocation starts fresh — provide a complete task description.
-- Set `name` to give the agent a stable handle so `send_message` can target it later.
-- The agent's outputs should generally be trusted
-- Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent
-- If the user specifies that they want you to run agents "in parallel", you MUST send a single message with multiple Agent tool use content blocks.
-
-**Writing the prompt**:
-Brief the agent like a smart colleague who just walked into the room — it hasn't seen this conversation, doesn't know what you've tried, doesn't understand why this task matters.
-- Explain what you're trying to accomplish and why, what you've already learned or ruled out, and enough context for the agent to make judgment calls.
-- If you need a short response, say so ("report in under 200 words").
-- Lookups: hand over the exact command. Investigations: hand over the question — prescribed steps become dead weight when the premise is wrong.
-- Terse command-style prompts produce shallow, generic work.
-- **Never delegate understanding.** Don't write "based on your findings, fix the bug." Write prompts that prove you understood: include file paths, line numbers, what specifically to change.
-
-**When NOT to use**:
-- If you want to read a specific file path, use the Read tool instead
-- If you are searching for a specific class definition like "class Foo", use Grep instead
-- If you are searching for code within a specific file or set of 2-3 files, use Read instead
-- Other tasks that are not related to the agent descriptions above
+**Launch and completion**:
+- Provide a short description (3–5 words) and a self-contained `prompt` with one core question, one checkable deliverable, starting paths or symbols, acceptance criteria, expected evidence, and a stopping condition. Ordinary agents start without this conversation and cannot see your earlier tool results. A broad topic label is not a task boundary; split independent questions before launching.
+- A file scope alone does not say what to do. Specify the action or relationship to verify, the evidence to return, and when this assignment ends. Require the child to hand off and end the current run once answered or blocked; do not assign open-ended exploration or idle waiting for reuse.
+- Permit direct dependencies needed to answer that question, but exclude adjacent investigations. Require a scope-expansion handoff if another independent chain is necessary. Do not enforce an arbitrary file count or require the child to find a bug.
+- Pass `context` for relevant user instructions, verified evidence with file references, previous attempts, and ruled-out paths. Pass `scope` for included paths or relationships, exclusions, search breadth, and allowed actions. Both are optional when already covered in `prompt`; neither copies the parent history or grants additional permissions. Do not delegate a vague task that relies on "the above" or unstated main-agent knowledge.
+- Fork is opt-in: when STAR_FORK_AGENT_ENABLED is enabled, omit `subagent_type` and include "fork" in the description to start a background branch with the caller's completed conversation history. The current unfinished tool batch is excluded. Fork does not promise an identical system prompt or tool pool. `/subtask` is the explicit command for branching the current session.
+- `explorer` runs in the background unless you explicitly set `background: false`. Other agent types run in the foreground unless you set `background: true`. Use background for independent work; use foreground if you need the result before continuing.
+- Optionally set "model" to a model ID available on the current provider. Omitting it uses the custom agent's configured model when present, otherwise the parent model. Use "inherit" explicitly to keep the parent model. This does not select another provider or endpoint, or trim context.
+- Optionally set "effort" to off, low, medium, high, xhigh, or max for this agent call. Omit it to inherit the caller's frozen turn setting.
+- A background launch returns an agent ID and output-file path. This only means the task started. Its progress may appear in the UI; neither progress nor the launch result is a finding. Agent IDs belong to `TaskOutput` (if it is not declared, discover it with `ToolSearch` using `select:TaskOutput`), not `BashTaskOutput` or `TaskGet`. Wait for completion notifications rather than polling; when explicitly retrieving stored output, use the exact returned ID or path, never a guessed `.star/subagent_outputs/...` path. A missing lookup does not prove the child produced no result.
+- On completion or failure, a `<task-notification>` is injected into a subsequent turn. Read its `<status>` and `<result>` before reporting findings; relay the actual outcome to the user. Do not sleep, poll, or repeatedly read the output file while waiting. If the result is required for the user's answer, do not finish before it arrives.
+- Results are not shown to the user as your answer. Integrate the agent's findings into your response, and verify claims that matter to the decision. If it fails or does not report back, state what is unverified. Separate verified facts, unverified candidates, and blockers; partial results are not confirmed findings.
+- `Max turns reached` means turn-budget exhaustion, not a wall-clock timeout or proof of a project defect. Do not automatically increase `max_rounds` or rerun the same broad brief. For an incomplete task, resume only to resolve a named evidence gap with a narrower task, or stop and report the limitation. To change specialized type (for example Explore to review), start a new agent with an evidence-based brief instead of resuming as another type.
+- Prefer reusing relevant existing context for related follow-up work, including after a successful handoff. While running, use `SendMessage` to supply a concrete follow-up question and acceptance/stop conditions; it is processed at a later turn, not as an immediate interrupt, and does not extend the budget. After completion, use `Agent` with `resume` and a new focused prompt rather than sending to a closed local agent. Use the latest ended task ID when continuing a resume chain. A resumed run is not a permanently idle worker. Reuse can reduce repeated searches and main-context growth, but does not guarantee lower total token cost.
+- `name` makes a running agent addressable through SendMessage. Do not treat a completed agent as still running.
+- Set "resume" to an ended agent ID to continue from its last saved native context in this project. Supply a new prompt; omit the specialized type to inherit it, or specify the original type explicitly. The attempt gets a new task ID; current provider, model selection, permissions and working directory apply. Missing or invalid snapshots are errors. This does not restore history removed by earlier compaction, run old tools again, or recover an active task after a process crash. Reading TaskOutput alone does not continue a conversation.
+- If multiple independent agents are genuinely useful, launch them in one response; avoid spawning redundant agents or re-running their investigations yourself.

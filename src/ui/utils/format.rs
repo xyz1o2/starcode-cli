@@ -4,7 +4,7 @@ use crate::types::{StarToolCall, ToolResult};
 /// 把绝对路径缩短成相对当前工作目录的形式，给工具调用行节省宽度。
 ///
 /// 路径**就是** cwd 时 `strip_prefix` 得到的是空相对路径。直接返回空串的话，
-/// 调用行会变成 `ls()`，看不出在列哪个目录（ListDir 无 directory 参数时本就
+/// 调用行会变成 `ls()`，看不出在列哪个目录（LS 无 directory 参数时本就
 /// 用 `"."` 兜底，这里保持同一约定）。
 pub(crate) fn shorten_path_for_display(path: &str) -> String {
     if path.is_empty() {
@@ -12,7 +12,7 @@ pub(crate) fn shorten_path_for_display(path: &str) -> String {
     }
     let cwd = crate::core::utils::paths::current_dir_cached();
     let p = std::path::Path::new(path);
-    if let Ok(rel) = p.strip_prefix(&cwd) {
+    if let Ok(rel) = p.strip_prefix(cwd) {
         let rel = rel.to_string_lossy();
         if rel.is_empty() {
             ".".to_string()
@@ -49,90 +49,38 @@ fn summarize_json_value(v: &serde_json::Value, max: usize) -> String {
             if arr.is_empty() {
                 "[]".to_string()
             } else {
-                i18n::t("ui.format.items", "[{count} items]", "[{count} items]")
-                    .replace("{count}", &arr.len().to_string())
+                i18n::t1("ui.format.items").replace("{count}", &arr.len().to_string())
             }
         }
-        serde_json::Value::Object(obj) => i18n::t(
-            "ui.format.fields",
-            "{{{count} fields}}",
-            "{{{count} fields}}",
-        )
-        .replace("{count}", &obj.len().to_string()),
+        serde_json::Value::Object(obj) => {
+            i18n::t1("ui.format.fields").replace("{count}", &obj.len().to_string())
+        }
     }
 }
 
-fn extract_value_from_kv_like(raw: &str, key: &str) -> Option<String> {
-    let patterns = [
-        format!("{}=", key),
-        format!("\"{}\":", key),
-        format!("'{}':", key),
-        format!("{}:", key),
-    ];
-
-    for pat in patterns {
-        let Some(pos) = raw.find(&pat) else {
-            continue;
-        };
-        let mut rest = raw[pos + pat.len()..].trim_start();
-        if rest.is_empty() {
-            continue;
-        }
-
-        if rest.starts_with("'''") || rest.starts_with("\"\"\"") {
-            rest = &rest[3..];
-            if let Some(end) = rest.find("'''").or_else(|| rest.find("\"\"\"")) {
-                return Some(rest[..end].trim().to_string());
-            }
-            return Some(truncate_text(rest.trim(), 120));
-        }
-
-        if rest.starts_with('"') || rest.starts_with('\'') {
-            let quote = rest.chars().next().unwrap_or('"');
-            rest = &rest[quote.len_utf8()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].trim().to_string());
-            }
-            return Some(truncate_text(rest.trim(), 120));
-        }
-
-        let end = rest
-            .find(|c: char| c == ',' || c == '\n' || c == '\r' || c == ' ' || c == '\t')
-            .unwrap_or(rest.len());
-        let value = rest[..end].trim();
-        if !value.is_empty() {
-            return Some(value.to_string());
-        }
-    }
-
-    None
-}
-
+/// 工具名统一使用注册名；MCP 名称只把协议前缀改成可读的 `server:tool`。
+///
+/// 只做大小写归一，不给内置工具另起昵称。这样调用行、进度行和确认界面的名称一致，
+/// `MultiEdit` 也不会被拆成含义不明的 `multi edit`。
 pub fn tool_display_name(name: &str) -> String {
-    // 入口归一：内部只匹配注册名，别名由 constants 统一处理
-    let name = crate::core::tools::constants::canonical_tool_name(name);
-    match name.as_str() {
-        "Read" => "view".into(),
-        "Bash" => "bash".into(),
-        "ListDir" => "ls".into(),
-        "Grep" => "search".into(),
-        "Glob" => "glob".into(),
-        "Edit" | "smart_edit" | "multi_edit" => "edit".into(),
-        "Write" => "write".into(),
-        "complete_task" => "done".into(),
-        "TodoWrite" => "Update Todos".into(),
-        "enter_plan_mode" | "exit_plan_mode" => "plan".into(),
-        "ask_user" | "user_prompt" => "ask".into(),
-        "CodebaseSearch" => "codebase search".into(),
-        "ProjectMap" => "project map".into(),
-        _ => name,
+    let name = crate::core::tools::constants::resolve_registered_tool_name(name);
+    crate::core::mcp::split_mcp_tool_name(name)
+        .map(|(server, tool)| format!("{server}:{tool}"))
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// 把只用于后台任务状态机的内部类型名转换为用户看到的真实工具名。
+pub(crate) fn agent_task_display_name(name: &str) -> String {
+    if name == "BashTask" {
+        tool_display_name("Bash")
+    } else {
+        name.to_string()
     }
 }
 
 fn tool_call_brief(tc: &StarToolCall) -> String {
-    // 入口归一：内部只匹配注册名，别名由 constants 统一处理
-    let canonical = crate::core::tools::constants::canonical_tool_name(&tc.function.name);
-    let name = canonical.as_str();
+    // 解析到注册名：大小写漂移在入口一次性纠正，下面的 arm 只写注册名。
+    let name = crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name);
     let raw_args = tc.function.arguments.as_str();
 
     // Key fix: if args look like XML/DSML format (contain DSML tags), return brief tool name
@@ -161,15 +109,15 @@ fn tool_call_brief(tc: &StarToolCall) -> String {
         "TodoWrite" => {
             return String::new();
         }
-        "Edit" | "multi_edit" => {
+        "Edit" | "MultiEdit" => {
             if let Some(p) = get_str("file_path").or_else(|| get_str("path")) {
                 let replace_all = v
                     .as_ref()
                     .and_then(|vv| vv.get("replace_all"))
                     .and_then(|x| x.as_bool());
                 let mut s = shorten_path_for_display(&p);
-                if let Some(ra) = replace_all {
-                    s.push_str(&format!(" (all={})", ra));
+                if replace_all == Some(true) {
+                    s.push_str(" (all=true)");
                 }
                 return s;
             }
@@ -179,7 +127,7 @@ fn tool_call_brief(tc: &StarToolCall) -> String {
                 return shorten_path_for_display(&p);
             }
         }
-        "smart_edit" => {
+        "SmartEdit" => {
             let p = get_str("file_path")
                 .or_else(|| get_str("path"))
                 .or_else(|| get_str("target_file"))
@@ -244,7 +192,7 @@ fn tool_call_brief(tc: &StarToolCall) -> String {
                 );
             }
         }
-        "ListDir" => {
+        "LS" => {
             if let Some(dir) = get_str("directory") {
                 return shorten_path_for_display(&dir);
             }
@@ -254,27 +202,18 @@ fn tool_call_brief(tc: &StarToolCall) -> String {
                 return summarize_bash_command(&cmd);
             }
         }
-        "enter_plan_mode" => {
+        "EnterPlanMode" => {
             let reason = get_str("reason").unwrap_or_else(|| "".to_string());
             if !reason.is_empty() {
                 return truncate_text(&reason, 220);
             }
             return "".to_string();
         }
-        "exit_plan_mode" => {
+        "ExitPlanMode" => {
             if let Some(plan) = get_str("plan") {
                 let first = plan.lines().next().unwrap_or("").trim();
                 if !first.is_empty() {
                     return truncate_text(first, 220);
-                }
-            }
-            return "".to_string();
-        }
-        "complete_task" => {
-            if let Some(result) = get_str("result") {
-                let first_line = result.lines().next().unwrap_or("").trim();
-                if !first_line.is_empty() {
-                    return truncate_text(first_line, 200);
                 }
             }
             return "".to_string();
@@ -354,11 +293,8 @@ pub fn format_tool_result(_tc: &StarToolCall, tr: &ToolResult) -> String {
         }
     }
 
-    let out_raw = if tr.success {
-        tr.output.as_deref().unwrap_or("")
-    } else {
-        tr.error.as_deref().unwrap_or("")
-    };
+    let display_output = tr.display_output();
+    let out_raw = display_output.as_ref();
     let out_clean = crate::ui::utils::text::sanitize_for_tui(out_raw);
     let out = truncate_text(&out_clean, 1200);
 
@@ -397,41 +333,25 @@ pub fn format_tool_result_with_saved_path(
     let viewer = if cfg!(unix) { "less" } else { "type" };
 
     let first_with_path = if rest.trim().is_empty() {
-        let template = i18n::t(
-            "ui.tool.output.saved.short",
-            "{first}\n\n[FILE] Output saved to: {file}\n   Tip: view with external editor ({viewer} / .star/tool_outputs/)",
-            "{first}\n\n[FILE] Output saved to: {file}\n   Tip: view with external editor ({viewer} / .star/tool_outputs/)",
-        );
+        let template = i18n::t1("ui.tool.output.saved.short");
         template
             .replace("{first}", first)
             .replace("{file}", filename)
             .replace("{viewer}", viewer)
     } else {
-        let template = i18n::t(
-            "ui.tool.output.saved.tag",
-            "{first} [saved: {file}]",
-            "{first} [saved: {file}]",
-        );
+        let template = i18n::t1("ui.tool.output.saved.tag");
         template
             .replace("{first}", first)
             .replace("{file}", filename)
     };
 
     if rest.trim().is_empty() {
-        let template = i18n::t(
-            "ui.tool.output.saved.full",
-            "{first}\n\n[FILE] Full output saved: {path}",
-            "{first}\n\n[FILE] Full output saved: {path}",
-        );
+        let template = i18n::t1("ui.tool.output.saved.full");
         template
             .replace("{first}", &first_with_path)
             .replace("{path}", &path_display)
     } else {
-        let template = i18n::t(
-            "ui.tool.output.saved.full_with_body",
-            "{first}\n{rest}\n\n[FILE] Full output saved: {path}",
-            "{first}\n{rest}\n\n[FILE] Full output saved: {path}",
-        );
+        let template = i18n::t1("ui.tool.output.saved.full_with_body");
         template
             .replace("{first}", &first_with_path)
             .replace("{rest}", &rest)
@@ -443,21 +363,58 @@ pub fn format_tool_result_with_saved_path(
 mod tests {
     use super::{shorten_path_for_display, tool_display_name};
 
-    /// 回归：CodebaseSearch / ProjectMap 以前落到 `_` 分支，
-    /// 聊天历史里显示原始注册名（与状态栏的 "codebase search" / "project map"
-    /// 和文档里的叫法都不一致）。
     #[test]
-    fn search_tools_get_friendly_display_names() {
-        assert_eq!(tool_display_name("CodebaseSearch"), "codebase search");
-        assert_eq!(tool_display_name("ProjectMap"), "project map");
-    }
-
-    #[test]
-    fn unknown_tools_fall_back_to_raw_name() {
+    fn tool_display_uses_one_canonical_name_for_every_builtin() {
+        for tool in crate::core::tools::constants::ToolName::all_builtin() {
+            let name = tool.as_str();
+            assert_eq!(tool_display_name(name), name);
+            assert_eq!(tool_display_name(&name.to_ascii_lowercase()), name);
+        }
+        assert_eq!(tool_display_name("multiedit"), "MultiEdit");
+        assert_eq!(tool_display_name("todowrite"), "TodoWrite");
         assert_eq!(tool_display_name("SomeFutureTool"), "SomeFutureTool");
+        assert_eq!(tool_display_name("mcp__exa__web_search"), "exa:web_search");
     }
 
-    /// 回归：ListDir 列的正是当前工作目录时，`strip_prefix` 给出空相对路径，
+    /// 默认的单处替换不占摘要空间，显式全量替换仍需提示。
+    #[test]
+    fn false_replace_all_is_omitted_but_true_is_visible() {
+        let call = |replace_all| crate::types::StarToolCall {
+            id: "edit-1".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "MultiEdit".into(),
+                arguments: serde_json::json!({
+                    "file_path": "src/lib.rs",
+                    "replace_all": replace_all,
+                })
+                .to_string(),
+            },
+        };
+        assert_eq!(super::format_tool_call(&call(false)), "src/lib.rs");
+        assert_eq!(
+            super::format_tool_call(&call(true)),
+            "src/lib.rs (all=true)"
+        );
+    }
+
+    #[test]
+    fn task_display_hides_internal_bash_type_and_preserves_agent_types() {
+        assert_eq!(super::agent_task_display_name("BashTask"), "Bash");
+        assert_eq!(super::agent_task_display_name("Explore"), "Explore");
+        assert_eq!(
+            super::agent_task_display_name("custom-agent"),
+            "custom-agent"
+        );
+    }
+
+    #[test]
+    fn the_retired_complete_task_name_is_not_special_cased() {
+        // 原样显示，不映射成 "done" —— 这个工具名已经不存在了。
+        assert_eq!(tool_display_name("complete_task"), "complete_task");
+    }
+
+    /// 回归：LS 列的正是当前工作目录时，`strip_prefix` 给出空相对路径，
     /// 缩短函数返回空串，工具调用行就变成了看不懂的 `ls()`。这里必须回落到 "."。
     #[test]
     fn the_cwd_itself_shortens_to_dot_not_empty() {

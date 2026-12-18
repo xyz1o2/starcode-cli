@@ -7,16 +7,17 @@ use crate::types::StarMessage;
 pub struct MessageGroupingStrategy {
     /// 最大组大小
     max_group_size: usize,
-    /// 是否保留组边界
-    preserve_group_boundaries: bool,
+}
+
+impl Default for MessageGroupingStrategy {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MessageGroupingStrategy {
     pub fn new() -> Self {
-        Self {
-            max_group_size: 10,
-            preserve_group_boundaries: true,
-        }
+        Self { max_group_size: 10 }
     }
 
     /// 将消息分组
@@ -49,7 +50,7 @@ impl MessageGroupingStrategy {
         &self,
         msg: &StarMessage,
         current_group: &MessageGroup,
-        index: usize,
+        _index: usize,
     ) -> bool {
         // 如果当前组为空，不需要开始新组
         if current_group.is_empty() {
@@ -79,7 +80,7 @@ impl MessageGroupingStrategy {
                 let has_matching_call = current_group.messages.iter().any(|m| {
                     m.tool_calls
                         .as_ref()
-                        .map_or(false, |tc| tc.iter().any(|tc| tc.id == *tool_call_id))
+                        .is_some_and(|tc| tc.iter().any(|tc| tc.id == *tool_call_id))
                 });
 
                 if !has_matching_call {
@@ -164,6 +165,12 @@ pub struct MessageGroup {
     pub group_type: GroupType,
 }
 
+impl Default for MessageGroup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MessageGroup {
     pub fn new() -> Self {
         Self {
@@ -246,6 +253,12 @@ pub struct GroupingCompactManager {
     strategy: MessageGroupingStrategy,
     /// 是否启用分组压缩
     enabled: bool,
+}
+
+impl Default for GroupingCompactManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GroupingCompactManager {

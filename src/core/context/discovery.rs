@@ -5,22 +5,29 @@ use super::types::{ContextDefinition, ContextSource};
 
 pub struct ContextFinder;
 
+impl Default for ContextFinder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ContextFinder {
     pub fn new() -> Self {
         Self
     }
 
     pub fn has_dynamic_context_candidates(&self, project_root: &Path) -> bool {
-        let project_star_context = crate::core::config::storage::Storage::new(project_root.to_path_buf())
-            .project_state_path("context");
+        let project_root = crate::core::utils::paths::resolve_project_root(project_root);
+        let project_star_context = project_root.join(".star").join("context");
         if has_context_files(&project_star_context, true) {
             return true;
         }
 
-        let user_contexts_dir =
-            crate::core::config::storage::Storage::global_state_path("contexts");
-        if has_context_files(&user_contexts_dir, false) {
-            return true;
+        if let Some(user_home) = dirs::home_dir() {
+            let user_contexts_dir = user_home.join(".star").join("contexts");
+            if has_context_files(&user_contexts_dir, false) {
+                return true;
+            }
         }
 
         false
@@ -30,12 +37,12 @@ impl ContextFinder {
         &self,
         project_root: &Path,
     ) -> Result<Vec<ContextDefinition>, Box<dyn std::error::Error>> {
+        let project_root = crate::core::utils::paths::resolve_project_root(project_root);
         let mut contexts = Vec::new();
 
         // 1. Workspace-scoped contexts live under .star/context. Root-level
         // instruction files like CLAUDE.md are loaded directly by PromptBuilder.
-        let project_star_context = crate::core::config::storage::Storage::new(project_root.to_path_buf())
-            .project_state_path("context");
+        let project_star_context = project_root.join(".star").join("context");
         if project_star_context.exists() {
             let star_contexts = self.find_workspace_contexts(
                 &project_star_context,
@@ -45,14 +52,15 @@ impl ContextFinder {
         }
 
         // 2. User Global
-        let user_contexts_dir =
-            crate::core::config::storage::Storage::global_state_path("contexts");
-        if user_contexts_dir.exists() {
-            let user_contexts = self.find_in_dir(
-                &user_contexts_dir,
-                ContextSource::UserGlobal(user_contexts_dir.to_string_lossy().to_string()),
-            )?;
-            contexts.extend(user_contexts);
+        if let Some(user_home) = dirs::home_dir() {
+            let user_contexts_dir = user_home.join(".star").join("contexts");
+            if user_contexts_dir.exists() {
+                let user_contexts = self.find_in_dir(
+                    &user_contexts_dir,
+                    ContextSource::UserGlobal(user_contexts_dir.to_string_lossy().to_string()),
+                )?;
+                contexts.extend(user_contexts);
+            }
         }
 
         // 3. System (Simplified for now)

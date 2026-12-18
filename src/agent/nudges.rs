@@ -41,11 +41,3 @@ pub const NUDGE_CONCLUSION_REQUEST: &str =
     "[CONCLUSION_REQUEST] You are about to finish but have not provided a conclusion. \
      Provide a brief summary of what was done, any changes made, and the current status. \
      Be concise but complete.";
-
-/// Injected when the model returns a text-only response to what looks like
-/// a coding task — pushes the model to use tools.
-pub const NUDGE_ACTION_REQUIRED: &str =
-    "You responded with a text explanation but did not use any tools. \
-     The user request requires concrete action — use the available \
-     tools (Grep, Read, Edit, etc.) to make progress. \
-     Do at least one tool call before responding.";

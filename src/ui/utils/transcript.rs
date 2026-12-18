@@ -27,8 +27,9 @@ pub fn transcript_enabled_from_env() -> bool {
 }
 
 pub fn default_transcript_path(project_root: &Path) -> PathBuf {
-    crate::core::config::storage::Storage::new(project_root.to_path_buf())
-        .project_state_path(DEFAULT_TRANSCRIPT_FILE)
+    crate::core::utils::paths::resolve_project_root(project_root)
+        .join(".star")
+        .join(DEFAULT_TRANSCRIPT_FILE)
 }
 
 pub fn resolve_transcript_path() -> Option<PathBuf> {
@@ -50,12 +51,7 @@ pub fn resolve_transcript_path() -> Option<PathBuf> {
 }
 
 fn approval_mode_label(mode: &ApprovalMode) -> &'static str {
-    match mode {
-        ApprovalMode::Default => "default",
-        ApprovalMode::AcceptEdits => "acceptEdits",
-        ApprovalMode::Plan => "plan",
-        ApprovalMode::Yolo => "yolo",
-    }
+    mode.as_str()
 }
 
 fn current_provider_id(state: &ChatState) -> Option<String> {

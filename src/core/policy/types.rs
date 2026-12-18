@@ -46,10 +46,71 @@ pub enum ApprovalMode {
     Default, // Ask for permission
     #[serde(rename = "acceptEdits")]
     AcceptEdits, // Accept file edits automatically
-    #[serde(rename = "yolo")]
-    Yolo, // Skip permission
+    // 对标 Claude Code：官方模式名是 `bypassPermissions`，serde rename 就是它。
+    // `alias = "yolo"` 兼容本项目早期落盘的会话记录 / settings —— 读得到旧值，
+    // 写出去的永远是官方名。
+    #[serde(rename = "bypassPermissions", alias = "yolo")]
+    BypassPermissions, // Skip permission
     #[serde(rename = "plan")]
     Plan, // Plan mode (read-only)
+    // 对标 Claude Code：`dontAsk` —— 不弹任何确认，会弹的一律直接拒。
+    // 给 CI / headless 用：比 bypassPermissions 收得紧（不是全放行，
+    // 是「没人回答得了我，就别问」），allow 规则与只读操作仍然可用。
+    #[serde(rename = "dontAsk")]
+    DontAsk, // Auto-deny anything that would prompt
+    #[serde(rename = "auto")]
+    Auto, // AI classifier driven: allow safe ops without confirmation
+}
+
+impl ApprovalMode {
+    /// 档位的**规范 slug** —— 与 serde 的 `rename` 一致，也是
+    /// `approval_mode_from_str` 的目标形态。
+    ///
+    /// 这是档位名��**唯一真源**：settings 的 `defaultMode`、命令行
+    /// `--permission-mode`、`/permissions <mode>` 的动词、落盘的会话记录
+    /// 全用它。此前这些地方各写一份字面量，同一个 `Default` 在十处被叫成
+    /// "Auto" / "Build" / "default" / "默认" 四种名字 —— 加上 `Auto` 档位
+    /// 之后，"auto" 这个词同时指两个不同的档位。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::Plan => "plan",
+            Self::BypassPermissions => "bypassPermissions",
+            Self::DontAsk => "dontAsk",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// 档位的**显示标签**（面向用户）。
+    ///
+    /// 同样只此一份：`Default` 叫 "Default"，真正的 auto 档位叫 "Auto" ——
+    /// 两个名字不再撞车。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::AcceptEdits => "Accept edits",
+            Self::Plan => "Plan",
+            Self::BypassPermissions => "Bypass permissions",
+            Self::DontAsk => "Don't ask",
+            Self::Auto => "Auto",
+        }
+    }
+
+    /// 中文标签（中文界面用）。
+    ///
+    /// 英文档位名保留在括号里 —— 用户在英文文档、命令行 `--permission-mode`
+    /// 里看到的就是那些名字，中文标签不该把它们藏起来。
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Default => "默认 (default)",
+            Self::AcceptEdits => "接受编辑 (acceptEdits)",
+            Self::Plan => "Plan (计划模式)",
+            Self::BypassPermissions => "Bypass (全部放行)",
+            Self::DontAsk => "Don't ask (不问直接拒)",
+            Self::Auto => "Auto (自动审批)",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

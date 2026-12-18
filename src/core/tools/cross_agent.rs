@@ -10,9 +10,10 @@ use std::sync::Arc;
 // ── SendMessage ──────────────────────────────────────────────────────
 
 /// 消息类型（对标 CCB 结构化协议消息）
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum MessageType {
     #[serde(rename = "plain_text")]
+    #[default]
     PlainText,
     #[serde(rename = "broadcast")]
     Broadcast,
@@ -22,12 +23,6 @@ pub enum MessageType {
     PlanApprovalRequest,
     #[serde(rename = "permission_request")]
     PermissionRequest,
-}
-
-impl Default for MessageType {
-    fn default() -> Self {
-        Self::PlainText
-    }
 }
 
 fn default_message_type() -> MessageType {
@@ -77,6 +72,12 @@ pub struct SendMessageInvocation {
 }
 
 impl ToolInvocation for SendMessageInvocation {
+    fn set_agent_parent_identity(&mut self, identity: Option<String>) {
+        let mut config = (*self.config).clone();
+        config.agent_identity = identity;
+        self.config = Arc::new(config);
+    }
+
     fn get_description(&self) -> String {
         format!(
             "Send [{}] to agent '{}' (priority: {})",
@@ -108,29 +109,50 @@ impl ToolInvocation for SendMessageInvocation {
                 return Err("SendMessage requires a non-empty 'summary' field".into());
             }
 
-            // Broadcast 路径：写所有已注册 agent
-            if params.target_agent == "*" || params.message_type == MessageType::Broadcast {
-                if let Some(ref reg) = registry {
-                    let names = reg.list_agent_names().await;
-                    let count = names.len();
-                    for name in &names {
-                        let _ = reg
-                            .deliver_message(name, &params.message, &params.summary, false)
-                            .await;
+            // hub 路径（Phase 4）：deliver 全走 AgentRouter —— 单播 /
+            // 广播 / UnknownTarget 显式报错，绝不写死信文件。
+            // 发件人身份：lead 的 config.agent_identity 是 None，固定 "lead"；
+            // 子 agent 由 runner 写入自己的身份。
+            if let Some(ref reg) = registry {
+                let from_identity = config
+                    .agent_identity
+                    .clone()
+                    .unwrap_or_else(|| crate::agent::messaging::LEAD_IDENTITY.to_string());
+
+                let hub_type = match params.message_type {
+                    MessageType::Broadcast => crate::agent::messaging::HubMessageType::PlainText,
+                    MessageType::PlainText => crate::agent::messaging::HubMessageType::PlainText,
+                    MessageType::ShutdownRequest => {
+                        crate::agent::messaging::HubMessageType::TaskAssignment // 关停请求在 hub 侧暂归 plain_text 处理
                     }
-                    return Ok(ToolResult {
-                        llm_content: Some(format!("Broadcast sent to {} agents", count)),
-                        return_display: Some(format!("Broadcast to {} agents", count)),
-                        output: format!("Broadcast to {} agents", count),
-                        error: None,
-                        data: Some(serde_json::json!({
-                            "status": "broadcast_sent", "targets": names,
-                        })),
-                    });
-                }
+                    MessageType::PlanApprovalRequest => {
+                        crate::agent::messaging::HubMessageType::PlanApprovalRequest
+                    }
+                    MessageType::PermissionRequest => {
+                        crate::agent::messaging::HubMessageType::PermissionRequest
+                    }
+                };
+                let to = if params.target_agent.trim() == "*all" {
+                    // 跨机广播：本地广播 + 转发全部对端（§7.2 第 3 条）。
+                    // 必须原样传给 runner，不能在这里归一成 "*"。
+                    "*all".to_string()
+                } else if params.message_type == MessageType::Broadcast {
+                    "*".to_string()
+                } else {
+                    params.target_agent.clone()
+                };
+
+                return reg
+                    .deliver_message(
+                        &from_identity,
+                        &to,
+                        &params.message,
+                        &params.summary,
+                        hub_type,
+                    )
+                    .await;
             }
 
-            // 协议消息：通过 AsyncSubagentRunner 投递
             let is_protocol = matches!(
                 params.message_type,
                 MessageType::ShutdownRequest
@@ -138,68 +160,23 @@ impl ToolInvocation for SendMessageInvocation {
                     | MessageType::PermissionRequest
             );
 
-            if let Some(ref reg) = registry {
-                return reg
-                    .deliver_message(
-                        &params.target_agent,
-                        &params.message,
-                        &params.summary,
-                        is_protocol,
-                    )
-                    .await;
-            }
-
-            // 兜底：原有文件 inbox 方式
-            let inbox_dir = config.storage().project_state_path("messages");
-            if !inbox_dir.exists() {
-                tokio::fs::create_dir_all(&inbox_dir)
-                    .await
-                    .map_err(|e| format!("Failed to create messages dir: {}", e))?;
-            }
-
-            let timestamp = chrono::Utc::now().timestamp_millis();
-            let filename = format!("{}_{}.json", params.target_agent, timestamp);
-            let msg_path = inbox_dir.join(&filename);
-
-            let msg = serde_json::json!({
-                "from": "agent",
-                "to": params.target_agent,
-                "message": params.message,
-                "summary": params.summary,
-                "message_type": params.message_type,
-                "is_protocol": is_protocol,
-                "priority": params.priority,
-                "timestamp": timestamp,
-            });
-
-            let content = serde_json::to_string_pretty(&msg)
-                .map_err(|e| format!("Failed to serialize message: {}", e))?;
-            tokio::fs::write(&msg_path, content)
-                .await
-                .map_err(|e| format!("Failed to write message: {}", e))?;
-
-            Ok(ToolResult {
-                llm_content: Some(format!(
-                    "Message '{}' sent to agent '{}'.",
-                    params.summary, params.target_agent
-                )),
-                return_display: Some(format!("Message sent to {}", params.target_agent)),
-                output: format!("Message queued for agent '{}'", params.target_agent),
-                error: None,
-                data: Some(serde_json::json!({
-                    "status": "sent",
-                    "target": params.target_agent,
-                    "summary": params.summary,
-                    "is_protocol": is_protocol,
-                })),
-            })
+            // hub 未接线（registry None）：显式失败。旧兜底曾把消息写进
+            // `.star/messages/` 文件然后报告成功 —— 全仓库没有消费者，消息
+            // 发出去即消失（设计文档 §2 断点 1 的死信反模式）。宁可让模型
+            // 看到 "not configured"，也不给它一个假成功。
+            let _ = is_protocol;
+            Err(
+                "Messaging hub is not configured in this runtime (SendMessage registry missing). \
+                 This session cannot deliver agent-to-agent messages."
+                    .into(),
+            )
         })
     }
 }
 
 impl BaseDeclarativeTool for SendMessageTool {
     fn name(&self) -> &str {
-        "send_message"
+        "SendMessage"
     }
 
     fn display_name(&self) -> &str {
@@ -207,7 +184,9 @@ impl BaseDeclarativeTool for SendMessageTool {
     }
 
     fn description(&self) -> &str {
-        "Send a message to another agent. Use target_agent='*' for broadcast. \
+        "Send a message to another agent. Use target_agent='*' for local broadcast, \
+         '*all' for broadcast across local agents AND LAN peers, and 'name@peer' to target \
+         one specific machine (peer = instance name / id / host; unknown peer is an explicit error). \
          Use message_type for structured protocol messages (shutdown_request/plan_approval_request/permission_request). \
          summary is REQUIRED (3-10 word short description)."
     }
@@ -222,7 +201,9 @@ impl BaseDeclarativeTool for SendMessageTool {
             "properties": {
                 "target_agent": {
                     "type": "string",
-                    "description": "Target agent name, or '*' to broadcast to all team members."
+                    "description": "Target agent name; '*' broadcasts to local team members; \
+                     '*all' broadcasts to local agents AND LAN peers; 'name@peer' sends to that agent on \
+                     one specific peer machine."
                 },
                 "message": {
                     "type": "string",
@@ -257,5 +238,45 @@ impl BaseDeclarativeTool for SendMessageTool {
             params,
             agent_registry: self.agent_registry.clone(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_message_tool_uses_the_executing_workers_identity() {
+        let config = Arc::new(crate::core::config::Config::new(Default::default()));
+        let hub = crate::agent::messaging::new_shared_router();
+        hub.lock().await.register_entry("lead", "lead", None);
+        hub.lock()
+            .await
+            .register_entry("worker-id", "worker-id", Some("worker".into()));
+        let runner = crate::agent::subagent::runner::StarAgentRunner::shared(
+            crate::llm::client::StarClient::new("", None, None, None, None),
+            config.clone(),
+        );
+        let registry = Arc::new(
+            AsyncSubagentRunner::new(
+                runner,
+                Arc::new(tokio::sync::Mutex::new(
+                    crate::agent::subagent::notification::NotificationQueue::new(),
+                )),
+            )
+            .with_agent_hub(hub.clone()),
+        );
+        let tool = SendMessageTool::new(config.clone()).with_agent_registry(registry);
+        let mut invocation = tool
+            .create_invocation(serde_json::json!({
+                "target_agent": "lead", "message": "found the caller", "summary": "caller found"
+            }))
+            .unwrap();
+        invocation.set_agent_parent_identity(Some("worker-id".into()));
+        invocation.execute(None, None).await.unwrap();
+        let messages = hub.lock().await.drain("lead");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].from, "worker-id");
+        assert!(config.agent_identity.is_none());
     }
 }

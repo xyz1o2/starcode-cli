@@ -43,7 +43,7 @@ impl StructuredError {
     pub fn from_tool_output(tool_name: &str, output: &str, error: &str) -> Self {
         let category = Self::categorize_error(tool_name, error);
         let recoverable = Self::is_recoverable(&category);
-        let suggestion = Self::generate_suggestion(&category, error);
+        let suggestion = Self::generate_suggestion(tool_name, &category, error);
         let code_context = Self::extract_code_context(output, error);
 
         StructuredError {
@@ -57,45 +57,52 @@ impl StructuredError {
 
     fn categorize_error(tool_name: &str, error: &str) -> ErrorCategory {
         let error_lower = error.to_lowercase();
+        let contains_any =
+            |needles: &[&str]| needles.iter().any(|needle| error_lower.contains(*needle));
 
-        if error_lower.contains("compilation")
-            || error_lower.contains("compile")
-            || error_lower.contains("syntax error")
-            || error_lower.contains("cannot find")
-        {
-            ErrorCategory::Compilation
-        } else if error_lower.contains("test")
-            && (error_lower.contains("fail") || error_lower.contains("assert"))
-        {
-            ErrorCategory::TestFailure
-        } else if Self::is_network_error(&error_lower) {
-            // 网络错误必须在 `not found` 之前判掉。`HTTP error: 404 Not Found` 本来会掉进
-            // NotFound 分支，于是模型收到的建议是"用 glob/search 找到正确的文件路径" ——
-            // 对 URL 抓取毫无意义，还正好把它推回搜索循环。
-            ErrorCategory::ToolExecution
-        } else if error_lower.contains("permission") || error_lower.contains("access denied") {
-            ErrorCategory::Permission
-        } else if error_lower.contains("not found") || error_lower.contains("no such file") {
-            ErrorCategory::NotFound
-        } else if error_lower.contains("timeout") || error_lower.contains("timed out") {
-            ErrorCategory::Timeout
-        } else if tool_name == "Bash" {
-            ErrorCategory::Runtime
-        } else {
-            ErrorCategory::ToolExecution
+        // 顺序即优先级。
+        if contains_any(&["compilation", "compile", "syntax error", "cannot find"]) {
+            return ErrorCategory::Compilation;
         }
+        if contains_any(&["test"]) && contains_any(&["fail", "assert"]) {
+            return ErrorCategory::TestFailure;
+        }
+        // 网络错误必须在 `not found` 之前判掉。`HTTP error: 404 Not Found` 本来会掉进
+        // NotFound 分支，于是模型收到的建议是"用 glob/search 找到正确的文件路径" ——
+        // 对 URL 抓取毫无意义，还正好把它推回搜索循环。
+        if Self::is_network_error(&error_lower) {
+            return ErrorCategory::ToolExecution;
+        }
+        if contains_any(&["permission", "access denied"]) {
+            return ErrorCategory::Permission;
+        }
+        if contains_any(&["not found", "no such file"]) {
+            return ErrorCategory::NotFound;
+        }
+        if contains_any(&["timeout", "timed out"]) {
+            return ErrorCategory::Timeout;
+        }
+        if crate::core::tools::constants::resolve_registered_tool_name(tool_name) == "Bash" {
+            return ErrorCategory::Runtime;
+        }
+        ErrorCategory::ToolExecution
     }
 
     /// 判断是不是网络/HTTP 层的失败（入参需已转小写）
     fn is_network_error(error_lower: &str) -> bool {
-        error_lower.contains("http error")
-            || error_lower.contains("http status")
-            || error_lower.starts_with("http ")
-            || error_lower.contains("connection refused")
-            || error_lower.contains("connection reset")
-            || error_lower.contains("connect error")
-            || error_lower.contains("dns error")
-            || error_lower.contains("certificate")
+        const NETWORK_MARKERS: &[&str] = &[
+            "http error",
+            "http status",
+            "connection refused",
+            "connection reset",
+            "connect error",
+            "dns error",
+            "certificate",
+        ];
+        error_lower.starts_with("http ")
+            || NETWORK_MARKERS
+                .iter()
+                .any(|marker| error_lower.contains(*marker))
     }
 
     fn is_recoverable(category: &ErrorCategory) -> bool {
@@ -111,7 +118,11 @@ impl StructuredError {
         }
     }
 
-    fn generate_suggestion(category: &ErrorCategory, error: &str) -> Option<String> {
+    fn generate_suggestion(
+        tool_name: &str,
+        category: &ErrorCategory,
+        error: &str,
+    ) -> Option<String> {
         // 网络失败给网络建议 —— 而且明确说"重试同一个请求不会有别的结果"，别让模型
         // 把同一个 URL 反复抓
         if Self::is_network_error(&error.to_lowercase()) {
@@ -125,13 +136,13 @@ impl StructuredError {
 
         match category {
             ErrorCategory::Compilation => {
-                Some("Read the error message carefully. Check syntax, imports, and type annotations. Use `get_diagnostics` to see all issues.".to_string())
+                Some(crate::core::i18n::t1("agent.error.compilation_suggestion"))
             }
             ErrorCategory::TestFailure => {
                 Some("Read the test output to understand what failed. Check if your changes broke existing behavior. Run the specific failing test to isolate the issue.".to_string())
             }
             ErrorCategory::NotFound => {
-                Some("Verify the file path exists. Use `Glob` or `Grep` to find the correct path.".to_string())
+                Some(not_found_suggestion(tool_name))
             }
             ErrorCategory::Timeout => {
                 Some("The operation timed out. Try breaking it into smaller steps or increasing the timeout.".to_string())
@@ -144,45 +155,30 @@ impl StructuredError {
     }
 
     fn extract_code_context(output: &str, error: &str) -> Option<CodeContext> {
-        let patterns = [
-            r#"at (\S+):(\d+)"#,
-            r#"(\S+):(\d+):\d+"#,
-            r#"in (\S+) line (\d+)"#,
-            r#"(\S+)\((\d+),"#,
-        ];
+        static PATTERNS: std::sync::LazyLock<[regex::Regex; 4]> = std::sync::LazyLock::new(|| {
+            [
+                regex::Regex::new(r#"at (\S+):(\d+)"#).expect("valid code context pattern"),
+                regex::Regex::new(r#"(\S+):(\d+):\d+"#).expect("valid code context pattern"),
+                regex::Regex::new(r#"in (\S+) line (\d+)"#).expect("valid code context pattern"),
+                regex::Regex::new(r#"(\S+)\((\d+),"#).expect("valid code context pattern"),
+            ]
+        });
 
-        for pattern in &patterns {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                if let Some(cap) = re.captures(error) {
-                    let file = cap.get(1)?.as_str().to_string();
-                    let line = cap.get(2)?.as_str().parse().unwrap_or(0);
+        for (text, error_line) in [(error, error), (output, output)] {
+            for re in PATTERNS.iter() {
+                let Some(cap) = re.captures(text) else {
+                    continue;
+                };
+                let file = cap.get(1)?.as_str().to_string();
+                let line = cap.get(2)?.as_str().parse().ok()?;
 
-                    return Some(CodeContext {
-                        file,
-                        line,
-                        column: 0,
-                        surrounding_code: String::new(),
-                        error_line: error.lines().next().unwrap_or("").to_string(),
-                    });
-                }
-            }
-        }
-
-        // Try to extract from output as well
-        for pattern in &patterns {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                if let Some(cap) = re.captures(output) {
-                    let file = cap.get(1)?.as_str().to_string();
-                    let line = cap.get(2)?.as_str().parse().unwrap_or(0);
-
-                    return Some(CodeContext {
-                        file,
-                        line,
-                        column: 0,
-                        surrounding_code: String::new(),
-                        error_line: output.lines().next().unwrap_or("").to_string(),
-                    });
-                }
+                return Some(CodeContext {
+                    file,
+                    line,
+                    column: 0,
+                    surrounding_code: String::new(),
+                    error_line: error_line.lines().next().unwrap_or("").to_string(),
+                });
             }
         }
 
@@ -275,8 +271,8 @@ impl AttemptHistory {
         let mut summary = String::from("Recent attempts:\n");
         for (i, attempt) in self.attempts.iter().rev().take(5).enumerate() {
             let status = match &attempt.result {
-                AttemptResult::Success => "✓",
-                AttemptResult::Failure(_) => "✗",
+                AttemptResult::Success => "",
+                AttemptResult::Failure(_) => "",
                 AttemptResult::Partial(_) => "~",
             };
             summary.push_str(&format!(
@@ -303,9 +299,8 @@ impl AttemptHistory {
             .collect();
 
         if recent_failures.len() >= 3 {
-            summary.push_str(
-                "\n⚠️ Multiple consecutive failures detected. Try a different approach.\n",
-            );
+            summary
+                .push_str("\nMultiple consecutive failures detected. Try a different approach.\n");
         }
 
         summary
@@ -354,7 +349,10 @@ impl AttemptHistory {
 pub struct ToolCallBudget {
     pub max_calls_per_turn: usize,
     pub max_calls_per_tool: usize,
+    /// Whole-loop cap; `usize::MAX` keeps the existing uncapped behavior.
+    pub max_calls_total: usize,
     pub calls_this_turn: usize,
+    pub calls_total: usize,
     pub tool_calls: std::collections::HashMap<String, usize>,
     pub total_cost_estimate: f64,
     pub max_cost_per_turn: f64,
@@ -365,7 +363,9 @@ impl ToolCallBudget {
         Self {
             max_calls_per_turn,
             max_calls_per_tool: 15, // Increased from 5 - SWE-bench needs more tool calls per tool
+            max_calls_total: usize::MAX,
             calls_this_turn: 0,
+            calls_total: 0,
             tool_calls: std::collections::HashMap::new(),
             total_cost_estimate: 0.0,
             max_cost_per_turn,
@@ -412,6 +412,8 @@ pub struct LoopState {
     pub strategy: LoopStrategy,
     pub attempt_history: AttemptHistory,
     pub budget: ToolCallBudget,
+    /// A hard task budget was reached; the next subagent request must be summary-only.
+    pub force_final_summary: bool,
     /// Tracks unique actions to detect loops (e.g. same file edit 3 times)
     pub recent_actions: VecDeque<String>,
     /// Maximum unique actions to track for loop detection
@@ -426,6 +428,13 @@ pub enum LoopStrategy {
     BreakAndReport,
 }
 
+/// 循环预算的停止原因；正常轮次耗尽不能误报为连续失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopBudgetStop {
+    MaxTurns,
+    ConsecutiveFailures,
+}
+
 impl LoopState {
     pub fn new(max_turns: usize) -> Self {
         Self {
@@ -437,9 +446,17 @@ impl LoopState {
             strategy: LoopStrategy::Normal,
             attempt_history: AttemptHistory::new(30), // Increased from 20
             budget: ToolCallBudget::new(50, 50.0), // Increased from (20, 2.0) - SWE-bench needs more budget
+            force_final_summary: false,
             recent_actions: VecDeque::new(),
             max_recent_actions: 15, // Increased from 10
         }
+    }
+
+    /// Apply finite search-specific limits without changing other agent types.
+    pub(crate) fn configure_explorer_budget(&mut self) {
+        self.budget.max_calls_per_turn = 4;
+        self.budget.max_calls_per_tool = 3;
+        self.budget.max_calls_total = 24;
     }
 
     /// Advance to next turn
@@ -448,9 +465,30 @@ impl LoopState {
         self.budget.reset_turn();
     }
 
-    /// Check if we should continue
+    /// 明确区分失败预算与正常轮次预算，同时触达时优先保留失败原因。
+    pub(crate) fn budget_stop(&self) -> Option<LoopBudgetStop> {
+        if self.consecutive_failures >= self.max_consecutive_failures {
+            Some(LoopBudgetStop::ConsecutiveFailures)
+        } else if self.turn >= self.max_turns {
+            Some(LoopBudgetStop::MaxTurns)
+        } else {
+            None
+        }
+    }
+
+    /// 当前轮已经计入预算，最后一个可用轮次留给子代理交回已有成果。
+    pub(crate) fn is_final_turn(&self) -> bool {
+        self.max_turns > 0 && self.turn == self.max_turns
+    }
+
+    /// 在末轮交接前预留两个可用工具轮次收敛，不改变预算或强制提前结束。
+    pub(crate) fn should_warn_scope_convergence(&self) -> bool {
+        !self.force_final_summary && self.max_turns >= 4 && self.turn == self.max_turns - 2
+    }
+
+    /// 检查是否还有可运行预算。
     pub fn should_continue(&self) -> bool {
-        self.turn < self.max_turns && self.consecutive_failures < self.max_consecutive_failures
+        self.budget_stop().is_none()
     }
 
     /// Record a success
@@ -539,26 +577,63 @@ impl LoopState {
         match &self.strategy {
             LoopStrategy::Normal => {}
             LoopStrategy::RetryWithDifferentArgs => {
-                summary.push_str("\n💡 Strategy: Try a different approach or arguments.\n");
+                summary.push_str("\nStrategy: Try a different approach or arguments.\n");
             }
             LoopStrategy::FallbackToSimplerTool => {
-                summary.push_str("\n💡 Strategy: Fall back to a simpler tool.\n");
+                summary.push_str("\nStrategy: Fall back to a simpler tool.\n");
             }
             LoopStrategy::BreakAndReport => {
-                summary.push_str("\n⚠️ Strategy: Break loop and report issue to user.\n");
+                summary.push_str("\nStrategy: Break loop and report issue to user.\n");
             }
         }
 
         summary
     }
 }
+/// 恢复流程的重试计数器桶。此前所有桶都靠 `"llm_backoff:RateLimit"` / `"tool_failure:Bash"`
+/// 这类拼出来的字符串区分，拼错或改名都不会被编译器发现；这里改成枚举，
+/// 让每个桶在定义处就列清楚。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RetryBucket {
+    Llm(crate::llm::error_kind::LlmErrorKind),
+    PromptTooLong,
+    MaxOutputTokens,
+    RateLimit,
+    Streaming,
+    ToolFailure(String),
+    CompilationError,
+    TestFailure,
+}
+
 pub struct RecoveryManager {
-    pub retry_counts: HashMap<String, u32>,
+    pub retry_counts: HashMap<RetryBucket, u32>,
     pub max_retries: u32,
     pub fallback_providers: Vec<String>,
     pub current_provider_index: usize,
-    /// 记录失败的恢复策略，避免重复尝试
-    pub failed_strategies: HashMap<String, Vec<String>>,
+    /// 记录已证明无效的恢复策略，避免重复尝试。
+    pub failed_strategies: HashMap<RecoveryFailure, Vec<FailedStrategy>>,
+    /// 工具失败历史（按工具名聚合的原始错误文本），与恢复策略无关。
+    pub known_tool_failures: HashMap<String, Vec<String>>,
+}
+
+/// 恢复策略失效的归因域。
+///
+/// 以前这里拿错误文案当 key（`"prompt_too_long"` / `"max_output_tokens"`），
+/// 和协议码没有任何关系：provider 换个说法就查不到，拼错也不会报错。
+/// 现在由 [`crate::llm::error_kind::LlmErrorKind`] 的分类结果决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecoveryFailure {
+    ContextOverflow,
+    OutputLimit,
+    RateLimit,
+}
+
+/// 已证明无效的恢复策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedStrategy {
+    Compact,
+    OutputEscalation,
+    ProviderSwitch,
 }
 
 pub enum RecoveryAction {
@@ -593,7 +668,23 @@ impl RecoveryManager {
             fallback_providers,
             current_provider_index: 0,
             failed_strategies: HashMap::new(),
+            known_tool_failures: HashMap::new(),
         }
+    }
+
+    /// Provider 错误预算只覆盖连续失败；一次成功响应后不能继续消耗旧请求的预算。
+    /// 工具失败及其历史必须保留，避免成功读文件掩盖反复失败的编辑。
+    pub(crate) fn reset_llm_retries(&mut self) {
+        self.retry_counts.retain(|bucket, _| {
+            matches!(
+                bucket,
+                RetryBucket::ToolFailure(_)
+                    | RetryBucket::CompilationError
+                    | RetryBucket::TestFailure
+            )
+        });
+        self.current_provider_index = 0;
+        self.failed_strategies.clear();
     }
 
     pub fn handle_error(
@@ -628,19 +719,22 @@ impl RecoveryManager {
     fn handle_prompt_too_long(&mut self, _context: &RecoveryContext) -> RecoveryAction {
         let count = self
             .retry_counts
-            .get("prompt_too_long")
+            .get(&RetryBucket::PromptTooLong)
             .copied()
             .unwrap_or(0);
 
         // 智能学习：如果某种策略已失败 2+ 次，跳过它
-        let compact_failed = self.is_strategy_known_failed("prompt_too_long", "compact");
+        let compact_failed = self
+            .is_strategy_known_failed(RecoveryFailure::ContextOverflow, FailedStrategy::Compact);
 
         if count == 0 {
-            self.retry_counts.insert("prompt_too_long".to_string(), 1);
+            self.retry_counts.insert(RetryBucket::PromptTooLong, 1);
             return RecoveryAction::CompactAndRetry;
         }
         if count == 1 {
-            self.retry_counts.insert("prompt_too_long".to_string(), 2);
+            self.retry_counts.insert(RetryBucket::PromptTooLong, 2);
+            // 又撞上同样的错误 → 上一轮压缩没有真正解决容量问题。
+            self.record_failed_strategy(RecoveryFailure::ContextOverflow, FailedStrategy::Compact);
             if compact_failed {
                 // 压缩已无效，直接停止
                 return RecoveryAction::StopWithError(
@@ -651,20 +745,20 @@ impl RecoveryManager {
             return RecoveryAction::CompactAndRetry;
         }
 
-        self.record_failed_strategy("prompt_too_long", "multiple_compact_attempts");
+        self.record_failed_strategy(RecoveryFailure::ContextOverflow, FailedStrategy::Compact);
         RecoveryAction::StopWithError("Context too long after compression".to_string())
     }
 
     fn handle_max_output_tokens(&mut self, _context: &RecoveryContext) -> RecoveryAction {
         let count = self
             .retry_counts
-            .get("max_output_tokens")
+            .get(&RetryBucket::MaxOutputTokens)
             .copied()
             .unwrap_or(0);
 
         if count < 3 {
             self.retry_counts
-                .insert("max_output_tokens".to_string(), count + 1);
+                .insert(RetryBucket::MaxOutputTokens, count + 1);
 
             if count == 0 {
                 return RecoveryAction::EscalateOutputTokens;
@@ -683,21 +777,35 @@ impl RecoveryManager {
             );
         }
 
-        self.record_failed_strategy("max_output_tokens", "escalation_exhausted");
+        self.record_failed_strategy(
+            RecoveryFailure::OutputLimit,
+            FailedStrategy::OutputEscalation,
+        );
         RecoveryAction::StopWithError("Max output tokens exceeded".to_string())
     }
 
     fn handle_rate_limit(&mut self, _context: &RecoveryContext) -> RecoveryAction {
-        let count = self.retry_counts.get("rate_limit").copied().unwrap_or(0);
+        let count = self
+            .retry_counts
+            .get(&RetryBucket::RateLimit)
+            .copied()
+            .unwrap_or(0);
 
         // 学习驱动：如果之前 provider 切换失败过，跳过直接 cooldown
-        let switch_failed = self.is_strategy_known_failed("rate_limit", "provider_switch");
+        let switch_failed = self
+            .is_strategy_known_failed(RecoveryFailure::RateLimit, FailedStrategy::ProviderSwitch);
+
+        // 至少切过一次、且已经用完全部后备 provider —— 这个策略才算失败。
+        if self.current_provider_index > 0
+            && self.current_provider_index >= self.fallback_providers.len()
+        {
+            self.record_failed_strategy(RecoveryFailure::RateLimit, FailedStrategy::ProviderSwitch);
+        }
 
         if !switch_failed && self.current_provider_index < self.fallback_providers.len() {
             let _provider = self.fallback_providers[self.current_provider_index].clone();
             self.current_provider_index += 1;
-            self.retry_counts
-                .insert("rate_limit".to_string(), count + 1);
+            self.retry_counts.insert(RetryBucket::RateLimit, count + 1);
             return RecoveryAction::SwitchProviderAndRetry;
         }
 
@@ -708,8 +816,7 @@ impl RecoveryManager {
             );
         }
 
-        self.retry_counts
-            .insert("rate_limit".to_string(), count + 1);
+        self.retry_counts.insert(RetryBucket::RateLimit, count + 1);
         // Exponential backoff instead of a fixed 60s: 30s → 60s → 90s.
         // A fixed 60s makes the UI appear frozen with zero feedback.
         let backoff_secs = 30 * (count + 1) as u64;
@@ -723,10 +830,14 @@ impl RecoveryManager {
     /// 协议级失败。为一个不明原因的断流去压缩上下文，代价是永久丢历史，
     /// 而收益（万一真是长度问题）已经由 `PromptTooLong` 那条路覆盖了。
     fn handle_streaming_error(&mut self, _context: &RecoveryContext) -> RecoveryAction {
-        let count = self.retry_counts.get("streaming").copied().unwrap_or(0);
+        let count = self
+            .retry_counts
+            .get(&RetryBucket::Streaming)
+            .copied()
+            .unwrap_or(0);
 
         if count < 2 {
-            self.retry_counts.insert("streaming".to_string(), count + 1);
+            self.retry_counts.insert(RetryBucket::Streaming, count + 1);
             // 让模型知道上一轮是断流而不是它答错了，否则它会把不完整的
             // 回答当成已完成，接着往下走。
             return RecoveryAction::InjectRecoveryMessage(
@@ -773,11 +884,11 @@ impl RecoveryManager {
         error_msg: &str,
         _context: &RecoveryContext,
     ) -> RecoveryAction {
-        let key = format!("tool_failure:{}", tool_name);
+        let key = RetryBucket::ToolFailure(tool_name.to_string());
         let count = self.retry_counts.get(&key).copied().unwrap_or(0);
 
         // 检查是否已知此工具的失败模式
-        if let Some(failures) = self.failed_strategies.get(tool_name) {
+        if let Some(failures) = self.known_tool_failures.get(tool_name) {
             if failures.contains(&error_msg.to_string()) {
                 // 已知失败，建议替代方案
                 if let Some(alternative) = suggest_alternative_tool(tool_name) {
@@ -799,7 +910,10 @@ impl RecoveryManager {
         }
 
         // 记录失败
-        self.record_failed_strategy(tool_name, error_msg);
+        self.known_tool_failures
+            .entry(tool_name.to_string())
+            .or_default()
+            .push(error_msg.to_string());
 
         // 尝试回退到更简单的工具
         if let Some(alternative) = suggest_alternative_tool(tool_name) {
@@ -820,13 +934,13 @@ impl RecoveryManager {
     ) -> RecoveryAction {
         let count = self
             .retry_counts
-            .get("compilation_error")
+            .get(&RetryBucket::CompilationError)
             .copied()
             .unwrap_or(0);
 
         if count < 3 {
             self.retry_counts
-                .insert("compilation_error".to_string(), count + 1);
+                .insert(RetryBucket::CompilationError, count + 1);
 
             // 提供具体的修复建议
             let suggestion = analyze_compilation_error(error_msg);
@@ -844,11 +958,15 @@ impl RecoveryManager {
         error_msg: &str,
         _context: &RecoveryContext,
     ) -> RecoveryAction {
-        let count = self.retry_counts.get("test_failure").copied().unwrap_or(0);
+        let count = self
+            .retry_counts
+            .get(&RetryBucket::TestFailure)
+            .copied()
+            .unwrap_or(0);
 
         if count < 2 {
             self.retry_counts
-                .insert("test_failure".to_string(), count + 1);
+                .insert(RetryBucket::TestFailure, count + 1);
 
             // 分析测试失败原因
             let suggestion = analyze_test_failure(error_msg);
@@ -861,20 +979,19 @@ impl RecoveryManager {
         ))
     }
 
-    /// 记录失败的恢复策略
-    fn record_failed_strategy(&mut self, context: &str, error: &str) {
+    /// 记录一个已证明无效的恢复策略。
+    fn record_failed_strategy(&mut self, context: RecoveryFailure, strategy: FailedStrategy) {
         self.failed_strategies
-            .entry(context.to_string())
-            .or_insert_with(Vec::new)
-            .push(error.to_string());
+            .entry(context)
+            .or_default()
+            .push(strategy);
     }
 
-    /// 检查策略是否已被证明失败（避免重复尝试无效策略）
-    fn is_strategy_known_failed(&self, context: &str, strategy: &str) -> bool {
+    /// 检查策略是否已被证明失败（避免重复尝试无效策略）。
+    fn is_strategy_known_failed(&self, context: RecoveryFailure, strategy: FailedStrategy) -> bool {
         self.failed_strategies
-            .get(context)
-            .map(|failures| failures.iter().any(|f| f == strategy))
-            .unwrap_or(false)
+            .get(&context)
+            .is_some_and(|failures| failures.contains(&strategy))
     }
 }
 
@@ -917,7 +1034,7 @@ fn analyze_tool_loop(signatures: &[String]) -> String {
         signatures.iter().map(|s| extract_tool_name(s)).collect();
 
     if unique_tools.len() == 1 {
-        format!("repeated call to same tool with same arguments")
+        "repeated call to same tool with same arguments".to_string()
     } else if unique_tools.len() == 2 {
         let tools: Vec<_> = unique_tools.into_iter().collect();
         format!("alternating between {} and {}", tools[0], tools[1])
@@ -939,15 +1056,28 @@ fn extract_tool_name(signature: &str) -> String {
 /// 建议替代工具
 fn suggest_alternative_tool(tool_name: &str) -> Option<String> {
     // 入口归一：内部只匹配注册名
-    let tool_name = crate::core::tools::constants::canonical_tool_name(tool_name);
-    match tool_name.as_str() {
+    let tool_name = crate::core::tools::constants::resolve_registered_tool_name(tool_name);
+    match tool_name {
         "Bash" => Some("Grep".to_string()),
         "Write" => Some("Edit".to_string()),
         "Read" => Some("Grep".to_string()),
         "Grep" => Some("Glob".to_string()),
         "CodebaseSearch" => Some("Grep".to_string()),
-        "multi_edit" => Some("Edit".to_string()),
+        "MultiEdit" => Some("Edit".to_string()),
         _ => None,
+    }
+}
+
+/// 按工具命名空间提供缺失目标建议，不把任务 ID 或可执行程序当成文件路径。
+fn not_found_suggestion(tool_name: &str) -> String {
+    match crate::core::tools::constants::resolve_registered_tool_name(tool_name) {
+        "BashTaskOutput" | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskOutput" | "TaskStop"
+        | "Agent" => crate::core::i18n::t1("agent.error.task_not_found_suggestion"),
+        "Read" | "ReadManyFiles" | "Edit" | "MultiEdit" | "SmartEdit" | "Write" | "LS" | "Glob"
+        | "Grep" | "NotebookRead" | "NotebookEdit" => {
+            crate::core::i18n::t1("agent.error.path_not_found_suggestion")
+        }
+        _ => crate::core::i18n::t1("agent.error.target_not_found_suggestion"),
     }
 }
 
@@ -960,7 +1090,7 @@ fn analyze_tool_error(tool_name: &str, error_msg: &str) -> String {
     }
 
     if error_lower.contains("not found") || error_lower.contains("no such file") {
-        return "Verify the file path exists; use 'glob' to find the correct path".to_string();
+        return not_found_suggestion(tool_name);
     }
 
     if error_lower.contains("timeout") {
@@ -975,7 +1105,7 @@ fn analyze_tool_error(tool_name: &str, error_msg: &str) -> String {
     match tool_name {
         "Bash" => "Try a simpler command or break into multiple steps".to_string(),
         "Write" => "Ensure directory exists and you have write permissions".to_string(),
-        "Edit" | "multi_edit" => "Verify the exact text to replace exists in the file".to_string(),
+        "Edit" | "MultiEdit" => "Verify the exact text to replace exists in the file".to_string(),
         _ => format!("Try a different approach for '{}'", tool_name),
     }
 }
@@ -1026,6 +1156,113 @@ fn analyze_test_failure(error_msg: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn successful_provider_request_resets_only_provider_recovery_budgets() {
+        let mut manager = RecoveryManager::new(vec!["backup".into()]);
+        let tool = RetryBucket::ToolFailure("Edit".into());
+        for bucket in [
+            RetryBucket::Llm(crate::llm::error_kind::LlmErrorKind::StreamTimeout),
+            RetryBucket::PromptTooLong,
+            RetryBucket::MaxOutputTokens,
+            RetryBucket::RateLimit,
+            RetryBucket::Streaming,
+            tool.clone(),
+            RetryBucket::CompilationError,
+            RetryBucket::TestFailure,
+        ] {
+            manager.retry_counts.insert(bucket, 3);
+        }
+        manager.current_provider_index = 1;
+        manager.record_failed_strategy(RecoveryFailure::RateLimit, FailedStrategy::ProviderSwitch);
+        manager
+            .known_tool_failures
+            .insert("Edit".into(), vec!["missing text".into()]);
+        manager.reset_llm_retries();
+        assert_eq!(manager.retry_counts.len(), 3);
+        assert_eq!(manager.retry_counts.get(&tool), Some(&3));
+        assert_eq!(
+            manager.retry_counts.get(&RetryBucket::CompilationError),
+            Some(&3)
+        );
+        assert_eq!(
+            manager.retry_counts.get(&RetryBucket::TestFailure),
+            Some(&3)
+        );
+        assert_eq!(manager.current_provider_index, 0);
+        assert!(manager.failed_strategies.is_empty());
+        assert_eq!(manager.known_tool_failures["Edit"], vec!["missing text"]);
+    }
+
+    /// 恢复策略失败记录必须类型化，且真正被后续查询命中。
+    #[test]
+    fn repeated_compaction_failure_is_recorded_and_observed() {
+        let ctx = RecoveryContext {
+            current_tokens: 10_000,
+            max_tokens: 8_000,
+            current_output_tokens: 100,
+            max_output_tokens: 4_096,
+            turn_count: 1,
+            messages_since_last_compact: 0,
+            last_tool_used: None,
+            last_tool_error: None,
+        };
+        let mut manager = RecoveryManager::new(Vec::new());
+        assert!(matches!(
+            manager.handle_error(&AgentError::PromptTooLong, &ctx),
+            RecoveryAction::CompactAndRetry
+        ));
+        assert!(matches!(
+            manager.handle_error(&AgentError::PromptTooLong, &ctx),
+            RecoveryAction::CompactAndRetry
+        ));
+        // 第三次：前两次压缩都没解决，策略已记录，必须停下。
+        assert!(matches!(
+            manager.handle_error(&AgentError::PromptTooLong, &ctx),
+            RecoveryAction::StopWithError(_)
+        ));
+        assert!(manager
+            .is_strategy_known_failed(RecoveryFailure::ContextOverflow, FailedStrategy::Compact));
+    }
+
+    #[test]
+    fn explorer_budget_caps_turn_tool_and_total_calls() {
+        let mut state = LoopState::new(12);
+        state.configure_explorer_budget();
+        assert_eq!(state.max_turns, 12);
+        assert_eq!(state.budget.max_calls_per_turn, 4);
+        assert_eq!(state.budget.max_calls_per_tool, 3);
+        assert_eq!(state.budget.max_calls_total, 24);
+        assert!(!state.force_final_summary);
+    }
+
+    #[test]
+    fn budget_stop_distinguishes_turn_limit_from_failures() {
+        for limit in [1, 24, 28] {
+            let mut state = LoopState::new(limit);
+            for _ in 0..limit {
+                assert!(state.should_continue());
+                state.next_turn();
+            }
+            assert!(state.is_final_turn());
+            assert!(!state.should_continue());
+            assert_eq!(state.budget_stop(), Some(LoopBudgetStop::MaxTurns));
+            assert_eq!(state.consecutive_failures, 0);
+            state.consecutive_failures = state.max_consecutive_failures;
+            assert_eq!(
+                state.budget_stop(),
+                Some(LoopBudgetStop::ConsecutiveFailures)
+            );
+        }
+        let mut state = LoopState::new(24);
+        state.consecutive_failures = state.max_consecutive_failures;
+        assert!(!state.is_final_turn());
+        assert_eq!(
+            state.budget_stop(),
+            Some(LoopBudgetStop::ConsecutiveFailures)
+        );
+        assert!(!LoopState::new(0).is_final_turn());
+    }
+
     /// `HTTP error: 404 Not Found` 曾被判成 NotFound，于是建议模型"用 glob/search 找到
     /// 正确的文件路径" —— 对 URL 抓取毫无意义，还正好把它推回搜索循环。
     #[test]
@@ -1044,7 +1281,48 @@ mod tests {
     }
 
     #[test]
+    fn scope_convergence_warning_leaves_tools_before_final_handoff() {
+        for max_turns in [0, 1, 2, 3, 4, 12, 50] {
+            let mut state = LoopState::new(max_turns);
+            assert!(!state.should_warn_scope_convergence());
+            for turn in 1..=max_turns {
+                state.next_turn();
+                assert_eq!(
+                    state.should_warn_scope_convergence(),
+                    max_turns >= 4 && turn == max_turns - 2,
+                    "budget={max_turns}, turn={turn}"
+                );
+                if state.should_warn_scope_convergence() {
+                    assert!(!state.is_final_turn());
+                    state.force_final_summary = true;
+                    assert!(!state.should_warn_scope_convergence());
+                    state.force_final_summary = false;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_targets_use_the_matching_tool_namespace() {
+        crate::core::i18n::reset_for_tests();
+        for tool in ["TaskGet", "TaskOutput", "BashTaskOutput", "Agent"] {
+            let error = StructuredError::from_tool_output(tool, "", "Task 'agent-ended' not found");
+            let advice = error.suggestion.unwrap();
+            assert!(advice.contains("TaskOutput"), "{tool}: {advice}");
+            assert!(!advice.contains("Glob"), "{tool}: {advice}");
+            assert!(analyze_tool_error(tool, "not found").contains("TaskOutput"));
+        }
+        let advice = analyze_tool_error("Read", "No such file or directory (os error 2)");
+        assert!(advice.contains("one targeted Glob"));
+        assert!(advice.contains("Do not repeat"));
+        let advice = analyze_tool_error("Bash", "command not found");
+        assert!(!advice.contains("Glob"));
+        assert!(advice.contains("missing command"));
+    }
+
+    #[test]
     fn a_real_missing_file_is_still_reported_as_not_found() {
+        crate::core::i18n::reset_for_tests();
         let err = StructuredError::from_tool_output("Read", "", "no such file or directory");
         assert!(matches!(err.category, ErrorCategory::NotFound));
         assert!(err

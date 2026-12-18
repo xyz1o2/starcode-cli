@@ -199,7 +199,7 @@ impl DaemonManager {
             .get_mut(task_id)
             .ok_or_else(|| format!("Task not found: {}", task_id))?;
 
-        let worker = self
+        let _worker = self
             .worker_registry
             .get_worker(worker_id)
             .ok_or_else(|| format!("Worker not found: {}", worker_id))?;

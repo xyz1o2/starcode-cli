@@ -6,6 +6,12 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct WaitTool;
 
+impl Default for WaitTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WaitTool {
     pub fn new() -> Self {
         Self
@@ -85,7 +91,7 @@ impl ToolInvocation for WaitInvocation {
 
 impl BaseDeclarativeTool for WaitTool {
     fn name(&self) -> &str {
-        "wait"
+        "Wait"
     }
 
     fn display_name(&self) -> &str {

@@ -19,8 +19,20 @@ struct ItemState {
 pub struct VirtualList {
     heights: Vec<ItemState>,
     total_lines: usize,
+    /// 结构代数：任何一次 `dirty` 标记、插入、删除、长度变化都自增。
+    ///
+    /// 渲染层用它判断“这份文档要不要整体重建”。此前没有这个值，`render_chat_lines`
+    /// 只能每帧把整份会话重新拼一遍 —— 长会话里每滚一格都是 O(全部行) 的深拷贝，
+    /// 帧时间抖动起来就是肉眼可见的闪屏。
+    generation: u64,
     /// When true, the view automatically follows new items (scroll to bottom).
     pub auto_follow: bool,
+}
+
+impl Default for VirtualList {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VirtualList {
@@ -28,8 +40,14 @@ impl VirtualList {
         Self {
             heights: Vec::new(),
             total_lines: 0,
+            generation: 0,
             auto_follow: true,
         }
+    }
+
+    /// 结构代数（只增不减）。
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn len(&self) -> usize {
@@ -38,14 +56,18 @@ impl VirtualList {
 
     /// Resize to match the given number of items.
     pub fn resize(&mut self, new_len: usize) {
-        self.heights.resize_with(new_len, ItemState::default);
-        self.recalc_total();
+        if new_len != self.heights.len() {
+            self.heights.resize_with(new_len, ItemState::default);
+            self.recalc_total();
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     /// Mark an item as dirty (needs re-render).
     pub fn mark_dirty(&mut self, index: usize) {
         if let Some(item) = self.heights.get_mut(index) {
             item.dirty = true;
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -54,6 +76,7 @@ impl VirtualList {
         for item in &mut self.heights {
             item.dirty = true;
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// 在 idx 处插入一个新项（中插条目时使用），后续项顺移；新项标记为 dirty。
@@ -67,6 +90,7 @@ impl VirtualList {
             },
         );
         self.recalc_total();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// 在 idx 处删除一个条目（中间删除聊天条目时使用），后续项自动前移。
@@ -74,6 +98,7 @@ impl VirtualList {
         if idx < self.heights.len() {
             self.heights.remove(idx);
             self.recalc_total();
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -102,6 +127,18 @@ impl VirtualList {
     /// Get height for an item.
     pub fn get_height(&self, index: usize) -> u16 {
         self.heights.get(index).map(|i| i.height).unwrap_or(0)
+    }
+
+    /// 当前条目之前的累计行数。
+    ///
+    /// 高度变化时，聊天区需要用它判断该条目是否位于视口上方；如果是，
+    /// 就补偿滚动偏移，保持用户眼前的内容不动。
+    pub fn prefix_height(&self, index: usize) -> usize {
+        self.heights
+            .iter()
+            .take(index.min(self.heights.len()))
+            .map(|item| item.height as usize)
+            .sum()
     }
 
     /// Get total lines across all items.
@@ -166,6 +203,7 @@ impl VirtualList {
         for item in &mut self.heights {
             item.dirty = true;
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Get item height (alias for get_height).
@@ -312,11 +350,7 @@ impl VirtualMessageList {
     /// 滚动到底部
     pub fn scroll_to_bottom(&mut self) {
         let total = self.total_height();
-        self.scroll_offset = if total > self.viewport_height {
-            total - self.viewport_height
-        } else {
-            0
-        };
+        self.scroll_offset = total.saturating_sub(self.viewport_height);
     }
 
     /// 滚动到顶部
@@ -332,11 +366,7 @@ impl VirtualMessageList {
     /// 向下滚动
     pub fn scroll_down(&mut self, lines: u16) {
         let total = self.total_height();
-        let max_offset = if total > self.viewport_height {
-            total - self.viewport_height
-        } else {
-            0
-        };
+        let max_offset = total.saturating_sub(self.viewport_height);
         self.scroll_offset = (self.scroll_offset + lines).min(max_offset);
     }
 

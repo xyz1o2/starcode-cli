@@ -182,7 +182,7 @@ pub async fn modify_with_editor<TParams: Clone + Send + 'static>(
                 .await;
         } else {
             // 3. Fallback to manual check
-            println!("⚠️ No EDITOR set and 'code' (VS Code) not found.");
+            println!("No EDITOR set and 'code' (VS Code) not found.");
             println!(
                 "Please inspect/edit the proposed changes at: {}",
                 new_path.display()

@@ -45,6 +45,12 @@ pub struct IntentNormalizer {
     keyword_map: std::collections::HashMap<String, IntentType>,
 }
 
+impl Default for IntentNormalizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl IntentNormalizer {
     pub fn new() -> Self {
         let mut keyword_map = std::collections::HashMap::new();

@@ -58,18 +58,18 @@ pub fn render_count_badge(count: usize, style: BadgeStyle, theme: &Theme) -> Spa
 /// 渲染状态徽章
 pub fn render_status_badge(success: bool, theme: &Theme) -> Span<'static> {
     if success {
-        render_badge("✓", BadgeStyle::Success, theme)
+        render_badge("", BadgeStyle::Success, theme)
     } else {
-        render_badge("✗", BadgeStyle::Error, theme)
+        render_badge("", BadgeStyle::Error, theme)
     }
 }
 
 /// 渲染工具状态徽章
 pub fn render_tool_status_badge(status: &str, theme: &Theme) -> Span<'static> {
     match status {
-        "success" => render_badge("✓", BadgeStyle::Success, theme),
-        "error" => render_badge("✗", BadgeStyle::Error, theme),
-        "warning" => render_badge("⚠", BadgeStyle::Warning, theme),
+        "success" => render_badge("", BadgeStyle::Success, theme),
+        "error" => render_badge("", BadgeStyle::Error, theme),
+        "warning" => render_badge("", BadgeStyle::Warning, theme),
         "info" => render_badge("ℹ", BadgeStyle::Info, theme),
         "loading" => render_badge("●", BadgeStyle::Info, theme),
         "pending" => render_badge("○", BadgeStyle::Neutral, theme),

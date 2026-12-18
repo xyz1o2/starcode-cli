@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
     Frame,
 };
 
@@ -116,38 +116,42 @@ pub fn render_pane_divider(f: &mut Frame, area: Rect, color: Color) {
 /// - 聚焦时边框为 suggestion 颜色
 /// - placeholder 首字符反色显示
 pub fn render_search_input(f: &mut Frame, area: Rect, title: &str, query: &str, placeholder: &str) {
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
     let input_block = Block::default()
         .title(format!(" {} ", title))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(Style::default().fg(theme.input_border));
 
     // 对标 CCB SearchBox: 前缀 `⌖` + 内容
     let input_line = if query.is_empty() {
         // placeholder 首字符反色（对标 CCB）
-        let mut spans = vec![Span::styled("⌖ ", Style::default().fg(Color::DarkGray))];
+        let mut spans = vec![Span::styled("⌖ ", crate::ui::themes::theme::muted_style())];
         if !placeholder.is_empty() {
             let chars: Vec<char> = placeholder.chars().collect();
             spans.push(Span::styled(
                 chars[0].to_string(),
-                Style::default().add_modifier(Modifier::REVERSED),
+                Style::default().fg(theme.input_fg).bg(theme.selection_bg),
             ));
             if chars.len() > 1 {
                 spans.push(Span::styled(
                     chars[1..].iter().collect::<String>(),
-                    Style::default().fg(Color::DarkGray),
+                    crate::ui::themes::theme::muted_style(),
                 ));
             }
         }
         Line::from(spans)
     } else {
         Line::from(vec![
-            Span::styled("⌖ ", Style::default().fg(Color::DarkGray)),
-            Span::styled(query.to_string(), Style::default().fg(Color::White)),
+            Span::styled("⌖ ", crate::ui::themes::theme::muted_style()),
+            Span::styled(query.to_string(), Style::default().fg(theme.input_fg)),
         ])
     };
 
-    let input = Paragraph::new(input_line).block(input_block);
+    let input = Paragraph::new(input_line)
+        .style(Style::default().fg(theme.input_fg))
+        .block(input_block);
     f.render_widget(input, area);
 }
 
@@ -181,11 +185,15 @@ pub fn scroll_indicator(
 ) -> Span<'static> {
     let is_focused = actual_idx == selected_index;
     if is_focused {
-        Span::styled("▶ ", Style::default().fg(Color::Yellow))
+        // 焦点指示符取当前主题的 warning 语义色
+        Span::styled(
+            "▶ ",
+            Style::default().fg(crate::ui::themes::theme::ThemeManager::current_theme().warning),
+        )
     } else if i == 0 && has_above {
-        Span::styled("↑ ", Style::default().fg(Color::DarkGray))
+        Span::styled("↑ ", crate::ui::themes::theme::muted_style())
     } else if i == visible_count.saturating_sub(1) && has_below {
-        Span::styled("↓ ", Style::default().fg(Color::DarkGray))
+        Span::styled("↓ ", crate::ui::themes::theme::muted_style())
     } else {
         Span::raw("  ")
     }
@@ -206,11 +214,11 @@ pub fn render_byline(f: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
     let mut spans = Vec::new();
     for (i, (key, action)) in hints.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(" · ", crate::ui::themes::theme::muted_style()));
         }
         spans.push(Span::styled(
             key.to_string(),
-            Style::default().fg(Color::DarkGray),
+            crate::ui::themes::theme::muted_style(),
         ));
         // compact 模式下缩短 action 标签
         let action_display = if compact {
@@ -225,7 +233,8 @@ pub fn render_byline(f: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
         };
         spans.push(Span::raw(format!(" {}", action_display)));
     }
-    let byline = Paragraph::new(Line::from(spans));
+    let byline = Paragraph::new(Line::from(spans))
+        .style(Style::default().fg(crate::ui::themes::ThemeManager::current_theme().foreground));
     f.render_widget(byline, byline_area);
 }
 
@@ -233,7 +242,7 @@ pub fn render_byline(f: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
 pub fn render_empty_state(f: &mut Frame, area: Rect, block: Block<'_>, message: &str) {
     let empty = Paragraph::new(message)
         .block(block)
-        .style(Style::default().fg(Color::DarkGray));
+        .style(crate::ui::themes::theme::muted_style());
     f.render_widget(empty, area);
 }
 
@@ -278,11 +287,17 @@ pub fn render_scrolling_list<T>(
         })
         .collect();
 
-    let list = List::new(list_items).block(block).highlight_style(
-        Style::default()
-            .bg(Color::Rgb(40, 40, 60))
-            .add_modifier(Modifier::BOLD),
-    );
+    // 选中行：selection_bg 搭配 foreground，不固定黑白
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+    let list = List::new(list_items)
+        .style(Style::default().fg(theme.foreground))
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(theme.selection_bg)
+                .fg(theme.foreground)
+                .add_modifier(Modifier::BOLD),
+        );
 
     let mut list_state = ListState::default();
     list_state.select(Some(selected_index - window_start));

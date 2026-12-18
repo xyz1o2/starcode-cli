@@ -1,3 +1,4 @@
+mod activity;
 mod agent_team_presets;
 mod agent_team_render;
 mod agent_team_support;
@@ -13,10 +14,13 @@ pub mod execution;
 pub mod extended;
 pub mod extension;
 pub mod features;
+pub mod fewer_permissions;
 pub mod git;
 pub mod hooks;
+pub mod import;
 pub mod init;
 
+pub mod goal_loop;
 pub mod loop_cmd;
 pub mod mcp;
 pub mod memory;
@@ -27,8 +31,10 @@ pub mod plan;
 pub mod plugin;
 pub mod provider;
 pub mod remote;
+pub mod skill_doctor;
 pub mod skills;
 pub mod system;
+pub mod team_onboarding;
 pub mod test;
 pub mod tools;
 pub mod utility;
@@ -69,7 +75,7 @@ pub async fn handle_command(
     ctx: CommandContext<'_>,
 ) -> CommandResult {
     match name {
-        "help" => core::help(ctx, args).await,
+        "help" | "?" => core::help(ctx, args).await,
         "clear" | "new" | "reset" => core::clear(ctx, args).await,
         "exit" => core::exit(ctx, args).await,
         "about" => core::about(ctx, args).await,
@@ -91,7 +97,10 @@ pub async fn handle_command(
             }
             mcp_wrapper(ctx, args).await
         }
-        "memory" => memory_wrapper(ctx, args).await,
+        "memory" | "mem" | "mstore" => {
+            let args = system::default_subcommand_args("memory", args);
+            memory_wrapper(ctx, args).await
+        }
         // /provider 无参数或 select 缺 id：打开提供商选择菜单（交互优先于报错）
         "provider" if args.is_empty() || (args[0] == "select" && args.len() < 2) => {
             ctx.state.close_palette();
@@ -116,6 +125,7 @@ pub async fn handle_command(
         "security-review" => compat::security_review(ctx, args).await,
         "simplify" => compat::simplify(ctx, args).await,
         "run" => compat::run(ctx, args).await,
+        "verify" => compat::verify(ctx, args).await,
         "feedback" => compat::feedback(ctx, args).await,
         "tasks" => compat::tasks(ctx, args).await,
         "workflows" => compat::workflows(ctx, args).await,
@@ -126,8 +136,8 @@ pub async fn handle_command(
         "ide" => compat::ide(ctx, args).await,
         // ── Aliases ─────────────────────────────────────────
         "version" => core::about(ctx, args).await,
-        "config" => config::settings(ctx, args).await,
-        "compact" => utility::compress(ctx, args).await,
+        "config" => config::config(ctx, args).await,
+        "compact" => utility::compact(ctx, args).await,
         "tokens" => compat::cost(ctx, args).await,
         "usage" => compat::cost(ctx, args).await,
         "remember" => {
@@ -145,28 +155,11 @@ pub async fn handle_command(
         "model" | "models" => match args.first().map(|s| s.as_str()) {
             None => {
                 ctx.state.palette_history.clear();
-                // 先吃磁盘缓存再开面板：列表立刻可见，也不闪假 loading。
-                let pid = ctx
-                    .state
-                    .current_provider_id
-                    .clone()
-                    .unwrap_or_else(|| crate::agent::model_cache::DEFAULT_BUCKET.to_string());
-                let seeded =
-                    crate::ui::services::stream::seed_models_from_disk_cache(ctx.state, &pid);
-                ctx.state.awaiting_models = !seeded;
-                ctx.state.awaiting_models_since = if seeded {
-                    None
-                } else {
-                    Some(std::time::Instant::now())
-                };
+                crate::ui::services::stream::refresh_models_on_entry(ctx.state, ctx.agent_tx).await;
                 ctx.state
                     .open_palette(crate::ui::state::palette::PaletteMode::Model);
-                if ctx.state.available_models.is_empty() {
-                    let _ = ctx
-                        .agent_tx
-                        .send(crate::runtime::messages::AgentRequest::ListModels { force: false })
-                        .await;
-                }
+                ctx.state.selected_palette_index =
+                    crate::ui::components::palette::model_selection_index(ctx.state);
                 Ok(())
             }
             Some("list") | Some("use") | Some("help") | Some("--help") | Some("-h") => {
@@ -179,28 +172,40 @@ pub async fn handle_command(
             }
         },
 
-        "settings" => config::settings(ctx, args).await,
+        "settings" => config::config(ctx, args).await,
         "lang" => config::lang(ctx, args).await,
         "theme" => config::theme(ctx, args).await,
         "copy" => utility::copy(ctx, args).await,
         "undo" => utility::undo(ctx, args).await,
-        "compress" => utility::compress(ctx, args).await,
+        // /init 的帮助、预览、离线参数及补充要求由 topic module 统一校验。
         "init" => init::run(ctx, args).await,
         "plan" => plan::run(ctx, args).await,
-        "loop" => loop_wrapper(ctx, args).await,
-        "agents" => agents_wrapper(ctx, args).await,
-        "hooks" => hooks_wrapper(ctx, args).await,
+        // 保留原始参数：无参是维护提示词，不能在路由层注入 list。
+        "loop" => loop_cmd::run(ctx, args).await,
+        "goal-loop" => goal_loop_wrapper(ctx, args).await,
+        "agents" => {
+            let args = system::default_subcommand_args("agents", args);
+            agents_wrapper(ctx, args).await
+        }
+        "hooks" => {
+            let args = system::default_subcommand_args("hooks", args);
+            hooks_wrapper(ctx, args).await
+        }
         // /plugin 无参数：打开插件管理弹窗（对标 Claude Code /plugin）；
         // 带子命令（install/remove/...）仍走文本命令
         "plugin" => {
             if args.is_empty() {
                 ctx.state.close_palette();
-                ctx.state.open_plugins_modal(&ctx.agent_tx).await;
+                ctx.state.open_plugins_modal(ctx.agent_tx).await;
                 return Ok(());
             }
             plugin_wrapper(ctx, args).await
         }
-        "skills" => skills_wrapper(ctx, args).await,
+        "skills" => {
+            let args = system::default_subcommand_args("skills", args);
+            skills_wrapper(ctx, args).await
+        }
+        "skill-doctor" => skill_doctor::run(ctx, args).await,
         // /extension 与 /extension market：打开市场弹窗（其余子命令保持文本输出）
         "extension" | "ext" => {
             if args.is_empty() || matches!(args[0].as_str(), "market" | "marketplace") {
@@ -212,210 +217,270 @@ pub async fn handle_command(
         }
         "remote" => remote_wrapper(ctx, args).await,
         "permissions" => permissions::run(ctx, args).await,
+        "fewer-permission-prompts" => fewer_permissions::run(ctx, args).await,
         "test" => test::run(ctx, args).await,
         "index" => index_ext_wrapper(ctx, args).await,
-        "doctor" => doctor::run(ctx, args).await,
+        "doctor" | "checkup" => doctor::run(ctx, args).await,
         "connect" => connect::run(ctx, args).await,
         "deep-link" => features::deep_link(ctx, args).await,
         "teleport" => features::teleport(ctx, args).await,
+        // `teleport` 的声明别名。`alt_names` 只喂给 /help 与补全，输入 `/tp`
+        // 仍然只有这里能接住 —— 漏一次就变成"看得见、用不了"。
+        "tp" => features::teleport(ctx, args).await,
         "wiki" => features::wiki(ctx, args).await,
         "buddy" => features::buddy(ctx, args).await,
         "commit-and-push" => git_wrapper(args).await,
         "sandbox" => sandbox_wrapper(ctx, args).await,
         "feature-flags" => feature_flags_cmd(ctx, args).await,
-        // ── Git subcommands ────────────────────────────────────
-        "git" => git_ext_wrapper(ctx, args).await,
-        "git-status" => extended::git_status(ctx, args).await,
-        "git-log" => extended::git_log(ctx, args).await,
-        "git-diff" => extended::git_diff(ctx, args).await,
-        "git-branch" => extended::git_branch(ctx, args).await,
-        "git-merge" => extended::git_merge(ctx, args).await,
-        "git-rebase" => extended::git_rebase(ctx, args).await,
-        "git-stash" => extended::git_stash(ctx, args).await,
-        "git-tag" => extended::git_tag(ctx, args).await,
-        "git-blame" => extended::git_blame(ctx, args).await,
-        // ── Config subcommands ─────────────────────────────────
-        "config-ext" => config_ext_wrapper(ctx, args).await,
-        "config-show" => extended::config_show(ctx, args).await,
-        "config-set" => extended::config_set(ctx, args).await,
-        "config-reset" => extended::config_reset(ctx, args).await,
-        "config-export" => extended::config_export(ctx, args).await,
-        "config-import" => extended::config_import(ctx, args).await,
-        // ── Session subcommands ────────────────────────────────
-        "session" => session_ext_wrapper(ctx, args).await,
-        "session-list" => extended::session_list(ctx, args).await,
-        "session-resume" => extended::session_resume(ctx, args).await,
-        "session-delete" => extended::session_delete(ctx, args).await,
-        "session-export" => extended::session_export(ctx, args).await,
-        "session-title" => extended::session_title(ctx, args).await,
-        // ── Debug subcommands ──────────────────────────────────
-        "debug" => debug_ext_wrapper(ctx, args).await,
-        "debug-log" => extended::debug_log(ctx, args).await,
-        "debug-tokens" => extended::debug_tokens(ctx, args).await,
-        "debug-tools" => extended::debug_tools(ctx, args).await,
-        "debug-state" => extended::debug_state(ctx, args).await,
-        "debug-perf" => extended::debug_perf(ctx, args).await,
-        // ── Agent subcommands ──────────────────────────────────
-        "agent" => agent_ext_wrapper(ctx, args).await,
-        "agent-list" => extended::agent_list(ctx, args).await,
-        "agent-switch" => extended::agent_switch(ctx, args).await,
-        "agent-create" => extended::agent_create(ctx, args).await,
-        "agent-delete" => extended::agent_delete(ctx, args).await,
-        // ── Workflow subcommands ───────────────────────────────
-        "workflow" => workflow_ext_wrapper(ctx, args).await,
-        "workflow-list" => extended::workflow_list(ctx, args).await,
-        "workflow-run" => extended::workflow_run(ctx, args).await,
-        "workflow-create" => extended::workflow_create(ctx, args).await,
-        "workflow-edit" => extended::workflow_edit(ctx, args).await,
-        // ── Utility commands ───────────────────────────────────
-        "paste" => extended::paste_cmd(ctx, args).await,
-        "clear-screen" => extended::clear_screen(ctx, args).await,
-        "compact-ext" => extended::compact_cmd(ctx, args).await,
-        "cost-breakdown" => extended::cost_cmd(ctx, args).await,
-        "model-info" => extended::model_cmd(ctx, args).await,
-        "provider-info" => extended::provider_cmd(ctx, args).await,
-        "temperature" => extended::temperature_cmd(ctx, args).await,
-        "token-count" => extended::tokens_cmd(ctx, args).await,
-        "undo-edit" => extended::undo_cmd(ctx, args).await,
-        "redo-edit" => extended::redo_cmd(ctx, args).await,
-        "pending-diff" => extended::diff_cmd(ctx, args).await,
-        "code-review-ext" => extended::review_cmd(ctx, args).await,
-        "run-tests" => extended::test_cmd(ctx, args).await,
-        "run-lint" => extended::lint_cmd(ctx, args).await,
-        "run-format" => extended::format_cmd(ctx, args).await,
-        "gen-docs" => extended::docs_cmd(ctx, args).await,
-        "explain-code" => extended::explain_cmd(ctx, args).await,
-        "suggest-refactor" => extended::refactor_cmd(ctx, args).await,
-        "suggest-optimize" => extended::optimize_cmd(ctx, args).await,
-        // ── Proactive & Remote Settings ─────────────────────────
-        "suggestions" => extended::suggestions_cmd(ctx, args).await,
-        "remote-settings" => extended::remote_settings_cmd(ctx, args).await,
-        "voice" => extended::voice_cmd(ctx, args).await,
-        "notifications" => extended::notifications_cmd(ctx, args).await,
-        // ── Conversation (Claude Code parity) ───────────────────
-        "export" => extended::export_conversation(ctx, args).await,
-        "diff" => extended::diff_top(ctx, args).await,
-        "files" => extended::files_in_context(ctx, args).await,
-        "rewind" | "checkpoint" => extended::rewind(ctx, args).await,
-        "rename" => extended::rename_session(ctx, args).await,
-        // ── Claude Code parity: newly implemented commands ──────
-        "add-dir" => extended::add_dir(ctx, args).await,
-        "effort" => extended::effort(ctx, args).await,
-        "fast" => extended::fast(ctx, args).await,
-        "fork" => extended::fork(ctx, args).await,
-        "summary" => extended::summary_cmd(ctx, args).await,
-        "recap" | "away" | "catchup" => extended::recap(ctx, args).await,
-        // ── 对标 Claude Code：parity.rs 里补齐的实现 ─────────────────────
-        "env" => parity::env(ctx, args).await,
-        "lens" => parity::lens(ctx, args).await,
-        "release-notes" => parity::release_notes(ctx, args).await,
-        "history" => parity::history(ctx, args).await,
-        "mode" => parity::mode(ctx, args).await,
-        "output-style" => parity::output_style(ctx, args).await,
-        "tag" => parity::tag(ctx, args).await,
-        "keybindings" => parity::keybindings(ctx, args).await,
-        "reload-plugins" => parity::reload_plugins(ctx, args).await,
-        "statusline" => parity::statusline(ctx, args).await,
-        "poor" => parity::poor(ctx, args).await,
-        "attach" => parity::attach(ctx, args).await,
-        "tui" => parity::tui(ctx, args).await,
-        "network" => parity::network(ctx, args).await,
-        "proactive" => parity::proactive(ctx, args).await,
-        "advisor" => parity::advisor(ctx, args).await,
-        "autonomy" => parity::autonomy(ctx, args).await,
-        "coordinator" => parity::coordinator(ctx, args).await,
-        "goal" => parity::goal(ctx, args).await,
-        "insights" => parity::insights(ctx, args).await,
-        "heapdump" => parity::heapdump(ctx, args).await,
-        "debug-tool-call" => parity::debug_tool_call(ctx, args).await,
-        "torch" => parity::torch(ctx, &args).await,
-        "perf-issue" => parity::perf_issue(ctx, &args).await,
-        "onboarding" => parity::onboarding(ctx, &args).await,
-        "init-verifiers" => parity::init_verifiers(ctx, &args).await,
-        "assistant" => parity::assistant(ctx, &args).await,
-        "agents-platform" => parity::agents_platform(ctx, &args).await,
-        "artifacts" => parity::artifacts(ctx, &args).await,
-        "stickers" => parity::stickers(ctx, &args).await,
-        "install-github-app" => parity::install_github_app(ctx, args).await,
-        "install-slack-app" => parity::install_slack_app(ctx, args).await,
-        "subscribe-pr" => parity::subscribe_pr(ctx, args).await,
-        "issue" => parity::issue(ctx, args).await,
-        "job" => parity::job(ctx, args).await,
-        "monitor" => parity::monitor(ctx, args).await,
-        "daemon" => parity::daemon(ctx, args).await,
-        "peers" => parity::peers(ctx, args).await,
-        "send" => parity::send(ctx, args).await,
-        "claim-main" => parity::claim_main(ctx, args).await,
-        "bridge-kick" => parity::bridge_kick(ctx, args).await,
-        "remote-control" => parity::remote_control(ctx, args).await,
-        "mobile" => parity::mobile(ctx, args).await,
-        "desktop" => parity::desktop(ctx, args).await,
-        "chrome" => parity::chrome(ctx, &args).await,
-        "web-tools" => parity::web_tools(ctx, &args).await,
-        "web-setup" => parity::web_setup(ctx, &args).await,
-        "privacy-settings" => parity::privacy_settings(ctx, &args).await,
-        "extra-usage" => parity::extra_usage(ctx, &args).await,
-        "rate-limit-options" => parity::rate_limit_options(ctx, &args).await,
-        "passes" => parity::passes(ctx, &args).await,
-        "skill-search" => parity::skill_search(ctx, args).await,
-        "skill-learning" => parity::skill_learning(ctx, &args).await,
-        "skill-store" => parity::skill_store(ctx, &args).await,
-        "memory-stores" => parity::memory_stores(ctx, args).await,
-        "local-memory" => parity::local_memory(ctx, args).await,
-        "local-vault" => parity::local_vault(ctx, args).await,
-        "vault" => parity::vault(ctx, args).await,
-        "ultraplan" => parity::ultraplan(ctx, &args).await,
-        "ultrareview" => parity::ultrareview(ctx, &args).await,
-        "brief" => parity::brief(ctx, &args).await,
-        "btw" => parity::btw(ctx, &args).await,
-        "think-back" => parity::think_back(ctx, &args).await,
-        "weekly-report" => parity::weekly_report(ctx, &args).await,
-        // ── 对标 Claude Code 的别名 / 补齐命令（command gaps）─────────────
-        "continue" => chat::continue_cmd(ctx, args).await,
-        "quit" => core::exit(ctx, args).await,
-        "hist" => parity::history(ctx, args).await,
-        "mem" => memory_wrapper(ctx, args).await,
-        "mstore" => memory_wrapper(ctx, args).await,
-        "allowed-tools" => permissions::run(ctx, args).await,
-        "watch-pr" => parity::subscribe_pr(ctx, args).await,
-        "api" => provider_wrapper(ctx, args).await,
-        "app" => parity::desktop(ctx, args).await,
-        "ios" => parity::mobile(ctx, args).await,
-        "android" => parity::mobile(ctx, args).await,
-        "who" => parity::peers(ctx, args).await,
-        "cron" => parity::schedule(ctx, args).await,
-        "rc" => parity::remote_control(ctx, args).await,
-        "rcs" => parity::remote_control(ctx, args).await,
-        "color" => config::theme(ctx, args).await,
-        "detach" => parity::detach(ctx, args).await,
-        "schedule" => parity::schedule(ctx, args).await,
-        "triggers" => parity::triggers(ctx, args).await,
-        "commit" => git_wrapper(args).await,
-        "commit-push-pr" => parity::commit_push_pr(ctx, args).await,
-        "remote-env" => parity::remote_env(ctx, args).await,
-        "pipes" => parity::pipes(ctx, args).await,
-        "pipe-status" => parity::pipe_status(ctx, args).await,
-        "break-cache" => parity::break_cache(ctx, args).await,
-        "autofix-pr" => parity::autofix_pr(ctx, args).await,
-        "thinkback-play" => parity::thinkback_play(ctx, args).await,
-        "force-snip" => parity::force_snip(ctx, args).await,
-        "remote-control-server" => parity::remote_control_server(ctx, args).await,
-        // ── 对标 Claude Code：已声明待实现的命令 ─────────────────
-        // 仅占位提示，尚未实现；逐个补齐实现后在此添加真实分支
-        n if system::is_declared_pending(n) => {
-            let content = format!(
-                "`/{}` is declared (aligned with Claude Code) but not implemented yet.",
-                n
-            );
-            ctx.state
-                .chat_history
-                .push(crate::types::ChatEntry::assistant(content).with_streaming(false));
-            Ok(())
+        _ => {
+            if let Some(result) = dispatch_extended_commands(
+                name,
+                &args,
+                CommandContext {
+                    state: &mut *ctx.state,
+                    agent_tx: ctx.agent_tx,
+                },
+            )
+            .await
+            {
+                return result;
+            }
+            if let Some(result) = dispatch_parity_commands(
+                name,
+                &args,
+                CommandContext {
+                    state: &mut *ctx.state,
+                    agent_tx: ctx.agent_tx,
+                },
+            )
+            .await
+            {
+                return result;
+            }
+            match name {
+                n if system::is_declared_pending(n) => {
+                    let content = format!(
+                        "`/{}` is declared (aligned with Claude Code) but not implemented yet.",
+                        n
+                    );
+                    ctx.state
+                        .chat_history
+                        .push(crate::types::ChatEntry::assistant(content).with_streaming(false));
+                    Ok(())
+                }
+                _ => plugin_command_fallback(name, args, ctx).await,
+            }
         }
-        _ => plugin_command_fallback(name, args, ctx).await,
     }
 }
 
+/// Git / config / session / debug / agent / workflow / utility 子命令。
+///
+/// 这些分支都是纯转发；拆出来后 `handle_command` 只保留需要交互特判的命令。
+async fn dispatch_extended_commands(
+    name: &str,
+    args: &[String],
+    ctx: CommandContext<'_>,
+) -> Option<CommandResult> {
+    match name {
+        // ── Git subcommands ────────────────────────────────────
+        "git" => Some(git_ext_wrapper(ctx, args.to_vec()).await),
+        "git-status" => Some(extended::git_status(ctx, args.to_vec()).await),
+        "git-log" => Some(extended::git_log(ctx, args.to_vec()).await),
+        "git-diff" => Some(extended::git_diff(ctx, args.to_vec()).await),
+        "git-branch" => Some(extended::git_branch(ctx, args.to_vec()).await),
+        "git-merge" => Some(extended::git_merge(ctx, args.to_vec()).await),
+        "git-rebase" => Some(extended::git_rebase(ctx, args.to_vec()).await),
+        "git-stash" => Some(extended::git_stash(ctx, args.to_vec()).await),
+        "git-tag" => Some(extended::git_tag(ctx, args.to_vec()).await),
+        "git-blame" => Some(extended::git_blame(ctx, args.to_vec()).await),
+        // ── Config subcommands ─────────────────────────────────
+        "config-ext" => Some(config_ext_wrapper(ctx, args.to_vec()).await),
+        "config-show" => Some(extended::config_show(ctx, args.to_vec()).await),
+        "config-set" => Some(extended::config_set(ctx, args.to_vec()).await),
+        "config-reset" => Some(extended::config_reset(ctx, args.to_vec()).await),
+        "config-export" => Some(extended::config_export(ctx, args.to_vec()).await),
+        "config-import" => Some(extended::config_import(ctx, args.to_vec()).await),
+        // ── Session subcommands ────────────────────────────────
+        "session" => Some(session_ext_wrapper(ctx, args.to_vec()).await),
+        "session-list" => Some(extended::session_list(ctx, args.to_vec()).await),
+        "session-resume" => Some(extended::session_resume(ctx, args.to_vec()).await),
+        "session-delete" => Some(extended::session_delete(ctx, args.to_vec()).await),
+        "session-export" => Some(extended::session_export(ctx, args.to_vec()).await),
+        "session-title" => Some(extended::session_title(ctx, args.to_vec()).await),
+        // ── Debug subcommands ──────────────────────────────────
+        "debug" => Some(debug_ext_wrapper(ctx, args.to_vec()).await),
+        "debug-log" => Some(extended::debug_log(ctx, args.to_vec()).await),
+        "debug-tokens" => Some(extended::debug_tokens(ctx, args.to_vec()).await),
+        "debug-tools" => Some(extended::debug_tools(ctx, args.to_vec()).await),
+        "debug-state" => Some(extended::debug_state(ctx, args.to_vec()).await),
+        "debug-perf" => Some(extended::debug_perf(ctx, args.to_vec()).await),
+        // ── Agent subcommands ──────────────────────────────────
+        "agent" => Some(agent_ext_wrapper(ctx, args.to_vec()).await),
+        "agent-list" => Some(extended::agent_list(ctx, args.to_vec()).await),
+        "agent-switch" => Some(extended::agent_switch(ctx, args.to_vec()).await),
+        "agent-create" => Some(extended::agent_create(ctx, args.to_vec()).await),
+        "agent-delete" => Some(extended::agent_delete(ctx, args.to_vec()).await),
+        // ── Workflow subcommands ───────────────────────────────
+        "workflow" => Some(workflow_ext_wrapper(ctx, args.to_vec()).await),
+        "workflow-list" => Some(extended::workflow_list(ctx, args.to_vec()).await),
+        "workflow-run" => Some(extended::workflow_run(ctx, args.to_vec()).await),
+        "workflow-create" => Some(extended::workflow_create(ctx, args.to_vec()).await),
+        "workflow-edit" => Some(extended::workflow_edit(ctx, args.to_vec()).await),
+        // ── Utility commands ───────────────────────────────────
+        "paste" => Some(extended::paste_cmd(ctx, args.to_vec()).await),
+        "clear-screen" => Some(extended::clear_screen(ctx, args.to_vec()).await),
+        "compact-ext" => Some(extended::compact_cmd(ctx, args.to_vec()).await),
+        "cost-breakdown" => Some(extended::cost_cmd(ctx, args.to_vec()).await),
+        "model-info" => Some(extended::model_cmd(ctx, args.to_vec()).await),
+        "provider-info" => Some(extended::provider_cmd(ctx, args.to_vec()).await),
+        "temperature" => Some(extended::temperature_cmd(ctx, args.to_vec()).await),
+        "token-count" => Some(extended::tokens_cmd(ctx, args.to_vec()).await),
+        "undo-edit" => Some(extended::undo_cmd(ctx, args.to_vec()).await),
+        "redo-edit" => Some(extended::redo_cmd(ctx, args.to_vec()).await),
+        "pending-diff" => Some(extended::diff_cmd(ctx, args.to_vec()).await),
+        "code-review-ext" => Some(extended::review_cmd(ctx, args.to_vec()).await),
+        "run-tests" => Some(extended::test_cmd(ctx, args.to_vec()).await),
+        "run-lint" => Some(extended::lint_cmd(ctx, args.to_vec()).await),
+        "run-format" => Some(extended::format_cmd(ctx, args.to_vec()).await),
+        "gen-docs" => Some(extended::docs_cmd(ctx, args.to_vec()).await),
+        "explain-code" => Some(extended::explain_cmd(ctx, args.to_vec()).await),
+        "suggest-refactor" => Some(extended::refactor_cmd(ctx, args.to_vec()).await),
+        "suggest-optimize" => Some(extended::optimize_cmd(ctx, args.to_vec()).await),
+        // ── Proactive & Remote Settings ─────────────────────────
+        "suggestions" => Some(extended::suggestions_cmd(ctx, args.to_vec()).await),
+        "remote-settings" => Some(extended::remote_settings_cmd(ctx, args.to_vec()).await),
+        "voice" => Some(extended::voice_cmd(ctx, args.to_vec()).await),
+        "notifications" => Some(extended::notifications_cmd(ctx, args.to_vec()).await),
+        _ => None,
+    }
+}
+
+/// Conversation / Claude Code parity 命令与别名。
+async fn dispatch_parity_commands(
+    name: &str,
+    args: &[String],
+    ctx: CommandContext<'_>,
+) -> Option<CommandResult> {
+    match name {
+        // ── Conversation (Claude Code parity) ───────────────────
+        "export" => Some(extended::export_conversation(ctx, args.to_vec()).await),
+        "import" => Some(import::run(ctx, args.to_vec()).await),
+        "diff" => Some(extended::diff_top(ctx, args.to_vec()).await),
+        "files" => Some(extended::files_in_context(ctx, args.to_vec()).await),
+        "rewind" | "checkpoint" => Some(extended::rewind(ctx, args.to_vec()).await),
+        "rename" => Some(extended::rename_session(ctx, args.to_vec()).await),
+        // ── Claude Code parity: newly implemented commands ──────
+        "add-dir" => Some(extended::add_dir(ctx, args.to_vec()).await),
+        "cd" => Some(extended::cd(ctx, args.to_vec()).await),
+        "branch" => Some(extended::branch_conversation(ctx, args.to_vec()).await),
+        "list-agents" => Some(extended::list_agents(ctx, args.to_vec()).await),
+        "subtask" => Some(extended::subtask(ctx, args.to_vec()).await),
+        "reload-skills" => Some(skills::reload(ctx, args.to_vec()).await),
+        "team-onboarding" => Some(team_onboarding::run(ctx, args.to_vec()).await),
+        "autocompact" => Some(parity::autocompact(ctx, args.to_vec()).await),
+        "effort" => Some(extended::effort(ctx, args.to_vec()).await),
+        "fast" => Some(extended::fast(ctx, args.to_vec()).await),
+        "fork" => Some(extended::fork(ctx, args.to_vec()).await),
+        "summary" => Some(extended::summary_cmd(ctx, args.to_vec()).await),
+        "recap" | "away" | "catchup" => Some(extended::recap(ctx, args.to_vec()).await),
+        // ── 对标 Claude Code：parity.rs 里补齐的实现 ─────────────────────
+        "env" => Some(parity::env(ctx, args.to_vec()).await),
+        "lens" => Some(parity::lens(ctx, args.to_vec()).await),
+        "release-notes" => Some(parity::release_notes(ctx, args.to_vec()).await),
+        "history" => Some(parity::history(ctx, args.to_vec()).await),
+        "mode" => Some(parity::mode(ctx, args.to_vec()).await),
+        "output-style" => Some(parity::output_style(ctx, args.to_vec()).await),
+        "tag" => Some(parity::tag(ctx, args.to_vec()).await),
+        "keybindings" => Some(parity::keybindings(ctx, args.to_vec()).await),
+        "reload-plugins" => Some(parity::reload_plugins(ctx, args.to_vec()).await),
+        "statusline" => Some(parity::statusline(ctx, args.to_vec()).await),
+        "poor" => Some(parity::poor(ctx, args.to_vec()).await),
+        "attach" => Some(parity::attach(ctx, args.to_vec()).await),
+        "tui" => Some(parity::tui(ctx, args.to_vec()).await),
+        "network" => Some(parity::network(ctx, args.to_vec()).await),
+        "proactive" => Some(parity::proactive(ctx, args.to_vec()).await),
+        "advisor" => Some(parity::advisor(ctx, args.to_vec()).await),
+        "autonomy" => Some(parity::autonomy(ctx, args.to_vec()).await),
+        "coordinator" => Some(parity::coordinator(ctx, args.to_vec()).await),
+        "goal" => Some(parity::goal(ctx, args.to_vec()).await),
+        "insights" => Some(parity::insights(ctx, args.to_vec()).await),
+        "heapdump" => Some(parity::heapdump(ctx, args.to_vec()).await),
+        "debug-tool-call" => Some(parity::debug_tool_call(ctx, args.to_vec()).await),
+        "torch" => Some(parity::torch(ctx, args).await),
+        "perf-issue" => Some(parity::perf_issue(ctx, args).await),
+        "onboarding" => Some(parity::onboarding(ctx, args).await),
+        "init-verifiers" => Some(parity::init_verifiers(ctx, args).await),
+        "assistant" => Some(parity::assistant(ctx, args).await),
+        "agents-platform" => Some(parity::agents_platform(ctx, args).await),
+        "artifacts" => Some(parity::artifacts(ctx, args).await),
+        "stickers" => Some(parity::stickers(ctx, args).await),
+        "install-github-app" => Some(parity::install_github_app(ctx, args.to_vec()).await),
+        "install-slack-app" => Some(parity::install_slack_app(ctx, args.to_vec()).await),
+        "subscribe-pr" => Some(parity::subscribe_pr(ctx, args.to_vec()).await),
+        "issue" => Some(parity::issue(ctx, args.to_vec()).await),
+        "job" => Some(parity::job(ctx, args.to_vec()).await),
+        "monitor" => Some(parity::monitor(ctx, args.to_vec()).await),
+        "daemon" => Some(parity::daemon(ctx, args.to_vec()).await),
+        "peers" => Some(parity::peers(ctx, args.to_vec()).await),
+        "send" => Some(parity::send(ctx, args.to_vec()).await),
+        "claim-main" => Some(parity::claim_main(ctx, args.to_vec()).await),
+        "bridge-kick" => Some(parity::bridge_kick(ctx, args.to_vec()).await),
+        "remote-control" => Some(parity::remote_control(ctx, args.to_vec()).await),
+        "mobile" => Some(parity::mobile(ctx, args.to_vec()).await),
+        "desktop" => Some(parity::desktop(ctx, args.to_vec()).await),
+        "chrome" => Some(parity::chrome(ctx, args).await),
+        "web-tools" => Some(parity::web_tools(ctx, args).await),
+        "web-setup" => Some(parity::web_setup(ctx, args).await),
+        "privacy-settings" => Some(parity::privacy_settings(ctx, args).await),
+        "extra-usage" => Some(parity::extra_usage(ctx, args).await),
+        "rate-limit-options" => Some(parity::rate_limit_options(ctx, args).await),
+        "passes" => Some(parity::passes(ctx, args).await),
+        "skill-search" => Some(parity::skill_search(ctx, args.to_vec()).await),
+        "skill-learning" => Some(parity::skill_learning(ctx, args).await),
+        "skill-store" => Some(parity::skill_store(ctx, args).await),
+        "memory-stores" => Some(parity::memory_stores(ctx, args.to_vec()).await),
+        "local-memory" => Some(parity::local_memory(ctx, args.to_vec()).await),
+        "local-vault" => Some(parity::local_vault(ctx, args.to_vec()).await),
+        "vault" => Some(parity::vault(ctx, args.to_vec()).await),
+        "ultraplan" => Some(parity::ultraplan(ctx, args).await),
+        "ultrareview" => Some(parity::ultrareview(ctx, args).await),
+        "brief" => Some(parity::brief(ctx, args).await),
+        "btw" => Some(parity::btw(ctx, args).await),
+        "think-back" => Some(parity::think_back(ctx, args).await),
+        "weekly-report" => Some(parity::weekly_report(ctx, args).await),
+        // ── 对标 Claude Code 的别名 / 补齐命令（command gaps）─────────────
+        "continue" => Some(chat::continue_cmd(ctx, args.to_vec()).await),
+        "quit" => Some(core::exit(ctx, args.to_vec()).await),
+        "hist" => Some(parity::history(ctx, args.to_vec()).await),
+        "allowed-tools" => Some(permissions::run(ctx, args.to_vec()).await),
+        "watch-pr" => Some(parity::subscribe_pr(ctx, args.to_vec()).await),
+        "api" => Some(provider_wrapper(ctx, args.to_vec()).await),
+        "app" => Some(parity::desktop(ctx, args.to_vec()).await),
+        "ios" => Some(parity::mobile(ctx, args.to_vec()).await),
+        "android" => Some(parity::mobile(ctx, args.to_vec()).await),
+        "who" => Some(parity::peers(ctx, args.to_vec()).await),
+        "cron" => Some(parity::schedule(ctx, args.to_vec()).await),
+        "rc" => Some(parity::remote_control(ctx, args.to_vec()).await),
+        "rcs" => Some(parity::remote_control(ctx, args.to_vec()).await),
+        "agent-mail" => Some(parity::agent_mail(ctx, args.to_vec()).await),
+        "color" => Some(config::theme(ctx, args.to_vec()).await),
+        "detach" => Some(parity::detach(ctx, args.to_vec()).await),
+        "schedule" => Some(parity::schedule(ctx, args.to_vec()).await),
+        "triggers" => Some(parity::triggers(ctx, args.to_vec()).await),
+        "commit" => Some(git_wrapper(args.to_vec()).await),
+        "commit-push-pr" => Some(parity::commit_push_pr(ctx, args.to_vec()).await),
+        "remote-env" => Some(parity::remote_env(ctx, args.to_vec()).await),
+        "pipes" => Some(parity::pipes(ctx, args.to_vec()).await),
+        "pipe-status" => Some(parity::pipe_status(ctx, args.to_vec()).await),
+        "break-cache" => Some(parity::break_cache(ctx, args.to_vec()).await),
+        "autofix-pr" => Some(parity::autofix_pr(ctx, args.to_vec()).await),
+        "thinkback-play" => Some(parity::thinkback_play(ctx, args.to_vec()).await),
+        "force-snip" => Some(parity::force_snip(ctx, args.to_vec()).await),
+        "remote-control-server" => Some(parity::remote_control_server(ctx, args.to_vec()).await),
+        _ => None,
+    }
+}
 simple_command_wrapper!(
     model_wrapper,
     "model",
@@ -441,21 +506,21 @@ async fn mcp_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
     let cmd = clap::Command::new("mcp");
     let cmd = crate::commands::mcp::McpCommand::augment_subcommands(cmd);
 
-    let cli_args = std::iter::once("mcp".to_string()).chain(args.into_iter());
+    let cli_args = std::iter::once("mcp".to_string()).chain(args);
 
     match cmd.try_get_matches_from(cli_args) {
         Ok(matches) => {
             let mcp_cmd = crate::commands::mcp::McpCommand::from_arg_matches(&matches)
                 .map_err(|e| e.to_string())?;
 
-            let needs_refresh = match &mcp_cmd {
+            let needs_refresh = matches!(
+                &mcp_cmd,
                 crate::commands::mcp::McpCommand::Add { .. }
-                | crate::commands::mcp::McpCommand::Remove { .. }
-                | crate::commands::mcp::McpCommand::Import { .. }
-                | crate::commands::mcp::McpCommand::Refresh
-                | crate::commands::mcp::McpCommand::Install { .. } => true,
-                _ => false,
-            };
+                    | crate::commands::mcp::McpCommand::Remove { .. }
+                    | crate::commands::mcp::McpCommand::Import { .. }
+                    | crate::commands::mcp::McpCommand::Refresh
+                    | crate::commands::mcp::McpCommand::Install { .. }
+            );
 
             let msg = crate::commands::mcp::execute_mcp_command(mcp_cmd)
                 .await
@@ -492,10 +557,10 @@ simple_command_wrapper!(
 );
 
 simple_command_wrapper!(
-    loop_wrapper,
-    "loop",
-    crate::commands::loop_cmd::LoopCommand,
-    crate::commands::loop_cmd::execute_loop_command
+    goal_loop_wrapper,
+    "goal-loop",
+    crate::commands::goal_loop::GoalLoopCommand,
+    crate::commands::goal_loop::execute_goal_loop_command
 );
 
 simple_command_wrapper!(
@@ -532,7 +597,7 @@ async fn extension_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         Err(e) => {
             ctx.state.chat_history.push(crate::types::ChatEntry {
                 is_streaming: Some(false),
-                ..crate::types::ChatEntry::assistant(format!("❌ {}", e))
+                ..crate::types::ChatEntry::assistant(e.to_string())
             });
             Ok(())
         }
@@ -552,7 +617,7 @@ async fn git_wrapper(args: Vec<String>) -> CommandResult {
 
     let cli_args = std::iter::once("commit-and-push".to_string())
         .chain(std::iter::once("commit-and-push".to_string()))
-        .chain(args.into_iter());
+        .chain(args);
 
     match cmd.try_get_matches_from(cli_args) {
         Ok(matches) => {
@@ -734,25 +799,25 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         "on" | "enable" => {
             ctx.state.sandbox_enabled = true;
             if crate::core::sandbox::SandboxManager::is_available() {
-                "✅ Sandbox enabled\n\nSandbox will isolate file system and network access for command execution.".to_string()
+                "Sandbox enabled\n\nSandbox will isolate file system and network access for command execution.".to_string()
             } else {
                 let help = crate::core::sandbox::SandboxManager::get_installation_help();
                 format!(
-                    "⚠️ Sandbox not available\n\n{}\n\nPlease follow the steps above to install and try again.",
+                    "Sandbox not available\n\n{}\n\nPlease follow the steps above to install and try again.",
                     help.join("\n")
                 )
             }
         }
         "off" | "disable" => {
             ctx.state.sandbox_enabled = false;
-            "✅ Sandbox disabled\n\nCommands will execute directly without isolation protection."
+            "Sandbox disabled\n\nCommands will execute directly without isolation protection."
                 .to_string()
         }
         "help" | "install" => {
             let help = crate::core::sandbox::SandboxManager::get_installation_help();
             help.join("\n")
         }
-        "status" | _ => {
+        _ => {
             let enabled = ctx.state.sandbox_enabled;
             let available = crate::core::sandbox::SandboxManager::is_available();
 
@@ -784,9 +849,9 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
             };
 
             format!(
-                "📦 沙箱状态\n\n状态: {}\n模式: {}{}",
+                "沙箱状态\n\n状态: {}\n模式: {}{}",
                 if enabled {
-                    "已启用 ✅"
+                    "已启用 "
                 } else {
                     "已禁用 ⭕"
                 },
@@ -804,12 +869,49 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     Ok(())
 }
 
+/// 参数采用 JSON 数组传给回合内技能分派，不再次按空白或 shell 规则拆分。
+fn encode_user_skill_request(name: &str, args: &[String]) -> Result<String, serde_json::Error> {
+    Ok(format!("/{} {}", name, serde_json::to_string(args)?))
+}
+
+/// 仅转交可信的用户调用请求；正文展开、Plan 和权限规则仍由 agent 执行路径负责。
+async fn dispatch_user_skill(
+    skill: &crate::agent::skills::loader::SkillDefinition,
+    args: &[String],
+    ctx: CommandContext<'_>,
+) -> CommandResult {
+    if !skill.metadata.user_may_invoke() {
+        return Err(
+            crate::core::i18n::t1("cmd.skills.not_user_invocable").replace("{name}", &skill.name)
+        );
+    }
+    let text = encode_user_skill_request(&skill.name, args).map_err(|error| error.to_string())?;
+    let message_id = ctx.state.next_message_id;
+    ctx.agent_tx
+        .send(crate::runtime::messages::AgentRequest::SendUserInput {
+            message_id,
+            input: crate::types::UserInput::command_eligible(text),
+        })
+        .await
+        .map_err(|_| crate::core::i18n::t1("cmd.skills.send_failed"))?;
+    ctx.state.next_message_id += 1;
+    Ok(())
+}
+
 async fn plugin_command_fallback(
     name: &str,
     args: Vec<String>,
     ctx: CommandContext<'_>,
 ) -> CommandResult {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    // 同名目录技能优先于插件 shell，即便用户不可调用也不能落到插件执行。
+    if let Some(skill) = crate::agent::skills::catalog::discover_skills(&cwd)
+        .await
+        .into_iter()
+        .find(|skill| skill.name == name)
+    {
+        return dispatch_user_skill(&skill, &args, ctx).await;
+    }
     let result = crate::core::plugins::execute_plugin_command(&cwd, name, &args).await?;
 
     let Some(result) = result else {
@@ -885,10 +987,7 @@ async fn index_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
     if !dir.exists() {
         ctx.state.chat_history.push(crate::types::ChatEntry {
             is_streaming: Some(false),
-            ..crate::types::ChatEntry::assistant(format!(
-                "❌ Directory not found: {}",
-                dir.display()
-            ))
+            ..crate::types::ChatEntry::assistant(format!("Directory not found: {}", dir.display()))
         });
         return Ok(());
     }
@@ -932,18 +1031,18 @@ async fn index_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
 
     // Build summary
     let mut summary = Vec::new();
-    summary.push(format!("📊 Code Structure Index Complete"));
-    summary.push(format!(""));
-    summary.push(format!("📁 Directory: {}", dir.display()));
-    summary.push(format!("📄 Files indexed: {}", file_count));
-    summary.push(format!("⏱️  Time: {:.2}s", elapsed.as_secs_f64()));
+    summary.push("Code Structure Index Complete".to_string());
+    summary.push(String::new());
+    summary.push(format!("Directory: {}", dir.display()));
+    summary.push(format!("Files indexed: {}", file_count));
+    summary.push(format!("⏱ Time: {:.2}s", elapsed.as_secs_f64()));
 
     if error_count > 0 {
-        summary.push(format!("⚠️  Errors: {}", error_count));
+        summary.push(format!(" Errors: {}", error_count));
     }
 
-    summary.push(format!(""));
-    summary.push(format!("📈 Index Statistics:"));
+    summary.push(String::new());
+    summary.push("Index Statistics:".to_string());
     summary.push(format!("   Functions: {}", index.functions.len()));
     summary.push(format!("   Types: {}", index.types.len()));
     summary.push(format!("   Imports: {}", index.imports.len()));
@@ -965,13 +1064,11 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
     if args.is_empty() {
         // List all feature flags
         let flags = ctx.state.feature_flags.list_flags();
-        let mut output = String::from("🚩 Feature Flags:\n\n");
+        let mut output = String::from("Feature Flags:\n\n");
 
         for (name, enabled) in flags {
-            let status = if enabled { "✅" } else { "❌" };
             output.push_str(&format!(
-                "  {} {}: {}\n",
-                status,
+                "   {}: {}\n",
                 name,
                 if enabled { "enabled" } else { "disabled" }
             ));
@@ -989,10 +1086,10 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         let flag_name = &args[0];
         if let Some(flag) = ctx.state.feature_flags.get_flag(flag_name) {
             let output = format!(
-                "🚩 Feature Flag: {}\n\nDescription: {}\nStatus: {}\nRollout: {}%\nAllowed users: {}\nDenied users: {}",
+                "Feature Flag: {}\n\nDescription: {}\nStatus: {}\nRollout: {}%\nAllowed users: {}\nDenied users: {}",
                 flag.name,
                 flag.description,
-                if flag.enabled { "✅ enabled" } else { "❌ disabled" },
+                if flag.enabled { "enabled" } else { "disabled" },
                 flag.rollout_percentage,
                 if flag.allowed_users.is_empty() { "none".to_string() } else { flag.allowed_users.join(", ") },
                 if flag.denied_users.is_empty() { "none".to_string() } else { flag.denied_users.join(", ") }
@@ -1005,10 +1102,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         } else {
             ctx.state.chat_history.push(crate::types::ChatEntry {
                 is_streaming: Some(false),
-                ..crate::types::ChatEntry::assistant(format!(
-                    "❌ Unknown feature flag: {}",
-                    flag_name
-                ))
+                ..crate::types::ChatEntry::assistant(format!("Unknown feature flag: {}", flag_name))
             });
         }
     } else if args.len() == 2 {
@@ -1019,10 +1113,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
         if ctx.state.feature_flags.get_flag(flag_name).is_none() {
             ctx.state.chat_history.push(crate::types::ChatEntry {
                 is_streaming: Some(false),
-                ..crate::types::ChatEntry::assistant(format!(
-                    "❌ Unknown feature flag: {}",
-                    flag_name
-                ))
+                ..crate::types::ChatEntry::assistant(format!("Unknown feature flag: {}", flag_name))
             });
             return Ok(());
         }
@@ -1033,7 +1124,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
                 ctx.state.chat_history.push(crate::types::ChatEntry {
                     is_streaming: Some(false),
                     ..crate::types::ChatEntry::assistant(format!(
-                        "✅ Feature flag '{}' enabled",
+                        "Feature flag '{}' enabled",
                         flag_name
                     ))
                 });
@@ -1043,7 +1134,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
                 ctx.state.chat_history.push(crate::types::ChatEntry {
                     is_streaming: Some(false),
                     ..crate::types::ChatEntry::assistant(format!(
-                        "✅ Feature flag '{}' disabled",
+                        "Feature flag '{}' disabled",
                         flag_name
                     ))
                 });
@@ -1052,7 +1143,7 @@ async fn feature_flags_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Comman
                 ctx.state.chat_history.push(crate::types::ChatEntry {
                     is_streaming: Some(false),
                     ..crate::types::ChatEntry::assistant(format!(
-                        "❌ Invalid state '{}'. Use: on/off, enable/disable, true/false",
+                        "Invalid state '{}'. Use: on/off, enable/disable, true/false",
                         state
                     ))
                 });
@@ -1078,27 +1169,27 @@ async fn mdm_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
         "enroll" => {
             if let Some(server_url) = args.get(1) {
                 match ctx.state.mdm.enroll(server_url) {
-                    Ok(()) => format!("✅ Enrolled in MDM server: {}", server_url),
-                    Err(e) => format!("❌ Failed to enroll: {}", e),
+                    Ok(()) => format!("Enrolled in MDM server: {}", server_url),
+                    Err(e) => format!("Failed to enroll: {}", e),
                 }
             } else {
-                "❌ Usage: /mdm enroll <server_url>".to_string()
+                "Usage: /mdm enroll <server_url>".to_string()
             }
         }
         "unenroll" => {
             ctx.state.mdm.unenroll();
-            "✅ Unenrolled from MDM server".to_string()
+            "Unenrolled from MDM server".to_string()
         }
         "sync" => match ctx.state.mdm.sync_policies().await {
             Ok(()) => {
                 let status = ctx.state.mdm.get_status();
-                format!("✅ Policies synced\n\n{}", status)
+                format!("Policies synced\n\n{}", status)
             }
-            Err(e) => format!("❌ Failed to sync policies: {}", e),
+            Err(e) => format!("Failed to sync policies: {}", e),
         },
-        "status" | _ => {
+        _ => {
             let status = ctx.state.mdm.get_status();
-            format!("📋 MDM Status\n\n{}", status)
+            format!("MDM Status\n\n{}", status)
         }
     };
 
@@ -1108,4 +1199,387 @@ async fn mdm_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use crate::runtime::messages::AgentRequest;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn feature_flag_listing_preserves_state_labels_and_spacing() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.feature_flags.set_enabled("vim_mode", true);
+        state.feature_flags.set_enabled("voice_mode", false);
+        let mut expected_rows: Vec<String> = state
+            .feature_flags
+            .list_flags()
+            .into_iter()
+            .map(|(name, enabled)| {
+                format!(
+                    "   {name}: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                )
+            })
+            .collect();
+        expected_rows.sort();
+        let (tx, mut rx) = mpsc::channel(1);
+        feature_flags_cmd(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec![],
+        )
+        .await
+        .expect("listing flags should succeed");
+        let entry = state
+            .chat_history
+            .last()
+            .expect("listing should be displayed");
+        let (body, usage) = entry.content.split_once("\nUsage:").expect("usage suffix");
+        let mut actual_rows: Vec<_> = body
+            .strip_prefix("Feature Flags:\n\n")
+            .expect("listing header")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        actual_rows.sort();
+        assert_eq!(actual_rows, expected_rows);
+        assert_eq!(
+            usage,
+            " /feature-flags <flag_name> [on|off]\nExample: /feature-flags vim_mode off\n"
+        );
+        assert_eq!(entry.is_streaming, Some(false));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn bare_model_commands_refresh_even_when_models_are_cached() {
+        for command in ["model", "models"] {
+            let mut state = crate::ui::state::ChatState::test_fixture();
+            state.available_models = vec!["cached-model".into()];
+            state.current_model = "cached-model".into();
+            let (agent_tx, mut agent_rx) = mpsc::channel(2);
+            handle_command(
+                command,
+                Vec::new(),
+                CommandContext {
+                    state: &mut state,
+                    agent_tx: &agent_tx,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(state.is_palette_open());
+            assert_eq!(state.palette_mode, crate::ui::state::PaletteMode::Model);
+            assert!(state.models_loading());
+            assert_eq!(state.available_models, ["cached-model"]);
+            assert!(matches!(
+                agent_rx.try_recv(),
+                Ok(AgentRequest::ListModels { force: true })
+            ));
+            assert!(agent_rx.try_recv().is_err());
+        }
+    }
+
+    fn directory_skill(user_invocable: bool) -> crate::agent::skills::loader::SkillDefinition {
+        crate::agent::skills::loader::SkillDefinition {
+            name: "fixture-directory-id".into(),
+            description: "Fixture skill".into(),
+            location: "fixture/SKILL.md".into(),
+            body: "SECRET BODY: must not be expanded by slash routing".into(),
+            disabled: false,
+            version: None,
+            metadata: crate::agent::skills::loader::SkillMetadata {
+                name: "Display name, not the invocation ID".into(),
+                user_invocable,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn user_skill_encoding_preserves_upstream_argument_boundaries() {
+        let args =
+            system::split_command_args(r#"--path "a  b" '' "" C:\work\file.rs don't 'two words'"#);
+        assert_eq!(
+            args,
+            [
+                "--path",
+                "a  b",
+                "",
+                "",
+                r"C:\work\file.rs",
+                "don't",
+                "two words"
+            ]
+        );
+        let encoded = encode_user_skill_request("fixture-directory-id", &args).unwrap();
+        let (name, payload) = encoded.split_once(' ').unwrap();
+        assert_eq!(name, "/fixture-directory-id");
+        assert_eq!(serde_json::from_str::<Vec<String>>(payload).unwrap(), args);
+        assert_eq!(
+            encode_user_skill_request("fixture", &[]).unwrap(),
+            "/fixture []"
+        );
+        let escaped = vec!["\"quoted\" 'single' \\ $()\n中文".to_string()];
+        let encoded = encode_user_skill_request("fixture", &escaped).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(encoded.split_once(' ').unwrap().1).unwrap(),
+            escaped
+        );
+    }
+
+    #[tokio::test]
+    async fn user_skill_dispatch_sends_only_command_eligible_id_and_json_args() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.approval_mode = crate::types::ApprovalMode::Plan;
+        let message_id = state.next_message_id;
+        let (agent_tx, mut agent_rx) = mpsc::channel(1);
+        let args = vec!["a  b".to_string(), String::new(), "quote'\\\"".to_string()];
+        dispatch_user_skill(
+            &directory_skill(true),
+            &args,
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+        match agent_rx.try_recv().unwrap() {
+            AgentRequest::SendUserInput {
+                message_id: id,
+                input,
+            } => {
+                assert_eq!(id, message_id);
+                assert_eq!(input.intent, crate::types::InputIntent::CommandEligible);
+                assert!(input.images.is_empty());
+                let (name, payload) = input.text.split_once(' ').unwrap();
+                assert_eq!(name, "/fixture-directory-id");
+                assert_eq!(serde_json::from_str::<Vec<String>>(payload).unwrap(), args);
+                assert!(!input.text.contains("SECRET BODY"));
+            }
+            other => panic!("expected SendUserInput, got {other:?}"),
+        }
+        assert_eq!(state.next_message_id, message_id + 1);
+        assert_eq!(state.approval_mode, crate::types::ApprovalMode::Plan);
+    }
+
+    #[tokio::test]
+    async fn non_user_invocable_skill_is_rejected_without_sending_a_request() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let message_id = state.next_message_id;
+        let (agent_tx, mut agent_rx) = mpsc::channel(1);
+        let error = dispatch_user_skill(
+            &directory_skill(false),
+            &[],
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("fixture-directory-id"));
+        assert!(agent_rx.try_recv().is_err());
+        assert_eq!(state.next_message_id, message_id);
+    }
+
+    #[tokio::test]
+    async fn closed_agent_channel_does_not_consume_a_skill_message_id() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let message_id = state.next_message_id;
+        let (agent_tx, agent_rx) = mpsc::channel(1);
+        drop(agent_rx);
+        assert!(dispatch_user_skill(
+            &directory_skill(true),
+            &[],
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(state.next_message_id, message_id);
+    }
+
+    #[tokio::test]
+    async fn compact_forwards_focus_instructions_to_the_agent() {
+        let mut state = crate::ui::state::ChatState::new();
+        let (agent_tx, mut agent_rx) = mpsc::channel(4);
+
+        handle_command(
+            "compact",
+            vec![
+                "focus".to_string(),
+                "on".to_string(),
+                "the".to_string(),
+                "API".to_string(),
+            ],
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+
+        match agent_rx.try_recv().expect("compress request") {
+            AgentRequest::Compress {
+                instructions,
+                message_id,
+            } => {
+                assert_eq!(instructions.as_deref(), Some("focus on the API"));
+                assert!(message_id > 0);
+            }
+            other => panic!("expected Compress, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_memory_shows_the_current_memory_instead_of_clap_usage() {
+        let mut state = crate::ui::state::ChatState::new();
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+
+        handle_command(
+            "memory",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+
+        let reply = &state.chat_history.last().expect("memory output").content;
+        assert!(reply.contains("memory"), "got: {reply}");
+        assert!(!reply.contains("Usage:"), "clap error leaked: {reply}");
+    }
+
+    #[tokio::test]
+    async fn quit_is_wired_to_the_same_handler_as_exit() {
+        let mut state = crate::ui::state::ChatState::new();
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+
+        handle_command(
+            "quit",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(state.should_exit);
+    }
+
+    #[tokio::test]
+    async fn unknown_config_subcommands_explain_the_syntax_without_touching_settings() {
+        let mut state = crate::ui::state::ChatState::new();
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+
+        handle_command(
+            "config",
+            vec!["definitely-not-a-subcommand".to_string()],
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+
+        let reply = &state.chat_history.last().expect("config response").content;
+        assert!(reply.contains("Unknown config subcommand"));
+        assert!(reply.contains("/config set"));
+    }
+
+    /// `handle_command` 及其子分派器的函数体源码。
+    ///
+    /// 为什么要读源码：`ALL_COMMANDS` 里的命令一旦漏了 `match` 分支，行为是
+    /// **静默**的 —— `is_declared_pending()` 只认 `category == "Pending"`，
+    /// 其余孤儿会照常出现在 `/help` 和补全里，敲下去才报 Unknown command。
+    /// `/eval` 就这样活了很久。这条规则没法用"调一遍"来测（`/commit`、
+    /// `/login` 之类真的会跑 git、开浏览器），所以退一步守住"声明必须有分支"
+    /// 这个可静态判定的部分。
+    fn dispatch_bodies() -> Vec<&'static str> {
+        const SOURCE: &str = include_str!("mod.rs");
+        [
+            "pub async fn handle_command(",
+            "async fn dispatch_extended_commands(",
+            "async fn dispatch_parity_commands(",
+        ]
+        .into_iter()
+        .filter_map(|header| {
+            let start = SOURCE.find(header)?;
+            let rest = &SOURCE[start..];
+            let end = rest.find("\n}\n")?;
+            Some(&rest[..end])
+        })
+        .collect()
+    }
+
+    /// 从 `match` 分支里抠出所有字符串字面量（命令名没有转义字符）。
+    fn dispatched_names() -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for body in dispatch_bodies() {
+            let mut rest = body;
+            while let Some(open) = rest.find('"') {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find('"') else {
+                    break;
+                };
+                names.push(&after[..close]);
+                rest = &after[close + 1..];
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_declared_command_reaches_a_dispatch_arm() {
+        let names = dispatched_names();
+        let mut missing = Vec::new();
+        for cmd in crate::commands::system::ALL_COMMANDS {
+            for name in std::iter::once(cmd.name).chain(cmd.alt_names.iter().copied()) {
+                if !names.contains(&name) {
+                    missing.push(format!("{} (declared as `{}`)", name, cmd.name));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "declared but never dispatched — these would answer Unknown command:\n  {}",
+            missing.join("\n  ")
+        );
+    }
+
+    /// 悬空声明只是"用不了"，写错命令名则连线索都没有 —— 这里确认
+    /// typo 会指向真正的命令（`/perm` → `/permissions`）。
+    #[tokio::test]
+    async fn unknown_commands_suggest_the_closest_declared_name() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+
+        let err = handle_command(
+            "perm",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.contains("Unknown command: /perm"), "{err}");
+        assert!(err.contains("did you mean /permissions?"), "{err}");
+    }
 }

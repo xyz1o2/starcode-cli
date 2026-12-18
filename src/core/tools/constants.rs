@@ -2,7 +2,20 @@
 //!
 //! 使用 `ToolName` 枚举管理所有工具名称，避免魔法字符串。
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
+
+static BUILTIN_NAMES_LOWERCASE: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+
+fn builtin_names_lowercase() -> &'static HashMap<String, &'static str> {
+    BUILTIN_NAMES_LOWERCASE.get_or_init(|| {
+        ToolName::all_builtin()
+            .iter()
+            .map(|tool| (fold_tool_name(tool.as_str()), tool.as_str()))
+            .collect()
+    })
+}
 
 // ── Tool Name Enum ──────────────────────────────────────────────────
 // 所有工具名称的单一事实源
@@ -23,14 +36,13 @@ pub enum ToolName {
     // 搜索/导航
     Grep,
     Glob,
-    ListDir,
+    LS,
     LSP,
     WebSearch,
     WebFetch,
 
     // 执行
     Bash,
-    RunTests,
 
     // 代理/任务
     Agent,
@@ -38,10 +50,10 @@ pub enum ToolName {
     Todo,
 
     // 分析
-    GetDiagnostics,
     CodebaseSearch,
     ProjectMap,
-    CodeGraph,
+    /// 仓库符号地图（按调用图中心性排序的真实标识符清单）。
+    RepoMap,
     NextEdit,
 
     // Git/GitHub
@@ -64,6 +76,12 @@ pub enum ToolName {
     TaskList,
     TaskUpdate,
     TaskOutput,
+    TaskStop,
+    /// 后台 bash 治理（对标 CC 的 TaskOutput；本仓库 TaskOutput 已被任务
+    /// 系统占用，改名避开）。配套 `KillShell`。
+    BashTaskOutput,
+    /// 停掉一个后台 bash 任务（对标 CC 的 TaskStop/KillShell）。
+    KillShell,
 
     // 调度
     Wait,
@@ -82,7 +100,7 @@ pub enum ToolName {
     SendMessage,
     Monitor,
     Brief,
-    Workflow,
+    WorkflowTool,
     Memory,
     /// 模型自调自身运行期设置的工具，见 `core::self_tuning`。
     SelfConfig,
@@ -106,91 +124,92 @@ impl ToolName {
         match self {
             // 文件操作
             ToolName::Read => "Read",
-            ToolName::ReadManyFiles => "read_many_files",
+            ToolName::ReadManyFiles => "ReadManyFiles",
             ToolName::Write => "Write",
             ToolName::Edit => "Edit",
-            ToolName::SmartEdit => "smart_edit",
-            ToolName::MultiEdit => "multi_edit",
-            ToolName::NotebookRead => "notebook_read",
-            ToolName::NotebookEdit => "notebook_edit",
+            ToolName::SmartEdit => "SmartEdit",
+            ToolName::MultiEdit => "MultiEdit",
+            ToolName::NotebookRead => "NotebookRead",
+            ToolName::NotebookEdit => "NotebookEdit",
 
             // 搜索/导航
             ToolName::Grep => "Grep",
             ToolName::Glob => "Glob",
-            ToolName::ListDir => "ListDir",
+            ToolName::LS => "LS",
             ToolName::LSP => "LSP",
             ToolName::WebSearch => "WebSearch",
             ToolName::WebFetch => "WebFetch",
 
             // 执行
             ToolName::Bash => "Bash",
-            ToolName::RunTests => "run_tests",
 
             // 代理/任务
             ToolName::Agent => "Agent",
-            ToolName::Skill => "skill",
+            ToolName::Skill => "Skill",
             ToolName::Todo => "TodoWrite",
 
             // 分析
-            ToolName::GetDiagnostics => "get_diagnostics",
             ToolName::CodebaseSearch => "CodebaseSearch",
             ToolName::ProjectMap => "ProjectMap",
-            ToolName::CodeGraph => "CodeGraph",
-            ToolName::NextEdit => "next_edit",
+            ToolName::RepoMap => "RepoMap",
+            ToolName::NextEdit => "NextEdit",
 
             // Git/GitHub
-            ToolName::GitInsight => "git_insight",
-            ToolName::GitRewind => "git_rewind",
-            ToolName::GitCommitAttribution => "git_commit_attribution",
-            ToolName::GitAutofixPr => "git_autofix_pr",
-            ToolName::GitPrSubscribe => "git_pr_subscribe",
-            ToolName::GhPrComments => "gh_pr_comments",
-            ToolName::SuggestPr => "suggest_pr",
+            ToolName::GitInsight => "GitInsight",
+            ToolName::GitRewind => "GitRewind",
+            ToolName::GitCommitAttribution => "GitCommitAttribution",
+            ToolName::GitAutofixPr => "GitAutofixPr",
+            ToolName::GitPrSubscribe => "GitPrSubscribe",
+            ToolName::GhPrComments => "GhPrComments",
+            ToolName::SuggestPr => "SuggestPr",
 
             // 模式切换
-            ToolName::EnterPlanMode => "enter_plan_mode",
-            ToolName::ExitPlanMode => "exit_plan_mode",
-            ToolName::EnterWorktree => "enter_worktree",
-            ToolName::ExitWorktree => "exit_worktree",
+            ToolName::EnterPlanMode => "EnterPlanMode",
+            ToolName::ExitPlanMode => "ExitPlanMode",
+            ToolName::EnterWorktree => "EnterWorktree",
+            ToolName::ExitWorktree => "ExitWorktree",
 
             // 任务管理
-            ToolName::TaskGet => "task_get",
-            ToolName::TaskList => "task_list",
-            ToolName::TaskUpdate => "task_update",
-            ToolName::TaskOutput => "task_output",
+            ToolName::TaskGet => "TaskGet",
+            ToolName::TaskList => "TaskList",
+            ToolName::TaskUpdate => "TaskUpdate",
+            ToolName::TaskOutput => "TaskOutput",
+            ToolName::TaskStop => "TaskStop",
+            ToolName::BashTaskOutput => "BashTaskOutput",
+            ToolName::KillShell => "KillShell",
 
             // 调度
-            ToolName::Wait => "wait",
-            ToolName::CronCreate => "cron_create",
-            ToolName::CronList => "cron_list",
-            ToolName::CronDelete => "cron_delete",
-            ToolName::BackgroundTask => "background_task",
-            ToolName::RemoteTrigger => "remote_trigger",
-            ToolName::ScheduleWakeup => "schedule_wakeup",
+            ToolName::Wait => "Wait",
+            ToolName::CronCreate => "CronCreate",
+            ToolName::CronList => "CronList",
+            ToolName::CronDelete => "CronDelete",
+            ToolName::BackgroundTask => "BackgroundTask",
+            ToolName::RemoteTrigger => "RemoteTrigger",
+            ToolName::ScheduleWakeup => "ScheduleWakeup",
 
             // 其他
-            ToolName::AskUserQuestion => "ask_user_question",
-            ToolName::ToolSearch => "tool_search",
-            ToolName::McpAuth => "mcp_auth",
-            ToolName::Snip => "snip",
-            ToolName::SendMessage => "send_message",
-            ToolName::Monitor => "monitor",
-            ToolName::Brief => "brief",
-            ToolName::Workflow => "workflow",
-            ToolName::Memory => "memory",
-            ToolName::SelfConfig => "self_config",
+            ToolName::AskUserQuestion => "AskUserQuestion",
+            ToolName::ToolSearch => "ToolSearch",
+            ToolName::McpAuth => "McpAuth",
+            ToolName::Snip => "Snip",
+            ToolName::SendMessage => "SendMessage",
+            ToolName::Monitor => "Monitor",
+            ToolName::Brief => "Brief",
+            ToolName::WorkflowTool => "WorkflowTool",
+            ToolName::Memory => "Memory",
+            ToolName::SelfConfig => "SelfConfig",
 
             // MCP
-            ToolName::McpListServers => "mcp_list_servers",
-            ToolName::McpListTools => "mcp_list_tools",
-            ToolName::McpToolInfo => "mcp_tool_info",
-            ToolName::McpSearchTools => "mcp_search_tools",
-            ToolName::McpRestartServer => "mcp_restart_server",
-            ToolName::McpRefresh => "mcp_refresh",
-            ToolName::McpListResources => "mcp_list_resources",
-            ToolName::McpReadResource => "mcp_read_resource",
-            ToolName::McpListPrompts => "mcp_list_prompts",
-            ToolName::McpGetPrompt => "mcp_get_prompt",
+            ToolName::McpListServers => "McpListServers",
+            ToolName::McpListTools => "McpListTools",
+            ToolName::McpToolInfo => "McpToolInfo",
+            ToolName::McpSearchTools => "McpSearchTools",
+            ToolName::McpRestartServer => "McpRestartServer",
+            ToolName::McpRefresh => "McpRefresh",
+            ToolName::McpListResources => "McpListResources",
+            ToolName::McpReadResource => "McpReadResource",
+            ToolName::McpListPrompts => "McpListPrompts",
+            ToolName::McpGetPrompt => "McpGetPrompt",
         }
     }
 
@@ -204,71 +223,72 @@ impl ToolName {
         match s {
             // 直接匹配
             "Read" => Some(ToolName::Read),
-            "read_many_files" => Some(ToolName::ReadManyFiles),
+            "ReadManyFiles" => Some(ToolName::ReadManyFiles),
             "Write" => Some(ToolName::Write),
             "Edit" => Some(ToolName::Edit),
-            "smart_edit" => Some(ToolName::SmartEdit),
-            "multi_edit" => Some(ToolName::MultiEdit),
-            "notebook_read" => Some(ToolName::NotebookRead),
-            "notebook_edit" => Some(ToolName::NotebookEdit),
+            "SmartEdit" => Some(ToolName::SmartEdit),
+            "MultiEdit" => Some(ToolName::MultiEdit),
+            "NotebookRead" => Some(ToolName::NotebookRead),
+            "NotebookEdit" => Some(ToolName::NotebookEdit),
             "Grep" => Some(ToolName::Grep),
             "Glob" => Some(ToolName::Glob),
-            "ListDir" => Some(ToolName::ListDir),
+            "LS" => Some(ToolName::LS),
             "LSP" => Some(ToolName::LSP),
             "WebSearch" => Some(ToolName::WebSearch),
             "WebFetch" => Some(ToolName::WebFetch),
             "Bash" => Some(ToolName::Bash),
-            "run_tests" => Some(ToolName::RunTests),
             "Agent" => Some(ToolName::Agent),
-            "skill" => Some(ToolName::Skill),
+            "Skill" => Some(ToolName::Skill),
             "TodoWrite" => Some(ToolName::Todo),
-            "get_diagnostics" => Some(ToolName::GetDiagnostics),
             "CodebaseSearch" => Some(ToolName::CodebaseSearch),
             "ProjectMap" => Some(ToolName::ProjectMap),
-            "CodeGraph" => Some(ToolName::CodeGraph),
-            "next_edit" => Some(ToolName::NextEdit),
-            "git_insight" => Some(ToolName::GitInsight),
-            "git_rewind" => Some(ToolName::GitRewind),
-            "git_commit_attribution" => Some(ToolName::GitCommitAttribution),
-            "git_autofix_pr" => Some(ToolName::GitAutofixPr),
-            "git_pr_subscribe" => Some(ToolName::GitPrSubscribe),
-            "gh_pr_comments" => Some(ToolName::GhPrComments),
-            "suggest_pr" => Some(ToolName::SuggestPr),
-            "enter_plan_mode" => Some(ToolName::EnterPlanMode),
-            "exit_plan_mode" => Some(ToolName::ExitPlanMode),
-            "enter_worktree" => Some(ToolName::EnterWorktree),
-            "exit_worktree" => Some(ToolName::ExitWorktree),
-            "task_get" => Some(ToolName::TaskGet),
-            "task_list" => Some(ToolName::TaskList),
-            "task_update" => Some(ToolName::TaskUpdate),
-            "task_output" => Some(ToolName::TaskOutput),
-            "wait" => Some(ToolName::Wait),
-            "cron_create" => Some(ToolName::CronCreate),
-            "cron_list" => Some(ToolName::CronList),
-            "cron_delete" => Some(ToolName::CronDelete),
-            "background_task" => Some(ToolName::BackgroundTask),
-            "remote_trigger" => Some(ToolName::RemoteTrigger),
-            "schedule_wakeup" => Some(ToolName::ScheduleWakeup),
-            "ask_user_question" => Some(ToolName::AskUserQuestion),
-            "tool_search" => Some(ToolName::ToolSearch),
-            "mcp_auth" => Some(ToolName::McpAuth),
-            "snip" => Some(ToolName::Snip),
-            "send_message" => Some(ToolName::SendMessage),
-            "monitor" => Some(ToolName::Monitor),
-            "brief" => Some(ToolName::Brief),
-            "workflow" => Some(ToolName::Workflow),
-            "memory" => Some(ToolName::Memory),
-            "self_config" => Some(ToolName::SelfConfig),
-            "mcp_list_servers" => Some(ToolName::McpListServers),
-            "mcp_list_tools" => Some(ToolName::McpListTools),
-            "mcp_tool_info" => Some(ToolName::McpToolInfo),
-            "mcp_search_tools" => Some(ToolName::McpSearchTools),
-            "mcp_restart_server" => Some(ToolName::McpRestartServer),
-            "mcp_refresh" => Some(ToolName::McpRefresh),
-            "mcp_list_resources" => Some(ToolName::McpListResources),
-            "mcp_read_resource" => Some(ToolName::McpReadResource),
-            "mcp_list_prompts" => Some(ToolName::McpListPrompts),
-            "mcp_get_prompt" => Some(ToolName::McpGetPrompt),
+            "RepoMap" => Some(ToolName::RepoMap),
+            "NextEdit" => Some(ToolName::NextEdit),
+            "GitInsight" => Some(ToolName::GitInsight),
+            "GitRewind" => Some(ToolName::GitRewind),
+            "GitCommitAttribution" => Some(ToolName::GitCommitAttribution),
+            "GitAutofixPr" => Some(ToolName::GitAutofixPr),
+            "GitPrSubscribe" => Some(ToolName::GitPrSubscribe),
+            "GhPrComments" => Some(ToolName::GhPrComments),
+            "SuggestPr" => Some(ToolName::SuggestPr),
+            "EnterPlanMode" => Some(ToolName::EnterPlanMode),
+            "ExitPlanMode" => Some(ToolName::ExitPlanMode),
+            "EnterWorktree" => Some(ToolName::EnterWorktree),
+            "ExitWorktree" => Some(ToolName::ExitWorktree),
+            "TaskGet" => Some(ToolName::TaskGet),
+            "TaskList" => Some(ToolName::TaskList),
+            "TaskUpdate" => Some(ToolName::TaskUpdate),
+            "TaskOutput" => Some(ToolName::TaskOutput),
+            "TaskStop" => Some(ToolName::TaskStop),
+            "BashTaskOutput" => Some(ToolName::BashTaskOutput),
+            "KillShell" => Some(ToolName::KillShell),
+            "Wait" => Some(ToolName::Wait),
+            "CronCreate" => Some(ToolName::CronCreate),
+            "CronList" => Some(ToolName::CronList),
+            "CronDelete" => Some(ToolName::CronDelete),
+            "BackgroundTask" => Some(ToolName::BackgroundTask),
+            "RemoteTrigger" => Some(ToolName::RemoteTrigger),
+            "ScheduleWakeup" => Some(ToolName::ScheduleWakeup),
+            "AskUserQuestion" => Some(ToolName::AskUserQuestion),
+            "ToolSearch" => Some(ToolName::ToolSearch),
+            "McpAuth" => Some(ToolName::McpAuth),
+            "Snip" => Some(ToolName::Snip),
+            "SendMessage" => Some(ToolName::SendMessage),
+            "Monitor" => Some(ToolName::Monitor),
+            "Brief" => Some(ToolName::Brief),
+            "WorkflowTool" => Some(ToolName::WorkflowTool),
+            "Memory" => Some(ToolName::Memory),
+            "SelfConfig" => Some(ToolName::SelfConfig),
+            "McpListServers" => Some(ToolName::McpListServers),
+            "McpListTools" => Some(ToolName::McpListTools),
+            "McpToolInfo" => Some(ToolName::McpToolInfo),
+            "McpSearchTools" => Some(ToolName::McpSearchTools),
+            "McpRestartServer" => Some(ToolName::McpRestartServer),
+            "McpRefresh" => Some(ToolName::McpRefresh),
+            "McpListResources" => Some(ToolName::McpListResources),
+            "McpReadResource" => Some(ToolName::McpReadResource),
+            "McpListPrompts" => Some(ToolName::McpListPrompts),
+            "McpGetPrompt" => Some(ToolName::McpGetPrompt),
 
             _ => None,
         }
@@ -289,22 +309,20 @@ impl ToolName {
             // 搜索/导航
             ToolName::Grep,
             ToolName::Glob,
-            ToolName::ListDir,
+            ToolName::LS,
             ToolName::LSP,
             ToolName::WebSearch,
             ToolName::WebFetch,
             // 执行
             ToolName::Bash,
-            ToolName::RunTests,
             // 代理/任务
             ToolName::Agent,
             ToolName::Skill,
             ToolName::Todo,
             // 分析
-            ToolName::GetDiagnostics,
             ToolName::CodebaseSearch,
             ToolName::ProjectMap,
-            ToolName::CodeGraph,
+            ToolName::RepoMap,
             ToolName::NextEdit,
             // Git/GitHub
             ToolName::GitInsight,
@@ -324,6 +342,9 @@ impl ToolName {
             ToolName::TaskList,
             ToolName::TaskUpdate,
             ToolName::TaskOutput,
+            ToolName::TaskStop,
+            ToolName::BashTaskOutput,
+            ToolName::KillShell,
             // 调度
             ToolName::Wait,
             ToolName::CronCreate,
@@ -340,7 +361,7 @@ impl ToolName {
             ToolName::SendMessage,
             ToolName::Monitor,
             ToolName::Brief,
-            ToolName::Workflow,
+            ToolName::WorkflowTool,
             ToolName::Memory,
             ToolName::SelfConfig,
             // MCP
@@ -365,17 +386,17 @@ impl ToolName {
                 | ToolName::ReadManyFiles
                 | ToolName::Grep
                 | ToolName::Glob
-                | ToolName::ListDir
+                | ToolName::LS
                 | ToolName::CodebaseSearch
                 | ToolName::ProjectMap
-                | ToolName::CodeGraph
-                | ToolName::GetDiagnostics
+                | ToolName::RepoMap
                 | ToolName::LSP
                 | ToolName::WebSearch
                 | ToolName::WebFetch
                 | ToolName::ToolSearch
                 | ToolName::TaskGet
                 | ToolName::TaskList
+                | ToolName::BashTaskOutput
                 | ToolName::Monitor
                 | ToolName::Brief
                 | ToolName::Memory
@@ -396,7 +417,7 @@ impl ToolName {
 
     /// 判断是否是执行工具
     pub fn is_execute_tool(&self) -> bool {
-        matches!(self, ToolName::Bash | ToolName::RunTests)
+        matches!(self, ToolName::Bash)
     }
 }
 
@@ -412,16 +433,155 @@ impl AsRef<str> for ToolName {
     }
 }
 
+impl ToolName {
+    /// 面向用户的工具分组（`/tools` 的展示顺序由调用方的分组表决定）。
+    ///
+    /// 这个 `match` 必须穷尽：新增一个工具时编译器会逼你给它归类，
+    /// 而不是让 `/tools` 静默漏掉它 —— 手写清单已经漂移过不止一次。
+    pub fn category(&self) -> &'static str {
+        match self {
+            // 文件操作
+            ToolName::Read
+            | ToolName::ReadManyFiles
+            | ToolName::Write
+            | ToolName::Edit
+            | ToolName::SmartEdit
+            | ToolName::MultiEdit
+            | ToolName::NotebookRead
+            | ToolName::NotebookEdit => "Files",
+            // 搜索/导航
+            ToolName::Grep
+            | ToolName::Glob
+            | ToolName::LS
+            | ToolName::LSP
+            | ToolName::CodebaseSearch
+            | ToolName::ProjectMap
+            | ToolName::RepoMap
+            | ToolName::NextEdit
+            | ToolName::ToolSearch
+            | ToolName::Snip => "Search",
+            // 执行
+            ToolName::Bash => "Execution",
+            // 代理/任务
+            ToolName::Agent
+            | ToolName::Skill
+            | ToolName::Todo
+            | ToolName::TaskGet
+            | ToolName::TaskList
+            | ToolName::TaskUpdate
+            | ToolName::TaskOutput
+            | ToolName::TaskStop
+            | ToolName::BashTaskOutput
+            | ToolName::KillShell
+            | ToolName::SendMessage
+            | ToolName::Brief => "Agents & tasks",
+            // 模式切换
+            ToolName::EnterPlanMode
+            | ToolName::ExitPlanMode
+            | ToolName::EnterWorktree
+            | ToolName::ExitWorktree => "Plan & worktree",
+            // Web
+            ToolName::WebFetch | ToolName::WebSearch => "Web",
+            // Git/GitHub
+            ToolName::GitInsight
+            | ToolName::GitRewind
+            | ToolName::GitCommitAttribution
+            | ToolName::GitAutofixPr
+            | ToolName::GitPrSubscribe
+            | ToolName::GhPrComments
+            | ToolName::SuggestPr => "Git",
+            // 调度
+            ToolName::Wait
+            | ToolName::CronCreate
+            | ToolName::CronList
+            | ToolName::CronDelete
+            | ToolName::BackgroundTask
+            | ToolName::RemoteTrigger
+            | ToolName::ScheduleWakeup
+            | ToolName::Monitor => "Scheduling",
+            // MCP
+            ToolName::McpAuth
+            | ToolName::McpListServers
+            | ToolName::McpListTools
+            | ToolName::McpToolInfo
+            | ToolName::McpSearchTools
+            | ToolName::McpRestartServer
+            | ToolName::McpRefresh
+            | ToolName::McpListResources
+            | ToolName::McpReadResource
+            | ToolName::McpListPrompts
+            | ToolName::McpGetPrompt => "MCP",
+            // 其他
+            ToolName::AskUserQuestion
+            | ToolName::WorkflowTool
+            | ToolName::Memory
+            | ToolName::SelfConfig => "Other",
+        }
+    }
+}
+
 /// 获取所有内置工具名称
 pub fn all_builtin_tool_names() -> Vec<&'static str> {
     ToolName::all_builtin().iter().map(|t| t.as_str()).collect()
 }
 
-/// 从字符串获取规范化的工具名称（别名归一到 `ToolName`）
+/// 把工具名折叠成「忽略大小写」的比较键。
+///
+/// 注册名是 PascalCase，模型和用户偶尔会写成 `todowrite` 这种全小写。
+/// 折叠大小写后这些拼法就统一了。
+///
+/// 刻意**不**折叠下划线：`smart_edit` 是改名前的旧注册名，本次改名是硬切换，
+/// 它应该落回「未知工具名」而不是被悄悄纠正 —— 否则用户改了名、
+/// 旧配置却继续生效，排查起来最难。
+fn fold_tool_name(name: &str) -> String {
+    name.to_lowercase()
+}
+
+/// 把工具名归一到**注册名**（只认精确注册名）。
+///
+/// 精确匹配，找不到就原样返回。这个"原样返回"是刻意的：
+/// 执行器要用它区分"模型拼错了名字"（→ 报 `Unknown tool`）和
+/// "真的叫这个名字的插件/MCP 工具"（→ 照常执行）。
+///
+/// 所以它**不做大小写折叠** —— `read` 不是 `Read` 的别名，是拼错的写法。
+/// 需要"认出同一个工具"的场合（渲染、分类、只读工具判定）用
+/// [`resolve_registered_tool_name`]；需要"按用户输入找注册名"的场合
+/// （`/permissions add`、hook matcher）用 [`find_builtin_tool_name`]。
 pub fn canonical_tool_name(name: &str) -> String {
     ToolName::from_str(name)
         .map(|t| t.as_str().to_string())
         .unwrap_or_else(|| name.to_string())
+}
+
+/// 按「忽略大小写」的规则查找注册名。
+///
+/// 供用户手输工具名的场合兜底（`/permissions add`、hook matcher 等）。
+/// 找不到时返回 `None` —— 调用方应保留原样，而不是猜一个。
+pub fn find_builtin_tool_name(name: &str) -> Option<&'static str> {
+    let wanted = fold_tool_name(name);
+    builtin_names_lowercase().get(&wanted).copied()
+}
+
+/// 把工具名解析成**注册名**（忽略大小写），找不到就原样返回。
+///
+/// 这是渲染层该用的入口：模型偶尔把注册名写成全小写（`todowrite`）或
+/// 换个大小写（`WEBFETCH`），渲染层要照旧认出同一个工具。
+///
+/// 与 [`canonical_tool_name`] 的区别：
+/// - `canonical_tool_name` 只认精确注册名，找不到就原样返回（执行器用 ——
+///   它必须能区分"拼错的名字"和"真的叫这个的插件工具"）；
+/// - 这个**大小写不敏感**，专门给"只管认出来就行"的场合（UI 渲染），
+///   返回值一定是注册名，调用方可以放心地按注册名写 match arm。
+///
+/// 用法：
+/// ```ignore
+/// match resolve_registered_tool_name(&tc.function.name) {
+///     "TodoWrite" => { /* … */ }
+///     _ => { /* … */ }
+/// }
+/// ```
+pub fn resolve_registered_tool_name(name: &str) -> &str {
+    find_builtin_tool_name(name).unwrap_or(name)
 }
 
 /// 判断工具名是否属于编辑类工具（只认注册名）
@@ -449,8 +609,21 @@ mod alias_tests {
         assert_eq!(canonical_tool_name("Bash"), "Bash");
         assert_eq!(canonical_tool_name("Agent"), "Agent");
         assert_eq!(canonical_tool_name("CodebaseSearch"), "CodebaseSearch");
-        assert_eq!(canonical_tool_name("smart_edit"), "smart_edit");
+        assert_eq!(canonical_tool_name("SmartEdit"), "SmartEdit");
         assert_eq!(canonical_tool_name("TodoWrite"), "TodoWrite");
+    }
+
+    #[test]
+    fn verification_commands_do_not_have_separate_builtin_tools() {
+        let names = all_builtin_tool_names();
+        for retired in ["RunTests", "GetDiagnostics"] {
+            assert!(ToolName::from_str(retired).is_none());
+            assert!(find_builtin_tool_name(retired).is_none());
+            assert!(!names.contains(&retired));
+            assert!(!is_read_only_tool_name(retired));
+        }
+        assert!(ToolName::Bash.is_execute_tool());
+        assert!(!ToolName::Bash.is_read_only());
     }
 
     #[test]
@@ -473,10 +646,10 @@ mod alias_tests {
     fn edit_tool_detection_covers_all_registered_edit_tools() {
         // 注册名
         assert!(is_edit_tool_name("Edit"));
-        assert!(is_edit_tool_name("smart_edit"));
-        assert!(is_edit_tool_name("multi_edit"));
+        assert!(is_edit_tool_name("SmartEdit"));
+        assert!(is_edit_tool_name("MultiEdit"));
         assert!(is_edit_tool_name("Write"));
-        assert!(is_edit_tool_name("notebook_edit"));
+        assert!(is_edit_tool_name("NotebookEdit"));
         // 非编辑工具
         assert!(!is_edit_tool_name("Read"));
         assert!(!is_edit_tool_name("Grep"));
@@ -488,12 +661,124 @@ mod alias_tests {
         assert!(is_read_only_tool_name("Grep"));
         assert!(is_read_only_tool_name("CodebaseSearch"));
         assert!(is_read_only_tool_name("ProjectMap"));
-        assert!(is_read_only_tool_name("CodeGraph"));
-        assert!(is_read_only_tool_name("get_diagnostics"));
-        assert!(is_read_only_tool_name("ListDir"));
+        assert!(!is_read_only_tool_name("CodeGraph"));
+        assert!(!is_read_only_tool_name("GetDiagnostics"));
+        assert!(is_read_only_tool_name("LS"));
         // 编辑工具不是只读
         assert!(!is_read_only_tool_name("Edit"));
         assert!(!is_read_only_tool_name("Write"));
+    }
+
+    /// 工具名统一用 PascalCase（对标 Claude Code）。
+    ///
+    /// 这条不变量不是为了好看：LLM 靠工具名识别工具，snake_case 与
+    /// PascalCase 混排会让模型在 `multi_edit` / `MultiEdit` 之间摇摆，
+    /// 而错的那个名字在注册表里根本不存在 —— 调用会直接失败。
+    /// `LS` / `LSP` 是例外：缩写本身就是 PascalCase 的写法。
+    #[test]
+    fn every_registered_name_is_pascal_case() {
+        for tool in ToolName::all_builtin() {
+            let name = tool.as_str();
+            assert!(
+                name.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+                "工具名 {name} 必须以大写字母开头"
+            );
+            assert!(
+                !name.contains('_'),
+                "工具名 {name} 不该含下划线（应写 {name} 的 PascalCase 形式）"
+            );
+        }
+    }
+
+    /// 旧的下划线写法不再是别名 —— 改名是硬切换。
+    ///
+    /// 保留旧名兼容看起来友好，实际更糟：用户改了名而旧配置继续生效，
+    /// 出问题时排查方向完全相反。所以旧名必须原样落回「未知工具名」。
+    #[test]
+    fn legacy_snake_case_names_are_not_aliases() {
+        for legacy in [
+            "smart_edit",
+            "multi_edit",
+            "notebook_read",
+            "read_many_files",
+            "get_diagnostics",
+            "task_get",
+            "tool_search",
+            "ask_user_question",
+            "enter_plan_mode",
+            "mcp_list_servers",
+        ] {
+            assert!(
+                ToolName::from_str(legacy).is_none(),
+                "{legacy} 是改名前的旧名，不该再被认作注册名"
+            );
+        }
+    }
+
+    /// 大小写漂移能被纠正 —— 模型偶尔会写成全小写。
+    #[test]
+    fn lowercase_spellings_resolve_to_the_registered_name() {
+        assert_eq!(find_builtin_tool_name("todowrite"), Some("TodoWrite"));
+        assert_eq!(find_builtin_tool_name("read"), Some("Read"));
+        assert_eq!(find_builtin_tool_name("GREP"), Some("Grep"));
+        assert_eq!(find_builtin_tool_name("multiedit"), Some("MultiEdit"));
+        // 下划线差异不算大小写漂移
+        assert_eq!(find_builtin_tool_name("multi_edit"), None);
+        // 未注册的名字原样落回
+        assert_eq!(find_builtin_tool_name("mcp__github"), None);
+        assert_eq!(find_builtin_tool_name("view_file"), None);
+    }
+
+    /// 渲染层的入口：大小写漂移解析回**注册名**，未注册的名字原样返回。
+    ///
+    /// 这条是 UI 敢用 PascalCase 写 match arm 的前提 ——
+    /// arm 只写注册名，模型写成 `todowrite` 也能命中。
+    #[test]
+    fn resolve_registered_tool_name_returns_the_registered_name() {
+        // 大小写漂移 → 注册名
+        assert_eq!(find_builtin_tool_name("TODOWRITE"), Some("TodoWrite"));
+        assert_eq!(find_builtin_tool_name("todowrite"), Some("TodoWrite"));
+        assert_eq!(resolve_registered_tool_name("todowrite"), "TodoWrite");
+        assert_eq!(resolve_registered_tool_name("TodoWrite"), "TodoWrite");
+        assert_eq!(resolve_registered_tool_name("TODOWRITE"), "TodoWrite");
+        assert_eq!(resolve_registered_tool_name("webfetch"), "WebFetch");
+        assert_eq!(resolve_registered_tool_name("GREP"), "Grep");
+        // 注册名原样返回
+        assert_eq!(resolve_registered_tool_name("Read"), "Read");
+        // 未注册的名字原样返回（插件工具名、MCP 工具名）
+        assert_eq!(
+            resolve_registered_tool_name("complete_task"),
+            "complete_task"
+        );
+        assert_eq!(
+            resolve_registered_tool_name("mcp__github__issue"),
+            "mcp__github__issue"
+        );
+        // 旧的 snake_case 别名**不**被当成注册名 —— 它不是别名，是拼错的名字。
+        assert_eq!(resolve_registered_tool_name("web_fetch"), "web_fetch");
+    }
+
+    /// 三个归一函数的分工是**明确**的，不能互相顶替。
+    ///
+    /// - `canonical_tool_name`：精确注册名，未知原样返回（执行器用 ——
+    ///   要区分"拼错了"和"插件真叫这个"）；
+    /// - `find_builtin_tool_name`：忽略大小写地**查找**注册名，找不到给 None；
+    /// - `resolve_registered_tool_name`：忽略大小写地**解析**成注册名，
+    ///   找不到原样返回（渲染层用 —— arm 只写注册名）。
+    #[test]
+    fn the_three_normalizers_have_distinct_contracts() {
+        // 精确：大小写不同就不是注册名，原样返回
+        assert_eq!(canonical_tool_name("Read"), "Read");
+        assert_eq!(canonical_tool_name("read"), "read");
+        assert_eq!(canonical_tool_name("web_fetch"), "web_fetch");
+
+        // 查找：大小写不同也找得到注册名
+        assert_eq!(find_builtin_tool_name("read"), Some("Read"));
+        assert_eq!(find_builtin_tool_name("web_fetch"), None);
+
+        // 解析：大小写不同 → 注册名；不是注册名 → 原样
+        assert_eq!(resolve_registered_tool_name("read"), "Read");
+        assert_eq!(resolve_registered_tool_name("web_fetch"), "web_fetch");
     }
 }
 

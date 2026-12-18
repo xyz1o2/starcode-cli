@@ -3,7 +3,7 @@ use std::process::Command;
 pub fn get_git_info() -> Option<(String, String)> {
     // Check if we are in a git repo
     let status_output = Command::new("git")
-        .args(&["status", "--porcelain", "-b"])
+        .args(["status", "--porcelain", "-b"])
         .output()
         .ok()?;
 
@@ -17,11 +17,7 @@ pub fn get_git_info() -> Option<(String, String)> {
     // First line contains branch info: ## main...origin/main [ahead 1]
     let first_line = lines.next()?;
 
-    let branch_info = if let Some(info) = first_line.strip_prefix("## ") {
-        info
-    } else {
-        return None;
-    };
+    let branch_info = first_line.strip_prefix("## ")?;
 
     // Parse branch name and remote status
     // Examples:
@@ -39,33 +35,7 @@ pub fn get_git_info() -> Option<(String, String)> {
         (branch_info, None)
     };
 
-    let mut status_flags = Vec::new();
-
-    // Check for dirty state (remaining lines)
-    let mut dirty = false;
-    if lines.next().is_some() {
-        dirty = true;
-    }
-
-    if dirty {
-        status_flags.push("*"); // Dirty symbol
-    }
-
-    // Parse remote info for ahead/behind
-    if let Some(remote) = remote_info {
-        if let Some(start) = remote.find('[') {
-            if let Some(end) = remote.find(']') {
-                let status_part = &remote[start + 1..end];
-                // e.g. ahead 1, behind 2, ahead 1, behind 2
-                if status_part.contains("ahead") {
-                    status_flags.push("↑");
-                }
-                if status_part.contains("behind") {
-                    status_flags.push("↓");
-                }
-            }
-        }
-    }
+    let dirty = lines.next().is_some();
 
     // Construct final branch string
     // e.g. "main" or "main *" or "main ↑"
@@ -87,7 +57,7 @@ pub fn get_git_info() -> Option<(String, String)> {
         if let Some(start) = remote.find('[') {
             if let Some(end) = remote.find(']') {
                 let status_part = &remote[start + 1..end];
-                detailed_status.push_str(" ");
+                detailed_status.push(' ');
                 detailed_status.push_str(status_part);
             }
         }

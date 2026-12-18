@@ -35,6 +35,46 @@ mod weights {
 
     // ── Indexing ─────────────────────────────────────────────────────────────
     pub const MIN_TOKEN_LEN: usize = 2;
+
+    /// 英文停用词 —— 不进倒排表。
+    ///
+    /// 以前没有停用词表，于是 `the` `is` `in` `and` `an` `it` 这些词全都
+    /// 进了索引。它们的 IDF 本该很低（几乎每个文件都有），但**数量巨大**：
+    /// 一个 500 行的文件里 `the` 可能出现 200 次，tf 一乘就把分数带跑了。
+    ///
+    /// 实测症状：搜「permission gate」，排第一的结果 `Matched terms` 是
+    /// `an, and, docs, in, is, it, no, permission, rs, star, to, with` ——
+    /// 十二个匹配词里十个是噪声。
+    ///
+    /// 中英文各自的虚词表分开维护：英文停用词不能误伤中文，
+    /// 中文虚词也不能误伤英文标识符。
+    pub const EN_STOPWORDS: &[&str] = &[
+        "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "did", "do", "does",
+        "for", "from", "had", "has", "have", "he", "her", "here", "him", "his", "how", "i", "if",
+        "in", "into", "is", "it", "its", "me", "my", "no", "not", "of", "on", "or", "our", "out",
+        "over", "own", "s", "she", "should", "so", "some", "such", "than", "that", "the", "their",
+        "them", "then", "there", "these", "they", "this", "those", "to", "up", "very", "was", "we",
+        "were", "what", "when", "where", "which", "while", "who", "whom", "why", "will", "with",
+        "would", "you", "your", "us", "am", "been", "being", "does", "doing", "done", "each",
+        "few", "more", "most", "other", "same", "shall", "should", "some", "such", "only", "just",
+        "also", "any", "both", "because", "before", "between", "during", "through", "under",
+        "until", "against", "about", "above", "below", "down", "off", "again", "further", "then",
+        "once",
+    ];
+
+    /// 中文虚词 —— 单字与双字的高频功能词。
+    ///
+    /// 与英文停用词分开：中文虚词在代码里几乎不出现（代码标识符是英文），
+    /// 但**中文注释**里满是它们。不滤掉的话，查「在哪里」会把所有含
+    /// 「在」的注释都拉进来。
+    pub const CJK_STOPWORDS: &[&str] = &[
+        "的", "了", "和", "是", "在", "有", "我", "你", "他", "她", "它", "们", "这", "那", "哪",
+        "个", "什", "么", "怎", "么", "样", "吗", "呢", "吧", "啊", "与", "及", "或", "而", "但",
+        "却", "就", "都", "还", "也", "很", "太", "更", "最", "会", "能", "要", "把", "被", "给",
+        "让", "从", "到", "向", "对", "于", "为", "以", "其", "此", "该", "着", "过", "地", "得",
+        "之", "并", "且", "如", "若", "所", "因", "由", "请", "帮", "我", "想", "要", "看", "查",
+        "找", "下", "一下",
+    ];
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +92,12 @@ pub struct SearchResult {
 struct DocumentEntry {
     path: String,
     chunks: Vec<CodeChunk>,
+    /// 该文档是否贡献过任何 CJK token。
+    ///
+    /// 单独记在文档上，是为了让 `cjk_doc_count` 能在删除时**精确**递减 ——
+    /// 只留一个全局 sticky 布尔的话，删掉最后一个中文文档后标志仍是 true，
+    /// 而诊断会据此说"这个代码库有中文"，那是在骗模型。
+    has_cjk: bool,
 }
 
 #[derive(Clone)]
@@ -65,6 +111,9 @@ pub struct SearchEngine {
     path_to_doc: HashMap<String, usize>,
     // Document frequencies: word -> count of documents containing it
     doc_freqs: HashMap<String, usize>,
+    // 贡献了 CJK token 的文档数。`has_cjk_token` 由它派生（`> 0`），
+    // 这样删除文档时能精确递减，而不是留一个永不复位的 sticky 布尔。
+    cjk_doc_count: usize,
     // 注意：没有 `total_docs` 字段 —— 它由 `documents.len()` 派生。
     // 维护一个独立计数器在增量删除下极易与实际文档数脱节，而 IDF 依赖它。
 }
@@ -74,6 +123,25 @@ struct QueryProfile {
     base_terms: Vec<String>,
     expanded_terms: Vec<String>,
     phrases: Vec<String>,
+}
+
+/// 该字符是否属于「需要按字切分」的语言（CJK 表意文字 + 日文假名 + 谚文）。
+///
+/// **单一事实源** —— 以前这个判定在 `search_engine.rs` 和
+/// `tool_call_builders.rs` 各写了一份，且两处范围不同：
+/// 索引侧含假名与谚文，关键词侧只有基本汉字区。于是"提取时算中文、
+/// 索引时不算中文"的 token 会凭空消失，而两边谁也说不清。
+///
+/// 现在只有这一个定义，两侧都调它。
+pub fn is_cjk_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3040..=0x30FF   // 平假名 / 片假名
+        | 0x3400..=0x4DBF // 扩展 A
+        | 0x4E00..=0x9FFF // 基本区
+        | 0xF900..=0xFAFF // 兼容表意文字
+        | 0xAC00..=0xD7AF // 谚文音节
+        | 0x20000..=0x2A6DF // 扩展 B
+    )
 }
 
 /// Options controlling the search behaviour.
@@ -114,6 +182,29 @@ impl SearchOptions {
     }
 }
 
+/// 一次查询的诊断信息。
+///
+/// 零结果本身不是可执行信息 —— 模型只会把 "No relevant code found" 理解成
+/// "这个功能不存在"。诊断把"为什么没命中"拆成几种可区分的原因，
+/// 每一种都能对应一个明确的下一步动作。
+#[derive(Debug, Clone)]
+pub struct QueryDiagnosis {
+    /// 查询的 base_terms 有多少比例在倒排表里存在（0.0~1.0）。
+    pub term_coverage: f64,
+    /// 索引里是否含有任何 CJK token。
+    pub index_has_cjk_token: bool,
+    /// 索引里 CJK token 占比。
+    pub index_cjk_token_ratio: f64,
+    /// 所有 base_terms 是否都是 CJK 词（不含英文）。
+    pub query_is_pure_cjk: bool,
+}
+
+impl Default for SearchEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SearchEngine {
     pub fn new() -> Self {
         Self {
@@ -121,6 +212,7 @@ impl SearchEngine {
             documents: Vec::new(),
             path_to_doc: HashMap::new(),
             doc_freqs: HashMap::new(),
+            cjk_doc_count: 0,
         }
     }
 
@@ -134,6 +226,98 @@ impl SearchEngine {
         self.documents.len()
     }
 
+    /// 索引里是否存在任何 CJK token。
+    ///
+    /// 用于零结果分类：如果用户查询是纯 CJK 而 `has_cjk_token == false`，
+    /// 说明索引是纯英文代码库，查询词在数学上不可能命中 —— 这是零结果的一个
+    /// 明确、可解释的原因，也是触发侧需要知道的信息。
+    pub fn has_cjk_token(&self) -> bool {
+        self.cjk_doc_count > 0
+    }
+
+    /// 该查询的 base_terms 有多少比例在索引里实际存在（召回率）。
+    ///
+    /// 0.0 = 每个词都查无此人，1.0 = 所有词都在倒排表里。用于区分
+    /// "查询词有效但恰好没命中" 与 "查询词本身就不在索引里"。
+    pub fn term_coverage(&self, terms: &[String]) -> f64 {
+        if terms.is_empty() {
+            return 0.0;
+        }
+        let covered = terms
+            .iter()
+            .filter(|t| self.index.contains_key(t.as_str()))
+            .count();
+        covered as f64 / terms.len() as f64
+    }
+
+    /// 该索引里 CJK token 占总 token 数的比例（0~1）。
+    ///
+    /// 索引几乎全是英文代码时 <0.05，混有大量中文注释/文档时明显更高。
+    pub fn cjk_token_ratio(&self) -> f64 {
+        let total: usize = self.index.values().map(|v| v.len()).sum();
+        if total == 0 {
+            return 0.0;
+        }
+        let cjk: usize = self
+            .index
+            .iter()
+            .filter(|(t, _)| t.chars().any(Self::is_cjk_char))
+            .map(|(_, v)| v.len())
+            .sum();
+        cjk as f64 / total as f64
+    }
+
+    /// 索引里最常见的**标识符**（按文档数排序）。
+    ///
+    /// 用途：给查询改写当"词表锚点"（lexical anchoring）。中文需求要翻成
+    /// 英文标识符，光靠模型猜会猜偏 —— "缺点" 可能被译成
+    /// `limitation`/`drawback`/`weakness`，而这个仓库实际用的是
+    /// `gap`/`known_issues`/`todo`。把仓库自己的词摆进提示词，模型就能
+    /// **挑仓库真有的词**，而不是凭空造词。
+    ///
+    /// 对标 Windsurf FastContext 的做法：*Lexical Anchoring — extract exact
+    /// candidate filenames, path tokens, and literal terms from the local repo*，
+    /// 然后 *pass local chunks, anchors, and the hotspot map to [the model]*。
+    ///
+    /// 只收"长得像标识符"的词（含 `_` 或含大写字母）；纯英文单词（注释里
+    /// 的 the/handle/error）不算 —— 那是词，不是这个仓库的**命名**。
+    pub fn identifier_vocabulary(&self, limit: usize) -> Vec<String> {
+        let mut candidates: Vec<(String, usize)> = self
+            .index
+            .keys()
+            .filter(|token| {
+                token.chars().count() >= 4
+                    && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && (token.contains('_') || token.chars().any(|c| c.is_ascii_uppercase()))
+            })
+            .map(|token| {
+                let df = self.doc_freqs.get(token).copied().unwrap_or(1);
+                (token.clone(), df)
+            })
+            .collect();
+        // 文档数多的词更可能是这个仓库的"主干命名"；同频按字典序，保证稳定。
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        candidates.truncate(limit);
+        candidates.into_iter().map(|(token, _)| token).collect()
+    }
+
+    /// 从一组查询词算诊断信息。
+    pub fn diagnosis_from_terms(&self, terms: &[String]) -> QueryDiagnosis {
+        // "纯 CJK" = 每个词都含 CJK 字符，且不含任何 ASCII 字母。
+        // 只有 ASCII 数字/符号不算英文词，但也不算 CJK 词，所以整体判定
+        // 仍然是"这个词是中文的"。
+        let query_is_pure_cjk = !terms.is_empty()
+            && terms.iter().all(|t| {
+                t.chars().any(Self::is_cjk_char) && !t.chars().any(|c| c.is_ascii_alphabetic())
+            });
+        QueryDiagnosis {
+            term_coverage: self.term_coverage(terms),
+            index_has_cjk_token: self.has_cjk_token(),
+            index_cjk_token_ratio: self.cjk_token_ratio(),
+            query_is_pure_cjk,
+        }
+    }
+
     /// 所有已索引文档内容的总字节数（供预算核算与状态展示）。
     pub fn total_bytes(&self) -> u64 {
         self.documents
@@ -144,6 +328,19 @@ impl SearchEngine {
     }
 
     /// 该路径是否已在索引中。
+    /// 取某个文件的所有 chunk。
+    ///
+    /// 字面召回通道需要它：ripgrep 命中的是**文件**，而检索结果是**块**。
+    /// 没有这个转换，字面命中但语义没召回的文件就只能带一个空块进结果 ——
+    /// 那等于没有召回。
+    pub fn document_chunks(&self, path: &str) -> Vec<CodeChunk> {
+        self.path_to_doc
+            .get(path)
+            .and_then(|doc_id| self.documents.get(*doc_id))
+            .map(|entry| entry.chunks.clone())
+            .unwrap_or_default()
+    }
+
     pub fn contains_document(&self, path: &str) -> bool {
         self.path_to_doc.contains_key(path)
     }
@@ -196,14 +393,23 @@ impl SearchEngine {
         self.path_to_doc.insert(file_path.clone(), doc_id);
 
         let mut doc_words = HashSet::new();
+        let mut doc_has_cjk = false;
         for (chunk_id, chunk) in chunks.iter().enumerate() {
             for word in self.chunk_words(&file_path, chunk) {
+                // 先判 CJK 再收进 `doc_words`：`insert` 会把 `word` 移走，
+                // 之后再用 `word.chars()` 就是 use-after-move。
+                if word.chars().any(Self::is_cjk_char) {
+                    doc_has_cjk = true;
+                }
                 self.index
                     .entry(word.clone())
                     .or_default()
                     .push((doc_id, chunk_id));
                 doc_words.insert(word);
             }
+        }
+        if doc_has_cjk {
+            self.cjk_doc_count += 1;
         }
         for word in doc_words {
             *self.doc_freqs.entry(word).or_default() += 1;
@@ -212,6 +418,7 @@ impl SearchEngine {
         self.documents.push(DocumentEntry {
             path: file_path,
             chunks,
+            has_cjk: doc_has_cjk,
         });
     }
 
@@ -260,7 +467,11 @@ impl SearchEngine {
 
         // 2. swap-remove：末尾元素填坑，并修正它的 doc_id。
         let last_id = self.documents.len() - 1;
+        let removed_had_cjk = self.documents[removed_id].has_cjk;
         self.documents.swap_remove(removed_id);
+        if removed_had_cjk {
+            self.cjk_doc_count = self.cjk_doc_count.saturating_sub(1);
+        }
         if removed_id != last_id {
             // 被移动的文档现在位于 removed_id，倒排表里的 doc_id 必须跟着改。
             let moved_path = self.documents[removed_id].path.clone();
@@ -416,7 +627,7 @@ impl SearchEngine {
         let mut results: Vec<SearchResult> = scores
             .into_iter()
             .map(|((doc_id, chunk_id), score)| {
-                let DocumentEntry { path, chunks } = &self.documents[doc_id];
+                let DocumentEntry { path, chunks, .. } = &self.documents[doc_id];
                 let chunk = chunks[chunk_id].clone();
 
                 let mut final_score = score;
@@ -569,6 +780,11 @@ impl SearchEngine {
         }
     }
 
+    /// 只提取 base_terms —— 供诊断使用，不跑扩写。
+    pub fn extract_base_terms(&self, query: &str) -> Vec<String> {
+        self.tokenize(query)
+    }
+
     /// Expand query terms using **co-occurrence within the actual index**.
     ///
     /// For each base term we look at the top-N chunks that contain it, collect
@@ -634,21 +850,115 @@ impl SearchEngine {
     fn tokenize(&self, text: &str) -> Vec<String> {
         let mut out = HashSet::new();
         for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-            let raw_lower = raw.to_lowercase();
-            Self::push_token(&mut out, &raw_lower);
-
-            for part in raw_lower.split(['_', '-']) {
-                Self::push_token(&mut out, part);
+            // CJK 连续段单独处理：中文没有空格，整段会被切成**一个** token
+            // （「错误处理」→ `["错误处理"]`）。于是查「错误」时，代码里写的是
+            // `handle_error` 就永远命中不了 —— 跨语言召回直接归零。
+            //
+            // 这里用 bigram + 单字切分，不需要词典也不需要外部依赖：
+            // 「错误处理」→ `错误` `误处` `处理` + `错` `误` `处` `理`。
+            // bigram 承载主要的区分度，单字兜住「处」这种单独出现的字。
+            let (cjk_parts, non_cjk) = Self::split_cjk(raw);
+            for part in cjk_parts {
+                Self::push_cjk_tokens(&mut out, &part);
             }
 
-            for part in Self::split_camel_case(raw) {
-                Self::push_token(&mut out, &part);
+            for part in non_cjk {
+                let part_lower = part.to_lowercase();
+                Self::push_token(&mut out, &part_lower);
+
+                for sub in part_lower.split(['_', '-']) {
+                    Self::push_token(&mut out, sub);
+                }
+
+                for sub in Self::split_camel_case(&part) {
+                    Self::push_token(&mut out, &sub);
+                }
             }
         }
+
+        Self::strip_stopwords(&mut out);
 
         let mut tokens: Vec<String> = out.into_iter().collect();
         tokens.sort();
         tokens
+    }
+
+    /// 把一段文本拆成「CJK 连续段」与「非 CJK 段」。
+    ///
+    /// CJK 判定覆盖中日韩表意文字与假名 —— 这些语言都不靠空格分词，
+    /// 拉丁字母与数字则继续走原来的按分隔符 + camelCase 的路径。
+    fn split_cjk(text: &str) -> (Vec<String>, Vec<String>) {
+        let mut cjk = Vec::new();
+        let mut other = Vec::new();
+        let mut current = String::new();
+        // 当前累积段是不是 CJK 段 —— 收尾时要按它决定 push 到哪一边
+        let mut current_is_cjk = false;
+
+        for ch in text.chars() {
+            let is_cjk = Self::is_cjk_char(ch);
+            if is_cjk != current_is_cjk {
+                if !current.is_empty() {
+                    if current_is_cjk {
+                        cjk.push(std::mem::take(&mut current));
+                    } else {
+                        other.push(std::mem::take(&mut current));
+                    }
+                }
+                current_is_cjk = is_cjk;
+            }
+            current.push(ch);
+        }
+        if !current.is_empty() {
+            if current_is_cjk {
+                cjk.push(current);
+            } else {
+                other.push(current);
+            }
+        }
+        (cjk, other)
+    }
+
+    /// 该字符是否属于「需要按字切分」的语言。
+    fn is_cjk_char(ch: char) -> bool {
+        is_cjk_char(ch)
+    }
+
+    /// 把一段 CJK 文本切成检索 token。
+    ///
+    /// 同时产出三种形态：
+    /// - **整串**（「错误处理」）—— 原文里就这么写时精确命中
+    /// - **bigram**（「错误」「误处」「处理」）—— 主要的区分度来源
+    /// - **单字**（「错」「误」…）—— 兜住只出现一次的字
+    ///
+    /// 单字会让倒排表膨胀，但短查询（「不动」）只有单字能兜住；召回优先，
+    /// 精度交给 RRF 融合与重排阶段消化。
+    fn push_cjk_tokens(tokens: &mut HashSet<String>, text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            return;
+        }
+
+        // 整串
+        tokens.insert(text.to_string());
+
+        // bigram
+        if chars.len() >= 2 {
+            for window in chars.windows(2) {
+                tokens.insert(window.iter().collect());
+            }
+        }
+
+        // 单字（兜底召回）
+        //
+        // 之前只有 len >= 3 时才产出单字，理由是"避免短词噪声淹没倒排表"。
+        // 但这导致 2 字查询（「又不」「不动」）只产出整串，命中不了代码里
+        // 单独出现的「不」或「动」—— 短查询反而召回更差。
+        //
+        // 现在**所有** CJK 段都产出单字。噪声由融合与重排阶段消化，
+        // 而不是在召回阶段提前丢弃（丢掉就再也找不回来了）。
+        for ch in &chars {
+            tokens.insert(ch.to_string());
+        }
     }
 
     fn push_token(tokens: &mut HashSet<String>, token: &str) {
@@ -656,6 +966,22 @@ impl SearchEngine {
         if token.chars().count() >= weights::MIN_TOKEN_LEN {
             tokens.insert(token.to_string());
         }
+    }
+
+    /// 该 token 是否是停用词（英文虚词 / 中文虚词）。
+    fn is_stopword(token: &str) -> bool {
+        weights::EN_STOPWORDS.contains(&token) || weights::CJK_STOPWORDS.contains(&token)
+    }
+
+    /// 从 token 集合里剔除停用词。
+    ///
+    /// **整集合都是停用词时原样保留** —— 否则查「the」或「是什么」
+    /// 会得到空查询，直接零命中。宁可召回一堆噪声，也好过没有结果。
+    fn strip_stopwords(tokens: &mut HashSet<String>) {
+        if tokens.iter().all(|t| Self::is_stopword(t)) {
+            return;
+        }
+        tokens.retain(|t| !Self::is_stopword(t));
     }
 
     fn split_camel_case(raw: &str) -> Vec<String> {
@@ -765,6 +1091,190 @@ mod tests {
             end_line: 1,
             context_header: None,
         }
+    }
+
+    /// CJK 分词：整串 + bigram + 单字。
+    ///
+    /// 中文没有空格，整段被切成**一个** token 是字法检索最大的短板 ——
+    /// 「错误处理」和「错误」互相搜不到。Bigram 是无词典方案里区分度最高的
+    /// 切法：既不引入外部依赖，也不会像单字那样把倒排表撑爆。
+    #[test]
+    fn cjk_text_is_split_into_bigrams_and_singles() {
+        let engine = SearchEngine::new();
+        let tokens = engine.tokenize("错误处理");
+
+        // 整串保留 —— 原文里就这么写时能精确命中
+        assert!(tokens.contains(&"错误处理".to_string()));
+        // bigram —— 主要区分度来源
+        assert!(tokens.contains(&"错误".to_string()));
+        assert!(tokens.contains(&"处理".to_string()));
+        assert!(tokens.contains(&"误处".to_string()));
+        // 单字 —— 兜住只出现一次的字
+        assert!(tokens.contains(&"错".to_string()));
+    }
+
+    /// 两字词也要产出单字兜底。
+    ///
+    /// 旧策略（len >= 3 才出单字）让「限流」只能整串命中；代码里写成
+    /// 「限」+「流」分散出现时零召回。召回阶段宁可多给候选，排序交给
+    /// RRF 融合与重排。
+    #[test]
+    fn short_cjk_terms_still_emit_single_char_fallbacks() {
+        let engine = SearchEngine::new();
+        let tokens = engine.tokenize("限流");
+        assert!(
+            tokens.contains(&"限流".to_string()),
+            "整串必须保留：{tokens:?}"
+        );
+        assert!(
+            tokens.contains(&"限".to_string()),
+            "单字兜底必须保留：{tokens:?}"
+        );
+        assert!(
+            tokens.contains(&"流".to_string()),
+            "单字兜底必须保留：{tokens:?}"
+        );
+    }
+
+    /// 英文分词路径不能被 CJK 改动影响。
+    ///
+    /// 这条是回归防线：CJK 支持是加法，不是替换 —— 原来的
+    /// 「按分隔符切 + 拆 snake_case + 拆 camelCase」必须一字不改。
+    #[test]
+    fn ascii_tokenization_is_unchanged() {
+        let engine = SearchEngine::new();
+        let tokens = engine.tokenize("user authentication");
+        assert_eq!(
+            tokens,
+            vec!["authentication".to_string(), "user".to_string()]
+        );
+
+        let snake = engine.tokenize("handle_error");
+        assert!(snake.contains(&"handle".to_string()));
+        assert!(snake.contains(&"error".to_string()));
+        assert!(snake.contains(&"handle_error".to_string()));
+
+        let camel = engine.tokenize("parseConfig");
+        assert!(camel.contains(&"parse".to_string()));
+        assert!(camel.contains(&"config".to_string()));
+    }
+
+    /// 混合文本：中文段与英文段各走各的路径，不互相污染。
+    #[test]
+    fn mixed_script_text_splits_on_script_boundaries() {
+        let engine = SearchEngine::new();
+        let tokens = engine.tokenize("错误 handle_error");
+        assert!(tokens.contains(&"错误".to_string()));
+        assert!(tokens.contains(&"handle".to_string()));
+        assert!(tokens.contains(&"error".to_string()));
+    }
+
+    // ── 零结果诊断 ────────────────────────────────────────────────────────
+    //
+    // 事故根因（旧 tool-io-token-audit §1.3）：中文提问撞纯英文代码库，
+    // 词法检索必然零命中。以前工具只回一句 "No relevant code found" ——
+    // 模型读到的信息量等同于"这个功能不存在"，于是换个说法再问一遍，
+    // 换个说法再问一遍。诊断要回答的是**为什么没命中**。
+
+    /// 纯英文索引 + 纯中文查询 = 数学上零命中，诊断必须点破这一点。
+    #[test]
+    fn cjk_query_against_an_english_index_is_diagnosed_as_a_language_mismatch() {
+        let mut engine = SearchEngine::new();
+        doc(&mut engine, "a.rs", &["fn handle_error() {}"]);
+
+        let terms = engine.extract_base_terms("错误处理");
+        let diagnosis = engine.diagnosis_from_terms(&terms);
+
+        assert!(
+            diagnosis.query_is_pure_cjk,
+            "纯中文查询必须被认出来：{diagnosis:?}"
+        );
+        assert!(
+            !diagnosis.index_has_cjk_token,
+            "纯英文索引不该有 CJK token：{diagnosis:?}"
+        );
+        assert_eq!(
+            diagnosis.term_coverage, 0.0,
+            "中文词在英文索引里一个都不存在：{diagnosis:?}"
+        );
+    }
+
+    /// 反向：索引里有中文注释时，中文查询**可能**命中，不该被判成语言不匹配。
+    ///
+    /// 这是闸门的另一半 —— 只在"确定不可能命中"时才拦，否则会把一次
+    /// 本该成功的检索也毙掉。
+    #[test]
+    fn a_chinese_index_is_not_diagnosed_as_a_language_mismatch() {
+        let mut engine = SearchEngine::new();
+        doc(&mut engine, "a.rs", &["// 错误处理的入口在这里"]);
+
+        assert!(
+            engine.has_cjk_token(),
+            "索引里有中文注释时必须报告 has_cjk_token"
+        );
+        let terms = engine.extract_base_terms("错误处理");
+        let diagnosis = engine.diagnosis_from_terms(&terms);
+        assert!(
+            diagnosis.index_has_cjk_token,
+            "有中文的索引不该被判成语言不匹配：{diagnosis:?}"
+        );
+    }
+
+    /// 删掉唯一的中文文档后，"这个代码库有中文"必须变成 false。
+    ///
+    /// 以前这是一个 sticky 布尔：设过就永远是真的。于是删掉中文注释之后，
+    /// 诊断仍然说"索引里有中文" —— 那是在骗模型，而且方向恰好相反
+    /// （真实情况是更该提示语言不匹配了）。
+    #[test]
+    fn removing_the_only_chinese_document_clears_the_cjk_flag() {
+        let mut engine = SearchEngine::new();
+        doc(&mut engine, "a.rs", &["// 错误处理"]);
+        assert!(engine.has_cjk_token());
+
+        assert!(engine.remove_document("a.rs"));
+        assert!(
+            !engine.has_cjk_token(),
+            "删掉唯一的中文文档后不该还声称索引里有中文"
+        );
+        engine.verify_invariants().unwrap();
+    }
+
+    /// 英文查询不该被当成纯中文 —— 判据是有没有 ASCII 字母，不是"有没有 CJK"。
+    #[test]
+    fn an_english_query_is_never_pure_cjk() {
+        let mut engine = SearchEngine::new();
+        doc(&mut engine, "a.rs", &["fn handle_error() {}"]);
+
+        for query in ["handle_error", "retry backoff", "错误处理 retry"] {
+            let terms = engine.extract_base_terms(query);
+            let diagnosis = engine.diagnosis_from_terms(&terms);
+            assert!(
+                !diagnosis.query_is_pure_cjk,
+                "含英文的查询 {query:?} 不该被判成纯中文：{diagnosis:?}"
+            );
+        }
+    }
+
+    /// 关键词在索引里存在但没命中时，覆盖率必须如实反映 —— 这是区分
+    /// 「查询词根本不存在」与「查询词存在但排名不够」的唯一依据。
+    #[test]
+    fn term_coverage_reflects_which_query_words_exist() {
+        let mut engine = SearchEngine::new();
+        doc(&mut engine, "a.rs", &["fn handle_error() {}"]);
+
+        let all_present = engine.term_coverage(&["handle".to_string(), "error".to_string()]);
+        assert!(
+            (all_present - 1.0).abs() < f64::EPSILON,
+            "两个词都在索引里，覆盖率必须是 1.0：{all_present}"
+        );
+
+        let half = engine.term_coverage(&["handle".to_string(), "nonexistent".to_string()]);
+        assert!(
+            (half - 0.5).abs() < f64::EPSILON,
+            "只有一个词在索引里，覆盖率必须是 0.5：{half}"
+        );
+
+        assert_eq!(engine.term_coverage(&[]), 0.0, "空词表没有覆盖率可言");
     }
 
     fn doc(engine: &mut SearchEngine, path: &str, words: &[&str]) {
