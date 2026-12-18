@@ -27,5 +27,6 @@ logs/
 .claude/
 *.snap
 tests/*.snap
+# UI 渲染基线属于测试输入，必须和测试代码一起版本化。
+!tests/snapshots/ui/*.snap
 skills-lock.json
-.claude/

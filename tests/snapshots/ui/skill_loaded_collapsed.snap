@@ -1,0 +1,14 @@
+─── 64x7 ───
+  0│● Skill(ui-ux-pro-max)                                          │
+  1│  ⎿  Skill loaded                                               │
+  2│       # Design guidance                                        │
+  3│     6 lines                                                    │
+  4│                                                                │
+  5│                                                                │
+  6│                                                                │
+
+─── styles ───
+  0│0-1 bold,fg:rgb(153,153,153) · 2-6 bold,fg:cyan · 7-63 plain│
+  1│0-4 fg:rgb(80,80,80) · 5-63 plain│
+  2│0-4 plain · 5-23 fg:rgb(80,80,80) · 24-63 plain│
+  3│0-4 plain · 5 bold,fg:rgb(80,220,100) · 6-63 plain│

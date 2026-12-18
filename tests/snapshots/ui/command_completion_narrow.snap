@@ -1,0 +1,9 @@
+─── 16x4 ───
+  0│   /very-long...│
+  1│ > /very-long...│
+  2│                │
+  3│                │
+
+─── styles ───
+  0│0-2 fg:rgb(153,153,153),bg:black · 3-15 fg:cyan,bg:black│
+  1│0-2 fg:cyan,bg:rgb(38,79,120) · 3-15 bold,fg:white,bg:rgb(38,79,120)│

@@ -77,10 +77,11 @@ pub struct FileSymbols {
 // ── Tree-sitter node type patterns ────────────────────────────────────────────
 
 /// Node kinds that define a function/method/class.
-const DEF_KINDS: &[(&str, SymbolKind)] = &[
+pub(super) const DEF_KINDS: &[(&str, SymbolKind)] = &[
     ("function_item", SymbolKind::Function),
     ("function_declaration", SymbolKind::Function),
     ("function_definition", SymbolKind::Function),
+    ("function_expression", SymbolKind::Function),
     ("method_definition", SymbolKind::Method),
     ("method_declaration", SymbolKind::Method),
     ("constructor_declaration", SymbolKind::Method),

@@ -1,0 +1,37 @@
+─── 48x18 ───
+  0│                                                │
+  1│ ╭ Choose Models ─────────────────────────────╮ │
+  2│ │1 selected · 11/1000 shown · Upstream order │ │
+  3│ │Search: 050                                 │ │
+  4│ │▸ [ ] vendor/model-0050                    ▲│ │
+  5│ │  [x] vendor/model-0500                    █│ │
+  6│ │  [ ] vendor/model-0501                    █│ │
+  7│ │  [ ] vendor/model-0502                    ║│ │
+  8│ │  [ ] vendor/model-0503                    ║│ │
+  9│ │  [ ] vendor/model-0504                    ║│ │
+ 10│ │  [ ] vendor/model-0505                    ▼│ │
+ 11│ │vendor/model-0050                           │ │
+ 12│ │↑/↓ move · PgUp/PgDn page · Space select ·  │ │
+ 13│ │Type search                                 │ │
+ 14│ │Tab sort · F5 refresh · Ctrl+U clear ·      │ │
+ 15│ │Enter/Esc back                              │ │
+ 16│ ╰────────────────────────────────────────────╯ │
+ 17│                                                │
+
+─── styles ───
+  1│0 plain · 1 fg:cyan · 2-16 bold,fg:cyan · 17-46 fg:cyan · 47 plain│
+  2│0 plain · 1 fg:cyan · 2-45 plain · 46 fg:cyan · 47 plain│
+  3│0 plain · 1 fg:cyan · 2-45 plain · 46 fg:cyan · 47 plain│
+  4│0 plain · 1 fg:cyan · 2-24 bold,fg:white,bg:rgb(38,79,120) · 25-45 plain · 46 fg:cyan · 47 plain│
+  5│0 plain · 1 fg:cyan · 2-24 fg:green · 25-45 plain · 46 fg:cyan · 47 plain│
+  6│0 plain · 1 fg:cyan · 2-24 fg:white · 25-45 plain · 46 fg:cyan · 47 plain│
+  7│0 plain · 1 fg:cyan · 2-24 fg:white · 25-45 plain · 46 fg:cyan · 47 plain│
+  8│0 plain · 1 fg:cyan · 2-24 fg:white · 25-45 plain · 46 fg:cyan · 47 plain│
+  9│0 plain · 1 fg:cyan · 2-24 fg:white · 25-45 plain · 46 fg:cyan · 47 plain│
+ 10│0 plain · 1 fg:cyan · 2-24 fg:white · 25-45 plain · 46 fg:cyan · 47 plain│
+ 11│0 plain · 1-46 fg:cyan · 47 plain│
+ 12│0 plain · 1 fg:cyan · 2-45 fg:rgb(80,80,80) · 46 fg:cyan · 47 plain│
+ 13│0 plain · 1 fg:cyan · 2-45 fg:rgb(80,80,80) · 46 fg:cyan · 47 plain│
+ 14│0 plain · 1 fg:cyan · 2-45 fg:rgb(80,80,80) · 46 fg:cyan · 47 plain│
+ 15│0 plain · 1 fg:cyan · 2-45 fg:rgb(80,80,80) · 46 fg:cyan · 47 plain│
+ 16│0 plain · 1-46 fg:cyan · 47 plain│

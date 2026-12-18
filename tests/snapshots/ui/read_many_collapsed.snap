@@ -1,0 +1,11 @@
+─── 64x6 ───
+  0│● ReadManyFiles(2 files · a.rs)                                 │
+  1│  ⎿  Read 2 files · 4 lines                                     │
+  2│                                                                │
+  3│                                                                │
+  4│                                                                │
+  5│                                                                │
+
+─── styles ───
+  0│0-1 bold,fg:rgb(153,153,153) · 2-14 bold,fg:cyan · 15-63 plain│
+  1│0-4 fg:rgb(80,80,80) · 5-26 fg:rgb(80,220,100) · 27-63 plain│
