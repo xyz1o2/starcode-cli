@@ -1,10 +1,15 @@
-# Thinking 块交互设计（zh-CN）
+# 第 6 章 Thinking 块与 TUI 呈现
+
+> 状态：2026-12-19 合并整理。6.1–6.7 记录 Thinking 块交互及后续附录（工具名、显示名、闪屏、Bash 权限、CodebaseSearch 检索）；6.8 维护主题配色与渲染约定。
+> 文中测试数字与验证结果均为当次记录，不是当前门禁；当前状态以实际运行与相关测试为准。
+
+## 6.1 Thinking 块交互设计
 
 - 日期：2026-11-04
 - 范围：`∴ Thinking… / ∴ Thought for Xs` 思考块的标签、展开策略、全流程状态流转
 - 数据口径：文中「全量 lib 测试 NNN passed / 37 failed」是 2026-11-04 当次验证记录，不代表当前状态；当前门禁以 `CLAUDE.md` 的「常用命令与验证」为准。
 
-## 1. 问题
+### 1. 问题
 
 用户反馈：**"现在是只能看的到它在思考"**。
 
@@ -12,7 +17,7 @@
 
 也就是说：模型在想什么，用户完全看不到。
 
-## 2. 调研结论
+### 2. 调研结论
 
 业界一致做法（Claude Code CLI、Cursor、CopilotKit、shadcn/ui、Neon UI、Backstage）：
 
@@ -31,7 +36,7 @@
 - Claude Code VSCode 扩展有大量 "thinking block 无法展开" 的 issue（#52046、#51131、#59358、#55120）。根因不是数据缺失，而是**呈现层没有接线**。这说明"折叠后藏着"这条路上，每个实现都会踩坑。
 - Koder 规范的 R4 明确写：*"If user already expanded manually: preserve expanded state"*。
 
-## 3. 根因
+### 3. 根因
 
 StarCode 的展开判定散在渲染层就地计算：
 
@@ -48,9 +53,9 @@ let is_expanded = state.is_transcript_mode
 1. **计时基准错了**：冻结耗时用的是回合级的 `state.processing_started_at`。一轮里有两个思考块（工具调用前后各一个）时，两个块会显示出同一个"从回合开始算"的时间。
 2. **没有中间态**：只有"进行中（无耗时）"和"已完成（有耗时）"，没有"进行中 + 实时耗时"。
 
-## 4. 新设计
+### 4. 新设计
 
-### 4.1 状态流转
+#### 4.1 状态流转
 
 ```text
         收到首个 reasoning delta
@@ -76,7 +81,7 @@ let is_expanded = state.is_transcript_mode
     → 此后该块的自动行为永久失效
 ```
 
-### 4.2 展开判定：单一入口
+#### 4.2 展开判定：单一入口
 
 新增 `ChatState::is_thinking_expanded(entry_idx, is_streaming)`，优先级从高到低：
 
@@ -87,7 +92,7 @@ let is_expanded = state.is_transcript_mode
 
 渲染层、鼠标事件、测试全部走这一个入口，不再各自就地判断。
 
-### 4.3 三态手动覆盖
+#### 4.3 三态手动覆盖
 
 ```rust
 pub thinking_manual_override: HashMap<usize, bool>
@@ -98,7 +103,7 @@ pub thinking_manual_override: HashMap<usize, bool>
 - 布尔表达不了"用户没管过"；
 - `expanded_thinking_indices` 混装了"自动展开的"和"用户展开的"，自动化无法区分 —— 下一轮就会把用户展开的块收掉。
 
-### 4.4 标签文案
+#### 4.4 标签文案
 
 | 状态 | 标签 | 展开提示 |
 |---|---|---|
@@ -109,7 +114,7 @@ pub thinking_manual_override: HashMap<usize, bool>
 
 进行中带实时耗时，是"在推进"和"卡住了"的唯一可辨信号 —— 只有 `Thinking…` 的话两者长得一模一样。
 
-### 4.5 计时基准
+#### 4.5 计时基准
 
 新增 `ChatEntry::reasoning_started_at`（`#[serde(skip)]`，不落盘）：
 
@@ -117,7 +122,7 @@ pub thinking_manual_override: HashMap<usize, bool>
 - 冻结耗时优先用它，回落到回合级 `processing_started_at`；
 - 一轮多个思考块时，各自显示各自的思考时长。
 
-## 5. 改动清单
+### 5. 改动清单
 
 | 文件 | 改动 |
 |---|---|
@@ -131,9 +136,9 @@ pub thinking_manual_override: HashMap<usize, bool>
 | `src/ui/services/stream/index_shift.rs` | 插入/删除条目时同步位移手动覆盖表与待收起索引 |
 | `src/ui/components/chat_history.rs` | `DocumentKey` 纳入手动覆盖表（否则改了状态屏幕不刷新） |
 
-## 6. 验证
+### 6. 验证
 
-### 渲染核对（`target/thinking_states.txt`）
+#### 渲染核对（`target/thinking_states.txt`）
 
 ```text
 状态 1：流式中（自动展开）
@@ -166,7 +171,7 @@ pub thinking_manual_override: HashMap<usize, bool>
 已经想完了。
 ```
 
-### 回归测试
+#### 回归测试
 
 ```text
 ui::state::store::tests
@@ -185,9 +190,9 @@ ui::components::message_render::tests
   thinking_states_look_right                               passed
 ```
 
-全量 lib 测试：`1861 passed / 37 failed / 3 ignored`。37 个失败与改动前完全一致（Windows 用户 profile 隔离问题，见 `docs/project-issues-report.zh-CN.md`）。
+全量 lib 测试：`1861 passed / 37 failed / 3 ignored`。37 个失败与改动前完全一致（Windows 用户 profile 隔离问题，见 `docs/archive/project-issues-report.zh-CN.md`）。
 
-## 7. 已知边界
+### 7. 已知边界
 
 1. **展开态正文流式增长仍会改变文档高度**。已有 `streaming_height_floor` 与滚动锚点补偿减轻跳动，但没有做完整的高度动画过渡。
 2. **同一轮多个思考块各自计时**。这是修正后的行为（原来全部显示回合耗时），但用户可能预期看到"整轮共想了多久"——那个数字在 spinner 行上（`Spelunking… 18s`）。
@@ -196,9 +201,11 @@ ui::components::message_render::tests
 
 ---
 
-# 附：工具名统一（同期改动）
+## 6.2 附：工具名统一（同期改动）
 
-## 8. 问题
+> 附一至附六记录各次改动的当时状态与改动清单。后续模块重组后，部分清单路径已迁移或删除（例如 `src/agent/streaming_executor.rs`、`src/runtime/stream_chunks.rs`）；当前落点以源码 grep 与 `src/core/tools/constants.rs`、`src/core/tools/tool_name_consistency.rs` 为准。
+
+### 8. 问题
 
 工具名在项目里有**三个真相源**、**四套匹配写法**：
 
@@ -216,7 +223,7 @@ ui::components::message_render::tests
 | `to_lowercase()` 后比小写 arm | `matches!(x.to_lowercase(), "bash")` | arm 写成小写，违反"注册名即唯一名" |
 | 别名列表 | `"WebFetch" \| "web_fetch"` | 后半个是**死分支**（不是注册名，`get_tool()` 找不到） |
 
-## 9. 统一后的约定
+### 9. 统一后的约定
 
 **唯一真相源**：`ToolName` 枚举。手抄清单删除。
 
@@ -239,7 +246,7 @@ match name {
 }
 ```
 
-## 10. 改动清单
+### 10. 改动清单
 
 | 类别 | 文件 |
 |---|---|
@@ -258,7 +265,7 @@ match name {
 - `settings_rules.rs` 自带一个 `canonical()` 包装，用的是不折叠大小写的 `canonical_tool_name` → 注释说"大小写漂移在这里抹平"，实际没抹平。改用统一入口。
 - Auto Mode 分类器现在统一走 `auto_mode/service.rs`，分类请求使用统一的工具注册名。
 
-## 11. 守卫
+### 11. 守卫
 
 `src/core/tools/tool_name_consistency.rs` 从 4 条扩到 8 条：
 
@@ -285,9 +292,9 @@ there_is_no_second_handwritten_tool_name_list                       passed
 
 ---
 
-# 附二：工具显示名（方案 C）
+## 6.3 附二：工具显示名（方案 C）
 
-## 12. 问题
+### 12. 问题
 
 `tool_display_name` 把注册名映射成聊天区的短标签。四个问题：
 
@@ -303,7 +310,7 @@ there_is_no_second_handwritten_tool_name_list                       passed
    但这条 arm 在 formatter 里活了下来。
    `find_by_name` 同类 —— 全仓从未有过对应的工具实现。
 
-## 13. 最终决定：方案 C
+### 13. 最终决定：方案 C
 
 保留 Claude Code 风格的短标签观感，但修掉上面两个实质问题：
 
@@ -320,7 +327,7 @@ there_is_no_second_handwritten_tool_name_list                       passed
 1. **不合并语义不同的工具**；
 2. **不写已废弃的旧名**。
 
-## 14. 验证
+### 14. 验证
 
 ```text
 cargo fmt --all -- --check                        通过
@@ -336,9 +343,9 @@ tool_name_consistency 8 passed
 
 ---
 
-# 附三：TUI 闪屏（附三：速率受控揭示）
+## 6.4 附三：TUI 闪屏（速率受控揭示）
 
-## 15. 现象
+### 15. 现象
 
 > tui 上的输出老是一块一块输出的，看着一闪一闪的。��以像调音软件音量那样，
 > 快慢显示，人看起来会更舒服 —— 不管 LLM 流返回的快慢，也不应该闪屏。
@@ -347,9 +354,9 @@ tool_name_consistency 8 passed
 性铺开**，不做逐字动画；进度只由 spinner 行表达
 （`✶ Wandering… (46s · ↓ 217 tokens)`）。
 
-## 16. 根因：三个问题叠加
+### 16. 根因：三个问题叠加
 
-### ① 打字机进度没跟着索引位移（头号成因）
+#### ① 打字机进度没跟着索引位移（头号成因）
 
 工具结果插到 `chat_history` 中间时（每次工具调用都插，`handle_tool_result_message`
 走 `chat_history.insert(insert_pos, entry)`），后面那条正在流式的消息索引 +1。
@@ -363,7 +370,7 @@ tool_name_consistency 8 passed
 
 这就是"一块一块"的直接来源：每次工具调用后闪一次。
 
-### ② 帧间隔无上限
+#### ② 帧间隔无上限
 
 ```rust
 let dt = self.last_tick.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0);
@@ -378,12 +385,12 @@ credit += 90 cps × 6 (sprint 档) × 5 s = 2700 字符
 
 → 一帧揭示 2700 字。
 
-### ③ 收尾时直接丢弃进度
+#### ③ 收尾时直接丢弃进度
 
 `finalize_entry_streaming` 原本调 `typewriter.flush(idx)` —— 流一结束就把剩余文字
 整块弹出来，屏幕上最后一段是"啪"一下出现的。
 
-## 17. 修复：音量表模型
+### 17. 修复：音量表模型
 
 参照 VU 表指针：**位置平滑逼近目标，速度有上限，到点自然停**。
 
@@ -396,7 +403,7 @@ credit += 90 cps × 6 (sprint 档) × 5 s = 2700 字符
 | 落针阶段也要有动画帧 | `is_animating` 纳入 `typewriter.has_pending_reveal()` |
 | 预览按进度截（不限流式中） | `message_render` 里去掉 `is_streaming_now` 条件 |
 
-### 改动清单
+#### 改动清单
 
 | 文件 | 改动 |
 |---|---|
@@ -406,7 +413,7 @@ credit += 90 cps × 6 (sprint 档) × 5 s = 2700 字符
 | `src/ui/components/message_render.rs` | 预览按进度截（不限流式中） |
 | `src/ui/app/runtime/mod.rs` | `is_animating` 纳入打字机积压 |
 
-### 回归测试
+#### 回归测试
 
 ```text
 a_long_gap_does_not_release_a_big_block_at_once              passed
@@ -419,9 +426,9 @@ preview_returns_full_text_after_stream_ends                  passed
 
 ---
 
-# 附四：Bash 权限（对齐 Claude Code）
+## 6.5 附四：Bash 权限（对齐 Claude Code）
 
-## 18. 现状差距
+### 18. 现状差距
 
 Claude Code v2.1.308 的规则（官方文档）：
 
@@ -436,16 +443,16 @@ StarCode 的差距：
 | `git` 只读子命令 | 认（`status`/`log`/`diff`…） | 不认（整个 `git` 都不放行） |
 | auto 模式的兜底 | 分类器**只拦不放**，不回退问人 | 分类器不确定 → **问人** |
 
-## 19. 已改
+### 19. 已改
 
-### ① 只读命令集在所有模式生效
+#### ① 只读命令集在所有模式生效
 
 `default` 档位现在也放行只读命令 —— 用户抱怨的"bash 每次都要权限同意"就来自这里。
 
 三条硬性拒绝条件原样保留（重定向 `>`/`<`、命令替换 `` ` ``/`$(`、分隔段逐个判定），
 少放行的代价只是多一次确认，不会凭空多出风险面。
 
-### ② 补上只读 `git` 子命令
+#### ② 补上只读 `git` 子命令
 
 `git` 整条放行不行 —— 它下面既有 `status` 也有 `push`/`reset --hard`/`clean -fd`。
 新增白名单：
@@ -458,7 +465,7 @@ rev-parse  cat-file  grep  watchchanged  annotate
 `commit` / `push` / `reset` / `clean` / `checkout` / `merge` / `rebase` / `stash`
 / `tag` / `branch` 一律不放行（`git branch -d` 会删分支）。
 
-### ③ auto 模式的兜底语义（未改，列出供决策）
+#### ③ auto 模式的兜底语义（未改，列出供决策）
 
 Claude Code 的 auto 模式里，分类器**只做"放行/拦截"，不回退问人** —— 判不出来就
 拦截，模型自己换写法。StarCode 现在是"分类器判不出来 → 问人"。
@@ -473,7 +480,7 @@ Claude Code 的 auto 模式里，分类器**只做"放行/拦截"，不回退问
 | `src/types/mod.rs` | `is_readonly_fs_command` 文档更新；新增 `is_readonly_git_command` 与只读 git 子命令白名单 |
 | `src/core/policy/policy_engine.rs` | `default` 档位接入只读命令集 |
 
-### 回归测试
+#### 回归测试
 
 ```text
 default_mode_allows_readonly_commands    passed
@@ -482,7 +489,7 @@ accept_edits_allows_edits_and_readonly_commands_only  passed
 policy_engine 全部 19 passed
 ```
 
-## 20. 验证
+### 20. 验证
 
 ```text
 cargo fmt --all -- --check                        通过
@@ -495,9 +502,9 @@ cargo check --workspace --all-targets --locked 通过
 
 ---
 
-# 附五：CodebaseSearch 的「找词不对」
+## 6.6 附五：CodebaseSearch 的「找词不对」
 
-## 21. 现象
+### 21. 现象
 
 ```text
 ● CodebaseSearch(缺点)
@@ -511,7 +518,7 @@ cargo check --workspace --all-targets --locked 通过
 
 两个问题：query 是中文词（必然零命中），而且工具让模型"用同样的词再搜一遍" → 死循环。
 
-## 22. 地面真相（ARTEX 调试日志）
+### 22. 地面真相（ARTEX 调试日志）
 
 ```text
 [15:44:56] [ACE_AUTO] selected trigger CodebaseSearch (score=75, reason=ranked_cross_file_locate_shape)
@@ -528,7 +535,7 @@ cargo check --workspace --all-targets --locked 通过
 | **B** | 语言闸门过宽 | 判据是"索引里有没有**任何**中文 token"。ARTEX 有中文注释 → `has_cjk=true` → 放行，但"缺点"根本不在索引里 |
 | **C** | 等就绪与工具判就绪不同源 | 等的是**进程级** `watcher::is_engine_ready()`；工具查的是**按 root + cache key** 且 mtime 对得上的引擎。`ready=true` 之后补跑仍报 "still building" |
 
-## 23. 调研：参考实现怎么传参
+### 23. 调研：参考实现怎么传参
 
 | 工具 | 参数 | 检索方式 |
 |---|---|---|
@@ -546,9 +553,9 @@ cargo check --workspace --all-targets --locked 通过
 
 所以我**撤回了**"入参接受自然语言"的改动：schema 与工具描述恢复成"code-side keywords"，并继续要求模型自己给出代码词汇。
 
-## 24. 真正的修法
+### 24. 真正的修法
 
-### ① 闸门改用**覆盖率**而不是"有没有中文 token"
+#### ① 闸门改用**覆盖率**而不是"有没有中文 token"
 
 判据从"索引里有没有中文 token"（过宽）换成"**这组词本身在不在索引里**"：
 
@@ -574,7 +581,7 @@ ARTEX: has_cjk=Some(true)  coverage("缺点")=Some(0.0)
 旧逻辑：`has_cjk=true` → 放行 → 发一次必然零命中的检索。
 新逻辑：覆盖率 0 → 拦下。
 
-### ② 改写失败就不发这一发
+#### ② 改写失败就不发这一发
 
 自动触发路径原来"改写失败 → 回退 bigram → 照发"。现在改成**改写失败就不触发**：
 
@@ -588,7 +595,7 @@ let query = match rewritten {
 
 少一次检索好过给模型一个必然为空的答案 —— 空结果会被它当成「这个功能不存在」。
 
-### ③ 等就绪与工具判就绪同源
+#### ③ 等就绪与工具判就绪同源
 
 `wait_for_index_ready` 改成按 root 查缓存（和 `resolve_engine` 完全相同的判据），不再等进程级标志：
 
@@ -598,7 +605,7 @@ pub fn root_engine_ready(root: &Path) -> bool { /* 缓存命中 + mtime 对得�
 
 现场日志 `ready=true waited_ms=8000` 却仍 "still building" 的矛盾因此消失。
 
-### ④ 工具零命中时区分"换个词"与"再搜一遍"
+#### ④ 工具零命中时区分"换个词"与"再搜一遍"
 
 `is_cjk_only_query` 让冷启动路径（Warming）与 ripgrep 兜底路径都给出可执行的下一步：
 
@@ -610,13 +617,13 @@ terms instead ...
 
 （原来的"重跑同样的词"对中文 query 是**有害建议**。）
 
-### ⑤ 兜底：模型自己调时也不漏
+#### ⑤ 兜底：模型自己调时也不漏
 
 `ToolExecutor` 保留 LLM client，在**工具入口**（`normalize_tool_args`）给 `CodebaseSearch` 的 query 做一次归一，模型绕过自动触发直接调也走同一条路。同轮内同一个 query 只翻译一次（缓存），保证补跑搜的是同一件事。
 
 注意：这是**兜底**，不是契约 —— 工具描述仍然要求模型给代码侧词汇。
 
-## 25. 改动清单
+### 25. 改动清单
 
 | 文件 | 改动 |
 |---|---|
@@ -626,7 +633,7 @@ terms instead ...
 | `src/core/tools/codebase_search.rs` | `wait_for_index_ready(root, …)` / `root_engine_ready` / `seed_shared_engine`；`is_cjk_only_query` 零命中诊断 |
 | `src/agent/tool_executor.rs` | 保留 client；工具入口归一 CodebaseSearch query |
 
-## 26. 回归测试
+### 26. 回归测试
 
 ```text
 the_language_gate_blocks_cjk_terms_that_are_not_in_the_index   passed
@@ -636,7 +643,7 @@ a_code_side_query_is_passed_through_untouched                 passed
 codebase_search 41 passed
 ```
 
-## 27. 仍然存在的边界
+### 27. 仍然存在的边界
 
 1. **翻译是猜的**。即使改写成功，"缺点" → `limitation / drawback / weakness` 也可能和仓库里的实际用词（`gap` / `known_issues` / `TODO`）不重合。这是词法引擎 + 不引入 embedding 的必然结果 —— 真要解决需要语义索引（Windsurf 的 Semble / Augment 的 Context Engine）。
 2. **改写要 8 秒**且会超时。修法是**跳过**而不是硬扛。
@@ -644,9 +651,9 @@ codebase_search 41 passed
 
 ---
 
-# 附六：把「猜」变成「挑」（词表锚点）
+## 6.7 附六：把「猜」变成「挑」（词表锚点）
 
-## 28. 上一版留下的问题
+### 28. 上一版留下的问题
 
 附五修好了「不该发的检索」与「死循环」，但**翻译本身还是猜的**：
 
@@ -654,7 +661,7 @@ codebase_search 41 passed
 
 这三个词很可能**一个都不在 ARTEX 的索引里** —— 于是改写"成功"了，检索照样零命中。
 
-## 29. 参考实现怎么解决
+### 29. 参考实现怎么解决
 
 Windsurf FastContext 的检索不是"给一句自然语言 → 搜"这么简单，它的管线是：
 
@@ -667,9 +674,9 @@ Windsurf FastContext 的检索不是"给一句自然语言 → 搜"这么简单�
 
 关键在第 2 步和第 4 步：**把仓库自己的词表摆进检索提示**，让模型在**这个仓库的命名里挑**，而不是凭空造词。
 
-## 30. 实现
+### 30. 实现
 
-### 引擎侧：取词表
+#### 引擎侧：取词表
 
 `SearchEngine::identifier_vocabulary(limit)` —— 从倒排表里挑出"长得像标识符"的词（含 `_` 或含大写字母），按文档数排序：
 
@@ -683,7 +690,7 @@ token.chars().count() >= 4
 
 缓存侧：`shared_root_identifier_vocabulary(root, limit)`。
 
-### 改写侧：把词表摆进提示
+#### 改写侧：把词表摆进提示
 
 ```rust
 "Request: {user_input}
@@ -696,7 +703,7 @@ Terms:"
 
 system prompt 同步改口："If a list of repository identifiers is given, prefer terms from it — those are the words this codebase actually uses."
 
-### 真实 ARTEX 验证
+#### 真实 ARTEX 验证
 
 ```text
 ARTEX 索引: files=639
@@ -708,7 +715,7 @@ ARTEX 索引: files=639
 
 模型译"缺点"时能看到 `finding_id` / `report_finding` / `last_error` —— 而不是编一个 `weakness`。
 
-### 修一个我自己引入的回归
+#### 修一个我自己引入的回归
 
 附五里把 `rewrite_search_query` 的 `None` 当成"改写失败"，于是**所有英文请求的自动触发都被跳过了** —— 英文是主要使用场景，等于把功能改没了。
 
@@ -728,7 +735,7 @@ match rewrite_search_query_in(client, user_input, project_root).await {
 
 回归测试 `an_english_request_still_produces_a_query` 钉住这条。
 
-## 31. 改动清单
+### 31. 改动清单
 
 | 文件 | 改动 |
 |---|---|
@@ -738,7 +745,7 @@ match rewrite_search_query_in(client, user_input, project_root).await {
 | `src/agent/agent_tool_process.rs` | 自动触发改用带锚点的构造 |
 | `src/agent/tool_executor.rs` | 工具入口兜底也带锚点 |
 
-## 32. 验证
+### 32. 验证
 
 ```text
 cargo fmt --all -- --check                        通过
@@ -750,8 +757,120 @@ query_rewrite 11 passed（含英文请求回归测试）
 
 37 个失败与改动前完全一致（Windows 用户 profile 隔离问题），无新增失败。
 
-## 33. 剩下的边界
+### 33. 剩下的边界
 
 1. **锚点只覆盖高频标识符**。仓库里低频但精准的专有词可能不在前 60 个里 —— 模型仍可能译偏。
 2. **词表来自倒排表**（分词后的 token），不是符号表。理论上可以用 CallGraph 的符号表更准，但那是另一条链路。
 3. **缺范围参数**（`paths`/`include_globs`/`exclude_globs`）—— 仍然值得补。
+
+## 6.8 主题配色与渲染约定
+
+> 记录日期：2026-12-09。文中的测试数字是当次验证结果，不是当前门禁；当前状态以实际运行和相关测试为准。
+
+### 目标与范围
+
+应用自身绘制的 TUI 颜色必须来自当前 `Theme`，包括聊天正文、Markdown、代码与 diff 高亮、输入状态、搜索与选区、弹窗、状态信息和通用控件。切换主题后，已完成的历史消息和流式内容必须同时重新着色，不能只更新新内容。
+
+本规范先于实现建立。验收以实际代码和测试为准，不能把搜索命中数或未运行的检查当作完成证据。
+
+### 已确认的问题
+
+- `muted_style` / `muted_dim_style` 仍返回固定深灰；调用这些辅助函数不等于已接主题。
+- 搜索、输入边框、帮助和输入弹窗、Marketplace、搜索/历史/快速打开等界面存在固定命名色或 RGB。
+- Markdown 标题、链接、引用、列表、内联代码、表格，以及语法高亮和 diff 有独立固定色源；syntect 始终选用暗色方案。
+- 文档缓存包含主题名称，但条目行缓存不一定随之清空，因此只重建外层文档不足以保证历史消息换色。
+- `ThemeManager::current_theme()` 已有共享快照；深层渲染辅助函数需要一致的主题上下文，不能因另一个状态实例切换主题而串色。
+
+### 语义色映射
+
+| 显示语义 | 主题字段 |
+| --- | --- |
+| 普通正文 | `foreground`，消息类型可使用 `user_fg` / `assistant_fg` |
+| 辅助文字、禁用状态 | `subtle` / `inactive`；更弱提示额外使用 `DIM` |
+| 标题、焦点和活动指示 | `primary` / `secondary` / `info` |
+| 边框、输入框 | `border` / `input_border` / `input_fg` |
+| 成功、警告、错误 | `success` / `warning` / `error` |
+| 选中项、文本选区与搜索命中 | `selection_bg` 搭配 `foreground`，不固定黑字或白字 |
+| 代码与语法 token | `code_fg` / `code_bg` 和 `keyword` / `string` / `comment` / `function` |
+| diff | `diff_added` / `diff_removed` 及对应 dimmed、word 字段 |
+| 思考内容与工具输出 | 对应 `thinking_*` / `tool_*` 字段 |
+| 链接 | `link_fg` |
+
+状态区分必须保留；不能为消除硬编码把成功、错误、警告全部改成同一个强调色。所有预设及自定义调色板共享这些语义，不新增另一套与主题脱节的色表。
+
+### 主题上下文与缓存
+
+1. 持有 `ChatState` 或 `&Theme` 的代码优先读取该实例的主题。
+2. 无状态的深层渲染辅助函数复用 `ThemeManager::current_theme()`；真实绘制及直接条目渲染入口建立作用域主题，退出时恢复，避免多状态或测试互相污染。不得在组件里临时构造 `Theme::default_dark()` 代替当前主题。
+3. 次要文字辅助样式读取当前主题的 `subtle`，不再固定 `DarkGray`。
+4. 缓存以完整调色板而非仅主题名识别颜色变化；主题变化必须同时刷新文档、条目行、高度与增量渲染缓存。
+5. 渲染只允许调整布局记忆和 memoization，不在 render 中推进业务状态或切换主题。
+
+### 合理例外
+
+- `Color::Reset` 表示继承终端默认背景/前景，不是固定 RGB 色；保留透明终端行为。
+- 工具或用户提供的原始 ANSI 可以保留，应用自行生成的语法/状态颜色不属于这一例外。
+- 主题选择器的预览色块展示候选主题，必须保留候选色；选择器外壳仍使用当前主题。
+- 调色板定义、颜色转换/混色算法与测试构造本身可以出现颜色字面量。
+- 输入 ghost hint 既有固定中性灰设计先保持兼容，其他应用颜色不得借此例外绕过主题。
+- 纯文本/headless CLI 的外部终端协议不纳入 TUI 调色板替换。
+
+### 实施顺序与符号范围
+
+编辑前使用 `Grep` 检查定义及调用；按以下依赖顺序实施：
+
+1. `Theme`、`ThemeManager`、`muted_style`、`muted_dim_style`：统一上下文和语义色源。
+2. `render_chat_lines`、`DocumentKey`、`render_entry_lines`、选区与搜索高亮、实际 UI 绘制入口：修复真实调用链和缓存。
+3. 组件渲染器与通用控件：移除应用自身固定色，保留主题预览及终端继承。
+4. Markdown/表格、syntect、diff 和预览渲染器：使用同一主题语义色。
+5. 回归测试与快照：验证深色、浅色及自定义调色板，核对残留固定颜色的用途。
+
+### 验收
+
+必须覆盖以下行为：
+
+- 次要文字和基础控件使用自定义主题色，主题作用域可以嵌套并安全恢复。
+- 搜索命中、鼠标选区与输入状态在浅色和深色主题中不再使用固定黑白/ANSI 色组合。
+- Markdown 标题、代码、表格、diff 与语法 token 跟随主题语义字段。
+- 相同主题名称但调色板不同不能复用旧色缓存；不切主题时继续复用缓存。
+- 切换主题时，历史消息、流式消息和已缓存内容重新着色。
+- 保留外部 ANSI、终端默认背景和候选主题预览；快照变化仅更新与本次修复有关的基线。
+
+项目命令：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets --locked`、相关 `cargo test --lib <filter> -- --test-threads=1`，条件允许时执行完整 lib 测试。测试必须单线程。构建环境缺失依赖、编译失败或快照差异均需如实记录，不声称未运行的检查已通过。
+
+#### 当前验收状态
+
+已按上述顺序完成主题上下文、语义配色、组件与内容渲染、主题切换缓存的修复，并更新受影响的 UI 快照。静态复核在 `src/ui`（排除预设及测试）和 Markdown、表格、语法高亮实现中未再确认新的应用固定色绕过；这不等于已验证所有真实终端下的外观和对比度。
+
+以下命令均在仓库根目录执行：
+
+| 检查 | 实际结果 | 范围与限制 |
+| --- | --- | --- |
+| `cargo check --workspace --all-targets --locked` | 退出 0 | 全目标编译检查；仍有 `anyhow` 未使用依赖警告 |
+| `cargo test --lib theme -- --test-threads=1` | 退出 0，13 项通过 | 不跳过用例的主题专项回归；按名称筛选，不等同于全部 UI 测试 |
+| 下方 UI 复验命令（未设置 `UPDATE_SNAPSHOTS`） | 退出 0，933 项通过 | 明确排除下列 5 项非配色失败，不代表整个 UI 套件通过 |
+| `cargo test --lib utils::syntax_highlight::tests:: -- --test-threads=1` | 退出 0，6 项通过 | 语法高亮及主题语义色 |
+| `cargo test --lib utils::markdown_parser:: -- --test-threads=1` | 退出 0，58 项通过 | Markdown、表格及代码块 |
+| `git diff --name-only -z -- '*.rs' \| xargs -0 -r rustfmt --edition 2021 --config skip_children=true --check` | 退出 0 | 仅工作树已修改的受版本控制 Rust 文件，不递归检查未修改子模块 |
+| `git diff --check` | 退出 0 | 工作树差异空白检查 |
+| `cargo fmt --all -- --check` | 退出 1 | 全仓仍有格式差异，涉及 `src/core/tools/ask_user_question.rs`、`src/entry.rs`、`src/ui/events/clipboard_paste.rs`、`src/ui/events/input/ask_user_question.rs`；未为本任务顺带改写这些非配色文件 |
+| 最近一次 `cargo test --workspace --lib -- --test-threads=1` | 退出 101，3361 项通过、11 项失败、8 项忽略 | 全仓验收未通过，失败明细见下文 |
+
+最终 UI 复验命令：
+
+```bash
+cargo test --lib ui:: -- --test-threads=1 \
+  --skip command_completion_covers_full_input_width \
+  --skip command_completion_fits_short_narrow_terminal \
+  --skip non_git_directory_uses_the_embedded_search_backend \
+  --skip path_truncation_uses_character_boundaries_and_display_width \
+  --skip log_selector_ignores_unbound_shortcuts_without_changing_search
+```
+
+未排除失败项时，最近一次 UI 测试实际为 933 项通过、5 项失败，退出 101。这 5 项分别是两项命令补全快照的 `▶` / `>` 字符差异、两项搜索路径格式/截断断言，以及一项未绑定快捷键断言；没有通过更新无关快照或放宽断言掩盖它们。
+
+已对照这三处文件的工作树差异：`command_suggestions.rs` 的改动是主题参数传递和主题作用域，`highlight/search.rs` 的改动是预览/命中样式，`bg_agent.rs` 的改动是主题切换统一进入 `state.set_theme()`。本次没有改动上述失败涉及的箭头字符、路径处理或快捷键断言，因此不将它们归入配色修复；但未在干净基线单独复跑这些用例，不能据此声称已证明它们在改动前也失败。
+
+最近一次完整 lib 测试除此之外还失败于核心工具指南长度限制、提示词标识符白名单、两项 i18n 字典一致性、流式会话事件顺序，以及 Unicode 截断断言。以上不作为本次配色修复已通过的检查，也不扩展本任务去修改这些功能。
+
+未进行真实交互终端的逐主题人工截图/对比度验收；本轮未执行 release build、clippy、doc test 或全部 integration targets。

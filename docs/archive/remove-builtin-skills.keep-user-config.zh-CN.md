@@ -163,6 +163,6 @@ src/core/tools/mcp_auth.rs, mcp_resources.rs, src/tools/mcp_tool.rs
 
 ## 8. 遗留与建议
 
-**根因 C（索引截断时引擎不落地）仍未解决** —— 与本次无关，详见 `docs/codebase-search-index-incident.zh-CN.md` §5.1。
+**根因 C（索引截断时引擎不落地）仍未解决** —— 与本次无关，详见 `docs/archive/codebase-search-index-incident.zh-CN.md` §5.1。
 
 **用户 SKILL.md 的元数据（`allowed_tools` / `model` / `when_to_use`）尚未被 `SkillTool` 消费** —— 目前只加载正文并渲染成 prompt。这是既有状态（`load_skills_from_dir` 从未被调用过），本次只接通「能找到并加载」，没有扩到「按 frontmatter 约束执行」。要按 CC 的语义（`disable-model-invocation` 控制模型能否自动触发、`allowed-tools` 限制工具集）实现，是另一件事。

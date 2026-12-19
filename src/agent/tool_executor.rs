@@ -3786,7 +3786,7 @@ async fn execute_mcp_dynamic_tool(
 
     // 拆名必须走 `core::mcp` 的唯一入口，并且在**有注册表的地方**按注册表
     // 消歧：普通 server 真叫 `plugin_x_y` 时，前缀猜名会错还原成
-    // `plugin:x:y`（见 docs/mcp-plugin-skill-line-issues.zh-CN.md §2 P0-1
+    // `plugin:x:y`（见 docs/archive/mcp-plugin-skill-line-issues.zh-CN.md §2 P0-1
     // / P0-2）—— manager 的 `split_mcp_tool_name` 谁在册用谁。
     let Some((server, tool)) = mcp_manager.split_mcp_tool_name(name).await else {
         return ToolResult {

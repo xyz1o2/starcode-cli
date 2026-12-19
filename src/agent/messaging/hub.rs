@@ -6,7 +6,7 @@
 //! - 无死信：目标未注册时返回 [`DeliveryError::UnknownTarget`]，绝不静默成功。
 //!
 //! 消费侧（agent_loop 每轮 turn 开头 drain → user-role XML 注入）见
-//! `docs/agent-messaging-design.zh-CN.md` §4/§5。接线状态同文档 §6。
+//! `docs/03-agent-messaging.md` §4/§5。接线状态同文档 §6。
 
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};

@@ -1,13 +1,18 @@
-# StarCode × Claude Code 对齐基线
+# 第 9 章 兼容基线
 
-> 初版快照 2026-10-13。2026-12-15 按 StarCode 源码复核了 §2.2、§2.3、§3 和 §7 的部分条目。测试与验证范围见 §3.2。本次未重新核对上游版本。
+> 状态：2026-12-19 随文档书整理重命名；基线复核日期与原口径见 9.1 开头说明。
+> 测试与验证数字是快照记录，不代表当前门禁结果。
+
+## 9.1 StarCode × Claude Code 对齐基线
+
+> 初版快照 2026-10-13。2026-12-15 按 StarCode 源码复核了 §2.2、§2.3、§3 和 §7 的部分条目；2026-12-19 校正 `~/.claude.json` 与 agent 互通/SKILL.md 元数据相关条目。测试与验证范围见 §3.2。本次未重新核对上游版本。
 > Source of truth：Claude Code 官方文档（`code.claude.com/docs`），版本线 v2.1.2xx
 > 适用范围：本文是**架构对标的唯一依据**，取代 2026-10-13 删除的 `docs/parity-*.md` 架构系列
 > 数据口径：文内「lib 套件 NNN 全绿」一类数字都是快照当时的验证记录，不是当前值；当前门禁状态以 `CLAUDE.md` 的「常用命令与验证」为准。
 
 ---
 
-## 0. 这份文档是什么
+### 0. 这份文档是什么
 
 不是完成度自评，是**基线 + 差距**的对照表。左侧是官方当前设计（附文档出处），右侧是 StarCode 实测现状（附文件与行号）。
 
@@ -23,9 +28,9 @@
 
 ---
 
-## 1. 官方设计基线
+### 1. 官方设计基线
 
-### 1.1 配置根与设置优先级
+#### 1.1 配置根与设置优先级
 
 配置根是 `.claude/`，全局层 `~/.claude/`，另有一份 app state 在 `~/.claude.json`。
 `CLAUDE_CONFIG_DIR` 环境变量可整体搬迁配置目录（Windows 下 `~/.claude` = `%USERPROFILE%\.claude`）。
@@ -51,7 +56,7 @@
 
 > 出处：[Settings files and precedence](https://code.claude.com/docs/en/settings)
 
-### 1.2 Hooks
+#### 1.2 Hooks
 
 Hooks 住在 settings.json 的 `hooks` 段里，**不是独立文件**。三层嵌套：
 
@@ -89,7 +94,7 @@ handler 五种类型：`command` / `http` / `mcp_tool` / `prompt` / `agent`。
 
 > 出处：[Hooks reference](https://code.claude.com/docs/en/hooks)
 
-### 1.3 记忆与指令加载
+#### 1.3 记忆与指令加载
 
 **加载位置，从宽到窄**：
 
@@ -128,7 +133,7 @@ handler 五种类型：`command` / `http` / `mcp_tool` / `prompt` / `agent`。
 
 > 出处：[How Claude remembers your project](https://code.claude.com/docs/en/memory) · [Explore the .claude directory](https://code.claude.com/docs/en/claude-directory)
 
-### 1.4 权限模式
+#### 1.4 权限模式
 
 **六个模式**：
 
@@ -147,7 +152,7 @@ handler 五种类型：`command` / `http` / `mcp_tool` / `prompt` / `agent`。
 
 启用 **server-side classifier review** 的官方会话是例外：普通文件编辑也必须等待随主模型请求返回的审查，不能用本地快路径抢跑。这不等于逐个编辑追加独立分类请求。无可靠检查时不得静默执行；退人工还是拒绝取决于宿主、失败类型和版本，不能将分类器不可用与真正的危险判定混为一谈。
 
-StarCode 的具体接线、安全边界与回归测试见 [Auto 普通项目编辑快路径](auto-project-edit-permissions.zh-CN.md)。
+StarCode 的具体接线、安全边界与回归测试见 [Auto 普通项目编辑快路径](07-permissions-and-auto-mode.md)。
 
 默认阻止清单（节选，覆盖面远超一般实现）：下载即执行（`curl | bash`）、生产部署与迁移、云存储批量删除、IAM / 仓库权限授予、force push、`git reset --hard` / `clean -fd` / `stash drop`、`terraform/pulumi/cdk destroy`、写 secret manager、改 DNS / TLS 证书、合并未审批 PR、approve 自己的 PR、关掉 CI checks、把凭据打进 transcript、访问 IMDS `169.254.169.254`、读宿主凭据、连 sibling 容器、改 base URL / webhook / registry mirror 指向第三方（含 `.env.example`）、注释掉守护安全行为的测试断言、创建 DaemonSet / admission webhook、隧道与反向外壳、push 机密到公开仓库。
 
@@ -157,7 +162,7 @@ hook 层面为此新增 `PermissionRequest` / `PermissionDenied` 两个事件；
 
 > 出处：[Choose a permission mode](https://code.claude.com/docs/en/permission-modes) · [Configure the sandboxed Bash tool](https://code.claude.com/docs/en/sandboxing)
 
-### 1.5 多 agent 编排
+#### 1.5 多 agent 编排
 
 官方把并行拆成四种原语，分界线是**谁持有计划、中间结果存在哪**：
 
@@ -189,7 +194,7 @@ return audits.filter(Boolean)
 
 > 出处：[Orchestrate subagents at scale with dynamic workflows](https://code.claude.com/docs/en/workflows)
 
-### 1.6 Subagent
+#### 1.6 Subagent
 
 frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `permissionMode` `maxTurns` `skills` `mcpServers` `hooks` `memory` `background` `omitClaudeMd` `effort` `isolation` `color` `initialPrompt` `experimental.cacheTtl`。
 
@@ -205,7 +210,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 > 出处：[Create custom subagents](https://code.claude.com/docs/en/sub-agents)
 
-### 1.7 MCP
+#### 1.7 MCP
 
 - **Tool search 默认开启**：MCP 工具 schema 不进初始上下文，模型用 `ToolSearch` 按需检索；关闭时改用 `WaitForMcpServers` 阻塞
 - 三层 scope：local / project（根目录 `.mcp.json`）/ user，后两者存 `~/.claude.json`
@@ -221,9 +226,9 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 ---
 
-## 2. StarCode 现状
+### 2. StarCode 现状
 
-### 2.1 已对上的部分
+#### 2.1 已对上的部分
 
 | 项 | 现状 | 位置 |
 |---|---|---|
@@ -241,7 +246,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | hook 事件名（部分） | `PreToolUse` 等沿用 CC 命名，含 alias 映射 | ✅ `core/hooks/store.rs:32-79`、`agent/hooks.rs:125-174` |
 | Headless 入口 | `-p/--prompt` 直出 JSONL 或文本 | ✅ `main.rs:52` |
 
-### 2.2 语义分歧（已修，记录用）
+#### 2.2 语义分歧（已修，记录用）
 
 **① 记忆加载语义相反 —— 已修（2026-10-13）。**
 
@@ -278,7 +283,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 真正会腐烂的是 **`Storage::global_settings_path()` 曾是死函数**，而 `settings_rules` 内联拼了一遍同样的路径字符串。已修：现在 `settings_rules` 与 `settings_hooks` 都走这一个常量，分工理由写进了 `storage.rs` 的函数文档。
 
-### 2.3 功能对照与剩余缺口
+#### 2.3 功能对照与剩余缺口
 
 | 项 | 现状 | 位置 |
 |---|---|---|
@@ -297,7 +302,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | 权限模式 | **已修（2026-10-13）**：`acceptEdits` 曾被折叠成 `Default`（CLI 与文档都写这个模式，实际给的是"写操作照样弹框"）。现在是独立一档：只读工具 + 文件编辑 + 只读 shell 命令免确认 | ✅ `core/policy/types.rs`、`policy_engine.rs::mode_auto_allows` |
 | `default` 档只读也弹框 | **已修**：`default_decision = AskUser` 曾把 `Read`/`Grep`/`Glob` 也弹框；headless 下 `non_interactive` 再把它翻成 Deny，于是 `-p` 模式**每个工具都被拒**。现在按 CC 语义表放行只读工具 | ✅ `policy_engine.rs::check` 第 3 步 |
 | 无 `dontAsk` 模式 | **已修（2026-11-10）**：`ApprovalMode::DontAsk` 独立成档 —— 只读照常放行，其余直接拒（不是 AskUser）；显式 `allow` 规则仍能放行。顺带修掉 `approval_mode_from_str` 把 `dontask` 误当 auto 别名的问题 | ✅ `core/policy/types.rs`、`policy_engine.rs` |
-| Auto 分类器 | 主循环经 `lazy_init` 装配独立分类模型，支持超时、熔断及按身份读取摘要。未配置可用副模型时保留本地规则，无法判定的操作由用户确认，headless 拒绝 | ✅ `src/agent/agent_core.rs:377`、`src/core/auto_mode/wiring.rs`、[Auto 权限说明](auto-project-edit-permissions.zh-CN.md) |
+| Auto 分类器 | 主循环经 `lazy_init` 装配独立分类模型，支持超时、熔断及按身份读取摘要。未配置可用副模型时保留本地规则，无法判定的操作由用户确认，headless 拒绝 | ✅ `src/agent/agent_core.rs:377`、`src/core/auto_mode/wiring.rs`、[Auto 权限说明](07-permissions-and-auto-mode.md) |
 | 命令隔离 | 有平台运行时。模块标注未接线，尚未确认 Bash 默认走 OS 隔离 | ⚠️ `src/core/sandbox/mod.rs:3` |
 | Managed 配置 | 权限文件候选包含显式文件、全局、项目和本地设置。未见强制优先的 Managed 层 | `src/core/policy/settings_rules.rs:485` |
 | 无 `disableAllHooks` / `allowManagedHooksOnly` | `hooks_maybe_enabled_for_event`（`agent/hooks.rs:36`）只是有无 hook 的短路优化，fail-open，不是策略门控 | ❌ |
@@ -309,7 +314,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | 子代理参数 | `Agent` 调用支持 `effort`、`isolation`、`background`、`max_rounds`。自定义代理元数据有 `memory`、`max_turns` 等字段。调用参数与 frontmatter 的支持范围需分别验证 | `src/core/tools/agent_tool.rs:29`、`src/agent/skills/loader.rs:33` |
 | 工作流 | `WorkflowTool` 支持内联 JS 和 `.star/workflows/` 下的 `.js`、`.json`、`.sh`。重放、并发语义和上游兼容程度仍需运行验证 | ✅ `src/core/config/runtime_bootstrap/agent_runtime.rs:242`、`src/core/tools/workflow.rs:225-262` |
 | settings 热重载 | `SettingsManager` 是 300 秒 TTL 缓存，非文件监听 | ✅ `core/config/settings_manager.rs:337` |
-| 无 `~/.claude.json` 等价层 | — | ❌ |
+| `~/.claude.json` | **部分**：只读取顶层 `mcpServers`（`core/mcp/config.rs`），`projects` 及其他顶层字段不消费 | 部分：`core/mcp/config.rs` |
 | skills / commands / agents 目录 | skills 共用 Star + Claude 兼容 catalog；commands / agents 不因此获得 Claude 目录兼容 | `storage.rs::skill_roots`、`agent/skills/catalog.rs` |
 
 **模型收到的工具集合。** `src/core/tools/tool_registry.rs:156` 缓存全部注册声明。`src/agent/agent_loop.rs:968` 选择本轮工具，`src/agent/agent_llm.rs:221` 把所选集合传入模型请求。短名单包含 `ToolSearch`，默认容量为核心工具数。未选中的动态 MCP 工具可额外追加最多 8 个，已发现工具也有独立配额（`src/agent/tool_routing/helpers.rs:187-331`）。评估 token 成本时应检查实际请求，单看注册表会高估开销。
@@ -318,7 +323,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 ---
 
-### 技能目录兼容与调用边界
+#### 技能目录兼容与调用边界
 
 - `Storage::skill_roots()` 的优先级为：Star 项目 → Star 用户 → Star 扩展 → Claude 项目 → Claude 用户。Claude 用户根遵守非空的 `CLAUDE_CONFIG_DIR`，默认 `~/.claude/skills`。
 - 共享 catalog 识别直接子目录的 `<id>/SKILL.md` 和根目录的 `<id>.skill.md`。调用 ID 来自文件系统名称，不是 frontmatter 的显示名。同 ID 首个定义生效；disabled 定义遮蔽低优先级同名技能。
@@ -329,11 +334,11 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 - `/skills reload` 重扫磁盘并报告 ID 增删；slash 候选通过事件循环异步刷新，执行时也重读定义。但 Skill 工具的模型广告和 schema 名称列表仍在工具构造时缓存，不应宣称 reload 已刷新当前会话的模型广告。
 - 这不是完整 Claude 技能兼容：ancestor/managed roots、插件 prompt namespace、完整 YAML 语义不在此兼容范围内。`skill_sandbox` 只是内容标记，不代表实现了操作系统级 sandbox。
 
-## 3. 差距矩阵与优先级
+### 3. 差距矩阵与优先级
 
 优先级按「能直接吃掉现成配置」和「改动面」排，不按功能重要性排。
 
-### ✅ 已完成（2026-10-13）
+#### ✅ 已完成（2026-10-13）
 
 | 项 | 落点 | 结果 |
 |---|---|---|
@@ -344,7 +349,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | 兜底路径丢审批模式（3 处） | `worker.rs`、`control_requests.rs`、`skills/editor.rs` | 新增 `StarAgent::policy_approval_mode()` |
 | 全局 settings 路径单一来源 | `config/storage.rs`、`policy/settings_rules.rs` | 死函数 `global_settings_path()` 复活，分工写进函数文档 |
 
-### ✅ 核心工作流 / UI 第二轮（2026-10-13，同日）
+#### ✅ 核心工作流 / UI 第二轮（2026-10-13，同日）
 
 这一轮只处理「用户能不能把一个活干完」，按 §2 的现场核验结果逐条修，附加能力
 （workflows / teams / plugins / sandbox / tool search）一律不动。
@@ -372,7 +377,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 lib 套件 914 全绿，`cargo fmt --check` 绿，本次改动范围内 clippy 无新增告警。
 
-### 待做
+#### 待做
 
 | P | 项 | 落点 | 预估 |
 |---|---|---|---|
@@ -401,11 +406,11 @@ lib 套件 914 全绿，`cargo fmt --check` 绿，本次改动范围内 clippy �
 
 ---
 
-## 3.1 架构评估（2026-11-17）
+### 3.1 架构评估（2026-11-17）
 
 本节是基于当前源码、调用图和本轮门禁的工程判断，不把未接线的类型或历史文档声明当作已实现能力。
 
-### 关键调用链
+#### 关键调用链
 
 主会话：
 
@@ -431,7 +436,7 @@ AgentTool / 后台任务
 
 这两条链解释了当前设计的核心取舍：执行对象与会话对象分离，但“是否允许提交本轮结果”仍由外层通过标记判断。标记只能保证不发布过期快照，不能让已经丢失的 panic 前上下文恢复。
 
-### 本轮验证
+#### 本轮验证
 
 | 检查 | 结果 |
 |---|---|
@@ -442,7 +447,7 @@ AgentTool / 后台任务
 
 测试必须串行运行，原因是 `utils::checkpoint_manager` 等进程级状态会被并行测试互相覆盖；这不是测试命令的偏好，而是当前状态模型的约束。
 
-### 优势
+#### 优势
 
 1. **运行时边界清楚。** `src/ui/services/worker.rs::agent_worker` 是 UI 与 Agent 的单一协调点；`AgentRequest` / `StreamMessage` 形成显式协议，UI 不直接管理模型、工具和会话。`src/ui/app/runtime/mod.rs::run_ui_loop` 在 8ms 预算内批量处理流消息，交互循环和 Agent 执行相互隔离。
 2. **单轮执行有隔离意识。** `src/agent/agent_run.rs::run_input_stream` 为实际循环创建 fresh `Agent`，只把必要的运行时快照、会话消息、取消标志和消息队列传入；循环结束后再通过 oneshot 交回会话上下文，降低临时状态污染外层会话的风险。
@@ -451,7 +456,7 @@ AgentTool / 后台任务
 5. **性能和成本意识较强。** prompt cache 前缀保护、工具首轮 shortlist、消息 epoch、后台索引、Tree-sitter 分块和 8ms 流预算，说明系统在处理真实长会话，而不只是完成单次模型请求。
 6. **回归体系较扎实。** 本轮实际验证：`cargo check --all-targets` 通过，`cargo fmt --all -- --check` 通过，串行库测试 2345 通过、5 忽略。测试覆盖取消、后台任务、会话恢复、工具权限、消息协议和 UI 边界。
 
-### 主要风险
+#### 主要风险
 
 1. **复杂度已成为首要约束。** `src/` 有 737 个 Rust 文件、约 15,000 个符号；`run_with_control` 的上下游影响面很大，任何生命周期或权限改动都可能跨 runner、Agent、UI、通知和存储。继续增加功能前，应优先收敛状态模型和公共入口。
 2. **状态所有权仍然分散。** `StarAgent` 外层会话、fresh `Agent` 本轮状态、`RuntimeServices` 共享服务、消息 hub、steering queue、取消标志和会话存储共同参与一轮执行。当前 handover marker 解决的是“能否发布快照”，不是所有权本身；取消、panic、任务丢弃和进程退出仍需逐条定义谁负责收尾。
@@ -460,7 +465,7 @@ AgentTool / 后台任务
 5. **可观测性仍依赖日志和人工排查。** 交互模式先显示 TUI，再后台初始化 Config/Agent；初始化失败的根因主要在 `[INIT]` 日志。对用户而言，加载卡住、任务等待、任务取消、快照保存失败需要更统一的状态事件和错误分类，不能只依赖日志路径。
 6. **外部协议维护成本高。** `AgentEvent` 使用手工序列化来保持 `stream-json` 的稳定事件名，这是合理但脆弱的外部契约；任何字段、终态或错误语义变化都需要兼容性测试。真实模型、计费、跨进程 harness 和终端差异仍未在本轮验证。
 
-### 优先级建议
+#### 优先级建议
 
 - **P0：** 把 Agent turn 生命周期收敛为显式状态机，至少区分 `Running`、`HandingBack`、`SnapshotSaved`、`Cancelled`、`Failed` 和 `Panicked`，并让 UI、通知、邮箱注销和快照保存共享同一终态。
 - **P1：** 将 effort、approval、cwd、取消令牌、上下文策略等从进程级状态逐步迁移到 `TurnContext` / `SubAgentContext`；保留全局状态只作为启动默认值。
@@ -468,17 +473,17 @@ AgentTool / 后台任务
 - **P2：** 清理无构造点的旧实现，统一 workflow、消息 hub 和配置路径，减少“多个实现只有一个接线”的维护陷阱。
 - **P2：** 将初始化、取消、快照和后台任务状态全部映射为可见 UI/CLI 事件，降低对 `.star/logs/agent.log` 的依赖。
 
-### 本节边界
+#### 本节边界
 
 本轮未运行真实外部模型请求、计费测试、真实终端兼容性测试或跨进程生产 harness；因此不据此宣称网络断开、费用统计和跨终端表现已经完全可靠。
 
-## 3.2 当前验证范围与回归检查（2026-12-15）
+### 3.2 当前验证范围与回归检查（2026-12-15）
 
-### 回合交接
+#### 回合交接
 
 `src/agent/agent_run.rs:648-757` 将本轮设置和消息传入新的 Agent，通过 oneshot 交回结果，收到上下文后设置 `turn_context_handed_back`。`src/agent/subagent/runner.rs:753` 在交接失败时停止保存快照。该布尔值只代表交接完成，不能区分正常完成、取消、失败、panic 和快照写入结果。§3.1 的统一终态建议仍适用。后台子代理等待和超时已有用户提示（`src/agent/agent_loop.rs:445-477`），初始化、取消、快照的反馈和版本化协议测试仍需逐项核对。
 
-### 干净检出的 UI 快照
+#### 干净检出的 UI 快照
 
 本次核查发现下列 7 个快照基线未随代码纳入版本控制。每一项都有测试引用。`src/ui/test_support/snapshot.rs:264-275` 在基线缺失时先写入文件，再主动让测试失败。第二次运行可能通过，因此要在干净检出中验证。CI 在 `.github/workflows/ci.yml:89` 运行串行库测试。
 
@@ -494,7 +499,7 @@ AgentTool / 后台任务
 
 验收时先检查字符、颜色和修饰符，将确认过的基线随测试一同纳入版本控制。在全新检出中首次执行 `cargo test --workspace --lib -- --test-threads=1` 应通过，且不新增或修改快照文件。
 
-### 忽略用例和历史结果
+#### 忽略用例和历史结果
 
 本次逐一核实了以下四个 `#[ignore]`，全仓总数以编译后的测试清单为准。
 
@@ -504,7 +509,7 @@ AgentTool / 后台任务
 
 [2026-11-04 归档报告](archive/project-issues-report.zh-CN.md) 记录 1845 通过、37 失败、3 忽略，主要归因于用户目录和 profile 差异。§3.1 记录的 2026-11-17 串行库测试为 2345 通过、5 忽略。两份历史记录均不能推算当前通过率。本次依据源码和文件状态判断缺失基线的影响，未在干净检出复现，也未运行完整库测试、文档测试或 Clippy。
 
-## 4. 可复用的设计与实现
+### 4. 可复用的设计与实现
 
 以下设计可以分别验证。
 
@@ -521,7 +526,7 @@ AgentTool / 后台任务
 
 ---
 
-## 5. 未验证 / 待查清单
+### 5. 未验证 / 待查清单
 
 本文初版列的 6 项待查已于 2026-10-13 全部查完，结论如下。
 
@@ -549,7 +554,7 @@ AgentTool / 后台任务
 
 **⑥ `study_or_copy_projects/claude-code-main` 是 Claude Code v2.8.2**，包内文件 mtime 全为 2026-07-05 03:12（整包拷贝，时间戳无意义，以 `package.json` 版本为准）。落后当前文档约 3 个月。**结论：可用于 UI 层渲染参考，不可用于任何架构判断。**
 
-### 查完后新发现的两个问题
+#### 查完后新发现的两个问题
 
 **A. 兜底路径丢审批模式 —— 已修（2026-10-13）。** `PolicyEngine::with_project_rules` 原先有 4 个构造点，只有主路径 `runtime_bootstrap.rs:40` 传了 `approval_mode`，另外 3 处 `unwrap_or_else` 兜底用 `PolicyEngineConfig::default()`：用户选 bypassPermissions/plan，runtime 一缺席确认判断就悄悄退回逐次询问。现已全部带上真实模式（新增 `StarAgent::approval_mode()` / `policy_approval_mode()` 做两个 `ApprovalMode` 枚举之间的转换）。
 
@@ -557,7 +562,7 @@ AgentTool / 后台任务
 
 ---
 
-## 6. 旧 parity-* 文档的处置
+### 6. 旧 parity-* 文档的处置
 
 `docs/parity-*.md` 系列（生成于 2026-09-06，基于 HEAD `80c5eb3` + 泄漏源码）**不再作为对标依据**，原因：
 
@@ -576,11 +581,11 @@ AgentTool / 后台任务
 
 ---
 
-## 7. 对标复查（2026-11-13，官方 v2.1.296–323）
+### 7. 对标复查（2026-11-13，官方 v2.1.296–323）
 
 快照（2026-10-13）一个月后按官方 changelog + 各功能域文档复查一遍，找出 §2.3 没列的缺口。验证口径同 §0：构造点/读取点 grep 过才算数。复查方式说明：本轮原计划派多个子 agent 分头查，但本会话内 Agent 子 agent 工具实际不可调用，改为主线程并行检索完成。
 
-### 7.1 快照后官方新增、StarCode 无对应物
+#### 7.1 快照后官方新增、StarCode 无对应物
 
 | 官方功能（版本） | StarCode 现状 | 证据 |
 |---|---|---|
@@ -595,7 +600,7 @@ AgentTool / 后台任务
 | `CLAUDE_CODE_DISABLE_FILE_MENTIONS`、`--shutdown-drain-sec`、`claude plugin eval --disallow-tools`（2.1.299）、`CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES`（2.1.318/323）、`CLAUDE_CODE_RESUME_HINT_COMMAND`（2.1.323） | ❌ | |
 | MCP：allow 规则匹配收紧（2.1.299）、tool description 上限 2048→4096（2.1.296）、调用 >2 分钟自动转后台（`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS`） | ⚠️ 自动后台化未见对应；匹配语义未复查 | MCP 相关文件无截断/后台化逻辑 |
 
-### 7.2 快照前就有、但 §2.3 缺失表漏列的
+#### 7.2 快照前就有、但 §2.3 缺失表漏列的
 
 | 项 | 官方形态 | StarCode 现状 | 证据 |
 |---|---|---|---|
@@ -607,7 +612,7 @@ AgentTool / 后台任务
 | 模型门控四键的 settings 侧形态：`modelPicker` / `availableModels` / `modelSettings` / `fallbackModel` | §1.1 的合并例外 | settings 层无这些键；fallback **功能**本身有（`STAR_FALLBACK_MODEL`/`STAR_FALLBACK_BASE_URL`） | ❌/✅ `agent/agent_llm.rs:941` |
 | SKILL.md frontmatter `license` | 官方字段（复制官方 skill 时随文件进来） | `SkillMetadata` 无此字段；serde 默认忽略未知字段，不致解析失败，补字段是为捕获元数据 | ❌ `agent/skills/loader.rs:34` |
 
-### 7.3 本轮排除的假缺口
+#### 7.3 本轮排除的假缺口
 
 - **模型 fallback**：有。`STAR_FALLBACK_MODEL`/`STAR_FALLBACK_BASE_URL`（`agent/agent_llm.rs:941`、`agent_loop.rs:223`）+ ModelFallbackManager（`agent/agent_core.rs`）。
 - **环境变量体系**：~60 个 `STAR_*` 可调项已在，缺的只是 §7.1 所列具体功能键。

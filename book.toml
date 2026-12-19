@@ -1,0 +1,12 @@
+[book]
+title = "StarCode Documentation"
+description = "StarCode CLI: configuration, architecture, compatibility baseline, validation records, and Rust development standards"
+language = "zh-CN"
+src = "docs"
+build-dir = "target/mdbook"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/xyz1o2/starcode-cli"
+edit-url-template = "https://github.com/xyz1o2/starcode-cli/edit/sc-dev-m/docs/{path}"

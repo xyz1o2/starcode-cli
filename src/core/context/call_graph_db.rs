@@ -1,6 +1,6 @@
 //! CallGraph 持久化（SQLite）。
 //!
-//! 设计文档：`docs/callgraph-persistence-design.zh-CN.md`。
+//! 设计文档：`docs/archive/callgraph-persistence-design.zh-CN.md`。
 //!
 //! 库只是 `Vec<FileSymbols>` 的物化缓存，不是新的查询引擎：
 //! - 写入：按文件哈希增量提取（复用 Indexer 的 size/mtime + sha256 机制）；

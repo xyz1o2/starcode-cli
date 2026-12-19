@@ -324,7 +324,7 @@ impl Agent {
             //
             // lead 与 worker 跑的是同一份 agent_loop，所以这段写一次两个身份
             // 同时受益：worker 在自己的每个 turn 开头消费发给它的消息，
-            // lead 同理。见 docs/agent-messaging-design.zh-CN.md §4/§5。
+            // lead 同理。见 docs/03-agent-messaging.md §4/§5。
             if let (Some(hub), Some(identity)) = (self.agent_hub.clone(), self.hub_identity.clone())
             {
                 let drained = {

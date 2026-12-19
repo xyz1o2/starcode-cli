@@ -32,7 +32,7 @@ pub struct SubAgentRequest {
     ///
     /// 异步 runner 在启动前统一写入任务 ID；可读名称仅作为路由别名。
     /// 直接同步调用可显式提供身份；未提供时 runner 生成临时身份。
-    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §6 Phase 3。
+    /// 设计文档：`docs/03-agent-messaging.md` §6 Phase 3。
     pub identity: Option<String>,
     /// **发起方**的递归深度 —— 本子代理将落在 `depth + 1`。
     ///

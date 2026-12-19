@@ -1,14 +1,19 @@
-# CCB 细节对标跟踪
+# 第 11 章 CCB 细节对标快照
 
-日期：2026-11-18。参考：`.code/claude-code-main`，只读使用；架构决策依据 `docs/claude-code-alignment.md` 与当前生产调用链。参考副本为反编译后修改版本，其文档和功能声明不能替代源码证据。
+> 状态：2026-11-18 专项快照，保留当时的修复与验证记录；当前未实现项和处理顺序以第 10 章为准。
+> 本文说明多 Agent 等专项差距、修复记录与验证工具面，不替代第 9 章的架构基线。
 
-## 验收方法
+## 11.1 多 Agent 差距、修复记录与验证工具面
+
+日期：2026-11-18。参考：`.claude/claude-code-main`，只读使用；架构决策依据 `docs/09-compatibility-baseline.md` 与当前生产调用链。参考副本为反编译后修改版本，其文档和功能声明不能替代源码证据。
+
+### 验收方法
 
 按输入/schema → 配置或请求 → 真实执行消费者 → 输出/生命周期 → 回归测试逐项验收。仅声明字段、增加提示或编译通过不算完成。当前范围为多 Agent、Explore、fork、消息与任务生命周期、自定义定义、相关提示，以及用户追加的问题清单；不把“完备”解释为整个参考仓库的产品功能全部移植。没有证据的能力不标为已实现。用户最新方向为功能/UI细节可模仿借鉴、以符合用户操作为准：优先设置真正生效、任务状态准确、键盘与输入顺畅，不追求参考仓库的全部架构移植。
 
 共享工作区存在外部提交：当前记录基线 aa19fd5；部分本轮改动已被外部会话提交。本助手未提交或推送，不恢复或重复实施已进入 HEAD 的改动。
 
-## 多 Agent 差距
+### 多 Agent 差距
 
 | 项目 | 状态 | 证据及下一步 |
 |---|---|---|
@@ -30,7 +35,7 @@
 | Explore Bash 强只读 | 采用禁用 Bash 的限制方案 | Explore 的 schema 白名单、执行门和提示词均排除 Bash，改用专用文件/搜索/导航工具；未实现通用 Bash 参数沙箱 |
 | Dynamic Workflow | 已接通，真实执行链 13 项定向通过 | 支持 JavaScript `agent`、`parallel`、`pipeline`、`phase`、`log`、schema 校验、并发/调用上限、超时、取消、原子 journal 和条件 resume；JSON/SH 工作流保持兼容。Node → ToolExecutor → AgentTool → StarAgent → 本机 HTTP 回归覆盖父客户端继承、并行模型/effort、schema、resume 不重复请求和显式拒绝不发请求。已修子代理覆盖父工具注册映射、非 Auto 模式误调用分类器，以及失败清理误记 cancelled；真实外部取消仍记 cancelled。Node 执行环境不提供安全沙箱。 |
 
-## 本轮修复
+### 本轮修复
 
 | 项目 | 已落地行为 | 验证与限制 |
 |---|---|---|
@@ -50,18 +55,18 @@
 | 帮助与窄终端 | 帮助软换行、滚动条、方向/PgUp/PgDn/Home/End；提示退出条件、撤销/重做与审批字母别名；选择浮层尺寸先限制再居中 | 已补帮助末行可达、按键不改草稿、极窄/矮区域边界回归。EscapeGuard 修正文档以匹配20/100ms，不无依据放宽窗口 |
 | MCP 调用错误保真 | refresh_tools 失败直接返回原错；manager 与 server 内层重连失败均保留首次调用和重连原因，共用错误合并函数 | MCP 16 项回归通过，包含 server 真实调用边界：模拟工具传输失败后重连配置错误/重试耗尽，最终错误同时保留两段原因 |
 | 普通与 fork Skill 内联 shell | 模板命令先经 Bash 权限确认并冻结为不可变快照；批准后异步执行，再进行参数替换，参数不能新造 shell 执行块。输出有界；Unix 进程组覆盖取消/超时/future 丢弃及继承管道后代回收 | 本机审批允许/拒绝/取消/Plan、模板被改写、参数注入、stdout/stderr 排空、超时及后代回收回归通过。非 Unix 平台明确拒绝启动，主动脱离 Unix 进程组的后代不在保证内；不是 OS 沙箱 |
-| Keychain 写入/查询/删除 | macOS 写入、查询和删除均走 security-framework 系统 API，保留 service/account 与新增或更新语义，秘密不进子进程 argv；只有 item-not-found 映射为缺失，其余系统错误保留 | Linux 回归通过；macOS CI 已接一次性托管 runner 的临时钥匙串测试，覆盖新增/更新/删除、旧命令生成条目互通及锁定库错误，详见 [平台验收](keychain-validation.md)。本机只有 Linux/WSL2，无包含本次变更的 macOS CI 结果；系统授权弹窗与任意既有登录库 ACL 的人工验收仍无法在本机完成 |
+| Keychain 写入/查询/删除 | macOS 写入、查询和删除均走 security-framework 系统 API，保留 service/account 与新增或更新语义，秘密不进子进程 argv；只有 item-not-found 映射为缺失，其余系统错误保留 | Linux 回归通过；macOS CI 已接一次性托管 runner 的临时钥匙串测试，覆盖新增/更新/删除、旧命令生成条目互通及锁定库错误，详见 [平台验收](12-validation-and-requirements.md)。本机只有 Linux/WSL2，无包含本次变更的 macOS CI 结果；系统授权弹窗与任意既有登录库 ACL 的人工验收仍无法在本机完成 |
 | 模型列表加载错误 | 传播 ProviderStore::load 的 Err，进入现有 ModelsError 提示 | ProviderStore 全局/项目/旧版坏JSON改为返回路径错误，不输出原始配置内容；启动入口移除unwrap_or_default；save拒绝覆盖坏配置；旧版迁移在保存成功后才归档。测试legacy路径也隔离到临时项目。by7j2lda9全目标编译和ProviderStore18项通过；其停止保存失败回归因夹具缺父目录失败，已修。bde8l83g3完整门禁通过：全目标locked编译、ProviderStore18项、后台停止3项、串行库2343通过/5忽略、文档0通过/3忽略、fmt/diff通过。随后移除会吞掉字段类型错误的二次解析（旧版字段已为统一设置子集），去重ID及编辑表单保留key的读取错误向上传播，新增类型错误与旧版别名兼容回归；bfzvj4g0k定向补验通过：全目标locked编译、ProviderStore19项、provider_form7项、fmt/diff通过 |
 
 完整问题核查见 [2026-11-17 核查报告](archive/2026-11-17-ccb-issue-verification.md)，该归档保留当时状态。本轮已通过普通与 fork Skill 的受控异步 shell 执行、child 工具限制和输入意图回归收敛相关遗留项；未修改此前受拒绝的 `custom.rs`。A2 Keychain store argv 已改为系统 API，macOS 实机/托管 runner 验收尚缺；B1 索引锁污染已改为明确错误及调用图内存降级，不强行恢复受损状态；多 root watcher 现已实现并经本轮串行库测试验证，但不代表跨进程协调或 OS 沙箱。B3 shell 竞态未证实，不凭 expect 直接改成已修复。
 
-## 验证工具面
+### 验证工具面
 
 `GetDiagnostics` 与 `RunTests` 退出模型工具面；测试、编译、lint 统一由模型先读取项目说明及构建/测试/lint 配置，再选择与改动范围相关的命令通过 `Bash` 执行。不预设语言，也不强制先 check 后 test。报告必须包含实际命令、退出码、范围、未执行项及原因；不可用、超时或未结束的命令不算通过，不能把定向成功外推成全量通过。
 
 提示词路由的 `check-compile`、`run-tests` 归属 `Bash`，与其 frontmatter 的多槽声明保持一致；旧说明映射和两个内嵌 Markdown 已移除，回归守卫覆盖路由、说明与系统提示一致性。注册、constants、UI、runtime 由主 agent 同步收尾；这里不宣称其联动验收完成。下方验证记录是历史证据，其中旧工具名不代表当前工具可用，也不代替本次检查结果。
 
-## 验证记录
+### 验证记录
 
 - 2026-11-20 本轮最终核验：全目标 `cargo check --workspace --all-targets --locked` 通过；串行库测试 2431 通过 / 7 忽略；文档测试 0 通过 / 3 忽略；`cargo fmt --all -- --check` 与 `git diff --check` 通过。新增/修复覆盖粘贴正文意图、队列图片恢复、历史搜索重复正文选中对应附件、fork Skill child-scoped `allowed-tools` 清理后重装与 Plan 拒绝、Skill 模板批准快照、拒绝/取消、POSIX 进程组输出/超时/取消及多 root watcher。Clippy 0 errors / 622 warnings；`cargo doc --no-deps --locked` 成功但报告 41 条 rustdoc 链接/标记警告，未清理全仓既有文档警告。Linux/WSL2 无法执行 Darwin Keychain 实机验收；没有启动真实 TUI、真实外部模型、参考项目脚本，也没有提交或推送。
 

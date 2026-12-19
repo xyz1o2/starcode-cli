@@ -70,7 +70,7 @@ pub struct Agent {
     ///
     /// lead 与 worker 跑的是同一份 `agent_loop.rs`，所以 drain 注入写一次两个
     /// 身份同时受益 —— 子 agent 自己每个 turn 开头也会消费发给它的消息。
-    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §4/§6 Phase 3。
+    /// 设计文档：`docs/03-agent-messaging.md` §4/§6 Phase 3。
     pub(crate) agent_hub: Option<crate::agent::messaging::SharedAgentRouter>,
     /// 本 agent 在 [`Self::agent_hub`] 里的身份（mailbox 键）。
     /// `None` = not addressable（无 hub / 尚未委派身份），drain 跳过。
@@ -610,7 +610,7 @@ impl Agent {
     /// 注入 Agent 间消息 hub，并登记本 agent 的身份（mailbox 键）。
     ///
     /// lead 用 [`LEAD_IDENTITY`]（`"lead"`），命名 worker 用它的 name，
-    /// 匿名后台 worker 用 agent_id。见 `docs/agent-messaging-design.zh-CN.md` §4。
+    /// 匿名后台 worker 用 agent_id。见 `docs/03-agent-messaging.md` §4。
     pub fn set_agent_hub(
         &mut self,
         hub: crate::agent::messaging::SharedAgentRouter,

@@ -1,22 +1,24 @@
-# Agent 间消息互通架构设计（对标 Claude Code）
+# 第 3 章 Agent 间消息互通
 
-> 状态：Phase 1–6 全部实现（hub 接线 / SendMessage 走 hub / 局域网互通 / 唤醒联动 /
-> `/agent-mail` 命令）。已知边界见 §8。
-> 对标来源：CCB coordinator-and-swarm / SendMessageTool / teammateMailbox 机制；
-> 本仓库既有实现（NotificationQueue / AsyncSubagentRunner / cross_agent）。
+> 状态：2026-12-19 复核。Phase 1–6 全部实现（hub 接线 / SendMessage 走 hub / 局域网互通 / 唤醒联动 / `/agent-mail` 命令）。已知边界见 3.1 中的 §8。
+> 对标来源：CCB coordinator-and-swarm / SendMessageTool / teammateMailbox 机制；本仓库既有实现（NotificationQueue / AsyncSubagentRunner / cross_agent）。
+
+## 3.1 架构设计、实施步骤与边界
 
 ---
 
-## 1. Claude Code 的四层通信 = 本仓库对应物
+### 1. Claude Code 的四层通信 = 本仓库对应物
 
 | 层 | Claude Code 机制 | 本仓库对应物 | 现状 |
 |---|---|---|---|
 | ① UI ↔ Agent | 双 async queue（入向 input/steering/interrupt，出向 stream events）| `AgentRequest::SendMessage`（steering）+ `StreamMessage`/`AgentEvent`（runtime.rs 两条 mpsc-100）| ✅ 健康 |
 | ② Lead ↔ SubAgent | 一次性 prompt + `<task-notification>` user 注入 | `NotificationQueue` + `agent_loop` drain_for_next_turn | ✅ 健康 |
-| ③ Teammates 相互通信 | SendMessage + 每 agent mailbox + turn 开头 drain + 唤醒 | `cross_agent::SendMessageTool` → 死信文件；worker 禁发 | ❌ **本设计目标** |
+| ③ Teammates 相互通信 | SendMessage + 每 agent mailbox + turn 开头 drain + 唤醒 | `agent::messaging::hub` AgentRouter + `cross_agent::SendMessageTool` + 每轮 turn drain 注入 | ✅ Phase 1–6 已实现（§6，剩余差距见 §8） |
 | ④ 外部 Harness | inbox.jsonl / outbox.jsonl / stream-json / mcp serve | 同机制（inbox/outbox 已实现）| ✅ 不在范围 |
 
-## 2. 现状断点清单（为什么"相互"不成立）
+### 2. 现状断点清单（为什么"相互"不成立）
+
+> 改造前的基线，已由 §6 的 Phase 1–6 解决；保留作为设计背景，不代表当前状态。worker 不再被排除 `SendMessage`（原 `coordinator/tool_filter.rs` 已随旧 coordinator 目录移除）。
 
 1. **死信链路**：`AsyncSubagentRunner::deliver_message` 写 `.star/messages/{target}_{ts}.json`，
    全仓库无消费者（`poll_messages`/`read_unread_messages` 无调用点）。消息发出去即消失。
@@ -32,9 +34,9 @@
    skill fork 出来的 agent 在 SendMessage 的 name registry 里查不到。
 5. **lead 无身份**：没有 "lead" 这样的可寻址目标，worker 想回话没有收件人。
 
-## 3. 设计目标
+### 3. 设计目标
 
-никогда违背三条约束：
+这里始终遵守三条约束：
 - **不新增注入通路**：复用 `NotificationQueue` 的既有接线模式（共享状态挂 `RuntimeServices`
   → 子 config 经 `Arc` clone 自动继承 → `agent_loop` 每轮 turn 开头 drain 注入 user 消息）。
 - **同一 loop 双端复用**：lead 与 worker 跑的是同一份 `agent_loop.rs`，drain 注入写一次，
@@ -42,28 +44,26 @@
 - **无死信**：投递要么成功（对账：from/to/送达数），要么显式 `UnknownTarget`，
   绝不静默写文件假装成功。
 
-## 4. 目标架构
+### 4. 目标架构
 
 ```
                 ┌───────────────────────────────────────────────────────────┐
-   │       AgentRouter Hub                      │
-   │  (进程级单例，挂 RuntimeServices，子 config 经 Arc 继承；       │
-   │   agent_runtime 与 skill_tool 不再各自造 runner 注册表)         │
-   │                                                              │
-   │  registry: 身份键 → AgentEntry { agent_id, name, status }      │
-   │  mailboxes: 身份键 → VecDeque<AgentMessage> (上限 MAX_MAILBOX) │
-   │                                                              │
-   │  deliver(to, msg) → Delivered{count} | UnknownTarget          │
-   │  drain(identity) → Vec<AgentMessage>                          │
-   │  register/unregister（生命周期挂钩）                             │
-   └────┬──────────────────────────┬───────────────────┬─────────┘
-       │ spawn: register(id,name)  │ SendMessage 工具     │ 每轮 turn 开头 drain
-       │ 终态: unregister           │ (lead / worker 通用； │ 注入 user-role XML +
-       │                            │  worker 不再禁发)      │ UI assistant note
- AsyncSubagentRunner            cross_agent.rs         agent_loop.rs
-                             cross_agent.rs         agent_loop.rs
-                              (runner.rs run_with_progress
-                               里 attach_agent_inbox)
+                │       AgentRouter Hub                                      │
+                │  (进程级单例，挂 RuntimeServices，子 config 经 Arc 继承；   │
+                │   agent_runtime 与 skill_tool 不再各自造 runner 注册表)     │
+                │                                                            │
+                │  registry: 身份键 → AgentEntry { agent_id, name, status }   │
+                │  mailboxes: 身份键 → VecDeque<AgentMessage> (上限 MAX_MAILBOX) │
+                │                                                            │
+                │  deliver(to, msg) → Delivered{count} | UnknownTarget        │
+                │  drain(identity) → Vec<AgentMessage>                        │
+                │  register/unregister（生命周期挂钩）                         │
+                └────┬──────────────────────────┬───────────────────┬───────┘
+                     │ spawn: register(id,name)  │ SendMessage 工具   │ 每轮 turn 开头 drain
+                     │ 终态: unregister          │ (lead / worker 通用)│ 注入 user-role XML +
+                     │                           │                    │ UI assistant note
+              AsyncSubagentRunner           cross_agent.rs        agent_loop.rs
+               (runner.rs run_with_progress 里 attach_agent_inbox)
 ```
 
 寻址语义（对标 SendMessageTool 三路路由，收敛为两路 + 广播）：
@@ -71,7 +71,7 @@
 - **`"lead"`**：主 agent 固定身份，worker 回话的默认收件人；
 - **`"*"`**：广播到所有**已注册**身份（不含发送者自己）。
 
-## 5. 消息形状
+### 5. 消息形状
 
 ```xml
 <agent-message from="researcher" to="lead" type="plain_text" summary="auth 问题找到了">
@@ -85,24 +85,24 @@
 - UI 侧：`agent_loop` 注入时同时 `emit_direct_chunk(assistant_note)`，
   形如 `[message from researcher] summary`。
 
-## 6. 实施步骤
+### 6. 实施步骤
 
 | Phase | 内容 | 文件 | 状态 |
 |---|---|---|---|
 | 1 | `AgentMessage` + `AgentRouter`（registry/mailbox/deliver/drain/broadcast + 单测） | `src/agent/messaging/hub.rs`（新增）、`mod.rs` | ✅ |
 | 2 | RuntimeServices `agent_hub` cell；bootstrap 创建并装配；`AsyncSubagentRunner` spawn 注册/终态注销、`deliver_message` 委托 hub | `runtime_services.rs` / `runtime_bootstrap.rs` / `subagent/runner.rs` | ✅ |
 | 3 | `SubAgentRequest` 增 `identity`、`Config` 增 `agent_identity`（发件人同源）；子 agent `set_agent_hub(hub, identity)`；`agent_loop` drain 注入 user-role XML + assistant note；lead 固定身份 `"lead"` | `core/agents/mod.rs` / `config.rs` / `subagent/runner.rs` / `agent_core.rs` / `agent_loop.rs` | ✅ |
-| 4 | `cross_agent::SendMessageTool`：from 取 config 身份（lead=None→`"lead"`）、deliver 全走 hub、`UnknownTarget` 列出已注册 agent 显式报错；文件死信路径删除；worker 工具池放行 `SendMessage`（对标 CC：只禁 TeamCreate/Delete/synthetic_output） | `cross_agent.rs` / `coordinator/tool_filter.rs` | ✅ |
+| 4 | `cross_agent::SendMessageTool`：from 取 config 身份（lead=None→`"lead"`）、deliver 全走 hub、`UnknownTarget` 列出已注册 agent 显式报错；文件死信路径删除；worker 同样可发 `SendMessage`（旧 `coordinator/tool_filter.rs` 排他清单已随 coordinator 目录移除） | `core/tools/cross_agent.rs`、`runtime_bootstrap/agent_runtime.rs` | ✅ |
 | 5 | 局域网互通（RemoteBridge：进程内 hub → HTTP 出站/入站、well-known 发现、peer 列表、共享密钥） | 见 §7 | ✅ |
 | 6 | 孤儿 `MessageRouter` 删除（`messaging/router.rs` 零调用点，hub 是唯一实现，`MessageType` 导出同步移除）；IdleNotification 唤醒：`MailWakeupSignal`（tokio Notify）+ `AgentMailbox.deliver` 投给 lead/广播时 notify + 入站 listener 携带唤醒 + UI 空闲等待醒来注入消费提示（同 `apply_loop_tasks` 路径） | `messaging/hub.rs` / `remote.rs` / `ui/app/runtime/mod.rs` | ✅ |
 
-## 7. 局域网互通（Phase 5 · 已实现，剩 peer 自动发现同 §7.3 标注）
+### 7. 局域网互通（Phase 5 · 已实现，剩 peer 自动发现同 §7.3 标注）
 
 跨进程/跨机消息原先列在「明确不做」，现在单独立项：本仓库第④层已有
 `inbox.jsonl`（外部 harness → 本进程），但**本机多个 StarCode 进程之间**、
 以及**局域网内多台机器的 StarCode 之间**没有互通通道。设计如下。
 
-### 7.1 现有标准对标（2025–2026 生态调研结论）
+#### 7.1 现有标准对标（2025–2026 生态调研结论）
 
 | 标准 | 形态 | 取什么 | 留什么 |
 |---|---|---|---|
@@ -114,7 +114,7 @@
 Neighbors 场景过重），而是取它的三样骨架 —— `/.well-known` 发现、
 HTTP+JSON 承载、回执语义 —— 包在本仓库已有的 `AgentMessage` 形状外面。
 
-### 7.2 架构
+#### 7.2 架构
 
 ```
  StarCode 进程 A（机器1）                StarCode 进程 B（机器2）
@@ -171,7 +171,7 @@ HTTP+JSON 承载、回执语义 —— 包在本仓库已有的 `AgentMessage` �
    `agent_hub` cell 同一层）；headless 模式天然适配（第④层 harness 已
    验证了「无 UI 也能收指令」的路径）。
 
-### 7.3 分步落地
+#### 7.3 分步落地
 
 | 步骤 | 内容 | 状态 |
 |---|---|---|
@@ -190,7 +190,7 @@ E2E（`two_process_cross_forward_lands_in_peer_mailbox`）：两个 hub + 两个
 模拟两个 StarCode 进程，本地未命中 → HTTP 转发 → 对端 mailbox 落箱 → drain 消费，
 全程真 HTTP 往返，测试内验证。
 
-## 8. 对标 CC agent teams 的差距账（2026-11-08 调研 changelog 2.1.32→2.1.319）
+### 8. 对标 CC agent teams 的差距账（2026-11-08 调研 changelog 2.1.32→2.1.319）
 
 CC 的 agent teams 本体（同机）机制：隐式 team（2.1.178 起 `Agent(name=…)` 即注册，
 TeamCreate/Delete 已删）、`name@team` 双字段寻址、teammate 双形态（in-process /
@@ -210,9 +210,9 @@ tmux·iTerm2 pane）、idle notification 携带结题正文、stuck teammate 被
 | 权限/model 继承 | 大半既有（sub_config clone 带 allowed_tools/policy mode）；缺 org 策略家族降级（非互通缺口） |
 | **Explore 显示/行为对标**（2.0.17 引入 → 2.1.196 后台默认 → 2.1.198 继承模型） | ✅ 本次补齐：路由默认后台（`explorer_defaults_to_background_but_respects_explicit_sync`，CC 2.1.196 语义「检索类一次性可并行，阻塞无收益」+ 显式 background=false 保留同步）；只读工具白名单（`EXPLORER_READONLY_TOOLS` 灌 sub_config.core_tools，注册层 `is_core_tool_enabled` 消费，对标 docs 的 Read/Grep/Glob/只读 Bash）；显示层原本就已对标（`search_read_summary_text` / `render_done_line` / `@name` 优先 / ctrl+o 展开） |
 
-## 9. 用户直接输入子代理（原生输入控制面）
+### 9. 用户直接输入子代理（原生输入控制面）
 
-### 9.1 依据与边界
+#### 9.1 依据与边界
 
 父子代理都使用 `StarAgent → process_user_input_stream(UserInput) → run_input_stream`。
 因此用户给子代理发消息不应让父 LLM 转述，也不应包装成 `<agent-message>`：
@@ -229,7 +229,7 @@ tmux·iTerm2 pane）、idle notification 携带结题正文、stuck teammate 被
 以上是公开接口行为和并发原语依据，不是 Claude Code 内部源码证据；本地参考目录
 缺失，截图也不足以证明其内部 mailbox 实现。本节是 StarCode 的适配设计，不复制参考代码。
 
-### 9.2 调用链与生命周期
+#### 9.2 调用链与生命周期
 
 ```text
 UI 子代理详情输入 / 无 UI 调用方
@@ -258,7 +258,7 @@ UI 子代理详情输入 / 无 UI 调用方
   来源 agent type，以当前 provider/权限/cwd 新建执行，提交完整 `UserInput` 并返回新
   `AsyncLaunchResult.agent_id`；不复活旧实例、不覆盖旧快照、不暗中将旧 ID 重定向。
 
-### 9.3 UI 与实施范围
+#### 9.3 UI 与实施范围
 
 复用 `viewing_agent_task_id` 和现有输入框：发送目标取正在查看的任务，不取选择器焦点。
 定向发送不切主 assistant 文本、不追加主 user turn；失效目标明确失败，不回退发送父代理。
@@ -274,7 +274,7 @@ UI 子代理详情输入 / 无 UI 调用方
 验收覆盖独立队列/附件、未知与关闭目标、停止后拒绝、EOF 投递竞态、运行中控制请求不影响
 主任务、原生恢复输入和详情 Enter 定向提交；本节描述目标契约，验证结果以实际命令为准。
 
-## 10. 明确不做
+### 10. 明确不做
 
 - 跨机消息不做 A2A 全家桶（Agent Card 签名链 / OAuth2 / webhook push）——
   局域网可信场景用共享密钥 + 回环默认绑定就够；标准演进到需要时再接；

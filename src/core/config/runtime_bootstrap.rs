@@ -71,7 +71,7 @@ pub async fn build_runtime_services(
 
     // Agent 间消息路由 hub（进程级单例）：与 notification_queue 同样的共享
     // 方式 —— 挂上 RuntimeServices 后经 config 的 Arc clone 流向所有子代理。
-    // 见 docs/agent-messaging-design.zh-CN.md §4/§6 Phase 2。
+    // 见 docs/03-agent-messaging.md §4/§6 Phase 2。
     let agent_hub = existing_runtime
         .and_then(|runtime| runtime.agent_hub())
         .unwrap_or_else(crate::agent::messaging::new_shared_router);

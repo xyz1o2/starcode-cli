@@ -114,7 +114,7 @@ pub struct Config {
     /// `None` = lead（主 agent，hub 侧固定身份 `"lead"`）。runner 派生
     /// 子 agent 时在这里填子 agent 的身份（`agent-xxxx` / name），
     /// `SendMessage` 工具据此确认发件人，worker 才不用老老实实自报家门。
-    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §4/§6 Phase 3/4。
+    /// 设计文档：`docs/03-agent-messaging.md` §4/§6 Phase 3/4。
     pub agent_identity: Option<String>,
     /// 当前子代理回合由 fork Skill 注入的免确认工具集合。
     ///

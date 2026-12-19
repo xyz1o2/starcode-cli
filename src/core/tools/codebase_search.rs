@@ -2039,7 +2039,7 @@ pub fn trace_call_chain(
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     // 优先读 `.star/context/callgraph.db`；需要时增量同步，库不可用才回退
     // 内存全量构建。查询 API 与输出格式不变 —— 见
-    // docs/callgraph-persistence-design.zh-CN.md。
+    // docs/archive/callgraph-persistence-design.zh-CN.md。
     let graph = crate::core::context::call_graph_db::get_call_graph(root)?;
 
     let symbols = graph.find_symbols(name_hint);

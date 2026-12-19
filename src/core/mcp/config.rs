@@ -7,7 +7,7 @@
 //! 只读项目级文件的后果是：用户明明配了 `exa`，`ToolSearch` 却永远搜不到
 //! `mcp__exa__*`，因为这些 server 压根没进 registry。
 //!
-//! 三档作用域（见 `docs/claude-code-alignment.md` §1.7）：
+//! 三档作用域（见 `docs/09-compatibility-baseline.md` §1.7）：
 //!
 //! | 作用域 | 文件 | 谁写的 |
 //! |---|---|---|

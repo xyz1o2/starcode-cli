@@ -1,6 +1,6 @@
 //! 局域网自动发现（UDP 组播信标 + 单播兜底）。
 //!
-//! 设计依据：`docs/agent-messaging-design.zh-CN.md` §7.2 第 2 条（补齐自动发现）。
+//! 设计依据：`docs/03-agent-messaging.md` §7.2 第 2 条（补齐自动发现）。
 //!
 //! 行为：
 //! - 周期性向组播组发一条 [`Beacon`]（`multicast_ttl = 1`，只在本局域网内传播）；
