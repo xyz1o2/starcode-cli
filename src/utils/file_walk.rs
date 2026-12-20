@@ -33,18 +33,25 @@ use ignore::{Walk, WalkBuilder};
 
 /// 版本控制元数据目录 —— 任何遍历都不该进去。
 /// 取自 `VCS_DIRECTORIES_TO_EXCLUDE`（jj = Jujutsu，sl = Sapling）。
-pub const VCS_DIRS: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
+pub const VCS_DIRS: [&str; 6] = [
+    crate::core::utils::paths::GIT_DIR,
+    ".svn",
+    ".hg",
+    ".bzr",
+    ".jj",
+    ".sl",
+];
 
 /// 全局忽略文件 `~/.star/ignore`，不存在则返回 `None`。
 pub fn global_ignore_file() -> Option<PathBuf> {
     dirs::home_dir()
-        .map(|home| home.join(".star").join("ignore"))
+        .map(|home| crate::core::utils::paths::star_path(&home, "ignore"))
         .filter(|path| path.exists())
 }
 
 /// 项目级忽略文件 `<root>/.starignore`，不存在则返回 `None`。
 pub fn project_ignore_file(root: &Path) -> Option<PathBuf> {
-    let path = root.join(".starignore");
+    let path = root.join(crate::core::utils::paths::STARIGNORE_FILE);
     path.exists().then_some(path)
 }
 

@@ -49,9 +49,10 @@ pub fn transcript_enabled_from_env() -> bool {
 }
 
 pub fn default_transcript_path(project_root: &Path) -> PathBuf {
-    crate::core::utils::paths::resolve_project_root(project_root)
-        .join(".star")
-        .join(DEFAULT_TRANSCRIPT_FILE)
+    crate::core::utils::paths::star_path(
+        &crate::core::utils::paths::resolve_project_root(project_root),
+        DEFAULT_TRANSCRIPT_FILE,
+    )
 }
 
 pub fn resolve_transcript_path() -> Option<PathBuf> {

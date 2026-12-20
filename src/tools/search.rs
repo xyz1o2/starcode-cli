@@ -352,7 +352,7 @@ impl SearchTool {
         // Agent runtime state is never source code and can contain prior tool
         // outputs with the exact words being searched. Keep it out by default;
         // callers can still opt into a narrower explicit scope when needed.
-        excludes.push(".star/".to_string());
+        excludes.push(crate::core::utils::paths::STAR_DIR_PREFIX.to_string());
         if let Some(pattern) = exclude_pattern {
             excludes.push(pattern.to_string());
         }

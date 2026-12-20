@@ -1390,7 +1390,7 @@ mod tests {
     async fn scoped_rules_are_delivered_before_next_model_batch_and_survive_internal_barriers() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("B/.git")).unwrap();
-        std::fs::write(root.path().join("B/CLAUDE.md"), "LOOP_SCOPE_RULE").unwrap();
+        std::fs::write(root.path().join("B/STAR.md"), "LOOP_SCOPE_RULE").unwrap();
         let (mut agent, bus, log) =
             verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), "passed").await;
         let registry =

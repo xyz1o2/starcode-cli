@@ -42,9 +42,10 @@ async fn share(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
     }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let dir = crate::core::utils::paths::resolve_project_root(&cwd)
-        .join(".star")
-        .join("exports");
+    let dir = crate::core::utils::paths::star_path(
+        &crate::core::utils::paths::resolve_project_root(&cwd),
+        "exports",
+    );
     if !dir.exists() {
         std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create export dir: {}", e))?;
     }

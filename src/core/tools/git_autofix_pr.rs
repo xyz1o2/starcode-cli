@@ -142,7 +142,8 @@ impl ToolInvocation for GitAutofixPrInvocation {
                 comments_text.chars().take(2000).collect::<String>()
             );
 
-            let fix_file = root.join(".star").join("autofix_context.md");
+            let fix_file =
+                crate::core::utils::paths::star_path(config.project_root(), "autofix_context.md");
             let _ = crate::core::utils::atomic_file::atomic_write_async(
                 &fix_file,
                 fix_context.as_bytes(),

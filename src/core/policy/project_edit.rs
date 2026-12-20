@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::core::utils::paths as p;
+
 /// MultiEdit 必须检查每一项；缺路径、空批次均不具备本地放行资格。
 pub(super) fn targets(tool: &str, args: &Value) -> Option<Vec<String>> {
     if !crate::types::is_file_edit_tool(tool) {
@@ -93,27 +95,15 @@ fn resolve_new_path(path: &Path) -> Option<PathBuf> {
 
 /// 保守保护控制文件、运行配置及密钥；不是把所有点文件都视为危险。
 /// `.star` 是本项目运行配置边界，刻意比参考客户端多保护一项。
+///
+/// 目录与文件名清单集中在 [`crate::core::utils::paths`]，避免安全边界散落成
+/// 各处的字面量；这里只负责大小写不敏感匹配和模式类规则。
 fn protected(path: &Path) -> bool {
-    const COMPONENTS: &[&str] = &[
-        ".git",
-        ".claude",
-        ".star",
-        ".config",
-        ".vscode",
-        ".idea",
-        ".husky",
-        ".cargo",
-        ".devcontainer",
-        ".yarn",
-        ".mvn",
-        ".ssh",
-    ];
     if path.components().any(|part| {
-        COMPONENTS.iter().any(|name| {
-            part.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(name)
-        })
+        let name = part.as_os_str().to_string_lossy();
+        p::PROTECTED_EDIT_COMPONENTS
+            .iter()
+            .any(|component| name.eq_ignore_ascii_case(component))
     }) {
         return true;
     }
@@ -121,30 +111,11 @@ fn protected(path: &Path) -> bool {
         return true;
     };
     let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        ".gitconfig"
-            | ".gitmodules"
-            | ".git-credentials"
-            | ".npmrc"
-            | ".yarnrc"
-            | ".yarnrc.yml"
-            | ".envrc"
-            | ".mcp.json"
-            | ".claude.json"
-            | ".bashrc"
-            | ".bash_profile"
-            | ".bash_login"
-            | ".profile"
-            | ".zshrc"
-            | ".zprofile"
-            | ".zshenv"
-            | ".zlogin"
-            | ".pam_environment"
-    ) || lower == ".env"
-        || lower.starts_with(".env.")
-        || lower.ends_with(".pem")
-        || ["id_rsa", "id_ed25519", "id_ecdsa"]
+    p::PROTECTED_EDIT_FILES.iter().any(|file| lower == *file)
+        || lower == p::ENV_FILE
+        || lower.starts_with(p::ENV_FILE_PREFIX)
+        || lower.ends_with(p::PEM_SUFFIX)
+        || p::SSH_PRIVATE_KEY_STEMS
             .iter()
             .any(|stem| lower.starts_with(stem))
 }

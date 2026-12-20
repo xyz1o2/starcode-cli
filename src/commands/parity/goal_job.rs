@@ -505,7 +505,7 @@ pub async fn job(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
             push_msg(&mut ctx, out);
         }
         "clear" => {
-            let dir = cwd.join(".star").join("completed_tasks");
+            let dir = crate::core::utils::paths::star_path(&cwd, "completed_tasks");
             let mut removed = 0usize;
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for e in entries.flatten() {
@@ -565,7 +565,7 @@ pub(crate) async fn render_jobs(cwd: &std::path::Path) -> String {
         }
     }
 
-    let done_dir = project_root.join(".star").join("completed_tasks");
+    let done_dir = crate::core::utils::paths::star_path(&project_root, "completed_tasks");
     let mut done: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&done_dir) {
         for e in entries.flatten() {

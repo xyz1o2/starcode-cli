@@ -1,3 +1,4 @@
+use crate::core::utils::paths::{CLAUDE_DIR, STAR_DIR};
 use dirs::home_dir;
 use std::env;
 use std::path::PathBuf;
@@ -5,7 +6,6 @@ use std::path::PathBuf;
 pub const OAUTH_FILE: &str = "oauth_creds.json";
 const TMP_DIR_NAME: &str = "tmp";
 const BIN_DIR_NAME: &str = "bin";
-const STAR_DIR: &str = ".star";
 
 #[derive(Clone)]
 pub struct Storage {
@@ -255,7 +255,7 @@ impl Storage {
 
     /// 项目兼容技能目录，与项目状态根保持一致。
     pub fn project_claude_skills_dir(&self) -> PathBuf {
-        self.target_dir.join(".claude").join("skills")
+        self.target_dir.join(CLAUDE_DIR).join("skills")
     }
 
     /// 用户兼容技能目录；非空的 `CLAUDE_CONFIG_DIR` 覆盖 `~/.claude`。
@@ -268,7 +268,7 @@ impl Storage {
             Some(configured) => env::current_dir()
                 .map(|cwd| cwd.join(&configured))
                 .unwrap_or(configured),
-            None => home_dir().unwrap_or_else(env::temp_dir).join(".claude"),
+            None => home_dir().unwrap_or_else(env::temp_dir).join(CLAUDE_DIR),
         };
         root.join("skills")
     }

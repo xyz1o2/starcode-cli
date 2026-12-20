@@ -4,7 +4,117 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 
+/// `.star` 状态目录名。所有路径拼接统一走本模块，避免调用点散落字面量。
 pub const STAR_DIR: &str = ".star";
+/// 忽略规则/相对路径判断使用的 `.star/` 前缀（POSIX 分隔符）。
+pub const STAR_DIR_PREFIX: &str = ".star/";
+/// 项目级忽略文件名。
+pub const STARIGNORE_FILE: &str = ".starignore";
+/// Git 自身忽略规则文件名。
+pub const GITIGNORE_FILE: &str = ".gitignore";
+/// 敏感文件与外部工具共享配置文件名。
+pub const GITCONFIG_FILE: &str = ".gitconfig";
+pub const GITMODULES_FILE: &str = ".gitmodules";
+pub const GIT_CREDENTIALS_FILE: &str = ".git-credentials";
+pub const CLAUDE_JSON_FILE: &str = ".claude.json";
+/// Cursor 旧版项目规则文件名。
+pub const CURSORRULES_FILE: &str = ".cursorrules";
+/// 项目根 MCP 配置文件名。
+pub const MCP_JSON_FILE: &str = ".mcp.json";
+/// 工具原子写临时文件后缀与扩展名。
+pub const STAR_TMP_SUFFIX: &str = ".star_tmp";
+pub const STAR_TMP_EXTENSION: &str = "star_tmp";
+/// `/torch` 写入探测文件名前缀。
+pub const STAR_WRITE_PROBE_PREFIX: &str = ".star-write-probe-";
+
+/// 常见工具/依赖配置目录。Auto 编辑快路径会拒绝直接修改这些位置。
+pub const CONFIG_DIR: &str = ".config";
+pub const VSCODE_DIR: &str = ".vscode";
+pub const IDEA_DIR: &str = ".idea";
+pub const HUSKY_DIR: &str = ".husky";
+pub const CARGO_DIR: &str = ".cargo";
+pub const DEVCONTAINER_DIR: &str = ".devcontainer";
+pub const YARN_DIR: &str = ".yarn";
+pub const MVN_DIR: &str = ".mvn";
+pub const SSH_DIR: &str = ".ssh";
+
+/// 常见 shell / 包管理器配置文件。
+pub const NPMRC_FILE: &str = ".npmrc";
+pub const YARNRC_FILE: &str = ".yarnrc";
+pub const YARNRC_YML_FILE: &str = ".yarnrc.yml";
+pub const ENVRC_FILE: &str = ".envrc";
+pub const BASHRC_FILE: &str = ".bashrc";
+pub const BASH_PROFILE_FILE: &str = ".bash_profile";
+pub const BASH_LOGIN_FILE: &str = ".bash_login";
+pub const PROFILE_FILE: &str = ".profile";
+pub const ZSHRC_FILE: &str = ".zshrc";
+pub const ZPROFILE_FILE: &str = ".zprofile";
+pub const ZSHENV_FILE: &str = ".zshenv";
+pub const ZLOGIN_FILE: &str = ".zlogin";
+pub const PAM_ENVIRONMENT_FILE: &str = ".pam_environment";
+pub const ENV_FILE: &str = ".env";
+pub const ENV_FILE_PREFIX: &str = ".env.";
+pub const PEM_SUFFIX: &str = ".pem";
+pub const SSH_PRIVATE_KEY_STEMS: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa"];
+
+/// Auto 编辑快路径的目录级保护清单（大小写不敏感）。
+pub const PROTECTED_EDIT_COMPONENTS: &[&str] = &[
+    GIT_DIR,
+    CLAUDE_DIR,
+    STAR_DIR,
+    CONFIG_DIR,
+    VSCODE_DIR,
+    IDEA_DIR,
+    HUSKY_DIR,
+    CARGO_DIR,
+    DEVCONTAINER_DIR,
+    YARN_DIR,
+    MVN_DIR,
+    SSH_DIR,
+];
+
+/// Auto 编辑快路径的文件级保护清单（大小写不敏感）。
+pub const PROTECTED_EDIT_FILES: &[&str] = &[
+    GITCONFIG_FILE,
+    GITMODULES_FILE,
+    GIT_CREDENTIALS_FILE,
+    NPMRC_FILE,
+    YARNRC_FILE,
+    YARNRC_YML_FILE,
+    ENVRC_FILE,
+    MCP_JSON_FILE,
+    CLAUDE_JSON_FILE,
+    BASHRC_FILE,
+    BASH_PROFILE_FILE,
+    BASH_LOGIN_FILE,
+    PROFILE_FILE,
+    ZSHRC_FILE,
+    ZPROFILE_FILE,
+    ZSHENV_FILE,
+    ZLOGIN_FILE,
+    PAM_ENVIRONMENT_FILE,
+];
+
+/// 兼容工具配置目录名（只统一路径布局，不改变各适配器语义）。
+pub const GIT_DIR: &str = ".git";
+pub const GIT_DIR_PREFIX: &str = ".git/";
+/// 依赖与构建产物目录，遍历、索引和仓库发现统一跳过。
+pub const NODE_MODULES_DIR: &str = "node_modules";
+pub const TARGET_DIR: &str = "target";
+pub const CLAUDE_DIR: &str = ".claude";
+pub const CLAUDE_PLUGIN_DIR: &str = ".claude-plugin";
+pub const STARCODE_DIR: &str = ".starcode";
+pub const CODEX_DIR: &str = ".codex";
+pub const CURSOR_DIR: &str = ".cursor";
+pub const GEMINI_DIR: &str = ".gemini";
+pub const STAR_PLUGIN_DIR: &str = ".star-plugin";
+pub const STAR_PLUGIN_MANIFEST_REL: &str = ".star-plugin/plugin.json";
+pub const CLAW_PLUGIN_MANIFEST_REL: &str = ".claw-plugin/plugin.json";
+pub const CODEX_PLUGIN_MANIFEST_REL: &str = ".codex-plugin/plugin.json";
+
+/// 安全存储未配置自定义路径时的默认显示值。
+pub const DEFAULT_SECURE_STORAGE_PATH: &str = "~/.star/secure_storage.json";
+
 pub const GOOGLE_ACCOUNTS_FILENAME: &str = "google_accounts.json";
 
 /// 小写十六进制编码。
@@ -394,13 +504,28 @@ pub fn get_mcp_config_path() -> PathBuf {
     current_project_star_dir().join("mcp.json")
 }
 
+/// 给定根目录下的 `.star` 目录（直接拼接，不解析/上溯项目根）。
+pub fn star_dir_at(root: &Path) -> PathBuf {
+    root.join(STAR_DIR)
+}
+
+/// 给定根目录下 `.star/<relative>` 路径（直接拼接，不解析/上溯项目根）。
+pub fn star_path(root: &Path, relative: &str) -> PathBuf {
+    star_dir_at(root).join(relative)
+}
+
+/// `.star/<relative>` 的 POSIX 风格相对路径字符串。
+pub fn star_relative_path(relative: &str) -> String {
+    format!("{STAR_DIR}/{relative}")
+}
+
 pub fn project_star_dir(project_root: &Path) -> PathBuf {
-    resolve_project_root(project_root).join(STAR_DIR)
+    star_dir_at(&resolve_project_root(project_root))
 }
 
 /// 两个已存在目录是否指向同一位置；Windows 8.3 短路径（`ADMINI~1`）与长路径
 /// 不能只靠字面比较，否则全局 `~/.star` 会被误认成「项目自己的 `.star`」。
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -431,7 +556,7 @@ pub fn find_project_file_upwards(start: &Path, candidates: &[&str]) -> Option<Pa
     let home = dirs::home_dir();
     let git_root = start
         .ancestors()
-        .find(|dir| dir.join(".git").exists())
+        .find(|dir| dir.join(GIT_DIR).exists())
         .map(Path::to_path_buf);
 
     for dir in start.ancestors() {
@@ -501,7 +626,7 @@ pub fn resolve_project_root(start: &Path) -> PathBuf {
         start
     };
 
-    if let Some(git_marker) = find_project_file_upwards(start_dir, &[".git"]) {
+    if let Some(git_marker) = find_project_file_upwards(start_dir, &[GIT_DIR]) {
         if let Some(root) = git_marker.parent() {
             return root.to_path_buf();
         }
@@ -513,8 +638,7 @@ pub fn resolve_project_root(start: &Path) -> PathBuf {
 }
 
 pub fn current_project_star_dir() -> PathBuf {
-    let cwd = current_dir_cached().clone();
-    resolve_project_root(&cwd).join(STAR_DIR)
+    project_star_dir(current_dir_cached())
 }
 
 #[cfg(test)]
@@ -561,6 +685,20 @@ mod tests {
         let alias = dir.path().join(".");
         assert!(same_dir(dir.path(), &alias));
         assert!(!same_dir(dir.path(), &dir.path().join("missing")));
+    }
+
+    #[test]
+    fn star_path_helpers_compose_relative_components() {
+        use std::ffi::OsStr;
+        let root = Path::new("workspace").join("project");
+        let star = star_dir_at(&root);
+        assert_eq!(star.file_name(), Some(OsStr::new(STAR_DIR)));
+        assert!(star.ends_with(STAR_DIR));
+        let memory = star_path(&root, "memory.md");
+        assert_eq!(memory.parent(), Some(star.as_path()));
+        assert_eq!(memory.file_name(), Some(OsStr::new("memory.md")));
+        assert_eq!(star_relative_path("settings.json"), ".star/settings.json");
+        assert_eq!(STAR_DIR_PREFIX, ".star/");
     }
 
     #[test]

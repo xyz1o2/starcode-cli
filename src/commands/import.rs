@@ -113,7 +113,7 @@ impl ImportEnv {
         let codex_home = std::env::var_os("CODEX_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"));
+            .unwrap_or_else(|| home.join(crate::core::utils::paths::CODEX_DIR));
         Ok(Self {
             home,
             project_root,
@@ -122,31 +122,31 @@ impl ImportEnv {
     }
 
     fn user_star_path(&self) -> PathBuf {
-        self.home.join(".star").join("STAR.md")
+        crate::core::utils::paths::star_path(&self.home, "STAR.md")
     }
 
     fn project_star_path(&self) -> PathBuf {
-        self.project_root.join(".star").join("STAR.md")
+        crate::core::utils::paths::star_path(&self.project_root, "STAR.md")
     }
 
     fn mcp_path(&self) -> PathBuf {
-        self.project_root.join(".star").join("mcp.json")
+        crate::core::utils::paths::star_path(&self.project_root, "mcp.json")
     }
 
     fn user_skills_dir(&self) -> PathBuf {
-        self.home.join(".star").join("skills")
+        crate::core::utils::paths::star_path(&self.home, "skills")
     }
 
     fn project_skills_dir(&self) -> PathBuf {
-        self.project_root.join(".star").join("skills")
+        crate::core::utils::paths::star_path(&self.project_root, "skills")
     }
 
     fn user_agents_dir(&self) -> PathBuf {
-        self.home.join(".star").join("agents")
+        crate::core::utils::paths::star_path(&self.home, "agents")
     }
 
     fn project_agents_dir(&self) -> PathBuf {
-        self.project_root.join(".star").join("agents")
+        crate::core::utils::paths::star_path(&self.project_root, "agents")
     }
 }
 
@@ -371,7 +371,9 @@ fn collect_codex(env: &ImportEnv, plan: &mut ImportPlan) {
         plan,
     );
     collect_markdown_skills(
-        &env.project_root.join(".codex").join("prompts"),
+        &env.project_root
+            .join(crate::core::utils::paths::CODEX_DIR)
+            .join("prompts"),
         ImportSource::Codex,
         ImportScope::Project,
         env,
@@ -385,7 +387,9 @@ fn collect_codex(env: &ImportEnv, plan: &mut ImportPlan) {
         plan,
     );
     collect_agent_files(
-        &env.project_root.join(".codex").join("agents"),
+        &env.project_root
+            .join(crate::core::utils::paths::CODEX_DIR)
+            .join("agents"),
         ImportSource::Codex,
         ImportScope::Project,
         env,
@@ -399,7 +403,9 @@ fn collect_codex(env: &ImportEnv, plan: &mut ImportPlan) {
         plan,
     );
     collect_skill_directories(
-        &env.project_root.join(".codex").join("skills"),
+        &env.project_root
+            .join(crate::core::utils::paths::CODEX_DIR)
+            .join("skills"),
         ImportSource::Codex,
         ImportScope::Project,
         env,
@@ -408,10 +414,12 @@ fn collect_codex(env: &ImportEnv, plan: &mut ImportPlan) {
 }
 
 fn collect_gemini(env: &ImportEnv, plan: &mut ImportPlan) {
-    let global_home = env.home.join(".gemini");
+    let global_home = env.home.join(crate::core::utils::paths::GEMINI_DIR);
     for settings in [
         global_home.join("settings.json"),
-        env.project_root.join(".gemini").join("settings.json"),
+        env.project_root
+            .join(crate::core::utils::paths::GEMINI_DIR)
+            .join("settings.json"),
     ] {
         if let Some(content) = read_optional(&settings, plan) {
             match parse_json_mcp(&content) {
@@ -437,7 +445,9 @@ fn collect_gemini(env: &ImportEnv, plan: &mut ImportPlan) {
         (global_home.join("GEMINI.md"), env.user_star_path()),
         (env.project_root.join("GEMINI.md"), env.project_star_path()),
         (
-            env.project_root.join(".gemini").join("GEMINI.md"),
+            env.project_root
+                .join(crate::core::utils::paths::GEMINI_DIR)
+                .join("GEMINI.md"),
             env.project_star_path(),
         ),
     ] {
@@ -457,7 +467,9 @@ fn collect_gemini(env: &ImportEnv, plan: &mut ImportPlan) {
 
     collect_gemini_commands(&global_home.join("commands"), ImportScope::User, env, plan);
     collect_gemini_commands(
-        &env.project_root.join(".gemini").join("commands"),
+        &env.project_root
+            .join(crate::core::utils::paths::GEMINI_DIR)
+            .join("commands"),
         ImportScope::Project,
         env,
         plan,
@@ -465,7 +477,9 @@ fn collect_gemini(env: &ImportEnv, plan: &mut ImportPlan) {
     for (dir, scope) in [
         (global_home.join("agents"), ImportScope::User),
         (
-            env.project_root.join(".gemini").join("agents"),
+            env.project_root
+                .join(crate::core::utils::paths::GEMINI_DIR)
+                .join("agents"),
             ImportScope::Project,
         ),
     ] {
@@ -474,7 +488,9 @@ fn collect_gemini(env: &ImportEnv, plan: &mut ImportPlan) {
     for (dir, scope) in [
         (global_home.join("skills"), ImportScope::User),
         (
-            env.project_root.join(".gemini").join("skills"),
+            env.project_root
+                .join(crate::core::utils::paths::GEMINI_DIR)
+                .join("skills"),
             ImportScope::Project,
         ),
     ] {
@@ -484,9 +500,14 @@ fn collect_gemini(env: &ImportEnv, plan: &mut ImportPlan) {
 
 fn collect_cursor(env: &ImportEnv, plan: &mut ImportPlan) {
     for path in [
-        env.home.join(".cursor").join("mcp.json"),
-        env.project_root.join(".cursor").join("mcp.json"),
-        env.project_root.join(".mcp.json"),
+        env.home
+            .join(crate::core::utils::paths::CURSOR_DIR)
+            .join("mcp.json"),
+        env.project_root
+            .join(crate::core::utils::paths::CURSOR_DIR)
+            .join("mcp.json"),
+        env.project_root
+            .join(crate::core::utils::paths::MCP_JSON_FILE),
     ] {
         if let Some(content) = read_optional(&path, plan) {
             match parse_json_mcp(&content) {
@@ -509,7 +530,9 @@ fn collect_cursor(env: &ImportEnv, plan: &mut ImportPlan) {
     }
 
     let mut rules = String::new();
-    let legacy = env.project_root.join(".cursorrules");
+    let legacy = env
+        .project_root
+        .join(crate::core::utils::paths::CURSORRULES_FILE);
     if let Some(content) = read_optional(&legacy, plan) {
         rules.push_str(&format!(
             "### Legacy `.cursorrules`\n\n{}\n\n",
@@ -517,7 +540,10 @@ fn collect_cursor(env: &ImportEnv, plan: &mut ImportPlan) {
         ));
     }
 
-    let rules_dir = env.project_root.join(".cursor").join("rules");
+    let rules_dir = env
+        .project_root
+        .join(crate::core::utils::paths::CURSOR_DIR)
+        .join("rules");
     let mut rule_files: Vec<PathBuf> = WalkDir::new(&rules_dir)
         .into_iter()
         .filter_map(Result::ok)
@@ -544,39 +570,57 @@ fn collect_cursor(env: &ImportEnv, plan: &mut ImportPlan) {
     if !rules.trim().is_empty() {
         plan.push_instruction(InstructionDraft {
             source: ImportSource::Cursor,
-            origin: env.project_root.join(".cursor"),
+            origin: env.project_root.join(crate::core::utils::paths::CURSOR_DIR),
             destination: env.project_star_path(),
             body: format!("## Imported from Cursor\n\n{}", rules.trim()),
         });
     }
 
     collect_markdown_skills(
-        &env.home.join(".cursor").join("commands"),
+        &env.home
+            .join(crate::core::utils::paths::CURSOR_DIR)
+            .join("commands"),
         ImportSource::Cursor,
         ImportScope::User,
         env,
         plan,
     );
     collect_markdown_skills(
-        &env.project_root.join(".cursor").join("commands"),
+        &env.project_root
+            .join(crate::core::utils::paths::CURSOR_DIR)
+            .join("commands"),
         ImportSource::Cursor,
         ImportScope::Project,
         env,
         plan,
     );
     for (dir, scope) in [
-        (env.home.join(".cursor").join("agents"), ImportScope::User),
         (
-            env.project_root.join(".cursor").join("agents"),
+            env.home
+                .join(crate::core::utils::paths::CURSOR_DIR)
+                .join("agents"),
+            ImportScope::User,
+        ),
+        (
+            env.project_root
+                .join(crate::core::utils::paths::CURSOR_DIR)
+                .join("agents"),
             ImportScope::Project,
         ),
     ] {
         collect_agent_files(&dir, ImportSource::Cursor, scope, env, plan);
     }
     for (dir, scope) in [
-        (env.home.join(".cursor").join("skills"), ImportScope::User),
         (
-            env.project_root.join(".cursor").join("skills"),
+            env.home
+                .join(crate::core::utils::paths::CURSOR_DIR)
+                .join("skills"),
+            ImportScope::User,
+        ),
+        (
+            env.project_root
+                .join(crate::core::utils::paths::CURSOR_DIR)
+                .join("skills"),
             ImportScope::Project,
         ),
     ] {
@@ -1916,7 +1960,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&project).unwrap();
         ImportEnv {
-            codex_home: home.join(".codex"),
+            codex_home: home.join(crate::core::utils::paths::CODEX_DIR),
             home,
             project_root: project,
         }
@@ -2013,26 +2057,30 @@ TOKEN = "secret-value"
         let root = TempDir::new().unwrap();
         let env = test_env(&root);
         write(
-            &env.home.join(".gemini").join("settings.json"),
+            &env.home
+                .join(crate::core::utils::paths::GEMINI_DIR)
+                .join("settings.json"),
             r#"{"mcpServers":{"search":{"command":"gemini-mcp","args":["--stdio"]}}}"#,
         );
         write(&env.project_root.join("GEMINI.md"), "Gemini project rule.");
         write(
             &env.home
-                .join(".gemini")
+                .join(crate::core::utils::paths::GEMINI_DIR)
                 .join("commands")
                 .join("explain.toml"),
             "description = \"Explain a file\"\nprompt = \"Explain $1\"\n",
         );
         write(
             &env.project_root
-                .join(".cursor")
+                .join(crate::core::utils::paths::CURSOR_DIR)
                 .join("rules")
                 .join("style.mdc"),
             "---\ndescription: style\nalwaysApply: true\n---\nUse tabs.\n",
         );
         write(
-            &env.project_root.join(".cursor").join("mcp.json"),
+            &env.project_root
+                .join(crate::core::utils::paths::CURSOR_DIR)
+                .join("mcp.json"),
             r#"{"mcpServers":{"browser":{"url":"http://localhost:1234/mcp","type":"http"}}}"#,
         );
 
@@ -2080,14 +2128,14 @@ developer_instructions = "Review carefully and report risks."
         );
         write(
             &env.project_root
-                .join(".gemini")
+                .join(crate::core::utils::paths::GEMINI_DIR)
                 .join("agents")
                 .join("helper.md"),
             "---\nname: helper\ndescription: Helps with tests\ntools: Read, Bash\n---\nRun the focused tests.\n",
         );
         write(
             &env.project_root
-                .join(".cursor")
+                .join(crate::core::utils::paths::CURSOR_DIR)
                 .join("skills")
                 .join("deploy")
                 .join("SKILL.md"),
@@ -2095,7 +2143,7 @@ developer_instructions = "Review carefully and report risks."
         );
         write(
             &env.project_root
-                .join(".cursor")
+                .join(crate::core::utils::paths::CURSOR_DIR)
                 .join("skills")
                 .join("deploy")
                 .join("references")

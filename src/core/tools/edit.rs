@@ -1250,11 +1250,12 @@ impl crate::core::tools::tools::ToolInvocation for EditToolInvocation {
                     }
                     // Atomic write: write to temp then rename
                     let tmp_path = path_for_io.with_extension(format!(
-                        "{}.star_tmp",
+                        "{}{}",
                         path_for_io
                             .extension()
                             .and_then(|extension| extension.to_str())
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        crate::core::utils::paths::STAR_TMP_SUFFIX
                     ));
                     std::fs::write(&tmp_path, &params.new_string)
                         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -1354,11 +1355,12 @@ impl crate::core::tools::tools::ToolInvocation for EditToolInvocation {
 
                 // Atomic write: write to temp then rename
                 let tmp_path = path_for_io.with_extension(format!(
-                    "{}.star_tmp",
+                    "{}{}",
                     path_for_io
                         .extension()
                         .and_then(|extension| extension.to_str())
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                    crate::core::utils::paths::STAR_TMP_SUFFIX
                 ));
                 std::fs::write(&tmp_path, &final_content)
                     .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;

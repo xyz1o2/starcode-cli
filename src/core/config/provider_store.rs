@@ -102,12 +102,13 @@ impl ProviderStore {
         let project_config_path = std::env::current_dir().ok().and_then(|cwd| {
             let project_root = crate::core::utils::paths::resolve_project_root(&cwd);
             [
-                ".star/provider.jsonc",
-                ".star/provider.json",
-                ".starcode/config.json",
+                crate::core::utils::paths::star_path(&project_root, "provider.jsonc"),
+                crate::core::utils::paths::star_path(&project_root, "provider.json"),
+                project_root
+                    .join(crate::core::utils::paths::STARCODE_DIR)
+                    .join("config.json"),
             ]
             .into_iter()
-            .map(|relative| project_root.join(relative))
             .find(|path| path.exists())
         });
 

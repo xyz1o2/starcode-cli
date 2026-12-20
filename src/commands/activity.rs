@@ -154,7 +154,7 @@ pub fn leading_slash_command(content: &str) -> Option<String> {
 /// `/chat save` snapshot has been written.
 pub fn scan_project_activity(project_root: &Path, cutoff: Option<DateTime<Utc>>) -> ActivityScan {
     let project_root = crate::core::utils::paths::resolve_project_root(project_root);
-    let star = project_root.join(".star");
+    let star = crate::core::utils::paths::star_dir_at(&project_root);
     let saved = scan_sessions_dir(&star.join("sessions"), cutoff);
     if !saved.tool_calls.is_empty() {
         return saved;

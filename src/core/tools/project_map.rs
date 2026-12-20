@@ -536,7 +536,9 @@ fn generate_project_map(
                     Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
                     Err(_) => continue,
                 };
-                if rel_path.starts_with(".star/") || rel_path.starts_with(".git/") {
+                if rel_path.starts_with(crate::core::utils::paths::STAR_DIR_PREFIX)
+                    || rel_path.starts_with(crate::core::utils::paths::GIT_DIR_PREFIX)
+                {
                     continue;
                 }
 
@@ -807,10 +809,8 @@ fn truncate_map(map: &str, max_chars: usize) -> String {
 }
 
 fn cache_file_path(root: &Path) -> PathBuf {
-    crate::core::utils::paths::resolve_project_root(root)
-        .join(".star")
-        .join("context")
-        .join("project_map_cache.json")
+    let root = crate::core::utils::paths::resolve_project_root(root);
+    crate::core::utils::paths::star_path(&root, "context").join("project_map_cache.json")
 }
 
 fn load_disk_cache(path: &Path) -> ProjectMapDiskCache {

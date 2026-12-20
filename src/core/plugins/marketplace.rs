@@ -336,7 +336,9 @@ pub async fn add_marketplace(
     };
 
     // 解析 marketplace.json
-    let mf_path = local_dir.join(".claude-plugin").join("marketplace.json");
+    let mf_path = local_dir
+        .join(crate::core::utils::paths::CLAUDE_PLUGIN_DIR)
+        .join("marketplace.json");
     if !mf_path.exists() {
         if !is_local_source(source) {
             let _ = force_remove_dir_all(&local_dir).await;
@@ -419,7 +421,9 @@ pub async fn list_marketplace_plugins(
     } else {
         marketplace_root(project_root, &marketplace.name)
     };
-    let mf_path = root.join(".claude-plugin").join("marketplace.json");
+    let mf_path = root
+        .join(crate::core::utils::paths::CLAUDE_PLUGIN_DIR)
+        .join("marketplace.json");
     if !mf_path.exists() {
         return Err(format!(
             "marketplace '{}' is missing {}",

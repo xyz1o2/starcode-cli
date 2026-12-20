@@ -62,7 +62,7 @@ const ENV_CODEX_HOME: &str = "CODEX_HOME";
 
 const CLAUDE_SETTINGS_FILE: &str = "settings.json";
 const CLAUDE_LOCAL_SETTINGS_FILE: &str = "settings.local.json";
-const CLAUDE_PROJECT_DIR: &str = ".claude";
+const CLAUDE_PROJECT_DIR: &str = crate::core::utils::paths::CLAUDE_DIR;
 const CODEX_CONFIG_FILE: &str = "config.toml";
 const CODEX_AUTH_FILE: &str = "auth.json";
 
@@ -477,12 +477,15 @@ fn find_project_settings(start: &Path, relative: &str) -> Option<PathBuf> {
     let home = dirs::home_dir();
     let git_root = start
         .ancestors()
-        .find(|dir| dir.join(".git").exists())
+        .find(|dir| dir.join(crate::core::utils::paths::GIT_DIR).exists())
         .map(Path::to_path_buf);
 
     for dir in start.ancestors() {
         // home 里的 `.claude/` 是用户级，已经单独读过了。
-        if Some(dir) == home.as_deref() {
+        if home
+            .as_deref()
+            .is_some_and(|home| crate::core::utils::paths::same_dir(home, dir))
+        {
             return None;
         }
         let path = dir.join(relative);
@@ -500,7 +503,7 @@ fn find_project_settings(start: &Path, relative: &str) -> Option<PathBuf> {
 fn load_codex(home: Option<&Path>, home_override: Option<&Path>) -> Option<CodexConfig> {
     let dir = match home_override {
         Some(dir) => dir.to_path_buf(),
-        None => home?.join(".codex"),
+        None => home?.join(crate::core::utils::paths::CODEX_DIR),
     };
     let source_path = dir.join(CODEX_CONFIG_FILE);
     let raw: RawCodexConfig = std::fs::read_to_string(&source_path)

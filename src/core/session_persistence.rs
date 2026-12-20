@@ -59,9 +59,9 @@ pub struct TranscriptWriter {
 
 impl TranscriptWriter {
     pub fn new(session_id: &str) -> Self {
-        let star_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star");
+        let star_dir = crate::core::utils::paths::star_dir_at(
+            &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        );
         let transcripts_dir = star_dir.join("transcripts");
         let start_time = Utc::now().format("%Y%m%d_%H%M%S").to_string();
         let path = transcripts_dir.join(format!("{}_{}.jsonl", session_id, start_time));
@@ -139,9 +139,9 @@ impl TranscriptWriter {
             files_modified: files_modified.to_vec(),
             token_usage: token_usage.clone(),
         };
-        let star_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star");
+        let star_dir = crate::core::utils::paths::star_dir_at(
+            &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        );
         let meta_path = star_dir
             .join("sessions")
             .join(format!("{}.meta.json", self.session_id));
@@ -159,10 +159,10 @@ impl TranscriptWriter {
 }
 
 pub async fn list_sessions() -> Result<Vec<SessionMetadata>, String> {
-    let sessions_dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star")
-        .join("sessions");
+    let sessions_dir = crate::core::utils::paths::star_path(
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        "sessions",
+    );
     if !sessions_dir.exists() {
         return Ok(Vec::new());
     }
@@ -190,20 +190,20 @@ pub async fn list_sessions() -> Result<Vec<SessionMetadata>, String> {
 }
 
 pub async fn delete_session(session_id: &str) -> Result<(), String> {
-    let sessions_dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star")
-        .join("sessions");
+    let sessions_dir = crate::core::utils::paths::star_path(
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        "sessions",
+    );
     let meta_path = sessions_dir.join(format!("{}.meta.json", session_id));
     if meta_path.exists() {
         fs::remove_file(&meta_path)
             .await
             .map_err(|e| e.to_string())?;
     }
-    let transcripts_dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star")
-        .join("transcripts");
+    let transcripts_dir = crate::core::utils::paths::star_path(
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        "transcripts",
+    );
     if transcripts_dir.exists() {
         let mut entries = fs::read_dir(&transcripts_dir)
             .await
@@ -220,10 +220,10 @@ pub async fn delete_session(session_id: &str) -> Result<(), String> {
 }
 
 pub async fn export_session(session_id: &str) -> Result<String, String> {
-    let transcripts_dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star")
-        .join("transcripts");
+    let transcripts_dir = crate::core::utils::paths::star_path(
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        "transcripts",
+    );
     if !transcripts_dir.exists() {
         return Err("No transcripts directory found".to_string());
     }

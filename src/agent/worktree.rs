@@ -34,9 +34,10 @@ pub struct WorktreeManager {
 
 impl WorktreeManager {
     pub fn new(project_root: &Path) -> Self {
-        let base_dir = crate::core::utils::paths::resolve_project_root(project_root)
-            .join(".star")
-            .join("worktrees");
+        let base_dir = crate::core::utils::paths::star_path(
+            &crate::core::utils::paths::resolve_project_root(project_root),
+            "worktrees",
+        );
         Self { base_dir }
     }
 

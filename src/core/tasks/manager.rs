@@ -52,25 +52,22 @@ impl TaskManager {
     }
 
     pub fn task_file_for_workspace(workspace: &Path) -> PathBuf {
-        crate::core::utils::paths::resolve_project_root(workspace)
-            .join(".star")
-            .join("tasks.json")
+        let root = crate::core::utils::paths::resolve_project_root(workspace);
+        crate::core::utils::paths::star_path(&root, "tasks.json")
     }
 
     /// 获取基于会话ID隔离的任务文件路径
     pub fn task_file_for_session(workspace: &Path, session_id: &str) -> PathBuf {
         let sanitized_session = sanitize_path_component(session_id);
-        crate::core::utils::paths::resolve_project_root(workspace)
-            .join(".star")
-            .join(format!("tasks_{}.json", sanitized_session))
+        let root = crate::core::utils::paths::resolve_project_root(workspace);
+        crate::core::utils::paths::star_path(&root, &format!("tasks_{}.json", sanitized_session))
     }
 
     /// 获取基于团队名称隔离的任务文件路径
     pub fn task_file_for_team(workspace: &Path, team_name: &str) -> PathBuf {
         let sanitized_team = sanitize_path_component(team_name);
-        crate::core::utils::paths::resolve_project_root(workspace)
-            .join(".star")
-            .join(format!("tasks_team_{}.json", sanitized_team))
+        let root = crate::core::utils::paths::resolve_project_root(workspace);
+        crate::core::utils::paths::star_path(&root, &format!("tasks_team_{}.json", sanitized_team))
     }
 
     /// 按显式共享 > team > session > 进程隔离键选任务清单落盘文件。
@@ -142,25 +139,28 @@ impl TaskManager {
     }
 
     pub fn archive_file_for_workspace(workspace: &Path) -> PathBuf {
-        crate::core::utils::paths::resolve_project_root(workspace)
-            .join(".star")
-            .join("tasks_archive.json")
+        let root = crate::core::utils::paths::resolve_project_root(workspace);
+        crate::core::utils::paths::star_path(&root, "tasks_archive.json")
     }
 
     /// 获取基于会话ID隔离的归档文件路径
     pub fn archive_file_for_session(workspace: &Path, session_id: &str) -> PathBuf {
         let sanitized_session = sanitize_path_component(session_id);
-        crate::core::utils::paths::resolve_project_root(workspace)
-            .join(".star")
-            .join(format!("tasks_archive_{}.json", sanitized_session))
+        let root = crate::core::utils::paths::resolve_project_root(workspace);
+        crate::core::utils::paths::star_path(
+            &root,
+            &format!("tasks_archive_{}.json", sanitized_session),
+        )
     }
 
     /// 获取基于团队名称隔离的归档文件路径
     pub fn archive_file_for_team(workspace: &Path, team_name: &str) -> PathBuf {
         let sanitized_team = sanitize_path_component(team_name);
-        crate::core::utils::paths::resolve_project_root(workspace)
-            .join(".star")
-            .join(format!("tasks_archive_team_{}.json", sanitized_team))
+        let root = crate::core::utils::paths::resolve_project_root(workspace);
+        crate::core::utils::paths::star_path(
+            &root,
+            &format!("tasks_archive_team_{}.json", sanitized_team),
+        )
     }
 
     /// Add a new task to the graph

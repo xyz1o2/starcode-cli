@@ -24,7 +24,7 @@ pub struct SnipStore {
 }
 
 fn snips_file_path(project_root: &std::path::Path) -> PathBuf {
-    project_root.join(".star").join("snips.json")
+    crate::core::utils::paths::star_path(project_root, "snips.json")
 }
 
 /// 串行化进程内「load → 修改 → save」，避免并发 save/delete 互相覆盖。

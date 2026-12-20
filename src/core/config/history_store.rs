@@ -13,9 +13,7 @@ pub(crate) fn history_file() -> Option<PathBuf> {
     cwd.hash(&mut hasher);
     let key = format!("{:016x}", hasher.finish());
     Some(
-        dirs::home_dir()?
-            .join(".star")
-            .join("history")
+        crate::core::utils::paths::star_path(&dirs::home_dir()?, "history")
             .join(format!("{key}.json")),
     )
 }

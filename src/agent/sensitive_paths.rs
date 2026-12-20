@@ -81,8 +81,8 @@ fn sensitive_basename(name: &str) -> Option<&'static str> {
     if lower.ends_with(".pem") {
         return Some("*.pem");
     }
-    if lower == ".git-credentials" {
-        return Some(".git-credentials");
+    if lower == crate::core::utils::paths::GIT_CREDENTIALS_FILE {
+        return Some(crate::core::utils::paths::GIT_CREDENTIALS_FILE);
     }
     for stem in KEY_STEMS {
         if let Some(rest) = lower.strip_prefix(stem) {

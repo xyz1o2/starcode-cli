@@ -45,7 +45,7 @@ pub fn enabled() -> bool {
 ///   `<path>` 可能是相对路径（相对 `.git` 文件所在目录），要拎出来合并；
 ///   worktree 的 gitdir 里同样有 `info/`，写进它的 exclude 即可。
 fn resolve_git_dir(root: &Path) -> Option<std::path::PathBuf> {
-    let dot_git = root.join(".git");
+    let dot_git = root.join(crate::core::utils::paths::GIT_DIR);
     if dot_git.is_dir() {
         return Some(dot_git);
     }
@@ -70,7 +70,7 @@ fn exclusion_covers_star(line: &str) -> bool {
     }
     let pattern = trimmed.split('#').next().unwrap_or("").trim();
     let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
-    pattern == ".star"
+    pattern == crate::core::utils::paths::STAR_DIR
 }
 
 /// 幂等地把 `.star/` 加进 `<gitdir>/info/exclude`。
@@ -115,7 +115,8 @@ pub fn ensure_star_excluded(project_root: &Path) -> std::io::Result<bool> {
     // 已有换行就多出一个空行（纯外观），没有就正好在末行断开 —— 两种
     // 情况 git 都解析正确，且永远不把用户末行和注释粘成一个词。
     out.push_str("\n# starcode: agent 的本地状态目录（索引快照/语义引擎/日志），本机不入库\n");
-    out.push_str(".star/\n");
+    out.push_str(crate::core::utils::paths::STAR_DIR_PREFIX);
+    out.push('\n');
 
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()

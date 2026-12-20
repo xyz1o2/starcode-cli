@@ -40,23 +40,23 @@ impl ExtensionRegistryManager {
 
     /// Get the global extensions directory (~/.star/extensions)
     pub fn global_extensions_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star")
-            .join("extensions")
+        crate::core::utils::paths::star_path(
+            &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+            "extensions",
+        )
     }
 
     /// Get the project extensions directory (.star/extensions)
     pub fn project_extensions_dir() -> PathBuf {
-        PathBuf::from(".star").join("extensions")
+        crate::core::utils::paths::star_path(Path::new("."), "extensions")
     }
 
     /// Get the marketplace directory (~/.star/marketplace)
     pub fn marketplace_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star")
-            .join("marketplace")
+        crate::core::utils::paths::star_path(
+            &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+            "marketplace",
+        )
     }
 
     /// Load the registry from disk

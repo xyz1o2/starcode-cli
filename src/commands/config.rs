@@ -535,7 +535,9 @@ async fn export_snapshot(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         .first()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".star").join("config-export.json"));
+        .unwrap_or_else(|| {
+            PathBuf::from(crate::core::utils::paths::STAR_DIR).join("config-export.json")
+        });
 
     let json = redacted_settings_json(&settings)?;
     crate::core::utils::atomic_file::atomic_write_async(&path, json.as_bytes())
@@ -712,7 +714,7 @@ async fn show_settings_help(
     let resolved = i18n::resolve_ui_language(settings.ui_language.as_deref());
     let storage = Storage::new(cwd.clone());
     let user_settings_path = dirs::home_dir()
-        .map(|home| home.join(".star").join("user-settings.json"))
+        .map(|home| crate::core::utils::paths::star_path(&home, "user-settings.json"))
         .unwrap_or_else(|| Storage::global_star_dir().join("user-settings.json"));
     let project_settings_path = storage.workspace_settings_path();
     let system_settings_path = std::env::var("STAR_CLI_SYSTEM_SETTINGS_PATH")

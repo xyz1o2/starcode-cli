@@ -232,9 +232,9 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 | 项 | 现状 | 位置 |
 |---|---|---|
-| 项目记忆读取 | 读根目录 `CLAUDE.md` / `AGENTS.md` | ✅ `utils/project_context.rs:13` |
-| 多级记忆合并 | 从 CWD 向上遍历到项目根，带 mtime 指纹缓存 | ✅ `utils/project_context.rs:143,419` |
-| `/init` 语义 | 已有 CLAUDE.md 时改进它而非新建遮蔽文件 | ✅ `commands/init.rs:18` |
+| 项目记忆读取 | 读根目录 `STAR.md` / `STARCODE.md` / `AGENTS.md`（不再读 `CLAUDE.md`） | ✅ `utils/project_context.rs:21` |
+| 多级记忆合并 | 从文件系统根到 CWD 拼接，带上限与指纹缓存 | ✅ `utils/project_context.rs` |
+| `/init` 语义 | 已有 `AGENTS.md` 时改进它而非新建遮蔽文件 | ✅ `commands/init.rs:42` |
 | Anthropic 协议 | `anthropic-version: 2023-06-01`、thinking budget/effort、prompt caching | ✅ `llm/mod.rs:69`、`llm/thinking.rs` |
 | provider 环境变量 | `ANTHROPIC_API_KEY` / `BASE_URL` / `MODEL` 是解析的一层，带 `SourceRef` | ✅ `core/config/provider_resolution.rs:13-18` |
 | 权限规则**语法** | `Tool(specifier)` + `allow`/`ask`/`deny`/`defaultMode` 与 CC 同构 | ✅ `core/policy/settings_rules.rs:1-23` |
@@ -260,6 +260,8 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 - `STAR.md` / `STARCODE.md` 不再遮蔽 `CLAUDE.md`，改为并列拼接且排在其前
 - `AGENTS.md` 改为**全局门控**：CWD 或任一上层存在 CLAUDE.md / CLAUDE.local.md 就不读，与 CC 默认一致
 - `find_context_file_in_dir()` 未动（`find_project_root` 与 `/init`、`/memory` 仍依赖）
+
+**2026-12-21 更新**：StarCode 不再读取 `CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md`、`~/.claude/CLAUDE.md`。当前候选与拼接顺序为 `STAR.md → STARCODE.md → AGENTS.md → .star/STAR.md`（`AGENTS.override.md` 单目录独占）；`AGENTS.md` 不再受 `CLAUDE.md` 存在与否门控，始终纳入。
 
 同时修掉两个与代码相反的注释：`collect_context_files` 原注释写「返回的 Vec 从高到低排列」而循环实为 CWD 优先；`load_and_merge_context_files` 原注释写「后面的级别（更靠近 CWD）优先级更高」而实际后面的更远。这两条注释本身就是该 bug 的成因。
 
@@ -288,9 +290,9 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | 项 | 现状 | 位置 |
 |---|---|---|
 | 配置根写死 | **已修**：`global_star_dir()` 认 `STAR_CONFIG_DIR`（对标 `CLAUDE_CONFIG_DIR`；绝对/相对均可，空白视为未设，只影响全局层，项目 `.star` 仍由上溯发现） | ✅ `core/config/storage.rs:31` |
-| 全局层无 `.claude/` 回落 | 指令层支持 `~/.claude/CLAUDE.md`；技能目录已兼容 `.claude/skills` 和 `~/.claude/skills`（详见下文）。agents/commands 等仍未在本次扩展 | 部分：`core/config/storage.rs`、`agent/skills/catalog.rs` |
-| 无 `CLAUDE.local.md` | **已修** | ✅ `utils/project_context.rs` |
-| 无 `.claude/CLAUDE.md` | **已修**（`agent/system_prompt_merge.rs` 的旧实现无调用者，未基于它扩展） | ✅ 同上 |
+| 全局层无 `.claude/` 回落 | 技能目录已兼容 `.claude/skills` 和 `~/.claude/skills`（详见下文）；指令层不再读取 `CLAUDE.md`。agents/commands 等仍未在本次扩展 | 部分：`core/config/storage.rs`、`agent/skills/catalog.rs` |
+| 无 `CLAUDE.local.md` | **已移除**：2026-12-21 起不再读取 CLAUDE 指令文件 | ✅ `utils/project_context.rs` |
+| 无 `.claude/CLAUDE.md` | **已移除**：2026-12-21 起不再读取 CLAUDE 指令文件 | ✅ 同上 |
 | 无 `@import` 展开 | **已修（2026-11-10）**：`expand_imports`（`utils/project_context.rs`）—— 相对路径相对所在文件解析、`~/` 到 home、围栏内不展开、深度上限 5、环检测、目标缺失保留原行；合并路径（`load_merged_project_context`）已接线 | ✅ `utils/project_context.rs` |
 | 无 `.claude/rules/` | 无 `paths:` 条件加载 | ❌ |
 | 无 `claudeMdExcludes` | — | ❌ |

@@ -18,13 +18,13 @@ impl ContextFinder {
 
     pub fn has_dynamic_context_candidates(&self, project_root: &Path) -> bool {
         let project_root = crate::core::utils::paths::resolve_project_root(project_root);
-        let project_star_context = project_root.join(".star").join("context");
+        let project_star_context = crate::core::utils::paths::star_path(&project_root, "context");
         if has_context_files(&project_star_context, true) {
             return true;
         }
 
         if let Some(user_home) = dirs::home_dir() {
-            let user_contexts_dir = user_home.join(".star").join("contexts");
+            let user_contexts_dir = crate::core::utils::paths::star_path(&user_home, "contexts");
             if has_context_files(&user_contexts_dir, false) {
                 return true;
             }
@@ -42,7 +42,7 @@ impl ContextFinder {
 
         // 1. Workspace-scoped contexts live under .star/context. Root-level
         // instruction files like CLAUDE.md are loaded directly by PromptBuilder.
-        let project_star_context = project_root.join(".star").join("context");
+        let project_star_context = crate::core::utils::paths::star_path(&project_root, "context");
         if project_star_context.exists() {
             let star_contexts = self.find_workspace_contexts(
                 &project_star_context,
@@ -53,7 +53,7 @@ impl ContextFinder {
 
         // 2. User Global
         if let Some(user_home) = dirs::home_dir() {
-            let user_contexts_dir = user_home.join(".star").join("contexts");
+            let user_contexts_dir = crate::core::utils::paths::star_path(&user_home, "contexts");
             if user_contexts_dir.exists() {
                 let user_contexts = self.find_in_dir(
                     &user_contexts_dir,

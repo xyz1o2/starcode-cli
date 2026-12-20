@@ -92,10 +92,9 @@ impl SecureStorageManager {
         let storage: Box<dyn SecureStorage> = match config.backend {
             StorageBackend::Keychain => Box::new(KeychainStorage::new()),
             StorageBackend::PlainText => {
-                let path = config
-                    .storage_path
-                    .clone()
-                    .unwrap_or_else(|| "~/.star/secure_storage.json".to_string());
+                let path = config.storage_path.clone().unwrap_or_else(|| {
+                    crate::core::utils::paths::DEFAULT_SECURE_STORAGE_PATH.to_string()
+                });
                 Box::new(PlainTextStorage::new(&path))
             }
             StorageBackend::Auto => {
@@ -104,10 +103,9 @@ impl SecureStorageManager {
                 if keychain.is_available() {
                     Box::new(keychain)
                 } else {
-                    let path = config
-                        .storage_path
-                        .clone()
-                        .unwrap_or_else(|| "~/.star/secure_storage.json".to_string());
+                    let path = config.storage_path.clone().unwrap_or_else(|| {
+                        crate::core::utils::paths::DEFAULT_SECURE_STORAGE_PATH.to_string()
+                    });
                     Box::new(PlainTextStorage::new(&path))
                 }
             }

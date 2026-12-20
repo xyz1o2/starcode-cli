@@ -148,7 +148,7 @@ steering 会把 assistant 输出切成两半，用户消息插在中间，因此
 
 系统 prompt 和 tool description 在 `src/core/prompts/system-prompts/` 的 `.md` 中，通过 `rust_embed` 内嵌。运行时覆盖顺序为：`STAR_PROMPT_DIR` → `~/.starcode/prompts/` → `./.star/prompts/` → embedded。tool description 的 frontmatter `description:` 进入 schema，文件 body 进入 system prompt；改模型看到的工具说明时编辑 `.md`，并检查 `tool_descriptions.rs` 的 registry-name mapping。
 
-配置路径统一经过 `Storage`，不要手写 `.star` 路径。全局设置是 `~/.star/settings.json`，项目设置是 `./.star/settings.json`；项目上下文会合并 `STAR.md`、`STARCODE.md`、`CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md`（后者仅在无 `CLAUDE.md` 时纳入），`AGENTS.override.md` 在单目录内独占；默认最多注入 8000 字符，`STAR_PROJECT_CONTEXT_MAX_CHARS` 可覆盖。
+配置路径统一经过 `Storage`，不要手写 `.star` 路径。全局设置是 `~/.star/settings.json`，项目设置是 `./.star/settings.json`；项目上下文会合并 `STAR.md`、`STARCODE.md`、`AGENTS.md`（不再读取 `CLAUDE.md` / `.claude/CLAUDE.md` / `CLAUDE.local.md`），`AGENTS.override.md` 在单目录内独占；默认最多注入 8000 字符，`STAR_PROJECT_CONTEXT_MAX_CHARS` 可覆盖。
 
 环境变量多在使用点直接读取，没有集中 registry；文档级清单与消费点由 `src/core/star_env_registry.rs` 的测试校验。常用变量包括 `STAR_API_KEY`、`STAR_BASE_URL`、`STAR_MODEL`、`STAR_CONTEXT_WINDOW`、`STAR_AUTO_COMPACT`、`STAR_TOOL_TIMEOUT_SECS`、`STAR_LOG_ENABLED`、`STAR_LOG_DIR`、`STAR_PROMPT_DIR`。
 

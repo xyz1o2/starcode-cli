@@ -146,7 +146,7 @@ pub struct Indexer {
 impl Indexer {
     pub fn new(project_root: &Path) -> Self {
         let project_root = crate::core::utils::paths::resolve_project_root(project_root);
-        let context_dir = project_root.join(".star").join("context");
+        let context_dir = crate::core::utils::paths::star_path(&project_root, "context");
         let index_file = context_dir.join("index.json");
         Self {
             project_root,
@@ -269,7 +269,9 @@ impl Indexer {
             };
             // 排除工具自身的状态目录与 git 内部目录：
             // 否则 索引→写盘→事件→再索引 的自触发循环，且索引条目被污染。
-            if rel_path.starts_with(".star/") || rel_path.starts_with(".git/") || rel_path == ".git"
+            if rel_path.starts_with(crate::core::utils::paths::STAR_DIR_PREFIX)
+                || rel_path.starts_with(crate::core::utils::paths::GIT_DIR_PREFIX)
+                || rel_path == crate::core::utils::paths::GIT_DIR
             {
                 continue;
             }

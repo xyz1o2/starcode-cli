@@ -245,9 +245,8 @@ fn hook_store_cache_ttl() -> Duration {
 }
 
 pub fn hooks_file_path(project_root: &Path) -> PathBuf {
-    crate::core::utils::paths::resolve_project_root(project_root)
-        .join(".star")
-        .join("hooks.json")
+    let root = crate::core::utils::paths::resolve_project_root(project_root);
+    crate::core::utils::paths::star_path(&root, "hooks.json")
 }
 
 pub async fn load_store(project_root: &Path) -> Result<HookStore, String> {

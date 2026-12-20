@@ -287,18 +287,18 @@ impl SettingsManager {
         let home_dir = dirs::home_dir().ok_or("Could not find home directory")?;
         let user_settings_path = match test_user_settings_path() {
             Some(path) => path,
-            None => home_dir.join(".star").join("user-settings.json"),
+            None => crate::core::utils::paths::star_path(&home_dir, "user-settings.json"),
         };
         let cwd = std::env::current_dir()?;
         let project_root = crate::core::utils::paths::resolve_project_root(&cwd);
-        let project_star = project_root.join(".star");
+        let project_star = crate::core::utils::paths::star_dir_at(&project_root);
         let project_settings_path = [
             project_star.join("settings.json"),
             project_star.join("settings.jsonc"),
         ]
-            .into_iter()
-            .find(|path| path.exists())
-            .unwrap_or_else(|| project_star.join("settings.json"));
+        .into_iter()
+        .find(|path| path.exists())
+        .unwrap_or_else(|| project_star.join("settings.json"));
 
         let system_settings_path = std::env::var("STAR_CLI_SYSTEM_SETTINGS_PATH")
             .map(PathBuf::from)

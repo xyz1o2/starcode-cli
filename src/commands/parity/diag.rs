@@ -239,10 +239,10 @@ pub(crate) fn render_tool_call(entry: &ChatEntry, back: usize) -> String {
 pub(crate) fn artifact_locations() -> Vec<(&'static str, PathBuf, bool, &'static str)> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
-    let star = cwd.join(".star");
-    let home_star = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star");
+    let star = crate::core::utils::paths::star_dir_at(&cwd);
+    let home_star = crate::core::utils::paths::star_dir_at(
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+    );
     vec![
         (
             "transcript",
@@ -470,7 +470,11 @@ pub(crate) fn check(ok: bool, name: &'static str, detail: impl Into<String>) -> 
 /// 目录可写探测：真写一个临时文件再删掉。
 pub(crate) fn writable(dir: &std::path::Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let probe = dir.join(format!(".star-write-probe-{}", now_ms()));
+    let probe = dir.join(format!(
+        "{}{}",
+        crate::core::utils::paths::STAR_WRITE_PROBE_PREFIX,
+        now_ms()
+    ));
     std::fs::write(&probe, b"ok").map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&probe);
     Ok(())
@@ -563,11 +567,13 @@ pub async fn torch(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResu
         Err(e) => checks.push(check(false, "mcp config", e.to_string())),
     }
 
-    match writable(&cwd.join(".star")) {
+    match writable(&crate::core::utils::paths::star_dir_at(&cwd)) {
         Ok(()) => checks.push(check(
             true,
             "`.star/` writable",
-            cwd.join(".star").display().to_string(),
+            crate::core::utils::paths::star_dir_at(&cwd)
+                .display()
+                .to_string(),
         )),
         Err(e) => checks.push(check(false, "`.star/` writable", e)),
     }
@@ -910,7 +916,7 @@ pub(crate) fn perf_report_disk(ctx: &CommandContext<'_>) -> String {
     }
     if let Ok(cwd) = std::env::current_dir() {
         let cwd = crate::core::utils::paths::resolve_project_root(&cwd);
-        let star = cwd.join(".star");
+        let star = crate::core::utils::paths::star_dir_at(&cwd);
         if star.exists() {
             let (n, b) = dir_stats(&star);
             out.push_str(&format!("- `.star/`: {} file(s) / {}\n", n, human_bytes(b)));
@@ -1382,7 +1388,7 @@ pub(crate) async fn onboarding_project_steps(
         title: "Describe the project",
         detail: match &context_file {
             Some(p) => format!("`{}` is loaded into the system prompt", p.display()),
-            None => "no STAR.md / STARCODE.md / CLAUDE.md in this tree".to_string(),
+            None => "no STAR.md / STARCODE.md / AGENTS.md in this tree".to_string(),
         },
         action: "/init",
     });
@@ -1411,7 +1417,7 @@ pub(crate) async fn onboarding_project_steps(
             .map(|d| d.flatten().filter(|e| e.path().is_file()).count())
             .unwrap_or(0)
     };
-    let agents = count_dir(cwd.join(".star/agents"));
+    let agents = count_dir(crate::core::utils::paths::star_path(&cwd, "agents"));
     steps.push(Step {
         done: agents > 0,
         title: "Define subagents (optional)",
@@ -1419,7 +1425,7 @@ pub(crate) async fn onboarding_project_steps(
         action: "/agents",
     });
 
-    let skills = count_dir(cwd.join(".star/skills"));
+    let skills = count_dir(crate::core::utils::paths::star_path(&cwd, "skills"));
     steps.push(Step {
         done: skills > 0,
         title: "Install skills (optional)",
@@ -1741,7 +1747,7 @@ pub(crate) async fn assistant_sources(ctx: &CommandContext<'_>, cwd: &std::path:
     let mut out = String::from("\n### Instruction sources\n\n");
     let paths = crate::utils::project_context::get_context_file_paths(&cwd);
     if paths.is_empty() {
-        out.push_str("No STAR.md / STARCODE.md / CLAUDE.md found — run `/init` to create one.\n");
+        out.push_str("No STAR.md / STARCODE.md / AGENTS.md found — run `/init` to create one.\n");
     } else {
         out.push_str("| file | size |\n|---|---|\n");
         for p in &paths {
@@ -1764,7 +1770,7 @@ pub(crate) async fn assistant_sources(ctx: &CommandContext<'_>, cwd: &std::path:
             .map(|d| d.flatten().filter(|e| e.path().is_file()).count())
             .unwrap_or(0)
     };
-    let star = cwd.join(".star");
+    let star = crate::core::utils::paths::star_dir_at(&cwd);
     out.push_str(
         "\n### Capabilities in reach\n\n| capability | state | manage with |\n|---|---|---|\n",
     );

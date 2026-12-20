@@ -7,10 +7,10 @@ use std::path::PathBuf;
 
 /// `~/.star/teams` 下的 mailbox 目录
 pub(crate) fn teams_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star")
-        .join("teams")
+    crate::core::utils::paths::star_path(
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        "teams",
+    )
 }
 
 /// 扫描所有 team 的 inbox，返回 (team, agent, unread, total)

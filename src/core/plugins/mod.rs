@@ -690,7 +690,7 @@ pub async fn update_plugin(
 
     match plugin.entry.install_type.as_str() {
         "git" => {
-            let git_dir = plugin.root.join(".git");
+            let git_dir = plugin.root.join(crate::core::utils::paths::GIT_DIR);
             if !git_dir.exists() {
                 return Ok(UpdatePluginResult {
                     plugin_name: plugin_name.to_string(),

@@ -1,9 +1,9 @@
 use super::*;
 
 pub(super) const PLUGIN_RUNTIME_MANIFEST_CANDIDATES: &[&str] = &[
-    ".star-plugin/plugin.json",
-    ".claw-plugin/plugin.json",
-    ".codex-plugin/plugin.json",
+    crate::core::utils::paths::STAR_PLUGIN_MANIFEST_REL,
+    crate::core::utils::paths::CLAW_PLUGIN_MANIFEST_REL,
+    crate::core::utils::paths::CODEX_PLUGIN_MANIFEST_REL,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

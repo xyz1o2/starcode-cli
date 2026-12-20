@@ -155,10 +155,10 @@ pub async fn build_confirmation_from_tool_call(
             let fact = get_str(&["fact"]).unwrap_or_else(|| "unknown".to_string());
 
             // Calculate path
-            let mut path_buf =
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            path_buf.push(".star");
-            path_buf.push("memory.md");
+            let path_buf = crate::core::utils::paths::star_path(
+                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                "memory.md",
+            );
             let path = path_buf.to_string_lossy().to_string();
 
             // Read and generate diff

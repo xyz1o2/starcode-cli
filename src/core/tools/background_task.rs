@@ -54,14 +54,12 @@ impl ToolInvocation for BackgroundTaskInvocation {
         Box::pin(async move {
             // Check if this is a one-shot task that was already completed
             if params.once.unwrap_or(false) {
-                let completion_file = config
-                    .project_root()
-                    .join(".star")
-                    .join("completed_tasks")
-                    .join(format!(
-                        "{}.done",
-                        sanitize_filename(&params.task_description)
-                    ));
+                let completion_file =
+                    crate::core::utils::paths::star_path(&config.project_root(), "completed_tasks")
+                        .join(format!(
+                            "{}.done",
+                            sanitize_filename(&params.task_description)
+                        ));
                 if completion_file.exists() {
                     return Ok(ToolResult {
                         llm_content: Some(format!(
@@ -98,9 +96,11 @@ impl ToolInvocation for BackgroundTaskInvocation {
                 Ok(()) => {
                     // If one-shot, create completion marker after successful queue
                     if params.once.unwrap_or(false) {
-                        let completion_dir =
-                            config.project_root().join(".star").join("completed_tasks");
-                        let completion_file = completion_dir.join(format!(
+                        let completion_file = crate::core::utils::paths::star_path(
+                            &config.project_root(),
+                            "completed_tasks",
+                        )
+                        .join(format!(
                             "{}.done",
                             sanitize_filename(&params.task_description)
                         ));

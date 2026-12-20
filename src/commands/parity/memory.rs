@@ -233,30 +233,27 @@ pub async fn memory_stores(mut ctx: CommandContext<'_>, _args: Vec<String>) -> C
         String::from("## Memory stores\n\n| store | path | size | state |\n|---|---|---|---|\n");
     out.push_str(&store_row(
         "project memory (/memory)",
-        &cwd.join(".star").join("memory.md"),
+        &crate::core::utils::paths::star_path(&cwd, "memory.md"),
         false,
     ));
     out.push_str(&store_row(
         "classified (/local-memory)",
-        &cwd.join(".star").join("memory"),
+        &crate::core::utils::paths::star_path(&cwd, "memory"),
         true,
     ));
-    for name in ["STAR.md", "STARCODE.md", "CLAUDE.md", "AGENTS.md"] {
+    for name in ["STAR.md", "STARCODE.md", "AGENTS.md"] {
         out.push_str(&store_row(name, &cwd.join(name), false));
     }
     out.push_str(&store_row(
-        "global CLAUDE.md",
-        &home.join(".claude").join("CLAUDE.md"),
-        false,
-    ));
-    out.push_str(&store_row(
         "user memdir",
-        &home.join(".starcode").join("memory"),
+        &home
+            .join(crate::core::utils::paths::STARCODE_DIR)
+            .join("memory"),
         true,
     ));
     out.push_str(&store_row(
         "session transcripts",
-        &home.join(".star").join("transcripts"),
+        &crate::core::utils::paths::star_path(&home, "transcripts"),
         true,
     ));
 
@@ -272,7 +269,11 @@ pub async fn memory_stores(mut ctx: CommandContext<'_>, _args: Vec<String>) -> C
     if let Some(id) = &team.team_id {
         out.push_str(&store_row(
             "team memdir",
-            &home.join(".starcode").join("memory").join("teams").join(id),
+            &home
+                .join(crate::core::utils::paths::STARCODE_DIR)
+                .join("memory")
+                .join("teams")
+                .join(id),
             true,
         ));
     }
@@ -290,12 +291,12 @@ pub(crate) fn vault_manager() -> crate::core::secure_storage::SecureStorageManag
 
 pub(crate) fn vault_path() -> String {
     std::env::var("STAR_SECURE_STORAGE_PATH").unwrap_or_else(|_| {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".star")
-            .join("secure_storage.json")
-            .display()
-            .to_string()
+        crate::core::utils::paths::star_path(
+            &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+            "secure_storage.json",
+        )
+        .display()
+        .to_string()
     })
 }
 

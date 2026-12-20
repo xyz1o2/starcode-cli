@@ -265,10 +265,7 @@ pub fn attach_running_with_origin(
     originating_tool_call_id: Option<String>,
 ) -> Arc<BashTaskHandle> {
     let task_id = next_task_id();
-    let output_path = config
-        .project_root()
-        .join(".star")
-        .join("bash_outputs")
+    let output_path = crate::core::utils::paths::star_path(&config.project_root(), "bash_outputs")
         .join(format!("{}.txt", task_id));
 
     // 所有后台任务（包括没有工具调用来源的前台转后台）都绑定当前配置的真实 owner；

@@ -26,10 +26,10 @@ const SEARCH_MAX_RESULT_SIZE_CHARS: usize = 50_000;
 
 /// 超限结果持久化目录
 fn overflow_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star")
-        .join("tool-outputs")
+    crate::core::utils::paths::star_path(
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        "tool-outputs",
+    )
 }
 
 /// 自调覆盖或环境变量覆盖默认限制。

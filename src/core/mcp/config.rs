@@ -99,14 +99,14 @@ fn user_star_mcp_path() -> PathBuf {
 /// 父目录的 server 渗进子项目，作用域就说不清了。
 fn project_dot_mcp_path() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
-    let path = cwd.join(".mcp.json");
+    let path = cwd.join(crate::core::utils::paths::MCP_JSON_FILE);
     path.exists().then_some(path)
 }
 
 /// 用户级 `~/.claude.json`。
 fn user_claude_json_path() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
-    let path = home.join(".claude.json");
+    let path = home.join(crate::core::utils::paths::CLAUDE_JSON_FILE);
     path.exists().then_some(path)
 }
 

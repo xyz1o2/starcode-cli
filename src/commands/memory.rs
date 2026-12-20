@@ -27,9 +27,8 @@ pub async fn execute_memory_command(ctx: CommandContext<'_>, cmd: MemoryCommand)
 }
 
 pub(crate) fn memory_file_path(root: &Path) -> PathBuf {
-    crate::core::utils::paths::resolve_project_root(root)
-        .join(".star")
-        .join("memory.md")
+    let root = crate::core::utils::paths::resolve_project_root(root);
+    crate::core::utils::paths::star_path(&root, "memory.md")
 }
 
 fn current_memory_path() -> Result<PathBuf, String> {
