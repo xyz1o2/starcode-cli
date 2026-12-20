@@ -61,15 +61,10 @@ impl GoalPersistence {
 
     /// 保存目标
     pub fn save(&self, goals: &[&Goal]) -> Result<(), String> {
-        if let Some(parent) = self.storage_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create directory: {}", e))?;
-        }
-
         let content = serde_json::to_string_pretty(goals)
             .map_err(|e| format!("Failed to serialize goals: {}", e))?;
 
-        std::fs::write(&self.storage_path, content)
+        crate::core::utils::atomic_file::atomic_write(&self.storage_path, content.as_bytes())
             .map_err(|e| format!("Failed to write goals file: {}", e))?;
 
         Ok(())

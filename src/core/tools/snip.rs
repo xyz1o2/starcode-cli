@@ -27,6 +27,13 @@ fn snips_file_path(project_root: &std::path::Path) -> PathBuf {
     project_root.join(".star").join("snips.json")
 }
 
+/// 串行化进程内「load → 修改 → save」，避免并发 save/delete 互相覆盖。
+/// 跨进程只保证最后一次原子写完整胜出，不会留下半截 `snips.json`。
+fn store_io_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &LOCK
+}
+
 async fn load_store(project_root: &std::path::Path) -> Result<SnipStore, String> {
     let path = snips_file_path(project_root);
     if !path.exists() {
@@ -43,16 +50,9 @@ async fn load_store(project_root: &std::path::Path) -> Result<SnipStore, String>
 
 async fn save_store(project_root: &std::path::Path, store: &SnipStore) -> Result<(), String> {
     let path = snips_file_path(project_root);
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
-        }
-    }
     let content = serde_json::to_string_pretty(store)
         .map_err(|e| format!("Failed to serialize snip store: {}", e))?;
-    tokio::fs::write(&path, content)
+    crate::core::utils::atomic_file::atomic_write_async(&path, content.as_bytes())
         .await
         .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
 }
@@ -125,6 +125,7 @@ impl ToolInvocation for SnipInvocation {
         let params = self.params.clone();
         Box::pin(async move {
             let root = config.project_root();
+            let _guard = store_io_lock().lock().await;
             match params.action.as_str() {
                 "save" => {
                     let name = match &params.name {

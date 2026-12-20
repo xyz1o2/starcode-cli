@@ -259,10 +259,9 @@ pub async fn load_marketplaces(project_root: &Path) -> Result<Vec<PluginMarketpl
 
 async fn save_marketplaces(project_root: &Path, list: &[PluginMarketplace]) -> Result<(), String> {
     let path = marketplaces_config_path(project_root);
-    ensure_parent(&path).await?;
     let text = serde_json::to_string_pretty(&serde_json::json!({ "marketplaces": list }))
         .map_err(|e| e.to_string())?;
-    tokio::fs::write(&path, text)
+    crate::core::utils::atomic_file::atomic_write_async(&path, text.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))
 }

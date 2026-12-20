@@ -126,7 +126,7 @@ impl ClassifiedMemoryManager {
             memory.content
         );
 
-        std::fs::write(&file_path, content)
+        crate::core::utils::atomic_file::atomic_write(&file_path, content.as_bytes())
             .map_err(|e| format!("Failed to write memory: {}", e))?;
 
         // 更新索引
@@ -260,7 +260,7 @@ impl ClassifiedMemoryManager {
             ));
         }
 
-        std::fs::write(&index_path, content)
+        crate::core::utils::atomic_file::atomic_write(&index_path, content.as_bytes())
             .map_err(|e| format!("Failed to write MEMORY.md: {}", e))?;
 
         Ok(())

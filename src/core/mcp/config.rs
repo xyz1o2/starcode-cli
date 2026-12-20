@@ -267,12 +267,8 @@ fn merge_into(target: &mut WindsurfMcpConfig, source: WindsurfMcpConfig) {
 
 pub async fn save_project_mcp_config(config: &WindsurfMcpConfig) -> Result<(), McpError> {
     let path = project_star_mcp_path();
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-
     let content = serde_json::to_string_pretty(config)?;
-    tokio::fs::write(path, content).await?;
+    crate::core::utils::atomic_file::atomic_write_async(&path, content.as_bytes()).await?;
     Ok(())
 }
 

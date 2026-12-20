@@ -183,18 +183,9 @@ pub async fn save_state(
 ) -> Result<(), CheckpointError> {
     let sid = resolve_session_id(session_id);
     let path = state_file_path(&sid)?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let s = serde_json::to_string_pretty(state)?;
-    // Atomic write: tmp + rename
-    let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, s).await?;
-    if let Err(_e) = tokio::fs::rename(&tmp, &path).await {
-        // rename can fail across volumes / locks; fall back to copy+remove
-        tokio::fs::copy(&tmp, &path).await?;
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
+    // JSON 状态必须完整落盘；残留临时文件由原子写模块统一清扫。
+    crate::core::utils::atomic_file::atomic_write_async(&path, s.as_bytes()).await?;
     Ok(())
 }
 

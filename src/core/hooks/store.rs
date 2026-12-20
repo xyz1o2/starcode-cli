@@ -250,17 +250,6 @@ pub fn hooks_file_path(project_root: &Path) -> PathBuf {
         .join("hooks.json")
 }
 
-async fn ensure_parent(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
-        }
-    }
-    Ok(())
-}
-
 pub async fn load_store(project_root: &Path) -> Result<HookStore, String> {
     let path = hooks_file_path(project_root);
     if let Ok(cache) = hook_store_cache().lock() {
@@ -340,12 +329,11 @@ pub async fn load_store(project_root: &Path) -> Result<HookStore, String> {
 
 pub async fn save_store(project_root: &Path, store: &HookStore) -> Result<(), String> {
     let path = hooks_file_path(project_root);
-    ensure_parent(&path).await?;
 
     let text = serde_json::to_string_pretty(store)
         .map_err(|e| format!("failed to serialize hook store: {}", e))?;
 
-    tokio::fs::write(&path, text)
+    crate::core::utils::atomic_file::atomic_write_async(&path, text.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
 

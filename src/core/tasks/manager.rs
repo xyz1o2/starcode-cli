@@ -30,13 +30,11 @@ impl TaskManager {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let mut graph = self.graph.clone();
         repair_task_graph(&mut graph);
         let json = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
-        fs::write(path, json).map_err(|e| e.to_string())?;
+        crate::core::utils::atomic_file::atomic_write(path, json.as_bytes())
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 

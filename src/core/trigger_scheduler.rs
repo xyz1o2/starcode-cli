@@ -42,11 +42,9 @@ fn load_triggers(path: &Path) -> Vec<Trigger> {
 }
 
 fn save_triggers(path: &Path, triggers: &[Trigger]) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Ok(json) = serde_json::to_string_pretty(triggers) {
+        let _ = crate::core::utils::atomic_file::atomic_write(path, json.as_bytes());
     }
-    let json = serde_json::to_string_pretty(triggers).unwrap_or_default();
-    let _ = std::fs::write(path, json);
 }
 
 /// 过期项在 JSON 里保留的宽限期。清理必须晚于到期时刻一段时间，否则一个刚好在

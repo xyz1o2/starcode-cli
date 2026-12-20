@@ -63,11 +63,7 @@ async fn append_memory_to_path(path: &Path, fact: &str) -> Result<(), String> {
     if fact.is_empty() {
         return Err("Memory content cannot be empty.".to_string());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    let _guard = crate::core::memory::memory_markdown_io_lock().lock().await;
     let existing = match fs::read_to_string(path).await {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -75,7 +71,9 @@ async fn append_memory_to_path(path: &Path, fact: &str) -> Result<(), String> {
     };
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let content = append_memory(&existing, &memory_entry_line(&now, fact));
-    fs::write(path, content).await.map_err(|e| e.to_string())
+    crate::core::utils::atomic_file::atomic_write_async(path, content.as_bytes())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn show_memory(ctx: CommandContext<'_>) -> CommandResult {

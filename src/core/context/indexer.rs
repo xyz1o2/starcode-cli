@@ -183,10 +183,7 @@ impl Indexer {
             fs::create_dir_all(parent)?;
         }
         let content = serde_json::to_string(index)?;
-        let tmp = self.index_file.with_extension("json.tmp");
-        fs::write(&tmp, content)?;
-        fs::rename(&tmp, &self.index_file)?;
-        Ok(())
+        crate::core::utils::atomic_file::atomic_write(&self.index_file, content.as_bytes())
     }
 
     /// 快速路径判定：(size, mtime) 都没变就沿用旧 hash，不读文件、不重哈希。

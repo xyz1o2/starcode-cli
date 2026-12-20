@@ -691,12 +691,9 @@ impl ShellToolInvocation {
     }
 
     fn save_permission_signatures(path: &Path, set: &HashSet<String>) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let list: Vec<String> = set.iter().cloned().collect();
         if let Ok(json) = serde_json::to_string_pretty(&list) {
-            let _ = fs::write(path, json);
+            let _ = crate::core::utils::atomic_file::atomic_write(path, json.as_bytes());
         }
     }
 }

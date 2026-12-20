@@ -537,16 +537,8 @@ async fn export_snapshot(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".star").join("config-export.json"));
 
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
     let json = redacted_settings_json(&settings)?;
-    tokio::fs::write(&path, json)
+    crate::core::utils::atomic_file::atomic_write_async(&path, json.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
     reply(

@@ -143,10 +143,11 @@ impl ToolInvocation for GitAutofixPrInvocation {
             );
 
             let fix_file = root.join(".star").join("autofix_context.md");
-            if let Some(parent) = fix_file.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let _ = tokio::fs::write(&fix_file, &fix_context).await;
+            let _ = crate::core::utils::atomic_file::atomic_write_async(
+                &fix_file,
+                fix_context.as_bytes(),
+            )
+            .await;
 
             Ok(ToolResult {
                 llm_content: Some(format!(

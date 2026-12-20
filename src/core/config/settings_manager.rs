@@ -441,11 +441,12 @@ impl SettingsManager {
         &self,
         settings: &UserSettings,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(parent) = self.user_settings_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
         let content = serde_json::to_string_pretty(settings)?;
-        tokio::fs::write(&self.user_settings_path, content).await?;
+        crate::core::utils::atomic_file::atomic_write_async(
+            &self.user_settings_path,
+            content.as_bytes(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -465,13 +466,12 @@ impl SettingsManager {
         &self,
         settings: &ProjectSettings,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Create .star directory if it doesn't exist
-        if let Some(parent) = self.project_settings_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
         let content = serde_json::to_string_pretty(settings)?;
-        tokio::fs::write(&self.project_settings_path, content).await?;
+        crate::core::utils::atomic_file::atomic_write_async(
+            &self.project_settings_path,
+            content.as_bytes(),
+        )
+        .await?;
         Ok(())
     }
 

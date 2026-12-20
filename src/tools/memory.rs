@@ -65,6 +65,7 @@ impl MemoryTool {
                     .content
                     .as_ref()
                     .ok_or("Content required for save action")?;
+                let _guard = crate::core::memory::memory_markdown_io_lock().lock().await;
                 let mut current_content = if path.exists() {
                     fs::read_to_string(&path).await.unwrap_or_default()
                 } else {
@@ -79,7 +80,11 @@ impl MemoryTool {
                 let new_line = format!("- [{}] {}\n", now, fact);
                 current_content.push_str(&new_line);
 
-                fs::write(&path, current_content).await?;
+                crate::core::utils::atomic_file::atomic_write_async(
+                    &path,
+                    current_content.as_bytes(),
+                )
+                .await?;
 
                 Ok(CoreToolResult {
                     llm_content: None,

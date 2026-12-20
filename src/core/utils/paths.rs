@@ -398,6 +398,18 @@ pub fn project_star_dir(project_root: &Path) -> PathBuf {
     resolve_project_root(project_root).join(STAR_DIR)
 }
 
+/// 两个已存在目录是否指向同一位置；Windows 8.3 短路径（`ADMINI~1`）与长路径
+/// 不能只靠字面比较，否则全局 `~/.star` 会被误认成「项目自己的 `.star`」。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// 缓存 find_project_file_upwards 的结果，避免启动时重复遍历目录树
 /// 在 WSL2/NFS/网络文件系统上，每次 exists() 调用都可能涉及昂贵的内核往返
 static PROJECT_FILE_CACHE: Lazy<Mutex<HashMap<(PathBuf, Vec<String>), Option<PathBuf>>>> =
@@ -437,7 +449,10 @@ pub fn find_project_file_upwards(start: &Path, candidates: &[&str]) -> Option<Pa
             break;
         }
 
-        if git_root.is_none() && home.as_deref() == Some(dir) && dir != start {
+        if git_root.is_none()
+            && home.as_deref().is_some_and(|home| same_dir(home, dir))
+            && dir != start
+        {
             break;
         }
     }
@@ -470,7 +485,7 @@ pub fn find_nearest_project_star_dir(start: &Path) -> Option<PathBuf> {
     let global = crate::core::config::storage::Storage::global_star_dir();
     let legacy_global = crate::core::config::storage::Storage::default_global_star_dir();
     find_nearest_existing_star_dir(start)
-        .filter(|found| found != &global && found != &legacy_global)
+        .filter(|found| !same_dir(found, &global) && !same_dir(found, &legacy_global))
 }
 
 /// 解析项目状态根。
@@ -538,6 +553,14 @@ mod tests {
             normalize_path(Path::new("/../../workspace/file.rs")),
             PathBuf::from("/workspace/file.rs")
         );
+    }
+
+    #[test]
+    fn same_dir_compares_canonical_targets_not_just_spelling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let alias = dir.path().join(".");
+        assert!(same_dir(dir.path(), &alias));
+        assert!(!same_dir(dir.path(), &dir.path().join("missing")));
     }
 
     #[test]

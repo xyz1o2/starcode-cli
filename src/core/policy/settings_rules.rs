@@ -683,13 +683,12 @@ fn read_local_settings(path: &Path) -> Value {
 }
 
 fn write_local_settings(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
-    }
     let body = serde_json::to_string_pretty(value)
         .map_err(|e| format!("serialize {}: {}", path.display(), e))?;
-    std::fs::write(path, body + "\n").map_err(|e| format!("write {}: {}", path.display(), e))
+    let mut content = body;
+    content.push('\n');
+    crate::core::utils::atomic_file::atomic_write(path, content.as_bytes())
+        .map_err(|e| format!("write {}: {}", path.display(), e))
 }
 
 /// 往 `.star/settings.local.json` 的 `permissions.<bucket>` 里追加一条规则。

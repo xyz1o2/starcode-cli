@@ -55,14 +55,9 @@ pub(crate) async fn save_team_preset_store(
     path: &Path,
     store: &TeamPresetStore,
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("failed to create directory {}: {}", parent.display(), e))?;
-    }
     let content = serde_json::to_string_pretty(store)
         .map_err(|e| format!("failed to serialize team preset store: {}", e))?;
-    tokio::fs::write(path, content)
+    crate::core::utils::atomic_file::atomic_write_async(path, content.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))
 }

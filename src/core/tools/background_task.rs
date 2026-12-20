@@ -100,13 +100,15 @@ impl ToolInvocation for BackgroundTaskInvocation {
                     if params.once.unwrap_or(false) {
                         let completion_dir =
                             config.project_root().join(".star").join("completed_tasks");
-                        let _ = tokio::fs::create_dir_all(&completion_dir).await;
                         let completion_file = completion_dir.join(format!(
                             "{}.done",
                             sanitize_filename(&params.task_description)
                         ));
-                        let _ = tokio::fs::write(&completion_file, chrono::Utc::now().to_string())
-                            .await;
+                        let _ = crate::core::utils::atomic_file::atomic_write_async(
+                            &completion_file,
+                            chrono::Utc::now().to_string().as_bytes(),
+                        )
+                        .await;
                     }
 
                     Ok(ToolResult {

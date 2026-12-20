@@ -310,7 +310,7 @@ pub(super) async fn create_agent_in(
         model_owned.as_deref(),
         &prompt,
     );
-    tokio::fs::write(&path, markdown)
+    crate::core::utils::atomic_file::atomic_write_async(&path, markdown.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
 
@@ -441,7 +441,7 @@ pub(super) async fn edit_agent_in(
         model.as_deref(),
         &prompt,
     );
-    tokio::fs::write(&target_path, markdown)
+    crate::core::utils::atomic_file::atomic_write_async(&target_path, markdown.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", target_path.display(), e))?;
     if target_path != source_path {
@@ -559,7 +559,7 @@ pub(super) async fn add_agent_in(
     }
 
     let dst_path = project_dir.join(format!("{}.md", dst_name));
-    tokio::fs::write(&dst_path, content)
+    crate::core::utils::atomic_file::atomic_write_async(&dst_path, content.as_bytes())
         .await
         .map_err(|e| format!("failed to write agent file: {}", e))?;
 

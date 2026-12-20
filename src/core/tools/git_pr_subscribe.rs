@@ -77,7 +77,7 @@ impl ToolInvocation for GitPrSubscribeInvocation {
 
             let content = serde_json::to_string_pretty(&subscription)
                 .map_err(|e| format!("Failed to serialize: {}", e))?;
-            tokio::fs::write(&sub_file, content)
+            crate::core::utils::atomic_file::atomic_write_async(&sub_file, content.as_bytes())
                 .await
                 .map_err(|e| format!("Failed to write subscription: {}", e))?;
 

@@ -821,12 +821,11 @@ fn load_disk_cache(path: &Path) -> ProjectMapDiskCache {
 }
 
 fn persist_disk_cache(path: &Path, cache: &ProjectMapDiskCache) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(serialized) = serde_json::to_string(cache) {
-        let _ = std::fs::write(path, serialized);
-    }
+    let Ok(serialized) = serde_json::to_vec(cache) else {
+        return;
+    };
+    // 派生缓存尽力写入：失败不影响工具结果，残留临时文件由原子写在下轮清扫。
+    let _ = crate::core::utils::atomic_file::atomic_write(path, &serialized);
 }
 
 fn prune_cache_entries(entries: &mut HashMap<String, ProjectMapCacheEntry>) {
@@ -883,10 +882,12 @@ fn store_cache_entry(cache_key: &str, root: &Path, output: String) {
         generated_at_unix: now_unix_seconds(),
         output,
     };
+    let ttl_secs = resolved_cache_ttl_secs();
 
     {
         let mut memory_cache = map_cache().lock().expect("project map cache lock poisoned");
         memory_cache.insert(cache_key.to_string(), entry.clone());
+        memory_cache.retain(|_, value| is_entry_fresh(value, ttl_secs));
         prune_cache_entries(&mut memory_cache);
     }
 
@@ -896,6 +897,10 @@ fn store_cache_entry(cache_key: &str, root: &Path, output: String) {
     let disk_path = cache_file_path(root);
     let mut disk_cache = load_disk_cache(&disk_path);
     disk_cache.entries.insert(cache_key.to_string(), entry);
+    // 写入时顺手清掉磁盘里过期条目，避免 24 条上限被死缓存占满。
+    disk_cache
+        .entries
+        .retain(|_, value| is_entry_fresh(value, ttl_secs));
     prune_cache_entries(&mut disk_cache.entries);
     persist_disk_cache(&disk_path, &disk_cache);
 }

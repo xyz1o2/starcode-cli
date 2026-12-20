@@ -116,13 +116,8 @@ impl BudgetModeManager {
             let config = self.config.read().await;
             let content = serde_json::to_string_pretty(&*config)
                 .map_err(|e| format!("Failed to serialize config: {}", e))?;
-
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create config directory: {}", e))?;
-            }
-
-            std::fs::write(path, content).map_err(|e| format!("Failed to write config: {}", e))?;
+            crate::core::utils::atomic_file::atomic_write(path, content.as_bytes())
+                .map_err(|e| format!("Failed to write config: {}", e))?;
         }
         Ok(())
     }

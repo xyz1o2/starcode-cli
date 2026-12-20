@@ -61,13 +61,25 @@ fn resolve_git_dir(root: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
+/// 未注释行是否明确覆盖 `.star` 目录：`.star`、`.star/`、`/.star`、`/.star/`
+/// 或带行尾 `#` 注释的等价写法。子串匹配会把 `.starlette/` 误判为已覆盖。
+fn exclusion_covers_star(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return false;
+    }
+    let pattern = trimmed.split('#').next().unwrap_or("").trim();
+    let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
+    pattern == ".star"
+}
+
 /// 幂等地把 `.star/` 加进 `<gitdir>/info/exclude`。
 ///
 /// 行为约束：
 /// - 不是 git 仓库 → 直接返回 `Ok(false)`（研究资料目录这类纯资料目录
 ///   会走到这里，不是错误，也不该刷日志）；
-/// - 已存在（任意未注释行包含 `.star`，不管是 `.star`、`.star/` 还是
-///   `.star/` 带尾注释）→ 不动文件；
+/// - 已存在（未注释行明确是 `.star` / `.star/`，允许 `/` 前缀或尾注释）→
+///   不动文件；`.starlette/` 这类只是包含 `.star` 子串的规则不算已覆盖；
 /// - `info/` 目录缺失则创建；exclude 文件缺失则创建；已存在内容不重排
 ///   不覆盖，只在文件尾追加（原有内容没以换行结尾时先补一个换行）；
 /// - Windows 上多进程同时建索引 → 竞争时保留失败者安静返回。
@@ -89,9 +101,7 @@ pub fn ensure_star_excluded(project_root: &Path) -> std::io::Result<bool> {
         Err(e) => return Err(e),
     };
 
-    let already_covered = existing
-        .lines()
-        .any(|line| !line.trim_start().starts_with('#') && line.contains(".star"));
+    let already_covered = existing.lines().any(exclusion_covers_star);
     if already_covered {
         return Ok(false);
     }
@@ -194,5 +204,27 @@ mod tests {
     fn non_repo_is_quiet() {
         let temp = tempfile::tempdir().expect("tempdir");
         assert!(!ensure_star_excluded(temp.path()).expect("quiet"));
+    }
+
+    #[test]
+    fn star_lookalikes_do_not_suppress_exclusion() {
+        assert!(!exclusion_covers_star(".starlette/"));
+        assert!(!exclusion_covers_star("!.star/"));
+        assert!(!exclusion_covers_star("# .star/"));
+        assert!(exclusion_covers_star(".star/"));
+        assert!(exclusion_covers_star("/.star"));
+        assert!(exclusion_covers_star(".star/ # local state"));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exclude_path = temp.path().join(".git").join("info").join("exclude");
+        std::fs::create_dir_all(exclude_path.parent().expect("exclude parent")).unwrap();
+        std::fs::write(&exclude_path, ".starlette/\n").unwrap();
+
+        assert!(ensure_star_excluded(temp.path()).expect("write"));
+        let content = std::fs::read_to_string(&exclude_path).unwrap();
+        assert!(
+            content.contains("\n.star/\n"),
+            "近似前缀不应阻止写入: {content}"
+        );
     }
 }

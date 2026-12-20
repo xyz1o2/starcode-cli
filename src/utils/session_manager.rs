@@ -170,14 +170,20 @@ pub async fn save_session_snapshot(
 }
 
 /// 将完整会话写入磁盘。先成功写入 session，才推进 `.latest` 指针。
+///
+/// 两次写盘都走原子写：崩溃或并发读取只会看到上一份完整快照，不会出现半截 JSON。
 pub async fn save_session_record(session: &Session) -> Result<(), Box<dyn Error + Send + Sync>> {
     let dir = sessions_dir()?;
     tokio::fs::create_dir_all(&dir).await?;
     let p = session_path(&session.id)?;
 
     let serialized = serde_json::to_string_pretty(session)?;
-    tokio::fs::write(&p, serialized).await?;
-    tokio::fs::write(latest_session_marker_path()?, session.id.as_bytes()).await?;
+    crate::core::utils::atomic_file::atomic_write_async(&p, serialized.as_bytes()).await?;
+    crate::core::utils::atomic_file::atomic_write_async(
+        &latest_session_marker_path()?,
+        session.id.as_bytes(),
+    )
+    .await?;
     Ok(())
 }
 

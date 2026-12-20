@@ -116,12 +116,9 @@ pub async fn save_manifest_scoped(
     manifest: &PluginManifest,
 ) -> Result<(), String> {
     let path = manifest_path_scoped(project_root, scope);
-    ensure_parent(&path).await?;
-
     let text = serde_json::to_string_pretty(manifest)
         .map_err(|e| format!("failed to serialize plugin manifest: {}", e))?;
-
-    tokio::fs::write(&path, text)
+    crate::core::utils::atomic_file::atomic_write_async(&path, text.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))
 }

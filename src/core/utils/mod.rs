@@ -1,3 +1,4 @@
+pub mod atomic_file;
 pub mod errors;
 pub mod file_utils;
 pub mod normalization;
