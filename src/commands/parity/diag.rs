@@ -12,6 +12,7 @@ use crate::commands::parity::memory::dir_stats;
 use crate::commands::parity::memory::human_bytes;
 use crate::commands::parity::memory::store_row;
 use crate::commands::parity::team_mail::now_ms;
+use crate::commands::prompt::command_prompt;
 use crate::types::ChatEntry;
 use std::path::PathBuf;
 
@@ -1240,12 +1241,7 @@ pub async fn init_verifiers(mut ctx: CommandContext<'_>, args: &[String]) -> Com
             );
             ask_agent(
                 &mut ctx,
-                format!(
-                    "Run these project verification commands in order with the Bash tool, one \
-                     call each, and report each command's exit status plus the first failing \
-                     output. Do not change any files.\n\n{}",
-                    list
-                ),
+                command_prompt("init-verifiers-run", &[("list", list.as_str())]),
             )
             .await
         }

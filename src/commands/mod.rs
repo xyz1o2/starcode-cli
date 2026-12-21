@@ -29,6 +29,7 @@ pub mod parity;
 pub mod permissions;
 pub mod plan;
 pub mod plugin;
+pub(crate) mod prompt;
 pub mod provider;
 pub mod remote;
 pub mod skill_doctor;

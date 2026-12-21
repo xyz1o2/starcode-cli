@@ -5,6 +5,7 @@ use crate::commands::parity::core::approval_label;
 use crate::commands::parity::core::ask_agent;
 use crate::commands::parity::core::push_msg;
 use crate::commands::parity::core::run;
+use crate::commands::prompt::command_prompt;
 
 /// `/ultraplan` —— 深度规划：切到 plan 模式并要求模型产出分阶段计划。
 ///
@@ -46,20 +47,12 @@ pub async fn ultraplan(mut ctx: CommandContext<'_>, args: &[String]) -> CommandR
     )
     .await?;
 
-    let prompt = format!(
-        "Ultraplan request — produce a deep implementation plan for the task below. \
-         Do not modify any files; research first with read-only tools.\n\n\
-         Task: {task}\n\n\
-         Structure the answer as:\n\
-         1. Understanding — what exists today, with concrete file:line references.\n\
-         2. Phases (at most {depth}) — each with an ordered list of steps; per step name the \
-         files to touch and the tools needed.\n\
-         3. Effort — total estimate, complexity (low/medium/high/very-high) and your confidence.\n\
-         4. Risks — severity plus a mitigation for each.\n\
-         5. Verification — the exact build/test/lint commands that prove the plan landed.\n\n\
-         Call out anything you could not verify instead of assuming it.",
-        task = task,
-        depth = cfg.max_plan_depth
+    let prompt = command_prompt(
+        "ultraplan",
+        &[
+            ("task", task.as_str()),
+            ("depth", &cfg.max_plan_depth.to_string()),
+        ],
     );
     ask_agent(&mut ctx, prompt).await
 }
@@ -114,23 +107,12 @@ pub async fn ultrareview(mut ctx: CommandContext<'_>, args: &[String]) -> Comman
         String::new()
     };
 
-    let prompt = format!(
-        "Ultrareview — deep, adversarial review of {target}. Review only; do not modify files.\n\n\
-         {scope_note}\
-         Pass 1 — find. Read the actual code (not just the diff hunks) and look for:\n\
-         - correctness: wrong logic, off-by-one, error paths that swallow failures\n\
-         - regressions: callers/tests that the change breaks\n\
-         - concurrency: shared state, await points holding locks, cancellation\n\
-         - security: injection, path traversal, secret exposure, missing authz\n\
-         - resource use: unbounded growth, blocking calls in async paths\n\
-         - test coverage: behaviour changed with no test proving it\n\n\
-         Pass 2 — verify. For each candidate finding, construct the concrete input or state that \
-         triggers it and trace it to the wrong output. Drop every finding you cannot substantiate \
-         that way, and say how many you dropped.\n\n\
-         Report survivors most-severe first as `file:line — defect — failure scenario — fix`. \
-         If nothing survives, say so plainly and list the residual risks you could not rule out.",
-        target = target,
-        scope_note = scope_note
+    let prompt = command_prompt(
+        "ultrareview",
+        &[
+            ("target", target.as_str()),
+            ("scope_note", scope_note.as_str()),
+        ],
     );
     ask_agent(&mut ctx, prompt).await
 }
@@ -235,21 +217,14 @@ pub async fn brief(mut ctx: CommandContext<'_>, args: &[String]) -> CommandResul
     let focus = args.join(" ").trim().to_string();
     let facts = repo_facts();
 
-    let prompt = format!(
-        "Write a project brief for this repository{focus}. Read the code you need with read-only \
-         tools before writing; do not modify anything.\n\n\
-         Cover: what the project is and who it is for; how it is structured (top-level modules and \
-         what each owns); how to build, test and run it; the conventions a new contributor must \
-         follow; and what is currently in flight (uncommitted work, recent commits).\n\
-         Ground every claim in files you actually read and cite them as `path:line`. \
-         Say explicitly when something is unclear rather than guessing.\n\n\
-         ## Collected facts\n{facts}",
-        focus = if focus.is_empty() {
-            String::new()
-        } else {
-            format!(", focused on {}", focus)
-        },
-        facts = facts
+    let focus = if focus.is_empty() {
+        String::new()
+    } else {
+        format!(", focused on {}", focus)
+    };
+    let prompt = command_prompt(
+        "brief",
+        &[("focus", focus.as_str()), ("facts", facts.as_str())],
     );
     ask_agent(&mut ctx, prompt).await
 }
@@ -288,7 +263,8 @@ pub(crate) fn repo_facts() -> String {
         "go.mod",
         "pom.xml",
         "Makefile",
-        "CLAUDE.md",
+        "AGENTS.md",
+        "STAR.md",
         "README.md",
     ];
     let present: Vec<&str> = manifests
@@ -395,14 +371,6 @@ pub async fn weekly_report(mut ctx: CommandContext<'_>, args: &[String]) -> Comm
         facts.push_str(&format!("  - {}\n", line));
     }
 
-    let prompt = format!(
-        "Write a weekly engineering report from the git history below. Group the commits into \
-         themes rather than listing them one by one, and for each theme say what changed and why \
-         it matters. Then add: work in progress (uncommitted or clearly unfinished), and risks or \
-         follow-ups the log implies. Keep it factual — the log is the only evidence; if you need \
-         detail it does not contain, read the repository, and mark anything you could not confirm.\n\n\
-         ## Facts\n{}",
-        facts
-    );
+    let prompt = command_prompt("weekly-report", &[("facts", facts.as_str())]);
     ask_agent(&mut ctx, prompt).await
 }

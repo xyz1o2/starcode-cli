@@ -211,20 +211,23 @@ fn normalize_alias_list(raw: Vec<String>) -> Vec<String> {
 }
 
 fn default_agent_prompt(id: &str, description: &str, tools: &[String]) -> String {
-    let mut lines = vec![
-        format!("You are custom subagent `{}`.", id),
-        format!("Primary objective: {}.", description),
-    ];
-    if !tools.is_empty() {
-        lines.push(format!(
-            "Preferred tools: {}. Use only necessary tools.",
-            tools.join(", ")
-        ));
-    }
-    lines.push("Keep responses concise and execution-oriented.".to_string());
-    lines.join(
-        "
-",
+    let tools_section = if tools.is_empty() {
+        String::new()
+    } else {
+        let tools = tools.join(", ");
+        let line = crate::commands::prompt::agent_prompt(
+            "custom-subagent-tools",
+            &[("tools", tools.as_str())],
+        );
+        format!("{line}\n")
+    };
+    crate::commands::prompt::agent_prompt(
+        "custom-subagent-default",
+        &[
+            ("id", id),
+            ("description", description),
+            ("tools_section", tools_section.as_str()),
+        ],
     )
 }
 

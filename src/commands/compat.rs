@@ -1,4 +1,5 @@
 use crate::commands::execution::{CommandContext, CommandResult};
+use crate::commands::prompt::command_prompt;
 use crate::runtime::messages::AgentRequest;
 use crate::tools::github_pr_comments::GhPrCommentsTool;
 use crate::types::ChatEntry;
@@ -55,15 +56,7 @@ pub async fn review(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
         args.join(" ")
     };
 
-    let review_prompt = format!(
-        "Run a strict code review for {}.\n\
-         Focus on: correctness bugs, behavioral regressions, security issues, and missing tests.\n\
-         Return findings ordered by severity.\n\
-         Each finding should include file references and concrete remediation.\n\
-         If no issues are found, explicitly say so and mention residual risks.\n\
-         Do not modify files; review only.",
-        target
-    );
+    let review_prompt = command_prompt("review", &[("target", target.as_str())]);
 
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
@@ -462,15 +455,7 @@ pub async fn code_review(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
     } else {
         args.join(" ")
     };
-    let prompt = format!(
-        "Run a strict code review for {}.\n\
-         Focus on: correctness bugs, behavioral regressions, security issues, and missing tests.\n\
-         Return findings ordered by severity (critical > high > medium > low).\n\
-         Each finding must include: file path, line range, root cause, concrete fix.\n\
-         If no issues are found, explicitly state so and mention residual risks.\n\
-         Do not modify files; review only.",
-        target
-    );
+    let prompt = command_prompt("code-review", &[("target", target.as_str())]);
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
     ctx.agent_tx
@@ -495,16 +480,7 @@ pub async fn security_review(mut ctx: CommandContext<'_>, args: Vec<String>) -> 
     } else {
         args.join(" ")
     };
-    let prompt = format!(
-        "Complete a security review of {}.\n\
-         Check for: injection risks, authentication bypass, insecure data handling, \
-         dependency vulnerabilities, exposed secrets, unsafe deserialization, \
-         privilege escalation paths, and supply chain risks.\n\
-         Return findings ordered by severity with file references and mitigations.\n\
-         If no issues, explicitly state residual risks.\n\
-         Do not modify files; review only.",
-        target
-    );
+    let prompt = command_prompt("security-review", &[("target", target.as_str())]);
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
     ctx.agent_tx
@@ -529,14 +505,7 @@ pub async fn simplify(mut ctx: CommandContext<'_>, args: Vec<String>) -> Command
     } else {
         args.join(" ")
     };
-    let prompt = format!(
-        "Review {} for simplification and efficiency improvements.\n\
-         Look for: dead code, duplicated logic, over-complicated patterns, \
-         unnecessary allocations, redundant error handling, and cleaner alternatives.\n\
-         For each finding, show the current code and the simplified version.\n\
-         Only make changes that are safe and preserve behavior.",
-        target
-    );
+    let prompt = command_prompt("simplify", &[("target", target.as_str())]);
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
     ctx.agent_tx
@@ -561,13 +530,7 @@ pub async fn run(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
     } else {
         args.join(" ")
     };
-    let prompt = format!(
-        "Launch and drive {} to see a change working.\n\
-         First look for a project skill or script that already covers launching the app;\n\
-         otherwise use the appropriate run pattern for the project type.\n\
-         Report the result and any issues encountered.",
-        target
-    );
+    let prompt = command_prompt("run", &[("target", target.as_str())]);
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
     ctx.agent_tx
@@ -584,17 +547,7 @@ pub async fn run(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
 // ── /verify — drive the real app and observe the change ────────
 
 pub(crate) fn verify_prompt(target: &str) -> String {
-    format!(
-        "Verify that the change actually works end to end: {}.\n\
-         Do not stop at reading code or running static checks. Find the project's run/verify skill \
-         or the canonical local run path, launch the app or service, drive the changed behavior, \
-         and record what you observed (commands, input, output, logs, screenshots when available).\n\
-         If the app cannot be launched, report the exact blocker and fall back to the closest \
-         executable check; do not claim success without evidence.\n\
-         Do not modify files unless the user explicitly asked for a fix. End with PASS/FAIL, the \
-         evidence, and any remaining risk.",
-        target
-    )
+    command_prompt("verify", &[("target", target)])
 }
 
 pub async fn verify(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
@@ -780,10 +733,7 @@ pub async fn bashes(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandR
 // ── /lint — trigger lint analysis ──────────────────────────────
 
 pub async fn lint(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
-    let prompt = "Run linting/static analysis on the current project.\n\
-                  Auto-detect the appropriate linter (clippy for Rust, eslint for JS/TS, ruff for Python, etc.) \
-                  and report any warnings or errors.\n\
-                  If no linter is configured, suggest setting one up.";
+    let prompt = command_prompt("lint", &[]);
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
     ctx.agent_tx
@@ -846,12 +796,7 @@ pub async fn forget(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
         return Ok(());
     }
     let keyword = args.join(" ");
-    let prompt = format!(
-        "Remove any memory entries related to: \"{}\".\n\
-         Use the memory tool to update the memory file.\n\
-         Only remove the specific entries that match this topic.",
-        keyword
-    );
+    let prompt = command_prompt("forget", &[("keyword", keyword.as_str())]);
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
     ctx.agent_tx
@@ -1047,7 +992,8 @@ mod tests {
             prompt.contains("the current repository changes"),
             "{prompt}"
         );
-        assert!(prompt.contains("Do not modify files"), "{prompt}");
+        assert!(prompt.contains("order findings by severity"), "{prompt}");
+        assert!(!prompt.contains("Do not modify files"), "{prompt}");
         assert!(last(&state).contains("Started code review"));
 
         let (mut state, tx, mut rx) = ctx_parts();
@@ -1069,7 +1015,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_review_demands_file_and_line_references() {
+    async fn code_review_targets_the_repository_changes_and_ranks_findings() {
         let (mut state, tx, mut rx) = ctx_parts();
         let expected_id = state.next_message_id;
 
@@ -1086,11 +1032,12 @@ mod tests {
         )
         .await;
         assert!(
-            prompt.contains("critical > high > medium > low"),
+            prompt.contains("the current repository changes"),
             "{prompt}"
         );
-        assert!(prompt.contains("file path, line range"), "{prompt}");
-        assert!(prompt.contains("Do not modify files"), "{prompt}");
+        assert!(prompt.contains("ordered by severity"), "{prompt}");
+        assert!(prompt.contains("correctness bugs"), "{prompt}");
+        assert!(!prompt.contains("Do not modify files"), "{prompt}");
     }
 
     #[tokio::test]
@@ -1115,15 +1062,15 @@ mod tests {
             "authentication bypass",
             "exposed secrets",
             "supply chain",
-            "Do not modify files",
         ] {
             assert!(prompt.contains(needle), "missing {needle}:\n{prompt}");
         }
+        assert!(!prompt.contains("Do not modify files"), "{prompt}");
         assert!(last(&state).contains("Started security review"));
     }
 
     #[tokio::test]
-    async fn simplify_asks_for_before_after_and_preserved_behavior() {
+    async fn simplify_asks_for_before_after_comparison() {
         let (mut state, tx, mut rx) = ctx_parts();
         let expected_id = state.next_message_id;
 
@@ -1140,10 +1087,14 @@ mod tests {
         )
         .await;
         assert!(
-            prompt.contains("show the current code and the simplified version"),
+            prompt.contains("the current repository changes"),
             "{prompt}"
         );
-        assert!(prompt.contains("preserve behavior"), "{prompt}");
+        assert!(
+            prompt.contains("Show the current code and the simplified version"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("preserve behavior"), "{prompt}");
     }
 
     #[tokio::test]
@@ -1181,8 +1132,8 @@ mod tests {
             expected_id,
         )
         .await;
-        assert!(prompt.contains("clippy for Rust"), "{prompt}");
-        assert!(prompt.contains("eslint"), "{prompt}");
+        assert!(prompt.contains("linting/static analysis"), "{prompt}");
+        assert!(prompt.contains("suggest setting one up"), "{prompt}");
         assert!(last(&state).contains("Running lint analysis"));
     }
 
@@ -1224,10 +1175,7 @@ mod tests {
         )
         .await;
         assert!(prompt.contains("\"deploy steps\""), "{prompt}");
-        assert!(
-            prompt.contains("Only remove the specific entries"),
-            "{prompt}"
-        );
+        assert!(!prompt.contains("Use the memory tool"), "{prompt}");
         assert!(last(&state).contains("Forgetting: deploy steps"));
     }
 
@@ -1618,13 +1566,13 @@ mod tests {
     }
 
     #[test]
-    fn verify_prompt_requires_runtime_evidence_not_just_static_checks() {
-        let prompt = verify_prompt("the login form");
-        assert!(prompt.contains("the login form"));
-        assert!(prompt.contains("launch the app or service"));
-        assert!(prompt.contains("Do not stop at reading code or running static checks"));
-        assert!(prompt.contains("Do not modify files"));
+    fn verify_prompt_requires_runtime_evidence() {
+        let prompt = verify_prompt("src/login.rs");
+        assert!(prompt.contains("src/login.rs"));
+        assert!(prompt.contains("works end to end"));
+        assert!(prompt.contains("run it and observe the behavior"));
         assert!(prompt.contains("PASS/FAIL"));
+        assert!(!prompt.contains("Do not modify files"));
     }
 
     #[tokio::test]

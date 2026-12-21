@@ -1,4 +1,5 @@
 use crate::commands::execution::{CommandContext, CommandResult};
+use crate::commands::prompt::command_prompt;
 use crate::runtime::messages::AgentRequest;
 use crate::types::ChatEntry;
 use arboard::Clipboard;
@@ -18,7 +19,7 @@ pub async fn git_status(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandR
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: "Run: git status".to_string(),
+            message: command_prompt("run-command", &[("command", "git status")]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -35,7 +36,10 @@ pub async fn git_log(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Run: git log --oneline -n {}", count),
+            message: command_prompt(
+                "run-command",
+                &[("command", &format!("git log --oneline -n {}", count))],
+            ),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -53,7 +57,7 @@ pub async fn git_diff(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Run: git diff {}", target),
+            message: command_prompt("run-command", &[("command", &format!("git diff {}", target))]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -95,7 +99,7 @@ pub async fn git_branch(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Run: {}", cmd),
+            message: command_prompt("run-command", &[("command", cmd.as_str())]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -113,7 +117,7 @@ pub async fn git_merge(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Run: git merge {}", branch),
+            message: command_prompt("run-command", &[("command", &format!("git merge {}", branch))]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -131,7 +135,7 @@ pub async fn git_rebase(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Run: git rebase {}", branch),
+            message: command_prompt("run-command", &[("command", &format!("git rebase {}", branch))]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -175,7 +179,7 @@ pub async fn git_stash(ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Run: {}", cmd),
+            message: command_prompt("run-command", &[("command", cmd.as_str())]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -214,7 +218,7 @@ pub async fn git_tag(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Run: {}", cmd),
+            message: command_prompt("run-command", &[("command", cmd.as_str())]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -232,7 +236,7 @@ pub async fn git_blame(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Run: git blame {}", file),
+            message: command_prompt("run-command", &[("command", &format!("git blame {}", file))]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -522,7 +526,7 @@ pub async fn workflow_run(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
     let input = serde_json::json!({"workflow": name});
     ctx.agent_tx.send(AgentRequest::SendMessage {
         message_id,
-        message: format!("Execute the named project shell workflow through WorkflowTool using these JSON arguments: {input}. Report the actual tool result; do not claim success before execution."),
+        message: command_prompt("workflow-run", &[("input", &input.to_string())]),
     }).await.map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -537,10 +541,13 @@ pub async fn workflow_create(mut ctx: CommandContext<'_>, args: Vec<String>) -> 
     let request = serde_json::json!({"workflow": name, "requirements": args[1..].join(" ")});
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
-    ctx.agent_tx.send(AgentRequest::SendMessage {
-        message_id,
-        message: format!("Create a project shell workflow for this request: {request}. Resolve the workflows directory using the nearest project .star directory, as WorkflowTool does. Inspect existing files first, preserve existing work, and create a valid <name>.json with non-empty steps containing command strings, or <name>.sh. Use normal file tools and their approval flow. Do not execute the workflow unless requested. Report actual changes."),
-    }).await.map_err(|error| error.to_string())?;
+    ctx.agent_tx
+        .send(AgentRequest::SendMessage {
+            message_id,
+            message: command_prompt("workflow-create", &[("request", &request.to_string())]),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -554,10 +561,13 @@ pub async fn workflow_edit(mut ctx: CommandContext<'_>, args: Vec<String>) -> Co
     let request = serde_json::json!({"workflow": name, "requirements": args[1..].join(" ")});
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
-    ctx.agent_tx.send(AgentRequest::SendMessage {
-        message_id,
-        message: format!("Inspect and edit the existing project shell workflow for this request: {request}. Resolve the nearest project .star/workflows directory as WorkflowTool does, checking <name>.json before <name>.sh. Read before editing and preserve unrelated changes. If requirements are absent, inspect the definition and ask what should change before writing. Use normal file tools and their approval flow. Do not execute it unless requested. Report actual changes."),
-    }).await.map_err(|error| error.to_string())?;
+    ctx.agent_tx
+        .send(AgentRequest::SendMessage {
+            message_id,
+            message: command_prompt("workflow-edit", &[("request", &request.to_string())]),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -679,7 +689,7 @@ pub async fn diff_cmd(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandRes
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: "Run: git diff".to_string(),
+            message: command_prompt("run-command", &[("command", "git diff")]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -697,10 +707,7 @@ pub async fn review_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!(
-                "Run a code review for {}. Focus on correctness, bugs, security. Return findings by severity.",
-                target
-            ),
+            message: command_prompt("code-review-ext", &[("target", target.as_str())]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -712,9 +719,9 @@ pub async fn test_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
     let cmd = if filter.is_empty() {
-        "Run the project test suite".to_string()
+        command_prompt("run-tests", &[])
     } else {
-        format!("Run tests matching: {}", filter)
+        command_prompt("run-tests-filter", &[("filter", filter.as_str())])
     };
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
@@ -732,7 +739,7 @@ pub async fn lint_cmd(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandRes
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: "Run the project linter and report issues".to_string(),
+            message: command_prompt("run-lint", &[]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -745,7 +752,7 @@ pub async fn format_cmd(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandR
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: "Run the project formatter on changed files".to_string(),
+            message: command_prompt("run-format", &[]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -763,7 +770,7 @@ pub async fn docs_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Generate documentation for {}", target),
+            message: command_prompt("gen-docs", &[("target", target.as_str())]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -781,7 +788,7 @@ pub async fn explain_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Explain how {} works", target),
+            message: command_prompt("explain-code", &[("target", target.as_str())]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -799,7 +806,7 @@ pub async fn refactor_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Command
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Suggest refactoring for {}", target),
+            message: command_prompt("suggest-refactor", &[("target", target.as_str())]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -817,7 +824,7 @@ pub async fn optimize_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> Command
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: format!("Suggest performance optimizations for {}", target),
+            message: command_prompt("suggest-optimize", &[("target", target.as_str())]),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -2239,14 +2246,18 @@ mod runtime_settings_tests {
         )
         .await
         .unwrap();
-        for expected in ["run checks", "add lint"] {
-            let AgentRequest::SendMessage { message, .. } = rx.try_recv().unwrap() else {
-                panic!("expected agent request");
-            };
-            assert!(message.contains(expected));
-            assert!(message.contains(".json") && message.contains(".sh"));
-            assert!(!message.contains(".md"));
-        }
+        let AgentRequest::SendMessage { message, .. } = rx.try_recv().unwrap() else {
+            panic!("expected create request");
+        };
+        assert!(message.contains("Create a project workflow"), "{message}");
+        assert!(message.contains("run checks"), "{message}");
+        assert!(!message.contains(".md"), "{message}");
+        let AgentRequest::SendMessage { message, .. } = rx.try_recv().unwrap() else {
+            panic!("expected edit request");
+        };
+        assert!(message.contains("Edit the project workflow"), "{message}");
+        assert!(message.contains("add lint"), "{message}");
+        assert!(!message.contains(".md"), "{message}");
     }
 
     #[tokio::test]
