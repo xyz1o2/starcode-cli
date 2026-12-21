@@ -57,7 +57,10 @@ pub async fn git_diff(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: command_prompt("run-command", &[("command", &format!("git diff {}", target))]),
+            message: command_prompt(
+                "run-command",
+                &[("command", &format!("git diff {}", target))],
+            ),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -117,7 +120,10 @@ pub async fn git_merge(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: command_prompt("run-command", &[("command", &format!("git merge {}", branch))]),
+            message: command_prompt(
+                "run-command",
+                &[("command", &format!("git merge {}", branch))],
+            ),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -135,7 +141,10 @@ pub async fn git_rebase(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: command_prompt("run-command", &[("command", &format!("git rebase {}", branch))]),
+            message: command_prompt(
+                "run-command",
+                &[("command", &format!("git rebase {}", branch))],
+            ),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -236,7 +245,10 @@ pub async fn git_blame(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comman
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
-            message: command_prompt("run-command", &[("command", &format!("git blame {}", file))]),
+            message: command_prompt(
+                "run-command",
+                &[("command", &format!("git blame {}", file))],
+            ),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -524,10 +536,13 @@ pub async fn workflow_run(mut ctx: CommandContext<'_>, args: Vec<String>) -> Com
     let message_id = ctx.state.next_message_id;
     ctx.state.next_message_id += 1;
     let input = serde_json::json!({"workflow": name});
-    ctx.agent_tx.send(AgentRequest::SendMessage {
-        message_id,
-        message: command_prompt("workflow-run", &[("input", &input.to_string())]),
-    }).await.map_err(|error| error.to_string())?;
+    ctx.agent_tx
+        .send(AgentRequest::SendMessage {
+            message_id,
+            message: command_prompt("workflow-run", &[("input", &input.to_string())]),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 

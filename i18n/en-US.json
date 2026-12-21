@@ -326,6 +326,7 @@
 
   "cmd.poor.description": "Toggle poor mode (turns off proactive suggestions)",
   "cmd.proactive.description": "Toggle proactive suggestions",
+  "cmd.evolve.description": "Inspect runtime diagnostics and manage or roll back the advisory playbook",
 
   "cmd.poor.unknown_action": "Unknown action `{action}`. Usage: /poor [on|off]",
   "cmd.poor.save_failed": "Could not save the setting: {error}",

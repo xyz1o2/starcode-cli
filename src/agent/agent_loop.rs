@@ -240,6 +240,7 @@ impl Agent {
         while current_turn < max_turns && loop_state.should_continue() {
             current_turn += 1;
             loop_state.next_turn();
+            self.journal_turn = u32::try_from(current_turn).ok();
 
             // 归零本结构的输出 token 计数与续写计数。
             //

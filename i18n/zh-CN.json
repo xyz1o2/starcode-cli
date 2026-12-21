@@ -326,6 +326,7 @@
 
   "cmd.poor.description": "切换省电模式（关闭主动建议）",
   "cmd.proactive.description": "切换主动建议",
+  "cmd.evolve.description": "查看运行诊断，管理并回滚受控 playbook 演进",
 
   "cmd.poor.unknown_action": "未知操作 `{action}`。用法: /poor [on|off]",
   "cmd.poor.save_failed": "设置保存失败: {error}",

@@ -2,7 +2,7 @@
 
 > 状态：2026-12-19 文档书重整。目录结构、章节声明与命令以仓库当前内容和 `book.toml` 为准。
 
-本目录是 StarCode CLI 的 mdBook 文档书源目录（`book.toml` 中 `src = "docs"`）。全书按“总览 → 使用配置 → 架构设计 → 开发规范 → 兼容差距 → 验证记录”组织为 12 章，每章对应一个主题文件；已结案的调查、事故记录与一次性计划保留在 `docs/archive/`。
+本目录是 StarCode CLI 的 mdBook 文档书源目录（`book.toml` 中 `src = "docs"`）。全书按“总览 → 使用配置 → 架构设计 → 开发规范 → 兼容差距 → 验证记录 → 运行自省与受控进化”组织为 13 章，每章对应一个主题文件；已结案的调查、事故记录与一次性计划保留在 `docs/archive/`。
 
 ## 1.1 项目概览
 
@@ -21,6 +21,7 @@ StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，�
 | 使用与配置 | [第 2 章 配置、多模态与视觉](02-configuration-and-multimodal.md) → [第 7 章 权限与 Auto 模式](07-permissions-and-auto-mode.md) → [第 12 章 验证记录与需求清单](12-validation-and-requirements.md) |
 | 架构与核心实现 | [第 3 章 Agent 间消息互通](03-agent-messaging.md) → [第 4 章 工具编排与子代理委派](04-tool-orchestration-and-delegation.md) → [第 5 章 提示词与上下文工程](05-prompt-and-context.md) → [第 6 章 Thinking 块与 TUI 呈现](06-thinking-and-tui.md) → [第 7 章 权限与 Auto 模式](07-permissions-and-auto-mode.md) |
 | 参与 Rust 开发 / 对齐参考实现 | [第 8 章 开发规范与参考适配](08-development-standards.md) → [第 9 章 兼容基线](09-compatibility-baseline.md) → [第 10 章 未实现项分板](10-implementation-gaps.md) |
+| 运行自省与受控进化 | [第 13 章 运行自省与受控自我进化](13-runtime-self-evolution.md) → [第 8 章 开发规范与参考适配](08-development-standards.md) → [第 10 章 未实现项分板](10-implementation-gaps.md) |
 | 需求背景与验证证据 | [第 12 章 验证记录与需求清单](12-validation-and-requirements.md) → [第 11 章 CCB 细节对标快照](11-ccb-snapshot.md) → [第 10 章 未实现项分板](10-implementation-gaps.md) → [历史归档](archive/README.md) |
 
 ## 1.3 全书章节索引
@@ -39,11 +40,12 @@ StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，�
 | 兼容与差距 | [第 10 章 未实现项分板](10-implementation-gaps.md) | P0–P3 未实现/未接线/受限能力清单与处理顺序 |
 | 兼容与差距 | [第 11 章 CCB 细节对标快照](11-ccb-snapshot.md) | 多 Agent 等专项差距、修复记录与验证工具面 |
 | 验证与记录 | [第 12 章 验证记录与需求清单](12-validation-and-requirements.md) | macOS Keychain 验证门与验收边界、功能与修复需求清单 |
+| 运行自省与受控进化 | [第 13 章 运行自省与受控自我进化](13-runtime-self-evolution.md) | Runtime Journal、确定性诊断、反思去噪、受控 playbook 与 `/evolve` 入口 |
 | 附录 | [历史归档说明](archive/README.md) | 已结案调查、事故记录、一次性计划与历史验证快照（附 20 篇归档索引） |
 
 ## 1.4 章节与文件命名
 
-- 第 2–12 章文件统一命名为 `docs/NN-<主题>.md`；第 1 章使用 `docs/README.md` 作为 mdBook 首页。
+- 第 2–13 章文件统一命名为 `docs/NN-<主题>.md`；第 1 章使用 `docs/README.md` 作为 mdBook 首页。
 - 章节标题为 `# 第 N 章 …`，章内小节按 `## N.M` 编号；合并自多篇文档时保留原小节标题、内部编号（便于对应源码注释中的 `§` 引用）与历史证据，并在章首说明状态口径。
 - 章节分组与顺序由 `docs/SUMMARY.md` 定义（Part / 章两级目录）。新增、合并、移动或重命名章节文件时，先更新 `SUMMARY.md` 与本页索引。
 - 源码注释引用活文档时使用新章节文件名（如 `docs/03-agent-messaging.md`），不再使用已合并的旧文件名。

@@ -30,6 +30,10 @@
 
 - [第 12 章 验证记录与需求清单](12-validation-and-requirements.md)
 
+# 第七部分 运行自省与受控进化
+
+- [第 13 章 运行自省与受控自我进化](13-runtime-self-evolution.md)
+
 # 附录 历史归档
 
 - [历史归档说明](archive/README.md)

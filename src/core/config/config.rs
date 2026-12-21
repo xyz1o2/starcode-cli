@@ -768,6 +768,14 @@ impl Config {
             .map(|services| services.run_registry())
     }
 
+    /// 项目本地 Runtime Journal；只有经过 `Config::initialize` / `build_runtime_services`
+    /// 的配置才挂载。未初始化配置返回 None，避免测试在仓库根意外写日志。
+    pub(crate) fn runtime_journal(&self) -> Option<crate::core::observability::RuntimeJournal> {
+        self.runtime_services
+            .as_ref()
+            .and_then(|services| services.runtime_journal())
+    }
+
     pub(crate) fn runtime_mcp_requests(
         &self,
     ) -> Option<

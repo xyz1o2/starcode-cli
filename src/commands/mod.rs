@@ -9,6 +9,7 @@ pub mod config;
 pub mod connect;
 pub mod core;
 pub mod doctor;
+pub mod evolve;
 
 pub mod execution;
 pub mod extended;
@@ -222,6 +223,7 @@ pub async fn handle_command(
         "test" => test::run(ctx, args).await,
         "index" => index_ext_wrapper(ctx, args).await,
         "doctor" | "checkup" => doctor::run(ctx, args).await,
+        "evolve" => evolve::run(ctx, args).await,
         "connect" => connect::run(ctx, args).await,
         "deep-link" => features::deep_link(ctx, args).await,
         "teleport" => features::teleport(ctx, args).await,

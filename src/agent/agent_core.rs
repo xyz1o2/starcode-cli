@@ -104,6 +104,12 @@ pub struct Agent {
     /// 等列表式回退配置（单值 STAR_FALLBACK_MODEL / STAR_FALLBACK_BASE_URL 仍由
     /// agent_llm.rs 优先生效）。
     pub(crate) model_fallback: crate::agent::model_fallback::ModelFallbackManager,
+    /// 项目本地 Runtime Journal；同一用户回合的 fresh Agent 共享该句柄。
+    pub(crate) runtime_journal: Option<crate::core::observability::RuntimeJournal>,
+    /// 当前用户回合的根 run 身份；由 `run_input_stream` 创建并传给 fresh Agent。
+    pub(crate) journal_run: Option<crate::core::run_identity::RunId>,
+    /// 当前 agentic loop 轮次，只用于 journal 事件标注。
+    pub(crate) journal_turn: Option<u32>,
 }
 
 /// 这一层 agent 是否消费后台 SubAgent 的完成通知。
@@ -208,6 +214,7 @@ impl Agent {
         );
 
         let memory_manager = crate::core::memory::MemoryManager::new(config.agent_working_dir());
+        let runtime_journal = config.runtime_journal();
         let mut agent = Self {
             client,
             config,
@@ -246,6 +253,9 @@ impl Agent {
             context_policy,
             thinking_effort: crate::types::ThinkingEffort::default(),
             model_fallback: crate::agent::model_fallback::ModelFallbackManager::new(),
+            runtime_journal,
+            journal_run: None,
+            journal_turn: None,
         };
         // 原生会话由启动解析器或 UI→worker RestoreSession 显式安装。
         // 不在构造期间读取旧 sidecar，避免它覆盖用户明确选择的 canonical JSON 会话。
@@ -301,9 +311,8 @@ impl Agent {
 
         // 2. ContextEngine 初始化
         {
-            let project_root = crate::core::utils::paths::resolve_project_root(
-                self.config.agent_working_dir(),
-            );
+            let project_root =
+                crate::core::utils::paths::resolve_project_root(self.config.agent_working_dir());
             crate::utils::logging::append_agent_log_line("[INIT-LAZY] init_project_components...");
             self.context_engine.init_project_components(&project_root);
 
@@ -448,9 +457,21 @@ impl Agent {
         self.abort_watcher = Some(watcher);
     }
 
+    /// 把结构化事件同步写入 Runtime Journal（若当前回合挂载了 journal 与 run）。
+    ///
+    /// 只记录 Trace / ToolStarted / ToolFinished / StatsUpdate(usage) / Error；
+    /// 逐 token 增量不会进入 journal。外层 `run_input_stream` 直接 `yield` 的
+    /// 事件不经过本函数，需要在 yield 前单独调用它。
+    pub(crate) fn record_journal_event(&self, event: &AgentEvent) {
+        if let (Some(journal), Some(run)) = (&self.runtime_journal, &self.journal_run) {
+            crate::core::observability::record_agent_event(journal, run, event, self.journal_turn);
+        }
+    }
+
     /// Emit an event through the event channel if configured.
     /// Silently ignores send errors (channel may be closed / UI disconnected).
     pub(crate) fn emit_event(&self, event: AgentEvent) {
+        self.record_journal_event(&event);
         if let Some(ref tx) = self.event_tx {
             let _ = tx.send(event);
         }

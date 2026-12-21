@@ -1186,6 +1186,13 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         category: "Debug",
         sub_commands: &[],
     },
+    SlashCommand {
+        name: "evolve",
+        alt_names: &[],
+        description: "Inspect runtime diagnostics and manage the advisory playbook",
+        category: "Debug",
+        sub_commands: &[],
+    },
     // === New compat commands ===
     SlashCommand {
         name: "bashes",
@@ -3223,6 +3230,7 @@ pub fn command_description(cmd: &SlashCommand) -> String {
     match cmd.name {
         "poor" => crate::core::i18n::t1("cmd.poor.description"),
         "proactive" => crate::core::i18n::t1("cmd.proactive.description"),
+        "evolve" => crate::core::i18n::t1("cmd.evolve.description"),
         _ => cmd.description.to_string(),
     }
 }
@@ -3271,6 +3279,18 @@ pub fn format_help() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evolve_description_uses_localized_dictionary_entry() {
+        crate::core::i18n::reset_for_tests();
+        let evolve = ALL_COMMANDS
+            .iter()
+            .find(|command| command.name == "evolve")
+            .expect("evolve command is declared");
+        let description = command_description(evolve);
+        assert!(!description.starts_with("cmd.evolve.description"));
+        assert_ne!(description, evolve.description);
+    }
 
     fn dynamic_command(name: &str, description: &str) -> PluginCommandCandidate {
         PluginCommandCandidate {
@@ -3622,6 +3642,7 @@ mod tests {
             ("/context", "context"),
             ("/doctor", "doctor"),
             ("/checkup", "doctor"),
+            ("/evolve", "evolve"),
             ("/review", "review"),
             ("/plan", "plan"),
             ("/resume", "resume"),

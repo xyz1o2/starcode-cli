@@ -164,6 +164,21 @@ impl Storage {
         self.lens_dir().join("scope.json")
     }
 
+    /// 运行自省 journal 目录 `.star/runtime/`。
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.star_dir().join("runtime")
+    }
+
+    /// 版本化 Runtime Journal 的默认落点。
+    pub fn runtime_journal_path(&self) -> PathBuf {
+        self.runtime_dir().join("journal.jsonl")
+    }
+
+    /// 受控演进 playbook / 候选 / 版本快照 / changelog 的根目录。
+    pub fn evolution_dir(&self) -> PathBuf {
+        self.star_dir().join("evolution")
+    }
+
     pub fn project_temp_dir(&self) -> PathBuf {
         self.star_dir().join(TMP_DIR_NAME)
     }

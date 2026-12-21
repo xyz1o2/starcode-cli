@@ -88,6 +88,9 @@ pub async fn build_runtime_services(
     let run_registry = existing_runtime
         .map(|runtime| runtime.run_registry())
         .unwrap_or_default();
+    let runtime_journal = existing_runtime
+        .and_then(|runtime| runtime.runtime_journal())
+        .unwrap_or_else(|| crate::core::observability::RuntimeJournal::from_config(config));
     let mcp_requests = existing_runtime
         .map(|runtime| runtime.mcp_requests())
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())));
@@ -104,6 +107,7 @@ pub async fn build_runtime_services(
         .with_agent_hub(agent_hub_for_registry)
         .with_subagent_tasks(subagent_tasks.clone())
         .with_run_registry(run_registry.clone())
+        .with_runtime_journal(runtime_journal.clone())
         .with_mcp_requests(mcp_requests.clone()),
     );
     let registry_config = Arc::new(registry_config);
@@ -138,6 +142,7 @@ pub async fn build_runtime_services(
         .with_agent_hub(agent_hub)
         .with_subagent_tasks(subagent_tasks)
         .with_run_registry(run_registry)
+        .with_runtime_journal(runtime_journal)
         .with_mcp_requests(mcp_requests);
 
     // 启动 AgentMail 局域网装配（幂等；默认关闭，不起任何 socket）。

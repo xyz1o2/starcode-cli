@@ -101,6 +101,13 @@ pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
         }
     }
 
+    report.push_str("\n## Runtime Diagnostics\n");
+    let runtime_diagnostics = crate::core::observability::diagnose(&cwd);
+    report.push_str(&crate::core::observability::render_compact(
+        &runtime_diagnostics,
+    ));
+    report.push('\n');
+
     report
 }
 
