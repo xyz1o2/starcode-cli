@@ -229,6 +229,11 @@ impl EvolutionStore {
     /// 与已存在规则/候选去重，最多产出 [`hints::MAX_REFLECT_CANDIDATES`] 条。
     pub fn reflect(&self) -> Result<Vec<Candidate>, String> {
         let report = diagnose_path(&resolve_journal_path(&self.project_root));
+        self.reflect_with_report(&report)
+    }
+
+    /// 使用已取得的诊断报告生成候选，存储错误不得降级为空集合。
+    fn reflect_with_report(&self, report: &DiagnosticReport) -> Result<Vec<Candidate>, String> {
         if report.evidence_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -271,7 +276,7 @@ impl EvolutionStore {
                 &guidance,
                 &hints::reflect_reason(cluster),
                 CandidateSource::Reflect,
-                &report,
+                report,
             )?;
             existing_guidances.push(guidance);
             created.push(candidate);
@@ -516,8 +521,24 @@ impl EvolutionStore {
 
     /// 单步回滚：以新版本号复制上一版本快照（当前为 v1 时回到空基线）。
     pub fn rollback(&self) -> Result<RollbackOutcome, String> {
+        self.rollback_matching_version(None)
+    }
+
+    /// 自动回滚在同一存储锁内校验目标版本，避免旧报告回滚并发发布的新版本。
+    fn rollback_matching_version(
+        &self,
+        expected_version: Option<u32>,
+    ) -> Result<RollbackOutcome, String> {
         let _guard = lock_store();
         let current = self.load_playbook()?;
+        if let Some(expected) = expected_version {
+            if current.version != expected {
+                return Err(format!(
+                    "cannot auto-roll back historical playbook v{expected} while current version is v{}",
+                    current.version
+                ));
+            }
+        }
         if current.version == 0 {
             return Err("no playbook version to roll back".to_string());
         }
@@ -1106,6 +1127,32 @@ mod tests {
             "rejected must not apply"
         );
         assert!(store.reject(&candidate.id, "again").is_err());
+    }
+
+    #[test]
+    fn reflect_propagates_corrupt_playbook_and_candidate_errors() {
+        let report = report_with(&["r:1"]);
+        let root = tempfile::tempdir().expect("project root");
+        let store = EvolutionStore::new(root.path());
+        std::fs::create_dir_all(store.root()).expect("store directory");
+        std::fs::write(store.playbook_path(), "not json").expect("corrupt playbook");
+        assert!(store
+            .reflect_with_report(&report)
+            .expect_err("corrupt playbook must stop reflection")
+            .contains("invalid playbook"));
+
+        let other_root = tempfile::tempdir().expect("other project root");
+        let store = EvolutionStore::new(other_root.path());
+        std::fs::create_dir_all(store.candidates_dir()).expect("candidates directory");
+        std::fs::write(store.candidate_path("cand-broken"), "not json").expect("corrupt candidate");
+        assert!(store
+            .list_candidates()
+            .expect_err("corrupt candidate must not be skipped")
+            .contains("invalid candidate cand-broken"));
+        assert!(store
+            .reflect_with_report(&report)
+            .expect_err("corrupt candidate must stop reflection")
+            .contains("invalid candidate cand-broken"));
     }
 
     #[test]

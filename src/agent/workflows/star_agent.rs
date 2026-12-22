@@ -70,6 +70,11 @@ pub struct StarAgent {
 }
 
 impl StarAgent {
+    /// worker 启动时把执行侧的沙箱句柄交给 UI。
+    pub(crate) fn session_sandbox(&self) -> crate::core::sandbox::session::SessionSandbox {
+        self.inner.config.session_sandbox.clone()
+    }
+
     /// 旁路功能（如 StarLens 语义增强）复用的 client 克隆。
     pub fn get_client(&self) -> StarClient {
         self.client.clone()

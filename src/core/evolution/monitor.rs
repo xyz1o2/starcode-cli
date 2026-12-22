@@ -266,20 +266,23 @@ pub fn report_for_version(
     let applied = applied_at
         .parse::<chrono::DateTime<chrono::Utc>>()
         .map_err(|error| format!("invalid playbook timestamp {applied_at}: {error}"))?;
+    let baseline_span = Duration::try_hours(config.baseline_hours)
+        .filter(|span| *span > Duration::zero())
+        .ok_or_else(|| "invalid monitor baseline window hours".to_string())?;
+    let post_span = Duration::try_hours(config.post_hours)
+        .filter(|span| *span > Duration::zero())
+        .ok_or_else(|| "invalid monitor post window hours".to_string())?;
+    let baseline_start = applied
+        .checked_sub_signed(baseline_span)
+        .ok_or_else(|| "monitor baseline window is out of range".to_string())?;
+    let post_end = applied
+        .checked_add_signed(post_span)
+        .ok_or_else(|| "monitor post window is out of range".to_string())?;
     let now = Utc::now();
     let journal_events = read_journal(&store.journal_path()).events;
-    let baseline = collect_metrics_from_events(
-        &journal_events,
-        applied - Duration::hours(config.baseline_hours),
-        applied,
-        "baseline",
-    );
-    let post = collect_metrics_from_events(
-        &journal_events,
-        applied,
-        now.min(applied + Duration::hours(config.post_hours)),
-        "post",
-    );
+    let baseline =
+        collect_metrics_from_events(&journal_events, baseline_start, applied, "baseline");
+    let post = collect_metrics_from_events(&journal_events, applied, now.min(post_end), "post");
     Ok(MonitorReport {
         version,
         applied_at: Some(applied.to_rfc3339()),
@@ -310,17 +313,17 @@ fn persist_report_locked(
     state: &mut MonitorState,
 ) -> Result<Option<crate::core::evolution::RollbackOutcome>, String> {
     let already_rolled_back = state.last_auto_rollback_from_version == Some(report.version);
-    state.last_checked_version = Some(report.version);
-    state.last_checked_at = report.checked_at.clone();
-    state.history.push(report.clone());
     let rollback = if report.decision.regressed && config.auto_rollback && !already_rolled_back {
-        let outcome = store.rollback()?;
+        let outcome = store.rollback_matching_version(Some(report.version))?;
         state.auto_rollbacks = state.auto_rollbacks.saturating_add(1);
         state.last_auto_rollback_from_version = Some(report.version);
         Some(outcome)
     } else {
         None
     };
+    state.last_checked_version = Some(report.version);
+    state.last_checked_at = report.checked_at.clone();
+    state.history.push(report.clone());
     store.save_monitor_state(state)?;
     Ok(rollback)
 }
@@ -630,7 +633,7 @@ fn env_f64(name: &str, fallback: f64) -> f64 {
     std::env::var(name)
         .ok()
         .and_then(|raw| raw.trim().parse::<f64>().ok())
-        .filter(|value| *value > 0.0)
+        .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(fallback)
 }
 
@@ -752,7 +755,7 @@ mod tests {
         let finished = crate::core::run_identity::RunId::root("finished", "s", "lead", None);
         let unfinished = crate::core::run_identity::RunId::root("unfinished", "s", "lead", None);
         journal.record(&finished, "run_started", None, json!({}));
-        journal.record(&finished, "usage", None, json!({"total_tokens": 100}));
+        journal.record(&finished, "usage", Some(3), json!({"total_tokens": 100}));
         journal.record(
             &finished,
             "run_finished",
@@ -760,7 +763,7 @@ mod tests {
             json!({"outcome": "success"}),
         );
         journal.record(&unfinished, "run_started", None, json!({}));
-        journal.record(&unfinished, "usage", None, json!({"total_tokens": 900}));
+        journal.record(&unfinished, "usage", Some(99), json!({"total_tokens": 900}));
         journal.flush();
 
         let now = Utc::now();
@@ -769,6 +772,7 @@ mod tests {
         assert_eq!(metrics.successes, 1);
         assert_eq!(metrics.tokens_total, 100);
         assert_eq!(metrics.tokens_per_success, 100.0);
+        assert_eq!(metrics.average_turns, 3.0);
     }
 
     #[test]
@@ -840,5 +844,75 @@ mod tests {
         let error = load_state(dir.path()).expect_err("corrupt state must not reset silently");
         assert!(error.contains("invalid monitor state"));
         Ok(())
+    }
+
+    #[test]
+    fn auto_rollback_only_targets_current_version_and_runs_once() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let store = crate::core::evolution::EvolutionStore::new(dir.path());
+        let evidence = crate::core::observability::DiagnosticReport {
+            evidence_ids: vec!["run-1:1".to_string()],
+            ..Default::default()
+        };
+        let candidate = store.propose_with_report("Rollback target", "test", &evidence)?;
+        store.apply(&candidate.id)?;
+
+        let config = MonitorConfig {
+            auto_rollback: true,
+            ..MonitorConfig::default()
+        };
+        let mut report = MonitorReport {
+            version: 0,
+            applied_at: None,
+            baseline: None,
+            post: None,
+            decision: MonitorDecision {
+                regressed: true,
+                reasons: vec!["test regression".to_string()],
+            },
+            checked_at: Utc::now().to_rfc3339(),
+        };
+        let error = persist_report(&store, &report, &config)
+            .expect_err("historical version must not roll back the current playbook");
+        assert!(error.contains("cannot auto-roll back historical playbook v0"));
+        assert_eq!(store.load_playbook()?.version, 1);
+
+        report.version = 1;
+        let rolled = persist_report(&store, &report, &config)?.expect("current version rolls back");
+        assert_eq!(rolled.from_version, 1);
+        assert_eq!(store.load_playbook()?.version, 2);
+        assert!(persist_report(&store, &report, &config)?.is_none());
+        assert_eq!(store.load_playbook()?.version, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn report_rejects_windows_that_overflow_duration_or_timestamp() {
+        let root = tempfile::tempdir().expect("project root");
+        let store = crate::core::evolution::EvolutionStore::new(root.path());
+        let evidence = crate::core::observability::DiagnosticReport {
+            evidence_ids: vec!["run:1".to_string()],
+            ..Default::default()
+        };
+        let candidate = store
+            .propose_with_report("Rule", "test", &evidence)
+            .expect("candidate");
+        store.apply(&candidate.id).expect("applied playbook");
+        for hours in [0, -1, i64::MAX, 1_000_000_000_000] {
+            let config = MonitorConfig {
+                baseline_hours: hours,
+                ..MonitorConfig::default()
+            };
+            assert!(report_for_version(&store, 1, &config)
+                .expect_err("invalid baseline window must return an error")
+                .contains("window"));
+            let config = MonitorConfig {
+                post_hours: hours,
+                ..MonitorConfig::default()
+            };
+            assert!(report_for_version(&store, 1, &config)
+                .expect_err("invalid post window must return an error")
+                .contains("window"));
+        }
     }
 }

@@ -305,7 +305,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | `default` 档只读也弹框 | **已修**：`default_decision = AskUser` 曾把 `Read`/`Grep`/`Glob` 也弹框；headless 下 `non_interactive` 再把它翻成 Deny，于是 `-p` 模式**每个工具都被拒**。现在按 CC 语义表放行只读工具 | ✅ `policy_engine.rs::check` 第 3 步 |
 | 无 `dontAsk` 模式 | **已修（2026-11-10）**：`ApprovalMode::DontAsk` 独立成档 —— 只读照常放行，其余直接拒（不是 AskUser）；显式 `allow` 规则仍能放行。顺带修掉 `approval_mode_from_str` 把 `dontask` 误当 auto 别名的问题 | ✅ `core/policy/types.rs`、`policy_engine.rs` |
 | Auto 分类器 | 主循环经 `lazy_init` 装配独立分类模型，支持超时、熔断及按身份读取摘要。未配置可用副模型时保留本地规则，无法判定的操作由用户确认，headless 拒绝 | ✅ `src/agent/agent_core.rs:377`、`src/core/auto_mode/wiring.rs`、[Auto 权限说明](07-permissions-and-auto-mode.md) |
-| 命令隔离 | 有平台运行时。模块标注未接线，尚未确认 Bash 默认走 OS 隔离 | ⚠️ `src/core/sandbox/mod.rs:3` |
+| 命令隔离 | **受限接线（2026-12-22）**：Linux/macOS 的 Bash opt-in 原生包装；失败不自动降级，模型关闭参数被拒。Windows 原生 PowerShell、自定义安全策略及其他子进程不在范围内；不是默认隔离 | `src/core/tools/shell.rs`、`src/core/sandbox/mod.rs::project_command`、[隔离边界](07-permissions-and-auto-mode.md#72-bash-隔离与敏感文件防护) |
 | Managed 配置 | 权限文件候选包含显式文件、全局、项目和本地设置。未见强制优先的 Managed 层 | `src/core/policy/settings_rules.rs:485` |
 | 无 `disableAllHooks` / `allowManagedHooksOnly` | `hooks_maybe_enabled_for_event`（`agent/hooks.rs:36`）只是有无 hook 的短路优化，fail-open，不是策略门控 | ❌ |
 | 无 settings 文件监听 | 纯 300s TTL 缓存；权限规则靠 `reload_permission_rules` 命令式触发 | ❌ `config/settings_manager.rs:337` |
@@ -392,7 +392,7 @@ lib 套件 914 全绿，`cargo fmt --check` 绿，本次改动范围内 clippy �
 | **P1** | 评估额外 MCP schema 对首轮请求的开销，验证延迟加载策略 | `agent/tool_routing/helpers.rs` | M |
 | **P1** | `.claude/rules/`、`.star/rules/` 的 `paths:` 条件加载和 `claudeMdExcludes` | `utils/project_context.rs`、`utils/project_context_scoped.rs` | M |
 | **P1** | 补齐 `PostToolBatch`、`ConfigChange`、`InstructionsLoaded` 和 handler `if`，验证事件语义 | `core/hooks/`、`runtime/hooks.rs` | M |
-| **P1** | 核实并接入命令隔离，验证各平台执行及失败行为 | `core/sandbox/`、`core/tools/shell.rs` | XL |
+| **P1** | 在 Bash 原生 opt-in 接线基础上补齐 Windows、自定义策略及对应平台实测 | `core/sandbox/`、`core/tools/shell.rs` | XL |
 | **P2** | settings 文件监听与 `ConfigChange` 触发 | `config/settings_manager.rs` | M |
 | **P2** | 核实子代理 frontmatter 与实际执行参数的映射，补齐差异及描述预算 | `agent/skills/loader.rs`、`agent/skills/custom.rs` | M |
 | **P2** | 验证动态工作流重放、并发上限和取消行为 | `core/tools/workflow.rs` | M |
@@ -447,7 +447,7 @@ AgentTool / 后台任务
 | `cargo test --lib -- --test-threads=1` | 2345 passed / 5 ignored，exit 0，146.92s |
 | `git diff --check` | 通过 |
 
-测试必须串行运行，原因是 `utils::checkpoint_manager` 等进程级状态会被并行测试互相覆盖；这不是测试命令的偏好，而是当前状态模型的约束。
+整套测试仍串行运行，原因是 settings 路径覆盖、thinking 等存量进程级状态尚未全量隔离。2026-12-22 起 checkpoint 测试已经改为 tokio task-local 目录/开关注入，不再修改进程环境；不能据此宣称全库可安全并行。
 
 #### 优势
 
@@ -462,7 +462,7 @@ AgentTool / 后台任务
 
 1. **复杂度已成为首要约束。** `src/` 有 737 个 Rust 文件、约 15,000 个符号；`run_with_control` 的上下游影响面很大，任何生命周期或权限改动都可能跨 runner、Agent、UI、通知和存储。继续增加功能前，应优先收敛状态模型和公共入口。
 2. **状态所有权仍然分散。** `StarAgent` 外层会话、fresh `Agent` 本轮状态、`RuntimeServices` 共享服务、消息 hub、steering queue、取消标志和会话存储共同参与一轮执行。当前 handover marker 解决的是“能否发布快照”，不是所有权本身；取消、panic、任务丢弃和进程退出仍需逐条定义谁负责收尾。
-3. **全局状态降低并发可测试性。** 环境变量、进程级设置、checkpoint 目录覆盖、审批和 thinking 状态等共享状态，使库测试必须串行运行，也限制了多个不同配置的子 Agent 真正并行。后续调用级参数应优先通过显式上下文传递，而不是继续增加全局 setter。
+3. **全局状态降低并发可测试性。** 环境变量、进程级设置、审批和 thinking 状态等共享状态仍使库测试保持串行。checkpoint 测试目录/开关已改为任务局部注入；后续调用级参数仍应优先显式上下文，不继续增加全局 setter。
 4. **文档可能落后于运行时。** 旧工作流和提示词合并模块的路径已经失效，参见 §2.3。新增能力需同时验证构造点、消费者和生命周期。
 5. **可观测性仍依赖日志和人工排查。** 交互模式先显示 TUI，再后台初始化 Config/Agent；初始化失败的根因主要在 `[INIT]` 日志。对用户而言，加载卡住、任务等待、任务取消、快照保存失败需要更统一的状态事件和错误分类，不能只依赖日志路径。
 6. **外部协议维护成本高。** `AgentEvent` 使用手工序列化来保持 `stream-json` 的稳定事件名，这是合理但脆弱的外部契约；任何字段、终态或错误语义变化都需要兼容性测试。真实模型、计费、跨进程 harness 和终端差异仍未在本轮验证。

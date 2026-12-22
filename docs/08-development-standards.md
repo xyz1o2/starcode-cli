@@ -22,7 +22,7 @@ cargo check --workspace --all-targets --locked
 cargo test --lib <module-or-test-name> -- --test-threads=1
 ```
 
-clippy 是 advisory，仓库仍有存量警告；不要为了让 clippy 通过而放宽语义或删除测试。
+普通 clippy 警告仍是 advisory；CI 将 `await_holding_lock`、`await_holding_refcell_ref` 单独设为阻塞项，不启用全量 `-D warnings`。存量风格警告按模块治理，不为通过检查放宽语义或删除测试。
 
 ### 2. 模块与文件组织
 
@@ -116,7 +116,7 @@ clippy 是 advisory，仓库仍有存量警告；不要为了让 clippy 通过�
 ### 12. 测试
 
 - 新测试放在被测 `src/` 文件的 `#[cfg(test)] mod tests` 中；集成测试只放 `tests/` 顶层文件。
-- lib 测试必须单线程：`cargo test --lib -- --test-threads=1`（`utils::checkpoint_manager` 会修改进程级 `STAR_FILE_HISTORY_DIR_OVERRIDE`）。
+- lib 套件仍单线程：`cargo test --lib -- --test-threads=1`，因为 settings 路径覆盖、thinking 等存量共享状态尚未隔离。checkpoint 测试已用 tokio task-local 注入存储目录与启用开关，不再写 `STAR_FILE_HISTORY_DIR_OVERRIDE` 或其他进程环境变量；并发回归通过 `tokio::join!` 同时运行独立上下文。新增测试优先显式参数或任务局部 scope，不再增加进程级 setter。
 - 测试显式注入数据，不读本机 history/env/真实凭据；UI 快照用 `ChatState::test_fixture()`，不要用 `ChatState::new()`。
 - 快照测试使用 `src/ui/test_support/` 的 `assert_render!` / `assert_lines_render!`；一个测试只建一个 snapshot；新基线第一次故意失败并打印结果，确认后再 `UPDATE_SNAPSHOTS=1` 更新。
 - 断言要锁定行为而不是实现细节：协议字段、顺序、终态、错误类型、取消语义。不要删除测试、放宽断言或批量刷新快照来让检查通过。

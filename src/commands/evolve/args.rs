@@ -7,6 +7,10 @@ pub(super) fn usage() -> String {
     i18n::t1("cmd.evolve.usage")
 }
 
+pub(super) fn usage_error(key: &str) -> String {
+    format!("{}\n\n{}", i18n::t1(key), usage())
+}
+
 pub(super) fn parse_propose_args(args: &[String]) -> Result<(String, String), String> {
     let mut guidance_parts: Vec<String> = Vec::new();
     let mut reason: Option<String> = None;

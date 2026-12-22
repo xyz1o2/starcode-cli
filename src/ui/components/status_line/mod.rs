@@ -1166,17 +1166,10 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
         ));
     }
 
-    // ── 7. Sandbox indicator (only when unavailable — warning state) ──────────
+    // 沙箱状态来自执行侧，不在 render 路径启动依赖探测。
     if state.sandbox_enabled {
-        // 探测结果缓存：Windows 上首次探测要 spawn `wsl` 子进程（300ms~2s），
-        // 每帧重探测会把渲染线程拖垮。见 ChatState::sandbox_available。
-        let avail = state
-            .sandbox_available
-            .get_or_init(crate::core::sandbox::SandboxManager::is_available);
-        if !avail {
-            spans.push(sep());
-            spans.push(Span::styled("[!SBX]", Style::default().fg(theme.warning)));
-        }
+        spans.push(sep());
+        spans.push(Span::styled("[SBX]", Style::default().fg(theme.info)));
     }
 
     // ── 8. Tasks summary (when panel is hidden) ──────────────────────────────

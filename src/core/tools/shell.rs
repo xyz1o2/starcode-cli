@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, BufReader};
 
+#[cfg(test)]
+mod sandbox_tests;
+
 /// 已批准命令的前台执行接口；不进行审批，也不自动转后台。
 pub(crate) async fn run_controlled_command(
     command: &str,
@@ -259,7 +262,7 @@ pub struct ShellToolParams {
     pub description: Option<String>,
     #[serde(rename = "dir_path")]
     pub dir_path: Option<String>,
-    /// Disable sandbox for this command execution (auto-set when retrying after sandbox restriction)
+    /// 兼容旧参数；不允许模型借此关闭会话隔离。
     #[serde(default)]
     pub dangerously_disable_sandbox: bool,
     /// Run the command in the background: return a task id immediately
@@ -1220,7 +1223,32 @@ impl ShellToolInvocation {
                 return Err("Working directory escapes the isolated agent worktree".into());
             }
 
-            let mut cmd = if cfg!(windows) {
+            let mut cmd = if params.dangerously_disable_sandbox {
+                return Ok(ToolResult {
+                    output: String::new(),
+                    error: Some(crate::core::tools::tools::ToolError {
+                        error_type: "sandbox_override_denied".into(),
+                        message: crate::core::i18n::t1("sandbox.override_denied"),
+                    }),
+                    ..Default::default()
+                });
+            } else if config.sandbox().is_some() {
+                return Err(crate::core::i18n::t1("sandbox.legacy_unsupported").into());
+            } else if config.session_sandbox.enabled() {
+                match crate::core::sandbox::SandboxManager::project_command(base_dir, &cwd, &execution_command) {
+                    Err(error) => {
+                        return Ok(ToolResult {
+                            output: String::new(),
+                            error: Some(crate::core::tools::tools::ToolError {
+                                error_type: "sandbox_error".into(),
+                                message: error.to_string(),
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    Ok(cmd) => cmd,
+                }
+            } else if cfg!(windows) {
                 let mut c = tokio::process::Command::new("powershell.exe");
                 // Use UTF-8 for PowerShell output to avoid encoding issues
                 // We wrap the command in a block that sets the encoding first
@@ -1268,8 +1296,8 @@ impl ShellToolInvocation {
                 }
             };
 
-            let stdout = child.stdout.take().expect("Failed to open stdout");
-            let stderr = child.stderr.take().expect("Failed to open stderr");
+            let stdout = child.stdout.take().ok_or("Failed to open stdout")?;
+            let stderr = child.stderr.take().ok_or("Failed to open stderr")?;
 
             // child 从一开始就住进共享槽：前台循环与超时后的后台治理
             // （bash_tasks watcher）共用同一个 `Option<Child>`。

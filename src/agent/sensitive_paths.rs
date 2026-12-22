@@ -20,12 +20,13 @@
 //!   上下文里，不算「新的一次访问」。第一次被拒（未缓存）时不会有这个
 //!   效果，再读还是要弹。
 //! - MCP 工具不扫：schema 形态未知，强扫的误报远多于拦下的暴露。
+//! - Bash 的赋值、选项与相邻引号拼接也扫描；无法静态解析的变量/命令展开
+//!   保守要求确认。脚本、编码路径和解释器仍可能隐藏访问，不能替代 OS 隔离。
 //!
 //! 与 `compact::post_compact_cleanup` 的 sensitive_patterns 不同：
 //! 那边是**内容**脱敏（把已读进上下文的 api_key 值抹掉），这里是
 //! **访问路径**门控（根本不让你读）。两者互补，口径不必共用。
 
-use std::path::Path;
 use std::sync::OnceLock;
 
 /// `.env.<模板后缀>` 的豁免集合：这些是给用户照抄的模板，里面没有真密钥。
@@ -106,31 +107,27 @@ fn sensitive_path(path: &str) -> Option<&'static str> {
     if path.is_empty() {
         return None;
     }
-    // Windows Path 同时接受 / 和 \，正是这里想要的（agent 命令多为 POSIX 风格，
-    // 模块自己也可能被 Windows 上的工具调用）。
-    let basename = Path::new(path).file_name().map(|s| s.to_string_lossy());
-    let Some(basename) = basename else {
-        return None;
-    };
-    sensitive_basename(&basename)
+    // 参数可能来自任意平台；不能假设 Unix Path 会识别 Windows 分隔符。
+    sensitive_basename(path.rsplit(['/', '\\']).next().unwrap_or(path))
 }
 
 /// 扫描 Bash 类工具的 `command` 字符串。
 ///
 /// 不做子串匹配（`.environment` 会包住 `.env`），而是：先按 shell 语义
 /// 分词 —— 引号内的空格和元字符**不算**分隔符（`-m 'have a .env day'`
-/// 里整个短句是一个词），引号本身结束当前词；再对每个词取最后一段路径
+/// 里整个短句是一个词），相邻引号片段拼成同一个词；再取最后一段路径
 /// 做 basename 判断。引号内空格不分词，`cat '.env'` 照样命中 —— 和
 /// shell 眼里的 argv 拆法一致，这就是我们要的「字符边界检查」。
 ///
-/// 已知的取舍：`=` 不当边界，`FOO=.env`（赋值字符串）不会命中——
-/// 宁可为一个极端罕误报让路，也不为 `--config=.env` 这种写法引入误报。
+/// `=` 分隔赋值/选项值，动态展开要求确认；不通过执行命令来猜测展开结果。
 /// `~/.ssh/id_rsa*` 这类 glob 直接命中（token 以 cwd 展开后反正也是目
 /// 标名）。
 fn command_hit(command: &str) -> Option<&'static str> {
     let mut token = String::new();
     let mut in_single = false;
     let mut in_double = false;
+    let mut dynamic = false;
+    let mut chars = command.chars().peekable();
     let flush = |token: &mut String| -> Option<&'static str> {
         let hit = if token.is_empty() {
             None
@@ -140,24 +137,32 @@ fn command_hit(command: &str) -> Option<&'static str> {
         token.clear();
         hit
     };
-    for c in command.chars() {
+    while let Some(c) = chars.next() {
         match c {
             '\'' if !in_double => {
-                // 引号本身结束一个词（shell 里 'ab'cd' 的 argv 是 abcd，
-                // 我们拆成 ab 与 cd —— 少数拼接写法会多拆两次，但每次
-                // 拆出的片段照样过 basename 检查，不丢命中率）。
-                if let Some(hit) = flush(&mut token) {
-                    return Some(hit);
-                }
                 in_single = !in_single;
             }
             '"' if !in_single => {
-                if let Some(hit) = flush(&mut token) {
-                    return Some(hit);
-                }
                 in_double = !in_double;
             }
-            ' ' | '\t' | '\n' | '\r' | '|' | ';' | '&' | '<' | '>' | '(' | ')' | '\\' | ','
+            '\\' if !cfg!(windows) && !in_single => {
+                // 双引号内仅特定字符可被转义；续行不进入词内容。
+                if let Some(&next) = chars.peek() {
+                    if !in_double || matches!(next, '$' | '`' | '"' | '\\' | '\n') {
+                        let _ = chars.next();
+                        if next != '\n' {
+                            token.push(next);
+                        }
+                    } else {
+                        token.push(c);
+                    }
+                }
+            }
+            '$' | '`' if !in_single => {
+                dynamic = true;
+                token.push(c);
+            }
+            ' ' | '\t' | '\n' | '\r' | '|' | ';' | '&' | '<' | '>' | '(' | ')' | ',' | '='
                 if !in_single && !in_double =>
             {
                 if let Some(hit) = flush(&mut token) {
@@ -167,7 +172,11 @@ fn command_hit(command: &str) -> Option<&'static str> {
             _ => token.push(c),
         }
     }
-    flush(&mut token)
+    flush(&mut token).or(if dynamic {
+        Some("dynamic shell expansion")
+    } else {
+        None
+    })
 }
 
 /// 从工具参数里提取所有「可能是路径」的字符串。
@@ -200,6 +209,7 @@ fn path_args(args: &serde_json::Value) -> Vec<String> {
 /// - Bash：扫 `command` 字符串；
 /// - 其余带路径参数的工具（Read/Write/Edit 家族/Grep/Glob/LS/LSP/Notebook/
 ///   ReadManyFiles）：扫 `file_path`/`path`/`notebook_path`/`paths`。
+///
 /// MCP 工具（`mcp__*`）不在此列——参数 schema 形态未知，强扫只会误报。
 pub fn guard_hit(tool_name: &str, args: &serde_json::Value) -> Option<&'static str> {
     if !enabled() || args.is_null() {
@@ -336,6 +346,48 @@ mod tests {
             hit("Bash", json!({"command": "echo hello > out.txt"})),
             None
         );
+    }
+
+    #[test]
+    fn bash_assignments_options_and_quote_concatenation_are_guarded() {
+        for command in [
+            "VAR=.env; cat $VAR",
+            "cat --config=.env",
+            "cat .e\"\"nv",
+            "cat '.e'nv",
+            "cat $(echo .env)",
+        ] {
+            assert_eq!(command_hit(command), Some(".env"), "{command}");
+        }
+        for command in [
+            "cat $VAR",
+            "cat \"$VAR\"",
+            "cat $(printf hidden)",
+            "cat `printf hidden`",
+        ] {
+            assert_eq!(
+                command_hit(command),
+                Some("dynamic shell expansion"),
+                "{command}"
+            );
+        }
+        assert_eq!(command_hit("printf '$VAR'"), None);
+        assert_eq!(command_hit("cat '.env.example'"), None);
+        assert_eq!(command_hit("git commit -m 'have a .env day'"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_escape_sequences_cannot_hide_literal_sensitive_paths() {
+        assert_eq!(command_hit("cat .e\\nv"), Some(".env"));
+        assert_eq!(command_hit("cat .en\\\nv"), Some(".env"));
+        assert_eq!(command_hit("printf \\$VAR"), None);
+    }
+
+    #[test]
+    fn windows_sensitive_paths_are_recognized_on_all_hosts() {
+        assert_eq!(sensitive_path("C:\\project\\.env"), Some(".env"));
+        assert_eq!(sensitive_path("C:\\project\\id_rsa"), Some(SSH_KEY_KIND));
     }
 
     #[test]

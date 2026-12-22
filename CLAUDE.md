@@ -30,7 +30,7 @@ cargo test --workspace --lib -- --test-threads=1
 cargo test --workspace --doc
 ```
 
-提交前至少运行与改动相关的检查；声称全绿前重新运行对应 gate，不要依赖本文件中的历史结果。lib 测试必须使用 `--test-threads=1`：`utils::checkpoint_manager` 会修改进程级 `STAR_FILE_HISTORY_DIR_OVERRIDE`，并行执行会互相删除状态。CI 的阻塞检查是 locked check、fmt、测试和 build；clippy 为非阻塞 advisory，仓库仍有大量存量警告，不要启用 `-D warnings`，除非先完成全量清理。
+提交前至少运行与改动相关的检查；声称全绿前重新运行对应 gate，不要依赖本文件中的历史结果。lib 测试仍使用 `--test-threads=1`：settings 路径覆盖、thinking 等存量共享状态尚未全量隔离。`utils::checkpoint_manager` 的测试已通过 tokio task-local 显式注入目录与开关，不再修改进程环境。CI 的阻塞检查是 locked check、fmt、测试、build，以及 clippy 的 `await_holding_lock` / `await_holding_refcell_ref`；其余 clippy 警告仍为 advisory，不启用全量 `-D warnings`。
 
 新测试优先放在被测 `src/` 文件的 `#[cfg(test)] mod tests` 中。Cargo 只把 `tests/` 顶层文件作为 integration target；不要把测试放进未声明的子目录。
 
@@ -189,6 +189,7 @@ self-tuning 的优先级是 `override > env > default`，仅允许真正按使�
 ## 其他不可忽略的事实
 
 - 不要因为模块“能编译、看起来合理”就认为已接线；先找 constructor 和 runtime bootstrap。analytics HTTP sink、Langfuse 等纸面能力尤其要先核实 live call site。
+- Bash 的原生沙箱是显式 opt-in：`/sandbox on` 或 settings `sandbox.enabled`，Linux/macOS 通过 `SandboxManager::project_command` 包装现有进程生命周期。失败不自动降级，模型的 `dangerously_disable_sandbox` 参数被拒绝；原生 Windows PowerShell 暂不支持，WSL 可用不等于当前 Bash 已隔离。hooks、`!`、MCP 与其他子进程不在此隔离范围内。
 - `PolicyEngine::load_permission_rules`、`ModelFallbackManager` 是 live path，不要重新标记为 dead code；同样不要假设 `WebBrowserTool` 存在。
 - `Cargo.lock` 已提交；修改 `Cargo.toml` 时同步更新 lockfile，CI/release 使用 `--locked`。
 - README 的目录和 binary 名称有漂移；真实布局以仓库和 Cargo 配置为准，binary 是 `starcode-cli`。

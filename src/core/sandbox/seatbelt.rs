@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
@@ -189,7 +188,7 @@ impl SeatbeltRuntime {
         }
 
         // Execute with sandbox-exec
-        let mut cmd = Command::new("sandbox-exec");
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.arg("-f").arg(&profile_path);
         cmd.arg("--");
         cmd.arg("/bin/sh");
@@ -238,6 +237,50 @@ impl SeatbeltRuntime {
 
 #[async_trait::async_trait]
 impl SandboxRuntime for SeatbeltRuntime {
+    fn build_command(&self, command: &str) -> Result<Command, SandboxError> {
+        // 不复用旧 profile 的 literal 目录规则：目录访问必须按 subpath 授权。
+        let mut profile = String::from("(version 1)\n(deny default)\n(allow process*)\n(allow signal (target self))\n(allow sysctl-read)\n(allow file-read-metadata)\n");
+        for rule in &self.config.filesystem {
+            let (path, writable) = match rule {
+                FilesystemRule::ReadOnly { path, .. } => (path, false),
+                FilesystemRule::ReadWrite { path, .. } => (path, true),
+                _ => {
+                    return Err(SandboxError::ConfigError(
+                        "Unsupported native filesystem rule".into(),
+                    ))
+                }
+            };
+            let path = path
+                .to_str()
+                .ok_or_else(|| SandboxError::ConfigError("Non-UTF-8 sandbox path".into()))?;
+            if path.chars().any(char::is_control) {
+                return Err(SandboxError::ConfigError(
+                    "Control character in sandbox path".into(),
+                ));
+            }
+            let path = path.replace('\\', "\\\\").replace('"', "\\\"");
+            profile.push_str(&format!("(allow file-read* (subpath \"{path}\"))\n"));
+            if writable {
+                profile.push_str(&format!("(allow file-write* (subpath \"{path}\"))\n"));
+            }
+        }
+        profile.push_str("(deny network*)\n");
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p")
+            .arg(profile)
+            .arg("--")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(command);
+        cmd.env_clear();
+        for key in &self.config.env_passthrough {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        Ok(cmd)
+    }
+
     async fn execute(
         &self,
         command: &str,
@@ -247,8 +290,7 @@ impl SandboxRuntime for SeatbeltRuntime {
     }
 
     fn is_available() -> bool {
-        // sandbox-exec is available on all macOS systems
-        cfg!(target_os = "macos")
+        std::path::Path::new("/usr/bin/sandbox-exec").is_file()
     }
 
     fn name(&self) -> &'static str {
@@ -281,4 +323,30 @@ async fn find_available_port() -> Result<u16, SandboxError> {
     Err(SandboxError::ProxyError(
         "No available port found".to_string(),
     ))
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn profile_uses_subpaths_denies_network_and_escapes_path_literals() {
+        let runtime = SeatbeltRuntime {
+            config: SandboxConfig::new(super::super::SandboxMode::Seatbelt)
+                .with_read_write(PathBuf::from("/workspace/proj\"ect")),
+            proxy: None,
+            proxy_port: 0,
+        };
+        let command = runtime.build_command("printf test").expect("wrapper");
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert_eq!(args[0], "-p");
+        assert!(args[1].contains("(deny default)"));
+        assert!(args[1].contains("(deny network*)"));
+        assert!(args[1].contains("(subpath \"/workspace/proj\\\"ect\")"));
+        assert_eq!(args.last().map(|arg| arg.as_ref()), Some("printf test"));
+    }
 }

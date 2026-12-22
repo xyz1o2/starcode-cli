@@ -1376,6 +1376,10 @@ pub async fn handle_stream_update(
                 state.virtual_list.mark_dirty(idx);
             }
         }
+        StreamMessage::SandboxSession(session) => {
+            state.sandbox_enabled = session.enabled();
+            state.sandbox_session = Some(session);
+        }
         StreamMessage::ApprovalModeChanged { mode } => {
             state.approval_mode = mode.clone();
             let mode_name = match mode {

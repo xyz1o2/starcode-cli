@@ -800,67 +800,40 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
 
     let message = match sub_cmd {
         "on" | "enable" => {
-            ctx.state.sandbox_enabled = true;
-            if crate::core::sandbox::SandboxManager::is_available() {
-                "Sandbox enabled\n\nSandbox will isolate file system and network access for command execution.".to_string()
-            } else {
-                let help = crate::core::sandbox::SandboxManager::get_installation_help();
-                format!(
-                    "Sandbox not available\n\n{}\n\nPlease follow the steps above to install and try again.",
-                    help.join("\n")
-                )
+            let Some(session) = ctx.state.sandbox_session.clone() else {
+                push_msg_to_ctx(ctx, crate::core::i18n::t1("sandbox.not_initialized"));
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || session.set_enabled(true)).await {
+                Ok(Ok(())) => {
+                    ctx.state.sandbox_enabled = true;
+                    crate::core::i18n::t1("sandbox.enabled")
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => error.to_string(),
             }
         }
         "off" | "disable" => {
+            if let Some(session) = &ctx.state.sandbox_session {
+                session
+                    .set_enabled(false)
+                    .map_err(|error| error.to_string())?;
+            }
             ctx.state.sandbox_enabled = false;
-            "Sandbox disabled\n\nCommands will execute directly without isolation protection."
-                .to_string()
+            crate::core::i18n::t1("sandbox.disabled")
         }
-        "help" | "install" => {
-            let help = crate::core::sandbox::SandboxManager::get_installation_help();
-            help.join("\n")
-        }
+        "help" | "install" => crate::core::i18n::t1("sandbox.help"),
         _ => {
-            let enabled = ctx.state.sandbox_enabled;
-            let available = crate::core::sandbox::SandboxManager::is_available();
-
-            let mode = if available {
-                #[cfg(target_os = "linux")]
-                {
-                    "bubblewrap (Linux 命名空间隔离)"
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    "Seatbelt (macOS 进程隔离)"
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    "WSL2 + bubblewrap (Linux 子系统)"
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-                {
-                    "不支持"
-                }
+            if ctx
+                .state
+                .sandbox_session
+                .as_ref()
+                .is_some_and(|session| session.enabled())
+            {
+                crate::core::i18n::t1("sandbox.enabled")
             } else {
-                "不可用"
-            };
-
-            let help_hint = if !available {
-                "\n\n使用 /sandbox help 查看安装指南"
-            } else {
-                ""
-            };
-
-            format!(
-                "沙箱状态\n\n状态: {}\n模式: {}{}",
-                if enabled {
-                    "已启用 "
-                } else {
-                    "已禁用 ⭕"
-                },
-                mode,
-                help_hint
-            )
+                crate::core::i18n::t1("sandbox.disabled")
+            }
         }
     };
 
@@ -870,6 +843,52 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod sandbox_command_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn enable_without_runtime_does_not_claim_success() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        sandbox_wrapper(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec!["on".into()],
+        )
+        .await
+        .expect("command");
+        assert!(!state.sandbox_enabled);
+        assert_eq!(
+            state.chat_history.last().expect("report").content,
+            crate::core::i18n::t1("sandbox.not_initialized")
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_updates_the_execution_handle() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let session = crate::core::sandbox::session::SessionSandbox::default();
+        session.require_enabled();
+        state.sandbox_session = Some(session.clone());
+        state.sandbox_enabled = true;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        sandbox_wrapper(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec!["off".into()],
+        )
+        .await
+        .expect("command");
+        assert!(!session.enabled());
+        assert!(!state.sandbox_enabled);
+    }
 }
 
 /// 参数采用 JSON 数组传给回合内技能分派，不再次按空白或 shell 规则拆分。

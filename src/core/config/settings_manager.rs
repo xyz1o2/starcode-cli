@@ -183,6 +183,9 @@ pub struct OpenSandboxSettings {
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
 #[serde(default)]
 pub struct ProjectSettings {
+    /// 项目层覆盖用户层；启动时进入原生 Bash 隔离状态。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(alias = "mcpServers", alias = "mcp_servers")]

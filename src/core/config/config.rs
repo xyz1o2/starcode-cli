@@ -15,6 +15,8 @@ pub struct Config {
     pub(crate) session_id: String,
     pub(crate) resume_session: bool,
     pub(crate) sandbox: Option<SandboxConfig>,
+    /// 克隆配置、UI 与 Bash 共享；不是进程级全局开关。
+    pub session_sandbox: crate::core::sandbox::session::SessionSandbox,
     pub(crate) target_dir: PathBuf,
     /// 会话切目录后的 hook 根；共享 runner 读取同一值，每次任务启动时冻结。
     session_hook_root: Arc<std::sync::RwLock<PathBuf>>,
@@ -143,6 +145,7 @@ impl Config {
             session_id: params.session_id,
             resume_session: params.resume_session,
             sandbox: params.sandbox,
+            session_sandbox: Default::default(),
             session_hook_root: Arc::new(std::sync::RwLock::new(params.target_dir.clone())),
             target_dir: params.target_dir,
             debug_mode: params.debug_mode,

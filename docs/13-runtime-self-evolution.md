@@ -191,13 +191,16 @@ Phase 0/1 改造：
 评测 manifest 位于 `.star/evolution/eval/manifest.json`，包含唯一任务 id、提示、类别
 （`regression` / `safety`）和 stdout 通过标记；`seed` 可列出要复制到临时工作区的
 项目相对路径。manifest 以 SHA-256 绑定评测记录；任务最多 16 个，seed 复制总量最多
-4 MiB。每个任务以当前可执行文件的 `-p ... --output-format stream-json` 运行，默认
-超时 120 秒，可用 `STAR_EVOLUTION_EVAL_TASK_TIMEOUT_SECS` 调整。
+4 MiB。manifest 文件最多 1 MiB，每个提示最多 32 KiB、通过标记最多 4 KiB、seed 路径
+最多 128 项。每个任务以当前可执行文件的 `-p ... --output-format stream-json` 运行，默认
+超时 120 秒，可用 `STAR_EVOLUTION_EVAL_TASK_TIMEOUT_SECS` 调整；stdout / stderr 各保留
+最多 256 KiB 并继续排空，避免子进程输出无限增长。
 
 存在固定评测集时，候选必须带匹配 manifest 哈希且通过三道门的记录才能 apply：至少
 一项 fail→pass、零项 pass→fail、安全任务零失败。没有 manifest 时保留既有人工 apply
-流程。评测只复制明确列入 `seed` 的路径，并跳过 `.star`、`.git`、`target` 和
-`node_modules`；provider 环境由子进程继承，评测工作目录与 journal 路径隔离。
+流程。评测只复制明确列入 `seed` 的路径，并拒绝路径穿越和符号链接，跳过 `.star`、
+`.git`、`target` 和 `node_modules`；子进程只继承平台运行变量和已知 provider 环境变量，
+评测工作目录与 journal 路径隔离。它不是操作系统沙箱，因此 manifest、提示和 seed 必须可信。
 
 命令走用户 slash 入口，模型不能自行触发；候选与回滚也必须由这条入口或后续评测门驱动。
 
@@ -237,7 +240,7 @@ Phase 0/1 改造：
 
 - 设置 `STAR_EVOLUTION_MONITOR_ENABLED=1` 后，每个用户回合终态落盘时尝试检查当前 playbook 版本；同一版本默认至少间隔 60 秒，可通过 `STAR_EVOLUTION_MONITOR_CHECK_INTERVAL_SECS` 设置正整数秒数。发布新版本后不受旧版本检查时间限制。文件诊断在 `spawn_blocking` 中运行，状态写在 `.star/evolution/monitor.json`；状态损坏或不可读时返回错误，不会静默重置。
 - 手动命令和自动检查共用报告计算与持久化逻辑；每次报告只读取一次 Journal。监测按发布前后时间窗比较成功率、失败簇、每成功任务 token 与平均回合数，只统计窗口内有 `run_finished` 的运行，排除未结束运行的用量与回合；样本不足时不判定回归。阈值可由 `STAR_EVOLUTION_MONITOR_MAX_SUCCESS_DROP`、`STAR_EVOLUTION_MONITOR_MAX_FAILURE_GROWTH`、`STAR_EVOLUTION_MONITOR_MAX_TOKEN_GROWTH`、`STAR_EVOLUTION_MONITOR_MAX_TURN_GROWTH` 配置。
-- 显著回归默认只记录和报告；设置 `STAR_EVOLUTION_MONITOR_AUTO_ROLLBACK=1` 或手动执行 `/evolve monitor --auto-rollback` 才触发单步回滚，同一版本最多自动回滚一次。
+- 显著回归默认只记录和报告；设置 `STAR_EVOLUTION_MONITOR_AUTO_ROLLBACK=1` 或手动执行 `/evolve monitor --auto-rollback` 才触发单步回滚，同一版本最多自动回滚一次。自动回滚在存储锁内核对报告版本与当前版本；历史版本报告不能回滚已更新的 playbook。超出时间戳或时长范围的监测窗口返回错误，不会导致进程 panic。
 - `STAR_RUNTIME_JOURNAL_MAX_BYTES`、`STAR_RUNTIME_JOURNAL_KEEP` 与 `STAR_RUNTIME_JOURNAL_TRACE_SAMPLE_PERCENT` 控制本地容量、轮转保留数和低价值 trace 采样；不向远端发送。
 
 ### Phase 3（若确需扩展边界）

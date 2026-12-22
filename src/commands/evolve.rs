@@ -270,7 +270,11 @@ pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
                     ],
                 ));
             } else if report.decision.regressed {
-                content.push_str(&i18n::t1("cmd.evolve.monitor.regression"));
+                content.push_str(&if config.auto_rollback {
+                    i18n::t1("cmd.evolve.monitor.rollback.already_done")
+                } else {
+                    i18n::t1("cmd.evolve.monitor.regression")
+                });
             }
             push_local_result(&mut ctx, content);
             Ok(())
@@ -318,6 +322,7 @@ mod tests {
 
     #[test]
     fn parse_propose_supports_reason_forms_and_rejects_empty() {
+        i18n::reset_for_tests();
         let args = vec![
             "Prefer".to_string(),
             "focused".to_string(),
@@ -348,6 +353,7 @@ mod tests {
 
     #[test]
     fn parse_reject_requires_candidate_and_reason() {
+        i18n::reset_for_tests();
         let args = vec![
             "cand-1".to_string(),
             "--reason".to_string(),
@@ -370,6 +376,7 @@ mod tests {
 
     #[test]
     fn status_and_candidates_render_from_store_and_journal() {
+        i18n::reset_for_tests();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         let store = EvolutionStore::new(root);
@@ -381,30 +388,69 @@ mod tests {
             .propose_with_report("Run focused tests first", "failure", &report)
             .expect("propose");
         let status = render_status(root, &store).expect("status");
-        assert!(status.contains("Playbook: v0 (0 rule(s))"));
-        assert!(status.contains("1 proposed, 0 applied"));
-        assert!(status.contains("Runtime Diagnostics"));
+        assert!(status.starts_with("# Evolution Status\n"), "{status}");
+        assert!(
+            status.contains(&message(
+                "cmd.evolve.status.playbook",
+                &[("version", "0".to_string()), ("rules", "0".to_string())]
+            )),
+            "{status}"
+        );
+        assert!(status.contains(&message(
+            "cmd.evolve.status.candidates",
+            &[
+                ("proposed", "1".to_string()),
+                ("applied", "0".to_string()),
+                ("rejected", "0".to_string()),
+                ("reflected", "0".to_string()),
+            ]
+        )));
+        assert!(status.contains(&i18n::t1("cmd.evolve.status.diagnostics")));
 
         let list = render_candidates(&store).expect("list");
-        assert!(list.contains(&candidate.id));
-        assert!(list.contains("[proposed]"));
-        assert!(list.contains("evidence=1"));
+        assert!(list.contains(&message(
+            "cmd.evolve.candidate.item",
+            &[
+                ("id", candidate.id.clone()),
+                ("source", i18n::t1("cmd.evolve.candidate.source.user")),
+                ("status", i18n::t1("cmd.evolve.candidate.status.proposed")),
+                ("version", String::new()),
+                ("evidence", "1".to_string()),
+                ("eval", i18n::t1("cmd.evolve.candidate.eval.none")),
+                ("rejection", String::new()),
+            ]
+        )));
 
         store.apply(&candidate.id).expect("apply");
         let status = render_status(root, &store).expect("status after apply");
-        assert!(status.contains("Playbook: v1 (1 rule(s))"));
-        assert!(status.contains("Active Rules (advisory)"));
+        assert!(status.contains(&message(
+            "cmd.evolve.status.playbook",
+            &[("version", "1".to_string()), ("rules", "1".to_string())]
+        )));
+        assert!(status.contains(&i18n::t1("cmd.evolve.status.active_rules")));
         assert!(status.contains("Run focused tests first"));
-        assert!(status.contains("Recent Changelog"));
+        assert!(status.contains(&i18n::t1("cmd.evolve.status.changelog")));
 
         let rolled = store.rollback().expect("rollback");
         assert_eq!(rolled.playbook.version, 2);
         let empty_list = render_candidates(&store).expect("empty list");
-        assert!(empty_list.contains("[applied] v1"));
+        assert!(empty_list.contains(&message(
+            "cmd.evolve.candidate.item",
+            &[
+                ("id", candidate.id),
+                ("source", i18n::t1("cmd.evolve.candidate.source.user")),
+                ("status", i18n::t1("cmd.evolve.candidate.status.applied")),
+                ("version", " v1".to_string()),
+                ("evidence", "1".to_string()),
+                ("eval", i18n::t1("cmd.evolve.candidate.eval.none")),
+                ("rejection", String::new()),
+            ]
+        )));
     }
 
     #[test]
     fn status_tracks_review_stats_and_candidates_show_source_and_gate() {
+        i18n::reset_for_tests();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         let store = EvolutionStore::new(root);
@@ -421,17 +467,77 @@ mod tests {
         store.reject(&dropped.id, "noise").expect("reject");
 
         let status = render_status(root, &store).expect("status");
-        assert!(status.contains("1 rejected"));
-        assert!(status.contains("100% rejected (1 rejected / 1 decided)"));
+        assert!(status.contains(&message(
+            "cmd.evolve.status.candidates",
+            &[
+                ("proposed", "1".to_string()),
+                ("applied", "0".to_string()),
+                ("rejected", "1".to_string()),
+                ("reflected", "0".to_string()),
+            ]
+        )));
+        assert!(
+            status.contains(&message(
+                "cmd.evolve.status.review",
+                &[(
+                    "review",
+                    message(
+                        "cmd.evolve.status.review.summary",
+                        &[
+                            ("percent", "100".to_string()),
+                            ("rejected", "1".to_string()),
+                            ("decided", "1".to_string()),
+                        ]
+                    ),
+                )]
+            )),
+            "{status}"
+        );
 
         store.apply(&kept.id).expect("apply kept");
         let status = render_status(root, &store).expect("status after apply");
-        assert!(status.contains("0% rejected (1 rejected / 2 decided)"));
+        assert!(status.contains(&message(
+            "cmd.evolve.status.review",
+            &[(
+                "review",
+                message(
+                    "cmd.evolve.status.review.summary",
+                    &[
+                        ("percent", "50".to_string()),
+                        ("rejected", "1".to_string()),
+                        ("decided", "2".to_string()),
+                    ]
+                ),
+            )]
+        )));
 
         let list = render_candidates(&store).expect("list");
-        assert!(list.contains("[user][rejected]"));
-        assert!(list.contains("reason=\"noise\""));
-        assert!(list.contains("[user][applied] v1"));
-        assert!(list.contains("eval=none"));
+        assert!(list.contains(&message(
+            "cmd.evolve.candidate.item",
+            &[
+                ("id", dropped.id),
+                ("source", i18n::t1("cmd.evolve.candidate.source.user")),
+                ("status", i18n::t1("cmd.evolve.candidate.status.rejected")),
+                ("version", String::new()),
+                ("evidence", "1".to_string()),
+                ("eval", i18n::t1("cmd.evolve.candidate.eval.none")),
+                (
+                    "rejection",
+                    i18n::t1("cmd.evolve.candidate.rejection").replace("{reason}", "noise"),
+                ),
+            ]
+        )));
+        assert!(list.contains(&message(
+            "cmd.evolve.candidate.item",
+            &[
+                ("id", kept.id),
+                ("source", i18n::t1("cmd.evolve.candidate.source.user")),
+                ("status", i18n::t1("cmd.evolve.candidate.status.applied")),
+                ("version", " v1".to_string()),
+                ("evidence", "1".to_string()),
+                ("eval", i18n::t1("cmd.evolve.candidate.eval.none")),
+                ("rejection", String::new()),
+            ]
+        )));
     }
 }

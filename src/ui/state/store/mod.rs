@@ -14,7 +14,6 @@ pub use types::*;
 mod tests;
 
 use crate::core::feature_flags::FeatureFlags;
-use crate::core::sandbox::SandboxManager;
 use crate::types::{ChatEntry, ChatEntryType};
 use crate::ui::components::virtual_list::VirtualList;
 use ratatui::{
@@ -505,13 +504,8 @@ pub struct ChatState {
     pub last_yank_len: usize,
     // ============ Sandbox State ============
     pub sandbox_enabled: bool,
-    /// 沙箱可用性探测结果（进程内只算一次）。
-    ///
-    /// `SandboxManager::is_available()` 在 Windows 上会 spawn `wsl -- which bwrap`
-    /// 子进程（`core/sandbox/bubblewrap_windows.rs`），单次 300ms~2s。状态栏每帧都要
-    /// 问一次可用性，此前会把子进程塞进渲染线程 —— 实测每秒 30 次 spawn，表现为闪屏与卡顿。
-    /// 该探测的语义是「本机有没有 bwrap」，不随时间变化，缓存无副作用。
-    pub sandbox_available: std::cell::OnceCell<bool>,
+    /// worker 交付的执行侧共享开关；初始化前不能启用。
+    pub sandbox_session: Option<crate::core::sandbox::session::SessionSandbox>,
     /// 动画帧计数器 — 每帧 +1，用于旋转指示器和闪烁效果
     pub animation_tick: u64,
     // ============ Smooth Scrolling ============
@@ -1280,8 +1274,8 @@ impl ChatState {
             kill_ring_pos: None,
             streaming_height_floor: std::collections::HashMap::new(),
             last_yank_len: 0,
-            sandbox_enabled: SandboxManager::is_available(),
-            sandbox_available: std::cell::OnceCell::new(),
+            sandbox_enabled: false,
+            sandbox_session: None,
             animation_tick: 0,
             scroll_velocity: 0.0,
             last_scroll_time: None,

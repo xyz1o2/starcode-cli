@@ -269,6 +269,8 @@ pub enum StreamMessage {
     ApprovalModeChanged {
         mode: crate::types::ApprovalMode,
     },
+    /// 执行侧沙箱开关；UI 不根据依赖探测伪造启用状态。
+    SandboxSession(crate::core::sandbox::session::SessionSandbox),
     ConfiguredProviders(Vec<String>),
     /// 隐式 team 成员快照（spawn / 终态 / 收递消息后由 runtime 推一条全量）。
     /// `None` = hub 缺席（清空本地快照）；`Some(vec)` = 当前全部成员。

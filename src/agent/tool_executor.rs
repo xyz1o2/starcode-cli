@@ -2084,75 +2084,7 @@ impl ToolExecutor {
                                 Err(e) => return Self::error_result(e),
                             };
 
-                            // Check for sandbox restriction and auto-retry without sandbox
-                            if !first_result.success {
-                                if let Some(ref data) = first_result.data {
-                                    if let Some(should_retry) =
-                                        data.get("should_retry_without_sandbox")
-                                    {
-                                        if should_retry.as_bool().unwrap_or(false) {
-                                            crate::utils::logging::append_debug_log_line(
-                                             &format!("Sandbox restriction detected, retrying without sandbox for {}", name)
-                                         );
-
-                                            // Re-execute with sandbox disabled
-                                            let retry_args = if name == "Bash" {
-                                                let mut map =
-                                                    args.as_object().cloned().unwrap_or_default();
-                                                map.insert(
-                                                    "dangerously_disable_sandbox".to_string(),
-                                                    serde_json::json!(true),
-                                                );
-                                                serde_json::Value::Object(map)
-                                            } else {
-                                                args.clone()
-                                            };
-
-                                            // Create new invocation with modified args
-                                            if let Some(tool) = self.tool_registry.get_tool(name) {
-                                                if let Ok(retry_invocation) =
-                                                    tool.create_invocation(retry_args)
-                                                {
-                                                    match Self::with_watchdog(
-                                                        name,
-                                                        retry_invocation.manages_execution_budget(),
-                                                        retry_invocation.execute(
-                                                            abort_signal.as_ref(),
-                                                            update_output,
-                                                        ),
-                                                    )
-                                                    .await
-                                                    {
-                                                        Ok(retry_result) => {
-                                                            return ToolResult {
-                                                                success: retry_result
-                                                                    .error
-                                                                    .is_none(),
-                                                                output: Some(
-                                                                    retry_result
-                                                                        .return_display
-                                                                        .unwrap_or(
-                                                                            retry_result.output,
-                                                                        ),
-                                                                ),
-                                                                error: retry_result
-                                                                    .error
-                                                                    .map(|e| e.message),
-                                                                data: retry_result.data,
-                                                                llm_content: None,
-                                                            };
-                                                        }
-                                                        Err(e) => {
-                                                            return Self::error_result(e);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
+                            // 隔离失败保持失败；不得绕过 gate 自动以降低保护的参数重跑。
                             first_result
                         }
                     }
@@ -5547,6 +5479,56 @@ mod tests {
             asked, 2,
             "两次 .env 读取必须各弹一次卡，普通文件不许弹（实际 {asked} 次）"
         );
+    }
+
+    #[tokio::test]
+    async fn sensitive_bash_indirection_without_a_confirmation_bus_never_executes() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let config = Arc::new(Config::new(crate::core::config::ConfigParameters {
+            target_dir: directory.path().to_owned(),
+            ..Default::default()
+        }));
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(crate::core::tools::shell::ShellTool::new(
+            config.clone(),
+            None,
+        )));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            None,
+            config,
+        );
+        for (id, command) in [
+            ("assignment", "VAR=.env; cat $VAR > escaped.txt"),
+            ("concatenation", "cat .e\"\"nv > escaped.txt"),
+            ("unknown-expansion", "cat $VAR > escaped.txt"),
+        ] {
+            let result = executor
+                .execute(
+                    &StarToolCall {
+                        id: id.into(),
+                        call_type: "function".into(),
+                        function: crate::types::StarToolCallFunction {
+                            name: "Bash".into(),
+                            arguments: serde_json::json!({"command": command}).to_string(),
+                        },
+                    },
+                    None,
+                    None,
+                )
+                .await;
+            assert!(!result.success, "{id}: {:?}", result.output);
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("confirmation")),
+                "{id}: {:?}",
+                result.error
+            );
+            assert!(!directory.path().join("escaped.txt").exists());
+        }
     }
 
     /// 端到端复现用户截图：`folder_trust` 打开、目录已受信任时的 `Edit`。

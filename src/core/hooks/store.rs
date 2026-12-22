@@ -37,11 +37,7 @@ pub enum ManagedHookEvent {
     SubagentStop,
     // ── 兼容事件（2026-10-25 接入）──
     //
-    // 之前这些事件名只在 `core/hooks/types.rs`（一个从未被任何 `mod` 声明引用、
-    // 因而不参与编译的文件）里出现过。看得见、用不着的枚举比没有更糟 ——
-    // 审查时会得出「外部工具35 个事件覆盖了 22 个」的错误结论。
-    //
-    // 现在它们进了**真正生效**的注册表，每个都有真实的触发点。
+    // 注册表只列运行时触发事件；types.rs 的参考枚举不是覆盖范围的证据。
     #[serde(rename = "PermissionRequest")]
     PermissionRequest,
     #[serde(rename = "PermissionDenied")]

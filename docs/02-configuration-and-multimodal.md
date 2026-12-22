@@ -7,6 +7,10 @@
 
 本文说明当前实现支持的配置方式。模型 ID 应使用所连接服务实际提供的 ID。
 
+### Bash 沙箱设置
+
+用户 `~/.star/user-settings.json` 或项目 `.star/settings.json` 可配置 `"sandbox": {"enabled": true}`，项目层优先；TUI 的 `/sandbox on|off|status` 修改当前会话开关，不写磁盘。默认关闭。Linux/macOS 走原生 Bash 包装；失败不自动无沙箱重试，Windows 原生 PowerShell 暂不支持。当前只支持固定项目策略（项目写入、必要系统读取、禁网），自定义 mode/network/filesystem/OpenSandbox 配置明确报错，不能假设已生效。详见[安全边界](07-permissions-and-auto-mode.md#72-bash-隔离与敏感文件防护)。
+
 ### 主会话模型
 
 在 TUI 输入框中执行：

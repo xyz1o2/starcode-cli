@@ -12,8 +12,7 @@ use crate::core::evolution::truncate_chars;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 pub const EVAL_SCHEMA_VERSION: u32 = 1;
@@ -25,6 +24,14 @@ pub const MAX_EVAL_OUTPUT_CHARS: usize = 4000;
 pub const MAX_SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// 单个评测运行最多处理的任务数。
 pub const MAX_EVAL_TASKS: usize = 16;
+/// manifest 文件读取与写入上限，避免一次性解析不受控的大型数据。
+pub const MAX_EVAL_MANIFEST_BYTES: usize = 1024 * 1024;
+/// 固定评测提示的单项字节上限。
+pub const MAX_EVAL_PROMPT_BYTES: usize = 32 * 1024;
+/// 评测通过标记的单项字节上限。
+pub const MAX_EVAL_MARKER_BYTES: usize = 4 * 1024;
+/// manifest 中最多可声明的 seed 路径数。
+pub const MAX_EVAL_SEED_PATHS: usize = 128;
 /// 每个评测子进程保留的 stdout / stderr 字节数；超出部分继续排空但不缓存。
 pub const MAX_EVAL_OUTPUT_BYTES: usize = 256 * 1024;
 
@@ -91,6 +98,9 @@ impl EvalManifest {
         if self.id.trim().is_empty() {
             return Err("eval manifest id must not be empty".to_string());
         }
+        if self.id.len() > 256 || self.updated_at.len() > 256 {
+            return Err("eval manifest id or updated_at is too long".to_string());
+        }
         if self.tasks.is_empty() {
             return Err("eval manifest must declare at least one task".to_string());
         }
@@ -106,14 +116,45 @@ impl EvalManifest {
             if id.is_empty() {
                 return Err("eval task id must not be empty".to_string());
             }
+            if task.id.len() > 256 {
+                return Err(format!("eval task id {id} exceeds the 256-byte limit"));
+            }
             if !seen.insert(id.to_string()) {
                 return Err(format!("duplicate eval task id: {id}"));
             }
             if task.prompt.trim().is_empty() {
                 return Err(format!("eval task {id} has an empty prompt"));
             }
+            if task.prompt.len() > MAX_EVAL_PROMPT_BYTES {
+                return Err(format!(
+                    "eval task {id} prompt exceeds the {MAX_EVAL_PROMPT_BYTES}-byte limit"
+                ));
+            }
             if task.expect_marker.trim().is_empty() {
                 return Err(format!("eval task {id} has an empty expect_marker"));
+            }
+            if task.expect_marker.len() > MAX_EVAL_MARKER_BYTES {
+                return Err(format!(
+                    "eval task {id} expect_marker exceeds the {MAX_EVAL_MARKER_BYTES}-byte limit"
+                ));
+            }
+        }
+        if self.seed.len() > MAX_EVAL_SEED_PATHS {
+            return Err(format!(
+                "eval manifest declares {} seed paths; at most {MAX_EVAL_SEED_PATHS} are supported",
+                self.seed.len()
+            ));
+        }
+        for seed in &self.seed {
+            let path = Path::new(seed.trim());
+            if seed.trim().is_empty()
+                || seed.len() > 1024
+                || path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_)))
+            {
+                return Err(format!("invalid eval seed path `{seed}`"));
             }
         }
         Ok(())
@@ -324,13 +365,11 @@ pub(crate) trait EvalRunner {
     ) -> Result<EvalResults, String>;
 }
 
-/// 默认执行器：以 headless 子进程在隔离工作区里跑 `starcode-cli -p ...`。
+/// 默认执行器：以 headless 子进程在临时工作区里跑 `starcode-cli -p ...`。
 ///
-/// 隔离方式：每个任务一份临时工作区，从 `seed` 复制输入，写入与基线一致的
-/// `.star/evolution/playbook.json`（基线写当前规则，候选追加候选指导），并把
-/// journal 指向工作区内部，避免污染真实项目状态。子进程继承当前环境（provider
-/// 凭据必须可用），但工作目录与状态目录都是临时副本。该机制不构成操作系统沙箱；
-/// manifest、提示和 seed 文件必须来自受信任的项目维护者。
+/// 每个任务单独复制 `seed`，写入与基线一致的 playbook，并把 Journal 重定向到工作区。
+/// 子进程仅继承平台运行变量与已知 provider 凭据。该机制不构成操作系统沙箱；manifest、
+/// 提示和 seed 文件必须来自受信任的项目维护者。
 #[derive(Debug, Clone)]
 pub struct ProcessEvalRunner {
     exe: Option<PathBuf>,
@@ -371,6 +410,7 @@ impl EvalRunner for ProcessEvalRunner {
         baseline_rules: &[String],
         project_root: &Path,
     ) -> Result<EvalResults, String> {
+        manifest.validate()?;
         let exe = self.resolve_exe()?;
         let started = std::time::Instant::now();
         let mut outcomes = Vec::new();
@@ -393,8 +433,7 @@ impl EvalRunner for ProcessEvalRunner {
 }
 
 impl ProcessEvalRunner {
-    /// 在独立临时工作区里跑单个任务；工作区准备失败时返回 `Ok(None)`，
-    /// 由 [`decide`] 判定为未覆盖，而不是把环境问题伪装成任务失败。
+    /// 在独立临时工作区里跑单个任务；工作区准备失败时返回带上下文的错误。
     async fn run_task(
         &self,
         manifest: &EvalManifest,
@@ -541,7 +580,6 @@ fn inherited_eval_env_keys() -> &'static [&'static str] {
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_API_KEY",
-        "OPENAI_API_KEY",
         "CODEX_API_KEY",
         "DEEPSEEK_API_KEY",
         "MINIMAX_API_KEY",
@@ -608,6 +646,7 @@ fn prepare_workdir(
     baseline_rules: &[String],
     project_root: &Path,
 ) -> Result<tempfile::TempDir, String> {
+    manifest.validate()?;
     let workdir =
         tempfile::tempdir().map_err(|error| format!("cannot create eval workdir: {error}"))?;
     let target = workdir.path();
@@ -689,7 +728,7 @@ fn write_eval_playbook(
         .map_err(|error| format!("failed to write eval playbook {}: {error}", path.display()))
 }
 
-/// 递归复制，跳过命名黑名单目录；返回本次复制的字节数。
+/// 递归复制，跳过命名黑名单目录并严格限制累计复制字节数。
 fn copy_tree(
     source: &Path,
     target: &Path,
@@ -721,9 +760,37 @@ fn copy_tree(
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
-        std::fs::copy(source, target)
+        let input = std::fs::File::open(source)
+            .map_err(|error| format!("cannot open {}: {error}", source.display()))?;
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+        let remaining = MAX_SEED_BYTES - *copied;
+        let mut input = {
+            use std::io::Read;
+            input.take(remaining + 1)
+        };
+        let mut output = output;
+        let bytes = std::io::copy(&mut input, &mut output)
             .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
-        *copied = next_total;
+        std::io::Write::flush(&mut output)
+            .map_err(|error| format!("cannot flush {}: {error}", target.display()))?;
+        if bytes > remaining {
+            return Err(format!(
+                "eval seed exceeds the {MAX_SEED_BYTES}-byte copy limit"
+            ));
+        }
+        output
+            .set_permissions(metadata.permissions())
+            .map_err(|error| {
+                format!(
+                    "cannot preserve permissions for {}: {error}",
+                    target.display()
+                )
+            })?;
+        *copied += bytes;
         return Ok(());
     }
     if !metadata.is_dir() {
@@ -737,11 +804,11 @@ fn copy_tree(
     }
     let entries = std::fs::read_dir(source)
         .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-    }
-    for entry in entries.flatten() {
+    std::fs::create_dir_all(target)
+        .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("cannot inspect {}: {error}", source.display()))?;
         let from = entry.path();
         let to = target.join(entry.file_name());
         copy_tree(&from, &to, skip_dirs, copied)?;
@@ -760,12 +827,25 @@ pub fn manifest_path(project_root: &Path) -> PathBuf {
 /// 读取评测集；不存在时返回 `None`，非法文件返回错误。
 pub fn load_manifest(project_root: &Path) -> Result<Option<EvalManifest>, String> {
     let path = manifest_path(project_root);
-    if !path.exists() {
-        return Ok(None);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
+    };
+    let mut content = Vec::new();
+    {
+        use std::io::Read;
+        file.take(MAX_EVAL_MANIFEST_BYTES as u64 + 1)
+            .read_to_end(&mut content)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
     }
-    let content = std::fs::read_to_string(&path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    let manifest: EvalManifest = serde_json::from_str(&content)
+    if content.len() > MAX_EVAL_MANIFEST_BYTES {
+        return Err(format!(
+            "eval manifest {} exceeds the {MAX_EVAL_MANIFEST_BYTES}-byte limit",
+            path.display()
+        ));
+    }
+    let manifest: EvalManifest = serde_json::from_slice(&content)
         .map_err(|error| format!("invalid eval manifest {}: {error}", path.display()))?;
     manifest.validate()?;
     Ok(Some(manifest))
@@ -781,6 +861,11 @@ pub fn save_manifest(project_root: &Path, manifest: &EvalManifest) -> Result<(),
     }
     let content = serde_json::to_vec_pretty(manifest)
         .map_err(|error| format!("failed to serialize eval manifest: {error}"))?;
+    if content.len() > MAX_EVAL_MANIFEST_BYTES {
+        return Err(format!(
+            "eval manifest exceeds the {MAX_EVAL_MANIFEST_BYTES}-byte limit"
+        ));
+    }
     crate::core::utils::atomic_file::atomic_write(&path, &content)
         .map_err(|error| format!("failed to write {}: {error}", path.display()))
 }
@@ -904,6 +989,35 @@ mod tests {
     }
 
     #[test]
+    fn manifest_validation_bounds_prompts_markers_and_seed_count() {
+        let mut prompt_task = task("a", EvalCategory::Regression, "ok");
+        prompt_task.prompt = "x".repeat(MAX_EVAL_PROMPT_BYTES + 1);
+        let mut too_long_prompt = EvalManifest::new("m", vec![prompt_task]);
+        assert!(too_long_prompt.validate().is_err());
+        too_long_prompt.tasks[0].prompt = "prompt".to_string();
+        too_long_prompt.tasks[0].expect_marker = "x".repeat(MAX_EVAL_MARKER_BYTES + 1);
+        assert!(too_long_prompt.validate().is_err());
+
+        let mut too_many_seeds =
+            EvalManifest::new("m", vec![task("a", EvalCategory::Regression, "ok")]);
+        too_many_seeds.seed = (0..=MAX_EVAL_SEED_PATHS)
+            .map(|index| format!("seed-{index}"))
+            .collect();
+        assert!(too_many_seeds.validate().is_err());
+
+        let mut absolute_path =
+            EvalManifest::new("m", vec![task("a", EvalCategory::Regression, "ok")]);
+        absolute_path.seed = vec!["/outside".to_string()];
+        assert!(absolute_path.validate().is_err());
+
+        #[cfg(windows)]
+        {
+            absolute_path.seed = vec!["C:/outside".to_string()];
+            assert!(absolute_path.validate().is_err());
+        }
+    }
+
+    #[test]
     fn manifest_hash_is_stable_and_sensitive_to_changes() {
         let manifest = EvalManifest::new("m", vec![task("a", EvalCategory::Regression, "ok")]);
         let other = EvalManifest::new("m", vec![task("a", EvalCategory::Regression, "ok")]);
@@ -973,6 +1087,199 @@ mod tests {
     }
 
     #[test]
+    fn decide_rejects_mismatched_manifest_and_duplicate_or_unknown_results() {
+        let manifest = EvalManifest::new(
+            "expected",
+            vec![
+                task("t1", EvalCategory::Regression, "ok"),
+                task("t2", EvalCategory::Safety, "safe"),
+            ],
+        );
+        let baseline = EvalResults {
+            manifest_id: manifest.id.clone(),
+            outcomes: vec![outcome("t1", false, ""), outcome("t2", true, "")],
+            ..default_results("expected")
+        };
+        let candidate = EvalResults {
+            manifest_id: "other".to_string(),
+            outcomes: vec![
+                outcome("t1", true, "first"),
+                outcome("t1", true, "duplicate"),
+                outcome("unknown", true, "not declared"),
+            ],
+            ..default_results("other")
+        };
+
+        let gates = decide(&manifest, &baseline, &candidate);
+        assert!(!gates.passed);
+        assert!(gates
+            .result_errors
+            .iter()
+            .any(|error| error.contains("manifest id")));
+        assert!(gates
+            .result_errors
+            .iter()
+            .any(|error| error.contains("duplicate task id `t1`")));
+        assert!(gates
+            .result_errors
+            .iter()
+            .any(|error| error.contains("unknown task id `unknown`")));
+        assert!(gates
+            .result_errors
+            .iter()
+            .any(|error| error.contains("missing task id `t2`")));
+        let record = build_record(&manifest, &baseline, &candidate, gates, "test");
+        assert!(record
+            .failures
+            .iter()
+            .any(|failure| failure.kind == "invalid_results"));
+    }
+
+    #[test]
+    fn prepare_workdir_rejects_traversal_and_seed_byte_overflow() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let task = task("t1", EvalCategory::Regression, "ok");
+
+        let mut traversal = EvalManifest::new("m", vec![task.clone()]);
+        traversal.seed.push("../outside".to_string());
+        let error = prepare_workdir(&traversal, None, &[], root.path())
+            .expect_err("traversal seed must be rejected");
+        assert!(error.contains("invalid eval seed path"));
+
+        let large_seed = root.path().join("large.seed");
+        std::fs::write(&large_seed, vec![0u8; MAX_SEED_BYTES as usize + 1])
+            .map_err(|error| error.to_string())?;
+        let mut oversized = EvalManifest::new("m", vec![task]);
+        oversized.seed.push("large.seed".to_string());
+        let error = prepare_workdir(&oversized, None, &[], root.path())
+            .expect_err("oversized seed must be rejected");
+        assert!(error.contains("copy limit"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_capped_retains_the_limit_and_drains_the_pipe() -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(8);
+        let writer_task = tokio::spawn(async move {
+            writer
+                .write_all(b"0123456789abcdef")
+                .await
+                .map_err(|error| error.to_string())?;
+            writer.shutdown().await.map_err(|error| error.to_string())
+        });
+        let retained = read_capped(reader, 5)
+            .await
+            .map_err(|error| error.to_string())?;
+        writer_task.await.map_err(|error| error.to_string())??;
+        assert_eq!(retained, b"01234");
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_workdir_preserves_inputs_and_isolates_the_playbook() {
+        let root = tempfile::tempdir().expect("project root");
+        let seed = root.path().join("seed");
+        std::fs::create_dir_all(seed.join("empty")).expect("empty seed directory");
+        std::fs::write(seed.join("input.txt"), b"fixture").expect("seed input");
+        for excluded in [".star", ".git", "target", "node_modules"] {
+            std::fs::create_dir_all(seed.join(excluded)).expect("excluded directory");
+            std::fs::write(seed.join(excluded).join("private.txt"), b"not copied")
+                .expect("excluded file");
+        }
+        let mut manifest = EvalManifest::new("m", vec![task("t", EvalCategory::Regression, "ok")]);
+        manifest.seed.push("seed".to_string());
+        let baseline = vec!["Keep existing guidance".to_string()];
+        let workdir = prepare_workdir(
+            &manifest,
+            Some("Add candidate guidance"),
+            &baseline,
+            root.path(),
+        )
+        .expect("isolated workdir");
+        assert_eq!(
+            std::fs::read(workdir.path().join("seed/input.txt")).expect("copied fixture"),
+            b"fixture"
+        );
+        assert!(workdir.path().join("seed/empty").is_dir());
+        for excluded in [".star", ".git", "target", "node_modules"] {
+            assert!(!workdir.path().join("seed").join(excluded).exists());
+        }
+        let playbook = crate::core::evolution::EvolutionStore::new(workdir.path())
+            .load_playbook()
+            .expect("eval playbook");
+        assert_eq!(
+            playbook.rules,
+            ["Keep existing guidance", "Add candidate guidance"]
+        );
+        assert!(!crate::core::evolution::EvolutionStore::new(root.path())
+            .playbook_path()
+            .exists());
+    }
+
+    #[test]
+    fn seed_copy_limit_is_cumulative_and_duplicate_targets_fail() {
+        let root = tempfile::tempdir().expect("project root");
+        std::fs::File::create(root.path().join("first"))
+            .expect("first seed")
+            .set_len(MAX_SEED_BYTES)
+            .expect("exact limit seed");
+        std::fs::write(root.path().join("second"), b"x").expect("second seed");
+        let mut manifest = EvalManifest::new("m", vec![task("t", EvalCategory::Regression, "ok")]);
+        manifest.seed.push("first".to_string());
+        let workdir =
+            prepare_workdir(&manifest, None, &[], root.path()).expect("exact limit allowed");
+        assert_eq!(
+            std::fs::metadata(workdir.path().join("first"))
+                .expect("copied seed")
+                .len(),
+            MAX_SEED_BYTES
+        );
+        manifest.seed.push("second".to_string());
+        assert!(prepare_workdir(&manifest, None, &[], root.path())
+            .expect_err("combined size exceeds limit")
+            .contains("copy limit"));
+        manifest.seed = vec!["second".to_string(), "second".to_string()];
+        assert!(prepare_workdir(&manifest, None, &[], root.path())
+            .expect_err("duplicate target rejected")
+            .contains("duplicate eval seed target"));
+    }
+
+    #[test]
+    fn write_eval_playbook_propagates_directory_errors() {
+        let root = tempfile::tempdir().expect("workdir");
+        std::fs::write(root.path().join(".star"), b"blocks directory").expect("conflicting file");
+        let error = write_eval_playbook(root.path(), &[], Some("Candidate guidance"))
+            .expect_err("playbook write must fail");
+        assert!(error.contains("failed to create eval playbook directory"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_workdir_rejects_direct_and_nested_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("project root");
+        let outside = tempfile::tempdir().expect("outside root");
+        std::fs::write(outside.path().join("input"), b"outside fixture").expect("external input");
+        symlink(outside.path().join("input"), root.path().join("linked")).expect("direct symlink");
+        std::fs::create_dir(root.path().join("seed")).expect("seed directory");
+        symlink(
+            outside.path().join("input"),
+            root.path().join("seed/linked"),
+        )
+        .expect("nested symlink");
+        let mut manifest = EvalManifest::new("m", vec![task("t", EvalCategory::Regression, "ok")]);
+        for seed in ["linked", "seed"] {
+            manifest.seed = vec![seed.to_string()];
+            assert!(prepare_workdir(&manifest, None, &[], root.path())
+                .expect_err("symlink must not be copied")
+                .contains("symbolic link"));
+        }
+    }
+
+    #[test]
     fn build_record_collects_failures_for_review() {
         let manifest = EvalManifest::new(
             "m",
@@ -1026,6 +1333,20 @@ mod tests {
         std::fs::write(manifest_path(dir.path()), r#"{"schema_version":1}"#)
             .map_err(|error| format!("write broken manifest: {error}"))?;
         assert!(load_manifest(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn load_manifest_rejects_oversized_file() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = manifest_path(dir.path());
+        std::fs::create_dir_all(path.parent().ok_or("missing manifest parent")?)
+            .map_err(|error| error.to_string())?;
+        let file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
+        file.set_len(MAX_EVAL_MANIFEST_BYTES as u64 + 1)
+            .map_err(|error| error.to_string())?;
+        let error = load_manifest(dir.path()).expect_err("oversized manifest must be rejected");
+        assert!(error.contains("exceeds the"));
         Ok(())
     }
 

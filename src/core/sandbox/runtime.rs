@@ -115,6 +115,11 @@ impl From<Output> for SandboxResult {
 /// Sandbox runtime trait - platform-specific implementations
 #[async_trait::async_trait]
 pub trait SandboxRuntime: Send + Sync {
+    /// 为现有 shell 生命周期提供包装后的命令；未适配的后端明确拒绝。
+    fn build_command(&self, _command: &str) -> Result<tokio::process::Command, SandboxError> {
+        Err(SandboxError::UnsupportedPlatform(self.name().to_string()))
+    }
+
     /// Execute a command in the sandbox
     async fn execute(
         &self,

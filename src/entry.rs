@@ -312,8 +312,14 @@ async fn run_cli(
     let project_settings = settings_manager
         .load_project_settings()
         .await
-        .unwrap_or_default();
+        .map_err(|error| error as Box<dyn std::error::Error>)?;
     let poor_startup = crate::core::poor::resolve(&settings, &project_settings);
+    let startup_sandbox = crate::core::sandbox::session::SessionSandbox::from_settings(
+        project_settings
+            .sandbox
+            .as_ref()
+            .or(settings.sandbox.as_ref()),
+    )?;
 
     // 持久化的思考力度档位在这里就落到会话状态里：TUI 和 headless 都要经过
     // 这一段，构造请求时由 `llm::thinking` 按 provider 方言翻成对应字段。
@@ -511,6 +517,7 @@ async fn run_cli(
         // 与交互模式同样有初始化超时：否则网络/文件系统卡住时 -p 会永久挂起，
         // CI 里只能靠外层 timeout 强杀，拿不到任何错误信息。
         let mut config = crate::core::config::Config::new(config_params);
+        config.session_sandbox = startup_sandbox.clone();
         match tokio::time::timeout(init_timeout_duration(), config.initialize()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -590,6 +597,7 @@ async fn run_cli(
             let result = tokio::time::timeout(init_timeout, async {
                 crate::utils::logging::append_agent_log_line("[INIT] Starting Config::new...");
                 let mut config = crate::core::config::Config::new(config_params2);
+                config.session_sandbox = startup_sandbox;
 
                 crate::utils::logging::append_agent_log_line(
                     "[INIT] Starting Config::initialize...",

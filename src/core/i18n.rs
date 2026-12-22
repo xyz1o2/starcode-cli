@@ -491,6 +491,7 @@ mod tests {
         "ui/services/subagent_models.rs",
         "ui/components/palette/subagent_models.rs",
         "commands/evolve.rs",
+        "commands/evolve/args.rs",
         "commands/evolve/render.rs",
     ];
 

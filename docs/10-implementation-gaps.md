@@ -1,6 +1,6 @@
 # 第 10 章 未实现项分板
 
-> 状态：盘点日期 2026-12-18；2026-12-19 复核并移除已完成项。
+> 状态：盘点日期 2026-12-18；2026-12-22 更新命令隔离与事件覆盖的实际边界。
 > 本板只列当前未实现、未接线或受限能力；完成项必须同时给出源码接线与验证证据。
 
 ## 10.1 未实现、未接线与受限能力清单
@@ -32,9 +32,9 @@
 | P1-1 | 待做 | `/chrome` 只有 CDP 连接与标签页列表 | `src/commands/parity/web.rs` | navigate、click、type、screenshot、network log、console log、wait-for-element 可用并有测试 |
 | P1-2 | 待做 | OpenAI Responses、Gemini 原生、Zen `/systemone` 协议未接入 | `src/llm/mod.rs`、`src/llm/client.rs` | 各协议至少完成流式文本、工具调用、usage 和错误映射 |
 | P1-3 | 待做 | `.claude/rules/` / `.star/rules/` 目录未加载（`paths:` 条件加载与 `claudeMdExcludes` 都未实现） | `src/utils/project_context.rs`（未引用任何 rules 目录）、`docs/09-compatibility-baseline.md` §2.2/§2.3 | 规则按路径条件进入上下文，排除配置生效并有边界测试 |
-| P1-4 | 待做 | 9 个 hook 事件未注册（`core/hooks/events` 模块未被 `mod.rs` 声明，不参与编译） | `src/core/hooks/store.rs`、`src/core/hooks/mod.rs` | `PostToolBatch`、`ConfigChange`、`InstructionsLoaded`、`CwdChanged`、`FileChanged`、`Elicitation`、`WorktreeCreate`、`PreModelSwitch`、`PostModelSwitch` 可触发 |
+| P1-4 | 待做 | 原清单的 9 个 hook 事件未注册；未编译的 `core/hooks/events` 参考目录已移除，不视为事件实现 | `src/core/hooks/store.rs`、`src/core/hooks/mod.rs` | `PostToolBatch`、`ConfigChange`、`InstructionsLoaded`、`CwdChanged`、`FileChanged`、`Elicitation`、`WorktreeCreate`、`PreModelSwitch`、`PostModelSwitch` 可触发 |
 | P1-5 | 待做 | hook handler 只差 `if` 条件匹配未实现；`once`、`statusMessage` 与 exec-form `args` 已解析并接线 | `src/core/hooks/settings_hooks.rs`、`src/core/hooks/runner.rs`（`once` 会话账本、`status_message` 展示、`args` 直接 exec） | `if` 条件解析、匹配和跳过语义有测试 |
-| P1-6 | 待核实 | 命令隔离模块存在，但未确认 Bash 默认走 OS 隔离（`SandboxManager::new` 全仓零调用方） | `src/core/sandbox/mod.rs:8`、`src/core/tools/shell.rs` | 各平台执行路径、失败行为和降级策略明确，运行时接入有测试 |
+| P1-6 | 受限接线 | Linux/macOS Bash opt-in 原生包装已接入；Windows 原生 PowerShell、完整自定义安全规则与其他子进程隔离仍缺失 | `SandboxManager::project_command` → 原生 `build_command` → `shell.rs` 原有生命周期；失败不自动降级，关闭参数被拒；[边界与回归](07-permissions-and-auto-mode.md#72-bash-隔离与敏感文件防护) | 各平台真实隔离验证；Windows 原生隔离与自定义规则独立实现，不静默回退 |
 | P1-7 | 待做 | `.star/rules/`、`output-styles/`、`themes/`、`keybindings.json` 文件加载缺口 | `docs/09-compatibility-baseline.md` §2.3 | 文件发现、优先级、错误处理和覆盖行为有测试 |
 | P1-8 | 待做 | `/autofix-pr` 只创建 PR，没有 check→fix→push 循环 | `src/commands/parity/trigger.rs` | 轮询 CI、提取失败日志、修复、提交和终止条件均可验证 |
 
@@ -42,7 +42,7 @@
 
 | ID | 状态 | 缺口 | 当前证据 | 验收标准 |
 |---|---|---|---|---|
-| P2-1 | 待做 | settings 文件监听缺失，权限规则只能命令式重载 | `src/core/context/watcher.rs` 只监听索引文件；settings 为 300s TTL 缓存；`ConfigChange` 仅出现在未编译的 `core/hooks/events` | settings 变更自动触发重载，并发出 `ConfigChange` |
+| P2-1 | 待做 | settings 文件监听缺失，权限规则只能命令式重载 | `src/core/context/watcher.rs` 只监听索引文件；settings 为 300s TTL 缓存；`ConfigChange` 不在真实注册表 | settings 变更自动触发重载，并发出 `ConfigChange` |
 | P2-2 | 待做 | `disableAllHooks` / `allowManagedHooksOnly` 没有策略门控（两个键均无读取点） | `src/agent/hooks.rs:742` 的 `hooks_maybe_enabled_for_event` 为 fail-open 优化 | 两项配置能真正禁用或限制 hook 来源 |
 | P2-3 | 待做 | keybindings.json 不支持上下文感知重绑定 | `/keybindings` 仅打印静态速查表（`src/commands/parity/core.rs`） | 文件加载、上下文匹配和冲突诊断可用 |
 | P2-4 | 待做 | statusline 自定义脚本、output style 文件未实现；`cleanupPeriodDays` 未读取（日志回收只看 `STAR_LOG_RETENTION_DAYS`，`src/utils/logging.rs:162-175`；`/output-style` 仅 default/concise/verbose） | `docs/09-compatibility-baseline.md` §7.2 | 对应 settings 生效并有失败边界 |
