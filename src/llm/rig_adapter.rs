@@ -526,7 +526,9 @@ fn convert_usage(usage: &rig_core::completion::request::Usage) -> StarUsage {
         total_tokens: u64_or_0(usage.total_tokens) as u32,
         cache_read_tokens: cached as u32,
         cache_creation_tokens: cache_creation as u32,
-        cache_telemetry_reported: cached > 0 || cache_creation > 0,
+        // Preserve explicit zeroes: rig keeps None (unreported) distinct from Some(0).
+        cache_telemetry_reported:
+            usage.cached_input_tokens.is_some() || usage.cache_creation_input_tokens.is_some(),
     }
 }
 
@@ -843,16 +845,12 @@ async fn rig_deepseek_stream(
 /// 会话末尾的移动断点由 rig 的 manual 模式补打（`completion.rs` 里
 /// `manual && top.is_none()` 分支），不需要请求方设置任何字段。
 ///
-/// # 已知现状（2026-11-12 两轮探针实测）
-///
-/// magpie 网关（`anthropic-compatible` 类型）**不支持** `cache_control`：
-/// 标记被原样接受但 `cache_creation_input_tokens` 恒为 0，实测命中
-/// （`cache_read_input_tokens`）来自网关/上游的隐式前缀匹配，与本开关无关。
-/// 断点代码本身正确（见
-/// `tests::anthropic_caching_wire_marks_breakpoints_in_the_real_request`），
-/// 对官方 Anthropic API 或支持标记的网关仍然有效，故保留。
-fn anthropic_caching_wire(mut wire: anthropic::wire::Messages) -> anthropic::wire::Messages {
-    wire.prompt_caching = true;
+/// 兼容网关可能忽略显式标记；此时 usage 仍保留它报告的零值或命中值。
+fn anthropic_caching_wire(
+    mut wire: anthropic::wire::Messages,
+    enabled: bool,
+) -> anthropic::wire::Messages {
+    wire.prompt_caching = enabled;
     wire
 }
 
@@ -877,12 +875,22 @@ async fn rig_anthropic_complete(
     base_url: Option<&str>,
     request: CompletionRequest,
 ) -> Result<CompletionResult, LlmError> {
-    let wire = anthropic_caching_wire(anthropic_config(api_key, base_url).completion(model));
+    let caching_enabled = crate::agent::prompt_builder::prompt_cache_enabled();
+    let wire = anthropic_caching_wire(
+        anthropic_config(api_key, base_url).completion(model),
+        caching_enabled,
+    );
     let client = rig_core::Model::new(
         wire,
-        rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(
-            crate::llm::build_rig_http_client(),
-        )),
+        if caching_enabled {
+            crate::llm::prompt_cache_ext::patched_anthropic_transport(
+                crate::llm::build_rig_http_client(),
+            )
+        } else {
+            rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(
+                crate::llm::build_rig_http_client(),
+            ))
+        },
     );
     let response = client
         .call(request)
@@ -900,12 +908,22 @@ async fn rig_anthropic_stream(
     base_url: Option<&str>,
     request: CompletionRequest,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, LlmError>> + Send + Sync>>, LlmError> {
-    let wire = anthropic_caching_wire(anthropic_config(api_key, base_url).completion(model));
+    let caching_enabled = crate::agent::prompt_builder::prompt_cache_enabled();
+    let wire = anthropic_caching_wire(
+        anthropic_config(api_key, base_url).completion(model),
+        caching_enabled,
+    );
     let client = rig_core::Model::new(
         wire,
-        rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(
-            crate::llm::build_rig_http_client(),
-        )),
+        if caching_enabled {
+            crate::llm::prompt_cache_ext::patched_anthropic_transport(
+                crate::llm::build_rig_http_client(),
+            )
+        } else {
+            rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(
+                crate::llm::build_rig_http_client(),
+            ))
+        },
     );
     // Anthropic 的流式 wire 类型不同，单独起流（复用同一个驱动循环）。
     let streamed = client
@@ -1222,7 +1240,7 @@ mod tests {
         request.max_tokens = Some(64);
 
         let config = anthropic::AnthropicConfig::new("test-key");
-        let wire = anthropic_caching_wire(config.completion("some-model"));
+        let wire = anthropic_caching_wire(config.completion("some-model"), true);
         let encoded = wire
             .encode(request, rig_core::wire::Mode::Unary)
             .expect("anthropic wire request should build");

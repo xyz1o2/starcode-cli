@@ -291,7 +291,7 @@ async fn submit_current_question(
         text_input,
     });
     save_draft(state, questions.len());
-    if questions.len() == 1 && !question.multi_select {
+    if questions.len() == 1 && !question.multi_select && question.installation.is_none() {
         // 快捷单选失败时仍停留在原题，可直接重试 Enter。
         submit_answers(state, agent_tx, tool_call_id, questions).await?;
     } else {
@@ -399,6 +399,7 @@ mod tests {
                                 },
                             ],
                             multi_select,
+                            installation: None,
                         })
                         .collect(),
                 },

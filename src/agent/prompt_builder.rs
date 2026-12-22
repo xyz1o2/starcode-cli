@@ -23,7 +23,7 @@ fn final_override_rules() -> String {
 
 /// Whether Prompt Cache (Anthropic-style cache_control) is enabled.
 /// Default: enabled. Set STAR_PROMPT_CACHE_ENABLED=0 to disable.
-fn prompt_cache_enabled() -> bool {
+pub(crate) fn prompt_cache_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("STAR_PROMPT_CACHE_ENABLED")

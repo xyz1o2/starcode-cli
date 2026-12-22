@@ -1027,6 +1027,7 @@ mod tests {
             operation_type: crate::types::ConfirmationType::AskUserQuestion,
             details: crate::types::ConfirmationDetails::AskUserQuestion {
                 questions: vec![crate::types::AskUserQuestionItem {
+                    installation: None,
                     question: "Choose".into(),
                     header: None,
                     options: vec![crate::types::AskUserQuestionOption {

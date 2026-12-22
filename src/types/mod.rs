@@ -1589,6 +1589,20 @@ pub struct AskUserQuestionItem {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub multi_select: bool,
+    /// 安装意愿的展示元数据；不授予命令执行权限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation: Option<QuestionInstallation>,
+}
+
+/// 安装前必须向用户说明的软件、原因、命令与影响范围。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionInstallation {
+    pub packages: Vec<String>,
+    pub reason: String,
+    pub command: String,
+    pub scope: String,
+    pub install_option: String,
+    pub skip_option: String,
 }
 
 /// 向用户提问的选项

@@ -63,6 +63,7 @@ pub fn render_permission_modal(f: &mut Frame<'_>, area: Rect, state: &ChatState)
             &state.pending_question_selections,
             &state.pending_other_input,
             state.pending_question_index,
+            &state.pending_question_answers,
             theme,
         )
     } else {
@@ -95,18 +96,45 @@ pub fn render_permission_modal(f: &mut Frame<'_>, area: Rect, state: &ChatState)
     let height = (lines.len() as u16 + 3)
         .min(area.height.saturating_sub(2))
         .max(5);
+    let title = if is_ask {
+        if state
+            .pending_confirmation_entry_idx
+            .and_then(|entry_idx| state.chat_history.get(entry_idx))
+            .and_then(|entry| entry.confirmation.as_ref())
+            .and_then(|confirmation| match &confirmation.details {
+                ConfirmationDetails::AskUserQuestion { questions } => Some(questions.len()),
+                _ => None,
+            })
+            .is_some_and(|count| state.pending_question_index >= count)
+        {
+            "ui.question.review_title"
+        } else {
+            "ui.question.title"
+        }
+    } else {
+        "ui.confirm.permission_request"
+    };
     let spec = ModalSpec {
         percent_x: 70,
         percent_y: 60,
-        title: "Permission request".to_string(),
+        title: i18n::t1(title),
         accent: modal_accent(confirmation, theme),
         size: Some((width, height)),
     };
 
     let inner = modal_shell::modal_shell(f, area, &spec);
     let (body, footer) = modal_shell::with_footer(inner);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
-    f.render_widget(footer_line(theme, is_ask), footer);
+    let scroll = state.pending_question_scroll.min(u16::MAX as usize) as u16;
+    f.render_widget(
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .wrap(Wrap { trim: false }),
+        body,
+    );
+    f.render_widget(
+        footer_line(theme, is_ask, title == "ui.question.review_title"),
+        footer,
+    );
 }
 
 fn line_text(line: &Line<'_>) -> String {
@@ -129,12 +157,19 @@ fn modal_accent(confirmation: &ToolConfirmation, theme: &Theme) -> Color {
     }
 }
 
-fn footer_line(theme: &Theme, is_ask: bool) -> Line<'static> {
-    let hints: &[(&str, &str)] = if is_ask {
+fn footer_line(theme: &Theme, is_ask: bool, review: bool) -> Line<'static> {
+    let hints: &[(&str, &str)] = if review {
+        &[
+            ("Enter", "send"),
+            ("Tab", "review questions"),
+            ("Esc", "cancel"),
+        ]
+    } else if is_ask {
         &[
             ("↑↓/1-9", "select"),
-            ("Enter", "send"),
-            ("Tab", "toggle"),
+            ("Space", "toggle"),
+            ("Enter", "next/send"),
+            ("Tab", "next question"),
             ("Esc", "cancel"),
         ]
     } else {

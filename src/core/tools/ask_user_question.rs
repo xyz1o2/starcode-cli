@@ -111,6 +111,32 @@ pub(crate) fn parse_ask_user_questions(
                 return Err("options must have non-empty, unique labels".into());
             }
         }
+        if let Some(installation) = &question.installation {
+            if installation.packages.is_empty()
+                || installation
+                    .packages
+                    .iter()
+                    .any(|name| name.trim().is_empty())
+                || installation.reason.trim().is_empty()
+                || installation.command.trim().is_empty()
+                || installation.scope.trim().is_empty()
+                || installation.install_option.trim().is_empty()
+                || installation.skip_option.trim().is_empty()
+                || installation.install_option == installation.skip_option
+                || !question
+                    .options
+                    .iter()
+                    .any(|option| option.label == installation.install_option)
+                || !question
+                    .options
+                    .iter()
+                    .any(|option| option.label == installation.skip_option)
+                || question.multi_select
+                || question.options.len() < 2
+            {
+                return Err("installation requires packages, reason, command, scope and a single-select question with install/skip options".into());
+            }
+        }
     }
     Ok(questions)
 }
@@ -134,6 +160,15 @@ fn validate_user_answers(
         }
         if !question.multi_select && answer.selected.len() > 1 {
             return Err("single-select question received multiple selections".into());
+        }
+        if !question.multi_select
+            && !answer.selected.is_empty()
+            && answer
+                .text_input
+                .as_ref()
+                .is_some_and(|text| !text.trim().is_empty())
+        {
+            return Err("single-select answer cannot combine an option and custom text".into());
         }
         let mut selected = HashSet::new();
         for label in &answer.selected {
@@ -231,7 +266,20 @@ impl BaseDeclarativeTool for AskUserQuestionTool {
                                     "required": ["label", "description"]
                                 }
                             },
-                            "multiSelect": {"type": "boolean", "description": "Allow multiple selections. Defaults to false."}
+                            "multiSelect": {"type": "boolean", "description": "Allow multiple selections. Defaults to false."},
+                            "installation": {
+                                "type": "object",
+                                "description": "Optional installation details. Use a single-select install/skip question; choosing install still requires the normal tool permission check.",
+                                "properties": {
+                                    "packages": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                                    "reason": {"type": "string"},
+                                    "command": {"type": "string"},
+                                    "scope": {"type": "string"},
+                                    "installOption": {"type": "string"},
+                                    "skipOption": {"type": "string"}
+                                },
+                                "required": ["packages", "reason", "command", "scope", "installOption", "skipOption"]
+                            }
                         },
                         "required": ["question", "options"]
                     }
@@ -313,6 +361,18 @@ impl AskUserQuestionInvocation {
             }
             if question.multi_select {
                 prompt.push_str("\n(You may select multiple options)\n");
+            }
+            if let Some(installation) = &question.installation {
+                prompt.push_str(
+                    "\nInstallation details (selection does not grant execution permission):\n",
+                );
+                prompt.push_str(&format!(
+                    "- Packages: {}\n- Reason: {}\n- Command: {}\n- Scope: {}\n",
+                    installation.packages.join(", "),
+                    installation.reason,
+                    installation.command,
+                    installation.scope
+                ));
             }
             prompt.push('\n');
         }

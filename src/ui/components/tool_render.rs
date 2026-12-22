@@ -191,6 +191,7 @@ pub(crate) fn render_tool_entry_blocks(
                     &state.pending_question_selections,
                     &state.pending_other_input,
                     state.pending_question_index,
+                    &state.pending_question_answers,
                     theme,
                 )
             } else {
