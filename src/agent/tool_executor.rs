@@ -4561,28 +4561,56 @@ mod tests {
         assert!(!denied.display_output().contains("child content"));
     }
 
+    fn auto_bash_gate(
+        rules: Vec<crate::core::policy::PolicyRule>,
+    ) -> (ToolExecutor, Arc<MessageBus>, tempfile::TempDir) {
+        use crate::core::policy::{ApprovalMode, PolicyEngineConfig};
+        use crate::core::tools::shell::ShellTool;
+        let (executor, bus, _, temp) = hook_gate(PolicyEngineConfig {
+            approval_mode: Some(ApprovalMode::Auto),
+            rules: Some(rules),
+            ..Default::default()
+        });
+        executor
+            .tool_registry
+            .register_tool(Arc::new(ShellTool::new(executor.config.clone(), None)));
+        (executor, bus, temp)
+    }
+
+    const READONLY_GIT_CHAIN: &str = r#"git status --short && echo "---" && git log --oneline -3"#;
+
     /// Auto 无分类器时，通过真实 Bash 执行带分隔文本的只读 Git 命令链。
     #[tokio::test]
     async fn auto_readonly_bash_chain_runs_without_a_prompt() {
-        use crate::core::policy::{ApprovalMode, PolicyEngineConfig};
-        let (executor, bus, _, temp) = hook_gate(PolicyEngineConfig {
-            approval_mode: Some(ApprovalMode::Auto),
-            ..Default::default()
-        });
-        executor.tool_registry.register_tool(Arc::new(
-            crate::core::tools::shell::ShellTool::new(executor.config.clone(), None),
-        ));
+        let (executor, bus, temp) = auto_bash_gate(vec![]);
         for args in [
             &["init", "-q"][..],
             &[
-                "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "fixture-commit",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "fixture-commit",
             ],
         ] {
             let mut git = tokio::process::Command::new("git");
             crate::agent::worktree::clear_git_repository_env(&mut git);
-            let output = git.current_dir(temp.path()).args(args).output().await.unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let output = git
+                .current_dir(temp.path())
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
 
         let mut events = bus.subscribe();
@@ -4595,7 +4623,7 @@ mod tests {
             call_type: "function".into(),
             function: crate::types::StarToolCallFunction {
                 name: "Bash".into(),
-                arguments: json!({"command": r#"git status --short && echo "---" && git log --oneline -3"#}).to_string(),
+                arguments: json!({"command": READONLY_GIT_CHAIN}).to_string(),
             },
         };
         let result = tokio::time::timeout(
@@ -4612,6 +4640,58 @@ mod tests {
         let display = result.display_output();
         assert!(display.lines().any(|line| line == "---"), "{display}");
         assert!(display.contains("fixture-commit"), "{display}");
+    }
+
+    #[tokio::test]
+    async fn bash_session_approval_skips_repeat_prompts_and_preserves_explicit_ask_reason() {
+        use crate::core::policy::PolicyRule;
+        use crate::core::tools::tools::CommandApproval;
+        use crate::types::ToolConfirmationOutcome::{AllowSession, Cancel};
+
+        let (executor, bus, temp) = auto_bash_gate(vec![PolicyRule {
+            tool_name: Some("Bash".into()),
+            args_pattern: Some("git log".into()),
+            decision: PolicyDecision::AskUser,
+            priority: None,
+            modes: None,
+            allow_redirection: None,
+        }]);
+        let approval = InvocationCommandApproval {
+            executor: &executor,
+            originating_tool_call_id: "session-approval",
+        };
+        let mut events = bus.subscribe();
+        let responder = tokio::spawn(respond_to_each_confirmation(
+            bus,
+            vec![AllowSession, Cancel],
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..2 {
+                approval
+                    .approve_command("echo note > note.txt", temp.path(), None)
+                    .await
+                    .unwrap();
+            }
+            assert!(approval
+                .approve_command(READONLY_GIT_CHAIN, temp.path(), None)
+                .await
+                .is_err());
+        })
+        .await
+        .unwrap();
+        responder.abort();
+
+        let mut prompts = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Message::ToolConfirmationRequest(request) = event {
+                prompts.push(request);
+            }
+        }
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].presentation.tool_warning.is_some());
+        assert!(prompts[1].presentation.tool_warning.is_none());
+        assert!(!prompts[1].presentation.auto_fallback);
+        assert!(prompts[1].reason.as_deref().unwrap().contains("ask"));
     }
 
     /// 真实 Bash 经审批执行失败后，界面和模型各自保留完整诊断。

@@ -1670,6 +1670,95 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn readonly_bash_chains_skip_the_classifier_but_honor_each_segments_rules() {
+        use crate::core::auto_mode::service::mock_classifier;
+        let query = call(
+            "Bash",
+            serde_json::json!({
+                "command": r#"git status --short && echo "---" && git log --oneline -3"#
+            }),
+        );
+        for mode in [
+            ApprovalMode::Default,
+            ApprovalMode::AcceptEdits,
+            ApprovalMode::DontAsk,
+            ApprovalMode::Auto,
+        ] {
+            let engine = PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(mode),
+                non_interactive: Some(true),
+                ..Default::default()
+            });
+            assert_eq!(
+                engine.check(&query, None).await.decision,
+                PolicyDecision::Allow
+            );
+        }
+        let mut engine = engine_in(ApprovalMode::Auto);
+        engine.set_auto_classifier(mock_classifier(vec![]), None);
+        for command in [
+            "git diff --stat && echo 'Recent commits' && git log -5",
+            "git status; echo ---; git diff --name-only",
+            r#"echo "status | log" && git status"#,
+            "git log --oneline | head -5",
+        ] {
+            let request = call("Bash", serde_json::json!({"command":command}));
+            assert_eq!(
+                engine.check(&request, None).await.decision,
+                PolicyDecision::Allow,
+                "{command}"
+            );
+        }
+        engine.allow_tool_for_session("Bash".into());
+        let mut rules = SettingsPermissions::default();
+        rules
+            .ask
+            .push(PermissionRuleSpec::parse("Bash(git log:*)").unwrap());
+        engine.set_settings_permissions(rules.clone());
+        let ask = engine.check(&query, None).await;
+        assert!(ask.explicit_rule);
+        assert_eq!(ask.decision, PolicyDecision::AskUser);
+        rules
+            .deny
+            .push(PermissionRuleSpec::parse("Bash(echo:*)").unwrap());
+        engine.set_settings_permissions(rules);
+        assert!(matches!(
+            engine.check(&query, None).await.decision,
+            PolicyDecision::DenyWithReason(_)
+        ));
+        assert_eq!(engine.auto_classifier_stats().total_classifications, 0);
+    }
+
+    #[tokio::test]
+    async fn readonly_bash_chains_require_static_output_and_every_segment_to_be_safe() {
+        let engine = engine_in(ApprovalMode::Auto);
+        for command in [
+            "git status && echo --- && git push",
+            "git status && echo --- > report.txt",
+            "echo --- && git diff --output=patch.txt",
+            "git log --output history.txt && echo ---",
+            "echo --- && git reset --hard",
+            "echo --- | sh",
+            "echo --- & git status",
+            "echo --- &&",
+            "echo 'unterminated && git status",
+            "echo $(git status)",
+            "echo `git status`",
+            "echo (Get-Date)",
+            "echo $env:HOME",
+            "./echo --- && git status",
+            "echo ---\ngit push",
+        ] {
+            let request = call("Bash", serde_json::json!({"command":command}));
+            assert_ne!(
+                engine.check(&request, None).await.decision,
+                PolicyDecision::Allow,
+                "{command}"
+            );
+        }
+    }
+
     /// 只读放行**不覆盖会写/会删的命令**。
     #[tokio::test]
     async fn default_mode_still_asks_for_mutating_commands() {

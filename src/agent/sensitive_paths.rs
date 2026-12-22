@@ -122,7 +122,7 @@ fn sensitive_path(path: &str) -> Option<&'static str> {
 /// `=` 分隔赋值/选项值，动态展开要求确认；不通过执行命令来猜测展开结果。
 /// `~/.ssh/id_rsa*` 这类 glob 直接命中（token 以 cwd 展开后反正也是目
 /// 标名）。
-fn command_hit(command: &str) -> Option<&'static str> {
+pub(super) fn command_hit(command: &str) -> Option<&'static str> {
     let mut token = String::new();
     let mut in_single = false;
     let mut in_double = false;

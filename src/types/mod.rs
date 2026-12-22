@@ -1744,7 +1744,11 @@ pub(crate) fn is_readonly_shell_command(command: &str) -> bool {
         return false;
     }
     let chain = crate::core::policy::settings_rules::split_shell_segments(command);
-    chain.literal && chain.segments.iter().all(|segment| is_readonly_segment(segment))
+    chain.literal
+        && chain
+            .segments
+            .iter()
+            .all(|segment| is_readonly_segment(segment))
 }
 
 fn is_readonly_segment(segment: &str) -> bool {

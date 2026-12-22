@@ -903,8 +903,9 @@ fn check_tool_substitution(
 fn check_dangerous_operators(
     command: &str,
 ) -> Option<crate::core::tools::tools::ToolCallConfirmationDetails> {
-    let dangerous_ops = ["&&", "||", ";", "|", ">"];
-    if dangerous_ops.iter().any(|op| command.contains(op)) {
+    if command.trim().contains(['&', ';', '|', '>', '<', '\n'])
+        && !crate::types::is_readonly_shell_command(command)
+    {
         return Some(crate::core::tools::tools::ToolCallConfirmationDetails {
             confirmation_type: crate::core::tools::tools::ConfirmationType::Warning,
             title: crate::core::i18n::t1("ui.confirm.shell_operators.title"),
