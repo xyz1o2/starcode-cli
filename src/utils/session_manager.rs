@@ -202,6 +202,41 @@ pub async fn load_session(id: &str) -> Result<Session, Box<dyn Error + Send + Sy
     load_session_in(&sessions_dir()?, id).await
 }
 
+/// 持有同一会话的进程级独占锁；文件句柄关闭（包括进程退出）时由 OS 自动释放。
+pub(crate) struct SessionLease {
+    _file: std::fs::File,
+}
+
+pub(crate) fn acquire_session_lease(
+    id: &str,
+) -> Result<SessionLease, Box<dyn Error + Send + Sync>> {
+    let path = session_path(id)?;
+    let lock_path = path.with_extension("lock");
+    acquire_session_lease_at(&lock_path, id)
+}
+
+fn acquire_session_lease_at(
+    lock_path: &Path,
+    id: &str,
+) -> Result<SessionLease, Box<dyn Error + Send + Sync>> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    file.try_lock().map_err(|error| {
+        format!(
+            "Session '{}' is already open in another process; close that session before resuming it ({error})",
+            id
+        )
+    })?;
+    Ok(SessionLease { _file: file })
+}
+
 pub(crate) async fn load_session_in(
     dir: &Path,
     id: &str,
@@ -570,6 +605,16 @@ mod tests {
         assert_eq!(usage.total_tokens, 120);
         assert_eq!(usage.cache_read_tokens, 80);
         assert!(usage.cache_telemetry_reported);
+    }
+
+    #[test]
+    fn session_lease_blocks_a_second_open_until_owner_drops_it() {
+        let dir = tempfile::tempdir().expect("session lock directory");
+        let lock_path = dir.path().join("session.lock");
+        let first = acquire_session_lease_at(&lock_path, "lease-test").expect("first lease");
+        assert!(acquire_session_lease_at(&lock_path, "lease-test").is_err());
+        drop(first);
+        assert!(acquire_session_lease_at(&lock_path, "lease-test").is_ok());
     }
 
     #[test]

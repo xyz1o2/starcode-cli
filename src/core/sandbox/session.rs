@@ -21,6 +21,7 @@ impl SessionSandbox {
             if !mode_supported
                 || settings.network.is_some()
                 || settings.filesystem.is_some()
+                || settings.auto_allow_bash_if_sandboxed.is_some()
                 || settings.opensandbox.is_some()
             {
                 return Err(super::SandboxError::ConfigError(crate::core::i18n::t1(

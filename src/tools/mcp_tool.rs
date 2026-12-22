@@ -121,7 +121,7 @@ impl ToolInvocation for McpToolInvocation {
                 Ok(result) => {
                     // MCP result is usually { content: [ { type: "text", text: "..." } ], isError: false }
                     // We need to parse this into a string output
-                    let output =
+                    let mut output =
                         if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
                             content
                                 .iter()
@@ -131,6 +131,32 @@ impl ToolInvocation for McpToolInvocation {
                         } else {
                             result.to_string()
                         };
+
+                    const MCP_INLINE_LIMIT_CHARS: usize = 25 * 1024;
+                    const MCP_OUTPUT_SPILL_THRESHOLD: usize = 25 * 1024;
+                    if output.len() > MCP_OUTPUT_SPILL_THRESHOLD {
+                        let output_dir = crate::core::utils::paths::current_project_star_dir()
+                            .join("mcp-output");
+                        tokio::fs::create_dir_all(&output_dir).await?;
+                        let output_path = output_dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
+                        crate::core::utils::atomic_file::atomic_write_async(
+                            &output_path,
+                            output.as_bytes(),
+                        )
+                        .await?;
+                        let preview: String = output.chars().take(MCP_INLINE_LIMIT_CHARS).collect();
+                        output = format!(
+                            "{}\n\nMCP output exceeded the inline limit and was saved to `{}`. Use Read on that file for the complete result.",
+                            preview,
+                            output_path.display()
+                        );
+                    } else if output.chars().count() > 10 * 1024 {
+                        output = format!(
+                            "[Large MCP output warning: {} characters.]\n{}",
+                            output.chars().count(),
+                            output
+                        );
+                    }
 
                     let is_error = result
                         .get("isError")

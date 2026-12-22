@@ -1564,7 +1564,7 @@ impl ShellToolInvocation {
                 &stdout_output,
                 &stderr_output,
                 status,
-            ))
+            ).await)
             }.await;
             result.map(|mut result| {
                 supervisor.annotate(&mut result);
@@ -1575,7 +1575,7 @@ impl ShellToolInvocation {
 }
 
 impl ShellToolInvocation {
-    fn format_command_result(
+    async fn format_command_result(
         original_command: &str,
         cwd: &Path,
         stdout_output: &str,
@@ -1606,7 +1606,7 @@ impl ShellToolInvocation {
         let normalized_value = normalize_to_size(
             json!(llm_content),
             Some(NormalizationConfig {
-                target_size: 20 * 1024,
+                target_size: if status.success() { 30_000 } else { 10_000 },
                 ..Default::default()
             }),
         );
@@ -1643,18 +1643,49 @@ impl ShellToolInvocation {
 
         // 按字符截断：命令输出里有中文时，`&return_display[..100 * 1024]` 会切在
         // 汉字中间直接 panic，而工具执行没有 catch_unwind，一崩整个 agent 就停。
-        const DISPLAY_CAP_CHARS: usize = 100 * 1024;
-        let output_for_display = if return_display.chars().count() > DISPLAY_CAP_CHARS {
+        const INLINE_CAP_CHARS: usize = 30_000;
+        const SPILL_THRESHOLD_CHARS: usize = INLINE_CAP_CHARS;
+        let output_for_display = if return_display.chars().count() > SPILL_THRESHOLD_CHARS {
+            let output_dir =
+                crate::core::utils::paths::current_project_star_dir().join("tool-output");
+            let output_path = output_dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
+            let saved = tokio::fs::create_dir_all(&output_dir).await.is_ok()
+                && crate::core::utils::atomic_file::atomic_write_async(
+                    &output_path,
+                    return_display.as_bytes(),
+                )
+                .await
+                .is_ok();
+            if saved {
+                llm_content.push_str(&format!(
+                    "\n\nComplete command output saved to `{}`. Use Read to inspect it.",
+                    output_path.display()
+                ));
+                format!(
+                    "{}\n\nFull command output saved to `{}`. Use Read to inspect the complete output ({} characters).",
+                    crate::utils::string_utils::truncate(&return_display, INLINE_CAP_CHARS),
+                    output_path.display(),
+                    return_display.chars().count()
+                )
+            } else {
+                log::warn!("Bash output spill failed; returning a truncated preview");
+                crate::utils::string_utils::truncate(&return_display, INLINE_CAP_CHARS).to_string()
+            }
+        } else if return_display.chars().count() > INLINE_CAP_CHARS {
             format!(
-                "{}... (output truncated, total length: {})",
-                crate::utils::string_utils::truncate(&return_display, DISPLAY_CAP_CHARS),
-                return_display.len()
+                "{}\n[output truncated at {} characters]",
+                crate::utils::string_utils::truncate(&return_display, INLINE_CAP_CHARS),
+                INLINE_CAP_CHARS
             )
         } else {
             return_display.clone()
         };
 
-        let max_raw_output = 100 * 1024;
+        let max_raw_output = if status.success() {
+            INLINE_CAP_CHARS
+        } else {
+            10_000
+        };
         let raw_output = if stdout_output.is_empty() && !stderr_output.is_empty() {
             stderr_output
         } else {
@@ -1663,8 +1694,9 @@ impl ShellToolInvocation {
         let display_output = if raw_output.len() > max_raw_output {
             let truncated: String = raw_output.chars().take(max_raw_output).collect();
             format!(
-                "{}...\n(output truncated to 100KB, total length: {})",
+                "{}...\n(output truncated to {} characters, total length: {})",
                 truncated,
+                max_raw_output,
                 raw_output.len()
             )
         } else {

@@ -123,6 +123,7 @@ struct CliArgs {
 struct ResolvedResumeSession {
     id: String,
     session: crate::utils::session_manager::Session,
+    _lease: crate::utils::session_manager::SessionLease,
 }
 
 /// Resolve CLI resume input to the one canonical JSON snapshot that will own the session.
@@ -188,19 +189,32 @@ async fn resolve_resume_session(requested_id: &str) -> Result<ResolvedResumeSess
     };
 
     match crate::utils::session_manager::load_session(&exact_id).await {
-        Ok(session) => Ok(ResolvedResumeSession {
-            id: exact_id,
-            session,
-        }),
+        Ok(session) => {
+            let lease = crate::utils::session_manager::acquire_session_lease(&exact_id)
+                .map_err(|error| error.to_string())?;
+            Ok(ResolvedResumeSession {
+                id: exact_id,
+                session,
+                _lease: lease,
+            })
+        }
         Err(exact_error) if requested_id != "latest" && !exact_id.starts_with("auto-") => {
             let fallback_id = format!("auto-{}", exact_id);
-            crate::utils::session_manager::load_session(&fallback_id)
-                .await
-                .map(|session| ResolvedResumeSession {
-                    id: fallback_id,
-                    session,
-                })
-                .map_err(|_| format!("Failed to load session '{}': {}", exact_id, exact_error))
+            match crate::utils::session_manager::load_session(&fallback_id).await {
+                Ok(session) => {
+                    let lease = crate::utils::session_manager::acquire_session_lease(&fallback_id)
+                        .map_err(|error| error.to_string())?;
+                    Ok(ResolvedResumeSession {
+                        id: fallback_id,
+                        session,
+                        _lease: lease,
+                    })
+                }
+                Err(_) => Err(format!(
+                    "Failed to load session '{}': {}",
+                    exact_id, exact_error
+                )),
+            }
         }
         Err(error) => Err(format!("Failed to load session '{}': {}", exact_id, error)),
     }

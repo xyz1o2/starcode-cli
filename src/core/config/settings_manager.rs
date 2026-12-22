@@ -125,6 +125,12 @@ pub struct SandboxSettings {
     /// Filesystem rules
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filesystem: Option<SandboxFilesystemSettings>,
+    /// 沙箱内 Bash 是否可按自动模式的策略自动获批。
+    #[serde(
+        rename = "autoAllowBashIfSandboxed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_allow_bash_if_sandboxed: Option<bool>,
     /// OpenSandbox specific settings
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opensandbox: Option<OpenSandboxSettings>,
@@ -154,7 +160,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(default)]
 pub struct SandboxFilesystemSettings {
     /// Paths to allow read access
@@ -166,6 +172,37 @@ pub struct SandboxFilesystemSettings {
     /// Paths to deny access
     #[serde(default)]
     pub deny: Vec<String>,
+    /// 访问这些路径时由权限层要求用户确认。
+    #[serde(default)]
+    pub ask: Vec<String>,
+    /// 默认隐藏的凭据目录；显式配置可扩展该集合。
+    #[serde(default = "default_hidden_credential_paths")]
+    pub deny_credentials: Vec<String>,
+}
+
+impl Default for SandboxFilesystemSettings {
+    fn default() -> Self {
+        Self {
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            deny: Vec::new(),
+            ask: Vec::new(),
+            deny_credentials: default_hidden_credential_paths(),
+        }
+    }
+}
+
+fn default_hidden_credential_paths() -> Vec<String> {
+    [
+        "~/.aws",
+        "~/.azure",
+        "~/.config/gcloud",
+        "~/.ssh",
+        "~/.gnupg",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

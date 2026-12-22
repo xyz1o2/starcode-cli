@@ -1,6 +1,6 @@
 # 第 10 章 未实现项分板
 
-> 状态：盘点日期 2026-12-18；2026-12-22 更新命令隔离与事件覆盖的实际边界。
+> 状态：盘点日期 2026-12-18；2026-12-22 更新命令隔离与事件覆盖的实际边界，并补充线上细节对标复核（§10.1 末）。
 > 本板只列当前未实现、未接线或受限能力；完成项必须同时给出源码接线与验证证据。
 
 ## 10.1 未实现、未接线与受限能力清单
@@ -69,6 +69,30 @@
 | P2-7 | Team agents 相互通信仍是设计目标 | `src/agent/messaging/hub.rs` 的 `AgentRouter`（registry/mailbox/deliver/drain/broadcast）已接入 `runtime_bootstrap`，`runner.rs` 在 spawn/终态注册注销并 `attach_agent_inbox`；`src/core/tools/cross_agent.rs` 的 `SendMessageTool` 全走 hub，worker 不再被排除；`/agent-mail` 已声明并分派（`src/commands/system.rs`、`src/commands/parity/remote.rs`）。详见 [Agent 间消息互通架构设计](03-agent-messaging.md) §6。§8 仍列出的边界（如死后 mailbox 持久化）属于后续增强，不是 Team 互通未实现 |
 | P3-7 | SKILL.md frontmatter `license` | `src/agent/skills/loader.rs` 已解析 `license` 元数据（`SkillMetadata.license`），并有 frontmatter 回归测试 |
 
+### 2026-12-22 线上细节对标复核（Claude Code v2.1.353–354 与社区反馈）
+
+对照 Claude Code 官方 changelog 与社区常见抱怨逐条回源码核验；下列条目是原分板未覆盖的细节，按「确认缺口 / 已具备（留档）」分开记录。证据均为静态代码核查（未编译、未运行测试）。
+
+#### 确认缺口
+
+| ID | 状态 | 缺口 | 源码证据 | 验收标准 |
+|---|---|---|---|---|
+| D-1 | 待做 | Bash 输出未清洗 NUL 字节（`find -print0` 等），含 `\0` 的文本会直接进入对话/消息总线 | `src/core/tools/shell.rs:78-81` 仅 `String::from_utf8_lossy`；对照 `src/core/tools/web_fetch.rs:157` 已过滤控制字符，但 shell/Bash 链路无对应处理 | Bash/Shell/PowerShell 输出在进入工具结果前剔除或替换 NUL，并有回归测试 |
+| D-2 | 待做 | 工具结果预算无 MCP 专用上限与 `MAX_MCP_OUTPUT_TOKENS`（上游 25k 字符/token 截断语义） | `src/core/tools/result_budget.rs:13-25,44-56` 默认 30_000、搜索 50_000、Skill 100_000；全仓检索 `MAX_MCP_OUTPUT_TOKENS` 为 0 匹配 | MCP 工具输出按可配置上限截断并保留持久化预览路径，有边界测试 |
+| D-3 | 受限接线 | 沙箱细粒度配置键未消费：`sandbox.filesystem.ask`、`allowWrite`/`denyWrite`、`credentials.preset`、`autoAllowBashIfSandboxed`、`network.allowedDomains` | `src/core/config/settings_manager.rs:127,159-162` 只有 `SandboxFilesystemSettings::allow_read` 等部分字段；上述键全仓 0 匹配 | 各键有读取点并影响实际隔离/权限判定，有测试 |
+| D-4 | 待做 | headless `-p` 无 SIGTERM 专用收尾；`ctrl_c` 经 `session` Notify 通知会话收尾，但外部 `kill -TERM` 路径未覆盖 | `src/entry.rs:235-259,736-803`（`HeadlessReport`、`tokio::signal::ctrl_c()`、`session: OnceLock<Notify>`）；`src/entry.rs` 无 `SIGTERM` 处理 | SIGTERM 与 Ctrl+C 共用同一终态收尾，`result` 行 always-last 且 usage 不丢失 |
+| D-5 | 待做 | 自动记忆 `.star/memory.md` 无上限告警（上游 `MEMORY.md` 200 行 / 25KB 超限提示） | `src/commands/memory.rs:31,54,73,121` 每次请求重读并按内容哈希注入，无体积/行数检查 | 超限时提示用户精简，且不截断已有记忆内容 |
+| D-6 | 待做 | 同一会话在另一终端恢复/打开时无占用提示或会话锁 | `src/entry.rs`、`src/core/config/config.rs` 无 `another terminal` / `already open` / 会话锁通知实现（全仓 0 匹配） | 跨终端并发打开同一会话时给出明确提示并避免状态互相覆盖 |
+| D-7 | 未接线 | `WorktreeManager` 的创建/列举/移除未进入运行时调用链；后台 agent 并发结束或取消时的 worktree/分支清理与防误删无保证 | `src/agent/worktree.rs:13,31,35,49,112,151` 定义 `WorktreeInfo`/`WorktreeManager`，全仓无外部调用方 | 后台任务生命周期接入 worktree 清理，并发/取消竞态与未提交改动保护有测试 |
+
+#### 已具备（留档，避免后续误判为缺口）
+
+| 上游细节 | 当前证据 | 结论 |
+|---|---|---|
+| rewind 覆盖用户外部新改动 / symlink、hardlink 恢复风险 | `src/utils/checkpoint_manager.rs:212-236`（`rewind_target_is_safe` 检查父目录 symlink、目标 symlink 与 `nlink() > 1`）、`:246-266`（`matches_recorded_version` 仅允许当前内容等于已记录版本）、`:332-366`（`restore_backup` 写前二次校验）、`:376-420`（`check_origin_file_changed`），并在 `:591,668,684-685,778` 实际调用 | 已防外部改动覆盖与符号链接/硬链接逃逸；不属于缺口 |
+| 提示词缓存跨重启稳定性（静态前缀含易变内容） | `src/agent/prompt_builder.rs:291-330,445-540` 静态块与准静态块分离；日期位于第二条 system，git 快照移到当轮 user 消息（`build_turn_context`） | 静态前缀在配置/cwd 不变时逐字节稳定；不属于缺口 |
+| 凭据默认隐藏 / 脱敏 | `src/commands/config.rs:493-521`（`redacted_settings_json`）、`src/commands/parity/core.rs:117`（`redact`）、`src/core/observability/journal.rs:589-669`（`sanitize_value`）、`src/agent/compact/post_compact_cleanup.rs:223-231` | 配置导出、日志、Journal 与压缩清理均脱敏；不属于缺口 |
+
 ### 明确边界而非 TODO
 
 - Git worktree 不是 OS 沙箱，不保证绝对路径、symlink 或主动脱离 Git 的子进程隔离。
@@ -80,6 +104,6 @@
 ### 处理顺序
 
 1. P0 已修复；后续先处理 P1：安全与核心协议、hooks、规则加载和 Chrome 完整能力。
-2. 最后处理 P2/P3：兼容性、体验和低频 Claude Code 对标项。
+2. 最后处理 P2/P3：兼容性、体验和低频 Claude Code 对标项；D-1～D-7 为 2026-12-22 线上细节对标补录，按同类优先级并入上述顺序。
 
 每完成一项，应在本文件更新状态，并在 `docs/09-compatibility-baseline.md` 或对应设计文档同步实际接线范围。

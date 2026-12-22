@@ -201,11 +201,76 @@ pub async fn save_state(
 
 /// Stat a path; returns None on ENOENT, propagates other errors.
 async fn stat_path(path: &Path) -> Result<Option<std::fs::Metadata>, CheckpointError> {
-    match tokio::fs::metadata(path).await {
+    match tokio::fs::symlink_metadata(path).await {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Box::new(e)),
     }
+}
+
+/// 检查路径组件没有被替换成符号链接，且目标是普通单链接文件。
+async fn rewind_target_is_safe(path: &Path) -> Result<bool, CheckpointError> {
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if parent == current {
+            break;
+        }
+        match tokio::fs::symlink_metadata(parent).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Box::new(error)),
+        }
+        current = parent;
+    }
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() > 1 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(Box::new(error)),
+    }
+}
+
+/// 外部改动不属于 checkpoint：仅允许恢复当前内容仍等于某个已记录版本的文件。
+async fn matches_recorded_version(
+    file_path: &Path,
+    tracking_path: &str,
+    state: &FileHistoryState,
+    session_id: &str,
+) -> Result<bool, CheckpointError> {
+    let current = match tokio::fs::read(file_path).await {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(Box::new(error)),
+    };
+    for backup in state
+        .snapshots
+        .iter()
+        .filter_map(|snapshot| snapshot.tracked_file_backups.get(tracking_path))
+    {
+        let Some(name) = backup.backup_file_name.as_deref() else {
+            continue;
+        };
+        let path = resolve_backup_path(name, session_id)?;
+        match tokio::fs::read(path).await {
+            Ok(contents) if contents == current => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Box::new(error)),
+        }
+    }
+    Ok(false)
 }
 
 /// Create a backup of the file at `file_path`. If the file does not exist,
@@ -275,6 +340,13 @@ pub async fn restore_backup(
     backup_file_name: &str,
     session_id: &str,
 ) -> Result<(), CheckpointError> {
+    if !rewind_target_is_safe(file_path).await? {
+        log::warn!(
+            "FileHistory: [rewind] skipped unsafe target: {}",
+            file_path.display()
+        );
+        return Ok(());
+    }
     let backup_path = resolve_backup_path(backup_file_name, session_id)?;
     let backup_meta = stat_path(&backup_path).await?;
     if backup_meta.is_none() {
@@ -286,22 +358,18 @@ pub async fn restore_backup(
         return Ok(());
     }
 
+    let contents = tokio::fs::read(&backup_path).await?;
     if let Some(parent) = file_path.parent() {
-        if tokio::fs::metadata(parent).await.is_err() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
+        tokio::fs::create_dir_all(parent).await?;
     }
-
-    if let Err(e) = tokio::fs::copy(&backup_path, file_path).await {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            if let Some(parent) = file_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::copy(&backup_path, file_path).await?;
-        } else {
-            return Err(Box::new(e));
-        }
+    if !rewind_target_is_safe(file_path).await? {
+        log::warn!(
+            "FileHistory: [rewind] skipped target changed during restore: {}",
+            file_path.display()
+        );
+        return Ok(());
     }
+    crate::core::utils::atomic_file::atomic_write_async(file_path, &contents).await?;
 
     #[cfg(unix)]
     {
@@ -506,6 +574,13 @@ pub async fn make_snapshot(
 
     for tracking_path in state.tracked_files.iter() {
         let file_path = maybe_expand_file_path(tracking_path);
+        if !rewind_target_is_safe(&file_path).await? {
+            log::warn!(
+                "FileHistory: [rewind] skipped unsafe target: {}",
+                file_path.display()
+            );
+            continue;
+        }
         let latest_backup = most_recent
             .as_ref()
             .and_then(|s| s.tracked_file_backups.get(tracking_path));
@@ -605,7 +680,9 @@ pub async fn apply_snapshot(
             }
             // null = file did not exist → delete if present.
             Some(None) => {
-                if file_path.exists() {
+                if file_path.exists()
+                    && matches_recorded_version(&file_path, tracking_path, &state, &sid).await?
+                {
                     if let Err(e) = tokio::fs::remove_file(&file_path).await {
                         if e.kind() != std::io::ErrorKind::NotFound {
                             log::warn!(
@@ -622,6 +699,13 @@ pub async fn apply_snapshot(
             // string = restore from backup if changed.
             Some(Some(name)) => {
                 if check_origin_file_changed(&file_path, &name, &sid).await? {
+                    if !matches_recorded_version(&file_path, tracking_path, &state, &sid).await? {
+                        log::warn!(
+                            "FileHistory: [rewind] skipped externally modified file: {}",
+                            file_path.display()
+                        );
+                        continue;
+                    }
                     restore_backup(&file_path, &name, &sid).await?;
                     changed.push(file_path.to_string_lossy().to_string());
                 }
@@ -864,6 +948,12 @@ mod tests {
             // Sanity: file is now v2.
             assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "version 2");
 
+            // Record the post-edit version so rewind can distinguish a managed
+            // agent edit from an unrelated user edit.
+            make_snapshot(Some(11), Some("turn_end"), Some("test_session"))
+                .await
+                .expect("post-edit snapshot");
+
             let changed = rewind(&snap_id, Some("test_session"))
                 .await
                 .expect("rewind");
@@ -891,12 +981,61 @@ mod tests {
             // Create the file after snapshot.
             std::fs::write(&file_path, "created later").unwrap();
             assert!(file_path.exists());
+            make_snapshot(Some(21), Some("turn_end"), Some("test_session"))
+                .await
+                .expect("post-create snapshot");
 
             let changed = rewind(&snap_id, Some("test_session"))
                 .await
                 .expect("rewind");
             assert!(changed.iter().any(|p| p.contains("new.txt")));
             assert!(!file_path.exists(), "file should be deleted by rewind");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rewind_preserves_external_edits_not_recorded_in_history() {
+        with_test_project(true, |td| async move {
+            let file_path = td.path().join("user-edit.txt");
+            std::fs::write(&file_path, "agent baseline").unwrap();
+            let snapshot_id = track_edit(&file_path, Some(1), None, Some("test_session"))
+                .await
+                .expect("track")
+                .expect("snapshot");
+            std::fs::write(&file_path, "user's later edit").unwrap();
+
+            let changed = rewind(&snapshot_id, Some("test_session"))
+                .await
+                .expect("rewind");
+            assert!(changed.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(file_path).unwrap(),
+                "user's later edit"
+            );
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewind_skips_symlink_targets() {
+        use std::os::unix::fs::symlink;
+        with_test_project(true, |td| async move {
+            let outside = td.path().join("outside.txt");
+            let linked = td.path().join("linked.txt");
+            std::fs::write(&outside, "outside v1").unwrap();
+            let snapshot_id = track_edit(&linked, Some(1), None, Some("test_session"))
+                .await
+                .expect("track")
+                .expect("snapshot");
+            symlink(&outside, &linked).unwrap();
+
+            let changed = rewind(&snapshot_id, Some("test_session"))
+                .await
+                .expect("rewind");
+            assert!(changed.is_empty());
+            assert_eq!(std::fs::read_to_string(outside).unwrap(), "outside v1");
         })
         .await;
     }
