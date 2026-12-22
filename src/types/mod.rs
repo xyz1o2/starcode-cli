@@ -1601,7 +1601,19 @@ pub struct QuestionInstallation {
     pub reason: String,
     pub command: String,
     pub scope: String,
+    #[serde(
+        default,
+        rename = "installOption",
+        alias = "install_option",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub install_option: String,
+    #[serde(
+        default,
+        rename = "skipOption",
+        alias = "skip_option",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub skip_option: String,
 }
 

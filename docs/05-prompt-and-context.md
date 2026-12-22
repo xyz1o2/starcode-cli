@@ -58,6 +58,18 @@
 
 验收：摘要模板保留安全约束和来源边界，明确当前状态与未知结果，不再要求枚举全部用户消息。
 
+#### 2.6 Prompt cache 稳定性
+
+Anthropic 缓存按 `tools → system → messages` 的顺序匹配精确前缀；断点之前任意字节变化都会使该层及后续层换 key。当前接线的约束是：
+
+- `PromptBuilder` 将静态 system 前缀与项目/日期/输出风格等准静态后缀分开；动态 Git、检索结果和任务提醒放在当轮 user 上下文，不污染 system 前缀。
+- Anthropic wire 的断点修正位于最终 JSON transport 层：如果有多个 system block，断点放在**首个稳定 system block**，而不是会变化的最后一个 block；tools 和会话尾部仍由 rig 的 manual 模式处理。
+- `STAR_PROMPT_CACHE_ENABLED=0` 同时关闭 prompt builder 标记、Anthropic `prompt_caching` 和 Anthropic transport 断点修正。OpenAI-compatible 的非标准 `cache_control` 仍需另行设置 `STAR_OPENAI_PROMPT_CACHE=1`；官方 OpenAI 路径保持关闭。
+- 工具定义、模型/思考参数、provider 切换、MCP/plugin 工具注册变化仍可能使对应缓存层失效，这是 provider 的精确前缀语义，不应伪称为缓存 miss bug。
+- `StarUsage` 保留 provider 是否明确返回缓存字段的来源信息；显式 `0` 与“没有该字段”不再混为一谈。没有 provider usage 时不计算命中率。
+
+本节依据 Anthropic 官方 [Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) 与 [Tool use with prompt caching](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-use-with-prompt-caching)（核查日期：2026-12-22）。官方说明缓存匹配要求断点前内容逐字节一致，变化内容不能放在复用断点之前；因此单靠设置 `cache_control` 不能保证高命中率，必须同时保证 tools、system 和消息前缀稳定。
+
 ### 3. 验证分层
 
 #### 本地回归

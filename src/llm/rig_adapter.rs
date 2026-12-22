@@ -514,8 +514,7 @@ fn build_star_response(result: CompletionResult) -> StarResponse {
 
 /// Convert rig Usage to StarUsage.
 ///
-/// 0.46 的 Usage 全是 `Option<u64>`：缺字段就是 None，与显式 0 无法区分。
-/// 缓存遥测只在服务端真的报了非零值时标记 provenance。
+/// 0.46 的 Usage 用 `Option<u64>` 区分未报告（None）与显式零值（Some(0)）。
 fn convert_usage(usage: &rig_core::completion::request::Usage) -> StarUsage {
     let u64_or_0 = |v: Option<u64>| v.unwrap_or(0);
     let cached = u64_or_0(usage.cached_input_tokens);
@@ -527,8 +526,8 @@ fn convert_usage(usage: &rig_core::completion::request::Usage) -> StarUsage {
         cache_read_tokens: cached as u32,
         cache_creation_tokens: cache_creation as u32,
         // Preserve explicit zeroes: rig keeps None (unreported) distinct from Some(0).
-        cache_telemetry_reported:
-            usage.cached_input_tokens.is_some() || usage.cache_creation_input_tokens.is_some(),
+        cache_telemetry_reported: usage.cached_input_tokens.is_some()
+            || usage.cache_creation_input_tokens.is_some(),
     }
 }
 
@@ -875,22 +874,17 @@ async fn rig_anthropic_complete(
     base_url: Option<&str>,
     request: CompletionRequest,
 ) -> Result<CompletionResult, LlmError> {
-    let caching_enabled = crate::agent::prompt_builder::prompt_cache_enabled();
+    let caching_enabled = crate::agent::prompt_cache_enabled();
     let wire = anthropic_caching_wire(
         anthropic_config(api_key, base_url).completion(model),
         caching_enabled,
     );
     let client = rig_core::Model::new(
         wire,
-        if caching_enabled {
-            crate::llm::prompt_cache_ext::patched_anthropic_transport(
-                crate::llm::build_rig_http_client(),
-            )
-        } else {
-            rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(
-                crate::llm::build_rig_http_client(),
-            ))
-        },
+        crate::llm::prompt_cache_ext::patched_anthropic_transport(
+            crate::llm::build_rig_http_client(),
+            caching_enabled,
+        ),
     );
     let response = client
         .call(request)
@@ -908,22 +902,17 @@ async fn rig_anthropic_stream(
     base_url: Option<&str>,
     request: CompletionRequest,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, LlmError>> + Send + Sync>>, LlmError> {
-    let caching_enabled = crate::agent::prompt_builder::prompt_cache_enabled();
+    let caching_enabled = crate::agent::prompt_cache_enabled();
     let wire = anthropic_caching_wire(
         anthropic_config(api_key, base_url).completion(model),
         caching_enabled,
     );
     let client = rig_core::Model::new(
         wire,
-        if caching_enabled {
-            crate::llm::prompt_cache_ext::patched_anthropic_transport(
-                crate::llm::build_rig_http_client(),
-            )
-        } else {
-            rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(
-                crate::llm::build_rig_http_client(),
-            ))
-        },
+        crate::llm::prompt_cache_ext::patched_anthropic_transport(
+            crate::llm::build_rig_http_client(),
+            caching_enabled,
+        ),
     );
     // Anthropic 的流式 wire 类型不同，单独起流（复用同一个驱动循环）。
     let streamed = client
@@ -1220,17 +1209,17 @@ mod tests {
         );
     }
 
-    /// 端到端锁死 Anthropic 缓存断点：`anthropic_caching_wire` 开关 + rig 的
-    /// 标记逻辑，必须把 `cache_control` 真落进**发上线的请求体**里——
-    /// system 末块、tools 末项、最后一条 user 消息各一个。2026-11-12 排查
-    /// magpie 冒烟 `cache_creation=0` 时补上：wire 开关是通的，缺的是
-    /// 请求里的验证。
+    /// 验证 Anthropic 最终请求的缓存断点：工具和会话尾部保留 rig 标记，
+    /// system 断点由发送前的 transport 修正到首个稳定块。
     #[test]
     fn anthropic_caching_wire_marks_breakpoints_in_the_real_request() {
         let mut request = CompletionRequest::new(Message::user("hello"));
         request
             .chat_history
-            .insert(0, Arc::new(Message::system("You are a coding agent.")));
+            .insert(0, Arc::new(Message::system("Stable coding instructions.")));
+        request
+            .chat_history
+            .insert(1, Arc::new(Message::system("Daily project context.")));
         request.tools = vec![Arc::new(ToolDefinition {
             name: ToolName::new("Read").expect("non-empty"),
             description: "read a file".to_string(),
@@ -1249,16 +1238,23 @@ mod tests {
             rig_core::wire::Body::Bytes(bytes) => bytes.to_vec(),
             other => panic!("anthropic body should be bytes, got {other:?}"),
         };
-        let body: serde_json::Value =
+        let mut body: serde_json::Value =
             serde_json::from_slice(&bytes).expect("anthropic request should serialize");
+        crate::llm::prompt_cache_ext::apply_anthropic_stable_system_prefix(&mut body);
 
-        // system 末块有断点。
+        // 首个稳定 system 块有断点，准静态后缀没有。
         let system = body
             .get("system")
             .and_then(|v| v.as_array())
             .expect("system should be an array of blocks");
-        let system_marked = system.last().and_then(|b| b.get("cache_control")).is_some();
-        assert!(system_marked, "system 末块必须带 cache_control: {body}");
+        assert!(
+            system[0].get("cache_control").is_some(),
+            "首个 system 块必须带断点: {body}"
+        );
+        assert!(
+            system[1].get("cache_control").is_none(),
+            "准静态 system 块不应带断点: {body}"
+        );
 
         // tools 末项有断点。
         let tools_marked = body["tools"]
@@ -1281,6 +1277,59 @@ mod tests {
             last_message_marked,
             "最后一条消息必须带移动断点（0.46 的 manual 模式补打）"
         );
+    }
+
+    #[test]
+    fn anthropic_cache_disabled_omits_all_cache_markers() {
+        let mut request = CompletionRequest::new(Message::user("hello"));
+        request
+            .chat_history
+            .insert(0, Arc::new(Message::system("Stable instructions.")));
+        request.tools = vec![Arc::new(ToolDefinition {
+            name: ToolName::new("Read").expect("non-empty"),
+            description: "read a file".to_string(),
+            parameters: serde_json::json!({"type": "object"}),
+            annotations: Default::default(),
+        })];
+        request.max_tokens = Some(64);
+
+        let config = anthropic::AnthropicConfig::new("test-key");
+        let wire = anthropic_caching_wire(config.completion("some-model"), false);
+        let encoded = wire
+            .encode(request, rig_core::wire::Mode::Unary)
+            .expect("Anthropic request should encode with caching disabled");
+        let bytes = match encoded.request.body() {
+            rig_core::wire::Body::Bytes(bytes) => bytes.to_vec(),
+            other => panic!("Anthropic body should be bytes, got {other:?}"),
+        };
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("Anthropic request should serialize");
+        assert_eq!(body["system"][0].get("cache_control"), None);
+        assert_eq!(body["tools"][0].get("cache_control"), None);
+        assert_eq!(body["messages"][0]["content"][0].get("cache_control"), None);
+    }
+
+    #[test]
+    fn anthropic_prompt_cache_switch_controls_the_wire_flag() {
+        let config = anthropic::AnthropicConfig::new("test-key");
+        assert!(anthropic_caching_wire(config.completion("some-model"), true).prompt_caching);
+        assert!(!anthropic_caching_wire(config.completion("some-model"), false).prompt_caching);
+    }
+
+    #[test]
+    fn cache_usage_distinguishes_explicit_zero_from_unreported() {
+        use rig_core::completion::request::Usage;
+        let reported_zero = convert_usage(
+            &Usage::new()
+                .cached_input_tokens(0)
+                .cache_creation_input_tokens(0),
+        );
+        assert!(reported_zero.cache_telemetry_reported);
+        assert_eq!(crate::types::cache_hit_rate(&reported_zero), None);
+
+        let unreported = convert_usage(&Usage::default());
+        assert!(!unreported.cache_telemetry_reported);
+        assert_eq!(crate::types::cache_hit_rate(&unreported), None);
     }
 
     // ── 调用级 effort：请求体真的带上了吗 ──────────────────────────

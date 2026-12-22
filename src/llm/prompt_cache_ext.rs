@@ -209,12 +209,19 @@ impl<H> PatchTransport<H> {
     pub fn new(inner: H, enabled: bool) -> Self {
         Self {
             inner,
-            patch: if enabled { CachePatch::OpenAiCompatible } else { CachePatch::None },
+            patch: if enabled {
+                CachePatch::OpenAiCompatible
+            } else {
+                CachePatch::None
+            },
         }
     }
 
     pub fn anthropic_stable_system_prefix(inner: H) -> Self {
-        Self { inner, patch: CachePatch::AnthropicStableSystemPrefix }
+        Self {
+            inner,
+            patch: CachePatch::AnthropicStableSystemPrefix,
+        }
     }
 }
 
@@ -258,9 +265,7 @@ fn patch_request(
         .map_err(|e| format!("patching cache breakpoints: chat body is not JSON: {e}"))?;
     match patch {
         CachePatch::OpenAiCompatible => apply_cache_breakpoints(&mut value),
-        CachePatch::AnthropicStableSystemPrefix => {
-            apply_anthropic_stable_system_prefix(&mut value)
-        }
+        CachePatch::AnthropicStableSystemPrefix => apply_anthropic_stable_system_prefix(&mut value),
         CachePatch::None => {}
     }
     let patched = serde_json::to_vec(&value)
@@ -272,14 +277,23 @@ fn patch_request(
 /// rig 0.46 的 manual caching 默认给最后一个 system block 加断点。StarCode
 /// 的最后一个 block 是每轮可变的准静态后缀；把它移到首个稳定 system block，
 /// 保留 rig 在 tools 和会话尾部加的断点。
-fn apply_anthropic_stable_system_prefix(body: &mut serde_json::Value) {
-    let Some(system) = body.get_mut("system").and_then(serde_json::Value::as_array_mut) else {
+pub(super) fn apply_anthropic_stable_system_prefix(body: &mut serde_json::Value) {
+    let Some(system) = body
+        .get_mut("system")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
         return;
     };
-    for block in system.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+    for block in system
+        .iter_mut()
+        .filter_map(serde_json::Value::as_object_mut)
+    {
         block.remove("cache_control");
     }
-    if let Some(first) = system.first_mut().and_then(serde_json::Value::as_object_mut) {
+    if let Some(first) = system
+        .first_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
         first.insert("cache_control".to_string(), ephemeral());
     }
 }
@@ -299,9 +313,14 @@ pub fn patched_transport(
 
 pub fn patched_anthropic_transport(
     client: reqwest::Client,
+    enabled: bool,
 ) -> PatchTransport<rig_core::http_client::DynHttpClient> {
     let http = rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(client));
-    PatchTransport::anthropic_stable_system_prefix(http)
+    if enabled {
+        PatchTransport::anthropic_stable_system_prefix(http)
+    } else {
+        PatchTransport::new(http, false)
+    }
 }
 
 // 编码失败路径的类型。
@@ -355,7 +374,10 @@ mod tests {
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert!(body["system"][1].get("cache_control").is_none());
         assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
-        assert_eq!(body["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
     }
 
     #[test]

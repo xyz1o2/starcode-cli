@@ -318,6 +318,19 @@ impl BaseDeclarativeTool for AskUserQuestionTool {
                     "type": "boolean",
                     "description": "If true, the user can select multiple options. Defaults to false (single selection)."
                 }
+                ,"installation": {
+                    "type": "object",
+                    "description": "Optional installation details for a dependency question.",
+                    "properties": {
+                        "packages": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                        "reason": {"type": "string"},
+                        "command": {"type": "string"},
+                        "scope": {"type": "string"},
+                        "installOption": {"type": "string"},
+                        "skipOption": {"type": "string"}
+                    },
+                    "required": ["packages", "reason", "command", "scope", "installOption", "skipOption"]
+                }
             },
             "anyOf": [
                 {"required": ["questions"]},
@@ -367,11 +380,13 @@ impl AskUserQuestionInvocation {
                     "\nInstallation details (selection does not grant execution permission):\n",
                 );
                 prompt.push_str(&format!(
-                    "- Packages: {}\n- Reason: {}\n- Command: {}\n- Scope: {}\n",
+                    "- Packages: {}\n- Reason: {}\n- Command: {}\n- Scope: {}\n- Install option: {}\n- Skip option: {}\n",
                     installation.packages.join(", "),
                     installation.reason,
                     installation.command,
-                    installation.scope
+                    installation.scope,
+                    installation.install_option,
+                    installation.skip_option
                 ));
             }
             prompt.push('\n');
