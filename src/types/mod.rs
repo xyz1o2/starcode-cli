@@ -1728,62 +1728,47 @@ pub fn is_file_edit_tool(tool_name: &str) -> bool {
     crate::core::tools::constants::is_edit_tool_name(tool_name)
 }
 
-/// 只读 shell 命令 —— **所有审批模式**下都免确认。
-///
-/// "read-only commands"：*recognizes a built-in
-/// set of Bash commands as read-only and runs them without a permission prompt
-/// in **every mode***。
-///
-/// 之前这条只挂在 `acceptEdits` 模式上，于是 `default` 模式里连 `ls` / `cat` /
-/// `git status` 都要弹确认 —— 用户每轮都被问"就看一下目录也要批？"，正是
-/// 新版本把 auto 模式设为默认后大家抱怨的点。
-///
-/// 三条硬性拒绝条件，因为它们都能把"只读"变成写入：
-/// - 重定向 `>` / `<`：能改文件
-/// - 命令替换 `` ` `` / `$(`：真实命令藏在参数里，静态拆不出来
-/// - `;` `&&` `|` 分隔的**每一段**都得是只读程序 —— `ls && rm -rf /` 不能算只读
+/// Bash 的本地只读判定。审批模式、显式规则和敏感路径检查由调用方处理。
 pub fn is_readonly_fs_command(tool_name: &str, args: &serde_json::Value) -> bool {
+    tool_name == "Bash"
+        && args
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_readonly_shell_command)
+}
+
+/// 审批与风险提示共用命令边界。重定向、动态展开和无法静态分段的语法交回常规审批。
+pub(crate) fn is_readonly_shell_command(command: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty() || command.contains(['>', '<', '$', '`', '\r', '\0']) {
+        return false;
+    }
+    let chain = crate::core::policy::settings_rules::split_shell_segments(command);
+    chain.literal && chain.segments.iter().all(|segment| is_readonly_segment(segment))
+}
+
+fn is_readonly_segment(segment: &str) -> bool {
     const READONLY_FS_COMMANDS: &[&str] = &[
         "pwd", "ls", "ll", "cat", "head", "tail", "wc", "file", "stat", "find", "fd", "grep", "rg",
         "ag", "tree", "diff", "cmp", "which", "type", "du", "df", "basename", "dirname",
         "realpath", "readlink", "sort", "uniq", "cut", "column",
     ];
 
-    if tool_name != "Bash" {
-        return false;
+    let mut words = segment.split_ascii_whitespace();
+    let executable = words.next().unwrap_or_default();
+    // 只认内建 echo 的静态输出，例如 git 查询之间的 echo "---"。
+    if executable == "echo" {
+        return !segment.contains(['\\', '*', '?', '[', ']', '@']);
     }
-    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
-        return false;
-    };
-    let command = command.trim();
-    if command.is_empty() {
-        return false;
+    let program = executable
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(executable)
+        .trim_end_matches(".exe");
+    if program == "git" {
+        return is_readonly_git_command(words);
     }
-    if command.contains('>')
-        || command.contains('<')
-        || command.contains('`')
-        || command.contains("$(")
-    {
-        return false;
-    }
-    command
-        .split([';', '&', '|', '\n'])
-        // `&&` 被拆成两个 '&'，中间产生空段；空段不是命令，跳过。
-        .filter(|segment| !segment.trim().is_empty())
-        .all(|segment| {
-            let program = segment.split_whitespace().next().unwrap_or_default();
-            // `/usr/bin/ls`、`.\ls.exe` 都取最后一段路径
-            let program = program
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(program)
-                .trim_end_matches(".exe");
-            if READONLY_FS_COMMANDS.contains(&program) {
-                return true;
-            }
-            // `git` 单独放行不行 —— 它下面既有 `status` 也有 `push`/`reset --hard`。
-            is_readonly_git_command(segment)
-        })
+    READONLY_FS_COMMANDS.contains(&program)
 }
 
 /// `git` 的**只读**子命令。
@@ -1809,22 +1794,20 @@ const READONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "annotate",
 ];
 
-/// `git` 命令是否只读（只放行上面的子命令白名单）。
-fn is_readonly_git_command(segment: &str) -> bool {
-    let mut words = segment.split_whitespace();
-    let program = words.next().unwrap_or_default();
-    let program = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(program)
-        .trim_end_matches(".exe");
-    if program != "git" {
+/// log / diff / show 可以指定输出文件，grep 还能启动自定义分页器。
+fn is_readonly_git_command(mut words: std::str::SplitAsciiWhitespace<'_>) -> bool {
+    let Some(subcommand) = words.next() else {
         return false;
-    }
-    match words.next() {
-        Some(sub) => READONLY_GIT_SUBCOMMANDS.contains(&sub),
-        None => false,
-    }
+    };
+    READONLY_GIT_SUBCOMMANDS.contains(&subcommand)
+        && words.all(|arg| {
+            let arg = arg.replace(['\'', '"', '\\'], "");
+            !arg.starts_with("--out")
+                && !arg.starts_with("--ext-diff")
+                && !arg.starts_with("--textconv")
+                && !(subcommand == "grep"
+                    && (arg.starts_with("--open-files-in-pager") || arg.starts_with("-O")))
+        })
 }
 
 /// Model information with provider details

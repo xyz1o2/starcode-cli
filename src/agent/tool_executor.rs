@@ -4561,6 +4561,59 @@ mod tests {
         assert!(!denied.display_output().contains("child content"));
     }
 
+    /// Auto 无分类器时，通过真实 Bash 执行带分隔文本的只读 Git 命令链。
+    #[tokio::test]
+    async fn auto_readonly_bash_chain_runs_without_a_prompt() {
+        use crate::core::policy::{ApprovalMode, PolicyEngineConfig};
+        let (executor, bus, _, temp) = hook_gate(PolicyEngineConfig {
+            approval_mode: Some(ApprovalMode::Auto),
+            ..Default::default()
+        });
+        executor.tool_registry.register_tool(Arc::new(
+            crate::core::tools::shell::ShellTool::new(executor.config.clone(), None),
+        ));
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "fixture-commit",
+            ],
+        ] {
+            let mut git = tokio::process::Command::new("git");
+            crate::agent::worktree::clear_git_repository_env(&mut git);
+            let output = git.current_dir(temp.path()).args(args).output().await.unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+
+        let mut events = bus.subscribe();
+        let responder = tokio::spawn(respond_to_each_confirmation(
+            bus,
+            vec![crate::types::ToolConfirmationOutcome::Cancel],
+        ));
+        let call = StarToolCall {
+            id: "readonly-chain".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Bash".into(),
+                arguments: json!({"command": r#"git status --short && echo "---" && git log --oneline -3"#}).to_string(),
+            },
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            executor.execute(&call, None, None),
+        )
+        .await
+        .expect("Bash must not wait for a decision");
+        responder.abort();
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, Message::ToolConfirmationRequest(_)));
+        }
+        assert!(result.success, "{result:?}");
+        let display = result.display_output();
+        assert!(display.lines().any(|line| line == "---"), "{display}");
+        assert!(display.contains("fixture-commit"), "{display}");
+    }
+
     /// 真实 Bash 经审批执行失败后，界面和模型各自保留完整诊断。
     #[cfg(unix)]
     #[tokio::test]

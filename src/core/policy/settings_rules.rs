@@ -176,7 +176,7 @@ fn command_specifier_matches(spec: &str, args: &Value, strict: bool) -> bool {
     let Some(command) = extract_command_arg(args) else {
         return false;
     };
-    let segments = split_shell_segments(&command);
+    let segments = split_shell_segments(&command).segments;
     if segments.is_empty() {
         return false;
     }
@@ -200,18 +200,31 @@ fn extract_command_arg(args: &Value) -> Option<String> {
         .map(|v| v.to_string())
 }
 
+/// 规则匹配保留所有可见段。只读审批还要求整条命令的边界和参数都是静态的。
+pub(crate) struct ShellSegments {
+    pub segments: Vec<String>,
+    pub literal: bool,
+}
+
 /// 按 `&&` `||` `;` `|` 和换行切分；引号与转义内部的分隔符不算分隔符。
-fn split_shell_segments(command: &str) -> Vec<String> {
+pub(crate) fn split_shell_segments(command: &str) -> ShellSegments {
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut literal = true;
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' if quote != Some('\'') => {
                 current.push(c);
                 if let Some(next) = chars.next() {
+                    // PowerShell 与 sh 对反斜杠转义的解释不同。
+                    if matches!(next, '\'' | '"' | '&' | '|' | ';' | '\n' | '\r') {
+                        literal = false;
+                    }
                     current.push(next);
+                } else {
+                    literal = false;
                 }
             }
             '\'' | '"' => {
@@ -223,17 +236,31 @@ fn split_shell_segments(command: &str) -> Vec<String> {
                 current.push(c);
             }
             '&' | '|' if quote.is_none() => {
+                if current.trim().is_empty() {
+                    literal = false;
+                }
                 if chars.peek() == Some(&c) {
                     chars.next();
+                } else if c == '&' {
+                    literal = false;
                 }
                 push_segment(&mut segments, &mut current);
             }
-            ';' | '\n' if quote.is_none() => push_segment(&mut segments, &mut current),
+            ';' | '\n' if quote.is_none() => {
+                literal &= !current.trim().is_empty();
+                push_segment(&mut segments, &mut current);
+            }
+            // sh 分组、PowerShell 表达式与注释会改变实际执行的命令边界。
+            '(' | ')' | '{' | '}' | '#' if quote.is_none() => {
+                literal = false;
+                current.push(c);
+            }
             _ => current.push(c),
         }
     }
+    literal &= quote.is_none() && !current.trim().is_empty();
     push_segment(&mut segments, &mut current);
-    segments
+    ShellSegments { segments, literal }
 }
 
 fn push_segment(segments: &mut Vec<String>, current: &mut String) {
