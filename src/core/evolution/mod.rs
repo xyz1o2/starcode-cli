@@ -245,14 +245,12 @@ impl EvolutionStore {
                 .then_with(|| right.run_count.cmp(&left.run_count))
                 .then_with(|| left.subject.cmp(&right.subject))
         });
-        let existing_rules = self
-            .load_playbook()
-            .map(|playbook| playbook.rules)
-            .unwrap_or_default();
+        let existing_rules = self.load_playbook()?.rules;
         let mut existing_guidances: Vec<String> = self
-            .list_candidates()
-            .map(|candidates| candidates.iter().map(|c| c.guidance.clone()).collect())
-            .unwrap_or_default();
+            .list_candidates()?
+            .iter()
+            .map(|candidate| candidate.guidance.clone())
+            .collect();
 
         let mut created = Vec::new();
         for cluster in clusters {
@@ -358,10 +356,10 @@ impl EvolutionStore {
         if !path.exists() {
             return Err(format!("candidate not found: {id}"));
         }
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.len() > MAX_CANDIDATE_FILE_BYTES {
-                return Err(format!("candidate file is too large: {id}"));
-            }
+        let meta = std::fs::metadata(&path)
+            .map_err(|error| format!("failed to stat candidate {id}: {error}"))?;
+        if meta.len() > MAX_CANDIDATE_FILE_BYTES {
+            return Err(format!("candidate file is too large: {id}"));
         }
         let content = std::fs::read_to_string(&path)
             .map_err(|error| format!("failed to read candidate {id}: {error}"))?;
@@ -385,9 +383,7 @@ impl EvolutionStore {
             let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
-            if let Ok(candidate) = self.load_candidate(id) {
-                candidates.push(candidate);
-            }
+            candidates.push(self.load_candidate(id)?);
         }
         candidates.sort_by(|left, right| {
             left.created_at
@@ -615,8 +611,8 @@ impl EvolutionStore {
             .map(|entry| entry.ts)
     }
 
-    /// 读取线上监测状态；不存在或损坏时回到默认。
-    pub fn load_monitor_state(&self) -> monitor::MonitorState {
+    /// 读取线上监测状态；文件不存在时回到默认，损坏或不可读时返回错误。
+    pub fn load_monitor_state(&self) -> Result<monitor::MonitorState, String> {
         monitor::load_state(&self.project_root)
     }
 
@@ -1213,7 +1209,7 @@ mod tests {
             store.version_applied_at(applied.to_version),
             Some(entry.ts.clone())
         );
-        assert_eq!(store.load_monitor_state().auto_rollbacks, 0);
+        assert_eq!(store.load_monitor_state().expect("state").auto_rollbacks, 0);
         assert_eq!(store.journal_path(), resolve_journal_path(dir.path()));
     }
 

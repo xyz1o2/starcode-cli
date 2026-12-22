@@ -235,8 +235,8 @@ Phase 0/1 改造：
 
 ### Phase 2（已实现：按回合触发的线上监测与受控自动回滚）
 
-- 设置 `STAR_EVOLUTION_MONITOR_ENABLED=1` 后，每个用户回合终态落盘时自动检查当前 playbook 版本；文件诊断在 `spawn_blocking` 中运行，状态写在 `.star/evolution/monitor.json`。
-- 监测按发布前后时间窗比较成功率、失败簇、每成功任务 token 与平均回合数；样本不足时不判定回归。阈值可由 `STAR_EVOLUTION_MONITOR_MAX_SUCCESS_DROP`、`STAR_EVOLUTION_MONITOR_MAX_FAILURE_GROWTH`、`STAR_EVOLUTION_MONITOR_MAX_TOKEN_GROWTH`、`STAR_EVOLUTION_MONITOR_MAX_TURN_GROWTH` 配置。
+- 设置 `STAR_EVOLUTION_MONITOR_ENABLED=1` 后，每个用户回合终态落盘时尝试检查当前 playbook 版本；同一版本默认至少间隔 60 秒，可通过 `STAR_EVOLUTION_MONITOR_CHECK_INTERVAL_SECS` 设置正整数秒数。发布新版本后不受旧版本检查时间限制。文件诊断在 `spawn_blocking` 中运行，状态写在 `.star/evolution/monitor.json`；状态损坏或不可读时返回错误，不会静默重置。
+- 手动命令和自动检查共用报告计算与持久化逻辑；每次报告只读取一次 Journal。监测按发布前后时间窗比较成功率、失败簇、每成功任务 token 与平均回合数，只统计窗口内有 `run_finished` 的运行，排除未结束运行的用量与回合；样本不足时不判定回归。阈值可由 `STAR_EVOLUTION_MONITOR_MAX_SUCCESS_DROP`、`STAR_EVOLUTION_MONITOR_MAX_FAILURE_GROWTH`、`STAR_EVOLUTION_MONITOR_MAX_TOKEN_GROWTH`、`STAR_EVOLUTION_MONITOR_MAX_TURN_GROWTH` 配置。
 - 显著回归默认只记录和报告；设置 `STAR_EVOLUTION_MONITOR_AUTO_ROLLBACK=1` 或手动执行 `/evolve monitor --auto-rollback` 才触发单步回滚，同一版本最多自动回滚一次。
 - `STAR_RUNTIME_JOURNAL_MAX_BYTES`、`STAR_RUNTIME_JOURNAL_KEEP` 与 `STAR_RUNTIME_JOURNAL_TRACE_SAMPLE_PERCENT` 控制本地容量、轮转保留数和低价值 trace 采样；不向远端发送。
 

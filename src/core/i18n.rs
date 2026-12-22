@@ -490,6 +490,8 @@ mod tests {
         "ui/events/input/palette_action.rs",
         "ui/services/subagent_models.rs",
         "ui/components/palette/subagent_models.rs",
+        "commands/evolve.rs",
+        "commands/evolve/render.rs",
     ];
 
     /// `t1(...)` 调用点的单遍词法扫描器。

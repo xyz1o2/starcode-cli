@@ -32,6 +32,8 @@ pub const DEFAULT_MAX_TOKEN_GROWTH: f64 = 1.5;
 pub const DEFAULT_MAX_TURN_GROWTH: f64 = 1.5;
 /// 监测状态里保留的历史报告条数。
 pub const MAX_MONITOR_HISTORY: usize = 5;
+/// 自动监测的最短检查间隔（秒）。
+pub const DEFAULT_CHECK_INTERVAL_SECS: u64 = 60;
 
 static MONITOR_CHECK_LOCK: Mutex<()> = Mutex::new(());
 
@@ -45,6 +47,7 @@ pub struct MonitorConfig {
     pub max_failure_growth: f64,
     pub max_token_growth: f64,
     pub max_turn_growth: f64,
+    pub check_interval_secs: u64,
     pub auto_rollback: bool,
 }
 
@@ -58,6 +61,7 @@ impl Default for MonitorConfig {
             max_failure_growth: DEFAULT_MAX_FAILURE_GROWTH,
             max_token_growth: DEFAULT_MAX_TOKEN_GROWTH,
             max_turn_growth: DEFAULT_MAX_TURN_GROWTH,
+            check_interval_secs: DEFAULT_CHECK_INTERVAL_SECS,
             auto_rollback: false,
         }
     }
@@ -88,6 +92,10 @@ impl MonitorConfig {
         config.max_turn_growth = env_f64(
             "STAR_EVOLUTION_MONITOR_MAX_TURN_GROWTH",
             config.max_turn_growth,
+        );
+        config.check_interval_secs = env_u64(
+            "STAR_EVOLUTION_MONITOR_CHECK_INTERVAL_SECS",
+            config.check_interval_secs,
         );
         config.auto_rollback = env_bool("STAR_EVOLUTION_MONITOR_AUTO_ROLLBACK", false);
         config.baseline_hours = config.baseline_hours.max(1);
@@ -227,46 +235,108 @@ pub fn check_latest_version(
     if playbook.version == 0 {
         return Ok(None);
     }
-    let Some(applied_at) = store.version_applied_at(playbook.version) else {
+    let mut state = store.load_monitor_state()?;
+    if !check_interval_elapsed(&state, playbook.version, config.check_interval_secs) {
         return Ok(None);
+    }
+    let report = report_for_version(&store, playbook.version, config)?;
+    persist_report_locked(&store, &report, config, &mut state)?;
+    Ok(Some(report))
+}
+
+/// 为指定 playbook 版本生成监测报告；手动命令和自动触发共用此入口。
+pub fn report_for_version(
+    store: &crate::core::evolution::EvolutionStore,
+    version: u32,
+    config: &MonitorConfig,
+) -> Result<MonitorReport, String> {
+    let Some(applied_at) = store.version_applied_at(version) else {
+        return Ok(MonitorReport {
+            version,
+            applied_at: None,
+            baseline: None,
+            post: None,
+            decision: MonitorDecision {
+                regressed: false,
+                reasons: vec!["no changelog entry found for this version".to_string()],
+            },
+            checked_at: Utc::now().to_rfc3339(),
+        });
     };
     let applied = applied_at
         .parse::<chrono::DateTime<chrono::Utc>>()
         .map_err(|error| format!("invalid playbook timestamp {applied_at}: {error}"))?;
-    let journal_path = store.journal_path();
-    let baseline = collect_metrics(
-        &journal_path,
+    let now = Utc::now();
+    let journal_events = read_journal(&store.journal_path()).events;
+    let baseline = collect_metrics_from_events(
+        &journal_events,
         applied - Duration::hours(config.baseline_hours),
         applied,
         "baseline",
     );
-    let post = collect_metrics(
-        &journal_path,
+    let post = collect_metrics_from_events(
+        &journal_events,
         applied,
-        Utc::now().min(applied + Duration::hours(config.post_hours)),
+        now.min(applied + Duration::hours(config.post_hours)),
         "post",
     );
-    let report = MonitorReport {
-        version: playbook.version,
+    Ok(MonitorReport {
+        version,
         applied_at: Some(applied.to_rfc3339()),
         decision: evaluate_regression(&baseline, &post, config),
         baseline: Some(baseline),
         post: Some(post),
-        checked_at: Utc::now().to_rfc3339(),
-    };
+        checked_at: now.to_rfc3339(),
+    })
+}
 
-    let mut state = store.load_monitor_state();
-    let already_rolled_back = state.last_auto_rollback_from_version == Some(playbook.version);
-    state.last_checked_version = Some(playbook.version);
+/// 持久化报告，并在策略允许时执行一次自动回滚。
+pub fn persist_report(
+    store: &crate::core::evolution::EvolutionStore,
+    report: &MonitorReport,
+    config: &MonitorConfig,
+) -> Result<Option<crate::core::evolution::RollbackOutcome>, String> {
+    let _guard = MONITOR_CHECK_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = store.load_monitor_state()?;
+    persist_report_locked(store, report, config, &mut state)
+}
+
+fn persist_report_locked(
+    store: &crate::core::evolution::EvolutionStore,
+    report: &MonitorReport,
+    config: &MonitorConfig,
+    state: &mut MonitorState,
+) -> Result<Option<crate::core::evolution::RollbackOutcome>, String> {
+    let already_rolled_back = state.last_auto_rollback_from_version == Some(report.version);
+    state.last_checked_version = Some(report.version);
     state.last_checked_at = report.checked_at.clone();
     state.history.push(report.clone());
-    if report.decision.regressed && config.auto_rollback && !already_rolled_back {
-        store.rollback()?;
+    let rollback = if report.decision.regressed && config.auto_rollback && !already_rolled_back {
+        let outcome = store.rollback()?;
         state.auto_rollbacks = state.auto_rollbacks.saturating_add(1);
-        state.last_auto_rollback_from_version = Some(playbook.version);
+        state.last_auto_rollback_from_version = Some(report.version);
+        Some(outcome)
+    } else {
+        None
+    };
+    store.save_monitor_state(state)?;
+    Ok(rollback)
+}
+
+fn check_interval_elapsed(state: &MonitorState, version: u32, interval_secs: u64) -> bool {
+    if state.last_checked_version != Some(version) {
+        return true;
     }
-    store.save_monitor_state(&state)?;
-    Ok(Some(report))
+    let Some(last) = chrono::DateTime::parse_from_rfc3339(&state.last_checked_at).ok() else {
+        return true;
+    };
+    Utc::now()
+        .signed_duration_since(last.with_timezone(&Utc))
+        .to_std()
+        .map(|elapsed| elapsed.as_secs() >= interval_secs)
+        .unwrap_or(false)
 }
 
 /// 失败簇计数增幅：基线为 0 时，只要发布后出现失败就视为增长。
@@ -293,9 +363,27 @@ pub fn collect_metrics(
     to: chrono::DateTime<chrono::Utc>,
     window: &str,
 ) -> VersionMetrics {
-    let events = window_events(journal_path, from, to);
-    let mut runs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut successes = 0usize;
+    let events = read_journal(journal_path).events;
+    collect_metrics_from_events(&events, from, to, window)
+}
+
+fn collect_metrics_from_events(
+    all_events: &[JournalEvent],
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+    window: &str,
+) -> VersionMetrics {
+    let events: Vec<&JournalEvent> = all_events
+        .iter()
+        .filter(|event| {
+            event
+                .ts
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .map(|ts| ts >= from && ts < to)
+                .unwrap_or(false)
+        })
+        .collect();
+    let mut finished: BTreeMap<String, String> = BTreeMap::new();
     let mut tokens_by_run: BTreeMap<String, u64> = BTreeMap::new();
     let mut turns_by_run: BTreeMap<String, u32> = BTreeMap::new();
     let mut failure_clusters: BTreeMap<String, usize> = BTreeMap::new();
@@ -305,22 +393,13 @@ pub fn collect_metrics(
             let max_turn = turns_by_run.entry(event.run_id.clone()).or_insert(0);
             *max_turn = (*max_turn).max(turn);
         }
-        if event.event == "run_started" {
-            runs.insert(event.run_id.clone());
-        }
         if event.event == "run_finished" {
-            runs.insert(event.run_id.clone());
             let outcome = event
                 .data
                 .get("outcome")
                 .and_then(|value| value.as_str())
                 .unwrap_or("unknown");
-            if outcome == "success" {
-                successes += 1;
-            } else {
-                let cluster = format!("{}:{}", outcome, error_category_of(event));
-                *failure_clusters.entry(cluster).or_insert(0) += 1;
-            }
+            finished.insert(event.run_id.clone(), outcome.to_string());
         }
         if event.event == "usage" {
             let tokens = crate::core::observability::diagnostics::usage_total(&event.data);
@@ -330,23 +409,48 @@ pub fn collect_metrics(
         }
     }
 
-    let run_count = runs.len();
+    let run_count = finished.len();
+    let successes = finished
+        .values()
+        .filter(|outcome| outcome.as_str() == "success")
+        .count();
     let success_rate = if run_count == 0 {
         0.0
     } else {
         successes as f64 / run_count as f64 * 100.0
     };
-    let tokens_total: u64 = tokens_by_run.values().sum();
+    let tokens_total: u64 = finished
+        .keys()
+        .filter_map(|run_id| tokens_by_run.get(run_id))
+        .sum();
+    let successful_tokens: u64 = finished
+        .iter()
+        .filter(|(_, outcome)| outcome.as_str() == "success")
+        .filter_map(|(run_id, _)| tokens_by_run.get(run_id))
+        .sum();
+    for (run_id, outcome) in &finished {
+        if outcome != "success" {
+            let category = events
+                .iter()
+                .rev()
+                .find(|event| event.run_id == *run_id && event.event == "run_finished")
+                .map(|event| error_category_of(event))
+                .unwrap_or_else(|| "unknown".to_string());
+            let cluster = format!("{}:{}", outcome, category);
+            *failure_clusters.entry(cluster).or_insert(0) += 1;
+        }
+    }
     let tokens_per_success = if successes == 0 {
         0.0
     } else {
-        tokens_total as f64 / successes as f64
+        successful_tokens as f64 / successes as f64
     };
     let average_turns = if run_count == 0 {
         0.0
     } else {
-        turns_by_run
-            .values()
+        finished
+            .keys()
+            .filter_map(|run_id| turns_by_run.get(run_id))
             .map(|turn| u64::from(*turn))
             .sum::<u64>() as f64
             / run_count as f64
@@ -400,13 +504,23 @@ pub fn monitor_path(project_root: &Path) -> PathBuf {
         .join("monitor.json")
 }
 
-/// 读取监测状态；不存在或损坏时回到默认状态（不阻断监测）。
-pub fn load_state(project_root: &Path) -> MonitorState {
+/// 读取监测状态；文件不存在时返回默认状态，损坏或不可读时返回错误。
+pub fn load_state(project_root: &Path) -> Result<MonitorState, String> {
     let path = monitor_path(project_root);
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return MonitorState::default();
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MonitorState::default());
+        }
+        Err(error) => {
+            return Err(format!(
+                "failed to read monitor state {}: {error}",
+                path.display()
+            ));
+        }
     };
-    serde_json::from_str(&content).unwrap_or_default()
+    serde_json::from_str(&content)
+        .map_err(|error| format!("invalid monitor state {}: {error}", path.display()))
 }
 
 /// 原子写入监测状态；历史只保留最近 [`MAX_MONITOR_HISTORY`] 条。
@@ -500,6 +614,14 @@ fn env_usize(name: &str, fallback: usize) -> usize {
     std::env::var(name)
         .ok()
         .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(fallback)
+}
+
+fn env_u64(name: &str, fallback: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(fallback)
 }
@@ -623,10 +745,37 @@ mod tests {
     }
 
     #[test]
+    fn collect_metrics_excludes_runs_without_a_finished_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("journal.jsonl");
+        let journal = crate::core::observability::RuntimeJournal::for_path(path.clone());
+        let finished = crate::core::run_identity::RunId::root("finished", "s", "lead", None);
+        let unfinished = crate::core::run_identity::RunId::root("unfinished", "s", "lead", None);
+        journal.record(&finished, "run_started", None, json!({}));
+        journal.record(&finished, "usage", None, json!({"total_tokens": 100}));
+        journal.record(
+            &finished,
+            "run_finished",
+            None,
+            json!({"outcome": "success"}),
+        );
+        journal.record(&unfinished, "run_started", None, json!({}));
+        journal.record(&unfinished, "usage", None, json!({"total_tokens": 900}));
+        journal.flush();
+
+        let now = Utc::now();
+        let metrics = collect_metrics(&path, now - Duration::hours(1), now, "post");
+        assert_eq!(metrics.runs, 1);
+        assert_eq!(metrics.successes, 1);
+        assert_eq!(metrics.tokens_total, 100);
+        assert_eq!(metrics.tokens_per_success, 100.0);
+    }
+
+    #[test]
     fn state_round_trips_and_history_is_bounded() -> Result<(), String> {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut state = MonitorState::default();
-        assert_eq!(load_state(dir.path()), state);
+        assert_eq!(load_state(dir.path()).expect("default state"), state);
         for index in 0..(MAX_MONITOR_HISTORY + 2) {
             state.history.push(MonitorReport {
                 version: index as u32,
@@ -641,7 +790,7 @@ mod tests {
             });
         }
         save_state(dir.path(), &state)?;
-        let loaded = load_state(dir.path());
+        let loaded = load_state(dir.path()).expect("saved state");
         assert_eq!(loaded.history.len(), MAX_MONITOR_HISTORY);
         assert_eq!(
             loaded.history.last().expect("last").version,
@@ -667,5 +816,29 @@ mod tests {
         assert!(rendered.contains("regressed"));
         assert!(rendered.contains("success rate dropped"));
         assert!(rendered.contains("v3"));
+    }
+
+    #[test]
+    fn check_interval_is_version_scoped_and_handles_large_intervals() {
+        let state = MonitorState {
+            last_checked_version: Some(4),
+            last_checked_at: Utc::now().to_rfc3339(),
+            ..MonitorState::default()
+        };
+        assert!(!check_interval_elapsed(&state, 4, 60));
+        assert!(check_interval_elapsed(&state, 5, u64::MAX));
+        assert!(!check_interval_elapsed(&state, 4, u64::MAX));
+    }
+
+    #[test]
+    fn corrupt_monitor_state_returns_an_error() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = monitor_path(dir.path());
+        std::fs::create_dir_all(path.parent().ok_or("missing monitor parent")?)
+            .map_err(|error| error.to_string())?;
+        std::fs::write(&path, "not json").map_err(|error| error.to_string())?;
+        let error = load_state(dir.path()).expect_err("corrupt state must not reset silently");
+        assert!(error.contains("invalid monitor state"));
+        Ok(())
     }
 }

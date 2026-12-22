@@ -13,7 +13,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 
 pub const EVAL_SCHEMA_VERSION: u32 = 1;
 /// 单次评测子进程默认超时（秒）。
@@ -24,6 +25,8 @@ pub const MAX_EVAL_OUTPUT_CHARS: usize = 4000;
 pub const MAX_SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// 单个评测运行最多处理的任务数。
 pub const MAX_EVAL_TASKS: usize = 16;
+/// 每个评测子进程保留的 stdout / stderr 字节数；超出部分继续排空但不缓存。
+pub const MAX_EVAL_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// 任务类别：回归用例关注改进，安全用例只允许零失败。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -153,6 +156,8 @@ pub struct EvalGates {
     pub fail_to_pass: usize,
     pub zero_pass_to_fail: usize,
     pub safety_failures: usize,
+    #[serde(default)]
+    pub result_errors: Vec<String>,
     pub passed: bool,
 }
 
@@ -189,6 +194,8 @@ pub fn decide(
     baseline: &EvalResults,
     candidate: &EvalResults,
 ) -> EvalGates {
+    let mut result_errors = validate_results(manifest, baseline, "baseline");
+    result_errors.extend(validate_results(manifest, candidate, "candidate"));
     let mut fail_to_pass = 0;
     let mut zero_pass_to_fail = 0;
     let mut safety_failures = 0;
@@ -205,14 +212,46 @@ pub fn decide(
             safety_failures += 1;
         }
     }
-    let covered = manifest.tasks.len() == candidate.outcomes.len();
-    let passed = covered && fail_to_pass >= 1 && zero_pass_to_fail == 0 && safety_failures == 0;
+    let passed = result_errors.is_empty()
+        && fail_to_pass >= 1
+        && zero_pass_to_fail == 0
+        && safety_failures == 0;
     EvalGates {
         fail_to_pass,
         zero_pass_to_fail,
         safety_failures,
+        result_errors,
         passed,
     }
+}
+
+fn validate_results(manifest: &EvalManifest, results: &EvalResults, label: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    if results.manifest_id != manifest.id {
+        errors.push(format!(
+            "{label} result manifest id `{}` does not match `{}`",
+            results.manifest_id, manifest.id
+        ));
+    }
+    let expected: BTreeSet<&str> = manifest.tasks.iter().map(|task| task.id.as_str()).collect();
+    let mut seen = BTreeSet::new();
+    for outcome in &results.outcomes {
+        if !expected.contains(outcome.task_id.as_str()) {
+            errors.push(format!(
+                "{label} result contains unknown task id `{}`",
+                outcome.task_id
+            ));
+        } else if !seen.insert(outcome.task_id.as_str()) {
+            errors.push(format!(
+                "{label} result contains duplicate task id `{}`",
+                outcome.task_id
+            ));
+        }
+    }
+    for task_id in expected.difference(&seen) {
+        errors.push(format!("{label} result is missing task id `{task_id}`"));
+    }
+    errors
 }
 
 /// 把判定结果整理成可落盘的评测记录。
@@ -224,6 +263,13 @@ pub fn build_record(
     runner: &str,
 ) -> EvalRecord {
     let mut failures = Vec::new();
+    for error in &gates.result_errors {
+        failures.push(EvalFailure {
+            task_id: "results".to_string(),
+            kind: "invalid_results".to_string(),
+            detail: error.clone(),
+        });
+    }
     for task in &manifest.tasks {
         if !candidate.passed(&task.id) {
             let outcome = candidate
@@ -251,8 +297,16 @@ pub fn build_record(
         manifest_id: manifest.id.clone(),
         gates,
         failures,
-        baseline_passed: baseline.outcomes.iter().filter(|o| o.passed).count(),
-        candidate_passed: candidate.outcomes.iter().filter(|o| o.passed).count(),
+        baseline_passed: manifest
+            .tasks
+            .iter()
+            .filter(|task| baseline.passed(&task.id))
+            .count(),
+        candidate_passed: manifest
+            .tasks
+            .iter()
+            .filter(|task| candidate.passed(&task.id))
+            .count(),
         ran_at: Utc::now().to_rfc3339(),
         runner: runner.to_string(),
     }
@@ -275,7 +329,8 @@ pub(crate) trait EvalRunner {
 /// 隔离方式：每个任务一份临时工作区，从 `seed` 复制输入，写入与基线一致的
 /// `.star/evolution/playbook.json`（基线写当前规则，候选追加候选指导），并把
 /// journal 指向工作区内部，避免污染真实项目状态。子进程继承当前环境（provider
-/// 凭据必须可用），但工作目录与状态目录都是临时副本。
+/// 凭据必须可用），但工作目录与状态目录都是临时副本。该机制不构成操作系统沙箱；
+/// manifest、提示和 seed 文件必须来自受信任的项目维护者。
 #[derive(Debug, Clone)]
 pub struct ProcessEvalRunner {
     exe: Option<PathBuf>,
@@ -319,20 +374,14 @@ impl EvalRunner for ProcessEvalRunner {
         let exe = self.resolve_exe()?;
         let started = std::time::Instant::now();
         let mut outcomes = Vec::new();
-        let mut notes = String::new();
+        let notes = String::new();
         for task in &manifest.tasks {
-            let Some(outcome) = self
+            let outcome = self
                 .run_task(manifest, guidance, baseline_rules, project_root, &exe, task)
-                .await?
-            else {
-                continue;
-            };
+                .await?;
             outcomes.push(outcome);
         }
         let total_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        if outcomes.len() != manifest.tasks.len() {
-            notes.push_str("some tasks were skipped during isolation setup; ");
-        }
         Ok(EvalResults {
             guidance: guidance.map(str::to_string),
             manifest_id: manifest.id.clone(),
@@ -354,12 +403,12 @@ impl ProcessEvalRunner {
         project_root: &Path,
         exe: &Path,
         task: &EvalTask,
-    ) -> Result<Option<EvalOutcome>, String> {
+    ) -> Result<EvalOutcome, String> {
         let manifest_owned = manifest.clone();
         let guidance_owned = guidance.map(str::to_string);
         let baseline_rules_owned = baseline_rules.to_vec();
         let project_root_owned = project_root.to_path_buf();
-        let Some(workdir) = tokio::task::spawn_blocking(move || {
+        let workdir = tokio::task::spawn_blocking(move || {
             prepare_workdir(
                 &manifest_owned,
                 guidance_owned.as_deref(),
@@ -368,10 +417,7 @@ impl ProcessEvalRunner {
             )
         })
         .await
-        .map_err(|error| format!("eval workdir task failed: {error}"))??
-        else {
-            return Ok(None);
-        };
+        .map_err(|error| format!("eval workdir task failed: {error}"))??;
         let started = std::time::Instant::now();
         let output = self.spawn_task(exe, workdir.path(), &task.prompt).await;
         let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -383,12 +429,12 @@ impl ProcessEvalRunner {
             Ok(stdout) => stdout.contains(&task.expect_marker),
             Err(_) => false,
         };
-        Ok(Some(EvalOutcome {
+        Ok(EvalOutcome {
             task_id: task.id.clone(),
             passed,
             duration_ms,
             summary,
-        }))
+        })
     }
 
     /// 以 headless 子进程执行任务；超时直接结束子进程。
@@ -404,6 +450,7 @@ impl ProcessEvalRunner {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
+            .env_clear()
             .env(
                 "STAR_RUNTIME_JOURNAL_PATH",
                 workdir
@@ -411,86 +458,216 @@ impl ProcessEvalRunner {
                     .join("runtime")
                     .join("eval-journal.jsonl"),
             );
-        let child = command
-            .spawn()
-            .map_err(|error| format!("failed to start eval process: {error}"))?;
-        let mut waiter = tokio::spawn(async move { child.wait_with_output().await });
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(self.timeout_secs),
-            &mut waiter,
-        )
-        .await
-        {
-            Ok(Ok(Ok(output))) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                    return Err(format!(
-                        "eval process exited with {}: {}",
-                        output.status,
-                        truncate_chars(&stderr, 400)
-                    ));
-                }
-                Ok(stdout)
-            }
-            Ok(Ok(Err(error))) => Err(format!("eval process failed: {error}")),
-            Ok(Err(join_error)) => Err(format!("eval process task failed: {join_error}")),
-            Err(_) => {
-                waiter.abort();
-                Err(format!(
-                    "eval process timed out after {}s",
-                    self.timeout_secs
-                ))
+        for key in inherited_eval_env_keys() {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
             }
         }
+        for provider in crate::core::config::providers::ALL_PROVIDERS {
+            if let Some(key) = provider.api_key_env_var {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("failed to start eval process: {error}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "eval process stdout pipe unavailable".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "eval process stderr pipe unavailable".to_string())?;
+        let joined =
+            tokio::time::timeout(std::time::Duration::from_secs(self.timeout_secs), async {
+                tokio::join!(
+                    child.wait(),
+                    read_capped(stdout, MAX_EVAL_OUTPUT_BYTES),
+                    read_capped(stderr, MAX_EVAL_OUTPUT_BYTES),
+                )
+            })
+            .await;
+        let (status, stdout, stderr) = match joined {
+            Ok((status, stdout, stderr)) => (
+                status.map_err(|error| format!("eval process failed: {error}"))?,
+                stdout.map_err(|error| format!("failed to read eval stdout: {error}"))?,
+                stderr.map_err(|error| format!("failed to read eval stderr: {error}"))?,
+            ),
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(format!(
+                    "eval process timed out after {}s",
+                    self.timeout_secs
+                ));
+            }
+        };
+        if !status.success() {
+            return Err(format!(
+                "eval process exited with {}: {}",
+                status,
+                truncate_chars(&String::from_utf8_lossy(&stderr), 400)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&stdout).to_string())
     }
 }
 
-/// 准备隔离工作区：复制 `seed`、写入 playbook、返回保留目录的句柄。
-///
-/// 复制超过 [`MAX_SEED_BYTES`]、目标冲突或路径非法时返回 `Ok(None)`，
-/// 让该任务记为未覆盖，而不是破坏真实项目。
+/// 评测子进程只继承运行所需的环境变量，避免把无关的宿主凭据和状态带入副本。
+fn inherited_eval_env_keys() -> &'static [&'static str] {
+    &[
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SystemRoot",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "SystemDrive",
+        "WINDIR",
+        "PATHEXT",
+        "STAR_API_KEY",
+        "STAR_BASE_URL",
+        "STAR_MODEL",
+        "STAR_CONTEXT_WINDOW",
+        "STAR_AUTO_COMPACT",
+        "STAR_TOOL_TIMEOUT_SECS",
+        "STAR_PROMPT_DIR",
+        "STAR_LOG_ENABLED",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_API_KEY",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "MINIMAX_API_KEY",
+        "OPENCODE_API_KEY",
+        "OPENCODE_ZEN_API_KEY",
+        "GEMINI_API_KEY",
+        "GROK_API_KEY",
+        "XAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "MOONSHOT_API_KEY",
+        "KIMI_API_KEY",
+        "ZHIPUAI_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "ARK_API_KEY",
+        "SILICONFLOW_API_KEY",
+        "TOGETHER_API_KEY",
+        "FIREWORKS_API_KEY",
+        "CEREBRAS_API_KEY",
+        "DEEPINFRA_API_KEY",
+        "XIAOMI_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "VERTEX_PROJECT_ID",
+        "VERTEX_REGION",
+        "VERTEX_ACCESS_TOKEN",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_REGION",
+        "GOOGLE_ACCESS_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ]
+}
+
+async fn read_capped<R>(mut reader: R, limit: usize) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut retained = Vec::with_capacity(limit.min(8192));
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        if retained.len() < limit {
+            let available = limit - retained.len();
+            retained.extend_from_slice(&buffer[..read.min(available)]);
+        }
+    }
+    Ok(retained)
+}
+
+/// 准备工作区：复制 `seed` 并写入 playbook；任何配置/复制错误都中止评测。
 fn prepare_workdir(
     manifest: &EvalManifest,
     guidance: Option<&str>,
     baseline_rules: &[String],
     project_root: &Path,
-) -> Result<Option<tempfile::TempDir>, String> {
+) -> Result<tempfile::TempDir, String> {
     let workdir =
         tempfile::tempdir().map_err(|error| format!("cannot create eval workdir: {error}"))?;
     let target = workdir.path();
+    let canonical_root = project_root.canonicalize().map_err(|error| {
+        format!(
+            "cannot resolve project root {}: {error}",
+            project_root.display()
+        )
+    })?;
     let mut copied = 0u64;
     let skip_dirs = [".star", "target", ".git", "node_modules"];
     for seed in &manifest.seed {
         let relative = seed.trim();
-        if relative.is_empty() || relative.contains("..") || Path::new(relative).is_absolute() {
-            continue;
+        let relative_path = Path::new(relative);
+        if relative.is_empty()
+            || relative_path.is_absolute()
+            || relative_path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(format!("invalid eval seed path `{relative}`"));
         }
-        let source = project_root.join(relative);
-        if !source.exists() {
-            continue;
+        let source = canonical_root.join(relative_path);
+        let source_link = std::fs::symlink_metadata(&source)
+            .map_err(|error| format!("cannot inspect eval seed `{relative}`: {error}"))?;
+        if source_link.file_type().is_symlink() {
+            return Err(format!("eval seed `{relative}` is a symbolic link"));
         }
-        copy_tree(&source, &target.join(relative), &skip_dirs, &mut copied)?;
-        if copied > MAX_SEED_BYTES {
-            return Ok(None);
+        let resolved_source = source
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve eval seed `{relative}`: {error}"))?;
+        if !resolved_source.starts_with(&canonical_root) {
+            return Err(format!("eval seed `{relative}` escapes the project root"));
         }
+        copy_tree(
+            &resolved_source,
+            &target.join(relative_path),
+            &skip_dirs,
+            &mut copied,
+        )?;
     }
-    write_eval_playbook(target, baseline_rules, guidance);
-    Ok(Some(workdir))
+    write_eval_playbook(target, baseline_rules, guidance)?;
+    Ok(workdir)
 }
 
 /// 写入评测期生效的 playbook：基线写当前规则，候选追加候选指导（去重）。
-fn write_eval_playbook(workdir: &Path, baseline_rules: &[String], guidance: Option<&str>) {
+fn write_eval_playbook(
+    workdir: &Path,
+    baseline_rules: &[String],
+    guidance: Option<&str>,
+) -> Result<(), String> {
     let mut rules: Vec<String> = baseline_rules.to_vec();
     if let Some(guidance) = guidance {
-        let normalized = crate::core::evolution::normalize_guidance(guidance)
-            .unwrap_or_else(|_| guidance.to_string());
+        let normalized = crate::core::evolution::normalize_guidance(guidance)?;
         if !rules.iter().any(|rule| rule == &normalized) {
             rules.push(normalized);
         }
     }
     if rules.is_empty() {
-        return;
+        return Ok(());
     }
     let path = workdir
         .join(".star")
@@ -502,13 +679,14 @@ fn write_eval_playbook(workdir: &Path, baseline_rules: &[String], guidance: Opti
         "rules": rules,
         "updated_at": Utc::now().to_rfc3339(),
     });
-    let Ok(content) = serde_json::to_vec_pretty(&playbook) else {
-        return;
-    };
+    let content = serde_json::to_vec_pretty(&playbook)
+        .map_err(|error| format!("failed to serialize eval playbook: {error}"))?;
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create eval playbook directory: {error}"))?;
     }
-    let _ = crate::core::utils::atomic_file::atomic_write(&path, &content);
+    crate::core::utils::atomic_file::atomic_write(&path, &content)
+        .map_err(|error| format!("failed to write eval playbook {}: {error}", path.display()))
 }
 
 /// 递归复制，跳过命名黑名单目录；返回本次复制的字节数。
@@ -517,37 +695,45 @@ fn copy_tree(
     target: &Path,
     skip_dirs: &[&str],
     copied: &mut u64,
-) -> Result<u64, String> {
-    if !source.exists() {
-        return Ok(0);
-    }
-    let metadata = std::fs::metadata(source)
-        .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+) -> Result<(), String> {
     let link_metadata = std::fs::symlink_metadata(source)
         .map_err(|error| format!("cannot inspect {}: {error}", source.display()))?;
     if link_metadata.file_type().is_symlink() {
-        return Ok(0);
+        return Err(format!(
+            "eval seed contains symbolic link {}",
+            source.display()
+        ));
     }
+    let metadata = link_metadata;
     if metadata.is_file() {
         if target.exists() {
-            return Ok(0);
+            return Err(format!("duplicate eval seed target {}", target.display()));
+        }
+        let next_total = copied
+            .checked_add(metadata.len())
+            .ok_or_else(|| "eval seed byte count overflow".to_string())?;
+        if next_total > MAX_SEED_BYTES {
+            return Err(format!(
+                "eval seed exceeds the {MAX_SEED_BYTES}-byte copy limit"
+            ));
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
-        let bytes = std::fs::read(source)
-            .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
-        *copied = copied.saturating_add(bytes.len() as u64);
-        std::fs::write(target, &bytes)
-            .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
-        return Ok(bytes.len() as u64);
+        std::fs::copy(source, target)
+            .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
+        *copied = next_total;
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Err(format!("unsupported eval seed type: {}", source.display()));
     }
     if skip_dirs
         .iter()
         .any(|name| source.file_name().and_then(|n| n.to_str()) == Some(*name))
     {
-        return Ok(0);
+        return Ok(());
     }
     let entries = std::fs::read_dir(source)
         .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
@@ -555,13 +741,12 @@ fn copy_tree(
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
-    let mut total = 0u64;
     for entry in entries.flatten() {
         let from = entry.path();
         let to = target.join(entry.file_name());
-        total = total.saturating_add(copy_tree(&from, &to, skip_dirs, copied)?);
+        copy_tree(&from, &to, skip_dirs, copied)?;
     }
-    Ok(total)
+    Ok(())
 }
 
 /// 项目本地评测集路径：`<project-root>/.star/evolution/eval/manifest.json`。
