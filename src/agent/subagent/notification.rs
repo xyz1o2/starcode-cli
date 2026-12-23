@@ -81,6 +81,7 @@ impl TaskNotification {
     /// 转为 StarMessage，role="user"，作为系统注入消息
     pub fn to_message(&self) -> StarMessage {
         StarMessage {
+            is_compact_summary: false,
             role: "user".to_string(),
             content: Some(self.to_xml()),
             reasoning_content: None,

@@ -20,12 +20,12 @@ const LEVEL2_KEEP_RECENT: usize = 6;
 /// assistant 一起保留，避免刚返回的工具结果在模型读取前就被摘要。
 fn summary_range(messages: &[StarMessage], keep_recent: usize) -> Option<std::ops::Range<usize>> {
     let prefix = crate::agent::message_processing::leading_system_count(messages);
-    let mut end = messages.len().saturating_sub(keep_recent);
-    // 按连续结果回退，不依赖结果顺序或旧会话是否保存了 tool_call_id。
-    while end > prefix && end < messages.len() && messages[end].role == "tool" {
-        end -= 1;
-    }
-    (end > prefix).then_some(prefix..end)
+    let end = crate::agent::message_processing::tool_group_start(
+        messages, messages.len().saturating_sub(keep_recent),
+    );
+    // Re-summarize the earlier handoff only when there is new history to fold into it.
+    (end > prefix && messages[prefix..end].iter().any(|m| m.role != "system"))
+        .then_some(prefix..end)
 }
 
 /// 手动压缩与发送前的强制压缩共用此门槛，跳过时不消耗 once。
@@ -357,7 +357,7 @@ impl ContextCompressor {
         range: std::ops::Range<usize>,
         summary: &str,
     ) -> bool {
-        let replacement = StarMessage::system(compact_continuation_message(
+        let replacement = StarMessage::compact_summary(compact_continuation_message(
             summary,
             range.end < messages.len(),
         ));

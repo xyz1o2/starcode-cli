@@ -510,7 +510,9 @@ impl Agent {
                 "default"
             };
             let initial_tool_selection =
-                crate::agent::tool_routing::select_tools_for_turn_for_client(&self.client, &all_tools, &routing_input, 1);
+                crate::agent::tool_routing::select_tools_for_turn_for_client(
+                    &self.client, &all_tools, &routing_input, 1, &self.approval_mode,
+                );
             let routing_trace = AgentEvent::Trace {
                 event: "routing_context_resolved".to_string(),
                 payload: serde_json::json!({
@@ -709,19 +711,9 @@ impl Agent {
             self.tool_executor.configure_scoped_instructions(automatic_instructions);
 
             // 6. Execution Loop (Orchestrator Role)
-            let mut messages = if self.session_messages.is_empty() {
-                cached_system_msgs
-            } else {
-                let mut existing = self.session_messages.clone();
-                // Remove all existing system messages at the beginning,
-                // then prepend the fresh cached system messages.
-                while existing.first().map(|m| m.role.as_str() == "system").unwrap_or(false) {
-                    existing.remove(0);
-                }
-                let mut new_msgs = cached_system_msgs;
-                new_msgs.append(&mut existing);
-                new_msgs
-            };
+            let mut messages = cached_system_msgs;
+            let prefix = crate::agent::message_processing::leading_system_count(&self.session_messages);
+            messages.extend_from_slice(&self.session_messages[prefix..]);
             // auto-plan 与 plan-mode 提醒都是"每轮可能变化"的内容，不能进 system
             // 数组：整个 system 数组就是 Anthropic 的缓存前缀（rig 只在最后一块
             // system 上打断点），而 plan 文本每轮不同，放进去等于每轮击穿一次
@@ -849,16 +841,8 @@ impl Agent {
                     history_len,
                     &initial_tool_selection_clone,
                 ).await;
-                // 将 messages_clone 中的非 system 消息同步到 session_messages
-                // 这样下次对话时能保留完整的对话历史
-                let non_system_messages: Vec<StarMessage> = messages_clone
-                    .iter()
-                    .filter(|m| m.role.as_str() != "system")
-                    .cloned()
-                    .collect();
-                agent_for_loop.session_messages = non_system_messages;
-                // 返回 result 和更新后的 session_messages
-                let _ = result_tx.send((result, agent_for_loop.session_messages));
+                messages_clone.retain(crate::agent::message_processing::is_session_message);
+                let _ = result_tx.send((result, messages_clone));
             });
 
             // Yield events in real-time as they arrive

@@ -2937,11 +2937,14 @@ fn prune_schema_value(value: &Value, depth: usize, max_desc_chars: usize) -> Val
                 out.insert("format".to_string(), Value::String(format.to_string()));
             }
 
-            if let Some(enum_values) = map.get("enum").and_then(|v| v.as_array()) {
-                out.insert(
-                    "enum".to_string(),
-                    Value::Array(enum_values.iter().take(16).cloned().collect()),
-                );
+            for key in [
+                "enum", "const", "minItems", "maxItems", "uniqueItems", "minimum", "maximum",
+                "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength",
+                "pattern",
+            ] {
+                if let Some(constraint) = map.get(key) {
+                    out.insert(key.to_owned(), constraint.clone());
+                }
             }
 
             if let Some(items) = map.get("items") {
@@ -2992,7 +2995,6 @@ fn prune_schema_value(value: &Value, depth: usize, max_desc_chars: usize) -> Val
                         Value::Array(
                             variants
                                 .iter()
-                                .take(4)
                                 .map(|variant| {
                                     prune_schema_value(
                                         variant,

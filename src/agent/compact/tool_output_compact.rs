@@ -6,6 +6,7 @@ use async_trait::async_trait;
 /// 这些工具的输出需要完整保留，因为模型需要完整内容来理解文件
 /// 注意：使用starcode-cli中的实际工具名称
 pub const EXEMPT_TOOLS: &[&str] = &[
+    "ToolSearch",     // Discovery returns complete JSON schemas needed for the next call.
     "Read",           // 主要的文件读取工具
     "ReadManyFiles",  // 批量读取文件
     "NotebookRead",   // Notebook读取
@@ -201,7 +202,8 @@ impl CompactStrategy for ToolOutputCompactStrategy {
 
     fn can_apply(&self, messages: &[StarMessage], _token_count: usize) -> bool {
         // 检查是否有大型工具输出（排除豁免工具）
-        messages.iter().any(|msg| {
+        let boundary = crate::agent::message_processing::recent_tool_boundary(messages);
+        messages[..boundary].iter().any(|msg| {
             if self.is_tool_output(msg) {
                 // 检查工具是否豁免
                 if let Some(tool_name) = self.get_tool_name_for_message(msg, messages) {
@@ -225,8 +227,9 @@ impl CompactStrategy for ToolOutputCompactStrategy {
         let mut result = Vec::with_capacity(messages.len());
         let mut changed = false;
 
-        for msg in messages {
-            if self.is_tool_output(msg) {
+        let boundary = crate::agent::message_processing::recent_tool_boundary(messages);
+        for (index, msg) in messages.iter().enumerate() {
+            if index < boundary && self.is_tool_output(msg) {
                 // 检查工具是否豁免
                 if let Some(tool_name) = self.get_tool_name_for_message(msg, messages) {
                     if self.is_exempt(&tool_name) {

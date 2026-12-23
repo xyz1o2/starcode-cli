@@ -324,13 +324,8 @@ Summary:"#,
         };
 
         StarMessage {
-            role: message.role.clone(),
             content: Some(truncated),
-            tool_call_id: message.tool_call_id.clone(),
-            tool_calls: message.tool_calls.clone(),
-            reasoning_content: message.reasoning_content.clone(),
-            cache_control: message.cache_control.clone(),
-            images: message.images.clone(),
+            ..message.clone()
         }
     }
 

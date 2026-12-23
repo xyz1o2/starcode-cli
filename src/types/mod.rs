@@ -518,6 +518,10 @@ impl ChatEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StarMessage {
+    /// Session metadata for a persisted compression summary. Provider adapters build
+    /// their own messages and only receive the role and content of the summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_compact_summary: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
     pub role: String,
@@ -546,6 +550,7 @@ pub struct StarMessage {
 impl StarMessage {
     pub fn new(role: impl Into<String>, content: impl Into<Option<String>>) -> Self {
         Self {
+            is_compact_summary: false,
             role: role.into(),
             content: content.into(),
             reasoning_content: None,
@@ -558,6 +563,12 @@ impl StarMessage {
 
     pub fn system(content: impl Into<String>) -> Self {
         Self::new("system", Some(content.into()))
+    }
+
+    pub(crate) fn compact_summary(content: impl Into<String>) -> Self {
+        let mut msg = Self::system(content);
+        msg.is_compact_summary = true;
+        msg
     }
 
     /// Create a system message with Anthropic-style prompt cache hint.
@@ -601,6 +612,7 @@ impl StarMessage {
 
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
+            is_compact_summary: false,
             role: "tool".to_string(),
             content: Some(content.into()),
             reasoning_content: None,

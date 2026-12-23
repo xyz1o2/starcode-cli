@@ -20,7 +20,7 @@ type LoopResult = Result<Vec<StarMessage>, (Vec<StarMessage>, AgentEvent)>;
 /// 模型请求一个工具，结果在**下一轮**才会被它读到 —— 而"释放"是在每轮开头跑的。
 /// 所以只要保护窗口小于"请求→读到"的距离，就等于在模型看之前把答案撕了。取 4 是
 /// 因为一轮里并行调好几个工具很常见（`join_all`），保护窗口得能装下一整轮。
-const KEEP_RECENT_TOOL_RESULTS: usize = 4;
+use crate::agent::message_processing::KEEP_RECENT_TOOL_RESULTS;
 
 /// 旧工具结果的压缩门槛（字符数）
 ///
@@ -66,13 +66,9 @@ fn release_summary(content: &str, char_count: usize) -> String {
 fn release_stale_tool_results_in(messages: &mut Vec<StarMessage>) -> (usize, usize) {
     use crate::agent::compact::tool_output_compact::EXEMPT_TOOLS;
 
+    let protected_from = crate::agent::message_processing::recent_tool_boundary(messages);
+    let messages = &mut messages[..protected_from];
     let tool_name_map = Agent::collect_tool_name_map(messages);
-
-    // 倒着数：最后 KEEP_RECENT_TOOL_RESULTS 条工具结果受保护。
-    let total_tool_msgs = messages.iter().filter(|m| m.role == "tool").count();
-    let protected_from = total_tool_msgs.saturating_sub(KEEP_RECENT_TOOL_RESULTS);
-
-    let mut tool_msg_index = 0usize;
     let mut released_count = 0usize;
     let mut released_chars = 0usize;
 
@@ -80,14 +76,6 @@ fn release_stale_tool_results_in(messages: &mut Vec<StarMessage>) -> (usize, usi
         if msg.role != "tool" {
             continue;
         }
-        let index = tool_msg_index;
-        tool_msg_index += 1;
-
-        // 最近几条：模型可能正要读，绝不动。
-        if index >= protected_from {
-            continue;
-        }
-
         let is_exempt = msg
             .tool_call_id
             .as_ref()
@@ -101,6 +89,9 @@ fn release_stale_tool_results_in(messages: &mut Vec<StarMessage>) -> (usize, usi
         let Some(content) = &msg.content else {
             continue;
         };
+        if content.len() <= RELEASE_THRESHOLD_CHARS {
+            continue;
+        }
         let char_count = content.chars().count();
         if char_count <= RELEASE_THRESHOLD_CHARS {
             continue;
@@ -974,7 +965,9 @@ impl Agent {
                 total_tools: all_tools.len(),
             }
         } else {
-            select_tools_for_turn_for_client(&self.client, all_tools, routing_input, current_turn)
+            select_tools_for_turn_for_client(
+                &self.client, all_tools, routing_input, current_turn, &self.approval_mode,
+            )
         };
 
         if !turn_tool_selection.tools.is_empty()

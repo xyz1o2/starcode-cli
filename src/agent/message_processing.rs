@@ -1,6 +1,25 @@
 use crate::types::StarMessage;
 use std::collections::HashSet;
 
+/// Keep session summaries across handoffs, while prompts and turn-local notices
+/// are rebuilt on each request. Older snapshots predate the explicit marker.
+pub(crate) fn is_session_message(message: &StarMessage) -> bool {
+    message.role != "system" || message.is_compact_summary
+}
+
+pub(crate) fn restore_summary_markers(messages: &mut [StarMessage]) {
+    for message in messages.iter_mut().take_while(|m| m.role == "system") {
+        if message.cache_control.is_some() || message.is_compact_summary {
+            continue;
+        }
+        let content = message.content.as_deref().unwrap_or_default();
+        message.is_compact_summary = content.starts_with(
+            "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.",
+        ) || content.starts_with("[COMPACT] Context compressed. Omitted ")
+            || content.starts_with("## Context Compressed\n\n## Conversation Summary\n");
+    }
+}
+
 /// 前导 system 消息的数量。
 ///
 /// system 前缀可能不止一条：静态块（带 cache_control）+ 准静态块，见
@@ -8,7 +27,25 @@ use std::collections::HashSet;
 /// 保留——只认 `messages[0]` 会把准静态块（项目指令 / final rules）压进摘要
 /// 或直接丢掉。
 pub(crate) fn leading_system_count(messages: &[StarMessage]) -> usize {
-    messages.iter().take_while(|m| m.role == "system").count()
+    messages.iter().take_while(|m| !is_session_message(m)).count()
+}
+
+/// Move the boundary back to the assistant that issued the entire parallel batch.
+pub(crate) fn tool_group_start(messages: &[StarMessage], mut index: usize) -> usize {
+    while index > 0 && messages.get(index).is_some_and(|m| m.role == "tool") {
+        index -= 1;
+    }
+    index
+}
+
+pub(crate) const KEEP_RECENT_TOOL_RESULTS: usize = 4;
+
+/// Keep at least the latest four results, including all siblings of the oldest one.
+pub(crate) fn recent_tool_boundary(messages: &[StarMessage]) -> usize {
+    messages.iter().enumerate().rev()
+        .filter(|(_, m)| m.role == "tool")
+        .nth(KEEP_RECENT_TOOL_RESULTS - 1)
+        .map_or(0, |(index, _)| tool_group_start(messages, index))
 }
 
 /// 把前导 system 消息**整段**追加进 `out`。

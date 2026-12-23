@@ -25,7 +25,7 @@ pub(crate) fn plan_mode_reminder_if_needed(
 ) -> Option<String> {
     if matches!(approval_mode, crate::types::ApprovalMode::Plan) {
         Some(
-            "Plan mode is active. You MUST NOT make any edits, run any non-readonly tools, or otherwise make changes. You may only read/search. You may use Todo to organize the task list since it does not change code. When ready, present a concise plan as a Markdown list (use - or numbered items; nest subtasks). This list will be used to populate the task panel. Then call exit_plan_mode with {plan: ...} to ask the user to exit plan mode and start coding."
+            "Plan mode is active. Only read and search. Do not edit files or run commands that make changes. You may use TodoWrite to organize the task list. When ready, present a concise Markdown plan. Call ExitPlanMode with the plan string to request approval before coding."
                 .to_string(),
         )
     } else {
@@ -126,7 +126,10 @@ mod tests {
     /// plan 模式的只读护栏提醒不能被 auto 提醒挤掉。
     #[test]
     fn plan_mode_still_gets_its_own_reminder() {
-        assert!(plan_mode_reminder_if_needed(&crate::types::ApprovalMode::Plan).is_some());
+        let reminder = plan_mode_reminder_if_needed(&crate::types::ApprovalMode::Plan).unwrap();
+        for tool in [crate::core::tools::constants::ToolName::Todo, crate::core::tools::constants::ToolName::ExitPlanMode] {
+            assert!(reminder.contains(tool.as_str()));
+        }
         assert!(
             auto_mode_reminder_if_needed(&crate::types::ApprovalMode::Plan).is_none(),
             "plan 模式不该同时收到 auto 提醒"

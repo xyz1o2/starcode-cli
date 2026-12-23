@@ -490,6 +490,7 @@ fn build_star_response(result: CompletionResult) -> StarResponse {
     StarResponse {
         choices: vec![StarChoice {
             message: StarMessage {
+                is_compact_summary: false,
                 role: ROLE_ASSISTANT.to_string(),
                 content: if result.text.is_empty() {
                     None
