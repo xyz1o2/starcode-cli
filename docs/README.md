@@ -2,7 +2,7 @@
 
 > 状态：2026-12-19 文档书重整。目录结构、章节声明与命令以仓库当前内容和 `book.toml` 为准。
 
-本目录是 StarCode CLI 的 mdBook 文档书源目录（`book.toml` 中 `src = "docs"`）。全书按“总览 → 使用配置 → 架构设计 → 开发规范 → 兼容差距 → 验证记录 → 运行自省与受控进化”组织为 13 章，每章对应一个主题文件；已结案的调查、事故记录与一次性计划保留在 `docs/archive/`。
+本目录是 StarCode CLI 的 mdBook 文档书源目录（`book.toml` 中 `src = "docs"`）。全书按“总览 → 使用配置 → 架构设计 → 开发规范 → 兼容差距 → 验证记录 → 运行自省与受控进化”组织为 14 章，每章对应一个主题文件；已结案的调查、事故记录与一次性计划保留在 `docs/archive/`。
 
 ## 1.1 项目概览
 
@@ -41,13 +41,14 @@ StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，�
 | 兼容与差距 | [第 11 章 CCB 细节对标快照](11-ccb-snapshot.md) | 多 Agent 等专项差距、修复记录与验证工具面 |
 | 验证与记录 | [第 12 章 验证记录与需求清单](12-validation-and-requirements.md) | macOS Keychain 验证门与验收边界、功能与修复需求清单 |
 | 运行自省与受控进化 | [第 13 章 运行自省与受控自我进化](13-runtime-self-evolution.md) | Runtime Journal、确定性诊断、反思去噪、受控 playbook 与 `/evolve` 入口 |
+| 验证与记录 | [第 14 章 功能审查与修复验收](14-functional-remediation.md) | 六项 P1 当前行为与入口证据、六项 P2 待办及能力边界 |
 | 附录 | [历史归档说明](archive/README.md) | 已结案调查、事故记录、一次性计划与历史验证快照（附 20 篇归档索引） |
 
 当前功能审查与六项 P1 修复状态见[第 14 章 功能审查与修复验收](14-functional-remediation.md)；原始发现独立归档，避免混淆初始基线与修复后状态。
 
 ## 1.4 章节与文件命名
 
-- 第 2–13 章文件统一命名为 `docs/NN-<主题>.md`；第 1 章使用 `docs/README.md` 作为 mdBook 首页。
+- 第 2–14 章文件统一命名为 `docs/NN-<主题>.md`；第 1 章使用 `docs/README.md` 作为 mdBook 首页。
 - 章节标题为 `# 第 N 章 …`，章内小节按 `## N.M` 编号；合并自多篇文档时保留原小节标题、内部编号（便于对应源码注释中的 `§` 引用）与历史证据，并在章首说明状态口径。
 - 章节分组与顺序由 `docs/SUMMARY.md` 定义（Part / 章两级目录）。新增、合并、移动或重命名章节文件时，先更新 `SUMMARY.md` 与本页索引。
 - 源码注释引用活文档时使用新章节文件名（如 `docs/03-agent-messaging.md`），不再使用已合并的旧文件名。

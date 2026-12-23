@@ -1,6 +1,6 @@
 # 第 10 章 未实现项分板
 
-2026-12-23 对 sc-dev-m@479d23e31720c106fcb125594203d64c6371e130 的独立入口审查新增六项 P1、六项 P2，完整证据与当前修复状态以[第 14 章](14-functional-remediation.md)为准；本页旧条目不能替代该基线，尤其 lease 仅部分接通、memory/调用边 UI 已有修复。
+2026-12-23 对 sc-dev-m@479d23e31720c106fcb125594203d64c6371e130 的独立入口审查新增六项 P1、六项 P2；2026-12-24 六项 P1 已修并通过 Windows 定向入口验收，六项 P2 保持待办，完整证据以[第 14 章](14-functional-remediation.md)为准。本页历史条目不能替代当前接线与验收，尤其会话 lease 已统一，memory/调用边 UI 已有实现。
 
 > 状态：盘点日期 2026-12-18；2026-12-22 更新命令隔离与事件覆盖的实际边界，并补充线上细节对标复核（§10.1 末）。
 > 本板只列当前未实现、未接线或受限能力；完成项必须同时给出源码接线与验证证据。
@@ -84,7 +84,6 @@
 | D-3 | 受限接线 | 沙箱细粒度配置键未消费：`sandbox.filesystem.ask`、`allowWrite`/`denyWrite`、`credentials.preset`、`autoAllowBashIfSandboxed`、`network.allowedDomains` | `src/core/config/settings_manager.rs:127,159-162` 只有 `SandboxFilesystemSettings::allow_read` 等部分字段；上述键全仓 0 匹配 | 各键有读取点并影响实际隔离/权限判定，有测试 |
 | D-4 | 待做 | headless `-p` 无 SIGTERM 专用收尾；`ctrl_c` 经 `session` Notify 通知会话收尾，但外部 `kill -TERM` 路径未覆盖 | `src/entry.rs:235-259,736-803`（`HeadlessReport`、`tokio::signal::ctrl_c()`、`session: OnceLock<Notify>`）；`src/entry.rs` 无 `SIGTERM` 处理 | SIGTERM 与 Ctrl+C 共用同一终态收尾，`result` 行 always-last 且 usage 不丢失 |
 | D-5 | 待做 | 自动记忆 `.star/memory.md` 无上限告警（上游 `MEMORY.md` 200 行 / 25KB 超限提示） | `src/commands/memory.rs:31,54,73,121` 每次请求重读并按内容哈希注入，无体积/行数检查 | 超限时提示用户精简，且不截断已有记忆内容 |
-| D-6 | 待做 | 同一会话在另一终端恢复/打开时无占用提示或会话锁 | `src/entry.rs`、`src/core/config/config.rs` 无 `another terminal` / `already open` / 会话锁通知实现（全仓 0 匹配） | 跨终端并发打开同一会话时给出明确提示并避免状态互相覆盖 |
 | D-7 | 未接线 | `WorktreeManager` 的创建/列举/移除未进入运行时调用链；后台 agent 并发结束或取消时的 worktree/分支清理与防误删无保证 | `src/agent/worktree.rs:13,31,35,49,112,151` 定义 `WorktreeInfo`/`WorktreeManager`，全仓无外部调用方 | 后台任务生命周期接入 worktree 清理，并发/取消竞态与未提交改动保护有测试 |
 
 #### 已具备（留档，避免后续误判为缺口）

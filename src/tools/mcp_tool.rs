@@ -425,6 +425,75 @@ mod p1_tests {
             ));
             fixture.shutdown().await;
         }
+        // 同一次唤醒竞争完成和取消，允许 controller 任一先提交，但终态必须一致。
+        for _ in 0..4 {
+            let control = Arc::new(FixtureControl::default());
+            let fixture = McpFixture::start(ToolReply::Controlled(control.clone())).await;
+            let manager = Arc::new(MCPManager::new());
+            manager
+                .register_configured_servers(effective(&[&fixture]))
+                .await
+                .unwrap();
+            assert!(manager.discover_all().await.is_empty());
+            let root = tempfile::tempdir().unwrap();
+            let (config, _, exec) = executor(manager.clone(), root.path()).await;
+            let token = tokio_util::sync::CancellationToken::new();
+            let signal = token.clone();
+            let job = tokio::spawn(async move {
+                exec.execute(
+                    &call("mcp__local-regression__inspect", json!({"wait":true})),
+                    None,
+                    Some(signal),
+                )
+                .await
+            });
+            wait_started(&fixture).await;
+            let id = fixture
+                .requests()
+                .await
+                .iter()
+                .find(|request| request["method"] == "tools/call")
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap();
+            tokio::join!(
+                async {
+                    control.release.notify_one();
+                },
+                async {
+                    token.cancel();
+                }
+            );
+            let result = tokio::time::timeout(Duration::from_secs(3), job)
+                .await
+                .unwrap()
+                .unwrap();
+            match manager.request_status("local-regression", id).await {
+                Some(crate::core::mcp::request::RequestStatus::Completed) => {
+                    assert!(result.success)
+                }
+                Some(crate::core::mcp::request::RequestStatus::ProtocolCancelled { .. }) => {
+                    assert!(!result.success)
+                }
+                status => panic!("race has inconsistent status {status:?}: {result:?}"),
+            }
+            assert!(config
+                .runtime_mcp_requests()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                fixture
+                    .requests()
+                    .await
+                    .iter()
+                    .filter(|request| request["method"] == "tools/call")
+                    .count(),
+                1
+            );
+            fixture.shutdown().await;
+        }
     }
 
     struct RestoreCwd(std::path::PathBuf);
