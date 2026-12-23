@@ -60,7 +60,11 @@ impl MicroCompactStrategy {
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
 
-        if total_lines <= self.tool_output_line_threshold.max(self.head_lines + self.tail_lines) {
+        if total_lines
+            <= self
+                .tool_output_line_threshold
+                .max(self.head_lines + self.tail_lines)
+        {
             return None;
         }
 

@@ -27,7 +27,10 @@ pub(crate) fn restore_summary_markers(messages: &mut [StarMessage]) {
 /// 保留——只认 `messages[0]` 会把准静态块（项目指令 / final rules）压进摘要
 /// 或直接丢掉。
 pub(crate) fn leading_system_count(messages: &[StarMessage]) -> usize {
-    messages.iter().take_while(|m| !is_session_message(m)).count()
+    messages
+        .iter()
+        .take_while(|m| !is_session_message(m))
+        .count()
 }
 
 /// Move the boundary back to the assistant that issued the entire parallel batch.
@@ -42,7 +45,10 @@ pub(crate) const KEEP_RECENT_TOOL_RESULTS: usize = 4;
 
 /// Keep at least the latest four results, including all siblings of the oldest one.
 pub(crate) fn recent_tool_boundary(messages: &[StarMessage]) -> usize {
-    messages.iter().enumerate().rev()
+    messages
+        .iter()
+        .enumerate()
+        .rev()
         .filter(|(_, m)| m.role == "tool")
         .nth(KEEP_RECENT_TOOL_RESULTS - 1)
         .map_or(0, |(index, _)| tool_group_start(messages, index))

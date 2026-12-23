@@ -137,14 +137,17 @@ pub(crate) fn select_tools_for_turn_for_client(
     } else {
         None
     };
-    let mut selection = select_tools_for_turn_with_limit(all_tools, user_input, current_turn, limit);
+    let mut selection =
+        select_tools_for_turn_with_limit(all_tools, user_input, current_turn, limit);
     if matches!(mode, crate::types::ApprovalMode::Plan) {
         let name = crate::core::tools::constants::ToolName::ExitPlanMode.as_str();
         if !selection.selected_names.contains(name) {
             if let Some(exit) = all_tools.iter().find(|tool| tool.function.name == name) {
                 selection.selected_names.insert(name.to_owned());
                 selection.tools.push(exit.clone());
-                selection.tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+                selection
+                    .tools
+                    .sort_by(|a, b| a.function.name.cmp(&b.function.name));
             }
         }
     }

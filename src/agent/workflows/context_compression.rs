@@ -21,7 +21,8 @@ const LEVEL2_KEEP_RECENT: usize = 6;
 fn summary_range(messages: &[StarMessage], keep_recent: usize) -> Option<std::ops::Range<usize>> {
     let prefix = crate::agent::message_processing::leading_system_count(messages);
     let end = crate::agent::message_processing::tool_group_start(
-        messages, messages.len().saturating_sub(keep_recent),
+        messages,
+        messages.len().saturating_sub(keep_recent),
     );
     // Re-summarize the earlier handoff only when there is new history to fold into it.
     (end > prefix && messages[prefix..end].iter().any(|m| m.role != "system"))

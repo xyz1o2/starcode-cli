@@ -2938,8 +2938,18 @@ fn prune_schema_value(value: &Value, depth: usize, max_desc_chars: usize) -> Val
             }
 
             for key in [
-                "enum", "const", "minItems", "maxItems", "uniqueItems", "minimum", "maximum",
-                "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength",
+                "enum",
+                "const",
+                "minItems",
+                "maxItems",
+                "uniqueItems",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+                "minLength",
+                "maxLength",
                 "pattern",
             ] {
                 if let Some(constraint) = map.get(key) {

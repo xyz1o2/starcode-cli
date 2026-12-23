@@ -966,7 +966,11 @@ impl Agent {
             }
         } else {
             select_tools_for_turn_for_client(
-                &self.client, all_tools, routing_input, current_turn, &self.approval_mode,
+                &self.client,
+                all_tools,
+                routing_input,
+                current_turn,
+                &self.approval_mode,
             )
         };
 

@@ -513,7 +513,10 @@ mod tests {
 
     #[test]
     fn generic_reasoning_models_preserve_assistant_history() {
-        let reply = format!("{} END_LONG_REPLY", "a".repeat(SUMMARY_TRUNCATE_MAX_CHARS + 1));
+        let reply = format!(
+            "{} END_LONG_REPLY",
+            "a".repeat(SUMMARY_TRUNCATE_MAX_CHARS + 1)
+        );
         for thinking in [false, true] {
             let mut messages = vec![
                 StarMessage::user("task"),

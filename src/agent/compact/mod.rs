@@ -423,7 +423,9 @@ impl PredictiveCompactConfig {
 
     /// 估算当前轮次的总增长
     pub fn estimate_turn_growth(&self) -> usize {
-        let base_growth = self.estimated_tool_result_growth.saturating_add(self.estimated_model_output);
+        let base_growth = self
+            .estimated_tool_result_growth
+            .saturating_add(self.estimated_model_output);
 
         (base_growth as f64 * (1.0 + self.safety_margin)) as usize
     }
@@ -452,7 +454,9 @@ impl CompactManager {
             // 自动压缩策略
             Box::new(auto_compact::AutoCompactStrategy::new(config.clone())),
             // 激进压缩策略（优先级最低）
-            Box::new(snip_compact::SnipCompactStrategy::new().with_token_threshold(config.max_tokens)),
+            Box::new(
+                snip_compact::SnipCompactStrategy::new().with_token_threshold(config.max_tokens),
+            ),
         ];
 
         // 按优先级排序

@@ -127,7 +127,10 @@ mod tests {
     #[test]
     fn plan_mode_still_gets_its_own_reminder() {
         let reminder = plan_mode_reminder_if_needed(&crate::types::ApprovalMode::Plan).unwrap();
-        for tool in [crate::core::tools::constants::ToolName::Todo, crate::core::tools::constants::ToolName::ExitPlanMode] {
+        for tool in [
+            crate::core::tools::constants::ToolName::Todo,
+            crate::core::tools::constants::ToolName::ExitPlanMode,
+        ] {
             assert!(reminder.contains(tool.as_str()));
         }
         assert!(
