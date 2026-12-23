@@ -54,6 +54,70 @@ pub(crate) fn recent_tool_boundary(messages: &[StarMessage]) -> usize {
         .map_or(0, |(index, _)| tool_group_start(messages, index))
 }
 
+/// Retain recent tool output only when the whole assistant/tool batch is present.
+/// A provider must receive each result with the assistant call that requested it.
+pub(crate) fn recent_complete_tool_messages(
+    messages: &[StarMessage],
+    max_tool_results: usize,
+) -> Vec<StarMessage> {
+    if max_tool_results == 0 {
+        return Vec::new();
+    }
+
+    let recent_tool_ids: HashSet<&str> = messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "tool")
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .take(max_tool_results)
+        .collect();
+    if recent_tool_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let mut retained_indices = HashSet::new();
+    let mut index = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        let Some(tool_calls) = message
+            .tool_calls
+            .as_deref()
+            .filter(|_| message.role == "assistant")
+        else {
+            index += 1;
+            continue;
+        };
+
+        let batch_end = index
+            + 1
+            + messages[index + 1..]
+                .iter()
+                .take_while(|candidate| candidate.role == "tool")
+                .count();
+        let returned_ids: HashSet<&str> = messages[index + 1..batch_end]
+            .iter()
+            .filter_map(|tool| tool.tool_call_id.as_deref())
+            .collect();
+        let call_ids: HashSet<&str> = tool_calls.iter().map(|call| call.id.as_str()).collect();
+        let is_complete = !call_ids.is_empty() && call_ids.is_subset(&returned_ids);
+        let includes_recent_result = call_ids.iter().any(|id| recent_tool_ids.contains(id));
+
+        if is_complete && includes_recent_result {
+            retained_indices.extend(index..batch_end);
+            index = batch_end;
+        } else {
+            index += 1;
+        }
+    }
+
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| retained_indices.contains(index))
+        .map(|(_, message)| message.clone())
+        .collect()
+}
+
 /// 把前导 system 消息**整段**追加进 `out`。
 pub(crate) fn push_leading_system_messages(out: &mut Vec<StarMessage>, messages: &[StarMessage]) {
     let n = leading_system_count(messages);

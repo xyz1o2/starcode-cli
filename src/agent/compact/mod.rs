@@ -486,7 +486,7 @@ impl CompactManager {
 
         let current_tokens = token_counter::count_tokens(messages);
         let estimated_growth = self.predictive_config.estimate_turn_growth();
-        let projected_tokens = current_tokens + estimated_growth;
+        let projected_tokens = current_tokens.saturating_add(estimated_growth);
 
         // 如果预测的token数超过阈值，触发压缩
         if projected_tokens > self.config.max_tokens {
@@ -497,9 +497,7 @@ impl CompactManager {
                 )
             );
 
-            // 尝试压缩到目标token数以下
-            let _target_tokens = self.config.target_tokens;
-            let compact_result = self.compact(messages);
+            let compact_result = self.compact_internal(messages, Some(estimated_growth));
 
             if compact_result.was_compacted {
                 return Some(compact_result);
@@ -534,6 +532,14 @@ impl CompactManager {
     /// Preserves the system message prefix to maintain cache hit rates.
     /// Only compresses non-system messages (user/assistant/tool).
     pub fn compact(&self, messages: &[StarMessage]) -> CompactResult {
+        self.compact_internal(messages, None)
+    }
+
+    fn compact_internal(
+        &self,
+        messages: &[StarMessage],
+        predicted_growth: Option<usize>,
+    ) -> CompactResult {
         let original_token_count = token_counter::count_tokens(messages);
 
         // Split messages into system prefix and non-system suffix.
@@ -565,8 +571,11 @@ impl CompactManager {
         }
 
         // 按优先级顺序尝试策略（只压缩非系统消息）
+        let mut best_predictive_result: Option<CompactResult> = None;
         for strategy in &self.strategies {
-            if strategy.can_apply(non_system_msgs, original_token_count) {
+            let forced_for_prediction = predicted_growth.is_some()
+                && matches!(strategy.name(), "auto_compact" | "snip_compact");
+            if strategy.can_apply(non_system_msgs, original_token_count) || forced_for_prediction {
                 let compressed_non_system = strategy.apply(non_system_msgs);
                 let new_token_count = token_counter::count_tokens(&compressed_non_system)
                     + token_counter::count_tokens(&system_prefix);
@@ -577,7 +586,7 @@ impl CompactManager {
                     let mut new_messages = system_prefix.clone();
                     new_messages.extend(compressed_non_system);
 
-                    return CompactResult {
+                    let result = CompactResult {
                         messages: new_messages,
                         was_compacted: true,
                         original_token_count,
@@ -591,8 +600,22 @@ impl CompactManager {
                             system_prefix.len()
                         ),
                     };
+                    let predicted_total = predicted_growth
+                        .map(|growth| new_token_count.saturating_add(growth));
+                    if predicted_total.is_none_or(|total| total <= self.config.max_tokens) {
+                        return result;
+                    }
+                    if best_predictive_result
+                        .as_ref()
+                        .is_none_or(|best| new_token_count < best.new_token_count)
+                    {
+                        best_predictive_result = Some(result);
+                    }
                 }
             }
+        }
+        if let Some(result) = best_predictive_result {
+            return result;
         }
 
         // 没有策略被应用
