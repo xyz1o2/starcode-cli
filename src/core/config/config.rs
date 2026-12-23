@@ -770,13 +770,7 @@ impl Config {
 
     pub(crate) fn runtime_mcp_requests(
         &self,
-    ) -> Option<
-        Arc<
-            std::sync::Mutex<
-                std::collections::HashMap<String, (String, crate::core::mcp::request::RequestId)>,
-            >,
-        >,
-    > {
+    ) -> Option<super::runtime_services::McpRequestRegistry> {
         self.runtime_services
             .as_ref()
             .map(|services| services.mcp_requests())

@@ -38,20 +38,19 @@ impl ExtensionRegistryManager {
         &self.extensions_dir
     }
 
-    /// Get the global extensions directory (~/.star/extensions)
+    /// 全局扩展目录与 Storage 共用配置根，支持 STAR_CONFIG_DIR。
     pub fn global_extensions_dir() -> PathBuf {
-        crate::core::config::storage::Storage::global_state_path("extensions")
+        crate::core::config::storage::Storage::global_extensions_dir()
     }
 
     /// Get the project extensions directory (.star/extensions)
     pub fn project_extensions_dir() -> PathBuf {
-        crate::core::config::storage::Storage::current_project()
-            .project_state_path("extensions")
+        crate::core::config::storage::Storage::current_project().project_state_path("extensions")
     }
 
-    /// Get the marketplace directory (~/.star/marketplace)
+    /// 市场缓存与全局扩展使用同一配置根。
     pub fn marketplace_dir() -> PathBuf {
-        crate::core::config::storage::Storage::global_state_path("marketplace")
+        crate::core::config::storage::Storage::global_marketplace_dir()
     }
 
     /// Load the registry from disk

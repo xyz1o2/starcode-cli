@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+/// MCP 请求与可停止任务的映射，保留原同步锁和共享所有权。
+pub(crate) type McpRequestRegistry = Arc<std::sync::Mutex<HashMap<String, (String, RequestId)>>>;
+
 #[derive(Clone)]
 pub struct RuntimeServices {
     tool_registry: Option<Arc<ToolRegistry>>,
@@ -23,7 +26,7 @@ pub struct RuntimeServices {
     /// 统一运行注册表；跨 invocation 存活，供 Bash/SubAgent/MCP/Skill 共用身份与控制语义。
     run_registry: crate::core::run_identity::RunRegistry,
     /// MCP `tools/call` 的 request id 到可停止 task id 的临时映射。
-    mcp_requests: Arc<std::sync::Mutex<HashMap<String, (String, RequestId)>>>,
+    mcp_requests: McpRequestRegistry,
 }
 
 impl RuntimeServices {
@@ -126,16 +129,11 @@ impl RuntimeServices {
     }
 
     /// MCP 请求控制映射；跨 runtime 重建共享，避免取消时丢失 request id。
-    pub(crate) fn mcp_requests(
-        &self,
-    ) -> Arc<std::sync::Mutex<HashMap<String, (String, RequestId)>>> {
+    pub(crate) fn mcp_requests(&self) -> McpRequestRegistry {
         Arc::clone(&self.mcp_requests)
     }
 
-    pub(crate) fn with_mcp_requests(
-        mut self,
-        requests: Arc<std::sync::Mutex<HashMap<String, (String, RequestId)>>>,
-    ) -> Self {
+    pub(crate) fn with_mcp_requests(mut self, requests: McpRequestRegistry) -> Self {
         self.mcp_requests = requests;
         self
     }

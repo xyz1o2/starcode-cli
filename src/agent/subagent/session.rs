@@ -111,6 +111,12 @@ impl AgentSession {
     }
 }
 
+fn project_identity(storage: &Storage) -> Result<std::path::PathBuf, String> {
+    let star = storage.star_dir();
+    let root = star.parent().ok_or("Invalid project storage root")?;
+    std::fs::canonicalize(root).map_err(|e| format!("Cannot identify agent project: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,10 +222,4 @@ mod tests {
             .unwrap();
         assert!(session.save(&bad_storage).await.is_err());
     }
-}
-
-fn project_identity(storage: &Storage) -> Result<std::path::PathBuf, String> {
-    let star = storage.star_dir();
-    let root = star.parent().ok_or("Invalid project storage root")?;
-    std::fs::canonicalize(root).map_err(|e| format!("Cannot identify agent project: {e}"))
 }

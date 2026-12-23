@@ -764,21 +764,42 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// RAII guard that sets an env var on construction and removes it on drop.
-    /// Ensures tests do not leak global state even on panic.
+    /// 退出时恢复原值，避免嵌套 guard 或外部 override 被错误清除。
+    /// 这是恢复保护，不是并行隔离；相关测试仍按仓库 gate 串行运行。
     struct EnvGuard {
         key: &'static str,
+        original: Option<std::ffi::OsString>,
     }
     impl EnvGuard {
         fn new(key: &'static str, val: &str) -> Self {
+            let original = std::env::var_os(key);
             std::env::set_var(key, val);
-            Self { key }
+            Self { key, original }
         }
     }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            std::env::remove_var(self.key);
+            if let Some(original) = &self.original {
+                std::env::set_var(self.key, original);
+            } else {
+                std::env::remove_var(self.key);
+            }
         }
+    }
+
+    #[test]
+    fn env_guard_restores_the_previous_value_when_nested() {
+        let key = "STAR_FILE_HISTORY_DIR_OVERRIDE";
+        let original = std::env::var_os(key);
+        {
+            let _outer = EnvGuard::new(key, "outer-override");
+            {
+                let _inner = EnvGuard::new(key, "inner-override");
+                assert_eq!(std::env::var_os(key), Some("inner-override".into()));
+            }
+            assert_eq!(std::env::var_os(key), Some("outer-override".into()));
+        }
+        assert_eq!(std::env::var_os(key), original);
     }
 
     /// Per-test isolated project: a tempdir + an env override pointing

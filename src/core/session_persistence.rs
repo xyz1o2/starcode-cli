@@ -188,8 +188,7 @@ pub async fn delete_session(session_id: &str) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
     }
-    let transcripts_dir =
-        crate::core::config::storage::Storage::global_state_path("transcripts");
+    let transcripts_dir = crate::core::config::storage::Storage::global_state_path("transcripts");
     if transcripts_dir.exists() {
         let mut entries = fs::read_dir(&transcripts_dir)
             .await
@@ -206,8 +205,7 @@ pub async fn delete_session(session_id: &str) -> Result<(), String> {
 }
 
 pub async fn export_session(session_id: &str) -> Result<String, String> {
-    let transcripts_dir =
-        crate::core::config::storage::Storage::global_state_path("transcripts");
+    let transcripts_dir = crate::core::config::storage::Storage::global_state_path("transcripts");
     if !transcripts_dir.exists() {
         return Err("No transcripts directory found".to_string());
     }

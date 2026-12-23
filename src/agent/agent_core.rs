@@ -301,9 +301,8 @@ impl Agent {
 
         // 2. ContextEngine 初始化
         {
-            let project_root = crate::core::utils::paths::resolve_project_root(
-                self.config.agent_working_dir(),
-            );
+            let project_root =
+                crate::core::utils::paths::resolve_project_root(self.config.agent_working_dir());
             crate::utils::logging::append_agent_log_line("[INIT-LAZY] init_project_components...");
             self.context_engine.init_project_components(&project_root);
 

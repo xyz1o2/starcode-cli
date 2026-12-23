@@ -167,20 +167,6 @@ impl ToolInvocation for MemoryToolInvocation {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn memory_file_path_uses_the_bound_working_directory() {
-        let tool = MemoryTool::with_base_dir(PathBuf::from("/tmp/subagent-worktree"));
-        assert_eq!(
-            tool.memory_file_path(),
-            PathBuf::from("/tmp/subagent-worktree/.star/memory.md")
-        );
-    }
-}
-
 impl BaseDeclarativeTool for MemoryTool {
     fn name(&self) -> &str {
         "Memory"
@@ -229,5 +215,19 @@ impl BaseDeclarativeTool for MemoryTool {
             tool: self.clone(),
             params,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_file_path_uses_the_bound_working_directory() {
+        let tool = MemoryTool::with_base_dir(PathBuf::from("/tmp/subagent-worktree"));
+        assert_eq!(
+            tool.memory_file_path(),
+            PathBuf::from("/tmp/subagent-worktree/.star/memory.md")
+        );
     }
 }

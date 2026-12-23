@@ -57,6 +57,15 @@ fn install_parent_context(agent: &mut crate::agent::StarAgent, request: &SubAgen
     }
 }
 
+/// 路由只读取真正的委派内容，不把运行说明、工作目录或交接协议当作任务。
+fn subagent_routing_input(request: &SubAgentRequest) -> String {
+    request
+        .user_input
+        .as_ref()
+        .map(|input| input.text.clone())
+        .unwrap_or_else(|| request.prompt.clone())
+}
+
 /// 在首条输入中附带实际执行环境，不把普通任务升级为父会话 fork。
 fn subagent_initial_input(
     request: &SubAgentRequest,
@@ -672,17 +681,17 @@ impl StarAgentRunner {
 
             let mut next_input =
                 subagent_initial_input(&request, self.config.agent_working_dir(), rounds);
+            let mut routing_input = Some(subagent_routing_input(&request));
             loop {
-                let mut stream =
-                    agent
-                        .process_user_input_stream(next_input)
-                        .await
-                        .map_err(|e| {
-                            SubAgentError::new(
-                                SubAgentErrorKind::ExecutionFailed,
-                                format!("SubAgent execution error: {}", e),
-                            )
-                        })?;
+                let mut stream = agent
+                    .process_user_input_stream_with_routing(next_input, routing_input.take())
+                    .await
+                    .map_err(|e| {
+                        SubAgentError::new(
+                            SubAgentErrorKind::ExecutionFailed,
+                            format!("SubAgent execution error: {}", e),
+                        )
+                    })?;
 
                 while let Some(item) = stream.next().await {
                     let chunk = match item {
@@ -923,6 +932,41 @@ mod tests {
                 "execution guidance must not turn a short task into a planning request"
             );
         }
+    }
+
+    #[test]
+    fn long_execution_paths_do_not_change_the_delegated_tasks_routing() {
+        let request = SubAgentRequest::new("Inspect only src/auth.rs");
+        let working_dir =
+            std::path::PathBuf::from(format!("C:/{}", "very-long-worktree-directory/".repeat(40)));
+        let model_input = subagent_initial_input(&request, &working_dir, 2);
+        let routing_input = subagent_routing_input(&request);
+
+        assert!(model_input.text.chars().count() > 800);
+        assert!(model_input
+            .text
+            .contains(&working_dir.display().to_string()));
+        assert!(model_input.text.ends_with(&request.prompt));
+        assert_eq!(routing_input, request.prompt);
+        assert_ne!(
+            crate::agent::router::Router::classify(&routing_input, 0),
+            crate::core::routing::RequestComplexity::Complex,
+        );
+    }
+
+    #[test]
+    fn native_input_text_is_the_routing_source_instead_of_the_fallback_prompt() {
+        let mut request = SubAgentRequest::new("fallback task");
+        request.user_input = Some(crate::types::UserInput::command_eligible(
+            "actual task".into(),
+        ));
+
+        assert_eq!(subagent_routing_input(&request), "actual task");
+        assert!(
+            subagent_initial_input(&request, std::path::Path::new("/repo"), 2)
+                .text
+                .ends_with("actual task")
+        );
     }
 
     #[test]
@@ -2983,8 +3027,8 @@ mod tests {
         // 编译期事实：这些调用都能解析，说明执行入口仍然存在且签名未变 ——
         // 全部收口在带 tracker 的 run_with_progress 上。
         let _ = |r: &StarAgentRunner| {
-            let _ = r.run(SubAgentRequest::new("x"));
-            let _ = r.run_with_progress(SubAgentRequest::new("x"), None);
+            drop(r.run(SubAgentRequest::new("x")));
+            drop(r.run_with_progress(SubAgentRequest::new("x"), None));
         };
 
         // spawn_background / run_foreground 最终都落在 sync_runner.run(_with_progress)

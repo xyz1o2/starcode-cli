@@ -326,6 +326,50 @@ impl AgentWorktree {
     }
 }
 
+/// Worktree 安全防护
+pub struct WorktreeSafety {
+    /// 禁止在主 worktree 中直接修改的路径
+    protected_paths: Vec<PathBuf>,
+}
+
+impl Default for WorktreeSafety {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorktreeSafety {
+    pub fn new() -> Self {
+        Self {
+            protected_paths: vec![
+                PathBuf::from(".git"),
+                PathBuf::from(".star"),
+                PathBuf::from("Cargo.lock"),
+                PathBuf::from("package-lock.json"),
+            ],
+        }
+    }
+
+    /// 检查路径是否受保护
+    pub fn is_protected(&self, path: &Path) -> bool {
+        self.protected_paths
+            .iter()
+            .any(|protected| path.starts_with(protected))
+    }
+
+    /// 检查操作是否安全
+    pub fn check_operation(&self, operation: &str, path: &Path) -> Result<(), String> {
+        if self.is_protected(path) {
+            return Err(format!(
+                "Operation '{}' on protected path '{}' is not allowed in worktree context",
+                operation,
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod agent_worktree_tests {
     use super::AgentWorktree;
@@ -486,49 +530,5 @@ mod agent_worktree_tests {
             repository.path(),
             &["worktree", "remove", "-f", committed_path.to_str().unwrap()],
         );
-    }
-}
-
-/// Worktree 安全防护
-pub struct WorktreeSafety {
-    /// 禁止在主 worktree 中直接修改的路径
-    protected_paths: Vec<PathBuf>,
-}
-
-impl Default for WorktreeSafety {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WorktreeSafety {
-    pub fn new() -> Self {
-        Self {
-            protected_paths: vec![
-                PathBuf::from(".git"),
-                PathBuf::from(".star"),
-                PathBuf::from("Cargo.lock"),
-                PathBuf::from("package-lock.json"),
-            ],
-        }
-    }
-
-    /// 检查路径是否受保护
-    pub fn is_protected(&self, path: &Path) -> bool {
-        self.protected_paths
-            .iter()
-            .any(|protected| path.starts_with(protected))
-    }
-
-    /// 检查操作是否安全
-    pub fn check_operation(&self, operation: &str, path: &Path) -> Result<(), String> {
-        if self.is_protected(path) {
-            return Err(format!(
-                "Operation '{}' on protected path '{}' is not allowed in worktree context",
-                operation,
-                path.display()
-            ));
-        }
-        Ok(())
     }
 }

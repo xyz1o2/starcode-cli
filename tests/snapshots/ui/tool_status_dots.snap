@@ -1,0 +1,15 @@
+─── 44x6 ───
+  0│● Bash(cargo check)                         │
+  1│● Bash(cargo check)                         │
+  2│● Bash(cargo check)                         │
+  3│● Bash(cargo check)                         │
+  4│● Bash(cargo check)                         │
+  5│● Bash(cargo check)                         │
+
+─── styles ───
+  0│0-1 bold,fg:rgb(80,220,100) · 2-5 bold,fg:cyan · 6-43 plain│
+  1│0-1 bold,fg:rgb(255,80,80) · 2-5 bold,fg:cyan · 6-43 plain│
+  2│0-1 bold,fg:rgb(80,80,80) · 2-5 bold,fg:cyan · 6-43 plain│
+  3│0-1 bold,fg:yellow · 2-5 bold,fg:cyan · 6-43 plain│
+  4│0-1 bold,fg:rgb(153,153,153) · 2-5 bold,fg:cyan · 6-43 plain│
+  5│0-1 bold,fg:rgb(153,153,153) · 2-5 bold,fg:cyan · 6-43 plain│

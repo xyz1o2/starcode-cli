@@ -4,6 +4,28 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// 工具执行流保留原错误类型及调用方的借用生命周期。
+pub type ToolExecutionFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
+            + Send
+            + 'a,
+    >,
+>;
+
+/// 确认准备的异步结果，和真正执行的 watchdog 生命周期分离。
+pub type ToolConfirmationFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    Option<ToolCallConfirmationDetails>,
+                    Box<dyn std::error::Error + Send + Sync>,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
 #[derive(Debug, Clone)]
 pub struct ToolLocation {
     pub path: PathBuf,
@@ -184,30 +206,14 @@ pub trait ToolInvocation: Send + Sync {
     fn should_confirm_execute(
         &self,
         _abort_signal: Option<&tokio_util::sync::CancellationToken>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<
-                        Option<ToolCallConfirmationDetails>,
-                        Box<dyn std::error::Error + Send + Sync>,
-                    >,
-                > + Send
-                + '_,
-        >,
-    > {
+    ) -> ToolConfirmationFuture<'_> {
         Box::pin(async { Ok(None) })
     }
     fn execute(
         &self,
         signal: Option<&tokio_util::sync::CancellationToken>,
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
-                + Send
-                + '_,
-        >,
-    >;
+    ) -> ToolExecutionFuture<'_>;
 }
 
 pub trait BaseDeclarativeTool: Send + Sync {

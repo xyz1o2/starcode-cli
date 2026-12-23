@@ -52,7 +52,6 @@ impl ToolInvocation for GitPrSubscribeInvocation {
         let config = self.config.clone();
         let params = self.params.clone();
         Box::pin(async move {
-            let root = config.project_root();
             let subs_dir = config.storage().project_state_path("pr_subscriptions");
             if !subs_dir.exists() {
                 tokio::fs::create_dir_all(&subs_dir)

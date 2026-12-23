@@ -1,6 +1,7 @@
 use super::CompactStrategy;
 use crate::types::StarMessage;
 use async_trait::async_trait;
+use std::borrow::Cow;
 
 /// 不应被截断的工具列表
 /// 这些工具的输出需要完整保留，因为模型需要完整内容来理解文件
@@ -48,33 +49,60 @@ impl ToolResultBudget {
         self.exempt_tools.iter().any(|t| t == tool_name)
     }
 
-    /// 对工具结果执行预算限制，必要时截断
-    /// 如果工具在豁免列表中，则不截断
+    /// 清洗模型工具文本中的 NUL，同时满足字符与行数预算，标记也计入预算。
+    /// Read 等豁免工具只清洗，不截断；原始文件和用户消息不在本函数中修改。
     pub fn enforce(&self, result: &str, tool_name: Option<&str>) -> String {
-        // 检查工具是否豁免
-        if let Some(name) = tool_name {
-            if self.is_exempt(name) {
-                return result.to_string();
+        let result = if result.contains('\0') {
+            Cow::Owned(result.replace('\0', ""))
+        } else {
+            Cow::Borrowed(result)
+        };
+        if tool_name.is_some_and(|name| self.is_exempt(name)) {
+            return result.into_owned();
+        }
+
+        let total_chars = result.chars().count();
+        if total_chars <= self.max_chars_per_result
+            && result.lines().count() <= self.max_lines_per_result
+        {
+            return result.into_owned();
+        }
+        if self.max_chars_per_result == 0 || self.max_lines_per_result == 0 {
+            return String::new();
+        }
+
+        let marker = |count: usize| {
+            crate::core::i18n::t1("agent.tool_output.omitted_chars")
+                .replace("{count}", &count.to_string())
+                .replace('\0', "")
+                .replace(['\r', '\n'], " ")
+        };
+        // 总字符数的位数不会少于实际省略数，预留后保证最终标记也不越界。
+        let reserved_marker = marker(total_chars);
+        let content_limit = self
+            .max_chars_per_result
+            .saturating_sub(reserved_marker.chars().count());
+        if content_limit == 0 {
+            return reserved_marker
+                .chars()
+                .take(self.max_chars_per_result)
+                .collect();
+        }
+
+        let mut end = 0;
+        let mut kept_chars = 0;
+        let mut lines = 1;
+        for (position, (offset, ch)) in result.char_indices().enumerate() {
+            if position == content_limit || (ch == '\n' && lines == self.max_lines_per_result) {
+                break;
             }
+            if ch == '\n' {
+                lines += 1;
+            }
+            end = offset + ch.len_utf8();
+            kept_chars = position + 1;
         }
-
-        let lines: Vec<&str> = result.lines().collect();
-
-        if lines.len() > self.max_lines_per_result {
-            let kept = &lines[..self.max_lines_per_result];
-            let omitted = lines.len() - self.max_lines_per_result;
-            let mut output = kept.join("\n");
-            output.push_str(&format!("\n... ({} lines omitted)", omitted));
-            return output;
-        }
-
-        if result.len() > self.max_chars_per_result {
-            let truncated: String = result.chars().take(self.max_chars_per_result).collect();
-            let omitted = result.len() - self.max_chars_per_result;
-            return format!("{}... ({} chars omitted)", truncated, omitted);
-        }
-
-        result.to_string()
+        format!("{}{}", &result[..end], marker(total_chars - kept_chars))
     }
 
     /// 兼容旧接口（不指定工具名称）
@@ -260,5 +288,74 @@ impl CompactStrategy for ToolOutputCompactStrategy {
 
     fn priority(&self) -> u32 {
         100 // 高优先级，首先应用
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_result_obeys_character_and_line_limits_together() {
+        let budget = ToolResultBudget {
+            max_chars_per_result: 80,
+            max_lines_per_result: 3,
+            ..ToolResultBudget::new()
+        };
+        let input = format!("{}\n", "x".repeat(100)).repeat(5);
+        let output = budget.enforce(&input, Some("mcp__fixture__search"));
+
+        assert!(output.chars().count() <= 80, "{output}");
+        assert!(output.lines().count() <= 3, "{output}");
+        assert_ne!(output, input);
+    }
+
+    #[test]
+    fn multibyte_text_under_the_character_limit_is_preserved() {
+        let budget = ToolResultBudget {
+            max_chars_per_result: 20,
+            ..ToolResultBudget::new()
+        };
+        let input = "中".repeat(12);
+
+        assert_eq!(budget.enforce(&input, Some("mcp__fixture__search")), input);
+    }
+
+    #[test]
+    fn oversized_multibyte_text_includes_its_marker_within_the_budget() {
+        let budget = ToolResultBudget {
+            max_chars_per_result: 40,
+            ..ToolResultBudget::new()
+        };
+        let input = "中".repeat(100);
+        let output = budget.enforce(&input, Some("mcp__fixture__search"));
+
+        assert!(output.chars().count() <= 40, "{output}");
+        assert_ne!(output, input);
+    }
+
+    #[test]
+    fn nul_is_removed_even_when_the_read_tool_is_exempt_from_truncation() {
+        let budget = ToolResultBudget {
+            max_chars_per_result: 1,
+            ..ToolResultBudget::new()
+        };
+
+        assert_eq!(budget.enforce("a\0b\0", Some("Read")), "ab");
+        assert!(!budget
+            .enforce("\0text\0", Some("mcp__fixture__search"))
+            .contains('\0'));
+    }
+
+    #[test]
+    fn zero_budget_returns_no_text() {
+        for (max_chars_per_result, max_lines_per_result) in [(0, 3), (3, 0)] {
+            let budget = ToolResultBudget {
+                max_chars_per_result,
+                max_lines_per_result,
+                ..ToolResultBudget::new()
+            };
+            assert_eq!(budget.enforce("must be omitted", None), "");
+        }
     }
 }

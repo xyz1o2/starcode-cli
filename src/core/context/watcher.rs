@@ -70,7 +70,12 @@ type IndexError = Box<dyn std::error::Error + Send + Sync>;
 
 /// 现存根解析符号链接；已删除根仍按绝对、词法规范化路径匹配注销记录。
 pub fn normalized_root(root: &Path) -> PathBuf {
-    let root = crate::core::utils::paths::resolve_project_root(root);
+    // 已删除的 worktree 必须保留原身份，不能上溯到仍存在的父仓库并误删其缓存。
+    let root = if root.exists() {
+        crate::core::utils::paths::resolve_project_root(root)
+    } else {
+        root.to_path_buf()
+    };
     if let Ok(root) = root.canonicalize() {
         return root;
     }
@@ -627,6 +632,40 @@ mod tests {
             std::os::unix::fs::symlink(dir.path(), &alias).expect("symlink fixture");
             assert_eq!(normalized_root(&alias), normalized_root(dir.path()));
         }
+    }
+
+    #[test]
+    fn deleting_a_worktree_unregisters_its_cache_without_touching_the_parent_repo() {
+        use crate::core::context::search_cache::CachedSearchEngine;
+        use crate::core::context::search_engine::SearchEngine;
+
+        let repository = tempfile::tempdir().expect("repository fixture");
+        std::fs::create_dir(repository.path().join(".git")).expect("repository marker");
+        let child = repository.path().join("worktree");
+        std::fs::create_dir_all(child.join(".git")).expect("worktree marker");
+        let parent_root = normalized_root(repository.path());
+        let child_root = normalized_root(&child);
+        assert_ne!(parent_root, child_root);
+        let cache = shared_search_cache();
+        for root in [&parent_root, &child_root] {
+            cache.put_engine(
+                (root.clone(), "engine".into()),
+                CachedSearchEngine {
+                    engine: SearchEngine::new(),
+                    index_mtime: None,
+                },
+            );
+        }
+
+        std::fs::remove_dir_all(&child).expect("remove temporary worktree");
+        assert_eq!(normalized_root(&child_root), child_root);
+        unregister_root(&child_root).expect("unregister removed worktree");
+
+        assert!(cache.engine_meta(&(child_root, "engine".into())).is_none());
+        assert!(cache
+            .engine_meta(&(parent_root.clone(), "engine".into()))
+            .is_some());
+        unregister_root(&parent_root).expect("clean up parent cache");
     }
 
     #[test]

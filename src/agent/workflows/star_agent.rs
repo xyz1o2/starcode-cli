@@ -825,13 +825,7 @@ impl StarAgent {
     pub fn process_user_message_streaming<'a>(
         &'a mut self,
         prompt: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn futures::Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> crate::agent::messaging::events::AgentEventStream<'a> {
         self.inner.run_stream(prompt.to_string())
     }
 
@@ -1175,6 +1169,25 @@ impl StarAgent {
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
+        self.process_user_input_stream_with_routing(input, None)
+            .await
+    }
+
+    /// 子代理首轮可交接原始路由文本，不改变流通道、正文或事件协议。
+    pub(crate) async fn process_user_input_stream_with_routing(
+        &mut self,
+        input: crate::types::UserInput,
+        routing_input: Option<String>,
+    ) -> Result<
+        Pin<
+            Box<
+                dyn Stream<Item = Result<StreamingChunk, Box<dyn std::error::Error + Send + Sync>>>
+                    + Send
+                    + '_,
+            >,
+        >,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         // Create a direct-to-UI channel so that thinking / text deltas
         // emitted during the LLM stream reach the UI in real-time, without
         // waiting for the agent loop to finish.
@@ -1188,7 +1201,9 @@ impl StarAgent {
             crate::agent::subagent::progress::set_ui_sink(stream_tx);
         }
 
-        let event_stream = self.inner.run_input_stream(input);
+        let event_stream = self
+            .inner
+            .run_input_stream_with_routing(input, routing_input);
 
         // Branch A: AgentEvent → StreamingChunk (tool calls, final messages, etc.)
         // Branch B is always active (we just set stream_tx above), so skip
@@ -1613,6 +1628,19 @@ impl StarAgent {
     }
 }
 
+impl Deref for StarAgent {
+    type Target = Agent;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for StarAgent {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1892,18 +1920,5 @@ mod tests {
             Some("openai"),
             "沿用当前 provider，不能因为请求里没写就丢掉归属"
         );
-    }
-}
-
-impl Deref for StarAgent {
-    type Target = Agent;
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for StarAgent {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
     }
 }

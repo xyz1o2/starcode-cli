@@ -1,0 +1,7 @@
+─── 100x2 ───
+  0│  ○ Main conversation                                                                   Esc to main │
+  1│  ● 检查组件 · Explore · viewing                                              3.0s · ↓ 10.9k tokens │
+
+─── styles ───
+  0│0-1 fg:rgb(177,185,249) · 2-3 fg:rgb(153,153,153) · 4-20 fg:rgb(80,80,80) · 21-87 plain · 88-98 fg:rgb(80,80,80) · 99 plain│
+  1│0-1 fg:rgb(177,185,249) · 2-3 fg:green · 4-11 fg:white · 12-31 fg:rgb(80,80,80) · 32-77 plain · 78-98 fg:rgb(80,80,80) · 99 plain│

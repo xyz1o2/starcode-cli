@@ -792,7 +792,7 @@ fn cached_system_prompts_max_chars() -> usize {
             // 正文和文件边界标记共同占用预算（见 assemble_core_bundle）。
             // 批读与诊断有独立指南，不能因其加入而挤掉后面的工具发现、写入说明。
             // 默认保留少量余量；小上下文模型仍可通过环境变量显式缩减。
-            .unwrap_or(36_000)
+            .unwrap_or(40_000)
     })
 }
 

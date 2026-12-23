@@ -24,6 +24,11 @@ impl Storage {
         Self { target_dir }
     }
 
+    /// 绑定当前进程工作目录对应的项目。
+    pub fn current_project() -> Self {
+        Self::new(crate::core::utils::paths::current_dir_cached().clone())
+    }
+
     /// 独立工作树使用自己的状态根，不向上继承父仓库的目录。
     pub(crate) fn for_worktree(target_dir: PathBuf) -> Self {
         Self { target_dir }
@@ -56,6 +61,19 @@ impl Storage {
         Self::default_global_star_dir()
     }
 
+    /// 构造全局 `.star/` 下的路径。
+    pub fn global_state_path(relative_path: impl AsRef<std::path::Path>) -> PathBuf {
+        Self::global_star_dir().join(relative_path)
+    }
+
+    /// 在指定 home 目录下构造默认全局 `.star/` 路径。
+    pub fn global_state_path_for(
+        home_dir: impl AsRef<std::path::Path>,
+        relative_path: impl AsRef<std::path::Path>,
+    ) -> PathBuf {
+        home_dir.as_ref().join(STAR_DIR).join(relative_path)
+    }
+
     /// 未设置 `STAR_CONFIG_DIR` 时的默认全局目录（`~/.star`）。
     ///
     /// 即使用户把全局目录重定向到别处，`~/.star` 仍可能残留旧版全局状态；
@@ -66,6 +84,21 @@ impl Storage {
         } else {
             env::temp_dir().join(STAR_DIR)
         }
+    }
+
+    /// 用户插件与扩展必须和全局设置使用同一重定向根。
+    pub fn global_extensions_dir() -> PathBuf {
+        Self::global_star_dir().join("extensions")
+    }
+
+    /// 用户插件清单路径，不经过项目状态根的上溯解析。
+    pub fn global_extensions_config_path() -> PathBuf {
+        Self::global_extensions_dir().join("star-extension.json")
+    }
+
+    /// 扩展市场缓存随全局配置一起迁移。
+    pub fn global_marketplace_dir() -> PathBuf {
+        Self::global_star_dir().join("marketplace")
     }
 
     pub fn mcp_oauth_tokens_path() -> PathBuf {
@@ -144,6 +177,11 @@ impl Storage {
         self.target_dir.join(STAR_DIR)
     }
 
+    /// 构造项目 `.star/` 下的路径。
+    pub fn project_state_path(&self, relative_path: impl AsRef<std::path::Path>) -> PathBuf {
+        self.star_dir().join(relative_path)
+    }
+
     /// StarLens 认知层目录 `.star/lens/`。
     pub fn lens_dir(&self) -> PathBuf {
         self.star_dir().join("lens")
@@ -162,6 +200,11 @@ impl Storage {
     /// Managed Scope 规则快照。
     pub fn lens_scope_path(&self) -> PathBuf {
         self.lens_dir().join("scope.json")
+    }
+
+    /// 当前调用方的大工具结果目录，不复用全局或父代理的状态根。
+    pub fn tool_outputs_dir(&self) -> PathBuf {
+        self.star_dir().join("tool-outputs")
     }
 
     pub fn project_temp_dir(&self) -> PathBuf {

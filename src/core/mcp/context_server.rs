@@ -35,6 +35,7 @@ pub async fn run_stdio_server() -> Result<(), Box<dyn std::error::Error + Send +
     eprintln!("[starcode-mcp] Context engine MCP server starting (stdio)");
 
     let mut initialized = false;
+    let mut stdin_errors_open = true;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
     let (err_tx, mut err_rx) = tokio::sync::mpsc::channel::<String>(4);
@@ -204,11 +205,15 @@ pub async fn run_stdio_server() -> Result<(), Box<dyn std::error::Error + Send +
                     None => break, // Channel closed, stdin EOF
                 }
             }
-            err = err_rx.recv() => {
-                if let Some(msg) = err {
-                    eprintln!("[starcode-mcp] {}", msg);
+            err = err_rx.recv(), if stdin_errors_open => {
+                match err {
+                    Some(msg) => {
+                        eprintln!("[starcode-mcp] {}", msg);
+                        break;
+                    }
+                    // 错误通道关闭只表示读线程正常结束，仍须排空请求通道。
+                    None => stdin_errors_open = false,
                 }
-                break;
             }
         }
     }

@@ -1,6 +1,15 @@
 use crate::types::{StarToolCall, ToolProgressStatus, ToolResult};
 use serde::Serialize;
 
+/// 对外事件流的统一类型；不改变事件、错误、借用生命周期或 Send 约束。
+pub type AgentEventStream<'a> = std::pin::Pin<
+    Box<
+        dyn futures::Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'a,
+    >,
+>;
+
 /// agent 运行期间发出的事件。
 ///
 /// # 为什么加 `Serialize`

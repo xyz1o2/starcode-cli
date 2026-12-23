@@ -1,0 +1,11 @@
+─── 52x5 ───
+  0│▫ 安装 recharts 图表库                              │
+  1│▪ 跑回测中                                          │
+  2│接入真实历史数据并校验口径                          │
+  3│                                                    │
+  4│                                                    │
+
+─── styles ───
+  0│0-1 fg:gray · 2-21 fg:white · 22-51 plain│
+  1│0-1 fg:cyan · 2-9 bold,fg:cyan · 10-51 plain│
+  2│0-25 dim,strikethrough,fg:rgb(153,153,153) · 26-51 plain│

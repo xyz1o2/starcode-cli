@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub(crate) enum ToolReply {
     Result(Value),
+    ResultThenCancel(Value, CancellationToken),
     ProtocolError(Value),
 }
 
@@ -68,6 +69,10 @@ async fn respond(
         }
         Some("tools/call") => match reply {
             ToolReply::Result(value) => value,
+            ToolReply::ResultThenCancel(value, signal) => {
+                signal.cancel();
+                value
+            }
             ToolReply::ProtocolError(error) => {
                 return Ok(json_response(
                     json!({"jsonrpc": "2.0", "id": id, "error": error}),

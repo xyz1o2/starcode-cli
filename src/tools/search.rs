@@ -679,6 +679,265 @@ fn calculate_file_score(file_name: &str, file_path: &str, pattern: &str) -> u32 
     1
 }
 
+impl BaseDeclarativeTool for SearchTool {
+    fn name(&self) -> &str {
+        "Grep"
+    }
+
+    fn display_name(&self) -> &str {
+        "Search Tool"
+    }
+
+    fn description(&self) -> &str {
+        "Search file contents (or file names, when the query starts with '@') with ripgrep. \
+         output_mode: 'content' (default, matching lines), 'files_with_matches' (paths only, cheapest), \
+         'count' (matches per file). Output is bounded: relative paths, at most 100 matches, \
+         at most 10 lines per file, long lines truncated — raise `max_results` or narrow \
+         `path`/`include_pattern` if you need more."
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::Search
+    }
+
+    fn parameter_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "The search query (text or file pattern). Use either query or pattern. Treated as a regular expression; unbalanced parentheses are repaired automatically and searched literally (to search for a string as-is, set regex: false)." },
+                "pattern": { "type": "string", "description": "Alias for query, accepted for grep-compatible calls." },
+                "path": { "type": "string", "description": "File or directory to search. Supports relative paths, absolute paths, and Windows drive paths such as G:\\\\project when running under WSL." },
+                "dir_path": { "type": "string", "description": "Alias for path, accepted for compatibility with older grep tools." },
+                "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "Output mode. 'content' returns matching lines (bounded: max_results matches, 10 per file, long lines truncated); 'files_with_matches' returns unique file paths only; 'count' returns the number of matches per file." },
+                "search_type": { "type": "string", "enum": ["text", "files", "both"], "description": "Type of search: 'text' for content, 'files' for filenames, 'both' for combined" },
+                "include_pattern": { "type": "string", "description": "Glob pattern to include files" },
+                "exclude_pattern": { "type": "string", "description": "Glob pattern to exclude files" },
+                "case_sensitive": { "type": "boolean", "description": "Case sensitive search" },
+                "whole_word": { "type": "boolean", "description": "Match whole words only" },
+                "regex": { "type": "boolean", "description": "Treat query as regex" },
+                "max_results": { "type": "integer", "description": "Maximum number of matches to return (default 100). Raise it only when you really need more — every extra match costs context." },
+                "file_types": { "type": "array", "items": { "type": "string" }, "description": "Filter by file types (e.g., ['rs', 'toml'])" },
+                "exclude_files": { "type": "array", "items": { "type": "string" }, "description": "List of files to exclude" },
+                "include_hidden": { "type": "boolean", "description": "Include hidden files" }
+            },
+            "required": []
+        })
+    }
+
+    fn create_invocation(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<Box<dyn ToolInvocation>, Box<dyn std::error::Error + Send + Sync>> {
+        let query = params
+            .get("query")
+            .or_else(|| params.get("pattern"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Box::<dyn std::error::Error + Send + Sync>::from("Missing query"))?
+            .to_string();
+        Ok(Box::new(SearchToolInvocation {
+            tool: self.clone(),
+            query,
+            params,
+            global_state: self.global_state.clone(),
+        }))
+    }
+
+    // ripgrep 检索，纯读。
+    fn is_read_only(&self) -> bool {
+        true
+    }
+}
+
+struct SearchToolInvocation {
+    tool: SearchTool,
+    query: String,
+    params: serde_json::Value,
+    global_state: Arc<GlobalState>,
+}
+
+impl ToolInvocation for SearchToolInvocation {
+    fn get_description(&self) -> String {
+        format!("Search: {}", self.query)
+    }
+
+    fn tool_locations(&self) -> Vec<ToolLocation> {
+        vec![ToolLocation {
+            path: PathBuf::from(
+                self.tool
+                    .resolve_search_base_dir(search_path_arg(&self.params)),
+            ),
+            location_type: crate::core::tools::tools::LocationType::Read,
+        }]
+    }
+
+    fn should_confirm_execute(
+        &self,
+        _abort_signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Option<ToolCallConfirmationDetails>,
+                        Box<dyn std::error::Error + Send + Sync>,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        let trusted_folders = self.tool.trusted_folders.clone();
+        let path = PathBuf::from(
+            self.tool
+                .resolve_search_base_dir(search_path_arg(&self.params)),
+        );
+        Box::pin(async move {
+            let Some(trusted_folders) = trusted_folders else {
+                return Ok(None);
+            };
+            if trusted_folders.is_path_trusted(&path).unwrap_or(false) {
+                return Ok(None);
+            }
+            Ok(Some(ToolCallConfirmationDetails {
+                confirmation_type: crate::core::tools::tools::ConfirmationType::Warning,
+                title: "Untrusted Folder".to_string(),
+                prompt: format!(
+                    "Security: Path {} is not in a trusted folder. Do you want to proceed?",
+                    path.display()
+                ),
+                on_confirm: Arc::new(move |outcome, _feedback| {
+                    if let crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave = outcome {
+                        let directory = if path.is_file() {
+                            path.parent().unwrap_or(&path)
+                        } else {
+                            &path
+                        };
+                        let _ = trusted_folders.set_trust_level(
+                            directory,
+                            crate::core::config::trusted_folders::TrustLevel::TrustFolder,
+                        );
+                    }
+                }),
+            }))
+        })
+    }
+
+    fn execute(
+        &self,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+        _update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> Pin<Box<dyn Future<Output = Result<CoreToolResult, Box<dyn std::error::Error>>> + Send + '_>>
+    {
+        let tool = self.tool.clone();
+        let query = self.query.clone();
+        let params = self.params.clone();
+        let global_state = self.global_state.clone();
+        let signal = signal.cloned();
+
+        Box::pin(async move {
+            if signal.as_ref().is_some_and(|signal| signal.is_cancelled()) {
+                let message = "Command was cancelled by user before it could start.".to_string();
+                return Ok(CoreToolResult {
+                    llm_content: Some(message.clone()),
+                    return_display: Some(message.clone()),
+                    output: message,
+                    error: None,
+                    data: None,
+                });
+            }
+            let search_type = params["search_type"].as_str().map(|s| s.to_string());
+            let path = search_path_arg(&params).map(str::to_string);
+            let output_mode = params["output_mode"].as_str().map(|s| s.to_string());
+            let include_pattern = tool.resolve_include_pattern(&params);
+            let exclude_pattern = params["exclude_pattern"].as_str().map(|s| s.to_string());
+            let case_sensitive = params["case_sensitive"].as_bool();
+            let whole_word = params["whole_word"].as_bool();
+            let regex = params["regex"].as_bool();
+            let max_results = params["max_results"].as_u64().map(|n| n as u32);
+            let file_types = params["file_types"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            });
+            let exclude_files = params["exclude_files"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            });
+            let include_hidden = params["include_hidden"].as_bool();
+
+            // 搜索根：结果路径以它为基准，下面补全相对结果时要用同一个根。
+            let search_base_dir = tool.resolve_search_base_dir(path.as_deref());
+
+            let filters = PostFilters {
+                exclude_patterns: params["exclude_patterns"]
+                    .as_array()
+                    .map(|patterns| {
+                        patterns
+                            .iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                exclude_comments: params["exclude_comments"].as_bool().unwrap_or(false),
+            };
+            let result = tool
+                .search_with_filters(
+                    &query,
+                    search_type,
+                    path,
+                    output_mode,
+                    include_pattern,
+                    exclude_pattern,
+                    case_sensitive,
+                    whole_word,
+                    regex,
+                    max_results,
+                    file_types,
+                    exclude_files,
+                    include_hidden,
+                    &filters,
+                )
+                .await?;
+
+            // ── 更新 read_file_state：从搜索结果中提取文件路径 ──
+            if let Some(ref data) = result.data {
+                if let Ok(results) =
+                    serde_json::from_value::<Vec<UnifiedSearchResult>>(data.clone())
+                {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    let mut state = global_state.read_file_state.write().await;
+                    let base_dir = Path::new(&search_base_dir);
+                    for r in &results {
+                        // 键必须和 Edit 查表时一致（read_state_key），否则搜索
+                        // 命中过的文件仍会被 [edit_file_not_read] 拦下。
+                        let resolved =
+                            crate::core::utils::paths::resolve_tool_path(base_dir, &r.file);
+                        let key = crate::core::utils::paths::read_state_key(&resolved);
+                        state.entry(key).or_insert(ReadFileState {
+                            content: String::new(),
+                            timestamp: now,
+                            file_system_timestamp: now,
+                        });
+                    }
+                }
+            }
+
+            Ok(CoreToolResult {
+                llm_content: None,
+                return_display: None,
+                output: result.output.unwrap_or_default(),
+                error: result.error.map(|e| ToolError {
+                    error_type: "execution_error".to_string(),
+                    message: e,
+                }),
+                data: None,
+            })
+        })
+    }
+}
+
 /// 把匹配结果压成上下文友好文本时的几条硬约束。
 #[cfg(test)]
 mod tests {
@@ -810,7 +1069,7 @@ mod tests {
                     error.message,
                     format!(
                         "Search path is not a file or directory: {}",
-                        temp.path().join(path).display()
+                        crate::core::utils::paths::resolve_tool_path(temp.path(), path).display()
                     )
                 );
                 assert!(result.output.is_empty());
@@ -1124,264 +1383,5 @@ mod tests {
         );
         assert!(output.contains("[scope]"), "实际：{output}");
         assert!(output.contains("[hints]"), "实际：{output}");
-    }
-}
-
-impl BaseDeclarativeTool for SearchTool {
-    fn name(&self) -> &str {
-        "Grep"
-    }
-
-    fn display_name(&self) -> &str {
-        "Search Tool"
-    }
-
-    fn description(&self) -> &str {
-        "Search file contents (or file names, when the query starts with '@') with ripgrep. \
-         output_mode: 'content' (default, matching lines), 'files_with_matches' (paths only, cheapest), \
-         'count' (matches per file). Output is bounded: relative paths, at most 100 matches, \
-         at most 10 lines per file, long lines truncated — raise `max_results` or narrow \
-         `path`/`include_pattern` if you need more."
-    }
-
-    fn kind(&self) -> Kind {
-        Kind::Search
-    }
-
-    fn parameter_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "query": { "type": "string", "description": "The search query (text or file pattern). Use either query or pattern. Treated as a regular expression; unbalanced parentheses are repaired automatically and searched literally (to search for a string as-is, set regex: false)." },
-                "pattern": { "type": "string", "description": "Alias for query, accepted for grep-compatible calls." },
-                "path": { "type": "string", "description": "File or directory to search. Supports relative paths, absolute paths, and Windows drive paths such as G:\\\\project when running under WSL." },
-                "dir_path": { "type": "string", "description": "Alias for path, accepted for compatibility with older grep tools." },
-                "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "Output mode. 'content' returns matching lines (bounded: max_results matches, 10 per file, long lines truncated); 'files_with_matches' returns unique file paths only; 'count' returns the number of matches per file." },
-                "search_type": { "type": "string", "enum": ["text", "files", "both"], "description": "Type of search: 'text' for content, 'files' for filenames, 'both' for combined" },
-                "include_pattern": { "type": "string", "description": "Glob pattern to include files" },
-                "exclude_pattern": { "type": "string", "description": "Glob pattern to exclude files" },
-                "case_sensitive": { "type": "boolean", "description": "Case sensitive search" },
-                "whole_word": { "type": "boolean", "description": "Match whole words only" },
-                "regex": { "type": "boolean", "description": "Treat query as regex" },
-                "max_results": { "type": "integer", "description": "Maximum number of matches to return (default 100). Raise it only when you really need more — every extra match costs context." },
-                "file_types": { "type": "array", "items": { "type": "string" }, "description": "Filter by file types (e.g., ['rs', 'toml'])" },
-                "exclude_files": { "type": "array", "items": { "type": "string" }, "description": "List of files to exclude" },
-                "include_hidden": { "type": "boolean", "description": "Include hidden files" }
-            },
-            "required": []
-        })
-    }
-
-    fn create_invocation(
-        &self,
-        params: serde_json::Value,
-    ) -> Result<Box<dyn ToolInvocation>, Box<dyn std::error::Error + Send + Sync>> {
-        let query = params
-            .get("query")
-            .or_else(|| params.get("pattern"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Box::<dyn std::error::Error + Send + Sync>::from("Missing query"))?
-            .to_string();
-        Ok(Box::new(SearchToolInvocation {
-            tool: self.clone(),
-            query,
-            params,
-            global_state: self.global_state.clone(),
-        }))
-    }
-
-    // ripgrep 检索，纯读。
-    fn is_read_only(&self) -> bool {
-        true
-    }
-}
-
-struct SearchToolInvocation {
-    tool: SearchTool,
-    query: String,
-    params: serde_json::Value,
-    global_state: Arc<GlobalState>,
-}
-
-impl ToolInvocation for SearchToolInvocation {
-    fn get_description(&self) -> String {
-        format!("Search: {}", self.query)
-    }
-
-    fn tool_locations(&self) -> Vec<ToolLocation> {
-        vec![ToolLocation {
-            path: PathBuf::from(
-                self.tool
-                    .resolve_search_base_dir(search_path_arg(&self.params)),
-            ),
-            location_type: crate::core::tools::tools::LocationType::Read,
-        }]
-    }
-
-    fn should_confirm_execute(
-        &self,
-        _abort_signal: Option<&tokio_util::sync::CancellationToken>,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Result<
-                        Option<ToolCallConfirmationDetails>,
-                        Box<dyn std::error::Error + Send + Sync>,
-                    >,
-                > + Send
-                + '_,
-        >,
-    > {
-        let trusted_folders = self.tool.trusted_folders.clone();
-        let path = PathBuf::from(
-            self.tool
-                .resolve_search_base_dir(search_path_arg(&self.params)),
-        );
-        Box::pin(async move {
-            let Some(trusted_folders) = trusted_folders else {
-                return Ok(None);
-            };
-            if trusted_folders.is_path_trusted(&path).unwrap_or(false) {
-                return Ok(None);
-            }
-            Ok(Some(ToolCallConfirmationDetails {
-                confirmation_type: crate::core::tools::tools::ConfirmationType::Warning,
-                title: "Untrusted Folder".to_string(),
-                prompt: format!(
-                    "Security: Path {} is not in a trusted folder. Do you want to proceed?",
-                    path.display()
-                ),
-                on_confirm: Arc::new(move |outcome, _feedback| {
-                    if let crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave = outcome {
-                        let directory = if path.is_file() {
-                            path.parent().unwrap_or(&path)
-                        } else {
-                            &path
-                        };
-                        let _ = trusted_folders.set_trust_level(
-                            directory,
-                            crate::core::config::trusted_folders::TrustLevel::TrustFolder,
-                        );
-                    }
-                }),
-            }))
-        })
-    }
-
-    fn execute(
-        &self,
-        signal: Option<&tokio_util::sync::CancellationToken>,
-        _update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    ) -> Pin<Box<dyn Future<Output = Result<CoreToolResult, Box<dyn std::error::Error>>> + Send + '_>>
-    {
-        let tool = self.tool.clone();
-        let query = self.query.clone();
-        let params = self.params.clone();
-        let global_state = self.global_state.clone();
-        let signal = signal.cloned();
-
-        Box::pin(async move {
-            if signal.as_ref().is_some_and(|signal| signal.is_cancelled()) {
-                let message = "Command was cancelled by user before it could start.".to_string();
-                return Ok(CoreToolResult {
-                    llm_content: Some(message.clone()),
-                    return_display: Some(message.clone()),
-                    output: message,
-                    error: None,
-                    data: None,
-                });
-            }
-            let search_type = params["search_type"].as_str().map(|s| s.to_string());
-            let path = search_path_arg(&params).map(str::to_string);
-            let output_mode = params["output_mode"].as_str().map(|s| s.to_string());
-            let include_pattern = tool.resolve_include_pattern(&params);
-            let exclude_pattern = params["exclude_pattern"].as_str().map(|s| s.to_string());
-            let case_sensitive = params["case_sensitive"].as_bool();
-            let whole_word = params["whole_word"].as_bool();
-            let regex = params["regex"].as_bool();
-            let max_results = params["max_results"].as_u64().map(|n| n as u32);
-            let file_types = params["file_types"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            });
-            let exclude_files = params["exclude_files"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            });
-            let include_hidden = params["include_hidden"].as_bool();
-
-            // 搜索根：结果路径以它为基准，下面补全相对结果时要用同一个根。
-            let search_base_dir = tool.resolve_search_base_dir(path.as_deref());
-
-            let filters = PostFilters {
-                exclude_patterns: params["exclude_patterns"]
-                    .as_array()
-                    .map(|patterns| {
-                        patterns
-                            .iter()
-                            .filter_map(|value| value.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                exclude_comments: params["exclude_comments"].as_bool().unwrap_or(false),
-            };
-            let result = tool
-                .search_with_filters(
-                    &query,
-                    search_type,
-                    path,
-                    output_mode,
-                    include_pattern,
-                    exclude_pattern,
-                    case_sensitive,
-                    whole_word,
-                    regex,
-                    max_results,
-                    file_types,
-                    exclude_files,
-                    include_hidden,
-                    &filters,
-                )
-                .await?;
-
-            // ── 更新 read_file_state：从搜索结果中提取文件路径 ──
-            if let Some(ref data) = result.data {
-                if let Ok(results) =
-                    serde_json::from_value::<Vec<UnifiedSearchResult>>(data.clone())
-                {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis();
-                    let mut state = global_state.read_file_state.write().await;
-                    let base_dir = Path::new(&search_base_dir);
-                    for r in &results {
-                        // 键必须和 Edit 查表时一致（read_state_key），否则搜索
-                        // 命中过的文件仍会被 [edit_file_not_read] 拦下。
-                        let resolved =
-                            crate::core::utils::paths::resolve_tool_path(base_dir, &r.file);
-                        let key = crate::core::utils::paths::read_state_key(&resolved);
-                        state.entry(key).or_insert(ReadFileState {
-                            content: String::new(),
-                            timestamp: now,
-                            file_system_timestamp: now,
-                        });
-                    }
-                }
-            }
-
-            Ok(CoreToolResult {
-                llm_content: None,
-                return_display: None,
-                output: result.output.unwrap_or_default(),
-                error: result.error.map(|e| ToolError {
-                    error_type: "execution_error".to_string(),
-                    message: e,
-                }),
-                data: None,
-            })
-        })
     }
 }

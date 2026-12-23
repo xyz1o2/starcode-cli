@@ -54,13 +54,14 @@ impl ToolInvocation for BackgroundTaskInvocation {
         Box::pin(async move {
             // Check if this is a one-shot task that was already completed
             if params.once.unwrap_or(false) {
-                let completion_file = config
-                    .storage()
-                    .project_state_path("completed_tasks")
-                    .join(format!(
-                        "{}.done",
-                        sanitize_filename(&params.task_description)
-                    ));
+                let completion_file =
+                    config
+                        .storage()
+                        .project_state_path("completed_tasks")
+                        .join(format!(
+                            "{}.done",
+                            sanitize_filename(&params.task_description)
+                        ));
                 if completion_file.exists() {
                     return Ok(ToolResult {
                         llm_content: Some(format!(

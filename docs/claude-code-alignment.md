@@ -472,7 +472,19 @@ AgentTool / 后台任务
 
 本轮未运行真实外部模型请求、计费测试、真实终端兼容性测试或跨进程生产 harness；因此不据此宣称网络断开、费用统计和跨终端表现已经完全可靠。
 
-## 3.2 当前验证范围与回归检查（2026-12-15）
+## 3.2 当前验证范围与回归检查
+
+### 当前门禁与离线入口（2026-12-23）
+
+CI 的测试 gate 使用 `cargo test --workspace --all-targets --locked -- --test-threads=1`，另跑 locked doctest；内联单测、binary target 与 `tests/` 顶层集成测试均进入门禁。测试启动前设置 job 独立的 TEMP/TMP/TMPDIR、STAR_CONFIG_DIR 与 CLAUDE_CONFIG_DIR；这避免继承 runner 本机状态，但存量 env/CWD 污染尚未整体隔离，不能去掉串行参数。Clippy 对已清理的类别逐项阻塞，完整列表以 `.github/workflows/ci.yml` 为准，其余存量警告仍需清理。
+
+`tests/cli_smoke.rs` 验证真实 CLI 离线路径，`tests/mcp_stdio.rs` 验证 JSON-RPC 握手、检索、错误与 EOF 排空，`tests/codebase_search.rs` 使用独立临时项目，`tests/skill_permissions.rs` 经公开 `Agent::execute_tool_calls` 进入真实 Skill/权限/Write 链路。它们不调用真实付费模型，也不代表完整 headless provider 回合、跨进程会话锁或跨平台沙箱均已验证。
+
+用户 scope 的插件清单、扩展 registry 与 marketplace 路径通过 Storage 的全局根读取，遵循 `STAR_CONFIG_DIR`，不再绕回旧 home。子代理首条流的复杂度路由只看原始委派正文，运行模板和长路径仍保留在模型输入中；合法短答不追加长度驱动的总结请求。删除 worktree 后的索引注销保留原根身份，不上溯到父仓库。远端 MCP 工具两入口现已统一返回层预算、完整 JSON 与可读 TXT 落盘；数据凭据不自动进入模型消息，成功正文必须携带完整读取地址，否则明确返回预算错误。实现与剩余边界见 [MCP 输出预算](mcp-output-budget.zh-CN.md)。相关接线与回归名见 [未实现项分板](implementation-gaps.zh-CN.md) 的已收尾区。
+
+2026-12-23 本地实际验收：Windows 全目标 lib 为 3369 通过 / 7 忽略，Linux 为 3454 通过 / 7 忽略，两边 18 个集成测试均通过；locked check、六类 Clippy 门禁与 doctest 均通过。Windows release、fmt 与主机 Git diff-check 通过，Linux release 和 macOS 未执行。37 份基线在两平台测试前后哈希不变。Clippy 仍有存量警告（Windows 283 / 去重 173；Linux 274 / 去重 168），不代表全量零警告。测试使用独立临时目录和用户配置；WSL 原生 `/tmp` 与宿主挂载用户目录不能混为一谈。Linux Git 不识别当前 Windows worktree 的绝对 `.git` 指针，补丁检查由主机 Git 完成，未修改 Git 元数据。
+
+以下回合交接与忽略项仍保留历史定位说明，不作为当前验证结果。
 
 ### 回合交接
 
@@ -480,7 +492,7 @@ AgentTool / 后台任务
 
 ### 干净检出的 UI 快照
 
-本次核查发现下列 7 个快照基线未随代码纳入版本控制。每一项都有测试引用。`src/ui/test_support/snapshot.rs:264-275` 在基线缺失时先写入文件，再主动让测试失败。第二次运行可能通过，因此要在干净检出中验证。CI 在 `.github/workflows/ci.yml:89` 运行串行库测试。
+2026-12-15 曾发现下列 7 个缺失基线。2026-12-23 的全量首次运行进一步暴露 29 个缺失 UI 基线，均已逐份检查字符、颜色和 modifier，并补齐可提交文件；`.gitignore` 已为 `tests/snapshots/ui/*.snap` 添加例外。此次没有修改 UI 生产布局，也没有批量更新原有基线。`src/ui/test_support/snapshot.rs` 仍在缺失时故意失败，二次通过不等于基线已入库；验收须确认新文件随改动提交，重跑不创建或改写任何基线。下表保留原缺失项的定位示例，当前文件已存在。
 
 | `tests/snapshots/ui/` 下的基线 | 断言位置 |
 |---|---|

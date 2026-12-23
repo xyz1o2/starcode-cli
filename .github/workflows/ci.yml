@@ -19,9 +19,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # fmt 是硬门禁（债务已清零）。
-  # clippy 只作建议：仓库仍有大量存量警告，用 `-D warnings` 门禁会让 CI 长期红灯。
-  # 警告照常打在日志里。清完之后把 `-- -D warnings` 加回 clippy 那一步即可恢复成硬门禁。
+  # fmt 与已清零的 Clippy 类别是硬门禁。
+  # 其余存量警告继续展示；清理对应类别后再逐项升级，不用全局 allow 掩盖债务。
   lint:
     name: Lint & Format
     runs-on: ubuntu-latest
@@ -41,8 +40,15 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Clippy (advisory)
-        run: cargo clippy --workspace --all-targets --locked
+      - name: Clippy
+        run: >-
+          cargo clippy --workspace --all-targets --locked --
+          -D clippy::await_holding_lock
+          -D clippy::await_holding_refcell_ref
+          -D clippy::items_after_test_module
+          -D clippy::useless_format
+          -D clippy::type_complexity
+          -D clippy::let_underscore_future
 
   # 真正阻断的快速门禁：能不能编译。放最前面，编译不过就没必要跑测试。
   check:
@@ -84,13 +90,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake pkg-config build-essential
 
-      # checkpoint_manager 的测试共用全局环境变量（STAR_FILE_HISTORY_DIR_OVERRIDE 等），
-      # 并行跑会互相把对方的 override 删掉，必须串行。
-      - name: Run unit tests
-        run: cargo test --workspace --lib -- --test-threads=1
+      # 临时项目和用户配置都归本次 job 所有，避免读到 runner 的既有状态。
+      # Windows runner 的路径先转成正斜杠，Rust 与 Git Bash 均能识别。
+      - name: Isolate test state
+        shell: bash
+        run: |
+          ROOT="${RUNNER_TEMP//\\//}/starcode-test-state"
+          mkdir -p "$ROOT/tmp" "$ROOT/global" "$ROOT/claude"
+          printf 'TEMP=%s\nTMP=%s\nTMPDIR=%s\nSTAR_CONFIG_DIR=%s\nCLAUDE_CONFIG_DIR=%s\n' \
+            "$ROOT/tmp" "$ROOT/tmp" "$ROOT/tmp" "$ROOT/global" "$ROOT/claude" >> "$GITHUB_ENV"
+
+      # checkpoint_manager 等测试仍会修改进程级环境变量，目录隔离不能替代串行。
+      - name: Run all target tests
+        run: cargo test --workspace --all-targets --locked -- --test-threads=1
 
       - name: Run doc tests
-        run: cargo test --workspace --doc
+        run: cargo test --workspace --doc --locked
 
       # 临时默认钥匙串只在一次性托管 runner 内配置，测试结束恢复并删除。
       - name: Verify native Keychain and legacy item interoperability (macOS)

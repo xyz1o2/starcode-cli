@@ -135,7 +135,8 @@ async fn run_early_subcommand(
     match command {
         Some(Commands::Mcp { command }) => {
             match crate::commands::mcp::execute_mcp_command(command).await {
-                Ok(msg) => println!("{}", msg),
+                Ok(msg) if !msg.is_empty() => println!("{}", msg),
+                Ok(_) => {}
                 Err(e) => eprintln!("Error: {}", e),
             }
             Ok(true)

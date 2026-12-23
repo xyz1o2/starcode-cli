@@ -170,8 +170,16 @@ mod tests {
 
     #[test]
     fn memory_lives_under_the_project_star_directory() {
-        let root = Path::new("C:/work/project");
-        assert_eq!(memory_file_path(root), root.join(".star").join("memory.md"));
+        let project = tempfile::tempdir().expect("temporary project");
+        for root in [
+            project.path().to_path_buf(),
+            project.path().canonicalize().unwrap(),
+        ] {
+            assert_eq!(
+                memory_file_path(&root),
+                root.join(".star").join("memory.md")
+            );
+        }
     }
 
     #[tokio::test]

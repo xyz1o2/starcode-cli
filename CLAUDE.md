@@ -25,14 +25,14 @@ cargo test --lib -- --nocapture --test-threads=1
 
 cargo check --workspace --all-targets --locked
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets
-cargo test --workspace --lib -- --test-threads=1
-cargo test --workspace --doc
+cargo clippy --workspace --all-targets --locked
+cargo test --workspace --all-targets --locked -- --test-threads=1
+cargo test --workspace --doc --locked
 ```
 
-提交前至少运行与改动相关的检查；声称全绿前重新运行对应 gate，不要依赖本文件中的历史结果。lib 测试必须使用 `--test-threads=1`：`utils::checkpoint_manager` 会修改进程级 `STAR_FILE_HISTORY_DIR_OVERRIDE`，并行执行会互相删除状态。CI 的阻塞检查是 locked check、fmt、测试和 build；clippy 为非阻塞 advisory，仓库仍有大量存量警告，不要启用 `-D warnings`，除非先完成全量清理。
+提交前至少运行与改动相关的检查；声称全绿前重新运行对应 gate，不要依赖本文件中的历史结果。lib 测试必须使用 `--test-threads=1`：`utils::checkpoint_manager` 等测试仍会修改进程级环境变量，恢复 guard 不等于并行隔离。CI 的阻塞检查是 locked check、fmt、all-targets 测试、doc 测试和 build；Clippy 对已清零类别使用单独的 `-D clippy::<lint>`（列表以 `.github/workflows/ci.yml` 为准），其余存量警告为 advisory。不要启用全量 `-D warnings`，除非先完成全量清理。
 
-新测试优先放在被测 `src/` 文件的 `#[cfg(test)] mod tests` 中。Cargo 只把 `tests/` 顶层文件作为 integration target；不要把测试放进未声明的子目录。
+新测试优先放在被测 `src/` 文件末尾的 `#[cfg(test)] mod tests` 中，测试模块后不要再添加生产代码。Cargo 只把 `tests/` 顶层文件作为 integration target；不要把测试放进未声明的子目录。集成测试使用临时项目、显式 Config 和子进程环境，不复制被测权限链路作为 helper，也不以只有 println 的 probe 代替断言。CI 为 TEMP/TMP/TMPDIR、STAR_CONFIG_DIR、CLAUDE_CONFIG_DIR 提供 job 独立目录；本机全量验证若受到父目录 `.star` 或真实用户插件影响，使用空目录启动测试进程，不修改或删除本机配置。WSL/Linux 的临时项目使用原生临时目录（如 `/tmp`），不要放到宿主用户目录的挂载盘下，否则可能继承宿主的 `.star`。
 
 ## 运行入口与架构
 

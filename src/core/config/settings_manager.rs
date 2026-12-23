@@ -296,9 +296,9 @@ impl SettingsManager {
             project_star.join("settings.json"),
             project_star.join("settings.jsonc"),
         ]
-            .into_iter()
-            .find(|path| path.exists())
-            .unwrap_or_else(|| project_star.join("settings.json"));
+        .into_iter()
+        .find(|path| path.exists())
+        .unwrap_or_else(|| project_star.join("settings.json"));
 
         let system_settings_path = std::env::var("STAR_CLI_SYSTEM_SETTINGS_PATH")
             .map(PathBuf::from)

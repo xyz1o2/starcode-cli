@@ -2184,7 +2184,7 @@ impl ToolExecutor {
                 if is_mcp_management_tool(name) {
                     execute_mcp_management_tool(&self.tool_registry, name, &args).await
                 } else {
-                    execute_mcp_dynamic_tool(&self.tool_registry, name, &args).await
+                    execute_mcp_dynamic_tool(&self.config, name, &args, abort_signal.as_ref()).await
                 }
             } else {
                 Self::error_result(format!("Unknown tool: {}", name).into())
@@ -3769,11 +3769,11 @@ async fn execute_mcp_management_tool(
 }
 
 async fn execute_mcp_dynamic_tool(
-    tool_registry: &Arc<ToolRegistry>,
+    config: &crate::core::config::Config,
     name: &str,
     args: &Value,
+    abort_signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> ToolResult {
-    let config = tool_registry.get_config();
     let Some(mcp_manager) = config.runtime_mcp_manager() else {
         return ToolResult {
             success: false,
@@ -3809,14 +3809,8 @@ async fn execute_mcp_dynamic_tool(
         .await
     {
         Ok(handle) => handle,
-        Err(e) => {
-            return ToolResult {
-                success: false,
-                output: None,
-                error: Some(e.to_string()),
-                data: None,
-                llm_content: None,
-            }
+        Err(error) => {
+            return finish_mcp_result(Err(error), config, name, abort_signal).await;
         }
     };
 
@@ -3845,28 +3839,34 @@ async fn execute_mcp_dynamic_tool(
         registry.forget(&task_id, &owner);
     }
 
-    match result {
-        Ok(value) => {
-            let output = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-            let is_error = value
-                .get("isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            ToolResult {
-                success: !is_error,
-                output: if is_error { None } else { Some(output.clone()) },
-                error: if is_error { Some(output) } else { None },
-                data: Some(value),
-                llm_content: None,
-            }
-        }
-        Err(e) => ToolResult {
-            success: false,
-            output: None,
-            error: Some(e.to_string()),
-            data: None,
-            llm_content: None,
+    finish_mcp_result(result, config, name, abort_signal).await
+}
+
+async fn finish_mcp_result(
+    result: Result<Value, crate::core::mcp::types::McpError>,
+    config: &crate::core::config::Config,
+    name: &str,
+    abort_signal: Option<&tokio_util::sync::CancellationToken>,
+) -> ToolResult {
+    let prepared = crate::core::mcp::result_output::prepare_result(
+        result,
+        crate::core::mcp::result_output::ResultView::Json,
+        Some(config.storage()),
+        name,
+        abort_signal,
+    )
+    .await;
+    let error = prepared.error.map(|error| error.message);
+    ToolResult {
+        success: error.is_none(),
+        output: if error.is_none() {
+            Some(prepared.output)
+        } else {
+            None
         },
+        error,
+        data: prepared.data,
+        llm_content: None,
     }
 }
 

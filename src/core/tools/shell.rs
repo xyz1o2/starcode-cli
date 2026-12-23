@@ -1149,13 +1149,7 @@ impl ToolInvocation for ShellToolInvocation {
         &self,
         signal: Option<&tokio_util::sync::CancellationToken>,
         update_output: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
-                + Send
-                + '_,
-        >,
-    > {
+    ) -> super::tools::ToolExecutionFuture<'_> {
         self.execute_with_supervisor(
             signal,
             update_output,
@@ -1171,13 +1165,7 @@ impl ShellToolInvocation {
         signal: Option<&tokio_util::sync::CancellationToken>,
         update_output: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
         mut supervisor: ShadowSession,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
-                + Send
-                + '_,
-        >,
-    > {
+    ) -> super::tools::ToolExecutionFuture<'_> {
         let config = self.config.clone();
         let params = self.params.clone();
         let original_command = self.params.command.clone();
