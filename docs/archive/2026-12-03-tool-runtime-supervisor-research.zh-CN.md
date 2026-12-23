@@ -4,7 +4,7 @@
 
 状态：调研记录与候选设计，尚未实施；不是已获批准的实施计划或已支持能力清单。本文归档研究时点的证据，后续开发必须重新核实调用链、协议版本及外部依赖。
 
-架构基线：[Claude Code 对齐指南](../claude-code-alignment.md)。相关活文档：[工具编排、上下文隔离与子代理范围控制](../tool-orchestration-design.zh-CN.md)。本文不替代上述文档，不改变现有权限、并发和工具执行契约。
+架构基线：[Claude Code 对齐指南](../09-compatibility-baseline.md)。相关活文档：[工具编排、上下文隔离与子代理范围控制](../04-tool-orchestration-and-delegation.md)。本文不替代上述文档，不改变现有权限、并发和工具执行契约。
 
 ## 1. 需求与结论
 

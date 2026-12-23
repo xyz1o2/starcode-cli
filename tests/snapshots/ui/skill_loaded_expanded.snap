@@ -1,0 +1,27 @@
+─── 44x16 ───
+  0│● Skill(ui-ux-pro-max)                      │
+  1│  ⎿  Skill loaded                           │
+  2│     Design guidance                        │
+  3│                                            │
+  4│     Use clear hierarchy.                   │
+  5│                                            │
+  6│     • Check contrast                       │
+  7│     • Keep focus visible                   │
+  8│                                            │
+  9│                                            │
+ 10│                                            │
+ 11│                                            │
+ 12│                                            │
+ 13│                                            │
+ 14│                                            │
+ 15│                                            │
+
+─── styles ───
+  0│0-1 bold,fg:rgb(153,153,153) · 2-6 bold,fg:cyan · 7-43 plain│
+  1│0-4 fg:rgb(80,80,80),bg:rgb(55,55,55) · 5-43 bg:rgb(55,55,55)│
+  2│0-4 bg:rgb(55,55,55) · 5-19 bold,underline,fg:cyan,bg:rgb(55,55,55) · 20-43 bg:rgb(55,55,55)│
+  3│0-43 bg:rgb(55,55,55)│
+  4│0-4 bg:rgb(55,55,55) · 5-8 fg:white,bg:rgb(55,55,55) · 9-23 bold,fg:white,bg:rgb(55,55,55) · 24 fg:white,bg:rgb(55,55,55) · 25-43 bg:rgb(55,55,55)│
+  5│0-43 bg:rgb(55,55,55)│
+  6│0-4 bg:rgb(55,55,55) · 5-6 fg:gray,bg:rgb(55,55,55) · 7-20 fg:white,bg:rgb(55,55,55) · 21-43 bg:rgb(55,55,55)│
+  7│0-4 bg:rgb(55,55,55) · 5-6 fg:gray,bg:rgb(55,55,55) · 7-24 fg:white,bg:rgb(55,55,55) · 25-43 bg:rgb(55,55,55)│

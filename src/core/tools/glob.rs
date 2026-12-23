@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 返回给模型的条数上限。
 ///
-/// 对标 Claude Code（`GlobTool.ts:154` 的 `maxResults ?? 100`）。之前这里
+/// （`GlobTool.ts:154` 的 `maxResults ?? 100`）。之前这里
 /// 不封顶：本仓库一次 `Glob("**/*.ts")` 返回 2541 条、20K+ token，其中
 /// 2536 条来自被 `.gitignore` 忽略的 `study_or_copy_projects/`。
 fn glob_result_limit() -> usize {

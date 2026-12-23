@@ -1,4 +1,4 @@
-//! parity 命令族 —— goal_job（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— goal_job（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::on_off;
@@ -505,7 +505,7 @@ pub async fn job(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
             push_msg(&mut ctx, out);
         }
         "clear" => {
-            let dir = cwd.join(".star").join("completed_tasks");
+            let dir = crate::core::utils::paths::star_path(&cwd, "completed_tasks");
             let mut removed = 0usize;
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for e in entries.flatten() {
@@ -565,7 +565,7 @@ pub(crate) async fn render_jobs(cwd: &std::path::Path) -> String {
         }
     }
 
-    let done_dir = project_root.join(".star").join("completed_tasks");
+    let done_dir = crate::core::utils::paths::star_path(&project_root, "completed_tasks");
     let mut done: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&done_dir) {
         for e in entries.flatten() {

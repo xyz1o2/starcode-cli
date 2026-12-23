@@ -1,6 +1,5 @@
 /// 技能学习系统
 ///
-/// 对标claude-code-main的src/services/skillLearning/
 /// 自动从用户行为中学习和进化技能
 pub mod evolution;
 pub mod generator;

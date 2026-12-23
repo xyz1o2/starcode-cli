@@ -426,7 +426,7 @@ impl ToolInvocation for AgentToolInvocation {
 
                     let type_label = agent_type_label(input.subagent_type.as_ref()).to_string();
 
-                    // 命名后台 agent 拿 name 作 mailbox 身份（对标 CC：Agent 的
+                    // 命名后台 agent 拿 name 作 mailbox 身份（Agent 的
                     // `name` 参数即注册进隐式 team 的可寻址名，`name@team` 里的
                     // name 部分）。匿名后台 agent 不带 identity，spawn 时回落
                     // agent_id —— SendMessage 仍可按 agent_id 单播它。

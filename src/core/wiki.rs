@@ -135,7 +135,6 @@ impl WikiManager {
 
     /// 一页一个 `.md` 文件，frontmatter 与 [`Self::parse_page`] 对称。
     fn persist(&self, page: &WikiPage) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.index_path)?;
         let tags = page
             .tags
             .iter()
@@ -146,10 +145,8 @@ impl WikiManager {
             "---\ntitle: {}\ntags: {}\n---\n{}",
             page.title, tags, page.content
         );
-        std::fs::write(
-            std::path::Path::new(&self.index_path).join(format!("{}.md", page.id)),
-            body,
-        )
+        let path = std::path::Path::new(&self.index_path).join(format!("{}.md", page.id));
+        crate::core::utils::atomic_file::atomic_write(&path, body.as_bytes())
     }
 
     pub fn delete_page(&mut self, id: &str) -> bool {

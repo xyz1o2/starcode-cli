@@ -1,7 +1,7 @@
 //! `/fewer-permission-prompts` — mine local history for read-only calls that
 //! keep asking for approval, then suggest (or apply) a narrow project allowlist.
 //!
-//! Claude Code's version is a bundled skill. The useful, testable core is a
+//! 该命令的核心逻辑是一套可测试的权限收紧规则。
 //! deterministic classifier: find repeated `Bash`/MCP calls, reject compound or
 //! mutating commands, and only then write an allow rule. Keeping that core local
 //! means the command works without a model, and makes the safety boundary

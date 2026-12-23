@@ -1,4 +1,5 @@
 use crate::commands::execution::{CommandContext, CommandResult};
+use crate::commands::prompt::command_prompt;
 use std::path::Path;
 
 pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
@@ -62,12 +63,7 @@ fn detect_test_command(cwd: &Path, args: &[String]) -> Option<String> {
 }
 
 fn test_prompt(cmd_str: &str) -> String {
-    format!(
-        "Please run the test command: `{}`. \
-        If the tests fail, analyze the failure output and attempt to fix the code. \
-        If they pass, just report the success.",
-        cmd_str
-    )
+    command_prompt("test", &[("cmd", cmd_str)])
 }
 
 #[cfg(test)]
@@ -144,11 +140,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_prompt_asks_for_failure_analysis() {
+    async fn the_prompt_asks_to_run_and_fix_tests() {
         let prompt = test_prompt("cargo test --lib");
         assert!(prompt.contains("cargo test --lib"));
-        assert!(prompt.contains("analyze the failure output"));
-        assert!(prompt.contains("attempt to fix the code"));
+        assert!(prompt.contains("fix any failures"));
 
         // handler 侧：消息必须带一个占用的 ID
         let mut state = ChatState::test_fixture();

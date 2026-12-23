@@ -1,4 +1,4 @@
-//! 轻量会话内触发器（对标 Claude Code /schedule、/triggers）。
+//! 轻量会话内触发器（/schedule、/triggers）。
 //!
 //! 本工程没有完整的 cron 引擎，这里覆盖"给未来的自己发一条消息"的核心语义：
 //! - `add_trigger` 把一个一次性消息持久化到 `.star/triggers.json`，并记录到期时间戳；
@@ -42,11 +42,9 @@ fn load_triggers(path: &Path) -> Vec<Trigger> {
 }
 
 fn save_triggers(path: &Path, triggers: &[Trigger]) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Ok(json) = serde_json::to_string_pretty(triggers) {
+        let _ = crate::core::utils::atomic_file::atomic_write(path, json.as_bytes());
     }
-    let json = serde_json::to_string_pretty(triggers).unwrap_or_default();
-    let _ = std::fs::write(path, json);
 }
 
 /// 过期项在 JSON 里保留的宽限期。清理必须晚于到期时刻一段时间，否则一个刚好在

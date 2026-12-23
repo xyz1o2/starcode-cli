@@ -56,7 +56,7 @@ fn is_copyable_reply(entry: &ChatEntry) -> bool {
 
 /// Select the `index`-th most recent assistant reply (1 = latest).
 ///
-/// Claude Code's `/copy [N]` accepts a 1-based reply number; zero and values
+/// `/copy [N]` 接受从 1 开始的回复编号；0 和越界值
 /// past the end are errors, not wraparound.
 pub(crate) fn nth_latest_assistant(history: &[ChatEntry], index: usize) -> Option<&ChatEntry> {
     if index == 0 {

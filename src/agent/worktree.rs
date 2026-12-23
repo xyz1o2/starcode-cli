@@ -1,6 +1,5 @@
 //! Worktree 隔离模块
 //!
-//! 对标 Claude Code 的 worktree-isolation.mdx：
 //! - Git worktree 创建和管理
 //! - EnterWorktreeTool / ExitWorktreeTool
 //! - 安全防护（防止主工作区污染）
@@ -35,9 +34,10 @@ pub struct WorktreeManager {
 
 impl WorktreeManager {
     pub fn new(project_root: &Path) -> Self {
-        let base_dir = crate::core::utils::paths::resolve_project_root(project_root)
-            .join(".star")
-            .join("worktrees");
+        let base_dir = crate::core::utils::paths::star_path(
+            &crate::core::utils::paths::resolve_project_root(project_root),
+            "worktrees",
+        );
         Self { base_dir }
     }
 

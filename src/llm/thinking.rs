@@ -48,9 +48,9 @@ static SESSION_EFFORT: AtomicU8 = AtomicU8::new(UNSET);
 /// - `SESSION_EFFORT` = 整个会话（用户 `/effort` 选的）
 /// - `TURN_EFFORT` = 只到下一条用户消息为止
 ///
-/// Claude Code 语义（<https://code.claude.com/docs/en/skills>）：
+/// 语义：作用范围是当前回合的剩余部分，
 /// "Effort level for the rest of the current turn. Overrides the session
-/// effort level, but not the `CLAUDE_CODE_EFFORT_LEVEL` environment variable."
+/// 覆盖会话级力度，但不覆盖进程级的环境变量设置。
 ///
 /// 写方是 skill 执行；清空在下一条用户消息开始时（与 `allowed-tools`
 /// 的 per-turn 表同一个时机）。
@@ -96,7 +96,7 @@ pub fn parse_effort(raw: &str) -> Option<ThinkingEffort> {
         "auto" => Some(ThinkingEffort::Auto),
         "medium" | "mid" | "on" | "true" => Some(ThinkingEffort::Medium),
         "high" => Some(ThinkingEffort::High),
-        // xhigh / ultrathink 归扩展档；max 是独立档（对标 CC 的 `max`），
+        // xhigh / ultrathink 归扩展档；max 是独立档（`max`），
         // 仅在 provider 声明白名单里原词下发，否则 clamp 降档。
         "xhigh" | "ultra" | "ultrathink" => Some(ThinkingEffort::Xhigh),
         "max" => Some(ThinkingEffort::Max),

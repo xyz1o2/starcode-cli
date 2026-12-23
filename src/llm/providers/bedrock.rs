@@ -1,6 +1,5 @@
 /// AWS Bedrock Provider适配器
 ///
-/// 对标claude-code-main的bedrockClient.ts
 /// 支持AWS Bedrock服务调用Claude模型
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

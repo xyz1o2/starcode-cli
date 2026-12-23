@@ -1,6 +1,5 @@
 /// 团队记忆同步系统
 ///
-/// 对标claude-code-main的src/services/teamMemorySync/
 /// 团队协作记忆共享，含密钥扫描和安全守卫
 pub mod scanner;
 pub mod security;

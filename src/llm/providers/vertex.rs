@@ -1,6 +1,5 @@
 /// Google Vertex AI Provider适配器
 ///
-/// 对标claude-code-main的vertex.ts
 /// 支持Google Cloud Vertex AI服务调用Claude模型
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

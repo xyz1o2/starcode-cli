@@ -259,7 +259,7 @@ pub fn read_file_with_encoding(path: &Path) -> Result<String, String> {
 
 /// 阻塞式读取文件并处理（截断、分页等）
 ///
-/// 策略对标 Claude Code:
+/// 策略
 /// - 默认尽可能多返回内容，以 token 限制为截断标准
 /// - 超过限制时返回 PARTIAL view 通知，告知如何继续读取
 /// - 用户显式指定 offset/limit 时直接使用，不再自动截断
@@ -361,7 +361,7 @@ pub fn process_file_read_blocking(
 
     let is_truncated = end < total_lines;
 
-    // Add PARTIAL view notice (like Claude Code)
+    // Add PARTIAL view notice (like )
     let llm_content =
         if is_truncated {
             let remaining = total_lines - end;

@@ -1,4 +1,4 @@
-//! Plugin manager modal — Claude Code style `/plugin` UI.
+//! Plugin manager modal — `/plugin` UI.
 //! Tabs: Discover / Installed / Marketplaces / Errors.
 
 use super::super::common::modal_shell::*;
@@ -34,7 +34,7 @@ pub fn render_plugins_modal(
     lines.push(tabs_line(tab));
 
     match tab {
-        // 详情页覆盖 Discover 列表（对标 Claude Code Enter 进详情）
+        // 详情页覆盖 Discover 列表（Enter 进详情）
         PluginTab::Discover if state.plugin_detail.is_some() => {
             lines.extend(detail_lines(state, body.height))
         }
@@ -156,7 +156,7 @@ fn discover_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
             .add_modifier(Modifier::BOLD),
     )));
 
-    // 实时搜索框（输入即过滤，对标 Claude Code Discover 的 filter 行）
+    // 实时搜索框（输入即过滤，Discover 的 filter 行）
     let total = state.plugin_discover.len();
     let indices = state.filtered_discover_indices();
     let search_span = if state.plugin_search.is_empty() {
@@ -236,7 +236,7 @@ fn discover_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
         )));
     }
 
-    // 滑动窗口：保证当前选中行始终可见（对标 Claude Code 分页指示）
+    // 滑动窗口：保证当前选中行始终可见（分页指示）
     let visible = body_h.saturating_sub((lines.len() as u16) + 2).max(3) as usize;
     let sel = state.plugin_index.min(indices.len().saturating_sub(1));
     let start = if sel >= visible { sel + 1 - visible } else { 0 };
@@ -364,7 +364,7 @@ fn installed_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
                         .fg(crate::ui::themes::theme::ThemeManager::current_theme().subtle)
                 },
             ),
-            // 范围徽标（对标 Claude Code 的 [user]/[project] 标注）
+            // 范围徽标（[user]/[project] 标注）
             Span::styled(
                 format!(" [{:<7}]", p.entry.scope),
                 // 范围徽标：user 取 secondary，其余取 subtle，均随主题。
@@ -386,7 +386,7 @@ fn installed_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
     lines
 }
 
-/// 插件详情页（对标 Claude Code Enter 进详情：版本/作者/来源/安装入口）
+/// 插件详情页（Enter 进详情：版本/作者/来源/安装入口）
 fn detail_lines(state: &ChatState, _body_h: u16) -> Vec<Line<'static>> {
     let _scope = crate::ui::themes::ThemeManager::enter_theme(state.theme_manager.current());
     let mut lines = Vec::new();
@@ -526,7 +526,7 @@ fn marketplaces_lines(state: &ChatState, body_h: u16) -> Vec<Line<'static>> {
     lines
 }
 
-/// 错误分类（对标 Claude Code PluginErrors.tsx 的错误类型 + 可重试性）
+/// 错误分类（PluginErrors.tsx 的错误类型 + 可重试性）
 fn classify_plugin_error(err: &str) -> (&'static str, bool, Color) {
     let e = err.to_lowercase();
     // 错误徽标颜色取自当前主题：不可重试/严重 -> error，可重试 -> warning。

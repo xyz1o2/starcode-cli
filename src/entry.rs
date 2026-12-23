@@ -123,6 +123,7 @@ struct CliArgs {
 struct ResolvedResumeSession {
     id: String,
     session: crate::utils::session_manager::Session,
+    _lease: crate::utils::session_manager::SessionLease,
 }
 
 /// Resolve CLI resume input to the one canonical JSON snapshot that will own the session.
@@ -188,19 +189,32 @@ async fn resolve_resume_session(requested_id: &str) -> Result<ResolvedResumeSess
     };
 
     match crate::utils::session_manager::load_session(&exact_id).await {
-        Ok(session) => Ok(ResolvedResumeSession {
-            id: exact_id,
-            session,
-        }),
+        Ok(session) => {
+            let lease = crate::utils::session_manager::acquire_session_lease(&exact_id)
+                .map_err(|error| error.to_string())?;
+            Ok(ResolvedResumeSession {
+                id: exact_id,
+                session,
+                _lease: lease,
+            })
+        }
         Err(exact_error) if requested_id != "latest" && !exact_id.starts_with("auto-") => {
             let fallback_id = format!("auto-{}", exact_id);
-            crate::utils::session_manager::load_session(&fallback_id)
-                .await
-                .map(|session| ResolvedResumeSession {
-                    id: fallback_id,
-                    session,
-                })
-                .map_err(|_| format!("Failed to load session '{}': {}", exact_id, exact_error))
+            match crate::utils::session_manager::load_session(&fallback_id).await {
+                Ok(session) => {
+                    let lease = crate::utils::session_manager::acquire_session_lease(&fallback_id)
+                        .map_err(|error| error.to_string())?;
+                    Ok(ResolvedResumeSession {
+                        id: fallback_id,
+                        session,
+                        _lease: lease,
+                    })
+                }
+                Err(_) => Err(format!(
+                    "Failed to load session '{}': {}",
+                    exact_id, exact_error
+                )),
+            }
         }
         Err(error) => Err(format!("Failed to load session '{}': {}", exact_id, error)),
     }
@@ -292,10 +306,10 @@ async fn run_cli(
         .await
         .map_err(|e| e as Box<dyn std::error::Error>)?;
 
-    // settings.json `env` block 注入（对标 Claude Code）。时机：此处在 tokio
+    // settings.json `env` block 注入。时机：此处在 tokio
     // worker 铺开之前，set_var 无并发读者；后续所有 `std::env::var("STAR_…")`
     // 的启动期读取（provider 解析、日志、上下文窗口……）都能看到它。运行中
-    // 不再二次注入 —— CC 也是启动读 + 文件改动写回的语义，本仓库的运行中
+    // 不再二次注入 —— 也是启动读 + 文件改动写回的语义，本仓库的运行中
     // 覆盖走 self_tuning 的 RwLock 表。
     let env_applied = settings_manager.apply_env_block().await;
     if env_applied > 0 {
@@ -312,8 +326,14 @@ async fn run_cli(
     let project_settings = settings_manager
         .load_project_settings()
         .await
-        .unwrap_or_default();
+        .map_err(|error| error as Box<dyn std::error::Error>)?;
     let poor_startup = crate::core::poor::resolve(&settings, &project_settings);
+    let startup_sandbox = crate::core::sandbox::session::SessionSandbox::from_settings(
+        project_settings
+            .sandbox
+            .as_ref()
+            .or(settings.sandbox.as_ref()),
+    )?;
 
     // 持久化的思考力度档位在这里就落到会话状态里：TUI 和 headless 都要经过
     // 这一段，构造请求时由 `llm::thinking` 按 provider 方言翻成对应字段。
@@ -378,7 +398,7 @@ async fn run_cli(
             err
         })?)
     } else {
-        // settings.json 里的 `permissions.defaultMode`（对标 Claude Code）。
+        // settings.json 里的 `permissions.defaultMode`。
         // 优先级低于 CLI flag，高于内置默认值。
         crate::core::policy::SettingsPermissions::from_project(&cwd)
             .default_mode
@@ -386,7 +406,7 @@ async fn run_cli(
             .and_then(crate::core::policy::approval_mode_from_str)
     };
 
-    // `--continue` 是 `--resume latest` 的别名（对标 CC 的 `-c`）。
+    // `--continue` 是 `--resume latest` 的别名（`-c`）。
     // 之前只有 `-r`，而"接着上次继续"恰恰是最常用的那条路径 —— 用户被迫先知道
     // 自己的 session id 才能续上。
     let requested_resume = if args.continue_session {
@@ -511,6 +531,7 @@ async fn run_cli(
         // 与交互模式同样有初始化超时：否则网络/文件系统卡住时 -p 会永久挂起，
         // CI 里只能靠外层 timeout 强杀，拿不到任何错误信息。
         let mut config = crate::core::config::Config::new(config_params);
+        config.session_sandbox = startup_sandbox.clone();
         match tokio::time::timeout(init_timeout_duration(), config.initialize()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -590,6 +611,7 @@ async fn run_cli(
             let result = tokio::time::timeout(init_timeout, async {
                 crate::utils::logging::append_agent_log_line("[INIT] Starting Config::new...");
                 let mut config = crate::core::config::Config::new(config_params2);
+                config.session_sandbox = startup_sandbox;
 
                 crate::utils::logging::append_agent_log_line(
                     "[INIT] Starting Config::initialize...",

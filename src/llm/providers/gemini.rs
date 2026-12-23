@@ -1,6 +1,5 @@
 /// Google Gemini Provider适配器
 ///
-/// 对标claude-code-main的gemini/
 /// 支持Google Gemini API
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

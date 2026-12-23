@@ -20,13 +20,12 @@ pub(crate) fn auto_compact_enabled() -> bool {
 /// （见 `agent_run` 的 turn_extras 组装），**不**另起 system 消息：system
 /// 数组整体是缓存前缀，且 system 消息曾以 `[PLAN_MODE]` 开头，会被
 /// `normalize_messages_for_llm` 连体整条删掉，护栏从未真正送达模型。
-/// 对标 Claude Code 的 system-reminder-plan-mode-is-active.md。
 pub(crate) fn plan_mode_reminder_if_needed(
     approval_mode: &crate::types::ApprovalMode,
 ) -> Option<String> {
     if matches!(approval_mode, crate::types::ApprovalMode::Plan) {
         Some(
-            "Plan mode is active. You MUST NOT make any edits, run any non-readonly tools, or otherwise make changes. You may only read/search. You may use Todo to organize the task list since it does not change code. When ready, present a concise plan as a Markdown list (use - or numbered items; nest subtasks). This list will be used to populate the task panel. Then call exit_plan_mode with {plan: ...} to ask the user to exit plan mode and start coding."
+            "Plan mode is active. Only read and search. Do not edit files or run commands that make changes. You may use TodoWrite to organize the task list. When ready, present a concise Markdown plan. Call ExitPlanMode with the plan string to request approval before coding."
                 .to_string(),
         )
     } else {
@@ -67,7 +66,7 @@ mod tests {
     use super::*;
 
     /// `/autocompact off`（写 self_tuning overlay）必须能关掉 `auto_compact_enabled`
-    /// —— 这是压缩主路径的开关源，对齐 Claude Code 的 `autoCompactEnabled: false`。
+    /// —— 这是压缩主路径的开关源，`autoCompactEnabled: false`。
     #[test]
     fn self_tuning_overlay_controls_the_auto_compact_gate() {
         let _serial = crate::core::self_tuning::overrides::snapshot();
@@ -127,7 +126,13 @@ mod tests {
     /// plan 模式的只读护栏提醒不能被 auto 提醒挤掉。
     #[test]
     fn plan_mode_still_gets_its_own_reminder() {
-        assert!(plan_mode_reminder_if_needed(&crate::types::ApprovalMode::Plan).is_some());
+        let reminder = plan_mode_reminder_if_needed(&crate::types::ApprovalMode::Plan).unwrap();
+        for tool in [
+            crate::core::tools::constants::ToolName::Todo,
+            crate::core::tools::constants::ToolName::ExitPlanMode,
+        ] {
+            assert!(reminder.contains(tool.as_str()));
+        }
         assert!(
             auto_mode_reminder_if_needed(&crate::types::ApprovalMode::Plan).is_none(),
             "plan 模式不该同时收到 auto 提醒"

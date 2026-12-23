@@ -35,13 +35,9 @@ pub enum ManagedHookEvent {
     PostToolUse,
     #[serde(rename = "SubagentStop")]
     SubagentStop,
-    // ── Claude Code 兼容事件（2026-10-25 接入）──
+    // ── 兼容事件（2026-10-25 接入）──
     //
-    // 之前这些事件名只在 `core/hooks/types.rs`（一个从未被任何 `mod` 声明引用、
-    // 因而不参与编译的文件）里出现过。看得见、用不着的枚举比没有更糟 ——
-    // 审查时会得出「CC 35 个事件覆盖了 22 个」的错误结论。
-    //
-    // 现在它们进了**真正生效**的注册表，每个都有真实的触发点。
+    // 注册表只列运行时触发事件；types.rs 的参考枚举不是覆盖范围的证据。
     #[serde(rename = "PermissionRequest")]
     PermissionRequest,
     #[serde(rename = "PermissionDenied")]
@@ -136,21 +132,21 @@ pub struct ManagedHook {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<PathBuf>,
-    /// Claude Code 的 `matcher`：限定这条 hook 在哪些工具上触发。
-    /// `None` / `None` 以外的空串 / `"*"` 视为匹配全部 —— 与 CC 一致。
+    /// 外部工具的 `matcher`：限定这条 hook 在哪些工具上触发。
+    /// `None` / `None` 以外的空串 / `"*"` 视为匹配全部。
     /// 从 settings.json 导入时带上；`/hooks add` 建的一律 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
-    /// Claude Code 的 `once`：本会话里只在第一次命中时执行，之后整段会话
-    /// 跳过（无论成功失败，CC 语义是 "deactivating it after its first
+    /// 外部工具的 `once`：本会话里只在第一次命中时执行，之后整段会话
+    /// 跳过（无论成功失败，语义是 "deactivating it after its first
     /// execution"）。settings.json 导入时带上；`/hooks add` 建的一律 false。
     #[serde(default)]
     pub once: bool,
-    /// Claude Code 的 `statusMessage`：hook 执行时展示给用户的一行说明。
+    /// 外部工具的 `statusMessage`：hook 执行时展示给用户的一行说明。
     /// 展示面（阻塞消息、`/hooks run` 输出）优先用它替代 hook 名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
-    /// Claude Code 的 exec form：`Some` 时 `command` 是可执行文件、这里是 argv，
+    /// 外部工具的 exec form：`Some` 时 `command` 是可执行文件、这里是 argv，
     /// 直接 exec 不经 shell；`None` 保持旧的 shell form（`sh -lc` / `cmd /C`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
@@ -162,9 +158,9 @@ pub struct ManagedHook {
     pub async_rewake: bool,
 }
 
-/// 按 Claude Code 的 matcher 语义判断某条工具事件是否命中。
+/// 按外部工具的 matcher 语义判断某条工具事件是否命中。
 ///
-/// CC 的规则是**按字符集分派**的，简单到能背下来：
+/// 外部工具的规则是**按字符集分派**的，简单到能背下来：
 /// - `"*"` / 空串 / `None` → 全部命中
 /// - 只含字母数字 `_ -` 空格 `,` `|` → 精确串，或 `|` / `,` 分隔的精确串列表
 /// - 含其他任何字符 → **非锚定**正则（`Regex::is_match`，即任意位置子串命中）
@@ -245,20 +241,8 @@ fn hook_store_cache_ttl() -> Duration {
 }
 
 pub fn hooks_file_path(project_root: &Path) -> PathBuf {
-    crate::core::utils::paths::resolve_project_root(project_root)
-        .join(".star")
-        .join("hooks.json")
-}
-
-async fn ensure_parent(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
-        }
-    }
-    Ok(())
+    let root = crate::core::utils::paths::resolve_project_root(project_root);
+    crate::core::utils::paths::star_path(&root, "hooks.json")
 }
 
 pub async fn load_store(project_root: &Path) -> Result<HookStore, String> {
@@ -340,12 +324,11 @@ pub async fn load_store(project_root: &Path) -> Result<HookStore, String> {
 
 pub async fn save_store(project_root: &Path, store: &HookStore) -> Result<(), String> {
     let path = hooks_file_path(project_root);
-    ensure_parent(&path).await?;
 
     let text = serde_json::to_string_pretty(store)
         .map_err(|e| format!("failed to serialize hook store: {}", e))?;
 
-    tokio::fs::write(&path, text)
+    crate::core::utils::atomic_file::atomic_write_async(&path, text.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
 
@@ -378,7 +361,7 @@ pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String>
     let store = load_store(project_root).await?;
     let mut hooks = store.hooks;
 
-    // Claude Code 风格的 hooks：写在 settings.json 的 `hooks` 段里。
+    // 兼容风格的 hooks：写在 settings.json 的 `hooks` 段里。
     // 只读，不进 `store`，所以 `/hooks add|remove` 动不了它们，用户自己维护。
     hooks.extend(super::settings_hooks::load_settings_hooks(project_root));
 
@@ -499,7 +482,7 @@ mod tests {
         }
     }
 
-    /// Claude Code 兼容的事件名必须能被 `parse` 认出来 ——
+    /// 外部工具兼容的事件名必须能被 `parse` 认出来 ——
     /// 否则用户在 settings.json 里写 "PermissionRequest" 会被静默忽略。
     #[test]
     fn claude_code_event_names_parse() {

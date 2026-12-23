@@ -60,7 +60,11 @@ impl MicroCompactStrategy {
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
 
-        if total_lines <= self.tool_output_line_threshold {
+        if total_lines
+            <= self
+                .tool_output_line_threshold
+                .max(self.head_lines + self.tail_lines)
+        {
             return None;
         }
 
@@ -99,7 +103,8 @@ impl CompactStrategy for MicroCompactStrategy {
         }
 
         // 检查是否有大型工具输出
-        messages.iter().any(|msg| {
+        let boundary = crate::agent::message_processing::recent_tool_boundary(messages);
+        messages[..boundary].iter().any(|msg| {
             if msg.role == "tool" {
                 if let Some(content) = &msg.content {
                     let line_count = content.lines().count();
@@ -132,8 +137,9 @@ impl CompactStrategy for MicroCompactStrategy {
             }
         }
 
-        for msg in messages {
-            if msg.role == "tool" {
+        let boundary = crate::agent::message_processing::recent_tool_boundary(messages);
+        for (index, msg) in messages.iter().enumerate() {
+            if index < boundary && msg.role == "tool" {
                 // 检查工具是否豁免（如 Read、Grep、Glob 等）
                 let is_exempt = msg
                     .tool_call_id

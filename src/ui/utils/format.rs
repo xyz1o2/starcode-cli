@@ -105,7 +105,7 @@ fn tool_call_brief(tc: &StarToolCall) -> String {
         |k: &str| -> Option<u64> { v.as_ref().and_then(|vv| vv.get(k)).and_then(|x| x.as_u64()) };
 
     match name {
-        // 对标 Claude Code：TodoWrite 的调用行不带参数（renderToolUseMessage 返回 null）
+        // TodoWrite 的调用行不带参数（renderToolUseMessage 返回 null）
         "TodoWrite" => {
             return String::new();
         }
@@ -273,7 +273,7 @@ pub fn format_tool_call(tc: &StarToolCall) -> String {
 
 // ============ UX improvement: StarCode-style result display ============
 pub fn format_tool_result(_tc: &StarToolCall, tr: &ToolResult) -> String {
-    // Edit tools: show diff with +N/-M summary like openclaude
+    // Edit tools: show diff with +N/-M summary
     if let Some(data) = &tr.data {
         if let Some(diff) = data.get("diff").and_then(|v| v.as_str()) {
             if !diff.trim().is_empty() {

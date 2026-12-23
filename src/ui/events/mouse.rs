@@ -242,7 +242,7 @@ pub(crate) fn try_toggle_on_click(state: &mut ChatState, entry_idx: usize, row: 
     // Agent 任务条目：点击进详情视图（teammate view）。分组里每行都是一个
     // agent，点组内任意一行都打开组里第一个 async 成员的输出流；Esc 返回。
     // 必须在 thinking / 工具判定**之前**：这两类条目没有 tool_call/reasoning，
-    // 落到下面只会 false，点击永远无响应（对标 CC 点 Agent 行看子代理输出）。
+    // 落到下面只会 false，点击永远无响应（点 Agent 行看子代理输出）。
     if matches!(
         entry.entry_type,
         crate::types::ChatEntryType::AgentTask | crate::types::ChatEntryType::AgentGroup
@@ -1738,7 +1738,7 @@ mod tests {
 
     /// 回归：TodoWrite 的任务清单不可折叠 —— 点它什么也不发生。
     ///
-    /// 清单整份渲染、不看展开位（对标 CC 的 TaskList），对它做折叠/展开
+    /// 清单整份渲染、不看展开位（TaskList），对它做折叠/展开
     /// 没有意义；真让它翻起来，屏幕上还是同一份清单，纯属骗人。
     #[test]
     fn clicking_a_todowrite_block_does_nothing() {

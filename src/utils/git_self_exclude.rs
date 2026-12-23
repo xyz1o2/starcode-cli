@@ -1,6 +1,6 @@
 //! 把 `.star/` 自动写进本仓库的 `.git/info/exclude`。
 //!
-//! 对标 Claude Code 对 `.claude/settings.local.json` 的处理：它第一次替
+//! 对 `.claude/settings.local.json` 的处理：它第一次替
 //! 用户写入本地配置时，会顺手把路径写进**全局 git excludes**，让用户的
 //! `git status` 永远干净（用户无感知、也不会误提交机器状态）。
 //! starcode 的 `.star/` 是同样的东西：agent 的索引快照、语义引擎、日志、
@@ -45,7 +45,7 @@ pub fn enabled() -> bool {
 ///   `<path>` 可能是相对路径（相对 `.git` 文件所在目录），要拎出来合并；
 ///   worktree 的 gitdir 里同样有 `info/`，写进它的 exclude 即可。
 fn resolve_git_dir(root: &Path) -> Option<std::path::PathBuf> {
-    let dot_git = root.join(".git");
+    let dot_git = root.join(crate::core::utils::paths::GIT_DIR);
     if dot_git.is_dir() {
         return Some(dot_git);
     }
@@ -61,13 +61,25 @@ fn resolve_git_dir(root: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
+/// 未注释行是否明确覆盖 `.star` 目录：`.star`、`.star/`、`/.star`、`/.star/`
+/// 或带行尾 `#` 注释的等价写法。子串匹配会把 `.starlette/` 误判为已覆盖。
+fn exclusion_covers_star(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return false;
+    }
+    let pattern = trimmed.split('#').next().unwrap_or("").trim();
+    let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
+    pattern == crate::core::utils::paths::STAR_DIR
+}
+
 /// 幂等地把 `.star/` 加进 `<gitdir>/info/exclude`。
 ///
 /// 行为约束：
 /// - 不是 git 仓库 → 直接返回 `Ok(false)`（研究资料目录这类纯资料目录
 ///   会走到这里，不是错误，也不该刷日志）；
-/// - 已存在（任意未注释行包含 `.star`，不管是 `.star`、`.star/` 还是
-///   `.star/` 带尾注释）→ 不动文件；
+/// - 已存在（未注释行明确是 `.star` / `.star/`，允许 `/` 前缀或尾注释）→
+///   不动文件；`.starlette/` 这类只是包含 `.star` 子串的规则不算已覆盖；
 /// - `info/` 目录缺失则创建；exclude 文件缺失则创建；已存在内容不重排
 ///   不覆盖，只在文件尾追加（原有内容没以换行结尾时先补一个换行）；
 /// - Windows 上多进程同时建索引 → 竞争时保留失败者安静返回。
@@ -89,9 +101,7 @@ pub fn ensure_star_excluded(project_root: &Path) -> std::io::Result<bool> {
         Err(e) => return Err(e),
     };
 
-    let already_covered = existing
-        .lines()
-        .any(|line| !line.trim_start().starts_with('#') && line.contains(".star"));
+    let already_covered = existing.lines().any(exclusion_covers_star);
     if already_covered {
         return Ok(false);
     }
@@ -105,7 +115,8 @@ pub fn ensure_star_excluded(project_root: &Path) -> std::io::Result<bool> {
     // 已有换行就多出一个空行（纯外观），没有就正好在末行断开 —— 两种
     // 情况 git 都解析正确，且永远不把用户末行和注释粘成一个词。
     out.push_str("\n# starcode: agent 的本地状态目录（索引快照/语义引擎/日志），本机不入库\n");
-    out.push_str(".star/\n");
+    out.push_str(crate::core::utils::paths::STAR_DIR_PREFIX);
+    out.push('\n');
 
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
@@ -194,5 +205,27 @@ mod tests {
     fn non_repo_is_quiet() {
         let temp = tempfile::tempdir().expect("tempdir");
         assert!(!ensure_star_excluded(temp.path()).expect("quiet"));
+    }
+
+    #[test]
+    fn star_lookalikes_do_not_suppress_exclusion() {
+        assert!(!exclusion_covers_star(".starlette/"));
+        assert!(!exclusion_covers_star("!.star/"));
+        assert!(!exclusion_covers_star("# .star/"));
+        assert!(exclusion_covers_star(".star/"));
+        assert!(exclusion_covers_star("/.star"));
+        assert!(exclusion_covers_star(".star/ # local state"));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exclude_path = temp.path().join(".git").join("info").join("exclude");
+        std::fs::create_dir_all(exclude_path.parent().expect("exclude parent")).unwrap();
+        std::fs::write(&exclude_path, ".starlette/\n").unwrap();
+
+        assert!(ensure_star_excluded(temp.path()).expect("write"));
+        let content = std::fs::read_to_string(&exclude_path).unwrap();
+        assert!(
+            content.contains("\n.star/\n"),
+            "近似前缀不应阻止写入: {content}"
+        );
     }
 }

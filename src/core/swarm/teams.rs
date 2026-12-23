@@ -1,6 +1,6 @@
 //! Swarm 团队系统
 //!
-//! 对标 Claude Code 的 Agent Teams / Swarm：
+//! Agent Teams / Swarm：
 //! - TeamFile 定义
 //! - Teammate 生命周期
 //! - 团队协作协议

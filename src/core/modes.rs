@@ -391,12 +391,8 @@ impl ModeManager {
             let content = serde_json::to_string_pretty(&custom_modes)
                 .map_err(|e| format!("Failed to serialize modes: {}", e))?;
 
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create config directory: {}", e))?;
-            }
-
-            std::fs::write(path, content).map_err(|e| format!("Failed to write config: {}", e))?;
+            crate::core::utils::atomic_file::atomic_write(path, content.as_bytes())
+                .map_err(|e| format!("Failed to write config: {}", e))?;
         }
         Ok(())
     }

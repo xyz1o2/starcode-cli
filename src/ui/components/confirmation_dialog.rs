@@ -11,7 +11,7 @@ pub use crate::runtime::confirmation_bridge::build_confirmation_from_tool_call;
 
 /// 确认卡的调色板 —— **从当前主题取色**，不再写死一套 RGB。
 ///
-/// 以前这里是一组 Claude Code 暗色主题的硬编码 RGB（紫蓝/亮绿/亮红…），
+/// 以前这里是一组暗色主题的硬编码 RGB（紫蓝/亮绿/亮红…），
 /// 用户切到 monokai 等别的主题时，确认卡是屏幕上唯一不换装的组件。
 /// 现在每个 render 函数从 `ChatState.theme_manager` 拿 `Theme`，把六个语义
 /// 槽位（强调 / 成功 / 错误 / 次要 / 弱化 / 更弱）映射到主题字段：
@@ -406,7 +406,7 @@ pub fn build_confirmation_card_block(
                         Style::default().fg(palette.secondary),
                     ),
                 ]));
-                // 审批前必须看得到将写入什么 —— CC 在这里给完整 diff。
+                // 审批前必须看得到将写入什么 —— 在这里给完整 diff。
                 // 只给 `path (+N -M)` 的话，用户只能盲批，"要不要看"这个问题就没了。
                 lines.extend(render_edit_diff_preview(diff, wrap_width, theme));
             }
@@ -590,7 +590,7 @@ pub fn build_confirmation_card_block(
         Style::default().fg(theme.foreground),
     )));
 
-    // ── Options (Claude Code style) ──
+    // ── Options (style) ──
     let option = |choice: usize, label: &str| -> Line<'static> {
         let selected = selected_choice == choice;
         let indicator = if selected {
@@ -748,10 +748,11 @@ pub fn build_confirmation_card_block(
 pub fn build_ask_user_question_card(
     confirmation: &crate::types::ToolConfirmation,
     wrap_width: usize,
-    selected_choice: usize,     // 1-based focused option index
-    selected_options: &[usize], // selected indices for multi-select
-    other_input: &str,          // "Other" text input value
-    question_index: usize,      // 当前正在回答第几个问题（0-based）
+    selected_choice: usize,
+    selected_options: &[usize],
+    other_input: &str,
+    question_index: usize, // 当前正在回答第几个问题（0-based）
+    answers: &[crate::types::AskUserAnswer],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     use crate::types::ConfirmationDetails;
@@ -773,14 +774,23 @@ pub fn build_ask_user_question_card(
 
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    // Extract owned data to satisfy 'static lifetime
-    // 一次调用可带多个问题，但一次只展示一个（对标 Claude Code：逐问引导）。
-    let (item, questions_len) =
-        if let ConfirmationDetails::AskUserQuestion { questions } = &confirmation.details {
-            (questions.get(question_index), questions.len())
-        } else {
-            (None, 0)
-        };
+    // Extract owned data to satisfy 'static lifetime. index == len 是检查页。
+    let (item, questions_len, questions): (
+        Option<&crate::types::AskUserQuestionItem>,
+        usize,
+        &[crate::types::AskUserQuestionItem],
+    ) = if let ConfirmationDetails::AskUserQuestion { questions } = &confirmation.details {
+        (
+            questions.get(question_index),
+            questions.len(),
+            questions.as_slice(),
+        )
+    } else {
+        (None, 0, &[])
+    };
+    if question_index >= questions_len {
+        return build_question_review_card(questions, answers, wrap_width, theme);
+    }
     let Some(item) = item else {
         return lines;
     };
@@ -794,7 +804,7 @@ pub fn build_ask_user_question_card(
     let header_text = item
         .header
         .clone()
-        .unwrap_or_else(|| "Question".to_string());
+        .unwrap_or_else(|| i18n::t1("ui.question.title"));
     let options_data: Vec<(String, String)> = item
         .options
         .iter()
@@ -845,6 +855,49 @@ pub fn build_ask_user_question_card(
     }
     lines.push(Line::from(""));
 
+    if let Some(installation) = &item.installation {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", i18n::t1("ui.question.install.title")),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for (key, value) in [
+            (
+                i18n::t1("ui.question.install.packages"),
+                installation.packages.join(", "),
+            ),
+            (
+                i18n::t1("ui.question.install.reason"),
+                installation.reason.clone(),
+            ),
+            (
+                i18n::t1("ui.question.install.command"),
+                installation.command.clone(),
+            ),
+            (
+                i18n::t1("ui.question.install.scope"),
+                installation.scope.clone(),
+            ),
+            (
+                i18n::t1("ui.question.install.install_choice"),
+                installation.install_option.clone(),
+            ),
+            (
+                i18n::t1("ui.question.install.skip_choice"),
+                installation.skip_option.clone(),
+            ),
+        ] {
+            for chunk in wrap_text(&format!("{}: {}", key, value), max_line) {
+                lines.push(Line::from(vec![
+                    Span::styled("  ", Style::default()),
+                    Span::styled(chunk, Style::default().fg(palette.secondary)),
+                ]));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+
     // ── Options ──
     let max_desc_width = wrap_width.saturating_sub(8);
     let other_idx = options_data.len(); // 0-based: options indices are 0..N-1, other is N
@@ -857,7 +910,7 @@ pub fn build_ask_user_question_card(
 
         let pointer = if is_focused {
             Span::styled(
-                "",
+                "› ",
                 Style::default()
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD),
@@ -890,6 +943,24 @@ pub fn build_ask_user_question_card(
             ]));
         }
 
+        if is_focused && !item.options[i].preview.as_deref().unwrap_or("").is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", i18n::t1("ui.question.preview")),
+                Style::default()
+                    .fg(palette.secondary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for chunk in wrap_text(
+                item.options[i].preview.as_deref().unwrap_or(""),
+                max_desc_width,
+            ) {
+                lines.push(Line::from(vec![
+                    Span::styled("     ", Style::default()),
+                    Span::styled(chunk, Style::default().fg(palette.faint)),
+                ]));
+            }
+        }
+
         if !desc.is_empty() {
             let desc_style = if is_focused {
                 Style::default().fg(palette.secondary)
@@ -910,7 +981,7 @@ pub fn build_ask_user_question_card(
     let is_other_focused = selected_choice == other_idx;
     let pointer = if is_other_focused {
         Span::styled(
-            "",
+            "› ",
             Style::default()
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
@@ -957,6 +1028,73 @@ pub fn build_ask_user_question_card(
         Style::default().fg(palette.faint),
     )));
 
+    lines
+}
+
+fn build_question_review_card(
+    questions: &[crate::types::AskUserQuestionItem],
+    answers: &[crate::types::AskUserAnswer],
+    wrap_width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let palette = ConfirmPalette::of(theme);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            "✓ ",
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "{} · {}/{}",
+                i18n::t1("ui.question.review"),
+                answers.len(),
+                questions.len()
+            ),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    lines.push(Line::from(Span::styled(
+        "─".repeat(wrap_width.saturating_sub(2)),
+        Style::default().fg(palette.faint),
+    )));
+    for question in questions {
+        let answer = answers
+            .iter()
+            .find(|answer| answer.question == question.question);
+        let mut values = answer.map(|a| a.selected.clone()).unwrap_or_default();
+        if let Some(text) = answer.and_then(|a| a.text_input.as_deref()) {
+            if !text.trim().is_empty() {
+                values.push(text.to_string());
+            }
+        }
+        let value = if values.is_empty() {
+            i18n::t1("ui.question.unanswered")
+        } else {
+            values.join(", ")
+        };
+        for chunk in wrap_text(
+            &format!(
+                "{}: {}",
+                question.header.as_deref().unwrap_or(&question.question),
+                value
+            ),
+            wrap_width.saturating_sub(4),
+        ) {
+            lines.push(Line::from(vec![
+                Span::styled("  ", Style::default()),
+                Span::styled(chunk, Style::default().fg(theme.foreground)),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", i18n::t1("ui.question.review_hint")),
+        Style::default().fg(palette.faint),
+    )));
     lines
 }
 
@@ -1538,6 +1676,77 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(section_text.contains("@@ fn main() @@"), "{section_text}");
+    }
+
+    #[test]
+    fn renders_question_review_and_installation_details() {
+        use crate::types::{
+            AskUserAnswer, AskUserQuestionItem, AskUserQuestionOption, ConfirmationDetails,
+            QuestionInstallation,
+        };
+
+        let confirmation = conf(
+            ConfirmationType::AskUserQuestion,
+            ConfirmationDetails::AskUserQuestion {
+                questions: vec![AskUserQuestionItem {
+                    question: "Install the formatter?".into(),
+                    header: Some("Formatter".into()),
+                    options: vec![
+                        AskUserQuestionOption {
+                            label: "Install".into(),
+                            description: "Enable formatting support".into(),
+                            preview: Some("cargo fmt --all".into()),
+                        },
+                        AskUserQuestionOption {
+                            label: "Skip".into(),
+                            description: "Continue without it".into(),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                    installation: Some(QuestionInstallation {
+                        packages: vec!["rustfmt".into()],
+                        reason: "Format Rust files".into(),
+                        command: "rustup component add rustfmt".into(),
+                        scope: "Current toolchain".into(),
+                        install_option: "Install".into(),
+                        skip_option: "Skip".into(),
+                    }),
+                }],
+            },
+        );
+        let answers = vec![AskUserAnswer {
+            question: "Install the formatter?".into(),
+            selected: vec!["Install".into()],
+            text_input: None,
+        }];
+        let theme = test_theme();
+        let question_lines =
+            build_ask_user_question_card(&confirmation, 60, 0, &[], "", 0, &[], &theme);
+        let question_text = question_lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            question_text.contains("Installation details"),
+            "{question_text}"
+        );
+        assert!(
+            question_text.contains("rustup component add rustfmt"),
+            "{question_text}"
+        );
+        assert!(question_text.contains("cargo fmt --all"), "{question_text}");
+
+        let review_lines =
+            build_ask_user_question_card(&confirmation, 60, 0, &[], "", 1, &answers, &theme);
+        let review_text = review_lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(review_text.contains("Review answers"), "{review_text}");
+        assert!(review_text.contains("Install"), "{review_text}");
     }
 
     /// 测试用主题 —— `ThemeManager::new()` 是纯构造（13 套硬编码预设），无需固定。

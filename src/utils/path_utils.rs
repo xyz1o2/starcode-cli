@@ -1,6 +1,5 @@
 /// 路径工具
 ///
-/// 对标claude-code-main的src/utils/path.ts
 use std::path::{Path, PathBuf};
 
 /// 规范化路径
@@ -109,12 +108,30 @@ pub fn relative_to(base: &str, target: &str) -> String {
     }
 }
 
-/// 检查路径是否在目录下
+/// 按路径组件检查词法包含关系；不解析符号链接，不能单独用于文件系统授权。
 pub fn is_under(path: &str, dir: &str) -> bool {
-    let path = normalize(path);
-    let dir = normalize(dir);
+    containment_path(path).starts_with(containment_path(dir))
+}
 
-    path.starts_with(&dir)
+/// 保留根目录与无法约去的父目录；旧字符串 normalize 会丢失这两类信息。
+fn containment_path(raw: &str) -> PathBuf {
+    use std::path::Component;
+    let raw = raw.replace('\\', "/");
+    let mut path = PathBuf::new();
+    for component in Path::new(&raw).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(path.components().next_back(), Some(Component::Normal(_))) {
+                    path.pop();
+                } else if !path.has_root() {
+                    path.push("..");
+                }
+            }
+            _ => path.push(component.as_os_str()),
+        }
+    }
+    path
 }
 
 /// 获取文件MIME类型
@@ -134,5 +151,35 @@ pub fn mime_type(path: &str) -> &'static str {
         Some("gif") => "image/gif",
         Some("svg") => "image/svg+xml",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+
+    #[test]
+    fn containment_requires_a_component_boundary() {
+        assert!(is_under("/workspace/project/file", "/workspace/project"));
+        assert!(is_under("/workspace/project", "/workspace/project/"));
+        assert!(!is_under(
+            "/workspace/project-extra/file",
+            "/workspace/project"
+        ));
+        assert!(!is_under(
+            "/workspace/project/../other/file",
+            "/workspace/project"
+        ));
+        assert!(is_under(
+            "C:\\workspace\\project\\file",
+            "C:\\workspace\\project"
+        ));
+        assert!(!is_under(
+            "C:\\workspace\\project-extra",
+            "C:\\workspace\\project"
+        ));
+        assert!(!is_under("relative/file", "/"));
+        assert!(!is_under("../project/file", "project"));
+        assert!(is_under("/workspace/file", "/"));
     }
 }

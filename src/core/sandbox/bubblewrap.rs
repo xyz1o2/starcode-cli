@@ -103,6 +103,19 @@ impl BubblewrapRuntime {
 
         // PID namespace
         args.push("--unshare-pid".to_string());
+        // 隔离用户、IPC、UTS 并清除能力，避免与宿主共享可控内核资源。
+        args.extend(
+            [
+                "--unshare-user",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--cap-drop",
+                "ALL",
+                "--new-session",
+                "--clearenv",
+            ]
+            .map(str::to_string),
+        );
 
         // Die with parent
         args.push("--die-with-parent".to_string());
@@ -180,6 +193,14 @@ impl BubblewrapRuntime {
 
 #[async_trait::async_trait]
 impl SandboxRuntime for BubblewrapRuntime {
+    fn build_command(&self, command: &str) -> Result<Command, SandboxError> {
+        let path = Self::find_bwrap()
+            .ok_or_else(|| SandboxError::NotAvailable("bwrap not found".into()))?;
+        let mut cmd = Command::new(path);
+        cmd.args(self.build_args(command));
+        Ok(cmd)
+    }
+
     async fn execute(
         &self,
         command: &str,
@@ -249,4 +270,34 @@ async fn find_available_port() -> Result<u16, SandboxError> {
     Err(SandboxError::ProxyError(
         "No available port found".to_string(),
     ))
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn wrapper_enforces_namespaces_and_does_not_mount_host_root() {
+        let runtime = BubblewrapRuntime {
+            config: SandboxConfig::new(super::super::SandboxMode::Bubblewrap)
+                .with_read_write(PathBuf::from("/workspace/project")),
+            proxy: None,
+            proxy_port: 0,
+        };
+        let args = runtime.build_args("printf test");
+        for required in [
+            "--unshare-net",
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--cap-drop",
+            "--die-with-parent",
+            "--clearenv",
+        ] {
+            assert!(args.iter().any(|arg| arg == required), "{required}");
+        }
+        assert!(!args.iter().any(|arg| arg == "/"));
+        assert_eq!(args.last().map(String::as_str), Some("printf test"));
+    }
 }

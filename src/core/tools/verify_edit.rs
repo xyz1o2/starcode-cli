@@ -25,7 +25,7 @@ pub enum ErrorSeverity {
 }
 
 /// Verify syntax after an edit operation.
-/// Uses language-native tools (like Claude Code/Codex approach):
+/// Uses language-native tools:
 /// - Python: python -m py_compile
 /// - JS/TS: node --check / tsc --noEmit
 /// - Rust: cargo check (via bash)
@@ -70,7 +70,7 @@ pub fn verify_edit_syntax(file_path: &str, content: &str) -> EditVerificationRes
     }
 }
 
-/// Python: python -m py_compile (Claude Code approach)
+/// Python: python -m py_compile
 fn verify_python(file_path: &str, _content: &str) -> EditVerificationResult {
     let output = std::process::Command::new("python3")
         .args(["-m", "py_compile", file_path])
@@ -110,7 +110,7 @@ fn verify_python(file_path: &str, _content: &str) -> EditVerificationResult {
     }
 }
 
-/// JavaScript: node --check (Claude Code approach)
+/// JavaScript: node --check
 fn verify_javascript(file_path: &str, _content: &str) -> EditVerificationResult {
     let output = std::process::Command::new("node")
         .args(["--check", file_path])
@@ -147,7 +147,7 @@ fn verify_javascript(file_path: &str, _content: &str) -> EditVerificationResult 
     }
 }
 
-/// TypeScript: tsc --noEmit (Claude Code approach)
+/// TypeScript: tsc --noEmit
 fn verify_typescript(file_path: &str, _content: &str) -> EditVerificationResult {
     // Try tsc first (more accurate but requires tsconfig)
     let output = std::process::Command::new("tsc")
@@ -265,7 +265,7 @@ fn verify_yaml(file_path: &str, content: &str) -> EditVerificationResult {
     }
 }
 
-/// Shell: bash -n (Claude Code approach)
+/// Shell: bash -n
 fn verify_shell(file_path: &str, _content: &str) -> EditVerificationResult {
     let output = std::process::Command::new("bash")
         .args(["-n", file_path])
@@ -314,7 +314,7 @@ fn verify_go(file_path: &str) -> EditVerificationResult {
     }
 }
 
-/// Ruby: ruby -c (Claude Code approach)
+/// Ruby: ruby -c
 fn verify_ruby(file_path: &str, _content: &str) -> EditVerificationResult {
     let output = std::process::Command::new("ruby")
         .args(["-c", file_path])
@@ -351,7 +351,7 @@ fn verify_ruby(file_path: &str, _content: &str) -> EditVerificationResult {
     }
 }
 
-/// PHP: php -l (Claude Code approach)
+/// PHP: php -l
 fn verify_php(file_path: &str, _content: &str) -> EditVerificationResult {
     let output = std::process::Command::new("php")
         .args(["-l", file_path])

@@ -14,7 +14,6 @@ pub use types::*;
 mod tests;
 
 use crate::core::feature_flags::FeatureFlags;
-use crate::core::sandbox::SandboxManager;
 use crate::types::{ChatEntry, ChatEntryType};
 use crate::ui::components::virtual_list::VirtualList;
 use ratatui::{
@@ -60,7 +59,7 @@ pub struct ChatState {
     /// - `Some(true)`：用户手动展开过 → 永远保持展开，自动化不许把它收起；
     /// - `Some(false)`：用户手动收起过 → 永远保持收起，自动化不许把它撑开。
     ///
-    /// 业界一致做法（Claude Code / Cursor / CopilotKit / Neon UI）：手动意图
+    /// 业界一致做法（/ Cursor / CopilotKit / Neon UI）：手动意图
     /// 永远压过自动化。只用一个 `HashSet` 记"展开了哪些"是做不到这件事的 ——
     /// 自动化展开后无法区分"用户要的"和"自动撑开的"，下一轮就会把它收掉。
     pub thinking_manual_override: HashMap<usize, bool>,
@@ -131,14 +130,14 @@ pub struct ChatState {
     pub response_costs: HashMap<u64, f64>,
     /// 逻辑请求开始时固定的模型，用于避免中途切换模型影响已发出的响应计价。
     pub response_models: HashMap<u64, String>,
-    /// 会话创建时刻，用于状态栏展示会话耗时（对标 Claude Code running duration）
+    /// 会话创建时刻，用于状态栏展示会话耗时（running duration）
     pub session_started_at: Instant,
     /// Last time a token was received (for stall detection)
     pub last_token_time: Option<Instant>,
     /// When thinking/reasoning started (for thinking duration display)
     pub thinking_started_at: Option<Instant>,
     /// (思考总秒数, 结束时刻)：思考结束后状态行继续显示 `thought for Xs`
-    /// （对标 Claude Code Spinner，每个状态至少驻留 2 秒再消失）。
+    /// （Spinner，每个状态至少驻留 2 秒再消失）。
     pub thinking_finished: Option<(u64, Instant)>,
     pub current_status_line: Option<String>,
     /// 当前重试提示独立于请求阶段；有效输出、终态或取消时清除。
@@ -248,11 +247,11 @@ pub struct ChatState {
     /// `rendered_cache`，只认 dirty 标记；靠这份指纹在渲染路径上发现内容变了。
     /// 见 `ui::components::welcome_header::refresh_if_stale`。
     pub welcome_header_fingerprint: Option<String>,
-    /// /add-dir 追加的工作目录（对标 Claude Code add-dir：扩展 @ 文件访问范围）
+    /// /add-dir 追加的工作目录（add-dir：扩展 @ 文件访问范围）
     pub extra_working_dirs: Vec<std::path::PathBuf>,
-    /// /fast 快速模式（对标 Claude Code fast mode：切到轻量模型 + 状态栏指示）
+    /// /fast 快速模式（fast mode：切到轻量模型 + 状态栏指示）
     pub fast_mode: bool,
-    /// /network 离线模式（对标 Claude Code network 开关：拒绝网络请求 + 状态栏指示）
+    /// /network 离线模式（network 开关：拒绝网络请求 + 状态栏指示）
     pub network_offline: bool,
     /// /break-cache 标记：下一条消息强制重建 context（打破隐式缓存延续）
     pub break_cache_next: bool,
@@ -260,7 +259,7 @@ pub struct ChatState {
     pub fast_mode_prev_model: Option<crate::runtime::messages::RuntimeModelSelection>,
     /// 正在等待 runtime acknowledgement 的 /fast 转换。它不能乐观改变 fast mode。
     pub pending_fast_mode_transition: Option<PendingFastModeTransition>,
-    /// /poor 省电模式（对标 Claude Code poor mode）。
+    /// /poor 省电模式（poor mode）。
     ///
     /// 它只关掉**本地的主动建议**（`proactive_suggestions.enabled`）——
     /// 本仓库没有自动记忆提取任务，也不存在被 poor 门控的后台模型调用，
@@ -296,7 +295,7 @@ pub struct ChatState {
     pub pending_other_input: String,             // "Other" 文本输入值
     pub pending_question_other_focused: bool,    // "Other" 输入框是否聚焦
     /// 当前正在回答第几个问题（0-based）。一次 AskUserQuestion 调用可以带
-    /// 多个问题，UI 一次只展示一个，答完一题自动推进（对标 Claude Code）。
+    /// 多个问题，UI 一次只展示一个，答完一题自动推进。
     pub pending_question_index: usize,
     /// 已确认的各题答案，提交检查后整包发送为 `UserAnswers`。
     pub pending_question_answers: Vec<crate::types::AskUserAnswer>,
@@ -305,9 +304,9 @@ pub struct ChatState {
     /// 问答正文的滚动偏移，导航和操作提示固定显示。
     pub pending_question_scroll: usize,
     pub last_confirmation_message_id: Option<u64>,
-    /// 对标 Claude Code: Tab 切换到反馈输入模式
+    /// Tab 切换到反馈输入模式
     pub confirmation_feedback_mode: bool,
-    /// 对标 Claude Code: 确认时附加的反馈文本
+    /// 确认时附加的反馈文本
     pub pending_confirmation_feedback: String,
     /// 同时到达、还没轮到回答的确认请求（先进后出：刚被顶下去的那张先答）。
     pub pending_confirmation_queue: VecDeque<QueuedConfirmation>,
@@ -326,7 +325,7 @@ pub struct ChatState {
     // ============ Stats =================
     pub au2_compressed: bool,
     pub token_usage: Option<crate::types::StarUsage>,
-    /// 回合累计 token（对标 CC `↓ Xk tokens`）：本回合逐次 provider 响应的
+    /// 回合累计 token（`↓ Xk tokens`）：本回合逐次 provider 响应的
     /// total_tokens 求和。`token_usage` 是最近一次响应的上下文口径，这个是
     /// 回合口径，两者不混。新回合（UserTurn Start）归零。
     pub turn_tokens: u32,
@@ -408,7 +407,7 @@ pub struct ChatState {
     pub market_enabled_map: std::collections::HashMap<String, bool>,
     /// 来自 plugins 系统（/plugin install）的条目名，启停/卸载走插件 API
     pub market_plugin_names: std::collections::HashSet<String>,
-    // ---- Plugins modal data（/plugin，对标 Claude Code PluginSettings）----
+    // ---- Plugins modal data（/plugin，PluginSettings）----
     pub plugin_discover: Vec<crate::ui::state::modal::DiscoverRow>,
     pub plugin_installed: Vec<crate::core::plugins::ResolvedPlugin>,
     pub plugin_marketplaces: Vec<crate::core::plugins::marketplace::PluginMarketplace>,
@@ -420,9 +419,9 @@ pub struct ChatState {
     pub plugin_search: String,
     /// Discover tab 勾选待批量安装的插件名（Space 切换，i 批量安装）
     pub plugin_selected: std::collections::HashSet<String>,
-    /// 插件详情页（对标 Claude Code 详情视图）：(marketplace, plugin)
+    /// 插件详情页（详情视图）：(marketplace, plugin)
     pub plugin_detail: Option<(String, crate::core::plugins::marketplace::MarketplacePlugin)>,
-    /// 批量安装进度聚合（对标 Claude Code 批量安装确认页的逐项状态）
+    /// 批量安装进度聚合（批量安装确认页的逐项状态）
     pub plugin_batch_total: usize,
     pub plugin_batch_done: usize,
     pub plugin_loading: bool,
@@ -465,7 +464,7 @@ pub struct ChatState {
     /// 配好了）是两回事：留空密钥的 provider 依然列出，只是被标出来。见
     /// `providers::provider_has_usable_credentials`。
     pub keyless_providers: Vec<String>,
-    /// Agent team 成员的最近快照（对标 CC 的 `/list-agents` 列 live teammates）。
+    /// Agent team 成员的最近快照（`/list-agents` 列 live teammates）。
     ///
     /// 由 `StreamMessage::AgentTeamUpdate` 维护：runtime 在 spawn / 终态 / 收递
     /// 消息后推送。`/agent-mail agents` 读它；快照为空（headless / 还没 spawn
@@ -505,13 +504,8 @@ pub struct ChatState {
     pub last_yank_len: usize,
     // ============ Sandbox State ============
     pub sandbox_enabled: bool,
-    /// 沙箱可用性探测结果（进程内只算一次）。
-    ///
-    /// `SandboxManager::is_available()` 在 Windows 上会 spawn `wsl -- which bwrap`
-    /// 子进程（`core/sandbox/bubblewrap_windows.rs`），单次 300ms~2s。状态栏每帧都要
-    /// 问一次可用性，此前会把子进程塞进渲染线程 —— 实测每秒 30 次 spawn，表现为闪屏与卡顿。
-    /// 该探测的语义是「本机有没有 bwrap」，不随时间变化，缓存无副作用。
-    pub sandbox_available: std::cell::OnceCell<bool>,
+    /// worker 交付的执行侧共享开关；初始化前不能启用。
+    pub sandbox_session: Option<crate::core::sandbox::session::SessionSandbox>,
     /// 动画帧计数器 — 每帧 +1，用于旋转指示器和闪烁效果
     pub animation_tick: u64,
     // ============ Smooth Scrolling ============
@@ -649,9 +643,7 @@ fn resolve_draft_path() -> Option<std::path::PathBuf> {
         cwd.hash(&mut hasher);
         let key = format!("{:016x}", hasher.finish());
         Some(
-            dirs::home_dir()?
-                .join(".star")
-                .join("drafts")
+            crate::core::utils::paths::star_path(&dirs::home_dir()?, "drafts")
                 .join(format!("{key}.txt")),
         )
     }
@@ -1282,8 +1274,8 @@ impl ChatState {
             kill_ring_pos: None,
             streaming_height_floor: std::collections::HashMap::new(),
             last_yank_len: 0,
-            sandbox_enabled: SandboxManager::is_available(),
-            sandbox_available: std::cell::OnceCell::new(),
+            sandbox_enabled: false,
+            sandbox_session: None,
             animation_tick: 0,
             scroll_velocity: 0.0,
             last_scroll_time: None,
@@ -1538,7 +1530,7 @@ impl ChatState {
 
     /// 思考阶段结束：把进行中的计时器结算成「结束后回顾」状态。
     ///
-    /// 对标 Claude Code Spinner 的 `thought for Xs`：思考结束后回顾标签继续
+    /// Spinner 的 `thought for Xs`：思考结束后回顾标签继续
     /// 驻留 2 秒再随 spinner 行消失，而不是思考一结束就瞬间蒸发。
     pub fn end_thinking(&mut self) {
         if let Some(started) = self.thinking_started_at.take() {
@@ -1654,7 +1646,7 @@ impl ChatState {
 
     /// 切换 transcript（verbose 输出）模式，返回切换后的状态。
     ///
-    /// 对标 Claude Code 的 `app:toggleTranscript`：transcript 视图是「把这一轮的全部原始
+    /// `app:toggleTranscript`：transcript 视图是「把这一轮的全部原始
     /// 输出摊开」，所以 thinking 块随之展开／收起，而不是再占用一个独立快捷键。
     /// Ctrl+O 与 `/tui transcript` 共用这里，保证两条入口行为一致。
     pub fn toggle_transcript_mode(&mut self) -> bool {
@@ -1855,7 +1847,7 @@ impl ChatState {
 
     /// 这个工具块是不是"可折叠"的。
     ///
-    /// TodoWrite 的结果是任务清单（对标 CC 的 TaskList），整份渲染、
+    /// TodoWrite 的结果是任务清单（TaskList），整份渲染、
     /// 不看展开位 —— 对它做折叠/展开没有意义，点它必须什么都不发生。
     ///
     /// 对**工具头和工具体都生效**：两者共用同一个 `tool_call.id`，

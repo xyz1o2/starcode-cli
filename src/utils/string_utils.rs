@@ -1,6 +1,5 @@
 //! 字符串工具
 //!
-//! 对标claude-code-main的src/utils/stringUtils.ts
 //!
 //! # 截断一律走字符边界
 //!

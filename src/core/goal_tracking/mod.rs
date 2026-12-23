@@ -1,6 +1,5 @@
 /// 目标追踪系统
 ///
-/// 对标claude-code-main的src/services/goal/
 /// 追踪用户的长期目标和任务，支持持久化和Agent集成
 pub mod persistence;
 pub mod prompts;

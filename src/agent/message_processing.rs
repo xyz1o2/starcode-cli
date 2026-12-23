@@ -1,6 +1,25 @@
 use crate::types::StarMessage;
 use std::collections::HashSet;
 
+/// Keep session summaries across handoffs, while prompts and turn-local notices
+/// are rebuilt on each request. Older snapshots predate the explicit marker.
+pub(crate) fn is_session_message(message: &StarMessage) -> bool {
+    message.role != "system" || message.is_compact_summary
+}
+
+pub(crate) fn restore_summary_markers(messages: &mut [StarMessage]) {
+    for message in messages.iter_mut().take_while(|m| m.role == "system") {
+        if message.cache_control.is_some() || message.is_compact_summary {
+            continue;
+        }
+        let content = message.content.as_deref().unwrap_or_default();
+        message.is_compact_summary = content.starts_with(
+            "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.",
+        ) || content.starts_with("[COMPACT] Context compressed. Omitted ")
+            || content.starts_with("## Context Compressed\n\n## Conversation Summary\n");
+    }
+}
+
 /// 前导 system 消息的数量。
 ///
 /// system 前缀可能不止一条：静态块（带 cache_control）+ 准静态块，见
@@ -8,7 +27,95 @@ use std::collections::HashSet;
 /// 保留——只认 `messages[0]` 会把准静态块（项目指令 / final rules）压进摘要
 /// 或直接丢掉。
 pub(crate) fn leading_system_count(messages: &[StarMessage]) -> usize {
-    messages.iter().take_while(|m| m.role == "system").count()
+    messages
+        .iter()
+        .take_while(|m| !is_session_message(m))
+        .count()
+}
+
+/// Move the boundary back to the assistant that issued the entire parallel batch.
+pub(crate) fn tool_group_start(messages: &[StarMessage], mut index: usize) -> usize {
+    while index > 0 && messages.get(index).is_some_and(|m| m.role == "tool") {
+        index -= 1;
+    }
+    index
+}
+
+pub(crate) const KEEP_RECENT_TOOL_RESULTS: usize = 4;
+
+/// Keep at least the latest four results, including all siblings of the oldest one.
+pub(crate) fn recent_tool_boundary(messages: &[StarMessage]) -> usize {
+    messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == "tool")
+        .nth(KEEP_RECENT_TOOL_RESULTS - 1)
+        .map_or(0, |(index, _)| tool_group_start(messages, index))
+}
+
+/// Retain recent tool output only when the whole assistant/tool batch is present.
+/// A provider must receive each result with the assistant call that requested it.
+pub(crate) fn recent_complete_tool_messages(
+    messages: &[StarMessage],
+    max_tool_results: usize,
+) -> Vec<StarMessage> {
+    if max_tool_results == 0 {
+        return Vec::new();
+    }
+
+    let recent_tool_ids: HashSet<&str> = messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "tool")
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .take(max_tool_results)
+        .collect();
+    if recent_tool_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let mut retained_indices = HashSet::new();
+    let mut index = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        let Some(tool_calls) = message
+            .tool_calls
+            .as_deref()
+            .filter(|_| message.role == "assistant")
+        else {
+            index += 1;
+            continue;
+        };
+
+        let batch_end = index
+            + 1
+            + messages[index + 1..]
+                .iter()
+                .take_while(|candidate| candidate.role == "tool")
+                .count();
+        let returned_ids: HashSet<&str> = messages[index + 1..batch_end]
+            .iter()
+            .filter_map(|tool| tool.tool_call_id.as_deref())
+            .collect();
+        let call_ids: HashSet<&str> = tool_calls.iter().map(|call| call.id.as_str()).collect();
+        let is_complete = !call_ids.is_empty() && call_ids.is_subset(&returned_ids);
+        let includes_recent_result = call_ids.iter().any(|id| recent_tool_ids.contains(id));
+
+        if is_complete && includes_recent_result {
+            retained_indices.extend(index..batch_end);
+            index = batch_end;
+        } else {
+            index += 1;
+        }
+    }
+
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| retained_indices.contains(index))
+        .map(|(_, message)| message.clone())
+        .collect()
 }
 
 /// 把前导 system 消息**整段**追加进 `out`。
@@ -106,7 +213,7 @@ pub(crate) fn normalize_messages_for_llm(messages: &mut Vec<StarMessage>, suppor
                 // 不再显示 "Thinking..." 避免歧义。
                 m.content = Some(String::new());
             } else {
-                // Claude Code 风格：使用随机动词而非固定的 "Processing..."
+                // 使用随机动词而非固定的 "Processing..."
                 let verb = crate::ui::components::status_line::random_spinner_verb();
                 let placeholder = match m.role.as_str() {
                     "tool" => format!("⏳ {}...", verb),

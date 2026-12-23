@@ -271,7 +271,7 @@ async fn handle_bang_command(
     // Check for ! shortcut (Bash/Shell) - Direct Execution
     // Exclude markdown image syntax ![...] which starts with ! but is NOT a shell command
     //
-    // `!cmd`  → 本地执行，并把输出追加进模型上下文（对标 Claude Code）
+    // `!cmd` → 本地执行，并把输出追加进模型上下文
     // `!!cmd` → 本地执行，输出只给人看，不进上下文
     if commands_allowed
         && user_input.trim().starts_with('!')
@@ -876,7 +876,7 @@ pub async fn enqueue_user_input(
     }
 
     // /break-cache 的消费点：清掉进程内提示词缓存，让这一条消息的系统提示重新读盘，
-    // 然后解除标记（只作用于下一条消息，对标 Claude Code 的一次性 cache break）。
+    // 然后解除标记（只作用于下一条消息，一次性 cache break）。
     if state.break_cache_next {
         state.break_cache_next = false;
         let dropped = crate::core::prompts::loader::invalidate_cache();

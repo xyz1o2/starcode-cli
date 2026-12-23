@@ -165,9 +165,8 @@ fn default_created_at() -> i64 {
 }
 
 pub fn remote_dir(project_root: &Path) -> PathBuf {
-    crate::core::utils::paths::resolve_project_root(project_root)
-        .join(".star")
-        .join("remote")
+    let root = crate::core::utils::paths::resolve_project_root(project_root);
+    crate::core::utils::paths::star_path(&root, "remote")
 }
 
 pub fn inbox_file_path(project_root: &Path) -> PathBuf {
@@ -222,12 +221,10 @@ pub async fn append_request(project_root: &Path, req: &RemoteRequest) -> Result<
         .open(&path)
         .await
         .map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
-    let line =
+    let mut line =
         serde_json::to_string(req).map_err(|e| format!("failed to serialize request: {e}"))?;
+    line.push('\n');
     file.write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
-    file.write_all(b"\n")
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
     Ok(())
@@ -248,12 +245,10 @@ pub async fn append_response(project_root: &Path, resp: &RemoteResponse) -> Resu
         .open(&path)
         .await
         .map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
-    let line =
+    let mut line =
         serde_json::to_string(resp).map_err(|e| format!("failed to serialize response: {e}"))?;
+    line.push('\n');
     file.write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
-    file.write_all(b"\n")
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
     Ok(())

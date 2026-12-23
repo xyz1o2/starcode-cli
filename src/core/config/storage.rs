@@ -1,3 +1,4 @@
+use crate::core::utils::paths::{CLAUDE_DIR, STAR_DIR};
 use dirs::home_dir;
 use std::env;
 use std::path::PathBuf;
@@ -5,7 +6,6 @@ use std::path::PathBuf;
 pub const OAUTH_FILE: &str = "oauth_creds.json";
 const TMP_DIR_NAME: &str = "tmp";
 const BIN_DIR_NAME: &str = "bin";
-const STAR_DIR: &str = ".star";
 
 #[derive(Clone)]
 pub struct Storage {
@@ -31,7 +31,7 @@ impl Storage {
 
     /// 全局配置目录。
     ///
-    /// 设了 `STAR_CONFIG_DIR` 环境变量时整体搬迁到这里（对标 Claude Code 的
+    /// 设了 `STAR_CONFIG_DIR` 环境变量时整体搬迁到这里（
     /// `CLAUDE_CONFIG_DIR`：settings、model cache、OAuth、commands/skills 等
     /// 所有全局层文件一起走），为空或未设置时回落 `~/.star`。
     ///
@@ -164,6 +164,21 @@ impl Storage {
         self.lens_dir().join("scope.json")
     }
 
+    /// 运行自省 journal 目录 `.star/runtime/`。
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.star_dir().join("runtime")
+    }
+
+    /// 版本化 Runtime Journal 的默认落点。
+    pub fn runtime_journal_path(&self) -> PathBuf {
+        self.runtime_dir().join("journal.jsonl")
+    }
+
+    /// 受控演进 playbook / 候选 / 版本快照 / changelog 的根目录。
+    pub fn evolution_dir(&self) -> PathBuf {
+        self.star_dir().join("evolution")
+    }
+
     pub fn project_temp_dir(&self) -> PathBuf {
         self.star_dir().join(TMP_DIR_NAME)
     }
@@ -237,7 +252,7 @@ impl Storage {
     }
 
     /// 所有技能根目录，按优先级排列：原有 Star 项目、用户、扩展层
-    /// 优先于兼容的 Claude 项目、用户层；同一调用 ID 由首个定义决定。
+    /// 优先于兼容的项目、用户层；同一调用 ID 由首个定义决定。
     pub fn skill_roots(&self) -> Vec<PathBuf> {
         self.skill_roots_with_users(Self::user_skills_dir(), Self::user_claude_skills_dir())
     }
@@ -255,7 +270,7 @@ impl Storage {
 
     /// 项目兼容技能目录，与项目状态根保持一致。
     pub fn project_claude_skills_dir(&self) -> PathBuf {
-        self.target_dir.join(".claude").join("skills")
+        self.target_dir.join(CLAUDE_DIR).join("skills")
     }
 
     /// 用户兼容技能目录；非空的 `CLAUDE_CONFIG_DIR` 覆盖 `~/.claude`。
@@ -268,7 +283,7 @@ impl Storage {
             Some(configured) => env::current_dir()
                 .map(|cwd| cwd.join(&configured))
                 .unwrap_or(configured),
-            None => home_dir().unwrap_or_else(env::temp_dir).join(".claude"),
+            None => home_dir().unwrap_or_else(env::temp_dir).join(CLAUDE_DIR),
         };
         root.join("skills")
     }
@@ -301,7 +316,7 @@ impl Storage {
         self.star_dir().join("permission_grants.json")
     }
 
-    /// 会话消息持久化路径，按会话 ID 隔离（对标 Claude Code 的
+    /// 会话消息持久化路径，按会话 ID 隔离（
     /// `<projectDir>/<sessionId>.jsonl` per-session transcript）。
     /// 新会话 = 新 ID = 空上下文；只有 --resume 才会加载对应文件。
     /// 放在 `sessions/<id>/` 子目录而非 `sessions/<id>.json`，
@@ -372,7 +387,7 @@ mod tests {
     }
 
     /// 会话消息路径必须按会话 ID 隔离：不同会话读写不同文件，
-    /// 否则新会话会继承上一个会话的完整上下文（对标 Claude Code
+    /// 否则新会话会继承上一个会话的完整上下文（
     /// 的 per-session transcript）。
     #[test]
     fn session_messages_paths_are_isolated_per_session() {

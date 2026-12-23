@@ -1,6 +1,5 @@
 /// 基于时间的微压缩配置
 ///
-/// 对标claude-code-main的timeBasedMCConfig.ts
 /// 根据时间因素动态调整微压缩策略
 pub struct TimeBasedCompactConfig {
     /// 是否启用基于时间的配置

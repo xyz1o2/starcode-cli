@@ -1,4 +1,4 @@
-//! parity 命令族 —— team_mail（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— team_mail（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::push_msg;
@@ -7,10 +7,10 @@ use std::path::PathBuf;
 
 /// `~/.star/teams` 下的 mailbox 目录
 pub(crate) fn teams_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".star")
-        .join("teams")
+    crate::core::utils::paths::star_path(
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        "teams",
+    )
 }
 
 /// 扫描所有 team 的 inbox，返回 (team, agent, unread, total)

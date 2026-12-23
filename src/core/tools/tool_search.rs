@@ -1,6 +1,6 @@
 //! `ToolSearch`：长尾工具的发现入口。
 //!
-//! 对标 Claude Code 的 `SearchExtraTools`，补齐三处差距：
+//! `SearchExtraTools`，补齐三处差距：
 //! 1. **分词加权检索**。旧实现拿整条 query 去做子串匹配，"find a tool to create a
 //!    git branch" 这类自然语言 query 必然零命中。现在按 token 打分，名称权重 3.0、
 //!    描述权重 1.0（与参考设计的字段权重一致）。

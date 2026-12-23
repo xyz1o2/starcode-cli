@@ -155,7 +155,7 @@ fn render_assistant_entry(
             // 折叠态只占一行；想看正文用 Ctrl+O / Tab 切展开模式。
             let is_expanded = state.is_thinking_expanded(entry_idx, is_streaming_now);
 
-            // 间距规则（对标 Claude Code：只有"块的顶部 margin"一个所有者）：
+            // 间距规则（只有"块的顶部 margin"一个所有者）：
             // thinking 块前不另加空行 — entry 级 leading blank 已提供分隔，
             // 此处再加会叠加成双空行
 
@@ -186,7 +186,7 @@ fn render_assistant_entry(
             // token 后缀（两种状态都显示）：正文为空时占位串
             // 估不出 1 个 token，就不挂后缀。
             //
-            // 带 `~` 前缀：Claude Code 头部没有 token 数，它的真实计数
+            // 带 `~` 前缀：头部没有 token 数，它的真实计数
             // 走 spinner 行（`↓ 8.7k tokens`）且依赖 provider 在思考期
             // 回传增量 usage —— 2.1.178 起 thinking 阶段已经拿不到。
             // 我们这里是字符数估算，不是 provider 计数，必须标出来；
@@ -256,7 +256,7 @@ fn render_assistant_entry(
 
                 // 内容：dim 色 + 缩进 2 列，逐行渲染不走 markdown 段落排版。
                 //
-                // 宽度：按终端宽折行（对标 CC，2026-11-13 取消 100 列封顶
+                // 宽度：按终端宽折行（2026-11-13 取消 100 列封顶
                 // —— 封顶让宽屏上内容钉死在左边、右侧大片留白）。
                 let content_width = wrap_width.saturating_sub(2);
 
@@ -495,7 +495,7 @@ fn render_assistant_entry(
                 Style::default().fg(theme.foreground),
             )));
         }
-        // No prefix for assistant messages — clean layout like Claude Code
+        // No prefix for assistant messages — clean layout
         if is_streaming_now {
             if let Some(last) = lines.last_mut() {
                 last.spans.push(Span::styled(
@@ -630,7 +630,7 @@ fn thinking_line_spans(chunk: &str, base: Style, at_line_start: bool) -> Vec<Spa
     spans
 }
 
-/// thinking 耗时展示（对标 Claude Code `Thought for 14s`）：秒向上取整、
+/// thinking 耗时展示（`Thought for 14s`）：秒向上取整、
 /// 最少显示 1s，超过 1 分钟显示 `Xm Ys`。
 fn format_thinking_duration(ms: u128) -> String {
     let secs = (ms / 1000).max(1);
@@ -641,7 +641,7 @@ fn format_thinking_duration(ms: u128) -> String {
     }
 }
 
-/// thinking 头部的 token 计数（对标 Claude Code `Thought for 14s · 843 tokens`）。
+/// thinking 头部的 token 计数（`Thought for 14s · 843 tokens`）。
 ///
 /// provider 的 usage 不带 reasoning 细分（StarUsage 只有总 completion），
 /// `ChatEntry` 也没有逐块的 token 值，只能按字符数近似：ASCII 约 4 字符
@@ -982,7 +982,7 @@ mod tests {
         );
     }
 
-    /// 宽终端上正文**用满给定宽度**（对标 CC，2026-11-13 取消 100 列封顶）。
+    /// 宽终端上正文**用满给定宽度**（2026-11-13 取消 100 列封顶）。
     ///
     /// 回归：此前折行宽度封顶 `MAX_CONTENT_WIDTH`（100 列），宽屏上内容钉死在
     /// 左边 ~100 列、右侧大片留白 —— 用户报告的「显示总在左边」就是它。现在
@@ -1367,7 +1367,7 @@ mod tests {
         assert_eq!(estimate_reasoning_tokens("分析 "), 2);
     }
 
-    /// 对标 Claude Code `Thought for 14s · 843 tokens`：token 计数在
+    /// `Thought for 14s · 843 tokens`：token 计数在
     /// **进行中**（Thinking …）和**已完成**（Thought for …）两种状态下都要显示。
     #[test]
     fn thinking_header_shows_token_count_in_both_states() {

@@ -126,7 +126,12 @@ fn scan_candidates(
     let opts = WalkOptions::new()
         .max_depth(limits.depth)
         .follow_links(false)
-        .exclude([".git", "node_modules", "target", ".star"]);
+        .exclude([
+            crate::core::utils::paths::GIT_DIR,
+            crate::core::utils::paths::NODE_MODULES_DIR,
+            crate::core::utils::paths::TARGET_DIR,
+            crate::core::utils::paths::STAR_DIR,
+        ]);
     if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
         result.truncated = true;
         return result;
@@ -192,7 +197,7 @@ fn scan_candidates(
         if entry.depth() >= limits.depth {
             result.truncated = true;
         }
-        let marker = path.join(".git");
+        let marker = path.join(crate::core::utils::paths::GIT_DIR);
         match std::fs::symlink_metadata(&marker) {
             Ok(metadata) if metadata.is_symlink() => {
                 result
@@ -281,7 +286,7 @@ async fn discover_within_budget(
             // must be reported just like a broken child repository.
             match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                tokio::fs::symlink_metadata(scope.join(".git")),
+                tokio::fs::symlink_metadata(scope.join(crate::core::utils::paths::GIT_DIR)),
             )
             .await
             {

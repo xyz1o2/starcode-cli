@@ -267,7 +267,7 @@ impl StarAgentRunner {
 
     /// 同步执行 SubAgent，并把实时进度推给 `sink`。
     ///
-    /// 对标 Claude Code 里 AgentTool 消费子 Agent 的 message 流并调用
+    /// 里 AgentTool 消费子 Agent 的 message 流并调用
     /// `setToolUseProgress` 的做法：这里消费 `process_user_message_stream`
     /// 产出的 chunk，边累加统计边回调。
     ///
@@ -826,7 +826,7 @@ impl StarAgentRunner {
     }
 }
 
-/// 把 hub 的注册表拍成一份成员快照推给 UI（对标 CC 的 ListAgents 列 live
+/// 把 hub 的注册表拍成一份成员快照推给 UI（ListAgents 列 live
 /// teammates）。register / unregister 之后各推一次，`/agent-mail agents`
 /// 读到的就是当前真相而不是 spawn 时的旧帧。
 ///
@@ -3163,7 +3163,7 @@ impl AsyncSubagentRunner {
     /// - `spawn_background` 立刻返回，结果随通知回流（`background: true`）
     /// - 本方法等到跑完，把结果直接交给调用方（`background: false`）
     ///
-    /// skill 的 `context: fork` + `background: false` 走这条：Claude Code 的
+    /// skill 的 `context: fork` + `background: false` 走这条：
     /// 语义是「本轮等 fork 的结果，而不是让它在后台跑」。
     pub async fn run_foreground(
         &self,

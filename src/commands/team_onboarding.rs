@@ -1,7 +1,7 @@
 //! `/team-onboarding` — turn a project's recent local history into a concrete
 //! onboarding brief a teammate can paste as their first message.
 //!
-//! Claude Code's command asks a model to read the last 30 days of sessions. We
+//! 该命令让模型读取最近 30 天的会话记录。
 //! keep the same shape but derive the factual parts locally: project stack and
 //! commands come from marker files, while command/MCP/tool/file frequency comes
 //! from the shared [`crate::commands::activity`] scanner. The output is a normal
@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 const DEFAULT_DAYS: i64 = 30;
-const GUIDE_FILE: &str = ".star/team-onboarding.md";
+const GUIDE_FILE_NAME: &str = "team-onboarding.md";
 const USAGE: &str = concat!(
     "Usage: /team-onboarding [--days N] [--write]\n",
     "\n",
@@ -392,18 +392,19 @@ fn render_guide(root: &Path, profile: &ProjectProfile, history: &TeamHistory, da
         );
     }
 
+    let guide_settings_rel = crate::core::utils::paths::star_relative_path("settings.json");
     let reading = existing_paths(
         root,
         &[
             "STAR.md",
-            "CLAUDE.md",
+            "STARCODE.md",
             "AGENTS.md",
-            ".star/settings.json",
-            ".mcp.json",
+            &guide_settings_rel,
+            crate::core::utils::paths::MCP_JSON_FILE,
         ],
     );
-    let has_skills = root.join(".star/skills").is_dir();
-    let has_agents = root.join(".star/agents").is_dir();
+    let has_skills = crate::core::utils::paths::star_path(root, "skills").is_dir();
+    let has_agents = crate::core::utils::paths::star_path(root, "agents").is_dir();
     if !reading.is_empty() || has_skills || has_agents {
         out.push_str("\n## Read first\n\n");
         for path in reading {
@@ -477,7 +478,7 @@ fn render_guide(root: &Path, profile: &ProjectProfile, history: &TeamHistory, da
         ));
     }
     out.push_str(
-        "Start by reading STAR.md/CLAUDE.md and the project settings, explain the architecture, \
+        "Start by reading STAR.md/STARCODE.md/AGENTS.md and the project settings, explain the architecture, \
          then propose a small first task and the exact commands you would run to verify it. \
          Ask before making changes.\n",
     );
@@ -526,7 +527,7 @@ pub async fn run(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
 }
 
 fn write_guide(root: &Path, guide: &str) -> Result<PathBuf, String> {
-    let path = root.join(GUIDE_FILE);
+    let path = crate::core::utils::paths::star_path(root, GUIDE_FILE_NAME);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("Could not create `{}`: {}", parent.display(), error))?;
@@ -761,7 +762,10 @@ mod tests {
     fn write_guide_creates_the_markdown_file() {
         let root = temp_dir("write");
         let path = write_guide(&root, "# Guide\n").unwrap();
-        assert_eq!(path, root.join(GUIDE_FILE));
+        assert_eq!(
+            path,
+            crate::core::utils::paths::star_path(&root, GUIDE_FILE_NAME)
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Guide\n");
         let _ = std::fs::remove_dir_all(&root);
     }

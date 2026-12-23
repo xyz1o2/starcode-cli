@@ -112,6 +112,9 @@ pub async fn agent_worker(
     }
 
     append_debug_log_line("[Worker] Started, entering main loop");
+    let _ = tx
+        .send(StreamMessage::SandboxSession(agent.session_sandbox()))
+        .await;
 
     // 把启动时真正生效的审批模式告诉 UI。`ChatState` 一律以 Default 起步，
     // 而 `--permission-mode` / `--dangerously-skip-permissions` /

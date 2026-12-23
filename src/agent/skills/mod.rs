@@ -21,8 +21,7 @@
 /// （`custom` / `loader`）—— 用户在 `.star/agents/` 或 `~/.starcode/agents/`
 /// 里写的 agent 定义照常可用。
 ///
-/// 这与 Claude Code 的分层一致（参考副本
-/// `study_or_copy_projects/claude-code-main/src/skills/`）：bundled skills
+/// 按加载来源分层：bundled skills
 /// （内置，随二进制发布）与 directory-loaded skills（用户目录）本来就是两条
 /// 独立的路径，删掉前者不影响后者。
 pub mod catalog;

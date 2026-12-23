@@ -70,6 +70,11 @@ pub struct StarAgent {
 }
 
 impl StarAgent {
+    /// worker 启动时把执行侧的沙箱句柄交给 UI。
+    pub(crate) fn session_sandbox(&self) -> crate::core::sandbox::session::SessionSandbox {
+        self.inner.config.session_sandbox.clone()
+    }
+
     /// 旁路功能（如 StarLens 语义增强）复用的 client 克隆。
     pub fn get_client(&self) -> StarClient {
         self.client.clone()
@@ -928,7 +933,7 @@ impl StarAgent {
         }))
     }
 
-    /// /summary、/recap、/btw：对当前会话消息做一次旁路 LLM 生成（对标 Claude Code
+    /// /summary、/recap、/btw：对当前会话消息做一次旁路 LLM 生成（
     /// 手动 Session Memory 提取与 away-summary）。
     /// 不修改 session_messages —— 结果仅回显给用户。
     pub async fn generate_note(
@@ -1314,8 +1319,8 @@ impl StarAgent {
             // 注册进 manager）**各自都写好了，但都没有调用者**。插件的
             // MCP server 从来没接进运行时。
             //
-            // 这与 Claude Code 的同类缺陷一致（issue #86154：
-            // "claude mcp list reports Connected, but ToolSearch finds no
+            // 这与该类缺陷一致（issue #86154：
+            // "mcp list reports Connected, but ToolSearch finds no
             // mcp__* tools"）。
             self.load_plugin_mcp_servers(manager.as_ref()).await;
             let errs = manager.discover_all().await;

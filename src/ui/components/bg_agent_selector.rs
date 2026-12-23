@@ -1,6 +1,5 @@
-//! 后台代理选择器 —— 对标 Claude Code 的 background agent selector。
+//! 后台代理选择器 —— background agent selector。
 //!
-//! 参照 `study_or_copy_projects/claude-code-main/docs/features/background-agent-selector.md`：
 //! 输入框上方一块可上下移动的列表，第一行是主会话，其余每行一个后台任务，
 //! `Enter` 在「看主会话」与「看某个代理的输出」之间切换。
 //!

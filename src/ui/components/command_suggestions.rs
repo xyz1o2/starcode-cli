@@ -224,7 +224,7 @@ fn render_mention_hints_overlay(
 
     let cwd = std::env::current_dir().unwrap_or_default();
 
-    // 对标 Claude Code：每行只有选择指示符 + 路径本身。
+    // 每行只有选择指示符 + 路径本身。
     // 目录带尾 `/` 且用 dim 色；无 emoji 图标、无大小/类型描述、无列 padding。
     let hint_items: Vec<ListItem> = state
         .mention_hints
@@ -355,7 +355,7 @@ fn render_command_hints_overlay(
         start = total.saturating_sub(visible);
     }
 
-    // 动态命令列宽（对标 Claude Code：可见项最长命令 + 2，设上下限），
+    // 动态命令列宽（可见项最长命令 + 2，设上下限），
     // 替代原固定 18 padding——短命令描述贴近、长命令不粘连。
     // 宽度按**显示宽度**算（CJK / emoji 占 2 列）：下文补齐也是
     // `" ".repeat(name_w - display_width(cmd))`，两边同一口径才不会把描述顶出边框。

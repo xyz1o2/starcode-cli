@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// StarCode 自己的状态目录 —— 索引它纯属噪声，且用户的 `.gitignore` 未必写了。
-const CODEBASE_SEARCH_EXCLUDES: &[&str] = &[".star/"];
+const CODEBASE_SEARCH_EXCLUDES: &[&str] = &[crate::core::utils::paths::STAR_DIR_PREFIX];
 const DEFAULT_CODEBASE_SEARCH_MAX_FILES: usize = 1200;
 const DEFAULT_CODEBASE_SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
 const DEFAULT_CODEBASE_SEARCH_MAX_TOTAL_BYTES: u64 = 12 * 1024 * 1024;
@@ -142,10 +142,8 @@ type ProgressCallback = Arc<dyn Fn(String) + Send + Sync>;
 /// Read the mtime of the Indexer's `index.json` for the given project root.
 /// Returns `None` when the file doesn't exist (project never indexed).
 fn index_mtime(project_root: &Path) -> Option<SystemTime> {
-    let index_path = project_root
-        .join(".star")
-        .join("context")
-        .join("index.json");
+    let index_path =
+        crate::core::utils::paths::star_path(project_root, "context").join("index.json");
     std::fs::metadata(&index_path)
         .and_then(|m| m.modified())
         .ok()
@@ -650,7 +648,10 @@ impl ToolInvocation for CodebaseSearchInvocation {
             .clamp(1, 5);
         // 显式指定子目录时只构建内存引擎。持久化索引属于项目根，不能因为一次
         // scoped 查询就在子目录创建 `.star/context/index.json`。
-        let cache = path.is_none().then(|| self.tool.search_cache.clone()).flatten();
+        let cache = path
+            .is_none()
+            .then(|| self.tool.search_cache.clone())
+            .flatten();
 
         Box::pin(async move {
             let root_path = resolve_codebase_search_root(&self.tool.config, path.as_deref());
@@ -2039,7 +2040,7 @@ pub fn trace_call_chain(
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     // 优先读 `.star/context/callgraph.db`；需要时增量同步，库不可用才回退
     // 内存全量构建。查询 API 与输出格式不变 —— 见
-    // docs/callgraph-persistence-design.zh-CN.md。
+    // docs/archive/callgraph-persistence-design.zh-CN.md。
     let graph = crate::core::context::call_graph_db::get_call_graph(root)?;
 
     let symbols = graph.find_symbols(name_hint);

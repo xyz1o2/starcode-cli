@@ -50,7 +50,7 @@ pub struct Agent {
     pub(crate) tool_schema_len_cache: HashMap<String, usize>,
     /// Session-scoped denial tracker: detects same-tool consecutive denials
     /// and injects system nudge messages to break infinite retry loops.
-    /// Mirrors Claude Code's denialTracking.ts (≥3 consecutive → auto-inject).
+    /// 与连续拒绝跟踪一致（≥3 次连续拒绝 → 自动注入提示）。
     pub(crate) denial_tracker: crate::core::permission_rules::deny_log::DenialTracker,
     /// 异步 SubAgent 通知队列：每轮 turn 开始前消费后台 agent 的完成通知。
     pub(crate) async_notification_queue: Option<Arc<Mutex<NotificationQueue>>>,
@@ -70,14 +70,14 @@ pub struct Agent {
     ///
     /// lead 与 worker 跑的是同一份 `agent_loop.rs`，所以 drain 注入写一次两个
     /// 身份同时受益 —— 子 agent 自己每个 turn 开头也会消费发给它的消息。
-    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §4/§6 Phase 3。
+    /// 设计文档：`docs/03-agent-messaging.md` §4/§6 Phase 3。
     pub(crate) agent_hub: Option<crate::agent::messaging::SharedAgentRouter>,
     /// 本 agent 在 [`Self::agent_hub`] 里的身份（mailbox 键）。
     /// `None` = not addressable（无 hub / 尚未委派身份），drain 跳过。
     pub(crate) hub_identity: Option<String>,
     /// 运行中切模型的交接槽（见 `agent::model_switch`）。
     ///
-    /// 用户在 agent 还在跑的时候切模型：改动落在**下一次请求**上（Claude Code
+    /// 用户在 agent 还在跑的时候切模型：改动落在**下一次请求**上（
     /// / OpenCode 的做法），不是等整轮结束。运行时把用户选中的那对
     /// (model, provider) 放进这个槽，回合在每次发请求前取走它。
     ///
@@ -104,6 +104,12 @@ pub struct Agent {
     /// 等列表式回退配置（单值 STAR_FALLBACK_MODEL / STAR_FALLBACK_BASE_URL 仍由
     /// agent_llm.rs 优先生效）。
     pub(crate) model_fallback: crate::agent::model_fallback::ModelFallbackManager,
+    /// 项目本地 Runtime Journal；同一用户回合的 fresh Agent 共享该句柄。
+    pub(crate) runtime_journal: Option<crate::core::observability::RuntimeJournal>,
+    /// 当前用户回合的根 run 身份；由 `run_input_stream` 创建并传给 fresh Agent。
+    pub(crate) journal_run: Option<crate::core::run_identity::RunId>,
+    /// 当前 agentic loop 轮次，只用于 journal 事件标注。
+    pub(crate) journal_turn: Option<u32>,
 }
 
 /// 这一层 agent 是否消费后台 SubAgent 的完成通知。
@@ -208,6 +214,7 @@ impl Agent {
         );
 
         let memory_manager = crate::core::memory::MemoryManager::new(config.agent_working_dir());
+        let runtime_journal = config.runtime_journal();
         let mut agent = Self {
             client,
             config,
@@ -246,6 +253,9 @@ impl Agent {
             context_policy,
             thinking_effort: crate::types::ThinkingEffort::default(),
             model_fallback: crate::agent::model_fallback::ModelFallbackManager::new(),
+            runtime_journal,
+            journal_run: None,
+            journal_turn: None,
         };
         // 原生会话由启动解析器或 UI→worker RestoreSession 显式安装。
         // 不在构造期间读取旧 sidecar，避免它覆盖用户明确选择的 canonical JSON 会话。
@@ -301,9 +311,8 @@ impl Agent {
 
         // 2. ContextEngine 初始化
         {
-            let project_root = crate::core::utils::paths::resolve_project_root(
-                self.config.agent_working_dir(),
-            );
+            let project_root =
+                crate::core::utils::paths::resolve_project_root(self.config.agent_working_dir());
             crate::utils::logging::append_agent_log_line("[INIT-LAZY] init_project_components...");
             self.context_engine.init_project_components(&project_root);
 
@@ -448,9 +457,21 @@ impl Agent {
         self.abort_watcher = Some(watcher);
     }
 
+    /// 把结构化事件同步写入 Runtime Journal（若当前回合挂载了 journal 与 run）。
+    ///
+    /// 只记录 Trace / ToolStarted / ToolFinished / StatsUpdate(usage) / Error；
+    /// 逐 token 增量不会进入 journal。外层 `run_input_stream` 直接 `yield` 的
+    /// 事件不经过本函数，需要在 yield 前单独调用它。
+    pub(crate) fn record_journal_event(&self, event: &AgentEvent) {
+        if let (Some(journal), Some(run)) = (&self.runtime_journal, &self.journal_run) {
+            crate::core::observability::record_agent_event(journal, run, event, self.journal_turn);
+        }
+    }
+
     /// Emit an event through the event channel if configured.
     /// Silently ignores send errors (channel may be closed / UI disconnected).
     pub(crate) fn emit_event(&self, event: AgentEvent) {
+        self.record_journal_event(&event);
         if let Some(ref tx) = self.event_tx {
             let _ = tx.send(event);
         }
@@ -610,7 +631,7 @@ impl Agent {
     /// 注入 Agent 间消息 hub，并登记本 agent 的身份（mailbox 键）。
     ///
     /// lead 用 [`LEAD_IDENTITY`]（`"lead"`），命名 worker 用它的 name，
-    /// 匿名后台 worker 用 agent_id。见 `docs/agent-messaging-design.zh-CN.md` §4。
+    /// 匿名后台 worker 用 agent_id。见 `docs/03-agent-messaging.md` §4。
     pub fn set_agent_hub(
         &mut self,
         hub: crate::agent::messaging::SharedAgentRouter,

@@ -274,7 +274,7 @@ pub trait BaseDeclarativeTool: Send + Sync {
         outcome
     }
 
-    /// 工具结果的最大字符数限制（对标 Claude Code 的 maxResultSizeChars）
+    /// 工具结果的最大字符数限制（maxResultSizeChars）
     ///
     /// 超出限制的结果会被截断，完整内容持久化到磁盘。
     /// 返回 None 表示使用默认限制。

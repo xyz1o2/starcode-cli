@@ -3,7 +3,6 @@ use crate::types::StarMessage;
 
 /// 缓存编辑模式微压缩策略
 ///
-/// 对标claude-code-main的cachedMicrocompact.ts
 /// 在编辑模式下缓存微压缩结果，避免重复计算
 pub struct CachedMicroCompactStrategy {
     /// 缓存的压缩结果

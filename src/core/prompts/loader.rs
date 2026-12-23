@@ -35,15 +35,15 @@ fn external_prompt_dirs() -> Vec<PathBuf> {
     }
 
     if let Some(home) = dirs::home_dir() {
-        dirs.push(home.join(".starcode").join("prompts"));
+        dirs.push(
+            home.join(crate::core::utils::paths::STARCODE_DIR)
+                .join("prompts"),
+        );
     }
 
     if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(
-            crate::core::utils::paths::resolve_project_root(&cwd)
-                .join(".star")
-                .join("prompts"),
-        );
+        let root = crate::core::utils::paths::resolve_project_root(&cwd);
+        dirs.push(crate::core::utils::paths::star_path(&root, "prompts"));
     }
 
     dirs

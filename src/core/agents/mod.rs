@@ -32,7 +32,7 @@ pub struct SubAgentRequest {
     ///
     /// 异步 runner 在启动前统一写入任务 ID；可读名称仅作为路由别名。
     /// 直接同步调用可显式提供身份；未提供时 runner 生成临时身份。
-    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §6 Phase 3。
+    /// 设计文档：`docs/03-agent-messaging.md` §6 Phase 3。
     pub identity: Option<String>,
     /// **发起方**的递归深度 —— 本子代理将落在 `depth + 1`。
     ///
@@ -136,7 +136,7 @@ pub struct SubAgentResult {
     pub output: String,
     /// 执行过程中产生的所有条目（包括 ToolCall、Assistant 消息等）
     pub entries: Vec<crate::types::ChatEntry>,
-    /// 工具调用次数（口径同 Claude Code `calculateAgentStats`：数 tool_result）
+    /// 工具调用次数（口径同 `calculateAgentStats`：数 tool_result）
     pub tool_use_count: u32,
     /// 累计 token 用量
     pub total_tokens: u32,

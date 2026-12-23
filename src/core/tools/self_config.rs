@@ -22,7 +22,7 @@
 //!
 //! # 三道防抖
 //!
-//! 对标 ToolSelf 的 reconfiguration budget，以及 Claude Code 的 managed-settings
+//! 对标 ToolSelf 的 reconfiguration budget，以及 managed-settings
 //! `lock`。一个发现旋钮能翻的模型会每轮乱翻，所以：
 //!
 //! 1. **锁**：运维可以用 `STAR_SELFTUNING_LOCKED` 钉住旋钮，模型写入被拒。

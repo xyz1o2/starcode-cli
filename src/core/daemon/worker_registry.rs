@@ -1,6 +1,5 @@
 /// Worker注册表
 ///
-/// 对标claude-code-main的src/daemon/workerRegistry.ts
 /// 管理后台Worker的注册、状态和健康检查
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

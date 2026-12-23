@@ -68,12 +68,19 @@ impl IndexCoordinator {
 
 type IndexError = Box<dyn std::error::Error + Send + Sync>;
 
-/// 现存根解析符号链接；已删除根仍按绝对、词法规范化路径匹配注销记录。
+/// 现存根解析项目根与符号链接；已删除根仍按绝对、词法规范化路径匹配注销记录。
 pub fn normalized_root(root: &Path) -> PathBuf {
-    let root = crate::core::utils::paths::resolve_project_root(root);
-    if let Ok(root) = root.canonicalize() {
-        return root;
+    if root.exists() {
+        let root = crate::core::utils::paths::resolve_project_root(root);
+        if let Ok(root) = root.canonicalize() {
+            return root;
+        }
+        return lexical_absolute(&root);
     }
+    lexical_absolute(root)
+}
+
+fn lexical_absolute(root: &Path) -> PathBuf {
     let absolute = if root.is_absolute() {
         root.to_path_buf()
     } else {
@@ -546,7 +553,7 @@ impl EventFilter {
 fn build_event_filter(root: &Path) -> EventFilter {
     let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
     // 项目 .gitignore。`add()` 对不存在的文件是 no-op，所以无需先判断存在性。
-    let _ = builder.add(root.join(".gitignore"));
+    let _ = builder.add(root.join(crate::core::utils::paths::GITIGNORE_FILE));
     // 本项目扩展的忽略文件，复用 file_walk 的口径。
     if let Some(project) = crate::utils::file_walk::project_ignore_file(root) {
         let _ = builder.add(project);
@@ -563,7 +570,7 @@ fn build_event_filter(root: &Path) -> EventFilter {
         let _ = builder.add_line(None, &format!("{dir}/"));
     }
     // agent 自身状态目录：索引它纯属噪声，而且是重建死循环的源头。
-    let _ = builder.add_line(None, ".star/");
+    let _ = builder.add_line(None, crate::core::utils::paths::STAR_DIR_PREFIX);
 
     EventFilter {
         matcher: builder

@@ -2,7 +2,7 @@
 //!
 //! Replaces the previous scattered `show_*: bool` flags with a single modal
 //! stack: at most one modal is on top, Esc pops it, the stack emptying returns
-//! to the chat view. Mirrors Claude Code's dialog architecture where complex
+//! to the chat view. Mirrors the dialog architecture where complex
 //! dialogs are view state machines (`/mcp` → list → server-menu → tools →
 //! detail; `/plugin` → tabs → nested views).
 //!
@@ -26,7 +26,7 @@ pub enum Modal {
     Mcp { view: McpView },
     /// `/extension market` — tabbed marketplace browser
     Market { tab: MarketTab },
-    /// `/plugin` — Claude Code style plugin manager (Discover/Installed/Marketplaces/Errors)
+    /// `/plugin` — 插件管理弹窗（Discover/Installed/Marketplaces/Errors）
     Plugins { tab: PluginTab },
     // ── 从 show_* bool 迁移来的对话框 ──
     /// 全局搜索（Ctrl+Shift+F）
@@ -62,7 +62,7 @@ pub enum Modal {
     PermissionConfirm,
 }
 
-/// Tabs for the plugin manager modal (mirrors Claude Code PluginSettings).
+/// Tabs for the plugin manager modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginTab {
     Discover,
@@ -114,7 +114,7 @@ pub struct DiscoverRow {
     pub plugin: crate::core::plugins::marketplace::MarketplacePlugin,
 }
 
-/// View state machine for the MCP modal (mirrors Claude Code MCPSettings).
+/// View state machine for the MCP modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpView {
     /// All configured servers with live connection status
@@ -129,7 +129,7 @@ pub enum McpView {
     ConfirmRemove { name: String },
 }
 
-/// Tabs for the marketplace modal (mirrors Claude Code PluginSettings).
+/// Tabs for the marketplace modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarketTab {
     Browse,
@@ -175,7 +175,7 @@ pub struct McpServerRow {
     pub connected: bool,
     pub tool_count: usize,
     pub error: Option<String>,
-    /// 连接失败因缺少 OAuth 鉴权（对标 Claude Code 的 needs-auth 态，
+    /// 连接失败因缺少 OAuth 鉴权（needs-auth 态，
     /// 显示 "Enter to auth"）
     pub needs_auth: bool,
 }
@@ -218,7 +218,7 @@ pub enum PluginConfirmKind {
         plugin: crate::core::plugins::marketplace::MarketplacePlugin,
         scope: String,
     },
-    /// 安装范围选择（对标 Claude Code 的 scope 菜单：u=user / p=project）
+    /// 安装范围选择（scope 菜单：u=user / p=project）
     InstallScope {
         plugin: crate::core::plugins::marketplace::MarketplacePlugin,
     },
@@ -420,7 +420,7 @@ impl ChatState {
         self.reload_market_entries().await;
     }
 
-    // ---- Plugins modal (Claude Code style /plugin) ----
+    // ---- Plugins modal (/plugin) ----
 
     pub async fn open_plugins_modal(
         &mut self,
@@ -443,7 +443,7 @@ impl ChatState {
         self.plugin_message = None;
         self.plugin_op_pending = false;
 
-        // 对标 Claude Code 启动检查：首次打开时自动注册官方默认 marketplace。
+        // 启动检查：首次打开时自动注册官方默认 marketplace。
         // 只做本地快速检查（读配置文件），实际 clone 在后台任务执行，
         // 避免阻塞 UI 事件循环导致 /plugin 回车卡顿。
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -682,7 +682,7 @@ impl ChatState {
                         Err(e) => self.plugin_errors_hint = Some(e),
                     }
                 }
-                // 对标 Claude Code DiscoverPlugins：只列未安装的插件，
+                // DiscoverPlugins：只列未安装的插件，
                 // 并按名称排序（无安装量数据时官方即字母序）
                 let installed: std::collections::HashSet<String> =
                     crate::core::plugins::resolve_installed_plugins(&cwd)

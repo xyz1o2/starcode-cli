@@ -1,6 +1,5 @@
 /// 协调器模式
 ///
-/// 对标claude-code-main的src/coordinator/
 /// 多Agent协调和worker管理，支持任务调度、负载均衡和故障恢复
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

@@ -2,7 +2,8 @@ use crate::agent::agent_core::Agent;
 use crate::types::StarMessage;
 
 impl Agent {
-    pub fn replace_session_messages(&mut self, messages: Vec<StarMessage>) {
+    pub fn replace_session_messages(&mut self, mut messages: Vec<StarMessage>) {
+        crate::agent::message_processing::restore_summary_markers(&mut messages);
         self.session_messages = messages;
         self.pending_local_context.clear();
     }

@@ -53,7 +53,7 @@ impl ToolInvocation for GitPrSubscribeInvocation {
         let params = self.params.clone();
         Box::pin(async move {
             let root = config.project_root();
-            let subs_dir = root.join(".star").join("pr_subscriptions");
+            let subs_dir = crate::core::utils::paths::star_path(&root, "pr_subscriptions");
             if !subs_dir.exists() {
                 tokio::fs::create_dir_all(&subs_dir)
                     .await
@@ -77,7 +77,7 @@ impl ToolInvocation for GitPrSubscribeInvocation {
 
             let content = serde_json::to_string_pretty(&subscription)
                 .map_err(|e| format!("Failed to serialize: {}", e))?;
-            tokio::fs::write(&sub_file, content)
+            crate::core::utils::atomic_file::atomic_write_async(&sub_file, content.as_bytes())
                 .await
                 .map_err(|e| format!("Failed to write subscription: {}", e))?;
 

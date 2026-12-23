@@ -67,16 +67,10 @@ pub(crate) fn load_scoped_instructions(
         .map(Path::to_path_buf)
         .collect::<Vec<_>>();
     chain.reverse();
-    // 与既有加载规则一致：可见祖先存在 CLAUDE 时不读 AGENTS。
-    let include_agents = !directory.ancestors().any(|dir| {
-        dir.join("CLAUDE.md").exists()
-            || dir.join(".claude/CLAUDE.md").exists()
-            || dir.join("CLAUDE.local.md").exists()
-    });
     chain
         .into_iter()
         .map(|scope| {
-            let files = collect_context_files_in_dir(&scope, include_agents);
+            let files = collect_context_files_in_dir(&scope);
             let mut reads = Vec::new();
             let mut fingerprints = Vec::new();
             let mut sections = Vec::new();
@@ -139,9 +133,9 @@ mod tests {
         std::fs::create_dir_all(root.join("B/.git")).unwrap();
         std::fs::create_dir_all(root.join("B/deep")).unwrap();
         std::fs::create_dir_all(root.join("C/.git")).unwrap();
-        std::fs::write(root.join("CLAUDE.md"), "BASELINE_NOT_RELOADED").unwrap();
-        std::fs::write(root.join("B/CLAUDE.md"), "B_RULE").unwrap();
-        std::fs::write(root.join("C/CLAUDE.md"), "SIBLING_NOT_LOADED").unwrap();
+        std::fs::write(root.join("STAR.md"), "BASELINE_NOT_RELOADED").unwrap();
+        std::fs::write(root.join("B/STAR.md"), "B_RULE").unwrap();
+        std::fs::write(root.join("C/STAR.md"), "SIBLING_NOT_LOADED").unwrap();
         let snapshots = load_scoped_instructions(root, &root.join("B/deep/new.rs"), false);
         assert_eq!(snapshots.len(), 2);
         let text = snapshots
@@ -163,7 +157,7 @@ mod tests {
         std::fs::create_dir(root.join("B")).unwrap();
         let target = root.join("B/a.rs");
         let empty = load_scoped_instructions(root, &target, false).remove(0);
-        std::fs::write(root.join("B/CLAUDE.md"), "AAAA\n@extra.md").unwrap();
+        std::fs::write(root.join("B/STAR.md"), "AAAA\n@extra.md").unwrap();
         let added = load_scoped_instructions(root, &target, false).remove(0);
         assert_ne!(empty.revision, added.revision);
         assert!(added.retry_required);
@@ -175,10 +169,10 @@ mod tests {
         std::fs::write(root.join("B/extra.md"), "extra two").unwrap();
         let changed = load_scoped_instructions(root, &target, false).remove(0);
         assert_ne!(imported.revision, changed.revision);
-        std::fs::write(root.join("B/CLAUDE.md"), "BBBB\n@extra.md").unwrap();
+        std::fs::write(root.join("B/STAR.md"), "BBBB\n@extra.md").unwrap();
         let same_length = load_scoped_instructions(root, &target, false).remove(0);
         assert_ne!(changed.revision, same_length.revision);
-        std::fs::remove_file(root.join("B/CLAUDE.md")).unwrap();
+        std::fs::remove_file(root.join("B/STAR.md")).unwrap();
         let deleted = load_scoped_instructions(root, &target, false).remove(0);
         assert_eq!(empty.revision, deleted.revision);
         assert!(!deleted.has_sources);
@@ -187,7 +181,7 @@ mod tests {
     #[test]
     fn unreadable_rule_is_never_successfully_loaded() {
         let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("B/CLAUDE.md")).unwrap();
+        std::fs::create_dir_all(temp.path().join("B/STAR.md")).unwrap();
         let snapshots = load_scoped_instructions(temp.path(), &temp.path().join("B/a"), false);
         assert!(snapshots[0].retry_required);
         assert!(snapshots[0]
@@ -206,7 +200,7 @@ mod tests {
                 .is_empty()
         );
         std::fs::create_dir_all(temp.path().join("B/deep")).unwrap();
-        std::fs::write(temp.path().join("B/CLAUDE.md"), "INSIDE").unwrap();
+        std::fs::write(temp.path().join("B/STAR.md"), "INSIDE").unwrap();
         std::os::unix::fs::symlink(temp.path().join("B"), temp.path().join("alias")).unwrap();
         let snapshots =
             load_scoped_instructions(temp.path(), &temp.path().join("alias/deep/new"), false);

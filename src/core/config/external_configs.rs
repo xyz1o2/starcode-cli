@@ -1,4 +1,4 @@
-//! 外部 CLI 配置兼容层：直接读 Claude Code 与 Codex 的配置，让 starcode
+//! 外部 CLI 配置兼容层：直接读外部工具与 Codex 的配置，让 starcode
 //! 「拿来就能用」，不必把同一套 endpoint / key / 模型再抄一遍到 starcode 里。
 //!
 //! # 为什么要读文件而不只是读环境变量
@@ -6,8 +6,8 @@
 //! `provider_resolution` 早就认 `ANTHROPIC_MODEL` / `ANTHROPIC_BASE_URL` /
 //! `ANTHROPIC_API_KEY` 三个进程环境变量。问题是绝大多数人**不在环境变量里配**：
 //!
-//! - Claude Code 把配置写在 `~/.claude/settings.json` 的顶层 `model` 与 `env` 块里，
-//!   **启动时**才把 `env` 注入进程。所以同一个人开 Claude Code 一切正常，
+//! - 外部工具把配置写在 `~/.claude/settings.json` 的顶层 `model` 与 `env` 块里，
+//!   **启动时**才把 `env` 注入进程。所以同一个人开外部工具一切正常，
 //!   开 starcode 却「什么都没配」—— 两个进程的环境本来就不共享。
 //! - Codex 更彻底：模型与端点在 `~/.codex/config.toml`，key 在 `~/.codex/auth.json`，
 //!   根本不存在对应的环境变量。
@@ -17,13 +17,13 @@
 //!
 //! # 各读什么
 //!
-//! Claude Code `settings.json`：
+//! 外部工具 `settings.json`：
 //! - 顶层 `model`，其次 `env.ANTHROPIC_MODEL`。**只认顶层会让一部分用户整份配置
 //!   都被丢掉** —— `adopted()` 要求有模型才采纳，而把模型写在 `env` 块里很常见；
 //!   顶层值可能还是档位别名（`sonnet` / `opus[1m]`），要按 `env.ANTHROPIC_DEFAULT_*_MODEL`
 //!   展开成真实模型名；
 //! - `env.ANTHROPIC_BASE_URL`；
-//! - `env.ANTHROPIC_AUTH_TOKEN`。**注意是 AUTH_TOKEN 不是 API_KEY** —— CC 接第三方
+//! - `env.ANTHROPIC_AUTH_TOKEN`。**注意是 AUTH_TOKEN 不是 API_KEY** —— 外部工具接第三方
 //!   网关时写的就是 `ANTHROPIC_AUTH_TOKEN`，只认 `API_KEY` 的实现读不到，这正是
 //!   `api_key` 同时收两个键的原因；
 //! - `env.ANTHROPIC_SMALL_FAST_MODEL`，以及 `env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`。
@@ -35,8 +35,8 @@
 //!
 //! # 层级合并
 //!
-//! Claude Code 的 settings 分三层，后者覆盖前者，`env` 块按键合并
-//! （与 CC 自身一致）：用户级 → 项目级 `.claude/settings.json` → 本地
+//! 外部工具的 settings 分三层，后者覆盖前者，`env` 块按键合并
+//! （与外部工具自身一致）：用户级 → 项目级 `.claude/settings.json` → 本地
 //! `.claude/settings.local.json`。用户级目录认 `CLAUDE_CONFIG_DIR`，
 //! Codex 的目录认 `CODEX_HOME` —— 两个工具都支持改目录，不认这两个变量就会
 //! 在自定义安装的用户身上读到「不存在」。
@@ -55,20 +55,20 @@ use serde::Deserialize;
 
 use crate::core::config::json_with_comments::parse_json_with_comments;
 
-/// Claude Code 用户级配置目录的环境变量（Claude Code 自己认这个）。
+/// 外部工具用户级配置目录的环境变量（由该工具自己识别）。
 const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 /// Codex 的配置根目录环境变量。
 const ENV_CODEX_HOME: &str = "CODEX_HOME";
 
 const CLAUDE_SETTINGS_FILE: &str = "settings.json";
 const CLAUDE_LOCAL_SETTINGS_FILE: &str = "settings.local.json";
-const CLAUDE_PROJECT_DIR: &str = ".claude";
+const CLAUDE_PROJECT_DIR: &str = crate::core::utils::paths::CLAUDE_DIR;
 const CODEX_CONFIG_FILE: &str = "config.toml";
 const CODEX_AUTH_FILE: &str = "auth.json";
 
 /// 兼容层合成的 provider id（见 `providers.rs` 的同名内建条目）。
 ///
-/// 它不是「另一个 Anthropic」：端点和密钥都来自 Claude Code 自己的配置，用户
+/// 它不是「另一个 Anthropic」：端点和密钥都来自外部工具自己的配置，用户
 /// 在 starcode 里不必再抄一遍，也不会被写回 `~/.star/user-settings.json`。
 pub const CLAUDE_CODE_PROVIDER_ID: &str = "claude-code";
 
@@ -79,13 +79,13 @@ const CLAUDE_ENV_API_KEY: &str = "ANTHROPIC_API_KEY";
 const CLAUDE_ENV_OPUS: &str = "ANTHROPIC_DEFAULT_OPUS_MODEL";
 const CLAUDE_ENV_SONNET: &str = "ANTHROPIC_DEFAULT_SONNET_MODEL";
 const CLAUDE_ENV_HAIKU: &str = "ANTHROPIC_DEFAULT_HAIKU_MODEL";
-/// CC 用来指定「小而快」副模型（标题生成、分类这类旁路调用）的键。
+/// 外部工具用来指定「小而快」副模型（标题生成、分类这类旁路调用）的键。
 const CLAUDE_ENV_SMALL_FAST_MODEL: &str = "ANTHROPIC_SMALL_FAST_MODEL";
 
-/// 从 Claude Code 读到的、可以直接复用的配置。
+/// 从外部工具读到的、可以直接复用的配置。
 ///
 /// 字段之间是**配套**的：`base_url` 与 `api_key` 必须来自同一个网关才有意义，
-/// 所以它们和 `model` 一起从同一份 settings.json 里取，不会一半来自 CC、
+/// 所以它们和 `model` 一起从同一份 settings.json 里取，不会一半来自外部工具、
 /// 一半来自别处。见 [`ExternalConfigs::adopted`]。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaudeCodeConfig {
@@ -107,7 +107,7 @@ pub struct ClaudeCodeConfig {
     pub tier_models: ClaudeTierModels,
 }
 
-/// Claude Code 的 opus / sonnet / haiku 档位模型。
+/// 外部工具的 opus / sonnet / haiku 档位模型。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaudeTierModels {
     pub opus: Option<String>,
@@ -154,7 +154,7 @@ pub enum ExternalTool {
 
 impl ExternalTool {
     /// `provider_resolution` 里 SourceRef 的前缀，与该工具的配置名保持一致，
-    /// 这样 `/provider doctor` 打印出来的 `Model source: claude_code.model`
+    /// 这样 `/provider doctor` 打印出来的 `Model source: <前缀>.model`
     /// 一眼就知道该去翻哪个文件。
     pub fn source_prefix(self) -> &'static str {
         match self {
@@ -165,8 +165,8 @@ impl ExternalTool {
 
     /// 被采纳的配置该落成哪个内建 provider id。
     ///
-    /// Claude Code 有对应的内建条目（`providers.rs`），采纳它的配置就该把归属
-    /// 记到它头上 —— 否则模型、端点、密钥全是 CC 的，provider 一栏却写着用户
+    /// 外部工具有对应的内建条目（`providers.rs`），采纳它的配置就该把归属
+    /// 记到它头上 —— 否则模型、端点、密钥全是外部工具的，provider 一栏却写着用户
     /// 自己配的另一个 gateway，两边对不上。
     ///
     /// Codex 暂时返回 `None`：它的 `wire_api` 还没映射到本项目的协议推断，
@@ -183,8 +183,8 @@ impl ExternalConfigs {
     /// 采纳哪一个工具的「配置套件」。
     ///
     /// 只挑一个，而且要求它**配了模型**：端点和 key 是给模型用的，孤零零一个
-    /// `base_url` 说明不了它要配谁。两个工具都配了模型时 Claude Code 优先 ——
-    /// 它是本项目明确对标的那个（见 `CLAUDE.md`），配置也更完整。
+    /// `base_url` 说明不了它要配谁。两个工具都配了模型时外部工具优先 ——
+    /// 它的配置更完整（见 `CLAUDE.md`）。
     ///
     /// 被采纳的工具缺哪个字段，就让 `provider_resolution` 继续往下找，
     /// **不会**拿另一个工具的字段来凑 —— 那会拼出一个两边都不认的组合
@@ -236,7 +236,7 @@ pub struct AdoptedExternalProfile<'a> {
 // 磁盘格式
 // ---------------------------------------------------------------------------
 
-/// Claude Code `settings.json` 里我们关心的部分。
+/// 外部工具 `settings.json` 里我们关心的部分。
 ///
 /// `env` 的值声明成 `serde_json::Value` 而不是 `String`：单个值类型不对
 /// （用户写了数字或对象）不应该让整份文件解析失败、连带把 `model` 也丢掉。
@@ -249,7 +249,7 @@ struct RawClaudeSettings {
 }
 
 impl RawClaudeSettings {
-    /// 字符串字段：只接受字符串。CC 的字段都是字符串，但手改过的文件未必，
+    /// 字符串字段：只接受字符串。外部工具的字段都是字符串，但手改过的文件未必，
     /// 遇到数字/对象/数组一律当作「没配」，而不是 `to_string()` 出一串
     /// 用户从没写过的垃圾进 `SourceRef`。
     fn string_field(value: Option<&serde_json::Value>) -> Option<String> {
@@ -403,8 +403,8 @@ fn load_claude_code(
     };
     Some(ClaudeCodeConfig {
         source_path,
-        // 顶层 `model` 可能是档位别名（`sonnet` / `opus[1m]`），CC 自己会按
-        // `env.ANTHROPIC_DEFAULT_*_MODEL` 展开；照抄别名会把一个 CC 内部记号
+        // 顶层 `model` 可能是档位别名（`sonnet` / `opus[1m]`），外部工具自己会按
+        // `env.ANTHROPIC_DEFAULT_*_MODEL` 展开；照抄别名会把一个外部工具内部记号
         // 当成模型名发给网关。展开不了就原样保留 —— 用户写的字总比空着强。
         model: RawClaudeSettings::string_field(merged.model.as_ref())
             .map(|model| expand_tier_alias(&model, &tier_models))
@@ -412,7 +412,7 @@ fn load_claude_code(
             // 采纳整份配置，漏掉这个键会连 base_url / token 一起被丢掉。
             .or_else(|| merged.env_string(CLAUDE_ENV_MODEL)),
         base_url: merged.env_string(CLAUDE_ENV_BASE_URL),
-        // AUTH_TOKEN 在前：接第三方网关时 CC 用的就是它，而同一场景下
+        // AUTH_TOKEN 在前：接第三方网关时外部工具用的就是它，而同一场景下
         // ANTHROPIC_API_KEY 往往还留着 Anthropic 官方的旧值。
         api_key: merged
             .env_string(CLAUDE_ENV_AUTH_TOKEN)
@@ -427,8 +427,8 @@ fn load_claude_code(
 /// 把 `sonnet` / `opus[1m]` / `haiku` 这类档位别名展开成
 /// `env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` 里的真实模型名。
 ///
-/// `[1m]` 是 CC 用来标记「百万上下文变体」的后缀，展开成档位模型时一并去掉 ——
-/// 它是 CC 自己的记号，网关不认。
+/// `[1m]` 是外部工具用来标记「百万上下文变体」的后缀，展开成档位模型时一并去掉 ——
+/// 它是外部工具自己的记号，网关不认。
 fn expand_tier_alias(model: &str, tiers: &ClaudeTierModels) -> String {
     let lowered = model.trim().to_ascii_lowercase();
     let base = lowered.strip_suffix("[1m]").unwrap_or(&lowered).trim();
@@ -448,7 +448,7 @@ fn claude_user_settings_path(
     home: Option<&Path>,
     config_dir_override: Option<&Path>,
 ) -> Option<PathBuf> {
-    // `CLAUDE_CONFIG_DIR`（经 override 传进来）是 Claude Code 自己认的变量：
+    // `CLAUDE_CONFIG_DIR`（经 override 传进来）是外部工具自己认的变量：
     // 自定义安装位置的用户不会把配置放在 `~/.claude` 下。不认它 = 对这部分
     // 用户完全读不到。
     let dir = match config_dir_override {
@@ -461,7 +461,7 @@ fn claude_user_settings_path(
 
 fn read_claude_settings(path: &Path) -> Option<RawClaudeSettings> {
     let content = std::fs::read_to_string(path).ok()?;
-    // 走 `parse_json_with_comments`：CC 的 settings 是给人手改的，留注释很常见，
+    // 走 `parse_json_with_comments`：外部工具的 settings 是给人手改的，留注释很常见，
     // 而 starcode 自己的 settings 解析器已经处理过这件事，直接复用。
     parse_json_with_comments::<RawClaudeSettings>(&content).ok()
 }
@@ -477,12 +477,15 @@ fn find_project_settings(start: &Path, relative: &str) -> Option<PathBuf> {
     let home = dirs::home_dir();
     let git_root = start
         .ancestors()
-        .find(|dir| dir.join(".git").exists())
+        .find(|dir| dir.join(crate::core::utils::paths::GIT_DIR).exists())
         .map(Path::to_path_buf);
 
     for dir in start.ancestors() {
         // home 里的 `.claude/` 是用户级，已经单独读过了。
-        if Some(dir) == home.as_deref() {
+        if home
+            .as_deref()
+            .is_some_and(|home| crate::core::utils::paths::same_dir(home, dir))
+        {
             return None;
         }
         let path = dir.join(relative);
@@ -500,7 +503,7 @@ fn find_project_settings(start: &Path, relative: &str) -> Option<PathBuf> {
 fn load_codex(home: Option<&Path>, home_override: Option<&Path>) -> Option<CodexConfig> {
     let dir = match home_override {
         Some(dir) => dir.to_path_buf(),
-        None => home?.join(".codex"),
+        None => home?.join(crate::core::utils::paths::CODEX_DIR),
     };
     let source_path = dir.join(CODEX_CONFIG_FILE);
     let raw: RawCodexConfig = std::fs::read_to_string(&source_path)
@@ -592,14 +595,14 @@ mod tests {
         let configs = load_default(home, home);
         let claude = configs.claude.expect("claude config");
 
-        // 用户在 Claude Code 里配了什么，starcode 就该拿到什么 —— 这是整个
+        // 用户在外部工具里配了什么，starcode 就该拿到什么 —— 这是整个
         // 兼容层存在的理由。
         assert_eq!(claude.model.as_deref(), Some("claude-sonnet-4-5"));
         assert_eq!(
             claude.base_url.as_deref(),
             Some("https://gateway.example.com")
         );
-        // AUTH_TOKEN 才是 CC 接第三方网关时用的键，只认 API_KEY 的实现读不到。
+        // AUTH_TOKEN 才是外部工具接第三方网关时用的键，只认 API_KEY 的实现读不到。
         assert_eq!(claude.api_key.as_deref(), Some("cc-token"));
         // SMALL_FAST_MODEL 没写时退到 DEFAULT_HAIKU。
         assert_eq!(claude.small_fast_model.as_deref(), Some("claude-haiku-4-5"));
@@ -615,7 +618,7 @@ mod tests {
         let home = temp.path();
         // 只把模型写在 `env` 里是很常见的配法。`adopted()` 要求有模型才采纳整份
         // 配置，只认顶层 `model` 会把 base_url / AUTH_TOKEN 一起丢掉 —— 用户明明
-        // 在 CC 里配好了，starcode 却「什么都没配」。
+        // 在外部工具里配好了，starcode 却「什么都没配」。
         write(
             &home.join(".claude").join("settings.json"),
             r#"{
@@ -644,7 +647,7 @@ mod tests {
     fn a_tier_alias_is_expanded_to_the_configured_model() {
         let temp = tempfile::tempdir().expect("tempdir");
         let home = temp.path();
-        // `sonnet[1m]` 是 CC 自己的档位记号，不是模型名；网关不认。
+        // `sonnet[1m]` 是外部工具自己的档位记号，不是模型名；网关不认。
         write(
             &home.join(".claude").join("settings.json"),
             r#"{
@@ -910,7 +913,7 @@ wire_api = "responses"
         // 只有端点、没有模型 —— 采纳它等于把模型和网关的对应关系交给运气。
         write(
             &home.join(".claude").join("settings.json"),
-            r#"{ "env": { "ANTHROPIC_BASE_URL": "https://cc.example.com" } }"#,
+            r#"{ "env": { "ANTHROPIC_BASE_URL": "https://外部工具.example.com" } }"#,
         );
 
         let configs = load_default(home, home);
@@ -936,7 +939,7 @@ wire_api = "responses"
         let adopted = configs.adopted().expect("adopted profile");
         assert_eq!(adopted.tool, ExternalTool::ClaudeCode);
         assert_eq!(adopted.model, Some("claude-sonnet-4-5"));
-        // Claude 那份没配端点，就该留空让 `provider_resolution` 往下找，
+        // 外部工具那份没配端点，就该留空让 `provider_resolution` 往下找，
         // 而不是拿 Codex 的网关拼出一个两边都不认的组合。
         assert_eq!(adopted.base_url, None);
         assert_eq!(adopted.api_key, None);

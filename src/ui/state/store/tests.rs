@@ -415,7 +415,7 @@ fn a_cache_older_than_uptime_is_still_reported_honestly() {
 }
 
 /// Ctrl+O / `/tui transcript` 共用的开关：开启时展开所有 thinking 块，关闭时收起，
-/// 对标 Claude Code transcript 视图「摊开全部原始输出」的语义。
+/// transcript 视图「摊开全部原始输出」的语义。
 #[test]
 fn toggle_transcript_mode_drives_thinking_expansion() {
     let mut state = ChatState::new();

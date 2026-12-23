@@ -1,25 +1,25 @@
-/// Uses AST boundaries where available, with a lossless text fallback.
+/// 优先使用 AST 边界；不支持的语法通过结构化文本边界无损分块。
 pub struct SmartChunker;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodeChunk {
     pub content: String,
-    /// Inclusive, 1-based source lines occupied by this slice.
+    /// 原文切片占用的行号，从 1 开始，包含首尾行。
     pub start_line: usize,
     pub end_line: usize,
     pub context_header: Option<String>,
 }
 
 impl CodeChunk {
-    /// `content` is a non-empty, unchanged slice of the source.
+    /// `content` 必须是非空且未经改写的原文切片。
     pub(super) fn from_text(content: &str, start_line: usize) -> Self {
         let newlines = content.bytes().filter(|&byte| byte == b'\n').count();
         Self {
             content: content.to_owned(),
             start_line,
-            // A trailing newline belongs to the line it terminates, not the next one.
+            // 尾部换行属于其终止的行，而不是下一行。
             end_line: start_line + newlines - usize::from(content.ends_with('\n')),
-            // Generic AST boundaries do not imply that a node is a named definition.
+            // 普通文本或通用 AST 边界并不代表命名定义。
             context_header: None,
         }
     }
@@ -31,11 +31,10 @@ impl SmartChunker {
     }
 }
 
-/// Language-independent fallback. Keep every byte, prefer line boundaries, and
-/// split oversized lines only at UTF-8 character boundaries. Empty input alone
-/// produces no chunks; whitespace-only files are still represented.
+/// 文本回退优先段落、行边界，超长行只在 UTF-8 字符边界切分。
+/// 只切原文，不重建、重叠或丢弃空白；仅空输入不产生分块。
 pub(super) fn chunk_text(content: &str) -> Vec<CodeChunk> {
-    const MAX_CHUNK_BYTES: usize = 4096;
+    const MAX_CHUNK_BYTES: usize = 1024;
     let mut chunks = Vec::new();
     let mut remaining = content;
     let mut start_line = 1;
@@ -46,7 +45,17 @@ pub(super) fn chunk_text(content: &str) -> Vec<CodeChunk> {
             end -= 1;
         }
         if end < remaining.len() {
-            if let Some(newline) = remaining[..end].rfind('\n') {
+            let window = &remaining[..end];
+            // 空行分隔符留在前一块，CRLF 与 LF 均不改写。
+            let paragraph = window
+                .rfind("\n\n")
+                .map(|byte| byte + 2)
+                .into_iter()
+                .chain(window.rfind("\r\n\r\n").map(|byte| byte + 4))
+                .max();
+            if let Some(boundary) = paragraph {
+                end = boundary;
+            } else if let Some(newline) = window.rfind('\n') {
                 end = newline + 1;
             }
         }
@@ -92,6 +101,26 @@ mod tests {
     }
 
     #[test]
+    fn text_chunks_prefer_paragraphs_without_rebuilding_them() {
+        for newline in ["\n", "\r\n"] {
+            let paragraph = format!("{}{}{}", "é".repeat(200), newline, newline);
+            let source = format!("{paragraph}{}", "next line\n".repeat(90));
+            let chunks = chunk_text(&source);
+            assert_eq!(chunks[0].content, paragraph);
+            assert_eq!((chunks[0].start_line, chunks[0].end_line), (1, 2));
+            assert_eq!(chunks[1].start_line, 3);
+            assert_eq!(
+                chunks
+                    .iter()
+                    .map(|chunk| chunk.content.as_str())
+                    .collect::<String>(),
+                source
+            );
+            assert!(chunks.iter().all(|chunk| chunk.context_header.is_none()));
+        }
+    }
+
+    #[test]
     fn text_chunks_preserve_unicode_and_exact_lines() {
         let source = format!("{}\r\n\n{}\n", "中🙂".repeat(1000), "é".repeat(3000));
         let chunks = SmartChunker::chunk(&source, "unknown-extension");
@@ -99,7 +128,7 @@ mod tests {
         let mut offset = 0;
         for chunk in &chunks {
             assert!(!chunk.content.is_empty());
-            assert!(chunk.content.len() <= 4096);
+            assert!(chunk.content.len() <= 1024);
             let end = offset + chunk.content.len();
             assert_eq!(chunk.content, source[offset..end]);
             let line_at = |byte| {

@@ -159,7 +159,7 @@ impl Agent {
             }
 
             // 不再合成 "Reading/Editing xxx" 之类的文字说明：
-            // UI 的 ⏺ 工具行已完整显示工具名与参数，合成文字会与之重复（对标 Claude Code）
+            // UI 的 ⏺ 工具行已完整显示工具名与参数，合成文字会与之重复
 
             // 模型产生了有效的工具调用 — 重置 nudge 计数器
             // 只有连续的空响应才会累积计数防止无限循环
@@ -449,7 +449,7 @@ impl Agent {
                 Err(reason) => {
                     // ── Denial Tracking ──
                     // Detect same-tool consecutive denials (≥3 → auto-inject
-                    // nudge). Mirrors Claude Code's denialTracking.ts.
+                    // nudge). 与连续拒绝跟踪一致。
                     if let Some(nudge_msg) = self
                         .denial_tracker
                         .record_denial(&tool_call.function.name, &reason)
@@ -1390,7 +1390,7 @@ mod tests {
     async fn scoped_rules_are_delivered_before_next_model_batch_and_survive_internal_barriers() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("B/.git")).unwrap();
-        std::fs::write(root.path().join("B/CLAUDE.md"), "LOOP_SCOPE_RULE").unwrap();
+        std::fs::write(root.path().join("B/STAR.md"), "LOOP_SCOPE_RULE").unwrap();
         let (mut agent, bus, log) =
             verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), "passed").await;
         let registry =

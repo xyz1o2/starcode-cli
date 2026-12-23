@@ -1,4 +1,4 @@
-//! parity 命令族 —— trigger（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— trigger（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::push_msg;
@@ -10,7 +10,7 @@ use crate::commands::parity::remote::remote_surface;
 use crate::core::trigger_scheduler;
 
 /// `/schedule [add <desc> [in <secs>|at <HH:MM>]|list|remove <id>]` — 会话内定时触发
-/// （对标 Claude Code 的 /schedule、/triggers）。实现挂在 `.star/triggers.json`，
+/// （/schedule、/triggers）。实现挂在 `.star/triggers.json`，
 /// 每个 trigger 是一次性定时，到期后由 UI 在创建它的会话中投递。
 /// 本项目没有完整的 cron 引擎，这里用会话内轻量调度器覆盖"给未来的自己发一条
 /// 消息"的核心语义；持久化 JSON 保证重启后仍能列出（不会在重启后补发）。
@@ -148,7 +148,7 @@ pub(crate) fn format_schedule_when(secs: u64) -> String {
     }
 }
 
-/// `/detach` — 对标 Claude Code /detach（把前台任务转后台）。
+/// `/detach` — /detach（把前台任务转后台）。
 ///
 /// 本项目没有"前台转后台"的运行时通道：`AgentRequest` 里没有把当前 turn 移交给
 /// 后台 runner 的变体，所以这里**不做任何破坏性动作**，只报告当前状态和可用替代。
@@ -260,7 +260,7 @@ pub async fn pipe_status(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
     Ok(())
 }
 
-/// `/break-cache` — 给下一条消息打上"重建上下文"标记（对标 Claude Code /break-cache）。
+/// `/break-cache` — 给下一条消息打上"重建上下文"标记（/break-cache）。
 ///
 /// 真实效果由 `logic.rs::enqueue_user_message` 兑现：发送前调用
 /// `prompts::loader::invalidate_cache()` 丢掉进程内的提示词文件缓存，使系统提示重新读盘，
@@ -281,9 +281,9 @@ pub async fn break_cache(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Com
     Ok(())
 }
 
-/// `/autofix-pr` — 为当前分支开一个 PR（对标 Claude Code /autofix-pr）。
+/// `/autofix-pr` — 为当前分支开一个 PR（/autofix-pr）。
 ///
-/// 注意：Claude Code 的同名命令带一个「check → fix → push」自动循环，本 build **没有**
+/// 注意：同名命令带一个「check → fix → push」自动循环，本 build **没有**
 /// 那个循环（没有 CI 轮询器，也没有把失败日志喂回 agent 的驱动器）。所以这里只做能做到的
 /// 部分：开 PR，然后指出后续该用哪些命令，措辞不假装有循环。
 pub async fn autofix_pr(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
@@ -343,7 +343,7 @@ pub async fn autofix_pr(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Comm
     Ok(())
 }
 
-/// `/thinkback-play` — 回放最近一次 chain-of-thought（对标 Claude Code /think-back play）。
+/// `/thinkback-play` — 回放最近一次 chain-of-thought（/think-back play）。
 pub async fn thinkback_play(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     push_msg(
         &mut ctx,

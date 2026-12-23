@@ -59,7 +59,7 @@ impl Default for RipgrepConfig {
             exclude_patterns: None,
             include_patterns: None,
             include_base: None,
-            // dotfile 默认可见 —— 对齐 Claude Code（`GrepTool.ts` 恒传 `--hidden`）。
+            // dotfile 默认可见 —— （`GrepTool.ts` 恒传 `--hidden`）。
             include_hidden: true,
             max_file_size: Some(2 * 1024 * 1024), // 2MB
         }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 // ── SendMessage ──────────────────────────────────────────────────────
 
-/// 消息类型（对标 CCB 结构化协议消息）
+/// 消息类型（结构化协议消息）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum MessageType {
     #[serde(rename = "plain_text")]

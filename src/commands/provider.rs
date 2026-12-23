@@ -137,7 +137,7 @@ async fn select_provider(
     if let Some(metadata) = built_in {
         if metadata.requires_api_key {
             let env_key = providers::resolve_api_key_from_env(&provider_id);
-            // Claude Code 的凭证在它自己的配置文件里，环境变量里可能什么都没有。
+            // 外部工具的凭证在它自己的配置文件里，环境变量里可能什么都没有。
             let from_compat = provider_id == providers::CLAUDE_CODE_PROVIDER_ID
                 && providers::claude_code_profile_available();
             if env_key.is_none() && !from_compat {
@@ -769,9 +769,9 @@ fn status_label(kind: &str) -> String {
     }
 }
 
-/// 兼容层（Claude Code / Codex 配置文件）来源的一行说明。
+/// 兼容层（外部工具 / Codex 配置文件）来源的一行说明。
 ///
-/// 只打字段名，不打工具名：SourceRef 的 kind 里已经带了（`claude_code.model` /
+/// 只打字段名，不打工具名：SourceRef 的 kind 里已经带了（`<prefix>.model` /
 /// `codex.model`），而这行是给人读的，「model from external CLI config」已经够了。
 /// 兜底的 `_ =>` 分支仍会打印原始 kind，所以这里拼错字段名不会静默藏住。
 fn external_config_source(field: &str) -> String {
@@ -992,7 +992,7 @@ mod tests {
         }
     }
 
-    /// 兼容层的来源只报字段名，不把整条 CC 配置说成"当前会话设置"。
+    /// 兼容层的来源只报字段名，不把整条外部工具配置说成"当前会话设置"。
     #[test]
     fn external_config_sources_are_attributed_to_the_external_file() {
         crate::core::i18n::reset_for_tests();

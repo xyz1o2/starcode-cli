@@ -256,7 +256,7 @@ impl CompactStrategy for AutoCompactStrategy {
         // 添加压缩提示（含关键信息提取摘要，避免压缩后丢失项目分析/文件路径/决策）
         let omitted_msgs = &messages[start_idx..split_idx];
         let key_summary = Self::extract_key_summary(omitted_msgs);
-        result.push(StarMessage::system(format!(
+        result.push(StarMessage::compact_summary(format!(
             "[COMPACT] Context compressed. Omitted {} messages. Kept recent {} messages.\n{}",
             split_idx - start_idx,
             keep_recent,
@@ -400,11 +400,11 @@ impl AutoCompactManager {
         crate::agent::message_processing::push_leading_system_messages(&mut result, messages);
 
         // 添加摘要消息。摘要后的 user 消息原文会被保留在后面，所以
-        // recent_messages_preserved = true（对齐 CC：细节在后面而不是全在摘要里）。
+        // recent_messages_preserved = true（细节在后面而不是全在摘要里）。
         let recent_preserved = messages[split_idx..]
             .iter()
             .any(|m| m.role == "user" || m.role == "assistant");
-        result.push(StarMessage::system(
+        result.push(StarMessage::compact_summary(
             crate::agent::workflows::context_compression::compact_continuation_message(
                 &summary,
                 recent_preserved,

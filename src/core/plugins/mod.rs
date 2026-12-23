@@ -116,12 +116,9 @@ pub async fn save_manifest_scoped(
     manifest: &PluginManifest,
 ) -> Result<(), String> {
     let path = manifest_path_scoped(project_root, scope);
-    ensure_parent(&path).await?;
-
     let text = serde_json::to_string_pretty(manifest)
         .map_err(|e| format!("failed to serialize plugin manifest: {}", e))?;
-
-    tokio::fs::write(&path, text)
+    crate::core::utils::atomic_file::atomic_write_async(&path, text.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))
 }
@@ -132,7 +129,7 @@ pub async fn list_plugins(project_root: &Path) -> Result<Vec<PluginEntry>, Strin
 }
 
 pub async fn resolve_installed_plugins(project_root: &Path) -> Result<Vec<ResolvedPlugin>, String> {
-    // 合并两个安装范围（对标 Claude Code）：project 优先于 user（同名覆盖）
+    // 合并两个安装范围：project 优先于 user（同名覆盖）
     let mut entries: Vec<PluginEntry> = Vec::new();
     for scope in [SCOPE_USER, SCOPE_PROJECT] {
         let mut list = load_manifest_scoped(project_root, scope).await?.plugins;
@@ -693,7 +690,7 @@ pub async fn update_plugin(
 
     match plugin.entry.install_type.as_str() {
         "git" => {
-            let git_dir = plugin.root.join(".git");
+            let git_dir = plugin.root.join(crate::core::utils::paths::GIT_DIR);
             if !git_dir.exists() {
                 return Ok(UpdatePluginResult {
                     plugin_name: plugin_name.to_string(),
@@ -786,7 +783,7 @@ pub async fn update_plugin(
 }
 
 pub async fn remove_plugin(project_root: &Path, plugin_name: &str) -> Result<bool, String> {
-    // 范围感知卸载（对标 Claude Code）：project 优先，其次 user
+    // 范围感知卸载：project 优先，其次 user
     let mut removed_any = false;
     for scope in [SCOPE_PROJECT, SCOPE_USER] {
         let plugin_path = plugins_dir_scoped(project_root, scope).join(plugin_name);

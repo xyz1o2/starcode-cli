@@ -1,6 +1,6 @@
 //! CallGraph 持久化（SQLite）。
 //!
-//! 设计文档：`docs/callgraph-persistence-design.zh-CN.md`。
+//! 设计文档：`docs/archive/callgraph-persistence-design.zh-CN.md`。
 //!
 //! 库只是 `Vec<FileSymbols>` 的物化缓存，不是新的查询引擎：
 //! - 写入：按文件哈希增量提取（复用 Indexer 的 size/mtime + sha256 机制）；
@@ -56,10 +56,7 @@ fn cache_lock<'a, T>(
 
 /// 库文件位置：`.star/context/callgraph.db`（与 `index.json` 同目录）。
 pub fn db_path(root: &Path) -> PathBuf {
-    project_root(root)
-        .join(".star")
-        .join("context")
-        .join("callgraph.db")
+    crate::core::utils::paths::star_path(&project_root(root), "context").join("callgraph.db")
 }
 
 /// 将工具传入的子目录归一到项目仓库根。
@@ -941,7 +938,7 @@ fn quarantine_db(db: &Path) {
 /// 与 `codebase_search::index_mtime` 同口径 —— 索引器每次跑完都会盖章
 /// （即使没有内容变化），所以它变化 ≈ "索引管线动过，值得重新看文件"。
 fn index_token(root: &Path) -> Option<SystemTime> {
-    fs::metadata(root.join(".star").join("context").join("index.json"))
+    fs::metadata(crate::core::utils::paths::star_path(root, "context").join("index.json"))
         .and_then(|meta| meta.modified())
         .ok()
 }
@@ -949,7 +946,8 @@ fn index_token(root: &Path) -> Option<SystemTime> {
 fn walk_options() -> crate::utils::file_walk::WalkOptions {
     // 与 `codebase_search::walk_options` 同口径：三层 ignore 交给默认值，
     // 只显式剪掉 agent 自身状态目录（否则 sync 会尝试索引刚写出的库文件）。
-    crate::utils::file_walk::WalkOptions::new().exclude([".star/"])
+    crate::utils::file_walk::WalkOptions::new()
+        .exclude([crate::core::utils::paths::STAR_DIR_PREFIX])
 }
 
 fn normalized_root(root: &Path) -> String {

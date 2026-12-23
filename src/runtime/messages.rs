@@ -47,7 +47,7 @@ pub struct InitAgentMailResult {
     pub peers: Vec<String>,
 }
 
-/// 隐式 team 的一个成员快照（对标 CC：`ListAgents` 列 live teammates）。
+/// 隐式 team 的一个成员快照（`ListAgents` 列 live teammates）。
 /// `identity` 即 hub 的 mailbox 键 —— SendMessage 的 target_agent 照抄它。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTeamMember {
@@ -269,6 +269,8 @@ pub enum StreamMessage {
     ApprovalModeChanged {
         mode: crate::types::ApprovalMode,
     },
+    /// 执行侧沙箱开关；UI 不根据依赖探测伪造启用状态。
+    SandboxSession(crate::core::sandbox::session::SessionSandbox),
     ConfiguredProviders(Vec<String>),
     /// 隐式 team 成员快照（spawn / 终态 / 收递消息后由 runtime 推一条全量）。
     /// `None` = hub 缺席（清空本地快照）；`Some(vec)` = 当前全部成员。
@@ -437,7 +439,7 @@ pub enum AgentRequest {
     MarkFilesAsRead(Vec<String>),
     /// `!command` 的输出：追加进会话上下文，但**不触发**模型回合。
     ///
-    /// 对标 Claude Code —— 用户在 `!` 里跑的命令，模型下一轮要能看到结果，
+    /// —— 用户在 `!` 里跑的命令，模型下一轮要能看到结果，
     /// 否则「跑一下测试再修」这种最常见的用法要靠用户手动把输出粘回去。
     /// `!!command` 走本地执行、不调用这条消息。
     AppendContext {
@@ -494,7 +496,7 @@ pub enum AgentRequest {
     ConfirmTool {
         tool_call_id: String,
         outcome: crate::types::ToolConfirmationOutcome,
-        /// 对标 Claude Code: 用户在确认时可附加反馈文本 (Tab to provide feedback)
+        /// 用户在确认时可附加反馈文本 (Tab to provide feedback)
         feedback: Option<String>,
     },
     EmitStatus(String),
@@ -571,7 +573,7 @@ pub enum PluginOp {
     },
     InstallPlugin {
         plugin: crate::core::plugins::marketplace::MarketplacePlugin,
-        /// 安装范围："user" 或 "project"（对标 Claude Code）
+        /// 安装范围："user" 或 "project"
         scope: String,
     },
 }

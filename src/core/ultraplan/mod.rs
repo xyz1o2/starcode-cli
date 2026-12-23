@@ -1,6 +1,5 @@
 //! Ultraplan 高级规划模块
 //!
-//! 对标 Claude Code 的 ultraplan.md：
 //! - 关键字检测触发
 //! - CCR 远程会话
 //! - ExitPlanModeScanner

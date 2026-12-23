@@ -102,12 +102,13 @@ impl ProviderStore {
         let project_config_path = std::env::current_dir().ok().and_then(|cwd| {
             let project_root = crate::core::utils::paths::resolve_project_root(&cwd);
             [
-                ".star/provider.jsonc",
-                ".star/provider.json",
-                ".starcode/config.json",
+                crate::core::utils::paths::star_path(&project_root, "provider.jsonc"),
+                crate::core::utils::paths::star_path(&project_root, "provider.json"),
+                project_root
+                    .join(crate::core::utils::paths::STARCODE_DIR)
+                    .join("config.json"),
             ]
             .into_iter()
-            .map(|relative| project_root.join(relative))
             .find(|path| path.exists())
         });
 
@@ -608,12 +609,12 @@ impl ProviderStore {
         let config = self.load().await?;
         let mut ids = Self::configured_provider_ids_from(&config);
 
-        // 兼容层合成的 `claude-code` 不在 store 里，但采纳到配置时它确实可用，
+        // 兼容层合成的 provider 不在 store 里，但采纳到配置时它确实可用，
         // 面板必须看得见 —— 否则「模型变量进了提供商」这件事在 UI 上等于没发生。
         //
         // 只加在**这个**入口，不加进 `configured_provider_ids_from`：那个纯函数
         // 是给单测盯着排序用的，让它去读 `~/.claude/settings.json` 就等于让用例
-        // 依赖跑测试那台机器上装没装 Claude Code。
+        // 依赖跑测试那台机器上装没装外部工具。
         let virtual_id = crate::core::config::providers::CLAUDE_CODE_PROVIDER_ID;
         if crate::core::config::providers::claude_code_profile_available()
             && !ids.iter().any(|id| id == virtual_id)

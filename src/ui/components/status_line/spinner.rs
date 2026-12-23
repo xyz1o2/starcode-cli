@@ -8,7 +8,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// spinner 动词表。
 ///
-/// 这一版直接采用 Claude Code 真实的 187 条（随 source map 泄露的 `getSpinnerVerbs`
+/// 这一版直接采用 187 条真实动词（来自 `getSpinnerVerbs`），
 /// 全量），而不是此前那份「数量对齐、内容自造」的 200 条：程序化比对下来两者只有
 /// 49 条重合。那份表里有 16 个 Napping/Snoozing/Loafing 类的闲置动词（真实表只有
 /// Dilly-dallying 一个）、13 个 Reading/Compiling/Indexing 类的字面任务词（真实表刻意
@@ -208,7 +208,7 @@ pub(super) const SPINNER_VERBS: &[&str] = &[
     "Zigzagging",
 ];
 
-/// 返回一个随机动词（用于 Claude Code 风格的 thinking spinner）
+/// 返回一个随机动词（用于 thinking spinner）
 pub fn random_spinner_verb() -> &'static str {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -224,8 +224,8 @@ pub fn random_spinner_verb() -> &'static str {
 
 /// 静默多久之后开始"变暖"（秒）。
 ///
-/// 对标 Claude Code v2.1.138 的 changelog："the spinner now warms to amber after
-/// 10 seconds to signal Claude is still working"。语义是**安慰**——告诉用户模型
+/// 规范："the spinner now warms to amber after
+/// 10 seconds to signal the model is still working"。语义是**安慰**——告诉用户模型
 /// 还在算，不是在报警。
 ///
 /// 此前这里是 3 秒、且直接插值到错误红。5 秒就变红的后果是它恒定触发：思考段落
@@ -318,7 +318,7 @@ pub(super) fn latest_active_tool_started_at(state: &ChatState) -> Option<std::ti
 
 /// spinner 字形的颜色。
 ///
-/// 三段语义，和 Claude Code 对齐：
+/// 三段语义如下：
 /// - 正常：主题色 + 轻微脉动
 /// - 变暖（静默 ≥10s，无工具在跑）：琥珀色，含义是"还在算"
 /// - 报警（有工具超 60s 未结束）：错误红，含义才是"可能卡住"
@@ -361,24 +361,24 @@ pub(super) fn text_color(normal: Color, stall: f64) -> Color {
     }
 }
 
-/// 流光光带的半宽（列）：光带总宽 `2 * HALF + 1`，对标 Claude Code 的
+/// 流光光带的半宽（列）：光带总宽 `2 * HALF + 1`，
 /// `glimmerIndex ± 1`（GlimmerMessage.tsx）。
 pub(super) const SHIMMER_BAND_HALF_WIDTH: i64 = 1;
 
 /// 两次扫光之间的间隔（列）：周期取 `文本宽度 + GAP`，光带走到文本之外的
-/// 那段时间就是间隔。对标 Claude Code 的 `cycleLength = width + 20`。
+/// 那段时间就是间隔。`cycleLength = width + 20`。
 pub(super) const SHIMMER_GAP_COLUMNS: i64 = 20;
 
 /// 光带每前进一列要经过的动画帧数。
 ///
 /// `animation_tick` 每绘制一帧 +1，帧间隔 33–50ms（见 runtime.rs 的
-/// target_framerate），4 帧 ≈ 165–200ms，对上 Claude Code 的 200ms
+/// target_framerate），4 帧 ≈ 165–200ms，对上 200ms
 /// （`glimmerSpeed`，50ms 时钟下每 4 帧走一列）。
 pub(super) const SHIMMER_TICKS_PER_COLUMN: u64 = 4;
 
 /// 将文本切成流光片段，每段标记是否高亮。
 ///
-/// 对标 Claude Code 的 GlimmerMessage：高亮是一条 3 列宽的窄光带，从右向左
+/// GlimmerMessage：高亮是一条 3 列宽的窄光带，从右向左
 /// 扫过文字，扫出去之后停一会儿再从右边进来。
 ///
 /// 按**显示列**切分而不是按字符数：CJK 字符占 2 列，按字符数算光带在中文里

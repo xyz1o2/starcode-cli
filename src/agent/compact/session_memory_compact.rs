@@ -3,7 +3,6 @@ use crate::types::StarMessage;
 
 /// 会话记忆压缩策略
 ///
-/// 对标claude-code-main的sessionMemoryCompact.ts
 /// 将会话记忆压缩为摘要形式
 pub struct SessionMemoryCompactStrategy {
     /// 保留最近的轮次数

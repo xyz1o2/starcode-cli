@@ -50,7 +50,7 @@ fn table() -> &'static RwLock<BTreeMap<String, String>> {
 
 /// 运维锁定的旋钮列表，以逗号分隔的旋钮 key 指定。
 ///
-/// 这是对标 Claude Code 的 managed-settings `lock`：*锁住的值本身仍是一个任何层
+/// 这是managed-settings `lock`：*锁住的值本身仍是一个任何层
 /// 都能设置的普通 key，lock 额外告诉程序只认管理层级的值*。
 ///
 /// 没有这一层的话，运维**故意**设的 `STAR_COMPACT_MAX_TOKENS=80000` 会被模型

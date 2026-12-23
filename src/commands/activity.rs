@@ -154,15 +154,24 @@ pub fn leading_slash_command(content: &str) -> Option<String> {
 /// `/chat save` snapshot has been written.
 pub fn scan_project_activity(project_root: &Path, cutoff: Option<DateTime<Utc>>) -> ActivityScan {
     let project_root = crate::core::utils::paths::resolve_project_root(project_root);
-    let star = project_root.join(".star");
+    let star = crate::core::utils::paths::star_dir_at(&project_root);
     let saved = scan_sessions_dir(&star.join("sessions"), cutoff);
     if !saved.tool_calls.is_empty() {
         return saved;
     }
 
     let mut merged = saved;
-    let transcript = scan_transcript_file(&star.join("transcript.jsonl"), cutoff);
+    let transcript = scan_transcript_history(&star.join("transcript.jsonl"), cutoff);
     merge_scan(&mut merged, transcript);
+    merged
+}
+
+/// 扫描活跃转录及滚动历史，保证轮转后旧事件仍计入本地活动统计。
+fn scan_transcript_history(path: &Path, cutoff: Option<DateTime<Utc>>) -> ActivityScan {
+    let mut merged = ActivityScan::default();
+    for file in crate::ui::utils::transcript::transcript_history_paths(path) {
+        merge_scan(&mut merged, scan_transcript_file(&file, cutoff));
+    }
     merged
 }
 
@@ -529,6 +538,32 @@ mod tests {
         let scan = scan_transcript_file(&path, Some(utc("2026-10-01T00:00:00Z")));
         assert_eq!(scan.tool_calls.len(), 1);
         assert_eq!(scan.tool_calls[0].command(), Some("pwd"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_history_scan_includes_rotated_files() {
+        let dir = unique_temp_dir("rotated");
+        fs::create_dir_all(&dir).unwrap();
+        let active = dir.join("transcript.jsonl");
+        let rotated = dir.join("transcript.jsonl.1");
+        fs::write(
+            &rotated,
+            r#"{"event":"tool_call","name":"Bash","arguments":{"command":"cargo test"},"ts":"2026-10-20T10:00:00Z"}"#,
+        )
+        .unwrap();
+        fs::write(
+            &active,
+            r#"{"event":"user","content":"/compact focus","ts":"2026-10-20T10:01:00Z"}"#,
+        )
+        .unwrap();
+
+        let scan = scan_transcript_history(&active, None);
+        assert_eq!(scan.sources, 2, "活跃文件与滚动文件都应计入来源");
+        assert_eq!(scan.tool_calls.len(), 1);
+        assert_eq!(scan.tool_calls[0].command(), Some("cargo test"));
+        assert_eq!(scan.slash_command_counts().get("compact"), Some(&1));
 
         let _ = fs::remove_dir_all(&dir);
     }

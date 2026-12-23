@@ -91,14 +91,9 @@ pub(crate) async fn save_team_run_record(
     run: &TeamRunRecord,
 ) -> Result<(), String> {
     let path = team_run_record_path(storage, &run.run_id);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
-    }
     let text = serde_json::to_string_pretty(run)
         .map_err(|e| format!("failed to serialize team run record: {}", e))?;
-    tokio::fs::write(&path, text)
+    crate::core::utils::atomic_file::atomic_write_async(&path, text.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))
 }

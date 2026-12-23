@@ -134,7 +134,7 @@ async fn write_content_atomically(
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let tmp_path = resolved_path.with_extension("star_tmp");
+    let tmp_path = resolved_path.with_extension(crate::core::utils::paths::STAR_TMP_EXTENSION);
     tokio::fs::write(&tmp_path, corrected_content).await?;
     if let Err(_rename_err) = tokio::fs::rename(&tmp_path, resolved_path).await {
         tokio::fs::copy(&tmp_path, resolved_path).await?;

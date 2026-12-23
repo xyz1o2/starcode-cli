@@ -1,6 +1,5 @@
 //! 记忆四类型分类模块
 //!
-//! 对标 Claude Code 的 project-memory.mdx：
 //! - user: 用户偏好和反馈
 //! - feedback: 代码审查反馈
 //! - project: 项目特定知识
@@ -127,7 +126,7 @@ impl ClassifiedMemoryManager {
             memory.content
         );
 
-        std::fs::write(&file_path, content)
+        crate::core::utils::atomic_file::atomic_write(&file_path, content.as_bytes())
             .map_err(|e| format!("Failed to write memory: {}", e))?;
 
         // 更新索引
@@ -261,7 +260,7 @@ impl ClassifiedMemoryManager {
             ));
         }
 
-        std::fs::write(&index_path, content)
+        crate::core::utils::atomic_file::atomic_write(&index_path, content.as_bytes())
             .map_err(|e| format!("Failed to write MEMORY.md: {}", e))?;
 
         Ok(())

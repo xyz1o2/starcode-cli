@@ -1,38 +1,15 @@
-//! Sandbox module for command execution isolation
-//!
-//! # 未接线 —— 模块完整，但没有任何调用方
-//!
-//! 本模块实现了完整的隔离运行时（bubblewrap / Seatbelt / WSL2 / OpenSandbox
-//! 四条平台路径 + 代理 + 资源限制），**但**：
-//!
-//! - `SandboxManager::new` 全仓**零调用方**；
-//! - `core/tools/shell.rs` 的 `execute()` 里**零** sandbox 调用 —— 只有
-//!   `dangerously_disable_sandbox` 这个字段定义；
-//! - `agent/tool_executor.rs` 里有「sandbox 限制 → 自动降级重试」的**消费方**
-//!   逻辑，但**生产方不存在** —— 那个降级路径永远不会触发。
-//!
-//! 也就是说：sandbox 的能力是**纸面上的**。命令目前**不经任何隔离**执行。
-//!
-//! 接线它是一个独立工作项（要处理平台探测、降级策略、与确认流程的交互），
-//! 与 harness 接入面无关。
-//!
-//! Provides a hybrid sandbox solution:
-//! - Linux: bubblewrap (namespace isolation)
-//! - macOS: Seatbelt (sandbox-exec)
-//! - Windows: WSL2 + bubblewrap (via WSL2 Linux kernel)
-//! - Optional: OpenSandbox for enterprise-grade isolation
-//!
-//! # Architecture
-//! ```text
-//! ┌─────────────────────────────────────────────┐
+//! 命令隔离：Bash 启用时通过原生运行时构造 Command，复用 shell 的流式与取消生命周期。
+//! Linux/macOS 支持项目写入、必要系统只读路径与禁网；失败不自动降级。
+//! WSL/OpenSandbox/SmolVM 保留独立运行时，但不代表当前宿主 Bash 已接线。
 pub mod config;
 pub mod proxy;
 pub mod runtime;
+pub mod session;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub mod bubblewrap;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub mod seatbelt;
 
 #[cfg(target_os = "windows")]
@@ -56,6 +33,59 @@ pub struct SandboxManager {
 }
 
 impl SandboxManager {
+    /// 只探测已接入 Bash 的原生后端，不启动 WSL 子进程。
+    pub fn native_available() -> bool {
+        #[cfg(target_os = "linux")]
+        return bubblewrap::BubblewrapRuntime::is_available();
+        #[cfg(target_os = "macos")]
+        return std::path::Path::new("/usr/bin/sandbox-exec").is_file();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        false
+    }
+
+    /// 项目级隔离配置；工作目录必须在项目内，网络一律关闭。
+    pub fn project_command(
+        root: &std::path::Path,
+        cwd: &std::path::Path,
+        command: &str,
+    ) -> Result<tokio::process::Command, SandboxError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let root = root.canonicalize()?;
+            let cwd = cwd.canonicalize()?;
+            if root.parent().is_none() || !cwd.starts_with(&root) {
+                return Err(SandboxError::ConfigError(crate::core::i18n::t1(
+                    "sandbox.cwd_escape",
+                )));
+            }
+            #[cfg(target_os = "linux")]
+            let mode = SandboxMode::Bubblewrap;
+            #[cfg(target_os = "macos")]
+            let mode = SandboxMode::Seatbelt;
+            let mut config = SandboxConfig::new(mode).with_read_write(root);
+            config.workdir = Some(cwd);
+            config.network.allow_localhost = false;
+            #[cfg(target_os = "linux")]
+            let system_paths = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"];
+            #[cfg(target_os = "macos")]
+            let system_paths = ["/System", "/usr", "/bin", "/sbin", "/dev/null"];
+            for path in system_paths {
+                let path = std::path::PathBuf::from(path);
+                if path.exists() {
+                    config = config.with_read_only(path);
+                }
+            }
+            Self::new(config)?.runtime.build_command(command)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (root, cwd, command);
+            Err(SandboxError::UnsupportedPlatform(crate::core::i18n::t1(
+                "sandbox.unavailable",
+            )))
+        }
+    }
+
     /// Create a new sandbox manager with the given configuration
     pub fn new(config: SandboxConfig) -> Result<Self, SandboxError> {
         let runtime = Self::create_runtime(&config)?;
@@ -110,7 +140,7 @@ impl SandboxManager {
         which::which("wsl").is_ok()
     }
 
-    /// Check if sandbox is available on this platform
+    /// 独立后端的可用性；不代表 Bash 已接线，Bash 必须检查 native_available。
     pub fn is_available() -> bool {
         #[cfg(target_os = "linux")]
         {

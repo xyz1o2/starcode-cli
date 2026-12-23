@@ -1,4 +1,4 @@
-//! parity 命令族 —— web（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— web（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::approval_label;
@@ -334,27 +334,27 @@ pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> 
     );
     out.push_str(&store_row(
         "session transcript",
-        &cwd.join(".star").join("transcript.jsonl"),
+        &crate::core::utils::paths::star_path(&cwd, "transcript.jsonl"),
         false,
     ));
     out.push_str(&store_row(
         "debug logs",
-        &cwd.join(".star").join("logs"),
+        &crate::core::utils::paths::star_path(&cwd, "logs"),
         true,
     ));
     out.push_str(&store_row(
         "file checkpoints",
-        &cwd.join(".star").join("file-history"),
+        &crate::core::utils::paths::star_path(&cwd, "file-history"),
         true,
     ));
     out.push_str(&store_row(
         "project memory",
-        &cwd.join(".star").join("memory.md"),
+        &crate::core::utils::paths::star_path(&cwd, "memory.md"),
         false,
     ));
     out.push_str(&store_row(
         "credential vault",
-        &home.join(".star").join("secure_storage.json"),
+        &crate::core::utils::paths::star_path(&home, "secure_storage.json"),
         false,
     ));
     out.push_str(

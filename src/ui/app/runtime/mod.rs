@@ -564,7 +564,7 @@ pub async fn run_ui_loop(
                 }
             }
             state.rendered_cache.clear();
-            // 中断提示行（对标 CC 的 "Interrupted · What should Claude do instead?"）。
+            // 中断提示行（"Interrupted · What should I do instead?"）。
             //
             // 位置就在这里：这是**唯一**知道"用户刚按了 Esc"的地方（Done 在取消后
             // 不会到来）。没有它，用户只看到输入框恢复可用，不知道刚才那半句话算不算数。
@@ -578,7 +578,7 @@ pub async fn run_ui_loop(
             state.clear_pending_confirmation();
 
             // 用户刚按下 Esc 打断，这时候把排队的输入自动发出去等于没打断成功。
-            // 对标 Claude Code 取消时的 `handleQueuedCommandOnCancel`：
+            // 取消时的 `handleQueuedCommandOnCancel`：
             // 把排队内容取回输入框，改词还是删掉交给用户决定。
             if !state.pending_user_messages.is_empty() {
                 let n = state.pending_user_messages.len();

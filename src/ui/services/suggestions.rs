@@ -60,7 +60,7 @@ fn at_token_frag(input: &str, at: usize, quoted: bool) -> &str {
     }
 }
 
-/// 把 @ token 替换为指定路径。路径含空格时使用 @"..." 引号形式（对标 Claude Code）。
+/// 把 @ token 替换为指定路径。路径含空格时使用 @"..." 引号形式。
 /// is_dir 为真时以 `/` 结尾（继续敲 `/` 前的定稿形态），不补空格；文件补空格。
 fn replace_at_token_with_path(input: &mut String, path: &str, is_dir: bool) {
     let Some((at, _quoted)) = last_at_token_start(input) else {

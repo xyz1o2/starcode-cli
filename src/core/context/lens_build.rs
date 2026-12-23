@@ -133,11 +133,7 @@ pub fn persist(
 
 /// 原子写：先写同目录临时文件再 rename，保证读者永远看到完整内容。
 pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
-    // Windows 下 rename 覆盖已存在目标会失败；先尽力删除旧文件。
-    let _ = std::fs::remove_file(path);
-    std::fs::rename(&tmp, path)
+    crate::core::utils::atomic_file::atomic_write(path, content.as_bytes())
 }
 
 #[cfg(test)]

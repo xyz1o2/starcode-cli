@@ -20,8 +20,7 @@ env:
 
 jobs:
   # fmt 是硬门禁（债务已清零）。
-  # clippy 只作建议：仓库仍有大量存量警告，用 `-D warnings` 门禁会让 CI 长期红灯。
-  # 警告照常打在日志里。清完之后把 `-- -D warnings` 加回 clippy 那一步即可恢复成硬门禁。
+  # 普通 clippy 警告仍作建议；异步持锁类安全 lint 单独阻塞，不批量放宽存量债。
   lint:
     name: Lint & Format
     runs-on: ubuntu-latest
@@ -41,8 +40,8 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Clippy (advisory)
-        run: cargo clippy --workspace --all-targets --locked
+      - name: Clippy (safety gate; other warnings advisory)
+        run: cargo clippy --workspace --all-targets --locked -- -D clippy::await_holding_lock -D clippy::await_holding_refcell_ref
 
   # 真正阻断的快速门禁：能不能编译。放最前面，编译不过就没必要跑测试。
   check:
@@ -84,8 +83,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake pkg-config build-essential
 
-      # checkpoint_manager 的测试共用全局环境变量（STAR_FILE_HISTORY_DIR_OVERRIDE 等），
-      # 并行跑会互相把对方的 override 删掉，必须串行。
+      # checkpoint 测试已改为任务局部注入；其余 settings/thinking 等共享状态
+      # 尚未全量隔离，整套库测试仍串行，不能据单个模块修复就放开并发。
       - name: Run unit tests
         run: cargo test --workspace --lib -- --test-threads=1
 
