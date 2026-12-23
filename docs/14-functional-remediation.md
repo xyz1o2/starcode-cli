@@ -36,6 +36,8 @@
 
 2026-12-24 接续时分支 sc-dev-m、HEAD `602900f5839bd05228c65592301e9f83b452e86c`，工作区干净，旧代码、测试与文档首版已在现有提交中。接续过程中共享工作区被外部推进到 `418b6c5f2e690db5009a05d3d871faaa2e207de1`，包含本轮代码与测试；本 worker 没有执行提交、推送或切换分支。以下记录区分此次实际运行结果与初始基线。
 
+终版整理期间共享 HEAD 再由外部推进到 `27f24708fc34674d73c98b19491e9387cae457e5`，纳入此前文档与更严格竞态断言；仍非本 worker 提交。本次最后补充验证记录保留为工作区改动，不重写外部提交历史。
+
 所有 Cargo 验证使用 `--locked --offline --target-dir <TEMP>/starcode-functional-audit-20261223-597a322e/target`，复用已无运行者占用的独立 TEMP 缓存；子进程显式传 `STAR_CONFIG_DIR`，不安装依赖、不修改真实用户配置、不访问外部业务服务。日志保留在同一个 TEMP 目录，不能作为仓库唯一证据，行为和数量同时写入本文。
 
 | 实际命令（省略上述公共 Cargo 参数） | 数量 / 退出码 | 证据 |
@@ -57,6 +59,9 @@
 | `cargo test --lib core::tools::tool_registry -- --test-threads=1` / `headless_hook_tests` | 各 0 项，exit 0，不计验收 | 前者无同名模块测试；后者 `cfg(all(test, unix))` 在 Windows 不编译 |
 | `cargo check --workspace --all-targets --locked --offline` | exit 0 | `continue-check-final.log` |
 | `cargo fmt --all -- --check` | exit 0 | `continue-fmt-final.log` |
+| `cargo test --lib p1_registered_mcp_completion_race -- --test-threads=1` | 1 passed，exit 0，0.47 秒 | `continue-race-final.log`；正常/isError/协议错误与四次同时完成/取消竞争，远端只调用一次 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D clippy::await_holding_lock -D clippy::await_holding_refcell_ref` | exit 0 | `continue-clippy-final.log`；存量 advisory warnings 保留，没有启用全量 `-D warnings` |
+| `python <TEMP>/check_continue_docs.py` | 5 文件、79 相对链接、0 broken，exit 0 | SUMMARY、README 与第 10/12/14 章目标文件存在；不等同所有站内锚点验收 |
 
 新增 headless 三格式测试实际执行 12 次 CLI，使用回环 HTTP provider 返回公开 fixture；另测并发新会话、A/B `-d` 保存、CLI 所有者互斥/强制退出释放、remote cancel 保存与再次恢复。确定性保存失败用目录代替 `.latest` 文件，任务完成后持久化失败必可见，适用于 Windows 管理员权限；没有以只读属性声称覆盖写失败。
 
@@ -71,7 +76,7 @@
 | F3 | `tools/mcp_tool.rs::refresh_runtime`、`core/tools/tool_registry.rs`、`core/tools/tool_search.rs`、`agent/tool_executor.rs`、`agent/agent_core.rs` | manager 按来源完整替换；schema 和 ToolSearch live/frozen 同步撤销，模型工具缓存随 generation 更新。McpRefresh 不得命中旧结果缓存，其它工具缓存加入 registry generation；刷新整体预算 65 秒 |
 | F4 | `core/config/storage.rs`、`settings_manager.rs`、`runtime_bootstrap.rs`、`external_configs.rs`、`core/plugins/mod.rs`、`extensions/registry.rs`、prompts/secure-storage/permission 路径 | 全局文件统一 `Storage::global_star_dir()`；非空 STAR_CONFIG_DIR 不混读旧默认根，空/未设置仍走默认。不自动迁移真实默认根；外部兼容默认读取在 custom-root 下隔离，显式外部根仍尊重。有效权限 settings 坏 JSON/读失败阻止 runtime 启动 |
 | F5 | `entry.rs::run` | 所有早期与交互/headless 分发前一次解析 `-d`，相对 `-d` 从调用者 cwd 解析，后续相对文件参数相对所选 cwd。非法目录直接非零失败；无 `-d` 保持原 cwd |
-| F6 | `entry.rs`、`agent/workflows/star_agent.rs`、`utils/session_manager.rs` | UUID 身份代替秒级时间戳；三格式共用 lease/保存。新会话仅非空开关开启保存（`0/false/off` 关闭），resume 总保存同一 canonical ID。stream-json result 增加 task_is_error/persistence，保存失败 session_id 为 null、is_error=true；text/jsonl 保留正文协议并通过 stderr/非零退出暴露写失败 |
+| F6 | `entry.rs`、`agent/workflows/star_agent.rs`、`utils/session_manager.rs` | UUID 身份代替秒级时间戳；三格式共用 lease/保存。新会话在设置 STAR_HEADLESS_SESSION 时开启保存（`0/false/off` 关闭，空值沿用已设置语义），resume 总保存同一 canonical ID。stream-json result 增加 task_is_error/persistence，保存失败 session_id 为 null、is_error=true；text/jsonl 保留正文协议并通过 stderr/非零退出暴露写失败 |
 
 刷新策略：本地配置/插件解析失败保持上一完整快照；进入远端发现阶段先撤 MCP schema，禁止新派发，失败服务清空工具/resources/prompts，健康服务统一发布。已派发请求持有原连接，可完成或被原 owner 取消；旧 wrapper 在 manager 撤销后不能新派发。ToolSearch 与模型 schema 均由 registry 当前代数装配，内建工具保留。插件初始化错误在 headless 仍沿用“错误可见后继续主任务”契约，不能把它当作插件初始化成功。
 
