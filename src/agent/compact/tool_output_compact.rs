@@ -59,23 +59,60 @@ impl ToolResultBudget {
             }
         }
 
+        let mut output = result.to_string();
+        let line_count = output.lines().count();
+        if line_count > self.max_lines_per_result {
+            output = Self::truncate_lines(&output, self.max_lines_per_result, line_count);
+        }
+
+        if output.chars().count() > self.max_chars_per_result {
+            output = Self::truncate_chars(&output, self.max_chars_per_result);
+        }
+
+        output
+    }
+
+    /// 以头尾预览替代只保留开头，避免丢掉命令结论和错误摘要。
+    fn truncate_lines(result: &str, max_lines: usize, line_count: usize) -> String {
+        let omitted = line_count.saturating_sub(max_lines);
+        let marker = format!("... ({} lines omitted) ...", omitted);
+        let available = max_lines.saturating_sub(1);
+        if available == 0 {
+            return marker;
+        }
+
         let lines: Vec<&str> = result.lines().collect();
+        let head_count = available.div_ceil(2);
+        let tail_count = available.saturating_sub(head_count);
+        let mut output = lines[..head_count].join("\n");
+        output.push('\n');
+        output.push_str(&marker);
+        if tail_count > 0 {
+            output.push('\n');
+            output.push_str(&lines[lines.len() - tail_count..].join("\n"));
+        }
+        output
+    }
 
-        if lines.len() > self.max_lines_per_result {
-            let kept = &lines[..self.max_lines_per_result];
-            let omitted = lines.len() - self.max_lines_per_result;
-            let mut output = kept.join("\n");
-            output.push_str(&format!("\n... ({} lines omitted)", omitted));
-            return output;
+    /// 按 Unicode 字符头尾截断，避免 UTF-8 字节边界 panic 并保留尾部信息。
+    fn truncate_chars(result: &str, max_chars: usize) -> String {
+        let total_chars = result.chars().count();
+        let omitted = total_chars.saturating_sub(max_chars);
+        let marker = format!("... ({} chars omitted) ...", omitted);
+        let marker_chars = marker.chars().count();
+        if max_chars <= marker_chars {
+            return marker.chars().take(max_chars).collect();
         }
 
-        if result.len() > self.max_chars_per_result {
-            let truncated: String = result.chars().take(self.max_chars_per_result).collect();
-            let omitted = result.len() - self.max_chars_per_result;
-            return format!("{}... ({} chars omitted)", truncated, omitted);
-        }
-
-        result.to_string()
+        let available = max_chars - marker_chars;
+        let head_count = available.div_ceil(2);
+        let tail_count = available.saturating_sub(head_count);
+        let head: String = result.chars().take(head_count).collect();
+        let tail: String = result
+            .chars()
+            .skip(total_chars.saturating_sub(tail_count))
+            .collect();
+        format!("{}{}{}", head, marker, tail)
     }
 
     /// 兼容旧接口（不指定工具名称）
@@ -263,5 +300,43 @@ impl CompactStrategy for ToolOutputCompactStrategy {
 
     fn priority(&self) -> u32 {
         100 // 高优先级，首先应用
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolResultBudget;
+
+    #[test]
+    fn line_budget_keeps_the_tail_of_command_output() {
+        let mut output = String::new();
+        for index in 0..1_001 {
+            output.push_str(&format!("line-{index}\n"));
+        }
+        output.push_str("FINAL-ERROR-SUMMARY");
+
+        let enforced = ToolResultBudget::new().enforce(&output, Some("Bash"));
+
+        assert!(enforced.starts_with("line-0"));
+        assert!(enforced.contains("FINAL-ERROR-SUMMARY"));
+        assert!(enforced.contains("lines omitted"));
+        assert!(enforced.lines().count() <= 1_000);
+    }
+
+    #[test]
+    fn character_budget_is_utf8_safe_and_keeps_both_edges() {
+        let output = format!("开头{}结尾", "内容".repeat(100));
+        let budget = ToolResultBudget {
+            max_chars_per_result: 64,
+            max_lines_per_result: 1_000,
+            exempt_tools: Vec::new(),
+        };
+
+        let enforced = budget.enforce(&output, Some("Bash"));
+
+        assert!(enforced.starts_with("开头"));
+        assert!(enforced.contains("结尾"));
+        assert!(enforced.contains("chars omitted"));
+        assert!(enforced.chars().count() <= 64);
     }
 }

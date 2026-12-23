@@ -231,7 +231,10 @@ fn select_tools_for_turn_with_limit(
     // 评分并选择剩余工具（补足到 k）
     let mut scored_tools: Vec<(f64, &StarTool)> = all_tools
         .iter()
-        .filter(|tool| !selected_names.contains(&tool.function.name))
+        .filter(|tool| {
+            !selected_names.contains(&tool.function.name)
+                && !is_mcp_dynamic_tool(&tool.function.name)
+        })
         .map(|tool| (score_tool_for_turn(tool, user_input, current_turn), tool))
         .collect();
 
@@ -247,20 +250,21 @@ fn select_tools_for_turn_with_limit(
     }
 
     // MCP 动态工具保障：用户显式配置的 MCP 工具绕过短名单限制，始终对 LLM 可见。
-    // 未入选的 MCP 动态工具按分数排序后追加，上限 8 个。
+    // 未入选的 MCP 动态工具按名称稳定追加，上限 8 个。
+    // 工具定义属于 provider prompt 的缓存前缀；不能让每条用户输入的相关性
+    // 评分替换这组工具。长尾相关性由常驻的 ToolSearch 负责发现和加载。
     {
-        let mut unselected_mcp: Vec<(f64, &StarTool)> = scored_tools
+        let mut unselected_mcp: Vec<&StarTool> = all_tools
             .iter()
-            .filter(|(_, t)| {
-                is_mcp_dynamic_tool(&t.function.name) && !selected_names.contains(&t.function.name)
+            .filter(|tool| {
+                is_mcp_dynamic_tool(&tool.function.name)
+                    && !selected_names.contains(&tool.function.name)
             })
-            .map(|(s, t)| (*s, *t))
             .collect();
-        unselected_mcp.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        unselected_mcp.sort_by(|a, b| a.function.name.cmp(&b.function.name));
         const MCP_DYNAMIC_TOOL_QUOTA: usize = 8;
-        for (_, tool) in unselected_mcp.iter().take(MCP_DYNAMIC_TOOL_QUOTA) {
-            if !selected_names.contains(&tool.function.name) {
-                selected_names.insert(tool.function.name.clone());
+        for tool in unselected_mcp.iter().take(MCP_DYNAMIC_TOOL_QUOTA) {
+            if selected_names.insert(tool.function.name.clone()) {
                 selected.push((*tool).clone());
             }
         }
@@ -292,7 +296,7 @@ fn select_tools_for_turn_with_limit(
     selected.sort_by(|a, b| a.function.name.cmp(&b.function.name));
 
     super::ToolSelection {
-        tools: selected.clone(),
+        tools: selected,
         selected_names,
         rationale: format!("shortlist_k={}", k),
         total_tools: all_tools.len(),
@@ -403,18 +407,13 @@ fn score_tool_for_turn(tool: &StarTool, user_input: &str, _current_turn: i32) ->
         score += 10.0;
     }
 
-    // 描述关键词匹配加分（对所有工具生效，MCP 工具依赖此项竞争）
+    // 描述关键词匹配加分（对普通短名单槽位生效；固定 MCP 配额不依赖此项排序）。
     let desc_lower = tool.function.description.to_lowercase();
     for word in input_lower.split_whitespace() {
         if word.len() >= 3 && desc_lower.contains(word) {
             score += 2.5;
             break;
         }
-    }
-
-    // MCP 动态工具基础加成 — 用户显式配置的工具应该更容易被选中
-    if is_mcp_dynamic_tool(tool_name) {
-        score += 2.0;
     }
 
     // 特定工具加分
@@ -580,6 +579,38 @@ mod tests {
 
         let unique: std::collections::HashSet<&String> = names.iter().collect();
         assert_eq!(unique.len(), names.len(), "tools 数组不得包含重复工具");
+    }
+
+    #[test]
+    fn mcp_shortlist_is_stable_across_user_inputs() {
+        let _guard = isolated_sticky_state();
+        let mut tools = wide_tool_set();
+        for index in 0..9 {
+            tools.push(tool(
+                &format!("mcp__server__tool_{index:02}"),
+                &format!("remote capability for topic_{index:02}"),
+            ));
+        }
+
+        let limit = Some(CORE_TOOL_NAMES.len() + 4);
+        let first = select_tools_for_turn_with_limit(&tools, "topic_08", 1, limit);
+        let second = select_tools_for_turn_with_limit(&tools, "topic_07", 1, limit);
+        let first_names: Vec<&str> = first
+            .tools
+            .iter()
+            .filter(|tool| is_mcp_dynamic_tool(&tool.function.name))
+            .map(|tool| tool.function.name.as_str())
+            .collect();
+        let second_names: Vec<&str> = second
+            .tools
+            .iter()
+            .filter(|tool| is_mcp_dynamic_tool(&tool.function.name))
+            .map(|tool| tool.function.name.as_str())
+            .collect();
+
+        assert_eq!(first_names, second_names);
+        assert_eq!(first_names.len(), 8);
+        assert!(!first_names.contains(&"mcp__server__tool_08"));
     }
 
     #[test]

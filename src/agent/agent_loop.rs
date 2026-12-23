@@ -646,9 +646,12 @@ impl Agent {
         let budget = ToolResultBudget::new();
         let mut changed = false;
 
+        // 最近工具批次将在本轮首次送给模型；与过期结果释放保持同一保护窗口，
+        // 避免模型还没读到的结果先被预算裁掉。边界回退到完整 assistant/tool 批次。
+        let protected_from = crate::agent::message_processing::recent_tool_boundary(messages);
         let tool_name_map = Self::collect_tool_name_map(messages);
 
-        for msg in messages.iter_mut() {
+        for msg in messages.iter_mut().take(protected_from) {
             if msg.role == "tool" {
                 if let Some(content) = &msg.content {
                     // 获取工具名称
@@ -658,9 +661,8 @@ impl Agent {
                         .and_then(|id| tool_name_map.get(id))
                         .map(|s| s.as_str());
 
-                    let original_len = content.len();
                     let enforced = budget.enforce(content, tool_name);
-                    if enforced.len() < original_len {
+                    if enforced != *content {
                         msg.content = Some(enforced);
                         changed = true;
                     }
@@ -1481,6 +1483,35 @@ mod tests {
         // 每轮开头都会跑一次，第二次不该再啃一口。
         assert_eq!(release_stale_tool_results_in(&mut messages).0, 0);
         assert_eq!(tool_content(&messages, 1), after_first);
+    }
+
+    #[tokio::test]
+    async fn tool_budget_preserves_recent_batch_until_model_reads_it() {
+        let (agent, _directory) = budget_summary_test_agent().await;
+        let old_output = (0..1_200)
+            .map(|index| format!("old-line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let recent_output = (0..1_200)
+            .map(|index| format!("recent-line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut messages = vec![
+            assistant_call("old", "Bash"),
+            StarMessage::tool("old", old_output),
+        ];
+        for index in 0..3 {
+            let id = format!("recent-{index}");
+            messages.push(assistant_call(&id, "Bash"));
+            messages.push(StarMessage::tool(&id, "small"));
+        }
+        messages.push(assistant_call("latest", "Bash"));
+        messages.push(StarMessage::tool("latest", recent_output.clone()));
+
+        agent.apply_tool_result_budget(&mut messages);
+
+        assert!(tool_content(&messages, 1).contains("lines omitted"));
+        assert_eq!(tool_content(&messages, messages.len() - 1), recent_output);
     }
 
     /// 运行中插入的需求必须进对话 —— 这是「会话运行中我输入需求，它不追加进去」
