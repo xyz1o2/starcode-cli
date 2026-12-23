@@ -493,7 +493,6 @@ mod tests {
         "commands/evolve.rs",
         "commands/evolve/args.rs",
         "commands/evolve/render.rs",
-        "ui/components/tool_render.rs",
     ];
 
     /// `t1(...)` 调用点的单遍词法扫描器。
