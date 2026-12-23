@@ -197,6 +197,12 @@ fn collect_context_files_in_dir(dir: &Path) -> Vec<PathBuf> {
 /// 旧实现把 `collect_context_files` 的返回顺序写成「从高到低」但循环实际是
 /// CWD 优先，等于反着来。
 fn collect_context_files(start_dir: &Path) -> Vec<PathBuf> {
+    if crate::core::config::storage::Storage::has_custom_global_root() {
+        let mut files =
+            collect_context_files_in_dir(&crate::core::config::storage::Storage::global_star_dir());
+        files.extend(collect_context_files_with_home(start_dir, None));
+        return files;
+    }
     collect_context_files_with_home(start_dir, dirs::home_dir().as_deref())
 }
 

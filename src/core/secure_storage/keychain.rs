@@ -42,9 +42,16 @@ pub struct KeychainStorage {
 impl KeychainStorage {
     /// 创建新的钥匙串存储
     pub fn new() -> Self {
-        Self {
-            service_name: "starcode".to_string(),
-        }
+        let service_name = if crate::core::config::storage::Storage::has_custom_global_root() {
+            let root = crate::core::config::storage::Storage::global_star_dir();
+            format!(
+                "starcode-{}",
+                crate::core::utils::paths::sha256_hex(root.to_string_lossy().as_bytes())
+            )
+        } else {
+            "starcode".to_string()
+        };
+        Self { service_name }
     }
 }
 

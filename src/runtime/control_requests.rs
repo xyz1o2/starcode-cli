@@ -234,24 +234,25 @@ pub async fn handle_request(
             last_usage,
             response,
         } => {
-            let (messages, pending_local_context) = agent.session_context_snapshot();
-            let result = crate::utils::session_manager::save_session_snapshot(
-                &id,
-                &history,
-                Some(messages),
-                Some(pending_local_context),
-                last_usage,
-            )
-            .await
-            .map_err(|error| error.to_string());
+            let result = agent.save_owned_session(&id, &history, last_usage).await;
             let _ = response.send(result).await;
         }
         AgentRequest::RestoreSession {
+            lease,
             messages,
             pending_local_context,
         } => {
+            let Some(lease) = lease else {
+                let _ = tx
+                    .send(StreamMessage::SessionRestoreFinished(Err(
+                        "Session restore requires an exclusive lease".to_string(),
+                    )))
+                    .await;
+                return None;
+            };
             agent.hook_once_ledger().reset_session().await;
             agent.replace_session_context(messages, pending_local_context);
+            agent.adopt_session_lease(lease);
             let _ = tx.send(StreamMessage::SessionRestoreFinished(Ok(()))).await;
         }
         AgentRequest::ChangeWorkingDirectory { path, response } => {

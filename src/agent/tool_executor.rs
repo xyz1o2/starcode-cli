@@ -2114,9 +2114,25 @@ impl ToolExecutor {
                     }
                 }
                 if is_mcp_management_tool(name) {
-                    execute_mcp_management_tool(&self.tool_registry, name, &args).await
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(65),
+                        execute_mcp_management_tool(&self.tool_registry, name, &args),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Self::error_result(
+                            "MCP management operation timed out; remote outcome is unknown".into(),
+                        ),
+                    }
                 } else {
-                    execute_mcp_dynamic_tool(&self.tool_registry, name, &args).await
+                    execute_mcp_dynamic_tool(
+                        &self.tool_registry,
+                        name,
+                        &args,
+                        abort_signal.as_ref(),
+                    )
+                    .await
                 }
             } else {
                 Self::error_result(format!("Unknown tool: {}", name).into())
@@ -3536,33 +3552,27 @@ async fn execute_mcp_management_tool(
             }
         }
         "McpRefresh" => {
-            if let Err(e) = mcp_manager.initialize_mcp_servers().await {
-                return ToolResult {
-                    success: false,
-                    output: None,
-                    error: Some(e.to_string()),
+            match crate::tools::mcp_tool::refresh_runtime(
+                &mcp_manager,
+                Some(tool_registry),
+                &config.project_root(),
+            )
+            .await
+            {
+                Ok(()) => ToolResult {
+                    success: true,
+                    output: Some("MCP tools refreshed".into()),
+                    error: None,
                     data: None,
                     llm_content: None,
-                };
-            }
-
-            let errors = mcp_manager.discover_all().await;
-            let server_count = mcp_manager.list_server_names().await.len();
-            let payload = serde_json::json!({
-                "serverCount": server_count,
-                "errors": errors,
-            });
-            ToolResult {
-                success: payload["errors"]
-                    .as_object()
-                    .map(|m| m.is_empty())
-                    .unwrap_or(true),
-                output: Some(
-                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
-                ),
-                error: None,
-                data: Some(payload),
-                llm_content: None,
+                },
+                Err(error) => ToolResult {
+                    success: false,
+                    output: None,
+                    error: Some(error.to_string()),
+                    data: None,
+                    llm_content: None,
+                },
             }
         }
         "McpListResources" => {
@@ -3716,6 +3726,7 @@ async fn execute_mcp_dynamic_tool(
     tool_registry: &Arc<ToolRegistry>,
     name: &str,
     args: &Value,
+    signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> ToolResult {
     let config = tool_registry.get_config();
     let Some(mcp_manager) = config.runtime_mcp_manager() else {
@@ -3748,46 +3759,15 @@ async fn execute_mcp_dynamic_tool(
         args.clone()
     };
 
-    let handle = match mcp_manager
-        .call_tool_cancellable(&server, &tool, arg_payload)
-        .await
-    {
-        Ok(handle) => handle,
-        Err(e) => {
-            return ToolResult {
-                success: false,
-                output: None,
-                error: Some(e.to_string()),
-                data: None,
-                llm_content: None,
-            }
-        }
-    };
-
-    let request_id = handle.id();
-    let task_id = format!("mcp:{}:{}", server, request_id);
-    let owner = config.run_identity(task_id.clone(), None);
-    if let Some(registry) = config.runtime_run_registry() {
-        registry.register(owner.clone(), crate::core::run_identity::RunKind::Mcp);
-    }
-    if let Some(requests) = config.runtime_mcp_requests() {
-        requests
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(task_id.clone(), (server.clone(), request_id));
-    }
-
-    let result = handle.wait().await;
-
-    if let Some(requests) = config.runtime_mcp_requests() {
-        requests
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&task_id);
-    }
-    if let Some(registry) = config.runtime_run_registry() {
-        registry.forget(&task_id, &owner);
-    }
+    let result = crate::tools::mcp_tool::call_registered(
+        &mcp_manager,
+        &server,
+        &tool,
+        arg_payload,
+        signal,
+        Some(&config),
+    )
+    .await;
 
     match result {
         Ok(value) => {

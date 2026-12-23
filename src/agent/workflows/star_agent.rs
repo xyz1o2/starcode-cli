@@ -51,6 +51,7 @@ pub struct TurnRuntimeSnapshot {
 }
 
 pub struct StarAgent {
+    session_lease: Option<crate::utils::session_manager::SessionLease>,
     inner: Agent,
     abort_flag: Arc<AtomicBool>,
     client: StarClient,
@@ -70,6 +71,36 @@ pub struct StarAgent {
 }
 
 impl StarAgent {
+    pub(crate) fn runtime_config(&self) -> Config {
+        (*self.inner.config).clone()
+    }
+    pub(crate) fn adopt_session_lease(
+        &mut self,
+        lease: crate::utils::session_manager::SessionLease,
+    ) {
+        self.session_lease = Some(lease);
+    }
+
+    pub(crate) async fn save_owned_session(
+        &mut self,
+        id: &str,
+        history: &[ChatEntry],
+        usage: Option<crate::types::StarUsage>,
+    ) -> Result<(), String> {
+        // 先拿新租约，写入成功才替换旧所有权；失败不影响当前会话。
+        let lease = match &self.session_lease {
+            Some(lease) if lease.owns(id) => lease.clone(),
+            _ => crate::utils::session_manager::acquire_session_lease(id)
+                .map_err(|error| error.to_string())?,
+        };
+        let (messages, pending) = self.session_context_snapshot();
+        lease
+            .save(id, history, messages, pending, usage)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.session_lease = Some(lease);
+        Ok(())
+    }
     /// worker 启动时把执行侧的沙箱句柄交给 UI。
     pub(crate) fn session_sandbox(&self) -> crate::core::sandbox::session::SessionSandbox {
         self.inner.config.session_sandbox.clone()
@@ -191,27 +222,8 @@ impl StarAgent {
         task_id: &str,
     ) -> Result<bool, String> {
         let config = &self.inner.config;
-        if let Some(rest) = task_id.strip_prefix("mcp:") {
-            let Some((server, id_text)) = rest.rsplit_once(':') else {
-                return Err(format!("Invalid MCP task id: {task_id}"));
-            };
-            let Ok(id) = id_text.parse::<crate::core::mcp::request::RequestId>() else {
-                return Err(format!("Invalid MCP request id: {task_id}"));
-            };
-            let Some(manager) = config.runtime_mcp_manager() else {
-                return Err("MCP manager unavailable".to_string());
-            };
-            let outcome = manager.cancel_request(server, id).await;
-            if let Some(requests) = config.runtime_mcp_requests() {
-                requests
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(task_id);
-            }
-            return Ok(matches!(
-                outcome,
-                crate::core::mcp::request::CancelOutcome::Sent { .. }
-            ));
+        if task_id.starts_with("mcp:") {
+            return crate::tools::mcp_tool::stop_registered(config, task_id).await;
         }
         if crate::core::tools::bash_tasks::is_bash_task_id(task_id) {
             let owner = config.run_identity(task_id, None);
@@ -428,6 +440,7 @@ impl StarAgent {
             approval_mode_lock: Arc::new(Mutex::new(initial_mode.clone())),
             fallback_mcp_manager: None,
             is_mcp_initialized: Arc::new(AtomicBool::new(false)),
+            session_lease: None,
             steering_queue: None,
             steering_signal: None,
             requested_runtime_settings,
@@ -1304,102 +1317,29 @@ impl StarAgent {
     }
 
     pub async fn initialize_mcp(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(manager) = self.inner.runtime_mcp_manager() {
-            manager.initialize_mcp_servers().await?;
-            // 插件带来的 MCP server —— 必须在 `discover_all()` **之前**注册，
-            // 否则它们的工具不会进 registry，`ToolSearch` 搜不到。
-            //
-            // 现场（用户报告）：`/plugin` 装了 exa，`ToolSearch` 也搜到了
-            // 「exa web search」，但真正调用时模型挑的是别的 MCP server
-            // （`mcp__chrome-devtools__navigate_page`）—— exa 的工具
-            // 压根没进 registry。
-            //
-            // 根因：`discover_plugin_mcp_servers()`（读插件 manifest 的
-            // `mcpServers`）与 `initialize_plugin_mcp_servers()`（把解析结果
-            // 注册进 manager）**各自都写好了，但都没有调用者**。插件的
-            // MCP server 从来没接进运行时。
-            //
-            // 这与该类缺陷一致（issue #86154：
-            // "mcp list reports Connected, but ToolSearch finds no
-            // mcp__* tools"）。
-            self.load_plugin_mcp_servers(manager.as_ref()).await;
-            let errs = manager.discover_all().await;
-            self.inner.refresh_mcp_tools().await;
-            self.is_mcp_initialized.store(true, Ordering::SeqCst);
-            if errs.is_empty() {
-                return Ok(());
-            }
-            let details = errs
-                .into_iter()
-                .map(|(server, err)| format!("{}: {}", server, err))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(format!("MCP discover failed: {}", details).into());
-        }
-
-        if self.fallback_mcp_manager.is_none() {
-            let manager = Arc::new(crate::core::mcp::MCPManager::new());
-            manager.initialize_mcp_servers().await?;
-            self.fallback_mcp_manager = Some(manager);
-        }
-
-        if let Some(manager) = &self.fallback_mcp_manager {
-            // 插件 MCP server 同样必须在 `discover_all()` 之前注册。
-            // 以前只有上面的 runtime manager 分支做了这一步，走 fallback 的
-            // 会话里插件的工具不存在 —— 与 `ecf28da` 修掉的主路径故障同型。
-            self.load_plugin_mcp_servers(manager.as_ref()).await;
-            let errs = manager.discover_all().await;
-            self.is_mcp_initialized.store(true, Ordering::SeqCst);
-            self.inner.refresh_mcp_tools().await;
-            if errs.is_empty() {
-                Ok(())
-            } else {
-                let details = errs
-                    .into_iter()
-                    .map(|(server, err)| format!("{}: {}", server, err))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                Err(format!("MCP discover failed: {}", details).into())
-            }
+        let manager = if let Some(manager) = self.inner.runtime_mcp_manager() {
+            manager
         } else {
-            Err("MCP initialization failed".into())
-        }
-    }
-
-    /// 把**插件**声明的 MCP server 注册进 manager。
-    ///
-    /// 插件的 MCP 配置来自插件自己的 manifest（`.star-plugin/plugin.json`
-    /// 等）的 `mcpServers` 字段 —— 与 `.mcp.json` / `.star/mcp.json` 是
-    /// **不同的来源**，运行时以前只读后者，所以插件的 server 永远进不来。
-    ///
-    /// 失败不中断整个初始化：插件的 MCP 配错了不该让其它 server 也起不来。
-    async fn load_plugin_mcp_servers(&self, manager: &crate::core::mcp::MCPManager) {
-        let project_root = self.inner.config.project_root().clone();
-        let servers = match crate::core::plugins::discover_plugin_mcp_servers(&project_root).await {
-            Ok(servers) => servers,
-            Err(error) => {
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[MCP] plugin MCP discovery failed: {error}"
-                ));
-                return;
-            }
+            self.fallback_mcp_manager
+                .get_or_insert_with(|| Arc::new(crate::core::mcp::MCPManager::new()))
+                .clone()
         };
-        if servers.is_empty() {
-            return;
-        }
-        match manager.initialize_plugin_mcp_servers(servers).await {
-            Ok(()) => {
-                crate::utils::logging::append_debug_log_line("[MCP] plugin MCP servers registered")
-            }
-            // 除 debug 日志外升级为 warn：这是一条用户可感知的功能缺口
-            // （"/plugin 显示已装但调不着"），只留在 debug 日志里排障成本太高。
-            Err(error) => {
-                log::warn!("failed to register plugin MCP servers: {error}");
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[MCP] failed to register plugin MCP servers: {error}"
-                ));
-            }
-        }
+        let registry = self.inner.runtime_tool_registry();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(65),
+            crate::tools::mcp_tool::refresh_runtime(
+                &manager,
+                registry.as_deref(),
+                &self.inner.config.project_root(),
+            ),
+        )
+        .await
+        .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+            "MCP initialization timed out; discovery is incomplete".into()
+        })?;
+        self.is_mcp_initialized
+            .store(result.is_ok(), Ordering::SeqCst);
+        result
     }
 
     pub fn is_mcp_ready(&self) -> bool {

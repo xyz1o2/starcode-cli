@@ -67,6 +67,7 @@ mod tests {
 
         fn context(&mut self) -> StreamingSessionContext<'_> {
             StreamingSessionContext {
+                mcp_control: None,
                 tx: &self.tx,
                 rx: &mut self.rx,
                 bus_rx: &mut self.bus_rx,
@@ -831,6 +832,7 @@ async fn wait_for_stream_retry(
 }
 
 pub struct StreamingSessionContext<'a> {
+    pub mcp_control: Option<crate::core::config::Config>,
     pub tx: &'a mpsc::Sender<StreamMessage>,
     pub rx: &'a mut mpsc::Receiver<AgentRequest>,
     pub bus_rx: &'a mut Option<broadcast::Receiver<Message>>,
@@ -855,6 +857,7 @@ impl StreamingSessionContext<'_> {
         subagent_tasks: Option<crate::agent::subagent::tasks::SharedSubagentTasks>,
     ) -> StreamingRequestContext<'_> {
         StreamingRequestContext {
+            mcp_control: self.mcp_control.clone(),
             tx: self.tx,
             message_id: self.message_id,
             user_message: self.user_message,
@@ -1008,6 +1011,7 @@ pub async fn run_streaming_session(
     if let Some(gs) = agent.runtime_global_state() {
         gs.set_current_message_id(Some(context.message_id)).await;
     }
+    context.mcp_control = Some(agent.runtime_config());
     let mut retry_policy = crate::runtime::stream_retry::StreamRetryPolicy::default();
     let result = loop {
         // 在 agent 被流独占借用之前取得共享任务注册表。

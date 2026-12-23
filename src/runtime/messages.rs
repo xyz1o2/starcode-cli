@@ -509,6 +509,7 @@ pub enum AgentRequest {
     },
     /// 恢复已加载且验证过的原生会话上下文和待注入本地命令输出。
     RestoreSession {
+        lease: Option<crate::utils::session_manager::SessionLease>,
         messages: Vec<crate::types::StarMessage>,
         pending_local_context: Vec<String>,
     },

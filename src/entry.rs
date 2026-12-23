@@ -13,6 +13,61 @@ use std::sync::Arc;
 
 use crate::types::{ChatEntry, StarUsage};
 
+#[cfg(test)]
+mod p1_persistence_tests {
+    use super::*;
+    #[test]
+    fn p1_headless_identity_and_save_failure_are_observable_for_each_format() {
+        assert_eq!(headless_persistent_id(None, "unique-a", None), None);
+        assert_eq!(
+            headless_persistent_id(Some("old-compatible"), "unused", Some("0")),
+            Some("old-compatible".into())
+        );
+        let a = headless_persistent_id(None, "unique-a", Some("1")).unwrap();
+        let b = headless_persistent_id(None, "unique-b", Some("1")).unwrap();
+        assert_ne!(a, b, "concurrent runs cannot share a second-based ID");
+        for format in [
+            HeadlessOutputFormat::StreamJson,
+            HeadlessOutputFormat::Text,
+            HeadlessOutputFormat::Jsonl,
+        ] {
+            for cancelled in [false, true] {
+                let mut report = HeadlessReport {
+                    persistence_requested: true,
+                    task_is_error: Some(cancelled),
+                    ..Default::default()
+                };
+                let task = if cancelled {
+                    Err("task cancelled".into())
+                } else {
+                    Ok(())
+                };
+                let result = finish_headless_persistence(
+                    &mut report,
+                    &a,
+                    Err("deterministic target failure".into()),
+                    task,
+                );
+                assert!(result.is_err());
+                assert!(report.session_id.is_none());
+                assert!(report.persistence_error.is_some());
+                let mut events = Vec::new();
+                report.finish(&format, &result, |value| events.push(value));
+                if matches!(format, HeadlessOutputFormat::StreamJson) {
+                    let last = events.last().unwrap();
+                    assert_eq!(last["type"], "result");
+                    assert_eq!(last["is_error"], true);
+                    assert_eq!(last["task_is_error"], cancelled);
+                    assert_eq!(last["persistence"]["saved"], false);
+                    assert!(last["session_id"].is_null());
+                } else {
+                    assert!(events.is_empty());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Manage MCP (Model Context Protocol) servers
@@ -188,36 +243,29 @@ async fn resolve_resume_session(requested_id: &str) -> Result<ResolvedResumeSess
         requested_id.to_string()
     };
 
-    match crate::utils::session_manager::load_session(&exact_id).await {
-        Ok(session) => {
-            let lease = crate::utils::session_manager::acquire_session_lease(&exact_id)
-                .map_err(|error| error.to_string())?;
-            Ok(ResolvedResumeSession {
-                id: exact_id,
-                session,
-                _lease: lease,
-            })
-        }
-        Err(exact_error) if requested_id != "latest" && !exact_id.starts_with("auto-") => {
-            let fallback_id = format!("auto-{}", exact_id);
-            match crate::utils::session_manager::load_session(&fallback_id).await {
-                Ok(session) => {
-                    let lease = crate::utils::session_manager::acquire_session_lease(&fallback_id)
-                        .map_err(|error| error.to_string())?;
-                    Ok(ResolvedResumeSession {
-                        id: fallback_id,
-                        session,
-                        _lease: lease,
-                    })
-                }
-                Err(_) => Err(format!(
-                    "Failed to load session '{}': {}",
-                    exact_id, exact_error
-                )),
-            }
-        }
-        Err(error) => Err(format!("Failed to load session '{}': {}", exact_id, error)),
+    let resolve = async |id: String| -> Result<ResolvedResumeSession, String> {
+        let lease = crate::utils::session_manager::acquire_session_lease(&id)
+            .map_err(|error| error.to_string())?;
+        let session = crate::utils::session_manager::load_session(&id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(ResolvedResumeSession {
+            id,
+            session,
+            _lease: lease,
+        })
+    };
+    // 只有目标文件不存在时才允许历史 auto- 别名回退。
+    if requested_id != "latest"
+        && !exact_id.starts_with("auto-")
+        && !crate::core::utils::paths::current_project_star_dir()
+            .join("sessions")
+            .join(format!("{exact_id}.json"))
+            .exists()
+    {
+        return resolve(format!("auto-{exact_id}")).await;
     }
+    resolve(exact_id).await
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -242,6 +290,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         CliArgs::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
     };
 
+    // 所有依赖项目的入口共用一次目录解析；后续相对路径均相对该目录。
+    if args.directory != "." {
+        std::env::set_current_dir(&args.directory)?;
+    }
+    args.directory = ".".to_string();
     if run_early_subcommand(args.command.take(), &args.directory).await? {
         return Ok(());
     }
@@ -575,8 +628,10 @@ async fn run_cli(
         // Interactive mode: initialize terminal first, then agent in background
         let initial_message = args.message.join(" ");
         let initial_session_id = resumed_session.as_ref().map(|resolved| resolved.id.clone());
+        let mut initial_lease = None;
         let initial_session = resumed_session.map(|resolved| {
             eprintln!("Resumed session: {}", resolved.id);
+            initial_lease = Some(resolved._lease);
             resolved.session
         });
         let initial_history = initial_session
@@ -655,6 +710,9 @@ async fn run_cli(
 
                 if let Some((messages, pending_local_context)) = restored_context2 {
                     agent.replace_session_context(messages, pending_local_context);
+                }
+                if let Some(lease) = initial_lease {
+                    agent.adopt_session_lease(lease);
                 }
 
                 crate::utils::logging::append_agent_log_line("[INIT] StarAgent::new completed");
@@ -753,6 +811,9 @@ struct HeadlessReport {
     model: String,
     usage: Option<StarUsage>,
     emitted_error: Option<String>,
+    persistence_requested: bool,
+    persistence_error: Option<String>,
+    task_is_error: Option<bool>,
 }
 
 impl Default for HeadlessReport {
@@ -763,6 +824,9 @@ impl Default for HeadlessReport {
             model: String::new(),
             usage: None,
             emitted_error: None,
+            persistence_requested: false,
+            persistence_error: None,
+            task_is_error: None,
         }
     }
 }
@@ -796,6 +860,9 @@ impl HeadlessReport {
             "type": "result", "is_error": outcome.is_err(),
             "duration_ms": self.started.elapsed().as_millis() as u64,
             "usage": self.usage, "cost_usd": cost, "session_id": self.session_id,
+            "task_is_error": self.task_is_error.unwrap_or(outcome.is_err()),
+            "persistence": {"requested": self.persistence_requested,
+                "saved": self.session_id.is_some(), "error": self.persistence_error},
         });
         if let Err(error) = outcome {
             let detail = error.to_string();
@@ -914,40 +981,8 @@ async fn run_headless_stream_json(
         entries.push(ChatEntry::assistant(final_response.clone()));
     }
 
-    // 会话落盘：headless 之前只有 `--resume` 时才写。
-    //
-    // 现在默认**也**写 —— 外部 harness 跑完一次就能 `--resume` 接着聊，或者事后
-    // 读回完整对话。这是外部 harness 场景下最基本的能力。
-    //
-    // 但它有个副作用：headless 的会话会混进用户的会话列表，`/continue` 可能
-    // 捡到一次 headless 运行。所以**新建**的 headless 会话默认不落盘，需要
-    // 显式开 `STAR_HEADLESS_SESSION=1`；`--resume` 指定的会话照旧写回
-    // （那是用户点名要续的）。
-    let persist_new_session = std::env::var("STAR_HEADLESS_SESSION")
-        .ok()
-        .map(|v| {
-            let v = v.trim().to_lowercase();
-            !(v == "0" || v == "false" || v == "off")
-        })
-        .unwrap_or(false);
-
-    let session_id = resumed_session_id.map(str::to_string).or_else(|| {
-        persist_new_session.then(|| format!("headless-{}", chrono::Local::now().timestamp()))
-    });
-    report.session_id = session_id;
-    if let Some(id) = report.session_id.as_deref() {
-        snapshot_history.push(ChatEntry::user(prompt.to_string()));
-        snapshot_history.extend(entries.iter().cloned());
-        let (messages, pending_local_context) = agent.session_context_snapshot();
-        let _ = crate::utils::session_manager::save_session_snapshot(
-            id,
-            snapshot_history,
-            Some(messages),
-            Some(pending_local_context),
-            report.usage.clone(),
-        )
-        .await;
-    }
+    snapshot_history.push(ChatEntry::user(prompt));
+    snapshot_history.extend(entries);
 
     // 主流程跑完后再收几轮 inbox —— 外部 harness 批准工具 / 追加消息的窗口。
     // 必须**在** result 行之前：result 是终态信号，harness 看到它就知道
@@ -1192,7 +1227,7 @@ async fn approve_via_bus(
 /// 外部 harness 发的消息是对话的一部分，不是另起一段。
 async fn run_remote_message(
     agent: &mut crate::agent::StarAgent,
-    session_id: Option<&str>,
+    _session_id: Option<&str>,
     message: &str,
 ) -> (String, Option<crate::types::StarUsage>) {
     use futures::StreamExt;
@@ -1256,14 +1291,6 @@ async fn run_remote_message(
         entries.push(ChatEntry::assistant(final_response.clone()));
     }
 
-    if let Some(id) = session_id {
-        let mut history = vec![ChatEntry::user(message.to_string())];
-        history.extend(entries);
-        let _ =
-            crate::utils::session_manager::save_session_snapshot(id, &history, None, None, None)
-                .await;
-    }
-
     let detail = if final_response.trim().is_empty() {
         "已处理（无输出）".to_string()
     } else {
@@ -1296,7 +1323,20 @@ async fn process_prompt_headless(
         .as_ref()
         .and_then(|resolved| resolved.session.last_usage.clone());
 
-    report.session_id = resumed_session_id.clone();
+    let persistent_id = headless_persistent_id(
+        resumed_session_id.as_deref(),
+        config.session_id(),
+        std::env::var("STAR_HEADLESS_SESSION").ok().as_deref(),
+    );
+    report.persistence_requested = persistent_id.is_some();
+    let lease = match &resumed_session {
+        Some(resolved) => Some(resolved._lease.clone()),
+        None => persistent_id
+            .as_deref()
+            .map(crate::utils::session_manager::acquire_session_lease)
+            .transpose()
+            .map_err(|error| -> Box<dyn std::error::Error> { error })?,
+    };
     let project_root = config.target_dir().clone();
     let mut agent = crate::agent::StarAgent::new_with_provider(
         api_key,
@@ -1320,6 +1360,9 @@ async fn process_prompt_headless(
         agent.replace_session_context(messages, pending_local_context);
     }
 
+    if let Some(lease) = lease {
+        agent.adopt_session_lease(lease);
+    }
     let interrupt = session.get_or_init(tokio::sync::Notify::new);
     // MCP 挂了不该让整个 headless 运行失败（用户可能根本没配 MCP），但完全
     // 吞掉会让"工具突然不可用"无法排查——把失败记进 agent.log 并在输出里提示。
@@ -1373,28 +1416,15 @@ async fn process_prompt_headless(
                 .as_ref()
                 .map(|bus| bus.unchecked_action_count())
                 .unwrap_or(0);
-            // Process the user message
+            snapshot_history.push(ChatEntry::user(prompt));
             let (chat_entries, latest_usage) = agent
                 .process_user_message_with_usage(prompt)
                 .await
                 .map_err(|e| e as Box<dyn std::error::Error>)?;
-
+            snapshot_history.extend(chat_entries.iter().cloned());
+            report.usage = latest_usage.or(restored_usage);
             if abort.load(Ordering::SeqCst) {
                 return Err(headless_cancelled());
-            }
-            if let Some(id) = resumed_session_id {
-                snapshot_history.push(ChatEntry::user(prompt));
-                snapshot_history.extend(chat_entries.iter().cloned());
-                let (messages, pending_local_context) = agent.session_context_snapshot();
-                crate::utils::session_manager::save_session_snapshot(
-                    &id,
-                    &snapshot_history,
-                    Some(messages),
-                    Some(pending_local_context),
-                    latest_usage.or(restored_usage),
-                )
-                .await
-                .map_err(|error| -> Box<dyn std::error::Error> { error })?;
             }
 
             match output_format {
@@ -1449,7 +1479,55 @@ async fn process_prompt_headless(
     .await;
     // 该 agent 不再复用，唤醒最后一轮仍在轮询共享标志的 watcher。
     agent.abort();
+    report.task_is_error = Some(outcome.is_err());
+    if let Some(id) = persistent_id.as_deref() {
+        let saved = agent
+            .save_owned_session(id, &snapshot_history, report.usage.clone())
+            .await;
+        return finish_headless_persistence(report, id, saved, outcome);
+    }
     outcome
+}
+
+/// 所有输出格式共用唯一会话身份；不再以秒级时间戳生成文件名。
+fn headless_persistent_id(
+    resumed: Option<&str>,
+    unique_id: &str,
+    setting: Option<&str>,
+) -> Option<String> {
+    resumed.map(str::to_owned).or_else(|| {
+        setting
+            .filter(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                )
+            })
+            .map(|_| format!("headless-{unique_id}"))
+    })
+}
+
+fn finish_headless_persistence(
+    report: &mut HeadlessReport,
+    id: &str,
+    saved: Result<(), String>,
+    outcome: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match saved {
+        Ok(()) => {
+            report.session_id = Some(id.to_owned());
+            outcome
+        }
+        Err(error) => {
+            report.session_id = None;
+            report.persistence_error = Some(error.clone());
+            let detail = match outcome {
+                Ok(()) => format!("Session persistence failed: {error}"),
+                Err(task) => format!("{task}; session persistence failed: {error}"),
+            };
+            Err(detail.into())
+        }
+    }
 }
 
 /// 已启动的 agent 流背后有独立任务；中断时仍须驱动它交还上下文和用量。

@@ -14,6 +14,24 @@ use tokio_util::sync::CancellationToken;
 pub(crate) enum ToolReply {
     Result(Value),
     ProtocolError(Value),
+    Controlled(Arc<FixtureControl>),
+}
+
+pub(crate) struct FixtureControl {
+    pub tools: tokio::sync::RwLock<Vec<Value>>,
+    pub fail_list: std::sync::atomic::AtomicBool,
+    pub release: tokio::sync::Notify,
+}
+impl Default for FixtureControl {
+    fn default() -> Self {
+        Self {
+            tools: tokio::sync::RwLock::new(vec![
+                json!({"name":"inspect","description":"Fixture","inputSchema":{"type":"object"}}),
+            ]),
+            fail_list: std::sync::atomic::AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -56,17 +74,36 @@ async fn respond(
             "protocolVersion": "2024-11-05", "capabilities": {},
             "serverInfo": {"name": "fixture", "version": "1"}
         }),
+        Some("tools/list") if matches!(&reply, ToolReply::Controlled(_)) => {
+            let ToolReply::Controlled(control) = &reply else {
+                unreachable!()
+            };
+            if control.fail_list.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(json_response(
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"fixture list failure"}}),
+                ));
+            }
+            json!({"tools":control.tools.read().await.clone()})
+        }
+        Some("resources/list") => json!({"resources":[]}),
+        Some("prompts/list") => json!({"prompts":[]}),
         Some("tools/list") => json!({"tools": [{
             "name": "inspect", "description": "Local regression fixture",
             "inputSchema": {"type": "object"}
         }]}),
-        Some("notifications/initialized") => {
+        Some("notifications/initialized" | "notifications/cancelled") => {
             return Ok(Response::builder()
                 .status(202)
                 .body(Full::new(Bytes::new()))
                 .expect("fixture notification response"));
         }
         Some("tools/call") => match reply {
+            ToolReply::Controlled(control) => {
+                if message["params"]["arguments"]["wait"] == true {
+                    control.release.notified().await;
+                }
+                json!({"content":[{"type":"text","text":"fixture complete"}],"isError":false})
+            }
             ToolReply::Result(value) => value,
             ToolReply::ProtocolError(error) => {
                 return Ok(json_response(

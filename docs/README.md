@@ -43,6 +43,8 @@ StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，�
 | 运行自省与受控进化 | [第 13 章 运行自省与受控自我进化](13-runtime-self-evolution.md) | Runtime Journal、确定性诊断、反思去噪、受控 playbook 与 `/evolve` 入口 |
 | 附录 | [历史归档说明](archive/README.md) | 已结案调查、事故记录、一次性计划与历史验证快照（附 20 篇归档索引） |
 
+当前功能审查与六项 P1 修复状态见[第 14 章 功能审查与修复验收](14-functional-remediation.md)；原始发现独立归档，避免混淆初始基线与修复后状态。
+
 ## 1.4 章节与文件命名
 
 - 第 2–13 章文件统一命名为 `docs/NN-<主题>.md`；第 1 章使用 `docs/README.md` 作为 mdBook 首页。

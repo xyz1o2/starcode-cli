@@ -28,11 +28,9 @@ pub struct TrustedFolders {
 
 impl TrustedFolders {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let home_dir = dirs::home_dir().ok_or("Could not find home directory")?;
-        Self::from_file_path(crate::core::utils::paths::star_path(
-            &home_dir,
-            TRUSTED_FOLDERS_FILENAME,
-        ))
+        Self::from_file_path(
+            crate::core::config::storage::Storage::global_star_dir().join(TRUSTED_FOLDERS_FILENAME),
+        )
     }
 
     fn from_file_path(file_path: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {

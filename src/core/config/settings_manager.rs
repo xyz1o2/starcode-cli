@@ -324,10 +324,11 @@ fn test_user_settings_path() -> Option<PathBuf> {
 
 impl SettingsManager {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let home_dir = dirs::home_dir().ok_or("Could not find home directory")?;
         let user_settings_path = match test_user_settings_path() {
             Some(path) => path,
-            None => crate::core::utils::paths::star_path(&home_dir, "user-settings.json"),
+            None => {
+                crate::core::config::storage::Storage::global_star_dir().join("user-settings.json")
+            }
         };
         let cwd = std::env::current_dir()?;
         let project_root = crate::core::utils::paths::resolve_project_root(&cwd);

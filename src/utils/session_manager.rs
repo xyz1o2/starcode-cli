@@ -173,9 +173,21 @@ pub async fn save_session_snapshot(
 ///
 /// 两次写盘都走原子写：崩溃或并发读取只会看到上一份完整快照，不会出现半截 JSON。
 pub async fn save_session_record(session: &Session) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let lease = acquire_session_lease(&session.id)?;
+    save_session_record_owned(session, &lease).await
+}
+
+/// 写入者必须拥有目标会话；即使调用方绕过 UI，也不能覆盖另一进程的快照。
+async fn save_session_record_owned(
+    session: &Session,
+    lease: &SessionLease,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let dir = sessions_dir()?;
     tokio::fs::create_dir_all(&dir).await?;
     let p = session_path(&session.id)?;
+    if lease.path != p {
+        return Err("Session lease does not own the requested snapshot".into());
+    }
 
     let serialized = serde_json::to_string_pretty(session)?;
     crate::core::utils::atomic_file::atomic_write_async(&p, serialized.as_bytes()).await?;
@@ -203,13 +215,49 @@ pub async fn load_session(id: &str) -> Result<Session, Box<dyn Error + Send + Sy
 }
 
 /// 持有同一会话的进程级独占锁；文件句柄关闭（包括进程退出）时由 OS 自动释放。
-pub(crate) struct SessionLease {
-    _file: std::fs::File,
+#[derive(Clone, Debug)]
+pub struct SessionLease {
+    _file: std::sync::Arc<std::fs::File>,
+    path: PathBuf,
 }
 
-pub(crate) fn acquire_session_lease(
+impl SessionLease {
+    pub(crate) fn owns(&self, id: &str) -> bool {
+        session_path(id).is_ok_and(|path| path == self.path)
+    }
+
+    pub(crate) async fn save(
+        &self,
+        id: &str,
+        history: &[ChatEntry],
+        messages: Vec<StarMessage>,
+        pending: Vec<String>,
+        usage: Option<StarUsage>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        save_session_record_owned(
+            &Session {
+                id: id.to_string(),
+                created_at: chrono::Utc::now().timestamp(),
+                chat_history: history.to_vec(),
+                agent_messages: Some(messages),
+                pending_local_context: Some(pending),
+                last_usage: usage,
+            },
+            self,
+        )
+        .await
+    }
+}
+
+pub fn acquire_session_lease_in(
+    directory: &Path,
     id: &str,
 ) -> Result<SessionLease, Box<dyn Error + Send + Sync>> {
+    let path = session_path_in(directory, id)?;
+    acquire_session_lease_at(&path.with_extension("lock"), id)
+}
+
+pub fn acquire_session_lease(id: &str) -> Result<SessionLease, Box<dyn Error + Send + Sync>> {
     let path = session_path(id)?;
     let lock_path = path.with_extension("lock");
     acquire_session_lease_at(&lock_path, id)
@@ -234,7 +282,10 @@ fn acquire_session_lease_at(
             id
         )
     })?;
-    Ok(SessionLease { _file: file })
+    Ok(SessionLease {
+        _file: std::sync::Arc::new(file),
+        path: lock_path.with_extension("json"),
+    })
 }
 
 pub(crate) async fn load_session_in(

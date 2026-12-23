@@ -312,11 +312,10 @@ static CACHED: OnceLock<ExternalConfigs> = OnceLock::new();
 pub fn load() -> &'static ExternalConfigs {
     CACHED.get_or_init(|| {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        load_with_overrides(
-            dirs::home_dir().as_deref(),
-            &cwd,
-            ConfigDirOverrides::from_env(),
-        )
+        let home = (!crate::core::config::storage::Storage::has_custom_global_root())
+            .then(dirs::home_dir)
+            .flatten();
+        load_with_overrides(home.as_deref(), &cwd, ConfigDirOverrides::from_env())
     })
 }
 

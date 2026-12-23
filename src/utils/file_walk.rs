@@ -44,9 +44,8 @@ pub const VCS_DIRS: [&str; 6] = [
 
 /// 全局忽略文件 `~/.star/ignore`，不存在则返回 `None`。
 pub fn global_ignore_file() -> Option<PathBuf> {
-    dirs::home_dir()
-        .map(|home| crate::core::utils::paths::star_path(&home, "ignore"))
-        .filter(|path| path.exists())
+    let path = crate::core::config::storage::Storage::global_star_dir().join("ignore");
+    path.exists().then_some(path)
 }
 
 /// 项目级忽略文件 `<root>/.starignore`，不存在则返回 `None`。

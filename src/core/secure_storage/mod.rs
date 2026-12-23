@@ -93,7 +93,10 @@ impl SecureStorageManager {
             StorageBackend::Keychain => Box::new(KeychainStorage::new()),
             StorageBackend::PlainText => {
                 let path = config.storage_path.clone().unwrap_or_else(|| {
-                    crate::core::utils::paths::DEFAULT_SECURE_STORAGE_PATH.to_string()
+                    crate::core::config::storage::Storage::global_star_dir()
+                        .join("secure_storage.json")
+                        .to_string_lossy()
+                        .into_owned()
                 });
                 Box::new(PlainTextStorage::new(&path))
             }
@@ -104,7 +107,10 @@ impl SecureStorageManager {
                     Box::new(keychain)
                 } else {
                     let path = config.storage_path.clone().unwrap_or_else(|| {
-                        crate::core::utils::paths::DEFAULT_SECURE_STORAGE_PATH.to_string()
+                        crate::core::config::storage::Storage::global_star_dir()
+                            .join("secure_storage.json")
+                            .to_string_lossy()
+                            .into_owned()
                     });
                     Box::new(PlainTextStorage::new(&path))
                 }

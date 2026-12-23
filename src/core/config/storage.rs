@@ -13,6 +13,10 @@ pub struct Storage {
 }
 
 impl Storage {
+    pub(crate) fn has_custom_global_root() -> bool {
+        env::var_os("STAR_CONFIG_DIR")
+            .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+    }
     /// 解析项目状态目录。
     ///
     /// 优先使用最近的 Git 根，避免从子目录启动时在每层各建一个 `.star`；非 Git
@@ -283,6 +287,7 @@ impl Storage {
             Some(configured) => env::current_dir()
                 .map(|cwd| cwd.join(&configured))
                 .unwrap_or(configured),
+            None if Self::has_custom_global_root() => Self::global_star_dir().join("compat/claude"),
             None => home_dir().unwrap_or_else(env::temp_dir).join(CLAUDE_DIR),
         };
         root.join("skills")

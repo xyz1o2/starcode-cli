@@ -84,6 +84,7 @@ pub enum StreamingRequestOutcome {
 }
 
 pub struct StreamingRequestContext<'a> {
+    pub mcp_control: Option<crate::core::config::Config>,
     pub tx: &'a mpsc::Sender<StreamMessage>,
     pub message_id: u64,
     pub user_message: &'a str,
@@ -177,9 +178,16 @@ pub async fn handle_streaming_request(
             StreamingRequestOutcome::Continue
         }
         Some(AgentRequest::StopBackgroundAgent { task_id }) => {
-            let result = match context.subagent_tasks.as_ref() {
-                Some(tasks) => tasks.lock().await.request_stop(&task_id),
-                None => Err("Background task registry unavailable".to_string()),
+            let result = if task_id.starts_with("mcp:") {
+                match context.mcp_control.as_ref() {
+                    Some(config) => crate::tools::mcp_tool::stop_registered(config, &task_id).await,
+                    None => Err("MCP control unavailable".to_string()),
+                }
+            } else {
+                match context.subagent_tasks.as_ref() {
+                    Some(tasks) => tasks.lock().await.request_stop(&task_id),
+                    None => Err("Background task registry unavailable".to_string()),
+                }
             };
             let _ = context
                 .tx
@@ -559,16 +567,7 @@ pub async fn apply_deferred_context_actions(
                 last_usage,
                 response,
             } => {
-                let (messages, pending_local_context) = agent.session_context_snapshot();
-                let result = crate::utils::session_manager::save_session_snapshot(
-                    &id,
-                    &history,
-                    Some(messages),
-                    Some(pending_local_context),
-                    last_usage,
-                )
-                .await
-                .map_err(|error| error.to_string());
+                let result = agent.save_owned_session(&id, &history, last_usage).await;
                 let _ = response.send(result).await;
             }
             DeferredContextAction::RunSubtask {
@@ -940,6 +939,7 @@ mod tests {
                 task_id: "background-a".into(),
             }),
             StreamingRequestContext {
+                mcp_control: None,
                 tx: &tx,
                 message_id: 7,
                 user_message: "lead turn remains active",
@@ -1003,6 +1003,7 @@ mod tests {
                 },
             )),
             StreamingRequestContext {
+                mcp_control: None,
                 tx: &tx,
                 message_id: 7,
                 user_message: "test",
@@ -1051,6 +1052,7 @@ mod tests {
                 message: "只分析，不要改文件".into(),
             }),
             StreamingRequestContext {
+                mcp_control: None,
                 tx: &tx,
                 message_id: 7,
                 user_message: "test",
@@ -1105,6 +1107,7 @@ mod tests {
                 response: response_tx,
             }),
             StreamingRequestContext {
+                mcp_control: None,
                 tx: &tx,
                 message_id: 9,
                 user_message: "test",
@@ -1150,10 +1153,12 @@ mod tests {
         let outcome = handle_streaming_request(
             &mut deferred,
             Some(AgentRequest::RestoreSession {
+                lease: None,
                 messages: Vec::new(),
                 pending_local_context: Vec::new(),
             }),
             StreamingRequestContext {
+                mcp_control: None,
                 tx: &tx,
                 message_id: 7,
                 user_message: "fixture turn",
@@ -1196,6 +1201,7 @@ mod tests {
             &mut deferred,
             Some(AgentRequest::LoadConfiguredProviders),
             StreamingRequestContext {
+                mcp_control: None,
                 tx: &tx,
                 message_id: 7,
                 user_message: "test",

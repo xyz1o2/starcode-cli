@@ -149,6 +149,7 @@ pub async fn process_message(
         agent,
         &mut deferred,
         crate::runtime::streaming_session::StreamingSessionContext {
+            mcp_control: None,
             tx: context.tx,
             rx: context.rx,
             bus_rx: context.bus_rx,

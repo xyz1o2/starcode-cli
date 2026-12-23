@@ -105,6 +105,9 @@ fn project_dot_mcp_path() -> Option<PathBuf> {
 
 /// 用户级 `~/.claude.json`。
 fn user_claude_json_path() -> Option<PathBuf> {
+    if crate::core::config::storage::Storage::has_custom_global_root() {
+        return None;
+    }
     let home = dirs::home_dir()?;
     let path = home.join(crate::core::utils::paths::CLAUDE_JSON_FILE);
     path.exists().then_some(path)

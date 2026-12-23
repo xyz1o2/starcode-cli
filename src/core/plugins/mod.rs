@@ -60,7 +60,11 @@ pub fn plugins_dir(project_root: &Path) -> PathBuf {
 }
 
 pub fn plugins_dir_scoped(project_root: &Path, scope: &str) -> PathBuf {
-    scope_storage(project_root, scope).extensions_dir()
+    if scope == SCOPE_USER {
+        crate::core::config::storage::Storage::global_star_dir().join("extensions")
+    } else {
+        scope_storage(project_root, scope).extensions_dir()
+    }
 }
 
 pub fn manifest_path(project_root: &Path) -> PathBuf {
@@ -68,7 +72,7 @@ pub fn manifest_path(project_root: &Path) -> PathBuf {
 }
 
 pub fn manifest_path_scoped(project_root: &Path, scope: &str) -> PathBuf {
-    scope_storage(project_root, scope).extensions_config_path()
+    plugins_dir_scoped(project_root, scope).join("star-extension.json")
 }
 
 async fn ensure_parent(path: &Path) -> Result<(), String> {

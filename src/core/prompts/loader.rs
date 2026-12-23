@@ -34,7 +34,9 @@ fn external_prompt_dirs() -> Vec<PathBuf> {
         }
     }
 
-    if let Some(home) = dirs::home_dir() {
+    if crate::core::config::storage::Storage::has_custom_global_root() {
+        dirs.push(crate::core::config::storage::Storage::global_star_dir().join("prompts"));
+    } else if let Some(home) = dirs::home_dir() {
         dirs.push(
             home.join(crate::core::utils::paths::STARCODE_DIR)
                 .join("prompts"),

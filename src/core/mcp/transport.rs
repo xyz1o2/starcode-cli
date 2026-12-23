@@ -63,6 +63,7 @@ impl Transport for StdioTransport {
         let env = self.config.env.clone().unwrap_or_default();
 
         let mut cmd = Command::new(cmd_str);
+        cmd.kill_on_drop(true);
         cmd.args(args);
         cmd.envs(env);
         cmd.stdin(Stdio::piped());

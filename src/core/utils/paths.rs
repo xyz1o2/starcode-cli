@@ -511,6 +511,10 @@ pub fn star_dir_at(root: &Path) -> PathBuf {
 
 /// 给定根目录下 `.star/<relative>` 路径（直接拼接，不解析/上溯项目根）。
 pub fn star_path(root: &Path, relative: &str) -> PathBuf {
+    // home 是全局层；旧调用方仍传 home 时也必须遵循自定义配置根。
+    if dirs::home_dir().as_deref() == Some(root) {
+        return crate::core::config::storage::Storage::global_star_dir().join(relative);
+    }
     star_dir_at(root).join(relative)
 }
 

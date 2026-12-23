@@ -32,396 +32,394 @@ fn resolve_tool_call(
     Ok(())
 }
 
+/// 服务表只保护映射；网络等待使用各服务自己的锁，互不阻塞。
+#[derive(Clone)]
 pub struct MCPManager {
-    servers: Arc<RwLock<HashMap<String, MCPServer>>>,
+    pub(crate) refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) refreshing: Arc<std::sync::atomic::AtomicBool>,
+    servers: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<MCPServer>>>>>,
     plugin_server_names: Arc<RwLock<Vec<String>>>,
+    requests: Arc<std::sync::Mutex<HashMap<RequestId, (String, MCPServer)>>>,
+}
+
+pub(crate) async fn bounded<T>(
+    operation: impl std::future::Future<Output = Result<T, McpError>>,
+) -> Result<T, McpError> {
+    tokio::time::timeout(std::time::Duration::from_secs(60), operation)
+        .await
+        .map_err(|_| -> McpError {
+            "MCP operation exceeded 60 seconds; remote outcome is unknown".into()
+        })?
 }
 
 impl MCPManager {
     pub fn new() -> Self {
-        MCPManager {
+        Self {
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             servers: Arc::new(RwLock::new(HashMap::new())),
             plugin_server_names: Arc::new(RwLock::new(Vec::new())),
+            requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
+    async fn server(&self, name: &str) -> Result<Arc<tokio::sync::Mutex<MCPServer>>, McpError> {
+        self.servers
+            .read()
+            .await
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("Server {name} not found").into())
+    }
+
     pub async fn add_server(&self, config: MCPServerConfig) -> Result<(), McpError> {
-        let server = MCPServer::new(config.clone());
-        let mut servers = self.servers.write().await;
-        servers.insert(config.name.clone(), server);
+        self.servers.write().await.insert(
+            config.name.clone(),
+            Arc::new(tokio::sync::Mutex::new(MCPServer::new(config))),
+        );
         Ok(())
     }
-
-    pub async fn remove_server(&self, server_name: &str) -> Result<(), McpError> {
-        let mut servers = self.servers.write().await;
-        servers.remove(server_name);
+    pub async fn remove_server(&self, name: &str) -> Result<(), McpError> {
+        self.servers.write().await.remove(name);
         Ok(())
     }
-
-    pub async fn get_server(&self, server_name: &str) -> Option<MCPServer> {
-        let servers = self.servers.read().await;
-        servers.get(server_name).cloned()
+    pub async fn get_server(&self, name: &str) -> Option<MCPServer> {
+        let server = self.server(name).await.ok()?;
+        let snapshot = server.lock().await.clone();
+        Some(snapshot)
     }
-
-    /// 拆 `mcp__<server>__<tool>` 工具名，**按注册表消歧**。
-    ///
-    /// 见 `core::mcp::split_mcp_tool_name_disambiguated`：普通 server 恰好
-    /// 长成插件前缀形（真叫 `plugin_x_y`）时，前缀猜出的 `plugin:x:y` 不在
-    /// 注册表，此时退回原始段。要拿"与注册键一致的 server 名"，执行路径
-    /// 统统走这里，不要对 `core::mcp::split_mcp_tool_name` 的结果直接
-    /// `call_tool`。
     pub async fn split_mcp_tool_name(&self, name: &str) -> Option<(String, String)> {
         let servers = self.servers.read().await;
         crate::core::mcp::split_mcp_tool_name_disambiguated(name, &|n| servers.contains_key(n))
     }
-
-    pub async fn get_cached_tools(&self, server_name: &str) -> Option<Vec<MCPTool>> {
-        let servers = self.servers.read().await;
-        servers.get(server_name).map(|s| s.tools.clone())
+    pub async fn get_cached_tools(&self, name: &str) -> Option<Vec<MCPTool>> {
+        Some(self.get_server(name).await?.tools.clone())
+    }
+    pub async fn get_cached_resources(&self, name: &str) -> Option<Vec<MCPResource>> {
+        Some(self.get_server(name).await?.resources.clone())
+    }
+    pub async fn get_cached_prompts(&self, name: &str) -> Option<Vec<MCPPrompt>> {
+        Some(self.get_server(name).await?.prompts.clone())
     }
 
-    pub async fn get_cached_resources(&self, server_name: &str) -> Option<Vec<MCPResource>> {
-        let servers = self.servers.read().await;
-        servers.get(server_name).map(|s| s.resources.clone())
-    }
-
-    pub async fn get_cached_prompts(&self, server_name: &str) -> Option<Vec<MCPPrompt>> {
-        let servers = self.servers.read().await;
-        servers.get(server_name).map(|s| s.prompts.clone())
-    }
-
+    /// 各服务并发发现，总等待不随服务数线性累积；失败服务撤销缓存。
     pub async fn discover_all(&self) -> HashMap<String, String> {
-        let names = self.list_server_names().await;
-        let mut errors: HashMap<String, String> = HashMap::new();
-        for name in names {
-            let mut servers = self.servers.write().await;
-            let Some(srv) = servers.get_mut(&name) else {
-                continue;
-            };
-            if let Err(e) = srv.discover().await {
-                errors.insert(name.clone(), e.to_string());
+        let entries: Vec<_> = self
+            .servers
+            .read()
+            .await
+            .iter()
+            .map(|(n, s)| (n.clone(), s.clone()))
+            .collect();
+        futures::future::join_all(entries.into_iter().map(|(name, server)| async move {
+            let result = bounded(async { server.lock().await.discover().await }).await;
+            if result.is_err() {
+                let mut server = server.lock().await;
+                server.tools.clear();
+                server.resources.clear();
+                server.prompts.clear();
             }
-        }
-        errors
+            result.err().map(|error| (name, error.to_string()))
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
     }
-
-    pub async fn restart_server(&self, server_name: &str) -> Result<(), McpError> {
-        let mut servers = self.servers.write().await;
-        let server = servers
-            .get_mut(server_name)
-            .ok_or_else(|| format!("Server {} not found", server_name))?;
-        server.disconnect().await;
-        server.discover().await?;
-        Ok(())
+    pub async fn restart_server(&self, name: &str) -> Result<(), McpError> {
+        bounded(async {
+            let server = self.server(name).await?;
+            let mut server = server.lock().await;
+            server.disconnect().await;
+            server.discover().await
+        })
+        .await
     }
-
     pub async fn call_tool(
         &self,
-        server_name: &str,
-        tool_name: &str,
-        arguments: serde_json::Value,
+        name: &str,
+        tool: &str,
+        args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
-        let mut servers = self.servers.write().await;
-        let server = servers
-            .get_mut(server_name)
-            .ok_or_else(|| format!("Server {} not found", server_name))?;
-
-        // 刷新失败必须**让这次调用失败**，不能吞掉。
-        //
-        // 以前是 `let _ = server.refresh_tools().await;`：刷新失败后接着用
-        // **空/过期缓存**判断工具存在与否，于是"刷新失败"（连不上、协议
-        // 错误、权限问题）被报成 "Tool X not found in server Y" —— 一个
-        // 看起来像"这个 server 没有这个工具"的结论，实际是"我们没问成"。
-        // 现在刷新错误按原样带出去，工具是否存在只在刷新成功后才判断。
-        let refresh = server.refresh_tools().await;
-        resolve_tool_call(server_name, tool_name, refresh, server.get_tools())?;
-
-        // `MCPServer::call_tool` 是唯一的传输重连边界。这里不能再包一层
-        // retry：业务错误已由它区分，且调用结果不确定时重发可能重复副作用。
-        server.call_tool(tool_name, arguments).await
+        let handle = self.call_tool_cancellable(name, tool, args).await?;
+        let id = handle.id();
+        let result = bounded(handle.wait()).await;
+        if result.is_err() {
+            self.cancel_request(name, id).await;
+        }
+        self.finish_request(id);
+        result
     }
-
-    /// 发起带显式 request id 的调用，供上层在等待与取消之间选择。
     pub async fn call_tool_cancellable(
         &self,
-        server_name: &str,
-        tool_name: &str,
-        arguments: serde_json::Value,
+        name: &str,
+        tool: &str,
+        args: serde_json::Value,
     ) -> Result<RequestHandle, McpError> {
-        let mut servers = self.servers.write().await;
-        let server = servers
-            .get_mut(server_name)
-            .ok_or_else(|| format!("未知 MCP server: {}", server_name))?;
-
-        let refresh = server.refresh_tools().await;
-        resolve_tool_call(server_name, tool_name, refresh, server.get_tools())?;
-        server.begin_tool_call(tool_name, arguments).await
-    }
-
-    /// 按 server 名和 request id 取消请求；未知 server / 连接不可用一律返回远端未知。
-    pub async fn cancel_request(&self, server_name: &str, id: RequestId) -> CancelOutcome {
-        let server = {
-            let servers = self.servers.read().await;
-            servers.get(server_name).cloned()
-        };
-        let Some(server) = server else {
-            return CancelOutcome::Unavailable {
-                id,
-                reason: format!("未知 MCP server: {}；远端状态未知", server_name),
-            };
-        };
-
-        let outcome = server.cancel_request(id).await;
-        if let CancelOutcome::Unavailable { reason, .. } = &outcome {
-            let message = format!("取消请求失败: {}；远端状态未知", reason);
-            let mut servers = self.servers.write().await;
-            if let Some(target) = servers.get_mut(server_name) {
-                target.mark_remote_unknown(&message);
-            }
+        if self.refreshing.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("MCP refresh in progress; retry discovery after it finishes".into());
         }
-        outcome
+        bounded(async {
+            let shared = self.server(name).await?;
+            let mut server = shared.lock().await;
+            let refresh = server.refresh_tools().await;
+            resolve_tool_call(name, tool, refresh, server.get_tools())?;
+            // 等锁/刷新期间服务可能被撤销，派发前再次核对同一代映射。
+            if self.refreshing.load(std::sync::atomic::Ordering::Acquire)
+                || !self
+                    .servers
+                    .read()
+                    .await
+                    .get(name)
+                    .is_some_and(|current| Arc::ptr_eq(current, &shared))
+            {
+                return Err("MCP server was removed or replaced before dispatch".into());
+            }
+            let handle = server.begin_tool_call(tool, args).await?;
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle.id(), (name.to_string(), server.clone()));
+            Ok(handle)
+        })
+        .await
     }
-
-    pub async fn request_status(&self, server_name: &str, id: RequestId) -> Option<RequestStatus> {
-        let server = {
-            let servers = self.servers.read().await;
-            servers.get(server_name).cloned()
-        }?;
-        server.request_status(id)
+    pub(crate) fn finish_request(&self, id: RequestId) {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
-
+    pub async fn cancel_request(&self, name: &str, id: RequestId) -> CancelOutcome {
+        let captured = self
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .filter(|(n, _)| n == name)
+            .map(|(_, s)| s.clone());
+        let server = match captured {
+            Some(s) => Some(s),
+            None => self.get_server(name).await,
+        };
+        match server {
+            Some(server) => server.cancel_request(id).await,
+            None => CancelOutcome::Unavailable {
+                id,
+                reason: format!("Server {name} unavailable; remote outcome is unknown"),
+            },
+        }
+    }
+    pub async fn request_status(&self, name: &str, id: RequestId) -> Option<RequestStatus> {
+        let captured = self
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .filter(|(n, _)| n == name)
+            .map(|(_, s)| s.clone());
+        match captured {
+            Some(s) => s.request_status(id),
+            None => self.get_server(name).await?.request_status(id),
+        }
+    }
     pub async fn get_prompt(
         &self,
-        server_name: &str,
-        prompt_name: &str,
-        arguments: Option<serde_json::Value>,
+        name: &str,
+        prompt: &str,
+        args: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, McpError> {
-        let mut servers = self.servers.write().await;
-        let server = servers
-            .get_mut(server_name)
-            .ok_or_else(|| format!("Server {} not found", server_name))?;
-        server.get_prompt(prompt_name, arguments).await
+        bounded(async {
+            self.server(name)
+                .await?
+                .lock()
+                .await
+                .get_prompt(prompt, args)
+                .await
+        })
+        .await
     }
-
     pub async fn read_resource(
         &self,
-        server_name: &str,
+        name: &str,
         uri: &str,
     ) -> Result<Vec<MCPResourceContent>, McpError> {
-        let mut servers = self.servers.write().await;
-        let server = servers
-            .get_mut(server_name)
-            .ok_or_else(|| format!("Server {} not found", server_name))?;
-        server.read_resource(uri).await
+        bounded(async {
+            self.server(name)
+                .await?
+                .lock()
+                .await
+                .read_resource(uri)
+                .await
+        })
+        .await
     }
-
-    pub async fn list_tools(&self, server_name: &str) -> Result<Vec<MCPTool>, McpError> {
-        let mut servers = self.servers.write().await;
-        let server = servers
-            .get_mut(server_name)
-            .ok_or_else(|| format!("Server {} not found", server_name))?;
-        server.refresh_tools().await?;
-        Ok(server.tools.clone())
+    pub async fn list_tools(&self, name: &str) -> Result<Vec<MCPTool>, McpError> {
+        bounded(async {
+            let shared = self.server(name).await?;
+            let mut s = shared.lock().await;
+            s.refresh_tools().await?;
+            Ok(s.tools.clone())
+        })
+        .await
     }
-
-    pub async fn list_resources(&self, server_name: &str) -> Result<Vec<MCPResource>, McpError> {
-        let mut servers = self.servers.write().await;
-        let server = servers
-            .get_mut(server_name)
-            .ok_or_else(|| format!("Server {} not found", server_name))?;
-        server.refresh_resources().await?;
-        Ok(server.resources.clone())
+    pub async fn list_resources(&self, name: &str) -> Result<Vec<MCPResource>, McpError> {
+        bounded(async {
+            let shared = self.server(name).await?;
+            let mut s = shared.lock().await;
+            s.refresh_resources().await?;
+            Ok(s.resources.clone())
+        })
+        .await
     }
-
-    pub async fn list_prompts(&self, server_name: &str) -> Result<Vec<MCPPrompt>, McpError> {
-        let mut servers = self.servers.write().await;
-        let server = servers
-            .get_mut(server_name)
-            .ok_or_else(|| format!("Server {} not found", server_name))?;
-        server.refresh_prompts().await?;
-        Ok(server.prompts.clone())
+    pub async fn list_prompts(&self, name: &str) -> Result<Vec<MCPPrompt>, McpError> {
+        bounded(async {
+            let shared = self.server(name).await?;
+            let mut s = shared.lock().await;
+            s.refresh_prompts().await?;
+            Ok(s.prompts.clone())
+        })
+        .await
     }
-
     pub async fn register_plugin_server(&self, config: MCPServerConfig) -> Result<(), McpError> {
         let name = config.name.clone();
         if !name.starts_with(PLUGIN_MCP_SERVER_PREFIX) {
             return Err(format!(
-                "Plugin MCP server name must start with '{}', got: {}",
-                PLUGIN_MCP_SERVER_PREFIX, name
+                "Plugin MCP server name must start with {PLUGIN_MCP_SERVER_PREFIX}, got: {name}"
             )
             .into());
         }
-
-        let server = MCPServer::new(config);
-        let mut servers = self.servers.write().await;
-        servers.insert(name.clone(), server);
-
-        let mut plugin_names = self.plugin_server_names.write().await;
-        if !plugin_names.contains(&name) {
-            plugin_names.push(name);
+        self.add_server(config).await?;
+        let mut names = self.plugin_server_names.write().await;
+        if !names.contains(&name) {
+            names.push(name);
         }
-
         Ok(())
     }
-
-    pub async fn unregister_plugin_server(&self, server_name: &str) -> Result<(), McpError> {
-        let mut servers = self.servers.write().await;
-        servers.remove(server_name);
-
-        let mut plugin_names = self.plugin_server_names.write().await;
-        plugin_names.retain(|n| n != server_name);
-
+    pub async fn unregister_plugin_server(&self, name: &str) -> Result<(), McpError> {
+        self.remove_server(name).await?;
+        self.plugin_server_names.write().await.retain(|n| n != name);
         Ok(())
     }
-
     pub async fn unregister_all_plugin_servers(&self) -> Result<(), McpError> {
-        let plugin_names = self.plugin_server_names.read().await;
-        let names: Vec<String> = plugin_names.clone();
-        drop(plugin_names);
-
+        let names = std::mem::take(&mut *self.plugin_server_names.write().await);
         let mut servers = self.servers.write().await;
-        for name in &names {
-            servers.remove(name);
+        for name in names {
+            servers.remove(&name);
         }
-
-        let mut plugin_names = self.plugin_server_names.write().await;
-        plugin_names.clear();
-
         Ok(())
     }
-
     pub async fn list_plugin_server_names(&self) -> Vec<String> {
-        let plugin_names = self.plugin_server_names.read().await;
-        plugin_names.clone()
+        self.plugin_server_names.read().await.clone()
     }
-
-    pub async fn is_plugin_server(&self, server_name: &str) -> bool {
-        server_name.starts_with(PLUGIN_MCP_SERVER_PREFIX)
+    pub async fn is_plugin_server(&self, name: &str) -> bool {
+        name.starts_with(PLUGIN_MCP_SERVER_PREFIX)
     }
-
     pub async fn initialize_plugin_mcp_servers(
         &self,
         servers: Vec<crate::core::plugins::ResolvedPluginMcpServer>,
     ) -> Result<(), McpError> {
-        // 逐 server 容错：以前一个 `register_plugin_server` 失败就 `?` 短路，
-        // 一个坏 manifest 连累**所有**后续插件server 不注册（现场看不到任何
-        // server，只知道"failed"）。现在失败的名字收集进错误信息，其余照常注册。
-        let mut failures: Vec<String> = Vec::new();
+        // 完整来源快照：空列表也撤销先前插件，不保留已卸载能力。
+        let mut next = HashMap::new();
         for server in servers {
-            let name = server.qualified_name.clone();
-            if let Err(error) = self
-                .register_plugin_server(server.to_mcp_server_config())
-                .await
-            {
-                failures.push(format!("{name}: {error}"));
+            let config = server.to_mcp_server_config();
+            if !config.name.starts_with(PLUGIN_MCP_SERVER_PREFIX) {
+                return Err("Invalid plugin MCP server name".into());
             }
+            next.insert(
+                config.name.clone(),
+                Arc::new(tokio::sync::Mutex::new(MCPServer::new(config))),
+            );
         }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(failures.join("; ").into())
+        let names = next.keys().cloned().collect();
+        let old = std::mem::replace(&mut *self.plugin_server_names.write().await, names);
+        let mut map = self.servers.write().await;
+        for name in old {
+            map.remove(&name);
         }
+        map.extend(next);
+        Ok(())
     }
-
-    /// 装载**所有**作用域的 MCP server（user + project），后者覆盖前者。
-    ///
-    /// 见 `core::mcp::config::load_effective_mcp_config` 的作用域表。只读
-    /// `.star/mcp.json` 的话，用户在外部工具里配好的 server 永远进不了
-    /// registry —— `ToolSearch` 于是搜不到任何 MCP 工具。
     pub async fn initialize_mcp_servers(&self) -> Result<(), McpError> {
-        let cfg = load_effective_mcp_config().await?;
-        self.register_configured_servers(cfg).await
+        self.register_configured_servers(load_effective_mcp_config().await?)
+            .await
     }
-
-    async fn register_configured_servers(
+    pub(crate) async fn register_configured_servers(
         &self,
         cfg: crate::core::mcp::config::WindsurfMcpConfig,
     ) -> Result<(), McpError> {
+        let mut next = HashMap::new();
         for (name, s) in cfg.mcp_servers {
             if s.disabled.unwrap_or(false) {
                 continue;
             }
-
-            let transport_type = s.transport_type.clone().unwrap_or_else(|| {
+            let transport_type = s.transport_type.unwrap_or_else(|| {
                 if s.url.is_some() {
-                    "sse".to_string()
+                    "sse".into()
                 } else {
-                    "stdio".to_string()
+                    "stdio".into()
                 }
             });
-
-            let transport = TransportConfig {
-                transport_type,
-                command: s.command.clone(),
-                args: s.args.clone(),
-                env: s.env.clone(),
-                url: s.url.clone(),
-                headers: s.headers.clone(),
-            };
-            let server_cfg = MCPServerConfig {
+            let config = MCPServerConfig {
                 name: name.clone(),
-                transport,
+                transport: TransportConfig {
+                    transport_type,
+                    command: s.command,
+                    args: s.args,
+                    env: s.env,
+                    url: s.url,
+                    headers: s.headers,
+                },
                 command: None,
                 args: None,
-                env: s.env.clone(),
+                env: None,
                 disabled: s.disabled,
             };
-
-            self.add_server(server_cfg).await?;
+            next.insert(
+                name,
+                Arc::new(tokio::sync::Mutex::new(MCPServer::new(config))),
+            );
         }
-
+        let plugins = self.plugin_server_names.read().await.clone();
+        let mut map = self.servers.write().await;
+        map.retain(|name, _| plugins.contains(name));
+        map.extend(next);
         Ok(())
     }
-
     pub async fn list_server_names(&self) -> Vec<String> {
-        let servers = self.servers.read().await;
-        let mut out: Vec<String> = servers.keys().cloned().collect();
-        out.sort();
-        out
+        let mut names: Vec<_> = self.servers.read().await.keys().cloned().collect();
+        names.sort();
+        names
     }
-
     pub async fn discover_all_mcp_skills(&self) -> Vec<(String, String)> {
         let names = self.list_server_names().await;
-        let mut all_skills: Vec<(String, String)> = Vec::new();
-
+        let mut out = Vec::new();
         for name in names {
-            let mut servers = self.servers.write().await;
-            let Some(srv) = servers.get_mut(&name) else {
-                continue;
-            };
-            if let Ok(skills) = srv.discover_mcp_skills().await {
-                for (skill_name, content) in skills {
-                    all_skills.push((format!("{}:{}", name, skill_name), content));
+            if let Ok(shared) = self.server(&name).await {
+                if let Ok(skills) =
+                    bounded(async { shared.lock().await.discover_mcp_skills().await }).await
+                {
+                    out.extend(skills.into_iter().map(|(n, c)| (format!("{name}:{n}"), c)));
                 }
             }
         }
-
-        all_skills
+        out
     }
-
     pub async fn get_mcp_skills(&self) -> Vec<(String, String)> {
-        let servers = self.servers.read().await;
-        let mut all_skills: Vec<(String, String)> = Vec::new();
-
-        for (server_name, server) in servers.iter() {
-            for (skill_name, content) in server.get_mcp_skills() {
-                all_skills.push((format!("{}:{}", server_name, skill_name), content.clone()));
+        let mut out = Vec::new();
+        for name in self.list_server_names().await {
+            if let Some(server) = self.get_server(&name).await {
+                out.extend(
+                    server
+                        .get_mcp_skills()
+                        .iter()
+                        .map(|(n, c)| (format!("{name}:{n}"), c.clone())),
+                );
             }
         }
-
-        all_skills
+        out
     }
 }
-
-impl Clone for MCPManager {
-    fn clone(&self) -> Self {
-        MCPManager {
-            servers: Arc::clone(&self.servers),
-            plugin_server_names: Arc::clone(&self.plugin_server_names),
-        }
-    }
-}
-
 impl Default for MCPManager {
     fn default() -> Self {
         Self::new()
@@ -668,7 +666,7 @@ mod call_tool_error_tests {
         {
             let mut servers = manager.servers.write().await;
             let srv = servers.get_mut("srv").expect("server 在册");
-            srv.add_tool(tool("do_thing"));
+            srv.lock().await.add_tool(tool("do_thing"));
         }
         assert_eq!(
             manager.get_cached_tools("srv").await.map(|t| t.len()),

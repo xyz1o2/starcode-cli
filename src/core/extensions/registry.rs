@@ -40,10 +40,7 @@ impl ExtensionRegistryManager {
 
     /// Get the global extensions directory (~/.star/extensions)
     pub fn global_extensions_dir() -> PathBuf {
-        crate::core::utils::paths::star_path(
-            &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
-            "extensions",
-        )
+        crate::core::config::storage::Storage::global_star_dir().join("extensions")
     }
 
     /// Get the project extensions directory (.star/extensions)
@@ -53,10 +50,7 @@ impl ExtensionRegistryManager {
 
     /// Get the marketplace directory (~/.star/marketplace)
     pub fn marketplace_dir() -> PathBuf {
-        crate::core::utils::paths::star_path(
-            &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
-            "marketplace",
-        )
+        crate::core::config::storage::Storage::global_star_dir().join("marketplace")
     }
 
     /// Load the registry from disk

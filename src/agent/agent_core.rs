@@ -661,31 +661,7 @@ impl Agent {
             return;
         };
 
-        let servers = mcp_manager.list_server_names().await;
-        for server_name in servers {
-            match mcp_manager.list_tools(&server_name).await {
-                Ok(tools) => {
-                    for tool in tools {
-                        let registered_name =
-                            crate::core::mcp::mcp_tool_name(&server_name, tool.name.as_str());
-                        tool_registry.register_tool(Arc::new(
-                            crate::tools::mcp_tool::McpToolWrapper::new(
-                                mcp_manager.clone(),
-                                server_name.clone(),
-                                tool,
-                                registered_name,
-                            ),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[MCP] Failed to load tools for server {}: {}",
-                        server_name, e
-                    ));
-                }
-            }
-        }
+        crate::tools::mcp_tool::sync_registry(&mcp_manager, &tool_registry).await;
     }
 
     pub async fn refresh_plugin_tools(&self) {

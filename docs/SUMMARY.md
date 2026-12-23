@@ -29,6 +29,7 @@
 # 第六部分 验证与记录
 
 - [第 12 章 验证记录与需求清单](12-validation-and-requirements.md)
+- [第 14 章 功能审查与修复验收](14-functional-remediation.md)
 
 # 第七部分 运行自省与受控进化
 
@@ -37,6 +38,7 @@
 # 附录 历史归档
 
 - [历史归档说明](archive/README.md)
+- [2026-12-23 sc-dev-m 功能审查原始记录](archive/2026-12-23-functional-audit.zh-CN.md)
 - [2026-11-16 `.code` 多 Agent、Explore 与 `/poor` 源码考察](archive/2026-11-16-reference-agent-explore-poor.md)
 - [2026-11-17 CCB 问题清单核查](archive/2026-11-17-ccb-issue-verification.md)
 - [2026-11-21 MCP 与命令补全离线验收](archive/2026-11-21-mcp-completion-offline-validation.md)

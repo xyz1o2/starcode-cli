@@ -40,6 +40,28 @@ pub struct MCPServer {
     cached_mcp_skills: Vec<(String, String)>,
 }
 
+impl Drop for MCPServer {
+    fn drop(&mut self) {
+        // 撤销服务后仍允许已派发请求完成；最后一个连接所有者才关闭传输。
+        let Some(client) = self
+            .client
+            .as_ref()
+            .filter(|client| Arc::strong_count(client) == 1)
+        else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let client = client.clone();
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    client.lock().await.close().await
+                })
+                .await;
+            });
+        }
+    }
+}
+
 impl MCPServer {
     pub fn new(config: MCPServerConfig) -> Self {
         MCPServer {
