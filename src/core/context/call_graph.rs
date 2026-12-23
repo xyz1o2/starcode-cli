@@ -217,6 +217,17 @@ impl CallGraph {
         self.symbols.get(id)
     }
 
+    /// 返回与符号相连的歧义边数量，供结构查询提示关系并非确定解析。
+    pub fn ambiguous_edge_count_for(&self, symbol_id: SymbolId) -> usize {
+        self.edges
+            .iter()
+            .filter(|edge| {
+                edge.provenance == EdgeProvenance::Ambiguous
+                    && (edge.caller_id == symbol_id || edge.callee_id == symbol_id)
+            })
+            .count()
+    }
+
     /// Get IDs of functions that call this symbol.
     pub fn callers_of(&self, symbol_id: SymbolId) -> Vec<&SymbolDef> {
         self.calls_in

@@ -236,6 +236,8 @@ impl ProjectMapBuildOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProjectMapCacheEntry {
     generated_at_unix: i64,
+    #[serde(default)]
+    generated_at_unix_nanos: u128,
     output: String,
 }
 
@@ -550,11 +552,11 @@ fn generate_project_map(
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                 let ext_lower = ext.to_lowercase();
 
-                scanned_files += 1;
-                if scanned_files > options.max_files {
+                if scanned_files >= options.max_files {
                     file_limit_reached = true;
                     break;
                 }
+                scanned_files += 1;
 
                 let top_level = rel_path
                     .split('/')
@@ -773,9 +775,57 @@ fn now_unix_seconds() -> i64 {
         .as_secs() as i64
 }
 
-fn is_entry_fresh(entry: &ProjectMapCacheEntry, ttl_secs: u64) -> bool {
+fn is_entry_fresh(entry: &ProjectMapCacheEntry, root: &Path, ttl_secs: u64) -> bool {
     let age = now_unix_seconds().saturating_sub(entry.generated_at_unix);
-    age <= ttl_secs as i64
+    if age < 0 || age > ttl_secs as i64 {
+        return false;
+    }
+
+    // Cache only while no project file is newer than its generation timestamp.
+    // A root directory mtime alone misses nested edits, so inspect included files.
+    let Ok(root_metadata) = std::fs::metadata(root) else {
+        return false;
+    };
+    if root_metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|modified| {
+            if entry.generated_at_unix_nanos > 0 {
+                modified.as_nanos() <= entry.generated_at_unix_nanos
+            } else {
+                modified.as_secs() < entry.generated_at_unix as u64
+            }
+        })
+        != Some(true)
+    {
+        return false;
+    }
+    let opts = crate::utils::file_walk::WalkOptions::new()
+        .max_depth(12)
+        .exclude([".star/**", ".git/**"]);
+    crate::utils::file_walk::walk(root, &opts).all(|item| {
+        let Ok(item) = item else {
+            return false;
+        };
+        let Ok(metadata) = item.metadata() else {
+            return false;
+        };
+        metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            // Seconds-only cache timestamps use a strict comparison: same-second
+            // edits invalidate rather than risk returning a stale project map.
+            .map(|modified| {
+                if entry.generated_at_unix_nanos > 0 {
+                    modified.as_nanos() <= entry.generated_at_unix_nanos
+                } else {
+                    modified.as_secs() < entry.generated_at_unix as u64
+                }
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn canonicalize_or_self(path: &Path) -> PathBuf {
@@ -851,7 +901,7 @@ fn load_from_cache(cache_key: &str, root: &Path, ttl_secs: u64) -> Option<String
     {
         let mut cache = map_cache().lock().expect("project map cache lock poisoned");
         if let Some(entry) = cache.get(cache_key) {
-            if is_entry_fresh(entry, ttl_secs) {
+            if is_entry_fresh(entry, root, ttl_secs) {
                 return Some(entry.output.clone());
             }
         }
@@ -864,7 +914,7 @@ fn load_from_cache(cache_key: &str, root: &Path, ttl_secs: u64) -> Option<String
     let disk_path = cache_file_path(root);
     let mut disk_cache = load_disk_cache(&disk_path);
     if let Some(entry) = disk_cache.entries.get(cache_key).cloned() {
-        if is_entry_fresh(&entry, ttl_secs) {
+        if is_entry_fresh(&entry, root, ttl_secs) {
             let mut memory_cache = map_cache().lock().expect("project map cache lock poisoned");
             memory_cache.insert(cache_key.to_string(), entry.clone());
             prune_cache_entries(&mut memory_cache);
@@ -878,8 +928,12 @@ fn load_from_cache(cache_key: &str, root: &Path, ttl_secs: u64) -> Option<String
 }
 
 fn store_cache_entry(cache_key: &str, root: &Path, output: String) {
+    let generated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let entry = ProjectMapCacheEntry {
-        generated_at_unix: now_unix_seconds(),
+        generated_at_unix: generated_at.as_secs() as i64,
+        generated_at_unix_nanos: generated_at.as_nanos(),
         output,
     };
     let ttl_secs = resolved_cache_ttl_secs();
@@ -887,7 +941,7 @@ fn store_cache_entry(cache_key: &str, root: &Path, output: String) {
     {
         let mut memory_cache = map_cache().lock().expect("project map cache lock poisoned");
         memory_cache.insert(cache_key.to_string(), entry.clone());
-        memory_cache.retain(|_, value| is_entry_fresh(value, ttl_secs));
+        memory_cache.retain(|_, value| is_entry_fresh(value, root, ttl_secs));
         prune_cache_entries(&mut memory_cache);
     }
 
@@ -900,7 +954,7 @@ fn store_cache_entry(cache_key: &str, root: &Path, output: String) {
     // 写入时顺手清掉磁盘里过期条目，避免 24 条上限被死缓存占满。
     disk_cache
         .entries
-        .retain(|_, value| is_entry_fresh(value, ttl_secs));
+        .retain(|_, value| is_entry_fresh(value, root, ttl_secs));
     prune_cache_entries(&mut disk_cache.entries);
     persist_disk_cache(&disk_path, &disk_cache);
 }
@@ -967,6 +1021,41 @@ mod tests {
             std::env::current_dir().expect("read process cwd"),
             process_cwd
         );
+    }
+
+    #[test]
+    fn project_map_cache_invalidates_when_a_project_file_changes() {
+        let root = tempfile::tempdir().expect("create project root");
+        let file = root.path().join("a.rs");
+        std::fs::write(&file, "fn before() {}\n").expect("write first version");
+        let generated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock must be after unix epoch");
+        let entry = ProjectMapCacheEntry {
+            generated_at_unix: generated_at.as_secs() as i64,
+            generated_at_unix_nanos: generated_at.as_nanos(),
+            output: "old map".to_string(),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, "fn after() {}\n").expect("modify project file");
+
+        assert!(!is_entry_fresh(&entry, root.path(), u64::MAX));
+    }
+
+    #[test]
+    fn file_limit_summary_counts_only_files_that_were_scanned() {
+        let root = tempfile::tempdir().expect("create project root");
+        std::fs::write(root.path().join("a.rs"), "fn a() {}\n").expect("write first file");
+        std::fs::write(root.path().join("b.rs"), "fn b() {}\n").expect("write second file");
+        let options = ProjectMapBuildOptions {
+            max_files: 1,
+            ..ProjectMapBuildOptions::default()
+        };
+
+        let output = generate_project_map(root.path(), &options).expect("generate project map");
+
+        assert!(output.contains("- scanned_files: 1 (limit: 1)"), "{output}");
+        assert!(output.contains("file scan limit reached"), "{output}");
     }
 
     #[tokio::test]

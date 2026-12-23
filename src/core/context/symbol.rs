@@ -155,6 +155,7 @@ pub fn extract_symbols(
         &mut symbols,
         &mut edges,
         symbol_id_base,
+        None,
     );
 
     Some(FileSymbols {
@@ -173,8 +174,10 @@ fn walk_for_symbols(
     symbols: &mut Vec<SymbolDef>,
     edges: &mut Vec<CallEdge>,
     next_id: &mut SymbolId,
+    enclosing_caller: Option<SymbolId>,
 ) {
     let kind = node.kind();
+    let mut child_caller = enclosing_caller;
 
     // ── Definition extraction ────────────────────────────────────────────
     if let Some(&(_, sym_kind)) = DEF_KINDS.iter().find(|(k, _)| *k == kind) {
@@ -182,9 +185,10 @@ fn walk_for_symbols(
             let start_line = byte_to_line(source, node.start_byte());
             let end_line = byte_to_line(source, node.end_byte());
             let signature = node_text_first_line(node, source);
+            let id = *next_id;
 
             symbols.push(SymbolDef {
-                id: *next_id,
+                id,
                 name,
                 kind: sym_kind,
                 file_path: file_path.to_string(),
@@ -193,29 +197,42 @@ fn walk_for_symbols(
                 signature,
             });
             *next_id += 1;
+
+            // 仅函数/方法作为调用者。caller 随递归参数传递，离开当前 AST
+            // 子树时自然恢复，避免把后续或外层调用挂到最后访问的符号上。
+            if matches!(sym_kind, SymbolKind::Function | SymbolKind::Method) {
+                child_caller = Some(id);
+            }
         }
     }
 
     // ── Call extraction ──────────────────────────────────────────────────
     if CALL_KINDS.contains(&kind) {
-        if let Some(callee_name) = extract_call_name(node, source) {
-            // Find the enclosing function/method to attribute this call to
-            if let Some(caller_sym) = symbols.last() {
-                let line = byte_to_line(source, node.start_byte());
-                edges.push(CallEdge {
-                    caller_id: caller_sym.id,
-                    callee_name,
-                    callee_id: None, // resolved later in cross-file pass
-                    file_path: file_path.to_string(),
-                    line,
-                });
-            }
+        if let (Some(callee_name), Some(caller_id)) =
+            (extract_call_name(node, source), child_caller)
+        {
+            let line = byte_to_line(source, node.start_byte());
+            edges.push(CallEdge {
+                caller_id,
+                callee_name,
+                callee_id: None, // resolved later in cross-file pass
+                file_path: file_path.to_string(),
+                line,
+            });
         }
     }
 
     // Recurse into children
     for child in node.named_children(&mut node.walk()) {
-        walk_for_symbols(&child, source, file_path, symbols, edges, next_id);
+        walk_for_symbols(
+            &child,
+            source,
+            file_path,
+            symbols,
+            edges,
+            next_id,
+            child_caller,
+        );
     }
 }
 
@@ -352,6 +369,29 @@ mod tests {
     ///
     /// explore 的源码片段直接按 `start_line..=end_line` 截取；差一行就会
     /// 把上一行注释或下一行代码带进来。
+    #[test]
+    fn calls_are_attributed_to_their_enclosing_function_only() {
+        let source = "fn outer() {\n    fn inner() { target(); }\n    target();\n}\nfn after() {}\ntarget();\n";
+        let language: Language = tree_sitter_rust::LANGUAGE.into();
+        let mut next_id = 0;
+        let file = extract_symbols(source, "a.rs", "rs", &language, &mut next_id).unwrap();
+
+        let caller_names = file
+            .edges
+            .iter()
+            .map(|edge| {
+                let caller = file
+                    .symbols
+                    .iter()
+                    .find(|symbol| symbol.id == edge.caller_id)
+                    .expect("edge caller must exist");
+                (caller.name.as_str(), edge.callee_name.as_str())
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(caller_names, vec![("inner", "target"), ("outer", "target")]);
+    }
+
     #[test]
     fn symbol_lines_are_one_based_and_match_the_source() {
         let source = "// header\n\nfn first() {}\n\nfn second() {\n    first();\n}\n";

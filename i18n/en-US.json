@@ -85,6 +85,7 @@
   "tool.read_many.invalid_limits": "max_size_per_file and truncate_lines must be positive when provided.",
   "ui.tool.read_many_targets": "{count} files · {path}",
   "ui.tool.read_many_summary": "Read {count} files · {lines} lines",
+  "ui.tool.call_graph_confidence": "Graph confidence",
   "ui.tool.read_many_failed": "{count} failed",
   "ui.tool.read_many_truncated": "{count} truncated",
   "agent.error.compilation_suggestion": "Read the error message carefully. Check syntax, imports, and type annotations. Read the repository instructions and project configuration, then use Bash to run an appropriate scoped check command.",

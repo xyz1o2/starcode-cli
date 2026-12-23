@@ -85,6 +85,7 @@
   "tool.read_many.invalid_limits": "max_size_per_file 和 truncate_lines 如有提供，必须大于零。",
   "ui.tool.read_many_targets": "{count} 个文件 · {path}",
   "ui.tool.read_many_summary": "已读取 {count} 个文件 · {lines} 行",
+  "ui.tool.call_graph_confidence": "调用图置信度",
   "ui.tool.read_many_failed": "{count} 个失败",
   "ui.tool.read_many_truncated": "{count} 个已截断",
   "agent.error.compilation_suggestion": "仔细阅读错误信息，检查语法、导入和类型注解。先阅读仓库说明及项目配置，再通过 Bash 执行范围适当的检查命令。",
