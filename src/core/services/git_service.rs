@@ -447,6 +447,21 @@ fn get_cached_value(
     None
 }
 
+fn set_cached_value(
+    cache: &'static Mutex<HashMap<String, GitCacheEntry>>,
+    key: String,
+    value: Option<String>,
+) {
+    let mut guard = cache.lock().expect("git context cache lock poisoned");
+    guard.insert(
+        key,
+        GitCacheEntry {
+            created_at: Instant::now(),
+            value,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,19 +550,4 @@ mod tests {
         ));
         assert!(!is_permanently_not_a_repo(""));
     }
-}
-
-fn set_cached_value(
-    cache: &'static Mutex<HashMap<String, GitCacheEntry>>,
-    key: String,
-    value: Option<String>,
-) {
-    let mut guard = cache.lock().expect("git context cache lock poisoned");
-    guard.insert(
-        key,
-        GitCacheEntry {
-            created_at: Instant::now(),
-            value,
-        },
-    );
 }

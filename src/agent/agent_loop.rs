@@ -666,9 +666,9 @@ impl Agent {
                         .and_then(|id| tool_name_map.get(id))
                         .map(|s| s.as_str());
 
-                    let original_len = content.len();
                     let enforced = budget.enforce(content, tool_name);
-                    if enforced.len() < original_len {
+                    // 截断标记可能增加字节数；是否改变内容才是需要发布的依据。
+                    if enforced != *content {
                         msg.content = Some(enforced);
                         changed = true;
                     }
@@ -1274,6 +1274,33 @@ mod tests {
         config.initialize().await.unwrap();
         let client = crate::llm::client::StarClient::new("", None, None, None, None);
         (Agent::new(client, Arc::new(config)), directory)
+    }
+
+    #[tokio::test]
+    async fn tool_budget_publishes_line_truncation_and_nul_cleanup_before_provider() {
+        let (agent, _directory) = budget_summary_test_agent().await;
+        let input = "x\n".repeat(1001);
+        let expected = crate::agent::compact::tool_output_compact::ToolResultBudget::new()
+            .enforce(&input, Some("mcp__fixture__search"));
+        assert!(
+            expected.len() > input.len(),
+            "exercise the byte-length growth case"
+        );
+        let mut messages = vec![
+            StarMessage::user("user\0body"),
+            assistant_call("mcp-call", "mcp__fixture__search"),
+            StarMessage::tool("mcp-call", input),
+            assistant_call("read-call", "Read"),
+            StarMessage::tool("read-call", "file\0body"),
+        ];
+
+        agent.apply_tool_result_budget(&mut messages);
+
+        assert_eq!(messages[0].content.as_deref(), Some("user\0body"));
+        assert_eq!(messages[2].content.as_deref(), Some(expected.as_str()));
+        assert_eq!(messages[4].content.as_deref(), Some("filebody"));
+        assert!(expected.lines().count() <= 1000);
+        assert!(expected.chars().count() <= 50_000);
     }
 
     #[tokio::test]

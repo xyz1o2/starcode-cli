@@ -173,37 +173,6 @@ fn help_lines() -> Vec<Line<'static>> {
     lines
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scrolling_help_reaches_the_last_line() {
-        use ratatui::{backend::TestBackend, Terminal};
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        let max = max_help_scroll(24, 100);
-        terminal
-            .draw(|f| render_help_popup(f, f.area(), max))
-            .unwrap();
-        let drawn = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-        let normalized = drawn
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .collect::<String>();
-        let expected = i18n::t1("ui.help.tip.confirm")
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .collect::<String>();
-        assert!(normalized.contains(&expected));
-    }
-}
-
 pub fn render_help_popup(f: &mut Frame, area: Rect, scroll: u16) {
     let theme = crate::ui::themes::ThemeManager::current_theme();
     let lines = wrapped_help_lines(area.width);
@@ -244,5 +213,36 @@ pub fn render_help_popup(f: &mut Frame, area: Rect, scroll: u16) {
             popup_area,
             &mut scrollbar,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_help_reaches_the_last_line() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let max = max_help_scroll(24, 100);
+        terminal
+            .draw(|f| render_help_popup(f, f.area(), max))
+            .unwrap();
+        let drawn = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let normalized = drawn
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        let expected = i18n::t1("ui.help.tip.confirm")
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        assert!(normalized.contains(&expected));
     }
 }

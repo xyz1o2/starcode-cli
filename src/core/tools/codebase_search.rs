@@ -650,7 +650,10 @@ impl ToolInvocation for CodebaseSearchInvocation {
             .clamp(1, 5);
         // 显式指定子目录时只构建内存引擎。持久化索引属于项目根，不能因为一次
         // scoped 查询就在子目录创建 `.star/context/index.json`。
-        let cache = path.is_none().then(|| self.tool.search_cache.clone()).flatten();
+        let cache = path
+            .is_none()
+            .then(|| self.tool.search_cache.clone())
+            .flatten();
 
         Box::pin(async move {
             let root_path = resolve_codebase_search_root(&self.tool.config, path.as_deref());

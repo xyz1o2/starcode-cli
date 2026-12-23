@@ -1,0 +1,49 @@
+─── 80x24 ───
+  0│                                                                                │
+  1│  ╭ Actions ─────────────────────────────────────────────────────────────────╮  │
+  2│  │Filter actions                                                            │  │
+  3│  │  Overview                                                                │  │
+  4│  │    Status  No model set                                                  │  │
+  5│  │  AI                                                                      │  │
+  6│  │    Model  Switch the current model                                       │  │
+  7│  │    Subagent models                                                       │  │
+  8│  │    Providers  Connect or switch provider                                 │  │
+  9│  │  Settings                                                                │  │
+ 10│  │    Settings overview  Paths and language                                 │  │
+ 11│  │    Approval mode  Current · Default                                      │  │
+ 12│  │    Thinking  Current · ◌ off                                             │  │
+ 13│  │    Theme  Current · dark                                                 │  │
+ 14│  │    Vim mode  Off                                                         │  │
+ 15│  │    Mouse capture  On · no text selection                                 │  │
+ 16│  │    Verbose UI  Off                                                       │  │
+ 17│  │    Colorblind mode  Off                                                  │  │
+ 18│  │    System doctor  Run diagnostics                                        │  │
+ 19│  │    Output style  Change response formatting style                        │  │
+ 20│  │  Workspace                                                               │  │
+ 21│  │    Sessions  New, switch, save and delete sessions                       │  │
+ 22│  ╰──────────────────────────────────────────────────────────────────────────╯  │
+ 23│                                                                                │
+
+─── styles ───
+  1│0-1 plain · 2 fg:darkgray · 3-11 fg:rgb(153,153,153) · 12-77 fg:darkgray · 78-79 plain│
+  2│0-1 plain · 2 fg:darkgray · 3-16 fg:rgb(80,80,80) · 17 reversed,fg:white · 18-76 plain · 77 fg:darkgray · 78-79 plain│
+  3│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-12 fg:rgb(153,153,153) · 13-76 plain · 77 fg:darkgray · 78-79 plain│
+  4│0-1 plain · 2 fg:darkgray · 3-6 bold,bg:rgb(38,79,120) · 7-12 bold,fg:white,bg:rgb(38,79,120) · 13-14 bold,bg:rgb(38,79,120) · 15-26 bold,fg:rgb(153,153,153),bg:rgb(38,79,120) · 27-76 bold,bg:rgb(38,79,120) · 77 fg:darkgray · 78-79 plain│
+  5│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-6 fg:rgb(153,153,153) · 7-76 plain · 77 fg:darkgray · 78-79 plain│
+  6│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-11 fg:white · 12-13 plain · 14-37 fg:rgb(153,153,153) · 38-76 plain · 77 fg:darkgray · 78-79 plain│
+  7│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-21 fg:white · 22-76 plain · 77 fg:darkgray · 78-79 plain│
+  8│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-15 fg:white · 16-17 plain · 18-43 fg:rgb(153,153,153) · 44-76 plain · 77 fg:darkgray · 78-79 plain│
+  9│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-12 fg:rgb(153,153,153) · 13-76 plain · 77 fg:darkgray · 78-79 plain│
+ 10│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-23 fg:white · 24-25 plain · 26-43 fg:rgb(153,153,153) · 44-76 plain · 77 fg:darkgray · 78-79 plain│
+ 11│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-19 fg:white · 20-21 plain · 22-38 fg:rgb(153,153,153) · 39-76 plain · 77 fg:darkgray · 78-79 plain│
+ 12│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-14 fg:white · 15-16 plain · 17-31 fg:rgb(153,153,153) · 32-76 plain · 77 fg:darkgray · 78-79 plain│
+ 13│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-11 fg:white · 12-13 plain · 14-27 fg:rgb(153,153,153) · 28-76 plain · 77 fg:darkgray · 78-79 plain│
+ 14│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-14 fg:white · 15-16 plain · 17-19 fg:rgb(153,153,153) · 20-76 plain · 77 fg:darkgray · 78-79 plain│
+ 15│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-19 fg:white · 20-21 plain · 22-43 fg:rgb(153,153,153) · 44-76 plain · 77 fg:darkgray · 78-79 plain│
+ 16│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-16 fg:white · 17-18 plain · 19-21 fg:rgb(153,153,153) · 22-76 plain · 77 fg:darkgray · 78-79 plain│
+ 17│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-21 fg:white · 22-23 plain · 24-26 fg:rgb(153,153,153) · 27-76 plain · 77 fg:darkgray · 78-79 plain│
+ 18│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-19 fg:white · 20-21 plain · 22-36 fg:rgb(153,153,153) · 37-76 plain · 77 fg:darkgray · 78-79 plain│
+ 19│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-18 fg:white · 19-20 plain · 21-52 fg:rgb(153,153,153) · 53-76 plain · 77 fg:darkgray · 78-79 plain│
+ 20│0-1 plain · 2 fg:darkgray · 3-4 plain · 5-13 fg:rgb(153,153,153) · 14-76 plain · 77 fg:darkgray · 78-79 plain│
+ 21│0-1 plain · 2 fg:darkgray · 3-6 plain · 7-14 fg:white · 15-16 plain · 17-53 fg:rgb(153,153,153) · 54-76 plain · 77 fg:darkgray · 78-79 plain│
+ 22│0-1 plain · 2-77 fg:darkgray · 78-79 plain│

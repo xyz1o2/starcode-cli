@@ -398,10 +398,12 @@ pub fn project_star_dir(project_root: &Path) -> PathBuf {
     resolve_project_root(project_root).join(STAR_DIR)
 }
 
+/// 项目文件发现缓存：保留起点与候选名共同组成的缓存身份。
+type ProjectFileCache = HashMap<(PathBuf, Vec<String>), Option<PathBuf>>;
+
 /// 缓存 find_project_file_upwards 的结果，避免启动时重复遍历目录树
 /// 在 WSL2/NFS/网络文件系统上，每次 exists() 调用都可能涉及昂贵的内核往返
-static PROJECT_FILE_CACHE: Lazy<Mutex<HashMap<(PathBuf, Vec<String>), Option<PathBuf>>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static PROJECT_FILE_CACHE: Lazy<Mutex<ProjectFileCache>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 pub fn find_project_file_upwards(start: &Path, candidates: &[&str]) -> Option<PathBuf> {
     // 检查缓存
@@ -469,8 +471,13 @@ pub fn find_nearest_existing_star_dir(start: &Path) -> Option<PathBuf> {
 pub fn find_nearest_project_star_dir(start: &Path) -> Option<PathBuf> {
     let global = crate::core::config::storage::Storage::global_star_dir();
     let legacy_global = crate::core::config::storage::Storage::default_global_star_dir();
-    find_nearest_existing_star_dir(start)
-        .filter(|found| found != &global && found != &legacy_global)
+    // Windows verbatim 前缀与符号链接只是路径别名，不能使全局状态冒充项目目录。
+    let global = global.canonicalize().unwrap_or(global);
+    let legacy_global = legacy_global.canonicalize().unwrap_or(legacy_global);
+    find_nearest_existing_star_dir(start).filter(|found| {
+        let identity = found.canonicalize().unwrap_or_else(|_| found.clone());
+        identity != global && identity != legacy_global
+    })
 }
 
 /// 解析项目状态根。

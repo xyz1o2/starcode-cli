@@ -387,6 +387,293 @@ pub(crate) fn poll_clipboard_read(state: &mut ChatState) -> bool {
     true
 }
 
+/// 检测文本是否全部为已存在的绝对路径，是则返回路径列表
+pub(crate) fn detect_file_paths(text: &str) -> Option<Vec<String>> {
+    let non_empty: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.is_empty() || non_empty.len() > 20 {
+        return None;
+    }
+    let valid: Vec<String> = non_empty
+        .iter()
+        .filter_map(|line| {
+            let t = line.trim();
+            let p = std::path::Path::new(t);
+            if p.is_absolute() && p.exists() {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if valid.len() == non_empty.len() {
+        Some(valid)
+    } else {
+        None
+    }
+}
+
+/// 撤回或重试时直接恢复已保存的图片内容，不依赖原临时文件。
+pub(crate) fn restore_image_attachments(
+    state: &mut ChatState,
+    images: Vec<crate::types::ImageAttachment>,
+) {
+    if images.is_empty() {
+        return;
+    }
+    let intent = state.input_intent;
+    let existing_segments = std::mem::take(&mut state.paste_segments);
+    let mut text = state.textarea.lines().join("\n");
+    let offset = existing_segments.len();
+    let mut segments = existing_segments;
+    for (index, image) in images.into_iter().enumerate() {
+        let id = offset + index;
+        let reference = crate::ui::state::format_image_paste_ref(id);
+        if let Some(marker) = text.find("[Image]") {
+            text.replace_range(marker..marker + "[Image]".len(), &reference);
+        } else {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&reference);
+        }
+        segments.push(crate::ui::state::PasteSegment {
+            id,
+            content: "[Image]".to_string(),
+            line_count: 1,
+            kind: crate::ui::state::PasteKind::AttachedImage(image),
+        });
+    }
+    state.set_input_text(&text);
+    state.input_intent = intent;
+    state.paste_segments = segments;
+    sync_input_from_textarea(state);
+}
+
+/// 在实际插入正文时固定草稿收件人，供异步剪贴板与括号粘贴共用。
+fn bind_pasted_prompt_target(state: &mut ChatState) {
+    if !matches!(
+        clipboard_target(state),
+        Some(crate::ui::state::ClipboardTarget::Prompt { .. })
+    ) {
+        // 显式弹窗或父审批拥有目标时，不因背后仍显示子代理而改绑草稿。
+        return;
+    }
+    if state.subagent_input_target.is_none() {
+        // 选择器的焦点行只是导航位置；收件人来自正在查看的详情，而非 selection。
+        state.subagent_input_target = state.viewing_agent_task_id.clone();
+    }
+    if state.subagent_input_target.is_some() {
+        state.input_intent = crate::types::InputIntent::Literal;
+    }
+    // 粘贴正文与开始打字一样，结束选择器导航；下一次 Enter 属于输入框。
+    state.bg_agent_selection = None;
+}
+
+/// 创建图片粘贴块（始终创建，无行数限制）
+pub(crate) fn insert_image_paste_block(
+    state: &mut ChatState,
+    path: String,
+    width: u32,
+    height: u32,
+) {
+    bind_pasted_prompt_target(state);
+    let content = format!("![Image]({})", path);
+    let id = state.paste_segments.len();
+    let placeholder = crate::ui::state::format_image_paste_ref(id);
+    state.paste_segments.push(crate::ui::state::PasteSegment {
+        id,
+        content,
+        line_count: 1,
+        kind: crate::ui::state::PasteKind::Image {
+            path: path.clone(),
+            width,
+            height,
+        },
+    });
+    state.textarea.insert_str(&placeholder);
+    state.push_toast(
+        &format!(
+            "{} · {}×{}",
+            crate::core::i18n::t1("paste.image"),
+            width,
+            height
+        ),
+        crate::ui::state::ToastKind::Info,
+    );
+}
+
+/// 只检查插入点（或选区起点）之前的内容，不能让粘贴替换前缀后获得执行资格。
+fn update_text_paste_intent(state: &mut ChatState) {
+    let (row, col) = state
+        .textarea
+        .selection_range()
+        .map(|(start, _)| start)
+        .unwrap_or_else(|| state.textarea.cursor());
+    let lines = state.textarea.lines();
+    let mut prefix = lines[..row].join("\n");
+    if row > 0 {
+        prefix.push('\n');
+    }
+    prefix.extend(lines[row].chars().take(col));
+    state.input_intent = state.input_intent.after_text_paste(&prefix);
+}
+
+/// 创建文件路径粘贴块
+pub(crate) fn insert_file_paste_block(state: &mut ChatState, paths: Vec<String>) {
+    if !paths.is_empty() {
+        bind_pasted_prompt_target(state);
+    }
+    update_text_paste_intent(state);
+    let content = paths.join("\n");
+    let id = state.paste_segments.len();
+    let placeholder = crate::ui::state::format_files_paste_ref(id);
+    let names: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            std::path::Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(p.as_str())
+                .to_string()
+        })
+        .collect();
+    let count = paths.len();
+    state.paste_segments.push(crate::ui::state::PasteSegment {
+        id,
+        content,
+        line_count: count,
+        kind: crate::ui::state::PasteKind::Files(paths),
+    });
+    state.textarea.insert_str(&placeholder);
+    state.current_status_line = Some(format!(
+        "{} {} {}",
+        crate::core::i18n::t1("paste.files"),
+        count,
+        crate::core::i18n::t1("paste.file_paths")
+    ));
+    let _ = names;
+}
+
+pub(super) const PASTE_ENTER_GUARD_MS: u64 = 350;
+pub(super) const RAPID_PASTE_KEY_INTERVAL_MS: u64 = 60;
+/// Character count threshold — long single-line pastes also become paste blocks
+/// (matching Claude Code's PASTE_THRESHOLD = 800 with margin)
+pub(crate) const PASTE_CHAR_THRESHOLD: usize = 1000;
+
+pub(super) fn reset_main_textarea(state: &mut ChatState) {
+    // 清空或提交草稿后，旧剪贴板结果不能重新填回输入框。
+    if state
+        .pending_clipboard_read
+        .as_ref()
+        .is_some_and(|pending| {
+            matches!(
+                &pending.target,
+                crate::ui::state::ClipboardTarget::Prompt { .. }
+            )
+        })
+    {
+        state.pending_clipboard_read = None;
+        state.paste_in_progress = false;
+        state.paste_end_time = None;
+    }
+    state.input_intent = crate::types::InputIntent::CommandEligible;
+    state.textarea = TextArea::default();
+    state.textarea.set_placeholder_text("Type a message...");
+    state
+        .textarea
+        .set_cursor_line_style(ratatui::style::Style::default());
+    state
+        .textarea
+        .set_cursor_render_mode(tui_textarea::CursorRenderMode::Hidden);
+    state
+        .textarea
+        .set_wrap_mode(tui_textarea::WrapMode::WordOrGlyph);
+    state.input.clear();
+    state.input_line_count = 0;
+    state.input_folded = false;
+    state.paste_segments.clear();
+}
+
+pub(crate) fn sync_input_from_textarea(state: &mut ChatState) {
+    state.input_line_count = state.textarea.lines().len();
+    state.input = state.textarea.lines().join("\n");
+    if state.input.is_empty() && state.input_intent == crate::types::InputIntent::Literal {
+        // 完整删除正文时清掉 textarea 的 undo 历史，不能撤销后恢复为可执行命令。
+        // 粘贴段本身仍保留：删除占位符只是取消本次引用，已有测试和后续粘贴
+        // 逻辑需要它继续作为不可见的段记录存在。
+        let segments = std::mem::take(&mut state.paste_segments);
+        reset_main_textarea(state);
+        state.paste_segments = segments;
+    }
+    if state.input_line_count < crate::ui::state::INPUT_FOLD_MIN_LINES {
+        state.input_folded = false;
+    }
+    // Auto-save draft
+    state.save_draft();
+}
+
+pub(crate) fn collect_modal_input(textarea: &TextArea<'_>) -> String {
+    textarea.lines().join("\n")
+}
+
+pub(super) fn normalize_modal_api_key(value: &str) -> String {
+    value.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+pub(super) fn normalize_modal_base_url(value: &str) -> String {
+    value.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+pub(crate) fn maybe_auto_fold_input(state: &mut ChatState) {
+    state.input_line_count = state.textarea.lines().len();
+    if state.paste_segments.is_empty()
+        && state.input_line_count >= crate::ui::state::INPUT_FOLD_MIN_LINES
+    {
+        state.input_folded = true;
+    }
+}
+
+pub(crate) fn insert_paste_block(state: &mut ChatState, text: String) {
+    let normalized = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\u{2028}", "\n")
+        .replace("\u{2029}", "\n");
+    let line_count = normalized.lines().count();
+
+    if !normalized.is_empty() {
+        bind_pasted_prompt_target(state);
+        update_text_paste_intent(state);
+    }
+    let is_large = line_count >= crate::ui::state::INPUT_FOLD_MIN_LINES
+        || normalized.len() >= PASTE_CHAR_THRESHOLD;
+    if is_large {
+        let id = state.paste_segments.len();
+        state.paste_segments.push(crate::ui::state::PasteSegment {
+            id,
+            content: normalized.clone(),
+            line_count,
+            kind: crate::ui::state::PasteKind::Text,
+        });
+        let placeholder = crate::ui::state::format_text_paste_ref(id, line_count);
+        state.textarea.insert_str(&placeholder);
+        state.current_status_line = Some(format!(
+            "{} #{}: {} {}",
+            crate::core::i18n::t1("paste.block"),
+            id + 1,
+            line_count,
+            crate::core::i18n::t1("paste.lines_with_hint")
+        ));
+    } else {
+        state.textarea.insert_str(&normalized);
+    }
+}
+
+/// 兼容旧确认状态；所有粘贴共用免确认的插入路径。
+pub(crate) fn insert_paste_block_confirmed(state: &mut ChatState, text: String) {
+    insert_paste_block(state, text);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,291 +1416,4 @@ mod tests {
         assert!(windows_clipboard_path(r"D:\Temp\other.png").is_none());
         assert!(windows_clipboard_path("/tmp/starcode_clip_example.png").is_none());
     }
-}
-
-/// 检测文本是否全部为已存在的绝对路径，是则返回路径列表
-pub(crate) fn detect_file_paths(text: &str) -> Option<Vec<String>> {
-    let non_empty: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    if non_empty.is_empty() || non_empty.len() > 20 {
-        return None;
-    }
-    let valid: Vec<String> = non_empty
-        .iter()
-        .filter_map(|line| {
-            let t = line.trim();
-            let p = std::path::Path::new(t);
-            if p.is_absolute() && p.exists() {
-                Some(t.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-    if valid.len() == non_empty.len() {
-        Some(valid)
-    } else {
-        None
-    }
-}
-
-/// 撤回或重试时直接恢复已保存的图片内容，不依赖原临时文件。
-pub(crate) fn restore_image_attachments(
-    state: &mut ChatState,
-    images: Vec<crate::types::ImageAttachment>,
-) {
-    if images.is_empty() {
-        return;
-    }
-    let intent = state.input_intent;
-    let existing_segments = std::mem::take(&mut state.paste_segments);
-    let mut text = state.textarea.lines().join("\n");
-    let offset = existing_segments.len();
-    let mut segments = existing_segments;
-    for (index, image) in images.into_iter().enumerate() {
-        let id = offset + index;
-        let reference = crate::ui::state::format_image_paste_ref(id);
-        if let Some(marker) = text.find("[Image]") {
-            text.replace_range(marker..marker + "[Image]".len(), &reference);
-        } else {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&reference);
-        }
-        segments.push(crate::ui::state::PasteSegment {
-            id,
-            content: "[Image]".to_string(),
-            line_count: 1,
-            kind: crate::ui::state::PasteKind::AttachedImage(image),
-        });
-    }
-    state.set_input_text(&text);
-    state.input_intent = intent;
-    state.paste_segments = segments;
-    sync_input_from_textarea(state);
-}
-
-/// 在实际插入正文时固定草稿收件人，供异步剪贴板与括号粘贴共用。
-fn bind_pasted_prompt_target(state: &mut ChatState) {
-    if !matches!(
-        clipboard_target(state),
-        Some(crate::ui::state::ClipboardTarget::Prompt { .. })
-    ) {
-        // 显式弹窗或父审批拥有目标时，不因背后仍显示子代理而改绑草稿。
-        return;
-    }
-    if state.subagent_input_target.is_none() {
-        // 选择器的焦点行只是导航位置；收件人来自正在查看的详情，而非 selection。
-        state.subagent_input_target = state.viewing_agent_task_id.clone();
-    }
-    if state.subagent_input_target.is_some() {
-        state.input_intent = crate::types::InputIntent::Literal;
-    }
-    // 粘贴正文与开始打字一样，结束选择器导航；下一次 Enter 属于输入框。
-    state.bg_agent_selection = None;
-}
-
-/// 创建图片粘贴块（始终创建，无行数限制）
-pub(crate) fn insert_image_paste_block(
-    state: &mut ChatState,
-    path: String,
-    width: u32,
-    height: u32,
-) {
-    bind_pasted_prompt_target(state);
-    let content = format!("![Image]({})", path);
-    let id = state.paste_segments.len();
-    let placeholder = crate::ui::state::format_image_paste_ref(id);
-    state.paste_segments.push(crate::ui::state::PasteSegment {
-        id,
-        content,
-        line_count: 1,
-        kind: crate::ui::state::PasteKind::Image {
-            path: path.clone(),
-            width,
-            height,
-        },
-    });
-    state.textarea.insert_str(&placeholder);
-    state.push_toast(
-        &format!(
-            "{} · {}×{}",
-            crate::core::i18n::t1("paste.image"),
-            width,
-            height
-        ),
-        crate::ui::state::ToastKind::Info,
-    );
-}
-
-/// 只检查插入点（或选区起点）之前的内容，不能让粘贴替换前缀后获得执行资格。
-fn update_text_paste_intent(state: &mut ChatState) {
-    let (row, col) = state
-        .textarea
-        .selection_range()
-        .map(|(start, _)| start)
-        .unwrap_or_else(|| state.textarea.cursor());
-    let lines = state.textarea.lines();
-    let mut prefix = lines[..row].join("\n");
-    if row > 0 {
-        prefix.push('\n');
-    }
-    prefix.extend(lines[row].chars().take(col));
-    state.input_intent = state.input_intent.after_text_paste(&prefix);
-}
-
-/// 创建文件路径粘贴块
-pub(crate) fn insert_file_paste_block(state: &mut ChatState, paths: Vec<String>) {
-    if !paths.is_empty() {
-        bind_pasted_prompt_target(state);
-    }
-    update_text_paste_intent(state);
-    let content = paths.join("\n");
-    let id = state.paste_segments.len();
-    let placeholder = crate::ui::state::format_files_paste_ref(id);
-    let names: Vec<String> = paths
-        .iter()
-        .map(|p| {
-            std::path::Path::new(p)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(p.as_str())
-                .to_string()
-        })
-        .collect();
-    let count = paths.len();
-    state.paste_segments.push(crate::ui::state::PasteSegment {
-        id,
-        content,
-        line_count: count,
-        kind: crate::ui::state::PasteKind::Files(paths),
-    });
-    state.textarea.insert_str(&placeholder);
-    state.current_status_line = Some(format!(
-        "{} {} {}",
-        crate::core::i18n::t1("paste.files"),
-        count,
-        crate::core::i18n::t1("paste.file_paths")
-    ));
-    let _ = names;
-}
-
-pub(super) const PASTE_ENTER_GUARD_MS: u64 = 350;
-pub(super) const RAPID_PASTE_KEY_INTERVAL_MS: u64 = 60;
-/// Character count threshold — long single-line pastes also become paste blocks
-/// (matching Claude Code's PASTE_THRESHOLD = 800 with margin)
-pub(crate) const PASTE_CHAR_THRESHOLD: usize = 1000;
-
-pub(super) fn reset_main_textarea(state: &mut ChatState) {
-    // 清空或提交草稿后，旧剪贴板结果不能重新填回输入框。
-    if state
-        .pending_clipboard_read
-        .as_ref()
-        .is_some_and(|pending| {
-            matches!(
-                &pending.target,
-                crate::ui::state::ClipboardTarget::Prompt { .. }
-            )
-        })
-    {
-        state.pending_clipboard_read = None;
-        state.paste_in_progress = false;
-        state.paste_end_time = None;
-    }
-    state.input_intent = crate::types::InputIntent::CommandEligible;
-    state.textarea = TextArea::default();
-    state.textarea.set_placeholder_text("Type a message...");
-    state
-        .textarea
-        .set_cursor_line_style(ratatui::style::Style::default());
-    state
-        .textarea
-        .set_cursor_render_mode(tui_textarea::CursorRenderMode::Hidden);
-    state
-        .textarea
-        .set_wrap_mode(tui_textarea::WrapMode::WordOrGlyph);
-    state.input.clear();
-    state.input_line_count = 0;
-    state.input_folded = false;
-    state.paste_segments.clear();
-}
-
-pub(crate) fn sync_input_from_textarea(state: &mut ChatState) {
-    state.input_line_count = state.textarea.lines().len();
-    state.input = state.textarea.lines().join("\n");
-    if state.input.is_empty() && state.input_intent == crate::types::InputIntent::Literal {
-        // 完整删除正文时清掉 textarea 的 undo 历史，不能撤销后恢复为可执行命令。
-        // 粘贴段本身仍保留：删除占位符只是取消本次引用，已有测试和后续粘贴
-        // 逻辑需要它继续作为不可见的段记录存在。
-        let segments = std::mem::take(&mut state.paste_segments);
-        reset_main_textarea(state);
-        state.paste_segments = segments;
-    }
-    if state.input_line_count < crate::ui::state::INPUT_FOLD_MIN_LINES {
-        state.input_folded = false;
-    }
-    // Auto-save draft
-    state.save_draft();
-}
-
-pub(crate) fn collect_modal_input(textarea: &TextArea<'_>) -> String {
-    textarea.lines().join("\n")
-}
-
-pub(super) fn normalize_modal_api_key(value: &str) -> String {
-    value.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-pub(super) fn normalize_modal_base_url(value: &str) -> String {
-    value.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-pub(crate) fn maybe_auto_fold_input(state: &mut ChatState) {
-    state.input_line_count = state.textarea.lines().len();
-    if state.paste_segments.is_empty()
-        && state.input_line_count >= crate::ui::state::INPUT_FOLD_MIN_LINES
-    {
-        state.input_folded = true;
-    }
-}
-
-pub(crate) fn insert_paste_block(state: &mut ChatState, text: String) {
-    let normalized = text
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace("\u{2028}", "\n")
-        .replace("\u{2029}", "\n");
-    let line_count = normalized.lines().count();
-
-    if !normalized.is_empty() {
-        bind_pasted_prompt_target(state);
-        update_text_paste_intent(state);
-    }
-    let is_large = line_count >= crate::ui::state::INPUT_FOLD_MIN_LINES
-        || normalized.len() >= PASTE_CHAR_THRESHOLD;
-    if is_large {
-        let id = state.paste_segments.len();
-        state.paste_segments.push(crate::ui::state::PasteSegment {
-            id,
-            content: normalized.clone(),
-            line_count,
-            kind: crate::ui::state::PasteKind::Text,
-        });
-        let placeholder = crate::ui::state::format_text_paste_ref(id, line_count);
-        state.textarea.insert_str(&placeholder);
-        state.current_status_line = Some(format!(
-            "{} #{}: {} {}",
-            crate::core::i18n::t1("paste.block"),
-            id + 1,
-            line_count,
-            crate::core::i18n::t1("paste.lines_with_hint")
-        ));
-    } else {
-        state.textarea.insert_str(&normalized);
-    }
-}
-
-/// 兼容旧确认状态；所有粘贴共用免确认的插入路径。
-pub(crate) fn insert_paste_block_confirmed(state: &mut ChatState, text: String) {
-    insert_paste_block(state, text);
 }

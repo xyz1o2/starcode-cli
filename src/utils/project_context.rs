@@ -549,9 +549,8 @@ fn load_context_files_with_fingerprints(
                     max_chars
                 );
                 let notice_chars = notice.chars().count();
-                let section_budget = remaining.saturating_sub(
-                    separator_budget.saturating_add(notice_chars),
-                );
+                let section_budget =
+                    remaining.saturating_sub(separator_budget.saturating_add(notice_chars));
                 if section_budget > 0 {
                     if !merged.is_empty() {
                         merged.push_str(separator);

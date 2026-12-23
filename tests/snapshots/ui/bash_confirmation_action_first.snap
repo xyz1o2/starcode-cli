@@ -1,0 +1,32 @@
+─── 80x18 ───
+  0│Run command                                                                     │
+  1│                                                                                │
+  2│  $ go test ./server ./db ./agent ./config -count=1 2>&1 | tail -30             │
+  3│                                                                                │
+  4│  Risk: High                                                                    │
+  5│  Includes pipes, redirects, or chained commands. Review the full command.      │
+  6│  Auto approval needs confirmation: AI classifier timed out after 2s            │
+  7│                                                                                │
+  8│  Allow this action?                                                            │
+  9│1. Allow once                                                                   │
+ 10│  2. Allow for session                                                          │
+ 11│  3. Always allow                                                               │
+ 12│  4. Deny                                                                       │
+ 13│                                                                                │
+ 14│  ↑/↓ select · Enter confirm · Esc deny · Ctrl+E details                        │
+ 15│                                                                                │
+ 16│                                                                                │
+ 17│                                                                                │
+
+─── styles ───
+  0│0-10 bold,fg:cyan · 11-79 plain│
+  2│0-3 fg:gray · 4-66 fg:white · 67-79 plain│
+  4│0-11 fg:red · 12-79 plain│
+  5│0-73 fg:yellow · 74-79 plain│
+  6│0-67 fg:gray · 68-79 plain│
+  8│0-19 fg:white · 20-79 plain│
+  9│0-2 fg:cyan · 3-12 bold,fg:white · 13-79 plain│
+ 10│0-1 plain · 2-4 fg:gray · 5-21 fg:rgb(153,153,153) · 22-79 plain│
+ 11│0-1 plain · 2-4 fg:gray · 5-16 fg:rgb(153,153,153) · 17-79 plain│
+ 12│0-1 plain · 2-4 fg:gray · 5-8 fg:rgb(153,153,153) · 9-79 plain│
+ 14│0-55 fg:rgb(80,80,80) · 56-79 plain│

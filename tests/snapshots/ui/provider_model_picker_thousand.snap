@@ -1,0 +1,48 @@
+─── 80x24 ───
+  0│                                                                                │
+  1│  ╭ Choose Models ───────────────────────────────────────────────────────────╮  │
+  2│  │1 selected · 1000/1000 shown · Upstream order · 501–510                   │  │
+  3│  │╭ Search ────────────────────────────────────────────────────────────────╮│  │
+  4│  ││Type to filter model names…                                             ││  │
+  5│  │╰────────────────────────────────────────────────────────────────────────╯│  │
+  6│  │Space to toggle · first selected model is the default                     │  │
+  7│  │▸ [x] vendor/model-0500                                                  ▲│  │
+  8│  │  [ ] vendor/model-0501                                                  ║│  │
+  9│  │  [ ] vendor/model-0502                                                  ║│  │
+ 10│  │  [ ] vendor/model-0503                                                  ║│  │
+ 11│  │  [ ] vendor/model-0504                                                  ║│  │
+ 12│  │  [ ] vendor/model-0505                                                  █│  │
+ 13│  │  [ ] vendor/model-0506                                                  ║│  │
+ 14│  │  [ ] vendor/model-0507                                                  ║│  │
+ 15│  │  [ ] vendor/model-0508                                                  ║│  │
+ 16│  │  [ ] vendor/model-0509                                                  ▼│  │
+ 17│  │vendor/model-0500                                                         │  │
+ 18│  │                                                                          │  │
+ 19│  │↑/↓ move · PgUp/PgDn page · Space select · Type search                    │  │
+ 20│  │Tab sort · F5 refresh · Ctrl+U clear · Enter/Esc back                     │  │
+ 21│  ╰──────────────────────────────────────────────────────────────────────────╯  │
+ 22│                                                                                │
+ 23│                                                                                │
+
+─── styles ───
+  1│0-1 plain · 2 fg:cyan · 3-17 bold,fg:cyan · 18-77 fg:cyan · 78-79 plain│
+  2│0-1 plain · 2 fg:cyan · 3-76 plain · 77 fg:cyan · 78-79 plain│
+  3│0-1 plain · 2-77 fg:cyan · 78-79 plain│
+  4│0-1 plain · 2-3 fg:cyan · 4-75 plain · 76-77 fg:cyan · 78-79 plain│
+  5│0-1 plain · 2-77 fg:cyan · 78-79 plain│
+  6│0-1 plain · 2 fg:cyan · 3-76 fg:rgb(80,80,80) · 77 fg:cyan · 78-79 plain│
+  7│0-1 plain · 2 fg:cyan · 3-25 bold,fg:white,bg:rgb(38,79,120) · 26-76 plain · 77 fg:cyan · 78-79 plain│
+  8│0-1 plain · 2 fg:cyan · 3-25 fg:white · 26-76 plain · 77 fg:cyan · 78-79 plain│
+  9│0-1 plain · 2 fg:cyan · 3-25 fg:white · 26-76 plain · 77 fg:cyan · 78-79 plain│
+ 10│0-1 plain · 2 fg:cyan · 3-25 fg:white · 26-76 plain · 77 fg:cyan · 78-79 plain│
+ 11│0-1 plain · 2 fg:cyan · 3-25 fg:white · 26-76 plain · 77 fg:cyan · 78-79 plain│
+ 12│0-1 plain · 2 fg:cyan · 3-25 fg:white · 26-76 plain · 77 fg:cyan · 78-79 plain│
+ 13│0-1 plain · 2 fg:cyan · 3-25 fg:white · 26-76 plain · 77 fg:cyan · 78-79 plain│
+ 14│0-1 plain · 2 fg:cyan · 3-25 fg:white · 26-76 plain · 77 fg:cyan · 78-79 plain│
+ 15│0-1 plain · 2 fg:cyan · 3-25 fg:white · 26-76 plain · 77 fg:cyan · 78-79 plain│
+ 16│0-1 plain · 2 fg:cyan · 3-25 fg:white · 26-76 plain · 77 fg:cyan · 78-79 plain│
+ 17│0-1 plain · 2-77 fg:cyan · 78-79 plain│
+ 18│0-1 plain · 2-77 fg:cyan · 78-79 plain│
+ 19│0-1 plain · 2 fg:cyan · 3-76 fg:rgb(80,80,80) · 77 fg:cyan · 78-79 plain│
+ 20│0-1 plain · 2 fg:cyan · 3-76 fg:rgb(80,80,80) · 77 fg:cyan · 78-79 plain│
+ 21│0-1 plain · 2-77 fg:cyan · 78-79 plain│

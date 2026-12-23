@@ -1,7 +1,9 @@
+use crate::core::config::storage::Storage;
 use crate::core::mcp::manager::MCPManager;
+use crate::core::mcp::result_output::{prepare_result, ResultView};
 use crate::core::mcp::types::MCPTool;
 use crate::core::tools::tools::{
-    BaseDeclarativeTool, Kind, ToolInvocation, ToolLocation, ToolResult as CoreToolResult,
+    BaseDeclarativeTool, Kind, ToolExecutionFuture, ToolInvocation, ToolLocation,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -35,6 +37,8 @@ pub struct McpToolInvocation {
     server_name: String,
     tool_name: String,
     params: Value,
+    registered_name: String,
+    output_storage: Option<Storage>,
     /// 不混入 params；远端工具必须收到原始调用参数。
     classification_context: Value,
 }
@@ -73,6 +77,8 @@ impl BaseDeclarativeTool for McpToolWrapper {
             server_name: self.server_name.clone(),
             tool_name: self.tool_def.name.clone(),
             params,
+            registered_name: self.registered_name.clone(),
+            output_storage: None,
             classification_context: serde_json::json!({
                 "source": "mcp",
                 "server": self.server_name,
@@ -100,69 +106,29 @@ impl ToolInvocation for McpToolInvocation {
         Some(self.classification_context.clone())
     }
 
+    fn set_agent_parent_config(&mut self, config: &crate::core::config::Config) {
+        self.output_storage = Some(config.storage().clone());
+    }
+
     fn execute(
         &self,
-        _signal: Option<&tokio_util::sync::CancellationToken>,
+        signal: Option<&tokio_util::sync::CancellationToken>,
         _update_output: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<CoreToolResult, Box<dyn std::error::Error>>>
-                + Send
-                + '_,
-        >,
-    > {
-        let manager = self.manager.clone();
-        let server_name = self.server_name.clone();
-        let tool_name = self.tool_name.clone();
-        let params = self.params.clone();
-
+    ) -> ToolExecutionFuture<'_> {
+        let signal = signal.cloned();
         Box::pin(async move {
-            match manager.call_tool(&server_name, &tool_name, params).await {
-                Ok(result) => {
-                    // MCP result is usually { content: [ { type: "text", text: "..." } ], isError: false }
-                    // We need to parse this into a string output
-                    let output =
-                        if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
-                            content
-                                .iter()
-                                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            result.to_string()
-                        };
-
-                    let is_error = result
-                        .get("isError")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false);
-
-                    Ok(CoreToolResult {
-                        llm_content: None,
-                        return_display: None,
-                        output: output.clone(),
-                        error: if is_error {
-                            Some(crate::core::tools::tools::ToolError {
-                                error_type: "mcp_error".to_string(),
-                                message: output,
-                            })
-                        } else {
-                            None
-                        },
-                        data: None,
-                    })
-                }
-                Err(e) => Ok(CoreToolResult {
-                    llm_content: None,
-                    return_display: None,
-                    output: String::new(),
-                    error: Some(crate::core::tools::tools::ToolError {
-                        error_type: "mcp_execution_error".to_string(),
-                        message: e.to_string(),
-                    }),
-                    data: None,
-                }),
-            }
+            let result = self
+                .manager
+                .call_tool(&self.server_name, &self.tool_name, self.params.clone())
+                .await;
+            Ok(prepare_result(
+                result,
+                ResultView::Text,
+                self.output_storage.as_ref(),
+                &self.registered_name,
+                signal.as_ref(),
+            )
+            .await)
         })
     }
 }

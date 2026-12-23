@@ -1,8 +1,7 @@
 use crate::agent::agent_core::Agent;
+use crate::agent::messaging::events::AgentEventStream;
 use crate::agent::messaging::AgentEvent;
 use crate::types::StarMessage;
-use futures::Stream;
-use std::pin::Pin;
 
 /// 关闭本轮 direct-chunk 发送端；全局 UI sink 仅在仍指向它时才注销。
 fn close_turn_stream(
@@ -166,16 +165,7 @@ pub struct RunOutcome {
 }
 
 impl Agent {
-    pub fn run_stream(
-        &mut self,
-        user_input: String,
-    ) -> Pin<
-        Box<
-            dyn Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
-                + Send
-                + '_,
-        >,
-    > {
+    pub fn run_stream(&mut self, user_input: String) -> AgentEventStream<'_> {
         self.run_input_stream(user_input.into())
     }
 
@@ -244,17 +234,21 @@ impl Agent {
     pub fn run_input_stream<'a>(
         &'a mut self,
         input: crate::types::UserInput,
-    ) -> Pin<
-        Box<
-            dyn Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> AgentEventStream<'a> {
+        self.run_input_stream_with_routing(input, None)
+    }
+
+    /// 运行时可单独提供原始任务用于路由；完整模型输入与来源意图保持不变。
+    /// 该交接仅由内部调用方构造，不从工具参数或恢复快照反序列化。
+    pub(crate) fn run_input_stream_with_routing<'a>(
+        &'a mut self,
+        input: crate::types::UserInput,
+        routing_input: Option<String>,
+    ) -> AgentEventStream<'a> {
         self.turn_context_handed_back = false;
         let mut user_input = input.text;
-        // Skill 正文保留在模型消息里，但自动路由只能看用户原始请求。
-        let routing_input = user_input.clone();
+        // 运行说明与长路径不能使一个短委派误触发额外规划请求。
+        let routing_input = routing_input.unwrap_or_else(|| user_input.clone());
         let input_intent = input.intent;
         let images = input.images;
         Box::pin(async_stream::try_stream! {

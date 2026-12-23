@@ -68,6 +68,21 @@ impl Storage {
         }
     }
 
+    /// 用户插件与扩展必须和全局设置使用同一重定向根。
+    pub fn global_extensions_dir() -> PathBuf {
+        Self::global_star_dir().join("extensions")
+    }
+
+    /// 用户插件清单路径，不经过项目状态根的上溯解析。
+    pub fn global_extensions_config_path() -> PathBuf {
+        Self::global_extensions_dir().join("star-extension.json")
+    }
+
+    /// 扩展市场缓存随全局配置一起迁移。
+    pub fn global_marketplace_dir() -> PathBuf {
+        Self::global_star_dir().join("marketplace")
+    }
+
     pub fn mcp_oauth_tokens_path() -> PathBuf {
         Self::global_star_dir().join("mcp-oauth-tokens.json")
     }
@@ -162,6 +177,11 @@ impl Storage {
     /// Managed Scope 规则快照。
     pub fn lens_scope_path(&self) -> PathBuf {
         self.lens_dir().join("scope.json")
+    }
+
+    /// 当前调用方的大工具结果目录，不复用全局或父代理的状态根。
+    pub fn tool_outputs_dir(&self) -> PathBuf {
+        self.star_dir().join("tool-outputs")
     }
 
     pub fn project_temp_dir(&self) -> PathBuf {

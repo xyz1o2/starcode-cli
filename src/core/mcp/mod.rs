@@ -5,6 +5,7 @@ pub mod manager;
 pub mod oauth_provider;
 pub mod oauth_utils;
 pub mod request;
+pub(crate) mod result_output;
 pub mod server;
 pub mod transport;
 pub mod types;

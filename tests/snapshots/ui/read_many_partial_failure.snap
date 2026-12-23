@@ -1,0 +1,13 @@
+─── 64x7 ───
+  0│● ReadManyFiles(2 files · a.rs)                                 │
+  1│  ⎿  Read 1/2 files · 2 lines · 1 failed                        │
+  2│     a.rs: File not found                                       │
+  3│                                                                │
+  4│                                                                │
+  5│                                                                │
+  6│                                                                │
+
+─── styles ───
+  0│0-1 bold,fg:rgb(153,153,153) · 2-14 bold,fg:cyan · 15-63 plain│
+  1│0-4 fg:rgb(80,80,80) · 5-39 fg:rgb(255,80,80) · 40-63 plain│
+  2│0-4 plain · 5-24 fg:rgb(255,80,80) · 25-63 plain│

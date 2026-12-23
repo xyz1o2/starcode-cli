@@ -51,6 +51,159 @@ fn semantic_marker(role: u8) -> SynColor {
     }
 }
 
+/// 把语法类别映射回主题语义色，不转换自定义主题的颜色类型。
+fn to_ratatui_style(s: SynStyle, theme: &Theme) -> Style {
+    let foreground = match s.foreground.r {
+        1 => theme.keyword,
+        2 => theme.string,
+        3 => theme.comment,
+        4 => theme.function,
+        _ => theme.code_fg,
+    };
+    let mut style = Style::default().fg(foreground).bg(theme.code_bg);
+    let font = s.font_style;
+    if font.contains(syntect::highlighting::FontStyle::BOLD) {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if font.contains(syntect::highlighting::FontStyle::ITALIC) {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if font.contains(syntect::highlighting::FontStyle::UNDERLINE) {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    style
+}
+
+/// 直接查询语法库的名称与扩展名，不维护独立的语言白名单或别名表。
+fn find_syntax(language: &str) -> &'static syntect::parsing::SyntaxReference {
+    SYNTAX_SET
+        .find_syntax_by_name(language)
+        .or_else(|| SYNTAX_SET.find_syntax_by_token(language))
+        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text())
+}
+
+/// 根据语法库识别完整文件名和扩展名；不读磁盘，未知文件统一回退为纯文本。
+/// 同时接受两种路径分隔符，父目录中的点不参与扩展名识别。
+pub fn language_for_path(path: &str) -> &'static str {
+    let filename = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let syntax = SYNTAX_SET
+        .find_syntax_by_extension(filename)
+        .or_else(|| {
+            filename
+                .match_indices('.')
+                .find_map(|(index, _)| SYNTAX_SET.find_syntax_by_extension(&filename[index + 1..]))
+        })
+        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+    syntax.name.as_str()
+}
+
+/// diff 的增删、头部与上下文分别读取当前主题的语义色。
+fn highlight_diff_line(line: &str, theme: &Theme) -> Line<'static> {
+    let style = if line.starts_with('+') && !line.starts_with("+++") {
+        Style::default().fg(theme.diff_added)
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        Style::default().fg(theme.diff_removed)
+    } else if line.starts_with("@@") {
+        Style::default().fg(theme.info)
+    } else if line.starts_with("+++") || line.starts_with("---") {
+        Style::default().fg(theme.info).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.subtle)
+    };
+    let spans = crate::ui::utils::render::parse_ansi_text(line)
+        .into_iter()
+        .map(|mut span| {
+            span.style = style.patch(span.style);
+            span
+        })
+        .collect::<Vec<_>>();
+    Line::from(spans)
+}
+
+/// Highlight a single line of code using syntect's TextMate grammar engine.
+///
+/// For diff/patch languages, uses custom diff coloring instead.
+/// For unknown languages, falls back to plain text.
+///
+/// Note: This creates a new `HighlightLines` per call. For batch highlighting
+/// of multi-line code blocks, use `highlight_code_block` instead.
+pub fn highlight_line(line: &str, language: &str) -> Line<'static> {
+    let theme = ThemeManager::current_theme();
+    if language == "diff" || language == "patch" {
+        return highlight_diff_line(line, &theme);
+    }
+    // 外部 ANSI 保留其原色，转成样式而不是作为源码文字显示。
+    if line.contains('\x1b') {
+        return Line::from(crate::ui::utils::render::parse_ansi_text(line));
+    }
+
+    let syntax = find_syntax(language);
+    let mut highlighter = HighlightLines::new(syntax, &SEMANTIC_THEME);
+
+    let ranges = highlighter
+        .highlight_line(line, &SYNTAX_SET)
+        .unwrap_or_default();
+    let spans: Vec<Span<'static>> = ranges
+        .into_iter()
+        .map(|(style, text)| Span::styled(text.to_string(), to_ratatui_style(style, &theme)))
+        .collect();
+
+    if spans.is_empty() {
+        Line::from(Span::styled(
+            line.to_string(),
+            Style::default().fg(theme.code_fg).bg(theme.code_bg),
+        ))
+    } else {
+        Line::from(spans)
+    }
+}
+
+/// Highlight a full code block (multiple lines) using a single `HighlightLines` instance.
+///
+/// This is more efficient than calling `highlight_line` per line because:
+/// 1. Single `HighlightLines` instance (avoids repeated initialization)
+/// 2. Maintains state across lines (e.g. multi-line comments)
+///
+/// Returns a Vec of ratatui `Line`s with syntax highlighting.
+pub fn highlight_block(code: &str, language: &str) -> Vec<Line<'static>> {
+    let theme = ThemeManager::current_theme();
+    if language == "diff" || language == "patch" {
+        return code
+            .lines()
+            .map(|line| highlight_diff_line(line, &theme))
+            .collect();
+    }
+
+    let syntax = find_syntax(language);
+    let mut highlighter = HighlightLines::new(syntax, &SEMANTIC_THEME);
+
+    code.lines()
+        .map(|line| {
+            if line.contains('\x1b') {
+                return Line::from(crate::ui::utils::render::parse_ansi_text(line));
+            }
+            let ranges = highlighter
+                .highlight_line(line, &SYNTAX_SET)
+                .unwrap_or_default();
+            let spans: Vec<Span<'static>> = ranges
+                .into_iter()
+                .map(|(style, text)| {
+                    Span::styled(text.to_string(), to_ratatui_style(style, &theme))
+                })
+                .collect();
+
+            if spans.is_empty() {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme.code_fg).bg(theme.code_bg),
+                ))
+            } else {
+                Line::from(spans)
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,157 +366,4 @@ mod tests {
             assert_eq!(find_syntax(token).scope, expected.scope, "{token}");
         }
     }
-}
-
-/// 把语法类别映射回主题语义色，不转换自定义主题的颜色类型。
-fn to_ratatui_style(s: SynStyle, theme: &Theme) -> Style {
-    let foreground = match s.foreground.r {
-        1 => theme.keyword,
-        2 => theme.string,
-        3 => theme.comment,
-        4 => theme.function,
-        _ => theme.code_fg,
-    };
-    let mut style = Style::default().fg(foreground).bg(theme.code_bg);
-    let font = s.font_style;
-    if font.contains(syntect::highlighting::FontStyle::BOLD) {
-        style = style.add_modifier(Modifier::BOLD);
-    }
-    if font.contains(syntect::highlighting::FontStyle::ITALIC) {
-        style = style.add_modifier(Modifier::ITALIC);
-    }
-    if font.contains(syntect::highlighting::FontStyle::UNDERLINE) {
-        style = style.add_modifier(Modifier::UNDERLINED);
-    }
-    style
-}
-
-/// 直接查询语法库的名称与扩展名，不维护独立的语言白名单或别名表。
-fn find_syntax(language: &str) -> &'static syntect::parsing::SyntaxReference {
-    SYNTAX_SET
-        .find_syntax_by_name(language)
-        .or_else(|| SYNTAX_SET.find_syntax_by_token(language))
-        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text())
-}
-
-/// 根据语法库识别完整文件名和扩展名；不读磁盘，未知文件统一回退为纯文本。
-/// 同时接受两种路径分隔符，父目录中的点不参与扩展名识别。
-pub fn language_for_path(path: &str) -> &'static str {
-    let filename = path.rsplit(['/', '\\']).next().unwrap_or("");
-    let syntax = SYNTAX_SET
-        .find_syntax_by_extension(filename)
-        .or_else(|| {
-            filename
-                .match_indices('.')
-                .find_map(|(index, _)| SYNTAX_SET.find_syntax_by_extension(&filename[index + 1..]))
-        })
-        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-    syntax.name.as_str()
-}
-
-/// diff 的增删、头部与上下文分别读取当前主题的语义色。
-fn highlight_diff_line(line: &str, theme: &Theme) -> Line<'static> {
-    let style = if line.starts_with('+') && !line.starts_with("+++") {
-        Style::default().fg(theme.diff_added)
-    } else if line.starts_with('-') && !line.starts_with("---") {
-        Style::default().fg(theme.diff_removed)
-    } else if line.starts_with("@@") {
-        Style::default().fg(theme.info)
-    } else if line.starts_with("+++") || line.starts_with("---") {
-        Style::default().fg(theme.info).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.subtle)
-    };
-    let spans = crate::ui::utils::render::parse_ansi_text(line)
-        .into_iter()
-        .map(|mut span| {
-            span.style = style.patch(span.style);
-            span
-        })
-        .collect::<Vec<_>>();
-    Line::from(spans)
-}
-
-/// Highlight a single line of code using syntect's TextMate grammar engine.
-///
-/// For diff/patch languages, uses custom diff coloring instead.
-/// For unknown languages, falls back to plain text.
-///
-/// Note: This creates a new `HighlightLines` per call. For batch highlighting
-/// of multi-line code blocks, use `highlight_code_block` instead.
-pub fn highlight_line(line: &str, language: &str) -> Line<'static> {
-    let theme = ThemeManager::current_theme();
-    if language == "diff" || language == "patch" {
-        return highlight_diff_line(line, &theme);
-    }
-    // 外部 ANSI 保留其原色，转成样式而不是作为源码文字显示。
-    if line.contains('\x1b') {
-        return Line::from(crate::ui::utils::render::parse_ansi_text(line));
-    }
-
-    let syntax = find_syntax(language);
-    let mut highlighter = HighlightLines::new(syntax, &SEMANTIC_THEME);
-
-    let ranges = highlighter
-        .highlight_line(line, &SYNTAX_SET)
-        .unwrap_or_default();
-    let spans: Vec<Span<'static>> = ranges
-        .into_iter()
-        .map(|(style, text)| Span::styled(text.to_string(), to_ratatui_style(style, &theme)))
-        .collect();
-
-    if spans.is_empty() {
-        Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.code_fg).bg(theme.code_bg),
-        ))
-    } else {
-        Line::from(spans)
-    }
-}
-
-/// Highlight a full code block (multiple lines) using a single `HighlightLines` instance.
-///
-/// This is more efficient than calling `highlight_line` per line because:
-/// 1. Single `HighlightLines` instance (avoids repeated initialization)
-/// 2. Maintains state across lines (e.g. multi-line comments)
-///
-/// Returns a Vec of ratatui `Line`s with syntax highlighting.
-pub fn highlight_block(code: &str, language: &str) -> Vec<Line<'static>> {
-    let theme = ThemeManager::current_theme();
-    if language == "diff" || language == "patch" {
-        return code
-            .lines()
-            .map(|line| highlight_diff_line(line, &theme))
-            .collect();
-    }
-
-    let syntax = find_syntax(language);
-    let mut highlighter = HighlightLines::new(syntax, &SEMANTIC_THEME);
-
-    code.lines()
-        .map(|line| {
-            if line.contains('\x1b') {
-                return Line::from(crate::ui::utils::render::parse_ansi_text(line));
-            }
-            let ranges = highlighter
-                .highlight_line(line, &SYNTAX_SET)
-                .unwrap_or_default();
-            let spans: Vec<Span<'static>> = ranges
-                .into_iter()
-                .map(|(style, text)| {
-                    Span::styled(text.to_string(), to_ratatui_style(style, &theme))
-                })
-                .collect();
-
-            if spans.is_empty() {
-                Line::from(Span::styled(
-                    line.to_string(),
-                    Style::default().fg(theme.code_fg).bg(theme.code_bg),
-                ))
-            } else {
-                Line::from(spans)
-            }
-        })
-        .collect()
 }

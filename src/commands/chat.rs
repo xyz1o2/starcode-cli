@@ -325,6 +325,58 @@ pub(crate) fn restore_session_history(
     ));
 }
 
+async fn list(ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
+    let summaries = session_manager::list_session_summaries()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let content = if summaries.is_empty() {
+        "No saved sessions found.".to_string()
+    } else {
+        let mut lines = format!("Saved sessions ({}):\n", summaries.len());
+        for s in &summaries {
+            lines.push_str(&format!("• {}\n  {} · {}\n", s.id, s.title, s.subtitle));
+        }
+        lines
+    };
+
+    ctx.state
+        .chat_history
+        .push(ChatEntry::assistant(content).with_streaming(false));
+    Ok(())
+}
+
+async fn delete(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
+    if args.is_empty() {
+        return Err("Usage: /chat delete <tag>".to_string());
+    }
+    let tag = &args[0];
+
+    session_manager::delete_session(tag)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    ctx.state.current_status_line = Some(format!("Deleted session '{}'", tag));
+    Ok(())
+}
+
+/// `/resume` —— 开菜单挑一个会话恢复。
+pub async fn resume_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+    resume(ctx, &args).await
+}
+
+/// `/continue` —— 接着**最近**一次会话继续（对标 CC 的 `/continue` 与 `--continue`）。
+///
+/// 与 `/resume` 的分工：`/resume` 无参数时开菜单（要挑），`/continue` 无参数时直接
+/// 接上最近的那个。此前 `/continue` 的描述写着"resume the current conversation"，
+/// 实现却转手去开了菜单 —— 命令说明与行为不一致，用户按了等于没按。
+pub async fn continue_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+    crate::ui::services::session_restore::start(
+        ctx.state,
+        crate::ui::services::session_restore::Selection::Continue(args.into_iter().next()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -585,56 +637,4 @@ mod tests {
         assert_eq!(state.chat_history.len(), history_len);
         worker.await.unwrap();
     }
-}
-
-async fn list(ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
-    let summaries = session_manager::list_session_summaries()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let content = if summaries.is_empty() {
-        "No saved sessions found.".to_string()
-    } else {
-        let mut lines = format!("Saved sessions ({}):\n", summaries.len());
-        for s in &summaries {
-            lines.push_str(&format!("• {}\n  {} · {}\n", s.id, s.title, s.subtitle));
-        }
-        lines
-    };
-
-    ctx.state
-        .chat_history
-        .push(ChatEntry::assistant(content).with_streaming(false));
-    Ok(())
-}
-
-async fn delete(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
-    if args.is_empty() {
-        return Err("Usage: /chat delete <tag>".to_string());
-    }
-    let tag = &args[0];
-
-    session_manager::delete_session(tag)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    ctx.state.current_status_line = Some(format!("Deleted session '{}'", tag));
-    Ok(())
-}
-
-/// `/resume` —— 开菜单挑一个会话恢复。
-pub async fn resume_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
-    resume(ctx, &args).await
-}
-
-/// `/continue` —— 接着**最近**一次会话继续（对标 CC 的 `/continue` 与 `--continue`）。
-///
-/// 与 `/resume` 的分工：`/resume` 无参数时开菜单（要挑），`/continue` 无参数时直接
-/// 接上最近的那个。此前 `/continue` 的描述写着"resume the current conversation"，
-/// 实现却转手去开了菜单 —— 命令说明与行为不一致，用户按了等于没按。
-pub async fn continue_cmd(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
-    crate::ui::services::session_restore::start(
-        ctx.state,
-        crate::ui::services::session_restore::Selection::Continue(args.into_iter().next()),
-    )
 }

@@ -253,48 +253,8 @@ impl Agent {
                 messages.push(StarMessage::system(nudges::NUDGE_THINKING_ONLY.to_string()));
                 return TurnResult::Continue;
             }
-            // Conclusion guard: if the agent is about to finish (Done) but
-            // the last assistant message has no meaningful content, inject a
-            // request for a conclusion/summary so the user sees a result.
-            if content_trimmed.len() < 20 {
-                let already_asked_conclusion = messages
-                    .last()
-                    .map(|m| {
-                        m.role == "system"
-                            && m.content
-                                .as_deref()
-                                .unwrap_or("")
-                                .starts_with("[CONCLUSION_REQUEST]")
-                    })
-                    .unwrap_or(false);
-                if !already_asked_conclusion
-                    && current_turn > 1
-                    && *nudge_interventions < max_nudge_interventions
-                {
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[AGENT] turn {} finishing with minimal content ({} chars) — requesting conclusion",
-                        current_turn, content_trimmed.len(),
-                    ));
-                    *nudge_interventions += 1;
-                    messages.push(StarMessage::system(
-                        nudges::NUDGE_CONCLUSION_REQUEST.to_string(),
-                    ));
-                    return TurnResult::Continue;
-                } else {
-                    // Conclusion guard 放行（内容够长 / 首轮 / 已到上限）。
-                    //
-                    // 这里**不**重置 nudge 计数器：计数器的语义是「连续多少轮
-                    // 没产出工具调用」（见 line 174 的唯一归零点）。模型给了一
-                    // 段长文本不代表它干了活 —— 「几个工具调用 → 一段长文本」
-                    // 的交替模式正是空转的形态，文本轮归零会让 nudge 上限对
-                    // 那种空转永久失效（本次事故：子代理被拖到 turn 54+，
-                    // token 烧到 84k+）。
-                    //
-                    // 真正的归零点只有一个：本轮产生了工具调用。
-                }
-            }
-
-            // 有正文且没有工具调用即为终稿，不按自然语言动词重新开启工具循环。
+            // 有正文且没有工具调用即为终稿；长度不能证明回答无效。
+            // 空正文与仅推理的恢复仍由上面的专门分支处理，不额外请求一轮总结。
             TurnResult::Done
         }
     }
@@ -2177,6 +2137,98 @@ mod tests {
         })
         .await
         .expect("inline Skill HTTP regression must finish");
+    }
+
+    #[tokio::test]
+    async fn short_nonempty_answers_finish_later_turns_without_an_extra_request() {
+        let root = tempfile::tempdir().expect("temporary project");
+        let (mut agent, _, _) =
+            verification_fixture(root.path(), "http://127.0.0.1:9/v1".into(), "passed").await;
+        for answer in ["OK.", "42", "完成。", "a"] {
+            let mut messages = vec![StarMessage::user("Give the result.")];
+            let mut verification = tool_helpers::VerificationState::default();
+            let mut signatures = VecDeque::new();
+            let mut loop_interventions = 0;
+            let mut nudges = 0;
+            let mut reads = 0;
+            let mut read_files = std::collections::HashMap::new();
+            let active_tools = HashSet::new();
+            let mut loop_state = LoopState::new(10);
+
+            let result = agent
+                .process_llm_response(
+                    "Give the result.",
+                    &mut messages,
+                    answer.into(),
+                    String::new(),
+                    Vec::new(),
+                    None,
+                    true,
+                    true,
+                    2,
+                    false,
+                    &mut verification,
+                    3,
+                    &mut signatures,
+                    &mut loop_interventions,
+                    &mut nudges,
+                    &mut reads,
+                    &mut read_files,
+                    &active_tools,
+                    &mut loop_state,
+                )
+                .await;
+
+            assert!(matches!(result, TurnResult::Done), "answer={answer}");
+            assert_eq!(nudges, 0);
+            assert_eq!(messages.last().unwrap().content.as_deref(), Some(answer));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_and_thinking_only_answers_still_request_recovery() {
+        let root = tempfile::tempdir().expect("temporary project");
+        let (mut agent, _, _) =
+            verification_fixture(root.path(), "http://127.0.0.1:9/v1".into(), "passed").await;
+        for reasoning in ["", "private reasoning"] {
+            let mut messages = vec![StarMessage::user("Give the result.")];
+            let mut verification = tool_helpers::VerificationState::default();
+            let mut signatures = VecDeque::new();
+            let mut loop_interventions = 0;
+            let mut nudges = 0;
+            let mut reads = 0;
+            let mut read_files = std::collections::HashMap::new();
+            let active_tools = HashSet::new();
+            let mut loop_state = LoopState::new(10);
+
+            let result = agent
+                .process_llm_response(
+                    "Give the result.",
+                    &mut messages,
+                    "  ".into(),
+                    reasoning.into(),
+                    Vec::new(),
+                    None,
+                    true,
+                    true,
+                    2,
+                    false,
+                    &mut verification,
+                    3,
+                    &mut signatures,
+                    &mut loop_interventions,
+                    &mut nudges,
+                    &mut reads,
+                    &mut read_files,
+                    &active_tools,
+                    &mut loop_state,
+                )
+                .await;
+
+            assert!(matches!(result, TurnResult::Continue));
+            assert_eq!(nudges, 1);
+            assert_eq!(messages.last().unwrap().role, "system");
+        }
     }
 
     #[test]

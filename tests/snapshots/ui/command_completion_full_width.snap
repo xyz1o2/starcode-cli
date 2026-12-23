@@ -1,0 +1,11 @@
+─── 96x6 ───
+  0│behind chat                                                                                     │
+  1│ > /chat save    Save current session                                                           │
+  2│   /chat resume  Restore saved session                                                          │
+  3│                                                                                                │
+  4│                                                                                                │
+  5│                                                                                                │
+
+─── styles ───
+  1│0-2 fg:cyan,bg:rgb(38,79,120) · 3-16 bold,fg:white,bg:rgb(38,79,120) · 17-36 fg:gray,bg:rgb(38,79,120) · 37-95 bg:rgb(38,79,120)│
+  2│0-2 fg:rgb(153,153,153),bg:black · 3-16 fg:cyan,bg:black · 17-37 fg:rgb(153,153,153),bg:black · 38-95 bg:black│

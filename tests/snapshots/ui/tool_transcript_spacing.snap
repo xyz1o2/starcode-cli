@@ -1,0 +1,26 @@
+─── 60x16 ───
+  0│● Bash(pwd)                                                 │
+  1│  ⎿    /project                                             │
+  2│     1 line                                                 │
+  3│                                                            │
+  4│● Bash(false)                                               │
+  5│  ⎿  Command exited with code: 1                            │
+  6│                                                            │
+  7│● Grep(TODO in .)                                           │
+  8│  ⎿  No matches                                             │
+  9│                                                            │
+ 10│                                                            │
+ 11│                                                            │
+ 12│                                                            │
+ 13│                                                            │
+ 14│                                                            │
+ 15│                                                            │
+
+─── styles ───
+  0│0-1 bold,fg:rgb(80,220,100) · 2-5 bold,fg:cyan · 6-59 plain│
+  1│0-14 fg:rgb(80,80,80) · 15-59 plain│
+  2│0-4 plain · 5 bold,fg:rgb(80,220,100) · 6-59 plain│
+  4│0-1 bold,fg:rgb(80,80,80) · 2-5 bold,fg:cyan · 6-59 plain│
+  5│0-31 fg:rgb(80,80,80) · 32-59 plain│
+  7│0-1 bold,fg:rgb(80,220,100) · 2-5 bold,fg:cyan · 6-59 plain│
+  8│0-4 fg:rgb(80,80,80) · 5-14 dim,fg:rgb(80,80,80) · 15-59 plain│

@@ -40,6 +40,15 @@ enum DeferredContextAction {
     },
 }
 
+/// 延迟 provider 更新的原始载荷；保留各字段的可选语义和元组顺序。
+pub type ProviderConfigUpdate = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+    Option<String>,
+);
+
 #[derive(Default)]
 pub struct DeferredRuntimeActions {
     /// 取消状态与 abort flag 分离，保证重复 Abort 不会重复运行 hook 或发送提示。
@@ -57,13 +66,7 @@ pub struct DeferredRuntimeActions {
     pub pending_set_approval_mode: Option<crate::types::ApprovalMode>,
     pub pending_tool_confirmation: Option<(Vec<crate::types::StarToolCall>, u64, bool, bool)>,
     pub pending_checkpoint_action: Option<PendingCheckpointAction>,
-    pub pending_update_provider_config: Option<(
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<bool>,
-        Option<String>,
-    )>,
+    pub pending_update_provider_config: Option<ProviderConfigUpdate>,
     pub pending_compress_request: Option<(u64, Option<String>)>,
     pub pending_generate_note: Option<(crate::runtime::messages::NoteKind, u64, Option<String>)>,
     pub pending_mark_as_read: Vec<String>,
@@ -657,6 +660,226 @@ fn is_fully_superseded<'a>(
             || persistent_later_fields.covers(&candidate_fields))
 }
 
+pub async fn apply_deferred_runtime_settings(
+    agent: &mut StarAgent,
+    deferred: &mut DeferredRuntimeActions,
+    tx: &mpsc::Sender<StreamMessage>,
+) {
+    while let Some(mutation) = deferred.pending_runtime_settings.pop_front() {
+        if is_fully_superseded(&mutation, deferred.pending_runtime_settings.iter()) {
+            crate::runtime::control_requests::acknowledge_superseded_runtime_settings(
+                agent,
+                tx,
+                mutation.ui_revision,
+            )
+            .await;
+        } else {
+            crate::runtime::control_requests::apply_runtime_settings_and_persist(
+                agent, tx, mutation,
+            )
+            .await;
+        }
+    }
+}
+
+pub async fn apply_deferred_runtime_actions(
+    agent: &mut StarAgent,
+    deferred: &mut DeferredRuntimeActions,
+    tx: &mpsc::Sender<StreamMessage>,
+) {
+    if let Some((provider_id, api_key, base_url, is_openai_compatible, model)) =
+        deferred.pending_update_provider_config.take()
+    {
+        agent.update_provider_config(provider_id, api_key, base_url, is_openai_compatible, model);
+    }
+
+    if deferred.pending_plugin_tools_refresh {
+        deferred.pending_plugin_tools_refresh = false;
+        agent.refresh_plugin_tools().await;
+    }
+
+    if deferred.pending_mcp_refresh {
+        deferred.pending_mcp_refresh = false;
+        let res = agent.initialize_mcp().await;
+        let ready = agent.is_mcp_ready();
+        let _ = tx
+            .send(StreamMessage::McpStatus {
+                ready,
+                error: res.err().map(|e| e.to_string()),
+            })
+            .await;
+    }
+
+    if deferred.pending_mcp_list_servers {
+        deferred.pending_mcp_list_servers = false;
+        let servers = agent.mcp_list_servers().await;
+        let _ = tx.send(StreamMessage::McpServers(servers)).await;
+    }
+
+    if let Some(server) = deferred.pending_mcp_list_tools.take() {
+        match agent.mcp_list_tools(&server).await {
+            Ok(tools) => {
+                let _ = tx.send(StreamMessage::McpTools { server, tools }).await;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(StreamMessage::McpStatus {
+                        ready: agent.is_mcp_ready(),
+                        error: Some(e.to_string()),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    apply_deferred_runtime_settings(agent, deferred, tx).await;
+
+    if let Some(force) = deferred.pending_models_request.take() {
+        match agent.list_models_cached(force).await {
+            Ok(result) => {
+                // 和非流式的 ListModels 一样：列表是刚从 store 扇出来的，provider
+                // 名单要跟着一起刷，否则 UI 手里的 `configured_providers` 会停在启动
+                // 那一刻，把外部刚加的 provider 判成已死。
+                let store = crate::core::config::provider_store::ProviderStore::new();
+                let ids = store.configured_provider_ids().await.unwrap_or_default();
+                let _ = tx.send(StreamMessage::ConfiguredProviders(ids)).await;
+                let _ = tx
+                    .send(StreamMessage::ModelsList {
+                        models: result.models,
+                        cache_age_secs: result.cache_age_secs,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = tx.send(StreamMessage::ModelsError(e)).await;
+            }
+        }
+    }
+
+    if !deferred.pending_mark_as_read.is_empty() {
+        for path in deferred.pending_mark_as_read.drain(..) {
+            agent.mark_file_as_read(&path).await;
+        }
+    }
+
+    if let Some(response) = apply_deferred_context_actions(agent, deferred).await {
+        // 正常路径不应看到 Shutdown：agent_runtime 会在流 drain 后先截获它，
+        // 再由 worker 在 SessionEnd 后确认。保留防御性错误，避免调用方无止境等待。
+        let _ = response
+            .send(Err("Shutdown bypassed the worker lifecycle.".to_string()))
+            .await;
+        return;
+    }
+
+    if let Some((message_id, instructions)) = deferred.pending_compress_request.take() {
+        crate::runtime::control_requests::handle_compress_request(
+            agent,
+            tx,
+            message_id,
+            instructions,
+        )
+        .await;
+    }
+
+    if let Some((kind, message_id, question)) = deferred.pending_generate_note.take() {
+        let content = match agent.generate_note(kind, question).await {
+            Ok(text) => text,
+            Err(e) => format!("{}", e),
+        };
+        let _ = tx
+            .send(StreamMessage::NoteGenerated {
+                message_id,
+                kind,
+                content,
+            })
+            .await;
+    }
+
+    if let Some(mode) = deferred.pending_set_approval_mode.take() {
+        agent.set_approval_mode(mode.clone());
+        let _ = tx.send(StreamMessage::ApprovalModeChanged { mode }).await;
+    }
+
+    if let Some((tool_calls, message_id, approved, always_allow)) =
+        deferred.pending_tool_confirmation.take()
+    {
+        if approved || always_allow {
+            let _ = tx
+                .send(StreamMessage::Start {
+                    message_id,
+                    kind: StreamStartKind::Operation,
+                })
+                .await;
+
+            for tool_call in tool_calls {
+                let _ = tx
+                    .send(StreamMessage::ToolCalls {
+                        message_id,
+                        tool_calls: vec![tool_call.clone()],
+                    })
+                    .await;
+
+                match agent.execute_tool(&tool_call).await {
+                    Ok(result) => {
+                        agent.append_tool_result_message(&tool_call, &result);
+                        let _ = tx
+                            .send(StreamMessage::ToolResult {
+                                message_id,
+                                tool_call: tool_call.clone(),
+                                tool_result: result,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let result = crate::types::ToolResult {
+                            success: false,
+                            output: None,
+                            error: Some(e.to_string()),
+                            data: None,
+                            llm_content: None,
+                        };
+                        agent.append_tool_result_message(&tool_call, &result);
+                        let _ = tx
+                            .send(StreamMessage::ToolResult {
+                                message_id,
+                                tool_call: tool_call.clone(),
+                                tool_result: result,
+                            })
+                            .await;
+                    }
+                }
+
+                // 计划工具只在实际执行成功后切换策略；读取总线中的已提交状态，
+                // 再同步到长寿命 agent 与 UI，不能用预先缓存的模式伪造成功。
+                if matches!(
+                    crate::core::tools::constants::resolve_registered_tool_name(
+                        &tool_call.function.name
+                    ),
+                    "EnterPlanMode" | "ExitPlanMode"
+                ) {
+                    if let Some(bus) = agent.runtime_message_bus() {
+                        let mode: crate::types::ApprovalMode = bus.approval_mode().await.into();
+                        if mode != agent.get_approval_mode() {
+                            agent.set_approval_mode(mode.clone());
+                            let _ = tx.send(StreamMessage::ApprovalModeChanged { mode }).await;
+                        }
+                    }
+                }
+            }
+
+            let _ = tx.send(StreamMessage::Done { message_id }).await;
+        } else {
+            let _ = tx
+                .send(StreamMessage::AssistantNote {
+                    message_id,
+                    content: "Tool execution cancelled.".to_string(),
+                })
+                .await;
+            let _ = tx.send(StreamMessage::Done { message_id }).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1218,225 +1441,5 @@ mod tests {
             Some(StreamMessage::ConfiguredProviders(_))
         ));
         assert!(deferred.pending_runtime_settings.is_empty());
-    }
-}
-
-pub async fn apply_deferred_runtime_settings(
-    agent: &mut StarAgent,
-    deferred: &mut DeferredRuntimeActions,
-    tx: &mpsc::Sender<StreamMessage>,
-) {
-    while let Some(mutation) = deferred.pending_runtime_settings.pop_front() {
-        if is_fully_superseded(&mutation, deferred.pending_runtime_settings.iter()) {
-            crate::runtime::control_requests::acknowledge_superseded_runtime_settings(
-                agent,
-                tx,
-                mutation.ui_revision,
-            )
-            .await;
-        } else {
-            crate::runtime::control_requests::apply_runtime_settings_and_persist(
-                agent, tx, mutation,
-            )
-            .await;
-        }
-    }
-}
-
-pub async fn apply_deferred_runtime_actions(
-    agent: &mut StarAgent,
-    deferred: &mut DeferredRuntimeActions,
-    tx: &mpsc::Sender<StreamMessage>,
-) {
-    if let Some((provider_id, api_key, base_url, is_openai_compatible, model)) =
-        deferred.pending_update_provider_config.take()
-    {
-        agent.update_provider_config(provider_id, api_key, base_url, is_openai_compatible, model);
-    }
-
-    if deferred.pending_plugin_tools_refresh {
-        deferred.pending_plugin_tools_refresh = false;
-        agent.refresh_plugin_tools().await;
-    }
-
-    if deferred.pending_mcp_refresh {
-        deferred.pending_mcp_refresh = false;
-        let res = agent.initialize_mcp().await;
-        let ready = agent.is_mcp_ready();
-        let _ = tx
-            .send(StreamMessage::McpStatus {
-                ready,
-                error: res.err().map(|e| e.to_string()),
-            })
-            .await;
-    }
-
-    if deferred.pending_mcp_list_servers {
-        deferred.pending_mcp_list_servers = false;
-        let servers = agent.mcp_list_servers().await;
-        let _ = tx.send(StreamMessage::McpServers(servers)).await;
-    }
-
-    if let Some(server) = deferred.pending_mcp_list_tools.take() {
-        match agent.mcp_list_tools(&server).await {
-            Ok(tools) => {
-                let _ = tx.send(StreamMessage::McpTools { server, tools }).await;
-            }
-            Err(e) => {
-                let _ = tx
-                    .send(StreamMessage::McpStatus {
-                        ready: agent.is_mcp_ready(),
-                        error: Some(e.to_string()),
-                    })
-                    .await;
-            }
-        }
-    }
-
-    apply_deferred_runtime_settings(agent, deferred, tx).await;
-
-    if let Some(force) = deferred.pending_models_request.take() {
-        match agent.list_models_cached(force).await {
-            Ok(result) => {
-                // 和非流式的 ListModels 一样：列表是刚从 store 扇出来的，provider
-                // 名单要跟着一起刷，否则 UI 手里的 `configured_providers` 会停在启动
-                // 那一刻，把外部刚加的 provider 判成已死。
-                let store = crate::core::config::provider_store::ProviderStore::new();
-                let ids = store.configured_provider_ids().await.unwrap_or_default();
-                let _ = tx.send(StreamMessage::ConfiguredProviders(ids)).await;
-                let _ = tx
-                    .send(StreamMessage::ModelsList {
-                        models: result.models,
-                        cache_age_secs: result.cache_age_secs,
-                    })
-                    .await;
-            }
-            Err(e) => {
-                let _ = tx.send(StreamMessage::ModelsError(e)).await;
-            }
-        }
-    }
-
-    if !deferred.pending_mark_as_read.is_empty() {
-        for path in deferred.pending_mark_as_read.drain(..) {
-            agent.mark_file_as_read(&path).await;
-        }
-    }
-
-    if let Some(response) = apply_deferred_context_actions(agent, deferred).await {
-        // 正常路径不应看到 Shutdown：agent_runtime 会在流 drain 后先截获它，
-        // 再由 worker 在 SessionEnd 后确认。保留防御性错误，避免调用方无止境等待。
-        let _ = response
-            .send(Err("Shutdown bypassed the worker lifecycle.".to_string()))
-            .await;
-        return;
-    }
-
-    if let Some((message_id, instructions)) = deferred.pending_compress_request.take() {
-        crate::runtime::control_requests::handle_compress_request(
-            agent,
-            tx,
-            message_id,
-            instructions,
-        )
-        .await;
-    }
-
-    if let Some((kind, message_id, question)) = deferred.pending_generate_note.take() {
-        let content = match agent.generate_note(kind, question).await {
-            Ok(text) => text,
-            Err(e) => format!("{}", e),
-        };
-        let _ = tx
-            .send(StreamMessage::NoteGenerated {
-                message_id,
-                kind,
-                content,
-            })
-            .await;
-    }
-
-    if let Some(mode) = deferred.pending_set_approval_mode.take() {
-        agent.set_approval_mode(mode.clone());
-        let _ = tx.send(StreamMessage::ApprovalModeChanged { mode }).await;
-    }
-
-    if let Some((tool_calls, message_id, approved, always_allow)) =
-        deferred.pending_tool_confirmation.take()
-    {
-        if approved || always_allow {
-            let _ = tx
-                .send(StreamMessage::Start {
-                    message_id,
-                    kind: StreamStartKind::Operation,
-                })
-                .await;
-
-            for tool_call in tool_calls {
-                let _ = tx
-                    .send(StreamMessage::ToolCalls {
-                        message_id,
-                        tool_calls: vec![tool_call.clone()],
-                    })
-                    .await;
-
-                match agent.execute_tool(&tool_call).await {
-                    Ok(result) => {
-                        agent.append_tool_result_message(&tool_call, &result);
-                        let _ = tx
-                            .send(StreamMessage::ToolResult {
-                                message_id,
-                                tool_call: tool_call.clone(),
-                                tool_result: result,
-                            })
-                            .await;
-                    }
-                    Err(e) => {
-                        let result = crate::types::ToolResult {
-                            success: false,
-                            output: None,
-                            error: Some(e.to_string()),
-                            data: None,
-                            llm_content: None,
-                        };
-                        agent.append_tool_result_message(&tool_call, &result);
-                        let _ = tx
-                            .send(StreamMessage::ToolResult {
-                                message_id,
-                                tool_call: tool_call.clone(),
-                                tool_result: result,
-                            })
-                            .await;
-                    }
-                }
-
-                // 计划工具只在实际执行成功后切换策略；读取总线中的已提交状态，
-                // 再同步到长寿命 agent 与 UI，不能用预先缓存的模式伪造成功。
-                if matches!(
-                    crate::core::tools::constants::resolve_registered_tool_name(
-                        &tool_call.function.name
-                    ),
-                    "EnterPlanMode" | "ExitPlanMode"
-                ) {
-                    if let Some(bus) = agent.runtime_message_bus() {
-                        let mode: crate::types::ApprovalMode = bus.approval_mode().await.into();
-                        if mode != agent.get_approval_mode() {
-                            agent.set_approval_mode(mode.clone());
-                            let _ = tx.send(StreamMessage::ApprovalModeChanged { mode }).await;
-                        }
-                    }
-                }
-            }
-
-            let _ = tx.send(StreamMessage::Done { message_id }).await;
-        } else {
-            let _ = tx
-                .send(StreamMessage::AssistantNote {
-                    message_id,
-                    content: "Tool execution cancelled.".to_string(),
-                })
-                .await;
-            let _ = tx.send(StreamMessage::Done { message_id }).await;
-        }
     }
 }

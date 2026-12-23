@@ -847,7 +847,8 @@ mod tests {
     fn native_cursor_follows_input_focus() {
         use crate::ui::state::modal::Modal;
 
-        let cases: &[(fn(&mut ChatState), bool)] = &[
+        type FocusCase = (fn(&mut ChatState), bool);
+        let cases: &[FocusCase] = &[
             (|_| {}, true),
             (|s| s.show_command_hints = true, true),
             (|s| s.task_panel.is_visible = true, true),

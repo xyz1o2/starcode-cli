@@ -732,6 +732,21 @@ impl PolicyEngine {
                 };
             }
         }
+        // 只检查按优先级选中的首条规则；其显式拒绝优先于模式和所有授权来源。
+        if let Some(rule) = configured_rule.filter(|rule| {
+            matches!(
+                rule.decision,
+                PolicyDecision::Deny | PolicyDecision::DenyWithReason(_)
+            )
+        }) {
+            return CheckResult {
+                decision: rule.decision.clone(),
+                rule: Some(rule.clone()),
+                explicit_rule: true,
+                ask_reason: None,
+                auto_check_failed: false,
+            };
+        }
         if self.is_turn_denied_for(policy_identity, &tool_call.name) {
             return CheckResult {
                 decision: PolicyDecision::DenyWithReason(format!(
@@ -802,26 +817,7 @@ impl PolicyEngine {
             };
         }
 
-        // Settings 与 legacy 决策源在 PolicyRule 之前；但命中的 PolicyRule deny
-        // 必须早于 grants，避免授权绕过拒绝。
-        if settings_verdict.is_none() && legacy_verdict.is_none() {
-            if let Some(rule) = configured_rule.filter(|rule| {
-                matches!(
-                    rule.decision,
-                    PolicyDecision::Deny | PolicyDecision::DenyWithReason(_)
-                )
-            }) {
-                return CheckResult {
-                    decision: rule.decision.clone(),
-                    rule: Some(rule.clone()),
-                    explicit_rule: true,
-                    ask_reason: None,
-                    auto_check_failed: false,
-                };
-            }
-        }
-
-        // 各来源内部按原优先级处理：settings 高于 legacy，二者均高于 PolicyRule。
+        // 显式拒绝已提前处理；其余决策保持 settings → legacy → PolicyRule 的来源顺序。
         // 被更高优先级 allow 覆盖的低优先级 ask 不能反过来压住它；仍生效的 ask
         // 必须先于 session/skill/permission grant。
         let settings_allow = settings_verdict
@@ -2226,6 +2222,66 @@ mod tests {
                 assert!(reason.contains("grant it explicitly in permissions.allow"));
             } else {
                 assert_eq!(decision, PolicyDecision::Allow);
+            }
+        }
+    }
+
+    /// 首条命中的配置拒绝必须压住审批模式、其他来源的 allow 和已有授权。
+    #[tokio::test]
+    async fn configured_denies_outrank_bypass_allow_sources_and_permission_hits() {
+        use crate::core::permissions::PermissionHit;
+
+        for mode in [ApprovalMode::Default, ApprovalMode::BypassPermissions] {
+            for decision in [
+                PolicyDecision::Deny,
+                PolicyDecision::DenyWithReason("selected configured deny".into()),
+            ] {
+                for source in ["none", "settings", "legacy"] {
+                    let mut engine = engine_in(mode.clone());
+                    engine.add_rule(PolicyRule {
+                        tool_name: Some("Write".into()),
+                        args_pattern: None,
+                        decision: decision.clone(),
+                        priority: Some(10),
+                        modes: None,
+                        allow_redirection: None,
+                    });
+                    match source {
+                        "settings" => engine.set_settings_permissions(SettingsPermissions {
+                            allow: vec![PermissionRuleSpec::parse("Write").unwrap()],
+                            ..Default::default()
+                        }),
+                        "legacy" => engine
+                            .get_permission_rule_engine_mut()
+                            .add_rule(legacy_allow_rule("Write")),
+                        _ => {}
+                    }
+                    let tool_call =
+                        call("Write", serde_json::json!({"file_path": "src/example.rs"}));
+                    for hit in [
+                        PermissionHit::None,
+                        PermissionHit::ToolSession,
+                        PermissionHit::ToolPersisted,
+                        PermissionHit::SignatureSession,
+                        PermissionHit::SignaturePersisted,
+                    ] {
+                        let result = engine
+                            .check_with_permission_for(&tool_call, None, None, hit)
+                            .await;
+                        assert_eq!(
+                            result.decision, decision,
+                            "mode={mode:?}, source={source}, hit={hit:?}"
+                        );
+                        assert!(result.explicit_rule);
+                        let rule = result
+                            .rule
+                            .expect("selected configured deny must be reported");
+                        assert_eq!(rule.decision, decision);
+                        assert_eq!(rule.priority, Some(10));
+                        assert_eq!(rule.tool_name.as_deref(), Some("Write"));
+                        assert!(result.ask_reason.is_none());
+                    }
+                }
             }
         }
     }
