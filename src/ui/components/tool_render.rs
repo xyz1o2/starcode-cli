@@ -1206,6 +1206,42 @@ fn render_rich_tool_content(
                             let count = text.lines().filter(|l| l.starts_with("File: ")).count();
                             (count > 0).then_some(count)
                         });
+                    // 结构模式折叠时突出调用者、被调者与影响范围，避免整块源码预览
+                    // 抢占有限行数；原始结果仍可展开查看。
+                    if text.starts_with("Explore '") {
+                        if let Some(header) = text.lines().next() {
+                            push_result_preview(&mut lines, header, tool_inner_width);
+                        }
+                        for (label, prefix) in [
+                            ("Callers", "Callers ("),
+                            ("Callees", "Callees ("),
+                            ("Impact", "Impact ("),
+                        ] {
+                            if let Some(line) = text.lines().find(|line| line.starts_with(prefix)) {
+                                let summary = line
+                                    .strip_prefix(prefix)
+                                    .unwrap_or(line)
+                                    .split_once("): ")
+                                    .map(|(count, detail)| format!("{count}: {detail}"))
+                                    .unwrap_or_else(|| line.to_string());
+                                lines.push(Line::from(Span::styled(
+                                    format!("  {label}: {summary}"),
+                                    crate::ui::themes::theme::muted_style(),
+                                )));
+                            }
+                        }
+                        if let Some(note) = text.lines().find(|line| line.starts_with("Note:")) {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "  {}: {}",
+                                    i18n::t1("ui.tool.call_graph_confidence"),
+                                    note.trim_start_matches("Note: ")
+                                ),
+                                crate::ui::themes::theme::muted_style(),
+                            )));
+                        }
+                        return lines;
+                    }
                     // 索引未就绪时输出是"still building"——渲染成 `0 ranked results`
                     // 会让人以为是"搜了但没有"，实际是"还没建好"。这两件事必须
                     // 在界面上就分得开（现场：连续两个 0，看不出哪里不对）。
@@ -1826,10 +1862,12 @@ mod tests {
 
         // completed：+ 删除线
         assert_eq!(lines[2].spans[0].content, "");
-        assert!(lines[2].spans[1]
-            .style
-            .add_modifier
-            .contains(Modifier::CROSSED_OUT));
+        assert!(
+            lines[2].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::CROSSED_OUT)
+        );
     }
 
     #[test]
@@ -2007,7 +2045,7 @@ mod tests {
         let files: Vec<_> = ["a.rs", "b.rs"].into_iter().enumerate().map(|(index, path)| {
             serde_json::json!({"path": path, "success": index >= failed, "error": (index < failed).then_some("File not found")})
         }).collect();
-        use crate::core::tools::read_many::{format_batch_results, FileMetadata, FileOpResult};
+        use crate::core::tools::read_many::{FileMetadata, FileOpResult, format_batch_results};
         let results: Vec<_> = ["a.rs", "b.rs"]
             .into_iter()
             .enumerate()
@@ -2117,9 +2155,11 @@ mod tests {
             false,
             &theme(),
         );
-        assert!(lines
-            .iter()
-            .any(|line| crate::ui::utils::text::line_plain_text(line).contains("1 truncated")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| crate::ui::utils::text::line_plain_text(line).contains("1 truncated"))
+        );
     }
 
     #[test]
@@ -2141,10 +2181,9 @@ mod tests {
             crate::ui::utils::text::line_plain_text(&lines[0]),
             "Read 2 files"
         );
-        assert!(!lines
-            .iter()
-            .any(|line| crate::ui::utils::text::line_plain_text(line)
-                .contains("source-only-on-expand")));
+        assert!(!lines.iter().any(|line| {
+            crate::ui::utils::text::line_plain_text(line).contains("source-only-on-expand")
+        }));
         let (summary, _) = build_tool_argument_display(
             &call_for(
                 "ReadManyFiles",
@@ -2277,10 +2316,11 @@ mod tests {
             theme.tool_bg
         };
         assert_ne!(background, Color::Reset);
-        assert!(lines.iter().any(|line| line
-            .spans
-            .iter()
-            .any(|span| span.style.bg == Some(background))));
+        assert!(lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.style.bg == Some(background))
+        }));
         assert_lines_render!("skill_loaded_expanded", 44, 16, &lines);
     }
 
@@ -2355,9 +2395,11 @@ mod tests {
                     false,
                 );
                 assert_eq!(body[0].len(), 2, "{name}");
-                assert!(body[0]
-                    .iter()
-                    .all(|line| line.width() <= usize::from(width)));
+                assert!(
+                    body[0]
+                        .iter()
+                        .all(|line| line.width() <= usize::from(width))
+                );
 
                 // 使用真实切换入口，覆盖头/身共用状态及两层渲染缓存失效。
                 assert!(state.toggle_tool_expansion(0));
@@ -2403,10 +2445,12 @@ mod tests {
                 assert!(!text.contains("expanded-only-tail"), "{text}");
                 assert!(!text.contains("type"), "{text}");
                 assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
-                assert!(lines
-                    .iter()
-                    .flat_map(|line| &line.spans)
-                    .all(|span| !span.content.contains(['\n', '\r', '\u{1b}'])));
+                assert!(
+                    lines
+                        .iter()
+                        .flat_map(|line| &line.spans)
+                        .all(|span| !span.content.contains(['\n', '\r', '\u{1b}']))
+                );
             }
             let expanded = render_rich_tool_content(
                 &entry,
@@ -2416,10 +2460,9 @@ mod tests {
                 false,
                 &theme(),
             );
-            assert!(expanded
-                .iter()
-                .any(|line| crate::ui::utils::text::line_plain_text(line)
-                    .contains("expanded-only-tail")));
+            assert!(expanded.iter().any(|line| {
+                crate::ui::utils::text::line_plain_text(line).contains("expanded-only-tail")
+            }));
         }
         assert_eq!(
             mcp_result_preview(r#"[{"count":1},{"count":2}]"#).as_deref(),
@@ -2740,6 +2783,7 @@ mod tests {
     /// 结构模式没有词法排名头部，必须展示实际预览，不能误报零结果。
     #[test]
     fn codebase_search_structure_output_is_not_reported_as_zero_ranked_results() {
+        crate::core::i18n::reset_for_tests();
         let entry = crate::types::ChatEntry::tool_result(
             "",
             call_for(
@@ -2752,6 +2796,10 @@ mod tests {
                     concat!(
                         "Explore 'auth_handler' — 1 match(es); indexed 12 symbols / 8 edges\n\n",
                         "── function `auth_handler` — src/auth.rs:10-40\n",
+                        "Callers (2): `route` (src/routes.rs), `main` (src/main.rs)\n",
+                        "Callees (1): `validate` (src/auth.rs)\n",
+                        "Impact (depth 2): 2 upstream / 1 downstream — e.g. validate\n",
+                        "Note: 2 call-graph edge(s) are ambiguous name matches; verify before relying on impact.\n",
                         "```rust\nfn auth_handler() {}\n```\n",
                     )
                     .to_string(),
@@ -2775,6 +2823,26 @@ mod tests {
             .collect();
         assert!(!body.contains("0 ranked results"), "got: {body:?}");
         assert!(body.contains("1 match(es)"), "missing preview: {body:?}");
+        assert!(
+            body.contains("Callers: 2: `route`"),
+            "callers missing: {body:?}"
+        );
+        assert!(
+            body.contains("Callees: 1: `validate`"),
+            "callees missing: {body:?}"
+        );
+        assert!(
+            body.contains("Impact: depth 2: 2 upstream"),
+            "impact missing: {body:?}"
+        );
+        assert!(
+            body.contains("Graph confidence: 2 call-graph edge(s) are ambiguous"),
+            "ambiguity warning missing: {body:?}"
+        );
+        assert!(
+            !body.contains("fn auth_handler()"),
+            "folded UI should omit source"
+        );
     }
 
     /// 索引未就绪时不能渲染成 `0 ranked results`。

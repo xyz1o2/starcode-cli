@@ -5,7 +5,7 @@ use crate::core::context::reranker::{HeuristicReranker, RerankCandidate, Reranke
 use crate::core::context::search_cache::{CachedSearchEngine, SearchEngineCacheManager};
 use crate::core::context::search_engine::{SearchEngine, SearchOptions};
 use crate::core::context::symbol::{self, FileSymbols};
-use crate::core::tools::ripgrep::{search_with_ripgrep, RipgrepConfig};
+use crate::core::tools::ripgrep::{RipgrepConfig, search_with_ripgrep};
 use crate::core::tools::tools::{
     BaseDeclarativeTool, Kind, ToolInvocation, ToolLocation, ToolResult as CoreToolResult,
 };
@@ -32,6 +32,7 @@ const MAX_LEXICAL_SNIPPET_CHARS: usize = 3000;
 const DEFAULT_STRUCTURE_SYMBOL_LIMIT: usize = 2;
 const DEFAULT_STRUCTURE_SOURCE_LINES: usize = 40;
 const MAX_STRUCTURE_SOURCE_CHARS: usize = 3000;
+const MAX_STRUCTURE_OUTPUT_CHARS: usize = 24_000;
 
 /// 语义索引可纳入的**唯一权威**扩展名白名单。
 ///
@@ -650,7 +651,10 @@ impl ToolInvocation for CodebaseSearchInvocation {
             .clamp(1, 5);
         // 显式指定子目录时只构建内存引擎。持久化索引属于项目根，不能因为一次
         // scoped 查询就在子目录创建 `.star/context/index.json`。
-        let cache = path.is_none().then(|| self.tool.search_cache.clone()).flatten();
+        let cache = path
+            .is_none()
+            .then(|| self.tool.search_cache.clone())
+            .flatten();
 
         Box::pin(async move {
             let root_path = resolve_codebase_search_root(&self.tool.config, path.as_deref());
@@ -2197,16 +2201,41 @@ pub fn explore_symbol(
             limits.max_source_lines,
             depth,
         );
+        if output.chars().count() > MAX_STRUCTURE_OUTPUT_CHARS {
+            output = truncate_structure_output(&output, MAX_STRUCTURE_OUTPUT_CHARS);
+            break;
+        }
     }
 
-    if symbols.len() > max_symbols {
+    if output.chars().count() <= MAX_STRUCTURE_OUTPUT_CHARS && symbols.len() > max_symbols {
         output.push_str(&format!(
             "… and {} more matching symbols.\n",
             symbols.len() - max_symbols
         ));
     }
+    if output.chars().count() > MAX_STRUCTURE_OUTPUT_CHARS {
+        output = truncate_structure_output(&output, MAX_STRUCTURE_OUTPUT_CHARS);
+    }
 
     Ok(output)
+}
+
+fn truncate_structure_output(output: &str, max_chars: usize) -> String {
+    let marker = "\n… structure output truncated; narrow the query or reduce max_symbols/depth.\n";
+    let marker_chars = marker.chars().count();
+    let content_budget = max_chars.saturating_sub(marker_chars);
+    let head_len = content_budget * 3 / 4;
+    let tail_len = content_budget - head_len;
+    let head: String = output.chars().take(head_len).collect();
+    let tail: String = output
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{head}{marker}{tail}")
 }
 
 fn write_symbol_card(
@@ -2234,6 +2263,12 @@ fn write_symbol_card(
 
     write_relations(output, "Callers", &graph.callers_of(symbol.id));
     write_relations(output, "Callees", &graph.callees_of(symbol.id));
+    let ambiguous_edges = graph.ambiguous_edge_count_for(symbol.id);
+    if ambiguous_edges > 0 {
+        output.push_str(&format!(
+            "Note: {ambiguous_edges} call-graph edge(s) are ambiguous name matches; verify before relying on impact.\n"
+        ));
+    }
 
     let chain = graph.call_chain(symbol.id, depth);
     let upstream: usize = chain.callers.iter().map(|level| level.symbols.len()).sum();
@@ -3771,6 +3806,15 @@ mod tests {
         );
         assert!(out.contains("src/b.rs"), "调用者路径必须出现: {out}");
         assert!(out.contains("Impact (depth 2)"), "必须带影响面: {out}");
+    }
+
+    #[test]
+    fn structure_truncation_stays_within_budget_and_marks_loss() {
+        let source = "x".repeat(MAX_STRUCTURE_OUTPUT_CHARS + 100);
+        let truncated = truncate_structure_output(&source, MAX_STRUCTURE_OUTPUT_CHARS);
+
+        assert_eq!(truncated.chars().count(), MAX_STRUCTURE_OUTPUT_CHARS);
+        assert!(truncated.contains("structure output truncated"));
     }
 
     /// 源码必须按预算截断，并明确告诉 agent 剩余部分从哪里读。
