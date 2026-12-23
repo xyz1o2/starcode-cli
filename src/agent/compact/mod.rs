@@ -600,8 +600,8 @@ impl CompactManager {
                             system_prefix.len()
                         ),
                     };
-                    let predicted_total = predicted_growth
-                        .map(|growth| new_token_count.saturating_add(growth));
+                    let predicted_total =
+                        predicted_growth.map(|growth| new_token_count.saturating_add(growth));
                     if predicted_total.is_none_or(|total| total <= self.config.max_tokens) {
                         return result;
                     }
@@ -666,5 +666,53 @@ impl CompactManager {
         self.strategies.push(strategy);
         // 重新排序
         self.strategies.sort_by_key(|s| s.priority());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predictive_compaction_runs_before_the_current_limit_is_exceeded() {
+        let config = CompactConfig {
+            max_tokens: 5_500,
+            target_tokens: 3_000,
+            ..CompactConfig::default()
+        };
+        let mut manager = CompactManager::new(config);
+        manager.predictive_config = PredictiveCompactConfig {
+            enabled: true,
+            estimated_tool_result_growth: 1_000,
+            estimated_model_output: 0,
+            safety_margin: 0.0,
+        };
+
+        let mut messages = vec![StarMessage::user("original task")];
+        messages.extend(
+            (0..8).map(|index| {
+                StarMessage::assistant(format!("reply {index}: {}", "a".repeat(2_500)))
+            }),
+        );
+        let current_tokens = token_counter::count_tokens(&messages);
+        assert!(current_tokens < manager.config.max_tokens);
+        assert!(
+            current_tokens + manager.predictive_config.estimate_turn_growth()
+                > manager.config.max_tokens
+        );
+
+        let result = manager
+            .predictive_compact(&messages)
+            .expect("projected growth should run compression");
+        assert!(result.was_compacted);
+        assert!(result.new_token_count < result.original_token_count);
+        assert!(
+            result.new_token_count + manager.predictive_config.estimate_turn_growth()
+                <= manager.config.max_tokens
+        );
+        assert!(result
+            .messages
+            .iter()
+            .any(|message| message.is_compact_summary));
     }
 }

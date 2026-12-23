@@ -159,10 +159,9 @@ impl CompactStrategy for SnipCompactStrategy {
 
         let split_idx = crate::agent::message_processing::tool_group_start(
             messages,
-            messages
-                .len()
-                .saturating_sub(self.keep_recent)
-                .max(crate::agent::message_processing::leading_system_count(messages)),
+            messages.len().saturating_sub(self.keep_recent).max(
+                crate::agent::message_processing::leading_system_count(messages),
+            ),
         );
 
         // 确定要压缩的消息（排除 system 前缀的整段——静态块 + 准静态块都不能动）
@@ -264,5 +263,71 @@ mod tests {
             Some("dynamic block B"),
             "准静态块丢失"
         );
+    }
+
+    #[test]
+    fn apply_preserves_compact_summary_for_session_handoff() {
+        let strategy = SnipCompactStrategy::new().with_keep_recent(2);
+        let mut messages = vec![StarMessage::system("system prefix")];
+        messages.extend((0..5).map(|index| StarMessage::assistant(format!("reply {index}"))));
+
+        let result = strategy.apply(&messages);
+        let summary = result
+            .iter()
+            .find(|message| message.is_compact_summary)
+            .expect("snip summary should carry the session marker");
+        assert!(crate::agent::message_processing::is_session_message(
+            summary
+        ));
+    }
+
+    #[test]
+    fn apply_keeps_parallel_tool_calls_with_every_result() {
+        let strategy = SnipCompactStrategy::new().with_keep_recent(4);
+        let calls = |prefix: &str| {
+            (0..3)
+                .map(|index| crate::types::StarToolCall {
+                    id: format!("{prefix}_{index}"),
+                    call_type: "function".to_string(),
+                    function: crate::types::StarToolCallFunction {
+                        name: "Read".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                })
+                .collect()
+        };
+        let mut messages = vec![
+            StarMessage::system("static prompt"),
+            StarMessage::user("original task"),
+            StarMessage::assistant_with_tool_calls(calls("old")),
+            StarMessage::tool("old_0", "old output 0"),
+            StarMessage::tool("old_1", "old output 1"),
+            StarMessage::tool("old_2", "old output 2"),
+            StarMessage::assistant("old batch complete"),
+        ];
+        for index in 0..5 {
+            messages.push(StarMessage::user(format!("recent request {index}")));
+            messages.push(StarMessage::assistant(format!("recent reply {index}")));
+        }
+
+        let result = strategy.apply(&messages);
+        let call_index = result
+            .iter()
+            .position(|message| message.tool_calls.is_some())
+            .expect("retained tool batch should include its assistant call");
+        let call_message = &result[call_index];
+        let call_ids: std::collections::HashSet<_> = call_message
+            .tool_calls
+            .as_ref()
+            .expect("tool calls")
+            .iter()
+            .map(|call| call.id.as_str())
+            .collect();
+        let result_ids: std::collections::HashSet<_> = result[call_index + 1..]
+            .iter()
+            .take_while(|message| message.role == "tool")
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(call_ids, result_ids, "every call must have its tool result");
     }
 }

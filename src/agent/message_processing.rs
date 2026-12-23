@@ -521,4 +521,40 @@ mod tests {
             "缺失响应应有提示占位文本: {body:?}"
         );
     }
+
+    #[test]
+    fn compact_summaries_survive_session_handoff() {
+        let compact_summary = StarMessage::compact_summary("summary");
+        assert!(is_session_message(&compact_summary));
+        assert!(!is_session_message(&StarMessage::system("static prompt")));
+    }
+
+    #[test]
+    fn recent_tool_retention_keeps_only_complete_parallel_batches() {
+        let messages = vec![
+            StarMessage::user("task"),
+            StarMessage::assistant_with_tool_calls(vec![
+                tool_call("old_a", "Read"),
+                tool_call("old_b", "Grep"),
+            ]),
+            StarMessage::tool("old_a", "old result A"),
+            StarMessage::tool("old_b", "old result B"),
+            StarMessage::assistant_with_tool_calls(vec![
+                tool_call("new_a", "Read"),
+                tool_call("new_b", "Grep"),
+            ]),
+            StarMessage::tool("new_a", "new result A"),
+            StarMessage::tool("new_b", "new result B"),
+        ];
+
+        let retained = recent_complete_tool_messages(&messages, 1);
+        assert_eq!(retained.len(), 3);
+        let calls = retained[0].tool_calls.as_ref().expect("assistant calls");
+        let results: HashSet<_> = retained[1..]
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(calls.len(), 2, "parallel calls stay together");
+        assert!(calls.iter().all(|call| results.contains(call.id.as_str())));
+    }
 }
