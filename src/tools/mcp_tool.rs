@@ -12,6 +12,21 @@ pub(crate) async fn refresh_runtime(
     registry: Option<&crate::core::tools::ToolRegistry>,
     root: &std::path::Path,
 ) -> Result<(), crate::core::mcp::types::McpError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(65),
+        refresh_runtime_inner(manager, registry, root),
+    )
+    .await
+    .map_err(|_| -> crate::core::mcp::types::McpError {
+        "MCP refresh exceeded 65 seconds; discovery is incomplete".into()
+    })?
+}
+
+async fn refresh_runtime_inner(
+    manager: &Arc<MCPManager>,
+    registry: Option<&crate::core::tools::ToolRegistry>,
+    root: &std::path::Path,
+) -> Result<(), crate::core::mcp::types::McpError> {
     let _serial = manager.refresh_lock.lock().await;
     let configured = crate::core::mcp::config::load_effective_mcp_config().await?;
     let plugins = crate::core::plugins::discover_plugin_mcp_servers(root).await?;
@@ -160,19 +175,37 @@ mod p1_tests {
             let token = tokio_util::sync::CancellationToken::new();
             let signal = token.clone();
             let running = exec.clone();
-            let job = tokio::spawn(async move {
-                running
-                    .execute(
-                        &call(
-                            "mcp__local-regression__inspect",
-                            json!({"wait":true,"libraryName":"original"}),
-                        ),
-                        None,
-                        Some(signal),
-                    )
-                    .await
-            });
+            let original_call = call(
+                "mcp__local-regression__inspect",
+                json!({"wait":true,"libraryName":"original"}),
+            );
+            let original_id = original_call.id.clone();
+            let job =
+                tokio::spawn(
+                    async move { running.execute(&original_call, None, Some(signal)).await },
+                );
             wait_started(&fixture).await;
+            let (task, request) = config
+                .runtime_mcp_requests()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .iter()
+                .next()
+                .map(|(task, request)| (task.clone(), request.clone()))
+                .unwrap();
+            assert_eq!(
+                manager.request_status(&request.0, request.1).await,
+                Some(crate::core::mcp::request::RequestStatus::InFlight)
+            );
+            assert_eq!(
+                config.runtime_run_registry().unwrap().with_record(
+                    &task,
+                    &config.run_identity(task.clone(), None),
+                    |record| record.id.originating_tool_call_id.clone()
+                ),
+                Some(Some(original_id))
+            );
             let other_result = tokio::time::timeout(
                 Duration::from_secs(2),
                 exec.execute(&call("mcp__other__inspect", json!({})), None, None),
@@ -199,6 +232,10 @@ mod p1_tests {
                 .expect("cancel must finish")
                 .unwrap();
             assert!(!result.success, "{result:?}");
+            assert!(matches!(
+                manager.request_status(&request.0, request.1).await,
+                Some(crate::core::mcp::request::RequestStatus::ProtocolCancelled { .. })
+            ));
             assert!(config
                 .runtime_mcp_requests()
                 .unwrap()
@@ -336,6 +373,319 @@ mod p1_tests {
             .is_none());
         fixture.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn p1_registered_mcp_completion_race_and_errors_cleanup_without_replay() {
+        for reply in [
+            ToolReply::Result(
+                json!({"content":[{"type":"text","text":"complete"}],"isError":false}),
+            ),
+            ToolReply::Result(
+                json!({"content":[{"type":"text","text":"remote failure"}],"isError":true}),
+            ),
+            ToolReply::ProtocolError(json!({"code":-32001,"message":"protocol fixture failure"})),
+        ] {
+            let expected_success =
+                matches!(&reply, ToolReply::Result(value) if value["isError"] == false);
+            let fixture = McpFixture::start(reply).await;
+            let manager = Arc::new(MCPManager::new());
+            manager
+                .register_configured_servers(effective(&[&fixture]))
+                .await
+                .unwrap();
+            assert!(manager.discover_all().await.is_empty());
+            let root = tempfile::tempdir().unwrap();
+            let (config, _, exec) = executor(manager.clone(), root.path()).await;
+            let token = tokio_util::sync::CancellationToken::new();
+            let result = exec
+                .execute(
+                    &call("mcp__local-regression__inspect", json!({})),
+                    None,
+                    Some(token.clone()),
+                )
+                .await;
+            token.cancel();
+            assert_eq!(result.success, expected_success, "{result:?}");
+            assert!(config
+                .runtime_mcp_requests()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_empty());
+            let requests = fixture.requests().await;
+            let calls: Vec<_> = requests
+                .iter()
+                .filter(|request| request["method"] == "tools/call")
+                .collect();
+            assert_eq!(calls.len(), 1, "side effects cannot be replayed");
+            let id = calls[0]["id"].as_u64().unwrap();
+            assert!(matches!(
+                manager.cancel_request("local-regression", id).await,
+                crate::core::mcp::request::CancelOutcome::AlreadyCompleted { .. }
+            ));
+            fixture.shutdown().await;
+        }
+    }
+
+    struct RestoreCwd(std::path::PathBuf);
+
+    #[tokio::test]
+    async fn p1_registered_mcp_unsupported_cancel_reports_unknown_and_never_replays() {
+        let control = Arc::new(FixtureControl::default());
+        control
+            .cancellation_supported
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let fixture = McpFixture::start(ToolReply::Controlled(control.clone())).await;
+        let manager = Arc::new(MCPManager::new());
+        manager
+            .register_configured_servers(effective(&[&fixture]))
+            .await
+            .unwrap();
+        assert!(manager.discover_all().await.is_empty());
+        let root = tempfile::tempdir().unwrap();
+        let (config, _, exec) = executor(manager.clone(), root.path()).await;
+        let token = tokio_util::sync::CancellationToken::new();
+        let signal = token.clone();
+        let job = tokio::spawn(async move {
+            exec.execute(
+                &call("mcp__local-regression__inspect", json!({"wait":true})),
+                None,
+                Some(signal),
+            )
+            .await
+        });
+        wait_started(&fixture).await;
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        assert!(
+            error.contains("Unsupported") && error.contains("remote outcome is unknown"),
+            "{error}"
+        );
+        assert!(config
+            .runtime_mcp_requests()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty());
+        let requests = fixture.requests().await;
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["method"] == "tools/call")
+                .count(),
+            1
+        );
+        assert!(!requests
+            .iter()
+            .any(|request| request["method"] == "notifications/cancelled"));
+        control.release.notify_one();
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p1_registered_mcp_slow_tool_exits_within_execution_budget() {
+        let control = Arc::new(FixtureControl::default());
+        let fixture = McpFixture::start(ToolReply::Controlled(control)).await;
+        let manager = Arc::new(MCPManager::new());
+        manager
+            .register_configured_servers(effective(&[&fixture]))
+            .await
+            .unwrap();
+        assert!(manager.discover_all().await.is_empty());
+        let root = tempfile::tempdir().unwrap();
+        let (config, _, exec) = executor(manager, root.path()).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(68),
+            exec.execute(
+                &call("mcp__local-regression__inspect", json!({"wait":true})),
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("registered invocation must own a finite budget");
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("timed out"));
+        assert!(config
+            .runtime_mcp_requests()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty());
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p1_plugin_mcp_removal_revokes_registered_execution() {
+        let fixture = McpFixture::start(ToolReply::Result(
+            json!({"content":[{"type":"text","text":"plugin complete"}]}),
+        ))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(MCPManager::new());
+        let plugin = crate::core::plugins::ResolvedPluginMcpServer {
+            plugin_name: "fixture".into(),
+            server_name: "local".into(),
+            qualified_name: "plugin:fixture:local".into(),
+            working_dir: root.path().into(),
+            project_root: root.path().into(),
+            config: crate::core::plugins::PluginMcpServerConfig {
+                transport_type: Some("http".into()),
+                url: fixture.config.transport.url.clone(),
+                ..Default::default()
+            },
+        };
+        manager
+            .initialize_plugin_mcp_servers(vec![plugin])
+            .await
+            .unwrap();
+        assert!(manager.discover_all().await.is_empty());
+        let (_, registry, exec) = executor(manager.clone(), root.path()).await;
+        let name = crate::core::mcp::mcp_tool_name("plugin:fixture:local", "inspect");
+        assert!(
+            exec.execute(&call(&name, json!({})), None, None)
+                .await
+                .success
+        );
+        manager.initialize_plugin_mcp_servers(vec![]).await.unwrap();
+        sync_registry(&manager, &registry).await;
+        let before = fixture.requests().await.len();
+        assert!(
+            !exec
+                .execute(&call(&name, json!({})), None, None)
+                .await
+                .success
+        );
+        assert_eq!(fixture.requests().await.len(), before);
+        assert!(!exec
+            .get_tool_definitions()
+            .iter()
+            .any(|tool| tool.function.name == name));
+        fixture.shutdown().await;
+    }
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            crate::core::utils::paths::set_current_dir(&self.0).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_mcp_refresh_actual_executor_loads_config_and_revokes_search_and_execution() {
+        let root = tempfile::tempdir().unwrap();
+        let _cwd = RestoreCwd(std::env::current_dir().unwrap());
+        crate::core::utils::paths::set_current_dir(root.path()).unwrap();
+        std::fs::create_dir_all(root.path().join(".star")).unwrap();
+        let path = root.path().join(".star/mcp.json");
+        let control = Arc::new(FixtureControl::default());
+        let fixture = McpFixture::start(ToolReply::Controlled(control.clone())).await;
+        let configured = json!({"mcpServers":{"local-regression":{"type":"http","url":fixture.config.transport.url}}});
+        std::fs::write(&path, configured.to_string()).unwrap();
+        let manager = Arc::new(MCPManager::new());
+        let (_, registry, exec) = executor(manager.clone(), root.path()).await;
+        registry.register_tool(Arc::new(
+            crate::core::tools::tool_search::ToolSearchTool::new(registry.clone()),
+        ));
+        let refresh = call("McpRefresh", json!({}));
+        assert!(exec.execute(&refresh, None, None).await.success);
+        assert!(exec
+            .get_tool_definitions()
+            .iter()
+            .any(|tool| tool.function.name == "mcp__local-regression__inspect"));
+        let search = call(
+            "ToolSearch",
+            json!({"query":"select:mcp__local-regression__inspect"}),
+        );
+        assert_eq!(
+            exec.execute(&search, None, None).await.data.unwrap()["total"],
+            1
+        );
+        crate::core::tools::tool_search::begin_message_epoch();
+        assert!(crate::core::tools::tool_search::discovered_tools_snapshot()
+            .iter()
+            .any(|name| name == "mcp__local-regression__inspect"));
+        assert!(
+            exec.execute(
+                &call("mcp__local-regression__inspect", json!({})),
+                None,
+                None
+            )
+            .await
+            .success
+        );
+        // 本地坏配置失败保持上一完整快照。
+        std::fs::write(&path, "{invalid").unwrap();
+        assert!(!exec.execute(&refresh, None, None).await.success);
+        assert!(registry
+            .get_tool("mcp__local-regression__inspect")
+            .is_some());
+        std::fs::write(&path, configured.to_string()).unwrap();
+        *control.tools.write().await = vec![
+            json!({"name":"inspect","inputSchema":{"type":"object","properties":{"updated":{"type":"boolean"}}}}),
+        ];
+        assert!(exec.execute(&refresh, None, None).await.success);
+        assert!(exec
+            .get_tool_definitions()
+            .iter()
+            .find(|tool| tool.function.name == "mcp__local-regression__inspect")
+            .unwrap()
+            .function
+            .parameters
+            .properties
+            .contains_key("updated"));
+        // 远端列表错误发布健康服务；失败服务 schema 和可执行能力同时撤销。
+        control
+            .fail_list
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!exec.execute(&refresh, None, None).await.success);
+        assert!(!exec
+            .get_tool_definitions()
+            .iter()
+            .any(|tool| tool.function.name == "mcp__local-regression__inspect"));
+        control
+            .fail_list
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(exec.execute(&refresh, None, None).await.success);
+        for revoked in [
+            json!({"mcpServers":{"local-regression":{"disabled":true,"command":"must-not-run"}}}),
+            json!({"mcpServers":{}}),
+        ] {
+            std::fs::write(&path, revoked.to_string()).unwrap();
+            assert!(exec.execute(&refresh, None, None).await.success);
+            assert!(manager.list_server_names().await.is_empty());
+            assert_eq!(
+                exec.execute(&search, None, None).await.data.unwrap()["total"],
+                0
+            );
+            assert!(registry.get_tool("ToolSearch").is_some());
+            assert!(
+                !crate::core::tools::tool_search::discovered_tools_snapshot()
+                    .iter()
+                    .any(|name| name == "mcp__local-regression__inspect")
+            );
+            let before = fixture.requests().await.len();
+            assert!(
+                !exec
+                    .execute(
+                        &call("mcp__local-regression__inspect", json!({})),
+                        None,
+                        None
+                    )
+                    .await
+                    .success
+            );
+            assert_eq!(
+                fixture.requests().await.len(),
+                before,
+                "revoked tool cannot contact remote"
+            );
+        }
+        fixture.shutdown().await;
+    }
 }
 
 /// 运行中/空闲控制共用 owner 检查；不把不支持的取消伪装为已停止。
@@ -437,6 +787,7 @@ pub(crate) async fn call_registered(
     params: Value,
     signal: Option<&tokio_util::sync::CancellationToken>,
     config: Option<&crate::core::config::Config>,
+    originating_tool_call_id: Option<&str>,
 ) -> Result<Value, crate::core::mcp::types::McpError> {
     let started = tokio::time::Instant::now();
     let limit = std::time::Duration::from_secs(60);
@@ -463,7 +814,7 @@ pub(crate) async fn call_registered(
     if let Some(config) = config {
         if let Some(registry) = config.runtime_run_registry() {
             registry.register(
-                config.run_identity(task.clone(), None),
+                config.run_identity(task.clone(), originating_tool_call_id.map(str::to_owned)),
                 crate::core::run_identity::RunKind::Mcp,
             );
         }
@@ -517,6 +868,7 @@ impl McpToolWrapper {
 }
 
 pub struct McpToolInvocation {
+    originating_tool_call_id: Option<String>,
     config: Option<crate::core::config::Config>,
     manager: Arc<MCPManager>,
     server_name: String,
@@ -556,6 +908,7 @@ impl BaseDeclarativeTool for McpToolWrapper {
         params: Value,
     ) -> Result<Box<dyn ToolInvocation>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(Box::new(McpToolInvocation {
+            originating_tool_call_id: None,
             config: None,
             manager: self.manager.clone(),
             server_name: self.server_name.clone(),
@@ -573,6 +926,9 @@ impl BaseDeclarativeTool for McpToolWrapper {
 }
 
 impl ToolInvocation for McpToolInvocation {
+    fn set_originating_tool_call(&mut self, call: &crate::types::StarToolCall) {
+        self.originating_tool_call_id = Some(call.id.clone());
+    }
     fn set_agent_parent_config(&mut self, config: &crate::core::config::Config) {
         self.config = Some(config.clone());
     }
@@ -621,6 +977,7 @@ impl ToolInvocation for McpToolInvocation {
                 params,
                 signal.as_ref(),
                 self.config.as_ref(),
+                self.originating_tool_call_id.as_deref(),
             )
             .await
             {

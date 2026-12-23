@@ -86,6 +86,18 @@ pub fn discovered_tools_snapshot() -> Vec<String> {
     state.frozen.iter().rev().cloned().collect()
 }
 
+/// 撤销能力同时移除 live/frozen 粘滞缓存，避免新会话轮次继续引用旧 schema。
+pub(crate) fn retain_mcp_discovery(names: &std::collections::HashSet<String>) {
+    if let Ok(mut state) = discovered_state().lock() {
+        state
+            .live
+            .retain(|name| !name.starts_with("mcp__") || names.contains(name));
+        state
+            .frozen
+            .retain(|name| !name.starts_with("mcp__") || names.contains(name));
+    }
+}
+
 /// 仅供测试使用：清空粘滞集合。
 #[cfg(test)]
 pub(crate) fn reset_discovered_tools() {

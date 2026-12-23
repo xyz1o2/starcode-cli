@@ -18,6 +18,7 @@ pub(crate) enum ToolReply {
 }
 
 pub(crate) struct FixtureControl {
+    pub cancellation_supported: std::sync::atomic::AtomicBool,
     pub tools: tokio::sync::RwLock<Vec<Value>>,
     pub fail_list: std::sync::atomic::AtomicBool,
     pub release: tokio::sync::Notify,
@@ -25,6 +26,7 @@ pub(crate) struct FixtureControl {
 impl Default for FixtureControl {
     fn default() -> Self {
         Self {
+            cancellation_supported: std::sync::atomic::AtomicBool::new(true),
             tools: tokio::sync::RwLock::new(vec![
                 json!({"name":"inspect","description":"Fixture","inputSchema":{"type":"object"}}),
             ]),
@@ -71,7 +73,10 @@ async fn respond(
     let id = message.get("id").cloned();
     let result = match message["method"].as_str() {
         Some("initialize") => json!({
-            "protocolVersion": "2024-11-05", "capabilities": {},
+            "protocolVersion": "2024-11-05", "capabilities": {"cancellation": match &reply {
+                ToolReply::Controlled(control) => control.cancellation_supported.load(std::sync::atomic::Ordering::SeqCst),
+                _ => true,
+            }},
             "serverInfo": {"name": "fixture", "version": "1"}
         }),
         Some("tools/list") if matches!(&reply, ToolReply::Controlled(_)) => {

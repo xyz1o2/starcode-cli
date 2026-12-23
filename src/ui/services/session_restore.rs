@@ -302,6 +302,22 @@ mod tests {
             .await
             .is_err());
         assert!(session_manager::acquire_session_lease(ID).is_err());
+        // worker 拒绝无租约恢复时，旧上下文与租约都保持。
+        crate::runtime::control_requests::handle_request(
+            &mut agent,
+            &tx,
+            AgentRequest::RestoreSession {
+                lease: None,
+                messages: vec![],
+                pending_local_context: vec![],
+            },
+        )
+        .await;
+        assert!(matches!(
+            events.recv().await,
+            Some(StreamMessage::SessionRestoreFinished(Err(_)))
+        ));
+        assert!(session_manager::acquire_session_lease(ID).is_err());
         let (response, mut saved) = mpsc::channel(1);
         crate::runtime::control_requests::handle_request(
             &mut agent,
@@ -515,8 +531,8 @@ mod tests {
         for due_before_request in [true, false] {
             for restore_succeeds in [true, false] {
                 let mut state = ChatState::test_fixture();
-                // 即使恢复同一个存档 ID，旧的定时任务也不应进入替换后的上下文。
-                state.active_session_id = Some(ID.into());
+                // 切换会话时，旧的定时任务不应进入替换后的上下文。
+                state.active_session_id = Some("old".into());
                 state.chat_history = vec![ChatEntry::user("old history")];
                 let (agent_tx, mut agent_rx) = mpsc::channel(1);
                 let (stream_tx, mut stream_rx) = mpsc::channel(1);

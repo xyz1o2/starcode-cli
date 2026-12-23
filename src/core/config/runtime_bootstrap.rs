@@ -28,6 +28,40 @@ pub async fn build_runtime_services(
     config: &Config,
     existing_runtime: Option<&Arc<RuntimeServices>>,
 ) -> Result<RuntimeBootstrapArtifacts, Box<dyn std::error::Error>> {
+    // 权限源损坏不能被旧的 best-effort 解析静默跳过；校验同一组有效根。
+    for path in crate::core::policy::settings_rules::SettingsPermissions::candidate_files(
+        config.project_root(),
+    ) {
+        let content = match tokio::fs::read_to_string(&path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Failed to read permission settings {}: {error}",
+                        path.display()
+                    ),
+                )
+                .into())
+            }
+        };
+        if content.trim().is_empty() {
+            continue;
+        }
+        crate::core::config::json_with_comments::parse_json_with_comments::<serde_json::Value>(
+            &content,
+        )
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Failed to parse permission settings {}: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+    }
     // 读回模型上一轮自己调出来的覆盖值。这是交互与 headless 两条入口都会经过的
     // 公共路径，所以自调的配置对两种模式同样跨会话存活。放在这里而不是 main.rs，
     // 是因为 headless 路径不经过 main.rs 的那段初始化。

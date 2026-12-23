@@ -117,6 +117,7 @@ impl ToolRegistry {
         for tool in tools {
             map.insert(tool.name().to_string(), tool);
         }
+        crate::core::tools::tool_search::retain_mcp_discovery(&map.keys().cloned().collect());
         self.generation.fetch_add(1, Ordering::SeqCst);
         *self
             .cached_function_declarations

@@ -1851,10 +1851,17 @@ impl ToolExecutor {
             // --- Cache Logic: Read ---
             let is_readonly = self.is_tool_read_only(name);
             let global_state = self.tool_registry.get_config().runtime_global_state();
-            let cache_key = if is_readonly && self.read_only_tool_cache_enabled {
+            // 管理查询必须读取远端现状；其它工具缓存随 registry 代数失效。
+            let cache_key = if is_readonly
+                && self.read_only_tool_cache_enabled
+                && !is_mcp_management_tool(name)
+            {
                 let root = self.config.agent_working_dir();
                 let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-                Some(serde_json::json!([root, name, args]).to_string())
+                Some(
+                    serde_json::json!([root, self.tool_registry.generation(), name, args])
+                        .to_string(),
+                )
             } else {
                 None
             };
@@ -3766,6 +3773,7 @@ async fn execute_mcp_dynamic_tool(
         arg_payload,
         signal,
         Some(&config),
+        None,
     )
     .await;
 
