@@ -839,7 +839,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "terminal-setup",
         alt_names: &[],
-        description: "Show terminal environment setup suggestions",
+        description: "Show terminal and shortcut-conflict setup suggestions",
         category: "General",
         sub_commands: &[],
     },
@@ -2075,7 +2075,7 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "keybindings",
         alt_names: &[],
-        description: "View or customize key bindings",
+        description: "View, customize, or diagnose key bindings",
         category: "Config",
         sub_commands: &[],
     },

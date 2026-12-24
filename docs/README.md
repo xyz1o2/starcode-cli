@@ -2,7 +2,7 @@
 
 > 状态：2026-12-19 文档书重整。目录结构、章节声明与命令以仓库当前内容和 `book.toml` 为准。
 
-本目录是 StarCode CLI 的 mdBook 文档书源目录（`book.toml` 中 `src = "docs"`）。全书按“总览 → 使用配置 → 架构设计 → 开发规范 → 兼容差距 → 验证记录 → 运行自省与受控进化”组织为 14 章，每章对应一个主题文件；已结案的调查、事故记录与一次性计划保留在 `docs/archive/`。
+本目录是 StarCode CLI 的 mdBook 文档书源目录（`book.toml` 中 `src = "docs"`）。全书按“总览 → 使用配置 → 架构设计 → 开发规范 → 兼容差距 → 验证记录 → 运行自省与受控进化”组织为 15 章，每章对应一个主题文件；已结案的调查、事故记录与一次性计划保留在 `docs/archive/`。
 
 ## 1.1 项目概览
 
@@ -18,7 +18,7 @@ StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，�
 | 我想了解 | 建议阅读顺序 |
 | --- | --- |
 | 首次了解 StarCode | [第 1 章 项目概览与阅读指南](README.md) → [第 9 章 兼容基线](09-compatibility-baseline.md) → [第 10 章 未实现项分板](10-implementation-gaps.md) |
-| 使用与配置 | [第 2 章 配置、多模态与视觉](02-configuration-and-multimodal.md) → [第 7 章 权限与 Auto 模式](07-permissions-and-auto-mode.md) → [第 12 章 验证记录与需求清单](12-validation-and-requirements.md) |
+| 使用与配置 | [第 2 章 配置、多模态与视觉](02-configuration-and-multimodal.md)（另见英文专章 [第 15 章 Shortcut Conflict Resolution](15-keybinding-conflicts.md)） → [第 7 章 权限与 Auto 模式](07-permissions-and-auto-mode.md) → [第 12 章 验证记录与需求清单](12-validation-and-requirements.md) |
 | 架构与核心实现 | [第 3 章 Agent 间消息互通](03-agent-messaging.md) → [第 4 章 工具编排与子代理委派](04-tool-orchestration-and-delegation.md) → [第 5 章 提示词与上下文工程](05-prompt-and-context.md) → [第 6 章 Thinking 块与 TUI 呈现](06-thinking-and-tui.md) → [第 7 章 权限与 Auto 模式](07-permissions-and-auto-mode.md) |
 | 参与 Rust 开发 / 对齐参考实现 | [第 8 章 开发规范与参考适配](08-development-standards.md) → [第 9 章 兼容基线](09-compatibility-baseline.md) → [第 10 章 未实现项分板](10-implementation-gaps.md) |
 | 运行自省与受控进化 | [第 13 章 运行自省与受控自我进化](13-runtime-self-evolution.md) → [第 8 章 开发规范与参考适配](08-development-standards.md) → [第 10 章 未实现项分板](10-implementation-gaps.md) |
@@ -29,7 +29,7 @@ StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，�
 | 部分 | 章节 | 主题 |
 | --- | --- | --- |
 | 总览 | [第 1 章 项目概览与阅读指南](README.md) | 项目定位、阅读路线、章节索引、文档约定与构建方式 |
-| 使用与配置 | [第 2 章 配置、多模态与视觉](02-configuration-and-multimodal.md) | 模型配置与外部配置复用、图片附件、原生/纯文本视觉、流式空闲超时 |
+| 使用与配置 | [第 2 章 配置、多模态与视觉](02-configuration-and-multimodal.md)（另见英文专章 [第 15 章 Shortcut Conflict Resolution](15-keybinding-conflicts.md)） | 模型配置与外部配置复用、图片附件、原生/纯文本视觉、流式空闲超时 |
 | 架构与设计 | [第 3 章 Agent 间消息互通](03-agent-messaging.md) | hub、邮箱、局域网互通、输入子代理、幂等/唤醒边界 |
 | 架构与设计 | [第 4 章 工具编排与子代理委派](04-tool-orchestration-and-delegation.md) | Workflow 工具桥与结果隔离、子代理范围、单问题派单与证据交接 |
 | 架构与设计 | [第 5 章 提示词与上下文工程](05-prompt-and-context.md) | 提示词分层、Read/输出/压缩契约与验证方法 |
@@ -42,13 +42,14 @@ StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，�
 | 验证与记录 | [第 12 章 验证记录与需求清单](12-validation-and-requirements.md) | macOS Keychain 验证门与验收边界、功能与修复需求清单 |
 | 运行自省与受控进化 | [第 13 章 运行自省与受控自我进化](13-runtime-self-evolution.md) | Runtime Journal、确定性诊断、反思去噪、受控 playbook 与 `/evolve` 入口 |
 | 验证与记录 | [第 14 章 功能审查与修复验收](14-functional-remediation.md) | 六项 P1 当前行为与入口证据、六项 P2 待办及能力边界 |
+| 使用与配置 | [第 15 章 Shortcut Conflict Resolution and Keymap Configuration](15-keybinding-conflicts.md) | Shortcut conflict layers, Ctrl+X leader chords, user keymap overrides, terminal release config, diagnostics (English chapter by explicit request) |
 | 附录 | [历史归档说明](archive/README.md) | 已结案调查、事故记录、一次性计划与历史验证快照（附 20 篇归档索引） |
 
 当前功能审查与六项 P1 修复状态见[第 14 章 功能审查与修复验收](14-functional-remediation.md)；原始发现独立归档，避免混淆初始基线与修复后状态。
 
 ## 1.4 章节与文件命名
 
-- 第 2–14 章文件统一命名为 `docs/NN-<主题>.md`；第 1 章使用 `docs/README.md` 作为 mdBook 首页。
+- 第 2–15 章文件统一命名为 `docs/NN-<主题>.md`；第 1 章使用 `docs/README.md` 作为 mdBook 首页。
 - 章节标题为 `# 第 N 章 …`，章内小节按 `## N.M` 编号；合并自多篇文档时保留原小节标题、内部编号（便于对应源码注释中的 `§` 引用）与历史证据，并在章首说明状态口径。
 - 章节分组与顺序由 `docs/SUMMARY.md` 定义（Part / 章两级目录）。新增、合并、移动或重命名章节文件时，先更新 `SUMMARY.md` 与本页索引。
 - 源码注释引用活文档时使用新章节文件名（如 `docs/03-agent-messaging.md`），不再使用已合并的旧文件名。
@@ -58,7 +59,7 @@ StarCode 是 Rust TUI coding agent，使用 ratatui 0.30、crossterm、tokio，�
 - **活文档**放在 `docs/` 根目录；结案报告、事故记录和一次性计划移入 `docs/archive/`，保留历史，不在正文中当作当前能力依据。
 - **状态声明必须可核查**：写清日期、范围与验证命令；历史测试数字只代表当次记录，当前门禁以 `CLAUDE.md` 和实际运行结果为准。
 - **移动或重命名文档**前先搜索 `src/`、`CLAUDE.md`、`Cargo.toml` 与其他文档中的引用；移动时使用 `git mv`，并同步更新链接、`SUMMARY.md` 与本页索引。
-- **新增文档**后同步更新 `docs/SUMMARY.md` 和本页章节索引；正文使用中文，保留真实的代码路径、环境变量、模型名与 URL。
+- **新增文档**后同步更新 `docs/SUMMARY.md` 和本页章节索引；正文默认使用中文（第 15 章 `15-keybinding-conflicts.md` 按用户明确要求使用英文），保留真实的代码路径、环境变量、模型名与 URL。
 - **归档文档**保持原样作为证据，不更新其中的当前状态；若活文档迁移导致归档中的 Markdown 链接失效，只做最小链接目标修正，不改写历史内容。
 
 ## 1.6 构建文档书

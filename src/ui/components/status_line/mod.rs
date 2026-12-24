@@ -821,6 +821,39 @@ pub fn build_status_lines(state: &ChatState, width: u16) -> Vec<Line<'static>> {
         )));
     }
 
+    // chord 等待提示与按键探针提示必须放在 always-visible status line：
+    // 空闲时 processing_spinner 不渲染，若放那里用户按 Ctrl+X 后屏幕没有任何反馈。
+    if state
+        .pending_chord
+        .as_ref()
+        .is_some_and(|p| p.started_at.elapsed() < crate::ui::events::keymap::CHORD_TIMEOUT)
+    {
+        lines.push(Line::from(vec![
+            Span::styled(" ", Style::default().fg(state.theme_manager.current().info)),
+            Span::styled(
+                crate::core::i18n::t1("ui.keychord.status_hint"),
+                Style::default().fg(state.theme_manager.current().info),
+            ),
+        ]));
+    }
+    if state
+        .key_probe_until
+        .is_some_and(|t| std::time::Instant::now() < t)
+    {
+        let text = state.current_status_line.as_deref().unwrap_or("");
+        let detail = text.strip_prefix("KeyEvent: ").unwrap_or(text);
+        let base = crate::core::i18n::t1("ui.keyprobe.status_hint");
+        let full = if detail.is_empty() || !text.starts_with("KeyEvent: ") {
+            base
+        } else {
+            format!("{base} — {detail}")
+        };
+        lines.push(Line::from(Span::styled(
+            full,
+            Style::default().fg(state.theme_manager.current().warning),
+        )));
+    }
+
     // ── 模型切换确认框：必须**一直**看得见 ──────────────────────────────
     //
     // 它原先只写进 `current_status_line`，而那一行只在**回合进行中**渲染

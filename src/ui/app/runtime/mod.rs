@@ -340,6 +340,7 @@ pub async fn run_ui_loop(
         Duration::from_secs(1),
     );
 
+    let mut keymap_reloader = crate::ui::events::keymap::KeymapReloader::init();
     crate::utils::logging::append_debug_log_line("[UI] Event loop started");
     loop {
         // Check exit flag
@@ -661,6 +662,9 @@ pub async fn run_ui_loop(
             // 而不是每帧一次（见 `ChatState::tick_task_panel` / `expire_toasts`）。
             state.tick_task_panel();
             state.expire_toasts();
+            if keymap_reloader.reload_if_changed() {
+                crate::utils::logging::append_debug_log_line("[Keymap] Hot-reloaded keymap files");
+            }
             needs_redraw = true;
         }
         if animating {
@@ -681,6 +685,23 @@ pub async fn run_ui_loop(
         // `is_animating` 为 false，这一帧不会推进。但收起是用户可见的
         // 布局变化，必须重绘 —— 所以在这里单独 tick 并置位 `needs_redraw`。
         if state.tick_thinking_collapse() {
+            needs_redraw = true;
+        }
+
+        // 多键 chord 等待超时清理（状态迁移放在事件循环 update 侧，绝不在 render 中做）。
+        if state
+            .pending_chord
+            .as_ref()
+            .is_some_and(|p| p.started_at.elapsed() >= crate::ui::events::keymap::CHORD_TIMEOUT)
+        {
+            state.pending_chord = None;
+            needs_redraw = true;
+        }
+        if state
+            .key_probe_until
+            .is_some_and(|t| std::time::Instant::now() >= t)
+        {
+            state.key_probe_until = None;
             needs_redraw = true;
         }
 
@@ -775,6 +796,14 @@ pub async fn run_ui_loop(
             PERIODIC_TICK_INTERVAL.saturating_sub(last_periodic_tick.elapsed())
         };
         let wait = wait.min(terminal_title.time_until_next_frame(Instant::now()));
+        let wait = if state.pending_chord.is_some() {
+            // 50ms 粒度足够及时清掉过期 chord 提示，又不会忙等。
+            wait.min(Duration::from_millis(50))
+        } else if state.key_probe_until.is_some() {
+            wait.min(Duration::from_millis(200))
+        } else {
+            wait
+        };
         if !wait.is_zero() {
             match wait_for_ui_activity(
                 &mut key_rx,

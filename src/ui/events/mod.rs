@@ -37,7 +37,7 @@ pub mod clipboard_paste;
 /// `handle_key_event` 里手写 `if modifiers.contains(CONTROL) && matches!(...)` ——
 /// 那样注册表与实际行为就是两份清单，且没有任何测试能发现漂移。
 ///
-/// 在模态对话框打开时仍然生效的键，由 [`keymap::is_global_key`] 从同一张表推导 ——
+/// 在模态对话框打开时仍然生效的键，由 [`keymap::should_pass_to_global`] 从同一张表推导 ——
 /// 因为各模态的 `match key.code` 不看修饰键，`Ctrl+C` 会被当成字符打进过滤框。
 pub mod input;
 pub mod key_context;

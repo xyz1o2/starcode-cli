@@ -72,10 +72,13 @@ fn help_lines() -> Vec<Line<'static>> {
             // 由按键注册表生成，不要在这里手抄 —— 此前两份清单已经漂移出
             // 「有键没文档」和「文档写了键却没有」的多处不一致。
             // 新增全局绑定只需改 `events/keymap.rs` 的 GLOBAL_BINDINGS。
-            crate::ui::events::keymap::GLOBAL_BINDINGS
-                .iter()
-                .map(|d| (d.binding.label().to_string(), i18n::t1(d.key)))
-                .collect(),
+            {
+                let runtime = crate::ui::events::keymap::current_runtime();
+                crate::ui::events::keymap::GLOBAL_BINDINGS
+                    .iter()
+                    .map(|d| (runtime.display_label(d.binding), i18n::t1(d.key)))
+                    .collect()
+            },
         ),
         (
             i18n::t1("ui.help.section.confirm"),

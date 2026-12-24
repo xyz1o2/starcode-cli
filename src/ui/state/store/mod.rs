@@ -500,6 +500,10 @@ pub struct ChatState {
     pub should_exit: bool,
     /// 上次按 Ctrl+C 的时间，用于双击退出检测
     pub last_ctrl_c: Option<Instant>,
+    /// 正在进行中的多键 chord 前缀（如 `Ctrl+X`）。状态迁移只允许发生在事件处理/tick。
+    pub pending_chord: Option<crate::ui::events::keymap::PendingChord>,
+    /// `/keybindings keys` 按键探针模式截止时间（在状态栏实时显示收到的 KeyEvent）。
+    pub key_probe_until: Option<Instant>,
     /// 上次按 Esc 的时间，用于双击清空输入检测
     pub last_esc_at: Option<Instant>,
     /// 权限对话框：显示"为什么询问此权限"解释区（Ctrl+E 切换）
@@ -1284,6 +1288,8 @@ impl ChatState {
             pending_clipboard_read: None,
             should_exit: false,
             last_ctrl_c: None,
+            pending_chord: None,
+            key_probe_until: None,
             last_esc_at: None,
             show_permission_explanation: false,
             show_permission_debug: false,

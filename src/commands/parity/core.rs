@@ -615,32 +615,137 @@ pub async fn tag(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResul
     Ok(())
 }
 
-/// `/keybindings` — 打开快捷键帮助浮层，并输出一份可复制的速查表。
-pub async fn keybindings(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
-    ctx.state.close_palette();
-    ctx.state.show_help = true;
+/// `/keybindings` — 查看有效快捷键表、热重载、生成配置模板或进入原始按键探针。
+///
+/// 子命令：
+/// - 无参数 / `list`：打开帮助浮层并打印当前**有效**绑定表（含用户覆盖、warning、配置文件位置、终端拦截提示）。
+/// - `check` / `reload`：立即从磁盘重读 keymap 配置并报告 warnings。
+/// - `init`：创建 `~/.star/keybindings.json`（或 `$STAR_CONFIG_DIR/keybindings.json`）注释模板；已存在则拒绝覆盖。
+/// - `keys`：开启 5 秒原始按键探针（按 `Esc` 提前退出），实时回显进程收到的 `KeyEvent`。
+pub async fn keybindings(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+    use crate::ui::events::keymap;
+    use crate::ui::state::ToastKind;
 
+    ctx.state.close_palette();
+    let sub = args
+        .first()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match sub.as_str() {
+        "check" | "reload" => {
+            let rt = keymap::reload_from_disk_now();
+            let mut out = String::from("# Keymap reload\n\nReloaded from disk.\n\n");
+            if rt.warnings.is_empty() {
+                out.push_str("No validation warnings.\n\n");
+            } else {
+                out.push_str("Warnings:\n");
+                for w in &rt.warnings {
+                    out.push_str(&format!("- {}\n", w));
+                }
+                out.push('\n');
+            }
+            out.push_str(&keymap::render_effective_table(&rt));
+            push_msg(&mut ctx, out);
+            return Ok(());
+        }
+        "init" => {
+            let path = keymap::global_keybindings_path();
+            if path.exists() {
+                push_msg(
+                    &mut ctx,
+                    format!(
+                        "Keybindings file already exists: `{}` (not overwritten). Edit it and run `/keybindings check`, or use `/keybindings` to view effective bindings.",
+                        path.display()
+                    ),
+                );
+                return Ok(());
+            }
+            if let Some(parent) = path.parent() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    push_msg(
+                        &mut ctx,
+                        format!("Failed to create directory `{}`: {err}", parent.display()),
+                    );
+                    return Ok(());
+                }
+            }
+            match std::fs::write(&path, keymap::DEFAULT_KEYBINDINGS_TEMPLATE) {
+                Ok(()) => push_msg(
+                    &mut ctx,
+                    format!(
+                        "Created `{}`\n\nEdit the `bindings` map, then run `/keybindings check` to apply (or let the 1-second watcher reload it automatically).\n\nExample: \"bindings\": {{ \"app:palette\": [\"ctrl+p\", \"ctrl+x p\", \"alt+k\"] }}",
+                        path.display()
+                    ),
+                ),
+                Err(err) => push_msg(
+                    &mut ctx,
+                    format!("Failed to write `{}`: {err}", path.display()),
+                ),
+            }
+            return Ok(());
+        }
+        "keys" | "probe" => {
+            ctx.state.key_probe_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            ctx.state.pending_chord = None;
+            ctx.state.current_status_line = Some(crate::core::i18n::t1("ui.keyprobe.status_hint"));
+            ctx.state.push_toast(
+                &crate::core::i18n::t1("ui.keyprobe.status_hint"),
+                ToastKind::Info,
+            );
+            push_msg(
+                &mut ctx,
+                "Key probe is active for **5 seconds** (press `Esc` to exit early).\n\nPress any key — its decoded `KeyEvent` (code, modifiers, kind) will appear in the status line and a toast. **Keys are not sent to the input box.**\n\n- If pressing `Ctrl+P` produces **no** output here, it is intercepted **outside** StarCode (VS Code terminal `commandsToSkipShell`, tmux, OS). See `/terminal-setup`.\n- If `Ctrl+P` **does** appear here but did not open the palette before, an in-app context or binding rule consumed it (check the effective table with `/keybindings`).",
+            );
+            return Ok(());
+        }
+        "" | "list" | "help" => {}
+        other => {
+            push_msg(
+                &mut ctx,
+                format!(
+                    "Unknown `/keybindings` subcommand `{other}`. Supported: `/keybindings` (list), `/keybindings check`, `/keybindings init`, `/keybindings keys`."
+                ),
+            );
+            return Ok(());
+        }
+    }
+
+    ctx.state.show_help = true;
+    let rt = keymap::current_runtime();
     let vim = on_off(ctx.state.vim_enabled);
-    let out = format!(
-        "# Key bindings\n\n\
-         | Keys | Action |\n|---|---|\n\
-         | `Enter` | Send message |\n\
-         | `Shift+Enter` / `Alt+Enter` | Newline |\n\
-         | `Esc` | Cancel stream · twice clears input |\n\
-         | `Ctrl+C` | Twice to quit |\n\
-         | `Ctrl+O` | Verbose output (transcript) |\n\
-         | `Ctrl+T` | Toggle tasks |\n\
-         | `Ctrl+R` | Search input history |\n\
-         | `↑` / `↓` | Walk input history |\n\
-         | `Ctrl+W` / `Ctrl+U` / `Ctrl+K` | Kill word / line-start / line-end |\n\
-         | `Ctrl+Y` / `Alt+Y` | Yank · yank-pop |\n\
-         | `Tab` | Accept completion / next hint |\n\
-         | `/` | Command palette |\n\
-         | `@` | File mention |\n\
-         | `?` | This help overlay |\n\n\
-         Vim mode: **{}** (toggle from the palette). The overlay is now open — press `Esc` to close.",
-        vim
+    let mut out = String::from("# Effective key bindings\n\n");
+    out.push_str("Multiple fallbacks work by default: `Ctrl+P` **or** `Ctrl+X P` opens the palette even when VS Code or tmux swallows `Ctrl+P`. `Ctrl+P` behaves the same whether suggestion lists or dialogs are open; use `Ctrl+N` (or unbind `Ctrl+P` via keymap) for in-modal selection navigation.\n\n");
+    out.push_str(&keymap::render_effective_table(&rt));
+    out.push_str("\nStandard editing/navigation keys (not remappable through keymap):\n");
+    out.push_str(
+        "- `Enter` send · `Shift+Enter` / `Alt+Enter` newline · `Esc` cancel stream / twice clear input\n         - `↑` / `↓` history · `Ctrl+W` / `Ctrl+U` / `Ctrl+K` kill word / to-start / to-end · `Ctrl+Y` yank\n         - `Tab` accept completion / next hint · `/` command menu · `@` file mention · `?` help\n",
     );
+    out.push_str(&format!("\nVim mode: **{vim}**\n\n"));
+    out.push_str("**Files (low → high priority; later layers replace per action ID):**\n");
+    for p in keymap::candidate_keymap_files(
+        &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    ) {
+        let exists = if p.exists() { "exists" } else { "not present" };
+        out.push_str(&format!("- `{}` ({})\n", p.display(), exists));
+    }
+    out.push_str("\n**Override rule:** a string/array for an action ID **replaces all default bindings of that action** (write `[\"ctrl+p\", \"alt+k\"]` to keep `Ctrl+P` too); `null` / `\"none\"` / `[]` unbinds it. Checked-in `.star/settings.json` is intentionally not read for keymaps — use `.star/settings.local.json`.\n");
+
+    if !rt.warnings.is_empty() {
+        out.push_str("\n**Active warnings:**\n");
+        for w in &rt.warnings {
+            out.push_str(&format!("- {w}\n"));
+        }
+    }
+
+    out.push_str("\n**Commands:** `/keybindings check` (reload now) · `/keybindings init` (create template) · `/keybindings keys` (raw key probe)\n\n");
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    out.push_str(&crate::core::terminal_setup::keybinding_conflict_guide(
+        term_program.as_deref(),
+        std::env::var_os("TMUX").is_some(),
+        std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),
+    ));
     push_msg(&mut ctx, out);
     Ok(())
 }
@@ -1469,5 +1574,55 @@ mod poor_tests {
         assert!(!state.poor_mode);
         assert!(state.proactive_preference);
         assert!(state.proactive_suggestions.enabled);
+    }
+
+    #[tokio::test]
+    async fn keybindings_lists_effective_table_with_defaults_and_chords() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        keybindings(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("keybindings command should succeed");
+
+        assert!(state.show_help);
+        let last = &state.chat_history.last().expect("summary message").content;
+        assert!(last.contains("`app:palette`"), "{last}");
+        assert!(last.contains("Ctrl+P"), "{last}");
+        assert!(last.contains("Ctrl+X P"), "{last}");
+        assert!(last.contains("/keybindings keys"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn keybindings_keys_enters_probe_mode_without_typing_into_input() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        keybindings(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec!["keys".to_string()],
+        )
+        .await
+        .expect("keybindings keys should succeed");
+
+        assert!(state.key_probe_until.is_some());
+        assert_eq!(state.input, "");
+    }
+
+    #[test]
+    fn terminal_conflict_guide_mentions_vscode_skip_shell_and_tmux_checks() {
+        let guide =
+            crate::core::terminal_setup::keybinding_conflict_guide(Some("vscode"), true, false);
+        assert!(guide.contains("commandsToSkipShell"), "{guide}");
+        assert!(guide.contains("-workbench.action.quickOpen"), "{guide}");
+        assert!(guide.contains("tmux list-keys"), "{guide}");
+        assert!(guide.contains("Ctrl+X P"), "{guide}");
     }
 }

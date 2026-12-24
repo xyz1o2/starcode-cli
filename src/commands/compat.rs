@@ -267,7 +267,13 @@ pub async fn terminal_setup(mut ctx: CommandContext<'_>, _args: Vec<String>) -> 
         setup.get_setup_instructions()
     );
 
-    push_assistant(&mut ctx, content);
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    let guide = crate::core::terminal_setup::keybinding_conflict_guide(
+        term_program.as_deref(),
+        std::env::var_os("TMUX").is_some(),
+        std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),
+    );
+    push_assistant(&mut ctx, format!("{content}\n\n{guide}"));
     Ok(())
 }
 

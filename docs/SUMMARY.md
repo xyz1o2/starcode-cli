@@ -31,6 +31,8 @@
 - [第 12 章 验证记录与需求清单](12-validation-and-requirements.md)
 - [第 14 章 功能审查与修复验收](14-functional-remediation.md)
 
+- [第 15 章 Shortcut Conflict Resolution and Keymap Configuration](15-keybinding-conflicts.md)
+
 # 第七部分 运行自省与受控进化
 
 - [第 13 章 运行自省与受控自我进化](13-runtime-self-evolution.md)

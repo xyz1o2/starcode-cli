@@ -10,6 +10,7 @@ use crate::ui::state::modal::{
     PluginConfirmKind, PluginTab,
 };
 use crate::ui::state::ChatState;
+use crossterm::event::KeyModifiers;
 use tokio::sync::mpsc;
 
 type Err = Box<dyn std::error::Error>;
@@ -21,7 +22,7 @@ type Err = Box<dyn std::error::Error>;
 /// **全局键先放行。** 各 modal handler 的 `match key.code` 不看修饰键，且结尾
 /// 无条件 `Ok(true)` —— 于是 `Ctrl+P` 被当成字符 'p' 打进过滤框，`Ctrl+C` 被吃掉
 /// 导致流式输出无法中断，`F1` 被 `_ => {}` 静默吞掉。放行名单由
-/// [`keymap::is_global_key`] 从全局绑定注册表推导，与帮助文案同源。
+/// [`keymap::should_pass_to_global`] 从全局绑定注册表推导，与帮助文案同源。
 ///
 /// **这张表必须穷尽 [`Modal`] 的全部变体。** 此前这里是 `match top { … _ => Ok(false) }`：
 /// 新加一个变体编译得过、弹窗也画得出来，按键却会静默漏到主输入框 —— 在只读弹窗
@@ -50,7 +51,8 @@ pub async fn handle_modal_key(
     //
     // 位置在全局键放行**之后**：填 API Key 时按 Ctrl+P 仍能跳去命令面板、Ctrl+C
     // 仍能中断生成，与重构前一致。
-    if super::keymap::is_global_key(&key) {
+    let runtime = super::keymap::current_runtime();
+    if super::keymap::should_pass_to_global(&runtime, state, &key) {
         return Ok(false);
     }
 
@@ -150,6 +152,24 @@ async fn handle_palette(
                 state.palette_filter.clear();
             } else {
                 state.close_palette();
+            }
+        }
+        Char('p') if key.modifiers == KeyModifiers::CONTROL => {
+            if items_len > 0 {
+                if state.selected_palette_index > 0 {
+                    state.selected_palette_index -= 1;
+                } else {
+                    state.selected_palette_index = items_len - 1;
+                }
+            }
+        }
+        Char('n') if key.modifiers == KeyModifiers::CONTROL => {
+            if items_len > 0 {
+                if state.selected_palette_index < items_len - 1 {
+                    state.selected_palette_index += 1;
+                } else {
+                    state.selected_palette_index = 0;
+                }
             }
         }
         Up => {
@@ -1095,6 +1115,12 @@ async fn handle_quick_open(
         Down => {
             state.quick_open_state.move_down();
         }
+        Char('p') if key.modifiers == KeyModifiers::CONTROL => {
+            state.quick_open_state.move_up();
+        }
+        Char('n') if key.modifiers == KeyModifiers::CONTROL => {
+            state.quick_open_state.move_down();
+        }
         Enter | Tab | BackTab => {
             if let Some(file) = state.quick_open_state.selected_file() {
                 let separator = if state.input.is_empty() || state.input.ends_with(' ') {
@@ -1170,6 +1196,12 @@ async fn handle_history_search(
             state.history_search_state.move_up();
         }
         Down => {
+            state.history_search_state.move_down();
+        }
+        Char('p') if key.modifiers == KeyModifiers::CONTROL => {
+            state.history_search_state.move_up();
+        }
+        Char('n') if key.modifiers == KeyModifiers::CONTROL => {
             state.history_search_state.move_down();
         }
         Enter => {

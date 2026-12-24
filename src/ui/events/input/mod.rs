@@ -1125,6 +1125,8 @@ pub async fn handle_key_event(
     // Ctrl+C 是跨面板的复制/中断/退出键，必须在搜索、行内确认和 modal 处理前
     // 分发；其他全局键仍保留原优先级，避免改写各自的面板语义。
     if crate::ui::events::keymap::binding_for(&key) == Some(GlobalBinding::CopyOrInterrupt) {
+        // Ctrl+C 打断任何正在等待的 chord 前缀。
+        state.pending_chord = None;
         // 长按产生的 Repeat 不是第二次主动按下，不能触发退出。
         if key.kind != crossterm::event::KeyEventKind::Press {
             return Ok(());
@@ -1135,6 +1137,72 @@ pub async fn handle_key_event(
     if key.kind == crossterm::event::KeyEventKind::Press {
         // 提示要求连续两次 Ctrl+C；中间发生其他按键时重新开始计次。
         state.last_ctrl_c = None;
+    }
+
+    // ── 按键探针模式（`/keybindings keys`）──
+    // 让用户直接看到进程实际收到了什么 KeyEvent，区分“外层终端/VS Code/tmux 没送来”
+    // 与“送进来后被应用内某一层消费”。Esc 退出探针；探针期间吞掉所有键，绝不改输入框草稿。
+    if let Some(until) = state.key_probe_until {
+        if until.elapsed() >= std::time::Duration::from_secs(0) && std::time::Instant::now() > until
+        {
+            state.key_probe_until = None;
+        } else {
+            if key.code == KeyCode::Esc {
+                state.key_probe_until = None;
+                state.push_toast(
+                    &crate::core::i18n::t1("ui.keyprobe.closed"),
+                    crate::ui::state::ToastKind::Info,
+                );
+            } else if key.kind != crossterm::event::KeyEventKind::Release {
+                let desc = crate::ui::events::keymap::describe_key_event(&key);
+                state.current_status_line = Some(format!("KeyEvent: {desc}"));
+                state.push_toast(
+                    &crate::core::i18n::t1("ui.keyprobe.seen").replace("{key}", &desc),
+                    crate::ui::state::ToastKind::Info,
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    // ── Ctrl+X 等多步 chord 前缀分发 ──
+    // 必须早于 modal 层与全局单键分发：否则 Ctrl+X 的第二键会被 textarea 或 modal 当普通字符吃掉。
+    // 位置紧跟在 Ctrl+C 复制/中断之后、modal 层之前：既不挡住中断键，
+    // 也不让 modal / 输入框把 Ctrl+X 前缀或第二键当普通字符吃掉。
+    {
+        use crate::ui::events::keymap::ChordOutcome;
+        let runtime = crate::ui::events::keymap::current_runtime();
+        let mut pending = state.pending_chord.take();
+        let outcome =
+            crate::ui::events::keymap::resolve_chord_step(&runtime, state, &key, &mut pending);
+        state.pending_chord = pending;
+        match outcome {
+            ChordOutcome::PassThrough => {}
+            ChordOutcome::Started(prefix) => {
+                state.push_toast(
+                    &crate::core::i18n::t1("ui.keychord.waiting")
+                        .replace("{keys}", &crate::ui::events::keymap::format_chord(&prefix)),
+                    crate::ui::state::ToastKind::Info,
+                );
+                return Ok(());
+            }
+            ChordOutcome::Matched(binding) => {
+                match binding {
+                    GlobalBinding::ToggleHelp => state.show_help = !state.show_help,
+                    GlobalBinding::Paste => {
+                        start_clipboard_read(state);
+                    }
+                    _ => {
+                        dispatch_global_binding(state, binding, key, agent_tx).await?;
+                    }
+                }
+                return Ok(());
+            }
+            ChordOutcome::CancelledSwallow => return Ok(()),
+            ChordOutcome::CancelledPassThrough => {
+                // 前缀取消，当前键继续走正常分发（例如 Ctrl+X 后按 Enter 仍然提交消息）。
+            }
+        }
     }
 
     // 确认卡的粘贴先于旧模态处理，避免隐藏的输入模态截走图片。
@@ -1210,6 +1278,12 @@ pub async fn handle_key_event(
     // 行为一旦各写一份就会漂移（此前 `Ctrl+R` 的守卫、`Shift+Tab` 的例外就各自漂
     // 过一次），而且没有任何测试能发现。
     if let Some(binding) = crate::ui::events::keymap::binding_for(&key) {
+        // 用户若把帮助绑到 F1 以外的键（如 F2 / Ctrl+X H），在全局注册表处直接开关，
+        // 避免 F2 落到 TextInput 不被处理、或 InputModal 把键吞掉。F1 保持原处理层顺序。
+        if binding == GlobalBinding::ToggleHelp && key.code != KeyCode::F(1) {
+            state.show_help = !state.show_help;
+            return Ok(());
+        }
         if dispatch_global_binding(state, binding, key, agent_tx).await? {
             return Ok(());
         }
@@ -2005,7 +2079,8 @@ async fn handle_text_input(
             }
         }
         KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            // Ctrl+X: Cut selected text
+            // Ctrl+X（未组成 Ctrl+X <key> chord 且未超时前单独触发）：Cut selected text
+            // 注意：Ctrl+X 也是 chord 前缀（见上方 chord 分发），默认 chord 以 Ctrl+X 开头。
             if state.textarea.input(key) {
                 sync_input_from_textarea(state);
                 crate::ui::services::suggestions::on_input_changed(state);
@@ -4884,6 +4959,286 @@ mod tests {
         assert!(
             state.task_panel.is_visible,
             "TodoWrite 之后由节拍弹出面板，不依赖是否渲染过"
+        );
+    }
+
+    #[tokio::test]
+    async fn ctrl_x_p_toggles_palette_without_leaking_characters() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = mpsc::channel(16);
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+
+        handle_key_event(&mut state, ctrl_x, &tx, None)
+            .await
+            .unwrap();
+        assert!(state.pending_chord.is_some(), "Ctrl+X 应进入 chord 等待态");
+        assert!(!state.is_palette_open());
+
+        handle_key_event(&mut state, p, &tx, None).await.unwrap();
+        assert!(state.pending_chord.is_none());
+        assert!(state.is_palette_open(), "Ctrl+X P 应当打开命令面板");
+        assert_eq!(state.input, "");
+        assert_eq!(
+            state.textarea.lines().join("\n"),
+            "",
+            "chord 字符不得泄漏进输入框"
+        );
+
+        // 再按一次 Ctrl+X P 关闭（即使焦点已经在 modal 内）。
+        handle_key_event(&mut state, ctrl_x, &tx, None)
+            .await
+            .unwrap();
+        handle_key_event(&mut state, p, &tx, None).await.unwrap();
+        assert!(
+            !state.is_palette_open(),
+            "Palette 内再按 Ctrl+X P 应当关闭它"
+        );
+        assert_eq!(state.textarea.lines().join("\n"), "");
+    }
+
+    #[tokio::test]
+    async fn ctrl_x_chord_works_over_input_modal_and_does_not_leak_prefix() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = mpsc::channel(16);
+        state.enter_input_modal();
+        state.input_modal_title = "API Key".to_string();
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        // chord 前缀在输入模态里不能作为普通 'x' 打进去。
+        assert_eq!(state.input_modal_value, "");
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            state.is_palette_open(),
+            "InputModal 中 Ctrl+X P 应当打开命令面板"
+        );
+        assert_eq!(state.input_modal_value, "");
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_during_pending_chord_still_aborts_running_turn() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(16);
+        state.is_processing = true;
+        state.is_streaming = true;
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(state.pending_chord.is_some());
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            state.pending_chord.is_none(),
+            "Ctrl+C 必须先取消 pending chord"
+        );
+        let sent = rx
+            .try_recv()
+            .expect("Ctrl+C 必须发出 Abort，不能被 chord 吞掉");
+        assert!(matches!(
+            sent,
+            crate::runtime::messages::AgentRequest::Abort
+        ));
+    }
+
+    #[tokio::test]
+    async fn ctrl_x_followed_by_unbound_key_cancels_prefix_and_delivers_second_key() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = mpsc::channel(16);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        // Enter 不是 chord 完成键：取消 chord 后 Enter 照常提交输入，不能被吞掉。
+        state.set_input_text("hello chord");
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(state.pending_chord.is_none());
+        assert!(
+            state.input.is_empty()
+                || state
+                    .pending_user_messages
+                    .iter()
+                    .any(|m| m.text.contains("hello chord")),
+            "Enter 在 chord 取消后应当正常提交消息"
+        );
+    }
+
+    #[tokio::test]
+    async fn unbinding_palette_returns_ctrl_p_to_textarea_cursor_up() {
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("app:palette".to_string(), serde_json::Value::Null);
+        let custom = crate::ui::events::keymap::runtime_with_overrides(&overrides);
+        crate::ui::events::keymap::set_runtime_for_test(custom);
+
+        let mut state = ChatState::test_fixture();
+        state.set_input_text("first line\nsecond line");
+        state.textarea.move_cursor(tui_textarea::CursorMove::Bottom);
+        let before_row = state.textarea.cursor().0;
+
+        let (tx, _rx) = mpsc::channel(16);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+
+        crate::ui::events::keymap::set_runtime_for_test(
+            crate::ui::events::keymap::KeymapRuntime::built_in(),
+        );
+
+        assert!(
+            !state.is_palette_open(),
+            "解绑 app:palette 后 Ctrl+P 不应再打开面板"
+        );
+        assert_eq!(
+            state.textarea.cursor().0,
+            before_row.saturating_sub(1),
+            "解绑后 Ctrl+P 应当交还给 textarea 向上移动光标"
+        );
+        assert_eq!(state.input, "first line\nsecond line");
+    }
+
+    #[tokio::test]
+    async fn key_probe_echoes_ctrl_p_without_opening_palette_and_esc_exits() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = mpsc::channel(16);
+        state.key_probe_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!state.is_palette_open(), "探针期间按键不得触发业务快捷键");
+        assert!(state
+            .current_status_line
+            .as_deref()
+            .is_some_and(|s| s.contains("Char('p')")));
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(state.key_probe_until.is_none(), "Esc 应当关闭按键探针");
+    }
+
+    #[tokio::test]
+    async fn suggestion_overlay_and_global_search_do_not_swallow_ctrl_p() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = mpsc::channel(16);
+        state.set_input_text("/m");
+        crate::ui::services::suggestions::on_input_changed(&mut state);
+        state.show_command_hints = true;
+        state.command_hints = vec!["/model - Model".into(), "/mcp - MCP".into()];
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            state.is_palette_open(),
+            "建议浮层开着时 Ctrl+P 也应当打开命令面板（不被上层吞掉）"
+        );
+        assert_eq!(
+            state.textarea.lines().join("\n"),
+            "/m",
+            "Ctrl+P 不得把 'p' 打进过滤框"
+        );
+
+        // 关掉再开，换成 GlobalSearch 场景验证不被本地 Ctrl+P 导航抢走。
+        state.close_palette();
+        state.open_global_search();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            state.is_palette_open(),
+            "GlobalSearch 打开时 Ctrl+P 也必须能打开命令面板"
+        );
+        assert_eq!(
+            state.palette_filter, "",
+            "Ctrl+P 不得把 'p' 打进 GlobalSearch 查询框"
+        );
+
+        // 再关掉，验证建议浮层下 Ctrl+X P 同样可用。
+        state.close_palette();
+        state.show_command_hints = true;
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            state.is_palette_open(),
+            "建议浮层下 Ctrl+X P 仍应打开命令面板"
         );
     }
 

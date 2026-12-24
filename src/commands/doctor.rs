@@ -101,6 +101,35 @@ pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
         }
     }
 
+    report.push('\n');
+    report.push_str(&crate::core::terminal_setup::keybinding_conflict_guide(
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var_os("TMUX").is_some(),
+        std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),
+    ));
+    {
+        let cwd_for_keys = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let sources: Vec<_> = crate::ui::events::keymap::candidate_keymap_files(&cwd_for_keys)
+            .into_iter()
+            .filter(|p| p.exists())
+            .collect();
+        report.push_str("\nKeymap config files present:\n");
+        if sources.is_empty() {
+            report.push_str("- (none; using built-in defaults)\n");
+        } else {
+            for s in &sources {
+                report.push_str(&format!("- `{}`\n", s.display()));
+            }
+        }
+        let rt = crate::ui::events::keymap::current_runtime();
+        if !rt.warnings.is_empty() {
+            report.push_str("Active keymap warnings:\n");
+            for w in &rt.warnings {
+                report.push_str(&format!("- {}\n", w));
+            }
+        }
+    }
+
     report.push_str("\n## Runtime Diagnostics\n");
     let runtime_diagnostics = crate::core::observability::diagnose(&cwd);
     report.push_str(&crate::core::observability::render_compact(
@@ -546,7 +575,12 @@ mod tests {
 
         let report = &state.chat_history.last().expect("doctor report").content;
         assert!(report.starts_with("# StarCode Doctor Report"), "{report}");
-        for section in ["## Configuration", "## Toolchain Status", "## Logging"] {
+        for section in [
+            "## Configuration",
+            "## Toolchain Status",
+            "## Logging",
+            "## Keyboard Shortcut Conflicts",
+        ] {
             assert!(report.contains(section), "missing {section}:\n{report}");
         }
     }
