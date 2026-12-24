@@ -60,15 +60,12 @@ async fn write_reload_snapshot(
     path: &Path,
     skills: &BTreeSet<String>,
 ) -> Result<(), std::io::Error> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let snapshot = SkillReloadSnapshot {
         skills: skills.iter().cloned().collect(),
     };
     let json = serde_json::to_string_pretty(&snapshot)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    tokio::fs::write(path, json).await
+    crate::core::utils::atomic_file::atomic_write_async(path, json.as_bytes()).await
 }
 
 /// `/reload-skills` 与 `/skills reload` 使用共享目录重扫，并报告相对上次的增删。

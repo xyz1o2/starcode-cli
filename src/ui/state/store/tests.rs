@@ -415,7 +415,7 @@ fn a_cache_older_than_uptime_is_still_reported_honestly() {
 }
 
 /// Ctrl+O / `/tui transcript` 共用的开关：开启时展开所有 thinking 块，关闭时收起，
-/// 对标 Claude Code transcript 视图「摊开全部原始输出」的语义。
+/// transcript 视图「摊开全部原始输出」的语义。
 #[test]
 fn toggle_transcript_mode_drives_thinking_expansion() {
     let mut state = ChatState::new();
@@ -601,6 +601,7 @@ fn bg_task(id: &str, is_async: bool, offset_ms: u64) -> AgentTaskInfo {
         finished_at: None,
         sub_entries: Vec::new(),
         entry_idx: 0,
+        handoff_summary: None,
     }
 }
 
@@ -649,10 +650,40 @@ fn background_agent_rows_filters_sorts_and_caps() {
     );
 }
 
-/// 已结束的任务从 selector 收起后，聊天历史不能再次打开其详情；
-/// 同一组仍有运行中成员时，点击组应进入那个成员。
 #[test]
-fn completed_agent_history_does_not_reopen_finished_view() {
+fn failed_handoff_rows_do_not_displace_running_or_paused_tasks() {
+    let mut state = ChatState::test_fixture();
+    for n in 0..MAX_BG_AGENT_ROWS {
+        let id = format!("live-{n}");
+        state
+            .active_agent_tasks
+            .insert(id.clone(), bg_task(&id, true, n as u64 * 1000));
+    }
+    let mut failed = bg_task("failed", true, 0);
+    failed.status = crate::types::AgentTaskStatus::Failed;
+    failed.handoff_summary = Some("partial handoff".into());
+    state.active_agent_tasks.insert("failed".into(), failed);
+    assert_eq!(state.background_agent_rows().len(), MAX_BG_AGENT_ROWS);
+    assert!(!state
+        .background_agent_rows()
+        .iter()
+        .any(|t| t.task_id == "failed"));
+    state.active_agent_tasks.get_mut("live-0").unwrap().status =
+        crate::types::AgentTaskStatus::Completed;
+    assert!(state
+        .background_agent_rows()
+        .iter()
+        .any(|t| t.task_id == "failed"));
+    state.closed_subagent_tasks.insert("failed".into());
+    assert!(!state
+        .background_agent_rows()
+        .iter()
+        .any(|t| t.task_id == "failed"));
+}
+
+/// 成功任务只留历史详情；同组有运行成员时，组卡仍优先打开运行成员。
+#[test]
+fn completed_agent_history_reopens_detail_to_read_handoff() {
     let mut state = ChatState::test_fixture();
     state.chat_history.push(ChatEntry::agent_group(vec![
         "done".to_string(),
@@ -672,8 +703,9 @@ fn completed_agent_history_does_not_reopen_finished_view() {
     state.exit_teammate_view();
     state.active_agent_tasks.get_mut("running").unwrap().status =
         crate::types::AgentTaskStatus::Completed;
-    assert!(!state.open_agent_view_from_entry(idx));
-    assert!(state.viewing_agent_task_id.is_none());
+    // 已结束的卡片现在可重新打开详情，读取交接报告与部分成果（运行中行仍为空）。
+    assert!(state.open_agent_view_from_entry(idx));
+    assert_eq!(state.viewing_agent_task_id.as_deref(), Some("done"));
     assert!(state.background_agent_rows().is_empty());
 }
 

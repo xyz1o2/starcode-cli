@@ -1,4 +1,4 @@
-//! 对话内搜索面板（Ctrl+F，对标 Claude Code 的 conversation search）。
+//! 对话内搜索面板（Ctrl+F，conversation search）。
 //!
 //! 刻意**不进 modal 栈**：它是一条贴在聊天区顶部的横条，不像居中对话框那样
 //! 夺走整个键盘。面板打开期间主输入框仍然能打字，所以它只在自己的那几行里
@@ -18,7 +18,7 @@ use ratatui::{
 use crate::core::i18n;
 use crate::ui::state::ChatState;
 
-/// 面板高度恒为 1 行：与 CC 一致，且不挤压聊天区（挤压会让正在看的历史跳位）。
+/// 面板高度恒为 1 行，且不挤压聊天区（挤压会让正在看的历史跳位）。
 pub const SEARCH_BAR_HEIGHT: u16 = 1;
 
 /// 面板占掉的高度。布局层要拿它给聊天区让位。
@@ -80,7 +80,7 @@ pub fn render_chat_search_bar(f: &mut Frame, state: &ChatState, area: Rect) {
 /// 把命中的那一行标出来。
 ///
 /// 只标**当前**命中而不是全部：全部标记在长回复里会变成一片高亮，反而看不出
-/// 自己在哪。CC 也是"跳到哪标哪"。
+/// 自己在哪。也是"跳到哪标哪"。
 pub fn highlight_current_match(
     f: &mut Frame,
     lines: &[Line<'static>],

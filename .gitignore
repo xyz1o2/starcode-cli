@@ -9,6 +9,8 @@ target/
 Thumbs.db
 .vscode/
 .idea/
+.openidea/
+anti-slop/
 *.swp
 *.swo
 # Logs
@@ -20,13 +22,11 @@ logs/
 # Generated context indexes (index.json / callgraph.db and WAL sidecars).
 # `.star/settings.json` stays committable; only derived data is ignored.
 .star/context/
-# MCP 等工具的完整结果可能含私有内容，只作为运行时读取材料。
-.star/tool-outputs/
 .code/
 .image/
 .claude/
 *.snap
 tests/*.snap
-# UI 渲染基线必须随测试纳入版本控制，不能只在本机第二次运行时转绿。
+# UI 渲染基线属于测试输入，必须和测试代码一起版本化。
 !tests/snapshots/ui/*.snap
 skills-lock.json

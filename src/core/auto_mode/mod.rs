@@ -1,6 +1,6 @@
 //! Auto Mode 模块
 //!
-//! 对标 Claude Code 的 Auto Mode：
+//! Auto Mode：
 //! - AI 分类器驱动的自主执行模式
 //! - 两阶段分类流水线（fast + thinking）
 //! - 危险权限剥离与恢复

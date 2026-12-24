@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// StarCode 自己的状态目录 —— 索引它纯属噪声，且用户的 `.gitignore` 未必写了。
-const CODEBASE_SEARCH_EXCLUDES: &[&str] = &[".star/"];
+const CODEBASE_SEARCH_EXCLUDES: &[&str] = &[crate::core::utils::paths::STAR_DIR_PREFIX];
 const DEFAULT_CODEBASE_SEARCH_MAX_FILES: usize = 1200;
 const DEFAULT_CODEBASE_SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
 const DEFAULT_CODEBASE_SEARCH_MAX_TOTAL_BYTES: u64 = 12 * 1024 * 1024;
@@ -32,6 +32,7 @@ const MAX_LEXICAL_SNIPPET_CHARS: usize = 3000;
 const DEFAULT_STRUCTURE_SYMBOL_LIMIT: usize = 2;
 const DEFAULT_STRUCTURE_SOURCE_LINES: usize = 40;
 const MAX_STRUCTURE_SOURCE_CHARS: usize = 3000;
+const MAX_STRUCTURE_OUTPUT_CHARS: usize = 24_000;
 
 /// 语义索引可纳入的**唯一权威**扩展名白名单。
 ///
@@ -142,8 +143,8 @@ type ProgressCallback = Arc<dyn Fn(String) + Send + Sync>;
 /// Read the mtime of the Indexer's `index.json` for the given project root.
 /// Returns `None` when the file doesn't exist (project never indexed).
 fn index_mtime(project_root: &Path) -> Option<SystemTime> {
-    let index_path = crate::core::config::storage::Storage::new(project_root.to_path_buf())
-        .project_state_path("context/index.json");
+    let index_path =
+        crate::core::utils::paths::star_path(project_root, "context").join("index.json");
     std::fs::metadata(&index_path)
         .and_then(|m| m.modified())
         .ok()
@@ -2040,7 +2041,7 @@ pub fn trace_call_chain(
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     // 优先读 `.star/context/callgraph.db`；需要时增量同步，库不可用才回退
     // 内存全量构建。查询 API 与输出格式不变 —— 见
-    // docs/callgraph-persistence-design.zh-CN.md。
+    // docs/archive/callgraph-persistence-design.zh-CN.md。
     let graph = crate::core::context::call_graph_db::get_call_graph(root)?;
 
     let symbols = graph.find_symbols(name_hint);
@@ -2198,16 +2199,41 @@ pub fn explore_symbol(
             limits.max_source_lines,
             depth,
         );
+        if output.chars().count() > MAX_STRUCTURE_OUTPUT_CHARS {
+            output = truncate_structure_output(&output, MAX_STRUCTURE_OUTPUT_CHARS);
+            break;
+        }
     }
 
-    if symbols.len() > max_symbols {
+    if output.chars().count() <= MAX_STRUCTURE_OUTPUT_CHARS && symbols.len() > max_symbols {
         output.push_str(&format!(
             "… and {} more matching symbols.\n",
             symbols.len() - max_symbols
         ));
     }
+    if output.chars().count() > MAX_STRUCTURE_OUTPUT_CHARS {
+        output = truncate_structure_output(&output, MAX_STRUCTURE_OUTPUT_CHARS);
+    }
 
     Ok(output)
+}
+
+fn truncate_structure_output(output: &str, max_chars: usize) -> String {
+    let marker = "\n… structure output truncated; narrow the query or reduce max_symbols/depth.\n";
+    let marker_chars = marker.chars().count();
+    let content_budget = max_chars.saturating_sub(marker_chars);
+    let head_len = content_budget * 3 / 4;
+    let tail_len = content_budget - head_len;
+    let head: String = output.chars().take(head_len).collect();
+    let tail: String = output
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{head}{marker}{tail}")
 }
 
 fn write_symbol_card(
@@ -2235,6 +2261,12 @@ fn write_symbol_card(
 
     write_relations(output, "Callers", &graph.callers_of(symbol.id));
     write_relations(output, "Callees", &graph.callees_of(symbol.id));
+    let ambiguous_edges = graph.ambiguous_edge_count_for(symbol.id);
+    if ambiguous_edges > 0 {
+        output.push_str(&format!(
+            "Note: {ambiguous_edges} call-graph edge(s) are ambiguous name matches; verify before relying on impact.\n"
+        ));
+    }
 
     let chain = graph.call_chain(symbol.id, depth);
     let upstream: usize = chain.callers.iter().map(|level| level.symbols.len()).sum();
@@ -3772,6 +3804,15 @@ mod tests {
         );
         assert!(out.contains("src/b.rs"), "调用者路径必须出现: {out}");
         assert!(out.contains("Impact (depth 2)"), "必须带影响面: {out}");
+    }
+
+    #[test]
+    fn structure_truncation_stays_within_budget_and_marks_loss() {
+        let source = "x".repeat(MAX_STRUCTURE_OUTPUT_CHARS + 100);
+        let truncated = truncate_structure_output(&source, MAX_STRUCTURE_OUTPUT_CHARS);
+
+        assert_eq!(truncated.chars().count(), MAX_STRUCTURE_OUTPUT_CHARS);
+        assert!(truncated.contains("structure output truncated"));
     }
 
     /// 源码必须按预算截断，并明确告诉 agent 剩余部分从哪里读。

@@ -2,7 +2,6 @@ use crate::types::StarMessage;
 
 /// 消息分组策略
 ///
-/// 对标claude-code-main的grouping.ts
 /// 将消息按逻辑分组，便于压缩和管理
 pub struct MessageGroupingStrategy {
     /// 最大组大小

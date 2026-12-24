@@ -1,6 +1,5 @@
 /// 多Provider适配层
 ///
-/// 对标claude-code-main的多Provider支持
 /// 支持OpenAI、Anthropic、Bedrock、Vertex、Gemini、Grok等Provider
 pub mod bedrock;
 pub mod gemini;

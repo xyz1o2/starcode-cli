@@ -1,6 +1,5 @@
 //! Chrome MCP 浏览器控制模块
 //!
-//! 对标 Claude Code 的 chrome-use-mcp.md：
 //! - Chrome 扩展控制
 //! - 页面交互
 //! - 网络监控

@@ -3,7 +3,6 @@ use crate::types::StarMessage;
 
 /// Reactive Compact配置
 ///
-/// 对标claude-code-main的reactiveCompact.ts
 /// 在API返回prompt-too-long错误时进行响应式压缩
 #[derive(Debug, Clone)]
 pub struct ReactiveCompactConfig {
@@ -325,13 +324,8 @@ Summary:"#,
         };
 
         StarMessage {
-            role: message.role.clone(),
             content: Some(truncated),
-            tool_call_id: message.tool_call_id.clone(),
-            tool_calls: message.tool_calls.clone(),
-            reasoning_content: message.reasoning_content.clone(),
-            cache_control: message.cache_control.clone(),
-            images: message.images.clone(),
+            ..message.clone()
         }
     }
 

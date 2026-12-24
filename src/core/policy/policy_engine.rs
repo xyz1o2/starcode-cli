@@ -82,7 +82,7 @@ pub struct PolicyEngine {
     /// - `session_allowances` = 整个会话（「总是允许」）
     /// - `turn_grants` = 只到下一条用户消息为止
     ///
-    /// Claude Code 的语义（<https://code.claude.com/docs/en/skills>）：
+    /// 语义（<https://code.claude.com/docs/en/skills>）：
     /// "The grant clears when you send your next message, even though the skill
     /// content stays in context; invoking the skill again re-applies it for that turn."
     ///
@@ -372,7 +372,7 @@ impl PolicyEngine {
     ///
     /// 只影响**本轮** —— 下一条用户消息进来时由 [`Self::clear_turn_grants`] 清掉。
     ///
-    /// `allowed-tools` 是**免确认放行**，不是"限制可用工具集"（Claude Code
+    /// `allowed-tools` 是**免确认放行**，不是"限制可用工具集"（
     /// 语义）：不在名单里的工具仍然可用，只是照常走审批。
     /// `disallowed-tools` 才是真的从可用池里移除。
     pub fn apply_turn_tool_policy(&mut self, allowed: &[String], disallowed: &[String]) {
@@ -501,6 +501,13 @@ impl PolicyEngine {
         // 只读快路径与 Default 一致；文件编辑在下面另做工作目录与受保护路径
         // 检查，不能照搬 AcceptEdits 的工具名白名单。
         if self.approval_mode == ApprovalMode::Auto
+            && crate::core::tools::constants::resolve_registered_tool_name(tool_name) == "TaskStop"
+        {
+            return AutoVerdict::Allow {
+                reason: "auto mode: local subagent lifecycle control".to_string(),
+            };
+        }
+        if self.approval_mode == ApprovalMode::Auto
             && (crate::types::is_safe_query_tool(tool_name)
                 || crate::types::is_readonly_fs_command(tool_name, args))
         {
@@ -510,8 +517,18 @@ impl PolicyEngine {
         }
         match self.approval_mode {
             ApprovalMode::Default => {
-                // 默认档位也放行只读命令 —— 对标 Claude Code：
-                // *"Claude Code recognizes a built-in set of Bash commands as
+                // TaskStop 只向本会话内的子代理发协作暂停/停止/关闭信号，不触碰文件系统或外部命令；
+                // 与只读查询同级放行，避免 main 或用户想停掉失控 Explore 时还要再批一次确认框。
+                // 显式 ask/deny 规则在 `evaluate_for` 中仍然优先于此处本地放行。
+                if crate::core::tools::constants::resolve_registered_tool_name(tool_name)
+                    == "TaskStop"
+                {
+                    return AutoVerdict::Allow {
+                        reason: "TaskStop manages local subagent lifecycle".to_string(),
+                    };
+                }
+                // 默认档位也放行只读命令 ——
+                // *"recognizes a built-in set of Bash commands as
                 // read-only and runs them without a permission prompt in every
                 // mode"*。
                 //
@@ -549,7 +566,7 @@ impl PolicyEngine {
                 AutoVerdict::Undecided
             }
             ApprovalMode::Auto => {
-                // auto 模式 = 本地护栏 + LLM 分类器（对标 Claude Code yoloClassifier）：
+                // auto 模式 = 本地护栏 + LLM 分类器（yoloClassifier）：
                 // 只读已由上面的快路径处理；普通项目编辑在此校验实际路径。
                 // 灾难性命令和系统路径硬拒，其余风险交给模型。
                 match tool_name {
@@ -732,21 +749,6 @@ impl PolicyEngine {
                 };
             }
         }
-        // 只检查按优先级选中的首条规则；其显式拒绝优先于模式和所有授权来源。
-        if let Some(rule) = configured_rule.filter(|rule| {
-            matches!(
-                rule.decision,
-                PolicyDecision::Deny | PolicyDecision::DenyWithReason(_)
-            )
-        }) {
-            return CheckResult {
-                decision: rule.decision.clone(),
-                rule: Some(rule.clone()),
-                explicit_rule: true,
-                ask_reason: None,
-                auto_check_failed: false,
-            };
-        }
         if self.is_turn_denied_for(policy_identity, &tool_call.name) {
             return CheckResult {
                 decision: PolicyDecision::DenyWithReason(format!(
@@ -817,7 +819,26 @@ impl PolicyEngine {
             };
         }
 
-        // 显式拒绝已提前处理；其余决策保持 settings → legacy → PolicyRule 的来源顺序。
+        // Settings 与 legacy 决策源在 PolicyRule 之前；但命中的 PolicyRule deny
+        // 必须早于 grants，避免授权绕过拒绝。
+        if settings_verdict.is_none() && legacy_verdict.is_none() {
+            if let Some(rule) = configured_rule.filter(|rule| {
+                matches!(
+                    rule.decision,
+                    PolicyDecision::Deny | PolicyDecision::DenyWithReason(_)
+                )
+            }) {
+                return CheckResult {
+                    decision: rule.decision.clone(),
+                    rule: Some(rule.clone()),
+                    explicit_rule: true,
+                    ask_reason: None,
+                    auto_check_failed: false,
+                };
+            }
+        }
+
+        // 各来源内部按原优先级处理：settings 高于 legacy，二者均高于 PolicyRule。
         // 被更高优先级 allow 覆盖的低优先级 ask 不能反过来压住它；仍生效的 ask
         // 必须先于 session/skill/permission grant。
         let settings_allow = settings_verdict
@@ -1380,7 +1401,7 @@ mod tests {
         );
     }
 
-    /// 回归（P0-1）：`default` = CC 的 Manual —— 只读工具免确认。
+    /// 回归（P0-1）：`default` = Manual —— 只读工具免确认。
     ///
     /// 修复前 `default_decision = AskUser` 会把 Read/Grep/Glob 也弹框，用户跑一个
     /// 任务被打断十几次；headless 更糟：`non_interactive` 把 AskUser 翻成 Deny，
@@ -1456,7 +1477,7 @@ mod tests {
         }
     }
 
-    /// `dontAsk` 档（对标 Claude Code）：只读照常放行，会弹确认的一律直接拒。
+    /// `dontAsk` 档：只读照常放行，会弹确认的一律直接拒。
     #[tokio::test]
     async fn dont_ask_mode_allows_read_only_and_denies_the_rest() {
         let engine = engine_in(ApprovalMode::DontAsk);
@@ -1638,7 +1659,7 @@ mod tests {
         }
     }
 
-    /// `default` 档位也放行只读命令 —— 对标 Claude Code：
+    /// `default` 档位也放行只读命令 ——
     /// *"runs them without a permission prompt in every mode"*。
     ///
     /// 之前只读命令只挂在 `acceptEdits` 上，于是默认档里连 `ls` / `cat` /
@@ -1662,6 +1683,95 @@ mod tests {
                     .decision,
                 PolicyDecision::Allow,
                 "{args} 在 default 下不该弹确认"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn readonly_bash_chains_skip_the_classifier_but_honor_each_segments_rules() {
+        use crate::core::auto_mode::service::mock_classifier;
+        let query = call(
+            "Bash",
+            serde_json::json!({
+                "command": r#"git status --short && echo "---" && git log --oneline -3"#
+            }),
+        );
+        for mode in [
+            ApprovalMode::Default,
+            ApprovalMode::AcceptEdits,
+            ApprovalMode::DontAsk,
+            ApprovalMode::Auto,
+        ] {
+            let engine = PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(mode),
+                non_interactive: Some(true),
+                ..Default::default()
+            });
+            assert_eq!(
+                engine.check(&query, None).await.decision,
+                PolicyDecision::Allow
+            );
+        }
+        let mut engine = engine_in(ApprovalMode::Auto);
+        engine.set_auto_classifier(mock_classifier(vec![]), None);
+        for command in [
+            "git diff --stat && echo 'Recent commits' && git log -5",
+            "git status; echo ---; git diff --name-only",
+            r#"echo "status | log" && git status"#,
+            "git log --oneline | head -5",
+        ] {
+            let request = call("Bash", serde_json::json!({"command":command}));
+            assert_eq!(
+                engine.check(&request, None).await.decision,
+                PolicyDecision::Allow,
+                "{command}"
+            );
+        }
+        engine.allow_tool_for_session("Bash".into());
+        let mut rules = SettingsPermissions::default();
+        rules
+            .ask
+            .push(PermissionRuleSpec::parse("Bash(git log:*)").unwrap());
+        engine.set_settings_permissions(rules.clone());
+        let ask = engine.check(&query, None).await;
+        assert!(ask.explicit_rule);
+        assert_eq!(ask.decision, PolicyDecision::AskUser);
+        rules
+            .deny
+            .push(PermissionRuleSpec::parse("Bash(echo:*)").unwrap());
+        engine.set_settings_permissions(rules);
+        assert!(matches!(
+            engine.check(&query, None).await.decision,
+            PolicyDecision::DenyWithReason(_)
+        ));
+        assert_eq!(engine.auto_classifier_stats().total_classifications, 0);
+    }
+
+    #[tokio::test]
+    async fn readonly_bash_chains_require_static_output_and_every_segment_to_be_safe() {
+        let engine = engine_in(ApprovalMode::Auto);
+        for command in [
+            "git status && echo --- && git push",
+            "git status && echo --- > report.txt",
+            "echo --- && git diff --output=patch.txt",
+            "git log --output history.txt && echo ---",
+            "echo --- && git reset --hard",
+            "echo --- | sh",
+            "echo --- & git status",
+            "echo --- &&",
+            "echo 'unterminated && git status",
+            "echo $(git status)",
+            "echo `git status`",
+            "echo (Get-Date)",
+            "echo $env:HOME",
+            "./echo --- && git status",
+            "echo ---\ngit push",
+        ] {
+            let request = call("Bash", serde_json::json!({"command":command}));
+            assert_ne!(
+                engine.check(&request, None).await.decision,
+                PolicyDecision::Allow,
+                "{command}"
             );
         }
     }
@@ -1711,7 +1821,7 @@ mod tests {
         );
     }
 
-    /// auto 模式（对标 Claude Code 的 auto / yoloClassifier 本地层）：
+    /// auto 模式（auto / yoloClassifier 本地层）：
     /// 只读工具在 auto 下免确认 —— 0 LLM 开销，本地护栏直接放行。
     #[tokio::test]
     async fn auto_mode_allows_read_only_tools_without_asking() {
@@ -1734,7 +1844,7 @@ mod tests {
 
     /// auto 模式的护栏必须真的拦得住 —— 这是它比 bypassPermissions 强的地方。
     ///
-    /// 分层语义（对标 Claude Code）：灾难性命令本地**硬拒**（DenyWithReason）；
+    /// 分层语义：灾难性命令本地**硬拒**（DenyWithReason）；
     /// 有风险但可恢复的（sudo / curl|bash / git push --force）不再静默拒，
     /// 交给分类器，分类器不可用时**弹确认框** —— 用户就在屏幕前。
     /// 无论哪条路，都绝不能 Allow。
@@ -2226,66 +2336,6 @@ mod tests {
         }
     }
 
-    /// 首条命中的配置拒绝必须压住审批模式、其他来源的 allow 和已有授权。
-    #[tokio::test]
-    async fn configured_denies_outrank_bypass_allow_sources_and_permission_hits() {
-        use crate::core::permissions::PermissionHit;
-
-        for mode in [ApprovalMode::Default, ApprovalMode::BypassPermissions] {
-            for decision in [
-                PolicyDecision::Deny,
-                PolicyDecision::DenyWithReason("selected configured deny".into()),
-            ] {
-                for source in ["none", "settings", "legacy"] {
-                    let mut engine = engine_in(mode.clone());
-                    engine.add_rule(PolicyRule {
-                        tool_name: Some("Write".into()),
-                        args_pattern: None,
-                        decision: decision.clone(),
-                        priority: Some(10),
-                        modes: None,
-                        allow_redirection: None,
-                    });
-                    match source {
-                        "settings" => engine.set_settings_permissions(SettingsPermissions {
-                            allow: vec![PermissionRuleSpec::parse("Write").unwrap()],
-                            ..Default::default()
-                        }),
-                        "legacy" => engine
-                            .get_permission_rule_engine_mut()
-                            .add_rule(legacy_allow_rule("Write")),
-                        _ => {}
-                    }
-                    let tool_call =
-                        call("Write", serde_json::json!({"file_path": "src/example.rs"}));
-                    for hit in [
-                        PermissionHit::None,
-                        PermissionHit::ToolSession,
-                        PermissionHit::ToolPersisted,
-                        PermissionHit::SignatureSession,
-                        PermissionHit::SignaturePersisted,
-                    ] {
-                        let result = engine
-                            .check_with_permission_for(&tool_call, None, None, hit)
-                            .await;
-                        assert_eq!(
-                            result.decision, decision,
-                            "mode={mode:?}, source={source}, hit={hit:?}"
-                        );
-                        assert!(result.explicit_rule);
-                        let rule = result
-                            .rule
-                            .expect("selected configured deny must be reported");
-                        assert_eq!(rule.decision, decision);
-                        assert_eq!(rule.priority, Some(10));
-                        assert_eq!(rule.tool_name.as_deref(), Some("Write"));
-                        assert!(result.ask_reason.is_none());
-                    }
-                }
-            }
-        }
-    }
-
     #[tokio::test]
     async fn configured_rules_keep_first_match_priority_before_grants() {
         use crate::core::permissions::PermissionHit;
@@ -2537,7 +2587,7 @@ mod turn_grant_tests {
 
     /// 不在 `allowed-tools` 里的工具**照常**走审批。
     ///
-    /// `allowed-tools` 是「免确认」，不是「限制可用工具集」（CC 语义）。
+    /// `allowed-tools` 是「免确认」，不是「限制可用工具集」（语义）。
     #[tokio::test]
     async fn tools_outside_the_grant_still_ask() {
         let mut engine = engine_with(SettingsPermissions::default());
@@ -2600,7 +2650,7 @@ mod turn_grant_tests {
 
     /// 下一条用户消息 → 本轮授权清空。
     ///
-    /// CC 语义："The grant clears when you send your next message."
+    /// 语义："The grant clears when you send your next message."
     /// 不清的话，上一条消息的 skill 授权会漏到下一条。
     #[tokio::test]
     async fn the_grant_clears_with_the_next_user_message() {

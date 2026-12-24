@@ -132,7 +132,7 @@ pub(super) async fn handle_tool_approval(
                 }
             } else {
                 match key.code {
-                    // Tab: 切换到反馈输入模式（对标 Claude Code "Tab to provide feedback"）
+                    // Tab: 切换到反馈输入模式（"Tab to provide feedback"）
                     KeyCode::Tab => {
                         state.confirmation_feedback_mode = true;
                         if let Some(idx) = state.pending_confirmation_entry_idx {
@@ -141,7 +141,7 @@ pub(super) async fn handle_tool_approval(
                     }
                     // 输入区的模式切换键不能批准当前请求；批准统一由 Enter 提交。
                     KeyCode::BackTab => {}
-                    // Ctrl+E: 切换权限解释区 / Ctrl+D: 切换 debug 详情（Claude Code 风格）
+                    // Ctrl+E: 切换权限解释区 / Ctrl+D: 切换 debug 详情
                     KeyCode::Char('e') | KeyCode::Char('E')
                         if key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {
@@ -318,6 +318,196 @@ pub(crate) fn handle_task_panel_key(state: &mut ChatState, key: KeyEvent) -> boo
     }
 
     false
+}
+
+#[cfg(test)]
+mod approval_regressions {
+    use super::*;
+    use crate::runtime::messages::StreamMessage;
+    use crate::ui::services::stream::handle_stream_update;
+
+    fn request(id: &str) -> StreamMessage {
+        StreamMessage::ToolConfirmationRequest {
+            message_id: 7,
+            tool_call_id: format!("corr-{id}"),
+            originating_tool_call_id: Some(format!("call-{id}")),
+            confirmation: crate::types::ToolConfirmation {
+                tool_name: "Bash".into(),
+                operation_type: crate::types::ConfirmationType::Generic,
+                details: crate::types::ConfirmationDetails::Generic {
+                    title: format!("Request {id}"),
+                    prompt: format!("Approve {id}?"),
+                },
+                is_dangerous: false,
+                outcome: None,
+                outcome_state: Default::default(),
+                reason: None,
+                presentation: Default::default(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_approval_submission_preserves_the_card_and_feedback() {
+        let mut state = ChatState::test_fixture();
+        let (tx, rx) = mpsc::channel(1);
+        handle_stream_update(&mut state, request("a"), &tx)
+            .await
+            .unwrap();
+        state.pending_confirmation_choice = 3;
+        state.pending_confirmation_feedback = "keep this".to_string();
+        state.confirmation_feedback_mode = true;
+        drop(rx);
+        assert!(handle_tool_approval(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx
+        )
+        .await
+        .is_err());
+        assert!(state.is_awaiting_confirmation);
+        assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-a"));
+        assert_eq!(state.pending_confirmation_choice, 3);
+        assert_eq!(state.pending_confirmation_feedback, "keep this");
+        assert!(
+            state.chat_history[state.pending_confirmation_entry_idx.unwrap()]
+                .confirmation
+                .as_ref()
+                .unwrap()
+                .outcome
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn arrow_selection_submits_the_requested_permission_scope() {
+        for (downs, expected) in [
+            (1, crate::types::ToolConfirmationOutcome::AllowSession),
+            (
+                2,
+                crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave,
+            ),
+        ] {
+            let mut state = ChatState::test_fixture();
+            let (tx, mut rx) = mpsc::channel(4);
+            handle_stream_update(&mut state, request("a"), &tx)
+                .await
+                .unwrap();
+            for _ in 0..downs {
+                handle_key_event(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            assert!(rx.try_recv().is_err());
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            let AgentRequest::ConfirmTool {
+                tool_call_id,
+                outcome,
+                ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected approval");
+            };
+            assert_eq!(tool_call_id, "corr-a");
+            assert_eq!(outcome, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_requests_preserve_the_selected_scope_and_feedback() {
+        for choice in [2, 3] {
+            let mut state = ChatState::test_fixture();
+            let (tx, mut rx) = mpsc::channel(8);
+            handle_stream_update(&mut state, request("a"), &tx)
+                .await
+                .expect("first request");
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(
+                    KeyCode::Char(char::from_digit(choice, 10).expect("choice digit")),
+                    KeyModifiers::NONE,
+                ),
+                &tx,
+                None,
+            )
+            .await
+            .expect("select scope");
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .expect("feedback mode");
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .expect("feedback input");
+            handle_stream_update(&mut state, request("b"), &tx)
+                .await
+                .expect("second request");
+            handle_stream_update(&mut state, request("c"), &tx)
+                .await
+                .expect("third request");
+            assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-a"));
+            assert_eq!(
+                state.pending_confirmation_originating_id.as_deref(),
+                Some("call-a")
+            );
+            assert_eq!(state.pending_confirmation_choice, choice as usize);
+            assert!(state.confirmation_feedback_mode);
+            assert_eq!(state.pending_confirmation_feedback, "x");
+            assert!(
+                rx.try_recv().is_err(),
+                "selection must not approve anything"
+            );
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .expect("submit original request");
+            let expected = if choice == 2 {
+                crate::types::ToolConfirmationOutcome::AllowSession
+            } else {
+                crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave
+            };
+            match rx.try_recv().expect("approval sent") {
+                AgentRequest::ConfirmTool {
+                    tool_call_id,
+                    outcome,
+                    feedback,
+                } => {
+                    assert_eq!(tool_call_id, "corr-a");
+                    assert_eq!(outcome, expected);
+                    assert_eq!(feedback.as_deref(), Some("x"));
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+            assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-b"));
+            state.clear_pending_confirmation();
+            assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-c"));
+        }
+    }
 }
 
 /// 通用输入对话框（API Key / Base URL / 重命名）与 provider 多字段表单。
@@ -552,194 +742,4 @@ pub(crate) async fn handle_input_modal(
         }
     }
     Ok(true)
-}
-
-#[cfg(test)]
-mod approval_regressions {
-    use super::*;
-    use crate::runtime::messages::StreamMessage;
-    use crate::ui::services::stream::handle_stream_update;
-
-    fn request(id: &str) -> StreamMessage {
-        StreamMessage::ToolConfirmationRequest {
-            message_id: 7,
-            tool_call_id: format!("corr-{id}"),
-            originating_tool_call_id: Some(format!("call-{id}")),
-            confirmation: crate::types::ToolConfirmation {
-                tool_name: "Bash".into(),
-                operation_type: crate::types::ConfirmationType::Generic,
-                details: crate::types::ConfirmationDetails::Generic {
-                    title: format!("Request {id}"),
-                    prompt: format!("Approve {id}?"),
-                },
-                is_dangerous: false,
-                outcome: None,
-                outcome_state: Default::default(),
-                reason: None,
-                presentation: Default::default(),
-            },
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_approval_submission_preserves_the_card_and_feedback() {
-        let mut state = ChatState::test_fixture();
-        let (tx, rx) = mpsc::channel(1);
-        handle_stream_update(&mut state, request("a"), &tx)
-            .await
-            .unwrap();
-        state.pending_confirmation_choice = 3;
-        state.pending_confirmation_feedback = "keep this".to_string();
-        state.confirmation_feedback_mode = true;
-        drop(rx);
-        assert!(handle_tool_approval(
-            &mut state,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &tx
-        )
-        .await
-        .is_err());
-        assert!(state.is_awaiting_confirmation);
-        assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-a"));
-        assert_eq!(state.pending_confirmation_choice, 3);
-        assert_eq!(state.pending_confirmation_feedback, "keep this");
-        assert!(
-            state.chat_history[state.pending_confirmation_entry_idx.unwrap()]
-                .confirmation
-                .as_ref()
-                .unwrap()
-                .outcome
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn arrow_selection_submits_the_requested_permission_scope() {
-        for (downs, expected) in [
-            (1, crate::types::ToolConfirmationOutcome::AllowSession),
-            (
-                2,
-                crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave,
-            ),
-        ] {
-            let mut state = ChatState::test_fixture();
-            let (tx, mut rx) = mpsc::channel(4);
-            handle_stream_update(&mut state, request("a"), &tx)
-                .await
-                .unwrap();
-            for _ in 0..downs {
-                handle_key_event(
-                    &mut state,
-                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-                    &tx,
-                    None,
-                )
-                .await
-                .unwrap();
-            }
-            assert!(rx.try_recv().is_err());
-            handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                &tx,
-                None,
-            )
-            .await
-            .unwrap();
-            let AgentRequest::ConfirmTool {
-                tool_call_id,
-                outcome,
-                ..
-            } = rx.try_recv().unwrap()
-            else {
-                panic!("expected approval");
-            };
-            assert_eq!(tool_call_id, "corr-a");
-            assert_eq!(outcome, expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn queued_requests_preserve_the_selected_scope_and_feedback() {
-        for choice in [2, 3] {
-            let mut state = ChatState::test_fixture();
-            let (tx, mut rx) = mpsc::channel(8);
-            handle_stream_update(&mut state, request("a"), &tx)
-                .await
-                .expect("first request");
-            handle_key_event(
-                &mut state,
-                KeyEvent::new(
-                    KeyCode::Char(char::from_digit(choice, 10).expect("choice digit")),
-                    KeyModifiers::NONE,
-                ),
-                &tx,
-                None,
-            )
-            .await
-            .expect("select scope");
-            handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-                &tx,
-                None,
-            )
-            .await
-            .expect("feedback mode");
-            handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-                &tx,
-                None,
-            )
-            .await
-            .expect("feedback input");
-            handle_stream_update(&mut state, request("b"), &tx)
-                .await
-                .expect("second request");
-            handle_stream_update(&mut state, request("c"), &tx)
-                .await
-                .expect("third request");
-            assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-a"));
-            assert_eq!(
-                state.pending_confirmation_originating_id.as_deref(),
-                Some("call-a")
-            );
-            assert_eq!(state.pending_confirmation_choice, choice as usize);
-            assert!(state.confirmation_feedback_mode);
-            assert_eq!(state.pending_confirmation_feedback, "x");
-            assert!(
-                rx.try_recv().is_err(),
-                "selection must not approve anything"
-            );
-            handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                &tx,
-                None,
-            )
-            .await
-            .expect("submit original request");
-            let expected = if choice == 2 {
-                crate::types::ToolConfirmationOutcome::AllowSession
-            } else {
-                crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave
-            };
-            match rx.try_recv().expect("approval sent") {
-                AgentRequest::ConfirmTool {
-                    tool_call_id,
-                    outcome,
-                    feedback,
-                } => {
-                    assert_eq!(tool_call_id, "corr-a");
-                    assert_eq!(outcome, expected);
-                    assert_eq!(feedback.as_deref(), Some("x"));
-                }
-                other => panic!("unexpected request: {other:?}"),
-            }
-            assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-b"));
-            state.clear_pending_confirmation();
-            assert_eq!(state.pending_tool_call_id.as_deref(), Some("corr-c"));
-        }
-    }
 }

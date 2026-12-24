@@ -1,6 +1,6 @@
 //! AgentTool 分流决策树。
 //!
-//! 对标 CCB sub-agents.mdx §路由规则 + coordinator-and-swarm.mdx §AgentTool 分流。
+//! sub-agents.mdx §路由规则 + coordinator-and-swarm.mdx §AgentTool 分流。
 //! 纯决策函数：根据参数和上下文返回 AgentRoute，不执行任何副作用。
 
 use crate::core::agents::{AgentToolFullInput, SubAgentRequest, SubagentType};
@@ -111,7 +111,7 @@ pub fn route_agent_call(
         };
     }
 
-    // 规则 2.5：Explore 默认后台（对标 CC 2.1.196「Subagents now run in the
+    // 规则 2.5：Explore 默认后台（2.1.196「Subagents now run in the
     // background by default … and is notified when they finish」—— 检索类
     // 子代理一次性、可并行、结果自足，阻塞主线程没有收益；前台等待只在
     // 调用方显式 `background=false` 时保留）。
@@ -178,6 +178,17 @@ fn build_request(input: &AgentToolFullInput) -> SubAgentRequest {
         disallowed_tools: Vec::new(),
         allowed_tools: Vec::new(),
         parent_tools: None,
+        time_budget_secs: input.time_budget_secs,
+        control_mode: crate::core::agents::SubAgentControlMode::Run,
+        request_budget: None,
+        requests_used: 0,
+        read_only_explore: false,
+        pause_flag: None,
+        run_exit: None,
+        resume_is_pause_continuation: false,
+        snapshot_request_budget_total: 0,
+        turns_offset_for_snapshot: 0,
+        managed_by_async_runner: false,
     }
 }
 
@@ -198,6 +209,7 @@ mod tests {
             background: None,
             max_rounds: None,
             parent_depth: 0,
+            time_budget_secs: None,
         }
     }
 
@@ -232,7 +244,7 @@ mod tests {
     /// 回归：`subagent_type` 必须一路透到 `SubAgentRequest`，runner 靠它
     /// 派发 explorer 到 `run_explore`。丢在路由上 explorer 就退回通用 agent。
     ///
-    /// 规则 2.5（CC 2.1.196）之后 explorer 默认后台 —— 要走同步分支得显式
+    /// 规则 2.5（2.1.196）之后 explorer 默认后台 —— 要走同步分支得显式
     /// `background=false`，这里两个分支都锁： subtype 透传不因路由切换丢
     /// （后台分支的请求同样带 Explorer）。
     #[test]
@@ -305,7 +317,7 @@ mod tests {
         ));
     }
 
-    /// 对标 CC 2.1.178「隐式 team」：Agent 的 `name` 参数即注册进隐式 team 的
+    /// 2.1.178「隐式 team」：Agent 的 `name` 参数即注册进隐式 team 的
     /// 可寻址名。路由侧的保证是：**带 background 的调用把 name 原样带出**，
     /// `AgentTool` 据此 `with_identity(name)` → `config.agent_identity`，因此
     /// SendMessage 的 name 寻址、worker 内部回话用的发件人、hub 注册键三者同源。
@@ -330,7 +342,7 @@ mod tests {
         }
     }
 
-    /// 对标 CC 2.1.196「Subagents now run in the background by default」里
+    /// 2.1.196「Subagents now run in the background by default」里
     /// 检索类子代理的那一半：Explorer **默认后台**（规则 2.5），显式
     /// `background=false` 才回落同步；非 Explorer 类型同步默认不变。
     #[test]

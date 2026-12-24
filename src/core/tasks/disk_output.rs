@@ -1,6 +1,5 @@
 /// 磁盘输出管理
 ///
-/// 对标claude-code-main的src/utils/task/diskOutput.ts
 /// 管理任务输出的磁盘存储
 use std::path::PathBuf;
 
@@ -31,10 +30,7 @@ impl DiskOutputManager {
     /// 写入任务输出
     pub fn write_task_output(&self, task_id: &str, content: &str) -> Result<(), std::io::Error> {
         let output_path = self.get_task_output_path(task_id);
-        if let Some(parent) = output_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&output_path, content)
+        crate::core::utils::atomic_file::atomic_write(&output_path, content.as_bytes())
     }
 
     /// 追加任务输出

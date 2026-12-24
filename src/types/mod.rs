@@ -1,6 +1,5 @@
 /// 类型定义模块
 ///
-/// 对标claude-code-main的src/types/
 pub mod command;
 pub mod image_attachment;
 pub mod message;
@@ -83,7 +82,7 @@ pub enum EntryStatus {
     Pending,    // 等待中
     /// 软失败：工具执行报错但回合仍在继续，红 提级按「回合终结性」门控 ——
     /// 正常收尾保持灰化折叠显示，回合出错（Error）时提级回红（见
-    /// `stream::handle_error_message`）。对标 Claude Code：工具失败不阻断回合时
+    /// `stream::handle_error_message`）。工具失败不阻断回合时
     /// 只折叠呈现，不抢视觉焦点。
     SoftError,
 }
@@ -129,6 +128,7 @@ pub enum AgentTaskStatus {
     Background, // 异步后台运行
     Rejected,   // 用户拒绝授权（对标 renderToolUseRejectedMessage）
     Killed,     // 主动停止，区别于执行失败
+    Paused,     // 安全边界暂停，保留检查点可续跑，不是终态成功也不是取消
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -519,6 +519,10 @@ impl ChatEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StarMessage {
+    /// Session metadata for a persisted compression summary. Provider adapters build
+    /// their own messages and only receive the role and content of the summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_compact_summary: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
     pub role: String,
@@ -547,6 +551,7 @@ pub struct StarMessage {
 impl StarMessage {
     pub fn new(role: impl Into<String>, content: impl Into<Option<String>>) -> Self {
         Self {
+            is_compact_summary: false,
             role: role.into(),
             content: content.into(),
             reasoning_content: None,
@@ -559,6 +564,12 @@ impl StarMessage {
 
     pub fn system(content: impl Into<String>) -> Self {
         Self::new("system", Some(content.into()))
+    }
+
+    pub(crate) fn compact_summary(content: impl Into<String>) -> Self {
+        let mut msg = Self::system(content);
+        msg.is_compact_summary = true;
+        msg
     }
 
     /// Create a system message with Anthropic-style prompt cache hint.
@@ -602,6 +613,7 @@ impl StarMessage {
 
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
+            is_compact_summary: false,
             role: "tool".to_string(),
             content: Some(content.into()),
             reasoning_content: None,
@@ -877,6 +889,9 @@ pub struct StreamingChunk {
     /// 后端报告的终态耗时；旧生产者可以不提供。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_duration_ms: Option<u64>,
+    /// 子代理终态/暂停交接包摘要（可操作的完整纯文本，供详情页直接展示与复制）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_handoff_summary: Option<String>,
     // ============================================
 }
 
@@ -1027,6 +1042,7 @@ impl StreamingChunk {
             agent_tool_use_count: Some(payload.tool_use_count),
             agent_tokens: Some(payload.tokens),
             agent_duration_ms: payload.duration_ms,
+            agent_handoff_summary: payload.handoff_summary,
             agent_is_async: Some(payload.is_async),
             agent_is_resolved: Some(payload.is_resolved),
             agent_is_error: Some(payload.is_error),
@@ -1091,6 +1107,8 @@ pub struct AgentTaskUpdatePayload {
     pub originating_tool_call_id: Option<String>,
     /// 统一运行身份；用于通知透传与回绑。
     pub run_id: Option<crate::core::run_identity::RunId>,
+    /// 子代理终态/暂停交接包摘要（完整 Markdown/纯文本报告，不是进度条目）。
+    pub handoff_summary: Option<String>,
 }
 
 impl AgentTaskUpdatePayload {
@@ -1114,6 +1132,7 @@ impl AgentTaskUpdatePayload {
                 | AgentTaskStatus::Failed
                 | AgentTaskStatus::Rejected
                 | AgentTaskStatus::Killed
+                | AgentTaskStatus::Paused
                 | AgentTaskStatus::Background
         );
         self.is_error = matches!(status, AgentTaskStatus::Failed | AgentTaskStatus::Rejected);
@@ -1160,6 +1179,11 @@ impl AgentTaskUpdatePayload {
     }
 
     /// 提供同一任务的完整累计快照；空快照也表示清空，而不是无更新。
+    pub fn with_handoff_summary(mut self, summary: impl Into<String>) -> Self {
+        self.handoff_summary = Some(summary.into());
+        self
+    }
+
     pub fn with_sub_entries_snapshot(mut self, entries: Vec<ChatEntry>) -> Self {
         self.new_sub_entries = entries;
         self.sub_entries_is_snapshot = true;
@@ -1250,7 +1274,7 @@ pub enum StreamingChunkType {
     // ============================================
     // ============ Agent 任务 UI ============
     AgentTaskUpdate, // Agent 任务生命周期更新
-    /// 隐式 team 成员快照（对标 CC 的 ListAgents 列 live teammates）。
+    /// 隐式 team 成员快照（ListAgents 列 live teammates）。
     /// `content` 字段携带 `AgentTeamMember` JSON 数组；None 组合仍是合法载荷。
     AgentTeamSnapshot,
     // ============================================
@@ -1263,8 +1287,8 @@ pub enum ApprovalMode {
     Default, // 默认模式：写操作与命令需要确认，只读工具免确认 (Build)
     AcceptEdits,       // 接受编辑：文件改动与只读命令免确认，其余仍问
     Plan,              // Plan 模式：只读研究/规划，禁止非只读工具
-    BypassPermissions, // 全放行（对标 Claude Code bypassPermissions，旧名 YOLO）
-    DontAsk,           // 不问直接拒（对标 Claude Code dontAsk，CI/headless 用）
+    BypassPermissions, // 全放行（bypassPermissions，旧名 YOLO）
+    DontAsk,           // 不问直接拒（dontAsk，CI/headless 用）
     Auto,              // auto 模式：AI 分类器驱动，默认档位
 }
 
@@ -1367,7 +1391,7 @@ impl ThinkingEffort {
 
     /// 从字符串解析档位（skill frontmatter 的 `effort` 字段用）。
     ///
-    /// CC 的取值：`low` / `medium` / `high` / `xhigh` / `max`。
+    /// 取值：`low` / `medium` / `high` / `xhigh` / `max`。
     /// 认 `inherit`（保持当前）—— 返回 `None`。
     pub fn parse_skill_effort(raw: &str) -> Option<Self> {
         match raw.trim().to_lowercase().as_str() {
@@ -1394,10 +1418,10 @@ impl ThinkingEffort {
         }
     }
 
-    /// 状态栏/抬头用的档位符号（对标 Claude Code `constants/figures.ts`：
+    /// 状态栏/抬头用的档位符号（`constants/figures.ts`：
     /// `EFFORT_LOW='○' EFFORT_MEDIUM='◐' EFFORT_HIGH='●'`）。
     ///
-    /// Claude Code 没有 Off 这一档，所以空心圈在那边是 low；这里 Off 用虚线圈
+    /// 没有 Off 这一档，所以空心圈在那边是 low；这里 Off 用虚线圈
     /// `◌`，把"关掉"和"低"区分开。Xhigh 是本市面通用刻度之上的旗舰扩展档，
     /// 用实心菱形 `◆` 表示比 `●` 更进一步；Max 是 provider 白名单档（标环
     /// `◇` —— 比 `◆` 更"空"一点，提示它通常会被 clamp 降档）。
@@ -1420,7 +1444,7 @@ impl ThinkingEffort {
         format!("{} {}", self.symbol(), self.as_str())
     }
 
-    /// 一行式档位提示，例如 `◐ medium · /effort`（对标 Claude Code 的
+    /// 一行式档位提示，例如 `◐ medium · /effort`（
     /// `getEffortNotificationText`）。
     ///
     /// Alt+T、`/effort`、命令面板三条路径都用它，措辞才不会各说一套。
@@ -1567,7 +1591,7 @@ pub enum ConfirmationDetails {
         prompt: String,
     },
     AskUserQuestion {
-        /// 一次调用携带的多个问题（对标 Claude Code 的 `questions` 数组，一次至多 4 个）。
+        /// 一次调用携带的多个问题（`questions` 数组，一次至多 4 个）。
         /// 旧的单问调用在构造时包成单元素数组。
         questions: Vec<AskUserQuestionItem>,
     },
@@ -1575,7 +1599,7 @@ pub enum ConfirmationDetails {
 
 /// 向用户提问选项里的一次调用中的一个疑问项。
 ///
-/// 对标 Claude Code：一次 AskUserQuestion 调用可以带多个问题，逐个引导用户
+/// 一次 AskUserQuestion 调用可以带多个问题，逐个引导用户
 /// 回答；每个问题可以有自己的多选/单选语义和选项集。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AskUserQuestionItem {
@@ -1590,6 +1614,32 @@ pub struct AskUserQuestionItem {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub multi_select: bool,
+    /// 安装意愿的展示元数据；不授予命令执行权限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation: Option<QuestionInstallation>,
+}
+
+/// 安装前必须向用户说明的软件、原因、命令与影响范围。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionInstallation {
+    pub packages: Vec<String>,
+    pub reason: String,
+    pub command: String,
+    pub scope: String,
+    #[serde(
+        default,
+        rename = "installOption",
+        alias = "install_option",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub install_option: String,
+    #[serde(
+        default,
+        rename = "skipOption",
+        alias = "skip_option",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub skip_option: String,
 }
 
 /// 向用户提问的选项
@@ -1624,7 +1674,7 @@ pub enum UserChoice {
 
 /// 多问题回答载荷里单个问题的答案。
 ///
-/// 对标 Claude Code 的 `answers` 记录（问题文本 → 选项 label，
+/// `answers` 记录（问题文本 → 选项 label，
 /// 多选用逗号拼接），这里保留数组形式以保留多选语义。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AskUserAnswer {
@@ -1648,14 +1698,14 @@ pub enum ToolConfirmationOutcome {
     },
     /// User answered a multi-question AskUserQuestion call —
     /// one entry per question, carrying each question's own selections.
-    /// 对标 Claude Code 的结构化 answers（问题 → 答案）。
+    /// 结构化 answers（问题 → 答案）。
     UserAnswers {
         answers: Vec<AskUserAnswer>,
     },
 }
 // ============ 确认类型定义完成 ============
 
-/// 只读"查询类"工具：命中后可免确认直接执行（对标 Claude Code 的只读工具集）。
+/// 只读"查询类"工具：命中后可免确认直接执行（只读工具集）。
 ///
 /// 名单里也收 **会话内状态管理** 工具（`TodoWrite` / `TaskUpdate` 这族）：
 /// 它们改的是进程内任务清单，不碰文件系统、不走网络 —— 每次都被弹确认
@@ -1683,6 +1733,7 @@ pub fn is_safe_query_tool(tool_name: &str) -> bool {
             | "TaskList"
             | "TaskUpdate"
             | "TaskOutput"
+            | "TaskStop"
             | "McpListServers"
             | "McpListTools"
             | "McpSearchTools"
@@ -1698,67 +1749,56 @@ pub fn is_safe_query_tool(tool_name: &str) -> bool {
     )
 }
 
-/// 文件改动类工具 —— `acceptEdits` 模式下免确认（对标 CC：读 + 文件编辑）。
+/// 文件改动类工具 —— `acceptEdits` 模式下免确认（读 + 文件编辑）。
 pub fn is_file_edit_tool(tool_name: &str) -> bool {
     crate::core::tools::constants::is_edit_tool_name(tool_name)
 }
 
-/// 只读 shell 命令 —— **所有审批模式**下都免确认。
-///
-/// 对标 Claude Code 的 "read-only commands"：*Claude Code recognizes a built-in
-/// set of Bash commands as read-only and runs them without a permission prompt
-/// in **every mode***。
-///
-/// 之前这条只挂在 `acceptEdits` 模式上，于是 `default` 模式里连 `ls` / `cat` /
-/// `git status` 都要弹确认 —— 用户每轮都被问"就看一下目录也要批？"，正是
-/// Claude Code 新版本把 auto 模式设为默认后大家抱怨的点。
-///
-/// 三条硬性拒绝条件，因为它们都能把"只读"变成写入：
-/// - 重定向 `>` / `<`：能改文件
-/// - 命令替换 `` ` `` / `$(`：真实命令藏在参数里，静态拆不出来
-/// - `;` `&&` `|` 分隔的**每一段**都得是只读程序 —— `ls && rm -rf /` 不能算只读
+/// Bash 的本地只读判定。审批模式、显式规则和敏感路径检查由调用方处理。
 pub fn is_readonly_fs_command(tool_name: &str, args: &serde_json::Value) -> bool {
+    tool_name == "Bash"
+        && args
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_readonly_shell_command)
+}
+
+/// 审批与风险提示共用命令边界。重定向、动态展开和无法静态分段的语法交回常规审批。
+pub(crate) fn is_readonly_shell_command(command: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty() || command.contains(['>', '<', '$', '`', '\r', '\0']) {
+        return false;
+    }
+    let chain = crate::core::policy::settings_rules::split_shell_segments(command);
+    chain.literal
+        && chain
+            .segments
+            .iter()
+            .all(|segment| is_readonly_segment(segment))
+}
+
+fn is_readonly_segment(segment: &str) -> bool {
     const READONLY_FS_COMMANDS: &[&str] = &[
         "pwd", "ls", "ll", "cat", "head", "tail", "wc", "file", "stat", "find", "fd", "grep", "rg",
         "ag", "tree", "diff", "cmp", "which", "type", "du", "df", "basename", "dirname",
         "realpath", "readlink", "sort", "uniq", "cut", "column",
     ];
 
-    if tool_name != "Bash" {
-        return false;
+    let mut words = segment.split_ascii_whitespace();
+    let executable = words.next().unwrap_or_default();
+    // 只认内建 echo 的静态输出，例如 git 查询之间的 echo "---"。
+    if executable == "echo" {
+        return !segment.contains(['\\', '*', '?', '[', ']', '@']);
     }
-    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
-        return false;
-    };
-    let command = command.trim();
-    if command.is_empty() {
-        return false;
+    let program = executable
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(executable)
+        .trim_end_matches(".exe");
+    if program == "git" {
+        return is_readonly_git_command(words);
     }
-    if command.contains('>')
-        || command.contains('<')
-        || command.contains('`')
-        || command.contains("$(")
-    {
-        return false;
-    }
-    command
-        .split([';', '&', '|', '\n'])
-        // `&&` 被拆成两个 '&'，中间产生空段；空段不是命令，跳过。
-        .filter(|segment| !segment.trim().is_empty())
-        .all(|segment| {
-            let program = segment.split_whitespace().next().unwrap_or_default();
-            // `/usr/bin/ls`、`.\ls.exe` 都取最后一段路径
-            let program = program
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(program)
-                .trim_end_matches(".exe");
-            if READONLY_FS_COMMANDS.contains(&program) {
-                return true;
-            }
-            // `git` 单独放行不行 —— 它下面既有 `status` 也有 `push`/`reset --hard`。
-            is_readonly_git_command(segment)
-        })
+    READONLY_FS_COMMANDS.contains(&program)
 }
 
 /// `git` 的**只读**子命令。
@@ -1784,22 +1824,20 @@ const READONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "annotate",
 ];
 
-/// `git` 命令是否只读（只放行上面的子命令白名单）。
-fn is_readonly_git_command(segment: &str) -> bool {
-    let mut words = segment.split_whitespace();
-    let program = words.next().unwrap_or_default();
-    let program = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(program)
-        .trim_end_matches(".exe");
-    if program != "git" {
+/// log / diff / show 可以指定输出文件，grep 还能启动自定义分页器。
+fn is_readonly_git_command(mut words: std::str::SplitAsciiWhitespace<'_>) -> bool {
+    let Some(subcommand) = words.next() else {
         return false;
-    }
-    match words.next() {
-        Some(sub) => READONLY_GIT_SUBCOMMANDS.contains(&sub),
-        None => false,
-    }
+    };
+    READONLY_GIT_SUBCOMMANDS.contains(&subcommand)
+        && words.all(|arg| {
+            let arg = arg.replace(['\'', '"', '\\'], "");
+            !arg.starts_with("--out")
+                && !arg.starts_with("--ext-diff")
+                && !arg.starts_with("--textconv")
+                && !(subcommand == "grep"
+                    && (arg.starts_with("--open-files-in-pager") || arg.starts_with("-O")))
+        })
 }
 
 /// Model information with provider details

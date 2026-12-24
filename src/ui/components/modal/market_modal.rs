@@ -1,5 +1,5 @@
 //! Marketplace modal — tabbed browser (Browse / Installed / Sources),
-//! mirroring Claude Code's PluginSettings tab layout.
+//! mirroring the PluginSettings tab layout.
 
 use super::super::common::modal_shell::*;
 use crate::core::extensions::types::ExtensionType;

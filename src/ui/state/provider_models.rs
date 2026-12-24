@@ -1,6 +1,3 @@
-/// 模型发现通道保留未完成状态与原始错误，不改变更新时机。
-pub type ProviderModelReceiver = tokio::sync::watch::Receiver<Option<Result<Vec<String>, String>>>;
-
 /// Provider 模型多选状态。
 ///
 /// 上游列表保留原始顺序，过滤和名称排序只生成索引，不改变已选模型的优先级。
@@ -18,7 +15,7 @@ pub struct ProviderModelPicker {
     pub sort_by_name: bool,
     pub loaded: bool,
     pub error: Option<String>,
-    pub pending: Option<ProviderModelReceiver>,
+    pub pending: Option<tokio::sync::watch::Receiver<Option<Result<Vec<String>, String>>>>,
 }
 
 impl ProviderModelPicker {

@@ -170,14 +170,32 @@ pub async fn save_session_snapshot(
 }
 
 /// 将完整会话写入磁盘。先成功写入 session，才推进 `.latest` 指针。
+///
+/// 两次写盘都走原子写：崩溃或并发读取只会看到上一份完整快照，不会出现半截 JSON。
 pub async fn save_session_record(session: &Session) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let lease = acquire_session_lease(&session.id)?;
+    save_session_record_owned(session, &lease).await
+}
+
+/// 写入者必须拥有目标会话；即使调用方绕过 UI，也不能覆盖另一进程的快照。
+async fn save_session_record_owned(
+    session: &Session,
+    lease: &SessionLease,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let dir = sessions_dir()?;
     tokio::fs::create_dir_all(&dir).await?;
     let p = session_path(&session.id)?;
+    if lease.path != p {
+        return Err("Session lease does not own the requested snapshot".into());
+    }
 
     let serialized = serde_json::to_string_pretty(session)?;
-    tokio::fs::write(&p, serialized).await?;
-    tokio::fs::write(latest_session_marker_path()?, session.id.as_bytes()).await?;
+    crate::core::utils::atomic_file::atomic_write_async(&p, serialized.as_bytes()).await?;
+    crate::core::utils::atomic_file::atomic_write_async(
+        &latest_session_marker_path()?,
+        session.id.as_bytes(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -194,6 +212,80 @@ pub fn agent_messages_for_restore(session: &Session) -> Vec<StarMessage> {
 
 pub async fn load_session(id: &str) -> Result<Session, Box<dyn Error + Send + Sync>> {
     load_session_in(&sessions_dir()?, id).await
+}
+
+/// 持有同一会话的进程级独占锁；文件句柄关闭（包括进程退出）时由 OS 自动释放。
+#[derive(Clone, Debug)]
+pub struct SessionLease {
+    _file: std::sync::Arc<std::fs::File>,
+    path: PathBuf,
+}
+
+impl SessionLease {
+    pub(crate) fn owns(&self, id: &str) -> bool {
+        session_path(id).is_ok_and(|path| path == self.path)
+    }
+
+    pub(crate) async fn save(
+        &self,
+        id: &str,
+        history: &[ChatEntry],
+        messages: Vec<StarMessage>,
+        pending: Vec<String>,
+        usage: Option<StarUsage>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        save_session_record_owned(
+            &Session {
+                id: id.to_string(),
+                created_at: chrono::Utc::now().timestamp(),
+                chat_history: history.to_vec(),
+                agent_messages: Some(messages),
+                pending_local_context: Some(pending),
+                last_usage: usage,
+            },
+            self,
+        )
+        .await
+    }
+}
+
+pub fn acquire_session_lease_in(
+    directory: &Path,
+    id: &str,
+) -> Result<SessionLease, Box<dyn Error + Send + Sync>> {
+    let path = session_path_in(directory, id)?;
+    acquire_session_lease_at(&path.with_extension("lock"), id)
+}
+
+pub fn acquire_session_lease(id: &str) -> Result<SessionLease, Box<dyn Error + Send + Sync>> {
+    let path = session_path(id)?;
+    let lock_path = path.with_extension("lock");
+    acquire_session_lease_at(&lock_path, id)
+}
+
+fn acquire_session_lease_at(
+    lock_path: &Path,
+    id: &str,
+) -> Result<SessionLease, Box<dyn Error + Send + Sync>> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    file.try_lock().map_err(|error| {
+        format!(
+            "Session '{}' is already open in another process; close that session before resuming it ({error})",
+            id
+        )
+    })?;
+    Ok(SessionLease {
+        _file: std::sync::Arc::new(file),
+        path: lock_path.with_extension("json"),
+    })
 }
 
 pub(crate) async fn load_session_in(
@@ -564,6 +656,16 @@ mod tests {
         assert_eq!(usage.total_tokens, 120);
         assert_eq!(usage.cache_read_tokens, 80);
         assert!(usage.cache_telemetry_reported);
+    }
+
+    #[test]
+    fn session_lease_blocks_a_second_open_until_owner_drops_it() {
+        let dir = tempfile::tempdir().expect("session lock directory");
+        let lock_path = dir.path().join("session.lock");
+        let first = acquire_session_lease_at(&lock_path, "lease-test").expect("first lease");
+        assert!(acquire_session_lease_at(&lock_path, "lease-test").is_err());
+        drop(first);
+        assert!(acquire_session_lease_at(&lock_path, "lease-test").is_ok());
     }
 
     #[test]

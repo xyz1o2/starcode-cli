@@ -1,6 +1,5 @@
 /// 纯文本存储
 ///
-/// 对标claude-code-main的plainTextStorage.ts
 use super::types::{SecureStorage, StorageEntry, StorageError};
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -1,4 +1,4 @@
-//! parity 命令族 —— web（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— web（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::approval_label;
@@ -203,6 +203,21 @@ pub async fn extra_usage(mut ctx: CommandContext<'_>, _args: &[String]) -> Comma
     Ok(())
 }
 
+/// 仅显示端点 origin，防止配置 URL 中的认证信息或路径 token 被回显。
+fn redact_endpoint(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) if parsed.host_str().is_some() => {
+            let origin = parsed.origin().ascii_serialization();
+            if origin == "null" {
+                "<configured endpoint>".to_string()
+            } else {
+                origin
+            }
+        }
+        _ => "<configured endpoint>".to_string(),
+    }
+}
+
 /// `/privacy-settings` — 出网清单：谁会拿到你的数据、何时触发、本地写了什么。
 /// 每一行都对应仓库里真实存在的调用点，未接线的模块单独标注。
 pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResult {
@@ -215,7 +230,8 @@ pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> 
             let p = c.providers.get(&pid)?;
             Some((
                 p.base_url
-                    .clone()
+                    .as_deref()
+                    .map(redact_endpoint)
                     .unwrap_or_else(|| "provider default".into()),
                 if p.api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false) {
                     "stored in provider config"
@@ -234,7 +250,9 @@ pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> 
          - model: `{}`\n- provider: `{}`\n- endpoint: `{}`\n- API key: {}\n\n\
          Every message, file excerpt, tool result, and system prompt in this session is sent to \
          that endpoint. Nothing else receives conversation content unless a row below fires.\n\n\
-         ### Other network destinations\n\n| destination | trigger | content |\n|---|---|---|\n",
+         ### Other network destinations\n\nConfigured URLs expose only their origin; credentials, paths, queries, and fragments are \
+         hidden.\n\n\
+         | destination | trigger | content |\n|---|---|---|\n",
         if ctx.state.current_model.is_empty() {
             "-"
         } else {
@@ -269,7 +287,8 @@ pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> 
                 remote_mcp += 1;
                 mcp_rows.push_str(&format!(
                     "| MCP `{}` → `{}` | tool call routed to that server | tool arguments the model sends |\n",
-                    name, url
+                    name,
+                    redact_endpoint(url)
                 ));
             }
             _ => local_mcp += 1,
@@ -285,12 +304,16 @@ pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> 
          - MCP servers configured: **{} local (stdio)**, **{} remote (http/sse)**\n\
          - Local stdio MCP servers run as child processes on this machine; their traffic depends \
            on the server itself.\n\n",
-        endpoint.as_deref().unwrap_or("not set"),
+        endpoint
+            .as_deref()
+            .map(redact_endpoint)
+            .unwrap_or_else(|| "not set".to_string()),
         if ctx.state.mdm.enrolled {
             ctx.state
                 .mdm
                 .server_url
-                .clone()
+                .as_deref()
+                .map(redact_endpoint)
                 .unwrap_or_else(|| "enrolled, server unknown".to_string())
         } else {
             "not enrolled".to_string()
@@ -311,27 +334,27 @@ pub async fn privacy_settings(mut ctx: CommandContext<'_>, _args: &[String]) -> 
     );
     out.push_str(&store_row(
         "session transcript",
-        &cwd.join(".star").join("transcript.jsonl"),
+        &crate::core::utils::paths::star_path(&cwd, "transcript.jsonl"),
         false,
     ));
     out.push_str(&store_row(
         "debug logs",
-        &cwd.join(".star").join("logs"),
+        &crate::core::utils::paths::star_path(&cwd, "logs"),
         true,
     ));
     out.push_str(&store_row(
         "file checkpoints",
-        &cwd.join(".star").join("file-history"),
+        &crate::core::utils::paths::star_path(&cwd, "file-history"),
         true,
     ));
     out.push_str(&store_row(
         "project memory",
-        &cwd.join(".star").join("memory.md"),
+        &crate::core::utils::paths::star_path(&cwd, "memory.md"),
         false,
     ));
     out.push_str(&store_row(
         "credential vault",
-        &home.join(".star").join("secure_storage.json"),
+        &crate::core::utils::paths::star_path(&home, "secure_storage.json"),
         false,
     ));
     out.push_str(
@@ -552,7 +575,31 @@ pub async fn chrome(mut ctx: CommandContext<'_>, args: &[String]) -> CommandResu
     Ok(())
 }
 
-/// Chrome 支持范围的真实说明（连接/列举之外都没实现）
+#[cfg(test)]
+mod tests {
+    use super::redact_endpoint;
+
+    #[test]
+    fn endpoint_display_hides_credentials_and_url_details() {
+        let shown =
+            redact_endpoint("https://alice:pw@example.com:8443/mcp/secret?token=secret#fragment");
+
+        assert_eq!(shown, "https://example.com:8443");
+        assert!(!shown.contains("alice"));
+        assert!(!shown.contains("secret"));
+        assert!(!shown.contains("fragment"));
+    }
+
+    #[test]
+    fn invalid_endpoint_is_not_echoed() {
+        let shown = redact_endpoint("not a url?token=secret");
+
+        assert_eq!(shown, "<configured endpoint>");
+        assert!(!shown.contains("secret"));
+    }
+}
+
+/// Chrome 支持范围的真实说明（连接/列举之外都没实现）。
 pub(crate) fn chrome_limits() -> String {
     "\n### Scope in this build\n\n\
      - Working: connect over CDP and list targets (tabs, workers, extensions).\n\

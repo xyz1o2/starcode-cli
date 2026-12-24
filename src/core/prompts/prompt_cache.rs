@@ -1,6 +1,6 @@
 //! Prompt Cache 优化模块
 //!
-//! 对标 Claude Code 的 Prompt Cache 策略：
+//! Prompt Cache 策略：
 //! - 将 System Prompt 分为静态区和动态区
 //! - 静态区标记为 `scope: 'global'`（跨组织缓存）
 //! - 动态区标记为 `scope: 'org'`（组织级缓存）
@@ -147,7 +147,7 @@ pub fn split_system_prompt(system_prompt: &str) -> (String, String) {
 
 /// 为 System Prompt 生成缓存控制块
 ///
-/// 对标 Claude Code 的 buildSystemPromptBlocks()
+/// buildSystemPromptBlocks
 pub fn build_cache_blocks(system_prompt: &str) -> Vec<CacheControlBlock> {
     if !prompt_cache_enabled() {
         return vec![CacheControlBlock {
@@ -230,7 +230,7 @@ pub fn get_cache_control_with_ttl(scope: &CacheScope) -> Option<CacheControl> {
 
 /// 为消息添加缓存控制标记
 ///
-/// 对标 Claude Code 的 cache_control 字段
+/// cache_control 字段
 pub fn add_cache_control_to_message(message: &mut serde_json::Value, scope: CacheScope) {
     if !prompt_cache_enabled() {
         return;

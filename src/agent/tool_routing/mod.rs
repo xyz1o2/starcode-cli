@@ -8,7 +8,7 @@ mod query_rewrite;
 mod tool_call_builders;
 mod triggers;
 
-pub(crate) use auto_plan::maybe_generate_auto_plan;
+pub(crate) use auto_plan::{maybe_generate_auto_plan, AutoPlanDecision};
 pub(crate) use helpers::{
     build_tool_loop_signature, build_tool_selection_system_message, is_edit_tool_name,
     is_memory_tool_name, is_read_only_tool_name, request_complexity_label,

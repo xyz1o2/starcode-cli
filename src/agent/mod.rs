@@ -22,6 +22,7 @@ pub(crate) mod nudges;
 mod planner;
 pub(crate) mod policies;
 mod prompt_builder;
+pub(crate) use prompt_builder::prompt_cache_enabled;
 #[cfg(test)]
 mod reference_guards;
 pub mod reflection;
@@ -40,12 +41,9 @@ mod workflows;
 pub mod worktree;
 
 pub use agent_core::Agent;
+pub(crate) use agent_core::RunExitState;
 pub use subagent::runner::AsyncSubagentRunner;
 pub use subagent::runner::StarAgentRunner;
 
 // Keep StarAgent public API stable for callers (main.rs uses agent::StarAgent)
 pub use workflows::star_agent::StarAgent;
-
-// 真实工具消息取值的跨模块契约测试，不扩大生产可见性。
-#[cfg(test)]
-pub(crate) use tool_helpers::llm_facing_content as llm_facing_content_for_tests;

@@ -1,18 +1,30 @@
 use crate::core::tools::diff_options::create_patch;
 use std::path::{Path, PathBuf};
 
-/// 修改内容的异步读取结果；保留原错误对象与 Send 约束。
-pub type ModifyContentFuture = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<String, Box<dyn std::error::Error>>> + Send>,
->;
-
-/// 当前与拟议内容共用的读取回调，不引入额外分配或调度。
-pub type ModifyContentGetter<TParams> = Box<dyn Fn(&TParams) -> ModifyContentFuture + Send + Sync>;
-
 pub struct ModifyContext<TParams> {
     pub get_file_path: Box<dyn Fn(&TParams) -> String + Send + Sync>,
-    pub get_current_content: ModifyContentGetter<TParams>,
-    pub get_proposed_content: ModifyContentGetter<TParams>,
+    pub get_current_content: Box<
+        dyn Fn(
+                &TParams,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<String, Box<dyn std::error::Error>>>
+                        + Send,
+                >,
+            > + Send
+            + Sync,
+    >,
+    pub get_proposed_content: Box<
+        dyn Fn(
+                &TParams,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<String, Box<dyn std::error::Error>>>
+                        + Send,
+                >,
+            > + Send
+            + Sync,
+    >,
     pub create_updated_params: Box<dyn Fn(String, String, TParams) -> TParams + Send + Sync>,
 }
 

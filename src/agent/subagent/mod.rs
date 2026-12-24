@@ -8,6 +8,9 @@
 //! - `progress` — 子 Agent 进度回流（统计累加 + UI sink）
 
 pub mod fork;
+pub(crate) mod handoff;
+#[cfg(test)]
+mod handoff_tests;
 pub mod notification;
 pub mod progress;
 pub mod router;

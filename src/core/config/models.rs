@@ -450,7 +450,7 @@ fn zen_thinking_capability(clean_name: &str) -> Option<ThinkingCapability> {
     None
 }
 
-/// UI 是否该显示思考档位（对标 Claude Code 的 `modelSupportsEffort`）。
+/// UI 是否该显示思考档位（`modelSupportsEffort`）。
 ///
 /// 启动阶段模型名还没解析出来（空串），先当作支持 —— 指示器早一点出现，用户才知道
 /// 有这个档位可调；解析完成后这一格会跟着重画。

@@ -815,7 +815,7 @@ impl Theme {
         }
     }
 
-    /// Claude Code 风格主题 — 温暖赤陶色、热粉色工具边框、薰衣草权限框
+    /// 主题 — 温暖赤陶色、热粉色工具边框、薰衣草权限框
     pub fn claude_code() -> Self {
         Theme {
             name: "claude-code".to_string(),

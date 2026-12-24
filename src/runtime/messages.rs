@@ -47,7 +47,7 @@ pub struct InitAgentMailResult {
     pub peers: Vec<String>,
 }
 
-/// 隐式 team 的一个成员快照（对标 CC：`ListAgents` 列 live teammates）。
+/// 隐式 team 的一个成员快照（`ListAgents` 列 live teammates）。
 /// `identity` 即 hub 的 mailbox 键 —— SendMessage 的 target_agent 照抄它。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTeamMember {
@@ -227,6 +227,12 @@ pub enum StreamMessage {
     },
     /// 会话原生上下文已切换（或被拒绝）；与旧回合输出走同一条 FIFO 流。
     SessionRestoreFinished(Result<(), String>),
+    /// 后台代理暂停或关闭的回执（实际终态仍以后续 task-notification 为准）。
+    BackgroundAgentLifecycleResult {
+        task_id: String,
+        action: String,
+        result: Result<String, String>,
+    },
     RestoreCheckpointApplied {
         message_id: u64,
         checkpoint_id: String,
@@ -269,6 +275,8 @@ pub enum StreamMessage {
     ApprovalModeChanged {
         mode: crate::types::ApprovalMode,
     },
+    /// 执行侧沙箱开关；UI 不根据依赖探测伪造启用状态。
+    SandboxSession(crate::core::sandbox::session::SessionSandbox),
     ConfiguredProviders(Vec<String>),
     /// 隐式 team 成员快照（spawn / 终态 / 收递消息后由 runtime 推一条全量）。
     /// `None` = hub 缺席（清空本地快照）；`Some(vec)` = 当前全部成员。
@@ -328,6 +336,8 @@ pub enum StreamMessage {
         /// 子消息；默认增量追加，完整累计快照由下面的标志区分。
         new_sub_entries: Vec<ChatEntry>,
         sub_entries_is_snapshot: bool,
+        /// 子代理终态/暂停交接报告（详情页顶部展示、可复制）。
+        handoff_summary: Option<String>,
     },
     /// 后台子代理停止请求处理结果。
     BackgroundAgentStopResult {
@@ -414,6 +424,25 @@ pub enum AgentRequest {
     StopBackgroundAgent {
         task_id: String,
     },
+    /// 协作式暂停一个后台代理（在安全边界确认并保存检查点），完成后经 StreamMessage 回执与 task-notification 交付。
+    PauseBackgroundAgent {
+        task_id: String,
+    },
+    /// 永久关闭一个后台代理：传播取消、清理资源且绝不自动复活。
+    CloseBackgroundAgent {
+        task_id: String,
+    },
+    /// 从已结束或已暂停的子代理快照续派一个新任务 ID（保留原任务身份链与证据，旧任务 ID 不复活）。
+    ResumeBackgroundAgent {
+        task_id: String,
+        prompt: String,
+    },
+    /// 详情页直接输入触发的续派（保留图片等原生输入，回执返回新的 agent_id）。
+    ResumeSubagentFromDetail {
+        task_id: String,
+        input: crate::types::UserInput,
+        response: tokio::sync::mpsc::Sender<Result<String, String>>,
+    },
     ListCheckpoints {
         message_id: u64,
     },
@@ -437,7 +466,7 @@ pub enum AgentRequest {
     MarkFilesAsRead(Vec<String>),
     /// `!command` 的输出：追加进会话上下文，但**不触发**模型回合。
     ///
-    /// 对标 Claude Code —— 用户在 `!` 里跑的命令，模型下一轮要能看到结果，
+    /// —— 用户在 `!` 里跑的命令，模型下一轮要能看到结果，
     /// 否则「跑一下测试再修」这种最常见的用法要靠用户手动把输出粘回去。
     /// `!!command` 走本地执行、不调用这条消息。
     AppendContext {
@@ -494,7 +523,7 @@ pub enum AgentRequest {
     ConfirmTool {
         tool_call_id: String,
         outcome: crate::types::ToolConfirmationOutcome,
-        /// 对标 Claude Code: 用户在确认时可附加反馈文本 (Tab to provide feedback)
+        /// 用户在确认时可附加反馈文本 (Tab to provide feedback)
         feedback: Option<String>,
     },
     EmitStatus(String),
@@ -507,6 +536,7 @@ pub enum AgentRequest {
     },
     /// 恢复已加载且验证过的原生会话上下文和待注入本地命令输出。
     RestoreSession {
+        lease: Option<crate::utils::session_manager::SessionLease>,
         messages: Vec<crate::types::StarMessage>,
         pending_local_context: Vec<String>,
     },
@@ -571,7 +601,7 @@ pub enum PluginOp {
     },
     InstallPlugin {
         plugin: crate::core::plugins::marketplace::MarketplacePlugin,
-        /// 安装范围："user" 或 "project"（对标 Claude Code）
+        /// 安装范围："user" 或 "project"
         scope: String,
     },
 }

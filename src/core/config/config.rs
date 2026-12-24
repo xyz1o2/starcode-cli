@@ -15,6 +15,8 @@ pub struct Config {
     pub(crate) session_id: String,
     pub(crate) resume_session: bool,
     pub(crate) sandbox: Option<SandboxConfig>,
+    /// 克隆配置、UI 与 Bash 共享；不是进程级全局开关。
+    pub session_sandbox: crate::core::sandbox::session::SessionSandbox,
     pub(crate) target_dir: PathBuf,
     /// 会话切目录后的 hook 根；共享 runner 读取同一值，每次任务启动时冻结。
     session_hook_root: Arc<std::sync::RwLock<PathBuf>>,
@@ -114,7 +116,7 @@ pub struct Config {
     /// `None` = lead（主 agent，hub 侧固定身份 `"lead"`）。runner 派生
     /// 子 agent 时在这里填子 agent 的身份（`agent-xxxx` / name），
     /// `SendMessage` 工具据此确认发件人，worker 才不用老老实实自报家门。
-    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §4/§6 Phase 3/4。
+    /// 设计文档：`docs/03-agent-messaging.md` §4/§6 Phase 3/4。
     pub agent_identity: Option<String>,
     /// 当前子代理回合由 fork Skill 注入的免确认工具集合。
     ///
@@ -143,6 +145,7 @@ impl Config {
             session_id: params.session_id,
             resume_session: params.resume_session,
             sandbox: params.sandbox,
+            session_sandbox: Default::default(),
             session_hook_root: Arc::new(std::sync::RwLock::new(params.target_dir.clone())),
             target_dir: params.target_dir,
             debug_mode: params.debug_mode,
@@ -268,7 +271,7 @@ impl Config {
             agent_identity: None,
             child_skill_allowed_tools: Vec::new(),
             headless: params.headless.unwrap_or(false),
-            // 默认档位是 auto（对标 Claude Code 的 auto 模式）。但 auto 免确认写操作，
+            // 默认档位是 auto（auto 模式）。但 auto 免确认写操作，
             // 受信任检查约束：不受信任的目录退回 default，否则"文件夹信任"这道闸门
             // 会被默认档位从后门绕过。
             policy_engine_approval_mode: {
@@ -278,7 +281,7 @@ impl Config {
                 if folder_trust && !trusted {
                     mode = ApprovalMode::Default;
                 }
-                // `permissions.disableBypassPermissionsMode: "disable"`（对标 Claude Code）：
+                // `permissions.disableBypassPermissionsMode: "disable"`：
                 // 设置写了就压过 CLI flag 和 `defaultMode` —— 这是托管的硬锁，
                 // 能被启动 flag 绕过的话就等于没锁。
                 if (params.disable_bypass_mode.unwrap_or(false)
@@ -768,9 +771,23 @@ impl Config {
             .map(|services| services.run_registry())
     }
 
+    /// 项目本地 Runtime Journal；只有经过 `Config::initialize` / `build_runtime_services`
+    /// 的配置才挂载。未初始化配置返回 None，避免测试在仓库根意外写日志。
+    pub(crate) fn runtime_journal(&self) -> Option<crate::core::observability::RuntimeJournal> {
+        self.runtime_services
+            .as_ref()
+            .and_then(|services| services.runtime_journal())
+    }
+
     pub(crate) fn runtime_mcp_requests(
         &self,
-    ) -> Option<super::runtime_services::McpRequestRegistry> {
+    ) -> Option<
+        Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<String, (String, crate::core::mcp::request::RequestId)>,
+            >,
+        >,
+    > {
         self.runtime_services
             .as_ref()
             .map(|services| services.mcp_requests())

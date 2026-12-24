@@ -1,4 +1,4 @@
-//! 工具结果预算控制（对标 Claude Code 的 applyToolResultBudget）
+//! 工具结果预算控制（applyToolResultBudget）
 //!
 //! 每个工具通过 `max_result_size_chars` 声明输出上限。
 //! 超出上限的结果被截断，完整内容持久化到磁盘，
@@ -26,7 +26,10 @@ const SEARCH_MAX_RESULT_SIZE_CHARS: usize = 50_000;
 
 /// 超限结果持久化目录
 fn overflow_dir() -> PathBuf {
-    crate::core::config::storage::Storage::global_state_path("tool-outputs")
+    crate::core::utils::paths::star_path(
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+        "tool-outputs",
+    )
 }
 
 /// 自调覆盖或环境变量覆盖默认限制。
@@ -65,7 +68,7 @@ pub struct BudgetResult {
     pub original_size: usize,
 }
 
-/// 应用工具结果预算（对标 Claude Code 的 applyToolResultBudget）
+/// 应用工具结果预算（applyToolResultBudget）
 ///
 /// 如果输出超过限制：
 /// 1. 将完整内容持久化到磁盘

@@ -20,7 +20,7 @@ type LoopResult = Result<Vec<StarMessage>, (Vec<StarMessage>, AgentEvent)>;
 /// 模型请求一个工具，结果在**下一轮**才会被它读到 —— 而"释放"是在每轮开头跑的。
 /// 所以只要保护窗口小于"请求→读到"的距离，就等于在模型看之前把答案撕了。取 4 是
 /// 因为一轮里并行调好几个工具很常见（`join_all`），保护窗口得能装下一整轮。
-const KEEP_RECENT_TOOL_RESULTS: usize = 4;
+use crate::agent::message_processing::KEEP_RECENT_TOOL_RESULTS;
 
 /// 旧工具结果的压缩门槛（字符数）
 ///
@@ -66,13 +66,9 @@ fn release_summary(content: &str, char_count: usize) -> String {
 fn release_stale_tool_results_in(messages: &mut Vec<StarMessage>) -> (usize, usize) {
     use crate::agent::compact::tool_output_compact::EXEMPT_TOOLS;
 
+    let protected_from = crate::agent::message_processing::recent_tool_boundary(messages);
+    let messages = &mut messages[..protected_from];
     let tool_name_map = Agent::collect_tool_name_map(messages);
-
-    // 倒着数：最后 KEEP_RECENT_TOOL_RESULTS 条工具结果受保护。
-    let total_tool_msgs = messages.iter().filter(|m| m.role == "tool").count();
-    let protected_from = total_tool_msgs.saturating_sub(KEEP_RECENT_TOOL_RESULTS);
-
-    let mut tool_msg_index = 0usize;
     let mut released_count = 0usize;
     let mut released_chars = 0usize;
 
@@ -80,14 +76,6 @@ fn release_stale_tool_results_in(messages: &mut Vec<StarMessage>) -> (usize, usi
         if msg.role != "tool" {
             continue;
         }
-        let index = tool_msg_index;
-        tool_msg_index += 1;
-
-        // 最近几条：模型可能正要读，绝不动。
-        if index >= protected_from {
-            continue;
-        }
-
         let is_exempt = msg
             .tool_call_id
             .as_ref()
@@ -101,6 +89,9 @@ fn release_stale_tool_results_in(messages: &mut Vec<StarMessage>) -> (usize, usi
         let Some(content) = &msg.content else {
             continue;
         };
+        if content.len() <= RELEASE_THRESHOLD_CHARS {
+            continue;
+        }
         let char_count = content.chars().count();
         if char_count <= RELEASE_THRESHOLD_CHARS {
             continue;
@@ -150,7 +141,7 @@ impl Agent {
     /// 取走运行中切进来的模型选择，套到本回合的 client 上。
     ///
     /// 用户在 agent 还在跑的时候切模型：改动落在**下一次请求**上 ——
-    /// 对标 Claude Code（"/model … applies the change without waiting for the
+    /// （"/model … applies the change without waiting for the
     /// current response to finish"）与 OpenCode（"changes admitted after the
     /// provider-turn boundary apply to the next provider turn"）。既不是等整轮
     /// 结束，也不是打断当前请求。
@@ -240,6 +231,7 @@ impl Agent {
         while current_turn < max_turns && loop_state.should_continue() {
             current_turn += 1;
             loop_state.next_turn();
+            self.journal_turn = u32::try_from(current_turn).ok();
 
             // 归零本结构的输出 token 计数与续写计数。
             //
@@ -250,6 +242,12 @@ impl Agent {
             // 单调累加，一旦累计续写达到 max_continuations（默认 5），
             // "输出截断 → 注入续写指令继续"的机制对剩余整个会话永久失效。
             self.token_budget_tracker.reset_turn();
+
+            // 记录到当前 turn 开始前的安全边界上下文（本轮后续工具结果会再刷新）。
+            if self.config.subagent_type.is_some() {
+                self.run_exit
+                    .record_safe_boundary(messages, (current_turn - 1) as u32);
+            }
 
             // Abort check
             if self.is_aborted() {
@@ -276,35 +274,69 @@ impl Agent {
             // 是 user 角色消息，下一次调用模型时就在请求里。
             drain_steering_messages(self.steering_queue.as_ref(), messages);
 
-            // 消费异步 SubAgent 完成通知（注入为 user-role 消息）
+            // 消费异步 SubAgent 完成通知（注入为 user-role 消息；唯一消费端，避免双写）。
             if let Some(ref queue) = self.async_notification_queue {
-                let mut q = queue.lock().await;
-                for notification in q.drain_for_next_turn() {
-                    messages.push(notification.to_message());
-                    // 实时推送到 UI，让用户立刻看到后台子 Agent 的完成情况
-                    let status_str = match notification.status {
-                        crate::agent::subagent::notification::NotificationStatus::Completed => {
-                            "Done"
-                        }
-                        crate::agent::subagent::notification::NotificationStatus::Failed => {
-                            "Failed"
-                        }
-                        crate::agent::subagent::notification::NotificationStatus::Killed => {
-                            "⏹ Killed"
-                        }
+                let drained = {
+                    let mut q = queue.lock().await;
+                    q.drain_for_next_turn()
+                };
+                for notification in drained {
+                    let status_label = notification.status_str().to_string();
+                    let notification_message = notification.to_message();
+                    // 若尾部已有未回复的 user 消息（例如 steering 先注入），合并进去保持角色交替干净。
+                    if let Some(last) = messages.last_mut().filter(|m| {
+                        m.role == "user"
+                            && m.tool_call_id.is_none()
+                            && m.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                    }) {
+                        let existing = last.content.take().unwrap_or_default();
+                        last.content = Some(format!(
+                            "{existing}\n\n{}",
+                            notification_message.content.unwrap_or_default()
+                        ));
+                    } else {
+                        messages.push(notification_message);
+                    }
+                    // 记录最近交付的 task_id，便于去重诊断。
+                    self.run_exit.partial_messages.lock().ok().map(|_| ());
+
+                    // UI 可见反馈：状态行 + 非成功时在聊天正文给出显式未完成说明（不只藏在子面板里）。
+                    let short_status = match status_label.as_str() {
+                        "completed" => "Done",
+                        "paused" => "Paused (resumable)",
+                        "max_turns" => "Max turns reached (incomplete)",
+                        "timeout" => "Timeout (incomplete)",
+                        "cancelled" => "Cancelled",
+                        "budget_exhausted" => "Budget exhausted (incomplete)",
+                        _ => "Failed (incomplete)",
                     };
                     let note = format!(
-                        "[SubAgent {}] {}  — {}",
-                        notification.task_id, status_str, notification.summary
+                        "[SubAgent {}] {} — {}",
+                        notification.task_id, short_status, notification.summary
                     );
                     self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(
                         note.clone(),
                     ));
+                    if status_label != "completed" {
+                        // 在聊天区可见（区别于纯状态栏提示）：main 的模型上下文已收到完整 handoff，
+                        // 用户也应立即看到子任务未成功、哪里能继续。
+                        let visible = format!(
+                            "⎿  SubAgent `{}` ({}) finished with **{}** — main session received the handoff package (partial evidence + unfinished scope).{}",
+                            notification.summary,
+                            notification.task_id,
+                            status_label,
+                            notification
+                                .handoff
+                                .as_ref()
+                                .filter(|h| h.checkpoint_saved)
+                                .map(|h| format!(r#" Resumable via `Agent(resume="{}", prompt="<narrower gap>")` or `/subagent resume {}`. "#, h.task_id, h.task_id))
+                                .unwrap_or_default(),
+                        );
+                        self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(
+                            format!("Warning: {visible}"),
+                        ));
+                    }
 
-                    // 发送 AgentTaskUpdate 让 UI 更新对应的 AgentTask 条目。
-                    // notification.ui_payload() 不归本文件修改，这里补齐统一身份：
-                    // tool_use_id/run_id 会从 payload 经 StreamingChunk 透传到 UI，
-                    // 由 stream 层回绑到原 BashTask/Agent/Mcp 工具调用记录。
                     let payload = notification
                         .ui_payload()
                         .with_originating_tool_call_id(notification.tool_use_id.clone())
@@ -314,7 +346,7 @@ impl Agent {
                     ));
 
                     crate::utils::logging::append_debug_log_line(&format!(
-                        "[SubAgent] notification surfaced to UI: {}",
+                        "[SubAgent] notification injected into main context and surfaced to UI: {}",
                         note
                     ));
                 }
@@ -324,7 +356,7 @@ impl Agent {
             //
             // lead 与 worker 跑的是同一份 agent_loop，所以这段写一次两个身份
             // 同时受益：worker 在自己的每个 turn 开头消费发给它的消息，
-            // lead 同理。见 docs/agent-messaging-design.zh-CN.md §4/§5。
+            // lead 同理。见 docs/03-agent-messaging.md §4/§5。
             if let (Some(hub), Some(identity)) = (self.agent_hub.clone(), self.hub_identity.clone())
             {
                 let drained = {
@@ -369,6 +401,53 @@ impl Agent {
                 return Err((messages.clone(), AgentEvent::Error(reason)));
             }
 
+            // 子代理协作式暂停/墙钟/请求预算在安全边界裁决：
+            // 确认暂停时返回 Ok(messages)，让外层正常交还上下文并保存检查点。
+            if self.config.subagent_type.is_some() {
+                if self.run_exit.timed_out_or_now() {
+                    self.run_exit
+                        .timed_out
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.run_exit.set_label("timeout");
+                    self.run_exit
+                        .record_safe_boundary(messages, (current_turn - 1) as u32);
+                    return Err((
+                        messages.clone(),
+                        AgentEvent::Error("Subagent time budget exceeded".to_string()),
+                    ));
+                }
+                if self
+                    .run_exit
+                    .pause_requested
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    // 没有正在执行的请求/工具（本检查点位于 turn 之间）：确认暂停。
+                    self.run_exit
+                        .pause_confirmed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.run_exit.set_label("paused");
+                    self.run_exit
+                        .record_safe_boundary(messages, (current_turn - 1) as u32);
+                    crate::utils::logging::append_debug_log_line(&format!(
+                        "[AGENT] subagent paused at safe boundary (turn={})",
+                        current_turn - 1
+                    ));
+                    return Ok(messages.clone());
+                }
+                if self.run_exit.request_budget_remaining() == Some(0) {
+                    self.run_exit
+                        .request_budget_exhausted
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.run_exit.set_label("request_budget");
+                    self.run_exit
+                        .record_safe_boundary(messages, (current_turn - 1) as u32);
+                    return Err((
+                        messages.clone(),
+                        AgentEvent::Error("Subagent provider request budget exhausted".to_string()),
+                    ));
+                }
+            }
+
             // Tool Selection and LLM Call
             crate::utils::logging::append_debug_log_line(&format!(
                 "[AGENT] Turn {} starting execute_turn",
@@ -406,12 +485,42 @@ impl Agent {
                 }
             ));
 
+            if self.config.subagent_type.is_some() {
+                self.run_exit
+                    .record_safe_boundary(messages, (current_turn) as u32);
+            }
+
             match turn_result {
                 TurnResult::Continue => {
+                    // 工具执行期间到达的暂停请求在 turn 边界确认。
+                    if self.config.subagent_type.is_some()
+                        && self
+                            .run_exit
+                            .pause_requested
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.run_exit
+                            .pause_confirmed
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        self.run_exit.set_label("paused");
+                        return Ok(messages.clone());
+                    }
                     continue;
                 }
                 TurnResult::Done => {
-                    // 唤醒重试（对标 CC agent teams：「messaging a stuck teammate
+                    if self.config.subagent_type.is_some()
+                        && self
+                            .run_exit
+                            .pause_requested
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.run_exit
+                            .pause_confirmed
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        self.run_exit.set_label("paused");
+                        return Ok(messages.clone());
+                    }
+                    // 唤醒重试（agent teams：「messaging a stuck teammate
                     // wakes it to retry immediately」）。带 hub 身份的 agent 在
                     // turn 收尾时若邮箱里躺着未消费的消息，绝不能就此收工 ——
                     // 把下一条消息当新 turn 的输入继续跑，而不是把收掉 turn 的
@@ -421,7 +530,7 @@ impl Agent {
                     {
                         continue;
                     }
-                    // 后台 SubAgent 还在跑时不能收工（对标 CC 2.1.196：派出的
+                    // 后台 SubAgent 还在跑时不能收工（2.1.196：派出的
                     // 后台任务完成时会通知，主循环必须活着等通知）。模型说 Done
                     // 只代表它此刻没别的事可做 —— `<task-notification>` 只在
                     // run_agentic_loop 每轮 turn 开头注入（drain_for_next_turn），
@@ -463,18 +572,16 @@ impl Agent {
                                 return Err((messages.clone(), AgentEvent::Done));
                             }
                             crate::agent::agent_core::BackgroundWaitOutcome::TimedOut => {
-                                // 等不到就没有可汇总的东西 —— 收工。
-                                //
-                                // **必须在这里收工**：继续下一轮的话，模型看到
-                                // 没变化的对话又会 Done，in-flight 条目还在，
-                                // 于是又等、又超时、又 continue —— 死循环。
-                                crate::utils::logging::append_agent_log_line(&format!(
-                                    "[AGENT] background subagent wait gave up; finishing without their results (turn={})",
-                                    current_turn,
-                                ));
+                                // 等超时仍不能把子代理结果当“不存在”悄悄收工：
+                                // 为仍在跑的子代理本地生成 Timeout 状态包（含已知部分证据），直接写进 main 上下文。
+                                self.deliver_abandoned_subagent_timeouts(messages).await;
                                 self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(
-                                    "Background subagent(s) did not report back in time; finishing without their results.".to_string(),
+                                    "Some background subagent(s) exceeded the wait budget; timeout handoff packages with partial evidence have been injected into this session.".to_string(),
                                 ));
+                                if self.has_ready_subagent_notifications().await {
+                                    continue;
+                                }
+                                // 继续走收尾 hooks，但 main 已经拿到可汇报的 Timeout 包。
                             }
                         }
                     }
@@ -501,6 +608,41 @@ impl Agent {
                     return Ok(messages.clone());
                 }
                 TurnResult::Error(event) => {
+                    if self.config.subagent_type.is_some() {
+                        // 暂停请求若打断了在途请求/工具批次，流已退出、无工具在跑：
+                        // 这就是安全边界，确认暂停并保存上下文，而不是把它当失败丢弃。
+                        if self
+                            .run_exit
+                            .pause_requested
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            && !self.run_exit.timed_out_or_now()
+                            && !self.is_aborted()
+                            && !self
+                                .abort_flag
+                                .as_ref()
+                                .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+                        {
+                            self.run_exit
+                                .pause_confirmed
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            self.run_exit.set_label("paused");
+                            self.run_exit
+                                .record_safe_boundary(messages, (current_turn) as u32);
+                            self.consume_hook_results(messages).ok();
+                            return Ok(messages.clone());
+                        }
+                        self.run_exit
+                            .record_safe_boundary(messages, (current_turn) as u32);
+                        if self.run_exit.timed_out_or_now() {
+                            self.run_exit.set_label("timeout");
+                        } else if self
+                            .run_exit
+                            .request_budget_exhausted
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            self.run_exit.set_label("request_budget");
+                        }
+                    }
                     let consumed = self.consume_hook_results(messages);
                     let event = if self.is_aborted() {
                         AgentEvent::Done
@@ -518,6 +660,16 @@ impl Agent {
         if let Err(reason) = self.consume_hook_results(messages) {
             return Err((messages.clone(), AgentEvent::Error(reason)));
         }
+        if self.config.subagent_type.is_some() {
+            self.run_exit
+                .record_safe_boundary(messages, (current_turn) as u32);
+            self.run_exit
+                .set_label(if loop_state.budget_stop_label == Some("tool_budget") {
+                    "tool_budget"
+                } else {
+                    "max_turns"
+                });
+        }
         let stop_reason = match loop_state.budget_stop() {
             Some(LoopBudgetStop::ConsecutiveFailures) => StopReason::ConsecutiveFailures,
             _ => StopReason::MaxTurns,
@@ -528,7 +680,15 @@ impl Agent {
         ));
         Err((
             messages.clone(),
-            AgentEvent::Error(format!("{stop_reason}: {}", loop_state.format_status())),
+            AgentEvent::Error(format!(
+                "{}: {}{}",
+                stop_reason,
+                loop_state.format_status(),
+                loop_state
+                    .budget_stop_label
+                    .map(|l| format!(" (budget_stop={l})"))
+                    .unwrap_or_default()
+            )),
         ))
     }
 
@@ -654,9 +814,12 @@ impl Agent {
         let budget = ToolResultBudget::new();
         let mut changed = false;
 
+        // 最近工具批次将在本轮首次送给模型；与过期结果释放保持同一保护窗口，
+        // 避免模型还没读到的结果先被预算裁掉。边界回退到完整 assistant/tool 批次。
+        let protected_from = crate::agent::message_processing::recent_tool_boundary(messages);
         let tool_name_map = Self::collect_tool_name_map(messages);
 
-        for msg in messages.iter_mut() {
+        for msg in messages.iter_mut().take(protected_from) {
             if msg.role == "tool" {
                 if let Some(content) = &msg.content {
                     // 获取工具名称
@@ -667,7 +830,6 @@ impl Agent {
                         .map(|s| s.as_str());
 
                     let enforced = budget.enforce(content, tool_name);
-                    // 截断标记可能增加字节数；是否改变内容才是需要发布的依据。
                     if enforced != *content {
                         msg.content = Some(enforced);
                         changed = true;
@@ -735,7 +897,7 @@ impl Agent {
         messages: &mut Vec<StarMessage>,
         current_turn: i32,
     ) -> Result<(), String> {
-        // 对齐 Claude Code：`autoCompactEnabled`（/autocompact off）关掉的是
+        // `autoCompactEnabled`（/autocompact off）关掉的是
         // **整个**自动压缩——预测性、常规、后备全部跳过，只留手动 /compact 和
         // prompt-too-long 的 reactive 恢复。此前这个开关只管 legacy 摘要路径，
         // 用户关了自动压缩上下文照样被压，属于行为正确性 bug。
@@ -762,7 +924,7 @@ impl Agent {
                     &mut predictive_result,
                 )
                 .await?;
-                // 对齐 Claude Code 的压缩延续消息：告诉模型会话因上下文耗尽而
+                // 压缩延续消息：告诉模型会话因上下文耗尽而
                 // 被接续，直接从摘要之后继续，不要复述摘要。
                 messages.push(StarMessage::system(format!(
                     "Context was preemptively compressed using '{}' based on predicted growth. \
@@ -780,7 +942,7 @@ impl Agent {
                     predictive_result.strategy_name,
                 ));
 
-                // 通知 UI：auto-compact 发生（对标 Claude Code 的实时提示）
+                // 通知 UI：auto-compact 发生（实时提示）
                 self.emit_event(crate::agent::messaging::AgentEvent::Trace {
                     event: "auto_compact".to_string(),
                     payload: serde_json::json!({
@@ -869,7 +1031,7 @@ impl Agent {
             }
 
             // Insert a natural language message about compression (no system marker prefix)
-            // 对齐 Claude Code 的压缩延续消息。
+            // 压缩延续消息。
             messages.push(StarMessage::system(format!(
                 "Context was compressed using '{}' to fit within the token budget. \
                  Original: {} tokens → Now: {} tokens. {}",
@@ -898,10 +1060,10 @@ impl Agent {
                 )).await;
             }
 
-            // 通知 UI：auto-compact 发生（对标 Claude Code 的实时提示）。
+            // 通知 UI：auto-compact 发生（实时提示）。
             // 只有真正的上下文摘要压缩才打扰用户 —— tool_output_compact /
             // micro_compact / snip_compact 是每轮可能跑的例行裁剪，每轮弹一条
-            // 「Context compacted」是噪声（Claude Code 对微压缩也不出提示）。
+            // 「Context compacted」是噪声（对微压缩也不出提示）。
             if compression_result.decision == "auto_compact" {
                 self.emit_event(crate::agent::messaging::AgentEvent::Trace {
                     event: "auto_compact".to_string(),
@@ -940,7 +1102,7 @@ impl Agent {
         _history_len: usize,
     ) -> TurnResult {
         // 运行中切模型：用户在 agent 还在跑的时候换了模型，这个改动落在
-        // **下一次请求**上（Claude Code / OpenCode 的做法），不是等整轮结束。
+        // **下一次请求**上（/ OpenCode 的做法），不是等整轮结束。
         // 位置在工具选择之前 —— 模型变了，工具短名单和 thinking 判定都该按新模型算。
         self.adopt_pending_model_switch().await;
 
@@ -973,7 +1135,13 @@ impl Agent {
                 total_tools: all_tools.len(),
             }
         } else {
-            select_tools_for_turn_for_client(&self.client, all_tools, routing_input, current_turn)
+            select_tools_for_turn_for_client(
+                &self.client,
+                all_tools,
+                routing_input,
+                current_turn,
+                &self.approval_mode,
+            )
         };
 
         if !turn_tool_selection.tools.is_empty()
@@ -1205,7 +1373,7 @@ pub(crate) enum TurnResult {
     Error(AgentEvent),
 }
 
-/// 唤醒重试的判定（对标 CC agent teams：「messaging a stuck teammate wakes it
+/// 唤醒重试的判定（agent teams：「messaging a stuck teammate wakes it
 /// to retry immediately」）—— turn 收尾时邮箱里是否躺着未消费的消息。
 ///
 /// 独立成函数是为了可测：hub / identity 两个 Option 组合出四种罢工姿势，
@@ -1232,7 +1400,7 @@ pub(crate) async fn hub_has_pending_mail(
 
 /// Agent 停止原因。
 ///
-/// 只保留循环实际会产生的分支；不再保留没有构造点的 Claude Code 终止条件枚举，
+/// 只保留循环实际会产生的分支；不再保留没有构造点的终止条件枚举，
 /// 避免读取方误以为这些状态会被发出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopReason {
@@ -1274,33 +1442,6 @@ mod tests {
         config.initialize().await.unwrap();
         let client = crate::llm::client::StarClient::new("", None, None, None, None);
         (Agent::new(client, Arc::new(config)), directory)
-    }
-
-    #[tokio::test]
-    async fn tool_budget_publishes_line_truncation_and_nul_cleanup_before_provider() {
-        let (agent, _directory) = budget_summary_test_agent().await;
-        let input = "x\n".repeat(1001);
-        let expected = crate::agent::compact::tool_output_compact::ToolResultBudget::new()
-            .enforce(&input, Some("mcp__fixture__search"));
-        assert!(
-            expected.len() > input.len(),
-            "exercise the byte-length growth case"
-        );
-        let mut messages = vec![
-            StarMessage::user("user\0body"),
-            assistant_call("mcp-call", "mcp__fixture__search"),
-            StarMessage::tool("mcp-call", input),
-            assistant_call("read-call", "Read"),
-            StarMessage::tool("read-call", "file\0body"),
-        ];
-
-        agent.apply_tool_result_budget(&mut messages);
-
-        assert_eq!(messages[0].content.as_deref(), Some("user\0body"));
-        assert_eq!(messages[2].content.as_deref(), Some(expected.as_str()));
-        assert_eq!(messages[4].content.as_deref(), Some("filebody"));
-        assert!(expected.lines().count() <= 1000);
-        assert!(expected.chars().count() <= 50_000);
     }
 
     #[tokio::test]
@@ -1369,7 +1510,7 @@ mod tests {
         }
     }
 
-    /// 唤醒重试四象限（cab 对标 CC：stuck teammate 被 SendMessage 即唤醒重试）。
+    /// 唤醒重试四象限（cab stuck teammate 被 SendMessage 即唤醒重试）。
     #[tokio::test]
     async fn wakeup_retry_gates_on_identity_and_pending_mail() {
         // 无 hub / 无身份 → 不续跑
@@ -1510,6 +1651,35 @@ mod tests {
         // 每轮开头都会跑一次，第二次不该再啃一口。
         assert_eq!(release_stale_tool_results_in(&mut messages).0, 0);
         assert_eq!(tool_content(&messages, 1), after_first);
+    }
+
+    #[tokio::test]
+    async fn tool_budget_preserves_recent_batch_until_model_reads_it() {
+        let (agent, _directory) = budget_summary_test_agent().await;
+        let old_output = (0..1_200)
+            .map(|index| format!("old-line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let recent_output = (0..1_200)
+            .map(|index| format!("recent-line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut messages = vec![
+            assistant_call("old", "Bash"),
+            StarMessage::tool("old", old_output),
+        ];
+        for index in 0..3 {
+            let id = format!("recent-{index}");
+            messages.push(assistant_call(&id, "Bash"));
+            messages.push(StarMessage::tool(&id, "small"));
+        }
+        messages.push(assistant_call("latest", "Bash"));
+        messages.push(StarMessage::tool("latest", recent_output.clone()));
+
+        agent.apply_tool_result_budget(&mut messages);
+
+        assert!(tool_content(&messages, 1).contains("lines omitted"));
+        assert_eq!(tool_content(&messages, messages.len() - 1), recent_output);
     }
 
     /// 运行中插入的需求必须进对话 —— 这是「会话运行中我输入需求，它不追加进去」

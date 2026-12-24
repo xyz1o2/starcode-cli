@@ -1,4 +1,4 @@
-//! Swarm Mailbox 系统（对标 Claude Code 的 teammateMailbox）
+//! Swarm Mailbox 系统（teammateMailbox）
 //!
 //! 实现团队成员间的异步消息传递：
 //! - 按 teammate name 寻址
@@ -109,7 +109,10 @@ pub struct MailboxManager {
 impl MailboxManager {
     /// 创建新的 Mailbox 管理器
     pub fn new() -> Self {
-        let base_dir = crate::core::config::storage::Storage::global_state_path("teams");
+        let base_dir = crate::core::utils::paths::star_path(
+            &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+            "teams",
+        );
         Self { base_dir }
     }
 

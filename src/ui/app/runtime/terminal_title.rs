@@ -57,7 +57,9 @@ fn task_label(state: &ChatState) -> Option<String> {
             task.finished_at.is_none()
                 && matches!(
                     task.status,
-                    AgentTaskStatus::Running | AgentTaskStatus::Background
+                    AgentTaskStatus::Running
+                        | AgentTaskStatus::Background
+                        | AgentTaskStatus::Paused
                 )
         })
         .min_by(|a, b| {
@@ -239,6 +241,7 @@ mod tests {
             finished_at: None,
             sub_entries: Vec::new(),
             entry_idx: 0,
+            handoff_summary: None,
         }
     }
 

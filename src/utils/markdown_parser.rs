@@ -523,6 +523,10 @@ fn continuation_prefix(blockquote_depth: usize, list_marker_width: usize) -> Vec
 }
 
 /// Render markdown text using pulldown-cmark, producing ratatui `Line`s.
+pub(crate) fn render_markdown_to_lines(text: &str, wrap_width: usize) -> Vec<Line<'static>> {
+    render_markdown(text, Some(wrap_width))
+}
+
 fn render_markdown(text: &str, wrap_width: Option<usize>) -> Vec<Line<'static>> {
     let theme = ThemeManager::current_theme();
     let parser = Parser::new_ext(text, Options::all());

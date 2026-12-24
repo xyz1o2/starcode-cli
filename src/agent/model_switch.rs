@@ -1,7 +1,7 @@
 //! 运行中切模型的交接。
 //!
 //! 用户在 agent 还在跑的时候切模型，这个改动要落在**下一次请求**上 ——
-//! 对标 Claude Code（"/model … Claude Code applies the change without waiting
+//! （"/model … applies the change without waiting
 //! for the current response to finish"）与 OpenCode（"the model is sampled at
 //! the start of a provider turn; changes admitted after that boundary apply to
 //! the next provider turn"）。既不是等整轮结束（Codex 那套），也不是打断当前

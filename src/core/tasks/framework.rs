@@ -1,6 +1,5 @@
 /// 任务框架
 ///
-/// 对标claude-code-main的src/utils/task/framework.ts
 /// 提供任务状态管理、注册、更新和驱逐功能
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

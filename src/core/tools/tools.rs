@@ -4,28 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// 工具执行流保留原错误类型及调用方的借用生命周期。
-pub type ToolExecutionFuture<'a> = std::pin::Pin<
-    Box<
-        dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
-            + Send
-            + 'a,
-    >,
->;
-
-/// 确认准备的异步结果，和真正执行的 watchdog 生命周期分离。
-pub type ToolConfirmationFuture<'a> = std::pin::Pin<
-    Box<
-        dyn std::future::Future<
-                Output = Result<
-                    Option<ToolCallConfirmationDetails>,
-                    Box<dyn std::error::Error + Send + Sync>,
-                >,
-            > + Send
-            + 'a,
-    >,
->;
-
 #[derive(Debug, Clone)]
 pub struct ToolLocation {
     pub path: PathBuf,
@@ -206,14 +184,30 @@ pub trait ToolInvocation: Send + Sync {
     fn should_confirm_execute(
         &self,
         _abort_signal: Option<&tokio_util::sync::CancellationToken>,
-    ) -> ToolConfirmationFuture<'_> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Option<ToolCallConfirmationDetails>,
+                        Box<dyn std::error::Error + Send + Sync>,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
         Box::pin(async { Ok(None) })
     }
     fn execute(
         &self,
         signal: Option<&tokio_util::sync::CancellationToken>,
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    ) -> ToolExecutionFuture<'_>;
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
+                + Send
+                + '_,
+        >,
+    >;
 }
 
 pub trait BaseDeclarativeTool: Send + Sync {
@@ -280,7 +274,7 @@ pub trait BaseDeclarativeTool: Send + Sync {
         outcome
     }
 
-    /// 工具结果的最大字符数限制（对标 Claude Code 的 maxResultSizeChars）
+    /// 工具结果的最大字符数限制（maxResultSizeChars）
     ///
     /// 超出限制的结果会被截断，完整内容持久化到磁盘。
     /// 返回 None 表示使用默认限制。

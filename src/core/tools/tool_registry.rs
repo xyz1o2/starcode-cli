@@ -107,6 +107,24 @@ impl ToolRegistry {
         self.config.clone()
     }
 
+    /// MCP 是完整来源快照；一次换表后再使 schema 缓存失效，保留其它工具。
+    pub(crate) fn sync_mcp_tools(&self, tools: Vec<Arc<dyn BaseDeclarativeTool>>) {
+        let mut map = self
+            .all_known_tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|name, _| !name.starts_with("mcp__"));
+        for tool in tools {
+            map.insert(tool.name().to_string(), tool);
+        }
+        crate::core::tools::tool_search::retain_mcp_discovery(&map.keys().cloned().collect());
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        *self
+            .cached_function_declarations
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Returns all registered tools as (name, description, parameter_schema) tuples
     /// Used by ToolSearchTool to search across all tools.
     pub fn get_all_tool_entries(&self) -> Vec<(String, String, serde_json::Value)> {

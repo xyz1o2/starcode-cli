@@ -14,7 +14,6 @@ pub use types::*;
 mod tests;
 
 use crate::core::feature_flags::FeatureFlags;
-use crate::core::sandbox::SandboxManager;
 use crate::types::{ChatEntry, ChatEntryType};
 use crate::ui::components::virtual_list::VirtualList;
 use ratatui::{
@@ -33,6 +32,13 @@ pub(crate) struct PendingSubagentInput {
     pub response: tokio::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+/// 对已结束/已暂停子代理的一次续派请求（与运行中实例的 send_input 严格区分）。
+pub(crate) struct PendingSubagentResume {
+    pub source_task_id: String,
+    pub input: crate::types::UserInput,
+    pub response: tokio::sync::mpsc::Receiver<Result<String, String>>,
+}
+
 /// 磁盘草稿只保存正文和收件人；运行时入队回执绝不能跨进程恢复。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PersistedInputDraft {
@@ -49,6 +55,10 @@ pub struct ChatState {
     pub input_line_count: usize,     // Cached line count to avoid O(n) scans
     pub scroll: usize,               // Changed from u16 to usize for line-based scrolling
     pub total_rendered_lines: usize, // Track total lines for scrolling bounds
+    /// 主会话视图状态在详情打开期间暂存；详情复用 scroll/auto_follow，但不污染主会话。
+    pub(crate) saved_main_view_state: Option<(usize, bool, usize, bool)>,
+    /// 卡片入口的首帧按实际视口宽度定位到交接报告；选择器入口不使用此锚点。
+    pub(crate) pending_teammate_handoff_scroll: bool,
     pub chat_list_state: ListState,
     pub chat_scrollbar_state: ScrollbarState,
     pub expanded_tool_call_ids: HashSet<String>,
@@ -60,7 +70,7 @@ pub struct ChatState {
     /// - `Some(true)`：用户手动展开过 → 永远保持展开，自动化不许把它收起；
     /// - `Some(false)`：用户手动收起过 → 永远保持收起，自动化不许把它撑开。
     ///
-    /// 业界一致做法（Claude Code / Cursor / CopilotKit / Neon UI）：手动意图
+    /// 业界一致做法（/ Cursor / CopilotKit / Neon UI）：手动意图
     /// 永远压过自动化。只用一个 `HashSet` 记"展开了哪些"是做不到这件事的 ——
     /// 自动化展开后无法区分"用户要的"和"自动撑开的"，下一轮就会把它收掉。
     pub thinking_manual_override: HashMap<usize, bool>,
@@ -73,6 +83,9 @@ pub struct ChatState {
     pub auto_continued_message_ids: HashSet<u64>,
     pub pending_user_messages: VecDeque<crate::types::UserInput>,
     pub(crate) pending_subagent_input: Option<PendingSubagentInput>,
+    pub(crate) pending_subagent_resume: Option<PendingSubagentResume>,
+    /// 本会话中已被显式关闭的后台子代理 ID（关闭后绝不通过详情输入复活）。
+    pub(crate) closed_subagent_tasks: std::collections::HashSet<String>,
     /// 已尝试定向提交的草稿保留原目标；详情自动关闭后不能误投父代理。
     pub(crate) subagent_input_target: Option<String>,
     /// 普通 `/loop` 的到期快照；独立于用户 steering，空闲时非阻塞派发。
@@ -131,14 +144,14 @@ pub struct ChatState {
     pub response_costs: HashMap<u64, f64>,
     /// 逻辑请求开始时固定的模型，用于避免中途切换模型影响已发出的响应计价。
     pub response_models: HashMap<u64, String>,
-    /// 会话创建时刻，用于状态栏展示会话耗时（对标 Claude Code running duration）
+    /// 会话创建时刻，用于状态栏展示会话耗时（running duration）
     pub session_started_at: Instant,
     /// Last time a token was received (for stall detection)
     pub last_token_time: Option<Instant>,
     /// When thinking/reasoning started (for thinking duration display)
     pub thinking_started_at: Option<Instant>,
     /// (思考总秒数, 结束时刻)：思考结束后状态行继续显示 `thought for Xs`
-    /// （对标 Claude Code Spinner，每个状态至少驻留 2 秒再消失）。
+    /// （Spinner，每个状态至少驻留 2 秒再消失）。
     pub thinking_finished: Option<(u64, Instant)>,
     pub current_status_line: Option<String>,
     /// 当前重试提示独立于请求阶段；有效输出、终态或取消时清除。
@@ -248,11 +261,11 @@ pub struct ChatState {
     /// `rendered_cache`，只认 dirty 标记；靠这份指纹在渲染路径上发现内容变了。
     /// 见 `ui::components::welcome_header::refresh_if_stale`。
     pub welcome_header_fingerprint: Option<String>,
-    /// /add-dir 追加的工作目录（对标 Claude Code add-dir：扩展 @ 文件访问范围）
+    /// /add-dir 追加的工作目录（add-dir：扩展 @ 文件访问范围）
     pub extra_working_dirs: Vec<std::path::PathBuf>,
-    /// /fast 快速模式（对标 Claude Code fast mode：切到轻量模型 + 状态栏指示）
+    /// /fast 快速模式（fast mode：切到轻量模型 + 状态栏指示）
     pub fast_mode: bool,
-    /// /network 离线模式（对标 Claude Code network 开关：拒绝网络请求 + 状态栏指示）
+    /// /network 离线模式（network 开关：拒绝网络请求 + 状态栏指示）
     pub network_offline: bool,
     /// /break-cache 标记：下一条消息强制重建 context（打破隐式缓存延续）
     pub break_cache_next: bool,
@@ -260,7 +273,7 @@ pub struct ChatState {
     pub fast_mode_prev_model: Option<crate::runtime::messages::RuntimeModelSelection>,
     /// 正在等待 runtime acknowledgement 的 /fast 转换。它不能乐观改变 fast mode。
     pub pending_fast_mode_transition: Option<PendingFastModeTransition>,
-    /// /poor 省电模式（对标 Claude Code poor mode）。
+    /// /poor 省电模式（poor mode）。
     ///
     /// 它只关掉**本地的主动建议**（`proactive_suggestions.enabled`）——
     /// 本仓库没有自动记忆提取任务，也不存在被 poor 门控的后台模型调用，
@@ -296,7 +309,7 @@ pub struct ChatState {
     pub pending_other_input: String,             // "Other" 文本输入值
     pub pending_question_other_focused: bool,    // "Other" 输入框是否聚焦
     /// 当前正在回答第几个问题（0-based）。一次 AskUserQuestion 调用可以带
-    /// 多个问题，UI 一次只展示一个，答完一题自动推进（对标 Claude Code）。
+    /// 多个问题，UI 一次只展示一个，答完一题自动推进。
     pub pending_question_index: usize,
     /// 已确认的各题答案，提交检查后整包发送为 `UserAnswers`。
     pub pending_question_answers: Vec<crate::types::AskUserAnswer>,
@@ -305,9 +318,9 @@ pub struct ChatState {
     /// 问答正文的滚动偏移，导航和操作提示固定显示。
     pub pending_question_scroll: usize,
     pub last_confirmation_message_id: Option<u64>,
-    /// 对标 Claude Code: Tab 切换到反馈输入模式
+    /// Tab 切换到反馈输入模式
     pub confirmation_feedback_mode: bool,
-    /// 对标 Claude Code: 确认时附加的反馈文本
+    /// 确认时附加的反馈文本
     pub pending_confirmation_feedback: String,
     /// 同时到达、还没轮到回答的确认请求（先进后出：刚被顶下去的那张先答）。
     pub pending_confirmation_queue: VecDeque<QueuedConfirmation>,
@@ -326,7 +339,7 @@ pub struct ChatState {
     // ============ Stats =================
     pub au2_compressed: bool,
     pub token_usage: Option<crate::types::StarUsage>,
-    /// 回合累计 token（对标 CC `↓ Xk tokens`）：本回合逐次 provider 响应的
+    /// 回合累计 token（`↓ Xk tokens`）：本回合逐次 provider 响应的
     /// total_tokens 求和。`token_usage` 是最近一次响应的上下文口径，这个是
     /// 回合口径，两者不混。新回合（UserTurn Start）归零。
     pub turn_tokens: u32,
@@ -408,7 +421,7 @@ pub struct ChatState {
     pub market_enabled_map: std::collections::HashMap<String, bool>,
     /// 来自 plugins 系统（/plugin install）的条目名，启停/卸载走插件 API
     pub market_plugin_names: std::collections::HashSet<String>,
-    // ---- Plugins modal data（/plugin，对标 Claude Code PluginSettings）----
+    // ---- Plugins modal data（/plugin，PluginSettings）----
     pub plugin_discover: Vec<crate::ui::state::modal::DiscoverRow>,
     pub plugin_installed: Vec<crate::core::plugins::ResolvedPlugin>,
     pub plugin_marketplaces: Vec<crate::core::plugins::marketplace::PluginMarketplace>,
@@ -420,9 +433,9 @@ pub struct ChatState {
     pub plugin_search: String,
     /// Discover tab 勾选待批量安装的插件名（Space 切换，i 批量安装）
     pub plugin_selected: std::collections::HashSet<String>,
-    /// 插件详情页（对标 Claude Code 详情视图）：(marketplace, plugin)
+    /// 插件详情页（详情视图）：(marketplace, plugin)
     pub plugin_detail: Option<(String, crate::core::plugins::marketplace::MarketplacePlugin)>,
-    /// 批量安装进度聚合（对标 Claude Code 批量安装确认页的逐项状态）
+    /// 批量安装进度聚合（批量安装确认页的逐项状态）
     pub plugin_batch_total: usize,
     pub plugin_batch_done: usize,
     pub plugin_loading: bool,
@@ -465,7 +478,7 @@ pub struct ChatState {
     /// 配好了）是两回事：留空密钥的 provider 依然列出，只是被标出来。见
     /// `providers::provider_has_usable_credentials`。
     pub keyless_providers: Vec<String>,
-    /// Agent team 成员的最近快照（对标 CC 的 `/list-agents` 列 live teammates）。
+    /// Agent team 成员的最近快照（`/list-agents` 列 live teammates）。
     ///
     /// 由 `StreamMessage::AgentTeamUpdate` 维护：runtime 在 spawn / 终态 / 收递
     /// 消息后推送。`/agent-mail agents` 读它；快照为空（headless / 还没 spawn
@@ -505,13 +518,8 @@ pub struct ChatState {
     pub last_yank_len: usize,
     // ============ Sandbox State ============
     pub sandbox_enabled: bool,
-    /// 沙箱可用性探测结果（进程内只算一次）。
-    ///
-    /// `SandboxManager::is_available()` 在 Windows 上会 spawn `wsl -- which bwrap`
-    /// 子进程（`core/sandbox/bubblewrap_windows.rs`），单次 300ms~2s。状态栏每帧都要
-    /// 问一次可用性，此前会把子进程塞进渲染线程 —— 实测每秒 30 次 spawn，表现为闪屏与卡顿。
-    /// 该探测的语义是「本机有没有 bwrap」，不随时间变化，缓存无副作用。
-    pub sandbox_available: std::cell::OnceCell<bool>,
+    /// worker 交付的执行侧共享开关；初始化前不能启用。
+    pub sandbox_session: Option<crate::core::sandbox::session::SessionSandbox>,
     /// 动画帧计数器 — 每帧 +1，用于旋转指示器和闪烁效果
     pub animation_tick: u64,
     // ============ Smooth Scrolling ============
@@ -649,7 +657,7 @@ fn resolve_draft_path() -> Option<std::path::PathBuf> {
         cwd.hash(&mut hasher);
         let key = format!("{:016x}", hasher.finish());
         Some(
-            crate::core::config::storage::Storage::global_state_path("drafts")
+            crate::core::utils::paths::star_path(&dirs::home_dir()?, "drafts")
                 .join(format!("{key}.txt")),
         )
     }
@@ -1052,6 +1060,8 @@ impl ChatState {
             textarea,
             scroll: 0,
             total_rendered_lines: 0,
+            saved_main_view_state: None,
+            pending_teammate_handoff_scroll: false,
             chat_list_state: ListState::default(),
             chat_scrollbar_state: ScrollbarState::default(),
             expanded_tool_call_ids: HashSet::new(),
@@ -1062,6 +1072,8 @@ impl ChatState {
             auto_continued_message_ids: HashSet::new(),
             pending_user_messages: VecDeque::new(),
             pending_subagent_input: None,
+            pending_subagent_resume: None,
+            closed_subagent_tasks: std::collections::HashSet::new(),
             subagent_input_target: None,
             pending_loop_tasks: Default::default(),
             input_intent: crate::types::InputIntent::CommandEligible,
@@ -1280,8 +1292,8 @@ impl ChatState {
             kill_ring_pos: None,
             streaming_height_floor: std::collections::HashMap::new(),
             last_yank_len: 0,
-            sandbox_enabled: SandboxManager::is_available(),
-            sandbox_available: std::cell::OnceCell::new(),
+            sandbox_enabled: false,
+            sandbox_session: None,
             animation_tick: 0,
             scroll_velocity: 0.0,
             last_scroll_time: None,
@@ -1536,7 +1548,7 @@ impl ChatState {
 
     /// 思考阶段结束：把进行中的计时器结算成「结束后回顾」状态。
     ///
-    /// 对标 Claude Code Spinner 的 `thought for Xs`：思考结束后回顾标签继续
+    /// Spinner 的 `thought for Xs`：思考结束后回顾标签继续
     /// 驻留 2 秒再随 spinner 行消失，而不是思考一结束就瞬间蒸发。
     pub fn end_thinking(&mut self) {
         if let Some(started) = self.thinking_started_at.take() {
@@ -1652,7 +1664,7 @@ impl ChatState {
 
     /// 切换 transcript（verbose 输出）模式，返回切换后的状态。
     ///
-    /// 对标 Claude Code 的 `app:toggleTranscript`：transcript 视图是「把这一轮的全部原始
+    /// `app:toggleTranscript`：transcript 视图是「把这一轮的全部原始
     /// 输出摊开」，所以 thinking 块随之展开／收起，而不是再占用一个独立快捷键。
     /// Ctrl+O 与 `/tui transcript` 共用这里，保证两条入口行为一致。
     pub fn toggle_transcript_mode(&mut self) -> bool {
@@ -1680,10 +1692,9 @@ impl ChatState {
 
     // ── 后台代理选择器（对标 background agent selector）──────────────────
 
-    /// 选择器只列仍在运行的后台代理；终态保留在聊天历史中供回看。
+    /// 选择器保留运行/暂停代理和未关闭的失败交接，支持直接定位组内失败成员。
     ///
-    /// 同步子代理已在聊天流中展示，不重复列出。终态从选择器收起，但任务记录
-    /// 仍留在 `active_agent_tasks`，AgentTask / AgentGroup 可以继续展示结果。
+    /// 同步子代理、成功和无交接的终态仍只在聊天历史展示；失败入口不挤掉活跃代理。
     /// 按启动时间排序以避免 HashMap 的迭代顺序导致选中行跳动。
     pub fn background_agent_rows(&self) -> Vec<&AgentTaskInfo> {
         let mut rows: Vec<&AgentTaskInfo> = self
@@ -1691,16 +1702,27 @@ impl ChatState {
             .values()
             .filter(|t| {
                 t.is_async
-                    && matches!(
+                    && !self.closed_subagent_tasks.contains(&t.task_id)
+                    && (matches!(
                         t.status,
                         crate::types::AgentTaskStatus::Running
                             | crate::types::AgentTaskStatus::Background
-                    )
+                            | crate::types::AgentTaskStatus::Paused
+                    ) || (t.status == crate::types::AgentTaskStatus::Failed
+                        && t.agent_type != "BashTask"
+                        && t.handoff_summary
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())))
             })
             .collect();
         rows.sort_by_key(|t| t.started_at);
-        if rows.len() > MAX_BG_AGENT_ROWS {
-            rows.drain(..rows.len() - MAX_BG_AGENT_ROWS);
+        while rows.len() > MAX_BG_AGENT_ROWS {
+            // 超出既有上限时先收起最老的失败交接，不让终态历史挤掉运行/暂停入口。
+            let oldest = rows
+                .iter()
+                .position(|t| t.status == crate::types::AgentTaskStatus::Failed)
+                .unwrap_or(0);
+            rows.remove(oldest);
         }
         rows
     }
@@ -1736,6 +1758,20 @@ impl ChatState {
             self.paste_in_progress = false;
             self.paste_end_time = Some(Instant::now());
         }
+        if self.viewing_agent_task_id.is_none() {
+            self.saved_main_view_state = Some((
+                self.scroll,
+                self.auto_follow,
+                self.total_rendered_lines,
+                self.show_scroll_to_bottom,
+            ));
+        }
+        // 选择器进入详情从任务说明开始，不能继承主会话或上一详情的滚动坐标。
+        self.scroll = 0;
+        self.auto_follow = false;
+        self.total_rendered_lines = 0;
+        self.show_scroll_to_bottom = false;
+        self.pending_teammate_handoff_scroll = false;
         self.viewing_agent_task_id = Some(task_id.to_string());
         if self.subagent_input_target.is_none() && !self.input.is_empty() {
             self.subagent_input_target = Some(task_id.to_string());
@@ -1753,13 +1789,23 @@ impl ChatState {
                 self.paste_end_time = Some(Instant::now());
             }
             self.text_selection = TextSelection::new();
+            self.pending_teammate_handoff_scroll = false;
+            if let Some((scroll, auto_follow, total, show_indicator)) =
+                self.saved_main_view_state.take()
+            {
+                self.scroll = scroll;
+                self.auto_follow = auto_follow;
+                self.total_rendered_lines = total;
+                self.show_scroll_to_bottom = show_indicator;
+            }
         }
     }
 
-    /// 点击 AgentTask / AgentGroup 条目时打开仍在运行的后台代理详情。
+    /// 点击 AgentTask / AgentGroup 条目打开详情视图。
     ///
-    /// 分组条目取第一个仍在运行的 async 成员；终态记录留在聊天历史中，
-    /// 但不重新打开已经收起的详情视图。返回 true 表示视图已切换。
+    /// 分组优先打开仍在运行/暂停的成员；若组内全是已结束成员（成功、失败、Max turns、取消），
+    /// 打开第一个可查看的后台子代理记录，让用户能直接读到部分成果与交接报告。
+    /// 返回 true 表示视图已切换。
     pub fn open_agent_view_from_entry(&mut self, entry_idx: usize) -> bool {
         let Some(entry) = self.chat_history.get(entry_idx) else {
             return false;
@@ -1769,20 +1815,40 @@ impl ChatState {
             (ChatEntryType::AgentTask, _) => entry.agent_task_id.clone().into_iter().collect(),
             _ => return false,
         };
-        // 与选择器使用同一口径：完成后不能点历史记录重新进入已收起的详情。
-        let target = ids.into_iter().find(|id| {
-            self.active_agent_tasks.get(id).is_some_and(|t| {
-                t.is_async
+        let is_openable =
+            |t: &AgentTaskInfo| t.is_async && t.status != crate::types::AgentTaskStatus::Rejected;
+        let target = ids
+            .iter()
+            .filter_map(|id| self.active_agent_tasks.get(id))
+            .find(|t| {
+                is_openable(t)
                     && matches!(
                         t.status,
                         crate::types::AgentTaskStatus::Running
                             | crate::types::AgentTaskStatus::Background
                     )
             })
-        });
+            .or_else(|| {
+                ids.iter()
+                    .filter_map(|id| self.active_agent_tasks.get(id))
+                    .find(|t| is_openable(t))
+            })
+            .map(|t| t.task_id.clone());
         match target {
             Some(task_id) => {
                 self.enter_teammate_view(&task_id);
+                // 报告锚点由首帧真实宽度换算，避免窄/宽视口复用旧布局的行号。
+                self.pending_teammate_handoff_scroll =
+                    self.active_agent_tasks.get(&task_id).is_some_and(|info| {
+                        !matches!(
+                            info.status,
+                            crate::types::AgentTaskStatus::Running
+                                | crate::types::AgentTaskStatus::Background
+                        ) && info
+                            .handoff_summary
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
                 true
             }
             None => false,
@@ -1853,7 +1919,7 @@ impl ChatState {
 
     /// 这个工具块是不是"可折叠"的。
     ///
-    /// TodoWrite 的结果是任务清单（对标 CC 的 TaskList），整份渲染、
+    /// TodoWrite 的结果是任务清单（TaskList），整份渲染、
     /// 不看展开位 —— 对它做折叠/展开没有意义，点它必须什么都不发生。
     ///
     /// 对**工具头和工具体都生效**：两者共用同一个 `tool_call.id`，

@@ -1,6 +1,5 @@
 /// Daemon模式增强
 ///
-/// 对标claude-code-main的src/daemon/
 /// 长驻后台进程管理，支持Worker注册、状态监控和任务调度
 pub mod worker_registry;
 
@@ -147,8 +146,11 @@ impl DaemonManager {
         // 写入PID文件
         if let Some(pid_file) = &self.config.pid_file {
             let pid = std::process::id();
-            std::fs::write(pid_file, pid.to_string())
-                .map_err(|e| format!("Failed to write PID file: {}", e))?;
+            crate::core::utils::atomic_file::atomic_write(
+                std::path::Path::new(pid_file),
+                pid.to_string().as_bytes(),
+            )
+            .map_err(|e| format!("Failed to write PID file: {}", e))?;
         }
 
         Ok(())

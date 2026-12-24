@@ -1,6 +1,5 @@
-//! 后台代理选择器 —— 对标 Claude Code 的 background agent selector。
+//! 后台代理选择器 —— background agent selector。
 //!
-//! 参照 `study_or_copy_projects/claude-code-main/docs/features/background-agent-selector.md`：
 //! 输入框上方一块可上下移动的列表，第一行是主会话，其余每行一个后台任务，
 //! `Enter` 在「看主会话」与「看某个代理的输出」之间切换。
 //!
@@ -144,11 +143,19 @@ pub fn render_selector_with_limit(
         let focused = selected == Some(idx);
         let viewing = state.viewing_agent_task_id.as_deref() == Some(info.task_id.as_str());
 
-        let stats = format!(
-            "{} · ↓ {}",
-            super::agent_group_render::format_duration(info.elapsed()),
-            format_tokens(info.tokens),
-        );
+        let stats = if matches!(
+            info.status,
+            AgentTaskStatus::Failed | AgentTaskStatus::Paused
+        ) {
+            // 受限结果直接露出查看/续派/关闭入口，不要求手抄 ID；运行项保持原统计。
+            crate::core::i18n::t1("ui.agent.handoff_actions")
+        } else {
+            format!(
+                "{} · ↓ {}",
+                super::agent_group_render::format_duration(info.elapsed()),
+                format_tokens(info.tokens),
+            )
+        };
         let desc = if info.description.trim().is_empty() {
             info.task_description.as_deref().unwrap_or("")
         } else {
@@ -164,6 +171,7 @@ pub fn render_selector_with_limit(
             AgentTaskStatus::Failed | AgentTaskStatus::Rejected => ("×", theme.error),
             AgentTaskStatus::Background => ("·", theme.info),
             AgentTaskStatus::Killed => ("⊘", theme.inactive),
+            AgentTaskStatus::Paused => ("◐", theme.warning),
         };
 
         // 与聊天区任务卡共用命名：任务标题在前，类型和自定义名字是次级信息。
@@ -276,6 +284,7 @@ mod tests {
             finished_at: None,
             sub_entries: Vec::new(),
             entry_idx: 0,
+            handoff_summary: None,
         }
     }
 

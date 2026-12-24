@@ -577,7 +577,7 @@ fn shimmer_segments_rejoin_into_the_original_text() {
 
 #[test]
 fn shimmer_band_is_narrow_and_moves() {
-    // 光带宽度对标 Claude Code 的 glimmerIndex ± 1（3 列），并且要真的在走。
+    // 光带宽度glimmerIndex ± 1（3 列），并且要真的在走。
     // 之前的实现是 10 字符宽、从左侧长出来，短动词上整条几乎永远点亮。
     let text = "Percolating";
     let max_band = (2 * SHIMMER_BAND_HALF_WIDTH + 1) as usize;
@@ -1044,8 +1044,8 @@ fn spinner_line_carries_one_interrupt_hint_in_one_wording() {
 /// 更常见，于是整轮几乎全程红字 —— 红色成了默认状态，也就不再携带信息，
 /// 用户既分不清"在跑"和"卡死"，真卡死时也不会当回事。
 ///
-/// 对标 Claude Code v2.1.138 changelog："the spinner now warms to amber after
-/// 10 seconds to signal Claude is still working"。关键是**琥珀**，且只染
+/// 规范："the spinner now warms to amber after
+/// 10 seconds to signal the model is still working"。关键是**琥珀**，且只染
 /// spinner 字形，不染文字。
 #[test]
 fn a_slow_turn_warms_to_amber_and_never_to_red() {
@@ -1222,7 +1222,7 @@ fn current_status_line_reaches_the_spinner_row() {
     );
 }
 
-/// 回归：动词表换成 Claude Code 真实的那份之后，池子里不再有闲置/字面任务词。
+/// 回归：动词表换成真实那份之后，池子里不再有闲置/字面任务词。
 ///
 /// 旧表 200 条里塞了 16 个 Napping/Snoozing/Loafing 类的闲置动词和 13 个
 /// Reading/Compiling/Indexing 类的字面任务词（后者是在编造一个并不存在的具体
@@ -1277,7 +1277,7 @@ fn verb_table_matches_the_real_claude_code_list() {
     assert_eq!(SPINNER_VERBS.len(), 187, "应与 Claude Code 真实表等长");
 }
 
-/// 回归：spinner 行 token 用量走**回合累计**口径，对标 CC `↓ 8.7k tokens`。
+/// 回归：spinner 行 token 用量走**回合累计**口径，`↓ 8.7k tokens`。
 ///
 /// 旧实现显示最近一次响应的 prompt_tokens（上下文占用），且要等满 30 秒才出
 /// —— 工具循环里用户看不到任何数字在动。现在逐响应 total_tokens 求和，

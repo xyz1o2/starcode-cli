@@ -79,7 +79,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
     // 绘制过程中改 `is_visible`，副作用会被 dirty 门控放大成「画没画过不一样」。
     // 现在由事件循环的 1Hz 节拍调用 `ChatState::tick_task_panel` 推进。
 
-    // Task panel above input (like openclaude's TaskListV2 above PromptInput)
+    // Task panel above input (TaskListV2 layout)
     // 只隔离呈现，不修改主会话清单的显隐状态，返回时仍保留原面板。
     let task_panel_visible = viewing_main && state.task_panel.is_visible;
     let task_panel_h = if task_panel_visible {
@@ -166,7 +166,22 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         crate::ui::components::chat_history::render_chat_lines(state, chat_content_width);
     let total = chat_lines.len();
     let max_scroll = total.saturating_sub(chat_area.height as usize);
-    let scroll = if state.auto_follow || state.scroll > max_scroll {
+    let scroll = if state.pending_teammate_handoff_scroll {
+        // 卡片打开终态详情时，按本帧的真实宽度定位报告起点；后续滚动不再重置。
+        let summary_len = state
+            .viewing_agent_task_id
+            .as_ref()
+            .and_then(|id| state.active_agent_tasks.get(id))
+            .map(|info| {
+                crate::ui::components::chat_history::render_teammate_handoff_summary(
+                    info,
+                    chat_content_width,
+                )
+                .len()
+            })
+            .unwrap_or(0);
+        total.saturating_sub(summary_len).min(max_scroll)
+    } else if state.auto_follow || state.scroll > max_scroll {
         max_scroll
     } else {
         state.scroll
@@ -220,7 +235,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         );
     }
 
-    // 滚动条（对标 CC 的右侧滑块）：长会话里唯一能看出"我离底部多远"的东西。
+    // 滚动条（右侧滑块）：长会话里唯一能看出"我离底部多远"的东西。
     //
     // 之前这条逻辑只存在于 `render_chat_history` 里，而那个函数全仓没有调用点 ——
     // 活路径走的是 `render_chat_lines` + `write_lines_to_buffer`，于是滚动条从未画出来。
@@ -236,7 +251,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
             height: chat_area.height,
         };
         // 只画 thumb，不画轨道和箭头 —— 默认样式（↑│││…│↓）会把整列填满，
-        // 深色主题下看起来是一根贯穿全屏的细线，比没有还吵。CC 的滑块也是
+        // 深色主题下看起来是一根贯穿全屏的细线，比没有还吵。滑块也是
         // 只有 thumb：位置即信息，轨道是噪音。
         let scrollbar =
             ratatui::widgets::Scrollbar::new(ratatui::widgets::ScrollbarOrientation::VerticalRight)
@@ -256,7 +271,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         crate::ui::components::status_line::processing_spinner_line(state, spinner_area.width);
     crate::ui::components::common::render_lines(f, spinner_area, spinner_line);
 
-    // Render task panel above input (like openclaude's TaskListV2 above PromptInput)
+    // Render task panel above input (TaskListV2 layout)
     if task_panel_visible {
         let theme = state.theme_manager.current();
         crate::ui::components::task_panel::render_task_panel_mut(
@@ -374,6 +389,7 @@ pub fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
     // 渲染结果统一回写：滚动夹取与各区域 rect 属于事件层（滚动计算、鼠标命中测试
     // 都在渲染之外读它们），由这里一处落库，渲染函数内部不再直接改状态。
     state.scroll = out.scroll;
+    state.pending_teammate_handoff_scroll = false;
     state.total_rendered_lines = out.total_rendered_lines;
     state.last_chat_area = Some(out.chat_area);
     state.last_chat_height = out.chat_area.height;

@@ -6,14 +6,14 @@
 //! `target/` 里两千多个文件、`Grep` 翻不出、`@` 选择器 87% 的名额花在
 //! 被 `.gitignore` 忽略的路径上、`LS` 又会一头钻进 `target/`。
 //!
-//! 这里定一份口径，对齐 Claude Code：
+//! 这里定一份口径，
 //!
 //! | 维度 | 口径 |
 //! |------|------|
 //! | dotfile | **默认可见** —— `.github/workflows`、`.env.example` 都是要读的 |
 //! | VCS 目录 | **永远跳过**：`.git .svn .hg .bzr .jj .sl` |
 //! | `.gitignore` | 默认尊重，且 `require_git(false)` —— 没有 `.git` 也生效 |
-//! | `.ignore` / `.rgignore` | 永远尊重，不给开关（Claude Code 同此）|
+//! | `.ignore` / `.rgignore` | 永远尊重，不给开关（同此）|
 //! | `~/.star/ignore`、`.starignore` | 默认尊重，本项目的扩展 |
 //!
 //! 硬编码黑名单只剩那 6 个 VCS 目录。`node_modules`、`target` 这些本来
@@ -32,26 +32,32 @@ use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{Walk, WalkBuilder};
 
 /// 版本控制元数据目录 —— 任何遍历都不该进去。
-/// 取自 Claude Code 的 `VCS_DIRECTORIES_TO_EXCLUDE`（jj = Jujutsu，sl = Sapling）。
-pub const VCS_DIRS: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
+/// 取自 `VCS_DIRECTORIES_TO_EXCLUDE`（jj = Jujutsu，sl = Sapling）。
+pub const VCS_DIRS: [&str; 6] = [
+    crate::core::utils::paths::GIT_DIR,
+    ".svn",
+    ".hg",
+    ".bzr",
+    ".jj",
+    ".sl",
+];
 
 /// 全局忽略文件 `~/.star/ignore`，不存在则返回 `None`。
 pub fn global_ignore_file() -> Option<PathBuf> {
-    dirs::home_dir()
-        .map(|home| crate::core::config::storage::Storage::global_state_path_for(home, "ignore"))
-        .filter(|path| path.exists())
+    let path = crate::core::config::storage::Storage::global_star_dir().join("ignore");
+    path.exists().then_some(path)
 }
 
 /// 项目级忽略文件 `<root>/.starignore`，不存在则返回 `None`。
 pub fn project_ignore_file(root: &Path) -> Option<PathBuf> {
-    let path = root.join(".starignore");
+    let path = root.join(crate::core::utils::paths::STARIGNORE_FILE);
     path.exists().then_some(path)
 }
 
 /// 遍历口径。`Default` 就是上面那张表，绝大多数调用点直接用默认值。
 #[derive(Debug, Clone)]
 pub struct WalkOptions {
-    /// dotfile 是否可见。默认 `true` —— 对齐 Claude Code。
+    /// dotfile 是否可见。默认 `true`。
     pub include_hidden: bool,
     /// 是否尊重 `.gitignore` / 全局 gitignore / `.git/info/exclude`。
     pub respect_git_ignore: bool,
@@ -165,7 +171,7 @@ pub fn walk_builder(root: &Path, opts: &WalkOptions) -> WalkBuilder {
         .git_global(opts.respect_git_ignore)
         .git_exclude(opts.respect_git_ignore)
         // `.ignore` / `.rgignore` 永远尊重：那是用户显式写给搜索工具看的，
-        // 不该被 respect_git_ignore 一起关掉。Claude Code 的注释也是这个口径。
+        // 不该被 respect_git_ignore 一起关掉。注释也是这个口径。
         .ignore(true)
         // 没有 `.git` 目录也要认 `.gitignore` —— worktree、submodule、
         // 以及"还没 git init 的新项目"都属于这一类。

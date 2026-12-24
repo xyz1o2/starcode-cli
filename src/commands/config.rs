@@ -22,7 +22,7 @@ Usage:
   /config export [path]           Write a redacted config snapshot
   /config import <path>           Import preferences from a snapshot";
 
-/// `/config` — Claude Code-style configuration command.
+/// `/config` — 配置管理命令。
 ///
 /// The subcommands are declared in `ALL_COMMANDS`, so they must do what their
 /// descriptions say. Before this dispatcher existed `/config set` silently fell
@@ -209,7 +209,7 @@ pub(crate) fn apply_config_value(
 
 /// Turn `/config set` arguments into `(key, value)` pairs.
 ///
-/// Both Claude Code's `key=value` form and the more discoverable
+/// 同时支持 `key=value` 写法与更易发现的交互式界面。
 /// `set key value` form are accepted. Values may contain spaces in the latter
 /// form (`/config set model my model` stays one value); the `=` form must quote
 /// by the shell rather than being split here.
@@ -535,18 +535,12 @@ async fn export_snapshot(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         .first()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".star").join("config-export.json"));
+        .unwrap_or_else(|| {
+            PathBuf::from(crate::core::utils::paths::STAR_DIR).join("config-export.json")
+        });
 
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
     let json = redacted_settings_json(&settings)?;
-    tokio::fs::write(&path, json)
+    crate::core::utils::atomic_file::atomic_write_async(&path, json.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
     reply(
@@ -719,7 +713,9 @@ async fn show_settings_help(
     let current = settings.ui_language.as_deref().unwrap_or("auto");
     let resolved = i18n::resolve_ui_language(settings.ui_language.as_deref());
     let storage = Storage::new(cwd.clone());
-    let user_settings_path = Storage::global_state_path("user-settings.json");
+    let user_settings_path = dirs::home_dir()
+        .map(|home| crate::core::utils::paths::star_path(&home, "user-settings.json"))
+        .unwrap_or_else(|| Storage::global_star_dir().join("user-settings.json"));
     let project_settings_path = storage.workspace_settings_path();
     let system_settings_path = std::env::var("STAR_CLI_SYSTEM_SETTINGS_PATH")
         .map(PathBuf::from)

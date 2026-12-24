@@ -9,6 +9,124 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+/// 子代理一次运行的结构化退出原因；runner 与 fresh loop 通过 Arc 共享，不依赖错误字符串解析。
+#[derive(Debug, Default)]
+pub(crate) struct RunExitState {
+    /// 暂停请求标志（来自 SubagentTasks 或外部暂停请求）。
+    pub pause_requested: std::sync::atomic::AtomicBool,
+    pub cancelled: std::sync::atomic::AtomicBool,
+    /// 在安全边界确认暂停后置为 true。
+    pub pause_confirmed: std::sync::atomic::AtomicBool,
+    /// 到达墙钟截止时间；后台请求看守器据此取消正在进行的模型流。
+    pub timed_out: std::sync::atomic::AtomicBool,
+    /// provider 请求预算耗尽。
+    pub request_budget_exhausted: std::sync::atomic::AtomicBool,
+    /// 循环记录的具体停止类别（max_turns / tool_budget / consecutive_failures）。
+    pub stop_label: std::sync::Mutex<Option<String>>,
+    /// 本次运行发出的 provider 请求次数（跨 preflight planner / compaction 单独计数主请求）。
+    pub requests_made: std::sync::atomic::AtomicU32,
+    /// 起始剩余 provider 请求预算（None 表示无请求数上限）。
+    pub request_budget: std::sync::Mutex<Option<u32>>,
+    pub deadline: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// 用于超时/关闭时立即中断在途 LLM 流与退避等待；不污染 stop 取消标志。
+    pub abort_stream: tokio_util::sync::CancellationToken,
+    /// 最近一次已到达安全边界的会话消息（用于超时/panic 时提取 partial 与证据）。
+    pub partial_messages: std::sync::Mutex<Vec<crate::types::StarMessage>>,
+    /// 外部追加输入回合累计消耗的 turn 数偏移。
+    pub turn_offset: std::sync::atomic::AtomicU32,
+    pub turns_used: std::sync::atomic::AtomicU32,
+    pub registry_cancel_for_bridge:
+        std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+}
+
+impl RunExitState {
+    pub fn record_safe_boundary(&self, messages: &[crate::types::StarMessage], turn_in_run: u32) {
+        if let Ok(mut guard) = self.partial_messages.lock() {
+            *guard = messages
+                .iter()
+                .filter(|m| crate::agent::message_processing::is_session_message(m))
+                .cloned()
+                .collect();
+        }
+        let total = self
+            .turn_offset
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(turn_in_run);
+        self.turns_used
+            .store(total, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl RunExitState {
+    pub fn mark_cancelled(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn was_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn request_budget_remaining(&self) -> Option<u32> {
+        self.request_budget.lock().ok().and_then(|b| *b)
+    }
+
+    /// 检查并扣减一次 provider 请求额度；无预算时恒 true，有预算耗尽时置位并返回 false。
+    pub fn try_acquire_request(&self) -> bool {
+        let mut guard = match self.request_budget.lock() {
+            Ok(g) => g,
+            Err(_) => return true,
+        };
+        match guard.as_mut() {
+            Some(rem) if *rem == 0 => {
+                self.request_budget_exhausted
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                false
+            }
+            Some(rem) => {
+                *rem -= 1;
+                true
+            }
+            None => true,
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.pause_confirmed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn pause_requested_or_stop(&self) -> bool {
+        self.pause_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || self
+                .pause_confirmed
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn label(&self) -> Option<String> {
+        self.stop_label.lock().ok().and_then(|l| l.clone())
+    }
+
+    pub fn set_label(&self, label: &str) {
+        if let Ok(mut slot) = self.stop_label.lock() {
+            *slot = Some(label.to_string());
+        }
+    }
+
+    pub fn timed_out_or_now(&self) -> bool {
+        if self.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        if let Ok(guard) = self.deadline.lock() {
+            if let Some(deadline) = *guard {
+                return tokio::time::Instant::now() >= deadline;
+            }
+        }
+        false
+    }
+}
+
 pub struct Agent {
     pub(crate) client: StarClient,
     pub(crate) config: Arc<Config>,
@@ -20,6 +138,8 @@ pub struct Agent {
     pub(crate) session_messages: Vec<StarMessage>,
     /// 本次内部循环是否已交回上下文；异常退出时不得发布旧会话为新快照。
     pub(crate) turn_context_handed_back: bool,
+    /// 子代理本次运行的退出原因与预算状态（fresh loop 与 runner 共享同一实例）。
+    pub(crate) run_exit: Arc<crate::agent::agent_core::RunExitState>,
     #[cfg(test)]
     pub(crate) panic_loop_before_handoff: bool,
     /// `!command` 跑出来的输出，等下一条用户消息一起发出去
@@ -50,7 +170,7 @@ pub struct Agent {
     pub(crate) tool_schema_len_cache: HashMap<String, usize>,
     /// Session-scoped denial tracker: detects same-tool consecutive denials
     /// and injects system nudge messages to break infinite retry loops.
-    /// Mirrors Claude Code's denialTracking.ts (≥3 consecutive → auto-inject).
+    /// 与连续拒绝跟踪一致（≥3 次连续拒绝 → 自动注入提示）。
     pub(crate) denial_tracker: crate::core::permission_rules::deny_log::DenialTracker,
     /// 异步 SubAgent 通知队列：每轮 turn 开始前消费后台 agent 的完成通知。
     pub(crate) async_notification_queue: Option<Arc<Mutex<NotificationQueue>>>,
@@ -70,14 +190,14 @@ pub struct Agent {
     ///
     /// lead 与 worker 跑的是同一份 `agent_loop.rs`，所以 drain 注入写一次两个
     /// 身份同时受益 —— 子 agent 自己每个 turn 开头也会消费发给它的消息。
-    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §4/§6 Phase 3。
+    /// 设计文档：`docs/03-agent-messaging.md` §4/§6 Phase 3。
     pub(crate) agent_hub: Option<crate::agent::messaging::SharedAgentRouter>,
     /// 本 agent 在 [`Self::agent_hub`] 里的身份（mailbox 键）。
     /// `None` = not addressable（无 hub / 尚未委派身份），drain 跳过。
     pub(crate) hub_identity: Option<String>,
     /// 运行中切模型的交接槽（见 `agent::model_switch`）。
     ///
-    /// 用户在 agent 还在跑的时候切模型：改动落在**下一次请求**上（Claude Code
+    /// 用户在 agent 还在跑的时候切模型：改动落在**下一次请求**上（
     /// / OpenCode 的做法），不是等整轮结束。运行时把用户选中的那对
     /// (model, provider) 放进这个槽，回合在每次发请求前取走它。
     ///
@@ -104,6 +224,12 @@ pub struct Agent {
     /// 等列表式回退配置（单值 STAR_FALLBACK_MODEL / STAR_FALLBACK_BASE_URL 仍由
     /// agent_llm.rs 优先生效）。
     pub(crate) model_fallback: crate::agent::model_fallback::ModelFallbackManager,
+    /// 项目本地 Runtime Journal；同一用户回合的 fresh Agent 共享该句柄。
+    pub(crate) runtime_journal: Option<crate::core::observability::RuntimeJournal>,
+    /// 当前用户回合的根 run 身份；由 `run_input_stream` 创建并传给 fresh Agent。
+    pub(crate) journal_run: Option<crate::core::run_identity::RunId>,
+    /// 当前 agentic loop 轮次，只用于 journal 事件标注。
+    pub(crate) journal_turn: Option<u32>,
 }
 
 /// 这一层 agent 是否消费后台 SubAgent 的完成通知。
@@ -119,7 +245,7 @@ pub struct Agent {
 ///
 /// 子代理派出的**再下一层**后台代理结果仍会正常回到队列，只是由 lead
 /// 取走 —— 队列是共享的，消费权是单一的。
-fn consumes_subagent_notifications(recursion_depth: usize) -> bool {
+pub(crate) fn consumes_subagent_notifications(recursion_depth: usize) -> bool {
     recursion_depth == 0
 }
 
@@ -208,6 +334,7 @@ impl Agent {
         );
 
         let memory_manager = crate::core::memory::MemoryManager::new(config.agent_working_dir());
+        let runtime_journal = config.runtime_journal();
         let mut agent = Self {
             client,
             config,
@@ -218,6 +345,7 @@ impl Agent {
             context_engine,
             session_messages: Vec::new(),
             turn_context_handed_back: false,
+            run_exit: Arc::new(RunExitState::default()),
             #[cfg(test)]
             panic_loop_before_handoff: false,
             pending_local_context: Vec::new(),
@@ -246,6 +374,9 @@ impl Agent {
             context_policy,
             thinking_effort: crate::types::ThinkingEffort::default(),
             model_fallback: crate::agent::model_fallback::ModelFallbackManager::new(),
+            runtime_journal,
+            journal_run: None,
+            journal_turn: None,
         };
         // 原生会话由启动解析器或 UI→worker RestoreSession 显式安装。
         // 不在构造期间读取旧 sidecar，避免它覆盖用户明确选择的 canonical JSON 会话。
@@ -379,7 +510,10 @@ impl Agent {
         }
 
         crate::utils::logging::append_agent_log_line("[INIT-LAZY] install_auto_classifier...");
-        self.install_auto_classifier().await;
+        // 子代理共享父会话的 message_bus，不能用自己的 client 覆盖主会话的 auto 分类器。
+        if self.config.recursion_depth == 0 {
+            self.install_auto_classifier().await;
+        }
 
         crate::utils::logging::append_agent_log_line("[INIT-LAZY] completed");
     }
@@ -447,9 +581,21 @@ impl Agent {
         self.abort_watcher = Some(watcher);
     }
 
+    /// 把结构化事件同步写入 Runtime Journal（若当前回合挂载了 journal 与 run）。
+    ///
+    /// 只记录 Trace / ToolStarted / ToolFinished / StatsUpdate(usage) / Error；
+    /// 逐 token 增量不会进入 journal。外层 `run_input_stream` 直接 `yield` 的
+    /// 事件不经过本函数，需要在 yield 前单独调用它。
+    pub(crate) fn record_journal_event(&self, event: &AgentEvent) {
+        if let (Some(journal), Some(run)) = (&self.runtime_journal, &self.journal_run) {
+            crate::core::observability::record_agent_event(journal, run, event, self.journal_turn);
+        }
+    }
+
     /// Emit an event through the event channel if configured.
     /// Silently ignores send errors (channel may be closed / UI disconnected).
     pub(crate) fn emit_event(&self, event: AgentEvent) {
+        self.record_journal_event(&event);
         if let Some(ref tx) = self.event_tx {
             let _ = tx.send(event);
         }
@@ -576,8 +722,13 @@ impl Agent {
             if let Some(outcome) = outcome {
                 return outcome;
             }
+            let queue_wake = {
+                let guard = q.lock().await;
+                guard.wakeup_signal()
+            };
             tokio::select! {
                 _ = &mut input_ready => {}
+                _ = queue_wake.notified() => {}
                 _ = interval.tick() => {}
                 _ = tokio::time::sleep_until(deadline) => {
                     crate::utils::logging::append_agent_log_line(&format!(
@@ -598,6 +749,126 @@ impl Agent {
         }
     }
 
+    /// 等待预算耗尽或提前收尾时，为仍未交回终态的后台子代理生成确定性 Timeout 交接包并写进主会话上下文。
+    pub(crate) async fn deliver_abandoned_subagent_timeouts(
+        &self,
+        messages: &mut Vec<StarMessage>,
+    ) {
+        use crate::agent::subagent::handoff::{build_handoff, HandoffContext};
+        use crate::agent::subagent::notification::{
+            NotificationStatus, NotificationUsage, TaskNotification,
+        };
+        use crate::core::agents::HandoffStatus;
+
+        let Some(ref queue) = self.async_notification_queue else {
+            return;
+        };
+        let inflight: Vec<String> = {
+            let mut guard = queue.lock().await;
+            let ids = guard.inflight_ids();
+            guard.abandon_inflight();
+            ids
+        };
+        if inflight.is_empty() {
+            return;
+        }
+        for id in inflight {
+            let snap = match self.config.runtime_subagent_tasks() {
+                Some(tasks) => tasks.lock().await.get(&id),
+                None => None,
+            };
+            // 若快照已经完成（竞态），不伪造超时。
+            if snap.as_ref().is_some_and(|t| t.status.is_some()) {
+                continue;
+            }
+            let partial_messages = snap
+                .as_ref()
+                .and_then(|t| t.progress.as_ref())
+                .and_then(|p| p.partial_messages.lock().ok().map(|m| m.clone()))
+                .unwrap_or_default();
+            let turns = snap
+                .as_ref()
+                .and_then(|t| t.progress.as_ref())
+                .map(|p| p.turns_used.load(std::sync::atomic::Ordering::SeqCst))
+                .unwrap_or(0);
+            let reqs = snap
+                .as_ref()
+                .and_then(|t| t.progress.as_ref())
+                .map(|p| p.requests_made.load(std::sync::atomic::Ordering::SeqCst))
+                .unwrap_or(0);
+            let desc = snap
+                .as_ref()
+                .map(|t| t.description.clone())
+                .unwrap_or_else(|| id.clone());
+            // 取消仍卡死的子代理，防止主代理收工后子任务变成孤儿。
+            if let Some(tasks) = self.config.runtime_subagent_tasks() {
+                let _ = tasks.lock().await.request_stop(&id);
+            }
+            let handoff = build_handoff(HandoffContext {
+                task_id: id.clone(),
+                attempt: snap.as_ref().map(|t| t.attempt).unwrap_or(1),
+                resumed_from: None,
+                origin_task_id: Some(id.clone()),
+                remaining_turn_budget: None,
+                status: HandoffStatus::Timeout,
+                reason: format!("Background task '{desc}' did not report back within the main-agent wait budget; lead abandoned the wait and requested cancellation. Partial evidence retained below."),
+                messages: partial_messages,
+                streamed_text: String::new(),
+                turns_used: turns,
+                max_rounds: 0,
+                requests_used: reqs,
+                request_budget: None,
+                tool_use_count: 0,
+                total_tokens: 0,
+                duration_ms: 0,
+                checkpoint_saved: false,
+
+                is_explorer: false,
+            });
+            let notification = TaskNotification {
+                task_id: id.clone(),
+                tool_use_id: None,
+                run_id: None,
+                status: NotificationStatus::Killed,
+                summary: desc,
+                result: handoff.render_for_main(),
+                usage: NotificationUsage {
+                    total_tokens: handoff.total_tokens as u64,
+                    tool_uses: handoff.tool_use_count as u64,
+                    duration_ms: 0,
+                },
+                entries: Vec::new(),
+                agent_type: Some("Agent".to_string()),
+                name: None,
+                handoff: Some(handoff.clone()),
+            };
+            messages.push(notification.to_message());
+            self.emit_direct_chunk(crate::types::StreamingChunk::agent_task_update(
+                notification.ui_payload(),
+            ));
+        }
+    }
+
+    /// 会话/headless 关闭：取消所有仍在运行的子任务并等待短暂收尾，确保关闭后不会复活或留下孤儿流。
+    pub(crate) async fn shutdown_background_subagents(&self, grace_ms: u64) {
+        if let Some(tasks) = self.config.runtime_subagent_tasks() {
+            {
+                tasks.lock().await.shutdown_all();
+            }
+            let start = tokio::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(grace_ms) {
+                let still_running = {
+                    let guard = tasks.lock().await;
+                    guard.list().into_iter().any(|t| t.is_executing())
+                };
+                if !still_running {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+
     /// 注入 steering 队列：运行中插入的需求从这里进对话。
     pub fn set_steering_queue(
         &mut self,
@@ -609,7 +880,7 @@ impl Agent {
     /// 注入 Agent 间消息 hub，并登记本 agent 的身份（mailbox 键）。
     ///
     /// lead 用 [`LEAD_IDENTITY`]（`"lead"`），命名 worker 用它的 name，
-    /// 匿名后台 worker 用 agent_id。见 `docs/agent-messaging-design.zh-CN.md` §4。
+    /// 匿名后台 worker 用 agent_id。见 `docs/03-agent-messaging.md` §4。
     pub fn set_agent_hub(
         &mut self,
         hub: crate::agent::messaging::SharedAgentRouter,
@@ -639,31 +910,7 @@ impl Agent {
             return;
         };
 
-        let servers = mcp_manager.list_server_names().await;
-        for server_name in servers {
-            match mcp_manager.list_tools(&server_name).await {
-                Ok(tools) => {
-                    for tool in tools {
-                        let registered_name =
-                            crate::core::mcp::mcp_tool_name(&server_name, tool.name.as_str());
-                        tool_registry.register_tool(Arc::new(
-                            crate::tools::mcp_tool::McpToolWrapper::new(
-                                mcp_manager.clone(),
-                                server_name.clone(),
-                                tool,
-                                registered_name,
-                            ),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    crate::utils::logging::append_debug_log_line(&format!(
-                        "[MCP] Failed to load tools for server {}: {}",
-                        server_name, e
-                    ));
-                }
-            }
-        }
+        crate::tools::mcp_tool::sync_registry(&mcp_manager, &tool_registry).await;
     }
 
     pub async fn refresh_plugin_tools(&self) {
@@ -1169,6 +1416,7 @@ mod tests {
             entries: Vec::new(),
             agent_type: None,
             name: None,
+            handoff: None,
         }
     }
 

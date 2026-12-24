@@ -435,6 +435,83 @@ pub(super) async fn submit_provider_form(
     Ok(true)
 }
 
+#[cfg(test)]
+mod model_picker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn provider_models_field_opens_picker_and_never_accepts_raw_names() {
+        let mut state = ChatState::test_fixture();
+        open_provider_form(&mut state, None).await;
+        state.provider_form.active_field = 4;
+        state.provider_form.model_picker.loaded = true;
+        state.provider_form.model_picker.models = vec!["zeta".into(), "alpha".into()];
+        let (tx, mut rx) = mpsc::channel(4);
+        for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Char('a')] {
+            handle_input_modal(&mut state, KeyEvent::new(code, KeyModifiers::NONE), &tx)
+                .await
+                .unwrap();
+        }
+        assert!(state.provider_form.model_picker.open);
+        assert_eq!(state.provider_form.model_picker.query, "a");
+        assert!(state.provider_form.model().is_empty());
+        handle_provider_model_picker(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert_eq!(state.provider_form.model(), "zeta");
+        handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        handle_provider_model_picker(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert_eq!(state.provider_form.selected_models(), ["zeta", "alpha"]);
+        handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!state.provider_form.model_picker.open);
+        assert!(state.is_input_modal_open());
+        assert!(
+            rx.try_recv().is_err(),
+            "discovery must not update the active provider"
+        );
+        save_active_field_to_form(&mut state);
+        assert_eq!(state.provider_form.model(), "zeta, alpha");
+    }
+
+    #[test]
+    fn provider_models_search_paging_and_empty_toggle_are_safe() {
+        let mut state = ChatState::test_fixture();
+        state.provider_form.model_picker.models =
+            (0..1000).map(|i| format!("model-{i:04}")).collect();
+        state.provider_form.model_picker.page_size = 10;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        handle_provider_model_picker(&mut state, key(KeyCode::PageDown));
+        assert_eq!(state.provider_form.model_picker.cursor, 10);
+        handle_provider_model_picker(&mut state, key(KeyCode::End));
+        assert_eq!(state.provider_form.model_picker.cursor, 999);
+        handle_provider_model_picker(&mut state, key(KeyCode::Char('无')));
+        handle_provider_model_picker(&mut state, key(KeyCode::Char(' ')));
+        assert!(state.provider_form.model().is_empty());
+        handle_provider_model_picker(&mut state, key(KeyCode::Backspace));
+        handle_provider_model_picker(&mut state, key(KeyCode::Home));
+        assert_eq!(state.provider_form.model_picker.cursor, 0);
+    }
+
+    #[test]
+    fn provider_models_endpoint_edit_discards_pending_discovery_but_keeps_checks() {
+        let mut state = ChatState::test_fixture();
+        state.provider_form.active_field = 2;
+        state.provider_form.values[4] = "saved".into();
+        state.modal_textarea.insert_str("http://new-endpoint/v1");
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        state.provider_form.model_picker.pending = Some(rx);
+        save_active_field_to_form(&mut state);
+        assert!(tx.send(Some(Ok(vec!["stale".into()]))).is_err());
+        assert_eq!(state.provider_form.model(), "saved");
+        assert_eq!(state.provider_form.model_picker.models, ["saved"]);
+        assert!(!state.provider_form.model_picker.loaded);
+    }
+}
+
 /// 把一个 provider id 记进 UI 的已配置列表，已存在就提到最前（新的在前）。
 pub(super) fn register_configured_provider(state: &mut ChatState, provider_id: &str) {
     state.configured_providers.retain(|id| id != provider_id);
@@ -611,81 +688,4 @@ pub(super) async fn delete_custom_provider(
     // 回到 provider 列表：条目由 `get_items` 现算，重开一次才能反映删除结果。
     state.palette_history.clear();
     state.open_palette(PaletteMode::Provider);
-}
-
-#[cfg(test)]
-mod model_picker_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn provider_models_field_opens_picker_and_never_accepts_raw_names() {
-        let mut state = ChatState::test_fixture();
-        open_provider_form(&mut state, None).await;
-        state.provider_form.active_field = 4;
-        state.provider_form.model_picker.loaded = true;
-        state.provider_form.model_picker.models = vec!["zeta".into(), "alpha".into()];
-        let (tx, mut rx) = mpsc::channel(4);
-        for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Char('a')] {
-            handle_input_modal(&mut state, KeyEvent::new(code, KeyModifiers::NONE), &tx)
-                .await
-                .unwrap();
-        }
-        assert!(state.provider_form.model_picker.open);
-        assert_eq!(state.provider_form.model_picker.query, "a");
-        assert!(state.provider_form.model().is_empty());
-        handle_provider_model_picker(
-            &mut state,
-            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-        );
-        assert_eq!(state.provider_form.model(), "zeta");
-        handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        handle_provider_model_picker(
-            &mut state,
-            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-        );
-        assert_eq!(state.provider_form.selected_models(), ["zeta", "alpha"]);
-        handle_provider_model_picker(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!state.provider_form.model_picker.open);
-        assert!(state.is_input_modal_open());
-        assert!(
-            rx.try_recv().is_err(),
-            "discovery must not update the active provider"
-        );
-        save_active_field_to_form(&mut state);
-        assert_eq!(state.provider_form.model(), "zeta, alpha");
-    }
-
-    #[test]
-    fn provider_models_search_paging_and_empty_toggle_are_safe() {
-        let mut state = ChatState::test_fixture();
-        state.provider_form.model_picker.models =
-            (0..1000).map(|i| format!("model-{i:04}")).collect();
-        state.provider_form.model_picker.page_size = 10;
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        handle_provider_model_picker(&mut state, key(KeyCode::PageDown));
-        assert_eq!(state.provider_form.model_picker.cursor, 10);
-        handle_provider_model_picker(&mut state, key(KeyCode::End));
-        assert_eq!(state.provider_form.model_picker.cursor, 999);
-        handle_provider_model_picker(&mut state, key(KeyCode::Char('无')));
-        handle_provider_model_picker(&mut state, key(KeyCode::Char(' ')));
-        assert!(state.provider_form.model().is_empty());
-        handle_provider_model_picker(&mut state, key(KeyCode::Backspace));
-        handle_provider_model_picker(&mut state, key(KeyCode::Home));
-        assert_eq!(state.provider_form.model_picker.cursor, 0);
-    }
-
-    #[test]
-    fn provider_models_endpoint_edit_discards_pending_discovery_but_keeps_checks() {
-        let mut state = ChatState::test_fixture();
-        state.provider_form.active_field = 2;
-        state.provider_form.values[4] = "saved".into();
-        state.modal_textarea.insert_str("http://new-endpoint/v1");
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        state.provider_form.model_picker.pending = Some(rx);
-        save_active_field_to_form(&mut state);
-        assert!(tx.send(Some(Ok(vec!["stale".into()]))).is_err());
-        assert_eq!(state.provider_form.model(), "saved");
-        assert_eq!(state.provider_form.model_picker.models, ["saved"]);
-        assert!(!state.provider_form.model_picker.loaded);
-    }
 }

@@ -1,6 +1,6 @@
-//! Claude Code 风格的权限规则：`Tool(specifier)` 字符串。
+//! 的权限规则：`Tool(specifier)` 字符串。
 //!
-//! 规则写在 settings.json 的 `permissions` 段里（对标 Claude Code 的
+//! 规则写在 settings.json 的 `permissions` 段里（
 //! `~/.claude/settings.json`）：
 //!
 //! ```json
@@ -17,9 +17,9 @@
 //! 判定优先级 deny > ask > allow：deny 连 bypassPermissions 都挡得住，这是有意的 ——
 //! 用户写下 deny 是为了兜住"任何情况下都别碰"，而不是给一个能被模式覆盖的建议。
 //!
-//! 与 Claude Code 的一处**故意偏差**：allow 规则匹配 shell 命令时，`&&`/`||`/`;`/
+//! 与外部工具有一处**故意偏差**：allow 规则匹配 shell 命令时，`&&`/`||`/`;`/
 //! 管道拆出来的每一段都必须命中才算通过，且带命令替换（`$(...)`、反引号）的命令
-//! 一概不给 allow。Claude Code 只做朴素前缀匹配并在文档里提示这可被绕过；这里选择
+//! 一概不给 allow。只做朴素前缀匹配并在文档里提示这可被绕过；这里选择
 //! 直接挡住，因为 allow 的语义是"免确认执行"，绕过的代价由用户承担。
 
 use std::path::{Path, PathBuf};
@@ -145,11 +145,11 @@ fn canonical(tool: &str) -> String {
     crate::core::tools::constants::resolve_registered_tool_name(tool).to_string()
 }
 
-/// 工具族：用户按 Claude Code 的口径写 `Read` / `Edit`，得覆盖 StarCode 里做同一件事的
+/// 工具族：用户按统一口径写 `Read` / `Edit`，得覆盖 StarCode 里做同一件事的
 /// 全部注册工具名。否则 `deny: ["Edit(./secrets/**)"]` 会被 `SmartEdit` 从旁边绕过去。
 /// 方向是单向的 —— `Read` 覆盖 `ReadManyFiles`，反过来不成立。
 ///
-/// 对标 Claude Code：只列注册名。别名移除后不再有 `view_file` / `str_replace_editor` /
+/// 只列注册名。别名移除后不再有 `view_file` / `str_replace_editor` /
 /// `create_file` 之类的幽灵名经过这里，族成员全部是 schema 里真实存在的工具。
 const TOOL_FAMILIES: &[(&str, &[&str])] = &[
     ("Read", &["ReadManyFiles", "NotebookRead", "Glob", "LS"]),
@@ -176,7 +176,7 @@ fn command_specifier_matches(spec: &str, args: &Value, strict: bool) -> bool {
     let Some(command) = extract_command_arg(args) else {
         return false;
     };
-    let segments = split_shell_segments(&command);
+    let segments = split_shell_segments(&command).segments;
     if segments.is_empty() {
         return false;
     }
@@ -200,18 +200,31 @@ fn extract_command_arg(args: &Value) -> Option<String> {
         .map(|v| v.to_string())
 }
 
+/// 规则匹配保留所有可见段。只读审批还要求整条命令的边界和参数都是静态的。
+pub(crate) struct ShellSegments {
+    pub segments: Vec<String>,
+    pub literal: bool,
+}
+
 /// 按 `&&` `||` `;` `|` 和换行切分；引号与转义内部的分隔符不算分隔符。
-fn split_shell_segments(command: &str) -> Vec<String> {
+pub(crate) fn split_shell_segments(command: &str) -> ShellSegments {
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut literal = true;
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' if quote != Some('\'') => {
                 current.push(c);
                 if let Some(next) = chars.next() {
+                    // PowerShell 与 sh 对反斜杠转义的解释不同。
+                    if matches!(next, '\'' | '"' | '&' | '|' | ';' | '\n' | '\r') {
+                        literal = false;
+                    }
                     current.push(next);
+                } else {
+                    literal = false;
                 }
             }
             '\'' | '"' => {
@@ -223,17 +236,31 @@ fn split_shell_segments(command: &str) -> Vec<String> {
                 current.push(c);
             }
             '&' | '|' if quote.is_none() => {
+                if current.trim().is_empty() {
+                    literal = false;
+                }
                 if chars.peek() == Some(&c) {
                     chars.next();
+                } else if c == '&' {
+                    literal = false;
                 }
                 push_segment(&mut segments, &mut current);
             }
-            ';' | '\n' if quote.is_none() => push_segment(&mut segments, &mut current),
+            ';' | '\n' if quote.is_none() => {
+                literal &= !current.trim().is_empty();
+                push_segment(&mut segments, &mut current);
+            }
+            // sh 分组、PowerShell 表达式与注释会改变实际执行的命令边界。
+            '(' | ')' | '{' | '}' | '#' if quote.is_none() => {
+                literal = false;
+                current.push(c);
+            }
             _ => current.push(c),
         }
     }
+    literal &= quote.is_none() && !current.trim().is_empty();
     push_segment(&mut segments, &mut current);
-    segments
+    ShellSegments { segments, literal }
 }
 
 fn push_segment(segments: &mut Vec<String>, current: &mut String) {
@@ -337,7 +364,7 @@ fn expand_path_patterns(spec: &str) -> Vec<String> {
         return vec![format!("/{}", rest)];
     }
     if spec.starts_with('/') {
-        // Claude Code 里单个 `/` 前缀是"相对 settings 文件所在目录"，
+        // 里单个 `/` 前缀是"相对 settings 文件所在目录"，
         // 这里两种口径都试，免得用户写 `/src/**` 反而什么都匹配不上
         return vec![spec.clone(), spec.trim_start_matches('/').to_string()];
     }
@@ -432,7 +459,7 @@ pub struct SettingsPermissions {
     pub allow: Vec<PermissionRuleSpec>,
     /// `defaultMode`：default | acceptEdits | plan | bypassPermissions | dontAsk | auto
     pub default_mode: Option<String>,
-    /// `disableBypassPermissionsMode`（对标 Claude Code 同名设置）：任何层只要
+    /// `disableBypassPermissionsMode`（同名设置）：任何层只要
     /// 写了 `"disable"`，`bypassPermissions` 档位在本项目就整体失效 —— CLI flag
     /// 和 `defaultMode` 都压不住。托管/团队锁场景用。
     pub disable_bypass_permissions_mode: bool,
@@ -550,7 +577,7 @@ impl SettingsPermissions {
                 ));
             }
         }
-        // 对标 Claude Code 的 `permissions.disableBypassPermissionsMode`。
+        // `permissions.disableBypassPermissionsMode`。
         // 任何层（含可提交的项目层）都能设 —— 它只会**收紧**权限，与 allow/deny
         // 规则同属"加规则只会更安全"的那一类，所以不做 trust 分级。
         if let Some(v) = pick(
@@ -652,8 +679,8 @@ pub fn approval_mode_from_str(raw: &str) -> Option<ApprovalMode> {
     match normalized.as_str() {
         "ask" => Some(ApprovalMode::Default),
         "readonly" => Some(ApprovalMode::Plan),
-        // 对标 Claude Code：官方名 `bypassPermissions`；`yolo` 是本项目早期
-        // 用的旧名、`--dangerously-skip-permissions` 是 CC 的 flag —— 都作别名。
+        // 官方名 `bypassPermissions`；`yolo` 是本项目早期
+        // 用的旧名、`--dangerously-skip-permissions` 是 flag —— 都作别名。
         "bypasspermissions" | "dangerouslyskippermissions" | "yolo" | "bypass" => {
             Some(ApprovalMode::BypassPermissions)
         }
@@ -664,7 +691,7 @@ pub fn approval_mode_from_str(raw: &str) -> Option<ApprovalMode> {
 
 /// `/permissions` 写规则的落点：项目级 `.star/settings.local.json`。
 ///
-/// 对标 Claude Code —— 交互式加的规则进 local 层而不是 `settings.json`，
+/// —— 交互式加的规则进 local 层而不是 `settings.json`，
 /// 免得把个人偏好提交进仓库。
 pub fn local_settings_path(cwd: &Path) -> PathBuf {
     crate::core::config::storage::Storage::new(cwd.to_path_buf())
@@ -683,13 +710,12 @@ fn read_local_settings(path: &Path) -> Value {
 }
 
 fn write_local_settings(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
-    }
     let body = serde_json::to_string_pretty(value)
         .map_err(|e| format!("serialize {}: {}", path.display(), e))?;
-    std::fs::write(path, body + "\n").map_err(|e| format!("write {}: {}", path.display(), e))
+    let mut content = body;
+    content.push('\n');
+    crate::core::utils::atomic_file::atomic_write(path, content.as_bytes())
+        .map_err(|e| format!("write {}: {}", path.display(), e))
 }
 
 /// 往 `.star/settings.local.json` 的 `permissions.<bucket>` 里追加一条规则。
@@ -1043,10 +1069,10 @@ mod tests {
         assert_eq!(trusted.default_mode.as_deref(), Some("bypassPermissions"));
     }
 
-    /// 对标 Claude Code 的 `permissions.disableBypassPermissionsMode`：
+    /// `permissions.disableBypassPermissionsMode`：
     /// 任何层写 `"disable"` 都把开关置位 —— 包括可提交的项目层。
     /// 它只会收紧权限（跟 deny 规则同类），所以不做 trust 分级；
-    /// 取值不是 `"disable"` 时不开（保留 CC 只认这一个值的口径）。
+    /// 取值不是 `"disable"` 时不开（保留只认这一个值的口径）。
     #[test]
     fn disable_bypass_permissions_mode_is_read_from_any_layer() {
         let mut trusted = SettingsPermissions::default();

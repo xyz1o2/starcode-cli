@@ -48,6 +48,9 @@ const WHITELISTED: &[&str] = &[
     "_response",
     "action",
     "activeForm",
+    "installation",  // AskUserQuestion install/skip metadata 字段名（非工具名）
+    "installOption", // AskUserQuestion install/skip metadata 字段名
+    "skipOption",    // AskUserQuestion install/skip metadata 字段名
     "analyzer",
     "args",
     "awk",
@@ -112,7 +115,18 @@ const WHITELISTED: &[&str] = &[
     "max_files",
     "max_length",
     "max_results",
-    "max_rounds", // Agent 工具的参数：子代理回合预算，不是工具名
+    "max_rounds",       // Agent 工具的参数：子代理回合预算，不是工具名
+    "max_turns",        // 子代理交接包 `<status>` 值 / 字段语义标签（轮数预算耗尽）
+    "time_budget_secs", // Agent 工具的可选参数：墙钟时间预算秒数
+    "timeout",          // 子代理交接包 `<status>` 状态值（墙钟超时）
+    "budget_exhausted", // 子代理交接包 `<status>` 状态值（工具/请求预算耗尽）
+    "cancelled",        // 子代理交接包 `<status>` 状态值（已取消）
+    "paused",           // 子代理交接包 `<status>` 状态值（安全边界已暂停）
+    "partial_result",   // 子代理交接包字段名：部分成果文本
+    "unfinished",       // 子代理交接包字段名：未完成范围
+    "next_step",        // 子代理交接包字段名：可选下一步建议
+    "checkpoint_saved", // 子代理交接包字段名：检查点是否已保存
+    "origin_task_id",   // 子代理交接包字段名：续派链的原始任务 ID
     "max_size_per_file",
     "max_symbols",
     "mcp__exa__web_search_exa",

@@ -102,7 +102,11 @@ pub fn entry_rendered_lines(state: &ChatState, entry_idx: usize) -> Option<Vec<L
         if entry_idx != 0 {
             return None;
         }
-        let width = state.last_chat_area.map(|area| area.width).unwrap_or(80);
+        // draw_ui 始终为 scrollbar 保留一列，复制必须采用同一折行宽度。
+        let width = state
+            .last_chat_area
+            .map(|area| area.width.saturating_sub(1).max(1))
+            .unwrap_or(79);
         return crate::ui::components::chat_history::render_teammate_view(state, width);
     }
     if let Some((_, lines)) = state.rendered_cache.get(&entry_idx) {
@@ -416,6 +420,7 @@ mod tests {
                 finished_at: None,
                 sub_entries: vec![crate::types::ChatEntry::assistant(transcript)],
                 entry_idx: 0,
+                handoff_summary: None,
             },
         );
         state.enter_teammate_view(&task_id);

@@ -220,9 +220,9 @@ pub struct RunConfig {
 }
 
 // ── 多 Agent 编排扩展类型 ────────────────────────────────────────────
-// 对标 CCB sub-agents.mdx §AgentTool 输入参数 + coordinator-and-swarm.mdx
+// sub-agents.mdx §AgentTool 输入参数 + coordinator-and-swarm.mdx
 
-/// 命名 SubAgent 类型（对标 CCB 的 built-in agent definitions）
+/// 命名 SubAgent 类型（built-in agent definitions）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub enum SubagentType {
@@ -340,14 +340,14 @@ pub fn agent_type_label(subagent_type: Option<&SubagentType>) -> &str {
     }
 }
 
-/// Agent 隔离模式（对标 CCB isolation 参数）
+/// Agent 隔离模式（isolation 参数）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentIsolation {
     None,
     Worktree,
 }
 
-/// Agent 执行模式（对标 CCB sync/async/fork 三条路径）
+/// Agent 执行模式（sync/async/fork 三条路径）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentExecutionMode {
     Sync,
@@ -355,7 +355,7 @@ pub enum AgentExecutionMode {
     Fork,
 }
 
-/// AgentTool 完整输入参数（对标 CCB AgentTool fullInputSchema）
+/// AgentTool 完整输入参数（AgentTool fullInputSchema）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentToolFullInput {
     /// 必填：3-5 词短描述，用于 UI/spinner/通知摘要
@@ -383,6 +383,9 @@ pub struct AgentToolFullInput {
     /// 执行器注入的调用方深度，不属于模型参数。
     #[serde(default, rename = "_parent_depth")]
     pub parent_depth: usize,
+    /// 总时间预算（秒）；默认 Explorer 180 秒，其他 600 秒。
+    #[serde(default)]
+    pub time_budget_secs: Option<u64>,
 }
 
 #[cfg(test)]
@@ -430,7 +433,7 @@ mod tests {
     }
 }
 
-/// SubAgent 权限模式（对标 CCB permissionMode）
+/// SubAgent 权限模式（permissionMode）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SubagentPermissionMode {
     #[default]

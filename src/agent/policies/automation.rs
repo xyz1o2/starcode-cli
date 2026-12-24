@@ -134,10 +134,6 @@ pub fn detect_skip_verification_pattern(input: &str) -> Option<&'static str> {
     patterns.into_iter().find(|pattern| lower.contains(pattern))
 }
 
-pub fn should_skip_verification(input: &str) -> bool {
-    detect_skip_verification_pattern(input).is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,4 +185,8 @@ mod tests {
         assert!(!auto_plan_enabled_from_env(Some("false".to_string())));
         assert!(!auto_plan_enabled_from_env(Some("off".to_string())));
     }
+}
+
+pub fn should_skip_verification(input: &str) -> bool {
+    detect_skip_verification_pattern(input).is_some()
 }

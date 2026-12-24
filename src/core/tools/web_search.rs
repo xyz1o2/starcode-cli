@@ -1413,7 +1413,7 @@ mod tests {
         let long = "词".repeat(MAX_SNIPPET_CHARS * 3);
         let results = finalize_results(
             vec![SearchResult {
-                title: "  spaced   title  ".to_string(),
+                title: format!("  spaced   title  "),
                 url: "https://example.com/a".to_string(),
                 snippet: long,
             }],

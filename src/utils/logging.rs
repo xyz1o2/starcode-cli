@@ -111,7 +111,7 @@ fn should_skip_debug_log_line(line: &str) -> bool {
 // 两次实测教训让这段必须有：
 // - watcher 空转 bug 把单文件 `starcode_debug.log` 写到了 2.5 GB
 //   （2429 万行），磁盘被一个进程悄悄吃满；
-// - Claude Code 的形态是「按会话拆文件 + cleanupPeriodDays 兜底回收」，
+// - 形态是「按会话拆文件 + cleanupPeriodDays 兜底回收」，
 //   单文件 -- 对一个常驻 CLI 来说，**必须有硬上限**。
 //
 // 方案：大小轮转（`log` → `.1` → `.2` → ... → `.N` 链，N 之外丢弃）+
@@ -159,7 +159,7 @@ fn rotate_chain(path: &std::path::Path, keep: u32) {
     let _ = std::fs::rename(path, &first);
 }
 
-/// 启动时一次性清理过期日志（对标 Claude Code 的 `cleanupPeriodDays`）。
+/// 启动时一次性清理过期日志（`cleanupPeriodDays`）。
 ///
 /// 只按**文件名前缀 + mtime**收走写出过的东西：`starcode_debug.log*`、
 /// `agent.log*`。死项目目录里 30 天前最后的日志也一起收走 —— 主文件
@@ -302,6 +302,63 @@ pub fn append_agent_log_line(line: &str) {
     );
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotated_name_appends_suffix() {
+        let p = std::path::Path::new("logs/starcode_debug.log");
+        assert_eq!(
+            rotated_name(p, 2),
+            std::path::PathBuf::from("logs/starcode_debug.log.2")
+        );
+    }
+
+    #[test]
+    fn rotate_chain_shifts_history_and_drops_oldest() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let main = temp.path().join("t.log");
+        std::fs::write(&main, "current").unwrap();
+        std::fs::write(temp.path().join("t.log.1"), "old-1").unwrap();
+        std::fs::write(temp.path().join("t.log.2"), "old-2").unwrap();
+        std::fs::write(temp.path().join("t.log.3"), "oldest").unwrap();
+
+        rotate_chain(&main, 3);
+
+        assert!(!main.exists(), "current 应改名为 .1");
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("t.log.1")).unwrap(),
+            "current"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("t.log.2")).unwrap(),
+            "old-1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("t.log.3")).unwrap(),
+            "old-2"
+        );
+        assert!(
+            !temp.path().join("t.log.4").exists(),
+            "keep=3 时 .4 不该出现,最老的一份直接丢弃"
+        );
+    }
+
+    #[test]
+    fn rotate_chain_tolerates_missing_chain_members() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let main = temp.path().join("t.log");
+        std::fs::write(&main, "only").unwrap();
+        rotate_chain(&main, 4);
+        assert!(!main.exists());
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("t.log.1")).unwrap(),
+            "only"
+        );
+    }
+}
+
 // ============ 增强的日志功能 - 任务追踪和调试 ============
 
 /// 生成任务 ID
@@ -359,61 +416,4 @@ pub fn log_loop_detection(loop_type: &str, iteration: u32) {
 pub fn log_phase(phase: &str, status: &str) {
     let msg = format!("[{}] {}", phase, status);
     append_debug_log_line(&msg);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rotated_name_appends_suffix() {
-        let p = std::path::Path::new("logs/starcode_debug.log");
-        assert_eq!(
-            rotated_name(p, 2),
-            std::path::PathBuf::from("logs/starcode_debug.log.2")
-        );
-    }
-
-    #[test]
-    fn rotate_chain_shifts_history_and_drops_oldest() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let main = temp.path().join("t.log");
-        std::fs::write(&main, "current").unwrap();
-        std::fs::write(temp.path().join("t.log.1"), "old-1").unwrap();
-        std::fs::write(temp.path().join("t.log.2"), "old-2").unwrap();
-        std::fs::write(temp.path().join("t.log.3"), "oldest").unwrap();
-
-        rotate_chain(&main, 3);
-
-        assert!(!main.exists(), "current 应改名为 .1");
-        assert_eq!(
-            std::fs::read_to_string(temp.path().join("t.log.1")).unwrap(),
-            "current"
-        );
-        assert_eq!(
-            std::fs::read_to_string(temp.path().join("t.log.2")).unwrap(),
-            "old-1"
-        );
-        assert_eq!(
-            std::fs::read_to_string(temp.path().join("t.log.3")).unwrap(),
-            "old-2"
-        );
-        assert!(
-            !temp.path().join("t.log.4").exists(),
-            "keep=3 时 .4 不该出现,最老的一份直接丢弃"
-        );
-    }
-
-    #[test]
-    fn rotate_chain_tolerates_missing_chain_members() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let main = temp.path().join("t.log");
-        std::fs::write(&main, "only").unwrap();
-        rotate_chain(&main, 4);
-        assert!(!main.exists());
-        assert_eq!(
-            std::fs::read_to_string(temp.path().join("t.log.1")).unwrap(),
-            "only"
-        );
-    }
 }

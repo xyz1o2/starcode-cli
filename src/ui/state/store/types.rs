@@ -228,7 +228,7 @@ pub enum QuickMenuKind {
     Session,
 }
 
-/// 对话内搜索状态（对标 Claude Code 的 Ctrl+F）。
+/// 对话内搜索状态（Ctrl+F）。
 ///
 /// 与 `GlobalSearchState`（ripgrep 搜文件）**不是一回事**：那个搜工作区里的文件，
 /// 这个搜已经发生过的对话 —— 长会话里"刚才那条命令是什么"只能靠它。
@@ -434,6 +434,8 @@ pub struct AgentTaskInfo {
     pub sub_entries: Vec<crate::types::ChatEntry>,
     /// 在 chat_history 中的位置索引
     pub entry_idx: usize,
+    /// 终态或暂停时的完整交接报告（部分成果、证据、未完成项、建议下一步）；进度阶段为 None。
+    pub handoff_summary: Option<String>,
 }
 
 impl AgentTaskInfo {

@@ -32,7 +32,7 @@ pub struct SubAgentRequest {
     ///
     /// 异步 runner 在启动前统一写入任务 ID；可读名称仅作为路由别名。
     /// 直接同步调用可显式提供身份；未提供时 runner 生成临时身份。
-    /// 设计文档：`docs/agent-messaging-design.zh-CN.md` §6 Phase 3。
+    /// 设计文档：`docs/03-agent-messaging.md` §6 Phase 3。
     pub identity: Option<String>,
     /// **发起方**的递归深度 —— 本子代理将落在 `depth + 1`。
     ///
@@ -53,6 +53,38 @@ pub struct SubAgentRequest {
     pub allowed_tools: Vec<String>,
     /// 真实父调用方的工具范围；只允许缩小 runner 或定义给出的集合。
     pub parent_tools: Option<Vec<String>>,
+    /// 本次尝试的总时间预算（秒）；None 时 Explorer 默认 180 秒，其他类型 600 秒。
+    pub time_budget_secs: Option<u64>,
+    /// 派生控制模式：stop 为取消终态，pause 为安全边界暂停（保存检查点、可续派）。
+    pub control_mode: SubAgentControlMode,
+    /// 剩余 provider 请求预算（跨暂停/继续累计不重置）；None 表示不单独设请求数上限。
+    pub request_budget: Option<u32>,
+    /// 本次运行已经消耗的 provider 请求数（从快照恢复时带入）。
+    pub requests_used: u32,
+    /// 只读 Explore 的外部契约：禁止派生孙任务并限制检索工具集合。
+    pub read_only_explore: bool,
+    /// 后台任务的协作暂停标志（由任务注册表持有并写入），runner 接入 RunExitState。
+    #[doc(hidden)]
+    pub(crate) pause_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// 调用方预先创建的共享退出状态（后台监督器用它在 worker 线程外仍能看到进度与取消）。
+    #[doc(hidden)]
+    pub(crate) run_exit: Option<std::sync::Arc<crate::agent::RunExitState>>,
+    /// 标记本次 resume 是“继续已暂停的任务”（而非全新追问）：继承剩余轮数与请求预算、保持原身份链。
+    #[doc(hidden)]
+    pub resume_is_pause_continuation: bool,
+    #[doc(hidden)]
+    pub snapshot_request_budget_total: u32,
+    pub turns_offset_for_snapshot: u32,
+    #[doc(hidden)]
+    pub managed_by_async_runner: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubAgentControlMode {
+    #[default]
+    Run,
+    Stop,
+    Pause,
 }
 
 impl SubAgentRequest {
@@ -73,7 +105,25 @@ impl SubAgentRequest {
             disallowed_tools: Vec::new(),
             allowed_tools: Vec::new(),
             parent_tools: None,
+            time_budget_secs: None,
+            control_mode: SubAgentControlMode::Run,
+            request_budget: None,
+            requests_used: 0,
+            read_only_explore: false,
+            pause_flag: None,
+            run_exit: None,
+            resume_is_pause_continuation: false,
+            snapshot_request_budget_total: 0,
+            turns_offset_for_snapshot: 0,
+            managed_by_async_runner: false,
         }
+    }
+
+    pub fn effective_time_budget_secs(&self) -> u64 {
+        self.time_budget_secs.unwrap_or(match self.subagent_type {
+            SubagentType::Explorer => DEFAULT_EXPLORER_TIME_BUDGET_SECS,
+            _ => DEFAULT_SUBAGENT_TIME_BUDGET_SECS,
+        })
     }
 
     pub fn with_user_input(mut self, input: crate::types::UserInput) -> Self {
@@ -131,17 +181,213 @@ impl SubAgentRequest {
     }
 }
 
+pub const DEFAULT_EXPLORER_TIME_BUDGET_SECS: u64 = 180;
+pub const DEFAULT_SUBAGENT_TIME_BUDGET_SECS: u64 = 600;
+/// 外部一次 `Agent` 工具调用允许的时间上限，防止 watchdog 超时直接丢弃执行。
+pub const MAX_SUBAGENT_TIME_BUDGET_SECS: u64 = 1500;
+
+/// 子代理交给 main 的一次性真实状态包：不依赖子代理再调用一次模型也能构造。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubAgentHandoff {
+    pub task_id: String,
+    /// 本次尝试的序号；同一 task_id 的每次运行尝试递增，resume 生成新 task_id（attempt=1）。
+    pub attempt: u32,
+    /// 若本次执行是 `Agent(resume=...)` 续派，记录来源任务 ID，便于 main 审计连续性。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<String>,
+    /// 原始任务身份（首次创建时的任务 ID；resume 链保持不变，明确“原任务身份”延续）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_task_id: Option<String>,
+    /// 暂停恢复时保留的剩余轮数预算说明（None 表示非暂停恢复）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_turn_budget: Option<u32>,
+    pub status: HandoffStatus,
+    pub reason: String,
+    /// 子代理给出的最终或部分结论文本；没有可验收结论时为空字符串。
+    pub partial_result: String,
+    /// 已执行工具摘要（来自子会话 tool 消息，不凭记忆编造）。
+    pub evidence: Vec<String>,
+    pub unfinished: String,
+    pub next_step: String,
+    pub turns_used: u32,
+    pub max_rounds: u32,
+    pub requests_used: u32,
+    pub request_budget: Option<u32>,
+    pub tool_use_count: u32,
+    pub total_tokens: u32,
+    pub duration_ms: u64,
+    pub checkpoint_saved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffStatus {
+    Completed,
+    MaxTurns,
+    BudgetExhausted,
+    Timeout,
+    Failed,
+    Cancelled,
+    Paused,
+    Stopped,
+}
+
+impl HandoffStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::MaxTurns => "max_turns",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::Timeout => "timeout",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn is_completed(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
+impl SubAgentHandoff {
+    /// 渲染给 main 模型看的自包含状态包文本；绝不把未完成包装成成功。
+    pub fn render_for_main(&self) -> String {
+        let conclusion = if self.partial_result.trim().is_empty() {
+            "(none — task did not produce an acceptable conclusion; do NOT treat it as success)"
+                .to_string()
+        } else {
+            self.partial_result.clone()
+        };
+        let evidence = if self.evidence.is_empty() {
+            "(no completed tool evidence recorded)".to_string()
+        } else {
+            self.evidence.join("\n")
+        };
+        format!(
+            "## SubAgent Handoff (authoritative terminal/pause package)\n\
+             - task_id: `{}`\n\
+             - attempt: {}{}\n\
+             - origin_task_id: `{}`\n\
+             - status: `{}` (is this completed? {})\n\
+             - reason: {}\n\
+             - budget: turns {}/{}, provider requests {}/{}, tool calls {}, tokens {}, elapsed {}ms{}\n\
+             - checkpoint_saved: {} (resumable via Agent(resume=\"{}\"){})\n\
+             \n\
+             ### Partial result / findings (unverified until integrated by main)\n{}\n\
+             \n\
+             ### Verified tool evidence trail (bounded)\n{}\n\
+             \n\
+             ### Unfinished work\n{}\n\
+             \n\
+             ### Optional next step\n{}",
+            self.task_id,
+            self.attempt,
+            self.resumed_from
+                .as_deref()
+                .map(|id| format!(" (resumed_from `{id}`)"))
+                .unwrap_or_default(),
+            self.origin_task_id.as_deref().unwrap_or(&self.task_id),
+            self.status.as_str(),
+            self.status.is_completed(),
+            self.reason,
+            self.turns_used,
+            self.max_rounds,
+            self.requests_used,
+            self.request_budget
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unbounded".to_string()),
+            self.tool_use_count,
+            self.total_tokens,
+            self.duration_ms,
+            self.remaining_turn_budget
+                .map(|r| format!(" (remaining turn budget for continuation: {r})"))
+                .unwrap_or_default(),
+            self.checkpoint_saved,
+            self.task_id,
+            if self.checkpoint_saved {
+                ""
+            } else {
+                " — UNAVAILABLE: session snapshot was not saved"
+            },
+            conclusion,
+            evidence,
+            self.unfinished,
+            self.next_step,
+        )
+    }
+
+    /// 渲染给用户看的详情摘要（Markdown 可读、无内部审计标签），长度有界但保留完整关键段。
+    pub fn render_for_detail(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "**Status**: `{}` · **attempt**: {}",
+            self.status.as_str(),
+            self.attempt
+        ));
+        if let Some(origin) = &self.origin_task_id {
+            if origin != &self.task_id {
+                out.push_str(&format!(" · origin `{}`", origin));
+            }
+        }
+        out.push('\n');
+        out.push_str(&format!("**Reason**: {}\n\n", self.reason));
+        out.push_str("### Findings / partial result (not verified as complete)\n");
+        if self.partial_result.trim().is_empty() {
+            out.push_str(
+                "*No final conclusion was produced — do not treat this run as successful.*\n",
+            );
+        } else {
+            out.push_str(&self.partial_result);
+            out.push('\n');
+        }
+        if !self.evidence.is_empty() {
+            out.push_str("\n### Collected evidence\n");
+            for line in &self.evidence {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push_str(&format!(
+            "\n**Unfinished**: {}\n\n**Next step**: {}\n",
+            self.unfinished, self.next_step
+        ));
+        out
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SubAgentResult {
     pub output: String,
     /// 执行过程中产生的所有条目（包括 ToolCall、Assistant 消息等）
     pub entries: Vec<crate::types::ChatEntry>,
-    /// 工具调用次数（口径同 Claude Code `calculateAgentStats`：数 tool_result）
+    /// 工具调用次数（口径同 `calculateAgentStats`：数 tool_result）
     pub tool_use_count: u32,
     /// 累计 token 用量
     pub total_tokens: u32,
     /// 最近一次工具的语义摘要，用于完成态仍需展示时回填
     pub last_tool_info: Option<String>,
+    /// 完整交接状态包；由 runner 在收尾时填充。
+    pub handoff: Option<SubAgentHandoff>,
+    /// 本次运行产生的原生会话与统计中间数据（供收尾统一裁决状态包）。
+    pub run_data: SubAgentRunData,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubAgentRunData {
+    pub session_messages: Vec<crate::types::StarMessage>,
+    pub streamed_text: String,
+    pub snapshot_saved: bool,
+    pub snapshot_error: Option<String>,
+    pub tool_use_count: u32,
+    pub total_tokens: u32,
+    pub turns_used: u32,
+    pub prior_requests_used: u32,
+    pub max_rounds_observed: u32,
+    pub partial_summary_retained: bool,
+    pub error_message: String,
+    pub empty_output: bool,
 }
 
 impl SubAgentResult {
@@ -160,12 +406,16 @@ pub enum SubAgentErrorKind {
     ExecutionFailed,
     /// 协作取消已完成；不得作为成功或普通执行失败展示。
     Stopped,
+    /// 协作式暂停已在安全边界确认，检查点已尝试保存。
+    Paused,
 }
 
 #[derive(Debug, Clone)]
 pub struct SubAgentError {
     pub kind: SubAgentErrorKind,
     pub message: String,
+    pub handoff: Option<Box<SubAgentHandoff>>,
+    pub run_data: Box<SubAgentRunData>,
 }
 
 impl SubAgentError {
@@ -173,7 +423,20 @@ impl SubAgentError {
         Self {
             kind,
             message: message.into(),
+            handoff: None,
+            run_data: Box::new(SubAgentRunData::default()),
         }
+    }
+
+    pub fn with_handoff(mut self, handoff: SubAgentHandoff) -> Self {
+        self.message = handoff.render_for_main();
+        self.handoff = Some(Box::new(handoff));
+        self
+    }
+
+    pub fn with_run_data(mut self, run_data: SubAgentRunData) -> Self {
+        self.run_data = Box::new(run_data);
+        self
     }
 }
 

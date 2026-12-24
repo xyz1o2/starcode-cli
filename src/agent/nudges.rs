@@ -32,3 +32,12 @@ pub const NUDGE_TRUNCATED_STREAM: &str =
     "Your previous response was cut off because you exceeded the output token limit. \
      Continue exactly where you left off — do not repeat what you already said. \
      Be concise and complete your work.";
+
+// ── Guard rails ──
+
+/// Injected when the model returns a short text-only response
+/// (less than 20 chars) and is about to finish — asks for a proper conclusion.
+pub const NUDGE_CONCLUSION_REQUEST: &str =
+    "[CONCLUSION_REQUEST] You are about to finish but have not provided a conclusion. \
+     Provide a brief summary of what was done, any changes made, and the current status. \
+     Be concise but complete.";

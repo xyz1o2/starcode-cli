@@ -51,6 +51,7 @@ pub struct TurnRuntimeSnapshot {
 }
 
 pub struct StarAgent {
+    session_lease: Option<crate::utils::session_manager::SessionLease>,
     inner: Agent,
     abort_flag: Arc<AtomicBool>,
     client: StarClient,
@@ -70,6 +71,49 @@ pub struct StarAgent {
 }
 
 impl StarAgent {
+    pub(crate) fn runtime_notification_queue(
+        &self,
+    ) -> Option<
+        std::sync::Arc<tokio::sync::Mutex<crate::agent::subagent::notification::NotificationQueue>>,
+    > {
+        self.inner.config.runtime_notification_queue()
+    }
+
+    pub(crate) fn runtime_config(&self) -> Config {
+        (*self.inner.config).clone()
+    }
+    pub(crate) fn adopt_session_lease(
+        &mut self,
+        lease: crate::utils::session_manager::SessionLease,
+    ) {
+        self.session_lease = Some(lease);
+    }
+
+    pub(crate) async fn save_owned_session(
+        &mut self,
+        id: &str,
+        history: &[ChatEntry],
+        usage: Option<crate::types::StarUsage>,
+    ) -> Result<(), String> {
+        // 先拿新租约，写入成功才替换旧所有权；失败不影响当前会话。
+        let lease = match &self.session_lease {
+            Some(lease) if lease.owns(id) => lease.clone(),
+            _ => crate::utils::session_manager::acquire_session_lease(id)
+                .map_err(|error| error.to_string())?,
+        };
+        let (messages, pending) = self.session_context_snapshot();
+        lease
+            .save(id, history, messages, pending, usage)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.session_lease = Some(lease);
+        Ok(())
+    }
+    /// worker 启动时把执行侧的沙箱句柄交给 UI。
+    pub(crate) fn session_sandbox(&self) -> crate::core::sandbox::session::SessionSandbox {
+        self.inner.config.session_sandbox.clone()
+    }
+
     /// 旁路功能（如 StarLens 语义增强）复用的 client 克隆。
     pub fn get_client(&self) -> StarClient {
         self.client.clone()
@@ -125,15 +169,20 @@ impl StarAgent {
             .runtime_notification_queue()
             .ok_or_else(|| "Subagent resume requires a runtime notification queue".to_owned())?;
         if let Some(tasks) = config.runtime_subagent_tasks() {
-            if tasks
-                .lock()
-                .await
-                .get(task_id)
-                .is_some_and(|task| task.status.is_none())
-            {
-                return Err("Cannot resume a running agent".into());
+            if let Some(task) = tasks.lock().await.get(task_id) {
+                if task.closed {
+                    return Err(format!("Task '{task_id}' is closed and cannot be resumed. Start a new agent instead."));
+                }
+                if task.is_executing() && !task.paused {
+                    return Err("Cannot resume a running agent".into());
+                }
             }
         }
+        // 暂停或失败续派都从源快照读取 subagent_type 与已累计请求数，避免预算重置与类型漂移。
+        let source_session =
+            crate::agent::subagent::session::AgentSession::load(config.storage(), task_id)
+                .await
+                .map_err(|e| format!("Cannot resume agent {task_id}: {e}"))?;
         let runner = Arc::new(crate::agent::subagent::runner::StarAgentRunner::new(
             self.client.clone(),
             config.clone(),
@@ -150,6 +199,7 @@ impl StarAgent {
             effort: None,
             isolation: None,
             max_rounds: None,
+            time_budget_secs: None,
         };
         runner
             .resolve_resume_type(&mut options)
@@ -168,6 +218,7 @@ impl StarAgent {
             return Err("Subagent resume did not resolve to a background execution".into());
         };
         request.parent_tools = config.core_tools().map(<[String]>::to_vec);
+        request.requests_used = source_session.requests_used;
         let request = request.with_user_input(input);
         let label = request.subagent_type.user_facing_name().to_owned();
         Ok(
@@ -181,32 +232,47 @@ impl StarAgent {
     ///
     /// Bash 后台任务与子代理共用控制入口，但走各自的注册表；两者都只发停止请求，
     /// 终态仍由后续通知发布。
+    pub(crate) async fn request_pause_background_agent(
+        &self,
+        task_id: &str,
+    ) -> Result<bool, String> {
+        let tasks = self
+            .runtime_subagent_tasks()
+            .ok_or_else(|| "Background task registry unavailable".to_string())?;
+        let result = tasks.lock().await.request_pause(task_id);
+        result
+    }
+
+    pub(crate) async fn close_background_agent(&self, task_id: &str) -> Result<bool, String> {
+        if crate::core::tools::bash_tasks::is_bash_task_id(task_id) {
+            return self.request_stop_background_agent(task_id).await;
+        }
+        let tasks = self
+            .runtime_subagent_tasks()
+            .ok_or_else(|| "Background task registry unavailable".to_string())?;
+        let mut guard = tasks.lock().await;
+        let closed = guard.close_task(task_id)?;
+        let needs_handoff = guard
+            .get(task_id)
+            .is_some_and(|t| !t.is_executing() && t.status.is_none());
+        drop(guard);
+        if needs_handoff {
+            crate::core::tools::task_management::close_inactive_task_and_notify(
+                self.inner.config.clone(),
+                task_id,
+            )
+            .await;
+        }
+        Ok(closed)
+    }
+
     pub(crate) async fn request_stop_background_agent(
         &self,
         task_id: &str,
     ) -> Result<bool, String> {
         let config = &self.inner.config;
-        if let Some(rest) = task_id.strip_prefix("mcp:") {
-            let Some((server, id_text)) = rest.rsplit_once(':') else {
-                return Err(format!("Invalid MCP task id: {task_id}"));
-            };
-            let Ok(id) = id_text.parse::<crate::core::mcp::request::RequestId>() else {
-                return Err(format!("Invalid MCP request id: {task_id}"));
-            };
-            let Some(manager) = config.runtime_mcp_manager() else {
-                return Err("MCP manager unavailable".to_string());
-            };
-            let outcome = manager.cancel_request(server, id).await;
-            if let Some(requests) = config.runtime_mcp_requests() {
-                requests
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(task_id);
-            }
-            return Ok(matches!(
-                outcome,
-                crate::core::mcp::request::CancelOutcome::Sent { .. }
-            ));
+        if task_id.starts_with("mcp:") {
+            return crate::tools::mcp_tool::stop_registered(config, task_id).await;
         }
         if crate::core::tools::bash_tasks::is_bash_task_id(task_id) {
             let owner = config.run_identity(task_id, None);
@@ -423,6 +489,7 @@ impl StarAgent {
             approval_mode_lock: Arc::new(Mutex::new(initial_mode.clone())),
             fallback_mcp_manager: None,
             is_mcp_initialized: Arc::new(AtomicBool::new(false)),
+            session_lease: None,
             steering_queue: None,
             steering_signal: None,
             requested_runtime_settings,
@@ -825,7 +892,13 @@ impl StarAgent {
     pub fn process_user_message_streaming<'a>(
         &'a mut self,
         prompt: &'a str,
-    ) -> crate::agent::messaging::events::AgentEventStream<'a> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn futures::Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
+                + Send
+                + 'a,
+        >,
+    > {
         self.inner.run_stream(prompt.to_string())
     }
 
@@ -922,7 +995,7 @@ impl StarAgent {
         }))
     }
 
-    /// /summary、/recap、/btw：对当前会话消息做一次旁路 LLM 生成（对标 Claude Code
+    /// /summary、/recap、/btw：对当前会话消息做一次旁路 LLM 生成（
     /// 手动 Session Memory 提取与 away-summary）。
     /// 不修改 session_messages —— 结果仅回显给用户。
     pub async fn generate_note(
@@ -1084,6 +1157,18 @@ impl StarAgent {
         self.inner.set_abort_flag(flag);
     }
 
+    /// 将本次运行的退出状态（预算、暂停、墙钟）绑定到 StarAgent 与其内部 fresh loop。
+    pub(crate) fn set_run_exit(&mut self, state: Arc<crate::agent::agent_core::RunExitState>) {
+        self.inner.run_exit = state;
+    }
+
+    /// 供子代理多轮输入时更新剩余轮数预算。
+    pub(crate) fn set_max_session_turns_value(&mut self, turns: i32) {
+        let mut config = (*self.inner.config).clone();
+        config.set_max_session_turns(turns);
+        self.inner.config = Arc::new(config);
+    }
+
     pub fn abort_handle(&self) -> Arc<AtomicBool> {
         self.abort_flag.clone()
     }
@@ -1101,6 +1186,10 @@ impl StarAgent {
         &self,
     ) -> Option<std::sync::Arc<crate::core::confirmation_bus::MessageBus>> {
         self.inner.runtime_message_bus()
+    }
+
+    pub async fn shutdown_background_subagents(&self, grace_ms: u64) {
+        self.inner.shutdown_background_subagents(grace_ms).await;
     }
 
     pub fn clear_session_context(&mut self) {
@@ -1169,25 +1258,6 @@ impl StarAgent {
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
-        self.process_user_input_stream_with_routing(input, None)
-            .await
-    }
-
-    /// 子代理首轮可交接原始路由文本，不改变流通道、正文或事件协议。
-    pub(crate) async fn process_user_input_stream_with_routing(
-        &mut self,
-        input: crate::types::UserInput,
-        routing_input: Option<String>,
-    ) -> Result<
-        Pin<
-            Box<
-                dyn Stream<Item = Result<StreamingChunk, Box<dyn std::error::Error + Send + Sync>>>
-                    + Send
-                    + '_,
-            >,
-        >,
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
         // Create a direct-to-UI channel so that thinking / text deltas
         // emitted during the LLM stream reach the UI in real-time, without
         // waiting for the agent loop to finish.
@@ -1201,9 +1271,7 @@ impl StarAgent {
             crate::agent::subagent::progress::set_ui_sink(stream_tx);
         }
 
-        let event_stream = self
-            .inner
-            .run_input_stream_with_routing(input, routing_input);
+        let event_stream = self.inner.run_input_stream(input);
 
         // Branch A: AgentEvent → StreamingChunk (tool calls, final messages, etc.)
         // Branch B is always active (we just set stream_tx above), so skip
@@ -1314,102 +1382,29 @@ impl StarAgent {
     }
 
     pub async fn initialize_mcp(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(manager) = self.inner.runtime_mcp_manager() {
-            manager.initialize_mcp_servers().await?;
-            // 插件带来的 MCP server —— 必须在 `discover_all()` **之前**注册，
-            // 否则它们的工具不会进 registry，`ToolSearch` 搜不到。
-            //
-            // 现场（用户报告）：`/plugin` 装了 exa，`ToolSearch` 也搜到了
-            // 「exa web search」，但真正调用时模型挑的是别的 MCP server
-            // （`mcp__chrome-devtools__navigate_page`）—— exa 的工具
-            // 压根没进 registry。
-            //
-            // 根因：`discover_plugin_mcp_servers()`（读插件 manifest 的
-            // `mcpServers`）与 `initialize_plugin_mcp_servers()`（把解析结果
-            // 注册进 manager）**各自都写好了，但都没有调用者**。插件的
-            // MCP server 从来没接进运行时。
-            //
-            // 这与 Claude Code 的同类缺陷一致（issue #86154：
-            // "claude mcp list reports Connected, but ToolSearch finds no
-            // mcp__* tools"）。
-            self.load_plugin_mcp_servers(manager.as_ref()).await;
-            let errs = manager.discover_all().await;
-            self.inner.refresh_mcp_tools().await;
-            self.is_mcp_initialized.store(true, Ordering::SeqCst);
-            if errs.is_empty() {
-                return Ok(());
-            }
-            let details = errs
-                .into_iter()
-                .map(|(server, err)| format!("{}: {}", server, err))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(format!("MCP discover failed: {}", details).into());
-        }
-
-        if self.fallback_mcp_manager.is_none() {
-            let manager = Arc::new(crate::core::mcp::MCPManager::new());
-            manager.initialize_mcp_servers().await?;
-            self.fallback_mcp_manager = Some(manager);
-        }
-
-        if let Some(manager) = &self.fallback_mcp_manager {
-            // 插件 MCP server 同样必须在 `discover_all()` 之前注册。
-            // 以前只有上面的 runtime manager 分支做了这一步，走 fallback 的
-            // 会话里插件的工具不存在 —— 与 `ecf28da` 修掉的主路径故障同型。
-            self.load_plugin_mcp_servers(manager.as_ref()).await;
-            let errs = manager.discover_all().await;
-            self.is_mcp_initialized.store(true, Ordering::SeqCst);
-            self.inner.refresh_mcp_tools().await;
-            if errs.is_empty() {
-                Ok(())
-            } else {
-                let details = errs
-                    .into_iter()
-                    .map(|(server, err)| format!("{}: {}", server, err))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                Err(format!("MCP discover failed: {}", details).into())
-            }
+        let manager = if let Some(manager) = self.inner.runtime_mcp_manager() {
+            manager
         } else {
-            Err("MCP initialization failed".into())
-        }
-    }
-
-    /// 把**插件**声明的 MCP server 注册进 manager。
-    ///
-    /// 插件的 MCP 配置来自插件自己的 manifest（`.star-plugin/plugin.json`
-    /// 等）的 `mcpServers` 字段 —— 与 `.mcp.json` / `.star/mcp.json` 是
-    /// **不同的来源**，运行时以前只读后者，所以插件的 server 永远进不来。
-    ///
-    /// 失败不中断整个初始化：插件的 MCP 配错了不该让其它 server 也起不来。
-    async fn load_plugin_mcp_servers(&self, manager: &crate::core::mcp::MCPManager) {
-        let project_root = self.inner.config.project_root().clone();
-        let servers = match crate::core::plugins::discover_plugin_mcp_servers(&project_root).await {
-            Ok(servers) => servers,
-            Err(error) => {
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[MCP] plugin MCP discovery failed: {error}"
-                ));
-                return;
-            }
+            self.fallback_mcp_manager
+                .get_or_insert_with(|| Arc::new(crate::core::mcp::MCPManager::new()))
+                .clone()
         };
-        if servers.is_empty() {
-            return;
-        }
-        match manager.initialize_plugin_mcp_servers(servers).await {
-            Ok(()) => {
-                crate::utils::logging::append_debug_log_line("[MCP] plugin MCP servers registered")
-            }
-            // 除 debug 日志外升级为 warn：这是一条用户可感知的功能缺口
-            // （"/plugin 显示已装但调不着"），只留在 debug 日志里排障成本太高。
-            Err(error) => {
-                log::warn!("failed to register plugin MCP servers: {error}");
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[MCP] failed to register plugin MCP servers: {error}"
-                ));
-            }
-        }
+        let registry = self.inner.runtime_tool_registry();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(65),
+            crate::tools::mcp_tool::refresh_runtime(
+                &manager,
+                registry.as_deref(),
+                &self.inner.config.project_root(),
+            ),
+        )
+        .await
+        .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+            "MCP initialization timed out; discovery is incomplete".into()
+        })?;
+        self.is_mcp_initialized
+            .store(result.is_ok(), Ordering::SeqCst);
+        result
     }
 
     pub fn is_mcp_ready(&self) -> bool {
@@ -1625,19 +1620,6 @@ impl StarAgent {
         )
         .await
         .expect("runtime settings test agent must initialize")
-    }
-}
-
-impl Deref for StarAgent {
-    type Target = Agent;
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for StarAgent {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
     }
 }
 
@@ -1920,5 +1902,18 @@ mod tests {
             Some("openai"),
             "沿用当前 provider，不能因为请求里没写就丢掉归属"
         );
+    }
+}
+
+impl Deref for StarAgent {
+    type Target = Agent;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for StarAgent {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
     }
 }

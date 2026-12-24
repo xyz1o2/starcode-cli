@@ -1,10 +1,10 @@
-//! Bash 后台任务治理 —— 对标 Claude Code 的 run_in_background / 前台超时转后台 /
+//! Bash 后台任务治理 —— run_in_background / 前台超时转后台 /
 //! TaskOutput / KillShell 一整套语义。
 //!
-//! 设计要点（来自 Claude Code 行为核对）：
+//! 设计要点（来自行为核对）：
 //! - **不做总时长治理**：前台超时不是「杀」，是「转后台让出主线程」。命令真的被
 //!   杀只发生在无输出的挂起（Shell 工具的 inactivity 超时）或用户显式取消。
-//! - **后台任务不受 timeout 约束**：与 CC 现行行为一致（issue #88702），跑到自然
+//! - **后台任务不受 timeout 约束**：与现行行为一致（issue #88702），跑到自然
 //!   退出为止；由 `KillShell` 停靠。
 //! - **完成通知走共享 NotificationQueue**：`<task-notification>` 由主循环每轮
 //!   turn 开始时注入对话。子 agent 的 Config 是父 Config 的 clone（共享
@@ -265,10 +265,7 @@ pub fn attach_running_with_origin(
     originating_tool_call_id: Option<String>,
 ) -> Arc<BashTaskHandle> {
     let task_id = next_task_id();
-    let output_path = config
-        .project_root()
-        .join(".star")
-        .join("bash_outputs")
+    let output_path = crate::core::utils::paths::star_path(&config.project_root(), "bash_outputs")
         .join(format!("{}.txt", task_id));
 
     // 所有后台任务（包括没有工具调用来源的前台转后台）都绑定当前配置的真实 owner；
@@ -506,10 +503,11 @@ fn completion_notification(
         entries: Vec::new(),
         agent_type: Some("BashTask".to_string()),
         name: None,
+        handoff: None,
     }
 }
 
-// ── BashTaskOutput 工具（CC 的 TaskOutput；仓库里 TaskOutput 已被任务系统占用，改名避开）──
+// ── BashTaskOutput 工具（TaskOutput；仓库里 TaskOutput 已被任务系统占用，改名避开）──
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct BashTaskOutputParams {
@@ -577,7 +575,7 @@ impl ToolInvocation for BashTaskOutputInvocation {
                 });
             };
 
-            // block=true：限时等待完成（对标 CC 的 TaskOutput 阻塞语义）。
+            // block=true：限时等待完成（TaskOutput 阻塞语义）。
             let block = params.block.unwrap_or(true);
             let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(30_000));
             if block {
@@ -665,7 +663,7 @@ impl BaseDeclarativeTool for BashTaskOutputTool {
     }
 }
 
-// ── KillShell 工具（对标 CC 的 TaskStop / KillShell）─────────────────────
+// ── KillShell 工具（TaskStop / KillShell）─────────────────────
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct KillShellParams {

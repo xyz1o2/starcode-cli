@@ -373,7 +373,7 @@ pub enum ImportFormat {
 
 /// 文件遍历过滤开关。settings.json 里写 `"fileFiltering": { … }`，
 /// 由 `utils::file_walk::WalkOptions::with_file_filtering` 消费。
-/// `respectGitignore` 是 Claude Code 的写法，留作别名。
+/// `respectGitignore` 是兼容写法，留作别名。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileFiltering {

@@ -111,7 +111,7 @@ impl GlobalSearchState {
 
 /// Execute a cancellable ripgrep search, returning `None` when superseded.
 ///
-/// 对标 Claude Code GlobalSearchDialog：
+/// GlobalSearchDialog：
 /// - `--json --line-number --ignore-case --max-count {MAX_MATCHES_PER_FILE} --fixed-strings`
 /// - 搜索整个工作区，包含尚未被 Git 跟踪的新文件
 /// - `rg` 不可用时使用内嵌后端，不让搜索功能静默失效
@@ -246,7 +246,7 @@ async fn execute_native_search(
     Some((results, truncated))
 }
 
-/// 将新结果合并到已有结果中（追加 + 去重，对标 Claude Code 的 append+dedup 策略）。
+/// 将新结果合并到已有结果中（追加 + 去重，append+dedup 策略）。
 pub fn merge_results(existing: &mut Vec<SearchResult>, new_results: Vec<SearchResult>) {
     use std::collections::HashSet;
     let mut seen: HashSet<String> = existing
@@ -261,7 +261,7 @@ pub fn merge_results(existing: &mut Vec<SearchResult>, new_results: Vec<SearchRe
     }
 }
 
-/// 路径截断：保留两端（对标 CCB truncatePathMiddle）。
+/// 路径截断：保留两端（truncatePathMiddle）。
 ///
 /// 当路径过长时，保留目录开头和文件名，中间用 `...` 连接。
 /// 例如: `/very/long/path/to/file.rs` → `/very/.../file.rs`
@@ -357,153 +357,6 @@ fn parse_rg_json_output(output: &str, max_results: usize) -> Vec<SearchResult> {
     }
 
     results
-}
-
-/// 高亮文本中的 query 匹配，普通文字和命中均使用主题语义色。
-pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
-    let theme = crate::ui::themes::ThemeManager::current_theme();
-    let base = Style::default().fg(theme.foreground);
-    if query.is_empty() || text.is_empty() {
-        return vec![Span::styled(text.to_string(), base)];
-    }
-
-    // 与搜索后端一样做字面量、大小写不敏感匹配；偏移始终来自原文，
-    // 避免 Unicode 大小写转换改变字节长度后切进字符内部。
-    let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
-        .case_insensitive(true)
-        .build()
-    else {
-        return vec![Span::styled(text.to_string(), base)];
-    };
-    let mut spans = Vec::new();
-    let mut last_end = 0;
-
-    for matched in pattern.find_iter(text) {
-        // 匹配前的普通文本
-        if matched.start() > last_end {
-            spans.push(Span::styled(
-                text[last_end..matched.start()].to_string(),
-                base,
-            ));
-        }
-        spans.push(Span::styled(
-            matched.as_str().to_string(),
-            base.bg(theme.selection_bg),
-        ));
-        last_end = matched.end();
-    }
-    // 剩余普通文本
-    if last_end < text.len() {
-        spans.push(Span::styled(text[last_end..].to_string(), base));
-    }
-
-    if spans.is_empty() {
-        vec![Span::styled(text.to_string(), base)]
-    } else {
-        spans
-    }
-}
-
-/// Render the global search dialog
-///
-/// 对标 CCB GlobalSearchDialog: 响应式布局 —
-/// columns >= 140 时预览在右侧，否则在底部。
-pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect) {
-    use super::fuzzy_picker;
-
-    f.render_widget(Clear, area);
-
-    // Pane 分割线（对标 CCB Pane Divider）
-    // 取当前绘制作用域的主题，所有语义色均来自它
-    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
-    fuzzy_picker::render_pane_divider(f, area, theme.border);
-
-    // 计算布局（对标 CCB FuzzyPicker 布局）
-    let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 140, 5);
-
-    // Search input（对标 CCB SearchBox）
-    fuzzy_picker::render_search_input(f, areas.search, "Search", &state.query, "Type to search…");
-
-    // Results list（对标 CCB FuzzyPicker List + ListItem）
-    let match_label = fuzzy_picker::format_match_label(
-        state.results.len(),
-        state.truncated,
-        state.is_searching,
-        "matches",
-    );
-    let results_block = Block::default()
-        .title(format!(" Results ({}) ", match_label))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border));
-
-    if state.results.is_empty() {
-        let empty_msg = if state.is_searching {
-            "Searching…"
-        } else if state.query.is_empty() {
-            "Type to search…"
-        } else {
-            "No matches"
-        };
-        fuzzy_picker::render_empty_state(f, areas.list, results_block, empty_msg);
-    } else {
-        let query = state.query.clone();
-        fuzzy_picker::render_scrolling_list(
-            f,
-            areas.list,
-            results_block,
-            &state.results,
-            state.selected_index,
-            |result, _is_focused| {
-                let mut spans = vec![];
-                let path_display = truncate_path_middle(&result.file, 40);
-                spans.push(Span::styled(
-                    format!("{}:", path_display),
-                    Style::default().fg(theme.warning),
-                ));
-                spans.push(Span::styled(
-                    format!("{} ", result.line_number),
-                    Style::default().fg(theme.success),
-                ));
-                spans.extend(highlight_query_matches(result.content.trim_start(), &query));
-                Line::from(spans)
-            },
-        );
-    }
-
-    // Preview（对标 CCB FuzzyPicker renderPreview）
-    let preview_lines = if let Some(result) = state.selected_result() {
-        vec![
-            Line::from(vec![Span::styled(
-                format!("{}:{}", result.file, result.line_number),
-                Style::default().fg(theme.info),
-            )]),
-            Line::from(highlight_query_matches(
-                result.content.trim_start(),
-                &state.query,
-            )),
-        ]
-    } else {
-        vec![]
-    };
-    let preview = Paragraph::new(preview_lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.border)),
-    );
-    f.render_widget(preview, areas.preview);
-
-    // Byline（对标 CCB FuzzyPicker byline）
-    fuzzy_picker::render_byline(
-        f,
-        area,
-        &[
-            ("↑/↓", "navigate"),
-            ("Enter", "open"),
-            ("Tab", "mention"),
-            ("Shift+Tab", "insert path"),
-            ("Esc", "cancel"),
-        ],
-    );
 }
 
 #[cfg(test)]
@@ -677,4 +530,151 @@ mod tests {
         assert_eq!(results[0].file, "note.txt");
         assert_eq!(results[0].line_number, 1);
     }
+}
+
+/// 高亮文本中的 query 匹配，普通文字和命中均使用主题语义色。
+pub fn highlight_query_matches(text: &str, query: &str) -> Vec<Span<'static>> {
+    let theme = crate::ui::themes::ThemeManager::current_theme();
+    let base = Style::default().fg(theme.foreground);
+    if query.is_empty() || text.is_empty() {
+        return vec![Span::styled(text.to_string(), base)];
+    }
+
+    // 与搜索后端一样做字面量、大小写不敏感匹配；偏移始终来自原文，
+    // 避免 Unicode 大小写转换改变字节长度后切进字符内部。
+    let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(true)
+        .build()
+    else {
+        return vec![Span::styled(text.to_string(), base)];
+    };
+    let mut spans = Vec::new();
+    let mut last_end = 0;
+
+    for matched in pattern.find_iter(text) {
+        // 匹配前的普通文本
+        if matched.start() > last_end {
+            spans.push(Span::styled(
+                text[last_end..matched.start()].to_string(),
+                base,
+            ));
+        }
+        spans.push(Span::styled(
+            matched.as_str().to_string(),
+            base.bg(theme.selection_bg),
+        ));
+        last_end = matched.end();
+    }
+    // 剩余普通文本
+    if last_end < text.len() {
+        spans.push(Span::styled(text[last_end..].to_string(), base));
+    }
+
+    if spans.is_empty() {
+        vec![Span::styled(text.to_string(), base)]
+    } else {
+        spans
+    }
+}
+
+/// Render the global search dialog
+///
+/// GlobalSearchDialog: 响应式布局 —
+/// columns >= 140 时预览在右侧，否则在底部。
+pub fn render_global_search(f: &mut Frame, state: &GlobalSearchState, area: Rect) {
+    use super::fuzzy_picker;
+
+    f.render_widget(Clear, area);
+
+    // Pane 分割线（Pane Divider）
+    // 取当前绘制作用域的主题，所有语义色均来自它
+    let theme = crate::ui::themes::theme::ThemeManager::current_theme();
+    fuzzy_picker::render_pane_divider(f, area, theme.border);
+
+    // 计算布局（FuzzyPicker 布局）
+    let (areas, _preview_pos, _content_area) = fuzzy_picker::compute_layout(area, 140, 5);
+
+    // Search input（SearchBox）
+    fuzzy_picker::render_search_input(f, areas.search, "Search", &state.query, "Type to search…");
+
+    // Results list（FuzzyPicker List + ListItem）
+    let match_label = fuzzy_picker::format_match_label(
+        state.results.len(),
+        state.truncated,
+        state.is_searching,
+        "matches",
+    );
+    let results_block = Block::default()
+        .title(format!(" Results ({}) ", match_label))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border));
+
+    if state.results.is_empty() {
+        let empty_msg = if state.is_searching {
+            "Searching…"
+        } else if state.query.is_empty() {
+            "Type to search…"
+        } else {
+            "No matches"
+        };
+        fuzzy_picker::render_empty_state(f, areas.list, results_block, empty_msg);
+    } else {
+        let query = state.query.clone();
+        fuzzy_picker::render_scrolling_list(
+            f,
+            areas.list,
+            results_block,
+            &state.results,
+            state.selected_index,
+            |result, _is_focused| {
+                let mut spans = vec![];
+                let path_display = truncate_path_middle(&result.file, 40);
+                spans.push(Span::styled(
+                    format!("{}:", path_display),
+                    Style::default().fg(theme.warning),
+                ));
+                spans.push(Span::styled(
+                    format!("{} ", result.line_number),
+                    Style::default().fg(theme.success),
+                ));
+                spans.extend(highlight_query_matches(result.content.trim_start(), &query));
+                Line::from(spans)
+            },
+        );
+    }
+
+    // Preview（FuzzyPicker renderPreview）
+    let preview_lines = if let Some(result) = state.selected_result() {
+        vec![
+            Line::from(vec![Span::styled(
+                format!("{}:{}", result.file, result.line_number),
+                Style::default().fg(theme.info),
+            )]),
+            Line::from(highlight_query_matches(
+                result.content.trim_start(),
+                &state.query,
+            )),
+        ]
+    } else {
+        vec![]
+    };
+    let preview = Paragraph::new(preview_lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border)),
+    );
+    f.render_widget(preview, areas.preview);
+
+    // Byline（FuzzyPicker byline）
+    fuzzy_picker::render_byline(
+        f,
+        area,
+        &[
+            ("↑/↓", "navigate"),
+            ("Enter", "open"),
+            ("Tab", "mention"),
+            ("Shift+Tab", "insert path"),
+            ("Esc", "cancel"),
+        ],
+    );
 }

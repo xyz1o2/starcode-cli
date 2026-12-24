@@ -1,6 +1,6 @@
 //! SubAgent 实时进度回流。
 //!
-//! 对标 Claude Code 的 `progressMessages` 机制：子 Agent 每产出一条消息，
+//! `progressMessages` 机制：子 Agent 每产出一条消息，
 //! 就把累计统计（tool uses / tokens）+ 最近工具摘要推回父级 UI。
 //!
 //! 对应参考实现：
@@ -18,7 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// 当前活跃 UI 会话的 direct-chunk 发送端。
 ///
-/// Claude Code 用 `AsyncLocalStorage` 把 UI 回调透传给任意深度的工具调用；
+/// 用 `AsyncLocalStorage` 把 UI 回调透传给任意深度的工具调用；
 /// Rust 侧没有等价设施，且同一进程内只有一个活跃 TUI 会话，
 /// 所以用一个进程级槽位承载。`StarAgent::process_user_message_stream`
 /// 在建立 stream 通道时注册，AgentTool 在同步路径中取用。
@@ -187,7 +187,7 @@ pub fn search_read_summary_text(
 
 /// 工具的用户可见名称（对标 `tool.userFacingName()`）
 ///
-/// 对标 Claude Code：内置工具名即唯一名，别名归一统一交给
+/// 内置工具名即唯一名，别名归一统一交给
 /// `canonical_tool_name`；这里只额外处理 MCP 工具的
 /// `mcp__server__tool → server:tool` 展示转换。
 pub fn user_facing_tool_name(tool_name: &str) -> String {

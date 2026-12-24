@@ -46,6 +46,8 @@ pub struct AgentToolParams {
     #[serde(default)]
     pub max_rounds: Option<u32>,
     #[serde(default)]
+    pub time_budget_secs: Option<u64>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub resume: Option<String>,
@@ -82,6 +84,7 @@ impl From<AgentToolParams> for AgentToolFullInput {
             background: p.background,
             max_rounds: p.max_rounds,
             parent_depth: p.parent_depth,
+            time_budget_secs: p.time_budget_secs,
         }
     }
 }
@@ -165,7 +168,7 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "Run in background; completion arrives via <task-notification>. Explorer defaults to true, other agent types to false. Set false to wait for an Explorer result."
+                    "description": "Run in background; results arrive via <task-notification>. Explorer defaults to true (prefer foreground background=false when you cannot proceed without the answer). Other types default to false."
                 },
                 "model": {
                     "type": "string",
@@ -173,7 +176,7 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "resume": {
                     "type": "string",
-                    "description": "Continue from an ended agent ID in this project using its last saved native context. A new task ID is created; current permissions, provider and working directory apply. Missing snapshots are errors. Cannot combine with a different subagent type or fork."
+                    "description": "Continue from an ended or paused agent ID in this project using its last saved native context. A new attempt task ID is created with the original origin_task_id in lineage; current permissions and provider apply. Resuming a PAUSED task preserves its remaining turn/request budget and prior partial evidence; pass only the remaining gap in prompt (do not restate the whole brief). Closed or still-running task IDs are rejected. Cannot combine with a different subagent type or fork."
                 },
                 "effort": {
                     "type": "string",
@@ -182,7 +185,11 @@ impl BaseDeclarativeTool for AgentTool {
                 },
                 "max_rounds": {
                     "type": "integer",
-                    "description": "Maximum conversation turns for this agent. Default: 12 for explorer; 50 for other types."
+                    "description": "Maximum conversation turns for this agent. Default: 12 for explorer (hard cap 100); 50 for other types. Do not increase automatically after failure."
+                },
+                "time_budget_secs": {
+                    "type": "integer",
+                    "description": "Wall-clock time budget in seconds for this attempt. Default: 180 for explorer, 600 for other agents (max 1500). On exhaustion the agent returns an incomplete handoff with partial evidence."
                 }
             },
             "required": ["description", "prompt"]
@@ -208,8 +215,65 @@ impl BaseDeclarativeTool for AgentTool {
             parent_context: Arc::new(Vec::new()),
             parent_thinking_effort: None,
             originating_tool_call: None,
+            parent_config: None,
         }))
     }
+}
+
+/// 将调用方真实深度、父级工具范围与只读 Explore 范围应用到路由结果上。
+/// 规则：
+/// - 所有子代理都禁止再调用 `Agent` 派生孙任务（parent_tools 剔除 Agent，disallowed_tools 双保险）。
+/// - Explorer 不扩大范围：只读检索工具集合，调用方给的排除项依然生效。
+fn apply_caller_limits_to_route(
+    route: &mut crate::agent::subagent::router::AgentRoute,
+    parent_depth: usize,
+    parent_config: &Option<Arc<crate::core::config::Config>>,
+) {
+    let requests: Vec<&mut SubAgentRequest> = match route {
+        crate::agent::subagent::router::AgentRoute::SyncNamedAgent { request, .. }
+        | crate::agent::subagent::router::AgentRoute::AsyncAgent { request, .. }
+        | crate::agent::subagent::router::AgentRoute::CoordinatorWorker { request, .. } => {
+            vec![request]
+        }
+        crate::agent::subagent::router::AgentRoute::ForkAgent { request, .. } => {
+            vec![&mut request.base]
+        }
+    };
+    for request in requests {
+        request.parent_depth = parent_depth;
+        request.read_only_explore = request.subagent_type == SubagentType::Explorer;
+        // 仅在父级自身有显式 core_tools 白名单时继承交集；父级无白名单（默认 None）时保持
+        // parent_tools=None，避免把子代理限制成硬编码小清单而丢失 MCP/长尾工具。
+        request.parent_tools = parent_config
+            .as_ref()
+            .and_then(|c| c.core_tools())
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter(|t| !t.eq_ignore_ascii_case("Agent"))
+                    .cloned()
+                    .collect()
+            });
+        for disallowed in ["Agent", "AskUserQuestion"] {
+            let name = disallowed.to_string();
+            if !request
+                .disallowed_tools
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&name))
+            {
+                request.disallowed_tools.push(name);
+            }
+        }
+    }
+}
+
+fn first_line_short(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("failed");
+    line.chars().take(200).collect()
 }
 
 pub struct AgentToolInvocation {
@@ -219,6 +283,7 @@ pub struct AgentToolInvocation {
     parent_context: Arc<Vec<crate::types::StarMessage>>,
     parent_thinking_effort: Option<crate::types::ThinkingEffort>,
     originating_tool_call: Option<crate::types::StarToolCall>,
+    parent_config: Option<Arc<crate::core::config::Config>>,
 }
 
 impl AgentToolInvocation {
@@ -250,6 +315,10 @@ impl ToolInvocation for AgentToolInvocation {
 
     fn set_agent_parent_context(&mut self, messages: Arc<Vec<crate::types::StarMessage>>) {
         self.parent_context = messages;
+    }
+
+    fn set_agent_parent_config(&mut self, config: &crate::core::config::Config) {
+        self.parent_config = Some(Arc::new(config.clone()));
     }
 
     fn set_agent_parent_thinking_effort(&mut self, effort: crate::types::ThinkingEffort) {
@@ -292,7 +361,15 @@ impl ToolInvocation for AgentToolInvocation {
                 &runner.project_root(),
             )?;
             self.inherit_parent_effort(&mut input);
-            let route = route_agent_call(&input, false, false);
+            if let Some(parent_cfg) = &self.parent_config {
+                input.parent_depth = input.parent_depth.max(parent_cfg.recursion_depth);
+                if input.resume.is_some() && input.subagent_type.is_some() {
+                    // 已有 resolve_resume_type 校验
+                }
+            }
+            let parent_depth = input.parent_depth;
+            let mut route = route_agent_call(&input, false, false);
+            apply_caller_limits_to_route(&mut route, parent_depth, &self.parent_config);
 
             match route {
                 // 同步路径：阻塞等待，但实时把进度回流到父级 UI
@@ -347,68 +424,139 @@ impl ToolInvocation for AgentToolInvocation {
                         .await
                     {
                         Ok(result) => {
+                            let handoff_json = result
+                                .handoff
+                                .as_ref()
+                                .and_then(|h| serde_json::to_value(h).ok())
+                                .unwrap_or(serde_json::Value::Null);
                             emit_to_ui(StreamingChunk::agent_task_update(
                                 AgentTaskUpdatePayload::new(&agent_id, &type_label)
                                     .with_description(&description)
                                     .with_status(AgentTaskStatus::Completed)
+                                    .with_duration_ms(
+                                        result.handoff.as_ref().map(|h| h.duration_ms).unwrap_or(0),
+                                    )
                                     .with_stats(result.tool_use_count, result.total_tokens)
-                                    .with_last_tool_info(result.last_tool_info.clone())
+                                    .with_last_tool_info(Some(
+                                        "Completed — final report in result".to_string(),
+                                    ))
                                     .with_name(name.clone()),
                             ));
                             Ok(ToolResult {
-                                llm_content: None,
-                                return_display: None,
+                                llm_content: Some(result.output.clone()),
+                                return_display: Some(format!("Agent {} completed", agent_id)),
                                 output: result.output,
                                 error: None,
                                 data: Some(serde_json::json!({
                                     "status": "sync_completed",
                                     "agent_id": agent_id,
+                                    "attempt": result.handoff.as_ref().map(|h| h.attempt).unwrap_or(1),
                                     "agent_type": type_label,
                                     "name": name,
                                     "tool_use_count": result.tool_use_count,
                                     "total_tokens": result.total_tokens,
+                                    "handoff": handoff_json,
                                 })),
                             })
                         }
                         Err(err) => {
-                            // 停止、拒绝与失败沿用 runner 的统一终态，不把中断伪装成完成。
-                            let status = match err.kind {
-                                SubAgentErrorKind::Stopped => AgentTaskStatus::Killed,
-                                SubAgentErrorKind::RecursionLimitExceeded => {
-                                    AgentTaskStatus::Rejected
+                            let (status, status_str, error_type) = match err.kind {
+                                SubAgentErrorKind::Paused => (
+                                    AgentTaskStatus::Paused,
+                                    "paused",
+                                    "SubAgentPaused".to_string(),
+                                ),
+                                SubAgentErrorKind::Stopped => (
+                                    AgentTaskStatus::Killed,
+                                    "cancelled",
+                                    "SubAgentCancelled".to_string(),
+                                ),
+                                SubAgentErrorKind::RecursionLimitExceeded => (
+                                    AgentTaskStatus::Rejected,
+                                    "rejected",
+                                    "RecursionLimitExceeded".to_string(),
+                                ),
+                                _ => {
+                                    let st = err
+                                        .handoff
+                                        .as_ref()
+                                        .map(|h| h.status.as_str())
+                                        .unwrap_or("failed");
+                                    (AgentTaskStatus::Failed, st, format!("SubAgent_{st}"))
                                 }
-                                _ => AgentTaskStatus::Failed,
                             };
+                            let handoff_text = err
+                                .handoff
+                                .as_ref()
+                                .map(|h| h.render_for_main())
+                                .unwrap_or_else(|| err.message.clone());
+                            let last_info = err
+                                .handoff
+                                .as_ref()
+                                .map(|h| match h.status {
+                                    crate::core::agents::HandoffStatus::Paused => {
+                                        format!("Paused: {} | resume with Agent(resume=\"{}\") or /subagent resume {}", h.reason, agent_id, agent_id)
+                                    }
+                                    _ => {
+                                        let head = h.reason.lines().next().unwrap_or("unfinished");
+                                        format!("{head} — incomplete; see handoff for partial evidence & next step")
+                                    }
+                                })
+                                .unwrap_or_else(|| first_line_short(&err.message));
                             emit_to_ui(StreamingChunk::agent_task_update(
                                 AgentTaskUpdatePayload::new(&agent_id, &type_label)
                                     .with_description(&description)
-                                    .with_status(status)
-                                    .with_last_tool_info(Some(err.message.clone()))
+                                    .with_status(status.clone())
+                                    .with_duration_ms(
+                                        err.handoff.as_ref().map(|h| h.duration_ms).unwrap_or(0),
+                                    )
+                                    .with_stats(
+                                        err.handoff.as_ref().map(|h| h.tool_use_count).unwrap_or(0),
+                                        err.handoff.as_ref().map(|h| h.total_tokens).unwrap_or(0),
+                                    )
+                                    .with_last_tool_info(Some(last_info))
                                     .with_name(name.clone()),
                             ));
 
-                            let error_type = match err.kind {
-                                SubAgentErrorKind::RecursionLimitExceeded => {
-                                    "RecursionLimitExceeded".to_string()
-                                }
-                                SubAgentErrorKind::Stopped => "SubAgentStopped".to_string(),
-                                SubAgentErrorKind::InitializationFailed
-                                | SubAgentErrorKind::ExecutionFailed => {
-                                    "SubAgentExecutionError".to_string()
-                                }
+                            // 统一交付完整状态包给 main：放在 llm_content（进模型上下文）与 output 中。
+                            // 设置 error 让既有生命周期 hooks / UI 知道子任务本身未完成；
+                            // main 的 LoopState 不会把 Agent 工具失败计入主代理失败预算（见 record_tool_outcome）。
+                            let is_paused_ui = status == AgentTaskStatus::Paused;
+                            let tool_error = if is_paused_ui {
+                                None
+                            } else {
+                                Some(crate::core::tools::tools::ToolError {
+                                    error_type: error_type.clone(),
+                                    message: err
+                                        .handoff
+                                        .as_ref()
+                                        .map(|h| format!("{}: {}", h.status.as_str(), h.reason))
+                                        .unwrap_or_else(|| err.message.clone()),
+                                })
                             };
+                            let handoff_json = err
+                                .handoff
+                                .as_ref()
+                                .and_then(|h| serde_json::to_value(h).ok())
+                                .unwrap_or(serde_json::Value::Null);
                             Ok(ToolResult {
-                                llm_content: Some(err.message.clone()),
-                                return_display: Some(err.message.clone()),
-                                output: err.message.clone(),
-                                error: Some(crate::core::tools::tools::ToolError {
-                                    error_type,
-                                    message: err.message,
+                                llm_content: Some(handoff_text.clone()),
+                                return_display: Some(if is_paused_ui {
+                                    format!("Agent paused: {agent_id} (resumable)")
+                                } else {
+                                    format!("Agent incomplete: {agent_id} ({status_str})")
                                 }),
+                                output: handoff_text,
+                                error: tool_error,
                                 data: Some(serde_json::json!({
-                                    "status": if err.kind == SubAgentErrorKind::Stopped { "killed" } else { "failed" },
+                                    "status": status_str,
+                                    "handoff_status": err.handoff.as_ref().map(|h| h.status.as_str()).unwrap_or(status_str),
                                     "agent_id": agent_id,
+                                    "attempt": err.handoff.as_ref().map(|h| h.attempt).unwrap_or(1),
+                                    "resumable": err.handoff.as_ref().map(|h| h.checkpoint_saved && h.status != crate::core::agents::HandoffStatus::Cancelled).unwrap_or(false),
                                     "agent_type": type_label,
+                                    "name": name,
+                                    "handoff": handoff_json,
                                 })),
                             })
                         }
@@ -426,14 +574,8 @@ impl ToolInvocation for AgentToolInvocation {
 
                     let type_label = agent_type_label(input.subagent_type.as_ref()).to_string();
 
-                    // 命名后台 agent 拿 name 作 mailbox 身份（对标 CC：Agent 的
-                    // `name` 参数即注册进隐式 team 的可寻址名，`name@team` 里的
-                    // name 部分）。匿名后台 agent 不带 identity，spawn 时回落
-                    // agent_id —— SendMessage 仍可按 agent_id 单播它。
-                    let request = match name.as_ref() {
-                        Some(n) => request.with_identity(n.clone()),
-                        None => request,
-                    };
+                    let request = request;
+
                     let launch = async_runner
                         .spawn_background(
                             request,
@@ -445,7 +587,7 @@ impl ToolInvocation for AgentToolInvocation {
 
                     Ok(ToolResult {
                         llm_content: Some(format!(
-                            "Agent launched in background.\nagent_id: {}\n{}\nOutput file: {}\nWait for <task-notification> for results.",
+                            "Agent launched in background.\nagent_id: {}\n{}\nOutput file: {}\nCompletion, failure, Max-turns, timeout, cancellation and pause all deliver one <task-notification> with a structured handoff package to main. Do not poll; continue independent main work. Controls: TaskStop(task_id, pause=true) for safe-boundary pause, TaskStop(task_id) to cancel, TaskOutput(task_id) to read stored handoff.",
                             launch.agent_id,
                             name.as_ref().map(|n| format!("Addressable as '{}' via SendMessage (it can reply with SendMessage target_agent='lead').", n))
                                 .unwrap_or_default(),
@@ -642,6 +784,7 @@ mod tests {
             parent_context: Arc::new(Vec::new()),
             parent_thinking_effort: None,
             originating_tool_call: None,
+            parent_config: None,
         };
         invocation.set_agent_parent_thinking_effort(crate::types::ThinkingEffort::High);
         invocation.inherit_parent_effort(&mut input);
@@ -689,6 +832,7 @@ mod tests {
             parent_context: Arc::new(Vec::new()),
             parent_thinking_effort: None,
             originating_tool_call: None,
+            parent_config: None,
         };
         let mut assistant = crate::types::StarMessage::assistant("x".repeat(1200));
         assistant.tool_calls = Some(vec![crate::types::StarToolCall {

@@ -28,6 +28,40 @@ pub async fn build_runtime_services(
     config: &Config,
     existing_runtime: Option<&Arc<RuntimeServices>>,
 ) -> Result<RuntimeBootstrapArtifacts, Box<dyn std::error::Error>> {
+    // 权限源损坏不能被旧的 best-effort 解析静默跳过；校验同一组有效根。
+    for path in crate::core::policy::settings_rules::SettingsPermissions::candidate_files(
+        config.project_root(),
+    ) {
+        let content = match tokio::fs::read_to_string(&path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Failed to read permission settings {}: {error}",
+                        path.display()
+                    ),
+                )
+                .into())
+            }
+        };
+        if content.trim().is_empty() {
+            continue;
+        }
+        crate::core::config::json_with_comments::parse_json_with_comments::<serde_json::Value>(
+            &content,
+        )
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Failed to parse permission settings {}: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+    }
     // 读回模型上一轮自己调出来的覆盖值。这是交互与 headless 两条入口都会经过的
     // 公共路径，所以自调的配置对两种模式同样跨会话存活。放在这里而不是 main.rs，
     // 是因为 headless 路径不经过 main.rs 的那段初始化。
@@ -71,7 +105,7 @@ pub async fn build_runtime_services(
 
     // Agent 间消息路由 hub（进程级单例）：与 notification_queue 同样的共享
     // 方式 —— 挂上 RuntimeServices 后经 config 的 Arc clone 流向所有子代理。
-    // 见 docs/agent-messaging-design.zh-CN.md §4/§6 Phase 2。
+    // 见 docs/03-agent-messaging.md §4/§6 Phase 2。
     let agent_hub = existing_runtime
         .and_then(|runtime| runtime.agent_hub())
         .unwrap_or_else(crate::agent::messaging::new_shared_router);
@@ -88,6 +122,9 @@ pub async fn build_runtime_services(
     let run_registry = existing_runtime
         .map(|runtime| runtime.run_registry())
         .unwrap_or_default();
+    let runtime_journal = existing_runtime
+        .and_then(|runtime| runtime.runtime_journal())
+        .unwrap_or_else(|| crate::core::observability::RuntimeJournal::from_config(config));
     let mcp_requests = existing_runtime
         .map(|runtime| runtime.mcp_requests())
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())));
@@ -104,6 +141,7 @@ pub async fn build_runtime_services(
         .with_agent_hub(agent_hub_for_registry)
         .with_subagent_tasks(subagent_tasks.clone())
         .with_run_registry(run_registry.clone())
+        .with_runtime_journal(runtime_journal.clone())
         .with_mcp_requests(mcp_requests.clone()),
     );
     let registry_config = Arc::new(registry_config);
@@ -138,6 +176,7 @@ pub async fn build_runtime_services(
         .with_agent_hub(agent_hub)
         .with_subagent_tasks(subagent_tasks)
         .with_run_registry(run_registry)
+        .with_runtime_journal(runtime_journal)
         .with_mcp_requests(mcp_requests);
 
     // 启动 AgentMail 局域网装配（幂等；默认关闭，不起任何 socket）。
@@ -226,6 +265,19 @@ pub(crate) async fn build_two_layer_registry_for_tests() -> Arc<ToolRegistry> {
 }
 
 /// 子代理重装工具前先分离注册映射，避免覆盖父级或兄弟的客户端和 runner。
+
+fn is_tool_in_child_config(config: &Config, name: &str) -> bool {
+    if config
+        .exclude_tools()
+        .is_some_and(|list| list.iter().any(|t| t.eq_ignore_ascii_case(name)))
+    {
+        return false;
+    }
+    config
+        .core_tools()
+        .is_none_or(|list| list.iter().any(|t| t.eq_ignore_ascii_case(name)))
+}
+
 pub(crate) fn isolate_agent_tool_registry(config: Arc<Config>) -> Arc<Config> {
     let inherited = config
         .runtime_tool_registry()
@@ -266,6 +318,21 @@ pub(crate) fn isolate_agent_tool_registry(config: Arc<Config>) -> Arc<Config> {
             .runtime_global_state()
             .expect("global state is inherited"),
     );
+    // TaskOutput / TaskStop 必须持有本子代理的配置（读取本项目的运行时任务注册表），
+    // 不能直接沿用 fork_for_agent 克隆过来的父级 TaskStopTool（其内部 config 是父级白名单）。
+    // Explorer 白名单不含它们，非 Explorer 子代理可查询/管理后台任务而不污染父级。
+    if local.recursion_depth > 0 {
+        if is_tool_in_child_config(&local, "TaskOutput") {
+            registry.register_tool(Arc::new(
+                crate::core::tools::task_management::TaskOutputTool::new(local.clone()),
+            ));
+        }
+        if is_tool_in_child_config(&local, "TaskStop") {
+            registry.register_tool(Arc::new(
+                crate::core::tools::task_management::TaskStopTool::new(local.clone()),
+            ));
+        }
+    }
     local
 }
 

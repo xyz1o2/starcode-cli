@@ -20,6 +20,21 @@ pub fn estimate_text_tokens(text: &str) -> usize {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_text_uses_four_characters_per_token() {
+        assert_eq!(estimate_text_tokens("test"), 1);
+    }
+
+    #[test]
+    fn multibyte_text_uses_two_characters_per_token() {
+        assert_eq!(estimate_text_tokens("中文测"), 2);
+    }
+}
+
 /// 计算单个消息的 token 数量
 pub fn count_message_tokens(msg: &StarMessage) -> usize {
     let mut tokens = 0;
@@ -89,19 +104,4 @@ pub fn find_first_exceeding_token_limit(messages: &[StarMessage], limit: usize) 
 /// 计算压缩后的大致 token 数量
 pub fn estimate_compressed_tokens(original_tokens: usize, compression_ratio: f64) -> usize {
     (original_tokens as f64 * compression_ratio) as usize
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ascii_text_uses_four_characters_per_token() {
-        assert_eq!(estimate_text_tokens("test"), 1);
-    }
-
-    #[test]
-    fn multibyte_text_uses_two_characters_per_token() {
-        assert_eq!(estimate_text_tokens("中文测"), 2);
-    }
 }

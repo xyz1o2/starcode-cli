@@ -421,7 +421,7 @@ impl WebFetchTool {
         Self { client: None }
     }
 
-    /// 带 LLM 客户端构造 —— 有客户端才能支持 `prompt`（对标 Claude Code：整页交给一个
+    /// 带 LLM 客户端构造 —— 有客户端才能支持 `prompt`（整页交给一个
     /// 便宜模型，只把答案放进主上下文）
     pub fn with_client(client: StarClient) -> Self {
         Self {
@@ -537,7 +537,7 @@ impl BaseDeclarativeTool for WebFetchTool {
         Kind::Read
     }
 
-    // 网络只读：抓 URL 不改本地任何状态（对标 CC 把 WebFetch 归入 read 级）。
+    // 网络只读：抓 URL 不改本地任何状态（把 WebFetch 归入 read 级）。
     fn is_read_only(&self) -> bool {
         true
     }
@@ -566,7 +566,7 @@ const MAX_EXTRACTED_CHARS: usize = 8_000;
 
 /// 有 `prompt` 就把整页交给模型，只把答案带回主上下文。
 ///
-/// 对标 Claude Code 的 WebFetch：页面本体只在这一次调用里出现，主上下文里留下的是几百
+/// WebFetch：页面本体只在这一次调用里出现，主上下文里留下的是几百
 /// token 的答案，而不是几万 token 的整页 —— 而且整页不会随着后面每一轮对话被反复重发。
 /// 没给 prompt 时返回正文；没有客户端或抽取失败时，显式说明并回退正文。
 async fn extract_with_prompt(

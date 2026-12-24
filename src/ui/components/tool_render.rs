@@ -191,6 +191,7 @@ pub(crate) fn render_tool_entry_blocks(
                     &state.pending_question_selections,
                     &state.pending_other_input,
                     state.pending_question_index,
+                    &state.pending_question_answers,
                     theme,
                 )
             } else {
@@ -224,7 +225,7 @@ pub(crate) fn render_tool_entry_blocks(
                 format!("{}({})", tool_name, args_str)
             };
 
-            // 按终端宽度截断（对标 Claude Code wrap="truncate-end"）
+            // 按终端宽度截断（wrap="truncate-end"）
             let display_args = if !state.ui_verbose {
                 let truncated = crate::ui::utils::render::truncate_to_display_width(
                     &full_line,
@@ -454,7 +455,7 @@ fn summarize_object_inline(obj: &serde_json::Map<String, serde_json::Value>) -> 
     parts.join(", ")
 }
 
-/// MCP 动态工具调用行的参数摘要（对标 CC 的 MCP 工具展示：只亮出"调什么"）。
+/// MCP 动态工具调用行的参数摘要（MCP 工具展示：只亮出"调什么"）。
 ///
 /// 外部 server 的参数名没有规范，但常见的"主谓键"就那几个：query / url /
 /// path / tool_name / prompt / id / uri / repo / pr。命中其一 → 调用行直显
@@ -528,7 +529,7 @@ fn build_tool_argument_display(
     // 那串 snake_case 别名既不是注册名（`canonical_tool_name` 原样返回），
     // 也过不了执行器的 `get_tool()` —— 是改名时漏掉的残留。
     let name = crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name);
-    // verbose 模式不截断、不缩短路径（对标 Claude Code verbose 显示）
+    // verbose 模式不截断、不缩短路径（verbose 显示）
     let lim = |n: usize| if verbose { usize::MAX } else { n };
     let shorten = |p: &str| {
         if verbose {
@@ -680,14 +681,14 @@ fn build_tool_argument_display(
             }
         }
         "TodoWrite" => {
-            // 对标 CC：调用行只显示工具名，参数以 "N items" 摘要挂在 extra_info
+            // 调用行只显示工具名，参数以 "N items" 摘要挂在 extra_info
             if let Some(todos) = obj.get("todos").and_then(|v| v.as_array()) {
                 extra_info.push(format!("{} items", todos.len()));
             }
             String::new()
         }
         "Agent" => {
-            // 对标 CC：子代理调用行只显示 description，不倾倒 prompt 全文
+            // 子代理调用行只显示 description，不倾倒 prompt 全文
             let desc = get_str(&["description"]).unwrap_or_default();
             if let Some(kind) = get_str(&["subagent_type", "agent_type"]) {
                 extra_info.push(format!("type: {}", kind));
@@ -697,7 +698,7 @@ fn build_tool_argument_display(
         "LS" => get_str(&["directory", "path"])
             .map(|p| shorten(&p))
             .unwrap_or_else(|| ".".to_string()),
-        // CodebaseSearch: 摘要显示搜索词本身，不带键名（对标 Claude Code 的
+        // CodebaseSearch: 摘要显示搜索词本身，不带键名（
         // `Grep(pattern)` 形态：`CodebaseSearch(不动)`）。turn 是内部回合数，
         // 对用户是噪声，不再显示。
         //
@@ -753,7 +754,7 @@ fn build_tool_argument_display(
     (summary, extra_info)
 }
 
-/// TodoWrite 结果块：把 args 里的 todos 渲染成清单（对标 Claude Code TaskListV2::TaskItem）。
+/// TodoWrite 结果块：把 args 里的 todos 渲染成清单（TaskListV2::TaskItem）。
 /// completed `` + 删除线暗色；in_progress `▪` 高亮加粗（优先显示 activeForm）；
 /// pending `▫` 默认色。args 解析不出条目时返回空，由调用方回退到通用渲染。
 fn render_todo_checklist(
@@ -930,7 +931,7 @@ fn render_rich_tool_content(
     // 模型偶尔写成 `webfetch`/`WEBFETCH` —— 解析后仍是注册名 `WebFetch`。
     let name = crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name);
 
-    // ===== TodoWrite：结果块直接渲染 todos 清单（对标 Claude Code TaskListV2） =====
+    // ===== TodoWrite：结果块直接渲染 todos 清单（TaskListV2） =====
     if name == "TodoWrite" {
         if let Some(tr) = &entry.tool_result {
             if tr.success {
@@ -1206,6 +1207,42 @@ fn render_rich_tool_content(
                             let count = text.lines().filter(|l| l.starts_with("File: ")).count();
                             (count > 0).then_some(count)
                         });
+                    // 结构模式折叠时突出调用者、被调者与影响范围，避免整块源码预览
+                    // 抢占有限行数；原始结果仍可展开查看。
+                    if text.starts_with("Explore '") {
+                        if let Some(header) = text.lines().next() {
+                            push_result_preview(&mut lines, header, tool_inner_width);
+                        }
+                        for (label, prefix) in [
+                            ("Callers", "Callers ("),
+                            ("Callees", "Callees ("),
+                            ("Impact", "Impact ("),
+                        ] {
+                            if let Some(line) = text.lines().find(|line| line.starts_with(prefix)) {
+                                let summary = line
+                                    .strip_prefix(prefix)
+                                    .unwrap_or(line)
+                                    .split_once("): ")
+                                    .map(|(count, detail)| format!("{count}: {detail}"))
+                                    .unwrap_or_else(|| line.to_string());
+                                lines.push(Line::from(Span::styled(
+                                    format!("  {label}: {summary}"),
+                                    crate::ui::themes::theme::muted_style(),
+                                )));
+                            }
+                        }
+                        if let Some(note) = text.lines().find(|line| line.starts_with("Note:")) {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "  {}: {}",
+                                    i18n::t1("ui.tool.call_graph_confidence"),
+                                    note.trim_start_matches("Note: ")
+                                ),
+                                crate::ui::themes::theme::muted_style(),
+                            )));
+                        }
+                        return lines;
+                    }
                     // 索引未就绪时输出是"still building"——渲染成 `0 ranked results`
                     // 会让人以为是"搜了但没有"，实际是"还没建好"。这两件事必须
                     // 在界面上就分得开（现场：连续两个 0，看不出哪里不对）。
@@ -1802,7 +1839,7 @@ mod tests {
         }
     }
 
-    /// 三种状态按 CC TaskListV2 渲染：pending ▫、in_progress ▪ + activeForm、
+    /// 三种状态按 TaskListV2 渲染：pending ▫、in_progress ▪ + activeForm、
     /// completed + 删除线
     #[test]
     fn todo_checklist_renders_cc_styling() {
@@ -2141,10 +2178,9 @@ mod tests {
             crate::ui::utils::text::line_plain_text(&lines[0]),
             "Read 2 files"
         );
-        assert!(!lines
-            .iter()
-            .any(|line| crate::ui::utils::text::line_plain_text(line)
-                .contains("source-only-on-expand")));
+        assert!(!lines.iter().any(|line| {
+            crate::ui::utils::text::line_plain_text(line).contains("source-only-on-expand")
+        }));
         let (summary, _) = build_tool_argument_display(
             &call_for(
                 "ReadManyFiles",
@@ -2277,10 +2313,11 @@ mod tests {
             theme.tool_bg
         };
         assert_ne!(background, Color::Reset);
-        assert!(lines.iter().any(|line| line
-            .spans
-            .iter()
-            .any(|span| span.style.bg == Some(background))));
+        assert!(lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.style.bg == Some(background))
+        }));
         assert_lines_render!("skill_loaded_expanded", 44, 16, &lines);
     }
 
@@ -2416,10 +2453,9 @@ mod tests {
                 false,
                 &theme(),
             );
-            assert!(expanded
-                .iter()
-                .any(|line| crate::ui::utils::text::line_plain_text(line)
-                    .contains("expanded-only-tail")));
+            assert!(expanded.iter().any(|line| {
+                crate::ui::utils::text::line_plain_text(line).contains("expanded-only-tail")
+            }));
         }
         assert_eq!(
             mcp_result_preview(r#"[{"count":1},{"count":2}]"#).as_deref(),
@@ -2740,6 +2776,7 @@ mod tests {
     /// 结构模式没有词法排名头部，必须展示实际预览，不能误报零结果。
     #[test]
     fn codebase_search_structure_output_is_not_reported_as_zero_ranked_results() {
+        crate::core::i18n::reset_for_tests();
         let entry = crate::types::ChatEntry::tool_result(
             "",
             call_for(
@@ -2752,6 +2789,10 @@ mod tests {
                     concat!(
                         "Explore 'auth_handler' — 1 match(es); indexed 12 symbols / 8 edges\n\n",
                         "── function `auth_handler` — src/auth.rs:10-40\n",
+                        "Callers (2): `route` (src/routes.rs), `main` (src/main.rs)\n",
+                        "Callees (1): `validate` (src/auth.rs)\n",
+                        "Impact (depth 2): 2 upstream / 1 downstream — e.g. validate\n",
+                        "Note: 2 call-graph edge(s) are ambiguous name matches; verify before relying on impact.\n",
                         "```rust\nfn auth_handler() {}\n```\n",
                     )
                     .to_string(),
@@ -2775,6 +2816,26 @@ mod tests {
             .collect();
         assert!(!body.contains("0 ranked results"), "got: {body:?}");
         assert!(body.contains("1 match(es)"), "missing preview: {body:?}");
+        assert!(
+            body.contains("Callers: 2: `route`"),
+            "callers missing: {body:?}"
+        );
+        assert!(
+            body.contains("Callees: 1: `validate`"),
+            "callees missing: {body:?}"
+        );
+        assert!(
+            body.contains("Impact: depth 2: 2 upstream"),
+            "impact missing: {body:?}"
+        );
+        assert!(
+            body.contains("Graph confidence: 2 call-graph edge(s) are ambiguous"),
+            "ambiguity warning missing: {body:?}"
+        );
+        assert!(
+            !body.contains("fn auth_handler()"),
+            "folded UI should omit source"
+        );
     }
 
     /// 索引未就绪时不能渲染成 `0 ranked results`。
@@ -2836,7 +2897,7 @@ mod tests {
     /// 完全 identical —— 根因是补跑沿用了首查的 query。所以补跑的 `· retry`
     /// 后缀必须守住。
     ///
-    /// 摘要形态（对标 Claude Code 的参数直显风格）：
+    /// 摘要形态（参数直显风格）：
     /// 首查 `codebase search(auth flow)`，补跑 `codebase search(auth flow · retry)`。
     /// `turn=` 是内部回合数，只对排障者有意义，已不再显示。
     #[test]

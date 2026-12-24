@@ -447,7 +447,7 @@ impl TaskPanel {
     /// 标 completed，纯按数据状态判断的话这些残留会让 5 秒计时器永远启动不了，
     /// 面板一直挂在输入框上方不收起。判定标准和面板 spinner 一致
     /// （`render_task_panel_mut` 的 `agent_active`），两处都由 turn 生命周期驱动
-    /// 而不是数据状态驱动（对标 CCB issue #58297 的 v2.1.141 修复）。
+    /// 而不是数据状态驱动（issue #58297 的 v2.1.141 修复）。
     pub fn check_auto_hide(&mut self, agent_active: bool) {
         // active goal 常驻面板：目标循环一跑几小时是常态，5 秒收起计时
         // 不该把 goal 进度条一起收走。手动隐藏不受影响（is_visible=false）。
@@ -800,7 +800,7 @@ impl TaskPanel {
     // Helper to flatten tree for display (DFS)
     pub fn flatten_tasks(&self) -> Vec<(&TaskNode, String)> {
         let mut result = Vec::new();
-        // 根节点按 CCB 优先级重排；子树跟着父节点走，深度序不变
+        // 根节点按优先级重排；子树跟着父节点走，深度序不变
         let root_ids = self.sorted_root_ids();
         for (i, root_id) in root_ids.iter().enumerate() {
             let is_last = i == root_ids.len() - 1;
@@ -812,11 +812,11 @@ impl TaskPanel {
         result
     }
 
-    /// 根节点优先级排序，对标 CCB `TaskListV2` 的 prioritized 列表：
+    /// 根节点优先级排序，`TaskListV2` 的 prioritized 列表：
     /// 最近完成(≤30s) → 进行中 → 未阻塞 pending → 已阻塞 → 更早完成。
     ///
     /// 只在 `root_ids` 层面重排，子节点跟着父节点走（`collect_nodes` 的深度
-    /// 序不变），不然树的缩进结构会被打散。组内保持 root_ids 原序——CCB 用
+    /// 序不变），不然树的缩进结构会被打散。组内保持 root_ids 原序——用
     /// `byIdAsc`，id 是创建序，和我们的 root_ids 顺序等价，不必再解析 id。
     /// `sort_by_key` 是稳定排序，同优先级的条目不会来回跳。
     fn sorted_root_ids(&self) -> Vec<String> {
@@ -843,7 +843,7 @@ impl TaskPanel {
         }
     }
 
-    /// 是否还有未完成的依赖（对标 CCB `blockedBy.some(id => unresolved.has(id))`）。
+    /// 是否还有未完成的依赖（`blockedBy.some(id => unresolved.has(id))`）。
     /// 依赖条目不存在（`None`）按未解决算，和行渲染里的 `> blocked by` 判定一致。
     fn has_unresolved_dependency(&self, node: &TaskNode) -> bool {
         node.dependencies.iter().any(|dep_id| {
@@ -885,7 +885,7 @@ impl TaskPanel {
         false
     }
 
-    /// 对标 Claude Code: completed 任务保留 30s 后自动从 UI 清除
+    /// completed 任务保留 30s 后自动从 UI 清除
     const COMPLETED_TTL_SECS: i64 = 30;
 
     fn is_completed_expired(node: &TaskNode) -> bool {
@@ -925,7 +925,7 @@ impl TaskPanel {
                 return;
             }
 
-            // 对标 Claude Code TaskListV2：不用 ├/└ 树线，子任务按层级缩进 2 空格
+            // TaskListV2：不用 ├/└ 树线，子任务按层级缩进 2 空格
             let _ = is_last;
             let current_prefix = prefix.to_string();
 
@@ -991,7 +991,7 @@ pub fn render_task_panel_mut(
 
     let flat_tasks = panel.flatten_tasks();
 
-    // 对标 CCB TaskListV2 standalone 头："<N> tasks (<K> done, <M> in progress, <P> open)"
+    // TaskListV2 standalone 头："<N> tasks (<K> done, <M> in progress, <P> open)"
     // in_progress 计数只在 >0 时出现，和参考实现一致
     //
     // 计数只统计**实际渲染出来的行**（`flatten_tasks` 已按 30s TTL 过滤掉过期
@@ -1027,8 +1027,8 @@ pub fn render_task_panel_mut(
         flat_tasks
             .iter()
             .map(|(node, prefix)| {
-                // 对标 Claude Code TaskListV2::getTaskIcon —— figures.tick / squareSmallFilled / squareSmall
-                // Spinner 帧：对标 Claude Code spinner 动画 (dots variant)。只在 agent
+                // TaskListV2::getTaskIcon —— figures.tick / squareSmallFilled / squareSmall
+                // Spinner 帧：spinner 动画 (dots variant)。只在 agent
                 // 真的在跑时转——agent 已经停了还留着 in_progress 项转圈，看起来像
                 // 卡住了（模型经常不在收尾时把最后一项标完成）。停着的时候用静止的
                 // ●，和状态行的 spinner 同一套字符。
@@ -1086,7 +1086,7 @@ pub fn render_task_panel_mut(
                     Span::styled(label.to_string(), title_style),
                 ];
 
-                // 显示 blocked-by 信息（对标 Claude Code `> blocked by #id1, #id2`）
+                // 显示 blocked-by 信息（`> blocked by #id1, #id2`）
                 if !node.dependencies.is_empty() {
                     let unresolved: Vec<&str> = node
                         .dependencies
@@ -1410,7 +1410,7 @@ mod tests {
 
     #[test]
     fn sort_is_stable_within_bucket() {
-        // 三个同优先级的 pending，组内顺序不能被打散（≈ CCB 的 byIdAsc）
+        // 三个同优先级的 pending，组内顺序不能被打散（≈ byIdAsc）
         let mut panel = empty_panel();
         add_root(&mut panel, TaskNode::new("first".into()));
         add_root(&mut panel, TaskNode::new("second".into()));

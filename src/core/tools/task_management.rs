@@ -1,5 +1,6 @@
 //! Task management extension tools — merged from task_get + task_list + task_update + task_output
 
+use crate::agent::subagent::notification::NotificationStatus;
 use crate::core::tasks::manager::TaskManager;
 use crate::core::tasks::models::{TaskNode, TaskStatus};
 use crate::core::tools::tools::{
@@ -1024,11 +1025,19 @@ impl TaskStopTool {
 struct TaskStopInvocation {
     config: Arc<crate::core::config::Config>,
     task_id: String,
+    pause: bool,
+    close: bool,
 }
 
 impl ToolInvocation for TaskStopInvocation {
     fn get_description(&self) -> String {
-        format!("Request stop: {}", self.task_id)
+        if self.pause {
+            format!("Request cooperative pause: {}", self.task_id)
+        } else if self.close {
+            format!("Close background agent (irreversible): {}", self.task_id)
+        } else {
+            format!("Request stop/cancel: {}", self.task_id)
+        }
     }
     fn tool_locations(&self) -> Vec<ToolLocation> {
         vec![]
@@ -1036,7 +1045,7 @@ impl ToolInvocation for TaskStopInvocation {
     fn execute(
         &self,
         _signal: Option<&tokio_util::sync::CancellationToken>,
-        _update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        _update_output: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
@@ -1045,27 +1054,114 @@ impl ToolInvocation for TaskStopInvocation {
         >,
     > {
         Box::pin(async move {
-            let requested = if crate::core::tools::bash_tasks::is_bash_task_id(&self.task_id) {
+            if crate::core::tools::bash_tasks::is_bash_task_id(&self.task_id) {
                 let owner = self.config.run_identity(&self.task_id, None);
-                crate::core::tools::bash_tasks::request_stop_bash_task(&self.task_id, &owner)
-                    .await?
-            } else {
-                let tasks = self
-                    .config
-                    .runtime_subagent_tasks()
-                    .ok_or("Background task registry unavailable")?;
-                let requested = tasks.lock().await.request_stop(&self.task_id)?;
-                requested
+                let requested =
+                    crate::core::tools::bash_tasks::request_stop_bash_task(&self.task_id, &owner)
+                        .await?;
+                let message = if requested {
+                    format!("Stop requested for Bash task {}. It is still running until its terminal notification arrives.", self.task_id)
+                } else {
+                    format!(
+                        "Bash task {} has finished or is already stopping.",
+                        self.task_id
+                    )
+                };
+                return Ok(ToolResult {
+                    llm_content: Some(message.clone()),
+                    return_display: Some(message.clone()),
+                    output: message,
+                    error: None,
+                    data: Some(serde_json::json!({
+                        "task_id": self.task_id, "stop_requested": requested, "pause_requested": false, "closed": false,
+                    })),
+                });
+            }
+
+            let tasks = self
+                .config
+                .runtime_subagent_tasks()
+                .ok_or("Background task registry unavailable")?;
+            let (requested, pause_requested, closed, current_state) = {
+                let mut guard = tasks.lock().await;
+                let before = guard
+                    .get(&self.task_id)
+                    .map(|t| t.lifecycle_label().to_string())
+                    .unwrap_or_else(|| "not_found".into());
+                if before == "not_found" {
+                    return Ok(ToolResult {
+                        llm_content: Some(format!("Task '{}' not found in this session. It may have run in another process; use its stored result if present.", self.task_id)),
+                        return_display: Some("Task not found".into()),
+                        output: String::new(),
+                        error: Some(ToolError {
+                            error_type: "not_found".into(),
+                            message: format!("Task '{}' not found", self.task_id),
+                        }),
+                        data: Some(serde_json::json!({"task_id": self.task_id, "status": "not_found"})),
+                    });
+                }
+                if self.close {
+                    let closed_now = guard.close_task(&self.task_id)?;
+                    let needs_handoff = guard
+                        .get(&self.task_id)
+                        .is_some_and(|t| !t.is_executing() && t.status.is_none());
+                    let st = guard
+                        .get(&self.task_id)
+                        .map(|t| t.lifecycle_label().to_string())
+                        .unwrap_or_else(|| "closed".into());
+                    drop(guard);
+                    if needs_handoff {
+                        emit_closed_task_handoff(&self.config, &self.task_id, false).await;
+                    }
+                    (closed_now, false, true, st)
+                } else if self.pause {
+                    let p = guard.request_pause(&self.task_id)?;
+                    let st = guard
+                        .get(&self.task_id)
+                        .map(|t| t.lifecycle_label().to_string())
+                        .unwrap_or_else(|| "unknown".into());
+                    (false, p, false, st)
+                } else {
+                    // cancel / stop：若任务已处于 paused 状态，执行循环已经退出，直接终结为 Killed 并通知 main。
+                    let already_paused = guard
+                        .get(&self.task_id)
+                        .is_some_and(|t| t.paused && t.status.is_none());
+                    if already_paused {
+                        guard.close_task(&self.task_id)?;
+                        let st = "cancelled".to_string();
+                        drop(guard);
+                        emit_closed_task_handoff(&self.config, &self.task_id, true).await;
+                        (true, false, false, st)
+                    } else {
+                        let r = guard.request_stop(&self.task_id)?;
+                        let st = guard
+                            .get(&self.task_id)
+                            .map(|t| t.lifecycle_label().to_string())
+                            .unwrap_or_else(|| "unknown".into());
+                        (r, false, false, st)
+                    }
+                }
             };
-            let message = if requested {
+
+            let message = if closed {
                 format!(
-                    "Stop requested for {}. Wait for its terminal notification before claiming it stopped.",
-                    self.task_id
+                    "Close requested for {} (lifecycle={}). Closed tasks never revive or accept input. Resume is disallowed on closed IDs; start a fresh agent instead.",
+                    self.task_id, current_state
+                )
+            } else if pause_requested {
+                format!(
+                    "Cooperative pause requested for {} (currently {}, pause_requested=true). It is NOT paused yet — it pauses at the next safe boundary and will deliver a `<task-notification status=\"paused\">` with its checkpoint and partial results.",
+                    self.task_id, current_state
+                )
+            } else if requested {
+                format!(
+                    "Stop requested for {} (cancellation propagated; currently {}). Do NOT assume it has stopped until its terminal notification arrives.",
+                    self.task_id, current_state
                 )
             } else {
                 format!(
-                    "Task {} has finished execution or is already finalizing; no new stop request was sent.",
-                    self.task_id
+                    "No new request sent for {} (current lifecycle={}); the task has finished, is already stopping/paused, or is closed.",
+                    self.task_id, current_state
                 )
             };
             Ok(ToolResult {
@@ -1073,12 +1169,177 @@ impl ToolInvocation for TaskStopInvocation {
                 return_display: Some(message.clone()),
                 output: message,
                 error: None,
-                data: Some(
-                    serde_json::json!({"task_id": self.task_id, "stop_requested": requested}),
-                ),
+                data: Some(serde_json::json!({
+                    "task_id": self.task_id,
+                    "stop_requested": requested,
+                    "pause_requested": pause_requested,
+                    "closed": closed,
+                    "lifecycle": current_state,
+                })),
             })
         })
     }
+}
+
+/// 对已无活动执行循环的已关闭/已取消暂停任务，补齐持久化与一次性 main 通知。
+/// `mark_closed` 为 false 表示该任务已在 `TaskStopInvocation` 中关闭；此处只强制把仍为
+/// `status=None` 的记录落定为 Killed（仅当 `status` 尚未落定，绝不改写已发布的终态）。
+pub(crate) async fn close_inactive_task_and_notify(
+    config: std::sync::Arc<crate::core::config::Config>,
+    task_id: &str,
+) {
+    emit_closed_task_handoff(&config, task_id, false).await;
+}
+
+async fn emit_closed_task_handoff(
+    config: &Arc<crate::core::config::Config>,
+    task_id: &str,
+    _from_paused_cancel: bool,
+) {
+    use crate::agent::subagent::handoff::{build_handoff, HandoffContext};
+    let mut final_h: Option<crate::core::agents::SubAgentHandoff> = None;
+    let mut snap_for_persist = None;
+    if let Some(tasks) = config.runtime_subagent_tasks() {
+        let mut guard = tasks.lock().await;
+        let existing_status = guard.get(task_id).and_then(|t| t.status.clone());
+        if existing_status.is_some() {
+            // 已发布终态的任务不重复写终态通知，防双写。
+            return;
+        }
+        if let Some(snap) = guard.get(task_id) {
+            let mut h = build_handoff(HandoffContext {
+                task_id: task_id.to_string(),
+                attempt: snap.attempt.max(1),
+                resumed_from: None,
+                origin_task_id: None,
+                remaining_turn_budget: None,
+                status: crate::core::agents::HandoffStatus::Cancelled,
+                reason: format!(
+                    "Task {} was cancelled/closed by caller before completion; it will not continue or revive. Any partial evidence from the prior attempt is preserved.",
+                    task_id
+                ),
+                messages: Vec::new(),
+                streamed_text: String::new(),
+                turns_used: 0,
+                max_rounds: 0,
+                requests_used: 0,
+                request_budget: None,
+                tool_use_count: 0,
+                total_tokens: 0,
+                duration_ms: 0,
+                checkpoint_saved: false,
+
+                is_explorer: false,
+            });
+            if let Some(prev) = &snap.handoff {
+                if !prev.partial_result.is_empty() {
+                    h.partial_result = prev.partial_result.clone();
+                }
+                if !prev.evidence.is_empty() {
+                    h.evidence = prev.evidence.clone();
+                }
+                h.checkpoint_saved = prev.checkpoint_saved;
+                h.tool_use_count = prev.tool_use_count;
+                h.total_tokens = prev.total_tokens;
+            }
+            guard.force_close_and_set_status(task_id, NotificationStatus::Killed, h.clone());
+            h.checkpoint_saved = h.checkpoint_saved && snap.status.is_some() || h.checkpoint_saved;
+            final_h = guard
+                .get(task_id)
+                .and_then(|t| t.handoff.clone())
+                .or(Some(h.clone()));
+            let mut stored_snap = snap;
+            stored_snap.status = Some(NotificationStatus::Killed);
+            stored_snap.paused = false;
+            stored_snap.closed = true;
+            stored_snap.handoff = final_h.clone();
+            snap_for_persist = Some(stored_snap);
+        }
+    }
+    if let (Some(handoff), Some(snap)) = (final_h, snap_for_persist) {
+        let output = handoff.render_for_main();
+        let mut snap = snap;
+        let mut output_err = None;
+        if let Some(parent) = snap.output_file.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if let Err(e) = tokio::fs::write(&snap.output_file, &output).await {
+            output_err = Some(e.to_string());
+        }
+        snap.output_error = output_err;
+        let _ = snap.persist_final().await;
+        // 同步把原生会话快照标记为 closed，确保跨进程 resume 也无法复活已关闭任务。
+        if let Ok(mut session) =
+            crate::agent::subagent::session::AgentSession::load(config.storage(), task_id).await
+        {
+            if !session.closed {
+                session.closed = true;
+                let _ = session.save_checkpoint(config.storage()).await;
+            }
+        }
+
+        if let Some(queue) = config.runtime_notification_queue() {
+            let _ = queue.lock().await.enqueue(
+                crate::agent::subagent::notification::TaskNotification {
+                    task_id: task_id.to_string(),
+                    tool_use_id: None,
+                    run_id: None,
+                    status: NotificationStatus::Killed,
+                    summary: format!("Task closed ({task_id})"),
+                    result: output,
+                    usage: crate::agent::subagent::notification::NotificationUsage {
+                        total_tokens: handoff.total_tokens as u64,
+                        tool_uses: handoff.tool_use_count as u64,
+                        duration_ms: handoff.duration_ms,
+                    },
+                    entries: Vec::new(),
+                    agent_type: Some("Agent".to_string()),
+                    name: None,
+                    handoff: Some(handoff.clone()),
+                },
+            );
+        }
+        crate::agent::subagent::progress::emit_to_ui(
+            crate::types::StreamingChunk::agent_task_update(handoff_to_ui_payload(
+                task_id, &handoff,
+            )),
+        );
+    }
+}
+
+fn handoff_status_as_notification(
+    status: &crate::core::agents::HandoffStatus,
+) -> NotificationStatus {
+    use crate::core::agents::HandoffStatus;
+    match status {
+        HandoffStatus::Completed => NotificationStatus::Completed,
+        HandoffStatus::Cancelled | HandoffStatus::Stopped => NotificationStatus::Killed,
+        _ => NotificationStatus::Failed,
+    }
+}
+
+fn handoff_to_ui_payload(
+    task_id: &str,
+    handoff: &crate::core::agents::SubAgentHandoff,
+) -> crate::types::AgentTaskUpdatePayload {
+    crate::agent::subagent::notification::TaskNotification {
+        task_id: task_id.to_string(),
+        tool_use_id: None,
+        run_id: None,
+        status: handoff_status_as_notification(&handoff.status),
+        summary: task_id.to_string(),
+        result: handoff.render_for_main(),
+        usage: crate::agent::subagent::notification::NotificationUsage {
+            total_tokens: handoff.total_tokens as u64,
+            tool_uses: handoff.tool_use_count as u64,
+            duration_ms: handoff.duration_ms,
+        },
+        entries: Vec::new(),
+        agent_type: Some("Agent".to_string()),
+        name: None,
+        handoff: Some(handoff.clone()),
+    }
+    .ui_payload()
 }
 
 impl BaseDeclarativeTool for TaskStopTool {
@@ -1089,22 +1350,40 @@ impl BaseDeclarativeTool for TaskStopTool {
         "Stop Task"
     }
     fn description(&self) -> &str {
-        "Request cancellation of a running background agent by task ID."
+        "Cancel, cooperatively pause (pause=true), or permanently close (close=true) a background subagent by task ID."
     }
     fn kind(&self) -> Kind {
         Kind::Execute
     }
     fn parameter_schema(&self) -> serde_json::Value {
-        serde_json::json!({"type":"object", "properties":{"task_id":{"type":"string"}}, "required":["task_id"]})
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "task_id": { "type": "string", "description": "Exact background subagent task ID (agent-...)" },
+                "pause": { "type": "boolean", "description": "Request cooperative pause at the next safe boundary. Keeps checkpoint and partial results for resume. Not immediate while a tool/stream is in flight." },
+                "close": { "type": "boolean", "description": "Permanently close the task; propagates cancellation, cleans up, and prevents revival. Cancel/finish races keep Cancelled/closed state." }
+            },
+            "required": ["task_id"]
+        })
     }
     fn create_invocation(
         &self,
         params: serde_json::Value,
     ) -> Result<Box<dyn ToolInvocation>, Box<dyn std::error::Error + Send + Sync>> {
-        let params: TaskOutputParams = serde_json::from_value(params)?;
+        #[derive(Deserialize)]
+        struct StopParams {
+            task_id: String,
+            #[serde(default)]
+            pause: bool,
+            #[serde(default)]
+            close: bool,
+        }
+        let params: StopParams = serde_json::from_value(params)?;
         Ok(Box::new(TaskStopInvocation {
             config: self.config.clone(),
             task_id: params.task_id,
+            pause: params.pause,
+            close: params.close,
         }))
     }
 }
@@ -1155,11 +1434,13 @@ impl ToolInvocation for TaskOutputInvocation {
         let config = self.config.clone();
         let task_id = self.params.task_id.clone();
         Box::pin(async move {
-            let live_task = if let Some(tasks) = config.runtime_subagent_tasks() {
-                tasks.lock().await.get(&task_id)
-            } else {
-                None
-            };
+            let (live_task, _runtime_shutting_down) =
+                if let Some(tasks) = config.runtime_subagent_tasks() {
+                    let guard = tasks.lock().await;
+                    (guard.get(&task_id), guard.is_shutting_down())
+                } else {
+                    (None, false)
+                };
             let task = match live_task {
                 Some(task) => Some(task),
                 None => {
@@ -1171,38 +1452,93 @@ impl ToolInvocation for TaskOutputInvocation {
                 }
             };
             if let Some(task) = task {
-                let status = match task.status.as_ref() {
-                    None => "running",
-                    Some(crate::agent::subagent::notification::NotificationStatus::Completed) => {
-                        "completed"
-                    }
-                    Some(crate::agent::subagent::notification::NotificationStatus::Failed) => {
-                        "failed"
-                    }
-                    Some(crate::agent::subagent::notification::NotificationStatus::Killed) => {
-                        "killed"
+                let status = if task.closed {
+                    "closed"
+                } else {
+                    match task.status.as_ref() {
+                        None if task.paused => "paused",
+                        None => "running",
+                        Some(
+                            crate::agent::subagent::notification::NotificationStatus::Completed,
+                        ) => "completed",
+                        Some(crate::agent::subagent::notification::NotificationStatus::Failed) => {
+                            "failed"
+                        }
+                        Some(crate::agent::subagent::notification::NotificationStatus::Killed) => {
+                            "killed"
+                        }
                     }
                 };
-                if let Some(error) = task.output_error {
+                if let Some(error) = task.output_error.as_ref() {
                     return Err(
                         format!("Failed to store output for task {task_id}: {error}").into(),
                     );
                 }
-                let output = if task.status.is_some() {
+                let output = if task.status.is_some() || task.paused || task.closed {
                     tokio::fs::read_to_string(&task.output_file)
                         .await
                         .map_err(|error| {
                             format!("Failed to read output for task {task_id}: {error}")
                         })?
                 } else {
-                    format!("Task '{task_id}' is running. No final output stored yet.")
+                    let phase = task.lifecycle_label();
+                    format!(
+                        "Task '{task_id}' is {phase}. No final output stored yet. Pause via `/subagent pause {task_id}` or TaskStop(pause=true); Cancel via TaskStop."
+                    )
                 };
-                let data = serde_json::json!({
+                let handoff_json = task
+                    .handoff
+                    .as_ref()
+                    .and_then(|h| serde_json::to_value(h).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let next_actions: Vec<&str> = match status {
+                    "running" => vec![
+                        "wait for <task-notification>",
+                        "pause at safe boundary via TaskStop(pause=true) or /agents pause",
+                        "cancel via TaskStop",
+                    ],
+                    "paused" => vec![
+                        r#"resume with Agent(resume="<task_id>", prompt="<focused remaining question>")"#,
+                        "cancel via TaskStop / close via close_task",
+                        "integrate partial results from output now",
+                    ],
+                    "failed" | "killed" | "closed" => vec![
+                        "read partial results in output",
+                        r#"if resumable: Agent(resume="<task_id>", prompt="<narrower missing gap>")"#,
+                        "converge and report what remains unverified",
+                    ],
+                    _ => vec!["integrate findings and verify consequential claims"],
+                };
+                let next_actions: Vec<String> = next_actions
+                    .into_iter()
+                    .map(|s| s.replace("<task_id>", &task.task_id))
+                    .collect();
+                let mut data = serde_json::json!({
                     "task_id": task.task_id, "description": task.description,
-                    "status": status, "output": output, "output_file": task.output_file,
+                    "status": status, "lifecycle": task.lifecycle_label(), "attempt": task.attempt,
+                    "paused": task.paused, "closed": task.closed,
+                    "output": output, "output_file": task.output_file,
+                    "handoff": handoff_json, "next_actions": next_actions,
                 });
+                if let Some(err) = &task.output_error {
+                    data["persistence_warning"] = serde_json::json!(err);
+                }
+                let llm_text = format!(
+                    "TaskOutput status={} lifecycle={} task_id={}\n{}",
+                    status,
+                    task.lifecycle_label(),
+                    task.task_id,
+                    if task.status.is_some() || task.paused || task.closed {
+                        output.clone()
+                    } else {
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": status, "lifecycle": task.lifecycle_label(), "next_actions": data["next_actions"],
+                        }))
+                        .unwrap_or_default()
+                    }
+                );
                 return Ok(ToolResult {
-                    llm_content: Some(serde_json::to_string_pretty(&data)?),
+                    llm_content: Some(llm_text),
                     return_display: Some(format!("Task {task_id}: {status}")),
                     output,
                     error: None,

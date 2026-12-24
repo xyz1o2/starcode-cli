@@ -1,4 +1,5 @@
 use crate::agent;
+use crate::commands::prompt::command_prompt;
 use crate::core;
 use clap::Subcommand;
 use std::sync::Arc;
@@ -279,10 +280,9 @@ async fn handle_commit_and_push(
     println!("> /commit-and-push\n");
 
     // Use agent to check git status
-    let status_prompt =
-        "Check git status and list any uncommitted changes. Run: git status --porcelain";
+    let status_prompt = command_prompt("commit-and-push-status", &[]);
     let status_entries = agent
-        .process_user_message(status_prompt)
+        .process_user_message(status_prompt.as_str())
         .await
         .map_err(|e| e as Box<dyn std::error::Error>)?;
 
@@ -304,17 +304,17 @@ async fn handle_commit_and_push(
     println!("git status: Changes detected");
 
     // Stage all changes
-    let add_prompt = "Stage all changes with: git add .";
+    let add_prompt = command_prompt("commit-and-push-add", &[]);
     let _add_entries = agent
-        .process_user_message(add_prompt)
+        .process_user_message(add_prompt.as_str())
         .await
         .map_err(|e| e as Box<dyn std::error::Error>)?;
     println!("git add: Changes staged");
 
     // Get diff for commit message generation
-    let diff_prompt = "Show the staged changes with: git diff --cached";
+    let diff_prompt = command_prompt("commit-and-push-diff", &[]);
     let diff_entries = agent
-        .process_user_message(diff_prompt)
+        .process_user_message(diff_prompt.as_str())
         .await
         .map_err(|e| e as Box<dyn std::error::Error>)?;
 
@@ -327,9 +327,9 @@ async fn handle_commit_and_push(
     }
 
     // Generate commit message using AI
-    let commit_prompt = format!(
-        "Based on these git changes:\n{}\n\nGenerate a concise, professional git commit message following conventional commit format (feat:, fix:, docs:, etc.) and keep it under 72 characters. Respond with ONLY the commit message, no additional text.",
-        diff_content
+    let commit_prompt = command_prompt(
+        "commit-and-push-message",
+        &[("diff", diff_content.as_str())],
     );
 
     println!("Generating commit message...");
@@ -359,7 +359,10 @@ async fn handle_commit_and_push(
 
     // Execute the commit
     let commit_command = format!("git commit -m {}", shell_single_quote(clean_commit_message));
-    let commit_prompt = format!("Execute this command: {}", commit_command);
+    let commit_prompt = command_prompt(
+        "commit-and-push-execute",
+        &[("command", commit_command.as_str())],
+    );
     let commit_entries = agent
         .process_user_message(&commit_prompt)
         .await
@@ -382,9 +385,9 @@ async fn handle_commit_and_push(
     }
 
     // Try to push
-    let push_prompt = "Push to remote with: git push. If it fails with 'no upstream branch', use: git push -u origin HEAD";
+    let push_prompt = command_prompt("commit-and-push-push", &[]);
     let push_entries = agent
-        .process_user_message(push_prompt)
+        .process_user_message(push_prompt.as_str())
         .await
         .map_err(|e| e as Box<dyn std::error::Error>)?;
 

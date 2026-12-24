@@ -11,10 +11,10 @@ pub enum SandboxMode {
     #[default]
     None,
     /// Linux: bubblewrap namespace isolation
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     Bubblewrap,
     /// macOS: Seatbelt (sandbox-exec) process isolation
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     Seatbelt,
     /// Windows: Docker container isolation
     #[cfg(target_os = "windows")]

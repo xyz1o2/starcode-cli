@@ -1,5 +1,27 @@
 //! handle_stream_update 的测试。
 
+#[test]
+fn removing_hidden_main_entry_does_not_clamp_detail_scroll_or_total() {
+    let mut state = ChatState::test_fixture();
+    state.chat_history = vec![
+        ChatEntry::assistant("main a"),
+        ChatEntry::assistant("main b"),
+    ];
+    state.virtual_list.resize(2);
+    state.virtual_list.set_height(0, 2);
+    state.virtual_list.set_height(1, 2);
+    state.scroll = 54;
+    state.auto_follow = false;
+    state.total_rendered_lines = 100;
+    state.enter_teammate_view("child");
+    state.scroll = 365;
+    state.total_rendered_lines = 400;
+    super::index_shift::remove_chat_entry_and_shift_indices(&mut state, 0);
+    assert_eq!((state.scroll, state.total_rendered_lines), (365, 400));
+    state.exit_teammate_view();
+    assert_eq!((state.scroll, state.auto_follow), (54, false));
+}
+
 #[tokio::test]
 async fn compaction_command_animation_lasts_until_done_or_error_including_noop() {
     for outcome in ["compressed", "noop", "error"] {
@@ -324,6 +346,7 @@ async fn bash_notifications_render_real_duration_and_results_in_standalone_and_g
             entries: Vec::new(),
             agent_type: Some("BashTask".into()),
             name: None,
+            handoff: None,
         };
         let payload = notification.ui_payload();
         assert!(payload.last_tool_info.is_none());
@@ -499,6 +522,7 @@ fn bash_output_queries_share_the_task_card_without_hiding_errors_or_transcripts(
                 task_description: None,
                 new_sub_entries: Vec::new(),
                 sub_entries_is_snapshot: false,
+                handoff_summary: None,
             },
         );
     };
@@ -1003,6 +1027,7 @@ async fn assert_stream_output_preserves_inserted_entries(output: StreamMessage, 
                     duration_ms: None,
                     new_sub_entries: Vec::new(),
                     sub_entries_is_snapshot: false,
+                    handoff_summary: None,
                 },
                 &tx,
             )
@@ -2222,6 +2247,7 @@ fn sync_agent_results_use_real_identity_and_keep_original_transcript() {
                 task_description: None,
                 new_sub_entries: Vec::new(),
                 sub_entries_is_snapshot: false,
+                handoff_summary: None,
             },
         );
         agent_task::bind_agent_tool_call(&mut state, &call.id, "worker-1");
@@ -2301,6 +2327,7 @@ fn agent_without_task_record_remains_visible_and_shell_groups_stay_separate() {
                 task_description: None,
                 new_sub_entries: Vec::new(),
                 sub_entries_is_snapshot: false,
+                handoff_summary: None,
             },
         );
     }
@@ -2347,6 +2374,7 @@ fn async_launch_result_does_not_reset_progress_or_resurrect_finished_agent() {
                 task_description: None,
                 new_sub_entries: Vec::new(),
                 sub_entries_is_snapshot: false,
+                handoff_summary: None,
             },
         );
         handle_tool_result_message(
@@ -2579,6 +2607,7 @@ fn async_agent_launch_remaps_indices_before_follow_up_updates() {
             task_description: Some("scan".to_string()),
             new_sub_entries: Vec::new(),
             sub_entries_is_snapshot: false,
+            handoff_summary: None,
         },
     );
 
@@ -2617,6 +2646,7 @@ fn tool_result_insert_before_agent_keeps_progress_on_its_own_card() {
             task_description: None,
             new_sub_entries: Vec::new(),
             sub_entries_is_snapshot: false,
+            handoff_summary: None,
         },
     );
     assert_eq!(state.active_agent_tasks["worker-1"].entry_idx, 1);
@@ -2652,6 +2682,7 @@ fn tool_result_insert_before_agent_keeps_progress_on_its_own_card() {
             task_description: None,
             new_sub_entries: Vec::new(),
             sub_entries_is_snapshot: false,
+            handoff_summary: None,
         },
     );
     assert_eq!(state.chat_history[2].agent_tool_use_count, Some(1));
@@ -2940,6 +2971,7 @@ async fn agent_transcript_snapshot_replaces_deltas_and_replay_is_idempotent() {
         entries: vec![ChatEntry::assistant(text), ChatEntry::assistant(text)],
         agent_type: Some("Explore".into()),
         name: None,
+        handoff: None,
     };
     for _ in 0..2 {
         apply_agent_payload(&mut state, notification.ui_payload()).await;
@@ -3106,6 +3138,7 @@ async fn failed_agent_notification_enriches_generic_reason_and_preserves_progres
         entries: Vec::new(),
         agent_type: Some("Explore".into()),
         name: None,
+        handoff: None,
     };
     for _ in 0..2 {
         apply_agent_payload(&mut state, notification.ui_payload()).await;
@@ -3154,6 +3187,7 @@ fn teammate_tool_results_stay_paired_by_call_id_across_updates() {
         task_description: None,
         new_sub_entries,
         sub_entries_is_snapshot: false,
+        handoff_summary: None,
     };
 
     let mut state = ChatState::test_fixture();
@@ -3242,6 +3276,7 @@ fn teammate_result_arriving_before_call_is_repaired_without_losing_text() {
         task_description: None,
         new_sub_entries,
         sub_entries_is_snapshot: false,
+        handoff_summary: None,
     };
     let mut state = ChatState::test_fixture();
     let mut result = ChatEntry::tool_result(
@@ -3288,6 +3323,7 @@ fn completed_background_agent_returns_to_main_and_keeps_history() {
         task_description: None,
         new_sub_entries,
         sub_entries_is_snapshot: false,
+        handoff_summary: None,
     };
     handle_agent_task_update(
         &mut state,
@@ -3346,6 +3382,7 @@ fn failed_background_agent_shows_reason_after_detail_is_closed() {
         task_description: None,
         new_sub_entries: Vec::new(),
         sub_entries_is_snapshot: false,
+        handoff_summary: None,
     };
     handle_agent_task_update(
         &mut state,
@@ -3404,6 +3441,7 @@ fn terminal_agent_does_not_hide_other_running_agents() {
         task_description: None,
         new_sub_entries: Vec::new(),
         sub_entries_is_snapshot: false,
+        handoff_summary: None,
     };
     handle_agent_task_update(
         &mut state,
@@ -3449,6 +3487,7 @@ fn late_background_launch_result_cannot_resurrect_completed_agent() {
         task_description: None,
         new_sub_entries: Vec::new(),
         sub_entries_is_snapshot: false,
+        handoff_summary: None,
     };
     for terminal in [
         crate::types::AgentTaskStatus::Completed,

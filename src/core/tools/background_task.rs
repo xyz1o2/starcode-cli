@@ -55,9 +55,7 @@ impl ToolInvocation for BackgroundTaskInvocation {
             // Check if this is a one-shot task that was already completed
             if params.once.unwrap_or(false) {
                 let completion_file =
-                    config
-                        .storage()
-                        .project_state_path("completed_tasks")
+                    crate::core::utils::paths::star_path(&config.project_root(), "completed_tasks")
                         .join(format!(
                             "{}.done",
                             sanitize_filename(&params.task_description)
@@ -98,14 +96,19 @@ impl ToolInvocation for BackgroundTaskInvocation {
                 Ok(()) => {
                     // If one-shot, create completion marker after successful queue
                     if params.once.unwrap_or(false) {
-                        let completion_dir = config.storage().project_state_path("completed_tasks");
-                        let _ = tokio::fs::create_dir_all(&completion_dir).await;
-                        let completion_file = completion_dir.join(format!(
+                        let completion_file = crate::core::utils::paths::star_path(
+                            &config.project_root(),
+                            "completed_tasks",
+                        )
+                        .join(format!(
                             "{}.done",
                             sanitize_filename(&params.task_description)
                         ));
-                        let _ = tokio::fs::write(&completion_file, chrono::Utc::now().to_string())
-                            .await;
+                        let _ = crate::core::utils::atomic_file::atomic_write_async(
+                            &completion_file,
+                            chrono::Utc::now().to_string().as_bytes(),
+                        )
+                        .await;
                     }
 
                     Ok(ToolResult {

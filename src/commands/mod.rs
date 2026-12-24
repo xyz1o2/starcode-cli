@@ -9,6 +9,7 @@ pub mod config;
 pub mod connect;
 pub mod core;
 pub mod doctor;
+pub mod evolve;
 
 pub mod execution;
 pub mod extended;
@@ -29,6 +30,7 @@ pub mod parity;
 pub mod permissions;
 pub mod plan;
 pub mod plugin;
+pub(crate) mod prompt;
 pub mod provider;
 pub mod remote;
 pub mod skill_doctor;
@@ -88,7 +90,7 @@ pub async fn handle_command(
         }
         "resume" => chat::resume_cmd(ctx, args).await,
         "restore" => utility::undo(ctx, args).await,
-        // /mcp 无参数：打开 MCP 管理弹窗（对标 Claude Code 的 /mcp 设置界面）
+        // /mcp 无参数：打开 MCP 管理弹窗（/mcp 设置界面）
         "mcp" => {
             if args.is_empty() {
                 ctx.state.open_mcp_modal();
@@ -148,7 +150,7 @@ pub async fn handle_command(
         "forget" => compat::forget(ctx, args).await,
         "todos" => compat::tasks(ctx, args).await,
         "tools" => tools::tools(ctx, args).await,
-        // /model 无参数：打开交互式模型选择器（对标 Claude Code /model）。
+        // /model 无参数：打开交互式模型选择器（/model）。
         // 走 clap 的话 bare `/model` 会命中 "missing subcommand"，把一段 usage 报错
         // 塞进聊天记录 —— 而 /model 印出来的提示恰恰是「用 model picker」。
         // 单参数且不是 list/use 时按模型名处理，兑现同一句提示里的 `/model <name>`。
@@ -191,7 +193,7 @@ pub async fn handle_command(
             let args = system::default_subcommand_args("hooks", args);
             hooks_wrapper(ctx, args).await
         }
-        // /plugin 无参数：打开插件管理弹窗（对标 Claude Code /plugin）；
+        // /plugin 无参数：打开插件管理弹窗（/plugin）；
         // 带子命令（install/remove/...）仍走文本命令
         "plugin" => {
             if args.is_empty() {
@@ -221,6 +223,7 @@ pub async fn handle_command(
         "test" => test::run(ctx, args).await,
         "index" => index_ext_wrapper(ctx, args).await,
         "doctor" | "checkup" => doctor::run(ctx, args).await,
+        "evolve" => evolve::run(ctx, args).await,
         "connect" => connect::run(ctx, args).await,
         "deep-link" => features::deep_link(ctx, args).await,
         "teleport" => features::teleport(ctx, args).await,
@@ -356,26 +359,27 @@ async fn dispatch_extended_commands(
     }
 }
 
-/// Conversation / Claude Code parity 命令与别名。
+/// Conversation / parity 命令与别名。
 async fn dispatch_parity_commands(
     name: &str,
     args: &[String],
     ctx: CommandContext<'_>,
 ) -> Option<CommandResult> {
     match name {
-        // ── Conversation (Claude Code parity) ───────────────────
+        // ── Conversation (parity) ───────────────────
         "export" => Some(extended::export_conversation(ctx, args.to_vec()).await),
         "import" => Some(import::run(ctx, args.to_vec()).await),
         "diff" => Some(extended::diff_top(ctx, args.to_vec()).await),
         "files" => Some(extended::files_in_context(ctx, args.to_vec()).await),
         "rewind" | "checkpoint" => Some(extended::rewind(ctx, args.to_vec()).await),
         "rename" => Some(extended::rename_session(ctx, args.to_vec()).await),
-        // ── Claude Code parity: newly implemented commands ──────
+        // ── parity: newly implemented commands ──────
         "add-dir" => Some(extended::add_dir(ctx, args.to_vec()).await),
         "cd" => Some(extended::cd(ctx, args.to_vec()).await),
         "branch" => Some(extended::branch_conversation(ctx, args.to_vec()).await),
         "list-agents" => Some(extended::list_agents(ctx, args.to_vec()).await),
         "subtask" => Some(extended::subtask(ctx, args.to_vec()).await),
+        "subagent" | "sa" => Some(extended::subagent_lifecycle(ctx, args.to_vec()).await),
         "reload-skills" => Some(skills::reload(ctx, args.to_vec()).await),
         "team-onboarding" => Some(team_onboarding::run(ctx, args.to_vec()).await),
         "autocompact" => Some(parity::autocompact(ctx, args.to_vec()).await),
@@ -384,7 +388,7 @@ async fn dispatch_parity_commands(
         "fork" => Some(extended::fork(ctx, args.to_vec()).await),
         "summary" => Some(extended::summary_cmd(ctx, args.to_vec()).await),
         "recap" | "away" | "catchup" => Some(extended::recap(ctx, args.to_vec()).await),
-        // ── 对标 Claude Code：parity.rs 里补齐的实现 ─────────────────────
+        // ── parity.rs 里补齐的实现 ─────────────────────
         "env" => Some(parity::env(ctx, args.to_vec()).await),
         "lens" => Some(parity::lens(ctx, args.to_vec()).await),
         "release-notes" => Some(parity::release_notes(ctx, args.to_vec()).await),
@@ -449,7 +453,7 @@ async fn dispatch_parity_commands(
         "btw" => Some(parity::btw(ctx, args).await),
         "think-back" => Some(parity::think_back(ctx, args).await),
         "weekly-report" => Some(parity::weekly_report(ctx, args).await),
-        // ── 对标 Claude Code 的别名 / 补齐命令（command gaps）─────────────
+        // ── 别名 / 补齐命令（command gaps）─────────────
         "continue" => Some(chat::continue_cmd(ctx, args.to_vec()).await),
         "quit" => Some(core::exit(ctx, args.to_vec()).await),
         "hist" => Some(parity::history(ctx, args.to_vec()).await),
@@ -797,67 +801,40 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
 
     let message = match sub_cmd {
         "on" | "enable" => {
-            ctx.state.sandbox_enabled = true;
-            if crate::core::sandbox::SandboxManager::is_available() {
-                "Sandbox enabled\n\nSandbox will isolate file system and network access for command execution.".to_string()
-            } else {
-                let help = crate::core::sandbox::SandboxManager::get_installation_help();
-                format!(
-                    "Sandbox not available\n\n{}\n\nPlease follow the steps above to install and try again.",
-                    help.join("\n")
-                )
+            let Some(session) = ctx.state.sandbox_session.clone() else {
+                push_msg_to_ctx(ctx, crate::core::i18n::t1("sandbox.not_initialized"));
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || session.set_enabled(true)).await {
+                Ok(Ok(())) => {
+                    ctx.state.sandbox_enabled = true;
+                    crate::core::i18n::t1("sandbox.enabled")
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => error.to_string(),
             }
         }
         "off" | "disable" => {
+            if let Some(session) = &ctx.state.sandbox_session {
+                session
+                    .set_enabled(false)
+                    .map_err(|error| error.to_string())?;
+            }
             ctx.state.sandbox_enabled = false;
-            "Sandbox disabled\n\nCommands will execute directly without isolation protection."
-                .to_string()
+            crate::core::i18n::t1("sandbox.disabled")
         }
-        "help" | "install" => {
-            let help = crate::core::sandbox::SandboxManager::get_installation_help();
-            help.join("\n")
-        }
+        "help" | "install" => crate::core::i18n::t1("sandbox.help"),
         _ => {
-            let enabled = ctx.state.sandbox_enabled;
-            let available = crate::core::sandbox::SandboxManager::is_available();
-
-            let mode = if available {
-                #[cfg(target_os = "linux")]
-                {
-                    "bubblewrap (Linux 命名空间隔离)"
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    "Seatbelt (macOS 进程隔离)"
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    "WSL2 + bubblewrap (Linux 子系统)"
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-                {
-                    "不支持"
-                }
+            if ctx
+                .state
+                .sandbox_session
+                .as_ref()
+                .is_some_and(|session| session.enabled())
+            {
+                crate::core::i18n::t1("sandbox.enabled")
             } else {
-                "不可用"
-            };
-
-            let help_hint = if !available {
-                "\n\n使用 /sandbox help 查看安装指南"
-            } else {
-                ""
-            };
-
-            format!(
-                "沙箱状态\n\n状态: {}\n模式: {}{}",
-                if enabled {
-                    "已启用 "
-                } else {
-                    "已禁用 ⭕"
-                },
-                mode,
-                help_hint
-            )
+                crate::core::i18n::t1("sandbox.disabled")
+            }
         }
     };
 
@@ -867,6 +844,52 @@ async fn sandbox_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod sandbox_command_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn enable_without_runtime_does_not_claim_success() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        sandbox_wrapper(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec!["on".into()],
+        )
+        .await
+        .expect("command");
+        assert!(!state.sandbox_enabled);
+        assert_eq!(
+            state.chat_history.last().expect("report").content,
+            crate::core::i18n::t1("sandbox.not_initialized")
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_updates_the_execution_handle() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let session = crate::core::sandbox::session::SessionSandbox::default();
+        session.require_enabled();
+        state.sandbox_session = Some(session.clone());
+        state.sandbox_enabled = true;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        sandbox_wrapper(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            vec!["off".into()],
+        )
+        .await
+        .expect("command");
+        assert!(!session.enabled());
+        assert!(!state.sandbox_enabled);
+    }
 }
 
 /// 参数采用 JSON 数组传给回合内技能分派，不再次按空白或 shell 规则拆分。

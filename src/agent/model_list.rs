@@ -422,7 +422,7 @@ pub async fn list_models_with_mode(
     let mut active_pid_for_list: Option<String> = None;
     let list_result = {
         // 客户端可能指着一个**不在 store 里**的内建 provider（目前只有兼容层合成
-        // 的 `claude-code`）：端点由那份外部配置决定，这时必须直接用客户端去拉，
+        // 的兼容层 provider）：端点由那份外部配置决定，这时必须直接用客户端去拉，
         // 不能退回 store 里的 active provider —— 那会把 A 的模型贴上 B 的标签。
         let client_virtual_pid = star_client
             .provider_id

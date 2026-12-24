@@ -60,7 +60,7 @@ fn register_core_file_tools(
         )));
     }
 
-    // Read 只以注册名 "Read" 注册一次（对标 Claude Code：无别名）。
+    // Read 只以注册名 "Read" 注册一次（无别名）。
     // selection 配置里若还写着旧的 "view_file" 键，下面按注册名兜底。
     if is_core_tool_enabled(selection_config, "Read")
         || is_core_tool_enabled(selection_config, "view_file")
@@ -110,7 +110,7 @@ fn register_core_command_tools(
     }
 
     // `Bash` 与 `TodoWrite` 在 agent_runtime 注册（需要 LLM client 等重装配）。
-    // 对标 Claude Code：内置工具名即唯一名，不再有别名，见
+    // 内置工具名即唯一名，不再有别名，见
     // `core::tools::constants::canonical_tool_name`。
 }
 

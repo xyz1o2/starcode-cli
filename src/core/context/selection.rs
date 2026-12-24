@@ -96,7 +96,10 @@ impl ContextMatcher {
         features.directory_structure = self.analyze_directory_structure(project_path).await?;
 
         // 5. Git历史分析
-        if project_path.join(".git").exists() {
+        if project_path
+            .join(crate::core::utils::paths::GIT_DIR)
+            .exists()
+        {
             features.git_history = Some(self.analyze_git_history(project_path).await?);
         }
 
@@ -228,7 +231,9 @@ impl ContextMatcher {
                 if let Ok(ft) = entry.file_type().await {
                     if ft.is_dir() {
                         if let Some(name) = entry.file_name().to_str() {
-                            if !name.starts_with('.') && name != "target" && name != "node_modules"
+                            if !name.starts_with('.')
+                                && name != crate::core::utils::paths::TARGET_DIR
+                                && name != crate::core::utils::paths::NODE_MODULES_DIR
                             {
                                 dirs.push(name.to_string());
                             }

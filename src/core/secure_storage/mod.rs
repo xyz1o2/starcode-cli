@@ -1,6 +1,5 @@
 /// 安全存储系统
 ///
-/// 对标claude-code-main的src/utils/secureStorage/
 /// 提供安全的凭证存储功能
 pub mod fallback;
 pub mod keychain;
@@ -93,10 +92,12 @@ impl SecureStorageManager {
         let storage: Box<dyn SecureStorage> = match config.backend {
             StorageBackend::Keychain => Box::new(KeychainStorage::new()),
             StorageBackend::PlainText => {
-                let path = config
-                    .storage_path
-                    .clone()
-                    .unwrap_or_else(|| "~/.star/secure_storage.json".to_string());
+                let path = config.storage_path.clone().unwrap_or_else(|| {
+                    crate::core::config::storage::Storage::global_star_dir()
+                        .join("secure_storage.json")
+                        .to_string_lossy()
+                        .into_owned()
+                });
                 Box::new(PlainTextStorage::new(&path))
             }
             StorageBackend::Auto => {
@@ -105,10 +106,12 @@ impl SecureStorageManager {
                 if keychain.is_available() {
                     Box::new(keychain)
                 } else {
-                    let path = config
-                        .storage_path
-                        .clone()
-                        .unwrap_or_else(|| "~/.star/secure_storage.json".to_string());
+                    let path = config.storage_path.clone().unwrap_or_else(|| {
+                        crate::core::config::storage::Storage::global_star_dir()
+                            .join("secure_storage.json")
+                            .to_string_lossy()
+                            .into_owned()
+                    });
                     Box::new(PlainTextStorage::new(&path))
                 }
             }

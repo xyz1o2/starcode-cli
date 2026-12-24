@@ -1,6 +1,5 @@
 /// 回退存储
 ///
-/// 对标claude-code-main的fallbackStorage.ts
 use super::types::{SecureStorage, StorageError};
 
 /// 回退存储

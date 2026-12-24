@@ -195,12 +195,33 @@ fn mark_system_content(message: &mut serde_json::Value) -> bool {
 #[derive(Clone, Debug)]
 pub struct PatchTransport<H> {
     inner: H,
-    enabled: bool,
+    patch: CachePatch,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CachePatch {
+    None,
+    OpenAiCompatible,
+    AnthropicStableSystemPrefix,
 }
 
 impl<H> PatchTransport<H> {
     pub fn new(inner: H, enabled: bool) -> Self {
-        Self { inner, enabled }
+        Self {
+            inner,
+            patch: if enabled {
+                CachePatch::OpenAiCompatible
+            } else {
+                CachePatch::None
+            },
+        }
+    }
+
+    pub fn anthropic_stable_system_prefix(inner: H) -> Self {
+        Self {
+            inner,
+            patch: CachePatch::AnthropicStableSystemPrefix,
+        }
     }
 }
 
@@ -211,8 +232,8 @@ where
     H: Transport<W>,
 {
     fn send(&self, mut payload: Encoded, exchange: Exchange) -> Opening<W::Frame> {
-        if self.enabled {
-            if let Err(error) = patch_request(&mut payload.request) {
+        if !matches!(self.patch, CachePatch::None) {
+            if let Err(error) = patch_request(&mut payload.request, self.patch) {
                 // 编码期失败（JSON 坏体）走 Opening 失败路径，与 wire 的
                 // EncodeError 同语义。
                 return Opening::failed(rig_core::error::ProviderError::request(error));
@@ -224,7 +245,10 @@ where
 
 /// 解出 `Encoded.request` 的 JSON body → 打点 → 装回 bytes。
 /// method / uri / headers / extensions 经 `into_parts` 原样保留 —— 只换 body。
-fn patch_request(request: &mut rig_core::http_client::Request<Body>) -> Result<(), String> {
+fn patch_request(
+    request: &mut rig_core::http_client::Request<Body>,
+    patch: CachePatch,
+) -> Result<(), String> {
     let taken = std::mem::replace(request, rig_core::http_client::Request::new(Body::empty()));
     let (parts, body) = taken.into_parts();
     let body = match body {
@@ -239,11 +263,39 @@ fn patch_request(request: &mut rig_core::http_client::Request<Body>) -> Result<(
     let byte_vec: Vec<u8> = body;
     let mut value: serde_json::Value = serde_json::from_slice(&byte_vec)
         .map_err(|e| format!("patching cache breakpoints: chat body is not JSON: {e}"))?;
-    apply_cache_breakpoints(&mut value);
+    match patch {
+        CachePatch::OpenAiCompatible => apply_cache_breakpoints(&mut value),
+        CachePatch::AnthropicStableSystemPrefix => apply_anthropic_stable_system_prefix(&mut value),
+        CachePatch::None => {}
+    }
     let patched = serde_json::to_vec(&value)
         .map_err(|e| format!("patching cache breakpoints: re-serialize body: {e}"))?;
     *request = rig_core::http_client::Request::from_parts(parts, Body::Bytes(patched));
     Ok(())
+}
+
+/// rig 0.46 的 manual caching 默认给最后一个 system block 加断点。StarCode
+/// 的最后一个 block 是每轮可变的准静态后缀；把它移到首个稳定 system block，
+/// 保留 rig 在 tools 和会话尾部加的断点。
+pub(super) fn apply_anthropic_stable_system_prefix(body: &mut serde_json::Value) {
+    let Some(system) = body
+        .get_mut("system")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for block in system
+        .iter_mut()
+        .filter_map(serde_json::Value::as_object_mut)
+    {
+        block.remove("cache_control");
+    }
+    if let Some(first) = system
+        .first_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        first.insert("cache_control".to_string(), ephemeral());
+    }
 }
 
 /// 打好断点的 HTTP transport：先包项目的 reqwest::Client 成 rig 的
@@ -257,6 +309,18 @@ pub fn patched_transport(
 ) -> PatchTransport<rig_core::http_client::DynHttpClient> {
     let http = rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(client));
     PatchTransport::new(http, enabled)
+}
+
+pub fn patched_anthropic_transport(
+    client: reqwest::Client,
+    enabled: bool,
+) -> PatchTransport<rig_core::http_client::DynHttpClient> {
+    let http = rig_core::http_client::DynHttpClient::new(rig_reqwest::ReqwestClient::from(client));
+    if enabled {
+        PatchTransport::anthropic_stable_system_prefix(http)
+    } else {
+        PatchTransport::new(http, false)
+    }
 }
 
 // 编码失败路径的类型。
@@ -294,6 +358,33 @@ mod tests {
         );
         // 文本本身不能被改动。
         assert_eq!(body["messages"][0]["content"][0]["text"], "x");
+    }
+
+    #[test]
+    fn anthropic_breakpoint_stays_on_static_system_prefix() {
+        let mut body = json!({
+            "system": [
+                {"type":"text", "text":"static instructions"},
+                {"type":"text", "text":"daily project context", "cache_control":{"type":"ephemeral"}}
+            ],
+            "tools": [{"name":"Read", "cache_control":{"type":"ephemeral"}}],
+            "messages": [{"role":"user", "content":[{"type":"text", "text":"today", "cache_control":{"type":"ephemeral"}}]}]
+        });
+        apply_anthropic_stable_system_prefix(&mut body);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert!(body["system"][1].get("cache_control").is_none());
+        assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+    }
+
+    #[test]
+    fn anthropic_breakpoint_is_stable_with_a_single_system_block() {
+        let mut body = json!({"system":[{"type":"text", "text":"static"}]});
+        apply_anthropic_stable_system_prefix(&mut body);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
     }
 
     #[test]

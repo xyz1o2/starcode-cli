@@ -25,7 +25,7 @@ fn sep() -> Span<'static> {
     Span::styled(SEP, crate::ui::themes::theme::muted_style())
 }
 
-/// 审批模式的**状态栏指示段**（对标 Claude Code 的 mode indicator）。
+/// 审批模式的**状态栏指示段**（mode indicator）。
 ///
 /// # 为什么提到这里
 ///
@@ -49,14 +49,14 @@ pub(crate) fn approval_mode_span(
         ),
         ApprovalMode::Plan => ("⏸ plan".to_string(), Style::default().fg(theme.info)),
         ApprovalMode::BypassPermissions => (
-            // 对标 Claude Code 的状态栏文案。
+            // 状态栏文案。
             "⏵⏵ bypass permissions on".to_string(),
             Style::default()
                 .fg(theme.error)
                 .add_modifier(Modifier::BOLD),
         ),
         ApprovalMode::DontAsk => (
-            // dontAsk 档：不适用 CC 的状态栏 emoji（那是交互档位的），用 强调
+            // dontAsk 档：不适用状态栏 emoji（那是交互档位的），用强调
             // 「会拦」。颜色与 bypass 同为警示红但不加粗。
             "dont-ask".to_string(),
             Style::default().fg(theme.error),
@@ -112,7 +112,7 @@ const INTERRUPT_HINT_MIN_WIDTH: u16 = 72;
 /// 和"工具是否 stall"这类与功能无关的时间条件，等于让用户凭猜决定按哪个键。
 ///
 /// 两个键其实都生效（`input.rs` 的 Esc 与 Ctrl+C 都发 `AgentRequest::Abort`），
-/// 所以这不是能力问题而是文案问题。这里统一采用 Claude Code 的写法：小写
+/// 所以这不是能力问题而是文案问题。这里统一采用小写写法：
 /// `esc`，放在行尾当 footer 提示（官方 statusline 文档把 `esc to interrupt`
 /// 归在 "footer keyboard hints" 一类）。
 fn interrupt_hint() -> String {
@@ -548,7 +548,7 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         ));
     }
 
-    // 4) 思考结束后的回顾标签（对标 Claude Code `thought for Xs`），驻留 2 秒
+    // 4) 思考结束后的回顾标签（`thought for Xs`），驻留 2 秒
     //    后随 spinner 行一起消失。
     //
     //    这是过去时记录，不是实时声明，所以**保留**：思考正文短到不成块时
@@ -564,7 +564,7 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         }
     }
 
-    // 5) token 用量（对标 Claude Code `↓ 8.7k tokens`）：回合累计口径 ——
+    // 5) token 用量（`↓ 8.7k tokens`）：回合累计口径 ——
     //    逐响应 total_tokens 求和（prompt+completion+cache），工具循环里每完成一
     //    轮就涨一格，随回合实时变化。`token_usage` 是最近一次响应的上下文口径，
     //    由 token_warning_line 负责，两套数字不混用。
@@ -587,7 +587,7 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         spans.push(Span::styled(" (", paren));
         spans.extend(meta);
         // 中断提示放在**行尾**。它是一次性的操作指引，不是状态；夹在状态中间会让
-        // 后面还在追加的元数据跑到它后面去，行尾就不再是行尾了。Claude Code 也是
+        // 后面还在追加的元数据跑到它后面去，行尾就不再是行尾了。也是
         // 把它当 footer 提示放在最后。
         if show_hint {
             spans.push(meta_sep());
@@ -599,7 +599,7 @@ pub fn processing_spinner_line(state: &ChatState, width: u16) -> Vec<ratatui::te
         spans.push(Span::styled(")", paren));
     }
 
-    // 对标 Claude Code：spinner 行只显示动词 + 耗时，不显示模型名。
+    // spinner 行只显示动词 + 耗时，不显示模型名。
     // 模型名由底部状态栏（build_status_spans 的 "⊙ model"）负责展示。
 
     // 复用固定留白行，正文与 spinner 的动词对齐；缩进也计入窄屏宽度预算。
@@ -686,7 +686,7 @@ pub fn token_warning_line(state: &ChatState) -> Vec<ratatui::text::Line<'static>
             )
         }
     } else if auto_compact_enabled {
-        // 对齐 Claude Code 的 "Autocompact will trigger soon" 提示措辞：
+        // "Autocompact will trigger soon" 提示措辞：
         // 告诉用户压缩即将发生、会丢弃旧消息，并给出去手动 /compact 保内容的出口。
         // 压缩一旦触发旧消息就没了，所以同时给出 /clear（别名 /new）这条"不压缩、
         // 直接开新会话"的出口 —— 两者是不同取舍，用户需要都看得到。
@@ -743,7 +743,7 @@ fn format_token_count(n: u32) -> String {
 
 /// 状态栏显示的「上下文输入侧 token 数」。
 ///
-/// 对标 Claude Code 的 `input + cache_creation + cache_read`，但不能照着三项相加：
+/// `input + cache_creation + cache_read`，但不能照着三项相加：
 /// 两种 provider 语义相反——Anthropic 的 `input_tokens` 不含缓存读，三项相加才是
 /// 输入侧；OpenAI/DeepSeek 的 `prompt_tokens` 已含缓存命中（`cached_tokens` 是其
 /// 子集），再相加会重复计算。唯一在两侧都成立的表达式是 `total - completion`：
@@ -877,7 +877,7 @@ pub fn status_model(state: &ChatState) -> (String, bool) {
 
 /// Build the styled spans for the status bar (shared by both renderers).
 /// Width-aware: narrow terminals progressively hide less important sections
-/// (Claude Code hides token counts / countdowns below 60 columns).
+/// (hides token counts / countdowns below 60 columns).
 fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     let viewing_main = state.viewing_agent_task_id.is_none();
     let compact = width < 60;
@@ -1064,7 +1064,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     }
 
     // ── 5. Cost + elapsed ────────────────────────────────────────────────────
-    // 对标 Claude Code 状态栏的 running cost & duration。成本已由 stream.rs 累计
+    // 状态栏的 running cost & duration。成本已由 stream.rs 累计
     // 到 state.total_cost。成本为 0（尚未产生 usage）时只显示耗时。
     //
     // 计时口径：**回合进行中显示本回合耗时，回合之间显示会话时长**。
@@ -1089,7 +1089,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
         spans.push(Span::styled(elapsed, Style::default().fg(theme.inactive)));
     }
 
-    // ── 5a. Offline indicator（对标 Claude Code /network 状态指示）──────────
+    // ── 5a. Offline indicator（/network 状态指示）──────────
     if !compact && state.network_offline {
         spans.push(sep());
         spans.push(Span::styled("OFFLINE", Style::default().fg(theme.warning)));
@@ -1108,7 +1108,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
         }
     }
 
-    // ── 6. Approval mode (always visible,对标 Claude Code mode indicator) ────
+    // ── 6. Approval mode (always visible,mode indicator) ────
     {
         spans.push(sep());
         spans.push(approval_mode_span(&state.approval_mode, theme));
@@ -1118,7 +1118,7 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
     //
     // 只要模型有思考开关就一直显示，包括默认的 Off。原来是"非默认才显示"，而默认恰好
     // 是 Off —— 于是没人动过档位时状态栏、抬头、通知全是空的，用户找不到"调思考深度的
-    // UI 在哪"。对标 Claude Code：档位常驻显示，只在模型不支持思考时才隐藏。
+    // UI 在哪"。档位常驻显示，只在模型不支持思考时才隐藏。
     if !compact && crate::core::config::models::supports_thinking_ui(&state.current_model) {
         spans.push(sep());
         spans.push(Span::styled(
@@ -1166,17 +1166,10 @@ fn build_status_spans(state: &ChatState, width: u16) -> Vec<Span<'static>> {
         ));
     }
 
-    // ── 7. Sandbox indicator (only when unavailable — warning state) ──────────
+    // 沙箱状态来自执行侧，不在 render 路径启动依赖探测。
     if state.sandbox_enabled {
-        // 探测结果缓存：Windows 上首次探测要 spawn `wsl` 子进程（300ms~2s），
-        // 每帧重探测会把渲染线程拖垮。见 ChatState::sandbox_available。
-        let avail = state
-            .sandbox_available
-            .get_or_init(crate::core::sandbox::SandboxManager::is_available);
-        if !avail {
-            spans.push(sep());
-            spans.push(Span::styled("[!SBX]", Style::default().fg(theme.warning)));
-        }
+        spans.push(sep());
+        spans.push(Span::styled("[SBX]", Style::default().fg(theme.info)));
     }
 
     // ── 8. Tasks summary (when panel is hidden) ──────────────────────────────

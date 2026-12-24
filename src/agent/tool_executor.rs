@@ -80,7 +80,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// 门闸有**两道**：策略层（兜底 `AskUser` / 规则 / 授权）与工具层
 /// （`should_confirm_execute`）。这两道问的是同一件事 —— 「这次调用要不要
-/// 放行」。Claude Code 只有**一道**门：官方 issue #37518 里明确说，
+/// 放行」。只有**一道**门：官方 issue #37518 里明确说，
 /// VS Code 扩展多出来的那道「看 diff 再批准」是
 /// *"an additional approval gate that runs **independently** of your allow
 /// rules"*，并且指出 CLI 版本没有这个问题。
@@ -540,6 +540,7 @@ impl ToolExecutor {
         if let Ok(effort) = self.agent_parent_thinking_effort.read() {
             invocation.set_agent_parent_thinking_effort(effort.clone());
         }
+        invocation.set_agent_parent_config(&self.config);
     }
 
     /// 子代理的显式工具集合必须在 schema 与执行入口使用相同判据。
@@ -1851,10 +1852,17 @@ impl ToolExecutor {
             // --- Cache Logic: Read ---
             let is_readonly = self.is_tool_read_only(name);
             let global_state = self.tool_registry.get_config().runtime_global_state();
-            let cache_key = if is_readonly && self.read_only_tool_cache_enabled {
+            // 管理查询必须读取远端现状；其它工具缓存随 registry 代数失效。
+            let cache_key = if is_readonly
+                && self.read_only_tool_cache_enabled
+                && !is_mcp_management_tool(name)
+            {
                 let root = self.config.agent_working_dir();
                 let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-                Some(serde_json::json!([root, name, args]).to_string())
+                Some(
+                    serde_json::json!([root, self.tool_registry.generation(), name, args])
+                        .to_string(),
+                )
             } else {
                 None
             };
@@ -2084,75 +2092,7 @@ impl ToolExecutor {
                                 Err(e) => return Self::error_result(e),
                             };
 
-                            // Check for sandbox restriction and auto-retry without sandbox
-                            if !first_result.success {
-                                if let Some(ref data) = first_result.data {
-                                    if let Some(should_retry) =
-                                        data.get("should_retry_without_sandbox")
-                                    {
-                                        if should_retry.as_bool().unwrap_or(false) {
-                                            crate::utils::logging::append_debug_log_line(
-                                             &format!("Sandbox restriction detected, retrying without sandbox for {}", name)
-                                         );
-
-                                            // Re-execute with sandbox disabled
-                                            let retry_args = if name == "Bash" {
-                                                let mut map =
-                                                    args.as_object().cloned().unwrap_or_default();
-                                                map.insert(
-                                                    "dangerously_disable_sandbox".to_string(),
-                                                    serde_json::json!(true),
-                                                );
-                                                serde_json::Value::Object(map)
-                                            } else {
-                                                args.clone()
-                                            };
-
-                                            // Create new invocation with modified args
-                                            if let Some(tool) = self.tool_registry.get_tool(name) {
-                                                if let Ok(retry_invocation) =
-                                                    tool.create_invocation(retry_args)
-                                                {
-                                                    match Self::with_watchdog(
-                                                        name,
-                                                        retry_invocation.manages_execution_budget(),
-                                                        retry_invocation.execute(
-                                                            abort_signal.as_ref(),
-                                                            update_output,
-                                                        ),
-                                                    )
-                                                    .await
-                                                    {
-                                                        Ok(retry_result) => {
-                                                            return ToolResult {
-                                                                success: retry_result
-                                                                    .error
-                                                                    .is_none(),
-                                                                output: Some(
-                                                                    retry_result
-                                                                        .return_display
-                                                                        .unwrap_or(
-                                                                            retry_result.output,
-                                                                        ),
-                                                                ),
-                                                                error: retry_result
-                                                                    .error
-                                                                    .map(|e| e.message),
-                                                                data: retry_result.data,
-                                                                llm_content: None,
-                                                            };
-                                                        }
-                                                        Err(e) => {
-                                                            return Self::error_result(e);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
+                            // 隔离失败保持失败；不得绕过 gate 自动以降低保护的参数重跑。
                             first_result
                         }
                     }
@@ -2182,9 +2122,25 @@ impl ToolExecutor {
                     }
                 }
                 if is_mcp_management_tool(name) {
-                    execute_mcp_management_tool(&self.tool_registry, name, &args).await
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(65),
+                        execute_mcp_management_tool(&self.tool_registry, name, &args),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Self::error_result(
+                            "MCP management operation timed out; remote outcome is unknown".into(),
+                        ),
+                    }
                 } else {
-                    execute_mcp_dynamic_tool(&self.config, name, &args, abort_signal.as_ref()).await
+                    execute_mcp_dynamic_tool(
+                        &self.tool_registry,
+                        name,
+                        &args,
+                        abort_signal.as_ref(),
+                    )
+                    .await
                 }
             } else {
                 Self::error_result(format!("Unknown tool: {}", name).into())
@@ -3005,11 +2961,24 @@ fn prune_schema_value(value: &Value, depth: usize, max_desc_chars: usize) -> Val
                 out.insert("format".to_string(), Value::String(format.to_string()));
             }
 
-            if let Some(enum_values) = map.get("enum").and_then(|v| v.as_array()) {
-                out.insert(
-                    "enum".to_string(),
-                    Value::Array(enum_values.iter().take(16).cloned().collect()),
-                );
+            for key in [
+                "enum",
+                "const",
+                "minItems",
+                "maxItems",
+                "uniqueItems",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+                "minLength",
+                "maxLength",
+                "pattern",
+            ] {
+                if let Some(constraint) = map.get(key) {
+                    out.insert(key.to_owned(), constraint.clone());
+                }
             }
 
             if let Some(items) = map.get("items") {
@@ -3060,7 +3029,6 @@ fn prune_schema_value(value: &Value, depth: usize, max_desc_chars: usize) -> Val
                         Value::Array(
                             variants
                                 .iter()
-                                .take(4)
                                 .map(|variant| {
                                     prune_schema_value(
                                         variant,
@@ -3592,33 +3560,27 @@ async fn execute_mcp_management_tool(
             }
         }
         "McpRefresh" => {
-            if let Err(e) = mcp_manager.initialize_mcp_servers().await {
-                return ToolResult {
-                    success: false,
-                    output: None,
-                    error: Some(e.to_string()),
+            match crate::tools::mcp_tool::refresh_runtime(
+                &mcp_manager,
+                Some(tool_registry),
+                &config.project_root(),
+            )
+            .await
+            {
+                Ok(()) => ToolResult {
+                    success: true,
+                    output: Some("MCP tools refreshed".into()),
+                    error: None,
                     data: None,
                     llm_content: None,
-                };
-            }
-
-            let errors = mcp_manager.discover_all().await;
-            let server_count = mcp_manager.list_server_names().await.len();
-            let payload = serde_json::json!({
-                "serverCount": server_count,
-                "errors": errors,
-            });
-            ToolResult {
-                success: payload["errors"]
-                    .as_object()
-                    .map(|m| m.is_empty())
-                    .unwrap_or(true),
-                output: Some(
-                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
-                ),
-                error: None,
-                data: Some(payload),
-                llm_content: None,
+                },
+                Err(error) => ToolResult {
+                    success: false,
+                    output: None,
+                    error: Some(error.to_string()),
+                    data: None,
+                    llm_content: None,
+                },
             }
         }
         "McpListResources" => {
@@ -3769,11 +3731,12 @@ async fn execute_mcp_management_tool(
 }
 
 async fn execute_mcp_dynamic_tool(
-    config: &crate::core::config::Config,
+    tool_registry: &Arc<ToolRegistry>,
     name: &str,
     args: &Value,
-    abort_signal: Option<&tokio_util::sync::CancellationToken>,
+    signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> ToolResult {
+    let config = tool_registry.get_config();
     let Some(mcp_manager) = config.runtime_mcp_manager() else {
         return ToolResult {
             success: false,
@@ -3786,7 +3749,7 @@ async fn execute_mcp_dynamic_tool(
 
     // 拆名必须走 `core::mcp` 的唯一入口，并且在**有注册表的地方**按注册表
     // 消歧：普通 server 真叫 `plugin_x_y` 时，前缀猜名会错还原成
-    // `plugin:x:y`（见 docs/mcp-plugin-skill-line-issues.zh-CN.md §2 P0-1
+    // `plugin:x:y`（见 docs/archive/mcp-plugin-skill-line-issues.zh-CN.md §2 P0-1
     // / P0-2）—— manager 的 `split_mcp_tool_name` 谁在册用谁。
     let Some((server, tool)) = mcp_manager.split_mcp_tool_name(name).await else {
         return ToolResult {
@@ -3804,69 +3767,39 @@ async fn execute_mcp_dynamic_tool(
         args.clone()
     };
 
-    let handle = match mcp_manager
-        .call_tool_cancellable(&server, &tool, arg_payload)
-        .await
-    {
-        Ok(handle) => handle,
-        Err(error) => {
-            return finish_mcp_result(Err(error), config, name, abort_signal).await;
-        }
-    };
-
-    let request_id = handle.id();
-    let task_id = format!("mcp:{}:{}", server, request_id);
-    let owner = config.run_identity(task_id.clone(), None);
-    if let Some(registry) = config.runtime_run_registry() {
-        registry.register(owner.clone(), crate::core::run_identity::RunKind::Mcp);
-    }
-    if let Some(requests) = config.runtime_mcp_requests() {
-        requests
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(task_id.clone(), (server.clone(), request_id));
-    }
-
-    let result = handle.wait().await;
-
-    if let Some(requests) = config.runtime_mcp_requests() {
-        requests
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&task_id);
-    }
-    if let Some(registry) = config.runtime_run_registry() {
-        registry.forget(&task_id, &owner);
-    }
-
-    finish_mcp_result(result, config, name, abort_signal).await
-}
-
-async fn finish_mcp_result(
-    result: Result<Value, crate::core::mcp::types::McpError>,
-    config: &crate::core::config::Config,
-    name: &str,
-    abort_signal: Option<&tokio_util::sync::CancellationToken>,
-) -> ToolResult {
-    let prepared = crate::core::mcp::result_output::prepare_result(
-        result,
-        crate::core::mcp::result_output::ResultView::Json,
-        Some(config.storage()),
-        name,
-        abort_signal,
+    let result = crate::tools::mcp_tool::call_registered(
+        &mcp_manager,
+        &server,
+        &tool,
+        arg_payload,
+        signal,
+        Some(&config),
+        None,
     )
     .await;
-    let error = prepared.error.map(|error| error.message);
-    ToolResult {
-        success: error.is_none(),
-        output: if error.is_none() {
-            Some(prepared.output)
-        } else {
-            None
+
+    match result {
+        Ok(value) => {
+            let output = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+            let is_error = value
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            ToolResult {
+                success: !is_error,
+                output: if is_error { None } else { Some(output.clone()) },
+                error: if is_error { Some(output) } else { None },
+                data: Some(value),
+                llm_content: None,
+            }
+        }
+        Err(e) => ToolResult {
+            success: false,
+            output: None,
+            error: Some(e.to_string()),
+            data: None,
+            llm_content: None,
         },
-        error,
-        data: prepared.data,
-        llm_content: None,
     }
 }
 
@@ -4627,6 +4560,139 @@ mod tests {
             "cached content must not bypass a new denial"
         );
         assert!(!denied.display_output().contains("child content"));
+    }
+
+    fn auto_bash_gate(
+        rules: Vec<crate::core::policy::PolicyRule>,
+    ) -> (ToolExecutor, Arc<MessageBus>, tempfile::TempDir) {
+        use crate::core::policy::{ApprovalMode, PolicyEngineConfig};
+        use crate::core::tools::shell::ShellTool;
+        let (executor, bus, _, temp) = hook_gate(PolicyEngineConfig {
+            approval_mode: Some(ApprovalMode::Auto),
+            rules: Some(rules),
+            ..Default::default()
+        });
+        executor
+            .tool_registry
+            .register_tool(Arc::new(ShellTool::new(executor.config.clone(), None)));
+        (executor, bus, temp)
+    }
+
+    const READONLY_GIT_CHAIN: &str = r#"git status --short && echo "---" && git log --oneline -3"#;
+
+    /// Auto 无分类器时，通过真实 Bash 执行带分隔文本的只读 Git 命令链。
+    #[tokio::test]
+    async fn auto_readonly_bash_chain_runs_without_a_prompt() {
+        let (executor, bus, temp) = auto_bash_gate(vec![]);
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "fixture-commit",
+            ],
+        ] {
+            let mut git = tokio::process::Command::new("git");
+            crate::agent::worktree::clear_git_repository_env(&mut git);
+            let output = git
+                .current_dir(temp.path())
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let mut events = bus.subscribe();
+        let responder = tokio::spawn(respond_to_each_confirmation(
+            bus,
+            vec![crate::types::ToolConfirmationOutcome::Cancel],
+        ));
+        let call = StarToolCall {
+            id: "readonly-chain".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Bash".into(),
+                arguments: json!({"command": READONLY_GIT_CHAIN}).to_string(),
+            },
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            executor.execute(&call, None, None),
+        )
+        .await
+        .expect("Bash must not wait for a decision");
+        responder.abort();
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, Message::ToolConfirmationRequest(_)));
+        }
+        assert!(result.success, "{result:?}");
+        let display = result.display_output();
+        assert!(display.lines().any(|line| line == "---"), "{display}");
+        assert!(display.contains("fixture-commit"), "{display}");
+    }
+
+    #[tokio::test]
+    async fn bash_session_approval_skips_repeat_prompts_and_preserves_explicit_ask_reason() {
+        use crate::core::policy::PolicyRule;
+        use crate::core::tools::tools::CommandApproval;
+        use crate::types::ToolConfirmationOutcome::{AllowSession, Cancel};
+
+        let (executor, bus, temp) = auto_bash_gate(vec![PolicyRule {
+            tool_name: Some("Bash".into()),
+            args_pattern: Some("git log".into()),
+            decision: PolicyDecision::AskUser,
+            priority: None,
+            modes: None,
+            allow_redirection: None,
+        }]);
+        let approval = InvocationCommandApproval {
+            executor: &executor,
+            originating_tool_call_id: "session-approval",
+        };
+        let mut events = bus.subscribe();
+        let responder = tokio::spawn(respond_to_each_confirmation(
+            bus,
+            vec![AllowSession, Cancel],
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..2 {
+                approval
+                    .approve_command("echo note > note.txt", temp.path(), None)
+                    .await
+                    .unwrap();
+            }
+            assert!(approval
+                .approve_command(READONLY_GIT_CHAIN, temp.path(), None)
+                .await
+                .is_err());
+        })
+        .await
+        .unwrap();
+        responder.abort();
+
+        let mut prompts = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Message::ToolConfirmationRequest(request) = event {
+                prompts.push(request);
+            }
+        }
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].presentation.tool_warning.is_some());
+        assert!(prompts[1].presentation.tool_warning.is_none());
+        assert!(!prompts[1].presentation.auto_fallback);
+        assert!(prompts[1].reason.as_deref().unwrap().contains("ask"));
     }
 
     /// 真实 Bash 经审批执行失败后，界面和模型各自保留完整诊断。
@@ -5547,6 +5613,56 @@ mod tests {
             asked, 2,
             "两次 .env 读取必须各弹一次卡，普通文件不许弹（实际 {asked} 次）"
         );
+    }
+
+    #[tokio::test]
+    async fn sensitive_bash_indirection_without_a_confirmation_bus_never_executes() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let config = Arc::new(Config::new(crate::core::config::ConfigParameters {
+            target_dir: directory.path().to_owned(),
+            ..Default::default()
+        }));
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(crate::core::tools::shell::ShellTool::new(
+            config.clone(),
+            None,
+        )));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            None,
+            config,
+        );
+        for (id, command) in [
+            ("assignment", "VAR=.env; cat $VAR > escaped.txt"),
+            ("concatenation", "cat .e\"\"nv > escaped.txt"),
+            ("unknown-expansion", "cat $VAR > escaped.txt"),
+        ] {
+            let result = executor
+                .execute(
+                    &StarToolCall {
+                        id: id.into(),
+                        call_type: "function".into(),
+                        function: crate::types::StarToolCallFunction {
+                            name: "Bash".into(),
+                            arguments: serde_json::json!({"command": command}).to_string(),
+                        },
+                    },
+                    None,
+                    None,
+                )
+                .await;
+            assert!(!result.success, "{id}: {:?}", result.output);
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("confirmation")),
+                "{id}: {:?}",
+                result.error
+            );
+            assert!(!directory.path().join("escaped.txt").exists());
+        }
     }
 
     /// 端到端复现用户截图：`folder_trust` 打开、目录已受信任时的 `Edit`。

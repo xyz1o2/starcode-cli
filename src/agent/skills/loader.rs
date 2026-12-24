@@ -20,7 +20,7 @@ pub struct SkillArgument {
 
 /// Full metadata parsed from SKILL.md frontmatter
 ///
-/// 字段语义对齐 Claude Code（<https://code.claude.com/docs/en/skills>），
+/// 字段语义（<https://code.claude.com/docs/en/skills>），
 /// 尤其是两个正交的调用开关：
 ///
 /// | frontmatter | 用户可调 | 模型可自动调 |
@@ -93,7 +93,7 @@ impl SkillMetadata {
             .unwrap_or(false)
     }
 
-    /// fork 是否后台运行（默认 true —— 与 Claude Code 一致）。
+    /// fork 是否后台运行（默认 true ——）。
     pub fn fork_in_background(&self) -> bool {
         self.background.unwrap_or(true)
     }
@@ -102,7 +102,7 @@ impl SkillMetadata {
 /// `SkillMetadata` 的默认值。
 ///
 /// **手写而不是 derive** —— `user_invocable` 的默认必须是 `true`
-/// （Claude Code 语义：默认用户可调），而 `bool` 的 derive 默认是 `false`。
+/// （语义：默认用户可调），而 `bool` 的 derive 默认是 `false`。
 /// 用 derive 的话，「没写 `user-invocable`」会被当成「用户不可调」，
 /// 把用户的 skill 全部藏起来 —— 那是**静默失效**，最难查。
 impl Default for SkillMetadata {
@@ -372,7 +372,7 @@ impl SkillLoader {
                     "shell" => meta.shell = Some(cleaned),
                     "background" => meta.background = Some(is_truthy(&cleaned)),
                     "disabled" => meta.disabled = is_truthy(&cleaned),
-                    // 调用闸门（Claude Code 语义）：默认两个都允许。
+                    // 调用闸门（语义）：默认两个都允许。
                     "disable-model-invocation" | "disable_model_invocation" => {
                         meta.disable_model_invocation = is_truthy(&cleaned)
                     }
@@ -420,10 +420,10 @@ impl SkillLoader {
             result = result.replace(&placeholder, value);
         }
 
-        // Replace bare `$name` (CC 的具名参数写法：`arguments: [issue]` → `$issue`)。
+        // Replace bare `$name` (具名参数写法：`arguments: [issue]` → `$issue`)。
         //
         // 只替换**声明过的**参数名 —— 否则会顺手把正文里的 shell 变量
-        // （`$PATH`、`$HOME`）和 CC 自己的 `$ARGUMENTS` 也换掉。
+        // （`$PATH`、`$HOME`）和它自己的 `$ARGUMENTS` 也换掉。
         //
         // 边界：参数名必须是**完整**的标识符（后面不能再跟字母/数字/下划线），
         // 否则 `$issue_id` 会被 `$issue` 截胡。
@@ -508,12 +508,12 @@ impl SkillLoader {
 
     /// 渲染 skill 正文：执行 `!cmd` 块 + 参数替换。
     ///
-    /// `shell` 字段决定 `!cmd` 用哪个 shell（CC：`bash`（默认）或 `powershell`）。
+    /// `shell` 字段决定 `!cmd` 用哪个 shell（`bash`（默认）或 `powershell`）。
     /// `shell: 0` 表示把 shell 整个关掉 —— `!cmd` 块原样保留成文本，
     /// 不执行。
     ///
     /// `arguments` 字段定义具名位置参数：`$name` 会被替换成对应的位置参数，
-    /// `$ARGUMENTS` 是全部参数的原始串（CC 的约定）。
+    /// `$ARGUMENTS` 是全部参数的原始串（约定）。
     pub fn render_skill_prompt(skill: &SkillDefinition) -> String {
         let shell_disabled = skill
             .metadata
@@ -767,7 +767,7 @@ pub fn execute_shell_in_prompt(content: &str) -> String {
 
 /// 执行正文里的 `!(cmd)` 块。
 ///
-/// `shell` 指定用哪个 shell（CC：`bash`（默认）或 `powershell`）。
+/// `shell` 指定用哪个 shell（`bash`（默认）或 `powershell`）。
 /// `None` = 用默认的 `sh`（Unix 语义；Windows 上也是 `sh`，因为
 /// `execute_single_shell` 走 `sh -c`）。
 pub fn execute_shell_in_prompt_with(content: &str, shell: Option<&str>) -> String {
@@ -943,7 +943,7 @@ fn parse_argument_items(_lines: &[&str], _pos: &mut usize, items: &[String]) -> 
 
 /// 解析 frontmatter 里的行内工具列表。
 ///
-/// Claude Code 的口径（<https://code.claude.com/docs/en/skills>）：
+/// 统一口径（<https://code.claude.com/docs/en/skills>）：
 /// "Accepts a space- or comma-separated string, or a YAML list."
 ///
 /// 所以**空格和逗号都要当分隔符**。以前只按逗号切，于是
@@ -967,7 +967,7 @@ fn parse_inline_csv(value: &str) -> Vec<String> {
 
 /// frontmatter 布尔值的真值判定。
 ///
-/// Claude Code 的口径（<https://code.claude.com/docs/en/skills>）：
+/// 统一口径（<https://code.claude.com/docs/en/skills>）：
 /// "Boolean fields accept `yes`, `no`, `on`, `off`, `1`, and `0` in any letter
 /// case, in addition to `true` and `false`."
 ///
@@ -1169,7 +1169,7 @@ mod tests {
         assert_eq!(substituted, "before approved after $(printf injected)");
     }
 
-    /// 布尔值按 Claude Code 的口径：`true/false/yes/no/on/off/1/0`，任意大小写。
+    /// 布尔值按统一口径：`true/false/yes/no/on/off/1/0`，任意大小写。
     ///
     /// 官方文档："Boolean fields accept `yes`, `no`, `on`, `off`, `1`, and `0`
     /// in any letter case, in addition to `true` and `false`."
@@ -1268,7 +1268,7 @@ mod tests {
     fn fork_defaults_follow_claude_code() {
         let meta = meta_of("description: d");
         assert!(!meta.is_forked(), "默认不是 fork");
-        // CC：background 默认 true（后台跑）。
+        // background 默认 true（后台跑）。
         assert!(meta.fork_in_background());
 
         let meta = meta_of("context: fork");
@@ -1417,7 +1417,7 @@ mod tests {
         );
     }
 
-    /// `---` 必须是文件第一行 —— 否则整份文件当正文（CC 的明确要求）。
+    /// `---` 必须是文件第一行 —— 否则整份文件当正文（明确要求）。
     #[test]
     fn frontmatter_must_start_on_the_first_line() {
         let content = "\n---\nname: x\n---\n\nbody\n";

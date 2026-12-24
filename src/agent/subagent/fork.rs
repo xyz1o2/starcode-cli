@@ -1,6 +1,6 @@
 //! SubAgent Fork 机制
 //!
-//! 对标 Claude Code 的 fork subagent：
+//! fork subagent：
 //! - fork 子代理继承父上下文
 //! - prompt cache 共享
 //! - 独立执行环境

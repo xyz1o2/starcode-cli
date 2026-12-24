@@ -8,24 +8,23 @@ mod scoped;
 pub(crate) use scoped::{load_scoped_instructions, ScopedInstructions};
 
 const PROJECT_CONTEXT_CACHE_TTL_SECS: u64 = 30;
-/// 注入到 system prompt 的 CLAUDE.md / STAR.md 最大字符数
+/// 注入到 system prompt 的 STAR.md / STARCODE.md 最大字符数
 const DEFAULT_PROJECT_CONTEXT_MAX_CHARS: usize = 8000;
 
-/// `@path` 导入的最大展开深度（对标 Claude Code：imports 不能无限嵌套，
-/// CC 用 5 层）。
+/// `@path` 导入的最大展开深度（imports 不能无限嵌套，
+/// 外部工具用 5 层）。
 const MAX_IMPORT_DEPTH: usize = 5;
 
 // ── Context file candidates (priority order) ──
-/// AGENTS.md 排在 CLAUDE.md 之后：既认社区正在收敛的 AGENTS.md 标准，
-/// 又不改变已有仓库（多数只有 CLAUDE.md）的行为。
-const CONTEXT_FILE_CANDIDATES: &[&str] = &["STAR.md", "STARCODE.md", "CLAUDE.md", "AGENTS.md"];
+/// 项目指令候选优先级：StarCode 自有指令优先，`AGENTS.md` 作为社区通用兜底。
+/// `CLAUDE.md` / `.claude/CLAUDE.md` / `CLAUDE.local.md` 不再读取。
+const CONTEXT_FILE_CANDIDATES: &[&str] = &["STAR.md", "STARCODE.md", "AGENTS.md"];
 /// 注意：这个列表只服务于「首个命中」路径（`find_context_file_in_dir`），
 /// 用于判断目录算不算项目根、以及单文件展示。**实际加载路径走
-/// `collect_context_files_in_dir`**，那里会把 `CLAUDE.local.md` 和
-/// `.claude/CLAUDE.md` 也一并收进来，且 `AGENTS.md` 受全局判定控制。
-const CONTEXT_FILE_LEGACY: &str = ".star/STAR.md";
+/// `collect_context_files_in_dir`**，那里会按拼接顺序收集同目录所有候选。
+const CONTEXT_FILE_LEGACY_NAME: &str = "STAR.md";
 /// 覆盖文件：某个目录里存在它时，**只用它**，忽略同目录其它候选文件。
-/// 用途是在不动团队共享的 CLAUDE.md 的前提下本地改写指令（对标 pi 的 override 语义）。
+/// 用途是在不动团队共享的 STAR.md / STARCODE.md 的前提下本地改写指令（对标 pi 的 override 语义）。
 /// 建议加进 .gitignore。
 const CONTEXT_FILE_OVERRIDE: &str = "AGENTS.override.md";
 
@@ -110,8 +109,8 @@ fn find_context_file_in_dir(dir: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    // 检查 legacy 路径
-    let legacy = dir.join(CONTEXT_FILE_LEGACY);
+    // 检查 legacy 路径 (.star/STAR.md)
+    let legacy = crate::core::utils::paths::star_path(dir, CONTEXT_FILE_LEGACY_NAME);
     if legacy.exists() {
         return Some(legacy);
     }
@@ -119,7 +118,7 @@ fn find_context_file_in_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 /// 递归向上查找项目上下文文件（单文件模式，保持向后兼容）
-/// 优先顺序: AGENTS.override.md > STAR.md > STARCODE.md > CLAUDE.md > AGENTS.md > .star/STAR.md
+/// 优先顺序: AGENTS.override.md > STAR.md > STARCODE.md > AGENTS.md > .star/STAR.md
 pub fn find_project_context_file(start_dir: &Path) -> Option<PathBuf> {
     let mut current = start_dir;
     loop {
@@ -138,7 +137,7 @@ pub fn find_project_context_file(start_dir: &Path) -> Option<PathBuf> {
 fn find_project_root(start_dir: &Path) -> Option<PathBuf> {
     let mut current = start_dir;
     loop {
-        if current.join(".git").exists() {
+        if current.join(crate::core::utils::paths::GIT_DIR).exists() {
             return Some(current.to_path_buf());
         }
         // 如果目录有上下文文件且父目录没有，也视为项目根
@@ -157,24 +156,15 @@ fn find_project_root(start_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// 单个目录内按加载顺序收集**全部**上下文文件（对标 Claude Code）
+/// 单个目录内按加载顺序收集**全部**上下文文件
 ///
 /// 与 `find_context_file_in_dir` 的区别：后者是「首个命中」，只用于判断
-/// 「这个目录算不算项目根」和单文件展示；这里必须收全部，因为 CC 是**拼接**
-/// 语义而非**遮蔽**语义 —— 一层目录里的 CLAUDE.md 不会让同目录的
-/// CLAUDE.local.md 失效。
+/// 「这个目录算不算项目根」和单文件展示；这里必须收全部，因为上下文是**拼接**
+/// 语义而非**遮蔽**语义。
 ///
 /// 顺序（先加载 → 后加载，即低优先级 → 高优先级）：
-///   STAR.md → STARCODE.md → CLAUDE.md → .claude/CLAUDE.md → CLAUDE.local.md
-///
-/// 两处刻意的偏差，都写在这里以免后来人「修正」回去：
-/// 1. `STAR.md` / `STARCODE.md` 是 StarCode 自有指令，排在 `CLAUDE.md` **之前**
-///    而不是遮蔽它。旧实现用 first-hit 导致同时存在 STARCODE.md 和 CLAUDE.md 时
-///    只读前者，而 CC 会读 CLAUDE.md —— 同一个仓库两边看到不同指令。
-/// 2. `AGENTS.md` 的收不收由调用方全局判定（见 `collect_context_files`），
-///    CC 的规则是「CWD 或其任一上层存在 CLAUDE.md / CLAUDE.local.md 就不读
-///    AGENTS.md」，这是跨目录的全局判断，不是每目录各自决定。
-fn collect_context_files_in_dir(dir: &Path, include_agents: bool) -> Vec<PathBuf> {
+///   STAR.md → STARCODE.md → AGENTS.md → .star/STAR.md
+fn collect_context_files_in_dir(dir: &Path) -> Vec<PathBuf> {
     // AGENTS.override.md 存在即独占该目录 —— StarCode 既有语义，保留。
     let override_path = dir.join(CONTEXT_FILE_OVERRIDE);
     if override_path.exists() {
@@ -182,51 +172,37 @@ fn collect_context_files_in_dir(dir: &Path, include_agents: bool) -> Vec<PathBuf
     }
 
     let mut files = Vec::new();
-    for name in ["STAR.md", "STARCODE.md"] {
+    for name in ["STAR.md", "STARCODE.md", "AGENTS.md"] {
         let p = dir.join(name);
         if p.exists() {
             files.push(p);
         }
     }
-    // CC 原生位置：根目录 CLAUDE.md 与 .claude/CLAUDE.md 等价，两者都收。
-    let claude_md = dir.join("CLAUDE.md");
-    if claude_md.exists() {
-        files.push(claude_md);
-    }
-    let claude_dir_md = dir.join(".claude").join("CLAUDE.md");
-    if claude_dir_md.exists() {
-        files.push(claude_dir_md);
-    }
-    // 个人层：同目录内排在 CLAUDE.md 之后（CC 语义）。
-    let claude_local_md = dir.join("CLAUDE.local.md");
-    if claude_local_md.exists() {
-        files.push(claude_local_md);
-    }
-    if include_agents {
-        let agents_md = dir.join("AGENTS.md");
-        if agents_md.exists() {
-            files.push(agents_md);
-        }
-    }
     // legacy：老版本把指令放在 .star/STAR.md
-    let legacy = dir.join(CONTEXT_FILE_LEGACY);
+    let legacy = crate::core::utils::paths::star_path(dir, CONTEXT_FILE_LEGACY_NAME);
     if legacy.exists() {
         files.push(legacy);
     }
     files
 }
 
-/// 收集多级上下文文件路径（对标 Claude Code 的 getClaudeMds）
+/// 收集多级上下文文件路径
 ///
-/// 加载顺序（CC 语义）：
-/// 1. 用户全局：`~/.star/*` 与 `~/.claude/CLAUDE.md`
+/// 加载顺序（语义）：
+/// 1. 用户全局：`~/.star/*`
 /// 2. 项目各层目录，**从文件系统根向下到 CWD**
 ///
-/// 关键：CC 是**拼接**不是**覆盖** —— 所有层的内容全部进 context，顺序从根到
+/// 关键：上下文是**拼接**不是**覆盖** —— 所有层的内容全部进 context，顺序从根到
 /// CWD，越靠近启动目录的越晚读到（因此事实上「最后读的赢」）。
 /// 旧实现把 `collect_context_files` 的返回顺序写成「从高到低」但循环实际是
 /// CWD 优先，等于反着来。
 fn collect_context_files(start_dir: &Path) -> Vec<PathBuf> {
+    if crate::core::config::storage::Storage::has_custom_global_root() {
+        let mut files =
+            collect_context_files_in_dir(&crate::core::config::storage::Storage::global_star_dir());
+        files.extend(collect_context_files_with_home(start_dir, None));
+        return files;
+    }
     collect_context_files_with_home(start_dir, dirs::home_dir().as_deref())
 }
 
@@ -235,13 +211,10 @@ fn collect_context_files_with_home(start_dir: &Path, home: Option<&Path>) -> Vec
 
     // 1. 用户全局上下文（最低优先级，最先加载）
     if let Some(home) = home {
-        files.extend(collect_context_files_in_dir(&home.join(".star"), true));
-        // CC 的用户层。排在 ~/.star/ 之后。
-        let user_claude_md = home.join(".claude").join("CLAUDE.md");
-        if user_claude_md.exists() {
-            files.push(user_claude_md);
-        }
-        // home 根下的裸文件（~/.CLAUDE.md 等直接放 home 下的）
+        files.extend(collect_context_files_in_dir(
+            &crate::core::utils::paths::star_dir_at(home),
+        ));
+        // home 根下的裸文件（~/.STAR.md 等直接放 home 下的）
         for candidate in CONTEXT_FILE_CANDIDATES {
             let p = home.join(candidate);
             if p.exists() {
@@ -251,7 +224,7 @@ fn collect_context_files_with_home(start_dir: &Path, home: Option<&Path>) -> Vec
         }
     }
 
-    // 2. 先把目录链收集出来（CWD → 上层），供 AGENTS.md 的全局判定使用
+    // 2. 先把目录链收集出来（CWD → 上层）
     let project_root = find_project_root(start_dir);
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut current = start_dir.to_path_buf();
@@ -275,19 +248,9 @@ fn collect_context_files_with_home(start_dir: &Path, home: Option<&Path>) -> Vec
         }
     }
 
-    // CC 默认语义：只要 CWD 或其任一上层存在 CLAUDE.md / .claude/CLAUDE.md /
-    // CLAUDE.local.md，就完全不读 AGENTS.md。注意 `~/.claude/CLAUDE.md`
-    // 与 managed CLAUDE.md **不计入**这个判定（上面已在项目目录外处理）。
-    let has_claude_md = dirs.iter().any(|d| {
-        d.join("CLAUDE.md").exists()
-            || d.join(".claude").join("CLAUDE.md").exists()
-            || d.join("CLAUDE.local.md").exists()
-    });
-    let include_agents = !has_claude_md;
-
     // 3. 从文件系统根向下到 CWD 遍历
     for dir in dirs.iter().rev() {
-        for found in collect_context_files_in_dir(dir, include_agents) {
+        for found in collect_context_files_in_dir(dir) {
             // 避免重复（同一路径只收集一次）
             if !files.iter().any(|f| f == &found) {
                 files.push(found);
@@ -298,24 +261,24 @@ fn collect_context_files_with_home(start_dir: &Path, home: Option<&Path>) -> Vec
     files
 }
 
-/// `@path` 导入展开（对标 Claude Code 的 `@imports`）。
+/// `@path` 导入展开（`@imports`）。
 ///
-/// CC 语义：CLAUDE.md 里的 `@path/to/file` 行会把目标文件内容就地展开进
+/// 语义：指令文件里的 `@path/to/file` 行会把目标文件内容就地展开进
 /// context —— 用户用它把过长的一段指令（比如 API 速查）拆成单独文件管理。
 /// 之前这里按字面量把 `@path` 原样送进 system prompt，模型只会看到一行
 /// 看不懂的引用。
 ///
-/// 展开规则（抄 CC 的既有约定，见官方 memory 文档）：
+/// 展开规则（抄外部工具的既有约定，见官方 memory 文档）：
 /// - 相对路径相对**该文件所在目录**解析；`~/` 解析到 home；
-/// - `.md(x)` 全文注入；其它扩展名（代码文件）CC 只摘 symbols，这里
+/// - `.md(x)` 全文注入；其它扩展名（代码文件）外部工具只摘 symbols，这里
 ///   简化为**整段注入 + 截断到 100 行** —— 语义等价于「有开头有正文」，
 ///   且不需要 tree-sitter 依赖；
 /// - 代码围栏（```）内不展开 —— 那是给人看的示例，不是导入；
 /// - 递归：导入的文件里还可以再 `@import`，深度上限 [`MAX_IMPORT_DEPTH`]，
 ///   超深的行保留原样；
 /// - 环检测：同一次展开里已访问过的文件不再展开（避免 a→b→a 死循环）；
-/// - 目标不存在 / 读不出来：保留原行（CC 的失败方向也是「当没看见」，
-///   不应让一行坏 import 毁掉整个 CLAUDE.md）。
+/// - 目标不存在 / 读不出来：保留原行（外部工具的失败方向也是「当没看见」，
+///   不应让一行坏 import 毁掉整个指令文件）。
 #[cfg(test)]
 fn expand_imports(
     content: &str,
@@ -430,7 +393,7 @@ fn import_target_of(line: &str) -> Option<&str> {
     if rest.is_empty() || rest.chars().next()? == '@' {
         return None;
     }
-    // 路径部分到第一个空白为止 —— CC 的 `@import` 没有行内注释语法，
+    // 路径部分到第一个空白为止 —— 外部工具的 `@import` 没有行内注释语法，
     // `@path 之后的多余内容` 取第一个 token，其余原样保留。
     rest.split_whitespace().next()
 }
@@ -446,7 +409,7 @@ fn resolve_import_path(base_dir: &Path, target: &str) -> PathBuf {
 
 /// 读取并合并多级上下文文件内容
 ///
-/// 合并策略（对标 Claude Code）：
+/// 合并策略：
 /// - 全部文件内容按 `collect_context_files` 给出的顺序拼接，每段标注来源
 /// - 顺序是「文件系统根 → CWD」，所以**越晚出现的（越靠近 CWD）越优先**
 /// - 总字符数受 STAR_PROJECT_CONTEXT_MAX_CHARS 限制
@@ -476,7 +439,7 @@ fn load_context_files_with_fingerprints(
             Err(_) => continue,
         };
 
-        // `@import` 展开（对标 Claude Code）。跨文件的环检测共享一个 seen：
+        // `@import` 展开。跨文件的环检测共享一个 seen：
         // 根文件收了 `@sub.md`、sub.md 又收根文件时，第二次命中走 stop 分支。
         let base_dir = path
             .parent()
@@ -664,7 +627,7 @@ fn load_single_context_file(
     content
 }
 
-/// 加载多级合并的项目上下文（对标 Claude Code 的 getClaudeMds）
+/// 加载多级合并的项目上下文（getClaudeMds）
 ///
 /// 合并顺序：
 /// 1. ~/.star/STAR.md (用户全局偏好)
@@ -750,11 +713,14 @@ mod tests {
     }
 
     #[test]
-    fn claude_md_still_wins_over_agents_md() {
-        let dir = tmp_dir("claude-first");
-        std::fs::write(dir.join("AGENTS.md"), "a").unwrap();
+    fn claude_instruction_files_are_ignored() {
+        let dir = tmp_dir("claude-ignored");
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
         std::fs::write(dir.join("CLAUDE.md"), "c").unwrap();
-        assert_eq!(find_context_file_in_dir(&dir), Some(dir.join("CLAUDE.md")));
+        std::fs::write(dir.join(".claude").join("CLAUDE.md"), "dc").unwrap();
+        std::fs::write(dir.join("CLAUDE.local.md"), "l").unwrap();
+        assert_eq!(find_context_file_in_dir(&dir), None);
+        assert!(collect_context_files_in_dir(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -762,7 +728,7 @@ mod tests {
     fn override_file_shadows_every_other_candidate() {
         let dir = tmp_dir("override");
         std::fs::write(dir.join("STAR.md"), "s").unwrap();
-        std::fs::write(dir.join("CLAUDE.md"), "c").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "a").unwrap();
         std::fs::write(dir.join("AGENTS.override.md"), "o").unwrap();
         assert_eq!(
             find_context_file_in_dir(&dir),
@@ -774,43 +740,24 @@ mod tests {
     // ── 以下覆盖 `collect_context_files_in_dir`：拼接语义，不是遮蔽语义 ──
 
     #[test]
-    fn dir_collects_claude_md_and_local_md_in_cc_order() {
+    fn dir_collects_instructions_in_load_order() {
         let dir = tmp_dir("order");
-        std::fs::write(dir.join("CLAUDE.md"), "c").unwrap();
-        std::fs::write(dir.join("CLAUDE.local.md"), "l").unwrap();
-        let got = collect_context_files_in_dir(&dir, false);
-        assert_eq!(
-            got,
-            vec![dir.join("CLAUDE.md"), dir.join("CLAUDE.local.md")],
-            "CLAUDE.local.md 必须排在 CLAUDE.md 之后（CC：个人层最后读到）"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dot_claude_claude_md_is_collected() {
-        let dir = tmp_dir("dot-claude");
-        std::fs::create_dir_all(dir.join(".claude")).unwrap();
-        std::fs::write(dir.join(".claude").join("CLAUDE.md"), "dc").unwrap();
-        assert_eq!(
-            collect_context_files_in_dir(&dir, false),
-            vec![dir.join(".claude").join("CLAUDE.md")]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn starcode_md_no_longer_shadows_claude_md() {
-        // 语义分歧的核心：旧实现 first-hit 时 STARCODE.md 会顶掉 CLAUDE.md，
-        // 导致同一个仓库 StarCode 与 CC 读到不同指令。
-        let dir = tmp_dir("no-shadow");
+        std::fs::write(dir.join("AGENTS.md"), "a").unwrap();
         std::fs::write(dir.join("STARCODE.md"), "s").unwrap();
-        std::fs::write(dir.join("CLAUDE.md"), "c").unwrap();
-        let got = collect_context_files_in_dir(&dir, false);
+        std::fs::write(dir.join("STAR.md"), "t").unwrap();
+        let legacy = crate::core::utils::paths::star_path(&dir, "STAR.md");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "l").unwrap();
+        let got = collect_context_files_in_dir(&dir);
         assert_eq!(
             got,
-            vec![dir.join("STARCODE.md"), dir.join("CLAUDE.md")],
-            "STARCODE.md 与 CLAUDE.md 应并列收集，顺序在前者"
+            vec![
+                dir.join("STAR.md"),
+                dir.join("STARCODE.md"),
+                dir.join("AGENTS.md"),
+                legacy
+            ],
+            "指令按 STAR → STARCODE → AGENTS → legacy 顺序拼接"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -818,41 +765,38 @@ mod tests {
     #[test]
     fn override_file_still_shadows_whole_dir() {
         let dir = tmp_dir("override2");
-        std::fs::write(dir.join("CLAUDE.md"), "c").unwrap();
-        std::fs::write(dir.join("CLAUDE.local.md"), "l").unwrap();
+        std::fs::write(dir.join("STAR.md"), "s").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "a").unwrap();
         std::fs::write(dir.join("AGENTS.override.md"), "o").unwrap();
         assert_eq!(
-            collect_context_files_in_dir(&dir, false),
+            collect_context_files_in_dir(&dir),
             vec![dir.join("AGENTS.override.md")]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn agents_md_gated_by_caller() {
+    fn agents_md_is_collected_without_a_claude_gate() {
         let dir = tmp_dir("agents-gate");
         std::fs::write(dir.join("AGENTS.md"), "a").unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "c").unwrap();
         assert_eq!(
-            collect_context_files_in_dir(&dir, false),
-            Vec::<PathBuf>::new(),
-            "include_agents=false 时不应收 AGENTS.md"
-        );
-        assert_eq!(
-            collect_context_files_in_dir(&dir, true),
-            vec![dir.join("AGENTS.md")]
+            collect_context_files_in_dir(&dir),
+            vec![dir.join("AGENTS.md")],
+            "AGENTS.md 始终收集，且 CLAUDE.md 不再参与判定"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ── `@import` 展开（对标 Claude Code 的 `@imports`）──
+    // ── `@import` 展开（`@imports`）──
 
     #[test]
     fn import_expands_markdown_content() {
         let dir = tmp_dir("import-basic");
         std::fs::write(dir.join("api.md"), "API 速查内容").unwrap();
-        std::fs::write(dir.join("CLAUDE.md"), "主要指令\n\n@api.md\n\n其余指令").unwrap();
+        std::fs::write(dir.join("STAR.md"), "主要指令\n\n@api.md\n\n其余指令").unwrap();
         let expanded = expand_imports(
-            &std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap(),
+            &std::fs::read_to_string(dir.join("STAR.md")).unwrap(),
             &dir,
             &mut HashSet::new(),
             0,
@@ -1003,7 +947,7 @@ mod tests {
     fn merged_cache_refreshes_when_character_budget_changes() {
         let dir = cache_fixture();
         let content = "x".repeat(300);
-        std::fs::write(dir.path().join("CLAUDE.md"), &content).unwrap();
+        std::fs::write(dir.path().join("STAR.md"), &content).unwrap();
         let limited = dir.load_with_budget(150).unwrap();
         assert!(
             !limited.contains(&content),
@@ -1015,7 +959,7 @@ mod tests {
     #[test]
     fn merged_cache_tracks_unchanged_dependencies() {
         let dir = cache_fixture();
-        std::fs::write(dir.path().join("CLAUDE.md"), "@rules.md").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "@rules.md").unwrap();
         std::fs::write(dir.path().join("rules.md"), "UNCHANGED_IMPORT").unwrap();
         let original = dir.load().unwrap();
         let files = collect_context_files_with_home(dir.path(), None);
@@ -1028,7 +972,7 @@ mod tests {
     #[test]
     fn single_file_cache_refreshes_when_character_budget_changes() {
         let dir = cache_fixture();
-        let path = dir.path().join("CLAUDE.md");
+        let path = dir.path().join("STAR.md");
         let content = "x".repeat(300);
         std::fs::write(&path, &content).unwrap();
         let cache = Mutex::new(HashMap::new());
@@ -1046,7 +990,7 @@ mod tests {
     fn merged_cache_refreshes_changed_import() {
         let dir = cache_fixture();
         let rules = dir.path().join("rules.md");
-        std::fs::write(dir.path().join("CLAUDE.md"), "@rules.md").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "@rules.md").unwrap();
         std::fs::write(&rules, "ORIGINAL_IMPORT").unwrap();
         let original = dir.load().unwrap();
         assert!(original.contains("ORIGINAL_IMPORT"), "{original}");
@@ -1063,7 +1007,7 @@ mod tests {
     #[test]
     fn merged_cache_refreshes_changed_nested_import() {
         let dir = cache_fixture();
-        std::fs::write(dir.path().join("CLAUDE.md"), "@rules.md").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "@rules.md").unwrap();
         std::fs::write(dir.path().join("rules.md"), "@nested.md").unwrap();
         let nested = dir.path().join("nested.md");
         std::fs::write(&nested, "ORIGINAL_NESTED_IMPORT").unwrap();
@@ -1082,7 +1026,7 @@ mod tests {
     #[test]
     fn merged_cache_refreshes_when_missing_import_is_created() {
         let dir = cache_fixture();
-        std::fs::write(dir.path().join("CLAUDE.md"), "@missing.md").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "@missing.md").unwrap();
         let original = dir.load().unwrap();
         assert!(original.contains("@missing.md"), "{original}");
 
@@ -1095,7 +1039,7 @@ mod tests {
     fn merged_cache_refreshes_when_import_is_deleted() {
         let dir = cache_fixture();
         let rules = dir.path().join("rules.md");
-        std::fs::write(dir.path().join("CLAUDE.md"), "@rules.md").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "@rules.md").unwrap();
         std::fs::write(&rules, "DELETED_IMPORT_CONTENT").unwrap();
         let original = dir.load().unwrap();
         assert!(original.contains("DELETED_IMPORT_CONTENT"), "{original}");
@@ -1107,26 +1051,26 @@ mod tests {
     }
 
     #[test]
-    fn merged_cache_discovers_new_local_instructions() {
+    fn merged_cache_discovers_new_agents_instructions() {
         let dir = cache_fixture();
-        std::fs::write(dir.path().join("CLAUDE.md"), "SHARED_INSTRUCTIONS").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "SHARED_INSTRUCTIONS").unwrap();
         let original = dir.load().unwrap();
         assert!(original.contains("SHARED_INSTRUCTIONS"), "{original}");
 
-        std::fs::write(dir.path().join("CLAUDE.local.md"), "LOCAL_INSTRUCTIONS").unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "AGENTS_INSTRUCTIONS").unwrap();
         let updated = dir.load().unwrap();
         assert!(updated.contains("SHARED_INSTRUCTIONS"), "{updated}");
-        assert!(updated.contains("LOCAL_INSTRUCTIONS"), "{updated}");
+        assert!(updated.contains("AGENTS_INSTRUCTIONS"), "{updated}");
         assert!(
-            updated.find("SHARED_INSTRUCTIONS") < updated.find("LOCAL_INSTRUCTIONS"),
-            "local instructions must follow shared instructions: {updated}"
+            updated.find("SHARED_INSTRUCTIONS") < updated.find("AGENTS_INSTRUCTIONS"),
+            "AGENTS instructions must follow earlier instructions: {updated}"
         );
     }
 
     #[test]
     fn merged_cache_discovers_override_instructions() {
         let dir = cache_fixture();
-        std::fs::write(dir.path().join("CLAUDE.md"), "SHADOWED_INSTRUCTIONS").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "SHADOWED_INSTRUCTIONS").unwrap();
         let original = dir.load().unwrap();
         assert!(original.contains("SHADOWED_INSTRUCTIONS"), "{original}");
 
@@ -1144,14 +1088,14 @@ mod tests {
     fn single_file_cache_discovers_new_instructions_after_empty_load() {
         let dir = cache_fixture();
         assert_eq!(dir.load_single(), None);
-        std::fs::write(dir.path().join("CLAUDE.md"), "NEW_INSTRUCTIONS").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "NEW_INSTRUCTIONS").unwrap();
         assert_eq!(dir.load_single().as_deref(), Some("NEW_INSTRUCTIONS"));
     }
 
     #[test]
     fn single_file_cache_discovers_higher_priority_instructions() {
         let dir = cache_fixture();
-        std::fs::write(dir.path().join("CLAUDE.md"), "ORIGINAL_INSTRUCTIONS").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "ORIGINAL_INSTRUCTIONS").unwrap();
         assert_eq!(dir.load_single().as_deref(), Some("ORIGINAL_INSTRUCTIONS"));
         std::fs::write(
             dir.path().join("AGENTS.override.md"),
@@ -1162,23 +1106,23 @@ mod tests {
     }
 
     #[test]
-    fn merged_cache_removes_deleted_local_instructions() {
+    fn merged_cache_removes_deleted_agents_instructions() {
         let dir = cache_fixture();
-        std::fs::write(dir.path().join("CLAUDE.md"), "SHARED_INSTRUCTIONS").unwrap();
-        let local = dir.path().join("CLAUDE.local.md");
-        std::fs::write(&local, "LOCAL_INSTRUCTIONS").unwrap();
-        assert!(dir.load().unwrap().contains("LOCAL_INSTRUCTIONS"));
+        std::fs::write(dir.path().join("STAR.md"), "SHARED_INSTRUCTIONS").unwrap();
+        let local = dir.path().join("AGENTS.md");
+        std::fs::write(&local, "AGENTS_INSTRUCTIONS").unwrap();
+        assert!(dir.load().unwrap().contains("AGENTS_INSTRUCTIONS"));
 
         std::fs::remove_file(local).unwrap();
         let updated = dir.load().unwrap();
         assert!(updated.contains("SHARED_INSTRUCTIONS"), "{updated}");
-        assert!(!updated.contains("LOCAL_INSTRUCTIONS"), "{updated}");
+        assert!(!updated.contains("AGENTS_INSTRUCTIONS"), "{updated}");
     }
 
     #[test]
     fn merged_cache_restores_shared_instructions_after_override_removal() {
         let dir = cache_fixture();
-        std::fs::write(dir.path().join("CLAUDE.md"), "SHARED_INSTRUCTIONS").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "SHARED_INSTRUCTIONS").unwrap();
         let override_file = dir.path().join("AGENTS.override.md");
         std::fs::write(&override_file, "OVERRIDE_INSTRUCTIONS").unwrap();
         assert_eq!(dir.load().as_deref(), Some("OVERRIDE_INSTRUCTIONS"));
@@ -1190,7 +1134,7 @@ mod tests {
     #[test]
     fn single_file_cache_falls_back_after_override_removal() {
         let dir = cache_fixture();
-        std::fs::write(dir.path().join("CLAUDE.md"), "SHARED_INSTRUCTIONS").unwrap();
+        std::fs::write(dir.path().join("STAR.md"), "SHARED_INSTRUCTIONS").unwrap();
         let override_file = dir.path().join("AGENTS.override.md");
         std::fs::write(&override_file, "OVERRIDE_INSTRUCTIONS").unwrap();
         assert_eq!(dir.load_single().as_deref(), Some("OVERRIDE_INSTRUCTIONS"));
@@ -1202,9 +1146,9 @@ mod tests {
     #[test]
     fn warm_caches_match_cold_loads_when_budgets_shrink_and_grow() {
         let dir = cache_fixture();
-        let path = dir.path().join("CLAUDE.md");
+        let path = dir.path().join("STAR.md");
         std::fs::write(&path, "项目规则".repeat(100)).unwrap();
-        std::fs::write(dir.path().join("CLAUDE.local.md"), "本地规则".repeat(100)).unwrap();
+        std::fs::write(dir.path().join("STARCODE.md"), "模块规则".repeat(100)).unwrap();
 
         for max_chars in [8000, 500, 150, 101, 100, 0, 150, 8000] {
             let files = collect_context_files_with_home(dir.path(), None);
@@ -1228,7 +1172,7 @@ mod tests {
     fn merge_budget_counts_unicode_chars_instead_of_utf8_bytes() {
         let dir = tmp_dir("unicode-budget");
         let global = dir.join("GLOBAL.md");
-        let local = dir.join("CLAUDE.local.md");
+        let local = dir.join("AGENTS.md");
         std::fs::write(&global, "全局规则".repeat(30)).unwrap();
         std::fs::write(&local, "LOCAL_SENTINEL").unwrap();
 
@@ -1247,9 +1191,9 @@ mod tests {
     fn merge_path_run_expands_imports_end_to_end() {
         let dir = tmp_dir("import-merge");
         std::fs::write(dir.join("team-rules.md"), "团队规则正文").unwrap();
-        std::fs::write(dir.join("CLAUDE.md"), "@team-rules.md").unwrap();
-        let merged = load_and_merge_context_files(&[dir.join("CLAUDE.md")]);
-        let merged = merged.expect("CLAUDE.md 非空应产出内容");
+        std::fs::write(dir.join("STAR.md"), "@team-rules.md").unwrap();
+        let merged = load_and_merge_context_files(&[dir.join("STAR.md")]);
+        let merged = merged.expect("STAR.md 非空应产出内容");
         assert!(
             merged.contains("团队规则正文"),
             "合并路径里 @import 应已展开：{merged}"

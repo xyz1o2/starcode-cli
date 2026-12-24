@@ -495,7 +495,7 @@ fn summarize_invalid_segment(segment: &[StarMessage]) -> Option<StarMessage> {
 pub fn pipeline_for(
     provider_env_id: Option<&str>,
     model: &str,
-    thinking_detected: bool,
+    _thinking_detected: bool,
 ) -> MessagePipeline {
     if provider_env_id == Some(crate::llm::PROVIDER_ENV_ID_DEEPSEEK) {
         return MessagePipeline::DEEPSEEK;
@@ -503,8 +503,29 @@ pub fn pipeline_for(
     if model.to_ascii_lowercase().contains("deepseek") {
         return MessagePipeline::DEEPSEEK;
     }
-    if thinking_detected {
-        return MessagePipeline::DEEPSEEK;
-    }
+    // Reasoning support alone says nothing about DeepSeek's history protocol.
     MessagePipeline::STANDARD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_reasoning_models_preserve_assistant_history() {
+        let reply = format!(
+            "{} END_LONG_REPLY",
+            "a".repeat(SUMMARY_TRUNCATE_MAX_CHARS + 1)
+        );
+        for thinking in [false, true] {
+            let mut messages = vec![
+                StarMessage::user("task"),
+                StarMessage::assistant(reply.clone()),
+                StarMessage::user("continue"),
+            ];
+            pipeline_for(Some("local-test"), "gpt-5-local", thinking).run(&mut messages);
+            assert_eq!(messages[1].role, "assistant");
+            assert_eq!(messages[1].content.as_deref(), Some(reply.as_str()));
+        }
+    }
 }

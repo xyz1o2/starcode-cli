@@ -1,6 +1,7 @@
 /// 在线 `/init` 将仓库分析交给现有 worker；离线分支只创建固定的最小指引文件。
 /// 参数先校验再产生副作用；帮助和预览不写磁盘、不请求模型。
 use crate::commands::execution::{CommandContext, CommandResult};
+use crate::commands::prompt::command_prompt;
 use crate::core::i18n;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -63,55 +64,24 @@ pub fn build_init_prompt(cwd: &Path, target: &Path, target_exists: bool) -> Stri
         .and_then(|n| n.to_str())
         .unwrap_or(CONTEXT_FILE);
 
+    let target_display = target.display().to_string();
     let exists_note = if target_exists {
         format!(
-            "IMPORTANT: Existing project guidance is at {target}. Read it first, then suggest and apply specific, evidence-based improvements. Do not discard or silently overwrite its existing content.\n\n",
-            target = target.display(),
+            "{}\n\n",
+            command_prompt("init-existing", &[("target", target_display.as_str())])
         )
     } else {
         String::new()
     };
 
-    format!(
-        r#"Please analyze this codebase and create or improve project guidance at `{target}`. It will be given to future instances of StarCode to operate in this repository.
-
-{exists_note}What to add:
-1. Commands that will be commonly used, such as how to build, lint, and run tests. Include the necessary commands to develop in this codebase, such as how to run a single test.
-2. High-level code architecture and structure so that future instances can be productive more quickly. Focus on the "big picture" architecture that requires reading multiple files to understand.
-
-Usage notes:
-- If there's already a {file}, suggest improvements to it.
-- When you make the initial {file}, do not repeat yourself and do not include obvious instructions like "Provide helpful error messages to users", "Write unit tests for all new utilities", "Never include sensitive information (API keys, tokens) in code or commits".
-- Avoid listing every component or file structure that can be easily discovered.
-- Don't include generic development practices.
-- Discover other repository instruction and editor-rule files as needed. Read relevant guidance and incorporate important repository-specific constraints without duplicating entire documents.
-- If there is a README.md, make sure to include the important parts.
-- Do not make up information such as "Common Development Tasks", "Tips for Development", "Support and Documentation" unless this is expressly included in other files that you read.
-- Only for a new file, use the following prefix. Preserve the language, heading, and useful content of an existing file:
-
-```
-# {file}
-
-This file provides guidance to coding agents when working with code in this repository.
-```
-
-Evidence and scope:
-- Read existing project instructions, README, manifests, package-manager declarations, lockfiles, task scripts, and CI workflows before documenting commands. Use available read/search tools; no particular tool is required.
-- Include only commands supported by files you actually read. Verify script/target names, working directories, environment requirements, and test filters. Never infer a build, lint, or test command solely from a manifest filename or assume a package manager or language when evidence is absent.
-- For mixed-language repositories and monorepos, document each relevant workspace and its working directory rather than selecting one stack.
-- Trace entry points, constructors, and runtime call sites before describing architecture. Distinguish live paths from unconnected implementations.
-- Keep guidance concise and durable. Omit initialization dates, exhaustive directory trees, generic advice, invented sections, and unverified claims. If evidence is missing, leave it out and mention the uncertainty in your reply.
-- Read other applicable instruction files to avoid conflicts, but modify only the exact target below. Do not create duplicate instruction files, scaffold configuration directories, install dependencies, or run builds/tests merely to discover commands.
-- If the existing guidance is already accurate, leave it unchanged. Summarize what changed and which commands were verified from files versus actually executed; never claim execution without running them.
-
-Current CWD: {cwd}
-Exact target path: {target}
-
-Analyze this repository, then use available file-editing tools to update the exact target path. Respect the current permission mode."#,
-        file = file_name,
-        exists_note = exists_note,
-        cwd = cwd.display(),
-        target = target.display(),
+    command_prompt(
+        "init",
+        &[
+            ("file", file_name),
+            ("exists_note", exists_note.as_str()),
+            ("cwd", &cwd.display().to_string()),
+            ("target", target_display.as_str()),
+        ],
     )
 }
 
@@ -186,11 +156,11 @@ async fn run_in_dir(ctx: CommandContext<'_>, options: InitOptions, cwd: &Path) -
 
     let mut prompt = build_init_prompt(cwd, &target_path, target_exists);
     if !options.guidance.is_empty() {
-        prompt.push_str("\n\nAdditional user guidance:\n");
-        prompt.push_str(&options.guidance);
-    }
-    if ctx.state.approval_mode == crate::types::ApprovalMode::Plan {
-        prompt.push_str("\n\nPlan mode is active: analyze and propose improvements only. Do not write or edit any files.");
+        prompt.push_str("\n\n");
+        prompt.push_str(&command_prompt(
+            "init-guidance",
+            &[("guidance", options.guidance.as_str())],
+        ));
     }
     if options.dry_run {
         reply(
@@ -446,7 +416,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_mode_blocks_offline_writes_and_constrains_online_prompt() {
+    async fn plan_mode_blocks_offline_writes_without_appending_to_the_online_prompt() {
         let repo = tempfile::tempdir().unwrap();
         let mut state = ChatState::test_fixture();
         state.approval_mode = ApprovalMode::Plan;
@@ -477,7 +447,7 @@ mod tests {
         .unwrap();
         match rx.try_recv().unwrap() {
             AgentRequest::SendMessage { message, .. } => {
-                assert!(message.contains("Do not write or edit any files."));
+                assert!(!message.contains("Plan mode is active"));
             }
             other => panic!("unexpected request: {other:?}"),
         }

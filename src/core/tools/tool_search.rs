@@ -1,6 +1,6 @@
 //! `ToolSearch`：长尾工具的发现入口。
 //!
-//! 对标 Claude Code 的 `SearchExtraTools`，补齐三处差距：
+//! `SearchExtraTools`，补齐三处差距：
 //! 1. **分词加权检索**。旧实现拿整条 query 去做子串匹配，"find a tool to create a
 //!    git branch" 这类自然语言 query 必然零命中。现在按 token 打分，名称权重 3.0、
 //!    描述权重 1.0（与参考设计的字段权重一致）。
@@ -84,6 +84,18 @@ pub fn discovered_tools_snapshot() -> Vec<String> {
         return Vec::new();
     };
     state.frozen.iter().rev().cloned().collect()
+}
+
+/// 撤销能力同时移除 live/frozen 粘滞缓存，避免新会话轮次继续引用旧 schema。
+pub(crate) fn retain_mcp_discovery(names: &std::collections::HashSet<String>) {
+    if let Ok(mut state) = discovered_state().lock() {
+        state
+            .live
+            .retain(|name| !name.starts_with("mcp__") || names.contains(name));
+        state
+            .frozen
+            .retain(|name| !name.starts_with("mcp__") || names.contains(name));
+    }
 }
 
 /// 仅供测试使用：清空粘滞集合。

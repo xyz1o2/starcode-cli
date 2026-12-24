@@ -1,6 +1,6 @@
-//! 从 settings.json 的 `hooks` 段读取 Claude Code 风格的 hook 定义。
+//! 从 settings.json 的 `hooks` 段读取兼容的 hook 定义。
 //!
-//! StarCode 自己的 hook 存在 `.star/hooks.json`（扁平数组），而 Claude Code 把
+//! StarCode 自己的 hook 存在 `.star/hooks.json`（扁平数组），而兼容写法把
 //! hooks 写在 settings.json 里，三层嵌套：
 //!
 //! ```json
@@ -14,11 +14,11 @@
 //! }
 //! ```
 //!
-//! 两者都读。settings.json 里的 hook **只读**（由用户自己维护，和 CC 一样），
+//! 两者都读。settings.json 里的 hook **只读**（由用户自己维护，和外部工具一样），
 //! `/hooks add|remove` 仍然只动 `.star/hooks.json` —— 所以导入项不���被
 //! 误删，而本地新增的也不会污染用户提交进仓库的配置。
 //!
-//! 合并规则照抄 CC：**各层 hooks 累加而非互相替换**；同一个 handler 写进多个
+//! 合并规则：**各层 hooks 累加而非互相替换**；同一个 handler 写进多个
 //! settings 文件只跑一次。
 
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::store::{ManagedHook, ManagedHookEvent};
 
-/// CC 对 `command` 类 hook 的默认超时（秒）。`runner.rs` 另有 1000ms 下限。
+/// 外部工具对 `command` 类 hook 的默认超时（秒）。`runner.rs` 另有 1000ms 下限。
 const DEFAULT_COMMAND_HOOK_TIMEOUT_SECS: u64 = 600;
 
 /// 参与读取的 settings 文件，从低优先级到高优先级。
@@ -48,7 +48,7 @@ fn settings_files(cwd: &Path) -> Vec<PathBuf> {
 
 /// 解析单个 settings 文件里的 `hooks` 段。
 ///
-/// 单条坏 entry 只跳过那一条并留下日志，不让整份文件失效 —— 与 CC 的
+/// 单条坏 entry 只跳过那一条并留下日志，不让整份文件失效 —— 与外部工具的
 /// "Settings Warning: only individual entries fail" 行为一致。
 fn parse_settings_file(path: &Path) -> Vec<ManagedHook> {
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -116,7 +116,7 @@ fn parse_settings_file(path: &Path) -> Vec<ManagedHook> {
     out
 }
 
-/// 把一个 CC hook handler 转成 `ManagedHook`。
+/// 把一个外部工具 hook handler 转成 `ManagedHook`。
 ///
 /// `Ok(None)` = 这条 handler 被静默跳过（非 command 类型，无可执行语义）。
 /// `Err` = 配置有问题，值得让用户看到。
@@ -145,7 +145,7 @@ fn convert_handler(
         return Err("command 为空".to_string());
     }
 
-    // CC 的 exec form：有 args 时 command 是可执行文件、args 是 argv，由 runner
+    // 外部工具的 exec form：有 args 时 command 是可执行文件、args 是 argv，由 runner
     // 直接 exec，不经 shell 解释；没有 args 时仍是 shell form。
     let args = match handler.get("args") {
         None | Some(Value::Null) => None,
@@ -169,12 +169,12 @@ fn convert_handler(
         .map(|t| t as u64)
         .unwrap_or(DEFAULT_COMMAND_HOOK_TIMEOUT_SECS);
 
-    // CC 的 `once`：只在本会话第一次命中时执行（runner.rs 负责记状态）。
+    // 外部工具的 `once`：只在本会话第一次命中时执行（runner.rs 负责记状态）。
     let once = handler
         .get("once")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    // CC 的 `statusMessage`：执行时展示给用户的一行说明；空白串视为没配。
+    // 外部工具的 `statusMessage`：执行时展示给用户的一行说明；空白串视为没配。
     let status_message = handler
         .get("statusMessage")
         .and_then(|v| v.as_str())
@@ -187,7 +187,7 @@ fn convert_handler(
         event,
         command: command.to_string(),
         timeout_secs,
-        // CC 里 command hook 默认不阻塞：exit 0 无输出即"无意见"，放行到正常
+        // 外部工具里 command hook 默认不阻塞：exit 0 无输出即"无意见"，放行到正常
         // 权限流程。blocking 只在 hook 自己 exit 2 时由 runner 处理。
         blocking: false,
         enabled: true,
@@ -212,7 +212,7 @@ fn convert_handler(
 
 /// 读取并合并全部 settings 文件的 hooks。
 ///
-/// 按 (event, command) 去重：CC 明确写了"同一个 handler 在多个 settings 文件里
+/// 按 (event, command) 去重：外部工具明确写了"同一个 handler 在多个 settings 文件里
 /// 定义只跑一次"。
 pub fn load_settings_hooks(cwd: &Path) -> Vec<ManagedHook> {
     let mut out: Vec<ManagedHook> = Vec::new();
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn matcher_regex_path_is_unanchored() {
         // 含 `.` 等其他字符 → 走非锚定正则，任意位置子串命中。
-        // 这意味着 `Edit.*` 同时匹配 Edit 和 NotebookEdit —— 忠实复刻 CC。
+        // 这意味着 `Edit.*` 同时匹配 Edit 和 NotebookEdit —— 忠实。
         assert!(matcher_matches(Some("Edit.*"), Some("NotebookEdit")));
         assert!(matcher_matches(Some("^Edit$"), Some("Edit")));
         assert!(!matcher_matches(Some("^Edit$"), Some("NotebookEdit")));
@@ -383,7 +383,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 补齐的 Claude Code 兼容事件必须真的能被 settings.json 认出来 ——
+    /// 补齐的外部工具兼容事件必须真的能被 settings.json 认出来 ——
     /// 它们之前只存在于一个不参与编译的文件里，看着像支持，实际不是。
     #[test]
     fn claude_code_compatible_events_are_loadable() {

@@ -1,6 +1,6 @@
 //! Auto Mode 分类器 Prompt 模板
 //!
-//! 对标 Claude Code 的 yolo-classifier-prompts/ 目录
+//! yolo-classifier-prompts/ 目录
 
 /// 分类器思考前缀
 pub const CLASSIFIER_THINKING_PREFIX: &str = "Think carefully about this classification.";

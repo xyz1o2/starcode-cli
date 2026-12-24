@@ -1,7 +1,6 @@
-//! 排队输入面板 —— 对标 Claude Code 的 `PromptInputQueuedCommands`。
+//! 排队输入面板 —— `PromptInputQueuedCommands`。
 //!
-//! 参照 `study_or_copy_projects/claude-code-main/src/components/PromptInput/PromptInputQueuedCommands.tsx`
-//! 与 `src/context/QueuedMessageContext.tsx`：agent 还在跑时用户继续敲的内容，
+//! agent 还在跑时用户继续敲的内容，
 //! 不该从屏幕上凭空消失，而应该以「暗色的用户消息」原样停在输入框正上方
 //! （参考实现是 `paddingX={2}` 的一块，排队消息按 `subtle` 上色），
 //! 等本轮结束再依次发出。

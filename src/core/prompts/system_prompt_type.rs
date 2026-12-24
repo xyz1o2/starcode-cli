@@ -1,6 +1,6 @@
 //! System Prompt 品牌类型与动态组装
 //!
-//! 对标 Claude Code 的 System Prompt 架构：
+//! System Prompt 架构：
 //! - 品牌类型防止普通 string[] 被意外传入 API
 //! - 动态分界标记实现静态/动态区分离，优化 Prompt Cache
 //! - Section 注册表管理动态区的内容注入
@@ -17,7 +17,7 @@ pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDA
 
 // ── Branded Type ──
 
-/// System Prompt 品牌类型（对标 Claude Code 的 SystemPrompt branded type）
+/// System Prompt 品牌类型（SystemPrompt branded type）
 ///
 /// 使用品牌类型（branded type）防止普通 `Vec<String>` 被意外传入 API 调用。
 /// 只有通过 `as_system_prompt()` 显式转换才能获得此类型。
@@ -101,7 +101,7 @@ impl SystemPrompt {
 
     /// 转换为 API 友好的 TextBlockParam 格式（带 cache_control 标记）
     ///
-    /// 对标 Claude Code 的 buildSystemPromptBlocks()
+    /// buildSystemPromptBlocks
     pub fn to_cache_blocks(&self) -> Vec<CacheBlock> {
         if !self.has_boundary {
             // 没有分界标记时，整个内容作为单个块
@@ -217,7 +217,7 @@ pub struct PromptSection {
     pub priority: i32,
 }
 
-/// Section 注册表（对标 Claude Code 的 systemPromptSection / DANGEROUS_uncachedSystemPromptSection）
+/// Section 注册表（systemPromptSection / DANGEROUS_uncachedSystemPromptSection）
 ///
 /// 管理 System Prompt 的动态区内容注入，支持：
 /// - 缓存式 Section：计算一次，/clear 或 /compact 后才重新计算
@@ -348,7 +348,7 @@ pub fn section_registry() -> &'static SectionRegistry {
 
 /// System Prompt 构建器
 ///
-/// 支持三级优先级（对标 Claude Code 的 buildEffectiveSystemPrompt）：
+/// 支持三级优先级（buildEffectiveSystemPrompt）：
 /// 1. Override：完全替换
 /// 2. Custom：--system-prompt 参数指定
 /// 3. Default：完整组装
@@ -389,7 +389,7 @@ impl SystemPromptBuilder {
     }
 }
 
-/// 是否使用全局缓存（对标 Claude Code 的 shouldUseGlobalCacheScope）
+/// 是否使用全局缓存（shouldUseGlobalCacheScope）
 fn should_use_global_cache() -> bool {
     // 默认启用，除非明确禁用
     std::env::var("STAR_PROMPT_CACHE_ENABLED")

@@ -211,20 +211,23 @@ fn normalize_alias_list(raw: Vec<String>) -> Vec<String> {
 }
 
 fn default_agent_prompt(id: &str, description: &str, tools: &[String]) -> String {
-    let mut lines = vec![
-        format!("You are custom subagent `{}`.", id),
-        format!("Primary objective: {}.", description),
-    ];
-    if !tools.is_empty() {
-        lines.push(format!(
-            "Preferred tools: {}. Use only necessary tools.",
-            tools.join(", ")
-        ));
-    }
-    lines.push("Keep responses concise and execution-oriented.".to_string());
-    lines.join(
-        "
-",
+    let tools_section = if tools.is_empty() {
+        String::new()
+    } else {
+        let tools = tools.join(", ");
+        let line = crate::commands::prompt::agent_prompt(
+            "custom-subagent-tools",
+            &[("tools", tools.as_str())],
+        );
+        format!("{line}\n")
+    };
+    crate::commands::prompt::agent_prompt(
+        "custom-subagent-default",
+        &[
+            ("id", id),
+            ("description", description),
+            ("tools_section", tools_section.as_str()),
+        ],
     )
 }
 
@@ -310,7 +313,7 @@ pub(super) async fn create_agent_in(
         model_owned.as_deref(),
         &prompt,
     );
-    tokio::fs::write(&path, markdown)
+    crate::core::utils::atomic_file::atomic_write_async(&path, markdown.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
 
@@ -441,7 +444,7 @@ pub(super) async fn edit_agent_in(
         model.as_deref(),
         &prompt,
     );
-    tokio::fs::write(&target_path, markdown)
+    crate::core::utils::atomic_file::atomic_write_async(&target_path, markdown.as_bytes())
         .await
         .map_err(|e| format!("failed to write {}: {}", target_path.display(), e))?;
     if target_path != source_path {
@@ -559,7 +562,7 @@ pub(super) async fn add_agent_in(
     }
 
     let dst_path = project_dir.join(format!("{}.md", dst_name));
-    tokio::fs::write(&dst_path, content)
+    crate::core::utils::atomic_file::atomic_write_async(&dst_path, content.as_bytes())
         .await
         .map_err(|e| format!("failed to write agent file: {}", e))?;
 

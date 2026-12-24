@@ -1,24 +1,24 @@
-//! STAR_* 环境变量对账门（对标 CC 的 env-vars 文档管理模型）。
+//! STAR_* 环境变量对账门（env-vars 文档管理模型）。
 //!
-//! CC 的做法（官方 `env-vars` 文档页实抓）：**文档页就是 registry** —— 每个被
-//! 管理的 `CLAUDE_CODE_*` 变量在页上有专行（语义 / 默认值 / 与 CLI flag 和
+//! 外部工具的做法（官方 `env-vars` 文档页实抓）：**文档页就是 registry** —— 每个被
+//! 兼容层管理的环境变量在页上有专行（语义 / 默认值 / 与 CLI flag 和
 //! settings 键的优先级关系），代码端没有中央注册表，散落使用点是刻意的。
 //! 对账靠的是这个约定：页上列出的变量**必须真的被消费**，页上没有的不承诺覆盖。
 //!
-//! 本模块把同一约定落成 CI 门：[`DOCUMENTED_STAR_ENVS`] 列出文档级集合
-//! （配合根目录 `.star_env_registry.py`，人读版），对账测试保证——
+//! 本模块把同一约定落成 CI 门：[`DOCUMENTED_STAR_ENVS`] 列出文档级集合，
+//! 对账测试保证——
 //! 1. 文档级清单里的每一个变量在 `src/` 下至少有一个 `include_str!grep`
 //!    可见的消费点（反向漂移：文档夸大）；
 //! 2. CLAUDE.md 内文引用过的 STAR_* 变量都在文档级清单或代码中（防提及漂移）。
 //!
-//! 维护：新增高价值变量 → 在两处（py + 本表）加一行；删变量 → 对账测试会
+//! 维护：新增高价值变量 → 在本表加一行；删变量 → 对账测试会
 //! 用真实 grep 证据拦住你，先看消费点再动手。
 //!
-//! 刻意**不**做全量 357 个变量的注册表：CC 也没那么做（官方页 281 个带专行，
+//! 刻意**不**做全量 357 个变量的注册表：外部工具也没那么做（官方页 281 个带专行，
 //! 内部 flag 不在页上），全量清单的维护成本会压垮它，对账链的价值在
 //! 「文档承诺 = 代码现实」这个子集上。
 
-/// 文档级 STAR_* 清单（语义分工见 `.star_env_registry.py` 顶部注释）。
+/// 文档级 STAR_* 清单。
 pub const DOCUMENTED_STAR_ENVS: &[&str] = &[
     // 通道/提供方（provider_resolution 的 SourceRef 链最高优先级）
     "STAR_API_KEY",
@@ -33,11 +33,29 @@ pub const DOCUMENTED_STAR_ENVS: &[&str] = &[
     "STAR_LOG_ENABLED",
     "STAR_LOG_DIR",
     "STAR_PROMPT_DIR",
+    "STAR_PROMPT_CACHE_ENABLED",
+    "STAR_OPENAI_PROMPT_CACHE",
+    "STAR_RUNTIME_JOURNAL",
+    "STAR_RUNTIME_JOURNAL_PATH",
+    "STAR_RUNTIME_JOURNAL_MAX_BYTES",
+    "STAR_RUNTIME_JOURNAL_KEEP",
+    "STAR_RUNTIME_JOURNAL_TRACE_SAMPLE_PERCENT",
+    "STAR_EVOLUTION_EVAL_TASK_TIMEOUT_SECS",
+    "STAR_EVOLUTION_MONITOR_BASELINE_HOURS",
+    "STAR_EVOLUTION_MONITOR_POST_HOURS",
+    "STAR_EVOLUTION_MONITOR_MIN_RUNS",
+    "STAR_EVOLUTION_MONITOR_MAX_SUCCESS_DROP",
+    "STAR_EVOLUTION_MONITOR_MAX_FAILURE_GROWTH",
+    "STAR_EVOLUTION_MONITOR_AUTO_ROLLBACK",
+    "STAR_EVOLUTION_MONITOR_ENABLED",
+    "STAR_EVOLUTION_MONITOR_MAX_TOKEN_GROWTH",
+    "STAR_EVOLUTION_MONITOR_MAX_TURN_GROWTH",
+    "STAR_EVOLUTION_MONITOR_CHECK_INTERVAL_SECS",
     "STAR_RUNTIME_SUPERVISOR",
     "STAR_RUNTIME_SUPERVISOR_PHASE",
     "STAR_RUNTIME_SUPERVISOR_STRATEGY",
     "STAR_TOOL_TIMEOUT_SECS",
-    // AgentMail 局域网互通（docs/agent-messaging-design.zh-CN.md §7）
+    // AgentMail 局域网互通（docs/03-agent-messaging.md §7）
     "STAR_AGENT_MAIL_ENABLED",
     "STAR_AGENT_MAIL_HOST",
     "STAR_AGENT_MAIL_KEY",
@@ -51,6 +69,8 @@ pub const DOCUMENTED_STAR_ENVS: &[&str] = &[
     "STAR_AGENT_DISCOVERY_IFACE",
     "STAR_AGENT_DISCOVERY_INTERVAL",
     "STAR_AGENT_DISCOVERY_UNICAST",
+    // 反思与运行证据
+    "STAR_AUTO_REFLECTION",
     // 自调参防护（core/self_tuning）
     "STAR_SELFTUNING_LOCKED",
     "STAR_SELFTUNING_MAX_SETS",
@@ -169,58 +189,6 @@ mod tests {
             ghost.is_empty(),
             "CLAUDE.md 提到但代码无消费点的 STAR_*: {:?}。更新文档或恢复实现。",
             ghost
-        );
-    }
-
-    /// 对账 3：人读版 `.star_env_registry.py` 与 Rust 文档级清单必须一致。
-    /// 两份清单手工维护，缺少这条测试时任何一侧漂移都不会被 CI 发现。
-    #[test]
-    fn documented_python_registry_matches_rust_list() {
-        let Ok(py) = std::fs::read_to_string(".star_env_registry.py") else {
-            return;
-        };
-        let mut documented = std::collections::HashSet::new();
-        let mut in_list = false;
-        for line in py.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("DOCUMENTED = [") {
-                in_list = true;
-                continue;
-            }
-            if in_list && trimmed.starts_with(']') {
-                break;
-            }
-            if !in_list {
-                continue;
-            }
-            if let Some(name) = trimmed
-                .strip_prefix('"')
-                .and_then(|rest| rest.split('"').next())
-            {
-                if name.starts_with("STAR_") {
-                    documented.insert(name.to_string());
-                }
-            }
-        }
-        assert!(
-            !documented.is_empty(),
-            "无法从 .star_env_registry.py 解析 DOCUMENTED 列表"
-        );
-        let missing: Vec<&str> = DOCUMENTED_STAR_ENVS
-            .iter()
-            .copied()
-            .filter(|name| !documented.contains(*name))
-            .collect();
-        let extra: Vec<&str> = documented
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !DOCUMENTED_STAR_ENVS.contains(name))
-            .collect();
-        assert!(
-            missing.is_empty() && extra.is_empty(),
-            "STAR_* 注册表漂移：Rust 缺失={:?}，Python 额外={:?}",
-            missing,
-            extra
         );
     }
 }

@@ -5,7 +5,6 @@ pub mod manager;
 pub mod oauth_provider;
 pub mod oauth_utils;
 pub mod request;
-pub(crate) mod result_output;
 pub mod server;
 pub mod transport;
 pub mod types;
@@ -40,7 +39,7 @@ pub async fn initialize_mcp_servers() -> Result<(), McpError> {
 /// OpenAI 兼容的 function name 里不合法**（只允许 `a-zA-Z0-9_-`）。
 /// 这样的工具名发出去会被 provider 拒掉，或者被当成非法标识符丢掉。
 ///
-/// Claude Code 的做法也是把分隔符换成下划线：
+/// 做法也是把分隔符换成下划线：
 /// `mcp__claude_ai_Slack__slack_send_message`。
 ///
 /// 所以这里把 server 名里的 `:` 换成 `_`。同名冲突的极端情况

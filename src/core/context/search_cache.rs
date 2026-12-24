@@ -31,9 +31,6 @@ const MAX_CACHED_ENGINES: usize = 6;
 /// Maximum number of cached query results.
 const MAX_CACHED_QUERIES: usize = 256;
 
-/// 查询缓存身份：项目根、原始查询和索引版本，保持原有 LRU 语义。
-type QueryCacheKey = (PathBuf, String, Option<SystemTime>);
-
 /// 引擎的轻量元信息（不克隆整个引擎），供状态展示与预算核算。
 #[derive(Debug, Clone, Copy)]
 pub struct EngineMeta {
@@ -74,7 +71,7 @@ pub struct SearchEngineCacheManager {
     /// 随机淘汰。原先的 HashMap + `iter().next()` 淘汰等同于随机丢弃。
     engine_cache: RwLock<LruCache<(PathBuf, String), CachedSearchEngine>>,
     /// LRU query result cache, keyed by (canonical_root, query, index_mtime).
-    query_cache: RwLock<LruCache<QueryCacheKey, String>>,
+    query_cache: RwLock<LruCache<(PathBuf, String, Option<SystemTime>), String>>,
     revision: AtomicU64,
 }
 
@@ -340,7 +337,12 @@ impl SearchEngineCacheManager {
     }
 
     /// 仅发布基于同一缓存修订计算出的查询。
-    pub fn put_query_if_revision(&self, key: QueryCacheKey, output: String, revision: u64) {
+    pub fn put_query_if_revision(
+        &self,
+        key: (PathBuf, String, Option<SystemTime>),
+        output: String,
+        revision: u64,
+    ) {
         let mut queries = self.query_cache.write();
         if self.revision() == revision {
             queries.put(key, output);
@@ -348,12 +350,12 @@ impl SearchEngineCacheManager {
     }
 
     /// Look up a cached query result.
-    pub fn get_query(&self, key: &QueryCacheKey) -> Option<String> {
+    pub fn get_query(&self, key: &(PathBuf, String, Option<SystemTime>)) -> Option<String> {
         self.query_cache.write().get(key).cloned()
     }
 
     /// Store a query result in the LRU cache.
-    pub fn put_query(&self, key: QueryCacheKey, output: String) {
+    pub fn put_query(&self, key: (PathBuf, String, Option<SystemTime>), output: String) {
         self.query_cache.write().put(key, output);
     }
 

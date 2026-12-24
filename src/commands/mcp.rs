@@ -96,7 +96,7 @@ pub enum McpCommand {
     /// Start StarCode CLI as an MCP server (context engine)
     ///
     /// Exposes semantic code search and call chain tracing
-    /// as MCP tools for external agents (Claude Code, Cursor, etc.).
+    /// as MCP tools for external agents (Cursor, etc.).
     /// Uses stdio transport (compatible with all MCP clients).
     Serve,
 }

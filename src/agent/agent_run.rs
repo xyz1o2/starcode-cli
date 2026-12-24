@@ -1,7 +1,8 @@
 use crate::agent::agent_core::Agent;
-use crate::agent::messaging::events::AgentEventStream;
 use crate::agent::messaging::AgentEvent;
 use crate::types::StarMessage;
+use futures::Stream;
+use std::pin::Pin;
 
 /// 关闭本轮 direct-chunk 发送端；全局 UI sink 仅在仍指向它时才注销。
 fn close_turn_stream(
@@ -9,6 +10,63 @@ fn close_turn_stream(
 ) {
     if let Some(sender) = tx.take() {
         crate::agent::subagent::progress::clear_ui_sink(&sender);
+    }
+}
+
+/// 把 `run_agentic_loop` 返回的错误事件归类为 journal 终态。
+fn classify_run_outcome(message: &str) -> &'static str {
+    let trimmed = message.trim_start();
+    if trimmed.starts_with("Max turns reached") || trimmed.starts_with("MaxTurns") {
+        "max_turns"
+    } else if trimmed.starts_with("Too many consecutive failures")
+        || trimmed.starts_with("ConsecutiveFailures")
+    {
+        "consecutive_failures"
+    } else if trimmed.starts_with("Aborted by user") {
+        "aborted"
+    } else {
+        "error"
+    }
+}
+
+fn finish_run_journal(
+    guard: &mut Option<crate::core::observability::RunJournalGuard>,
+    outcome: &str,
+    error: Option<&str>,
+) {
+    if let Some(guard) = guard.take() {
+        guard.finish(outcome, error);
+    }
+}
+
+/// 回合终态落盘后按配置异步触发本地 playbook 监测。
+async fn maybe_trigger_evolution_monitor(config: &crate::core::config::Config) {
+    if !crate::core::evolution::monitor::monitor_enabled_from_env() {
+        return;
+    }
+    let project_root = config.project_root().to_path_buf();
+    let monitor_config = crate::core::evolution::monitor::MonitorConfig::from_env();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::core::evolution::monitor::check_latest_version(&project_root, &monitor_config)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(report))) => {
+            if report.decision.regressed {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[EVOLUTION] runtime regression detected for playbook v{}: {}",
+                    report.version,
+                    report.decision.reasons.join("; ")
+                ));
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => crate::utils::logging::append_debug_log_line(&format!(
+            "[EVOLUTION] runtime monitor failed: {error}"
+        )),
+        Err(error) => crate::utils::logging::append_debug_log_line(&format!(
+            "[EVOLUTION] runtime monitor task failed: {error}"
+        )),
     }
 }
 
@@ -165,7 +223,16 @@ pub struct RunOutcome {
 }
 
 impl Agent {
-    pub fn run_stream(&mut self, user_input: String) -> AgentEventStream<'_> {
+    pub fn run_stream(
+        &mut self,
+        user_input: String,
+    ) -> Pin<
+        Box<
+            dyn Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
+                + Send
+                + '_,
+        >,
+    > {
         self.run_input_stream(user_input.into())
     }
 
@@ -186,12 +253,17 @@ impl Agent {
             Some(rest[..end].trim())
         }
 
-        let request_complexity = crate::agent::router::Router::classify_with_semantic_upgrade(
-            &self.client,
-            routing_input,
-            history_len,
-        )
-        .await;
+        // 子代理不额外发起未计入轮数预算的路由 LLM 请求；复杂度按长度快速分类。
+        let request_complexity = if self.config.subagent_type.is_some() {
+            crate::agent::router::Router::classify(routing_input, history_len)
+        } else {
+            crate::agent::router::Router::classify_with_semantic_upgrade(
+                &self.client,
+                routing_input,
+                history_len,
+            )
+            .await
+        };
         // Store complexity for dynamic thinking limits in call_llm
         self.task_complexity = request_complexity;
         let ctx = crate::core::routing::RoutingContext {
@@ -234,21 +306,18 @@ impl Agent {
     pub fn run_input_stream<'a>(
         &'a mut self,
         input: crate::types::UserInput,
-    ) -> AgentEventStream<'a> {
-        self.run_input_stream_with_routing(input, None)
-    }
-
-    /// 运行时可单独提供原始任务用于路由；完整模型输入与来源意图保持不变。
-    /// 该交接仅由内部调用方构造，不从工具参数或恢复快照反序列化。
-    pub(crate) fn run_input_stream_with_routing<'a>(
-        &'a mut self,
-        input: crate::types::UserInput,
-        routing_input: Option<String>,
-    ) -> AgentEventStream<'a> {
+    ) -> Pin<
+        Box<
+            dyn Stream<Item = Result<AgentEvent, Box<dyn std::error::Error + Send + Sync>>>
+                + Send
+                + 'a,
+        >,
+    > {
         self.turn_context_handed_back = false;
         let mut user_input = input.text;
-        // 运行说明与长路径不能使一个短委派误触发额外规划请求。
-        let routing_input = routing_input.unwrap_or_else(|| user_input.clone());
+        let input_chars = user_input.chars().count();
+        // Skill 正文保留在模型消息里，但自动路由只能看用户原始请求。
+        let routing_input = user_input.clone();
         let input_intent = input.intent;
         let images = input.images;
         Box::pin(async_stream::try_stream! {
@@ -259,7 +328,7 @@ impl Agent {
             // 清空上一条消息留下的**本轮**工具策略。
             //
             // skill 的 `allowed-tools` / `disallowed-tools` 只到下一条用户消息为止
-            // （Claude Code 语义：grant clears when you send your next message）。
+            // （语义：grant clears when you send your next message）。
             // 不清的话，上一条消息的 skill 授权会漏到下一条 —— 那条消息
             // 可能压根没调用过任何 skill。
             if let Some(bus) = self.runtime_message_bus() {
@@ -273,13 +342,42 @@ impl Agent {
             // 上一回合的 ESC 不能把本回合的流和工具一起废掉。
             self.arm_abort_token();
 
+            // 每条用户消息创建根 run；RAII guard 在流被提前 drop 时补记 cancelled。
+            let mut journal_guard: Option<crate::core::observability::RunJournalGuard> = None;
+            if let Some(journal) = self.runtime_journal.clone() {
+                let run = self
+                    .config
+                    .run_identity(format!("run-{}", uuid::Uuid::new_v4()), None);
+                let guard = crate::core::observability::RunJournalGuard::start(
+                    journal,
+                    run.clone(),
+                    &self.client.model,
+                    self.client.provider_id.as_deref(),
+                    self.config.agent_working_dir(),
+                    input_chars,
+                );
+                self.journal_run = Some(run);
+                journal_guard = Some(guard);
+            }
+
             // UI preflight 已运行生命周期 hook；此处只消费，不重复触发。
             let mut input_hook_messages = Vec::new();
             if let Err(reason) = self.consume_hook_results(&mut input_hook_messages) {
                 close_turn_stream(&mut self.stream_tx);
                 if !self.is_aborted() {
-                    yield AgentEvent::Error(reason);
+                    let event = AgentEvent::Error(reason.clone());
+                    self.record_journal_event(&event);
+                    yield event;
                 }
+                let (outcome, error) = if self.is_aborted() {
+                    ("aborted", "aborted by user")
+                } else {
+                    ("error", reason.as_str())
+                };
+                finish_run_journal(&mut journal_guard, outcome, Some(error));
+                self.journal_run = None;
+                self.journal_turn = None;
+                maybe_trigger_evolution_monitor(&self.config).await;
                 yield AgentEvent::Done;
                 return;
             }
@@ -290,7 +388,14 @@ impl Agent {
                 Ok(call) => call,
                 Err(error) => {
                     close_turn_stream(&mut self.stream_tx);
-                    yield AgentEvent::Error(error.to_string());
+                    let message = error.to_string();
+                    let event = AgentEvent::Error(message.clone());
+                    self.record_journal_event(&event);
+                    yield event;
+                    finish_run_journal(&mut journal_guard, "error", Some(&message));
+                    self.journal_run = None;
+                    self.journal_turn = None;
+                    maybe_trigger_evolution_monitor(&self.config).await;
                     yield AgentEvent::Done;
                     return;
                 }
@@ -313,23 +418,58 @@ impl Agent {
                 }
                 // 先发布开始事件，确保后续 provider 失败不能触发整条输入重放，
                 // 否则技能 shell 或 fork 的副作用可能被执行两次。
-                yield AgentEvent::ToolStarted { tool_call: tool_call.clone() };
+                let started_event = AgentEvent::ToolStarted {
+                    tool_call: tool_call.clone(),
+                };
+                self.record_journal_event(&started_event);
+                yield started_event;
                 let result = self.execute_user_skill_with_hooks(&user_input, &mut tool_call).await;
                 if let Some(effort) = Self::skill_effort(&tool_call, &result) {
                     turn_thinking_effort = effort;
                 }
                 let success = result.success;
+                let skill_failure = if success {
+                    None
+                } else {
+                    Some(
+                        result
+                            .error
+                            .clone()
+                            .or_else(|| result.output.clone())
+                            .unwrap_or_else(|| "user skill failed".to_string()),
+                    )
+                };
                 let content = result.llm_content.clone().or_else(|| result.output.clone()).unwrap_or_default();
                 // 在 ToolFinished yield 前清账，调用方丢弃流也不能遗留停止指令。
                 let hook_outcome = self.consume_hook_results(&mut input_hook_messages);
-                yield AgentEvent::ToolFinished { tool_call, result };
+                let finished_event = AgentEvent::ToolFinished { tool_call, result };
+                self.record_journal_event(&finished_event);
+                yield finished_event;
                 if self.is_aborted() || !success || hook_outcome.is_err() {
                     close_turn_stream(&mut self.stream_tx);
+                    let mut finish_error: Option<String> = None;
                     if !self.is_aborted() {
                         if let Err(reason) = hook_outcome {
-                            yield AgentEvent::Error(reason);
+                            let event = AgentEvent::Error(reason.clone());
+                            self.record_journal_event(&event);
+                            yield event;
+                            finish_error = Some(reason);
+                        } else if !success {
+                            finish_error = skill_failure;
                         }
                     }
+                    let (outcome, error) = if self.is_aborted() {
+                        ("aborted", "aborted by user".to_string())
+                    } else {
+                        (
+                            "error",
+                            finish_error.unwrap_or_else(|| "user skill failed".to_string()),
+                        )
+                    };
+                    finish_run_journal(&mut journal_guard, outcome, Some(&error));
+                    self.journal_run = None;
+                    self.journal_turn = None;
+                    maybe_trigger_evolution_monitor(&self.config).await;
                     yield AgentEvent::Done;
                     return;
                 }
@@ -344,7 +484,7 @@ impl Agent {
                 .count();
 
             // 3. Routing & Context (with optional LLM-based semantic upgrade for short inputs)
-            yield AgentEvent::Trace {
+            let status_trace = AgentEvent::Trace {
                 event: "agent_status".to_string(),
                 payload: serde_json::json!({
                     "status": "analyzing",
@@ -352,12 +492,16 @@ impl Agent {
                     "message": "Analyzing task complexity...",
                 }),
             };
+            self.record_journal_event(&status_trace);
+            yield status_trace;
             let (ctx, complexity_hint) =
                 self.prepare_turn_routing(&routing_input, history_len).await;
-            yield AgentEvent::Trace {
+            let preparing_trace = AgentEvent::Trace {
                 event: "model_request_preparing".to_string(),
                 payload: serde_json::json!({"phase": "context_preparation"}),
             };
+            self.record_journal_event(&preparing_trace);
+            yield preparing_trace;
 
             // 4. Get Tool Definitions (all tools + first-turn shortlist)
             let all_tools = self.tool_executor.get_tool_definitions();
@@ -371,8 +515,10 @@ impl Agent {
                 "default"
             };
             let initial_tool_selection =
-                crate::agent::tool_routing::select_tools_for_turn_for_client(&self.client, &all_tools, &routing_input, 1);
-            yield AgentEvent::Trace {
+                crate::agent::tool_routing::select_tools_for_turn_for_client(
+                    &self.client, &all_tools, &routing_input, 1, &self.approval_mode,
+                );
+            let routing_trace = AgentEvent::Trace {
                 event: "routing_context_resolved".to_string(),
                 payload: serde_json::json!({
                     "history_len": history_len,
@@ -382,6 +528,8 @@ impl Agent {
                     "shortlist_profile": shortlist_profile,
                 }),
             };
+            self.record_journal_event(&routing_trace);
+            yield routing_trace;
 
             // 5. Load Context + Auto-Plan in PARALLEL
             let cwd = self.config.agent_working_dir().to_path_buf();
@@ -425,16 +573,36 @@ impl Agent {
                 }
             };
 
-            let plan_future = crate::agent::tool_routing::maybe_generate_auto_plan(
-                &self.client,
-                &routing_input,
-                &ctx.request_complexity,
-                history_len,
-                is_thinking_model,
-            );
-
-            // Execute both in parallel
-            let (context_result, auto_plan_decision) = tokio::join!(context_future, plan_future);
+            // 子代理跳过 auto-plan：它额外发起不计入 max_rounds 的非流式规划请求，
+            // 既消耗墙钟/请求预算，又会在暂停或取消后仍多打一发 provider 请求。
+            // 规划职责归 main；子代理只执行派单 brief。
+            let subagent_child = self.config.subagent_type.is_some();
+            let plan_future = async {
+                if subagent_child {
+                    crate::agent::tool_routing::AutoPlanDecision {
+                        plan: None,
+                        reason: "subagent_skip_auto_plan",
+                        history_len,
+                        max_history: 0,
+                        max_chars: 0,
+                        request_complexity: "bounded",
+                        plan_chars: 0,
+                        was_truncated: false,
+                    }
+                } else {
+                    crate::agent::tool_routing::maybe_generate_auto_plan(
+                        &self.client,
+                        &routing_input,
+                        &ctx.request_complexity,
+                        history_len,
+                        is_thinking_model,
+                    )
+                    .await
+                }
+            };
+            // 子代理禁用 auto-plan（plan_future 立即返回 None），context_future 为纯本地加载。
+            let context_result = context_future.await;
+            let auto_plan_decision = plan_future.await;
 
             // Unpack context result
             let (
@@ -445,7 +613,7 @@ impl Agent {
                 dynamic_context_error,
             ) = context_result;
 
-            yield AgentEvent::Trace {
+            let dynamic_trace = AgentEvent::Trace {
                 event: "dynamic_context_resolved".to_string(),
                 payload: serde_json::json!({
                     "status": dynamic_context_status,
@@ -454,6 +622,8 @@ impl Agent {
                     "error": dynamic_context_error,
                 }),
             };
+            self.record_journal_event(&dynamic_trace);
+            yield dynamic_trace;
 
             // Process auto-plan result
             if let Some(plan) = &auto_plan_decision.plan {
@@ -462,7 +632,7 @@ impl Agent {
                     plan.chars().count()
                 ));
             }
-            yield AgentEvent::Trace {
+            let auto_plan_trace = AgentEvent::Trace {
                 event: "auto_plan_decision".to_string(),
                 payload: serde_json::json!({
                     "reason": auto_plan_decision.reason,
@@ -475,15 +645,18 @@ impl Agent {
                     "was_truncated": auto_plan_decision.was_truncated,
                 }),
             };
+            self.record_journal_event(&auto_plan_trace);
+            yield auto_plan_trace;
 
             // 6. Build System Prompt (with Prompt Cache optimization)
             // Uses Anthropic-style cache_control: {"type": "ephemeral"} on static
 
             // 读取 output_style 设置
-            let output_style = std::fs::read_to_string(
-                crate::core::config::storage::Storage::global_state_path("user-settings.json"),
-            )
-                .ok()
+            let output_style = dirs::home_dir()
+                .map(|h| {
+                    crate::core::utils::paths::star_path(&h, "user-settings.json")
+                })
+                .and_then(|p| std::fs::read_to_string(p).ok())
                 .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
                 .and_then(|v| v.get("output_style").and_then(|s| s.as_str()).map(String::from));
             // system prompt parts, saving 30-50% token costs on repeated turns.
@@ -513,6 +686,15 @@ impl Agent {
                 git_snapshot.as_deref(),
                 goal_context.as_deref(),
             );
+            // 受控演进生效的 playbook 是 advisory 指导，只进当轮 user 侧上下文，
+            // 不覆盖安全策略、权限、系统提示或用户当前指令。
+            if let Some(guidance) = crate::core::evolution::render_active_guidance(&cwd) {
+                let context = turn_context.get_or_insert_with(String::new);
+                if !context.is_empty() {
+                    context.push_str("\n\n");
+                }
+                context.push_str(&guidance);
+            }
             // 映射只进入当轮上下文，不污染工具 schema / 静态缓存前缀。
             // 选型由主模型完成；这里不再发起分类器或按 agent 类型猜模型。
             if all_active_tools.contains("Agent") {
@@ -554,23 +736,13 @@ impl Agent {
             self.tool_executor.configure_scoped_instructions(automatic_instructions);
 
             // 6. Execution Loop (Orchestrator Role)
-            let mut messages = if self.session_messages.is_empty() {
-                cached_system_msgs
-            } else {
-                let mut existing = self.session_messages.clone();
-                // Remove all existing system messages at the beginning,
-                // then prepend the fresh cached system messages.
-                while existing.first().map(|m| m.role.as_str() == "system").unwrap_or(false) {
-                    existing.remove(0);
-                }
-                let mut new_msgs = cached_system_msgs;
-                new_msgs.append(&mut existing);
-                new_msgs
-            };
+            let mut messages = cached_system_msgs;
+            let prefix = crate::agent::message_processing::leading_system_count(&self.session_messages);
+            messages.extend_from_slice(&self.session_messages[prefix..]);
             // auto-plan 与 plan-mode 提醒都是"每轮可能变化"的内容，不能进 system
             // 数组：整个 system 数组就是 Anthropic 的缓存前缀（rig 只在最后一块
             // system 上打断点），而 plan 文本每轮不同，放进去等于每轮击穿一次
-            // 4 万字符的前缀。对标 Claude Code 的
+            // 4 万字符的前缀。
             // system-reminder-plan-mode-is-active.md —— 它也是挂在 user 侧的
             // <system-reminder> 里，而不是 system prompt。
             //
@@ -600,7 +772,7 @@ impl Agent {
                 turn_extras.push(reminder);
             }
 
-            // 当轮上下文跟在用户输入后面（对标 Claude Code 的 <system-reminder> 位置：
+            // 当轮上下文跟在用户输入后面（<system-reminder> 位置：
             // 用户的话先说完，附加上下文再跟上），这样 system 前缀保持稳定。
             // `!command` 攒下的输出排在最前面 —— 它是"用户在问之前做过的事"。
             let mut turn_message = String::new();
@@ -654,10 +826,18 @@ impl Agent {
             agent_for_loop.abort_flag = self.abort_flag.clone();
             agent_for_loop.abort_token = self.abort_token.clone();
             agent_for_loop.task_complexity = self.task_complexity;
+            // 同一个用户回合的 fresh Agent 共享 journal sink 与根 run 身份。
+            agent_for_loop.runtime_journal = self.runtime_journal.clone();
+            agent_for_loop.journal_run = self.journal_run.clone();
+            agent_for_loop.journal_turn = self.journal_turn;
             // steering 队列要一路传到这个 fresh Agent —— 运行中插入的需求
             // 是在这里被消费、插进对话的。
             agent_for_loop.steering_queue = self.steering_queue.clone();
             agent_for_loop.steering_signal = self.steering_signal.clone();
+            agent_for_loop.run_exit = self.run_exit.clone();
+            if crate::agent::agent_core::consumes_subagent_notifications(self.config.recursion_depth) {
+                agent_for_loop.async_notification_queue = self.async_notification_queue.clone();
+            }
             // 实际循环继承外层的寻址身份，不能退回构造器的 lead 默认值。
             agent_for_loop.agent_hub = self.agent_hub.clone();
             agent_for_loop.hub_identity = self.hub_identity.clone();
@@ -690,20 +870,14 @@ impl Agent {
                     history_len,
                     &initial_tool_selection_clone,
                 ).await;
-                // 将 messages_clone 中的非 system 消息同步到 session_messages
-                // 这样下次对话时能保留完整的对话历史
-                let non_system_messages: Vec<StarMessage> = messages_clone
-                    .iter()
-                    .filter(|m| m.role.as_str() != "system")
-                    .cloned()
-                    .collect();
-                agent_for_loop.session_messages = non_system_messages;
-                // 返回 result 和更新后的 session_messages
-                let _ = result_tx.send((result, agent_for_loop.session_messages));
+                messages_clone.retain(crate::agent::message_processing::is_session_message);
+                let _ = result_tx.send((result, messages_clone));
             });
 
             // Yield events in real-time as they arrive
             let mut result_rx = Box::pin(result_rx);
+            let mut run_outcome = "success";
+            let mut run_error: Option<String> = None;
             loop {
                 tokio::select! {
                     Some(event) = event_rx.recv() => {
@@ -724,19 +898,40 @@ impl Agent {
                             // 再无条件 yield Done，等于把「流式失败三次后放弃」
                             // 「Max turns reached」「hook 拒绝」全部报成正常完成。
                             // 用户那边看到的就是：转了半天，什么都没发生。
-                            if let Err((_, event)) = loop_result {
-                                // 中断走的也是 Err，但载荷是 Done（agent_loop.rs
-                                // 的 abort 分支），不能当错误弹出来。
-                                if !matches!(event, AgentEvent::Done) {
-                                    crate::utils::logging::append_debug_log_line(&format!(
-                                        "[AGENT] loop failed, surfacing to UI: {:?}",
-                                        event,
-                                    ));
-                                    yield event;
+                            if self.run_exit.is_paused() {
+                                run_outcome = "paused";
+                            } else if let Err((_, event)) = loop_result {
+                                match event {
+                                    AgentEvent::Done => {
+                                        // 中断走的也是 Err，但载荷是 Done（agent_loop.rs
+                                        // 的 abort 分支），不能当错误弹出来。
+                                        run_outcome = "aborted";
+                                        run_error = Some("aborted by user".to_string());
+                                    }
+                                    event => {
+                                        if let AgentEvent::Error(message) = &event {
+                                            run_outcome = classify_run_outcome(message);
+                                            run_error = Some(message.clone());
+                                        } else {
+                                            run_outcome = "error";
+                                            run_error = Some("agent execution failed".to_string());
+                                        }
+                                        crate::utils::logging::append_debug_log_line(&format!(
+                                            "[AGENT] loop failed, surfacing to UI: {:?}",
+                                            event,
+                                        ));
+                                        self.record_journal_event(&event);
+                                        yield event;
+                                    }
                                 }
                             }
                         } else {
-                            yield AgentEvent::Error("Agent execution task exited without returning session context".to_owned());
+                            let message = "Agent execution task exited without returning session context".to_owned();
+                            run_outcome = "error";
+                            run_error = Some(message.clone());
+                            let event = AgentEvent::Error(message);
+                            self.record_journal_event(&event);
+                            yield event;
                         }
                         break;
                     }
@@ -747,6 +942,12 @@ impl Agent {
             // 只有所有发送端都释放后才会关闭；子 Agent 正是等它关闭才写终态通知。
             self.event_tx = None;
             close_turn_stream(&mut self.stream_tx);
+
+            // 落盘终态并释放 journal run 上下文，再通知 UI 完成。
+            finish_run_journal(&mut journal_guard, run_outcome, run_error.as_deref());
+            self.journal_run = None;
+            self.journal_turn = None;
+            maybe_trigger_evolution_monitor(&self.config).await;
 
             // 通知 UI 处理完成
             yield AgentEvent::Done;
@@ -1804,5 +2005,84 @@ mod tests {
         ));
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "user");
+    }
+
+    #[tokio::test]
+    async fn run_input_stream_records_journal_lifecycle_and_dropped_stream_is_cancelled() {
+        use crate::core::policy::PolicyEngineConfig;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_root = dir.path().join(".claude/skills/manual-only");
+        std::fs::create_dir_all(&skill_root).expect("create skill dir");
+        std::fs::write(
+            skill_root.join("SKILL.md"),
+            "---\ndisable-model-invocation: true\n---\nLocal body",
+        )
+        .expect("write skill");
+
+        let mut config = crate::core::config::Config::new(crate::core::config::ConfigParameters {
+            target_dir: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let policy = crate::core::policy::PolicyEngine::new(PolicyEngineConfig {
+            approval_mode: Some(crate::core::policy::ApprovalMode::BypassPermissions),
+            ..Default::default()
+        });
+        let bus = std::sync::Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            policy, false,
+        ));
+        let registry = std::sync::Arc::new(crate::core::tools::ToolRegistry::new(
+            std::sync::Arc::new(config.clone()),
+        ));
+        let journal_path = dir.path().join("runtime").join("journal.jsonl");
+        let journal = crate::core::observability::RuntimeJournal::for_path(journal_path.clone());
+        config.install_runtime_services(
+            crate::core::config::RuntimeServices::new(
+                Some(registry.clone()),
+                bus,
+                None,
+                std::sync::Arc::new(crate::core::state::GlobalState::new()),
+            )
+            .with_runtime_journal(journal),
+        );
+        let client = crate::llm::client::StarClient::new("", None, None, None, None);
+        registry.register_tool(std::sync::Arc::new(
+            crate::agent::tools::skill::SkillTool::new(
+                client.clone(),
+                std::sync::Arc::new(config.clone()),
+            ),
+        ));
+        let mut agent = Agent::new(client, std::sync::Arc::new(config));
+
+        let mut stream = agent.run_input_stream(crate::types::UserInput::command_eligible(
+            "/manual-only []".into(),
+        ));
+        let first = stream.next().await.expect("event").expect("ok");
+        assert!(matches!(first, AgentEvent::ToolStarted { .. }));
+        // 调用方中途丢弃流时，RAII guard 必须补记 cancelled 终态。
+        drop(stream);
+
+        let read = crate::core::observability::read_journal(&journal_path);
+        let names: Vec<&str> = read
+            .events
+            .iter()
+            .map(|event| event.event.as_str())
+            .collect();
+        assert!(names.contains(&"run_started"), "{names:?}");
+        assert!(names.contains(&"tool_started"), "{names:?}");
+        assert!(names.contains(&"run_finished"), "{names:?}");
+        let finish = read
+            .events
+            .iter()
+            .find(|event| event.event == "run_finished")
+            .expect("run_finished");
+        assert_eq!(finish.data["outcome"], "cancelled");
+        let started = read
+            .events
+            .iter()
+            .find(|event| event.event == "run_started")
+            .expect("run_started");
+        assert!(started.data["model"].as_str().is_some());
+        assert!(started.data["input_chars"].as_u64().unwrap_or(0) > 0);
     }
 }

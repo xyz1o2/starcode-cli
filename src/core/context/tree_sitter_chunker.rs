@@ -17,7 +17,7 @@ const TREE_SITTER_THREAD_STACK: usize = 8 * 1024 * 1024;
 #[cfg(not(debug_assertions))]
 const TREE_SITTER_THREAD_STACK: usize = 2 * 1024 * 1024;
 
-/// 按 AST 节点边界分块；语法不支持、解析错误或工作线程失败时回退到文本分块。
+/// 按 AST 节点边界分块；保留局部错误附近的有效定义，仅解析失败时回退到文本分块。
 ///
 /// 独立线程和 join 只能隔离 Rust panic，不能拦截 C abort 或栈溢出。
 pub fn chunk_with_tree_sitter(content: &str, file_ext: &str) -> Vec<CodeChunk> {
@@ -57,9 +57,6 @@ fn parse_and_chunk(content: &str, file_ext: &str, language: &Language) -> Option
         }
         pool.get_mut(file_ext)?.parse(content, None)?
     };
-    if tree.root_node().has_error() {
-        return None;
-    }
     Some(chunk_from_tree(content, &tree))
 }
 
@@ -79,6 +76,10 @@ fn chunk_from_tree(source: &str, tree: &Tree) -> Vec<CodeChunk> {
             boundaries.push(node.start_byte());
         }
 
+        if node.has_error() {
+            add_recovered_boundaries(node, &mut boundaries);
+        }
+
         if node_line_count(node) > MAX_CHUNK_LINES {
             let mut group_start_row = node.start_position().row;
             for child in node.named_children(&mut node.walk()) {
@@ -95,11 +96,71 @@ fn chunk_from_tree(source: &str, tree: &Tree) -> Vec<CodeChunk> {
     let mut start_line = 1;
     for range in boundaries.windows(2) {
         let text = &source[range[0]..range[1]];
-        let chunk = CodeChunk::from_text(text, start_line);
+        let mut chunk = CodeChunk::from_text(text, start_line);
+        chunk.context_header = context_header(root, source, range[0], range[1]);
         start_line = chunk.end_line + usize::from(text.ends_with('\n'));
         chunks.push(chunk);
     }
     chunks
+}
+
+/// 只为符号提取器已知的命名定义生成签名；错误节点与普通表达式没有定义加权。
+fn definition_header(node: Node<'_>, source: &str) -> Option<String> {
+    if node.has_error()
+        || !super::symbol::DEF_KINDS
+            .iter()
+            .any(|(kind, _)| *kind == node.kind())
+        || node
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("type"))
+            .is_none()
+    {
+        return None;
+    }
+    let end = node
+        .child_by_field_name("body")
+        .map_or(node.end_byte(), |body| body.start_byte());
+    Some(source[node.start_byte()..end].trim().to_owned())
+}
+
+/// 通过当前切片的首个实质字节找定义祖先，续块继承所属定义而不把语句误标为定义。
+fn context_header(root: Node<'_>, source: &str, start: usize, end: usize) -> Option<String> {
+    let first = start + source[start..end].len() - source[start..end].trim_start().len();
+    if first == end {
+        return None;
+    }
+    let mut current = root.named_descendant_for_byte_range(first, first);
+    while let Some(node) = current {
+        if let Some(header) = definition_header(node, source) {
+            return Some(header);
+        }
+        // export/decorator 等包装节点通过语法字段指向定义，不把包装本身当成定义。
+        for field in ["declaration", "definition"] {
+            if let Some(header) = node
+                .child_by_field_name(field)
+                .and_then(|child| definition_header(child, source))
+            {
+                return Some(header);
+            }
+        }
+        current = node.parent();
+    }
+    None
+}
+
+/// 错误恢复节点可能包住完整定义；只为有效定义补边界，仍按原始字节切片。
+fn add_recovered_boundaries(node: Node<'_>, boundaries: &mut Vec<usize>) {
+    for child in node.named_children(&mut node.walk()) {
+        if !child.has_error()
+            && super::symbol::DEF_KINDS
+                .iter()
+                .any(|(kind, _)| *kind == child.kind())
+        {
+            boundaries.extend([child.start_byte(), child.end_byte()]);
+        } else if child.has_error() || child.is_error() {
+            add_recovered_boundaries(child, boundaries);
+        }
+    }
 }
 
 fn node_line_count(node: Node<'_>) -> usize {
@@ -182,6 +243,9 @@ mod tests {
         let chunks = chunk_with_tree_sitter(&source, "rs");
         assert!(chunks.len() >= 3);
         assert!(chunks.len() < 10);
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.context_header.as_deref() == Some("fn large()")));
         assert_source_slices(&source, &chunks);
     }
 
@@ -194,12 +258,104 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_syntax_uses_text_fallback() {
+    fn definition_headers_use_signatures_not_arbitrary_nodes() {
+        for (ext, source, expected) in [
+            (
+                "rs",
+                "pub fn café(\n    value: usize,\n) -> usize { value }\n",
+                "pub fn café(\n    value: usize,\n) -> usize",
+            ),
+            (
+                "rs",
+                "impl<T> Store<T> { fn get(&self) {} }\n",
+                "impl<T> Store<T>",
+            ),
+            (
+                "py",
+                "def greet(\n    name: str,\n) -> str:\n    return name\n",
+                "def greet(\n    name: str,\n) -> str:",
+            ),
+            ("py", "class Store(Base):\n    pass\n", "class Store(Base):"),
+            ("py", "@cache\ndef greet():\n    pass\n", "def greet():"),
+            (
+                "ts",
+                "export function greet(name: string): string { return name; }\n",
+                "function greet(name: string): string",
+            ),
+            (
+                "ts",
+                "class Store<T> { get(): void {} }\n",
+                "class Store<T>",
+            ),
+        ] {
+            let chunks = chunk_with_tree_sitter(source, ext);
+            assert_eq!(chunks.len(), 1, "{ext}: {source}");
+            assert_eq!(
+                chunks[0].context_header.as_deref(),
+                Some(expected),
+                "{ext}: {source}"
+            );
+            assert_source_slices(source, &chunks);
+        }
+        for (ext, source) in [
+            ("rs", "use std::fmt;\n// a comment\n"),
+            ("py", "import os\nprint('not a definition')\n"),
+            (
+                "ts",
+                "import { x } from './x';\nexport { x };\nconsole.log(x);\n",
+            ),
+        ] {
+            let chunks = chunk_with_tree_sitter(source, ext);
+            assert!(
+                chunks.iter().all(|chunk| chunk.context_header.is_none()),
+                "{ext}: {source}"
+            );
+            assert_source_slices(source, &chunks);
+        }
+    }
+
+    #[test]
+    fn local_errors_preserve_valid_definition_headers() {
+        for (ext, source, expected) in [
+            (
+                "rs",
+                "fn before() {}\n???\nfn after() {}\n",
+                ["fn before()", "fn after()"],
+            ),
+            (
+                "py",
+                "def before():\n    pass\n???\ndef after():\n    pass\n",
+                ["def before():", "def after():"],
+            ),
+            (
+                "ts",
+                "function before() {}\n???\nfunction after() {}\n",
+                ["function before()", "function after()"],
+            ),
+        ] {
+            let language = language_for_file(ext).unwrap();
+            let chunks = parse_and_chunk(source, ext, &language).unwrap();
+            for header in expected {
+                assert!(
+                    chunks
+                        .iter()
+                        .any(|chunk| chunk.context_header.as_deref() == Some(header)),
+                    "{ext}: missing {header}"
+                );
+            }
+            assert!(chunks
+                .iter()
+                .filter_map(|chunk| chunk.context_header.as_deref())
+                .all(|header| !header.contains('?')));
+            assert_source_slices(source, &chunks);
+        }
+    }
+
+    #[test]
+    fn completely_broken_syntax_stays_lossless_without_definition_headers() {
         let source = "\nfn broken( {\n\n???\n";
-        let language = language_for_file("rs").unwrap();
-        assert!(parse_and_chunk(source, "rs", &language).is_none());
         let chunks = chunk_with_tree_sitter(source, "rs");
-        assert_eq!(chunks, chunk_text(source));
+        assert!(chunks.iter().all(|chunk| chunk.context_header.is_none()));
         assert_source_slices(source, &chunks);
     }
 }

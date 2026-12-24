@@ -1,6 +1,5 @@
 //! 危险命令模式检测
 //!
-//! 对标 Claude Code 的 dangerousPatterns.ts + yoloClassifier 分层：
 //! - **灾难性命令**（[`is_catastrophic_pattern`]）：不可恢复的破坏（删根、
 //!   格盘、fork bomb）—— auto 档本地**硬拒**，连确认框都不弹；
 //! - **其余一切**（包括 `curl|sh`、`pip install --user`、`sudo` 这类"有风险

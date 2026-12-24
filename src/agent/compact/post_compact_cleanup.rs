@@ -2,7 +2,6 @@ use crate::types::StarMessage;
 
 /// 压缩后清理
 ///
-/// 对标claude-code-main的postCompactCleanup.ts
 /// 在压缩执行后进行清理工作
 pub struct PostCompactCleanup {
     /// 是否清理孤立的工具调用

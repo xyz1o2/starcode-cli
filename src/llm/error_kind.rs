@@ -46,7 +46,7 @@ pub enum LlmErrorKind {
     /// 400 / 422 —— 请求本身非法（工具 schema、参数越界等）。重试无意义。
     BadRequest,
     /// 认不出来 —— 反代/网关的非标准状态码与文案都在此类（早期版本曾以此
-    /// 为据给每个站点补关键词，后废弃：认不出的错误没有枚举完备性，比对标
+    /// 为据给每个站点补关键词，后废弃：认不出的错误没有枚举完备性，比外部工具
     /// 的 `shouldRetry` 的 `status >= 500` 粗判差一个量级）。处理与 Network
     /// 同通道：进退避重试，不做上下文压缩。
     Unknown,
@@ -251,7 +251,7 @@ impl LlmErrorKind {
     }
 }
 
-/// 从多层包装的错误里剥出服务器返回的 message（对标 Claude Code 的
+/// 从多层包装的错误里剥出服务器返回的 message（
 /// `API Error: <服务器消息>`）。
 ///
 /// 错误到达用户面前时已经穿了两层本地壳：rig 的
@@ -344,7 +344,7 @@ fn matching_brace(s: &str, start: usize) -> Option<usize> {
 
 /// 把原始错误包成"标签 + 下一步 + 原文"。用户看到的就是这一段。
 ///
-/// 展示口径对标 Claude Code 的 `API Error: <服务器消息>`：正文只放服务器
+/// 展示口径`API Error: <服务器消息>`：正文只放服务器
 /// 返回的 message（`server_message` 剥掉工具壳），完整原文留给 debug 日志，
 /// 不再怼在用户脸上。
 pub fn diagnose(error: &str) -> String {

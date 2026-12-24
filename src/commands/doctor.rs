@@ -101,6 +101,13 @@ pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
         }
     }
 
+    report.push_str("\n## Runtime Diagnostics\n");
+    let runtime_diagnostics = crate::core::observability::diagnose(&cwd);
+    report.push_str(&crate::core::observability::render_compact(
+        &runtime_diagnostics,
+    ));
+    report.push('\n');
+
     report
 }
 
@@ -269,24 +276,38 @@ struct TranscriptDoctorSummary {
 }
 
 fn load_transcript_summary(path: &Path) -> Result<Option<TranscriptDoctorSummary>, String> {
-    if !path.exists() {
+    let history = crate::ui::utils::transcript::transcript_history_paths(path);
+    if history.is_empty() {
+        // 保留原有对「存在但打不开/读不了」路径的报错，其余按无转录处理。
+        if path.exists() {
+            let file = File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
+            let mut probe = String::new();
+            BufReader::new(file)
+                .read_line(&mut probe)
+                .map_err(|e| format!("read {}: {}", path.display(), e))?;
+        }
         return Ok(None);
     }
 
-    let file = File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
-    let reader = BufReader::new(file);
+    // 活跃文件 + 滚动历史一起按时间顺序回读尾部 400 行：单次 run 可能跨轮转，
+    // 只看活跃文件会漏掉该 run 在 `.1` 里的前半段。
     let mut tail = VecDeque::new();
     const MAX_TAIL_LINES: usize = 400;
 
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("read {}: {}", path.display(), e))?;
-        if line.trim().is_empty() {
-            continue;
+    for file_path in &history {
+        let file =
+            File::open(file_path).map_err(|e| format!("open {}: {}", file_path.display(), e))?;
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let line = line.map_err(|e| format!("read {}: {}", file_path.display(), e))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            if tail.len() == MAX_TAIL_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(line);
         }
-        if tail.len() == MAX_TAIL_LINES {
-            tail.pop_front();
-        }
-        tail.push_back(line);
     }
 
     if tail.is_empty() {
@@ -456,6 +477,36 @@ mod tests {
         let summary = load_transcript_summary(&path).unwrap().expect("summary");
         assert_eq!(summary.latest_run_id, "new");
         assert_eq!(summary.events_in_run, 1, "old run must have scrolled out");
+    }
+
+    #[test]
+    fn summary_spans_rotated_transcript_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        std::fs::write(
+            dir.path().join("transcript.jsonl.1"),
+            concat!(
+                r#"{"run_id":"run-1","event":"tool_shortlist_selected","ts":"2026-01-01T00:00:00Z"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"run_id":"run-1","event":"context_compression","ts":"2026-01-01T00:00:01Z"}"#,
+                "\n",
+                r#"{"run_id":"run-1","event":"text_delta","ts":"2026-01-01T00:00:02Z"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let summary = load_transcript_summary(&path).unwrap().expect("summary");
+        assert_eq!(summary.latest_run_id, "run-1");
+        assert_eq!(summary.events_in_run, 3, "轮转文件里的同 run 事件应计入");
+        assert_eq!(summary.decision_events, 2);
+        assert_eq!(summary.last_event, "text_delta");
     }
 
     #[test]

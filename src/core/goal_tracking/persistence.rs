@@ -14,9 +14,12 @@ pub(crate) fn project_state_dir(cwd: &Path) -> PathBuf {
         return state_dir;
     }
 
-    let root = crate::core::utils::paths::find_project_file_upwards(cwd, &[".git"])
-        .and_then(|marker| marker.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| cwd.to_path_buf());
+    let root = crate::core::utils::paths::find_project_file_upwards(
+        cwd,
+        &[crate::core::utils::paths::GIT_DIR],
+    )
+    .and_then(|marker| marker.parent().map(Path::to_path_buf))
+    .unwrap_or_else(|| cwd.to_path_buf());
     Storage::new(root).star_dir()
 }
 
@@ -37,7 +40,7 @@ impl GoalPersistence {
         let path = storage_path.map(PathBuf::from).unwrap_or_else(|| {
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join(".starcode")
+                .join(crate::core::utils::paths::STARCODE_DIR)
                 .join("goals.json")
         });
 
@@ -69,7 +72,7 @@ impl GoalPersistence {
         let content = serde_json::to_string_pretty(goals)
             .map_err(|e| format!("Failed to serialize goals: {}", e))?;
 
-        std::fs::write(&self.storage_path, content)
+        crate::core::utils::atomic_file::atomic_write(&self.storage_path, content.as_bytes())
             .map_err(|e| format!("Failed to write goals file: {}", e))?;
 
         Ok(())

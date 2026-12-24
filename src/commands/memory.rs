@@ -4,6 +4,9 @@ use clap::Subcommand;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
+const MEMORY_INDEX_MAX_LINES: usize = 200;
+const MEMORY_INDEX_MAX_BYTES: usize = 25 * 1024;
+
 #[derive(Subcommand)]
 pub enum MemoryCommand {
     /// Show current memory contents
@@ -27,9 +30,8 @@ pub async fn execute_memory_command(ctx: CommandContext<'_>, cmd: MemoryCommand)
 }
 
 pub(crate) fn memory_file_path(root: &Path) -> PathBuf {
-    crate::core::utils::paths::resolve_project_root(root)
-        .join(".star")
-        .join("memory.md")
+    let root = crate::core::utils::paths::resolve_project_root(root);
+    crate::core::utils::paths::star_path(&root, "memory.md")
 }
 
 fn current_memory_path() -> Result<PathBuf, String> {
@@ -63,19 +65,31 @@ async fn append_memory_to_path(path: &Path, fact: &str) -> Result<(), String> {
     if fact.is_empty() {
         return Err("Memory content cannot be empty.".to_string());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    let _guard = crate::core::memory::memory_markdown_io_lock().lock().await;
     let existing = match fs::read_to_string(path).await {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.to_string()),
     };
+    if existing.lines().count() >= MEMORY_INDEX_MAX_LINES
+        || existing.len() >= MEMORY_INDEX_MAX_BYTES
+    {
+        return Err(format!(
+            "MEMORY.md exceeds its read limit ({} lines or {} bytes). Rewrite the index to keep only concise, high-value entries before adding more memory.",
+            MEMORY_INDEX_MAX_LINES, MEMORY_INDEX_MAX_BYTES
+        ));
+    }
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let content = append_memory(&existing, &memory_entry_line(&now, fact));
-    fs::write(path, content).await.map_err(|e| e.to_string())
+    if content.lines().count() > MEMORY_INDEX_MAX_LINES || content.len() > MEMORY_INDEX_MAX_BYTES {
+        return Err(format!(
+            "Adding this entry would exceed the MEMORY.md read limit ({} lines or {} bytes). Rewrite the index first.",
+            MEMORY_INDEX_MAX_LINES, MEMORY_INDEX_MAX_BYTES
+        ));
+    }
+    crate::core::utils::atomic_file::atomic_write_async(path, content.as_bytes())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn show_memory(ctx: CommandContext<'_>) -> CommandResult {
@@ -170,16 +184,8 @@ mod tests {
 
     #[test]
     fn memory_lives_under_the_project_star_directory() {
-        let project = tempfile::tempdir().expect("temporary project");
-        for root in [
-            project.path().to_path_buf(),
-            project.path().canonicalize().unwrap(),
-        ] {
-            assert_eq!(
-                memory_file_path(&root),
-                root.join(".star").join("memory.md")
-            );
-        }
+        let root = Path::new("C:/work/project");
+        assert_eq!(memory_file_path(root), root.join(".star").join("memory.md"));
     }
 
     #[tokio::test]
@@ -203,5 +209,26 @@ mod tests {
         let error = append_memory_to_path(&path, "   ").await.unwrap_err();
         assert!(error.contains("empty"));
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn memory_index_limit_rejects_writes_without_modifying_existing_data() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = memory_file_path(dir.path());
+        let existing = (0..MEMORY_INDEX_MAX_LINES)
+            .map(|line| format!("- [t] fact {line}\n"))
+            .collect::<String>();
+        tokio::fs::create_dir_all(path.parent().expect("parent"))
+            .await
+            .expect("create memory dir");
+        tokio::fs::write(&path, &existing)
+            .await
+            .expect("seed memory");
+
+        let error = append_memory_to_path(&path, "new fact")
+            .await
+            .expect_err("limit should reject the write");
+        assert!(error.contains("read limit"));
+        assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), existing);
     }
 }

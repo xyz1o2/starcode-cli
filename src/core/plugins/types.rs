@@ -1,9 +1,9 @@
 use super::*;
 
 pub(super) const PLUGIN_RUNTIME_MANIFEST_CANDIDATES: &[&str] = &[
-    ".star-plugin/plugin.json",
-    ".claw-plugin/plugin.json",
-    ".codex-plugin/plugin.json",
+    crate::core::utils::paths::STAR_PLUGIN_MANIFEST_REL,
+    crate::core::utils::paths::CLAW_PLUGIN_MANIFEST_REL,
+    crate::core::utils::paths::CODEX_PLUGIN_MANIFEST_REL,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,7 +13,7 @@ pub struct PluginEntry {
     pub install_type: String,
     pub installed_at: i64,
     pub enabled: bool,
-    /// 安装范围（对标 Claude Code）："user"（所有项目可用，装在 ~）或
+    /// 安装范围："user"（所有项目可用，装在 ~）或
     /// "project"（仅本项目，默认）
     #[serde(default = "default_scope")]
     pub scope: String,

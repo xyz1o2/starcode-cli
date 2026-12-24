@@ -217,6 +217,17 @@ impl CallGraph {
         self.symbols.get(id)
     }
 
+    /// 返回与符号相连的歧义边数量，供结构查询提示关系并非确定解析。
+    pub fn ambiguous_edge_count_for(&self, symbol_id: SymbolId) -> usize {
+        self.edges
+            .iter()
+            .filter(|edge| {
+                edge.provenance == EdgeProvenance::Ambiguous
+                    && (edge.caller_id == symbol_id || edge.callee_id == symbol_id)
+            })
+            .count()
+    }
+
     /// Get IDs of functions that call this symbol.
     pub fn callers_of(&self, symbol_id: SymbolId) -> Vec<&SymbolDef> {
         self.calls_in
@@ -580,66 +591,6 @@ impl SymbolDef {
     }
 }
 
-// ── Formatting ────────────────────────────────────────────────────────────────
-
-/// Format a CallChainResult as a human-readable string for the LLM.
-pub fn format_call_chain(result: &CallChainResult) -> String {
-    let mut out = String::new();
-
-    out.push_str(&format!(
-        "Call chain for `{}` ({})\n",
-        result.root.name, result.root.signature
-    ));
-    out.push_str(&format!(
-        "  File: {}:{}\n",
-        result.root.file_path, result.root.start_line
-    ));
-    out.push_str(&format!(
-        "  Total symbols in chain: {}\n\n",
-        result.total_symbols
-    ));
-
-    // Upstream (callers)
-    if !result.callers.is_empty() {
-        out.push_str("Callers (who calls this):\n");
-        for level in &result.callers {
-            for sym in &level.symbols {
-                out.push_str(&format!(
-                    "  {} {} → `{}` ({})\n",
-                    "  ".repeat(level.depth - 1),
-                    sym.kind.as_str(),
-                    sym.name,
-                    sym.file_path
-                ));
-            }
-        }
-        out.push('\n');
-    }
-
-    // Downstream (callees)
-    if !result.callees.is_empty() {
-        out.push_str("Callees (what this calls):\n");
-        for level in &result.callees {
-            for sym in &level.symbols {
-                out.push_str(&format!(
-                    "  {} {} → `{}` ({})\n",
-                    "  ".repeat(level.depth - 1),
-                    sym.kind.as_str(),
-                    sym.name,
-                    sym.file_path
-                ));
-            }
-        }
-        out.push('\n');
-    }
-
-    if result.callers.is_empty() && result.callees.is_empty() {
-        out.push_str("No callers or callees found (isolated symbol)\n");
-    }
-
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,10 +775,8 @@ mod tests {
         assert_eq!(found[0].file_path, "src/core/util.rs");
     }
 
-    type TestGraphFile<'a> = (&'a str, Vec<&'a str>, Vec<(usize, &'a str)>);
-
     /// 造一张多文件图：`(文件, 符号名, [(调用者下标, 被调名)])`。
-    fn graph_with_calls(files: Vec<TestGraphFile<'_>>) -> CallGraph {
+    fn graph_with_calls(files: Vec<(&str, Vec<&str>, Vec<(usize, &str)>)>) -> CallGraph {
         let mut all: Vec<FileSymbols> = Vec::new();
         let mut next_id = 0usize;
         for (path, names, calls) in files {
@@ -930,4 +879,64 @@ mod tests {
         ]);
         assert_eq!(graph.resolved_edges().len(), 1, "大小写不一致也要连上");
     }
+}
+
+// ── Formatting ────────────────────────────────────────────────────────────────
+
+/// Format a CallChainResult as a human-readable string for the LLM.
+pub fn format_call_chain(result: &CallChainResult) -> String {
+    let mut out = String::new();
+
+    out.push_str(&format!(
+        "Call chain for `{}` ({})\n",
+        result.root.name, result.root.signature
+    ));
+    out.push_str(&format!(
+        "  File: {}:{}\n",
+        result.root.file_path, result.root.start_line
+    ));
+    out.push_str(&format!(
+        "  Total symbols in chain: {}\n\n",
+        result.total_symbols
+    ));
+
+    // Upstream (callers)
+    if !result.callers.is_empty() {
+        out.push_str("Callers (who calls this):\n");
+        for level in &result.callers {
+            for sym in &level.symbols {
+                out.push_str(&format!(
+                    "  {} {} → `{}` ({})\n",
+                    "  ".repeat(level.depth - 1),
+                    sym.kind.as_str(),
+                    sym.name,
+                    sym.file_path
+                ));
+            }
+        }
+        out.push('\n');
+    }
+
+    // Downstream (callees)
+    if !result.callees.is_empty() {
+        out.push_str("Callees (what this calls):\n");
+        for level in &result.callees {
+            for sym in &level.symbols {
+                out.push_str(&format!(
+                    "  {} {} → `{}` ({})\n",
+                    "  ".repeat(level.depth - 1),
+                    sym.kind.as_str(),
+                    sym.name,
+                    sym.file_path
+                ));
+            }
+        }
+        out.push('\n');
+    }
+
+    if result.callers.is_empty() && result.callees.is_empty() {
+        out.push_str("No callers or callees found (isolated symbol)\n");
+    }
+
+    out
 }

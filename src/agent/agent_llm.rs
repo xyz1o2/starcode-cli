@@ -179,6 +179,22 @@ impl Agent {
         if self.is_aborted() {
             return LlmResult::Error(AgentEvent::Done);
         }
+        if self.run_exit.timed_out_or_now() {
+            self.run_exit
+                .timed_out
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return LlmResult::Error(AgentEvent::Error(
+                "Subagent time budget exceeded before provider request".to_string(),
+            ));
+        }
+        if !self.run_exit.try_acquire_request() {
+            return LlmResult::Error(AgentEvent::Error(
+                "Subagent provider request budget exhausted".to_string(),
+            ));
+        }
+        self.run_exit
+            .requests_made
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let verbose_debug_logging = crate::utils::logging::is_verbose_debug_logging_enabled();
         let PreparedLlmCall {
             mut msgs,
@@ -212,12 +228,28 @@ impl Agent {
                 "prepare_elapsed_ms": prepare_started_at.elapsed().as_millis() as u64,
             }),
         });
+        let deadline_opt = self.run_exit.deadline.lock().ok().and_then(|d| *d);
+        let external_cancel = self.run_exit.abort_stream.clone();
         let stream_result = tokio::select! {
             biased;
             _ = async {
                 if let Some(token) = &request_abort { token.cancelled().await; }
                 else { std::future::pending::<()>().await; }
             } => return LlmResult::Error(AgentEvent::Done),
+            _ = external_cancel.cancelled() => {
+                return LlmResult::Error(AgentEvent::Error(
+                    "Subagent execution interrupted (timeout, pause, or close)".to_string(),
+                ));
+            }
+            _ = async {
+                match deadline_opt {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                self.run_exit.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                return LlmResult::Error(AgentEvent::Error("Subagent time budget exceeded during request headers".to_string()));
+            }
             result = self.client.chat_stream_with_options(
                 msgs,
                 Some(turn_tool_selection.tools.clone()),
@@ -299,7 +331,7 @@ impl Agent {
         let mut first_model_chunk_seen = false;
         // 预算耗尽：停止把 reasoning 转发给 UI / 累积进历史，但**不中断请求**。
         let mut thinking_limit_reached = false;
-        // 流式停滞检测（类似 Claude Code 的 stall detection）：
+        // 流式停滞检测（类似 stall detection）：
         // - stall_threshold: 10s 无事件视为一次 stall
         // - idle_timeout: 300s 无事件则终止；保留环境变量覆盖，容纳推理模型首字等待
         let stall_threshold = crate::agent::stream_stall::stall_threshold();
@@ -318,6 +350,8 @@ impl Agent {
         // 尤其是 timeout，绝不能落成 Success(0 tool_calls)，否则 agent loop
         // 会把上游已经断掉的请求当成模型正常完成。
         let mut stream_idle_timed_out = false;
+        let mut external_interrupted = false;
+        let mut deadline_interrupted = false;
         let mut thinking_grace_expired = false;
         let mut user_aborted = false;
 
@@ -383,6 +417,23 @@ impl Agent {
                         "[ABORT] User abort signal received during streaming — breaking stream",
                     );
                     user_aborted = true;
+                    break;
+                }
+                _ = external_cancel.cancelled() => {
+                    if abort_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                        user_aborted = true;
+                        break;
+                    }
+                    external_interrupted = true;
+                    break;
+                }
+                _ = async {
+                    match deadline_opt {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    deadline_interrupted = true;
                     break;
                 }
             };
@@ -653,6 +704,26 @@ impl Agent {
                 reasoning_streamed |= self.emit_reasoning_delta(&tail);
                 current_reasoning.push_str(&tail);
             }
+        }
+
+        if deadline_interrupted || self.run_exit.timed_out_or_now() {
+            self.run_exit
+                .timed_out
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if !current_content.trim().is_empty() {
+                messages.push(StarMessage::assistant(std::mem::take(&mut current_content)));
+            }
+            return LlmResult::Error(AgentEvent::Error(
+                "Subagent time budget exceeded while streaming provider response".to_string(),
+            ));
+        }
+        if external_interrupted || self.run_exit.abort_stream.is_cancelled() {
+            if !current_content.trim().is_empty() {
+                messages.push(StarMessage::assistant(std::mem::take(&mut current_content)));
+            }
+            return LlmResult::Error(AgentEvent::Error(
+                "Subagent provider stream interrupted by lifecycle control".to_string(),
+            ));
         }
 
         // 流被 idle timeout 或 thinking grace 强制打断时，不能继续走下面的
@@ -977,6 +1048,23 @@ impl Agent {
         if self.is_aborted() {
             return LlmResult::Error(AgentEvent::Done);
         }
+        if self.run_exit.timed_out_or_now() {
+            self.run_exit
+                .timed_out
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return LlmResult::Error(AgentEvent::Error(format!(
+                "Subagent time budget exceeded; last provider error: {}",
+                err_str
+            )));
+        }
+        if self.run_exit.pause_requested_or_stop()
+            || self.run_exit.request_budget_remaining() == Some(0)
+        {
+            return LlmResult::Error(AgentEvent::Error(format!(
+                "Subagent paused or request-budget exhausted before retry; last provider error: {}",
+                err_str
+            )));
+        }
 
         let recovery_context = RecoveryContext {
             current_tokens: estimated_tokens,
@@ -1010,7 +1098,7 @@ impl Agent {
         // ── 2. 可重试类：真正的退避重试，退避期间有可见反馈 ──
         // 只覆盖"等一会儿就能好"的错误。限流交给下面的 RecoveryManager ——
         // 它还会顺手切 provider，比单纯等待强。
-        // Unknown 一并进退避（对标 Claude Code `shouldRetry`：能连上、有
+        // Unknown 一并进退避（`shouldRetry`：能连上、有
         // 结构化响应体的错误按 `status >= 500` 粗判可重试；认不出 ≠ 终止）。
         // 反例记录：曾把反代 554 空回复按 Unknown 裸放进恢复了阶梯 —— 零
         // 间隔打完重试预算，直接 "Recovery gave up"。退避间隔才是网关恢复
@@ -1068,7 +1156,7 @@ impl Agent {
                         let reason = self.consume_hook_results(messages).err().unwrap_or(error);
                         return LlmResult::Error(AgentEvent::Error(reason));
                     }
-                    // 对齐 Claude Code：任何压缩（包括 prompt-too-long 的 reactive
+                    // 任何压缩（包括 prompt-too-long 的 reactive
                     // 恢复）都要让用户看见。此前这条路径只在日志里留痕，UI 上
                     // 上下文悄悄从 90 万掉到 20 万，用户毫无感知。
                     self.emit_event(crate::agent::messaging::AgentEvent::Trace {
@@ -1098,7 +1186,7 @@ impl Agent {
                         current, new_max
                     ));
                 }
-                // Claude Code 模式：注入 continue-where-you-left-off 提示
+                // 模式：注入 continue-where-you-left-off 提示
                 messages.push(StarMessage::system(
                     "Continue where you left off. Your previous response was truncated. \
                      Pick up exactly where you stopped and complete the remaining work concisely."
@@ -1262,6 +1350,9 @@ impl Agent {
         if self.is_aborted() {
             return false;
         }
+        let external_cancel = self.run_exit.abort_stream.clone();
+        let run_exit = self.run_exit.clone();
+        let is_subagent = self.config.subagent_type.is_some();
         let completed = tokio::select! {
             biased;
             _ = async {
@@ -1270,12 +1361,21 @@ impl Agent {
                     None => std::future::pending::<()>().await,
                 }
             } => false,
+            _ = external_cancel.cancelled() => false,
+            _ = async move {
+                if !is_subagent { std::future::pending::<()>().await }
+                else {
+                    while !run_exit.pause_requested_or_stop() {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            } => false,
             completed = retry::wait_interruptible(duration, self.abort_flag.as_deref(), on_tick) => completed,
         };
         completed && !self.is_aborted()
     }
 
-    /// 回退生效时通过 Trace 事件通知 UI（对标 Claude Code 显示 fallback 提示）。
+    /// 回退生效时通过 Trace 事件通知 UI（显示 fallback 提示）。
     /// 仅报告，不影响回退本身的成功与否。
     fn emit_fallback_event(&self, original_error: &str, model: &str, base_url: Option<&str>) {
         crate::utils::logging::append_debug_log_line(&format!(

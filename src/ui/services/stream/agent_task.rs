@@ -80,16 +80,44 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
     let prior = state.active_agent_tasks.get(&args.task_id);
     // 工具的 async_launched 结果可能晚于子代理终态到达 UI。终态是单向的：
     // 迟到的 Background / Running 快照不能把已经完成的任务重新挂回选择器。
-    let incoming_terminal = matches!(
+    let _incoming_terminal = matches!(
+        args.status,
+        crate::types::AgentTaskStatus::Completed
+            | crate::types::AgentTaskStatus::Failed
+            | crate::types::AgentTaskStatus::Rejected
+            | crate::types::AgentTaskStatus::Killed
+            | crate::types::AgentTaskStatus::Paused
+    );
+    let is_real_terminal = matches!(
         args.status,
         crate::types::AgentTaskStatus::Completed
             | crate::types::AgentTaskStatus::Failed
             | crate::types::AgentTaskStatus::Rejected
             | crate::types::AgentTaskStatus::Killed
     );
-    let first_terminal = incoming_terminal && prior.is_none_or(|info| info.finished_at.is_none());
-    if prior.is_some_and(|info| info.finished_at.is_some()) && !incoming_terminal {
-        return;
+    let first_terminal = is_real_terminal && prior.is_none_or(|info| info.finished_at.is_none());
+    if prior.is_some_and(|info| {
+        (info.finished_at.is_some() || info.status == crate::types::AgentTaskStatus::Paused)
+            && !matches!(
+                args.status,
+                crate::types::AgentTaskStatus::Completed
+                    | crate::types::AgentTaskStatus::Failed
+                    | crate::types::AgentTaskStatus::Rejected
+                    | crate::types::AgentTaskStatus::Killed
+            )
+    }) {
+        // 已终结或已暂停的任务不会被迟到的 Running / Background 快照复活；
+        // 只有明确的终态更新（例如暂停中的任务被取消）可以改写。
+        if !(prior.is_some_and(|info| info.status == crate::types::AgentTaskStatus::Paused)
+            && matches!(
+                args.status,
+                crate::types::AgentTaskStatus::Completed
+                    | crate::types::AgentTaskStatus::Failed
+                    | crate::types::AgentTaskStatus::Killed
+            ))
+        {
+            return;
+        }
     }
     if let Some(info) = prior {
         // 双通道的终态重放只能补全数据，不能回退终态或累计统计。
@@ -117,9 +145,13 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
     // `Background` 不算终态 —— 它只表示 Agent 工具交回了控制权，任务还在后台跑；
     // 早先按 `is_resolved` 判断会在启动那一刻就把 finished_at 钉住，
     // 于是后台代理的耗时永远显示 0s。
-    let finished_at = prior
-        .and_then(|i| i.finished_at)
-        .or_else(|| incoming_terminal.then_some(now));
+    let finished_at = if args.status == crate::types::AgentTaskStatus::Paused {
+        None
+    } else {
+        prior
+            .and_then(|i| i.finished_at)
+            .or_else(|| is_real_terminal.then_some(now))
+    };
     // 将权威耗时锚定到冻结的完成时刻，复用原有计时接口；不能从通知到达时重新计时。
     // 仅收到终态且没有耗时时，起止时刻相同，表示未知而不是伪造 0ms。
     let started_at = finished_at
@@ -136,15 +168,7 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
         prior.map(|i| i.sub_entries.clone()).unwrap_or_default()
     };
     let dirty_from = merge_sub_entries(&mut sub_entries, &args.new_sub_entries);
-    // 快照可等长改写或清空正文；增量结果则可能回写较早的调用状态。
-    state.teammate_view_cache.invalidate_from(
-        &args.task_id,
-        if args.sub_entries_is_snapshot {
-            0
-        } else {
-            dirty_from
-        },
-    );
+
     // 进度 chunk 未携带这些字段时沿用旧值，避免状态行闪回 "Initializing…"
     // 失败终态缺正文时只保留之前的失败原因，不能把成功的工具活动当作错误。
     let last_tool_info = args.last_tool_info.clone().or_else(|| {
@@ -164,6 +188,7 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
         .clone()
         .or_else(|| prior.and_then(|i| i.task_description.clone()));
 
+    let prior_handoff_summary = prior.and_then(|info| info.handoff_summary.clone());
     let entry_idx = match prior.map(|i| i.entry_idx) {
         Some(idx)
             if state
@@ -198,6 +223,15 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
             .unwrap_or_else(|| attach_agent_task_entry(state, &args)),
     };
 
+    // 快照可等长改写或清空正文；增量结果则可能回写较早的调用状态。
+    state.teammate_view_cache.invalidate_from(
+        &args.task_id,
+        if args.sub_entries_is_snapshot {
+            0
+        } else {
+            dirty_from
+        },
+    );
     // 独立 AgentTask 条目从 entry 自身取数渲染；AgentGroup 从
     // active_agent_tasks 取数，无需回写。
     let is_standalone = state
@@ -230,7 +264,6 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
     if first_terminal && args.is_async {
         if state.viewing_agent_task_id.as_deref() == Some(args.task_id.as_str()) {
             state.exit_teammate_view();
-            state.auto_follow = true;
         }
         // 行列表缩短后旧索引可能指向另一个正在运行的代理；焦点回到输入框，
         // 避免下一次 Enter 打开错误的任务。
@@ -259,11 +292,15 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
             finished_at,
             sub_entries,
             entry_idx,
+            handoff_summary: args
+                .handoff_summary
+                .clone()
+                .or_else(|| prior_handoff_summary.clone()),
         },
     );
 
     // 自动跟随到底部
-    if state.auto_follow {
+    if state.viewing_agent_task_id.is_none() && state.auto_follow {
         state.scroll = state
             .virtual_list
             .total_lines()

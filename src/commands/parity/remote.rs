@@ -1,4 +1,4 @@
-//! parity 命令族 —— remote（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— remote（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::on_off;
@@ -80,7 +80,7 @@ pub async fn agent_mail(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
 
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
 
-    // `/agent-mail agents` — 列出隐式 team 的 live 成员（对标 CC 的
+    // `/agent-mail agents` — 列出隐式 team 的 live 成员（
     // `ListAgents`/`/list-agents` 列 live teammates）。读的是会话 worker 已
     // 注册的 hub —— UI 层没有 hub 引用，走运行时快照放在 ChatState 的
     // AgentMail 快照（由 stream.rs 维护）不可用时的 env 兜底说明。
@@ -456,7 +456,7 @@ pub async fn daemon(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRe
 }
 
 /// `/remote-env` — 显示当前会话有效环境变量（含远程/网桥相关的 STAR_* 变量），
-/// 与 `/env` 类似但对齐 Claude Code 的 `/remote-env` 命名。
+/// 与 `/env` 类似但`/remote-env` 命名。
 pub async fn remote_env(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     if args.first().map(|s| s.as_str()) == Some("--json") {
         let mut map = serde_json::Map::new();
@@ -488,7 +488,7 @@ pub async fn remote_env(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
     Ok(())
 }
 
-/// `/remote-control-server` — 启动/查看远程控制服务器（对标 Claude Code 的 server 模式）。
+/// `/remote-control-server` — 启动/查看远程控制服务器（server 模式）。
 /// 本项目没有常驻监听 socket，这里给出桥接/daemon 的诚实指引。
 pub async fn remote_control_server(
     mut ctx: CommandContext<'_>,

@@ -12,16 +12,7 @@ pub fn estimate_bash_risk(command: &str) -> RiskLevel {
     // 0) 命令注入/组合执行信号：出现时应触发更严格的确认
     // 参考：StarCode 的 bash-prefix-detection 规范
     let has_substitution = cmd.contains("$(") || cmd.contains('`');
-    let has_chain = cmd.contains("&&") || cmd.contains("||") || cmd.contains(';');
-    let has_comment_like = cmd.contains('#');
-
-    // 1) 结构性高风险：重定向/管道往往会改文件或组合危险链
     let has_pipe = cmd.contains('|');
-    let has_redirect = cmd.contains(" >")
-        || cmd.contains(">>")
-        || cmd.contains("<")
-        || cmd.contains("2>")
-        || cmd.contains("1>");
 
     // 2) 极度危险关键字/模式
     let has_rm_rf = cmd.contains("rm -rf") || cmd.contains("rm -fr") || cmd.contains("rm -r -f");
@@ -61,8 +52,14 @@ pub fn estimate_bash_risk(command: &str) -> RiskLevel {
         return RiskLevel::Critical;
     }
 
-    // 2.5) 注入信号：不一定是“必然恶意”，但需要用户确认
-    if has_substitution || has_chain || has_comment_like {
+    // 显式 ask 也会显示确认卡。按整个命令判定，避免把只读查询之间的 && 报成高风险。
+    if crate::agent::sensitive_paths::command_hit(cmd0).is_some() {
+        return RiskLevel::High;
+    }
+    if crate::types::is_readonly_shell_command(cmd0) {
+        return RiskLevel::Low;
+    }
+    if has_substitution || cmd.contains(['&', ';', '\n', '|', '#', '>', '<']) {
         return RiskLevel::High;
     }
 
@@ -80,32 +77,32 @@ pub fn estimate_bash_risk(command: &str) -> RiskLevel {
     }
 
     // 4) 按 head 的基础分级
-    let mut base = match head.as_str() {
-        // 安全查询
-        "pwd" | "whoami" | "echo" => RiskLevel::Safe,
-        // 读取/低风险
-        "type" | "where" | "dir" => RiskLevel::Low,
-        // 中风险（可能改状态）
-        "cargo" | "npm" | "pnpm" | "yarn" => RiskLevel::Medium,
-        // 高风险（明显改文件）
+    match head.as_str() {
+        "whoami" | "type" | "where" | "dir" => RiskLevel::Low,
         "mv" | "move" | "copy" | "cp" | "ren" | "rename" => RiskLevel::High,
         "rm" | "del" | "erase" | "rmdir" | "rd" => RiskLevel::High,
-        // 默认
         _ => RiskLevel::Medium,
-    };
-
-    // 5) 管道/重定向抬升风险（但不强行到 Critical）
-    if matches!(base, RiskLevel::Safe) {
-        base = RiskLevel::Low;
     }
-    if has_pipe || has_redirect {
-        if matches!(base, RiskLevel::Low) {
-            base = RiskLevel::Medium;
-        }
-        if matches!(base, RiskLevel::Medium) {
-            base = RiskLevel::High;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_bash_chain_risk_depends_on_the_whole_command() {
+        assert_eq!(
+            estimate_bash_risk(r#"git status --short && echo "---" && git log --oneline -3"#),
+            RiskLevel::Low
+        );
+        for command in [
+            "git status && echo --- && git push",
+            "git status && echo --- && cat .env",
+            "echo --- && git diff --output=report",
+            "git status | sh",
+            "echo hello>report",
+        ] {
+            assert_eq!(estimate_bash_risk(command), RiskLevel::High, "{command}");
         }
     }
-
-    base
 }

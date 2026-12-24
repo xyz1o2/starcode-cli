@@ -1,6 +1,6 @@
 //! AgentMail RemoteBridge —— 局域网/单机多进程互通（Phase 5，设计稿 §7 的落地）。
 //!
-//! 架构原则（`docs/agent-messaging-design.zh-CN.md` §7.2）：
+//! 架构原则（`docs/03-agent-messaging.md` §7.2）：
 //! - **进程内 [`AgentRouter`] 是唯一语义层**：远端消息落进本地 mailbox 后，
 //!   走现成的「turn 开头 drain → user-role XML」消费路径；
 //! - **无死信**：入站消息投给未注册身份 → 显式 404；出站对端不可达 /

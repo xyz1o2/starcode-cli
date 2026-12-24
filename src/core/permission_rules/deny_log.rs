@@ -21,7 +21,7 @@ pub struct DenyLog {
 /// Session-scoped denial tracker for detecting consecutive same-tool denials
 /// and injecting nudge messages to break potential infinite loops.
 ///
-/// Mirrors Claude Code's `denialTracking.ts` logic: if the same tool is
+/// 与连续拒绝跟踪逻辑一致：如果同一个工具被反复拒绝，
 /// denied ≥3 times consecutively within a session, auto-inject a system
 /// message telling the model to stop trying that tool and use an alternative.
 pub struct DenialTracker {

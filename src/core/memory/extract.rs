@@ -1,6 +1,5 @@
 /// 记忆提取系统
 ///
-/// 对标claude-code-main的src/services/extractMemories/
 /// 自动从对话中提取有价值的记忆信息
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

@@ -79,7 +79,7 @@ fn deliver(executor: &ToolExecutor, result: &ToolResult) {
 async fn scoped_same_batch_writes_and_read_then_write_require_next_model_batch() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("B/.git")).unwrap();
-    std::fs::write(dir.path().join("B/CLAUDE.md"), "FOLLOW_B").unwrap();
+    std::fs::write(dir.path().join("B/STAR.md"), "FOLLOW_B").unwrap();
     let (executor, _, _) = fixture(dir.path());
     executor.configure_scoped_instructions(true);
     executor.begin_scoped_instruction_batch();
@@ -114,7 +114,7 @@ async fn scoped_stringified_multiedit_checks_every_target_and_read_array_wins() 
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("B/.git")).unwrap();
     std::fs::create_dir_all(dir.path().join("C/.git")).unwrap();
-    std::fs::write(dir.path().join("C/CLAUDE.md"), "C_ONLY").unwrap();
+    std::fs::write(dir.path().join("C/STAR.md"), "C_ONLY").unwrap();
     std::fs::write(dir.path().join("B/a"), "old").unwrap();
     std::fs::write(dir.path().join("C/c"), "old").unwrap();
     let (executor, _, _) = fixture(dir.path());
@@ -160,19 +160,19 @@ async fn scoped_new_rule_preempts_hot_read_cache_and_changes_reblock() {
     let read = call("Read", json!({"path":"B/a"}));
     assert!(executor.execute(&read, None, None).await.success);
     assert_eq!(state.tool_cache.read().await.len(), 1);
-    std::fs::write(dir.path().join("B/CLAUDE.md"), "first").unwrap();
+    std::fs::write(dir.path().join("B/STAR.md"), "first").unwrap();
     let result = executor.execute(&read, None, None).await;
     assert!(!result.success);
     deliver(&executor, &result);
     executor.begin_scoped_instruction_batch();
     assert!(executor.execute(&read, None, None).await.success);
-    std::fs::write(dir.path().join("B/CLAUDE.md"), "other").unwrap();
+    std::fs::write(dir.path().join("B/STAR.md"), "other").unwrap();
     let result = executor.execute(&read, None, None).await;
     assert!(!result.success);
     assert!(result.llm_content.as_deref().unwrap().contains("other"));
     deliver(&executor, &result);
     executor.begin_scoped_instruction_batch();
-    std::fs::remove_file(dir.path().join("B/CLAUDE.md")).unwrap();
+    std::fs::remove_file(dir.path().join("B/STAR.md")).unwrap();
     let deleted = executor.execute(&read, None, None).await;
     assert!(!deleted.success);
     assert!(deleted
@@ -186,7 +186,7 @@ async fn scoped_new_rule_preempts_hot_read_cache_and_changes_reblock() {
 async fn scoped_delivery_isolated_per_executor_request_and_permissions_still_apply() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("B")).unwrap();
-    std::fs::write(dir.path().join("B/CLAUDE.md"), "RULE").unwrap();
+    std::fs::write(dir.path().join("B/STAR.md"), "RULE").unwrap();
     let (first, _, bus) = fixture(dir.path());
     let (second, _, _) = fixture(dir.path());
     first.configure_scoped_instructions(true);
@@ -225,7 +225,7 @@ async fn scoped_delivery_isolated_per_executor_request_and_permissions_still_app
 #[tokio::test]
 async fn scoped_unreadable_rules_and_missing_imports_degrade_without_acknowledging() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("B/CLAUDE.md")).unwrap();
+    std::fs::create_dir_all(dir.path().join("B/STAR.md")).unwrap();
     std::fs::write(dir.path().join("B/a"), "ordinary content").unwrap();
     let (executor, _, _) = fixture(dir.path());
     executor.configure_scoped_instructions(true);
@@ -239,8 +239,8 @@ async fn scoped_unreadable_rules_and_missing_imports_degrade_without_acknowledgi
         .unwrap()
         .acknowledged
         .is_empty());
-    std::fs::remove_dir(dir.path().join("B/CLAUDE.md")).unwrap();
-    std::fs::write(dir.path().join("B/CLAUDE.md"), "readable\n@missing.md").unwrap();
+    std::fs::remove_dir(dir.path().join("B/STAR.md")).unwrap();
+    std::fs::write(dir.path().join("B/STAR.md"), "readable\n@missing.md").unwrap();
     assert!(executor.execute(&read, None, None).await.success);
     assert!(executor
         .scoped_instructions
@@ -261,7 +261,7 @@ async fn scoped_unreadable_rules_and_missing_imports_degrade_without_acknowledgi
 fn scoped_truncated_delivery_requires_full_rules_again_before_acknowledging() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("B")).unwrap();
-    std::fs::write(dir.path().join("B/CLAUDE.md"), "COMPLETE_RULE_BODY").unwrap();
+    std::fs::write(dir.path().join("B/STAR.md"), "COMPLETE_RULE_BODY").unwrap();
     let (executor, _, _) = fixture(dir.path());
     executor.configure_scoped_instructions(true);
     let args = json!({"file_path":"B/new", "content":"new"});
@@ -304,8 +304,8 @@ fn scoped_bash_uses_only_real_dir_path_and_never_shell_text_or_ignored_cwd() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("B")).unwrap();
     std::fs::create_dir(dir.path().join("C")).unwrap();
-    std::fs::write(dir.path().join("B/CLAUDE.md"), "B_RULE").unwrap();
-    std::fs::write(dir.path().join("C/CLAUDE.md"), "C_RULE").unwrap();
+    std::fs::write(dir.path().join("B/STAR.md"), "B_RULE").unwrap();
+    std::fs::write(dir.path().join("C/STAR.md"), "C_RULE").unwrap();
     let (executor, _, _) = fixture(dir.path());
     executor.configure_scoped_instructions(true);
     let result = executor

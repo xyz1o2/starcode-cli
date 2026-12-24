@@ -494,8 +494,11 @@ pub async fn handle_stream_update(
             // 新一轮请求开始：清掉上一轮遗留的思考结束回顾，避免新 spinner 行闪现
             state.thinking_finished = None;
             state.current_tool_name = None;
-            state.auto_follow = true; // Lock to bottom when streaming starts
-            state.show_scroll_to_bottom = false;
+            // 主回合开始不能把用户正在阅读的详情拉到底；退出时恢复原主会话视口。
+            if state.viewing_agent_task_id.is_none() {
+                state.auto_follow = true;
+                state.show_scroll_to_bottom = false;
+            }
             emit_status_text(state, message_id, &i18n::t1("ui.status.start"));
             append_transcript_event(
                 state,
@@ -1083,7 +1086,7 @@ pub async fn handle_stream_update(
 
             state.token_count = tokens;
             if let Some(ref u) = usage {
-                // 回合累计（对标 CC `↓ Xk tokens`）：一条 StatsUpdate 就是一次真实
+                // 回合累计（`↓ Xk tokens`）：一条 StatsUpdate 就是一次真实
                 // provider 响应，逐响应累加；不能拿 token_usage 整体替换盖过来——
                 // 那个只是最近一次响应的上下文口径。
                 state.turn_tokens = state.turn_tokens.saturating_add(u.total_tokens);
@@ -1228,7 +1231,7 @@ pub async fn handle_stream_update(
         } => {}
         StreamMessage::PluginOpResult { message } => {
             // 插件市场后台操作完成：清 pending、回填消息并刷新列表。
-            // 批量安装时聚合进度（对标 Claude Code 批量安装的逐项状态）：
+            // 批量安装时聚合进度（批量安装的逐项状态）：
             // 每个结果计一次进度，全部完成才刷新列表
             state.plugin_op_pending = false;
             state.plugin_loading = false;
@@ -1316,7 +1319,7 @@ pub async fn handle_stream_update(
             };
         }
         StreamMessage::AgentTeamUpdate(members) => {
-            // 隐式 team 快照（对标 CC 的 /list-agents 列 live teammates）。
+            // 隐式 team 快照（/list-agents 列 live teammates）。
             // None = hub 缺席 → 清空快照；Some = 全量刷新。
             state.agent_team_snapshot = members;
         }
@@ -1375,6 +1378,10 @@ pub async fn handle_stream_update(
                 state.rendered_cache.remove(&idx);
                 state.virtual_list.mark_dirty(idx);
             }
+        }
+        StreamMessage::SandboxSession(session) => {
+            state.sandbox_enabled = session.enabled();
+            state.sandbox_session = Some(session);
         }
         StreamMessage::ApprovalModeChanged { mode } => {
             state.approval_mode = mode.clone();
@@ -1574,6 +1581,7 @@ pub async fn handle_stream_update(
             duration_ms,
             new_sub_entries,
             sub_entries_is_snapshot,
+            handoff_summary,
         } => {
             let encoded_identity = new_sub_entries
                 .iter()
@@ -1619,8 +1627,36 @@ pub async fn handle_stream_update(
                     duration_ms,
                     new_sub_entries,
                     sub_entries_is_snapshot,
+                    handoff_summary,
                 },
             );
+        }
+        StreamMessage::BackgroundAgentLifecycleResult {
+            task_id,
+            action,
+            result,
+        } => {
+            if action == "close" && result.is_ok() {
+                state.bg_agent_selection = None;
+                state.closed_subagent_tasks.insert(task_id.clone());
+                if state.viewing_agent_task_id.as_deref() == Some(task_id.as_str()) {
+                    state.exit_teammate_view();
+                }
+            }
+            match result {
+                Ok(detail) => {
+                    state.push_toast(
+                        &format!("{action} {task_id}: {detail}"),
+                        crate::ui::state::store::ToastKind::Info,
+                    );
+                }
+                Err(error) => {
+                    state.push_toast(
+                        &format!("{action} {task_id} failed: {error}"),
+                        crate::ui::state::store::ToastKind::Error,
+                    );
+                }
+            }
         }
         StreamMessage::BackgroundAgentStopResult { task_id, result } => {
             let (message, kind) = match result {
@@ -1645,7 +1681,7 @@ pub async fn handle_stream_update(
 
 /// 同一批并发 Agent 的归组时间窗。
 ///
-/// 对标 Claude Code 把同一条 assistant 消息里的多个 Agent tool_use 合并成
+/// 把同一条 assistant 消息里的多个 Agent tool_use 合并成
 /// 一个 group 渲染；这里用「相邻启动」近似「同一批并发」。
 const AGENT_GROUP_WINDOW_MS: i64 = 3000;
 
@@ -1711,6 +1747,7 @@ pub(crate) struct AgentTaskUpdateArgs {
     pub duration_ms: Option<u64>,
     pub new_sub_entries: Vec<crate::types::ChatEntry>,
     pub sub_entries_is_snapshot: bool,
+    pub handoff_summary: Option<String>,
 }
 
 async fn handle_done_message(
@@ -1971,7 +2008,7 @@ async fn handle_error_message(
     // - 换 provider → Ctrl+P → Providers
     //
     // 弹窗唯一多出来的东西是"抢焦点"：它打断正在输入的下一条消息，而错误
-    // 本身并没有因为多了个模态而更容易被看到。参考 Claude Code：API 失败
+    // 本身并没有因为多了个模态而更容易被看到。API 失败
     // 只在消息流里提示。
 
     // 状态栏只放一行精简信息：标签 + 下一步提示；原始错误全文另进 chat_history

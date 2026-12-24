@@ -130,13 +130,28 @@ pub(crate) fn select_tools_for_turn_for_client(
     all_tools: &[StarTool],
     user_input: &str,
     current_turn: i32,
+    mode: &crate::types::ApprovalMode,
 ) -> super::ToolSelection {
     let limit = if client.is_kimi_code_provider() {
         Some(resolved_kimi_code_tool_shortlist_limit(current_turn))
     } else {
         None
     };
-    select_tools_for_turn_with_limit(all_tools, user_input, current_turn, limit)
+    let mut selection =
+        select_tools_for_turn_with_limit(all_tools, user_input, current_turn, limit);
+    if matches!(mode, crate::types::ApprovalMode::Plan) {
+        let name = crate::core::tools::constants::ToolName::ExitPlanMode.as_str();
+        if !selection.selected_names.contains(name) {
+            if let Some(exit) = all_tools.iter().find(|tool| tool.function.name == name) {
+                selection.selected_names.insert(name.to_owned());
+                selection.tools.push(exit.clone());
+                selection
+                    .tools
+                    .sort_by(|a, b| a.function.name.cmp(&b.function.name));
+            }
+        }
+    }
+    selection
 }
 
 /// 核心工具集：无论评分如何，始终入选工具短名单。
@@ -165,7 +180,7 @@ pub(crate) const CORE_TOOL_NAMES: &[&str] = &[
     "TaskList",
     "TaskGet",
     // Background bash governance: the shortlist must contain the pair that
-    // takes care of tasks moved to the background (CC keeps TaskOutput/KillShell
+    // takes care of tasks moved to the background (keeps TaskOutput/KillShell
     // always visible, otherwise the model has no entry point to poll/stop them).
     // 本仓库的 `TaskOutput` 名字已被 task_management 占用，取 BashTaskOutput。
     "BashTaskOutput",
@@ -173,9 +188,8 @@ pub(crate) const CORE_TOOL_NAMES: &[&str] = &[
     // Discovery of long-tail tools (git/web/team/cron...) — always visible
     // so the agent can find any tool it doesn't know about by name.
     "ToolSearch",
-    // 子代理派发：CC 的 CORE_TOOLS 白名单明确包含 AGENT_TOOL_NAME（见
-    // study_or_copy_projects/claude-code-main src/constants/tools.ts「Agent &
-    // interaction」段）。不常驻的后果是真实的：模型从 ToolSearch 的**描述**
+    // 子代理派发：CORE_TOOLS 白名单明确包含 AGENT_TOOL_NAME。不常驻的后果是真实的：
+    // 模型从 ToolSearch 的**描述**
     // 得知 Agent 存在并宣布"派出 4 个子智能体"，但 schema 不在当轮 tools
     // 数组里 —— 它反复 ToolSearch(select:Agent) 拿到的仍只是描述，最后用
     // bash(true) 空转占位等 Agent 出现，直到空响应被用户打断。描述能进
@@ -217,7 +231,10 @@ fn select_tools_for_turn_with_limit(
     // 评分并选择剩余工具（补足到 k）
     let mut scored_tools: Vec<(f64, &StarTool)> = all_tools
         .iter()
-        .filter(|tool| !selected_names.contains(&tool.function.name))
+        .filter(|tool| {
+            !selected_names.contains(&tool.function.name)
+                && !is_mcp_dynamic_tool(&tool.function.name)
+        })
         .map(|tool| (score_tool_for_turn(tool, user_input, current_turn), tool))
         .collect();
 
@@ -233,20 +250,21 @@ fn select_tools_for_turn_with_limit(
     }
 
     // MCP 动态工具保障：用户显式配置的 MCP 工具绕过短名单限制，始终对 LLM 可见。
-    // 未入选的 MCP 动态工具按分数排序后追加，上限 8 个。
+    // 未入选的 MCP 动态工具按名称稳定追加，上限 8 个。
+    // 工具定义属于 provider prompt 的缓存前缀；不能让每条用户输入的相关性
+    // 评分替换这组工具。长尾相关性由常驻的 ToolSearch 负责发现和加载。
     {
-        let mut unselected_mcp: Vec<(f64, &StarTool)> = scored_tools
+        let mut unselected_mcp: Vec<&StarTool> = all_tools
             .iter()
-            .filter(|(_, t)| {
-                is_mcp_dynamic_tool(&t.function.name) && !selected_names.contains(&t.function.name)
+            .filter(|tool| {
+                is_mcp_dynamic_tool(&tool.function.name)
+                    && !selected_names.contains(&tool.function.name)
             })
-            .map(|(s, t)| (*s, *t))
             .collect();
-        unselected_mcp.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        unselected_mcp.sort_by(|a, b| a.function.name.cmp(&b.function.name));
         const MCP_DYNAMIC_TOOL_QUOTA: usize = 8;
-        for (_, tool) in unselected_mcp.iter().take(MCP_DYNAMIC_TOOL_QUOTA) {
-            if !selected_names.contains(&tool.function.name) {
-                selected_names.insert(tool.function.name.clone());
+        for tool in unselected_mcp.iter().take(MCP_DYNAMIC_TOOL_QUOTA) {
+            if selected_names.insert(tool.function.name.clone()) {
                 selected.push((*tool).clone());
             }
         }
@@ -278,7 +296,7 @@ fn select_tools_for_turn_with_limit(
     selected.sort_by(|a, b| a.function.name.cmp(&b.function.name));
 
     super::ToolSelection {
-        tools: selected.clone(),
+        tools: selected,
         selected_names,
         rationale: format!("shortlist_k={}", k),
         total_tools: all_tools.len(),
@@ -289,7 +307,7 @@ fn select_tools_for_turn_with_limit(
 ///
 /// **缓存稳定性约束**：tools 数组位于 prompt 缓存前缀中，会话中途一变，
 /// 整段前缀失效、全部上下文按未缓存价格重算。因此 k 默认**不随轮次变化**——
-/// 同一条用户消息的所有轮次拿到完全相同的 tools 数组（对标 Claude Code v3
+/// 同一条用户消息的所有轮次拿到完全相同的 tools 数组（v3
 /// 「延迟工具始终不进入 API tools 数组」的稳定性目标）。
 ///
 /// 旧行为（首轮 14 / 后续 24）会在第 2 轮必然触发一次缓存未命中；
@@ -389,18 +407,13 @@ fn score_tool_for_turn(tool: &StarTool, user_input: &str, _current_turn: i32) ->
         score += 10.0;
     }
 
-    // 描述关键词匹配加分（对所有工具生效，MCP 工具依赖此项竞争）
+    // 描述关键词匹配加分（对普通短名单槽位生效；固定 MCP 配额不依赖此项排序）。
     let desc_lower = tool.function.description.to_lowercase();
     for word in input_lower.split_whitespace() {
         if word.len() >= 3 && desc_lower.contains(word) {
             score += 2.5;
             break;
         }
-    }
-
-    // MCP 动态工具基础加成 — 用户显式配置的工具应该更容易被选中
-    if is_mcp_dynamic_tool(tool_name) {
-        score += 2.0;
     }
 
     // 特定工具加分
@@ -514,7 +527,7 @@ mod tests {
         }
     }
 
-    /// Agent 工具必须常驻短名单 —— 对标 CC 的 CORE_TOOLS 白名单（含
+    /// Agent 工具必须常驻短名单 —— CORE_TOOLS 白名单（含
     /// AGENT_TOOL_NAME）。
     ///
     /// 回归（真实事故 2026-11-13）：用户要求「开多智能体分析」，模型从
@@ -566,6 +579,38 @@ mod tests {
 
         let unique: std::collections::HashSet<&String> = names.iter().collect();
         assert_eq!(unique.len(), names.len(), "tools 数组不得包含重复工具");
+    }
+
+    #[test]
+    fn mcp_shortlist_is_stable_across_user_inputs() {
+        let _guard = isolated_sticky_state();
+        let mut tools = wide_tool_set();
+        for index in 0..9 {
+            tools.push(tool(
+                &format!("mcp__server__tool_{index:02}"),
+                &format!("remote capability for topic_{index:02}"),
+            ));
+        }
+
+        let limit = Some(CORE_TOOL_NAMES.len() + 4);
+        let first = select_tools_for_turn_with_limit(&tools, "topic_08", 1, limit);
+        let second = select_tools_for_turn_with_limit(&tools, "topic_07", 1, limit);
+        let first_names: Vec<&str> = first
+            .tools
+            .iter()
+            .filter(|tool| is_mcp_dynamic_tool(&tool.function.name))
+            .map(|tool| tool.function.name.as_str())
+            .collect();
+        let second_names: Vec<&str> = second
+            .tools
+            .iter()
+            .filter(|tool| is_mcp_dynamic_tool(&tool.function.name))
+            .map(|tool| tool.function.name.as_str())
+            .collect();
+
+        assert_eq!(first_names, second_names);
+        assert_eq!(first_names.len(), 8);
+        assert!(!first_names.contains(&"mcp__server__tool_08"));
     }
 
     #[test]

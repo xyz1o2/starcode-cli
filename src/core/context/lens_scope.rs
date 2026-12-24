@@ -84,7 +84,9 @@ pub fn is_secret_path(path: &str) -> bool {
     }
 
     // 运行态凭据
-    if p.contains(".star/") && (lower.contains("oauth") || lower.contains("cred")) {
+    if p.contains(crate::core::utils::paths::STAR_DIR_PREFIX)
+        && (lower.contains("oauth") || lower.contains("cred"))
+    {
         return true;
     }
     false
@@ -98,10 +100,10 @@ pub fn evaluate(path: &str, profile: ScopeProfile) -> ScopeRole {
     let p = path.replace('\\', "/");
 
     const EXCLUDE_DIRS: &[&str] = &[
-        ".git/",
+        crate::core::utils::paths::GIT_DIR_PREFIX,
         "target/",
         "node_modules/",
-        ".star/",
+        crate::core::utils::paths::STAR_DIR_PREFIX,
         "study_or_copy_projects/",
         "dist/",
         "build/",

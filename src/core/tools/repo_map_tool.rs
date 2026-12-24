@@ -122,6 +122,25 @@ impl ToolInvocation for RepoMapInvocation {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_root_uses_the_bound_directory() {
+        let tool = RepoMapTool::with_base_dir(PathBuf::from("/tmp/subagent-worktree"));
+
+        assert_eq!(
+            tool.resolve_root(None),
+            PathBuf::from("/tmp/subagent-worktree")
+        );
+        assert_eq!(
+            tool.resolve_root(Some("src")),
+            PathBuf::from("/tmp/subagent-worktree/src")
+        );
+    }
+}
+
 impl BaseDeclarativeTool for RepoMapTool {
     fn name(&self) -> &str {
         "RepoMap"
@@ -164,24 +183,5 @@ impl BaseDeclarativeTool for RepoMapTool {
 
     fn is_read_only(&self) -> bool {
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_root_uses_the_bound_directory() {
-        let tool = RepoMapTool::with_base_dir(PathBuf::from("/tmp/subagent-worktree"));
-
-        assert_eq!(
-            tool.resolve_root(None),
-            PathBuf::from("/tmp/subagent-worktree")
-        );
-        assert_eq!(
-            tool.resolve_root(Some("src")),
-            PathBuf::from("/tmp/subagent-worktree/src")
-        );
     }
 }

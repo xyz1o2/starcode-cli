@@ -1,4 +1,4 @@
-//! parity 命令族 —— git_github（对标 Claude Code 命令面，拆自 parity.rs 2026-11-09）
+//! parity 命令族 —— git_github（命令面，拆自 parity.rs 2026-11-09）
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::commands::parity::core::push_msg;
@@ -304,7 +304,7 @@ pub async fn install_slack_app(mut ctx: CommandContext<'_>, _args: Vec<String>) 
 // 对等实例 / 远程控制
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// `/commit-push-pr` — 提交并推送，然后打开一个 PR（对标 Claude Code /commit-push-pr）。
+/// `/commit-push-pr` — 提交并推送，然后打开一个 PR（/commit-push-pr）。
 /// 底层复用 git.rs 的 `GitCommand::CommitAndPush`（AI 生成提交信息并提交、推送），
 /// PR 创建通过探测 `gh` CLI；`gh` 不可用或仓库没有远程时给出诚实提示。
 pub async fn commit_push_pr(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {

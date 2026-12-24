@@ -83,16 +83,16 @@ pub struct TaskNode {
     pub status: TaskStatus,
     pub priority: TaskPriority,
     pub dependencies: Vec<String>,
-    /// 本任务阻塞的其他任务 ID（反向依赖，对标 Claude Code 的 `blocks`）
+    /// 本任务阻塞的其他任务 ID（反向依赖，`blocks`）
     #[serde(default)]
     pub blocks: Vec<String>,
     pub children: Vec<String>,
     pub assigned_agent: Option<String>,
-    /// 进行时描述（对标 Claude Code 的 `activeForm`）：任务 in_progress 时面板/转圈
+    /// 进行时描述（`activeForm`）：任务 in_progress 时面板/转圈
     /// 显示 "Running tests" 而不是祈使句 "Run tests"。旧文件没有该字段 → None。
     #[serde(default)]
     pub active_form: Option<String>,
-    /// 完成时间（对标 Claude Code 的30s TTL自动清除）。
+    /// 完成时间（30s TTL自动清除）。
     /// 旧文件没有该字段 → None，不会被自动清除。
     #[serde(default)]
     pub completed_at: Option<DateTime<Utc>>,

@@ -70,6 +70,83 @@ impl BaseDeclarativeTool for EnterWorktreeTool {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(root: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[tokio::test]
+    async fn creation_uses_the_configured_project_without_claiming_a_cwd_switch() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Local Test",
+                "-c",
+                "user.email=local@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+        );
+        let head = git(&root, &["rev-parse", "HEAD"]);
+        let cwd = std::env::current_dir().unwrap();
+        let invocation = EnterWorktreeInvocation {
+            params: EnterWorktreeParams {
+                path: Some("relative-worktree".into()),
+            },
+            project_root: root.clone(),
+        };
+        let result = invocation.execute(None, None).await.unwrap();
+        let path = root.join("relative-worktree");
+        assert!(path.join(".git").is_file());
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+        let data = result.data.unwrap();
+        assert_eq!(data["worktree_path"], path.to_string_lossy().as_ref());
+        assert_eq!(data["session_cwd_changed"], false);
+        assert_eq!(data["worktree_active"], false);
+        assert!(result
+            .llm_content
+            .unwrap()
+            .contains("working directory has not changed"));
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+        git(&root, &["worktree", "remove", "relative-worktree"]);
+    }
+
+    #[tokio::test]
+    async fn creation_fails_clearly_when_project_has_no_head() {
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q"]);
+        let invocation = EnterWorktreeInvocation {
+            params: EnterWorktreeParams {
+                path: Some("must-not-exist".into()),
+            },
+            project_root: root.path().to_owned(),
+        };
+        let error = invocation.execute(None, None).await.unwrap_err();
+        assert!(error.to_string().contains("Cannot resolve project HEAD"));
+        assert!(!root.path().join("must-not-exist").exists());
+    }
+}
+
 pub struct EnterWorktreeInvocation {
     params: EnterWorktreeParams,
     project_root: std::path::PathBuf,
@@ -218,82 +295,5 @@ impl ToolInvocation for EnterWorktreeInvocation {
 
             result.map_err(|e| -> Box<dyn std::error::Error> { e })
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn git(root: &std::path::Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    }
-
-    #[tokio::test]
-    async fn creation_uses_the_configured_project_without_claiming_a_cwd_switch() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("project");
-        std::fs::create_dir(&root).unwrap();
-        git(&root, &["init", "-q"]);
-        git(
-            &root,
-            &[
-                "-c",
-                "user.name=Local Test",
-                "-c",
-                "user.email=local@example.invalid",
-                "commit",
-                "--allow-empty",
-                "-qm",
-                "fixture",
-            ],
-        );
-        let head = git(&root, &["rev-parse", "HEAD"]);
-        let cwd = std::env::current_dir().unwrap();
-        let invocation = EnterWorktreeInvocation {
-            params: EnterWorktreeParams {
-                path: Some("relative-worktree".into()),
-            },
-            project_root: root.clone(),
-        };
-        let result = invocation.execute(None, None).await.unwrap();
-        let path = root.join("relative-worktree");
-        assert!(path.join(".git").is_file());
-        assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
-        let data = result.data.unwrap();
-        assert_eq!(data["worktree_path"], path.to_string_lossy().as_ref());
-        assert_eq!(data["session_cwd_changed"], false);
-        assert_eq!(data["worktree_active"], false);
-        assert!(result
-            .llm_content
-            .unwrap()
-            .contains("working directory has not changed"));
-        assert_eq!(std::env::current_dir().unwrap(), cwd);
-        git(&root, &["worktree", "remove", "relative-worktree"]);
-    }
-
-    #[tokio::test]
-    async fn creation_fails_clearly_when_project_has_no_head() {
-        let root = tempfile::tempdir().unwrap();
-        git(root.path(), &["init", "-q"]);
-        let invocation = EnterWorktreeInvocation {
-            params: EnterWorktreeParams {
-                path: Some("must-not-exist".into()),
-            },
-            project_root: root.path().to_owned(),
-        };
-        let error = invocation.execute(None, None).await.unwrap_err();
-        assert!(error.to_string().contains("Cannot resolve project HEAD"));
-        assert!(!root.path().join("must-not-exist").exists());
     }
 }

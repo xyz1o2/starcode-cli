@@ -1,6 +1,5 @@
 /// 本能解析和存储
 ///
-/// 对标claude-code-main的instinctParser.ts和instinctStore.ts
 use serde::{Deserialize, Serialize};
 
 /// 本能

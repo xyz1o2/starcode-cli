@@ -1,6 +1,6 @@
 //! Attribution Header 模块
 //!
-//! 对标 Claude Code 的 Attribution Header：
+//! Attribution Header：
 //! - 包含版本号、构建时间、入口点标识
 //! - 用于计费和安全验证
 //! - 始终不缓存（因版本和指纹不同而变化）

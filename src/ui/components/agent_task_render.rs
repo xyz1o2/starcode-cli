@@ -1,6 +1,6 @@
 /// Agent 任务渲染组件 — 单 Agent 渐进式折叠展示
 ///
-/// 对标 Claude Code 的 `renderToolUseProgressMessage`，实现三级展示：
+/// `renderToolUseProgressMessage`，实现三级展示：
 /// 1. 精简模式 (Condensed): 一行汇总 "In progress... · N tools · tokens"
 /// 2. 分组模式 (Grouped): 最后 N 条进度 + "+N more" 提示
 /// 3. Verbose/Transcript: 完整子消息列表
@@ -11,7 +11,7 @@ use crate::types::{AgentTaskStatus, ChatEntry};
 use crate::ui::state::ChatState;
 use crate::ui::themes::Theme;
 
-/// 分组模式下最多显示的进度消息数（对标 Claude Code 的 MAX_PROGRESS_MESSAGES_TO_SHOW = 3）
+/// 分组模式下最多显示的进度消息数（MAX_PROGRESS_MESSAGES_TO_SHOW = 3）
 const MAX_PROGRESS_MESSAGES_TO_SHOW: usize = 3;
 
 /// 渲染单个 Agent 任务条目
@@ -334,6 +334,7 @@ pub(super) fn task_header_spans(
     let color = match status {
         AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.error,
         AgentTaskStatus::Killed => theme.inactive,
+        AgentTaskStatus::Paused => theme.warning,
         _ => theme.foreground,
     };
     let mut spans = vec![
@@ -425,7 +426,7 @@ fn wrap_task_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> 
 
 /// 渲染完成行
 ///
-/// 对标 Claude Code 的 Done 格式:
+/// Done 格式:
 /// `│  ⎿  Done (N tool uses · Nk tokens · Xs)`
 fn render_done_line(
     state: &ChatState,
@@ -446,6 +447,7 @@ fn render_done_line(
         AgentTaskStatus::Rejected => ("●", theme.error, crate::core::i18n::t1("agent.rejected")),
         AgentTaskStatus::Failed => ("●", theme.error, crate::core::i18n::t1("agent.failed")),
         AgentTaskStatus::Killed => ("●", theme.inactive, crate::core::i18n::t1("agent.killed")),
+        AgentTaskStatus::Paused => ("◐", theme.warning, crate::core::i18n::t1("agent.paused")),
         // 后台 agent 已交回控制权，不算"完成"
         AgentTaskStatus::Background => (
             "●",
@@ -510,7 +512,10 @@ fn render_done_line(
     }
 
     let mut lines = wrap_task_spans(spans, area_width);
-    if matches!(status, AgentTaskStatus::Failed | AgentTaskStatus::Rejected) {
+    if matches!(
+        status,
+        AgentTaskStatus::Failed | AgentTaskStatus::Rejected | AgentTaskStatus::Paused
+    ) {
         let bash_summary = flat
             .then(|| bash_failure_summary(entry.agent_sub_entries.as_deref().unwrap_or(&[])))
             .flatten();

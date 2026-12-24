@@ -67,7 +67,7 @@ fn register_agent_observability_tools(
 ) {
     use crate::core::tools::web_fetch::WebFetchTool;
     // 带客户端注册：WebFetch 的 `prompt` 参数靠它把整页压成一个答案，主上下文里就不用
-    // 塞几万字符的网页了（对标 Claude Code 的 WebFetch）
+    // 塞几万字符的网页了（WebFetch）
     tool_registry.register_tool(Arc::new(WebFetchTool::with_client(client.clone())));
 
     // WebSearch 由 CoreRuntime 层按 is_core_tool_enabled("WebSearch") 注册；
@@ -174,7 +174,7 @@ fn register_agent_execution_tools(
     use crate::core::tools::background_task::BackgroundTaskTool;
     tool_registry.register_tool(Arc::new(BackgroundTaskTool::new(config.clone())));
 
-    // ── Bash background-task governance（对标 CC 的 TaskOutput / KillShell）──
+    // ── Bash background-task governance（TaskOutput / KillShell）──
     use crate::core::tools::bash_tasks::{BashTaskOutputTool, KillShellTool};
     tool_registry.register_tool(Arc::new(BashTaskOutputTool::new()));
     tool_registry.register_tool(Arc::new(KillShellTool::new()));

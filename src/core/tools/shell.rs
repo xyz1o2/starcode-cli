@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, BufReader};
 
+#[cfg(test)]
+mod sandbox_tests;
+
 /// 已批准命令的前台执行接口；不进行审批，也不自动转后台。
 pub(crate) async fn run_controlled_command(
     command: &str,
@@ -259,11 +262,11 @@ pub struct ShellToolParams {
     pub description: Option<String>,
     #[serde(rename = "dir_path")]
     pub dir_path: Option<String>,
-    /// Disable sandbox for this command execution (auto-set when retrying after sandbox restriction)
+    /// 兼容旧参数；不允许模型借此关闭会话隔离。
     #[serde(default)]
     pub dangerously_disable_sandbox: bool,
     /// Run the command in the background: return a task id immediately
-    /// (对标 Claude Code Bash 的 run_in_background).
+    /// (Bash 的 run_in_background).
     #[serde(default)]
     pub run_in_background: Option<bool>,
 }
@@ -691,12 +694,9 @@ impl ShellToolInvocation {
     }
 
     fn save_permission_signatures(path: &Path, set: &HashSet<String>) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let list: Vec<String> = set.iter().cloned().collect();
         if let Ok(json) = serde_json::to_string_pretty(&list) {
-            let _ = fs::write(path, json);
+            let _ = crate::core::utils::atomic_file::atomic_write(path, json.as_bytes());
         }
     }
 }
@@ -903,8 +903,9 @@ fn check_tool_substitution(
 fn check_dangerous_operators(
     command: &str,
 ) -> Option<crate::core::tools::tools::ToolCallConfirmationDetails> {
-    let dangerous_ops = ["&&", "||", ";", "|", ">"];
-    if dangerous_ops.iter().any(|op| command.contains(op)) {
+    if command.trim().contains(['&', ';', '|', '>', '<', '\n'])
+        && !crate::types::is_readonly_shell_command(command)
+    {
         return Some(crate::core::tools::tools::ToolCallConfirmationDetails {
             confirmation_type: crate::core::tools::tools::ConfirmationType::Warning,
             title: crate::core::i18n::t1("ui.confirm.shell_operators.title"),
@@ -1149,7 +1150,13 @@ impl ToolInvocation for ShellToolInvocation {
         &self,
         signal: Option<&tokio_util::sync::CancellationToken>,
         update_output: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
-    ) -> super::tools::ToolExecutionFuture<'_> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
+                + Send
+                + '_,
+        >,
+    > {
         self.execute_with_supervisor(
             signal,
             update_output,
@@ -1165,7 +1172,13 @@ impl ShellToolInvocation {
         signal: Option<&tokio_util::sync::CancellationToken>,
         update_output: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
         mut supervisor: ShadowSession,
-    ) -> super::tools::ToolExecutionFuture<'_> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<ToolResult, Box<dyn std::error::Error>>>
+                + Send
+                + '_,
+        >,
+    > {
         let config = self.config.clone();
         let params = self.params.clone();
         let original_command = self.params.command.clone();
@@ -1211,7 +1224,32 @@ impl ShellToolInvocation {
                 return Err("Working directory escapes the isolated agent worktree".into());
             }
 
-            let mut cmd = if cfg!(windows) {
+            let mut cmd = if params.dangerously_disable_sandbox {
+                return Ok(ToolResult {
+                    output: String::new(),
+                    error: Some(crate::core::tools::tools::ToolError {
+                        error_type: "sandbox_override_denied".into(),
+                        message: crate::core::i18n::t1("sandbox.override_denied"),
+                    }),
+                    ..Default::default()
+                });
+            } else if config.sandbox().is_some() {
+                return Err(crate::core::i18n::t1("sandbox.legacy_unsupported").into());
+            } else if config.session_sandbox.enabled() {
+                match crate::core::sandbox::SandboxManager::project_command(base_dir, &cwd, &execution_command) {
+                    Err(error) => {
+                        return Ok(ToolResult {
+                            output: String::new(),
+                            error: Some(crate::core::tools::tools::ToolError {
+                                error_type: "sandbox_error".into(),
+                                message: error.to_string(),
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    Ok(cmd) => cmd,
+                }
+            } else if cfg!(windows) {
                 let mut c = tokio::process::Command::new("powershell.exe");
                 // Use UTF-8 for PowerShell output to avoid encoding issues
                 // We wrap the command in a block that sets the encoding first
@@ -1259,8 +1297,8 @@ impl ShellToolInvocation {
                 }
             };
 
-            let stdout = child.stdout.take().expect("Failed to open stdout");
-            let stderr = child.stderr.take().expect("Failed to open stderr");
+            let stdout = child.stdout.take().ok_or("Failed to open stdout")?;
+            let stderr = child.stderr.take().ok_or("Failed to open stderr")?;
 
             // child 从一开始就住进共享槽：前台循环与超时后的后台治理
             // （bash_tasks watcher）共用同一个 `Option<Child>`。
@@ -1312,7 +1350,7 @@ impl ShellToolInvocation {
             let rx: crate::core::tools::bash_tasks::SharedRx =
                 Arc::new(tokio::sync::Mutex::new(rx));
 
-            // 对标 CC 的 run_in_background：立即返回任务 id，进程继续跑。
+            // run_in_background：立即返回任务 id，进程继续跑。
             if params.run_in_background.unwrap_or(false) {
                 let child = child_slot
                     .lock()
@@ -1435,7 +1473,7 @@ impl ShellToolInvocation {
                             && started_at.elapsed() >= Duration::from_secs(shell_timeout_secs)
                             && status.is_none()
                         {
-                            // 对标 CC：总时长超时不杀进程，转后台让出主线程，
+                            // 总时长超时不杀进程，转后台让出主线程，
                             // 由 bash_tasks watcher 继续治理并回报完成通知。
                             let handle = crate::core::tools::bash_tasks::attach_running_with_origin(
                                 &config,
@@ -1527,7 +1565,7 @@ impl ShellToolInvocation {
                 &stdout_output,
                 &stderr_output,
                 status,
-            ))
+            ).await)
             }.await;
             result.map(|mut result| {
                 supervisor.annotate(&mut result);
@@ -1538,7 +1576,7 @@ impl ShellToolInvocation {
 }
 
 impl ShellToolInvocation {
-    fn format_command_result(
+    async fn format_command_result(
         original_command: &str,
         cwd: &Path,
         stdout_output: &str,
@@ -1569,7 +1607,7 @@ impl ShellToolInvocation {
         let normalized_value = normalize_to_size(
             json!(llm_content),
             Some(NormalizationConfig {
-                target_size: 20 * 1024,
+                target_size: if status.success() { 30_000 } else { 10_000 },
                 ..Default::default()
             }),
         );
@@ -1606,18 +1644,49 @@ impl ShellToolInvocation {
 
         // 按字符截断：命令输出里有中文时，`&return_display[..100 * 1024]` 会切在
         // 汉字中间直接 panic，而工具执行没有 catch_unwind，一崩整个 agent 就停。
-        const DISPLAY_CAP_CHARS: usize = 100 * 1024;
-        let output_for_display = if return_display.chars().count() > DISPLAY_CAP_CHARS {
+        const INLINE_CAP_CHARS: usize = 30_000;
+        const SPILL_THRESHOLD_CHARS: usize = INLINE_CAP_CHARS;
+        let output_for_display = if return_display.chars().count() > SPILL_THRESHOLD_CHARS {
+            let output_dir =
+                crate::core::utils::paths::current_project_star_dir().join("tool-output");
+            let output_path = output_dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
+            let saved = tokio::fs::create_dir_all(&output_dir).await.is_ok()
+                && crate::core::utils::atomic_file::atomic_write_async(
+                    &output_path,
+                    return_display.as_bytes(),
+                )
+                .await
+                .is_ok();
+            if saved {
+                llm_content.push_str(&format!(
+                    "\n\nComplete command output saved to `{}`. Use Read to inspect it.",
+                    output_path.display()
+                ));
+                format!(
+                    "{}\n\nFull command output saved to `{}`. Use Read to inspect the complete output ({} characters).",
+                    crate::utils::string_utils::truncate(&return_display, INLINE_CAP_CHARS),
+                    output_path.display(),
+                    return_display.chars().count()
+                )
+            } else {
+                log::warn!("Bash output spill failed; returning a truncated preview");
+                crate::utils::string_utils::truncate(&return_display, INLINE_CAP_CHARS).to_string()
+            }
+        } else if return_display.chars().count() > INLINE_CAP_CHARS {
             format!(
-                "{}... (output truncated, total length: {})",
-                crate::utils::string_utils::truncate(&return_display, DISPLAY_CAP_CHARS),
-                return_display.len()
+                "{}\n[output truncated at {} characters]",
+                crate::utils::string_utils::truncate(&return_display, INLINE_CAP_CHARS),
+                INLINE_CAP_CHARS
             )
         } else {
             return_display.clone()
         };
 
-        let max_raw_output = 100 * 1024;
+        let max_raw_output = if status.success() {
+            INLINE_CAP_CHARS
+        } else {
+            10_000
+        };
         let raw_output = if stdout_output.is_empty() && !stderr_output.is_empty() {
             stderr_output
         } else {
@@ -1626,8 +1695,9 @@ impl ShellToolInvocation {
         let display_output = if raw_output.len() > max_raw_output {
             let truncated: String = raw_output.chars().take(max_raw_output).collect();
             format!(
-                "{}...\n(output truncated to 100KB, total length: {})",
+                "{}...\n(output truncated to {} characters, total length: {})",
                 truncated,
+                max_raw_output,
                 raw_output.len()
             )
         } else {

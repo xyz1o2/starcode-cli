@@ -16,6 +16,20 @@ pub(crate) struct AgentSession {
     pub subagent_type: SubagentType,
     pub messages: Vec<StarMessage>,
     pub pending_context: Vec<String>,
+    /// 跨暂停/继续累计已消耗的 provider 请求数；旧快照缺省为 0。
+    #[serde(default)]
+    pub requests_used: u32,
+    /// 来源任务 ID（resume 链），首个任务为 None。
+    #[serde(default)]
+    pub origin_task_id: Option<String>,
+    #[serde(default)]
+    pub turns_used: u32,
+    #[serde(default)]
+    pub max_rounds_budget: u32,
+    #[serde(default)]
+    pub request_budget_total: u32,
+    #[serde(default)]
+    pub closed: bool,
 }
 
 pub(crate) fn valid_task_id(id: &str) -> bool {
@@ -44,6 +58,12 @@ impl AgentSession {
             subagent_type,
             messages,
             pending_context,
+            requests_used: 0,
+            origin_task_id: None,
+            turns_used: 0,
+            max_rounds_budget: 0,
+            request_budget_total: 0,
+            closed: false,
         })
     }
 
@@ -86,6 +106,46 @@ impl AgentSession {
         Ok(())
     }
 
+    /// 暂停检查点保存：同一 task_id 只允许由运行中的执行器写一次检查点（暂停后已退出执行）。
+    /// 原子替换已有文件（若首次保存曾落盘），绝不改动已经终态封存的快照内容语义。
+    pub async fn save_checkpoint(&self, storage: &Storage) -> Result<(), String> {
+        let directory = storage.project_subagent_sessions_dir();
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .map_err(|e| format!("Failed to create agent session directory: {e}"))?;
+        let destination = directory.join(format!("{}.json", self.task_id));
+        let temporary = directory.join(format!(
+            "{}.{}.ckpt.tmp",
+            self.task_id,
+            uuid::Uuid::new_v4()
+        ));
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        let result = async {
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .await?;
+            file.write_all(&bytes).await?;
+            file.sync_all().await?;
+            drop(file);
+            if tokio::fs::try_exists(&destination).await.unwrap_or(false) {
+                tokio::fs::remove_file(&destination).await?;
+            }
+            tokio::fs::rename(&temporary, &destination).await
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = tokio::fs::remove_file(temporary).await;
+            return Err(format!(
+                "Failed to save agent checkpoint {}: {error}",
+                self.task_id
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn load(storage: &Storage, task_id: &str) -> Result<Self, String> {
         if !valid_task_id(task_id) {
             return Err("Invalid agent session ID".into());
@@ -109,12 +169,6 @@ impl AgentSession {
         }
         Ok(session)
     }
-}
-
-fn project_identity(storage: &Storage) -> Result<std::path::PathBuf, String> {
-    let star = storage.star_dir();
-    let root = star.parent().ok_or("Invalid project storage root")?;
-    std::fs::canonicalize(root).map_err(|e| format!("Cannot identify agent project: {e}"))
 }
 
 #[cfg(test)]
@@ -222,4 +276,10 @@ mod tests {
             .unwrap();
         assert!(session.save(&bad_storage).await.is_err());
     }
+}
+
+fn project_identity(storage: &Storage) -> Result<std::path::PathBuf, String> {
+    let star = storage.star_dir();
+    let root = star.parent().ok_or("Invalid project storage root")?;
+    std::fs::canonicalize(root).map_err(|e| format!("Cannot identify agent project: {e}"))
 }

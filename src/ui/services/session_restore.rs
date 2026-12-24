@@ -61,6 +61,14 @@ fn start_at(
     if state.pending_session_restore.is_some() {
         return Err(i18n::t1("ui.session.restore.loading"));
     }
+    // 当前会话的租约由 worker 持有；重复打开无需另造第二个所有者。
+    let requested = match &selection {
+        Selection::Resume(id) | Selection::Continue(Some(id)) => Some(id),
+        _ => None,
+    };
+    if requested.is_some_and(|id| state.active_session_id.as_ref() == Some(id)) {
+        return Ok(());
+    }
     state.pending_session_restore = Some(PendingRestore::Loading {
         cwd,
         job: LoadJob(tokio::spawn(load(directory, selection))),
@@ -82,6 +90,8 @@ async fn load(directory: PathBuf, selection: Selection) -> LoadResult {
             id
         }
     };
+    let lease = session_manager::acquire_session_lease_in(&directory, &id)
+        .map_err(|error| error.to_string())?;
     let session = session_manager::load_session_in(&directory, &id)
         .await
         .map_err(|error| error.to_string())?;
@@ -94,6 +104,7 @@ async fn load(directory: PathBuf, selection: Selection) -> LoadResult {
             continuing,
         },
         request: AgentRequest::RestoreSession {
+            lease: Some(lease),
             messages,
             pending_local_context: session.pending_local_context.unwrap_or_default(),
         },
@@ -231,6 +242,107 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
     const ID: &str = "saved-session";
 
+    #[tokio::test]
+    async fn p1_tui_restore_owner_blocks_overwrite_and_failed_switch_keeps_old_lease() {
+        let project = tempfile::tempdir().unwrap();
+        let _cwd = RestoreDirectory(std::env::current_dir().unwrap());
+        paths::set_current_dir(project.path()).unwrap();
+        let directory = paths::current_project_star_dir().join("sessions");
+        fixture(&directory);
+        let mut config = crate::core::config::Config::new(crate::core::config::ConfigParameters {
+            target_dir: project.path().into(),
+            cwd: project.path().into(),
+            ..Default::default()
+        });
+        config.initialize().await.unwrap();
+        let config = std::sync::Arc::new(config);
+        let mut agent = crate::agent::StarAgent::new_with_provider(
+            "fixture",
+            Some("fixture".into()),
+            Some("http://127.0.0.1:1/v1".into()),
+            Some(1),
+            Some(true),
+            Some(config),
+            None,
+        )
+        .await
+        .unwrap();
+        let old = session_manager::acquire_session_lease("old").unwrap();
+        agent.adopt_session_lease(old);
+        let (tx, mut events) = mpsc::channel(4);
+        let loaded = load(directory.clone(), Selection::Resume(ID.into()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(session_manager::acquire_session_lease(ID).is_err());
+        crate::runtime::control_requests::handle_request(&mut agent, &tx, loaded.request).await;
+        assert!(matches!(
+            events.recv().await,
+            Some(StreamMessage::SessionRestoreFinished(Ok(())))
+        ));
+        assert!(session_manager::acquire_session_lease("old").is_ok());
+        assert!(
+            session_manager::save_session(ID, &[ChatEntry::user("foreign overwrite")])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            session_manager::load_session(ID)
+                .await
+                .unwrap()
+                .chat_history[0]
+                .content,
+            "saved history"
+        );
+        // 第二个 TUI/CLI 都走同一独占底层，失败加载不改变 worker 所有权。
+        assert!(load(directory.clone(), Selection::Resume(ID.into()))
+            .await
+            .is_err());
+        assert!(load(directory, Selection::Resume("missing".into()))
+            .await
+            .is_err());
+        assert!(session_manager::acquire_session_lease(ID).is_err());
+        // worker 拒绝无租约恢复时，旧上下文与租约都保持。
+        crate::runtime::control_requests::handle_request(
+            &mut agent,
+            &tx,
+            AgentRequest::RestoreSession {
+                lease: None,
+                messages: vec![],
+                pending_local_context: vec![],
+            },
+        )
+        .await;
+        assert!(matches!(
+            events.recv().await,
+            Some(StreamMessage::SessionRestoreFinished(Err(_)))
+        ));
+        assert!(session_manager::acquire_session_lease(ID).is_err());
+        let (response, mut saved) = mpsc::channel(1);
+        crate::runtime::control_requests::handle_request(
+            &mut agent,
+            &tx,
+            AgentRequest::SaveSession {
+                id: ID.into(),
+                history: vec![ChatEntry::user("owner snapshot")],
+                last_usage: None,
+                response,
+            },
+        )
+        .await;
+        assert_eq!(saved.recv().await, Some(Ok(())));
+        drop(agent);
+        assert!(session_manager::acquire_session_lease(ID).is_ok());
+        assert_eq!(
+            session_manager::load_session(ID)
+                .await
+                .unwrap()
+                .chat_history[0]
+                .content,
+            "owner snapshot"
+        );
+    }
+
     fn fixture(directory: &Path) {
         std::fs::create_dir_all(directory).unwrap();
         let session = session_manager::Session {
@@ -309,6 +421,7 @@ mod tests {
                 .await
                 .unwrap();
             let Some(AgentRequest::RestoreSession {
+                lease: _,
                 messages,
                 pending_local_context,
             }) = agent_rx.recv().await
@@ -418,8 +531,8 @@ mod tests {
         for due_before_request in [true, false] {
             for restore_succeeds in [true, false] {
                 let mut state = ChatState::test_fixture();
-                // 即使恢复同一个存档 ID，旧的定时任务也不应进入替换后的上下文。
-                state.active_session_id = Some(ID.into());
+                // 切换会话时，旧的定时任务不应进入替换后的上下文。
+                state.active_session_id = Some("old".into());
                 state.chat_history = vec![ChatEntry::user("old history")];
                 let (agent_tx, mut agent_rx) = mpsc::channel(1);
                 let (stream_tx, mut stream_rx) = mpsc::channel(1);

@@ -1,6 +1,5 @@
 /// 热力图生成器
 ///
-/// 对标claude-code-main的src/utils/heatmap.ts
 /// 生成GitHub风格的活动热力图
 use std::collections::HashMap;
 

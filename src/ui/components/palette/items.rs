@@ -743,10 +743,10 @@ pub fn get_provider_palette_items(
 
 /// 某些内建 provider 只作为**实现细节**存在，不该在 Providers 面板里单独占一行。
 ///
-/// `claude-code` 是兼容层从 `~/.claude/settings.json` 合成的：它和 Anthropic
+/// 兼容层 provider 是从 `~/.claude/settings.json` 合成的：它和 Anthropic
 /// 提供的是同一批 Claude 模型，单独列一行只会在面板里制造两个 "Anthropic"。
 /// 面板里只留 Anthropic；它加载到的模型在模型面板里也归到 Anthropic 分组下
-/// （见 `normalize_model_group`），但选中时仍带着真实的 `claude-code` 归属，
+/// （见 `normalize_model_group`），但选中时仍带着真实的兼容层归属，
 /// 端点与凭证不会被换掉。
 pub(super) fn provider_row_is_hidden(id: &str) -> bool {
     id == crate::core::config::providers::CLAUDE_CODE_PROVIDER_ID
@@ -1135,7 +1135,7 @@ pub fn get_model_palette_items(
         provider_model_list.sort_by_key(|model| model.as_str() != current);
     }
 
-    // 合并后同一组里可能出现同 id 的模型（Anthropic 与 Claude Code 都列了
+    // 合并后同一组里可能出现同 id 的模型（Anthropic 与兼容层都列了
     // `claude-opus-...`）。同名同组只留一条，避免面板里出现两行一模一样的项。
     let mut emitted: HashSet<(String, String)> = HashSet::new();
 
@@ -1228,7 +1228,7 @@ pub(super) fn infer_provider_from_model(model: &str) -> String {
 
 /// 模型面板里用来分组的 provider 名。
 ///
-/// `claude-code` 是兼容层从 Claude Code 配置合成的 provider，它和 Anthropic
+/// 兼容层 provider 是从外部工具配置合成的，它和 Anthropic
 /// 提供同一批模型。分组时并到 `anthropic` 下，面板里只留一个 "Anthropic"；
 /// **只影响分组标题**，选中项仍然按原始归属路由。
 pub(super) fn normalize_model_group(provider: &str) -> String {

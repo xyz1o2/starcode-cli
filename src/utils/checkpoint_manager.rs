@@ -1,6 +1,6 @@
 //! File history checkpoint manager — save and restore file state by snapshot id.
 //!
-//! API modeled on Claude Code's `src/utils/fileHistory.ts`:
+//! API:
 //! - `track_edit` — back up a file before a write tool modifies it
 //! - `make_snapshot` — capture all tracked files at a turn boundary
 //! - `rewind(snapshot_id)` — restore files to a prior snapshot
@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 pub type CheckpointError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Upper bound on retained snapshots. Older snapshots are evicted once the
-/// cap is reached. Matches Claude Code's `MAX_SNAPSHOTS = 20`.
+/// cap is reached. Matches `MAX_SNAPSHOTS = 20`.
 pub const MAX_SNAPSHOTS: usize = 20;
 
 // ─────────────────────────────────────────────────────────────────────────
-// New API (Claude Code parity)
+// New API
 // ─────────────────────────────────────────────────────────────────────────
 
 /// One file's backup record inside a snapshot.
@@ -77,10 +77,12 @@ pub struct SnapshotSummary {
 // ─────────────────────────────────────────────────────────────────────────
 
 fn file_history_dir(session_id: &str) -> Result<PathBuf, CheckpointError> {
-    // Test override: when STAR_FILE_HISTORY_DIR_OVERRIDE is set, use it as the
-    // base dir instead of current_project_star_dir(). This lets tests isolate
-    // snapshots to a per-test tempdir without depending on current_dir_cached
-    // (which is a process-wide OnceLock and ignores set_current_dir).
+    #[cfg(test)]
+    if let Ok(path) = TEST_CONTEXT.try_with(|context| context.base.join(session_id)) {
+        return Ok(path);
+    }
+    // 保留外部诊断/兼容覆盖；生产调用不应依赖它。测试使用上面的 task-local
+    // context 注入，避免进程级环境变量污染并发测试。
     if let Ok(p) = std::env::var("STAR_FILE_HISTORY_DIR_OVERRIDE") {
         return Ok(PathBuf::from(p).join(session_id));
     }
@@ -155,6 +157,10 @@ fn maybe_expand_file_path(tracking_path: &str) -> PathBuf {
 /// TS `fileHistoryEnabled()` (which also honors a global config flag; we keep
 /// the env switch only — config plumbing can be added later if needed).
 pub fn file_history_enabled() -> bool {
+    #[cfg(test)]
+    if let Ok(enabled) = TEST_CONTEXT.try_with(|context| context.enabled) {
+        return enabled;
+    }
     if let Ok(v) = std::env::var("STAR_DISABLE_FILE_CHECKPOINTING") {
         let normalized = v.trim().to_lowercase();
         return !(normalized == "1" || normalized == "true" || normalized == "on");
@@ -183,18 +189,9 @@ pub async fn save_state(
 ) -> Result<(), CheckpointError> {
     let sid = resolve_session_id(session_id);
     let path = state_file_path(&sid)?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let s = serde_json::to_string_pretty(state)?;
-    // Atomic write: tmp + rename
-    let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, s).await?;
-    if let Err(_e) = tokio::fs::rename(&tmp, &path).await {
-        // rename can fail across volumes / locks; fall back to copy+remove
-        tokio::fs::copy(&tmp, &path).await?;
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
+    // JSON 状态必须完整落盘；残留临时文件由原子写模块统一清扫。
+    crate::core::utils::atomic_file::atomic_write_async(&path, s.as_bytes()).await?;
     Ok(())
 }
 
@@ -204,11 +201,76 @@ pub async fn save_state(
 
 /// Stat a path; returns None on ENOENT, propagates other errors.
 async fn stat_path(path: &Path) -> Result<Option<std::fs::Metadata>, CheckpointError> {
-    match tokio::fs::metadata(path).await {
+    match tokio::fs::symlink_metadata(path).await {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Box::new(e)),
     }
+}
+
+/// 检查路径组件没有被替换成符号链接，且目标是普通单链接文件。
+async fn rewind_target_is_safe(path: &Path) -> Result<bool, CheckpointError> {
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if parent == current {
+            break;
+        }
+        match tokio::fs::symlink_metadata(parent).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Box::new(error)),
+        }
+        current = parent;
+    }
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() > 1 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(Box::new(error)),
+    }
+}
+
+/// 外部改动不属于 checkpoint：仅允许恢复当前内容仍等于某个已记录版本的文件。
+async fn matches_recorded_version(
+    file_path: &Path,
+    tracking_path: &str,
+    state: &FileHistoryState,
+    session_id: &str,
+) -> Result<bool, CheckpointError> {
+    let current = match tokio::fs::read(file_path).await {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(Box::new(error)),
+    };
+    for backup in state
+        .snapshots
+        .iter()
+        .filter_map(|snapshot| snapshot.tracked_file_backups.get(tracking_path))
+    {
+        let Some(name) = backup.backup_file_name.as_deref() else {
+            continue;
+        };
+        let path = resolve_backup_path(name, session_id)?;
+        match tokio::fs::read(path).await {
+            Ok(contents) if contents == current => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Box::new(error)),
+        }
+    }
+    Ok(false)
 }
 
 /// Create a backup of the file at `file_path`. If the file does not exist,
@@ -278,6 +340,13 @@ pub async fn restore_backup(
     backup_file_name: &str,
     session_id: &str,
 ) -> Result<(), CheckpointError> {
+    if !rewind_target_is_safe(file_path).await? {
+        log::warn!(
+            "FileHistory: [rewind] skipped unsafe target: {}",
+            file_path.display()
+        );
+        return Ok(());
+    }
     let backup_path = resolve_backup_path(backup_file_name, session_id)?;
     let backup_meta = stat_path(&backup_path).await?;
     if backup_meta.is_none() {
@@ -289,22 +358,18 @@ pub async fn restore_backup(
         return Ok(());
     }
 
+    let contents = tokio::fs::read(&backup_path).await?;
     if let Some(parent) = file_path.parent() {
-        if tokio::fs::metadata(parent).await.is_err() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
+        tokio::fs::create_dir_all(parent).await?;
     }
-
-    if let Err(e) = tokio::fs::copy(&backup_path, file_path).await {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            if let Some(parent) = file_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::copy(&backup_path, file_path).await?;
-        } else {
-            return Err(Box::new(e));
-        }
+    if !rewind_target_is_safe(file_path).await? {
+        log::warn!(
+            "FileHistory: [rewind] skipped target changed during restore: {}",
+            file_path.display()
+        );
+        return Ok(());
     }
+    crate::core::utils::atomic_file::atomic_write_async(file_path, &contents).await?;
 
     #[cfg(unix)]
     {
@@ -509,6 +574,13 @@ pub async fn make_snapshot(
 
     for tracking_path in state.tracked_files.iter() {
         let file_path = maybe_expand_file_path(tracking_path);
+        if !rewind_target_is_safe(&file_path).await? {
+            log::warn!(
+                "FileHistory: [rewind] skipped unsafe target: {}",
+                file_path.display()
+            );
+            continue;
+        }
         let latest_backup = most_recent
             .as_ref()
             .and_then(|s| s.tracked_file_backups.get(tracking_path));
@@ -608,7 +680,9 @@ pub async fn apply_snapshot(
             }
             // null = file did not exist → delete if present.
             Some(None) => {
-                if file_path.exists() {
+                if file_path.exists()
+                    && matches_recorded_version(&file_path, tracking_path, &state, &sid).await?
+                {
                     if let Err(e) = tokio::fs::remove_file(&file_path).await {
                         if e.kind() != std::io::ErrorKind::NotFound {
                             log::warn!(
@@ -625,6 +699,13 @@ pub async fn apply_snapshot(
             // string = restore from backup if changed.
             Some(Some(name)) => {
                 if check_origin_file_changed(&file_path, &name, &sid).await? {
+                    if !matches_recorded_version(&file_path, tracking_path, &state, &sid).await? {
+                        log::warn!(
+                            "FileHistory: [rewind] skipped externally modified file: {}",
+                            file_path.display()
+                        );
+                        continue;
+                    }
                     restore_backup(&file_path, &name, &sid).await?;
                     changed.push(file_path.to_string_lossy().to_string());
                 }
@@ -753,265 +834,361 @@ pub async fn latest_snapshot_id(
 // ─────────────────────────────────────────────────────────────────────────
 // Tests
 //
-// Run single-threaded because tests share global env-var state
-// (STAR_DISABLE_FILE_CHECKPOINTING, STAR_FILE_HISTORY_DIR_OVERRIDE).
-// Command:
-//   cargo test --lib utils::checkpoint_manager -- --test-threads=1
+// 测试通过异步任务局部上下文注入存储与开关，不修改进程环境。
 // ─────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+struct TestContext {
+    base: PathBuf,
+    enabled: bool,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_CONTEXT: TestContext;
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
 
-    /// 退出时恢复原值，避免嵌套 guard 或外部 override 被错误清除。
-    /// 这是恢复保护，不是并行隔离；相关测试仍按仓库 gate 串行运行。
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<std::ffi::OsString>,
-    }
-    impl EnvGuard {
-        fn new(key: &'static str, val: &str) -> Self {
-            let original = std::env::var_os(key);
-            std::env::set_var(key, val);
-            Self { key, original }
-        }
-    }
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            if let Some(original) = &self.original {
-                std::env::set_var(self.key, original);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
-
-    #[test]
-    fn env_guard_restores_the_previous_value_when_nested() {
-        let key = "STAR_FILE_HISTORY_DIR_OVERRIDE";
-        let original = std::env::var_os(key);
-        {
-            let _outer = EnvGuard::new(key, "outer-override");
-            {
-                let _inner = EnvGuard::new(key, "inner-override");
-                assert_eq!(std::env::var_os(key), Some("inner-override".into()));
-            }
-            assert_eq!(std::env::var_os(key), Some("outer-override".into()));
-        }
-        assert_eq!(std::env::var_os(key), original);
-    }
-
-    /// Per-test isolated project: a tempdir + an env override pointing
-    /// file_history_dir at it. Does NOT call set_current_dir (which
-    /// current_dir_cached ignores due to its OnceLock).
-    fn make_test_project() -> (tempfile::TempDir, EnvGuard) {
+    /// scope 跟随 Future 的 poll，而不是工作线程；并发任务不会串目录或开关。
+    async fn with_test_project<F, Fut>(enabled: bool, run: F)
+    where
+        F: FnOnce(tempfile::TempDir) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let dir = tempfile::tempdir().expect("tempdir");
-        let guard = EnvGuard::new(
-            "STAR_FILE_HISTORY_DIR_OVERRIDE",
-            dir.path().to_str().expect("utf8 path"),
-        );
-        (dir, guard)
+        TEST_CONTEXT
+            .scope(
+                TestContext {
+                    base: dir.path().to_owned(),
+                    enabled,
+                },
+                run(dir),
+            )
+            .await;
     }
 
     #[tokio::test]
     async fn test_track_edit_creates_backup_for_existing_file() {
-        let (td, _guard) = make_test_project();
-        let file_path = td.path().join("sample.txt");
-        std::fs::write(&file_path, "hello v1").unwrap();
+        with_test_project(true, |td| async move {
+            let file_path = td.path().join("sample.txt");
+            std::fs::write(&file_path, "hello v1").unwrap();
 
-        let snap_id = track_edit(
-            &file_path,
-            Some(1),
-            Some("write_file"),
-            Some("test_session"),
-        )
-        .await
-        .expect("track_edit");
-        assert!(snap_id.is_some(), "snapshot id should be returned");
+            let snap_id = track_edit(
+                &file_path,
+                Some(1),
+                Some("write_file"),
+                Some("test_session"),
+            )
+            .await
+            .expect("track_edit");
+            assert!(snap_id.is_some(), "snapshot id should be returned");
 
-        let snaps = list_snapshots(Some("test_session")).await.expect("list");
-        assert_eq!(snaps.len(), 1);
-        assert_eq!(snaps[0].snapshot_id, snap_id.unwrap());
-        assert_eq!(snaps[0].tracked_files_count, 1);
+            let snaps = list_snapshots(Some("test_session")).await.expect("list");
+            assert_eq!(snaps.len(), 1);
+            assert_eq!(snaps[0].snapshot_id, snap_id.unwrap());
+            assert_eq!(snaps[0].tracked_files_count, 1);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn test_track_edit_for_nonexistent_file_records_null_marker() {
-        let (td, _guard) = make_test_project();
-        let file_path = td.path().join("never_existed.txt");
+        with_test_project(true, |td| async move {
+            let file_path = td.path().join("never_existed.txt");
 
-        let snap_id = track_edit(
-            &file_path,
-            Some(2),
-            Some("write_file"),
-            Some("test_session"),
-        )
-        .await
-        .expect("track_edit");
-        assert!(snap_id.is_some());
+            let snap_id = track_edit(
+                &file_path,
+                Some(2),
+                Some("write_file"),
+                Some("test_session"),
+            )
+            .await
+            .expect("track_edit");
+            assert!(snap_id.is_some());
 
-        let state = load_state(Some("test_session")).await.expect("state");
-        let snap = state.snapshots.first().expect("snapshot");
-        // tracking_path is absolute here (file is outside cwd) — find by suffix.
-        let backup = snap
-            .tracked_file_backups
-            .iter()
-            .find(|(k, _)| k.ends_with("never_existed.txt"))
-            .map(|(_, v)| v)
-            .expect("tracked");
-        assert!(backup.backup_file_name.is_none(), "should be null marker");
+            let state = load_state(Some("test_session")).await.expect("state");
+            let snap = state.snapshots.first().expect("snapshot");
+            // tracking_path is absolute here (file is outside cwd) — find by suffix.
+            let backup = snap
+                .tracked_file_backups
+                .iter()
+                .find(|(k, _)| k.ends_with("never_existed.txt"))
+                .map(|(_, v)| v)
+                .expect("tracked");
+            assert!(backup.backup_file_name.is_none(), "should be null marker");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn test_rewind_restores_file_content() {
-        let (td, _guard) = make_test_project();
-        let file_path = td.path().join("doc.txt");
-        std::fs::write(&file_path, "version 1").unwrap();
+        with_test_project(true, |td| async move {
+            let file_path = td.path().join("doc.txt");
+            std::fs::write(&file_path, "version 1").unwrap();
 
-        let snap_id = track_edit(
-            &file_path,
-            Some(10),
-            Some("write_file"),
-            Some("test_session"),
-        )
-        .await
-        .expect("track_edit")
-        .expect("some snap id");
-
-        // Mutate the file after snapshot.
-        let mut f = std::fs::File::create(&file_path).unwrap();
-        f.write_all(b"version 2").unwrap();
-        drop(f);
-
-        // Sanity: file is now v2.
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "version 2");
-
-        let changed = rewind(&snap_id, Some("test_session"))
+            let snap_id = track_edit(
+                &file_path,
+                Some(10),
+                Some("write_file"),
+                Some("test_session"),
+            )
             .await
-            .expect("rewind");
-        assert_eq!(changed.len(), 1);
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "version 1");
+            .expect("track_edit")
+            .expect("some snap id");
+
+            // Mutate the file after snapshot.
+            let mut f = std::fs::File::create(&file_path).unwrap();
+            f.write_all(b"version 2").unwrap();
+            drop(f);
+
+            // Sanity: file is now v2.
+            assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "version 2");
+
+            // Record the post-edit version so rewind can distinguish a managed
+            // agent edit from an unrelated user edit.
+            make_snapshot(Some(11), Some("turn_end"), Some("test_session"))
+                .await
+                .expect("post-edit snapshot");
+
+            let changed = rewind(&snap_id, Some("test_session"))
+                .await
+                .expect("rewind");
+            assert_eq!(changed.len(), 1);
+            assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "version 1");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn test_rewind_deletes_file_created_after_snapshot() {
-        let (td, _guard) = make_test_project();
-        // Snapshot an empty project — file does not exist yet → null marker.
-        let file_path = td.path().join("new.txt");
-        let snap_id = track_edit(
-            &file_path,
-            Some(20),
-            Some("write_file"),
-            Some("test_session"),
-        )
-        .await
-        .expect("track_edit")
-        .expect("snap id");
-
-        // Create the file after snapshot.
-        std::fs::write(&file_path, "created later").unwrap();
-        assert!(file_path.exists());
-
-        let changed = rewind(&snap_id, Some("test_session"))
+        with_test_project(true, |td| async move {
+            // Snapshot an empty project — file does not exist yet → null marker.
+            let file_path = td.path().join("new.txt");
+            let snap_id = track_edit(
+                &file_path,
+                Some(20),
+                Some("write_file"),
+                Some("test_session"),
+            )
             .await
-            .expect("rewind");
-        assert!(changed.iter().any(|p| p.contains("new.txt")));
-        assert!(!file_path.exists(), "file should be deleted by rewind");
+            .expect("track_edit")
+            .expect("snap id");
+
+            // Create the file after snapshot.
+            std::fs::write(&file_path, "created later").unwrap();
+            assert!(file_path.exists());
+            make_snapshot(Some(21), Some("turn_end"), Some("test_session"))
+                .await
+                .expect("post-create snapshot");
+
+            let changed = rewind(&snap_id, Some("test_session"))
+                .await
+                .expect("rewind");
+            assert!(changed.iter().any(|p| p.contains("new.txt")));
+            assert!(!file_path.exists(), "file should be deleted by rewind");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rewind_preserves_external_edits_not_recorded_in_history() {
+        with_test_project(true, |td| async move {
+            let file_path = td.path().join("user-edit.txt");
+            std::fs::write(&file_path, "agent baseline").unwrap();
+            let snapshot_id = track_edit(&file_path, Some(1), None, Some("test_session"))
+                .await
+                .expect("track")
+                .expect("snapshot");
+            std::fs::write(&file_path, "user's later edit").unwrap();
+
+            let changed = rewind(&snapshot_id, Some("test_session"))
+                .await
+                .expect("rewind");
+            assert!(changed.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(file_path).unwrap(),
+                "user's later edit"
+            );
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewind_skips_symlink_targets() {
+        use std::os::unix::fs::symlink;
+        with_test_project(true, |td| async move {
+            let outside = td.path().join("outside.txt");
+            let linked = td.path().join("linked.txt");
+            std::fs::write(&outside, "outside v1").unwrap();
+            let snapshot_id = track_edit(&linked, Some(1), None, Some("test_session"))
+                .await
+                .expect("track")
+                .expect("snapshot");
+            symlink(&outside, &linked).unwrap();
+
+            let changed = rewind(&snapshot_id, Some("test_session"))
+                .await
+                .expect("rewind");
+            assert!(changed.is_empty());
+            assert_eq!(std::fs::read_to_string(outside).unwrap(), "outside v1");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn test_has_any_changes_detects_modified_file() {
-        let (td, _guard) = make_test_project();
-        let file_path = td.path().join("changed.txt");
-        std::fs::write(&file_path, "before").unwrap();
+        with_test_project(true, |td| async move {
+            let file_path = td.path().join("changed.txt");
+            std::fs::write(&file_path, "before").unwrap();
 
-        let snap_id = track_edit(
-            &file_path,
-            Some(30),
-            Some("write_file"),
-            Some("test_session"),
-        )
-        .await
-        .expect("track_edit")
-        .expect("snap id");
-
-        // No change yet.
-        assert!(!has_any_changes(&snap_id, Some("test_session"))
+            let snap_id = track_edit(
+                &file_path,
+                Some(30),
+                Some("write_file"),
+                Some("test_session"),
+            )
             .await
-            .expect("has"));
+            .expect("track_edit")
+            .expect("snap id");
 
-        // Mutate.
-        std::fs::write(&file_path, "after").unwrap();
-        assert!(has_any_changes(&snap_id, Some("test_session"))
-            .await
-            .expect("has"));
+            // No change yet.
+            assert!(!has_any_changes(&snap_id, Some("test_session"))
+                .await
+                .expect("has"));
+
+            // Mutate.
+            std::fs::write(&file_path, "after").unwrap();
+            assert!(has_any_changes(&snap_id, Some("test_session"))
+                .await
+                .expect("has"));
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn test_can_restore_returns_true_for_existing_snapshot() {
-        let (td, _guard) = make_test_project();
-        let file_path = td.path().join("any.txt");
-        std::fs::write(&file_path, "x").unwrap();
-        let snap_id = track_edit(
-            &file_path,
-            Some(40),
-            Some("write_file"),
-            Some("test_session"),
-        )
-        .await
-        .expect("track_edit")
-        .expect("snap id");
+        with_test_project(true, |td| async move {
+            let file_path = td.path().join("any.txt");
+            std::fs::write(&file_path, "x").unwrap();
+            let snap_id = track_edit(
+                &file_path,
+                Some(40),
+                Some("write_file"),
+                Some("test_session"),
+            )
+            .await
+            .expect("track_edit")
+            .expect("snap id");
 
-        assert!(can_restore(&snap_id, Some("test_session"))
-            .await
-            .expect("can"));
-        assert!(!can_restore("nonexistent_id", Some("test_session"))
-            .await
-            .expect("can"));
+            assert!(can_restore(&snap_id, Some("test_session"))
+                .await
+                .expect("can"));
+            assert!(!can_restore("nonexistent_id", Some("test_session"))
+                .await
+                .expect("can"));
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn test_max_snapshots_cap_evicts_oldest() {
-        let (td, _guard) = make_test_project();
-        let file_path = td.path().join("cap.txt");
-        std::fs::write(&file_path, "0").unwrap();
+        with_test_project(true, |td| async move {
+            let file_path = td.path().join("cap.txt");
+            std::fs::write(&file_path, "0").unwrap();
 
-        // Create MAX_SNAPSHOTS + 5 snapshots by mutating between calls.
-        // track_edit attaches to the last snapshot if same message_id; vary
-        // message_id to force new snapshot each time.
-        for i in 0..(MAX_SNAPSHOTS + 5) {
-            std::fs::write(&file_path, format!("v{}", i)).unwrap();
-            let _ = track_edit(
-                &file_path,
-                Some(i as u64),
-                Some("test"),
-                Some("cap_session"),
-            )
-            .await
-            .expect("track");
-        }
+            // Create MAX_SNAPSHOTS + 5 snapshots by mutating between calls.
+            // track_edit attaches to the last snapshot if same message_id; vary
+            // message_id to force new snapshot each time.
+            for i in 0..(MAX_SNAPSHOTS + 5) {
+                std::fs::write(&file_path, format!("v{}", i)).unwrap();
+                let _ = track_edit(
+                    &file_path,
+                    Some(i as u64),
+                    Some("test"),
+                    Some("cap_session"),
+                )
+                .await
+                .expect("track");
+            }
 
-        let snaps = list_snapshots(Some("cap_session")).await.expect("list");
-        assert!(
-            snaps.len() <= MAX_SNAPSHOTS,
-            "snapshots should be capped at {}, got {}",
-            MAX_SNAPSHOTS,
-            snaps.len()
-        );
+            let snaps = list_snapshots(Some("cap_session")).await.expect("list");
+            assert!(
+                snaps.len() <= MAX_SNAPSHOTS,
+                "snapshots should be capped at {}, got {}",
+                MAX_SNAPSHOTS,
+                snaps.len()
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
-    async fn test_disabled_via_env_var() {
-        let (td, _guard) = make_test_project();
-        let _disable_guard = EnvGuard::new("STAR_DISABLE_FILE_CHECKPOINTING", "1");
-        let file_path = td.path().join("off.txt");
-        std::fs::write(&file_path, "x").unwrap();
-        let result = track_edit(&file_path, None, Some("test"), Some("off_session"))
+    async fn test_disabled_via_injected_context() {
+        with_test_project(false, |td| async move {
+            let file_path = td.path().join("off.txt");
+            std::fs::write(&file_path, "x").unwrap();
+            let result = track_edit(&file_path, None, Some("test"), Some("off_session"))
+                .await
+                .expect("no err");
+            assert!(result.is_none(), "should be no-op when disabled");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_contexts_keep_same_session_storage_and_enable_flags_isolated() {
+        let first = with_test_project(true, |td| async move {
+            let file = td.path().join("first.txt");
+            tokio::fs::write(&file, "first").await.expect("first file");
+            track_edit(&file, None, None, Some("shared-session"))
+                .await
+                .expect("first edit");
+            tokio::task::yield_now().await;
+            let snapshots = list_snapshots(Some("shared-session"))
+                .await
+                .expect("first list");
+            assert_eq!(snapshots.len(), 1);
+            assert!(snapshots[0]
+                .triggered_file
+                .as_ref()
+                .is_some_and(|path| path.ends_with("first.txt")));
+        });
+        let second = with_test_project(true, |td| async move {
+            let file = td.path().join("second.txt");
+            tokio::fs::write(&file, "second")
+                .await
+                .expect("second file");
+            track_edit(&file, None, None, Some("shared-session"))
+                .await
+                .expect("second edit");
+            tokio::task::yield_now().await;
+            let snapshots = list_snapshots(Some("shared-session"))
+                .await
+                .expect("second list");
+            assert_eq!(snapshots.len(), 1);
+            assert!(snapshots[0]
+                .triggered_file
+                .as_ref()
+                .is_some_and(|path| path.ends_with("second.txt")));
+        });
+        let disabled = with_test_project(false, |td| async move {
+            assert!(!file_history_enabled());
+            assert!(track_edit(
+                &td.path().join("disabled"),
+                None,
+                None,
+                Some("shared-session")
+            )
             .await
-            .expect("no err");
-        assert!(result.is_none(), "should be no-op when disabled");
-        // EnvGuard drops here, clearing the disable flag.
+            .expect("disabled edit")
+            .is_none());
+        });
+        tokio::join!(first, second, disabled);
     }
 
     #[test]
