@@ -179,6 +179,22 @@ impl Agent {
         if self.is_aborted() {
             return LlmResult::Error(AgentEvent::Done);
         }
+        if self.run_exit.timed_out_or_now() {
+            self.run_exit
+                .timed_out
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return LlmResult::Error(AgentEvent::Error(
+                "Subagent time budget exceeded before provider request".to_string(),
+            ));
+        }
+        if !self.run_exit.try_acquire_request() {
+            return LlmResult::Error(AgentEvent::Error(
+                "Subagent provider request budget exhausted".to_string(),
+            ));
+        }
+        self.run_exit
+            .requests_made
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let verbose_debug_logging = crate::utils::logging::is_verbose_debug_logging_enabled();
         let PreparedLlmCall {
             mut msgs,
@@ -212,12 +228,28 @@ impl Agent {
                 "prepare_elapsed_ms": prepare_started_at.elapsed().as_millis() as u64,
             }),
         });
+        let deadline_opt = self.run_exit.deadline.lock().ok().and_then(|d| *d);
+        let external_cancel = self.run_exit.abort_stream.clone();
         let stream_result = tokio::select! {
             biased;
             _ = async {
                 if let Some(token) = &request_abort { token.cancelled().await; }
                 else { std::future::pending::<()>().await; }
             } => return LlmResult::Error(AgentEvent::Done),
+            _ = external_cancel.cancelled() => {
+                return LlmResult::Error(AgentEvent::Error(
+                    "Subagent execution interrupted (timeout, pause, or close)".to_string(),
+                ));
+            }
+            _ = async {
+                match deadline_opt {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                self.run_exit.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                return LlmResult::Error(AgentEvent::Error("Subagent time budget exceeded during request headers".to_string()));
+            }
             result = self.client.chat_stream_with_options(
                 msgs,
                 Some(turn_tool_selection.tools.clone()),
@@ -318,6 +350,8 @@ impl Agent {
         // 尤其是 timeout，绝不能落成 Success(0 tool_calls)，否则 agent loop
         // 会把上游已经断掉的请求当成模型正常完成。
         let mut stream_idle_timed_out = false;
+        let mut external_interrupted = false;
+        let mut deadline_interrupted = false;
         let mut thinking_grace_expired = false;
         let mut user_aborted = false;
 
@@ -383,6 +417,23 @@ impl Agent {
                         "[ABORT] User abort signal received during streaming — breaking stream",
                     );
                     user_aborted = true;
+                    break;
+                }
+                _ = external_cancel.cancelled() => {
+                    if abort_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                        user_aborted = true;
+                        break;
+                    }
+                    external_interrupted = true;
+                    break;
+                }
+                _ = async {
+                    match deadline_opt {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    deadline_interrupted = true;
                     break;
                 }
             };
@@ -653,6 +704,26 @@ impl Agent {
                 reasoning_streamed |= self.emit_reasoning_delta(&tail);
                 current_reasoning.push_str(&tail);
             }
+        }
+
+        if deadline_interrupted || self.run_exit.timed_out_or_now() {
+            self.run_exit
+                .timed_out
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if !current_content.trim().is_empty() {
+                messages.push(StarMessage::assistant(std::mem::take(&mut current_content)));
+            }
+            return LlmResult::Error(AgentEvent::Error(
+                "Subagent time budget exceeded while streaming provider response".to_string(),
+            ));
+        }
+        if external_interrupted || self.run_exit.abort_stream.is_cancelled() {
+            if !current_content.trim().is_empty() {
+                messages.push(StarMessage::assistant(std::mem::take(&mut current_content)));
+            }
+            return LlmResult::Error(AgentEvent::Error(
+                "Subagent provider stream interrupted by lifecycle control".to_string(),
+            ));
         }
 
         // 流被 idle timeout 或 thinking grace 强制打断时，不能继续走下面的
@@ -977,6 +1048,23 @@ impl Agent {
         if self.is_aborted() {
             return LlmResult::Error(AgentEvent::Done);
         }
+        if self.run_exit.timed_out_or_now() {
+            self.run_exit
+                .timed_out
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return LlmResult::Error(AgentEvent::Error(format!(
+                "Subagent time budget exceeded; last provider error: {}",
+                err_str
+            )));
+        }
+        if self.run_exit.pause_requested_or_stop()
+            || self.run_exit.request_budget_remaining() == Some(0)
+        {
+            return LlmResult::Error(AgentEvent::Error(format!(
+                "Subagent paused or request-budget exhausted before retry; last provider error: {}",
+                err_str
+            )));
+        }
 
         let recovery_context = RecoveryContext {
             current_tokens: estimated_tokens,
@@ -1262,12 +1350,24 @@ impl Agent {
         if self.is_aborted() {
             return false;
         }
+        let external_cancel = self.run_exit.abort_stream.clone();
+        let run_exit = self.run_exit.clone();
+        let is_subagent = self.config.subagent_type.is_some();
         let completed = tokio::select! {
             biased;
             _ = async {
                 match &self.abort_token {
                     Some(token) => token.cancelled().await,
                     None => std::future::pending::<()>().await,
+                }
+            } => false,
+            _ = external_cancel.cancelled() => false,
+            _ = async move {
+                if !is_subagent { std::future::pending::<()>().await }
+                else {
+                    while !run_exit.pause_requested_or_stop() {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
                 }
             } => false,
             completed = retry::wait_interruptible(duration, self.abort_flag.as_deref(), on_tick) => completed,

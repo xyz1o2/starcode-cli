@@ -1926,6 +1926,154 @@ pub async fn list_agents(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comm
     Ok(())
 }
 
+/// `/subagent <status|pause|resume|stop|close|converge> <task_id> [prompt]` —
+/// 用户在真实交互入口查看、暂停、继续、取消、关闭或收束后台子代理。
+pub async fn subagent_lifecycle(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
+    let action = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "status".to_string());
+    if action == "help" || action == "-h" || action == "--help" {
+        push_msg(
+            &mut ctx,
+            "## Subagent lifecycle controls\n\n             - `/subagent status [task_id]` — show task state, lifecycle, partial result and available actions.\n             - `/subagent pause <task_id>` — request cooperative pause at the next safe boundary (not an immediate claim of paused).\n             - `/subagent resume <task_id> [focused prompt]` — continue from the saved checkpoint as a new task ID (keeps prior type, partial evidence and remaining scope; does not revive a closed ID).\n             - `/subagent stop <task_id>` — request cancellation of a running subagent.\n             - `/subagent close <task_id>` — permanently close a subagent (propagates cancel, prevents revival and resume).\n             - `/subagent converge <task_id>` — cancel if still running and hand back to main to converge with whatever partial evidence is already in context/output."
+                .to_string(),
+        );
+        return Ok(());
+    }
+
+    let task_id = args.get(1).cloned().unwrap_or_default();
+    if action == "status" && task_id.is_empty() {
+        return list_agents(ctx, vec!["all".to_string()]).await;
+    }
+    if task_id.is_empty() {
+        push_msg(
+            &mut ctx,
+            format!("Usage: `/subagent {action} <task_id>` (run `/subagent status` to list tasks)"),
+        );
+        return Ok(());
+    }
+
+    let agent_tx = ctx.agent_tx.clone();
+    let send_request = async move |request: AgentRequest| -> Result<(), String> {
+        agent_tx
+            .send(request)
+            .await
+            .map_err(|_| "Could not reach agent worker (is the session running?)".to_string())
+    };
+
+    match action.as_str() {
+        "pause" => {
+            send_request(AgentRequest::PauseBackgroundAgent {
+                task_id: task_id.clone(),
+            })
+            .await?;
+            push_msg(
+                &mut ctx,
+                format!(
+                    r#"Pause requested. It will pause at the next safe boundary and deliver a `<task-notification status="paused">` with its checkpoint and partial evidence."#
+                ),
+            );
+        }
+        "stop" | "cancel" => {
+            send_request(AgentRequest::StopBackgroundAgent {
+                task_id: task_id.clone(),
+            })
+            .await?;
+            push_msg(
+                &mut ctx,
+                format!(
+                    "Cancel requested for `{task_id}`. It is not considered stopped until a `<task-notification status=\"cancelled\">` arrives."
+                ),
+            );
+        }
+        "close" => {
+            send_request(AgentRequest::CloseBackgroundAgent {
+                task_id: task_id.clone(),
+            })
+            .await?;
+            push_msg(
+                &mut ctx,
+                format!(
+                    "Close requested for `{task_id}` — cancellation is propagated and the task ID will never auto-revive or accept resume."
+                ),
+            );
+        }
+        "resume" | "continue" => {
+            let prompt = args[2.min(args.len())..].join(" ").trim().to_string();
+            let prompt = if prompt.is_empty() {
+                "Continue from your saved checkpoint and prior partial evidence. Focus only on the remaining unfinished evidence gaps of the original scope; do not restart the whole investigation. Return a concise handoff with verified file:line facts, unverified candidates, blockers and unfinished work.".to_string()
+            } else {
+                prompt
+            };
+            send_request(AgentRequest::ResumeBackgroundAgent {
+                task_id: task_id.clone(),
+                prompt,
+            })
+            .await?;
+            push_msg(
+                &mut ctx,
+                format!(
+                    "Resume requested from `{task_id}` — a new attempt ID will be created from its saved checkpoint. Watch `<task-notification>` for the result."
+                ),
+            );
+        }
+        "converge" => {
+            send_request(AgentRequest::StopBackgroundAgent {
+                task_id: task_id.clone(),
+            })
+            .await?;
+            send_request(AgentRequest::SendMessage {
+                message_id: ctx.state.next_message_id,
+                message: format!(
+                    "[User requested convergence on subagent {task_id}] Converge now: integrate only verified evidence already in this conversation (use TaskOutput(task_id=\"{task_id}\") to read any stored handoff/partial output if needed). Clearly separate verified facts, unverified candidates, and unfinished work; do not launch a new broad audit to replace it."
+                ),
+            })
+            .await?;
+            ctx.state.next_message_id = ctx.state.next_message_id.saturating_add(1);
+            push_msg(
+                &mut ctx,
+                format!("Requested cancellation and main-session convergence for `{task_id}`."),
+            );
+        }
+        "status" => {
+            let summary_line = ctx.state.active_agent_tasks.get(&task_id).map(|info| {
+                format!(
+                    "## Subagent `{task_id}`\n\n- Status: `{:?}`\n- Lifecycle: is_async={}, is_resolved={}, is_error={}\n- Partial/last info: {}\n\nActions: `/subagent pause {task_id}`, `/subagent resume {task_id} [prompt]`, `/subagent stop {task_id}`, `/subagent close {task_id}`, `/subagent converge {task_id}`",
+                    info.status,
+                    info.is_async,
+                    info.is_resolved,
+                    info.is_error,
+                    info.last_tool_info.as_deref().unwrap_or("")
+                )
+            });
+            if let Some(text) = summary_line {
+                push_msg(&mut ctx, text);
+            } else {
+                send_request(AgentRequest::SendMessage {
+                    message_id: ctx.state.next_message_id,
+                    message: format!(
+                        "[User requested status of subagent {task_id}] Use TaskOutput to read its current lifecycle, stored handoff and partial results, then summarize its status and available actions for the user."
+                    ),
+                })
+                .await?;
+                ctx.state.next_message_id = ctx.state.next_message_id.saturating_add(1);
+                push_msg(
+                    &mut ctx,
+                    format!("Asked main to inspect stored output/status for `{task_id}`."),
+                );
+            }
+        }
+        other => {
+            push_msg(
+                &mut ctx,
+                format!("Unknown subagent action `{other}`. Use `/subagent help`."),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// /effort — 设置思考努力档位（effort）。
 /// 无参数打开 ThinkingEffort 选择面板；带参数直接设置。
 pub async fn effort(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
@@ -2984,6 +3132,7 @@ mod conversation_parity_tests {
                 finished_at: None,
                 sub_entries: Vec::new(),
                 entry_idx: 0,
+                handoff_summary: None,
             },
         );
 
@@ -3158,6 +3307,7 @@ mod conversation_parity_tests {
                 finished_at: None,
                 sub_entries: Vec::new(),
                 entry_idx: 0,
+                handoff_summary: None,
             },
         );
 
@@ -3198,5 +3348,83 @@ mod conversation_parity_tests {
             .unwrap()
             .content
             .contains("Foreground check"));
+    }
+    #[tokio::test]
+    async fn subagent_lifecycle_slash_command_sends_pause_resume_close_requests() {
+        for (verb, expect) in [
+            ("pause", "pause"),
+            ("resume", "resume"),
+            ("close", "close"),
+            ("stop", "stop"),
+            ("converge", "converge"),
+        ] {
+            let mut state = crate::ui::state::ChatState::test_fixture();
+            let (tx, mut rx) = mpsc::channel(16);
+            handle_subagent_lifecycle_for_test(&mut state, tx, verb).await;
+            let first = rx.try_recv().expect("first control request sent");
+            match (expect, first) {
+                ("pause", AgentRequest::PauseBackgroundAgent { task_id }) => {
+                    assert_eq!(task_id, "agent-cmd-1")
+                }
+                ("resume", AgentRequest::ResumeBackgroundAgent { task_id, .. }) => {
+                    assert_eq!(task_id, "agent-cmd-1")
+                }
+                ("close", AgentRequest::CloseBackgroundAgent { task_id }) => {
+                    assert_eq!(task_id, "agent-cmd-1")
+                }
+                ("stop", AgentRequest::StopBackgroundAgent { task_id }) => {
+                    assert_eq!(task_id, "agent-cmd-1")
+                }
+                ("converge", AgentRequest::StopBackgroundAgent { task_id }) => {
+                    assert_eq!(task_id, "agent-cmd-1");
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Ok(AgentRequest::SendMessage { message, .. }) if message.contains("Converge now")
+                    ));
+                }
+                (kind, other) => panic!("{kind}: unexpected {other:?}"),
+            }
+        }
+
+        // help 与 status 无参数路径不发送破坏性请求。
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut args = vec!["help".to_string()];
+        subagent_lifecycle(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            std::mem::take(&mut args),
+        )
+        .await
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(state
+            .chat_history
+            .last()
+            .unwrap()
+            .content
+            .contains("Subagent lifecycle controls"));
+    }
+
+    async fn handle_subagent_lifecycle_for_test(
+        state: &mut crate::ui::state::ChatState,
+        tx: mpsc::Sender<AgentRequest>,
+        verb: &str,
+    ) {
+        subagent_lifecycle(
+            CommandContext {
+                state,
+                agent_tx: &tx,
+            },
+            vec![
+                verb.to_string(),
+                "agent-cmd-1".to_string(),
+                "only gap X".to_string(),
+            ],
+        )
+        .await
+        .unwrap();
     }
 }

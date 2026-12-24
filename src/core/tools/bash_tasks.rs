@@ -503,6 +503,7 @@ fn completion_notification(
         entries: Vec::new(),
         agent_type: Some("BashTask".to_string()),
         name: None,
+        handoff: None,
     }
 }
 

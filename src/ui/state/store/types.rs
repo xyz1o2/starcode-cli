@@ -434,6 +434,8 @@ pub struct AgentTaskInfo {
     pub sub_entries: Vec<crate::types::ChatEntry>,
     /// 在 chat_history 中的位置索引
     pub entry_idx: usize,
+    /// 终态或暂停时的完整交接报告（部分成果、证据、未完成项、建议下一步）；进度阶段为 None。
+    pub handoff_summary: Option<String>,
 }
 
 impl AgentTaskInfo {

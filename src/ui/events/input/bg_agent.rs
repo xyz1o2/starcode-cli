@@ -9,6 +9,124 @@ use super::*;
 /// 「光标停在哪一行」（`bg_agent_selection`）与「正在看谁的输出」（`viewing_agent_task_id`）
 /// 是分开的两件事：`Enter` 只切换后者，焦点留在原行，用户可以连着 ↑/↓ 逐个翻看；
 /// `Esc` 只收起选择器，不改变当前正在看的详情。
+/// 当前选中（或正在查看）的后台代理 ID；索引 0 为 main，无目标时返回 None。
+fn selected_agent_id(state: &ChatState) -> Option<String> {
+    if let Some(sel) = state.bg_agent_selection {
+        if sel == 0 {
+            return None;
+        }
+        let rows = state.background_agent_rows();
+        return rows.get(sel - 1).map(|info| info.task_id.clone());
+    }
+    state.viewing_agent_task_id.clone()
+}
+
+fn send_control(
+    state: &mut ChatState,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+    request: AgentRequest,
+    ok_key: &str,
+    task_id: &str,
+) {
+    let template = match ok_key {
+        "pause" => crate::core::i18n::t1("agent.pause.queued"),
+        "close" => crate::core::i18n::t1("agent.close.queued"),
+        "resume" => crate::core::i18n::t1("agent.resume.queued"),
+        _ => crate::core::i18n::t1("agent.stop.queued"),
+    };
+    let msg = match agent_tx.try_send(request) {
+        Ok(()) => template.replace("{task}", task_id),
+        Err(error) => crate::core::i18n::t1("agent.stop.queue_failed")
+            .replace("{task}", task_id)
+            .replace("{error}", &error.to_string()),
+    };
+    state.push_toast(&msg, crate::ui::state::ToastKind::Info);
+}
+
+/// 选择器上下文下与焦点无关的代理操作：支持在 `bg_agent_selection` 上直接 p/s/x/c/r，
+/// 或在详情页（viewing_agent_task_id）使用相同按键（不与输入框文本输入冲突：仅在选择器焦点、
+/// 或 `viewing` 且输入框为空、按 Alt+快捷键时触发）。
+pub(super) fn handle_bg_agent_action_key(
+    state: &mut ChatState,
+    key: KeyEvent,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
+    let code = match key.code {
+        KeyCode::Char(c) => c.to_ascii_lowercase(),
+        _ => return false,
+    };
+    let Some(task_id) = selected_agent_id(state) else {
+        return false;
+    };
+    if !matches!(code, 'p' | 's' | 'x' | 'c' | 'r') {
+        return false;
+    }
+    let info = state.active_agent_tasks.get(&task_id);
+    let running = info.is_some_and(|info| {
+        matches!(
+            info.status,
+            crate::types::AgentTaskStatus::Running | crate::types::AgentTaskStatus::Background
+        )
+    });
+    let closed = state.closed_subagent_tasks.contains(&task_id);
+    let unavailable = closed
+        || (matches!(code, 'p' | 's' | 'x') && !running)
+        || (code == 'r'
+            && crate::ui::app::logic::detail_input_action(state, &task_id)
+                != crate::ui::app::logic::DetailInputAction::ResumeFromCheckpoint);
+    if unavailable {
+        state.push_toast(
+            &crate::core::i18n::t1("ui.agent.action_unavailable").replace("{task}", &task_id),
+            crate::ui::state::ToastKind::Warning,
+        );
+        return true;
+    }
+    let (request, ok_key) = match code {
+        'p' => (
+            AgentRequest::PauseBackgroundAgent {
+                task_id: task_id.clone(),
+            },
+            "pause",
+        ),
+        's' | 'x' => (
+            AgentRequest::StopBackgroundAgent {
+                task_id: task_id.clone(),
+            },
+            "stop",
+        ),
+        'c' => (
+            AgentRequest::CloseBackgroundAgent {
+                task_id: task_id.clone(),
+            },
+            "close",
+        ),
+        'r' => {
+            // R 是无输入动作；有主会话或详情草稿时只能显式打开详情后提交，不能偷偷挪用。
+            if !state.textarea.lines().iter().all(String::is_empty)
+                || !state.input.is_empty()
+                || !state.paste_segments.is_empty()
+            {
+                state.push_toast(
+                    &crate::core::i18n::t1("ui.agent.resume_draft_hint"),
+                    crate::ui::state::ToastKind::Warning,
+                );
+                return true;
+            }
+            let input = crate::types::UserInput::from(
+                "Continue the paused/unfinished task from where you stopped. Use your saved context and collected evidence; only close the named remaining gaps and return a concise handoff with verified facts (file:line), unverified candidates, and unfinished work.",
+            );
+            crate::ui::app::logic::queue_subagent_resume(state, agent_tx, task_id, input);
+            return true;
+        }
+        _ => return false,
+    };
+    send_control(state, agent_tx, request, ok_key, &task_id);
+    true
+}
+
 pub(super) fn handle_bg_agent_selector_key(state: &mut ChatState, key: KeyEvent) -> bool {
     // 行数每帧都可能变（后台代理还在陆续启动），先按当前快照收敛焦点
     let task_ids: Vec<String> = state
@@ -444,5 +562,222 @@ mod tests {
         assert_eq!(state.input, "untouched draft");
         assert!(rx.try_recv().is_err());
         assert!(state.pending_user_messages.is_empty());
+    }
+    #[tokio::test]
+    async fn selector_keys_pause_resume_stop_close_send_real_control_requests() {
+        fn running_task(state: &mut ChatState, id: &str) {
+            state.active_agent_tasks.insert(
+                id.to_string(),
+                crate::ui::state::AgentTaskInfo {
+                    task_id: id.to_string(),
+                    agent_type: "Explore".to_string(),
+                    description: "inspect retries".to_string(),
+                    status: crate::types::AgentTaskStatus::Running,
+                    tool_use_count: 1,
+                    tokens: 100,
+                    is_async: true,
+                    is_resolved: false,
+                    is_error: false,
+                    last_tool_info: None,
+                    name: None,
+                    task_description: None,
+                    started_at: std::time::Instant::now(),
+                    finished_at: None,
+                    sub_entries: Vec::new(),
+                    entry_idx: 0,
+                    handoff_summary: None,
+                },
+            );
+        }
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut state = ChatState::test_fixture();
+        running_task(&mut state, "agent-ctrl-1");
+        state.bg_agent_selection = Some(1);
+
+        for (ch, expected_kind) in [
+            ('p', "pause"),
+            ('r', "resume"),
+            ('x', "stop"),
+            ('c', "close"),
+        ] {
+            state.pending_subagent_resume = None;
+            state
+                .active_agent_tasks
+                .get_mut("agent-ctrl-1")
+                .unwrap()
+                .status = if ch == 'r' {
+                crate::types::AgentTaskStatus::Paused
+            } else {
+                crate::types::AgentTaskStatus::Running
+            };
+            let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            assert!(handle_bg_agent_action_key(&mut state, key, &tx));
+            let req = rx.try_recv().expect("control request sent");
+            match (expected_kind, req) {
+                ("pause", AgentRequest::PauseBackgroundAgent { task_id }) => {
+                    assert_eq!(task_id, "agent-ctrl-1")
+                }
+                ("resume", AgentRequest::ResumeSubagentFromDetail { task_id, input, .. }) => {
+                    assert_eq!(task_id, "agent-ctrl-1");
+                    assert!(!input.text.is_empty());
+                }
+                ("stop", AgentRequest::StopBackgroundAgent { task_id }) => {
+                    assert_eq!(task_id, "agent-ctrl-1")
+                }
+                ("close", AgentRequest::CloseBackgroundAgent { task_id }) => {
+                    assert_eq!(task_id, "agent-ctrl-1")
+                }
+                (kind, other) => panic!("{kind}: unexpected request {other:?}"),
+            }
+            assert_eq!(
+                state.bg_agent_selection,
+                Some(1),
+                "action must not clear selector focus"
+            );
+        }
+
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!handle_bg_agent_action_key(&mut state, ctrl_c, &tx));
+        assert!(rx.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn handoff_selector_preserves_drafts_blocks_invalid_actions_and_duplicate_resume() {
+        use crate::types::{AgentTaskStatus, AgentTaskUpdatePayload};
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut state = ChatState::test_fixture();
+        let (stream_tx, mut stream_rx) = mpsc::channel(16);
+        for status in [AgentTaskStatus::Failed, AgentTaskStatus::Paused] {
+            state.pending_subagent_resume = None;
+            let payload = AgentTaskUpdatePayload::new("handoff", "Explore")
+                .with_async(true)
+                .with_status(status)
+                .with_handoff_summary("Partial findings and unfinished work");
+            state.active_agent_tasks.clear();
+            crate::runtime::stream_chunks::handle_stream_chunk(
+                &stream_tx,
+                0,
+                crate::types::StreamingChunk::agent_task_update(payload),
+            )
+            .await;
+            crate::ui::services::stream::handle_stream_update(
+                &mut state,
+                stream_rx.recv().await.unwrap(),
+                &tx,
+            )
+            .await
+            .unwrap();
+            state.bg_agent_selection = Some(1);
+            state.set_input_text("main draft must stay private");
+            for ch in ['r', 'p', 'x'] {
+                crate::ui::events::input::handle_key_event(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    rx.try_recv().is_err(),
+                    "invalid action/draft cannot send a request"
+                );
+                assert_eq!(state.input, "main draft must stay private");
+            }
+            state.set_input_text("");
+            for _ in 0..2 {
+                crate::ui::events::input::handle_key_event(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+                    &tx,
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            assert!(
+                matches!(rx.try_recv(), Ok(AgentRequest::ResumeSubagentFromDetail {task_id, ..}) if task_id == "handoff")
+            );
+            assert!(rx.try_recv().is_err(), "pending ack blocks a second launch");
+        }
+        state.pending_subagent_resume = None;
+        state.closed_subagent_tasks.insert("handoff".into());
+        state.enter_teammate_view("handoff");
+        state.bg_agent_selection = None;
+        crate::ui::events::input::handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(rx.try_recv().is_err(), "closed task never sends a resume");
+    }
+
+    #[tokio::test]
+    async fn alt_letter_actions_work_in_detail_view_without_stealing_typing() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut state = ChatState::test_fixture();
+        state.active_agent_tasks.insert(
+            "agent-alt-1".to_string(),
+            crate::ui::state::AgentTaskInfo {
+                task_id: "agent-alt-1".to_string(),
+                agent_type: "Explore".to_string(),
+                description: "inspect".to_string(),
+                status: crate::types::AgentTaskStatus::Paused,
+                tool_use_count: 0,
+                tokens: 0,
+                is_async: true,
+                is_resolved: false,
+                is_error: false,
+                last_tool_info: None,
+                name: None,
+                task_description: None,
+                started_at: std::time::Instant::now(),
+                finished_at: None,
+                sub_entries: Vec::new(),
+                entry_idx: 0,
+                handoff_summary: None,
+            },
+        );
+        state.enter_teammate_view("agent-alt-1");
+        assert_eq!(state.bg_agent_selection, None);
+
+        // Alt+R 触发续派请求
+        crate::ui::events::input::handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentRequest::ResumeSubagentFromDetail { task_id, .. }) if task_id == "agent-alt-1"
+        ));
+        assert_eq!(
+            state.textarea.lines().join(""),
+            "",
+            "Alt+R does not insert 'r' into draft"
+        );
+
+        // 裸字母 'p'/'r'/'x'/'c' 都正常进入输入框草稿
+        for ch in "prxc".chars() {
+            crate::ui::events::input::handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.textarea.lines().join(""), "prxc");
+        assert!(
+            rx.try_recv().is_err(),
+            "bare letters must not emit control requests in detail view"
+        );
     }
 }

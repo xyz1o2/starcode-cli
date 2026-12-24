@@ -7,6 +7,7 @@ use async_trait::async_trait;
 /// 注意：使用starcode-cli中的实际工具名称
 pub const EXEMPT_TOOLS: &[&str] = &[
     "ToolSearch",     // Discovery returns complete JSON schemas needed for the next call.
+    "Agent",          // 子代理交接状态包有界且关键，不能被旧结果释放砍成 2K 字符。
     "Read",           // 主要的文件读取工具
     "ReadManyFiles",  // 批量读取文件
     "NotebookRead",   // Notebook读取

@@ -494,8 +494,11 @@ pub async fn handle_stream_update(
             // 新一轮请求开始：清掉上一轮遗留的思考结束回顾，避免新 spinner 行闪现
             state.thinking_finished = None;
             state.current_tool_name = None;
-            state.auto_follow = true; // Lock to bottom when streaming starts
-            state.show_scroll_to_bottom = false;
+            // 主回合开始不能把用户正在阅读的详情拉到底；退出时恢复原主会话视口。
+            if state.viewing_agent_task_id.is_none() {
+                state.auto_follow = true;
+                state.show_scroll_to_bottom = false;
+            }
             emit_status_text(state, message_id, &i18n::t1("ui.status.start"));
             append_transcript_event(
                 state,
@@ -1578,6 +1581,7 @@ pub async fn handle_stream_update(
             duration_ms,
             new_sub_entries,
             sub_entries_is_snapshot,
+            handoff_summary,
         } => {
             let encoded_identity = new_sub_entries
                 .iter()
@@ -1623,8 +1627,36 @@ pub async fn handle_stream_update(
                     duration_ms,
                     new_sub_entries,
                     sub_entries_is_snapshot,
+                    handoff_summary,
                 },
             );
+        }
+        StreamMessage::BackgroundAgentLifecycleResult {
+            task_id,
+            action,
+            result,
+        } => {
+            if action == "close" && result.is_ok() {
+                state.bg_agent_selection = None;
+                state.closed_subagent_tasks.insert(task_id.clone());
+                if state.viewing_agent_task_id.as_deref() == Some(task_id.as_str()) {
+                    state.exit_teammate_view();
+                }
+            }
+            match result {
+                Ok(detail) => {
+                    state.push_toast(
+                        &format!("{action} {task_id}: {detail}"),
+                        crate::ui::state::store::ToastKind::Info,
+                    );
+                }
+                Err(error) => {
+                    state.push_toast(
+                        &format!("{action} {task_id} failed: {error}"),
+                        crate::ui::state::store::ToastKind::Error,
+                    );
+                }
+            }
         }
         StreamMessage::BackgroundAgentStopResult { task_id, result } => {
             let (message, kind) = match result {
@@ -1715,6 +1747,7 @@ pub(crate) struct AgentTaskUpdateArgs {
     pub duration_ms: Option<u64>,
     pub new_sub_entries: Vec<crate::types::ChatEntry>,
     pub sub_entries_is_snapshot: bool,
+    pub handoff_summary: Option<String>,
 }
 
 async fn handle_done_message(

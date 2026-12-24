@@ -32,6 +32,13 @@ pub(crate) struct PendingSubagentInput {
     pub response: tokio::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+/// 对已结束/已暂停子代理的一次续派请求（与运行中实例的 send_input 严格区分）。
+pub(crate) struct PendingSubagentResume {
+    pub source_task_id: String,
+    pub input: crate::types::UserInput,
+    pub response: tokio::sync::mpsc::Receiver<Result<String, String>>,
+}
+
 /// 磁盘草稿只保存正文和收件人；运行时入队回执绝不能跨进程恢复。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PersistedInputDraft {
@@ -48,6 +55,10 @@ pub struct ChatState {
     pub input_line_count: usize,     // Cached line count to avoid O(n) scans
     pub scroll: usize,               // Changed from u16 to usize for line-based scrolling
     pub total_rendered_lines: usize, // Track total lines for scrolling bounds
+    /// 主会话视图状态在详情打开期间暂存；详情复用 scroll/auto_follow，但不污染主会话。
+    pub(crate) saved_main_view_state: Option<(usize, bool, usize, bool)>,
+    /// 卡片入口的首帧按实际视口宽度定位到交接报告；选择器入口不使用此锚点。
+    pub(crate) pending_teammate_handoff_scroll: bool,
     pub chat_list_state: ListState,
     pub chat_scrollbar_state: ScrollbarState,
     pub expanded_tool_call_ids: HashSet<String>,
@@ -72,6 +83,9 @@ pub struct ChatState {
     pub auto_continued_message_ids: HashSet<u64>,
     pub pending_user_messages: VecDeque<crate::types::UserInput>,
     pub(crate) pending_subagent_input: Option<PendingSubagentInput>,
+    pub(crate) pending_subagent_resume: Option<PendingSubagentResume>,
+    /// 本会话中已被显式关闭的后台子代理 ID（关闭后绝不通过详情输入复活）。
+    pub(crate) closed_subagent_tasks: std::collections::HashSet<String>,
     /// 已尝试定向提交的草稿保留原目标；详情自动关闭后不能误投父代理。
     pub(crate) subagent_input_target: Option<String>,
     /// 普通 `/loop` 的到期快照；独立于用户 steering，空闲时非阻塞派发。
@@ -1046,6 +1060,8 @@ impl ChatState {
             textarea,
             scroll: 0,
             total_rendered_lines: 0,
+            saved_main_view_state: None,
+            pending_teammate_handoff_scroll: false,
             chat_list_state: ListState::default(),
             chat_scrollbar_state: ScrollbarState::default(),
             expanded_tool_call_ids: HashSet::new(),
@@ -1056,6 +1072,8 @@ impl ChatState {
             auto_continued_message_ids: HashSet::new(),
             pending_user_messages: VecDeque::new(),
             pending_subagent_input: None,
+            pending_subagent_resume: None,
+            closed_subagent_tasks: std::collections::HashSet::new(),
             subagent_input_target: None,
             pending_loop_tasks: Default::default(),
             input_intent: crate::types::InputIntent::CommandEligible,
@@ -1674,10 +1692,9 @@ impl ChatState {
 
     // ── 后台代理选择器（对标 background agent selector）──────────────────
 
-    /// 选择器只列仍在运行的后台代理；终态保留在聊天历史中供回看。
+    /// 选择器保留运行/暂停代理和未关闭的失败交接，支持直接定位组内失败成员。
     ///
-    /// 同步子代理已在聊天流中展示，不重复列出。终态从选择器收起，但任务记录
-    /// 仍留在 `active_agent_tasks`，AgentTask / AgentGroup 可以继续展示结果。
+    /// 同步子代理、成功和无交接的终态仍只在聊天历史展示；失败入口不挤掉活跃代理。
     /// 按启动时间排序以避免 HashMap 的迭代顺序导致选中行跳动。
     pub fn background_agent_rows(&self) -> Vec<&AgentTaskInfo> {
         let mut rows: Vec<&AgentTaskInfo> = self
@@ -1685,16 +1702,27 @@ impl ChatState {
             .values()
             .filter(|t| {
                 t.is_async
-                    && matches!(
+                    && !self.closed_subagent_tasks.contains(&t.task_id)
+                    && (matches!(
                         t.status,
                         crate::types::AgentTaskStatus::Running
                             | crate::types::AgentTaskStatus::Background
-                    )
+                            | crate::types::AgentTaskStatus::Paused
+                    ) || (t.status == crate::types::AgentTaskStatus::Failed
+                        && t.agent_type != "BashTask"
+                        && t.handoff_summary
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())))
             })
             .collect();
         rows.sort_by_key(|t| t.started_at);
-        if rows.len() > MAX_BG_AGENT_ROWS {
-            rows.drain(..rows.len() - MAX_BG_AGENT_ROWS);
+        while rows.len() > MAX_BG_AGENT_ROWS {
+            // 超出既有上限时先收起最老的失败交接，不让终态历史挤掉运行/暂停入口。
+            let oldest = rows
+                .iter()
+                .position(|t| t.status == crate::types::AgentTaskStatus::Failed)
+                .unwrap_or(0);
+            rows.remove(oldest);
         }
         rows
     }
@@ -1730,6 +1758,20 @@ impl ChatState {
             self.paste_in_progress = false;
             self.paste_end_time = Some(Instant::now());
         }
+        if self.viewing_agent_task_id.is_none() {
+            self.saved_main_view_state = Some((
+                self.scroll,
+                self.auto_follow,
+                self.total_rendered_lines,
+                self.show_scroll_to_bottom,
+            ));
+        }
+        // 选择器进入详情从任务说明开始，不能继承主会话或上一详情的滚动坐标。
+        self.scroll = 0;
+        self.auto_follow = false;
+        self.total_rendered_lines = 0;
+        self.show_scroll_to_bottom = false;
+        self.pending_teammate_handoff_scroll = false;
         self.viewing_agent_task_id = Some(task_id.to_string());
         if self.subagent_input_target.is_none() && !self.input.is_empty() {
             self.subagent_input_target = Some(task_id.to_string());
@@ -1747,13 +1789,23 @@ impl ChatState {
                 self.paste_end_time = Some(Instant::now());
             }
             self.text_selection = TextSelection::new();
+            self.pending_teammate_handoff_scroll = false;
+            if let Some((scroll, auto_follow, total, show_indicator)) =
+                self.saved_main_view_state.take()
+            {
+                self.scroll = scroll;
+                self.auto_follow = auto_follow;
+                self.total_rendered_lines = total;
+                self.show_scroll_to_bottom = show_indicator;
+            }
         }
     }
 
-    /// 点击 AgentTask / AgentGroup 条目时打开仍在运行的后台代理详情。
+    /// 点击 AgentTask / AgentGroup 条目打开详情视图。
     ///
-    /// 分组条目取第一个仍在运行的 async 成员；终态记录留在聊天历史中，
-    /// 但不重新打开已经收起的详情视图。返回 true 表示视图已切换。
+    /// 分组优先打开仍在运行/暂停的成员；若组内全是已结束成员（成功、失败、Max turns、取消），
+    /// 打开第一个可查看的后台子代理记录，让用户能直接读到部分成果与交接报告。
+    /// 返回 true 表示视图已切换。
     pub fn open_agent_view_from_entry(&mut self, entry_idx: usize) -> bool {
         let Some(entry) = self.chat_history.get(entry_idx) else {
             return false;
@@ -1763,20 +1815,40 @@ impl ChatState {
             (ChatEntryType::AgentTask, _) => entry.agent_task_id.clone().into_iter().collect(),
             _ => return false,
         };
-        // 与选择器使用同一口径：完成后不能点历史记录重新进入已收起的详情。
-        let target = ids.into_iter().find(|id| {
-            self.active_agent_tasks.get(id).is_some_and(|t| {
-                t.is_async
+        let is_openable =
+            |t: &AgentTaskInfo| t.is_async && t.status != crate::types::AgentTaskStatus::Rejected;
+        let target = ids
+            .iter()
+            .filter_map(|id| self.active_agent_tasks.get(id))
+            .find(|t| {
+                is_openable(t)
                     && matches!(
                         t.status,
                         crate::types::AgentTaskStatus::Running
                             | crate::types::AgentTaskStatus::Background
                     )
             })
-        });
+            .or_else(|| {
+                ids.iter()
+                    .filter_map(|id| self.active_agent_tasks.get(id))
+                    .find(|t| is_openable(t))
+            })
+            .map(|t| t.task_id.clone());
         match target {
             Some(task_id) => {
                 self.enter_teammate_view(&task_id);
+                // 报告锚点由首帧真实宽度换算，避免窄/宽视口复用旧布局的行号。
+                self.pending_teammate_handoff_scroll =
+                    self.active_agent_tasks.get(&task_id).is_some_and(|info| {
+                        !matches!(
+                            info.status,
+                            crate::types::AgentTaskStatus::Running
+                                | crate::types::AgentTaskStatus::Background
+                        ) && info
+                            .handoff_summary
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
                 true
             }
             None => false,

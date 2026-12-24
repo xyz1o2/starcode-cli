@@ -383,6 +383,9 @@ pub struct AgentToolFullInput {
     /// 执行器注入的调用方深度，不属于模型参数。
     #[serde(default, rename = "_parent_depth")]
     pub parent_depth: usize,
+    /// 总时间预算（秒）；默认 Explorer 180 秒，其他 600 秒。
+    #[serde(default)]
+    pub time_budget_secs: Option<u64>,
 }
 
 #[cfg(test)]

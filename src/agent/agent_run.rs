@@ -253,12 +253,17 @@ impl Agent {
             Some(rest[..end].trim())
         }
 
-        let request_complexity = crate::agent::router::Router::classify_with_semantic_upgrade(
-            &self.client,
-            routing_input,
-            history_len,
-        )
-        .await;
+        // 子代理不额外发起未计入轮数预算的路由 LLM 请求；复杂度按长度快速分类。
+        let request_complexity = if self.config.subagent_type.is_some() {
+            crate::agent::router::Router::classify(routing_input, history_len)
+        } else {
+            crate::agent::router::Router::classify_with_semantic_upgrade(
+                &self.client,
+                routing_input,
+                history_len,
+            )
+            .await
+        };
         // Store complexity for dynamic thinking limits in call_llm
         self.task_complexity = request_complexity;
         let ctx = crate::core::routing::RoutingContext {
@@ -568,16 +573,36 @@ impl Agent {
                 }
             };
 
-            let plan_future = crate::agent::tool_routing::maybe_generate_auto_plan(
-                &self.client,
-                &routing_input,
-                &ctx.request_complexity,
-                history_len,
-                is_thinking_model,
-            );
-
-            // Execute both in parallel
-            let (context_result, auto_plan_decision) = tokio::join!(context_future, plan_future);
+            // 子代理跳过 auto-plan：它额外发起不计入 max_rounds 的非流式规划请求，
+            // 既消耗墙钟/请求预算，又会在暂停或取消后仍多打一发 provider 请求。
+            // 规划职责归 main；子代理只执行派单 brief。
+            let subagent_child = self.config.subagent_type.is_some();
+            let plan_future = async {
+                if subagent_child {
+                    crate::agent::tool_routing::AutoPlanDecision {
+                        plan: None,
+                        reason: "subagent_skip_auto_plan",
+                        history_len,
+                        max_history: 0,
+                        max_chars: 0,
+                        request_complexity: "bounded",
+                        plan_chars: 0,
+                        was_truncated: false,
+                    }
+                } else {
+                    crate::agent::tool_routing::maybe_generate_auto_plan(
+                        &self.client,
+                        &routing_input,
+                        &ctx.request_complexity,
+                        history_len,
+                        is_thinking_model,
+                    )
+                    .await
+                }
+            };
+            // 子代理禁用 auto-plan（plan_future 立即返回 None），context_future 为纯本地加载。
+            let context_result = context_future.await;
+            let auto_plan_decision = plan_future.await;
 
             // Unpack context result
             let (
@@ -809,6 +834,10 @@ impl Agent {
             // 是在这里被消费、插进对话的。
             agent_for_loop.steering_queue = self.steering_queue.clone();
             agent_for_loop.steering_signal = self.steering_signal.clone();
+            agent_for_loop.run_exit = self.run_exit.clone();
+            if crate::agent::agent_core::consumes_subagent_notifications(self.config.recursion_depth) {
+                agent_for_loop.async_notification_queue = self.async_notification_queue.clone();
+            }
             // 实际循环继承外层的寻址身份，不能退回构造器的 lead 默认值。
             agent_for_loop.agent_hub = self.agent_hub.clone();
             agent_for_loop.hub_identity = self.hub_identity.clone();
@@ -869,7 +898,9 @@ impl Agent {
                             // 再无条件 yield Done，等于把「流式失败三次后放弃」
                             // 「Max turns reached」「hook 拒绝」全部报成正常完成。
                             // 用户那边看到的就是：转了半天，什么都没发生。
-                            if let Err((_, event)) = loop_result {
+                            if self.run_exit.is_paused() {
+                                run_outcome = "paused";
+                            } else if let Err((_, event)) = loop_result {
                                 match event {
                                     AgentEvent::Done => {
                                         // 中断走的也是 Err，但载荷是 Done（agent_loop.rs

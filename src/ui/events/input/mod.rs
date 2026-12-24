@@ -1064,6 +1064,7 @@ pub async fn handle_key_event(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let was_pending_subagent_input = state.pending_subagent_input.is_some();
     crate::ui::app::logic::poll_subagent_input_ack(state);
+    crate::ui::app::logic::poll_subagent_resume_ack(state);
     // 回执与 Enter 同帧到达时，本次键仍属于刚提交的子输入，不能落入父审批。
     if was_pending_subagent_input
         && key.code == KeyCode::Enter
@@ -1080,6 +1081,18 @@ pub async fn handle_key_event(
         state.subagent_input_target = None;
     }
     // 选择器只独占导航键；主会话与详情中开始编辑后，Enter 都应属于输入框。
+    if state.bg_agent_selection.is_some() && handle_bg_agent_action_key(state, key, agent_tx) {
+        return Ok(());
+    }
+    // 详情页查看任意代理时：裸字母一律进入输入框打字（不能拦截以 r/p/c 开头的追问文字）。
+    // 只有显式 Alt+R / Alt+P / Alt+X / Alt+C 或点击选择器焦点模式下的快捷键才触发控制动作。
+    if state.viewing_agent_task_id.is_some()
+        && state.bg_agent_selection.is_none()
+        && key.modifiers.contains(KeyModifiers::ALT)
+        && handle_bg_agent_action_key(state, key, agent_tx)
+    {
+        return Ok(());
+    }
     if state.bg_agent_selection.is_some()
         && matches!(
             key.code,
@@ -2294,6 +2307,31 @@ mod tests {
     use crate::ui::events::clipboard_paste::{insert_image_paste_block, insert_paste_block};
     use crate::ui::state::store::AgentTaskInfo;
 
+    fn insert_live_subagent_for_input_test(state: &mut ChatState, task_id: &str) {
+        state.active_agent_tasks.insert(
+            task_id.to_string(),
+            crate::ui::state::store::AgentTaskInfo {
+                task_id: task_id.to_string(),
+                agent_type: "Explore".to_string(),
+                description: "live subagent".to_string(),
+                status: crate::types::AgentTaskStatus::Running,
+                tool_use_count: 0,
+                tokens: 0,
+                is_async: true,
+                is_resolved: false,
+                is_error: false,
+                last_tool_info: None,
+                name: None,
+                task_description: None,
+                started_at: std::time::Instant::now(),
+                finished_at: None,
+                sub_entries: Vec::new(),
+                entry_idx: 0,
+                handoff_summary: None,
+            },
+        );
+    }
+
     async fn subagent_detail_key(
         state: &mut ChatState,
         tx: &mpsc::Sender<AgentRequest>,
@@ -2445,6 +2483,7 @@ mod tests {
             let parent_queue = state.pending_user_messages.clone();
             let parent_steering = state.steered_user_messages.clone();
             state.enter_teammate_view("viewed-task");
+            insert_live_subagent_for_input_test(&mut state, "viewed-task");
             state.show_command_hints = true;
             state.command_hints = vec!["/model - stale hint".into()];
             let (tx, mut rx) = mpsc::channel(1);
@@ -2487,6 +2526,7 @@ mod tests {
     async fn subagent_detail_typing_releases_selector_without_changing_viewed_target() {
         let mut state = ChatState::test_fixture();
         state.enter_teammate_view("viewed-task");
+        insert_live_subagent_for_input_test(&mut state, "viewed-task");
         state.bg_agent_selection = Some(99);
         let (tx, mut rx) = mpsc::channel(2);
         subagent_detail_key(&mut state, &tx, KeyCode::Char('x')).await;
@@ -2509,6 +2549,7 @@ mod tests {
                 intent: crate::types::InputIntent::CommandEligible,
             });
             state.enter_teammate_view("closed-task");
+            insert_live_subagent_for_input_test(&mut state, "closed-task");
             let (tx, mut rx) = mpsc::channel(2);
             subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
             let AgentRequest::SendSubagentInput {
@@ -2566,6 +2607,7 @@ mod tests {
     async fn subagent_detail_text_is_not_parent_approval_or_feedback() {
         let mut state = ChatState::test_fixture();
         state.enter_teammate_view("task");
+        insert_live_subagent_for_input_test(&mut state, "task");
         state.is_awaiting_confirmation = true;
         state.pending_tool_call_id = Some("parent-tool".into());
         state.pending_confirmation_choice = 1;
@@ -2633,6 +2675,7 @@ mod tests {
             let mut state = ChatState::test_fixture();
             state.set_input_text("original");
             state.enter_teammate_view("task");
+            insert_live_subagent_for_input_test(&mut state, "task");
             let (tx, mut rx) = mpsc::channel(1);
             subagent_detail_key(&mut state, &tx, KeyCode::Enter).await;
             let AgentRequest::SendSubagentInput { response, .. } = rx.try_recv().unwrap() else {
@@ -3826,6 +3869,7 @@ mod tests {
                 task_description: None,
                 new_sub_entries: Vec::new(),
                 sub_entries_is_snapshot: false,
+                handoff_summary: None,
             },
             &tx,
         )
@@ -5005,6 +5049,7 @@ mod tests {
             finished_at: None,
             sub_entries: Vec::new(),
             entry_idx: 0,
+            handoff_summary: None,
         }
     }
 

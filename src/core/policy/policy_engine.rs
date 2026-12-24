@@ -501,6 +501,13 @@ impl PolicyEngine {
         // 只读快路径与 Default 一致；文件编辑在下面另做工作目录与受保护路径
         // 检查，不能照搬 AcceptEdits 的工具名白名单。
         if self.approval_mode == ApprovalMode::Auto
+            && crate::core::tools::constants::resolve_registered_tool_name(tool_name) == "TaskStop"
+        {
+            return AutoVerdict::Allow {
+                reason: "auto mode: local subagent lifecycle control".to_string(),
+            };
+        }
+        if self.approval_mode == ApprovalMode::Auto
             && (crate::types::is_safe_query_tool(tool_name)
                 || crate::types::is_readonly_fs_command(tool_name, args))
         {
@@ -510,6 +517,16 @@ impl PolicyEngine {
         }
         match self.approval_mode {
             ApprovalMode::Default => {
+                // TaskStop 只向本会话内的子代理发协作暂停/停止/关闭信号，不触碰文件系统或外部命令；
+                // 与只读查询同级放行，避免 main 或用户想停掉失控 Explore 时还要再批一次确认框。
+                // 显式 ask/deny 规则在 `evaluate_for` 中仍然优先于此处本地放行。
+                if crate::core::tools::constants::resolve_registered_tool_name(tool_name)
+                    == "TaskStop"
+                {
+                    return AutoVerdict::Allow {
+                        reason: "TaskStop manages local subagent lifecycle".to_string(),
+                    };
+                }
                 // 默认档位也放行只读命令 ——
                 // *"recognizes a built-in set of Bash commands as
                 // read-only and runs them without a permission prompt in every

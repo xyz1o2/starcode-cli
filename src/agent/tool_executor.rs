@@ -540,6 +540,7 @@ impl ToolExecutor {
         if let Ok(effort) = self.agent_parent_thinking_effort.read() {
             invocation.set_agent_parent_thinking_effort(effort.clone());
         }
+        invocation.set_agent_parent_config(&self.config);
     }
 
     /// 子代理的显式工具集合必须在 schema 与执行入口使用相同判据。

@@ -207,6 +207,7 @@ pub async fn handle_stream_chunk(
                         sub_entries_is_snapshot: chunk
                             .agent_sub_entries_is_snapshot
                             .unwrap_or(false),
+                        handoff_summary: chunk.agent_handoff_summary,
                     })
                     .await;
             }

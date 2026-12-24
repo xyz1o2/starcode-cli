@@ -420,6 +420,7 @@ mod tests {
                     finished_at: None,
                     sub_entries: Vec::new(),
                     entry_idx: 0,
+                    handoff_summary: None,
                 },
             );
         }

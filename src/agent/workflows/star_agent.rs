@@ -71,6 +71,14 @@ pub struct StarAgent {
 }
 
 impl StarAgent {
+    pub(crate) fn runtime_notification_queue(
+        &self,
+    ) -> Option<
+        std::sync::Arc<tokio::sync::Mutex<crate::agent::subagent::notification::NotificationQueue>>,
+    > {
+        self.inner.config.runtime_notification_queue()
+    }
+
     pub(crate) fn runtime_config(&self) -> Config {
         (*self.inner.config).clone()
     }
@@ -161,15 +169,20 @@ impl StarAgent {
             .runtime_notification_queue()
             .ok_or_else(|| "Subagent resume requires a runtime notification queue".to_owned())?;
         if let Some(tasks) = config.runtime_subagent_tasks() {
-            if tasks
-                .lock()
-                .await
-                .get(task_id)
-                .is_some_and(|task| task.status.is_none())
-            {
-                return Err("Cannot resume a running agent".into());
+            if let Some(task) = tasks.lock().await.get(task_id) {
+                if task.closed {
+                    return Err(format!("Task '{task_id}' is closed and cannot be resumed. Start a new agent instead."));
+                }
+                if task.is_executing() && !task.paused {
+                    return Err("Cannot resume a running agent".into());
+                }
             }
         }
+        // 暂停或失败续派都从源快照读取 subagent_type 与已累计请求数，避免预算重置与类型漂移。
+        let source_session =
+            crate::agent::subagent::session::AgentSession::load(config.storage(), task_id)
+                .await
+                .map_err(|e| format!("Cannot resume agent {task_id}: {e}"))?;
         let runner = Arc::new(crate::agent::subagent::runner::StarAgentRunner::new(
             self.client.clone(),
             config.clone(),
@@ -186,6 +199,7 @@ impl StarAgent {
             effort: None,
             isolation: None,
             max_rounds: None,
+            time_budget_secs: None,
         };
         runner
             .resolve_resume_type(&mut options)
@@ -204,6 +218,7 @@ impl StarAgent {
             return Err("Subagent resume did not resolve to a background execution".into());
         };
         request.parent_tools = config.core_tools().map(<[String]>::to_vec);
+        request.requests_used = source_session.requests_used;
         let request = request.with_user_input(input);
         let label = request.subagent_type.user_facing_name().to_owned();
         Ok(
@@ -217,6 +232,40 @@ impl StarAgent {
     ///
     /// Bash 后台任务与子代理共用控制入口，但走各自的注册表；两者都只发停止请求，
     /// 终态仍由后续通知发布。
+    pub(crate) async fn request_pause_background_agent(
+        &self,
+        task_id: &str,
+    ) -> Result<bool, String> {
+        let tasks = self
+            .runtime_subagent_tasks()
+            .ok_or_else(|| "Background task registry unavailable".to_string())?;
+        let result = tasks.lock().await.request_pause(task_id);
+        result
+    }
+
+    pub(crate) async fn close_background_agent(&self, task_id: &str) -> Result<bool, String> {
+        if crate::core::tools::bash_tasks::is_bash_task_id(task_id) {
+            return self.request_stop_background_agent(task_id).await;
+        }
+        let tasks = self
+            .runtime_subagent_tasks()
+            .ok_or_else(|| "Background task registry unavailable".to_string())?;
+        let mut guard = tasks.lock().await;
+        let closed = guard.close_task(task_id)?;
+        let needs_handoff = guard
+            .get(task_id)
+            .is_some_and(|t| !t.is_executing() && t.status.is_none());
+        drop(guard);
+        if needs_handoff {
+            crate::core::tools::task_management::close_inactive_task_and_notify(
+                self.inner.config.clone(),
+                task_id,
+            )
+            .await;
+        }
+        Ok(closed)
+    }
+
     pub(crate) async fn request_stop_background_agent(
         &self,
         task_id: &str,
@@ -1108,6 +1157,18 @@ impl StarAgent {
         self.inner.set_abort_flag(flag);
     }
 
+    /// 将本次运行的退出状态（预算、暂停、墙钟）绑定到 StarAgent 与其内部 fresh loop。
+    pub(crate) fn set_run_exit(&mut self, state: Arc<crate::agent::agent_core::RunExitState>) {
+        self.inner.run_exit = state;
+    }
+
+    /// 供子代理多轮输入时更新剩余轮数预算。
+    pub(crate) fn set_max_session_turns_value(&mut self, turns: i32) {
+        let mut config = (*self.inner.config).clone();
+        config.set_max_session_turns(turns);
+        self.inner.config = Arc::new(config);
+    }
+
     pub fn abort_handle(&self) -> Arc<AtomicBool> {
         self.abort_flag.clone()
     }
@@ -1125,6 +1186,10 @@ impl StarAgent {
         &self,
     ) -> Option<std::sync::Arc<crate::core::confirmation_bus::MessageBus>> {
         self.inner.runtime_message_bus()
+    }
+
+    pub async fn shutdown_background_subagents(&self, grace_ms: u64) {
+        self.inner.shutdown_background_subagents(grace_ms).await;
     }
 
     pub fn clear_session_context(&mut self) {

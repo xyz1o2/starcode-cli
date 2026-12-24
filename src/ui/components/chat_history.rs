@@ -234,7 +234,17 @@ fn render_cached_teammate_view(
     }
     document.header = header;
     document.dirty_from = usize::MAX;
-    let lines = document.lines.clone();
+    // 交接摘要追加在文档末尾；文档缓存只保存 header+entries，末尾摘要按当前状态拼接，
+    // 既不污染转录缓存，又保证迟到的终态交接报告立即出现在详情尾部。
+    let summary_lines = render_teammate_handoff_summary(info, width);
+    let lines = if summary_lines.is_empty() {
+        document.lines.clone()
+    } else {
+        let mut combined = Vec::with_capacity(document.lines.len() + summary_lines.len());
+        combined.extend(document.lines.iter().cloned());
+        combined.extend(summary_lines);
+        std::rc::Rc::new(combined)
+    };
     state.teammate_view_cache.0.put(task_id, document);
     if let Some(range) = crate::ui::selection::SelectionRange::resolve(&state.text_selection) {
         let mut selected = (*lines).clone();
@@ -691,6 +701,7 @@ fn render_teammate_header(state: &ChatState, area_width: u16) -> Option<Vec<Line
         }
         crate::types::AgentTaskStatus::Background => theme.info,
         crate::types::AgentTaskStatus::Killed => theme.inactive,
+        crate::types::AgentTaskStatus::Paused => theme.warning,
     };
 
     let hint = "Esc to return";
@@ -788,6 +799,32 @@ fn render_teammate_header(state: &ChatState, area_width: u16) -> Option<Vec<Line
         lines.push(Line::from(""));
     }
 
+    if matches!(
+        info.status,
+        crate::types::AgentTaskStatus::Failed
+            | crate::types::AgentTaskStatus::Killed
+            | crate::types::AgentTaskStatus::Paused
+            | crate::types::AgentTaskStatus::Completed
+    ) {
+        if let Some(reason) = info
+            .last_tool_info
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "Done")
+        {
+            let banner_width = area_width.saturating_sub(4).max(10) as usize;
+            let banner = crate::ui::utils::text::truncate_display(
+                &reason.split_whitespace().collect::<Vec<_>>().join(" "),
+                banner_width,
+            );
+            lines.push(Line::from(Span::styled(
+                format!("  {}", banner),
+                Style::default().fg(status_color),
+            )));
+            lines.push(Line::from(""));
+        }
+    }
+
     if info.sub_entries.is_empty() {
         let stopped_label = crate::core::i18n::t1("agent.killed");
         let detail = match info.status {
@@ -796,6 +833,10 @@ fn render_teammate_header(state: &ChatState, area_width: u16) -> Option<Vec<Line
             }
             crate::types::AgentTaskStatus::Completed => "Task completed without tool calls",
             crate::types::AgentTaskStatus::Killed => stopped_label.as_str(),
+            crate::types::AgentTaskStatus::Paused => info
+                .last_tool_info
+                .as_deref()
+                .unwrap_or("Paused — resumable"),
             crate::types::AgentTaskStatus::Running | crate::types::AgentTaskStatus::Background => {
                 info.last_tool_info
                     .as_deref()
@@ -815,6 +856,41 @@ fn render_teammate_header(state: &ChatState, area_width: u16) -> Option<Vec<Line
     }
 
     Some(lines)
+}
+
+/// 在详情页末尾渲染终态/暂停交接报告（含部分成果、证据、未完成项与下一步）。
+/// 放在转录之后：用户打开详情默认看到底部，第一眼就是结果与可执行动作，不必向上翻几屏工具调用。
+pub(crate) fn render_teammate_handoff_summary(
+    info: &crate::ui::state::AgentTaskInfo,
+    area_width: u16,
+) -> Vec<Line<'static>> {
+    let Some(summary) = info
+        .handoff_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Vec::new();
+    };
+    let theme = crate::ui::themes::ThemeManager::current_theme();
+    let wrap = area_width.saturating_sub(4).max(10) as usize;
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                "── {} ──",
+                crate::core::i18n::t1("ui.agent.handoff_section")
+            ),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    lines.extend(crate::utils::markdown_parser::render_markdown_to_lines(
+        summary, wrap,
+    ));
+    lines.push(Line::from(""));
+    lines
 }
 
 fn render_teammate_entry(
@@ -871,6 +947,7 @@ pub(crate) fn render_teammate_view(
             area_width,
         ));
     }
+    lines.extend(render_teammate_handoff_summary(info, area_width));
     Some(lines)
 }
 
@@ -2213,6 +2290,7 @@ mod teammate_view_tests {
             finished_at: Some(started_at + std::time::Duration::from_millis(1200)),
             sub_entries: vec![crate::types::ChatEntry::assistant("cached response 中文")],
             entry_idx: 0,
+            handoff_summary: None,
         }
     }
 
@@ -2388,6 +2466,7 @@ mod teammate_view_tests {
                 crate::types::ChatEntry::tool_result("", call, result),
             ],
             entry_idx: 0,
+            handoff_summary: None,
         };
         let mut state = ChatState::test_fixture();
         state.viewing_agent_task_id = Some("detail-agent".into());

@@ -166,7 +166,22 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         crate::ui::components::chat_history::render_chat_lines(state, chat_content_width);
     let total = chat_lines.len();
     let max_scroll = total.saturating_sub(chat_area.height as usize);
-    let scroll = if state.auto_follow || state.scroll > max_scroll {
+    let scroll = if state.pending_teammate_handoff_scroll {
+        // 卡片打开终态详情时，按本帧的真实宽度定位报告起点；后续滚动不再重置。
+        let summary_len = state
+            .viewing_agent_task_id
+            .as_ref()
+            .and_then(|id| state.active_agent_tasks.get(id))
+            .map(|info| {
+                crate::ui::components::chat_history::render_teammate_handoff_summary(
+                    info,
+                    chat_content_width,
+                )
+                .len()
+            })
+            .unwrap_or(0);
+        total.saturating_sub(summary_len).min(max_scroll)
+    } else if state.auto_follow || state.scroll > max_scroll {
         max_scroll
     } else {
         state.scroll
@@ -374,6 +389,7 @@ pub fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut ChatState) {
     // 渲染结果统一回写：滚动夹取与各区域 rect 属于事件层（滚动计算、鼠标命中测试
     // 都在渲染之外读它们），由这里一处落库，渲染函数内部不再直接改状态。
     state.scroll = out.scroll;
+    state.pending_teammate_handoff_scroll = false;
     state.total_rendered_lines = out.total_rendered_lines;
     state.last_chat_area = Some(out.chat_area);
     state.last_chat_height = out.chat_area.height;

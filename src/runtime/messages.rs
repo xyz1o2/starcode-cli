@@ -227,6 +227,12 @@ pub enum StreamMessage {
     },
     /// 会话原生上下文已切换（或被拒绝）；与旧回合输出走同一条 FIFO 流。
     SessionRestoreFinished(Result<(), String>),
+    /// 后台代理暂停或关闭的回执（实际终态仍以后续 task-notification 为准）。
+    BackgroundAgentLifecycleResult {
+        task_id: String,
+        action: String,
+        result: Result<String, String>,
+    },
     RestoreCheckpointApplied {
         message_id: u64,
         checkpoint_id: String,
@@ -330,6 +336,8 @@ pub enum StreamMessage {
         /// 子消息；默认增量追加，完整累计快照由下面的标志区分。
         new_sub_entries: Vec<ChatEntry>,
         sub_entries_is_snapshot: bool,
+        /// 子代理终态/暂停交接报告（详情页顶部展示、可复制）。
+        handoff_summary: Option<String>,
     },
     /// 后台子代理停止请求处理结果。
     BackgroundAgentStopResult {
@@ -415,6 +423,25 @@ pub enum AgentRequest {
     /// 定向取消一个后台代理，不中断主代理的当前回合。
     StopBackgroundAgent {
         task_id: String,
+    },
+    /// 协作式暂停一个后台代理（在安全边界确认并保存检查点），完成后经 StreamMessage 回执与 task-notification 交付。
+    PauseBackgroundAgent {
+        task_id: String,
+    },
+    /// 永久关闭一个后台代理：传播取消、清理资源且绝不自动复活。
+    CloseBackgroundAgent {
+        task_id: String,
+    },
+    /// 从已结束或已暂停的子代理快照续派一个新任务 ID（保留原任务身份链与证据，旧任务 ID 不复活）。
+    ResumeBackgroundAgent {
+        task_id: String,
+        prompt: String,
+    },
+    /// 详情页直接输入触发的续派（保留图片等原生输入，回执返回新的 agent_id）。
+    ResumeSubagentFromDetail {
+        task_id: String,
+        input: crate::types::UserInput,
+        response: tokio::sync::mpsc::Sender<Result<String, String>>,
     },
     ListCheckpoints {
         message_id: u64,

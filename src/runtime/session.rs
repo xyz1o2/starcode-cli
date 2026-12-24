@@ -34,6 +34,13 @@ enum DeferredContextAction {
         description: String,
         response: mpsc::Sender<Result<crate::agent::subagent::runner::AsyncLaunchResult, String>>,
     },
+    /// 详情页对结束/暂停子代理的续派：与 `/subtask` 一样排到主回合结束后启动，
+    /// 避免用旧上下文克隆抢跑，回执返回新 agent_id。
+    ResumeSubagent {
+        task_id: String,
+        input: crate::types::UserInput,
+        response: mpsc::Sender<Result<String, String>>,
+    },
     /// 此项排在先到达的上下文变更之后，确保退出快照拿到本轮同步的原生消息。
     Shutdown {
         response: mpsc::Sender<Result<(), String>>,
@@ -126,6 +133,16 @@ pub async fn handle_streaming_request(
                     .await;
                 return StreamingRequestOutcome::Continue;
             }
+            Some(AgentRequest::ResumeBackgroundAgent { .. }) => {
+                // 关闭屏障：不再复活任何代理。
+                return StreamingRequestOutcome::Continue;
+            }
+            Some(AgentRequest::ResumeSubagentFromDetail { response, .. }) => {
+                let _ = response.try_send(Err(
+                    "Cannot resume a subagent after Shutdown has been requested.".to_string(),
+                ));
+                return StreamingRequestOutcome::Continue;
+            }
             Some(AgentRequest::RunSubtask { response, .. }) => {
                 let _ = response
                     .send(Err(crate::core::i18n::t1("ui.session.restore.worker_busy")))
@@ -177,6 +194,96 @@ pub async fn handle_streaming_request(
             let _ = response.try_send(result);
             StreamingRequestOutcome::Continue
         }
+        Some(AgentRequest::PauseBackgroundAgent { task_id }) => {
+            let result = match context.subagent_tasks.as_ref() {
+                Some(tasks) => tasks.lock().await.request_pause(&task_id).map(|requested| {
+                    if requested {
+                        "Pause requested; waiting for safe boundary confirmation.".to_string()
+                    } else {
+                        "Task is not currently running (already paused, finished, or closed)."
+                            .to_string()
+                    }
+                }),
+                None => Err("Background task registry unavailable".to_string()),
+            };
+            let _ = context
+                .tx
+                .send(StreamMessage::BackgroundAgentLifecycleResult {
+                    task_id,
+                    action: "pause".to_string(),
+                    result,
+                })
+                .await;
+            StreamingRequestOutcome::Continue
+        }
+        Some(AgentRequest::ResumeSubagentFromDetail {
+            task_id,
+            input,
+            response,
+        }) => {
+            deferred
+                .pending_context_actions
+                .push_back(DeferredContextAction::ResumeSubagent {
+                    task_id,
+                    input,
+                    response,
+                });
+            StreamingRequestOutcome::Continue
+        }
+        Some(AgentRequest::ResumeBackgroundAgent { task_id, .. }) => {
+            let _ = context
+                .tx
+                .send(StreamMessage::BackgroundAgentLifecycleResult {
+                    task_id,
+                    action: "resume".to_string(),
+                    result: Err("Main session is busy; retry resume after this turn finishes (or use /subagent resume while idle).".to_string()),
+                })
+                .await;
+            StreamingRequestOutcome::Continue
+        }
+        Some(AgentRequest::CloseBackgroundAgent { task_id }) => {
+            let result = match context.subagent_tasks.as_ref() {
+                Some(tasks) => {
+                    let mut guard = tasks.lock().await;
+                    let closed = guard.close_task(&task_id);
+                    let needs = guard
+                        .get(&task_id)
+                        .is_some_and(|t| !t.is_executing() && t.status.is_none());
+                    drop(guard);
+                    if needs {
+                        if let Some(cfg) = context.mcp_control.as_ref() {
+                            // 使用与 TaskStop 相同的确定性关闭交接构造路径。
+                            let config = cfg.clone();
+                            let task_id_for_close = task_id.clone();
+                            tokio::spawn(async move {
+                                crate::core::tools::task_management::close_inactive_task_and_notify(
+                                    std::sync::Arc::new(config),
+                                    &task_id_for_close,
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                    closed.map(|ok| {
+                        if ok {
+                            "Task closed permanently.".to_string()
+                        } else {
+                            "Task was already closed.".to_string()
+                        }
+                    })
+                }
+                None => Err("Background task registry unavailable".to_string()),
+            };
+            let _ = context
+                .tx
+                .send(StreamMessage::BackgroundAgentLifecycleResult {
+                    task_id,
+                    action: "close".to_string(),
+                    result,
+                })
+                .await;
+            StreamingRequestOutcome::Continue
+        }
         Some(AgentRequest::StopBackgroundAgent { task_id }) => {
             let result = if task_id.starts_with("mcp:") {
                 match context.mcp_control.as_ref() {
@@ -210,6 +317,9 @@ pub async fn handle_streaming_request(
             // 不直接丢掉 outer stream：它负责接收 agent loop 的最终 session_messages。
             // 保持 drain，等取消后的 Done 抵达再让 worker 统一收尾。
             context.abort_flag.store(true, Ordering::SeqCst);
+            if let Some(tasks) = context.subagent_tasks.as_ref() {
+                tasks.lock().await.shutdown_all();
+            }
             deferred
                 .pending_context_actions
                 .push_back(DeferredContextAction::Shutdown { response });
@@ -578,6 +688,18 @@ pub async fn apply_deferred_context_actions(
                 let result = agent
                     .spawn_forked_background_subtask(task, description)
                     .await;
+                let _ = response.send(result).await;
+            }
+            DeferredContextAction::ResumeSubagent {
+                task_id,
+                input,
+                response,
+            } => {
+                let description = format!("Follow-up on {task_id}");
+                let result = agent
+                    .resume_background_subagent(&task_id, input, description)
+                    .await
+                    .map(|launch| launch.agent_id);
                 let _ = response.send(result).await;
             }
             DeferredContextAction::Shutdown { response } => return Some(response),

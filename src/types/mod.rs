@@ -128,6 +128,7 @@ pub enum AgentTaskStatus {
     Background, // 异步后台运行
     Rejected,   // 用户拒绝授权（对标 renderToolUseRejectedMessage）
     Killed,     // 主动停止，区别于执行失败
+    Paused,     // 安全边界暂停，保留检查点可续跑，不是终态成功也不是取消
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -888,6 +889,9 @@ pub struct StreamingChunk {
     /// 后端报告的终态耗时；旧生产者可以不提供。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_duration_ms: Option<u64>,
+    /// 子代理终态/暂停交接包摘要（可操作的完整纯文本，供详情页直接展示与复制）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_handoff_summary: Option<String>,
     // ============================================
 }
 
@@ -1038,6 +1042,7 @@ impl StreamingChunk {
             agent_tool_use_count: Some(payload.tool_use_count),
             agent_tokens: Some(payload.tokens),
             agent_duration_ms: payload.duration_ms,
+            agent_handoff_summary: payload.handoff_summary,
             agent_is_async: Some(payload.is_async),
             agent_is_resolved: Some(payload.is_resolved),
             agent_is_error: Some(payload.is_error),
@@ -1102,6 +1107,8 @@ pub struct AgentTaskUpdatePayload {
     pub originating_tool_call_id: Option<String>,
     /// 统一运行身份；用于通知透传与回绑。
     pub run_id: Option<crate::core::run_identity::RunId>,
+    /// 子代理终态/暂停交接包摘要（完整 Markdown/纯文本报告，不是进度条目）。
+    pub handoff_summary: Option<String>,
 }
 
 impl AgentTaskUpdatePayload {
@@ -1125,6 +1132,7 @@ impl AgentTaskUpdatePayload {
                 | AgentTaskStatus::Failed
                 | AgentTaskStatus::Rejected
                 | AgentTaskStatus::Killed
+                | AgentTaskStatus::Paused
                 | AgentTaskStatus::Background
         );
         self.is_error = matches!(status, AgentTaskStatus::Failed | AgentTaskStatus::Rejected);
@@ -1171,6 +1179,11 @@ impl AgentTaskUpdatePayload {
     }
 
     /// 提供同一任务的完整累计快照；空快照也表示清空，而不是无更新。
+    pub fn with_handoff_summary(mut self, summary: impl Into<String>) -> Self {
+        self.handoff_summary = Some(summary.into());
+        self
+    }
+
     pub fn with_sub_entries_snapshot(mut self, entries: Vec<ChatEntry>) -> Self {
         self.new_sub_entries = entries;
         self.sub_entries_is_snapshot = true;
@@ -1720,6 +1733,7 @@ pub fn is_safe_query_tool(tool_name: &str) -> bool {
             | "TaskList"
             | "TaskUpdate"
             | "TaskOutput"
+            | "TaskStop"
             | "McpListServers"
             | "McpListTools"
             | "McpSearchTools"

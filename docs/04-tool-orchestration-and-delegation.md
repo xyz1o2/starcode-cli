@@ -301,3 +301,276 @@ cargo test --lib agent::subagent::runner::tests -- --test-threads=1
 - Anthropic 官方工程文章：[How we built our multi-agent research system](https://www.anthropic.com/research/multi-agent-research-system)（2025-06-13）。委派需包含目标、输出格式、工具/来源指引与清晰边界；研究系统的具体代理数量并非 StarCode 的默认并发配置。
 - 本地 `.study/study_or_copy_projects/claude-code-main/`：README 标明为第三方 Claude Code Best（CCB）复原工程，manifest 版本 `2.8.2`，不是官方公开源码。当前未找到根目录 LICENSE，不搬运其源码。
 - 只读核实路径：`AgentTool.tsx` 的工具提示入口调用 `getPrompt`；同目录 `prompt.ts` 的 `Writing the prompt` 段强调自包含背景、已知/排除信息与具体任务。仅借鉴公开行为原则，以 Rust 现有 runner、schema 与流式循环独立实现；未运行参考项目或执行其嵌套指令。
+
+
+### 7. 主代理与 Explore 的边界、生命周期和可靠结果交接（本轮闭环）
+
+#### 7.1 故障根因（已在本轮追踪与测试确认）
+
+owner 看到的 `Trace LLM retry paths · Explore`（Max turns reached，partial final summary retained）和 `Audit non-LLM HTTP retries · Explore`（Max turns reached，final summary could not complete within the turn budget）并不是 SDK 把轮数上限写死导致的“无解宿主限制”，而是 StarCode 交接链路在以下位置叠加断链：
+
+1. **前台 `Agent` 失败只给 UI 一句短原因，工具 `llm_content` 与状态字段不可靠**：
+   `AgentToolInvocation` 同步路径原先在 `Ok` 时把 `llm_content` 设为 `None`；失败时把 runner 的错误文本放到 `llm_content`，但 `error` 触发 `ToolExecutor` 组装 `StructuredError` 显示串，且 UI 卡片只截断显示一行 `last_tool_info`。`TaskOutput` 对失败任务落盘的正文与 `SubagentTasks` 状态存在不一致风险。
+2. **轮数预算被额外非流式规划请求与重试偷走**：
+   `subagent_initial_input` 拼接后的 brief 超过 800 字符被 `Router::classify` 判为 `Complex`，`run_input_stream` 在首次模型调用前并发触发 `maybe_generate_auto_plan` 额外发一条非流式 planner 请求；预检阶段（语义路由/规划加载）对取消和暂停不敏感。
+   同时 `ToolCallBudget` 只限制工具次数不限制 provider 请求次数，重试/输出续写每次都在同一 `turn` 内发出额外请求；模型第 `max_turns` 轮被强制无工具后若返回工具调用或 `LlmResult::Retry`，`finish_budget_summary` 直接报错，没有正文就只剩一句 `final summary could not complete within the turn budget`。
+3. **`<task-notification>` 的接收边界漏洞**：
+   - 只在 `run_agentic_loop` 的 turn 起点 `drain_for_next_turn()` 注入；若主代理在后台子代理失败通知到达前已经结束（例如被中断、Max turns、超时放弃或用户空闲），通知躺在进程内队列里无人消费。
+   - `abandon_inflight()` 原先只清空 `inflight_ids`，迟到的通知仍会 `enqueue` 并可能把空闲 worker 或下一轮用户会话拉出一次无上下文准备的模型调用；`INFLIGHT_STALE_SECS` 到期直接从 `inflight_ids` 删除而不产生任何终态状态包，主代理永远不知道发生了什么。
+   - `NotificationQueue::enqueue` 原先只在 `notified_ids`（已 drain）里查重，尚未 drain 的重复入队会重复进 pending（双写）。
+4. **同步子代理不在 `SubagentTasks` 注册表中登记**：
+   `StarAgentRunner::run_with_task_control` 原先只在 `tasks: Some(...)`（后台）时登记取消/输入句柄；同步 `Agent` 调用时 `TaskStop`、Ctrl+C 定向停止、TaskOutput 都拿不到它的真实句柄。`resume_background_subagent` 和同步 UI 续跑此前没有接入任何 UI/命令入口（`resume_background_subagent` 只有测试调用点）。
+5. **取消、暂停、超时与关闭语义混杂**：
+   - 超时原先没有独立的墙钟预算，只靠 300s 流静默超时 + 1800s 工具 watchdog；工具 watchdog 一旦超时直接 drop 子代理 future，既丢 partial 也丢会话快照。
+   - `SubAgentErrorKind` 只有 `Stopped` 表达所有非失败中断，取消、暂停、关闭无法区分；`shutdown_request` 在 `SendMessage` 中被硬编码映射成 `TaskAssignment` 普通文本消息，完全不传播取消！
+6. **环境阻断（非本轮代码缺陷，已用隔离配置规避）**：
+   本机 `C:\Users\Administrator\.star\extensions\star-extension.json` 内容是损坏的 7 字节 `{broken`（mtime 2026-12-23 06:31:25），另有真实用户 `~/.star/hooks.json` 中的 `PermissionRequest`/`PreToolUse` hook。它们导致本地 mock 测试中 `PreToolUse` hook 引擎报错并拦截只读 `Read` 工具，使 `turn_budget_*` 和 `background_stop_*` 测试在原样环境下超时或缺工具结果。验证时使用独立 `STAR_CONFIG_DIR` 临时目录隔离，不修改真实用户文件。
+
+#### 7.2 职责表（main ↔ 子代理）
+
+| 职责 | main（主代理 / 主会话） | 子代理（Explore / 其他类型） |
+| --- | --- | --- |
+| 目标与范围 | 理解用户目标、把大主题拆成单一问题、写清 `prompt`/`context`/`scope`、验收与排除项 | 只执行 brief 里的一个核心问题；缺边界时交回范围缺口，不自行扩展成全仓审计 |
+| 工具与权限 | 按类型匹配代理；可直接完成的 1–3 次查找自己做，不为小查询派子代理 | Explorer 仅只读检索工具（Read/Grep/Glob/LS/ReadManyFiles/CodebaseSearch/RepoMap/ProjectMap/NotebookRead）；所有子代理均禁止 Agent/Skill/WorkflowTool/AskUserQuestion，不可派生孙任务 |
+| 预算制定 | 设定或接受按类型默认轮数/时间/请求预算；失败后不盲目加大预算 | 在预算内收敛；预留末轮做无工具总结 |
+| 过程控制 | 选择前台（依赖答案时优先）或后台（可并行做独立工作时） | 接收安全边界暂停请求（`pause_requested`），在 turn/工具/流边界确认并保存检查点 |
+| 结果验收与收敛 | 收到状态包后核对 `status`；区分已验证事实、候选和未完成；决定是否 `resume` 补缺或向用户汇报限制 | 不自行宣布“任务已完成”（状态由 runner 裁决）；失败时仍把已有证据留在会话供 runner 提取 |
+
+#### 7.3 开启条件与结束条件、默认预算
+
+- **开启条件**：跨文件定位/追踪或独立多步骤交付物，且边界（起点、排除项、验收、停止条件）可写成一段自包含 brief；小范围已知路径读取由 main 自己做。
+- **前台 vs 后台**：
+  - 下一步依赖该答案 → 显式 `background: false`（前台同步，结果直接作为 `tool_result` 进入 main 上下文并返回给下一轮 provider 请求）。
+  - 有独立主线工作可并行推进 → `background: true`（后台，Explorer 仍默认后台）。后台启动后 main 若说 Done 且还有未终结子任务，会等待其通知（默认等待上限 `STAR_BG_WAIT_TIMEOUT_SECS` 600s），空闲 worker 期间到达的通知也会唤醒 main 消费。
+- **默认预算**：
+  - Explorer：`max_rounds=12`、`time_budget_secs=180`、`request_budget=24`（工具调用预算沿用 Explorer 的每轮 4 / 单工具 3 / 总 24，末轮保留无工具交接）。
+  - 其他类型：`max_rounds=50`、`time_budget_secs=600`、`request_budget=80`。
+  - 硬上限：`max_rounds <= 100`、`time_budget_secs` 限制在 `1..=1500` 秒（低于 1800s 工具 watchdog，避免 watchdog 强杀丢快照）。
+- **各自结束/暂停结果**：
+  - 完整答案：`status = completed`（必须有非空最终正文；空正文自动降级为 `failed`，绝不伪造成功）。
+  - 轮数耗尽：`status = max_turns`，`reason` 明确区分 `partial final summary retained` 与 `final summary could not complete within the turn budget`（或末轮返回工具调用/重试）。
+  - 请求或工具预算耗尽：`status = budget_exhausted`。
+  - 墙钟超时：`status = timeout`（不等同于用户取消，不打上 `cancel` 标志而误判）。
+  - 异常/panic：由 `catch_unwind` + 后台监督器兜底为 `status = failed`，读取最近一次安全边界记录的 `partial_messages` 生成部分成果与证据链，不发布旧会话冒充新快照。
+  - 取消：`status = cancelled`（`NotificationStatus::Killed`），传播到子代理模型流与工具批次。
+  - 暂停：`status = paused`（`AgentTaskStatus::Paused`），保留检查点与部分成果，不是成功也不是取消。
+  - 关闭：用户/主代理显式 `close` 后，不可逆标记 `closed=true`，传播取消并清理输入邮箱；永远不会自动复活，也不能 `resume`。
+
+#### 7.4 状态转换与交接包契约
+
+```text
+spawn / run
+  └─ Registered (Running, inflight 已登记)
+       ├─ 正常完成 + 非空正文      → Completed（保存 session 快照 + .txt/.json + 一次终态通知）
+       ├─ Max turns / Retry 失败    → MaxTurns（本地构造 handoff，不再调模型总结）
+       ├─ 工具/请求预算耗尽         → BudgetExhausted
+       ├─ 墙钟到期 / main 等待超时   → Timeout（超时取消流，保留最近安全边界 partial）
+       ├─ 异常 / panic              → Failed
+       ├─ 请求暂停 (pause) ──→ Pausing（暂停请求中，绝不提前声称已暂停）
+       │       ├─ 到达安全边界且无 cancel → Paused（原子保存 checkpoint，释放流，投递 paused 包）
+       │       └─ 期间到达 cancel/close   → Cancelled（取消优先，竞态裁决在 SubagentTasks 同一把锁下）
+       ├─ 请求取消 (stop/Abort/ESC) ──→ Cancelled（Cancelled/Killed 终态包）
+       └─ 显式关闭 (close) / 会话关闭 ──→ Cancelled + closed=true（永久不可恢复、不可 resume）
+```
+
+**`SubAgentHandoff`（定义于 `src/core/agents/mod.rs`）字段契约**：
+
+- 身份：`task_id`（本次执行唯一身份）、`attempt`、`origin_task_id`（续派链原始任务身份，不随 resume 改变）、`resumed_from`（直接来源 ID）。
+- 状态与原因：`status`（snake_case 状态枚举）与 `reason`（人类可读的真实失败/暂停原因）。
+- 成果：`partial_result`（末轮正文或中间助手说明，标明未经验证；无正文时明确写 `(none — task did not produce an acceptable conclusion; do NOT treat it as success)`），以及 `evidence`（直接从会话中真实执行的 tool result 提取，最多 12 条、总量约 6K 字符上限，不重跑工具、不编造）。
+- 收敛：`unfinished`（未完成范围）和 `next_step`（明确 `Agent(resume=...)` 或收敛动作）。
+- 预算与恢复：`turns_used`/`max_rounds`、`requests_used`/`request_budget`、`tool_use_count`、`total_tokens`、`duration_ms`、`checkpoint_saved`、`remaining_turn_budget`。
+
+**交付与去重保证**：
+
+- **不依赖失败子代理再调用一次模型**：`finish_budget_summary` 失败后 runner 直接从 `session_context_snapshot()` 与 `RunExitState::partial_messages` 本地组装 handoff。
+- **同步路径**：`AgentToolInvocation` 把完整 `handoff.render_for_main()` 放进 `ToolResult.llm_content` 和 `output`（`Agent` 已加入 `ToolResultBudget` 豁免列表，不被旧工具结果释放砍成 2KB），main 下一轮 provider 请求必然看得到；`ToolResult.data` 另附结构化 `handoff` JSON。main 的 `LoopState.consecutive_failures` 不把 `Agent`/`TaskOutput`/`TaskStop` 工具返回的子任务未完成当作 main 自身工具故障。
+- **后台路径**：唯一终态入队一次 `TaskNotification`（`enqueue` 对 pending 和已 drain 的 task_id 双重去重）。lead 在 turn 边界统一 drain 注入 `<task-notification>`（合并相邻 user 消息保持协议交替），UI 同时收到非成功终态的状态行与可见提示。已放弃等待（abandoned）的迟到通知不再偷偷触发新 main turn，但仍持久化到 `TaskOutput`。
+- **快照与持久化**：终态和暂停都会落盘 `.txt`（渲染后的交接包）和 `.json`（`StoredTask` 保持 `version: 1` 向后兼容，新增字段带 `serde(default)`），`TaskOutput` 在通知消费后、跨进程重启后仍可查询完整 handoff 与 `next_actions`。
+
+#### 7.5 暂停与继续的真实语义（不做过度承诺）
+
+- **暂停（pause）**：协作式安全边界确认。请求发出后，若子代理在工具边界或 turn 起点，立即停止派发新工具/新输入并确认暂停；若卡在长时间模型流或退避中，600ms 宽限后通过独立的 `abort_stream` token 打断当前流回到 `TurnResult::Error` 边界确认暂停（不污染用户的 `abort_flag`）。
+  - 确认暂停的条件是 `tasks.mark_paused` 原子检查 `!cancelled && !closed && status.is_none()`，若确认前收到取消或关闭，取消获胜。
+  - 暂停后输入队列关闭，`send_input` 拒绝投递；本地实例退出执行，不在后台空转等待。
+- **继续（resume）**：通过 `Agent(resume="<paused_task_id>", prompt="<剩余缺口>")` 或用户 `/subagent resume <id> [prompt]` 启动一个**新的 task_id**，但在 handoff 中记录 `origin_task_id = 原任务 ID`。
+  - **不重置预算**：当源任务处于已暂停状态（内存或持久化 `.json` 中 `paused=true`），resume 自动继承原 `max_rounds_budget` 与 `request_budget_total`，从中扣除已累计消耗的轮数和请求数，只给本次运行分配**剩余预算**；同时恢复原生会话上下文（含已完成的工具结果，无需重跑工具）。
+  - **不并发双跑**：`SubagentTasks::is_lineage_executing_except` 检查源任务本身及同一 `resumed_from_task` 链上的任何仍在执行的任务；源任务或其续派仍在运行时，任何新的 resume 都会被预检拒绝。已暂停实例自身的输入队列已关闭，因此不会有两条执行体共享同一个实例 ID 并发跑。
+- **明确不承诺的能力**：
+  - 不恢复半截 HTTP 响应、半个 token 流或进程调用栈（被打断的当前模型响应作废，续跑时基于已落盘消息由 provider 重新生成）。
+  - 进程崩溃（SIGKILL / 断电）时只能恢复**最后一次已保存快照**（暂停检查点或此前终态快照），不保证崩溃瞬间未落盘的内存状态。
+  - 子代理执行被暂停打断的那一轮工具结果若在会话中缺失，由既有的 tool sequence repair 补齐合成占位 tool 响应，保证 provider 协议不报 400。
+
+#### 7.6 用户在真实入口怎么操作
+
+| 操作 | 斜杠命令 / 键盘入口 | 模型工具入口 | 语义 |
+| --- | --- | --- | --- |
+| 查看状态/部分成果 | `/list-agents`（或 `/list-agents all`）、`/subagent status [task_id]`、`/subagent help` | `TaskOutput(task_id)` | 显示 lifecycle、status、部分成果摘要和可执行动作 |
+| 暂停（安全边界） | 后台代理选择器焦点在代理行上按 `P`；详情页内按 `Alt+P`；`/subagent pause <task_id>` | `TaskStop(task_id, pause=true)` | 回执明确说明尚未暂停；到安全边界后收到 `status="paused"` 通知与 UI `Paused` 状态 |
+| 继续（保留预算/证据） | 选择器焦点行按 `R`（详情页内打字请以 Alt+R 触发不带输入的续派，或直接在详情输入框打字按 Enter）；`/subagent resume <task_id> [剩余问题]` | `Agent(resume="<task_id>", prompt="<剩余缺口>")` | 新 task_id + 原 `origin_task_id`；从已暂停任务续派时继承剩余轮数/请求预算与检查点，失败/结束任务续派保留原生上下文与证据；拒绝并发双跑 |
+| 取消 | 详情页 `Ctrl+C`（既有定向停止，不取消 main）；选择器按 `S`/`X`；`/subagent stop <task_id>` | `TaskStop(task_id)` 或 `SendMessage` 定向 `shutdown_request` | 传播取消到子代理模型流和工具；收到 `cancelled` 通知后才算真正停止 |
+| 永久关闭 | 选择器焦点行按 `C` 或详情页按 `Alt+C`；`/subagent close <task_id>` | `TaskStop(task_id, close=true)` | 传播取消、关闭邮箱、标记 `closed=true` 与持久化；之后不能 `resume`、不会自动复活 |
+| 收束 | `/subagent converge <task_id>` | main 直接读 handoff/`TaskOutput` 后向用户总结 | 请求取消子任务并让 main 立即基于已有证据收敛回答，区分已验证与未验证 |
+
+UI 改进要点：
+- `AgentTaskStatus` 新增 `Paused`（`Paused` 任务保留在选择器/详情入口中，不会自动退出详情，也不被迟到的 `Running` 进度帧复活）。**失败/结束/暂停的 Agent 卡片现在可通过点击或 `open_agent_view_from_entry` 重新打开详情**：详情顶部显示真实终态原因横幅，底部追加完整 `handoff` Markdown 报告（部分成果、工具证据、未完成项与建议下一步）；详情输入框提示当前是“输入追问以续派”（暂停或已结束）还是“只读”（已关闭/被拒绝），用户在已结束/暂停详情里直接打字按 Enter 会自动发起 `ResumeSubagentFromDetail`（空闲时立即执行、主回合运行中时排到回合结束后的 deferred 队列），返回新 task_id 的回执与 toast；裸字母不再被快捷键拦截，保证用户能正常输入任意追问文字。详情页内的显式无草稿控制快捷键改为 `Alt+P/R/X/C`。
+- 终态卡片 `last_tool_info` 显示真实受限原因（Max turns / Timeout / Budget exhausted）+ 部分成果首行摘要 + `Agent(resume=...)` 提示，不再是一句无解释的 `Failed`。
+- `<task-notification>` XML 字段做 `& < >` 转义，防止部分正文里的 `</task-notification>` 截断状态包注入。
+- worker 空闲时监控 `NotificationQueue.wakeup` 与 pending 计数，后台子代理在 main 回合刚结束后完成时也会自动唤醒 main 消费结果；会话/worker 退出（`Shutdown` / `SessionEnd` 前）会调用 `shutdown_background_subagents` 取消并短暂等待子任务收尾，headless `-p` 退出前同样清理后台子代理。
+- `SendMessage(message_type="shutdown_request")` 现在对具体后台子代理真实调用 `request_stop` 传播取消（广播目标明确拒绝，防止误杀全队）。
+
+#### 7.7 实现入口与接线位置
+
+- 状态包类型与渲染：`src/core/agents/mod.rs`（`SubAgentHandoff`、`HandoffStatus`、`SubAgentRunData`、`SubAgentRequest` 预算字段）。
+- 本地确定性状态包构造：`src/agent/subagent/handoff.rs`。
+- 运行退出共享状态与主会话取消清理：`src/agent/agent_core.rs`（`RunExitState`、`deliver_abandoned_subagent_timeouts`、`shutdown_background_subagents`）。
+- 前后台统一执行与终态裁决：`src/agent/subagent/runner.rs`（`run_with_task_control`、`run_inner`、`AsyncSubagentRunner::spawn_background` 监督包装）。
+- 循环预算、暂停与超时安全边界：`src/agent/agent_loop.rs`、`src/agent/agent_llm.rs`（`call_llm` 请求预算与 `deadline`/`abort_stream` select、`handle_llm_error` 有界重试闸）、`src/agent/agent_tool_process.rs`（工具批次执行前暂停门、不将 `Agent` 失败计入 main 失败预算）、`src/agent/agent_run.rs`（子代理跳过隐藏的非流式 auto-plan 请求、preflight 转发 `run_exit`）。
+- 任务表并发/关闭/暂停仲裁：`src/agent/subagent/tasks.rs`、`src/agent/subagent/session.rs`（`save_checkpoint` 覆盖式原子写、`closed` 持久化标记）、`src/agent/subagent/notification.rs`（去重、abandoned 隔离、UI payload）。
+- 工具与控制入口：`src/core/tools/agent_tool.rs`（同步/后台交接返回与父级深度/范围传递）、`src/core/tools/task_management.rs`（`TaskStop` 的 `pause`/`close`、`TaskOutput` 状态包）、`src/core/tools/cross_agent.rs`（`shutdown_request` 真实取消传播）、`src/runtime/control_requests.rs`、`src/runtime/session.rs`、`src/runtime/messages.rs`、`src/ui/services/worker.rs`。
+- 提示词：`tool-description-runagent.md`、`system-prompt-task-agent-usage.md`、`system-prompt-explorer.md`（注意运行时 `STAR_PROMPT_DIR` → `~/.starcode/prompts/` → `./.star/prompts/` 目录若存在同名覆盖文件，需同步更新或移除覆盖）。
+
+#### 7.8 尚未实现或明确保留的边界
+
+1. **SDK 轮数上限不是故障本身**：没有把 Explore 的默认 `max_rounds` 无限调大，也没有把 `Max turns reached` 标成成功；它仍然是一个受限结果（`status="max_turns"`），main 必须如实汇报或做有界补缺。
+2. **墙钟超时的精确粒度**：超时使用 `tokio::time` deadline 与 `abort_stream` 取消在途 HTTP 流和退避 sleep；但若某个自定义第三方工具内部完全忽略 `abort_signal` 且长时间阻塞在同步代码里，只有它回到工具边界才会响应（工具 watchdog 1800s 仍是最后兜底）。
+3. **跨进程续跑（重启后 resume）**：终态和暂停检查点均已落盘（`.json` session + `AgentSession`），`Agent(resume=...)` 在当前进程内可恢复；CLI 进程重启后目前没有专门的交互命令直接浏览并恢复上一个进程的后台子代理列表（跨进程 `TaskOutput` 读取已支持）。用户跨会话恢复主会话后，可用 `Agent(resume="<已结束 task_id>")` 在会话工作目录与项目一致时恢复对应项目的子代理快照。
+4. **多轮输入下的累计预算**：`SendSubagentInput` 发送给仍在运行的子代理的补充输入受 `rounds` 累计上限约束（`used_turns >= rounds` 时拒绝继续开新回合并以 `max_turns` 收尾）；但 `SubagentTasks` 的 `send_input` 入队回执只代表已入队，最终消费时若预算已耗尽会在交接包的 `unfinished` 中说明。
+5. **不承诺消除所有网络错误**：重试、fallback、网关 5xx/429 仍可能发生；本轮修的是生命周期与结果交接闭环——无论网络或模型失败多少次，main 都必须拿到真实状态、已有证据和明确的下一步，而不是只有面板日志。
+
+#### 7.9 本轮离线验证记录
+
+所有测试均在独立 `TEMP` target 目录（`CARGO_TARGET_DIR`）运行，并通过 `STAR_CONFIG_DIR` 指向空临时目录隔离本机 `~/.star` 下的损坏 `extensions/star-extension.json` 与用户自定义 `hooks.json`（不修改真实用户配置）。provider 全部由 127.0.0.1 本地 SSE 模拟服务提供，未调用真实模型。
+
+- `cargo check --workspace --all-targets --locked`：exit 0（仅既有 `hooks/runner.rs` 的 `armed` / `run_one_hook` dead_code 提示）。
+- `cargo fmt --all -- --check`：exit 0。
+- CI 阻塞 clippy（`cargo clippy --workspace --all-targets --locked --offline -- -D clippy::await_holding_lock -D clippy::await_holding_refcell_ref`）：exit 0。
+- `cargo test --workspace --doc`：exit 0（0 passed，3 ignored，无实际执行的 doctest）。
+- 新增故障注入与生命周期集成测试 `agent::subagent::handoff_tests`（10 项，全部通过）：
+  1. `max_turns_with_partial_summary_reaches_main_tool_result_and_next_provider_request`：真实 `StarAgent` main 循环调同步 Explore，末轮总结保留 partial 但仍 `status=max_turns`；断言 main 的 `session_context_snapshot` 与下一次发往 provider 的请求体都包含 `max_turns` 交接包与 partial/evidence，且 main 自身正常收敛。
+  2. `max_turns_without_partial_and_final_summary_retry_explicitly_report_no_conclusion`：流式断流触发 `LlmResult::Retry` 导致末轮总结无法完成，精确复现 `Max turns reached; final summary could not complete within the turn budget`；断言 `partial_result` 为空时明确写出“未完成、无可验收结论，不得当成成功”，同时首轮工具证据仍在 handoff 中。
+  3. `background_explorer_max_turns_delivers_task_notification_to_main_and_main_converges`：后台 Explore 默认后台启动、Max turns 后只投递一次 `<task-notification><status>max_turns</status>` 进 main 会话与 provider 请求，main 等待后收敛汇报未完成范围。
+  4. `wall_clock_timeout_preserves_partial_tool_evidence_and_delivers_timeout_handoff`：墙钟超时（2s）打断在途挂起流，交付 `status=timeout` 而非取消或成功，保留第 1 轮工具证据且超时后不再发出新请求。
+  5. `pause_saves_checkpoint_rejects_new_work_and_resume_keeps_budget_and_evidence`：暂停回执明确“尚未暂停”，确认后 `status=paused`、`checkpoint_saved=true`、拒绝暂停后新输入、不派发新请求；`resume` 继承 `origin_task_id` 与原会话证据、剩余轮数预算不重置回 8、不重复首轮 Read 工具调用。
+  6. `main_cancel_propagates_to_sync_child_and_delivers_cancelled_tool_result`：main 取消传播到同步子代理并快速终止其挂起请求，main 的 `tool_result` 收到 `cancelled` 状态包且子代理无重试请求。
+  7. `close_is_irreversible_resume_rejected_and_pause_close_race_consistent`：关闭后内存和持久化快照均 `closed=true`，同步和后台 `resume` 均被拒绝且 0 次模型请求；50 轮完成/暂停/取消/关闭随机时序竞态保证取消/关闭优先且状态不回退、通知不双写。
+  8. `explorer_schema_and_execution_block_writes_and_nested_agent_spawning`：模型尝试调用 `Agent`/`Write`/`Bash` 全部被 schema 与执行双层拦截、不写文件、不发非流式 planner 隐藏请求，Explorer 在知情后交接。
+  9. `task_stop_cancel_on_background_task_emits_killed_notification_once_with_handoff`：`TaskStop` 取消后台子代理后只收到一次终态通知，`status=cancelled`，handoff 保留首轮工具证据，`TaskOutput` 与 `SubagentTasks` 状态一致。
+  10. `concurrent_resume_of_same_running_source_is_rejected_without_double_work`：源任务的续派还在运行时，对同一来源的第二次 resume 被明确拒绝（不并发双跑），取消后无残留模型请求。
+- 另新增 `tasks` 暂停/取消/关闭仲裁、`notification` 状态包与 XML 转义/去重、`bg_agent` 选择器 `P/R/X/C` 控制请求、`extended` `/subagent` 命令分发、`cross_agent` 定向 `shutdown_request` 真实取消传播等单元测试。
+- 全量 `cargo test --lib -- --test-threads=1`（隔离 `STAR_CONFIG_DIR`）实际运行 **3481 passed / 5 failed / 7 ignored，exit code 101，耗时 185.20s**，不是全绿。5 项失败均与本改动无关且属于 Windows 工作树既有基线问题：
+  - `ui::components::chat_input::tests::{snapshot_bash_prefix, snapshot_command_prefix, snapshot_default_placeholder, snapshot_plan_single_line}`：仓库 HEAD 中只追踪了 `chat_input_bypass_multiline.snap`，这 4 个 `.snap` 基线文件在 HEAD 中缺失（`git ls-tree` 已核实），测试按快照规则首次自动新建 `.snap` 并打印提示后报错。测试自动生成的 4 个未追踪 `.snap` 已删除，未擅自提交基线。
+  - `tools::search::tests::missing_search_paths_fail_without_searching_the_working_directory`：期望路径串为 `/missing/directory`，Windows 实际返回 `\missing\directory`，纯路径分隔符断言差异（文件未改动）。
+- 补充定向测试退出码记录：`cargo test --lib agent::subagent -- --test-threads=1` 在最终代码上 **82 passed, 0 failed，exit code 0**；`cross_agent` 2 项测试 exit code 0；`cargo check --workspace --all-targets --locked` exit code 0；CI clippy（含 `-D clippy::await_holding_lock -D clippy::await_holding_refcell_ref`）最终运行 **exit code 0**。
+
+
+#### 7.10 易用性收尾：失败/暂停详情可打开、交接报告可见、输入即续派（本轮第二项）
+
+**选中问题与真实入口证据**：在 §7 的交接状态包落地后，状态包虽然进了 main 模型上下文、`.json` 落盘和 `last_tool_info` 卡片摘要，但普通用户在 TUI 上仍面临三个直接断点：
+
+1. 点击已结束/已失败 Agent 卡片毫无反应：`open_agent_view_from_entry`（`src/ui/state/store/mod.rs`，由 `src/ui/events/mouse.rs` 点击处理调用）原来只允许 `Running | Background`（上一轮加上 `Paused`）打开详情，失败/完成/取消卡片点击直接返回 `false`。
+2. 即使进入详情（例如暂停时）也只能看到工具调用列表 `sub_entries`：非 `sub_entries.is_empty()` 时表头连 `last_tool_info`（失败原因）都不显示，完整的 `SubAgentHandoff`（部分成果、工具证据、未完成范围与下一步）没有进入 UI 载荷 `StreamingChunk.agent_handoff_summary` / `AgentTaskInfo.handoff_summary`。
+3. 详情页输入对已结束/暂停任务是负体验：输入框显示只读提示 `Agent transcript (read-only)`，但用户打字按 Enter 仍走 `submit_subagent_input` → `SubagentTasks::send_input`，报 `Task ... is no longer accepting input`。此外上一轮在详情页拦截空输入下的裸字母 `p/r/x/c` 作为快捷键，导致用户无法输入以这些字母开头的追问（如 `remaining: ...`、`please check ...`）。
+
+**本轮最小闭环改动**：
+
+- **详情可打开**：`open_agent_view_from_entry` 改为优先打开组内仍在运行的成员；若组内或单卡都是已结束/暂停的后台子代理，则允许打开其详情（`Rejected` 与用户拒绝的任务除外；`BashTask` 走原日志逻辑）。
+- **交接报告与原因横幅真实显示**：
+  - `TaskNotification::ui_payload()` 对带子代理状态包的通知调用新增的 `SubAgentHandoff::render_for_detail()`（Markdown 格式：Status、Reason、部分成果 Findings、Collected evidence、Unfinished、Next step），通过 `AgentTaskUpdatePayload.handoff_summary` → `StreamingChunk.agent_handoff_summary` → `StreamMessage::AgentTaskUpdate.handoff_summary` → `AgentTaskUpdateArgs` → `AgentTaskInfo.handoff_summary` 传递；终态/暂停的 `ui_payload` 更新不会清空已有摘要（迟到的进度帧沿用 `prior.handoff_summary`）。
+  - `render_teammate_header` 对 `Failed / Killed / Paused / Completed` 始终显示一行终态原因横幅（即使下面有工具转录）；`render_teammate_view` 与缓存路径 `render_cached_teammate_view` 在文档尾部追加 `render_teammate_handoff_summary`（Markdown 排版）；卡片打开终态/暂停详情时首帧定位报告开头，选择器打开则从任务说明开始（滚动隔离与锚点的后续修复见 §7.11）。已同步更新不依赖旧键序的快照测试：`agent_task` 相关既有测试全部通过（未更新任何 `.snap`）。
+- **输入即续派，区分三种语义**：
+  - `detail_input_action`（`src/ui/app/logic.rs`）明确分类：
+    - 仍在运行且为后台代理 → `LiveQueueInput`（走原有 `SendSubagentInput` 队列，不打断当前请求）。
+    - 已暂停 / 失败 / 完成 / 已取消且未关闭的后台或子代理任务（排除 `BashTask`）→ `ResumeFromCheckpoint`：用户在详情输入框直接打字按 Enter，发送新协议消息 `AgentRequest::ResumeSubagentFromDetail { task_id, input, response }`，回执返回**新 task_id**。
+    - 已关闭（`closed_subagent_tasks` 或关闭回执）、`Rejected`、正在执行续派启动中（`pending_subagent_resume`）或 `BashTask` → `ExplainUnavailable`：给出明确 toast（例如关闭任务提示“已关闭，不能续跑；按 Esc 回主会话”），绝不报错 `not accepting input`，也绝不发送请求。
+  - **运行时入口**：
+    - 空闲 worker（`src/runtime/control_requests.rs::handle_request`）：直接调用真实的 `StarAgent::resume_background_subagent`（内部校验 closed/并发预算与快照），以 `response` 返回新 `agent_id`。
+    - 主会话运行中（`src/runtime/session.rs::handle_streaming_request`）：写入 `DeferredContextAction::ResumeSubagent` 推迟到主回合结束后的 `apply_deferred_context_actions` 执行（与 `/subtask` 相同的既有延迟上下文执行路径），用真实的 `StarAgent` client 启动，不抢跑克隆旧上下文；`Shutdown` 屏障显式拒绝并回执错误。
+  - **键盘与占位提示**：
+    - 详情页裸字母一律进入输入框草稿（修复 `remaining` / `please` 开头被快捷键吞掉的缺陷）；无草稿的控制快捷键改为 `Alt+P`（暂停）、`Alt+R`（不带草稿续派）、`Alt+X`（停止）、`Alt+C`（关闭）；选择器焦点（`bg_agent_selection`）下仍可直接按 `P/R/X/C`。
+    - 详情页 placeholder 按状态区分：运行中 `"Message this agent…"`；暂停 `"Paused — type to resume from checkpoint…"`；已结束/失败/已取消（未关闭） `"Ended — type to resume (new task ID)…"`；已关闭/拒绝/Bash `"Agent transcript (read-only)"`。
+    - 选择器提示更新为 `↑/↓ select · Enter view · P pause · R resume · X stop · C close`；上一轮 `notification.rs` 中误写的 `/agents resume` 更正为真实存在的 `/subagent resume`。
+
+**顺带修复的并发同源 resume 竞态（TOCTOU）**：
+在测试 `ResumeSubagentFromDetail` 的并发拒绝行为时发现：上一轮 `SubagentTasks` 的防双跑只在 `precheck_request`（后台任务 spawn 之后异步执行时）检查 `is_lineage_executing_except`。若两个同源 resume 几乎同时调用 `spawn_background`，两者都会先完成注册（`status=None`），随后在各自后台任务里互相看到对方处于 running 而双双拒绝（对称误判），或者原本在检查窗口外抢跑。本轮新增 `SubagentTasks::register_with_lineage_checked`（在同一把注册表锁内原子检查“源或同源续派是否仍在执行”，成功即插入带 `resumed_from_task` 的新执行条目，失败则调用 `record_rejected_attempt` 写入一条 `status=Failed`、无输入队列、不可运行的终态记录并投递一条明确的失败通知），从源头关闭 TOCTOU 窗口；`precheck_request` 只保留对未走注册器直接调用者的兜底检查。
+
+**验收边界与未支持**：
+- 支持：TUI 中打开失败/结束/暂停详情、查看完整交接报告与证据、在详情中输入追问一键续派（保留文字追问与图片透传；已结束任务图片附件目前仅透传给 `resume` 用户输入参数）、空闲与主回合进行中两种时序真实执行、并发同源 resume 严格只有一个能运行。
+- 未支持/限制：
+  - 从 `Failed`/`Completed`/`Killed` 来源续派属于“同类型新尝试”（新 `max_rounds` 使用类型默认值、轮数重新计数，但保留原生会话上下文与已收集证据，继承已累计 `requests_used` 供审计），只有从**已暂停**来源续派才继承扣减后的剩余轮数与剩余请求预算（与 §7.5 设计一致）。
+  - 详情页对 `Killed` 但未 `closed` 的任务允许续派（创建新 task_id，不复用旧执行体）；对已显式 `close` 的任务坚决拒绝续派。
+  - 若续派来源没有原生会话快照（例如进程被强杀且从未完成首轮、或外部手工构造的无快照卡片），`StarAgent::resume_background_subagent` 会返回明确错误 toast（`Cannot resume agent ...`），草稿保留在输入框中，不会误发成主会话用户消息。
+
+
+**本轮（§7.10）测试与门禁实测记录**（`CARGO_TARGET_DIR` 指向独立目录，`STAR_CONFIG_DIR` 指向临时空目录隔离本机损坏的 `star-extension.json`；注：第一轮使用的 C: 盘 TEMP target 在后期出现 C: 盘磁盘空间耗尽与混合路径分隔符缓存损坏，已切换到 `G:/orca_workspace/starcode/.cargo-target-explore-handoff` 独立 target 重新全量编译验证，该目录位于仓库外层未追踪目录，不进入 git）：
+
+- `cargo fmt --all -- --check`：exit 0。
+- `cargo check --workspace --all-targets --locked`：exit 0。
+- CI 阻塞 clippy（`cargo clippy --workspace --all-targets --locked --offline -- -D clippy::await_holding_lock -D clippy::await_holding_refcell_ref`）：exit 0。
+- 本轮新增/更新的核心入口测试（非 0 tests）：
+  - `agent::subagent::handoff_tests::failed_explore_card_opens_in_ui_shows_handoff_and_detail_input_resumes_from_saved_context`（1 passed，exit 0）：本地 SSE mock 跑真实后台 Explore Max turns → `handle_stream_chunk` / `handle_stream_update` 更新真实 `ChatState` → `open_agent_view_from_entry` 打开失败卡片 → `render_chat_lines` 渲染出 Max turns 横幅、部分成果 `FOUND retry_once` 与证据 `RETRY_FUNC_FOUND_AT_42` → 逐字符键入 `remaining: verify retry_backoff only`（断言裸字母不被快捷键吞掉）→ Enter 发送 `AgentRequest::ResumeSubagentFromDetail` → 真实 `StarAgent::resume_background_subagent` 执行并从原会话快照续出增量结论 `RESUMED_VERIFIED` → 回执 ack 后草稿清空 → `close` 后详情输入明确拒绝且不发送请求。
+  - `runtime::control_requests::tests::resume_subagent_from_detail_idle_and_deferred_both_launch_from_checkpoint`（1 passed，exit 0）：直接调用真实的 `handle_request`（空闲）与 `handle_streaming_request` + `apply_deferred_context_actions`（主回合忙时推迟）两条真实 runtime 路径，驱动本地 SSE 端点验证续派确实执行；同时验证“第一次续派仍在运行时对同一来源并发再发 resume”被立即/原子拒绝（`Failed` 终态、`partial_result` 为空、0 次额外模型请求）。
+  - `agent::subagent::tasks::tests::concurrent_atomic_lineage_reservations_allow_exactly_one_winner`（1 passed，exit 0）：32 轮 × 16 并发同源原子注册，恰好 1 个获胜，其余全部拒绝；关闭后的源原子注册直接返回 `Err`。
+  - `detail_input_action_covers_terminal_paused_running_closed_and_bash`、`alt_letter_actions_work_in_detail_view_without_stealing_typing`：状态分类纯函数与 Alt 快捷键/裸字母输入隔离测试。
+  - 既有 `ui::events::input`（129 passed，exit 0）、`ui::services::stream::tests`、`ui::components::chat_history`、`ui::components::chat_input`、`agent::subagent` 等回归全部通过（为既有 5 个 `subagent_detail_*` 测试补充了运行中 `active_agent_tasks` 条目以匹配“只有运行中实例才走 `SendSubagentInput`”的新语义）。
+- 全量 `cargo test --lib -- --test-threads=1`（跳过上述 5 项已核实 Windows HEAD 基线失败 `--skip snapshot_bash_prefix --skip snapshot_command_prefix --skip snapshot_default_placeholder --skip snapshot_plan_single_line --skip missing_search_paths_fail_without_searching_the_working_directory`）：**3487 passed / 0 failed / 7 ignored（5 filtered out），exit 0，181.99s**。上一轮本文件 §7.9 记录的不排除基线运行（当时未做本轮 UI 改动）为 3481 passed / 5 failed（exit 101）；本轮不宣称不排除基线时为全绿。
+
+#### 7.11 详情视口隔离与鼠标坐标一致性（2026-12-24 短上下文接续）
+
+本轮只接续滚动与鼠标问题，未重做 §7.9/§7.10 的交接、生命周期和续派实现。实际工作目录为 `G:/orca_workspace/starcode/explore-handoff`，分支保持 `xyz1o2/explore-handoff`；启动检查 `orca terminal list --json` 返回 0 个终端，因此没有旧 Orca 测试终端可接续。保留全部既有未提交文件及新文件，没有切分支、创建工作区、提交、推送或合并；成果仍未合入 `sc-dev-m`。
+
+**核实后的缺陷与最小修复**：
+
+- 既有 `terminal_handoff_ux_tests` 两项仅打印复现信息、未断言行为，不能视为验收。将它们改为真实 `draw_ui` + `handle_key_event` + `handle_mouse_event` 断言，并补充矩阵测试。主视图 `scroll=54 / auto_follow=false` 开详情后，详情不再继承主滚动；退出（Esc、选择器 Enter、子任务首次终态自动返回）恢复主会话原 scroll/auto_follow。
+- `ChatState::enter_teammate_view` 首次进入保存主 scroll、auto_follow、总行数与新消息提示；切换其他详情不覆盖主视图快照，详情初始 scroll=0、auto_follow=false。`exit_teammate_view` 恢复并取走快照，不清除打字机进度或主会话条目缓存。
+- 卡片打开已结束/暂停且有报告的详情设置一次性报告锚点；`render_page` 按首帧实际内容宽度（始终少一列给 scrollbar）计算报告起点，`draw_ui` 落库后清除锚点。长工具转录后第一眼可见报告**开头**，不是报告末尾；选择器/Enter 入口仍从任务说明开始，重新点卡片重新定位报告。没有报告的卡片从说明开始。
+- `map_mouse_to_chat_position` 将详情视为条目 0 的整份文档，row 使用 `scroll + 屏幕相对行号`，不读主 `last_item_heights`。普通详情点击禁止执行主会话卡片/工具/thinking 的折叠操作；拖选越出视口或落到内容末尾下方时钳到详情末行。`selection::entry_rendered_lines` 采用与实际绘制完全一致的内容宽度，避免窄视口复制重新折行导致错拼。
+- 主流 `Start` 不再改动当前详情的 auto_follow；任务进度更新不再用主 `virtual_list` 夹取详情 scroll；删除隐藏主历史条目不再覆盖详情总行数/scroll。首次终态自动退出保留既有行为，但不强制将原本向上阅读的主会话改为 auto_follow=true。确认卡仍按既有安全规则退出详情并显示主确认，不改权限链路。
+
+**确定性验收与实际退出码**（全部单线程，不更新或接受快照）：
+
+| 本轮实际命令 | 实测结果 |
+| --- | --- |
+| `cargo test --lib terminal_handoff_ux_tests -- --test-threads=1` | **5 passed / 0 failed**，exit 0；真实 TestBackend 绘制和事件入口，非人工 TTY |
+| `cargo test --lib ui::services::stream::tests -- --test-threads=1` | **104 passed / 0 failed**，exit 0；包含新增隐藏主条目删除不夹取详情视口回归 |
+| `cargo test --lib ui::events::input -- --test-threads=1` | **129 passed / 0 failed**，exit 0 |
+| `cargo test --lib ui::state::store::tests -- --test-threads=1` | **36 passed / 0 failed**，exit 0 |
+| `cargo test --lib ui::events::mouse::tests -- --test-threads=1` | **42 passed / 0 failed**，exit 0 |
+| `cargo test --lib ui::selection::tests -- --test-threads=1` | **8 passed / 0 failed**，exit 0 |
+| `cargo test --lib teammate_view -- --test-threads=1` | **18 passed / 0 failed**，exit 0；含缓存/非缓存文档等价 |
+| `cargo test --lib resume_subagent_from_detail -- --test-threads=1` | **1 passed / 0 failed**，exit 0；真实空闲/deferred runtime 接本地 SSE mock |
+| `cargo test --lib failed_explore_card_opens_in_ui -- --test-threads=1` | **1 passed / 0 failed**，exit 0；真实 StarAgent 后台失败、详情输入、检查点续派链路，本地 SSE mock |
+| `cargo fmt --all -- --check` | 最终 exit 0（首次检查 exit 1，随后只格式化相关 Rust 文件） |
+| `cargo check --workspace --all-targets --locked` | 最终 exit 0，0 errors；保留 2 条 Windows 既有 hook dead-code 警告（`armed`、`run_one_hook`） |
+| `git diff --check` | exit 0 |
+
+测试矩阵覆盖 44/120 列、Completed/Paused、主 auto_follow=false/true 共 8 组；另有 80 列长报告。断言卡片报告起点、PageUp/PageDown 往返、Ctrl+End 到尾/Ctrl+Home 到首（裸 End/Home 仍保留编辑输入语义）、宽窄重排、退出后原位置、重新打开、选择器 Enter 切换，以及非零 scroll 下中文宽字符/折行正文复制与屏幕一致、点击不穿透、拖选末行钳制、主 stream Start/任务更新不改变详情视口。开发中曾出现测试夹具错误（空白行复制预期、TestBackend 宽字符续占位和 scrollbar 被当正文、遗漏 await/私有入口不可访问）；均修正为真实入口和正确屏幕提取后重新运行，未以早期失败或打印日志宣称通过。`cargo test --lib subagent_resume` 实际为 **0 tests**，不计为续派验收；上表两项非零 SSE 回归才是续派证据。
+
+**TTY 与剩余限制**：本轮没有可靠建立独立 Orca TTY + 隔离配置 + 本地 mock 端到端冒烟，明确记为**人工/PTY TTY 未验证**。TestBackend 验证真实绘制与事件逻辑，但不证明 ConPTY/crossterm 的实际鼠标编码、终端剪贴板或肉眼画面；本地 SSE mock 测试内部隔离 `STAR_CONFIG_DIR`，未调用付费模型，也未修改真实用户配置。详情重新进入按入口策略重置，不持久保存每个任务历史阅读位置；活动任务首次终态仍自动回主会话。退出后遇到终端尺寸改变或主历史实际增删，原 scroll 会由正常渲染范围夹取，不能承诺像素锚点跨重排不变。本轮未跑全量套件，不隐藏或接受 §7.9 的 Windows 五项基线失败，未修改任何 `.snap`、依赖或用户配置，未删除缓存。Bash 审批与 conger→bream 继续暂缓。
+
+#### 7.12 主会话失败交接的直接入口（2026-12-24，低内存定向回归已验收，TTY 与额外边界保留）
+
+**独立复核与选中缺口**：本轮从 `NotificationQueue::drain_for_next_turn` → `agent_loop` 注入 main 消息并发出 `AgentTaskUpdate` → `runtime/stream_chunks.rs` → `ui/services/stream` → 主聊天卡片/后台选择器追踪。没有预设交接包缺失：现有代码已经保留 Max turns/失败/暂停的原因、partial 有无、未完成范围和详情 Markdown，也已有详情输入续派。真正的入口缺口是 `background_agent_rows()` 排除了所有 Failed 任务，而同组仍有 Running/Background 成员时 `open_agent_view_from_entry()` 固定优先打开运行成员；失败成员既不在可按键选择的行里，也不能由组卡指定打开，用户不得不找 task_id 走命令。
+
+**有界实现**：
+
+- `background_agent_rows()` 保留未关闭、非 Bash、带真实非空 `handoff_summary` 的后台 Failed 任务（Max turns、budget exhausted、timeout 均映射 Failed）；Paused 保持既有入口。成功、拒绝、无交接的终态不新增常驻入口。仍按启动时间排序，沿用 8 行上限；超过上限先收起最老 Failed，避免挤掉 Running/Background/Paused。数据仍以 task_id 唯一的 `active_agent_tasks` 为源，不新建第二套通知或任务表。
+- 失败/暂停选择器行显示 `Enter findings · R retry · C close`，复用既有 Enter 和鼠标行打开详情的真实路径；不用手抄 ID。窄屏仍优先保留任务标题，操作提示可能被既有宽度规则裁掉。
+- 选择器 `R` / 详情 `Alt+R` 是**无草稿续派**，改走 `ResumeSubagentFromDetail` 的带回执路径（空闲执行、主回合忙时 deferred），不再走忙时明确拒绝的 `ResumeBackgroundAgent`。有文字/粘贴附件草稿时只提示保留草稿，不发送请求；要用草稿追问必须显式进详情并按 Enter。等待回执时禁止重复 R，审批期间不发续派；Running 不允许 resume，非运行任务不发 pause/stop，closed 不发任何续派。
+- 成功 close 回执将其移出选择器并释放旧行焦点；原终态自动退出详情及焦点释放行为不变。恢复预算、快照有效性及同源原子防双跑仍由既有 runtime/runner 校验，不新增绕过或自动增加预算。
+
+**新增/增强的定向回归代码（尚未运行通过）**：
+
+1. `background_explorer_max_turns_delivers_task_notification_to_main_and_main_converges`：在既有真实 main + 本地 SSE 测试返回 main 流 chunk，继续驱动 `handle_stream_chunk` / `handle_stream_update`；模拟同组仍在运行成员、迟到 Background 帧，断言只有一个失败行，组卡仍打开运行成员、选择器 Enter 可直接打开失败成员，并由 `render_chat_lines` 断言原因/partial/evidence/Unfinished。
+2. `resume_subagent_from_detail_idle_and_deferred_both_launch_from_checkpoint`：既有本地 SSE runtime 测试改为通过真实 `handle_key_event(R)` 生成请求，再走空闲 `handle_request` 与忙时 `handle_streaming_request` + `apply_deferred_context_actions`，保留同源并发拒绝断言。
+3. `handoff_selector_preserves_drafts_blocks_invalid_actions_and_duplicate_resume`：真实 stream/event 入口覆盖 Failed/Paused 草稿保留、无效 pause/stop、重复 R 和 closed 拒绝；更新既有选择器动作与 Alt 快捷键测试的协议期望。
+4. `failed_handoff_rows_do_not_displace_running_or_paused_tasks`：覆盖上限优先级与 close 移除。
+
+**本轮实际验证**：
+
+- `CARGO_TARGET_DIR=G:/orca_workspace/starcode/.cargo-target-explore-handoff`（独立于仓库、复用既有该任务缓存，未删除旧缓存）；`STAR_CONFIG_DIR` 指向新建的仓库外空临时目录。没有安装依赖或改用户配置。
+- `cargo check --workspace --all-targets --locked --offline` 首次及最终检查 exit 0；仅保留 Windows 既有 hook 警告 `armed`/`run_one_hook`。此检查包含测试目标类型检查，**不代表执行回归通过**。
+- `cargo fmt --all -- --check` 和 `git diff --check` exit 0；另用 `python -I` 离线读取两份词典，确认 JSON 可解析、key 集合相同、3 个新增动作 key 在双语中均存在（exit 0），不替代 i18n 四类 Rust 测试。
+- `cargo test --lib handoff_selector --locked --offline -- --test-threads=1` **exit 101**：在 lib test 编译/codegen 阶段 `memory allocation of 8388608 bytes failed`、`rustc-LLVM ERROR: out of memory`（进程状态 `0xc0000409`）；测试未开始，实际执行数为 **0**，不是一次“0 tests 通过”。按任务约束不盲目重试、不调整预算或删除缓存。其余 SSE/定向回归、i18n 四类单元测试及真实 TTY 本轮均**未执行**；历史 §7.9–7.11 的通过记录不能当作本轮通过证据。
+
+**待验证与明确边界**：这是一项代码完成但运行验收未完成的最小入口改进，不能宣称用户操作闭环已验证。下一步在可完成 lib test 编译的环境单线程执行上述非零定向测试、`ui::events::input`/stream/store/selector 回归与 i18n 四类测试，再做隔离配置+本地 mock 的真实 TTY 冒烟；无 partial/无快照与暂停剩余预算耗尽时应复核错误回执和草稿保留。Paused 的组头汇总仍有未专门计数的候选（可能显示 completed），`/subagent status <id>` 仍泛列动作、`/subagent converge` 仍要求 ID，本轮没有扩展修复；C 是永久关闭而非请求 main 自动总结。超过 8 行的失败入口仍可能被收起，历史卡片/命令保留；不承诺跨进程选择器恢复。本 child 分支仍为 `xyz1o2/explore-handoff`，保留全部前三轮未提交成果，未合入 `sc-dev-m`，未提交、推送、合并或改 `.snap`；Bash 审批与 conger→bream 继续暂缓。

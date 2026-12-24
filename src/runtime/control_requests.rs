@@ -42,6 +42,68 @@ pub async fn handle_request(
                 .send(StreamMessage::BackgroundAgentStopResult { task_id, result })
                 .await;
         }
+        AgentRequest::PauseBackgroundAgent { task_id } => {
+            let result = agent.request_pause_background_agent(&task_id).await;
+            let _ = tx
+                .send(StreamMessage::BackgroundAgentLifecycleResult {
+                    task_id,
+                    action: "pause".to_string(),
+                    result: result.map(|requested| {
+                        if requested {
+                            "Pause requested; waiting for safe boundary confirmation.".to_string()
+                        } else {
+                            "Task is not currently running (already paused, finished, or closed)."
+                                .to_string()
+                        }
+                    }),
+                })
+                .await;
+        }
+        AgentRequest::ResumeSubagentFromDetail {
+            task_id,
+            input,
+            response,
+        } => {
+            let description = "Follow-up on ".to_string() + &task_id;
+            let result = agent
+                .resume_background_subagent(&task_id, input, description)
+                .await
+                .map(|launch| launch.agent_id);
+            let _ = response.send(result).await;
+        }
+        AgentRequest::ResumeBackgroundAgent { task_id, prompt } => {
+            let result = agent
+                .resume_background_subagent(
+                    &task_id,
+                    crate::types::UserInput::from(prompt),
+                    format!("Resume {task_id}"),
+                )
+                .await
+                .map(|launch| format!("Resumed as new agent_id: {}", launch.agent_id));
+            let _ = tx
+                .send(StreamMessage::BackgroundAgentLifecycleResult {
+                    task_id,
+                    action: "resume".to_string(),
+                    result,
+                })
+                .await;
+        }
+        AgentRequest::CloseBackgroundAgent { task_id } => {
+            let result = agent.close_background_agent(&task_id).await;
+            let _ = tx
+                .send(StreamMessage::BackgroundAgentLifecycleResult {
+                    task_id,
+                    action: "close".to_string(),
+                    result: result.map(|closed| {
+                        if closed {
+                            "Task closed permanently; cancellation propagated.".to_string()
+                        } else {
+                            "Task was already closed.".to_string()
+                        }
+                    }),
+                })
+                .await;
+        }
         AgentRequest::WithdrawMessage { message_id } => {
             let _ = tx
                 .send(StreamMessage::MessageWithdrawal {
@@ -51,6 +113,9 @@ pub async fn handle_request(
                 .await;
         }
         AgentRequest::Shutdown { response } => {
+            if let Some(tasks) = agent.runtime_subagent_tasks() {
+                tasks.lock().await.shutdown_all();
+            }
             // worker 在空闲状态截获此请求，经过唯一的 SessionEnd epilogue 后才确认。
             let _ = response
                 .send(Err(
@@ -1324,5 +1389,350 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv())
             .await
             .is_err());
+    }
+    #[tokio::test]
+    async fn resume_subagent_from_detail_idle_and_deferred_both_launch_from_checkpoint() {
+        // 真实本地 SSE 端点：按顺序回复两段文本。
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let answers = [
+                "answer from idle detail resume",
+                "answer from deferred detail resume",
+            ];
+            for ans in answers {
+                'conn: loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let n = match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => continue 'conn,
+                            Ok(n) => n,
+                        };
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&req[..end]);
+                            let len = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if req.len() >= end + 4 + len {
+                                let body: serde_json::Value =
+                                    serde_json::from_slice(&req[end + 4..end + 4 + len]).unwrap();
+                                if body.get("stream").and_then(|v| v.as_bool()) != Some(true) {
+                                    let c = r#"{"id":"p","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}"#;
+                                    let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{c}", c.len()).as_bytes()).await;
+                                    continue 'conn;
+                                }
+                                let frame = serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":ans}}]});
+                                let sse = format!("data: {frame}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).as_bytes()).await;
+                                break 'conn;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        struct SrvGuard(tokio::task::AbortHandle);
+        impl Drop for SrvGuard {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _guard = SrvGuard(server.abort_handle());
+
+        let root = tempfile::tempdir().unwrap();
+        let mut config = crate::core::config::Config::new(crate::core::config::ConfigParameters {
+            target_dir: root.path().to_owned(),
+            cwd: root.path().to_owned(),
+            core_tools: Some(vec![]),
+            mcp_enabled: Some(false),
+            enable_agents: Some(false),
+            ..Default::default()
+        });
+        config.initialize().await.unwrap();
+        let config = std::sync::Arc::new(config);
+        let mut agent = crate::agent::StarAgent::new_with_provider(
+            "local-key",
+            Some("local-model".into()),
+            Some(endpoint),
+            None,
+            Some(true),
+            Some(config.clone()),
+            Some("local-test".into()),
+        )
+        .await
+        .unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+
+        // 先手动保存一个 Explorer 的原生快照作为续派来源（无真实首轮请求，直接落盘合法快照）。
+        let storage = config.storage();
+        let sess = crate::agent::subagent::session::AgentSession::new(
+            storage,
+            "agent-detail-src".into(),
+            crate::core::agents::SubagentType::Explorer,
+            vec![
+                crate::types::StarMessage::user("prior question"),
+                crate::types::StarMessage::assistant("prior partial finding"),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        sess.save(storage).await.unwrap();
+
+        // A. 真实选择器 R → 空闲 worker → 本地 SSE，续派不依赖手抄来源 ID。
+        let mut ui = crate::ui::state::ChatState::test_fixture();
+        let (ui_tx, mut ui_rx) = mpsc::channel(16);
+        let (requests_tx, mut requests_rx) = mpsc::channel(16);
+        let payload = crate::types::AgentTaskUpdatePayload::new("agent-detail-src", "Explore")
+            .with_async(true)
+            .with_status(crate::types::AgentTaskStatus::Failed)
+            .with_handoff_summary("## Partial findings\nprior partial finding");
+        crate::runtime::stream_chunks::handle_stream_chunk(
+            &ui_tx,
+            0,
+            crate::types::StreamingChunk::agent_task_update(payload),
+        )
+        .await;
+        crate::ui::services::stream::handle_stream_update(
+            &mut ui,
+            ui_rx.recv().await.unwrap(),
+            &requests_tx,
+        )
+        .await
+        .unwrap();
+        ui.bg_agent_selection = Some(1);
+        crate::ui::events::input::handle_key_event(
+            &mut ui,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('r'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &requests_tx,
+            None,
+        )
+        .await
+        .unwrap();
+        let request = requests_rx
+            .try_recv()
+            .expect("selector R emits resume request");
+        let handled = handle_request(&mut agent, &tx, request).await;
+        assert!(handled.is_none());
+        let new_id_a = tokio::time::timeout(
+            Duration::from_secs(5),
+            ui.pending_subagent_resume.as_mut().unwrap().response.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("idle detail resume returns new agent_id");
+        assert_ne!(new_id_a, "agent-detail-src");
+
+        // 在第一次续派仍在启动/运行窗口内并发再发一个同源续派：要么在 handle_request 回执立即拒绝，
+        // 要么 spawn 后立即以 failed 状态拒绝（绝不产生第二次成功的模型执行）。
+        let (early_tx, mut early_rx) = mpsc::channel(1);
+        handle_request(
+            &mut agent,
+            &tx,
+            AgentRequest::ResumeSubagentFromDetail {
+                task_id: "agent-detail-src".into(),
+                input: crate::types::UserInput::from(
+                    "concurrent second resume while first running",
+                ),
+                response: early_tx,
+            },
+        )
+        .await;
+        let early_result = tokio::time::timeout(Duration::from_secs(5), early_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Ok(early_id) = early_result {
+            // 若 spawn 已返回 ID，该条目必须在限定时间内落定为非 Completed 的拒绝终态，且 partial_result 为空。
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let status_and_reason = {
+                        let tasks = config.runtime_subagent_tasks().unwrap();
+                        let guard = tasks.lock().await;
+                        guard.get(&early_id).map(|t| {
+                            (
+                                t.status.clone(),
+                                t.handoff.as_ref().map(|h| {
+                                    (
+                                        h.status.as_str(),
+                                        h.partial_result.clone(),
+                                        h.reason.clone(),
+                                    )
+                                }),
+                            )
+                        })
+                    };
+                    if let Some((Some(_st), Some((hs, partial, _reason)))) = status_and_reason {
+                        assert_ne!(
+                            hs, "completed",
+                            "concurrent resume of running source must not succeed"
+                        );
+                        assert!(
+                            partial.is_empty(),
+                            "rejected concurrent resume must not invent partial result"
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                let tasks = config.runtime_subagent_tasks().unwrap();
+                let all: Vec<_> = tasks
+                    .try_lock()
+                    .map(|g| {
+                        g.list()
+                            .into_iter()
+                            .map(|t| {
+                                (
+                                    t.task_id,
+                                    t.status.clone(),
+                                    t.handoff.map(|h| {
+                                        (
+                                            h.status.as_str(),
+                                            h.reason.clone(),
+                                            h.partial_result.clone(),
+                                        )
+                                    }),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                panic!(
+                    "early spawned task {:?} did not settle in 10s; all tasks: {:?}",
+                    early_id, all
+                );
+            });
+        }
+
+        // 等待第一次续派 A 完成，再从同一来源启动 B（真实场景：第一次结束后再追问）。
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let tasks = config.runtime_subagent_tasks().unwrap();
+                let guard = tasks.lock().await;
+                if guard.get(&new_id_a).and_then(|t| t.status.clone())
+                    == Some(crate::agent::subagent::notification::NotificationStatus::Completed)
+                {
+                    break;
+                }
+                drop(guard);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("first detail resume completes before second");
+
+        // B. 同一选择器 R 在主回合忙时进入 deferred；不得在回合结束前声称启动。
+        ui.pending_subagent_resume = None;
+        ui.is_processing = true;
+        ui.is_streaming = true;
+        crate::ui::events::input::handle_key_event(
+            &mut ui,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('r'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &requests_tx,
+            None,
+        )
+        .await
+        .unwrap();
+        let request = requests_rx
+            .try_recv()
+            .expect("busy selector R emits deferred resume");
+        let mut deferred = crate::runtime::session::DeferredRuntimeActions::default();
+        let context = crate::runtime::session::StreamingRequestContext {
+            mcp_control: Some((*config).clone()),
+            tx: &tx,
+            message_id: 77,
+            user_message: "busy main",
+            current_model_snapshot: "local-model",
+            project_root: None,
+            hook_once_ledger: &agent.hook_once_ledger(),
+            abort_flag: &agent.abort_handle(),
+            steering_queue: &std::sync::Arc::new(crate::agent::messaging::AsyncMessageQueue::new()),
+            steering_signal: &std::sync::Arc::new(tokio::sync::Notify::new()),
+            message_bus: &agent.runtime_message_bus().unwrap(),
+            subagent_tasks: config.runtime_subagent_tasks(),
+            model_switch_cell: &agent.model_switch_cell(),
+        };
+        let resp_rx2 = &mut ui.pending_subagent_resume.as_mut().unwrap().response;
+        let outcome = crate::runtime::session::handle_streaming_request(
+            &mut deferred,
+            Some(request),
+            context,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            crate::runtime::session::StreamingRequestOutcome::Continue
+        );
+        assert!(
+            resp_rx2.try_recv().is_err(),
+            "must not claim resumed before main turn finishes"
+        );
+
+        // 主回合结束：apply_deferred_context_actions 消费 deferred 并真实启动新子代理。
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let shutdown_ack =
+                crate::runtime::session::apply_deferred_context_actions(&mut agent, &mut deferred)
+                    .await;
+            assert!(shutdown_ack.is_none());
+            let id = resp_rx2.recv().await.unwrap().unwrap();
+            assert_ne!(id, "agent-detail-src");
+            // 等两次续派都完成，避免 server 句柄提前 abort 时 panic。
+            for expected in [
+                "answer from idle detail resume",
+                "answer from deferred detail resume",
+            ] {
+                let mut found = false;
+                let mut last_texts = Vec::new();
+                for _ in 0..200 {
+                    let texts: Vec<String> = {
+                        let tasks = config.runtime_subagent_tasks().unwrap();
+                        let guard = tasks.lock().await;
+                        guard
+                            .list()
+                            .into_iter()
+                            .filter_map(|t| {
+                                t.handoff.map(|h| {
+                                    format!("{} :: {}", h.status.as_str(), h.partial_result)
+                                })
+                            })
+                            .collect()
+                    };
+                    last_texts = texts.clone();
+                    if texts.iter().any(|t| t.contains(expected)) {
+                        found = true;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert!(
+                    found,
+                    "expected resumed partial result in SubagentTasks handoffs, got: {:?}",
+                    last_texts
+                );
+            }
+            agent.shutdown_background_subagents(2000).await;
+        })
+        .await
+        .expect("deferred detail resume and task execution must complete");
+        server.await.unwrap();
     }
 }

@@ -379,6 +379,7 @@ async fn dispatch_parity_commands(
         "branch" => Some(extended::branch_conversation(ctx, args.to_vec()).await),
         "list-agents" => Some(extended::list_agents(ctx, args.to_vec()).await),
         "subtask" => Some(extended::subtask(ctx, args.to_vec()).await),
+        "subagent" | "sa" => Some(extended::subagent_lifecycle(ctx, args.to_vec()).await),
         "reload-skills" => Some(skills::reload(ctx, args.to_vec()).await),
         "team-onboarding" => Some(team_onboarding::run(ctx, args.to_vec()).await),
         "autocompact" => Some(parity::autocompact(ctx, args.to_vec()).await),

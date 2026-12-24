@@ -1477,6 +1477,8 @@ async fn process_prompt_headless(
         },
     )
     .await;
+    // headless 退出前取消仍在运行的后台子代理并做短暂清理，避免无主后台任务与残留请求。
+    agent.shutdown_background_subagents(2000).await;
     // 该 agent 不再复用，唤醒最后一轮仍在轮询共享标志的 watcher。
     agent.abort();
     report.task_is_error = Some(outcome.is_err());

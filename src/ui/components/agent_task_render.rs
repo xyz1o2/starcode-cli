@@ -334,6 +334,7 @@ pub(super) fn task_header_spans(
     let color = match status {
         AgentTaskStatus::Failed | AgentTaskStatus::Rejected => theme.error,
         AgentTaskStatus::Killed => theme.inactive,
+        AgentTaskStatus::Paused => theme.warning,
         _ => theme.foreground,
     };
     let mut spans = vec![
@@ -446,6 +447,7 @@ fn render_done_line(
         AgentTaskStatus::Rejected => ("●", theme.error, crate::core::i18n::t1("agent.rejected")),
         AgentTaskStatus::Failed => ("●", theme.error, crate::core::i18n::t1("agent.failed")),
         AgentTaskStatus::Killed => ("●", theme.inactive, crate::core::i18n::t1("agent.killed")),
+        AgentTaskStatus::Paused => ("◐", theme.warning, crate::core::i18n::t1("agent.paused")),
         // 后台 agent 已交回控制权，不算"完成"
         AgentTaskStatus::Background => (
             "●",
@@ -510,7 +512,10 @@ fn render_done_line(
     }
 
     let mut lines = wrap_task_spans(spans, area_width);
-    if matches!(status, AgentTaskStatus::Failed | AgentTaskStatus::Rejected) {
+    if matches!(
+        status,
+        AgentTaskStatus::Failed | AgentTaskStatus::Rejected | AgentTaskStatus::Paused
+    ) {
         let bash_summary = flat
             .then(|| bash_failure_summary(entry.agent_sub_entries.as_deref().unwrap_or(&[])))
             .flatten();

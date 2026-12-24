@@ -327,6 +327,16 @@ impl Agent {
         }
         // ── Budget enforcement ──
         // 在 hook 前接受整个模型批次，避免部分执行导致协议消息不完整。
+        // 暂停请求在工具边界生效：尚未执行的工具一律不启动，补齐 tool 结果保持协议完整。
+        if self.run_exit.pause_requested_or_stop() && !self.is_aborted() {
+            for call in tool_calls {
+                messages.push(StarMessage::tool(
+                    call.id.clone(),
+                    "Paused by caller before tool execution; this call was NOT run. Resume from saved context.",
+                ));
+            }
+            return;
+        }
         if let Err(exhausted) = accept_tool_calls(&mut loop_state.budget, tool_calls) {
             crate::utils::logging::append_debug_log_line(&format!(
                 "[BUDGET] turn {} rejected tool calls: {:?}",
@@ -334,6 +344,7 @@ impl Agent {
             ));
             if matches!(&exhausted, ToolBudgetExhausted::TotalSession { .. }) {
                 loop_state.force_final_summary = true;
+                loop_state.budget_stop_label = Some("tool_budget");
             }
             messages.push(StarMessage::system(
                 exhausted.recovery_message(tool_calls.len()),
@@ -1111,6 +1122,12 @@ fn record_tool_outcome(
     tool_name: &str,
     result: &crate::types::ToolResult,
 ) -> Option<String> {
+    // 子代理任务本身的失败/预算耗尽是交付结果（状态包已进工具正文），不是 main 的工具调用故障。
+    // 计入 main 的 consecutive_failures 会让主会话在收到几个子代理失败后误判自己陷入死循环并退出。
+    let canonical = crate::core::tools::constants::resolve_registered_tool_name(tool_name);
+    if matches!(canonical, "Agent" | "TaskOutput" | "TaskStop") {
+        return None;
+    }
     if result.success {
         loop_state.record_success(tool_name, "tool_executed");
         return None;

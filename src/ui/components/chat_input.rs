@@ -40,19 +40,31 @@ fn subagent_target_label(state: &ChatState, task_id: &str) -> String {
 }
 
 /// 详情仅支持仍在运行的后台任务；终态或失联记录不能承诺 Enter 可发送。
-fn viewed_subagent_accepts_input(state: &ChatState) -> bool {
-    state
-        .viewing_agent_task_id
-        .as_ref()
-        .and_then(|id| state.active_agent_tasks.get(id))
-        .is_some_and(|task| {
-            task.is_async
-                && matches!(
-                    task.status,
-                    crate::types::AgentTaskStatus::Running
-                        | crate::types::AgentTaskStatus::Background
-                )
-        })
+fn viewed_subagent_placeholder_key(state: &ChatState) -> &'static str {
+    let Some(id) = state.viewing_agent_task_id.as_ref() else {
+        return "ui.agent.input.read_only_placeholder";
+    };
+    if state.closed_subagent_tasks.contains(id) {
+        return "ui.agent.input.read_only_placeholder";
+    }
+    let Some(task) = state.active_agent_tasks.get(id) else {
+        return "ui.agent.input.read_only_placeholder";
+    };
+    if task.agent_type == "BashTask" || id.starts_with("bash-") {
+        return "ui.agent.input.read_only_placeholder";
+    }
+    match task.status {
+        crate::types::AgentTaskStatus::Running | crate::types::AgentTaskStatus::Background
+            if task.is_async =>
+        {
+            "ui.agent.input.placeholder"
+        }
+        crate::types::AgentTaskStatus::Paused => "ui.agent.input.paused_placeholder",
+        crate::types::AgentTaskStatus::Completed
+        | crate::types::AgentTaskStatus::Failed
+        | crate::types::AgentTaskStatus::Killed => "ui.agent.input.resume_placeholder",
+        _ => "ui.agent.input.read_only_placeholder",
+    }
 }
 
 fn truncate_for_preview(value: &str, max_chars: usize) -> String {
@@ -239,10 +251,15 @@ pub fn render_input(f: &mut Frame<'_>, state: &ChatState, area: Rect) {
         if state.viewing_agent_task_id.is_some()
             && state.textarea.lines().iter().all(String::is_empty)
         {
-            let placeholder = if viewed_subagent_accepts_input(state) {
-                i18n::t1("ui.agent.input.placeholder")
-            } else {
-                i18n::t1("ui.agent.input.read_only_placeholder")
+            let placeholder = match viewed_subagent_placeholder_key(state) {
+                "ui.agent.input.placeholder" => i18n::t1("ui.agent.input.placeholder"),
+                "ui.agent.input.paused_placeholder" => {
+                    i18n::t1("ui.agent.input.paused_placeholder")
+                }
+                "ui.agent.input.resume_placeholder" => {
+                    i18n::t1("ui.agent.input.resume_placeholder")
+                }
+                _ => i18n::t1("ui.agent.input.read_only_placeholder"),
             };
             f.render_widget(Clear, inner_area);
             f.render_widget(
@@ -415,14 +432,55 @@ mod tests {
         use crate::types::AgentTaskStatus;
         use crate::ui::state::store::AgentTaskInfo;
 
-        for (status, is_async, can_send) in [
-            (AgentTaskStatus::Running, true, true),
-            (AgentTaskStatus::Background, true, true),
-            (AgentTaskStatus::Completed, true, false),
-            (AgentTaskStatus::Failed, true, false),
-            (AgentTaskStatus::Killed, true, false),
-            (AgentTaskStatus::Rejected, true, false),
-            (AgentTaskStatus::Running, false, false),
+        for (status, is_async, _can_send, placeholder_text) in [
+            (
+                AgentTaskStatus::Running,
+                true,
+                true,
+                i18n::t1("ui.agent.input.placeholder"),
+            ),
+            (
+                AgentTaskStatus::Background,
+                true,
+                true,
+                i18n::t1("ui.agent.input.placeholder"),
+            ),
+            (
+                AgentTaskStatus::Paused,
+                true,
+                false,
+                i18n::t1("ui.agent.input.paused_placeholder"),
+            ),
+            (
+                AgentTaskStatus::Completed,
+                true,
+                false,
+                i18n::t1("ui.agent.input.resume_placeholder"),
+            ),
+            (
+                AgentTaskStatus::Failed,
+                true,
+                false,
+                i18n::t1("ui.agent.input.resume_placeholder"),
+            ),
+            (
+                AgentTaskStatus::Killed,
+                true,
+                false,
+                i18n::t1("ui.agent.input.resume_placeholder"),
+            ),
+            (
+                AgentTaskStatus::Rejected,
+                true,
+                false,
+                i18n::t1("ui.agent.input.read_only_placeholder"),
+            ),
+            (
+                AgentTaskStatus::Running,
+                false,
+                false,
+                i18n::t1("ui.agent.input.read_only_placeholder"),
+            ),
         ] {
             let mut state = ChatState::test_fixture();
             state.active_agent_tasks.insert(
@@ -445,15 +503,11 @@ mod tests {
                     finished_at: None,
                     sub_entries: Vec::new(),
                     entry_idx: 0,
+                    handoff_summary: None,
                 },
             );
             state.enter_teammate_view("child");
-            assert_eq!(viewed_subagent_accepts_input(&state), can_send);
-            let placeholder = if can_send {
-                i18n::t1("ui.agent.input.placeholder")
-            } else {
-                i18n::t1("ui.agent.input.read_only_placeholder")
-            };
+            let placeholder = placeholder_text;
             let before = state.prepared_input().unwrap();
             for width in [48, 120] {
                 let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();

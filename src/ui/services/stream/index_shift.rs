@@ -236,6 +236,9 @@ pub(super) fn remove_chat_entry_and_shift_indices(state: &mut ChatState, pos: us
         }
     }
 
-    state.total_rendered_lines = state.virtual_list.total_lines();
-    state.scroll = state.scroll.min(state.total_rendered_lines);
+    // 删除的是主历史条目；详情的总行数和 scroll 不属于这份 virtual_list。
+    if state.viewing_agent_task_id.is_none() {
+        state.total_rendered_lines = state.virtual_list.total_lines();
+        state.scroll = state.scroll.min(state.total_rendered_lines);
+    }
 }

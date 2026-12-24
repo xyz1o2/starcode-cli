@@ -386,7 +386,10 @@ fn render_agent_progress_lines(
     if state.is_transcript_mode
         && matches!(
             stat.status,
-            AgentTaskStatus::Running | AgentTaskStatus::Background | AgentTaskStatus::Rejected
+            AgentTaskStatus::Running
+                | AgentTaskStatus::Background
+                | AgentTaskStatus::Rejected
+                | AgentTaskStatus::Paused
         )
     {
         let usage = task_usage(stat);
@@ -456,6 +459,18 @@ fn render_agent_progress_lines(
             ),
             theme.inactive,
         ),
+        AgentTaskStatus::Paused => {
+            let reason = stat.last_tool_info.as_deref().unwrap_or("");
+            let label = crate::core::i18n::t1("agent.paused");
+            (
+                if reason.is_empty() {
+                    label
+                } else {
+                    format!("{label} — {reason}")
+                },
+                theme.warning,
+            )
+        }
         AgentTaskStatus::Background => {
             let text = stat
                 .last_tool_info
@@ -644,6 +659,7 @@ mod tests {
             finished_at: None,
             sub_entries: Vec::new(),
             entry_idx: 0,
+            handoff_summary: None,
         }
     }
 

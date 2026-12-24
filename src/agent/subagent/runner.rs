@@ -18,7 +18,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-// ── StarAgentRunner（迁入，逻辑不变）──────────────────────────────────────
+// ── StarAgentRunner（同步/后台共用执行器）────────────────────────────────
+
+use crate::agent::subagent::handoff::{build_handoff, HandoffContext};
+use crate::core::agents::{
+    HandoffStatus, SubAgentHandoff, SubAgentRunData, MAX_SUBAGENT_TIME_BUDGET_SECS,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// 从子代理本轮生成的会话中读取最终助手正文（排除继承的父会话）。
 fn subagent_final_text(messages: &[crate::types::StarMessage]) -> Option<String> {
@@ -30,12 +37,29 @@ fn subagent_final_text(messages: &[crate::types::StarMessage]) -> Option<String>
     })
 }
 
-/// 错误仍是错误，但已交回的最终正文不能随着错误分支被丢弃。
-fn subagent_execution_error(error: &str, messages: &[crate::types::StarMessage]) -> SubAgentError {
-    let final_text = messages
+#[cfg(test)]
+fn current_task_messages(messages: &[crate::types::StarMessage]) -> &[crate::types::StarMessage] {
+    let idx = messages
         .iter()
-        .rposition(|message| message.role == "user")
-        .and_then(|index| subagent_final_text(&messages[index + 1..]));
+        .rposition(|m| {
+            m.role == "user"
+                && m.tool_call_id.is_none()
+                && m.content.as_deref().is_some_and(|c| {
+                    !c.trim_start().starts_with("<task-notification>")
+                        && !c.trim_start().starts_with("[Hook ")
+                })
+        })
+        .unwrap_or(0);
+    if messages.is_empty() {
+        &[]
+    } else {
+        &messages[idx..]
+    }
+}
+
+#[cfg(test)]
+fn subagent_execution_error(error: &str, messages: &[crate::types::StarMessage]) -> SubAgentError {
+    let final_text = subagent_final_text(current_task_messages(messages));
     let mut message = format!("SubAgent execution error: {error}");
     if let Some(text) = final_text {
         message.push_str("\n\nPartial result (execution did not complete successfully):\n");
@@ -44,10 +68,6 @@ fn subagent_execution_error(error: &str, messages: &[crate::types::StarMessage])
     SubAgentError::new(SubAgentErrorKind::ExecutionFailed, message)
 }
 
-/// 把 fork 或 `/subtask` 的父会话装进刚创建的子代理。
-///
-/// 单独抽出来是为了让“结构化上下文 + pending 本地输出”这条 fork 语义
-/// 能在不调用真实 LLM 的情况下被单测钉住。
 fn install_parent_context(agent: &mut crate::agent::StarAgent, request: &SubAgentRequest) {
     if !request.parent_messages.is_empty() || !request.parent_pending_context.is_empty() {
         agent.replace_session_context(
@@ -57,7 +77,6 @@ fn install_parent_context(agent: &mut crate::agent::StarAgent, request: &SubAgen
     }
 }
 
-/// 在首条输入中附带实际执行环境，不把普通任务升级为父会话 fork。
 fn subagent_initial_input(
     request: &SubAgentRequest,
     working_dir: &std::path::Path,
@@ -75,12 +94,7 @@ fn subagent_initial_input(
         "You have not inherited the caller's conversation. Use only the delegated task and explicit context."
     };
     input.text = format!(
-        "## Subagent execution\n\
-         Agent type: {}\nWorking directory: {}\nTurn budget: {rounds} (includes the final handoff).\n\
-         {context_mode}\n\
-         Answer one core question; honor scope/exclusions. Follow direct dependencies only; return missing evidence and proposed extra scope instead of expanding. Stop when acceptance criteria are met; finding no defect is valid. No extra permissions.\n\
-         Report verified facts (file:line), unverified candidates, blockers, unfinished work. A candidate is not a confirmed defect. Tool errors/empty output are not verified no-matches. A tool-free final handoff means budget exhaustion, not lost results.\n\n\
-         ## Delegated task\n{}",
+        "## Subagent execution\n         Agent type: {}\nWorking directory: {}\nTurn budget: {rounds} (includes the final handoff).\n         {context_mode}\n         Answer one core question; honor scope/exclusions. Follow direct dependencies only; return missing evidence and proposed extra scope instead of expanding. Stop when acceptance criteria are met; finding no defect is valid. No extra permissions.\n         Report verified facts (file:line), unverified candidates, blockers, unfinished work. A candidate is not a confirmed defect. Tool errors/empty output are not verified no-matches. A tool-free final handoff means budget exhaustion, not lost results.\n\n         ## Delegated task\n{}",
         request.subagent_type.as_str(),
         working_dir.display(),
         input.text,
@@ -88,12 +102,13 @@ fn subagent_initial_input(
     input
 }
 
-/// 子代理未显式指定 max_rounds 时的默认轮次上限。
-///
-/// Explore 的定向检索通常应在少量轮次内收敛；独立预算避免继承主会话的大
-/// 轮数后反复扩大搜索。其他子代理保留原有默认值。
 const DEFAULT_SUBAGENT_MAX_ROUNDS: u32 = 50;
 const DEFAULT_EXPLORER_MAX_ROUNDS: u32 = 12;
+/// 子代理最大轮数硬上限：防止模型传超大 max_rounds 绕过轮数预算。
+pub(crate) const MAX_SUBAGENT_ROUNDS_CAP: u32 = 100;
+/// 子代理默认 provider 请求预算上限（含工具轮与交接轮），避免隐式重试无限叠加。
+const DEFAULT_EXPLORER_REQUEST_BUDGET: u32 = 24;
+const DEFAULT_SUBAGENT_REQUEST_BUDGET: u32 = 80;
 
 pub(crate) fn default_max_rounds(kind: &crate::core::agents::SubagentType) -> u32 {
     if *kind == crate::core::agents::SubagentType::Explorer {
@@ -103,8 +118,12 @@ pub(crate) fn default_max_rounds(kind: &crate::core::agents::SubagentType) -> u3
     }
 }
 
-/// 深度到达此值即拒绝创建；lead 为 0，允许的子代理深度为 1、2。
-/// runner 和构造器共用边界，让超限在派生前返回明确的递归错误。
+fn resolve_time_budget(request: &SubAgentRequest) -> u64 {
+    request
+        .effective_time_budget_secs()
+        .clamp(1, MAX_SUBAGENT_TIME_BUDGET_SECS)
+}
+
 pub const MAX_SUBAGENT_DEPTH: usize = 3;
 
 fn child_depth(parent_depth: usize, runner_depth: usize) -> Result<usize, SubAgentError> {
@@ -121,8 +140,8 @@ fn child_depth(parent_depth: usize, runner_depth: usize) -> Result<usize, SubAge
     Ok(depth)
 }
 
-/// Explorer 的检索工具集合；执行器同时限制 schema 和执行入口。
-/// 不提供 Bash：通用权限门没有命令参数级只读隔离。
+/// Explorer 的检索工具集合；严格只读，不含 Agent/Skill/Bash/Write/Edit，
+/// 也不含 AskUserQuestion（子代理在后台无法等用户回答交互问题，会永久挂起等待）。
 pub const EXPLORER_READONLY_TOOLS: &[&str] = &[
     "Read",
     "Grep",
@@ -131,10 +150,35 @@ pub const EXPLORER_READONLY_TOOLS: &[&str] = &[
     "ReadManyFiles",
     "CodebaseSearch",
     "RepoMap",
-    "NotebookRead",
-    "TodoWrite",
-    "AskUserQuestion",
+    "ProjectMap",
+    "ToolSearch",
 ];
+
+/// 任何子代理（包括非 Explorer）都不允许再派生 Agent / Skill / WorkflowTool，
+/// 防止子代理无界派孙任务。Explorer 额外受 EXPLORER_READONLY_TOOLS 白名单约束。
+fn subagent_disallowed_builtin_tools(request: &SubAgentRequest) -> Vec<String> {
+    let mut denied = vec![
+        "Agent".to_string(),
+        "Skill".to_string(),
+        "WorkflowTool".to_string(),
+        "AskUserQuestion".to_string(),
+    ];
+    if request.subagent_type == crate::core::agents::SubagentType::Explorer {
+        for tool in [
+            "Bash",
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "SmartEdit",
+            "NotebookEdit",
+            "EnterWorktree",
+            "ExitWorktree",
+        ] {
+            denied.push(tool.to_string());
+        }
+    }
+    denied
+}
 
 fn apply_request_tool_limits(config: &mut Config, request: &SubAgentRequest) {
     if let Some(parent) = &request.parent_tools {
@@ -152,13 +196,23 @@ fn apply_request_tool_limits(config: &mut Config, request: &SubAgentRequest) {
             .get_or_insert_with(Vec::new)
             .extend(request.disallowed_tools.iter().cloned());
     }
-    // 子 turn 清掉旧授权后再安装；这里只给当前 child 的配置快照传数据。
+    for denied in subagent_disallowed_builtin_tools(request) {
+        let excluded = config.exclude_tools.get_or_insert_with(Vec::new);
+        if !excluded.iter().any(|e| e.eq_ignore_ascii_case(&denied)) {
+            excluded.push(denied.clone());
+        }
+        // 如果 core_tools 白名单存在，同时从 core_tools 中剔除，保证 schema 与执行入口一致。
+        if let Some(core) = config.core_tools.as_mut() {
+            core.retain(|item| !item.eq_ignore_ascii_case(&denied));
+        }
+    }
     config
         .child_skill_allowed_tools
         .clone_from(&request.allowed_tools);
 }
 
 /// 同步 SubAgent 执行器
+#[derive(Clone)]
 pub struct StarAgentRunner {
     client: StarClient,
     config: Arc<Config>,
@@ -265,17 +319,6 @@ impl StarAgentRunner {
         self.run_with_progress(request, None).await
     }
 
-    /// 同步执行 SubAgent，并把实时进度推给 `sink`。
-    ///
-    /// 里 AgentTool 消费子 Agent 的 message 流并调用
-    /// `setToolUseProgress` 的做法：这里消费 `process_user_message_stream`
-    /// 产出的 chunk，边累加统计边回调。
-    ///
-    /// 之所以走 stream 而不是 `process_user_message`：后者只返回一条
-    /// assistant 文本，工具调用与 token 用量全部丢失。
-    ///
-    /// 所有类型共用流式 LLM 循环与进度 tracker；Explorer 通过子配置选择
-    /// 搜索专用提示与工具白名单，不另起绕过进度回流的执行路径。
     pub async fn run_with_progress(
         &self,
         request: SubAgentRequest,
@@ -291,14 +334,23 @@ impl StarAgentRunner {
         sink: Option<SubAgentProgressSink>,
         signal: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<SubAgentResult, SubAgentError> {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let execution = self.run_with_control(request, sink, Some(stop.clone()));
+        let run_exit = Arc::new(crate::agent::RunExitState::default());
+        let execution = self.run_with_task_control(
+            request,
+            sink,
+            None,
+            Some(run_exit.clone()),
+            None,
+            self.config.storage(),
+        );
         tokio::pin!(execution);
         if let Some(signal) = signal {
             tokio::select! {
+                biased;
                 result = &mut execution => result,
                 _ = signal.cancelled() => {
-                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    run_exit.mark_cancelled();
+                    run_exit.abort_stream.cancel();
                     execution.await
                 }
             }
@@ -313,223 +365,845 @@ impl StarAgentRunner {
             .unwrap_or_else(|_| self.config.target_dir().to_path_buf())
     }
 
+    #[cfg(test)]
     async fn run_with_control(
         &self,
         request: SubAgentRequest,
         sink: Option<SubAgentProgressSink>,
         stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<SubAgentResult, SubAgentError> {
-        self.run_with_task_control(request, sink, stop, None, self.config.storage())
-            .await
+        let run_exit = Arc::new(crate::agent::RunExitState::default());
+        self.run_with_task_control(
+            request,
+            sink,
+            stop,
+            Some(run_exit),
+            None,
+            self.config.storage(),
+        )
+        .await
     }
 
+    /// 前后台、Skill 与续派共用的执行入口。
+    ///
+    /// 保证：无论执行体正常返回、Err 返回或内部 panic，都会收敛到一份结构化 `SubAgentHandoff`，
+    /// 不依赖失败子代理再次调用模型，也不把部分摘要当作成功。
     async fn run_with_task_control(
         &self,
         mut request: SubAgentRequest,
         sink: Option<SubAgentProgressSink>,
         stop: Option<Arc<std::sync::atomic::AtomicBool>>,
-        tasks: Option<&crate::agent::subagent::tasks::SharedSubagentTasks>,
+        run_exit: Option<Arc<crate::agent::RunExitState>>,
+        tasks_param: Option<&crate::agent::subagent::tasks::SharedSubagentTasks>,
         _session_storage: &crate::core::config::storage::Storage,
     ) -> Result<SubAgentResult, SubAgentError> {
         use crate::core::hooks::store::ManagedHookEvent;
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+
+        let run_exit = request
+            .run_exit
+            .clone()
+            .or(run_exit)
+            .unwrap_or_else(|| Arc::new(crate::agent::RunExitState::default()));
+
         let identity = request
             .identity
             .get_or_insert_with(|| format!("agent-{}", uuid::Uuid::new_v4()))
             .clone();
-        if let Some(hub) = &self.agent_hub {
-            let mut router = hub.lock().await;
-            if router.resolve(&identity).is_none() {
-                router.register_entry(&identity, &identity, None);
+        if !super::session::valid_task_id(&identity) {
+            return Err(SubAgentError::new(
+                SubAgentErrorKind::InitializationFailed,
+                format!("Invalid subagent task ID '{identity}'"),
+            ));
+        }
+
+        // 前后台统一接入 SubagentTasks 注册表：
+        // - 后台任务已由 spawn_background 预登记，这里复用；
+        // - 前台同步任务也在此登记并绑定 cancel/pause 句柄，使用户/主代理在运行中同样能
+        //   定向暂停、取消、关闭和 TaskOutput 查询（不再只有后台任务可控）。
+        let owned_tasks_holder = self.config.runtime_subagent_tasks();
+        let tasks: Option<&crate::agent::subagent::tasks::SharedSubagentTasks> = match tasks_param {
+            Some(t) => Some(t),
+            None => owned_tasks_holder.as_ref(),
+        };
+        let registry_cancel_flag = Arc::new(AtomicBool::new(false));
+        let registry_pause_flag = request
+            .pause_flag
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        if let Some(tasks) = tasks {
+            let mut guard = tasks.lock().await;
+            let existing = guard.get(&identity);
+            if existing.is_none() {
+                if let Err(reason) = guard.register_with_lineage_checked(
+                    &identity,
+                    request.prompt.chars().take(120).collect(),
+                    self.config
+                        .storage()
+                        .project_subagent_outputs_dir()
+                        .join(format!("{identity}.txt")),
+                    request.resume.clone(),
+                ) {
+                    guard.record_rejected_attempt(
+                        &identity,
+                        request.prompt.chars().take(120).collect(),
+                        self.config
+                            .storage()
+                            .project_subagent_outputs_dir()
+                            .join(format!("{identity}.txt")),
+                        request.resume.clone(),
+                    );
+                    drop(guard);
+                    let handoff = build_handoff(HandoffContext {
+                        task_id: identity.clone(),
+                        attempt: 1,
+                        resumed_from: request.resume.clone(),
+                        origin_task_id: request.resume.clone(),
+                        remaining_turn_budget: None,
+                        status: HandoffStatus::Failed,
+                        reason: format!("Initialization rejected (SubAgent failed before model request): {reason}"),
+                        messages: Vec::new(),
+                        streamed_text: String::new(),
+                        turns_used: 0,
+                        max_rounds: 0,
+                        requests_used: 0,
+                        request_budget: None,
+                        tool_use_count: 0,
+                        total_tokens: 0,
+                        duration_ms: 0,
+                        checkpoint_saved: false,
+                        is_explorer: request.subagent_type == crate::core::agents::SubagentType::Explorer,
+                    });
+                    tasks.lock().await.set_handoff(&identity, handoff.clone());
+                    let mut err = SubAgentError::new(
+                        SubAgentErrorKind::ExecutionFailed,
+                        handoff.render_for_main(),
+                    )
+                    .with_handoff(handoff);
+                    err.run_data = Box::new(SubAgentRunData::default());
+                    return Err(err);
+                }
             }
-            if let Some(flag) = &stop {
-                router.bind_stop_flag(&identity, flag.clone());
+            // 复用 spawn_background 预绑的 cancel flag（若有），否则挂本执行器的 flag。
+            let cancel_for_bridge = guard
+                .get(&identity)
+                .and_then(|t| t.cancel.clone())
+                .unwrap_or_else(|| registry_cancel_flag.clone());
+            if cancel_for_bridge.load(Ordering::SeqCst) {
+                run_exit.mark_cancelled();
+            }
+            guard.attach_cancel(&identity, cancel_for_bridge.clone());
+            guard.attach_pause(&identity, registry_pause_flag.clone());
+            drop(guard);
+            request.pause_flag = Some(registry_pause_flag.clone());
+            if let Ok(mut slot) = run_exit.registry_cancel_for_bridge.lock() {
+                *slot = Some(cancel_for_bridge);
             }
         }
-        let prompt = request.prompt.clone();
-        let kind = request.subagent_type.as_str().to_owned();
-        let project_root = self.project_root();
-        let mut configured = (*self.config).clone();
-        // 子代理是独立会话：派生 Config 必须换新的 once 账本，不与父会话共享。
-        configured.reset_hook_once_ledger();
-        let custom_configuration = if matches!(
-            request.subagent_type,
-            crate::core::agents::SubagentType::Custom(_)
-        ) {
-            crate::agent::skills::custom::configure_custom_agent(
-                &mut request,
-                &mut configured,
-                &project_root,
-            )
-            .await
+
+        let resumed_snapshot = if let Some(source_id) = request.resume.as_deref() {
+            if super::session::valid_task_id(source_id) {
+                super::session::AgentSession::load(self.config.storage(), source_id)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
         } else {
-            configured.subagent_hooks.clear();
-            Ok(())
+            None
         };
-        let lifecycle = Arc::new(crate::agent::hooks::SubagentLifecycle {
-            parent: self.config.hook_once_ledger.clone(),
-            child: configured.hook_once_ledger.clone(),
-            root: project_root.clone(),
-            id: identity.clone(),
-            prompt,
-            kind,
-            definitions: configured.subagent_hooks.clone(),
-            stop_seen: Default::default(),
+        let inherited_turns_used = resumed_snapshot.as_ref().map(|s| s.turns_used).unwrap_or(0);
+        let source_max_rounds = resumed_snapshot
+            .as_ref()
+            .map(|s| s.max_rounds_budget)
+            .filter(|r| *r > 0);
+        // 以持久化的 paused 标记或内存 paused 状态确认源任务处于“已暂停”。
+        let source_is_paused = if let Some(source_id) = request.resume.as_deref() {
+            let in_mem = match &tasks {
+                Some(t) => t.lock().await.get(source_id).is_some_and(|t| t.paused),
+                None => false,
+            };
+            in_mem
+                || super::tasks::SubagentTask::load_final(
+                    &self.config.storage().project_subagent_outputs_dir(),
+                    source_id,
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.paused)
+        } else {
+            false
+        };
+        let continuing_paused = source_is_paused || request.resume_is_pause_continuation;
+
+        let max_rounds = if continuing_paused {
+            let orig_max = request
+                .max_rounds
+                .or(source_max_rounds)
+                .unwrap_or_else(|| default_max_rounds(&request.subagent_type));
+            orig_max
+                .saturating_sub(inherited_turns_used)
+                .clamp(1, MAX_SUBAGENT_ROUNDS_CAP)
+        } else {
+            request
+                .max_rounds
+                .unwrap_or_else(|| default_max_rounds(&request.subagent_type))
+                .clamp(1, MAX_SUBAGENT_ROUNDS_CAP)
+        };
+        request.max_rounds = Some(max_rounds);
+        let budget_secs = resolve_time_budget(&request);
+        let started = std::time::Instant::now();
+
+        let attempt = if let Some(tasks) = tasks {
+            let mut guard = tasks.lock().await;
+            let attempt = guard.begin_attempt(&identity);
+            guard.attach_progress(&identity, run_exit.clone());
+            attempt
+        } else {
+            1
+        };
+        let resumed_from = request.resume.clone();
+
+        // 将任务注册表中的 cancel / pause 标志桥接到 run_exit：
+        // TaskStop / /subagent stop / close_task / shutdown_all 全部通过 registry_cancel 生效，
+        // 无论该任务是前台同步还是后台异步。
+        let registry_cancel_opt = run_exit
+            .registry_cancel_for_bridge
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let registry_bridge = registry_cancel_opt.map(|cancel_flag| {
+            let run_exit = run_exit.clone();
+            let pause_flag = registry_pause_flag.clone();
+            tokio::spawn(async move {
+                loop {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        run_exit.mark_cancelled();
+                        run_exit.abort_stream.cancel();
+                        break;
+                    }
+                    if pause_flag.load(Ordering::SeqCst) {
+                        run_exit.pause_requested.store(true, Ordering::SeqCst);
+                    }
+                    if run_exit.is_paused() {
+                        // 暂停确认后退出看守，不再响应旧 pause 许可。
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
         });
-        configured.subagent_lifecycle = Some(lifecycle.clone());
-        lifecycle
-            .run(
-                ManagedHookEvent::SubagentStart,
-                "subagent_start",
-                None,
-                None,
+        let _ = &request.pause_flag;
+
+        // stop 标志桥接到 run_exit（取消置 cancelled，并取消在途流/退避）。
+        let stop_bridge = stop.as_ref().map(|flag| {
+            let flag = flag.clone();
+            let run_exit = run_exit.clone();
+            tokio::spawn(async move {
+                loop {
+                    if flag.load(Ordering::SeqCst) {
+                        run_exit.mark_cancelled();
+                        run_exit.abort_stream.cancel();
+                        break;
+                    }
+                    if run_exit.is_paused() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        });
+
+        // 墙钟截止看守：超时只取消流并标记 timed_out，不设置 cancel 标志（两者语义不同）。
+        // 保存句柄并在收尾时立即 abort，避免每次运行泄漏一个长 sleep 任务。
+        let wall_clock_guard = {
+            let run_exit = run_exit.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(budget_secs)).await;
+                if !run_exit.is_paused() && !run_exit.was_cancelled() {
+                    run_exit.timed_out.store(true, Ordering::SeqCst);
+                    run_exit.abort_stream.cancel();
+                }
+            })
+        };
+
+        let default_req_budget =
+            if request.subagent_type == crate::core::agents::SubagentType::Explorer {
+                DEFAULT_EXPLORER_REQUEST_BUDGET
+            } else {
+                DEFAULT_SUBAGENT_REQUEST_BUDGET
+            };
+        let base_request_budget = if continuing_paused {
+            let total_orig = request.request_budget.unwrap_or_else(|| {
+                resumed_snapshot
+                    .as_ref()
+                    .map(|s| s.request_budget_total)
+                    .filter(|b| *b > 0)
+                    .unwrap_or(default_req_budget)
+            });
+            let used = resumed_snapshot
+                .as_ref()
+                .map(|s| s.requests_used)
+                .unwrap_or(0)
+                .max(request.requests_used);
+            total_orig.saturating_sub(used).max(1)
+        } else {
+            request.request_budget.unwrap_or(default_req_budget)
+        };
+        if let Ok(mut slot) = run_exit.request_budget.lock() {
+            *slot = Some(base_request_budget);
+        }
+        let total_request_budget_for_snapshot = resumed_snapshot
+            .as_ref()
+            .map(|s| s.request_budget_total)
+            .filter(|b| *b > 0)
+            .unwrap_or(base_request_budget);
+        request.snapshot_request_budget_total = total_request_budget_for_snapshot;
+        request.turns_offset_for_snapshot = if continuing_paused {
+            inherited_turns_used
+        } else {
+            0
+        };
+
+        let is_explorer = request.subagent_type == crate::core::agents::SubagentType::Explorer;
+        let managed_by_async_runner = request.managed_by_async_runner;
+        let outer_prior_requests = request.requests_used;
+        let outer_origin_task_id = resumed_snapshot
+            .as_ref()
+            .and_then(|s| s.origin_task_id.clone())
+            .or_else(|| request.resume.clone());
+
+        let make_failed_handoff = |status: HandoffStatus,
+                                   reason: String,
+                                   run_data: &SubAgentRunData,
+                                   checkpoint_saved: bool| {
+            let prior_requests = request.requests_used.max(run_data.prior_requests_used);
+            build_handoff(HandoffContext {
+                task_id: identity.clone(),
+                attempt,
+                resumed_from: resumed_from.clone(),
+                origin_task_id: outer_origin_task_id.clone(),
+                remaining_turn_budget: Some(max_rounds.saturating_sub(run_data.turns_used)),
+                status,
+                reason,
+                messages: run_data.session_messages.clone(),
+                streamed_text: run_data.streamed_text.clone(),
+                turns_used: run_data.turns_used,
+                max_rounds,
+                requests_used: prior_requests
+                    .saturating_add(run_exit.requests_made.load(Ordering::SeqCst)),
+                request_budget: Some(base_request_budget),
+                tool_use_count: run_data.tool_use_count,
+                total_tokens: run_data.total_tokens,
+                duration_ms: started.elapsed().as_millis() as u64,
+                checkpoint_saved,
+                is_explorer,
+            })
+        };
+
+        // 纯预检失败：未进入子代理模型循环，也产出一份真实的失败交接包。
+        let stop_already = stop.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
+        if stop_already {
+            run_exit.mark_cancelled();
+            run_exit.abort_stream.cancel();
+        }
+        if stop_already {
+            let mut err = SubAgentError::new(
+                SubAgentErrorKind::Stopped,
+                format!(
+                    "SubAgent stopped before initialization (task_id={})",
+                    identity
+                ),
+            );
+            let mut handoff = build_handoff(HandoffContext {
+                task_id: identity.clone(),
+                attempt,
+                resumed_from: resumed_from.clone(),
+                origin_task_id: None,
+                remaining_turn_budget: None,
+                status: HandoffStatus::Cancelled,
+                reason: "SubAgent stopped before initialization by explicit stop request; no provider request was made".to_string(),
+                messages: Vec::new(),
+                streamed_text: String::new(),
+                turns_used: 0,
+                max_rounds,
+                requests_used: 0,
+                request_budget: Some(base_request_budget),
+                tool_use_count: 0,
+                total_tokens: 0,
+                duration_ms: 0,
+                checkpoint_saved: false,
+
+                is_explorer,
+            });
+            handoff.partial_result = String::new();
+            err.message = handoff.render_for_main();
+            err.handoff = Some(Box::new(handoff));
+            return Err(err);
+        }
+        if let Err(error) = self.precheck_request(&request).await {
+            let run_data = SubAgentRunData {
+                error_message: error.message.clone(),
+                ..SubAgentRunData::default()
+            };
+            let handoff = make_failed_handoff(
+                HandoffStatus::Failed,
+                format!(
+                    "Initialization rejected (SubAgent failed before model request): {}",
+                    first_nonempty_line(&error.message)
+                ),
+                &run_data,
                 false,
+            );
+            if let Some(tasks) = tasks {
+                tasks.lock().await.close_input(&identity);
+            }
+            let mut err = SubAgentError::new(
+                if error.kind == SubAgentErrorKind::RecursionLimitExceeded {
+                    SubAgentErrorKind::RecursionLimitExceeded
+                } else {
+                    error.kind
+                },
+                handoff.render_for_main(),
             )
-            .await;
-        let mut worktree = None;
-        let mut result = if let Some(reason) = lifecycle.child.pending_stop() {
-            Err(SubAgentError::new(SubAgentErrorKind::Stopped, reason))
-        } else if let Err(error) = custom_configuration {
-            Err(SubAgentError::new(
-                SubAgentErrorKind::InitializationFailed,
-                error,
-            ))
-        } else if request.isolation == Some(crate::core::agents::AgentIsolation::Worktree) {
-            match crate::agent::worktree::AgentWorktree::create(&project_root).await {
-                Ok(created) => {
-                    let mut config = configured;
-                    let rebound = config.rebind_subagent_directory(created.path.clone()).await;
-                    worktree = Some(created);
-                    match rebound {
-                        Ok(()) => {
-                            let isolated = StarAgentRunner {
-                                config: Arc::new(config),
-                                client: self.client.clone(),
-                                agent_hub: self.agent_hub.clone(),
-                                #[cfg(test)]
-                                panic_loop_before_handoff: self.panic_loop_before_handoff,
-                            };
-                            isolated
-                                .run_inner(
-                                    request,
-                                    sink,
-                                    stop.clone(),
-                                    self.config.storage(),
-                                    tasks,
-                                )
-                                .await
+            .with_handoff(handoff);
+            err.run_data = Box::new(run_data);
+            return Err(err);
+        }
+
+        // 时间预算从真正进入执行（hooks 后、模型前）开始计时，上面预检已秒级完成。
+        let execution_deadline = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
+        if let Ok(mut slot) = run_exit.deadline.lock() {
+            *slot = Some(execution_deadline);
+        }
+
+        let body_result = async {
+            let project_root = self.project_root();
+            let mut configured = (*self.config).clone();
+            configured.reset_hook_once_ledger();
+            let custom_configuration = if matches!(
+                request.subagent_type,
+                crate::core::agents::SubagentType::Custom(_)
+            ) {
+                crate::agent::skills::custom::configure_custom_agent(
+                    &mut request,
+                    &mut configured,
+                    &project_root,
+                )
+                .await
+            } else {
+                configured.subagent_hooks.clear();
+                Ok(())
+            };
+            let lifecycle = Arc::new(crate::agent::hooks::SubagentLifecycle {
+                parent: self.config.hook_once_ledger.clone(),
+                child: configured.hook_once_ledger.clone(),
+                root: project_root.clone(),
+                id: identity.clone(),
+                prompt: request.prompt.clone(),
+                kind: request.subagent_type.as_str().to_owned(),
+                definitions: configured.subagent_hooks.clone(),
+                stop_seen: Default::default(),
+            });
+            configured.subagent_lifecycle = Some(lifecycle.clone());
+
+            let cancel_token = run_exit.abort_stream.clone();
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {}
+                _ = lifecycle.run(ManagedHookEvent::SubagentStart, "subagent_start", None, None, false) => {}
+            }
+
+            let inner_fut = async {
+                if run_exit.abort_stream.is_cancelled()
+                    && !run_exit.is_paused()
+                    && !run_exit.timed_out.load(Ordering::SeqCst)
+                {
+                    return Err(SubAgentError::new(
+                        SubAgentErrorKind::Stopped,
+                        "SubAgent stopped before initialization",
+                    ));
+                }
+                if let Some(reason) = lifecycle.child.pending_stop() {
+                    return Err(SubAgentError::new(SubAgentErrorKind::Stopped, reason));
+                }
+                if let Err(error) = custom_configuration {
+                    return Err(SubAgentError::new(
+                        SubAgentErrorKind::InitializationFailed,
+                        error,
+                    ));
+                }
+                if request.isolation == Some(crate::core::agents::AgentIsolation::Worktree) {
+                    match crate::agent::worktree::AgentWorktree::create(&project_root).await {
+                        Ok(created) => {
+                            let mut config = configured;
+                            let rebound =
+                                config.rebind_subagent_directory(created.path.clone()).await;
+                            match rebound {
+                                Ok(()) => {
+                                    let isolated = StarAgentRunner {
+                                        config: Arc::new(config),
+                                        client: self.client.clone(),
+                                        agent_hub: self.agent_hub.clone(),
+                                        #[cfg(test)]
+                                        panic_loop_before_handoff: self.panic_loop_before_handoff,
+                                    };
+                                    let res = isolated
+                                        .run_inner(
+                                            request,
+                                            sink,
+                                            self.config.storage(),
+                                            tasks,
+                                            run_exit.clone(),
+                                        )
+                                        .await;
+                                    let note = created.finish().await.ok().and_then(|clean| {
+                                        (!clean).then(|| {
+                                            format!(
+                                                "Worktree retained at {}",
+                                                created.path.display()
+                                            )
+                                        })
+                                    });
+                                    if let Some(note) = note {
+                                        if let Ok(mut r) = res {
+                                            r.output.push_str("\n\n");
+                                            r.output.push_str(&note);
+                                            return Ok(r);
+                                        } else {
+                                            crate::utils::logging::append_agent_log_line(&note);
+                                        }
+                                    }
+                                    res
+                                }
+                                Err(error) => Err(SubAgentError::new(
+                                    SubAgentErrorKind::InitializationFailed,
+                                    error,
+                                )),
+                            }
                         }
                         Err(error) => Err(SubAgentError::new(
                             SubAgentErrorKind::InitializationFailed,
                             error,
                         )),
                     }
+                } else {
+                    let configured_runner = StarAgentRunner {
+                        config: Arc::new(configured),
+                        client: self.client.clone(),
+                        agent_hub: self.agent_hub.clone(),
+                        #[cfg(test)]
+                        panic_loop_before_handoff: self.panic_loop_before_handoff,
+                    };
+                    configured_runner
+                        .run_inner(
+                            request,
+                            sink,
+                            self.config.storage(),
+                            tasks,
+                            run_exit.clone(),
+                        )
+                        .await
                 }
-                Err(error) => Err(SubAgentError::new(
-                    SubAgentErrorKind::InitializationFailed,
-                    error,
-                )),
-            }
-        } else {
-            let configured_runner = StarAgentRunner {
-                config: Arc::new(configured),
-                client: self.client.clone(),
-                agent_hub: self.agent_hub.clone(),
-                #[cfg(test)]
-                panic_loop_before_handoff: self.panic_loop_before_handoff,
             };
-            configured_runner
-                .run_inner(request, sink, stop.clone(), self.config.storage(), tasks)
-                .await
-        };
-        // 初始化或执行失败也必须关闭原生输入，不能在清理和 hooks 期间继续接收。
-        if let Some(tasks) = tasks {
-            tasks.lock().await.close_input(&identity);
-        }
-        // 执行结束即停止收信，不让保存结果或 hook 期间的消息假装仍可处理。
-        if let Some(hub) = &self.agent_hub {
-            hub.lock().await.close_mailbox(&identity);
-        }
-        // 不让后台脚本跨过 worktree 回收边界。
-        lifecycle.child.cancel_pending().await;
-        if let Some(worktree) = worktree {
-            let note = match worktree.finish().await {
-                Ok(true) => None,
-                Ok(false) => Some(format!("Worktree retained at {}", worktree.path.display())),
-                Err(error) => Some(format!(
-                    "Worktree retained at {}: {error}",
-                    worktree.path.display()
-                )),
-            };
-            if let Some(note) = note {
-                match &mut result {
-                    Ok(result) => {
-                        result.output.push_str("\n\n");
-                        result.output.push_str(&note);
-                    }
-                    Err(error) => {
-                        error.message.push_str("\n\n");
-                        error.message.push_str(&note);
-                    }
+
+            let caught = AssertUnwindSafe(inner_fut).catch_unwind().await;
+            let result: Result<SubAgentResult, SubAgentError> = match caught {
+                Ok(res) => res,
+                Err(payload) => {
+                    let mut err = SubAgentError::new(
+                        SubAgentErrorKind::ExecutionFailed,
+                        format!(
+                            "SubAgent execution panicked: {}",
+                            panic_text(payload.as_ref())
+                        ),
+                    );
+                    err.run_data.session_messages = run_exit
+                        .partial_messages
+                        .lock()
+                        .map(|m| m.clone())
+                        .unwrap_or_default();
+                    err.run_data.turns_used = run_exit.turns_used.load(Ordering::SeqCst);
+                    Err(err)
                 }
-            }
-        }
-        // Stop hook 与最终通知共用这一裁决点；hook 执行期间不再接受停止请求。
-        if let Some(tasks) = tasks {
-            tasks.lock().await.close_control(&identity);
-        }
-        let stopped = stop
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
-        // 所有前后台入口共用终态裁决；上下文保存与工作目录清理完成后再报告停止。
-        if stopped {
-            let message = match result {
-                Err(error) => format!("SubAgent stopped by request; {error}"),
-                Ok(_) => "SubAgent stopped by request".to_owned(),
             };
-            result = Err(SubAgentError::new(SubAgentErrorKind::Stopped, message));
-        }
-        if !lifecycle
-            .stop_seen
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            lifecycle
-                .run(
-                    ManagedHookEvent::SubagentStop,
-                    if stopped {
-                        "subagent_stopped"
-                    } else {
-                        "subagent_stop"
-                    },
-                    Some(result.is_ok() && !stopped),
-                    result.as_ref().err().map(ToString::to_string),
-                    false,
-                )
-                .await;
-            // 异常与主动停止只审计，不续跑或将阻断传给父会话。
+
+            if let Some(tasks) = tasks {
+                tasks.lock().await.close_input(&identity);
+            }
+            if let Some(hub) = &self.agent_hub {
+                hub.lock().await.close_mailbox(&identity);
+            }
             lifecycle.child.cancel_pending().await;
+
+            let cancel_requested =
+                run_exit.was_cancelled() || stop.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
+            let timed_out = run_exit.timed_out.load(Ordering::SeqCst)
+                || matches!(run_exit.label().as_deref(), Some("timeout"));
+            let paused_candidate = !cancel_requested
+                && !timed_out
+                && (run_exit.is_paused()
+                    || run_exit.pause_requested.load(Ordering::SeqCst)
+                        && result.as_ref().err().is_none());
+
+            if !paused_candidate && !lifecycle.stop_seen.load(Ordering::SeqCst) {
+                lifecycle
+                    .run(
+                        ManagedHookEvent::SubagentStop,
+                        if cancel_requested {
+                            "subagent_stopped"
+                        } else {
+                            "subagent_stop"
+                        },
+                        Some(result.is_ok() && !cancel_requested && !timed_out),
+                        result.as_ref().err().map(|e| e.message.clone()),
+                        false,
+                    )
+                    .await;
+                lifecycle.child.cancel_pending().await;
+            }
+
+            result
+        };
+        let inner_outcome = body_result.await;
+
+        if let Some(handle) = stop_bridge {
+            handle.abort();
         }
-        result
+        if let Some(handle) = registry_bridge {
+            handle.abort();
+        }
+
+        wall_clock_guard.abort();
+        // ── 唯一终态 / 暂停裁决点 ──
+        let mut run_data = match &inner_outcome {
+            Ok(r) => r.run_data.clone(),
+            Err(e) => (*e.run_data).clone(),
+        };
+        if run_data.session_messages.is_empty() {
+            run_data.session_messages = run_exit
+                .partial_messages
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+        }
+        if run_data.turns_used == 0 {
+            run_data.turns_used = run_exit.turns_used.load(Ordering::SeqCst);
+        }
+        run_data.max_rounds_observed = max_rounds;
+        if run_data.tool_use_count == 0 {
+            // 即使 Err 分支未填充 tool 统计，也从 session_messages 中的工具结果数兜底估算。
+            run_data.tool_use_count = run_data
+                .session_messages
+                .iter()
+                .filter(|m| m.role == "tool")
+                .count() as u32;
+        }
+
+        let cancel_requested =
+            run_exit.was_cancelled() || stop.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
+        let timed_out = run_exit.timed_out.load(Ordering::SeqCst)
+            || run_exit.label().as_deref() == Some("timeout")
+            || matches!(run_exit.label().as_deref(), Some("timeout"));
+
+        let paused_requested_now = run_exit.is_paused()
+            || (run_exit.pause_requested.load(Ordering::SeqCst) && !cancel_requested && !timed_out);
+        let mut paused_confirmed = false;
+        if paused_requested_now && !cancel_requested && !timed_out {
+            if let Some(tasks) = tasks {
+                paused_confirmed = tasks.lock().await.mark_paused(&identity);
+            } else {
+                paused_confirmed = true;
+            }
+            if paused_confirmed {
+                run_exit.pause_confirmed.store(true, Ordering::SeqCst);
+            }
+        }
+        // 非后台（无 tasks）暂停已在 run_inner 内确认；若外部同时取消了则取消优先。
+        let is_paused = paused_confirmed && !cancel_requested;
+
+        let status = if is_paused {
+            HandoffStatus::Paused
+        } else if cancel_requested || run_exit.label().as_deref() == Some("cancelled_before_start")
+        {
+            HandoffStatus::Cancelled
+        } else if timed_out
+            || run_data
+                .error_message
+                .to_lowercase()
+                .contains("time budget exceeded")
+        {
+            HandoffStatus::Timeout
+        } else if inner_outcome.is_ok() && !run_data.empty_output {
+            HandoffStatus::Completed
+        } else {
+            classify_failure_status(&run_exit, &run_data)
+        };
+
+        // 空正文的 Completed 不可冒充成功。
+        let empty_completed = status == HandoffStatus::Completed
+            && (run_data.empty_output
+                || super::handoff::final_answer_in(&run_data.session_messages).is_none());
+
+        let final_status = if empty_completed {
+            HandoffStatus::Failed
+        } else {
+            status
+        };
+
+        let checkpoint_saved = run_data.snapshot_saved;
+        let reason = match final_status {
+            HandoffStatus::Completed => {
+                "Subagent completed its task and returned a final handoff".to_string()
+            }
+            HandoffStatus::Paused => {
+                "Paused cooperatively at a safe boundary (no tool/request in flight after confirmation); checkpoint saved, remaining scope preserved for resume".to_string()
+            }
+            HandoffStatus::Cancelled => {
+                let detail = first_nonempty_line(&run_data.error_message);
+                if detail.starts_with("SubAgent stopped before initialization") {
+                    detail
+                } else {
+                    format!("Cancelled before completion (cancel/stop propagated; resources cleaned). {detail}")
+                }
+            },
+            HandoffStatus::Timeout => format!(
+                "Time budget exceeded (limit {}s; elapsed {}ms); interrupted in-flight stream/tools, partial results retained",
+                budget_secs,
+                started.elapsed().as_millis()
+            ),
+            HandoffStatus::MaxTurns => {
+                if run_data.partial_summary_retained {
+                    "Max turns reached; partial final summary retained (incomplete — turn budget exhausted)".to_string()
+                } else {
+                    format!(
+                        "Max turns reached (limit {} turns); final summary could not complete within the turn budget (no new model call attempted)",
+                        max_rounds
+                    )
+                }
+            }
+            HandoffStatus::BudgetExhausted => {
+                if run_exit.label().as_deref() == Some("request_budget")
+                    || run_exit.request_budget_exhausted.load(Ordering::SeqCst)
+                {
+                    "Provider request budget exhausted before task completion".to_string()
+                } else {
+                    format!("Tool-call budget exhausted: {}", first_nonempty_line(&run_data.error_message))
+                }
+            }
+            HandoffStatus::Failed => {
+                if empty_completed {
+                    "Subagent ended without producing an acceptable final answer (empty output — not a verified conclusion)".to_string()
+                } else {
+                    format!(
+                        "SubAgent failed: {}",
+                        first_nonempty_line(&run_data.error_message)
+                    )
+                }
+            }
+            HandoffStatus::Stopped => "SubAgent stopped before completion".to_string(),
+        };
+
+        let handoff = build_handoff(HandoffContext {
+            task_id: identity.clone(),
+            attempt,
+            resumed_from: resumed_from.clone(),
+            origin_task_id: outer_origin_task_id,
+            remaining_turn_budget: if final_status == HandoffStatus::Paused {
+                Some(max_rounds.saturating_sub(run_data.turns_used).max(1))
+            } else {
+                None
+            },
+            status: final_status,
+            reason,
+            messages: run_data.session_messages.clone(),
+            streamed_text: run_data.streamed_text.clone(),
+            turns_used: run_data.turns_used,
+            max_rounds,
+            requests_used: outer_prior_requests
+                .max(run_data.prior_requests_used)
+                .saturating_add(run_exit.requests_made.load(Ordering::SeqCst)),
+            request_budget: Some(base_request_budget),
+            tool_use_count: run_data.tool_use_count,
+            total_tokens: run_data.total_tokens,
+            duration_ms: started.elapsed().as_millis() as u64,
+            checkpoint_saved,
+            is_explorer,
+        });
+
+        // 保证 handoff 详情字段包含暂停不可用原因或快照失败说明，但绝不覆盖已有结论。
+        let rendered = handoff.render_for_main();
+        if let Some(tasks) = tasks {
+            if !is_paused {
+                let mut guard = tasks.lock().await;
+                guard.finish(&identity, notification_status_for(&handoff), None);
+                guard.set_handoff(&identity, handoff.clone());
+            }
+            if !managed_by_async_runner {
+                // 同步调用也落盘 `.txt` / `.json`，保证 TaskOutput 与跨进程恢复可读、重启后 close 标记仍生效。
+                if let Some(mut snap) = tasks.lock().await.get(&identity) {
+                    snap.handoff = Some(handoff.clone());
+                    snap.paused = is_paused;
+                    snap.closed = is_paused || snap.closed;
+                    if let Some(parent) = snap.output_file.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    let write_res = tokio::fs::write(&snap.output_file, &rendered).await;
+                    if let Err(e) = write_res {
+                        snap.output_error = Some(e.to_string());
+                    }
+                    let _ = snap.persist_final().await;
+                }
+            }
+        }
+
+        if is_paused {
+            run_exit.pause_confirmed.store(true, Ordering::SeqCst);
+            if let Some(tasks) = tasks {
+                tasks.lock().await.set_handoff(&identity, handoff.clone());
+            }
+            let mut err =
+                SubAgentError::new(SubAgentErrorKind::Paused, rendered).with_handoff(handoff);
+            err.run_data = Box::new(run_data);
+            return Err(err);
+        }
+
+        if final_status == HandoffStatus::Completed {
+            let mut result = inner_outcome.unwrap_or_default();
+            result.output = run_data_text_or_rendered(&run_data, &rendered);
+            result.handoff = Some(handoff.clone());
+            result.run_data = run_data;
+            if let Some(tasks) = tasks {
+                tasks.lock().await.set_handoff(&identity, handoff);
+            }
+            return Ok(result);
+        }
+
+        if let Some(tasks) = tasks {
+            tasks.lock().await.set_handoff(&identity, handoff.clone());
+        }
+        let kind = if final_status == HandoffStatus::Cancelled {
+            SubAgentErrorKind::Stopped
+        } else {
+            SubAgentErrorKind::ExecutionFailed
+        };
+        let mut err = SubAgentError::new(kind, rendered).with_handoff(handoff);
+        err.run_data = Box::new(run_data);
+        Err(err)
     }
 
-    /// 所有普通返回均由外层统一发布结束通知；不保证进程退出或外层强制中止。
-    async fn run_inner(
-        &self,
-        request: SubAgentRequest,
-        sink: Option<SubAgentProgressSink>,
-        stop: Option<Arc<std::sync::atomic::AtomicBool>>,
-        session_storage: &crate::core::config::storage::Storage,
-        tasks: Option<&crate::agent::subagent::tasks::SharedSubagentTasks>,
-    ) -> Result<SubAgentResult, SubAgentError> {
-        if stop
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
-        {
-            return Err(SubAgentError::new(
-                SubAgentErrorKind::ExecutionFailed,
-                "SubAgent stopped before initialization",
-            ));
+    async fn precheck_request(&self, request: &SubAgentRequest) -> Result<(), SubAgentError> {
+        if let Some(tasks) = self.config.runtime_subagent_tasks() {
+            if tasks.lock().await.is_shutting_down() {
+                return Err(SubAgentError::new(
+                    SubAgentErrorKind::Stopped,
+                    "Session is shutting down; cannot start new subagents",
+                ));
+            }
         }
-        let resumed = if let Some(id) = request.resume.as_deref() {
+        if let Some(id) = request.resume.as_deref() {
             if request.identity.as_deref() == Some(id) {
                 return Err(SubAgentError::new(
                     SubAgentErrorKind::InitializationFailed,
@@ -542,53 +1216,102 @@ impl StarAgentRunner {
                     "Cannot combine resume with fork context",
                 ));
             }
+            // 并发双跑检查已在任务注册时通过 `register_with_lineage_checked` 在同一把锁内原子完成，
+            // 这里只兜底没有走注册器的直接调用：源任务本身仍在执行则拒绝。
             if let Some(tasks) = self.config.runtime_subagent_tasks() {
-                if tasks
-                    .lock()
-                    .await
+                let guard = tasks.lock().await;
+                let direct_busy = guard
                     .get(id)
-                    .is_some_and(|task| task.status.is_none())
-                {
+                    .is_some_and(|task| task.is_executing() && !task.paused);
+                if direct_busy {
                     return Err(SubAgentError::new(
                         SubAgentErrorKind::InitializationFailed,
-                        "Cannot resume a running agent",
+                        "Cannot resume a running agent (source is still running; pause or stop it first)",
                     ));
                 }
             }
-            let session = super::session::AgentSession::load(session_storage, id)
+            if let Some(task) = self.config.runtime_subagent_tasks() {
+                if task.lock().await.get(id).is_some_and(|t| t.closed) {
+                    return Err(SubAgentError::new(
+                        SubAgentErrorKind::InitializationFailed,
+                        format!("Task '{id}' is closed and cannot be resumed; start a new agent instead"),
+                    ));
+                }
+            }
+            if let Ok(Some(stored)) = super::tasks::SubagentTask::load_final(
+                &self.config.storage().project_subagent_outputs_dir(),
+                id,
+            )
+            .await
+            {
+                if stored.closed {
+                    return Err(SubAgentError::new(
+                        SubAgentErrorKind::InitializationFailed,
+                        format!("Task '{id}' was closed and cannot be resumed"),
+                    ));
+                }
+            }
+            let session = super::session::AgentSession::load(self.config.storage(), id)
                 .await
                 .map_err(|e| SubAgentError::new(SubAgentErrorKind::InitializationFailed, e))?;
+            if session.closed {
+                return Err(SubAgentError::new(
+                    SubAgentErrorKind::InitializationFailed,
+                    format!("Task '{id}' is closed and cannot be resumed"),
+                ));
+            }
             if request.subagent_type != session.subagent_type {
                 return Err(SubAgentError::new(
                     SubAgentErrorKind::InitializationFailed,
                     "Resume requires the original subagent type",
                 ));
             }
+        }
+        child_depth(request.parent_depth, self.config.recursion_depth)?;
+        Ok(())
+    }
+
+    /// 所有普通返回均由外层统一发布结束通知；不保证进程退出或外层强制中止。
+    async fn run_inner(
+        &self,
+        request: SubAgentRequest,
+        sink: Option<SubAgentProgressSink>,
+        session_storage: &crate::core::config::storage::Storage,
+        tasks: Option<&crate::agent::subagent::tasks::SharedSubagentTasks>,
+        run_exit: Arc<crate::agent::RunExitState>,
+    ) -> Result<SubAgentResult, SubAgentError> {
+        if run_exit.abort_stream.is_cancelled()
+            && !run_exit.pause_requested.load(Ordering::SeqCst)
+            && !run_exit.timed_out.load(Ordering::SeqCst)
+        {
+            return Err(SubAgentError::new(
+                SubAgentErrorKind::Stopped,
+                "SubAgent stopped before initialization",
+            ));
+        }
+
+        let resumed = if let Some(id) = request.resume.as_deref() {
+            let session = super::session::AgentSession::load(session_storage, id)
+                .await
+                .map_err(|e| SubAgentError::new(SubAgentErrorKind::InitializationFailed, e))?;
             Some(session)
         } else {
             None
         };
-        // 共享注册表的 runner 可能属于父级，以执行器传来的真实调用深度为下界。
-        let child_depth = child_depth(request.parent_depth, self.config.recursion_depth)?;
+        let prior_requests_used = request
+            .requests_used
+            .max(resumed.as_ref().map(|s| s.requests_used).unwrap_or(0));
 
-        // Explorer 也是通用 LLM 循环（2026-11-05 内置检索专家下线后没有专用
-        // 实现），不再提前分流 —— 之前这里转进 `run_explore`：那条路径走
-        // **非流式** `process_user_message`，全程只有开头一次 sink 回流，UI
-        // 端 5 个 Explore 就永远停在 "Searching codebase…"（本次事故）。通用
-        // 循环的 `run_with_progress` 才有 tracker 实时回流 tool uses / tokens。
+        let child_depth = child_depth(request.parent_depth, self.config.recursion_depth)?;
         let mut sub_config = (*self.config).clone();
         sub_config.recursion_depth = child_depth;
         sub_config.subagent_type = Some(request.subagent_type.clone());
-        //
-        // 轮次上限兜底：调用方给出的预算优先；否则按类型限制，Explore
-        // 用更小的默认预算，避免只读搜索持续扩张。此处覆盖所有 runner 路径。
         let rounds = request
             .max_rounds
-            .unwrap_or_else(|| default_max_rounds(&request.subagent_type));
+            .unwrap_or_else(|| default_max_rounds(&request.subagent_type))
+            .clamp(1, MAX_SUBAGENT_ROUNDS_CAP);
         sub_config.set_max_session_turns(rounds as i32);
-        //
-        // Explorer 只暴露专用检索工具；Bash 缺少参数级只读隔离，不能提供。
-        // 执行器同时过滤共享注册表的 schema 和直接工具调用。
+
         apply_request_tool_limits(&mut sub_config, &request);
         if request.subagent_type == crate::core::agents::SubagentType::Explorer {
             sub_config.core_tools = Some(
@@ -602,17 +1325,19 @@ impl StarAgentRunner {
                     .map(|s| s.to_string())
                     .collect(),
             );
+        } else if let Some(core) = sub_config.core_tools.as_mut() {
+            core.retain(|name| {
+                !["Agent", "Skill", "WorkflowTool", "AskUserQuestion"]
+                    .iter()
+                    .any(|d| name.eq_ignore_ascii_case(d))
+            });
         }
-        // 子 agent 自己的 hub 身份写进 config：SendMessage 从 config 读发件人，
-        // worker 回话给 "lead" 时不用自报 agent_id（Phase 3/4）。
-        let child_identity = request.identity.clone().or_else(|| {
-            let id = uuid::Uuid::new_v4().to_string();
-            Some(format!("agent-{id}"))
-        });
-        sub_config.agent_identity = child_identity.clone();
-        let session_id = child_identity
+
+        let session_id = request
+            .identity
             .clone()
-            .expect("child identity is generated above");
+            .unwrap_or_else(|| format!("agent-{}", uuid::Uuid::new_v4()));
+        sub_config.agent_identity = Some(session_id.clone());
 
         if let Some(bus) = self.config.runtime_message_bus() {
             sub_config
@@ -626,34 +1351,35 @@ impl StarAgentRunner {
         {
             agent.panic_loop_before_handoff = self.panic_loop_before_handoff;
         }
+        agent.set_run_exit(run_exit.clone());
 
-        // Hub 身份接线（Phase 3）：子 agent 在 hub 里注册成自己的身份，
-        // SendMessage 按 name / agent_id 单播它，它自己每个 turn 开头 drain。
-        // hub 优先取 runner 上挂的；runner 未挂（装配缺省）时从 config 读
-        // RuntimeServices 里的同一个单例。身份与 sub_config.agent_identity
-        // 同源（上面已填），保证 SendMessage 的发件人与 mailbox 键一致。
         if let Some(hub) = self
             .agent_hub
             .clone()
             .or_else(|| self.config.runtime_agent_hub())
         {
-            let identity = child_identity.unwrap_or_else(|| {
-                let id = uuid::Uuid::new_v4().to_string();
-                format!("agent-{id}")
-            });
-            agent.set_agent_hub(hub, identity);
+            agent.set_agent_hub(hub, session_id.clone());
         }
 
-        // fork 与 /subtask 都先安装结构化父上下文，再追加本次任务，
-        // 保留已有工具调用和结果的配对。普通子代理的父上下文为空。
         if let Some(session) = resumed {
             agent.replace_session_context(session.messages, session.pending_context);
         } else {
             install_parent_context(&mut agent, &request);
         }
-        // 父上下文安装会清除旧标志；之后再绑定本任务控制，保留初始化期间的停止请求。
-        if let Some(stop) = stop {
-            agent.bind_abort_handle(stop);
+        agent.bind_abort_handle(Arc::new(AtomicBool::new(false)));
+        // 取消/超时/暂停流打断共享同一个 abort_stream token；将取消也同步到 agent 的 abort_flag 轮询器
+        // （仅取消和超时触发，暂停只打断流以便在 TurnResult::Error 边界确认暂停，不把任务变 aborted）。
+        {
+            let flag = agent.abort_handle();
+            let run_exit_for_stop = run_exit.clone();
+            tokio::spawn(async move {
+                run_exit_for_stop.abort_stream.cancelled().await;
+                if run_exit_for_stop.was_cancelled()
+                    || run_exit_for_stop.timed_out.load(Ordering::SeqCst)
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            });
         }
         if let Some(tasks) = tasks {
             if let Some(control) = tasks.lock().await.input_control(&session_id) {
@@ -664,7 +1390,31 @@ impl StarAgentRunner {
 
         let mut tracker = AgentProgressTracker::new(sink);
         let mut final_text = String::new();
-        let mut stream_error = None;
+        let mut stream_error: Option<String> = None;
+
+        // 暂停看守器：若请求暂停后子代理长时间在流中，超时打断当前流回到边界；不打断正常快速边界。
+        {
+            let run_exit = run_exit.clone();
+            tokio::spawn(async move {
+                loop {
+                    if run_exit.is_paused() || run_exit.abort_stream.is_cancelled() {
+                        break;
+                    }
+                    if run_exit.pause_requested.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        if run_exit.pause_requested.load(Ordering::SeqCst)
+                            && !run_exit.is_paused()
+                            && !run_exit.timed_out.load(Ordering::SeqCst)
+                            && !run_exit.was_cancelled()
+                        {
+                            run_exit.abort_stream.cancel();
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            });
+        }
 
         let execution = async {
             use crate::types::StreamingChunkType;
@@ -673,23 +1423,22 @@ impl StarAgentRunner {
             let mut next_input =
                 subagent_initial_input(&request, self.config.agent_working_dir(), rounds);
             loop {
-                let mut stream =
-                    agent
-                        .process_user_input_stream(next_input)
-                        .await
-                        .map_err(|e| {
-                            SubAgentError::new(
-                                SubAgentErrorKind::ExecutionFailed,
-                                format!("SubAgent execution error: {}", e),
-                            )
-                        })?;
+                if run_exit.is_paused() || run_exit.timed_out_or_now() {
+                    break;
+                }
+                let mut stream = match agent.process_user_input_stream(next_input).await {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        stream_error = Some(format!("SubAgent execution error: {e}"));
+                        break;
+                    }
+                };
 
                 while let Some(item) = stream.next().await {
                     let chunk = match item {
                         Ok(chunk) => chunk,
                         Err(error) => {
                             stream_error = Some(error.to_string());
-                            // 继续排空到执行器的结束交接，避免丢弃外层流留下实际循环。
                             continue;
                         }
                     };
@@ -722,99 +1471,250 @@ impl StarAgentRunner {
                             stream_error =
                                 Some(chunk.content.unwrap_or_else(|| "Unknown error".to_string()));
                         }
-                        // TextDelta / ReasoningDelta 是增量文本，子 Agent 的中间思考
-                        // 不回流父级 UI（对标参考实现只回流 progress messages）
                         _ => {}
                     }
                 }
-                // 流完全排空后才可再次借用同一实例；执行错误或停止不得开启新回合。
                 drop(stream);
+
+                // 暂停优先于消费 follow-up 输入：不在暂停中启动下一轮。
+                if run_exit.pause_requested.load(Ordering::SeqCst)
+                    && !run_exit.timed_out.load(Ordering::SeqCst)
+                    && !run_exit.was_cancelled()
+                {
+                    run_exit.pause_confirmed.store(true, Ordering::SeqCst);
+                    run_exit.set_label("paused");
+                    break;
+                }
+                if run_exit.timed_out_or_now() {
+                    run_exit.timed_out.store(true, Ordering::SeqCst);
+                    break;
+                }
+
                 let Some(tasks) = tasks else {
                     break;
                 };
-                let mut tasks = tasks.lock().await;
+                let mut guard = tasks.lock().await;
                 if stream_error.is_some()
                     || !agent.turn_context_handed_back()
-                    || agent
-                        .abort_handle()
-                        .load(std::sync::atomic::Ordering::SeqCst)
+                    || agent.abort_handle().load(Ordering::SeqCst)
+                    || run_exit.was_cancelled()
                 {
-                    tasks.close_input(&session_id);
+                    guard.close_input(&session_id);
                     break;
                 }
-                match tasks.next_input_or_close(&session_id) {
-                    Some((_, input)) => next_input = input,
+                match guard.next_input_or_close(&session_id) {
+                    Some((_, input)) => {
+                        let used_turns = run_exit.turns_used.load(Ordering::SeqCst);
+                        let remaining = rounds.saturating_sub(used_turns);
+                        if remaining == 0 {
+                            stream_error = Some("Max turns reached across input turns".to_string());
+                            run_exit.set_label("max_turns");
+                            guard.close_input(&session_id);
+                            break;
+                        }
+                        // 更新子 agent 后续回合的 max_session_turns（Config 每回合被 StarAgent 读取）。
+                        agent.set_max_session_turns_value(remaining as i32);
+                        next_input = input;
+                    }
                     None => break,
                 }
             }
             Ok::<(), SubAgentError>(())
         }
         .await;
-        if !agent.turn_context_handed_back() {
-            return Err(SubAgentError::new(
-                SubAgentErrorKind::ExecutionFailed,
-                stream_error
-                    .or_else(|| execution.as_ref().err().map(ToString::to_string))
-                    .unwrap_or_else(|| {
-                        "Agent execution did not return session context; no resume snapshot saved"
-                            .to_owned()
-                    }),
-            ));
+
+        let cancelled_now = run_exit.was_cancelled()
+            || agent.abort_handle().load(Ordering::SeqCst)
+                && !run_exit.pause_requested.load(Ordering::SeqCst);
+        let paused_now = run_exit.is_paused()
+            || (run_exit.pause_requested.load(Ordering::SeqCst)
+                && !cancelled_now
+                && !run_exit.timed_out.load(Ordering::SeqCst)
+                && !run_exit.timed_out_or_now());
+        if paused_now {
+            run_exit.pause_confirmed.store(true, Ordering::SeqCst);
         }
-        let (session_messages, pending_context) = agent.session_context_snapshot();
-        let snapshot_result = super::session::AgentSession::new(
-            session_storage,
-            session_id,
-            request.subagent_type.clone(),
-            session_messages.clone(),
-            pending_context,
-        )
-        .map_err(|e| SubAgentError::new(SubAgentErrorKind::ExecutionFailed, e));
-        let snapshot_result = match snapshot_result {
-            Ok(snapshot) => snapshot.save(session_storage).await,
-            Err(error) => Err(error.to_string()),
+
+        let handed_back = agent.turn_context_handed_back();
+        let (session_messages, pending_context) = if handed_back {
+            agent.session_context_snapshot()
+        } else {
+            let partial = run_exit
+                .partial_messages
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            (partial, Vec::new())
         };
-        if let Err(save_error) = snapshot_result {
-            let original = execution
-                .as_ref()
-                .err()
-                .map(ToString::to_string)
-                .or_else(|| stream_error.clone());
+        let turns_used = run_exit.turns_used.load(Ordering::SeqCst).max(
+            // 兜底：如果 preflight 阶段即结束（未进入 agent_loop），按本会话非通知 user 消息数估算已完成轮数。
+            session_messages
+                .iter()
+                .filter(|m| {
+                    m.role == "user"
+                        && m.tool_call_id.is_none()
+                        && m.content
+                            .as_deref()
+                            .is_some_and(|c| !c.trim_start().starts_with("<task-notification>"))
+                })
+                .count()
+                .saturating_sub(1) as u32,
+        );
+
+        // 终态时若请求了暂停但模型已经正常交出了答案，把该答案保留在 partial 中供检查点与续派使用。
+        let mut snapshot_saved = false;
+        let mut snapshot_error: Option<String> = None;
+        if handed_back || !session_messages.is_empty() {
+            let mut snapshot = super::session::AgentSession::new(
+                session_storage,
+                session_id.clone(),
+                request.subagent_type.clone(),
+                session_messages.clone(),
+                pending_context,
+            )
+            .map_err(|e| e.to_string());
+            if let Ok(ref mut snap) = snapshot {
+                snap.requests_used = prior_requests_used
+                    .saturating_add(run_exit.requests_made.load(Ordering::SeqCst));
+                snap.origin_task_id = request.resume.clone();
+            }
+            match snapshot {
+                Ok(snap) => {
+                    let save_res = if paused_now {
+                        snap.save_checkpoint(session_storage).await
+                    } else {
+                        snap.save(session_storage).await
+                    };
+                    match save_res {
+                        Ok(()) => snapshot_saved = true,
+                        Err(e) => snapshot_error = Some(e),
+                    }
+                }
+                Err(e) => snapshot_error = Some(e),
+            }
+        }
+
+        let tool_use_count = tracker.tool_use_count();
+        let total_tokens = tracker.tokens();
+        let last_tool_info = tracker.last_tool_info();
+        let partial_summary_retained = stream_error
+            .as_deref()
+            .is_some_and(|e| e.contains("partial final summary retained"));
+
+        let mut run_data = SubAgentRunData {
+            session_messages: session_messages.clone(),
+            streamed_text: final_text.clone(),
+            snapshot_saved,
+            snapshot_error: snapshot_error.clone(),
+            tool_use_count,
+            total_tokens,
+            turns_used,
+            prior_requests_used,
+            max_rounds_observed: rounds,
+            partial_summary_retained,
+            error_message: String::new(),
+            empty_output: false,
+        };
+
+        if paused_now {
+            run_data.error_message = "Paused at safe boundary".to_string();
+            return Ok(SubAgentResult {
+                output: String::new(),
+                entries: tracker.into_entries(),
+                tool_use_count,
+                total_tokens,
+                last_tool_info,
+                run_data,
+                ..SubAgentResult::default()
+            });
+        }
+
+        if run_exit.timed_out.load(Ordering::SeqCst) || run_exit.timed_out_or_now() {
+            let mut msg = format!(
+                "SubAgent time budget exceeded (limit {}s)",
+                resolve_time_budget(&request)
+            );
+            if let Some(sse) = &snapshot_error {
+                msg.push_str(&format!("; {sse}"));
+            }
+            run_data.error_message = msg.clone();
+            return Err(
+                SubAgentError::new(SubAgentErrorKind::ExecutionFailed, msg).with_run_data(run_data)
+            );
+        }
+
+        if cancelled_now {
+            let reason = stream_error
+                .clone()
+                .unwrap_or_else(|| "SubAgent stopped by request".to_string());
+            run_data.error_message = match &snapshot_error {
+                Some(sse) => format!("{reason}; session snapshot save failed: {sse}"),
+                None => reason,
+            };
+            return Err(SubAgentError::new(
+                SubAgentErrorKind::Stopped,
+                run_data.error_message.clone(),
+            )
+            .with_run_data(run_data));
+        }
+
+        if !handed_back {
+            let base = stream_error
+                .clone()
+                .unwrap_or_else(|| "Agent execution did not return session context".to_string());
+            run_data.error_message = match &snapshot_error {
+                Some(se) => format!("{base}; {se}"),
+                None => base,
+            };
             return Err(SubAgentError::new(
                 SubAgentErrorKind::ExecutionFailed,
-                match original {
-                    Some(original) => format!("{original}; {save_error}"),
-                    None => save_error,
-                },
-            ));
+                run_data.error_message.clone(),
+            )
+            .with_run_data(run_data));
         }
-        execution?;
+
+        if let Err(err) = execution {
+            run_data.error_message = format!(
+                "{}{}",
+                err.message,
+                snapshot_error
+                    .as_ref()
+                    .map(|s| format!("; {s}"))
+                    .unwrap_or_default()
+            );
+            return Err(SubAgentError::new(
+                SubAgentErrorKind::ExecutionFailed,
+                run_data.error_message.clone(),
+            )
+            .with_run_data(run_data));
+        }
 
         if let Some(error) = stream_error {
-            return Err(subagent_execution_error(&error, &session_messages));
+            run_data.error_message = if let Some(sse) = &snapshot_error {
+                format!("{error}; session snapshot save failed: {sse}")
+            } else {
+                error
+            };
+            return Err(SubAgentError::new(
+                SubAgentErrorKind::ExecutionFailed,
+                run_data.error_message.clone(),
+            )
+            .with_run_data(run_data));
         }
 
-        // 流式模型的正文通常只走 direct TextDelta；Branch A 的 Message
-        // 会因为已流式输出而跳过，因此 tracker 不一定收到 Content。
-        // 结果以代理最终会话里的 assistant 正文为准，不从中间增量猜结论。
-        // 压缩会缩短历史，不能按继承消息数切片；本次用户消息之后的末条助手才是本轮结果。
-        let answer = session_messages
-            .iter()
-            .rposition(|m| m.role == "user")
-            .and_then(|index| subagent_final_text(&session_messages[index + 1..]))
-            .or_else(|| (!final_text.trim().is_empty()).then_some(final_text));
+        let answer = subagent_final_text(&session_messages)
+            .or_else(|| (!final_text.trim().is_empty()).then_some(final_text.clone()));
         if let Some(ref text) = answer {
-            // 增量流本身不记助手条目；收尾时补上最终结论供详情与通知展示。
             if tracker.last_assistant_text() != Some(text.as_str()) {
                 tracker.on_assistant_text(text.clone());
             }
         }
-        let output = answer
-            .unwrap_or_else(|| "SubAgent completed but returned no specific output.".to_string());
-        let tool_use_count = tracker.tool_use_count();
-        let total_tokens = tracker.tokens();
-        let last_tool_info = tracker.last_tool_info();
         let entries = tracker.into_entries();
+        run_data.empty_output = answer.as_ref().is_none_or(|a| a.trim().is_empty());
+        if let Some(sse) = &snapshot_error {
+            run_data.error_message = format!("session snapshot save failed: {sse}");
+        }
+        let output = answer.unwrap_or_default();
 
         Ok(SubAgentResult {
             output,
@@ -822,8 +1722,75 @@ impl StarAgentRunner {
             tool_use_count,
             total_tokens,
             last_tool_info,
+            handoff: None,
+            run_data,
         })
     }
+}
+
+fn run_data_text_or_rendered(run_data: &SubAgentRunData, rendered: &str) -> String {
+    super::handoff::final_answer_in(&run_data.session_messages)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| rendered.to_string())
+}
+
+fn first_nonempty_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("unknown error");
+    if line.chars().count() > 600 {
+        format!("{}…", line.chars().take(600).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+fn classify_failure_status(
+    run_exit: &Arc<crate::agent::RunExitState>,
+    run_data: &SubAgentRunData,
+) -> HandoffStatus {
+    if run_exit.timed_out.load(Ordering::SeqCst)
+        || run_exit.label().as_deref() == Some("timeout")
+        || run_data
+            .error_message
+            .to_lowercase()
+            .contains("time budget exceeded")
+    {
+        return HandoffStatus::Timeout;
+    }
+    if run_exit.request_budget_exhausted.load(Ordering::SeqCst)
+        || run_exit.label().as_deref() == Some("request_budget")
+        || run_data.error_message.contains("request budget exhausted")
+    {
+        return HandoffStatus::BudgetExhausted;
+    }
+    if run_exit.label().as_deref() == Some("tool_budget")
+        || run_data.error_message.contains("budget_stop=tool_budget")
+        || run_data
+            .error_message
+            .starts_with("Too many consecutive failures")
+    {
+        return HandoffStatus::BudgetExhausted;
+    }
+    if run_data.error_message.starts_with("Max turns reached")
+        || run_data.error_message.contains("Max turns reached")
+        || run_exit.label().as_deref() == Some("max_turns")
+    {
+        return HandoffStatus::MaxTurns;
+    }
+    HandoffStatus::Failed
 }
 
 /// 把 hub 的注册表拍成一份成员快照推给 UI（ListAgents 列 live
@@ -3071,6 +4038,231 @@ pub struct AsyncLaunchResult {
     pub description: String,
 }
 
+fn notification_status_for(handoff: &SubAgentHandoff) -> NotificationStatus {
+    match handoff.status {
+        HandoffStatus::Completed => NotificationStatus::Completed,
+        HandoffStatus::Paused => NotificationStatus::Killed,
+        HandoffStatus::Cancelled | HandoffStatus::Stopped => NotificationStatus::Killed,
+        _ => NotificationStatus::Failed,
+    }
+}
+
+fn ui_status_for_handoff(handoff: &SubAgentHandoff) -> crate::types::AgentTaskStatus {
+    match handoff.status {
+        HandoffStatus::Completed => crate::types::AgentTaskStatus::Completed,
+        HandoffStatus::Paused => crate::types::AgentTaskStatus::Paused,
+        HandoffStatus::Cancelled | HandoffStatus::Stopped => crate::types::AgentTaskStatus::Killed,
+        _ => crate::types::AgentTaskStatus::Failed,
+    }
+}
+
+fn handoff_summary_for_ui(handoff: &SubAgentHandoff) -> String {
+    let partial = if handoff.partial_result.trim().is_empty() {
+        "no conclusion".to_string()
+    } else {
+        handoff
+            .partial_result
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(100)
+            .collect::<String>()
+    };
+    format!(
+        "{} | partial: {} | next: resume(\"{}\") or TaskOutput",
+        handoff.status.as_str(),
+        partial,
+        handoff.task_id
+    )
+}
+
+fn emit_agent_task_status(
+    id: &str,
+    type_label: &str,
+    desc: &str,
+    status: crate::types::AgentTaskStatus,
+    name: &Option<String>,
+    last_tool_info: Option<String>,
+    entries: Option<Vec<crate::types::ChatEntry>>,
+    tools: u32,
+    tokens: u32,
+) {
+    let mut payload = crate::types::AgentTaskUpdatePayload::new(id, type_label)
+        .with_description(desc)
+        .with_status(status)
+        .with_stats(tools, tokens)
+        .with_async(true)
+        .with_last_tool_info(last_tool_info)
+        .with_name(name.clone())
+        .with_task_description(Some(desc.to_string()));
+    if let Some(entries) = entries {
+        payload = payload.with_sub_entries_snapshot(entries);
+    }
+    crate::agent::subagent::progress::emit_to_ui(crate::types::StreamingChunk::agent_task_update(
+        payload,
+    ));
+}
+
+fn fallback_handoff_for_result(
+    task_id: &str,
+    _description: &str,
+    result: &SubAgentResult,
+    duration_ms: u64,
+) -> SubAgentHandoff {
+    build_handoff(HandoffContext {
+        task_id: task_id.to_string(),
+        attempt: 1,
+        resumed_from: None,
+        origin_task_id: None,
+        remaining_turn_budget: None,
+        status: if result.output.trim().is_empty() {
+            HandoffStatus::Failed
+        } else {
+            HandoffStatus::Completed
+        },
+        reason: if result.output.trim().is_empty() {
+            "Subagent returned empty output".to_string()
+        } else {
+            "Subagent returned output".to_string()
+        },
+        messages: result.run_data.session_messages.clone(),
+        streamed_text: result.run_data.streamed_text.clone(),
+        turns_used: result.run_data.turns_used,
+        max_rounds: 0,
+        requests_used: result.run_data.prior_requests_used,
+        request_budget: None,
+        tool_use_count: result.tool_use_count,
+        total_tokens: result.total_tokens,
+        duration_ms,
+        checkpoint_saved: result.run_data.snapshot_saved,
+
+        is_explorer: false,
+    })
+}
+
+fn fallback_handoff_for_error(
+    task_id: &str,
+    _description: &str,
+    err: &SubAgentError,
+    duration_ms: u64,
+    run_exit: &Arc<crate::agent::RunExitState>,
+    stop: &Arc<AtomicBool>,
+) -> SubAgentHandoff {
+    let partial = run_exit
+        .partial_messages
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let cancelled = stop.load(Ordering::SeqCst)
+        || run_exit.was_cancelled()
+        || err.kind == SubAgentErrorKind::Stopped;
+    let paused = err.kind == SubAgentErrorKind::Paused || run_exit.is_paused();
+    let status = if paused && !cancelled {
+        HandoffStatus::Paused
+    } else if cancelled {
+        HandoffStatus::Cancelled
+    } else if run_exit.timed_out.load(Ordering::SeqCst) {
+        HandoffStatus::Timeout
+    } else {
+        HandoffStatus::Failed
+    };
+    build_handoff(HandoffContext {
+        task_id: task_id.to_string(),
+        attempt: 1,
+        resumed_from: None,
+        origin_task_id: None,
+        remaining_turn_budget: None,
+        status,
+        reason: format!(
+            "SubAgent terminated without structured handoff: {}",
+            first_nonempty_line(&err.message)
+        ),
+        messages: partial,
+        streamed_text: String::new(),
+        turns_used: run_exit.turns_used.load(Ordering::SeqCst),
+        max_rounds: 0,
+        requests_used: run_exit.requests_made.load(Ordering::SeqCst),
+        request_budget: None,
+        tool_use_count: 0,
+        total_tokens: 0,
+        duration_ms,
+        checkpoint_saved: false,
+
+        is_explorer: false,
+    })
+}
+
+async fn fallback_handoff_for_crash(
+    task_id: &str,
+    _description: &str,
+    reason: String,
+    duration_ms: u64,
+    tasks: &crate::agent::subagent::tasks::SharedSubagentTasks,
+) -> SubAgentHandoff {
+    let guard = tasks.lock().await;
+    if let Some(task) = guard.get(task_id) {
+        let msgs = task
+            .progress
+            .as_ref()
+            .and_then(|p| p.partial_messages.lock().ok().map(|m| m.clone()))
+            .unwrap_or_default();
+        let turns = task
+            .progress
+            .as_ref()
+            .map(|p| p.turns_used.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        let reqs = task
+            .progress
+            .as_ref()
+            .map(|p| p.requests_made.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        return build_handoff(HandoffContext {
+            task_id: task_id.to_string(),
+            attempt: task.attempt.max(1),
+            resumed_from: None,
+            origin_task_id: None,
+            remaining_turn_budget: None,
+            status: HandoffStatus::Failed,
+            reason,
+            messages: msgs,
+            streamed_text: String::new(),
+            turns_used: turns,
+            max_rounds: 0,
+            requests_used: reqs,
+            request_budget: None,
+            tool_use_count: 0,
+            total_tokens: 0,
+            duration_ms,
+            checkpoint_saved: false,
+
+            is_explorer: false,
+        });
+    }
+    drop(guard);
+    build_handoff(HandoffContext {
+        task_id: task_id.to_string(),
+        attempt: 1,
+        resumed_from: None,
+        origin_task_id: None,
+        remaining_turn_budget: None,
+        status: HandoffStatus::Failed,
+        reason,
+        messages: Vec::new(),
+        streamed_text: String::new(),
+        turns_used: 0,
+        max_rounds: 0,
+        requests_used: 0,
+        request_budget: None,
+        tool_use_count: 0,
+        total_tokens: 0,
+        duration_ms,
+        checkpoint_saved: false,
+
+        is_explorer: false,
+    })
+}
+
 /// 异步 SubAgent 执行器
 pub struct AsyncSubagentRunner {
     /// 内部的同步 runner（clone 后用于后台 tokio::spawn）
@@ -3180,8 +4372,8 @@ impl AsyncSubagentRunner {
         &self,
         mut request: SubAgentRequest,
         name: Option<String>,
-        description: String,
-        agent_type_label: String,
+        _description: String,
+        _agent_type_label: String,
         signal: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<SubAgentResult, SubAgentError> {
         let aid = format!("agent-fork-{}", uuid::Uuid::new_v4());
@@ -3195,44 +4387,157 @@ impl AsyncSubagentRunner {
         if let Some(ref hub) = self.agent_hub {
             hub.lock()
                 .await
-                .register_entry(identity, &aid, name.clone());
+                .register_entry(identity.clone(), &aid, name.clone());
             emit_team_snapshot(hub).await;
         }
-        let _ = description;
-        let _ = agent_type_label;
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let execution = self
-            .sync_runner
-            .run_with_control(request, None, Some(stop.clone()));
-        tokio::pin!(execution);
-        let result = if let Some(signal) = signal {
+        let run_exit = Arc::new(crate::agent::RunExitState::default());
+        let result = self.sync_runner.run_with_task_control(
+            request,
+            None,
+            None,
+            Some(run_exit.clone()),
+            Some(&self.tasks),
+            self.sync_runner.config.storage(),
+        );
+        tokio::pin!(result);
+        let out = if let Some(signal) = signal {
             tokio::select! {
-                result = &mut execution => result,
+                biased;
+                r = &mut result => r,
                 _ = signal.cancelled() => {
-                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                    execution.await
+                    run_exit.mark_cancelled();
+                    run_exit.abort_stream.cancel();
+                    result.await
                 }
             }
         } else {
-            execution.await
+            result.await
         };
+
+        // 与后台一致：持久化输出与终态记录，推送一次终态 UI 更新，并进入通知队列（lead 去重消费）。
+        let handoff = match &out {
+            Ok(r) => r.handoff.clone(),
+            Err(e) => e.handoff.as_deref().cloned(),
+        };
+        if let Some(handoff) = handoff {
+            let text = match &out {
+                Ok(r) => r.output.clone(),
+                Err(e) => e.message.clone(),
+            };
+            let paused = handoff.status == HandoffStatus::Paused;
+            let status = notification_status_for(&handoff);
+            let out_path = self.output_file(&aid);
+            if let Some(parent) = out_path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            let mut output_error = tokio::fs::write(&out_path, &text)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            let mut guard = self.tasks.lock().await;
+            if !paused {
+                guard.finish(&aid, status.clone(), output_error.clone());
+            } else {
+                guard.set_handoff(&aid, handoff.clone());
+            }
+            if let Some(mut snap) = guard.get(&aid) {
+                snap.status = if paused { None } else { Some(status.clone()) };
+                snap.paused = paused;
+                snap.handoff = Some(handoff.clone());
+                if snap.output_file != out_path {
+                    snap.output_file = out_path.clone();
+                }
+                drop(guard);
+                if let Err(err) = snap.persist_final().await {
+                    output_error = Some(err);
+                }
+                guard = self.tasks.lock().await;
+                guard.set_output_error(&aid, output_error.clone());
+            }
+            let task_name = name.clone();
+            drop(guard);
+
+            if let Some(ref agent_name) = task_name {
+                let mut registry = self.name_registry.lock().await;
+                if registry.get(agent_name) == Some(&aid) {
+                    registry.remove(agent_name);
+                }
+            }
+            if !paused {
+                if let Some(ref hub) = self.agent_hub {
+                    hub.lock().await.unregister(&aid);
+                    emit_team_snapshot(hub).await;
+                }
+            } else if let Some(ref hub) = self.agent_hub {
+                // 暂停的任务关闭寻址，但不假装它已被取消；UI 列表保留 Paused 可恢复记录。
+                hub.lock().await.close_mailbox(&identity);
+            }
+
+            crate::agent::subagent::progress::emit_to_ui(
+                crate::types::StreamingChunk::agent_task_update(
+                    crate::types::AgentTaskUpdatePayload::new(&aid, &_agent_type_label)
+                        .with_description(if paused { "Paused" } else { "Done" })
+                        .with_status(ui_status_for_handoff(&handoff))
+                        .with_stats(handoff.tool_use_count, handoff.total_tokens)
+                        .with_async(true)
+                        .with_last_tool_info(Some(if paused {
+                            handoff.reason.clone()
+                        } else {
+                            first_nonempty_line(&text)
+                        }))
+                        .with_task_description(Some(_description.to_string())),
+                ),
+            );
+
+            // 如果这是一次用户显式调度的前台任务，完成通知已由同步返回值交付，
+            // 默认不再重复注入 <task-notification>；但若是暂停或超时/取消等异常交接，保留给 main。
+            if paused {
+                let n = TaskNotification {
+                    task_id: aid.clone(),
+                    tool_use_id: None,
+                    run_id: None,
+                    status,
+                    summary: _description.clone(),
+                    result: text.clone(),
+                    usage: NotificationUsage {
+                        total_tokens: handoff.total_tokens as u64,
+                        tool_uses: handoff.tool_use_count as u64,
+                        duration_ms: handoff.duration_ms,
+                    },
+                    entries: Vec::new(),
+                    agent_type: Some(_agent_type_label.clone()),
+                    name: name.clone(),
+                    handoff: Some(handoff.clone()),
+                };
+                self.notification_queue.lock().await.enqueue(n);
+            }
+        } else {
+            if let Some(ref agent_name) = name {
+                let mut registry = self.name_registry.lock().await;
+                if registry.get(agent_name) == Some(&aid) {
+                    registry.remove(agent_name);
+                }
+            }
+            if let Some(ref hub) = self.agent_hub {
+                hub.lock().await.unregister(&aid);
+                emit_team_snapshot(hub).await;
+            }
+        }
+
         if let Some(ref agent_name) = name {
             let mut registry = self.name_registry.lock().await;
             if registry.get(agent_name) == Some(&aid) {
                 registry.remove(agent_name);
             }
         }
-        if let Some(ref hub) = self.agent_hub {
-            hub.lock().await.unregister(&aid);
-            emit_team_snapshot(hub).await;
-        }
-        result
+        out
     }
 
-    /// 后台启动 SubAgent，立即返回 AsyncLaunchResult
+    /// 后台启动 SubAgent，立即返回 AsyncLaunchResult。
     ///
-    /// `agent_type_label` 是用户可见的类型标签（对标 `userFacingName`），
-    /// 会随通知回到 UI，避免 UI 侧再硬编码 "general-purpose"。
+    /// 任务登记、in-flight 登记、停止/暂停句柄绑定、Running UI 快照全部在 spawn 之前完成；
+    /// 后台 tokio task 包裹一层 `spawn` 监督 + `catch_unwind`，任何终态（含 panic 与关闭）
+    /// 都保证：写 `.txt`、写 `.json`、落定 `SubagentTasks`、推送一次 UI 终态、入队一次 `<task-notification>`。
     pub async fn spawn_background(
         &self,
         mut request: SubAgentRequest,
@@ -3240,34 +4545,136 @@ impl AsyncSubagentRunner {
         description: String,
         agent_type_label: String,
     ) -> AsyncLaunchResult {
-        let agent_id: String = {
-            let id = uuid::Uuid::new_v4().to_string();
-            format!("agent-{id}")
-        };
-
+        let agent_id: String = format!("agent-{}", uuid::Uuid::new_v4());
         let output_file = self.output_file(&agent_id);
-        self.tasks
-            .lock()
-            .await
-            .register(&agent_id, description.clone(), output_file.clone());
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.tasks
-            .lock()
-            .await
-            .attach_cancel(&agent_id, stop.clone());
+
+        // 若运行时已标记关闭，立即以 Cancelled 终态返回，绝不真的派生模型请求。
+        let register_rejection: Option<String> = {
+            let mut guard = self.tasks.lock().await;
+            let rejected = if guard.is_shutting_down() {
+                Some("Session is shutting down; cannot start new subagents".to_string())
+            } else {
+                guard
+                    .register_with_lineage_checked(
+                        &agent_id,
+                        description.clone(),
+                        output_file.clone(),
+                        request.resume.clone(),
+                    )
+                    .err()
+            };
+            if rejected.is_some() {
+                guard.record_rejected_attempt(
+                    &agent_id,
+                    description.clone(),
+                    output_file.clone(),
+                    request.resume.clone(),
+                );
+            }
+            rejected
+        };
+        if let Some(reason) = register_rejection {
+            // 原子注册即拒绝（例如同源续派仍在执行或源已关闭）：绝不启动后台执行体、绝不发模型请求，
+            // 但仍写入 `.txt`/.json`、落定 Failed 状态并投递一次失败通知，保证 main/UI 收到明确原因。
+            let handoff = crate::agent::subagent::handoff::build_handoff(
+                crate::agent::subagent::handoff::HandoffContext {
+                    task_id: agent_id.clone(),
+                    attempt: 1,
+                    resumed_from: request.resume.clone(),
+                    origin_task_id: request.resume.clone(),
+                    remaining_turn_budget: None,
+                    status: HandoffStatus::Failed,
+                    reason: format!(
+                        "Initialization rejected (SubAgent failed before model request): {reason}"
+                    ),
+                    messages: Vec::new(),
+                    streamed_text: String::new(),
+                    turns_used: 0,
+                    max_rounds: 0,
+                    requests_used: 0,
+                    request_budget: None,
+                    tool_use_count: 0,
+                    total_tokens: 0,
+                    duration_ms: 0,
+                    checkpoint_saved: false,
+                    is_explorer: request.subagent_type
+                        == crate::core::agents::SubagentType::Explorer,
+                },
+            );
+            self.tasks
+                .lock()
+                .await
+                .set_handoff(&agent_id, handoff.clone());
+            let output = handoff.render_for_main();
+            if let Some(parent) = output_file.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            let _ = tokio::fs::write(&output_file, &output).await;
+            if let Some(snap) = self.tasks.lock().await.get(&agent_id) {
+                let _ = snap.persist_final().await;
+            }
+            crate::agent::subagent::progress::emit_to_ui(
+                crate::types::StreamingChunk::agent_task_update(
+                    crate::types::AgentTaskUpdatePayload::new(&agent_id, &agent_type_label)
+                        .with_description(&description)
+                        .with_status(crate::types::AgentTaskStatus::Failed)
+                        .with_async(true)
+                        .with_last_tool_info(Some(handoff.reason.clone()))
+                        .with_name(name.clone()),
+                ),
+            );
+            self.notification_queue
+                .lock()
+                .await
+                .enqueue(TaskNotification {
+                    task_id: agent_id.clone(),
+                    tool_use_id: None,
+                    run_id: None,
+                    status: NotificationStatus::Failed,
+                    summary: description.clone(),
+                    result: output,
+                    usage: NotificationUsage {
+                        total_tokens: 0,
+                        tool_uses: 0,
+                        duration_ms: 0,
+                    },
+                    entries: Vec::new(),
+                    agent_type: Some(agent_type_label),
+                    name: name.clone(),
+                    handoff: Some(handoff),
+                });
+            return AsyncLaunchResult {
+                agent_id,
+                output_file,
+                description,
+            };
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let run_exit = Arc::new(crate::agent::RunExitState::default());
+
+        {
+            let mut guard = self.tasks.lock().await;
+            guard.attach_cancel(&agent_id, stop.clone());
+            guard.attach_pause(&agent_id, pause_flag.clone());
+            guard.attach_progress(&agent_id, run_exit.clone());
+        }
+
         let tasks = self.tasks.clone();
         let out_path = output_file.clone();
         let runner = self.sync_runner.clone();
         let queue = self.notification_queue.clone();
         let registry = self.name_registry.clone();
         let desc = description.clone();
+        let desc_for_launch = description.clone();
         let aid = agent_id.clone();
         let agent_name = name.clone();
         let type_label = agent_type_label.clone();
         let spawn_hub = self.agent_hub.clone();
-        // 实际邮箱用任务 ID，调用者提供的名称只作为路由别名。
         let hub_identity = Self::bind_identity(&mut request, name.as_deref(), &agent_id);
-        // 返回启动结果前完成注册，调用方紧接着发送消息也能命中同一邮箱。
+        request.pause_flag = Some(pause_flag.clone());
+        request.run_exit = Some(run_exit.clone());
+
         if let Some(ref n) = name {
             registry.lock().await.insert(n.clone(), agent_id.clone());
         }
@@ -3279,31 +4686,27 @@ impl AsyncSubagentRunner {
             emit_team_snapshot(hub).await;
         }
 
-        // 启动前先登记 in-flight：主 Agent 收尾时要看到它，且终态 enqueue
-        // 不能早于登记。随后发启动快照，再 spawn 后台任务；不能等第一次
-        // progress callback（初始化和模型请求可能长期无回调），也不能在 spawn
-        // 后才发 Running（极快完成时会把终态覆盖成假运行中）。
+        // 启动前先登记 in-flight：终态 enqueue 不能早于登记。
         queue.lock().await.mark_spawned(&agent_id);
-        crate::agent::subagent::progress::emit_to_ui(
-            crate::types::StreamingChunk::agent_task_update(
-                crate::types::AgentTaskUpdatePayload::new(&agent_id, &type_label)
-                    .with_description(desc.clone())
-                    .with_status(crate::types::AgentTaskStatus::Running)
-                    .with_async(true)
-                    .with_name(agent_name.clone())
-                    .with_task_description(Some(desc.clone())),
-            ),
+        emit_agent_task_status(
+            &agent_id,
+            &type_label,
+            &desc,
+            crate::types::AgentTaskStatus::Running,
+            &agent_name,
+            None,
+            None,
+            0,
+            0,
         );
 
+        // 监督包装：内层再包一层 tokio::spawn，这样即使 run_with_task_control 未来在 catch_unwind
+        // 之外 panic（例如清理/落盘环节），外层监督器也能拿到 JoinError 并发布唯一终态，绝不留下 inflight。
         tokio::spawn(async move {
             let start = std::time::Instant::now();
-
-            // 进度统计的最后一次快照。终态更新时，失败分支拿不到 SubAgentResult，
-            // 直接报 0 会把选择器里已经涨上去的 tool uses / tokens 抹平，所以留个副本。
             let seen_tools = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let seen_tokens = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
-            // 后台 agent 的进度同样回流到 UI（AgentTaskUpdate chunk）
             let progress_id = aid.clone();
             let progress_desc = desc.clone();
             let progress_type = type_label.clone();
@@ -3311,9 +4714,9 @@ impl AsyncSubagentRunner {
             let progress_tools = seen_tools.clone();
             let progress_tokens = seen_tokens.clone();
             let sink: SubAgentProgressSink = Arc::new(move |p| {
-                use std::sync::atomic::Ordering;
-                progress_tools.store(p.tool_use_count, Ordering::Relaxed);
-                progress_tokens.store(p.tokens, Ordering::Relaxed);
+                use std::sync::atomic::Ordering as AtomicOrdering;
+                progress_tools.store(p.tool_use_count, AtomicOrdering::Relaxed);
+                progress_tokens.store(p.tokens, AtomicOrdering::Relaxed);
                 crate::agent::subagent::progress::emit_to_ui(
                     crate::types::StreamingChunk::agent_task_update(
                         crate::types::AgentTaskUpdatePayload::new(
@@ -3332,62 +4735,121 @@ impl AsyncSubagentRunner {
                 );
             });
 
-            let result = runner
-                .run_with_task_control(
-                    request,
-                    Some(sink),
-                    Some(stop.clone()),
-                    Some(&tasks),
-                    runner.config.storage(),
-                )
-                .await;
-            // 控制入口已在 Stop hook 前关闭，标志与 hook 看到的终态保持一致。
-            let stopped = stop.load(std::sync::atomic::Ordering::SeqCst);
-            let (status, output, entries, tokens, tool_uses) = match result {
-                Ok(r) => (
-                    NotificationStatus::Completed,
-                    r.output,
-                    r.entries,
-                    r.total_tokens as u64,
-                    r.tool_use_count as u64,
-                ),
-                Err(e) => (
-                    if stopped {
-                        NotificationStatus::Killed
-                    } else {
-                        NotificationStatus::Failed
-                    },
-                    if stopped {
-                        e.to_string()
-                    } else {
-                        format!("SubAgent failed: {}", e)
-                    },
-                    Vec::new(),
-                    0,
-                    0,
-                ),
+            let inner_runner = runner.clone();
+            let inner_request = request.clone();
+            let inner_tasks = tasks.clone();
+            let inner_run_exit = run_exit.clone();
+            let stop_for_inner = stop.clone();
+            let inner_storage = runner.config.storage().clone();
+            let inner_sink = Some(sink);
+
+            let work = tokio::spawn(async move {
+                inner_runner
+                    .run_with_task_control(
+                        inner_request,
+                        inner_sink,
+                        Some(stop_for_inner.clone()),
+                        Some(inner_run_exit),
+                        Some(&inner_tasks),
+                        &inner_storage,
+                    )
+                    .await
+            });
+
+            // 外部关闭若直接触发了 stop，由 run_exit / stop 桥传递；这里兜底 await 工作线程。
+            let raw = work.await;
+            let duration_ms = start.elapsed().as_millis() as u64;
+
+            let (handoff, status, entries, output_body) = match raw {
+                Ok(Ok(mut result)) => {
+                    let h = result.handoff.take().unwrap_or_else(|| {
+                        fallback_handoff_for_result(&aid, &description, &result, duration_ms)
+                    });
+                    let status = notification_status_for(&h);
+                    (h, status, result.entries, result.output)
+                }
+                Ok(Err(err)) => {
+                    let h = err.handoff.as_deref().cloned().unwrap_or_else(|| {
+                        fallback_handoff_for_error(
+                            &aid,
+                            &description,
+                            &err,
+                            duration_ms,
+                            &run_exit,
+                            &stop,
+                        )
+                    });
+                    let status = notification_status_for(&h);
+                    (h, status, Vec::new(), err.message.clone())
+                }
+                Err(join_err) => {
+                    let mut h = fallback_handoff_for_crash(
+                        &aid,
+                        &description,
+                        format!("Background subagent task crashed without clean exit: {join_err}"),
+                        duration_ms,
+                        &tasks,
+                    )
+                    .await;
+                    if stop.load(Ordering::SeqCst) {
+                        h.status = HandoffStatus::Cancelled;
+                        h.reason = format!(
+                            "Cancelled during execution (background task aborted); {join_err}"
+                        );
+                    }
+                    let status = notification_status_for(&h);
+                    let text = h.render_for_main();
+                    (h, status, Vec::new(), text)
+                }
             };
 
-            // 结果落盘：`AsyncLaunchResult.output_file` 这条路径已经作为
-            // "Output file: …" 告诉了模型，必须真的有内容，否则后续读取只会拿到
-            // "file not found"。写失败不影响任务本身，只记日志。
+            // 暂停分支：保留检查点与 Partial，不落 status 终态（tasks 记录 paused=true, status=None），
+            // 不注销暂停的能力？——本地实例已退出，继续走 resume（新 task_id 复用快照）；
+            // 这里关闭旧实例寻址并清理 name 注册，避免用户向一个已暂停的实例发送消息后无人消费。
+            let is_paused = handoff.status == HandoffStatus::Paused && !stop.load(Ordering::SeqCst);
+            let effective_status = if is_paused {
+                NotificationStatus::Failed
+            } else {
+                status
+            };
+
             if let Some(parent) = out_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let mut output_error = tokio::fs::write(&out_path, &output)
-                .await
-                .err()
-                .map(|error| {
-                    crate::utils::logging::append_agent_log_line(&format!(
-                        "[AsyncSubagent] failed to write {}: {}",
-                        out_path.display(),
-                        error
-                    ));
-                    error.to_string()
-                });
-            let snapshot = tasks.lock().await.get(&aid);
-            if let Some(mut snapshot) = snapshot {
-                snapshot.status = Some(status.clone());
+            let mut output_error =
+                tokio::fs::write(&out_path, &output_body)
+                    .await
+                    .err()
+                    .map(|error| {
+                        crate::utils::logging::append_agent_log_line(&format!(
+                            "[AsyncSubagent] failed to write {}: {error}",
+                            out_path.display()
+                        ));
+                        error.to_string()
+                    });
+
+            {
+                let mut guard = tasks.lock().await;
+                guard.set_handoff(&aid, handoff.clone());
+                guard.set_output_error(&aid, output_error.clone());
+                if !is_paused {
+                    guard.finish(&aid, effective_status.clone(), output_error.clone());
+                } else {
+                    guard.close_input(&aid);
+                    guard.set_handoff(&aid, handoff.clone());
+                }
+            }
+
+            // 持久化任务终态/暂停记录供跨进程 TaskOutput 查询。
+            if let Some(mut snapshot) = tasks.lock().await.get(&aid) {
+                snapshot.status = if is_paused {
+                    None
+                } else {
+                    Some(effective_status.clone())
+                };
+                snapshot.paused = is_paused;
+                snapshot.closed = if is_paused { false } else { snapshot.closed };
+                snapshot.handoff = Some(handoff.clone());
                 snapshot.output_error = output_error.clone();
                 if let Err(error) = snapshot.persist_final().await {
                     crate::utils::logging::append_agent_log_line(&format!(
@@ -3397,8 +4859,13 @@ impl AsyncSubagentRunner {
                         Some(previous) => format!("{previous}; {error}"),
                         None => error,
                     });
+                    tasks
+                        .lock()
+                        .await
+                        .set_output_error(&aid, output_error.clone());
                 }
             }
+
             // 先停止寻址，再发布终态，避免调用方收到完成通知后仍能投递到旧任务。
             if let Some(ref name) = agent_name {
                 let mut names = registry.lock().await;
@@ -3412,72 +4879,60 @@ impl AsyncSubagentRunner {
             }
 
             let notification_output = match output_error.as_ref() {
-                Some(error) => format!("{output}\n\nTask output persistence failed: {error}"),
-                None => output.clone(),
+                Some(error) => {
+                    format!("{output_body}\n\n[Warning] Task output persistence failed: {error}")
+                }
+                None => output_body.clone(),
             };
-            tasks
-                .lock()
-                .await
-                .finish(&aid, status.clone(), output_error);
 
-            // 终态直接推给 UI。原先终态只在下一个 turn 排空通知队列时才到 UI
-            // （agent_loop.rs 的 drain_for_next_turn），用户空闲时后台代理跑完了，
-            // 选择器还一直显示 Running —— 等于对着用户撒谎。
-            let final_tools = tool_uses.max(u64::from(
-                seen_tools.load(std::sync::atomic::Ordering::Relaxed),
-            ));
-            let final_tokens = tokens.max(u64::from(
-                seen_tokens.load(std::sync::atomic::Ordering::Relaxed),
-            ));
-            {
-                let final_status = match &status {
-                    NotificationStatus::Completed => crate::types::AgentTaskStatus::Completed,
-                    NotificationStatus::Killed => crate::types::AgentTaskStatus::Killed,
-                    NotificationStatus::Failed => crate::types::AgentTaskStatus::Failed,
-                };
-                crate::agent::subagent::progress::emit_to_ui(
-                    crate::types::StreamingChunk::agent_task_update(
-                        crate::types::AgentTaskUpdatePayload::new(aid.clone(), type_label.clone())
-                            .with_description(desc.clone())
-                            .with_status(final_status)
-                            .with_stats(
-                                final_tools.min(u64::from(u32::MAX)) as u32,
-                                final_tokens.min(u64::from(u32::MAX)) as u32,
-                            )
-                            .with_async(true)
-                            .with_last_tool_info(
-                                matches!(status, NotificationStatus::Failed)
-                                    .then(|| output.clone()),
-                            )
-                            .with_name(agent_name.clone())
-                            .with_task_description(Some(desc.clone())),
-                    ),
-                );
-            }
+            let final_tools = handoff
+                .tool_use_count
+                .max(seen_tools.load(std::sync::atomic::Ordering::Relaxed));
+            let final_tokens = handoff
+                .total_tokens
+                .max(seen_tokens.load(std::sync::atomic::Ordering::Relaxed));
+
+            let ui_payload =
+                crate::types::AgentTaskUpdatePayload::new(aid.clone(), type_label.clone())
+                    .with_description(desc.clone())
+                    .with_status(ui_status_for_handoff(&handoff))
+                    .with_stats(final_tools, final_tokens)
+                    .with_duration_ms(duration_ms)
+                    .with_async(true)
+                    .with_last_tool_info(
+                        (!matches!(handoff.status, HandoffStatus::Completed))
+                            .then(|| handoff_summary_for_ui(&handoff)),
+                    )
+                    .with_name(agent_name.clone())
+                    .with_task_description(Some(desc.clone()));
+            crate::agent::subagent::progress::emit_to_ui(
+                crate::types::StreamingChunk::agent_task_update(ui_payload),
+            );
 
             let mut q = queue.lock().await;
             q.enqueue(TaskNotification {
                 task_id: aid.clone(),
                 tool_use_id: None,
                 run_id: None,
-                status,
+                status: effective_status,
                 summary: desc,
                 result: notification_output,
                 usage: NotificationUsage {
-                    total_tokens: final_tokens,
-                    tool_uses: final_tools,
-                    duration_ms: start.elapsed().as_millis() as u64,
+                    total_tokens: final_tokens as u64,
+                    tool_uses: final_tools as u64,
+                    duration_ms,
                 },
                 entries,
                 agent_type: Some(type_label),
-                name: agent_name.clone(),
+                name: agent_name,
+                handoff: Some(handoff),
             });
         });
 
         AsyncLaunchResult {
             agent_id,
             output_file,
-            description,
+            description: desc_for_launch,
         }
     }
 

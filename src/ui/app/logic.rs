@@ -522,11 +522,192 @@ async fn steer_user_message(
     Ok(())
 }
 
-/// 仅供详情页人工 Enter 使用；本地命令和内部调用仍走原来的父会话入口。
+/// 详情页用户按 Enter 时，这段输入应该走哪条生命周期动作（纯函数、不修改状态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetailInputAction {
+    /// 子代理仍在真实执行：走 `send_input` 入队到后续 turn，不打断当前请求。
+    LiveQueueInput,
+    /// 子代理已结束（完成/失败/Max turns）或已暂停：按 Enter 提交等于以这段文字为 prompt 发起 `resume`（新 task_id）。
+    ResumeFromCheckpoint,
+    /// 不可续派（例如已关闭、前台未持久化、正在暂停确认中、已请求停止）：给出明确原因和可用命令。
+    ExplainUnavailable,
+}
+
+pub(crate) fn detail_input_action(state: &ChatState, task_id: &str) -> DetailInputAction {
+    if state.closed_subagent_tasks.contains(task_id) {
+        return DetailInputAction::ExplainUnavailable;
+    }
+    if state.pending_subagent_resume.is_some() {
+        return DetailInputAction::ExplainUnavailable;
+    }
+    let Some(info) = state.active_agent_tasks.get(task_id) else {
+        return DetailInputAction::ExplainUnavailable;
+    };
+    match info.status {
+        crate::types::AgentTaskStatus::Running | crate::types::AgentTaskStatus::Background => {
+            if task_id.starts_with("bash-") || info.agent_type == "BashTask" {
+                DetailInputAction::ExplainUnavailable
+            } else {
+                DetailInputAction::LiveQueueInput
+            }
+        }
+        crate::types::AgentTaskStatus::Paused
+        | crate::types::AgentTaskStatus::Failed
+        | crate::types::AgentTaskStatus::Killed
+        | crate::types::AgentTaskStatus::Completed => {
+            if task_id.starts_with("bash-") || info.agent_type == "BashTask" {
+                DetailInputAction::ExplainUnavailable
+            } else {
+                DetailInputAction::ResumeFromCheckpoint
+            }
+        }
+        crate::types::AgentTaskStatus::Rejected => DetailInputAction::ExplainUnavailable,
+    }
+}
+
+/// 详情页按 Enter 的入口：运行中走队列，已结束/已暂停走续派，不可续派明确提示而不报 `not accepting input`。
 pub(crate) fn submit_subagent_input(state: &mut ChatState, agent_tx: &mpsc::Sender<AgentRequest>) {
     let Some(task_id) = state.viewing_agent_task_id.clone() else {
         return;
     };
+    match detail_input_action(state, &task_id) {
+        DetailInputAction::LiveQueueInput => submit_live_subagent_input(state, agent_tx, task_id),
+        DetailInputAction::ResumeFromCheckpoint => {
+            submit_detail_resume_input(state, agent_tx, task_id)
+        }
+        DetailInputAction::ExplainUnavailable => {
+            let reason = if state.closed_subagent_tasks.contains(&task_id) {
+                i18n::t1("ui.agent.input.closed_hint")
+            } else if state.pending_subagent_resume.is_some() {
+                i18n::t1("ui.agent.input.resume_pending")
+            } else {
+                i18n::t1("ui.agent.input.unavailable_hint")
+            };
+            state.push_toast(
+                &reason.replace("{task_id}", &task_id),
+                crate::ui::state::ToastKind::Warning,
+            );
+        }
+    }
+}
+
+fn submit_detail_resume_input(
+    state: &mut ChatState,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+    task_id: String,
+) {
+    if state.is_awaiting_confirmation || state.pending_confirmation_entry_idx.is_some() {
+        state.push_toast(
+            &i18n::t1("ui.agent.input.approval_paste"),
+            crate::ui::state::ToastKind::Warning,
+        );
+        return;
+    }
+    let mut input = match state.prepared_input() {
+        Ok(input) => input,
+        Err(error) => {
+            state.push_toast(&error, crate::ui::state::ToastKind::Error);
+            return;
+        }
+    };
+    if input.text.trim().is_empty() && input.images.is_empty() {
+        return;
+    }
+    input.intent = crate::types::InputIntent::Literal;
+    state.set_user_input(input.clone());
+    queue_subagent_resume(state, agent_tx, task_id, input);
+}
+
+/// 选择器的空草稿续派复用详情回执/deferred 路径，不把主会话草稿当作子任务输入。
+pub(crate) fn queue_subagent_resume(
+    state: &mut ChatState,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+    task_id: String,
+    input: crate::types::UserInput,
+) {
+    if state.is_awaiting_confirmation || state.pending_confirmation_entry_idx.is_some() {
+        state.push_toast(
+            &i18n::t1("ui.agent.input.approval_paste"),
+            crate::ui::state::ToastKind::Warning,
+        );
+        return;
+    }
+    let (response, receiver) = mpsc::channel(1);
+    let request = AgentRequest::ResumeSubagentFromDetail {
+        task_id: task_id.clone(),
+        input: input.clone(),
+        response,
+    };
+    match agent_tx.try_send(request) {
+        Ok(()) => {
+            state.pending_subagent_resume = Some(crate::ui::state::store::PendingSubagentResume {
+                source_task_id: task_id,
+                input,
+                response: receiver,
+            });
+        }
+        Err(error) => {
+            let message = match error {
+                mpsc::error::TrySendError::Full(_) => i18n::t1("ui.agent.input.queue_full"),
+                mpsc::error::TrySendError::Closed(_) => i18n::t1("ui.agent.input.worker_closed"),
+            };
+            state.push_toast(&message, crate::ui::state::ToastKind::Error);
+        }
+    }
+    crate::ui::services::suggestions::on_input_changed(state);
+}
+
+/// 轮询续派回执：成功后清空对应草稿并切到新任务详情（新任务终态会正常回到 main 通知）。
+pub(crate) fn poll_subagent_resume_ack(state: &mut ChatState) {
+    let Some(pending) = state.pending_subagent_resume.as_mut() else {
+        return;
+    };
+    let result = match pending.response.try_recv() {
+        Ok(r) => r,
+        Err(mpsc::error::TryRecvError::Empty) => return,
+        Err(mpsc::error::TryRecvError::Disconnected) => {
+            Err("Resume channel closed before acknowledgement".to_string())
+        }
+    };
+    let pending = state
+        .pending_subagent_resume
+        .take()
+        .expect("pending resume");
+    match result {
+        Ok(new_task_id) => {
+            if state.prepared_input().as_ref() == Ok(&pending.input) {
+                state.set_input_text("");
+                state.clear_draft();
+                state.subagent_input_target = None;
+                crate::ui::services::suggestions::on_input_changed(state);
+            }
+            // 若还在看来源任务详情，则切到新创建的续派任务详情（当新任务 AgentTaskUpdate 尚未到达时先保留主视图并给状态提示）。
+            if state.viewing_agent_task_id.as_deref() == Some(pending.source_task_id.as_str()) {
+                state.exit_teammate_view();
+            }
+            state.current_status_line = Some(format!(
+                "Resumed {} → new task {} (partial findings were handed off; result will arrive in main)",
+                pending.source_task_id, new_task_id
+            ));
+            state.push_toast(
+                &i18n::t1("ui.agent.input.resumed").replace("{new_id}", &new_task_id),
+                crate::ui::state::ToastKind::Info,
+            );
+        }
+        Err(error) => {
+            state.push_toast(
+                &i18n::t1("ui.agent.input.resume_failed").replace("{error}", &error),
+                crate::ui::state::ToastKind::Error,
+            );
+        }
+    }
+}
+
+fn submit_live_subagent_input(
+    state: &mut ChatState,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+    task_id: String,
+) {
     if state.pending_subagent_input.is_some() {
         state.push_toast(
             &i18n::t1("ui.agent.input.pending"),
@@ -1743,5 +1924,89 @@ mod local_command_tests {
         assert!(out.contains("chars omitted"));
         // 按字符切而不是按字节切：切点不会落在汉字中间产生替换字符
         assert!(!out.contains('\u{FFFD}'));
+    }
+}
+
+#[cfg(test)]
+mod detail_input_action_tests {
+    use super::*;
+
+    fn insert_task(
+        state: &mut ChatState,
+        id: &str,
+        status: crate::types::AgentTaskStatus,
+        agent_type: &str,
+    ) {
+        state.active_agent_tasks.insert(
+            id.to_string(),
+            crate::ui::state::store::AgentTaskInfo {
+                task_id: id.to_string(),
+                agent_type: agent_type.to_string(),
+                description: "task".into(),
+                status,
+                tool_use_count: 0,
+                tokens: 0,
+                is_async: true,
+                is_resolved: false,
+                is_error: false,
+                last_tool_info: None,
+                name: None,
+                task_description: None,
+                started_at: std::time::Instant::now(),
+                finished_at: None,
+                sub_entries: Vec::new(),
+                entry_idx: 0,
+                handoff_summary: None,
+            },
+        );
+    }
+
+    #[test]
+    fn detail_input_action_covers_terminal_paused_running_closed_and_bash() {
+        use crate::types::AgentTaskStatus;
+        let mut state = ChatState::test_fixture();
+        insert_task(&mut state, "run-1", AgentTaskStatus::Running, "Explore");
+        insert_task(&mut state, "pause-1", AgentTaskStatus::Paused, "Explore");
+        insert_task(&mut state, "fail-1", AgentTaskStatus::Failed, "Explore");
+        insert_task(&mut state, "done-1", AgentTaskStatus::Completed, "Explore");
+        insert_task(&mut state, "kill-1", AgentTaskStatus::Killed, "Explore");
+        insert_task(&mut state, "rej-1", AgentTaskStatus::Rejected, "Explore");
+        insert_task(&mut state, "bash-1", AgentTaskStatus::Failed, "BashTask");
+
+        assert_eq!(
+            detail_input_action(&state, "run-1"),
+            DetailInputAction::LiveQueueInput
+        );
+        assert_eq!(
+            detail_input_action(&state, "pause-1"),
+            DetailInputAction::ResumeFromCheckpoint
+        );
+        assert_eq!(
+            detail_input_action(&state, "fail-1"),
+            DetailInputAction::ResumeFromCheckpoint
+        );
+        assert_eq!(
+            detail_input_action(&state, "done-1"),
+            DetailInputAction::ResumeFromCheckpoint
+        );
+        assert_eq!(
+            detail_input_action(&state, "kill-1"),
+            DetailInputAction::ResumeFromCheckpoint
+        );
+        assert_eq!(
+            detail_input_action(&state, "rej-1"),
+            DetailInputAction::ExplainUnavailable
+        );
+        assert_eq!(
+            detail_input_action(&state, "bash-1"),
+            DetailInputAction::ExplainUnavailable
+        );
+
+        // 关闭标记覆盖一切非运行分支：关闭后永不进入 Resume。
+        state.closed_subagent_tasks.insert("fail-1".into());
+        assert_eq!(
+            detail_input_action(&state, "fail-1"),
+            DetailInputAction::ExplainUnavailable
+        );
     }
 }

@@ -1721,6 +1721,13 @@ pub const ALL_COMMANDS: &[SlashCommand] = &[
         sub_commands: &[],
     },
     SlashCommand {
+        name: "subagent",
+        alt_names: &["sa"],
+        description: "Control a background subagent: status|pause|resume|stop|close|converge <task_id> [prompt]",
+        category: "Automation",
+        sub_commands: &[],
+    },
+    SlashCommand {
         name: "reload-skills",
         alt_names: &[],
         description: "Rescan project and user skills and report added or removed ones",

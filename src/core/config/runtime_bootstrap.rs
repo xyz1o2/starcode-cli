@@ -265,6 +265,19 @@ pub(crate) async fn build_two_layer_registry_for_tests() -> Arc<ToolRegistry> {
 }
 
 /// 子代理重装工具前先分离注册映射，避免覆盖父级或兄弟的客户端和 runner。
+
+fn is_tool_in_child_config(config: &Config, name: &str) -> bool {
+    if config
+        .exclude_tools()
+        .is_some_and(|list| list.iter().any(|t| t.eq_ignore_ascii_case(name)))
+    {
+        return false;
+    }
+    config
+        .core_tools()
+        .is_none_or(|list| list.iter().any(|t| t.eq_ignore_ascii_case(name)))
+}
+
 pub(crate) fn isolate_agent_tool_registry(config: Arc<Config>) -> Arc<Config> {
     let inherited = config
         .runtime_tool_registry()
@@ -305,6 +318,21 @@ pub(crate) fn isolate_agent_tool_registry(config: Arc<Config>) -> Arc<Config> {
             .runtime_global_state()
             .expect("global state is inherited"),
     );
+    // TaskOutput / TaskStop 必须持有本子代理的配置（读取本项目的运行时任务注册表），
+    // 不能直接沿用 fork_for_agent 克隆过来的父级 TaskStopTool（其内部 config 是父级白名单）。
+    // Explorer 白名单不含它们，非 Explorer 子代理可查询/管理后台任务而不污染父级。
+    if local.recursion_depth > 0 {
+        if is_tool_in_child_config(&local, "TaskOutput") {
+            registry.register_tool(Arc::new(
+                crate::core::tools::task_management::TaskOutputTool::new(local.clone()),
+            ));
+        }
+        if is_tool_in_child_config(&local, "TaskStop") {
+            registry.register_tool(Arc::new(
+                crate::core::tools::task_management::TaskStopTool::new(local.clone()),
+            ));
+        }
+    }
     local
 }
 

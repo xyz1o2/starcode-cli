@@ -142,6 +142,75 @@ impl ToolInvocation for SendMessageInvocation {
                     params.target_agent.clone()
                 };
 
+                if params.message_type == MessageType::ShutdownRequest {
+                    let target = params.target_agent.trim().to_owned();
+                    if target == "*" || target == "*all" {
+                        return Ok(ToolResult {
+                            llm_content: Some("Refused broadcast shutdown_request: use TaskStop per task_id so you don't accidentally stop unrelated background agents.".into()),
+                            return_display: Some("Broadcast shutdown refused".into()),
+                            output: String::new(),
+                            error: Some(crate::core::tools::tools::ToolError {
+                                error_type: "InvalidShutdownTarget".into(),
+                                message: "Broadcast shutdown_request is not allowed; pass a specific target_agent/task_id.".into(),
+                            }),
+                            data: None,
+                        });
+                    }
+                    // 优先按任务注册表解析目标；name 别名通过 hub.resolve 解析（分两步加锁，不嵌套锁）。
+                    let resolved_task_id: Option<String> = {
+                        if let Some(tasks) = config.runtime_subagent_tasks() {
+                            if tasks.lock().await.get(&target).is_some() {
+                                Some(target.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    let resolved_task_id = match resolved_task_id {
+                        Some(id) => Some(id),
+                        None => {
+                            if let (Some(hub), Some(tasks)) =
+                                (config.runtime_agent_hub(), config.runtime_subagent_tasks())
+                            {
+                                let resolved_key = hub.lock().await.resolve(&target);
+                                if let Some(k) = resolved_key {
+                                    let exists = tasks.lock().await.get(&k).is_some();
+                                    if exists {
+                                        Some(k)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(task_id) = resolved_task_id {
+                        if let Some(tasks) = config.runtime_subagent_tasks() {
+                            let requested = tasks.lock().await.request_stop(&task_id);
+                            return Ok(ToolResult {
+                                llm_content: Some(match requested {
+                                    Ok(true) => format!("Shutdown/cancel propagated to subagent {task_id} ({target}). Cancellation is being executed; wait for its <task-notification> with status cancelled and any partial handoff before reporting it stopped."),
+                                    Ok(false) => format!("Subagent {task_id} is already finished, paused, stopping, or closed; no cancellation was sent."),
+                                    Err(ref e) => format!("Failed to send shutdown to {task_id}: {e}"),
+                                }),
+                                return_display: Some(format!("Shutdown propagated to {task_id}")),
+                                output: String::new(),
+                                error: None,
+                                data: Some(serde_json::json!({
+                                    "shutdown_propagated": matches!(requested, Ok(true)),
+                                    "task_id": task_id,
+                                })),
+                            });
+                        }
+                    }
+                    // 未在本地任务注册表中：回退给 deliver_message 明确报错（不写死信）。
+                }
                 return reg
                     .deliver_message(
                         &from_identity,
@@ -278,5 +347,64 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].from, "worker-id");
         assert!(config.agent_identity.is_none());
+    }
+    #[tokio::test]
+    async fn shutdown_request_propagates_real_cancel_to_subagent_and_refuses_broadcast() {
+        let mut config = crate::core::config::Config::new(Default::default());
+        let bus = std::sync::Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let hub = crate::agent::messaging::new_shared_router();
+        let services = crate::core::config::RuntimeServices::new(
+            None,
+            bus,
+            None,
+            std::sync::Arc::new(crate::core::state::GlobalState::new()),
+        )
+        .with_agent_hub(hub.clone());
+        let tasks = services.subagent_tasks();
+        config.install_runtime_services(services);
+        let config = std::sync::Arc::new(config);
+
+        let task_id = "agent-shutdown-msg-test";
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut g = tasks.lock().await;
+            g.register(task_id, "worker".into(), std::path::PathBuf::from("o.txt"));
+            g.attach_cancel(task_id, cancel.clone());
+        }
+        hub.lock()
+            .await
+            .register_entry(task_id, task_id, Some("worker-alias".into()));
+
+        let tool = SendMessageTool::new(config.clone()).with_agent_registry(std::sync::Arc::new(
+            AsyncSubagentRunner::new(
+                crate::agent::subagent::runner::StarAgentRunner::shared(
+                    crate::llm::client::StarClient::new("", None, None, None, None),
+                    config.clone(),
+                ),
+                std::sync::Arc::new(tokio::sync::Mutex::new(
+                    crate::agent::subagent::notification::NotificationQueue::new(),
+                )),
+            ),
+        ));
+        // Broadcast shutdown_request must be refused and not cancel anything.
+        let broadcast = tool.create_invocation(serde_json::json!({
+            "target_agent": "*", "message": "stop all", "summary": "shutdown all", "message_type": "shutdown_request"
+        })).unwrap().execute(None, None).await.unwrap();
+        assert!(broadcast.error.is_some());
+        assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Unicast via alias resolves to task_id and propagates cancellation flag immediately.
+        let direct = tool.create_invocation(serde_json::json!({
+            "target_agent": "worker-alias", "message": "shutdown", "summary": "shutdown worker", "message_type": "shutdown_request"
+        })).unwrap().execute(None, None).await.unwrap();
+        assert!(direct.error.is_none(), "{:?}", direct.error);
+        assert_eq!(
+            direct.data.as_ref().unwrap()["shutdown_propagated"],
+            serde_json::json!(true)
+        );
+        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

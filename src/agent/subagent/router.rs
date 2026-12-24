@@ -178,6 +178,17 @@ fn build_request(input: &AgentToolFullInput) -> SubAgentRequest {
         disallowed_tools: Vec::new(),
         allowed_tools: Vec::new(),
         parent_tools: None,
+        time_budget_secs: input.time_budget_secs,
+        control_mode: crate::core::agents::SubAgentControlMode::Run,
+        request_budget: None,
+        requests_used: 0,
+        read_only_explore: false,
+        pause_flag: None,
+        run_exit: None,
+        resume_is_pause_continuation: false,
+        snapshot_request_budget_total: 0,
+        turns_offset_for_snapshot: 0,
+        managed_by_async_runner: false,
     }
 }
 
@@ -198,6 +209,7 @@ mod tests {
             background: None,
             max_rounds: None,
             parent_depth: 0,
+            time_budget_secs: None,
         }
     }
 

@@ -414,6 +414,8 @@ pub struct LoopState {
     pub budget: ToolCallBudget,
     /// A hard task budget was reached; the next subagent request must be summary-only.
     pub force_final_summary: bool,
+    /// 触发工具预算强制收尾的具体类别（供 runner 区分 max_turns 与 tool_budget）。
+    pub budget_stop_label: Option<&'static str>,
     /// Tracks unique actions to detect loops (e.g. same file edit 3 times)
     pub recent_actions: VecDeque<String>,
     /// Maximum unique actions to track for loop detection
@@ -447,6 +449,7 @@ impl LoopState {
             attempt_history: AttemptHistory::new(30), // Increased from 20
             budget: ToolCallBudget::new(50, 50.0), // Increased from (20, 2.0) - SWE-bench needs more budget
             force_final_summary: false,
+            budget_stop_label: None,
             recent_actions: VecDeque::new(),
             max_recent_actions: 15, // Increased from 10
         }

@@ -35,6 +35,12 @@ async fn receive_idle_request(
     }
 }
 
+static IDLE_WAKE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1_000_000_000);
+fn next_idle_message_id(_agent: &StarAgent) -> u64 {
+    IDLE_WAKE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Agent worker — processes requests from the UI and sends stream messages back.
 ///
 /// Architecture:
@@ -58,6 +64,9 @@ pub async fn agent_worker(
 
     let steering_signal = std::sync::Arc::new(tokio::sync::Notify::new());
     agent.set_steering_signal(steering_signal.clone());
+    let notification_wakeup = agent
+        .runtime_notification_queue()
+        .and_then(|q| q.try_lock().ok().map(|guard| guard.wakeup_signal()));
 
     let worker_cwd = agent.hook_root();
 
@@ -137,44 +146,83 @@ pub async fn agent_worker(
 
     let stop_reason = loop {
         // Priority: check steering queue first (for interrupts/steering)
-        let next_message = if let Some(msg) = steering_queue.try_next() {
-            append_debug_log_line("[Worker] Got message from steering_queue");
-            Some(msg)
+        enum IdleChoice {
+            Steering((u64, crate::types::UserInput)),
+            Request(Option<AgentRequest>),
+            WakeupCheck,
+        }
+        let choice = if let Some(msg) = steering_queue.try_next() {
+            IdleChoice::Steering(msg)
         } else {
-            // Wait for UI requests
             append_debug_log_line("[Worker] Waiting for message on rx...");
-            match receive_idle_request(&mut rx, &mut bus_rx, &tx).await {
-                Some(AgentRequest::SendMessage {
-                    message_id,
-                    message,
-                }) => {
-                    append_debug_log_line(&format!(
-                        "[Worker] Received SendMessage: id={}, msg_len={}",
-                        message_id,
-                        message.len()
-                    ));
-                    Some((message_id, message.into()))
-                }
-                Some(AgentRequest::SendUserInput { message_id, input }) => {
-                    Some((message_id, input))
-                }
-                Some(AgentRequest::Shutdown { response }) => {
-                    append_debug_log_line("[Worker] Received Shutdown while idle");
-                    break ("ui_shutdown", Some(response));
-                }
-                Some(other) => {
-                    append_debug_log_line(&format!(
-                        "[Worker] Received control request: {:?}",
-                        std::mem::discriminant(&other)
-                    ));
-                    crate::runtime::agent_runtime::process_control_request(&mut agent, &tx, other)
-                        .await;
+            tokio::select! {
+                biased;
+                req = receive_idle_request(&mut rx, &mut bus_rx, &tx) => IdleChoice::Request(req),
+                _ = async {
+                    if let Some(sig) = notification_wakeup.as_ref() {
+                        sig.notified().await;
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    }
+                } => IdleChoice::WakeupCheck,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(2000)) => IdleChoice::WakeupCheck,
+            }
+        };
+
+        let next_message = match choice {
+            IdleChoice::Steering(msg) => {
+                append_debug_log_line("[Worker] Got message from steering_queue");
+                Some(msg)
+            }
+            IdleChoice::WakeupCheck => {
+                let has_ready = match agent.runtime_notification_queue() {
+                    Some(q) => q.lock().await.pending_count() > 0,
+                    None => false,
+                };
+                if !has_ready {
                     continue;
                 }
-                None => {
-                    append_debug_log_line("[Worker] rx closed, exiting");
-                    break ("worker_channel_closed", None);
-                }
+                // 唤醒主代理消费 <task-notification>（消息本身只作轻提示，真正内容由 agent_loop 在 turn 起点 drain 注入）。
+                let wake_id = next_idle_message_id(&agent);
+                Some((
+                    wake_id,
+                    crate::types::UserInput {
+                        text: "<system-reminder>Background subagent completion/failure notifications are now available. Read the <task-notification> messages with their handoff packages (status, partial evidence, unfinished scope, next steps), integrate verified findings into your answer, and state incomplete/paused/cancelled outcomes honestly. Do not treat unfinished subagent work as successful.</system-reminder>".to_string(),
+                        intent: crate::types::InputIntent::Literal,
+                        images: Vec::new(),
+                    },
+                ))
+            }
+            IdleChoice::Request(None) => {
+                append_debug_log_line("[Worker] rx closed, exiting");
+                break ("worker_channel_closed", None);
+            }
+            IdleChoice::Request(Some(AgentRequest::SendMessage {
+                message_id,
+                message,
+            })) => {
+                append_debug_log_line(&format!(
+                    "[Worker] Received SendMessage: id={}, msg_len={}",
+                    message_id,
+                    message.len()
+                ));
+                Some((message_id, message.into()))
+            }
+            IdleChoice::Request(Some(AgentRequest::SendUserInput { message_id, input })) => {
+                Some((message_id, input))
+            }
+            IdleChoice::Request(Some(AgentRequest::Shutdown { response })) => {
+                append_debug_log_line("[Worker] Received Shutdown while idle");
+                break ("ui_shutdown", Some(response));
+            }
+            IdleChoice::Request(Some(other)) => {
+                append_debug_log_line(&format!(
+                    "[Worker] Received control request: {:?}",
+                    std::mem::discriminant(&other)
+                ));
+                crate::runtime::agent_runtime::process_control_request(&mut agent, &tx, other)
+                    .await;
+                continue;
             }
         };
 
@@ -182,7 +230,6 @@ pub async fn agent_worker(
             continue;
         };
         let message = input;
-
         append_debug_log_line(&format!("[Worker] Processing message id={}", message_id));
 
         // Check if tx is still open before processing
@@ -224,6 +271,9 @@ pub async fn agent_worker(
             }
         }
     };
+
+    // 退出前传播关闭给所有后台子代理：取消在途请求并短暂等待收尾，关闭后绝不复活。
+    agent.shutdown_background_subagents(3000).await;
 
     let notes = crate::runtime::hooks::run_session_end(
         agent.hook_root().as_deref(),

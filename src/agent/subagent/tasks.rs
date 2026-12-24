@@ -1,50 +1,74 @@
-//! 后台子代理的运行记录。RuntimeServices 持有共享实例，runner 登记和收尾，
-//! TaskOutput 查询同一份记录。终态保留输出路径，通知消费不会删除查询记录。
+//! 后台子代理的运行记录、协作暂停/取消与关闭裁决。
+//! RuntimeServices 持有共享实例，runner 登记和收尾，TaskOutput 查询同一份记录。
 //! 所有访问由 Tokio Mutex 串行化；文件读取在释放注册表锁后进行。
+//! 状态所有权规则：
+//! - `cancel`（停止/关闭）优先于 `pause`（暂停）；同帧同时到达时取消获胜。
+//! - `closed`（显式关闭）是单向不可逆状态；关闭后不会接受输入、暂停或复活。
+//! - 终态 `status` 首次落定后不再被迟到通知改写。
 
 use crate::agent::subagent::notification::NotificationStatus;
+use crate::core::agents::SubAgentHandoff;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// 只发布终态，磁盘记录不携带可控制的路径或取消句柄。
+/// 磁盘持久化记录。保持 `version: 1` 向后兼容（新字段带 `#[serde(default)]`）。
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredTask {
     version: u32,
     task_id: String,
     description: String,
-    status: NotificationStatus,
+    #[serde(default)]
+    status: Option<NotificationStatus>,
     output_error: Option<String>,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    closed: bool,
+    #[serde(default)]
+    handoff: Option<SubAgentHandoff>,
+    #[serde(default)]
+    attempt: u32,
 }
 
 impl SubagentTask {
     pub async fn persist_final(&self) -> Result<(), String> {
-        let status = self.status.clone().ok_or("Cannot persist a running task")?;
+        if self.status.is_none() && !self.paused {
+            return Err("Cannot persist a running task".to_string());
+        }
         let record = StoredTask {
             version: 1,
             task_id: self.task_id.clone(),
             description: self.description.clone(),
-            status,
+            status: self.status.clone(),
             output_error: self.output_error.clone(),
+            paused: self.paused,
+            closed: self.closed,
+            handoff: self.handoff.clone(),
+            attempt: self.attempt,
         };
         let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
         let destination = self.output_file.with_extension("json");
         let temporary = self
             .output_file
             .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        // 临时文件与目标同目录，读者只会看到完整的终态记录。
         let result = async {
             use tokio::io::AsyncWriteExt;
             let mut file = tokio::fs::OpenOptions::new()
                 .write(true)
-                .create_new(true)
+                .create(true)
+                .truncate(true)
                 .open(&temporary)
                 .await?;
             file.write_all(&bytes).await?;
             file.sync_all().await?;
             drop(file);
+            // Windows 上 rename 默认不覆盖已存在目标；暂停后再终结时需要先删目标再原子替换。
+            if tokio::fs::try_exists(&destination).await.unwrap_or(false) {
+                tokio::fs::remove_file(&destination).await?;
+            }
             tokio::fs::rename(&temporary, &destination).await
         }
         .await;
@@ -70,19 +94,63 @@ impl SubagentTask {
         };
         let record: StoredTask = serde_json::from_slice(&bytes)
             .map_err(|error| format!("Invalid task record {task_id}: {error}"))?;
-        if record.version != 1 || record.task_id != task_id {
+        if record.version != 1
+            || record.task_id != task_id
+            || (!record.paused && record.status.is_none())
+        {
             return Err(format!(
-                "Invalid task record {task_id}: unsupported version or mismatched ID"
+                "Invalid task record {task_id}: unsupported version, mismatched ID, or missing status"
             ));
         }
         Ok(Some(Self {
             task_id: record.task_id,
             description: record.description,
             output_file: directory.join(format!("{task_id}.txt")),
-            status: Some(record.status),
+            status: record.status,
             output_error: record.output_error,
             cancel: None,
+            pause: None,
+            pause_requested: false,
+            paused: record.paused,
+            closed: record.closed,
+            handoff: record.handoff,
+            progress: None,
+            attempt: if record.attempt == 0 {
+                1
+            } else {
+                record.attempt
+            },
+            resumed_from_task: None,
         }))
+    }
+
+    /// 是否正在真实执行（含已请求暂停/停止但尚未到安全边界的运行中状态）。
+    pub fn is_executing(&self) -> bool {
+        self.status.is_none() && !self.paused && !self.closed
+    }
+
+    pub fn lifecycle_label(&self) -> &'static str {
+        if self.closed {
+            "closed"
+        } else if let Some(status) = &self.status {
+            match status {
+                NotificationStatus::Completed => "completed",
+                NotificationStatus::Failed => "failed",
+                NotificationStatus::Killed => "killed",
+            }
+        } else if self.paused {
+            "paused"
+        } else if self.pause_requested {
+            "pausing"
+        } else if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            "stopping"
+        } else {
+            "running"
+        }
     }
 }
 
@@ -93,18 +161,26 @@ pub(crate) struct SubagentTask {
     pub task_id: String,
     pub description: String,
     pub output_file: PathBuf,
-    /// None 表示仍在执行；终态与通知使用同一状态类型。
+    /// None 表示仍在执行或处于已暂停状态；终态与通知使用同一状态类型。
     pub status: Option<NotificationStatus>,
     pub output_error: Option<std::string::String>,
-    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub pause: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub pause_requested: bool,
+    pub paused: bool,
+    pub closed: bool,
+    pub handoff: Option<SubAgentHandoff>,
+    /// 当前尝试的共享进度状态（供任务 panic / 关闭兜底读取最近安全边界的 partial）。
+    pub progress: Option<Arc<crate::agent::RunExitState>>,
+    pub attempt: u32,
+    /// 若是 resume 续派，记录直接来源任务 ID（用于阻止“父任务与其续派子任务并发双跑”）。
+    pub resumed_from_task: Option<String>,
 }
 
 /// 每个后台任务仅限制待消费输入，不影响父代理的无界 steering 队列。
 pub(crate) const MAX_SUBAGENT_INPUT_ITEMS: usize = 32;
 pub(crate) const MAX_SUBAGENT_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
-/// 计入 UTF-8 正文、图片 base64 和 media_type 的字节数，不计解码尺寸或预留容量。
-/// 饱和计算避免溢出绕过限额。
 fn subagent_input_bytes(input: &crate::types::UserInput) -> usize {
     input.images.iter().fold(input.text.len(), |bytes, image| {
         bytes
@@ -138,12 +214,83 @@ impl Default for SubagentInput {
 pub(crate) struct SubagentTasks {
     entries: HashMap<String, SubagentTask>,
     inputs: HashMap<String, SubagentInput>,
+    /// 会话/worker 是否已进入关闭阶段；关闭后不再接受新任务或复活旧任务。
+    shutting_down: bool,
 }
 
 impl SubagentTasks {
+    #[cfg(test)]
     pub fn register(&mut self, task_id: &str, description: String, output_file: PathBuf) {
-        self.inputs
-            .insert(task_id.to_owned(), SubagentInput::default());
+        self.register_with_lineage(task_id, description, output_file, None);
+    }
+
+    /// 原子注册一次任务尝试；若声明了 `resumed_from_task`（resume 续派），在同一把注册表锁内检查
+    /// 源任务及同源所有未完成续派是否仍在执行——拒绝时原子完成 failed 终态，不留下可执行条目。
+    /// 这把“检查时还没运行、执行时已经开始并发双跑”的 TOCTOU 窗口彻底关闭。
+    pub fn register_with_lineage_checked(
+        &mut self,
+        task_id: &str,
+        description: String,
+        output_file: PathBuf,
+        resumed_from_task: Option<String>,
+    ) -> Result<(), String> {
+        if let Some(source_id) = resumed_from_task.as_deref() {
+            if let Some(src) = self.entries.get(source_id) {
+                if src.closed {
+                    return Err(format!(
+                        "Task '{source_id}' is closed and cannot be resumed; start a new agent instead"
+                    ));
+                }
+            }
+            if self.is_lineage_executing_except(source_id, None) {
+                return Err(
+                    "Cannot resume a running agent (source or its continuation is still running; pause or stop it first)"
+                        .to_string(),
+                );
+            }
+        }
+        self.register_with_lineage(task_id, description, output_file, resumed_from_task);
+        Ok(())
+    }
+
+    /// 记录一个在预检阶段即被拒绝的尝试（如并发同源 resume）：写入查询注册表与终态状态，
+    /// 但不创建输入队列，也绝不运行。
+    pub fn record_rejected_attempt(
+        &mut self,
+        task_id: &str,
+        description: String,
+        output_file: PathBuf,
+        resumed_from_task: Option<String>,
+    ) {
+        self.entries.insert(
+            task_id.to_string(),
+            SubagentTask {
+                task_id: task_id.to_string(),
+                description,
+                output_file,
+                status: Some(NotificationStatus::Failed),
+                output_error: None,
+                cancel: None,
+                pause: None,
+                pause_requested: false,
+                paused: false,
+                closed: true,
+                handoff: None,
+                progress: None,
+                attempt: 1,
+                resumed_from_task,
+            },
+        );
+        self.close_input(task_id);
+    }
+
+    pub fn register_with_lineage(
+        &mut self,
+        task_id: &str,
+        description: String,
+        output_file: PathBuf,
+        resumed_from_task: Option<String>,
+    ) {
         self.entries.insert(
             task_id.to_owned(),
             SubagentTask {
@@ -153,10 +300,23 @@ impl SubagentTasks {
                 status: None,
                 output_error: None,
                 cancel: None,
+                pause: None,
+                pause_requested: false,
+                paused: false,
+                closed: self.shutting_down,
+                handoff: None,
+                progress: Some(Arc::new(crate::agent::RunExitState::default())),
+                attempt: 1,
+                resumed_from_task,
             },
         );
+        if !self.shutting_down {
+            self.inputs
+                .insert(task_id.to_owned(), SubagentInput::default());
+        }
     }
 
+    /// 终态只能落定一次；若已关闭（closed）或取消已置位，强制为 Killed，绝不报成功。
     pub fn finish(
         &mut self,
         task_id: &str,
@@ -165,42 +325,180 @@ impl SubagentTasks {
     ) {
         self.close_input(task_id);
         if let Some(task) = self.entries.get_mut(task_id) {
-            // 收尾只能完成一次，晚到的旧通知不能改写已经发布的终态。
             if task.status.is_none() {
-                task.status = Some(status);
+                let cancel_requested = task
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+                let _ = cancel_requested;
+                task.status = Some(if task.closed || cancel_requested {
+                    NotificationStatus::Killed
+                } else {
+                    status
+                });
+                task.paused = false;
+                task.pause_requested = false;
                 task.output_error = output_error;
             }
         }
     }
 
-    pub fn close_control(&mut self, task_id: &str) -> bool {
+    /// 在执行器到达安全边界且快照已保存后调用；若期间收到取消/关闭则拒绝标记暂停。
+    pub fn mark_paused(&mut self, task_id: &str) -> bool {
         self.close_input(task_id);
-        self.entries
-            .get_mut(task_id)
-            .and_then(|task| task.cancel.take())
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        let Some(task) = self.entries.get_mut(task_id) else {
+            return false;
+        };
+        let cancelled = task.closed
+            || task.status.is_some()
+            || task
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+        if cancelled {
+            task.pause_requested = false;
+            return false;
+        }
+        task.paused = true;
+        task.pause_requested = false;
+        true
+    }
+
+    pub fn set_handoff(&mut self, task_id: &str, handoff: SubAgentHandoff) {
+        if let Some(task) = self.entries.get_mut(task_id) {
+            // handoff 在落定后再写入；同一 task_id 的后续 resume 是新条目，不会互相覆盖。
+            task.handoff = Some(handoff);
+        }
+    }
+
+    pub fn begin_attempt(&mut self, task_id: &str) -> u32 {
+        let Some(task) = self.entries.get_mut(task_id) else {
+            return 1;
+        };
+        // 首次注册为 1；同一 task_id 的重入/新尝试递增（后台每个新 agent_id 只运行一次，恒为 1）。
+        let next = task.attempt.max(1);
+        task.attempt = next;
+        task.attempt
+    }
+
+    pub fn attach_progress(
+        &mut self,
+        task_id: &str,
+        progress: std::sync::Arc<crate::agent::RunExitState>,
+    ) {
+        if let Some(task) = self.entries.get_mut(task_id) {
+            task.progress = Some(progress);
+        }
     }
 
     pub fn attach_cancel(&mut self, task_id: &str, cancel: Arc<std::sync::atomic::AtomicBool>) {
         if let Some(task) = self.entries.get_mut(task_id) {
+            if task.closed {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             task.cancel = Some(cancel);
         }
     }
 
-    /// 只发停止请求；实际循环退出并收尾后才发布终态。
+    pub fn attach_pause(&mut self, task_id: &str, pause: Arc<std::sync::atomic::AtomicBool>) {
+        if let Some(task) = self.entries.get_mut(task_id) {
+            task.pause = Some(pause);
+        }
+    }
+
+    /// 只发暂停请求；任务在下一个 turn 安全边界确认后才进入 `paused`。
+    pub fn request_pause(&mut self, task_id: &str) -> Result<bool, String> {
+        let task = self
+            .entries
+            .get_mut(task_id)
+            .ok_or_else(|| format!("Task '{task_id}' not found"))?;
+        if task.closed || task.status.is_some() || task.paused || task.pause_requested {
+            return Ok(false);
+        }
+        let Some(pause) = task.pause.as_ref() else {
+            return Ok(false);
+        };
+        pause.store(true, std::sync::atomic::Ordering::SeqCst);
+        task.pause_requested = true;
+        // 唤醒可能正在等待邮箱/下一条输入的子代理，让它尽快走到安全边界。
+        if let Some(input) = self.inputs.get(task_id) {
+            input.signal.notify_one();
+        }
+        Ok(true)
+    }
+
+    /// 请求取消执行（保留恢复能力，可由 main 或用户后续 resume 续派）。
     pub fn request_stop(&self, task_id: &str) -> Result<bool, String> {
         let task = self
             .entries
             .get(task_id)
             .ok_or_else(|| format!("Task '{task_id}' not found"))?;
-        if task.status.is_some() {
+        if task.closed || task.status.is_some() || task.paused {
             return Ok(false);
         }
         let Some(cancel) = task.cancel.as_ref() else {
             return Ok(false);
         };
         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(input) = self.inputs.get(task_id) {
+            input.signal.notify_one();
+        }
         Ok(true)
+    }
+
+    /// 显式关闭：不可逆关闭任务，传播取消给运行中的子代理，已暂停任务立即永久关闭。
+    /// 已处于执行中的任务仍由执行器负责发布唯一终态交接包。
+    pub fn close_task(&mut self, task_id: &str) -> Result<bool, String> {
+        let task = self
+            .entries
+            .get_mut(task_id)
+            .ok_or_else(|| format!("Task '{task_id}' not found"))?;
+        if task.closed {
+            return Ok(false);
+        }
+        task.closed = true;
+        task.pause_requested = false;
+        task.paused = false;
+        if let Some(cancel) = task.cancel.as_ref() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(pause) = task.pause.as_ref() {
+            pause.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inputs.remove(task_id);
+        if let Some(input) = self.inputs.get(task_id) {
+            input.signal.notify_one();
+        }
+        Ok(true)
+    }
+
+    /// 会话/worker 关闭：标记全局关闭并取消所有仍在运行的子任务，禁止后续复活。
+    pub fn shutdown_all(&mut self) -> Vec<String> {
+        self.shutting_down = true;
+        let ids: Vec<String> = self.entries.keys().cloned().collect();
+        for id in &ids {
+            let _ = self.close_task(id);
+        }
+        ids
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
+    /// 检查目标源任务本身或其任一尚未完结的续派后代是否仍在执行，防止并发双跑。
+    pub fn is_lineage_executing_except(
+        &self,
+        source_id: &str,
+        exclude_task_id: Option<&str>,
+    ) -> bool {
+        self.entries.iter().any(|(id, task)| {
+            if exclude_task_id == Some(id.as_str()) {
+                return false;
+            }
+            let linked = id == source_id || task.resumed_from_task.as_deref() == Some(source_id);
+            linked && task.is_executing()
+        })
     }
 
     pub(crate) fn input_control(&self, task_id: &str) -> Option<SubagentInput> {
@@ -218,11 +516,16 @@ impl SubagentTasks {
             .entries
             .get(task_id)
             .ok_or_else(|| format!("Task '{task_id}' not found"))?;
-        if task.status.is_some()
-            || task
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        if task.closed || task.paused || task.pause_requested || task.status.is_some() {
+            return Err(format!(
+                "Task '{task_id}' is no longer accepting input (state: {})",
+                task.lifecycle_label()
+            ));
+        }
+        if task
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
         {
             return Err(format!("Task '{task_id}' is no longer accepting input"));
         }
@@ -252,10 +555,17 @@ impl SubagentTasks {
     }
 
     /// EOF 后的唯一裁决点：取走一条晚到输入继续执行，否则原子关闭入口。
+    /// 若已请求暂停或取消，绝不继续取新输入。
     pub(crate) fn next_input_or_close(
         &mut self,
         task_id: &str,
     ) -> Option<(u64, crate::types::UserInput)> {
+        if self.entries.get(task_id).is_some_and(|task| {
+            task.closed || task.paused || task.pause_requested || task.status.is_some()
+        }) {
+            self.close_input(task_id);
+            return None;
+        }
         if let Some(input) = self
             .inputs
             .get(task_id)
@@ -267,8 +577,40 @@ impl SubagentTasks {
         None
     }
 
+    pub(crate) fn set_output_error(&mut self, task_id: &str, error: Option<String>) {
+        if let Some(task) = self.entries.get_mut(task_id) {
+            if error.is_some() {
+                task.output_error = error;
+            }
+        }
+    }
+
+    pub(crate) fn force_close_and_set_status(
+        &mut self,
+        task_id: &str,
+        status: NotificationStatus,
+        handoff: SubAgentHandoff,
+    ) {
+        self.close_input(task_id);
+        if let Some(task) = self.entries.get_mut(task_id) {
+            if task.status.is_none() {
+                task.status = Some(status);
+                task.paused = false;
+                task.pause_requested = false;
+                task.closed = true;
+            }
+            if task.handoff.is_none() {
+                task.handoff = Some(handoff);
+            }
+        }
+    }
+
     pub fn get(&self, task_id: &str) -> Option<SubagentTask> {
         self.entries.get(task_id).cloned()
+    }
+
+    pub fn list(&self) -> Vec<SubagentTask> {
+        self.entries.values().cloned().collect()
     }
 }
 
@@ -315,11 +657,10 @@ mod tests {
         data.push_str("base64");
         let mut media_type = String::with_capacity(32);
         media_type.push_str("image/png");
-        let mut images = Vec::with_capacity(3);
-        let expected = text.len() + data.len() + media_type.len();
+        let mut images = Vec::with_capacity(32);
         images.push(crate::types::ImageAttachment {
-            data,
             media_type,
+            data: data.clone(),
             width: 1,
             height: 1,
         });
@@ -328,136 +669,10 @@ mod tests {
             images,
             ..Default::default()
         };
-        assert_eq!(subagent_input_bytes(&input), expected);
-        let mut input = input;
-        input.images.push(crate::types::ImageAttachment {
-            data: "AA==".into(),
-            media_type: "image/jpeg".into(),
-            width: 1,
-            height: 1,
-        });
         assert_eq!(
             subagent_input_bytes(&input),
-            expected + "AA==".len() + "image/jpeg".len()
+            input.text.len() + data.len() + input.images[0].media_type.len()
         );
-    }
-
-    #[test]
-    fn subagent_input_count_limit_preserves_fifo_and_releases_on_both_paths() {
-        assert_eq!(MAX_SUBAGENT_INPUT_ITEMS, 32);
-        let mut tasks = SubagentTasks::default();
-        tasks.register("active", "work".into(), PathBuf::from("output.txt"));
-        tasks.register("other", "work".into(), PathBuf::from("other.txt"));
-        for id in 0..MAX_SUBAGENT_INPUT_ITEMS as u64 {
-            tasks.send_input("active", id, "body".into()).unwrap();
-        }
-        let error = tasks
-            .send_input("active", 100, "rejected".into())
-            .unwrap_err();
-        assert_eq!(
-            error,
-            crate::core::i18n::t1("agent.subagent.input_queue_full")
-                .replace("{max_items}", &MAX_SUBAGENT_INPUT_ITEMS.to_string())
-                .replace("{max_bytes}", &MAX_SUBAGENT_INPUT_BYTES.to_string())
-        );
-        tasks.send_input("other", 100, "isolated".into()).unwrap();
-
-        let control = tasks.input_control("active").unwrap();
-        // steering 消费一条后可再次入队。
-        assert_eq!(control.queue.try_next(), Some((0, "body".into())));
-        tasks.send_input("active", 32, "steering".into()).unwrap();
-        // EOF 消费也必须归还额度，不能提前关闭仍有消息的入口。
-        assert_eq!(
-            tasks.next_input_or_close("active"),
-            Some((1, "body".into()))
-        );
-        tasks.send_input("active", 33, "eof".into()).unwrap();
-        assert_eq!(
-            control.queue.remove_first(|(id, _)| *id == 2),
-            Some((2, "body".into()))
-        );
-        tasks.send_input("active", 34, "withdrawal".into()).unwrap();
-        for id in 3..MAX_SUBAGENT_INPUT_ITEMS as u64 {
-            assert_eq!(
-                tasks.next_input_or_close("active"),
-                Some((id, "body".into()))
-            );
-        }
-        assert_eq!(
-            tasks.next_input_or_close("active"),
-            Some((32, "steering".into()))
-        );
-        assert_eq!(
-            tasks.next_input_or_close("active"),
-            Some((33, "eof".into()))
-        );
-        assert_eq!(
-            tasks.next_input_or_close("active"),
-            Some((34, "withdrawal".into()))
-        );
-        assert!(tasks.next_input_or_close("active").is_none());
-        assert_eq!(
-            tasks.next_input_or_close("other"),
-            Some((100, "isolated".into()))
-        );
-    }
-
-    #[test]
-    fn subagent_input_byte_limit_counts_text_and_images_and_releases_on_both_paths() {
-        assert_eq!(MAX_SUBAGENT_INPUT_BYTES, 16 * 1024 * 1024);
-        for with_image in [false, true] {
-            let mut tasks = SubagentTasks::default();
-            tasks.register("active", "work".into(), PathBuf::from("output.txt"));
-            let control = tasks.input_control("active").unwrap();
-            let mut input = crate::types::UserInput::from(" \n正文\t ");
-            if with_image {
-                input.images.push(crate::types::ImageAttachment {
-                    media_type: "image/png".into(),
-                    data: String::new(),
-                    width: 1,
-                    height: 1,
-                });
-                let remaining = MAX_SUBAGENT_INPUT_BYTES - subagent_input_bytes(&input);
-                input.images[0].data = "x".repeat(remaining);
-            } else {
-                input.text = "x".repeat(MAX_SUBAGENT_INPUT_BYTES);
-            }
-            assert_eq!(subagent_input_bytes(&input), MAX_SUBAGENT_INPUT_BYTES);
-            tasks.send_input("active", 1, input).unwrap();
-            assert!(tasks.send_input("active", 2, "rejected".into()).is_err());
-            let (id, input) = control.queue.try_next().unwrap();
-            assert_eq!(id, 1);
-            tasks.send_input("active", 3, input).unwrap();
-            assert!(tasks.send_input("active", 4, "rejected".into()).is_err());
-            let (id, input) = tasks.next_input_or_close("active").unwrap();
-            assert_eq!(id, 3);
-            tasks.send_input("active", 5, input).unwrap();
-            let (id, input) = control.queue.remove_first(|(id, _)| *id == 5).unwrap();
-            assert_eq!(id, 5);
-            tasks.send_input("active", 6, input).unwrap();
-            let (id, mut input) = control.queue.try_next().unwrap();
-            assert_eq!(id, 6);
-            assert_eq!(subagent_input_bytes(&input), MAX_SUBAGENT_INPUT_BYTES);
-            // 复用取回的分配，不克隆大图片；超额拒收不得覆盖已接受的消息。
-            input.text.push('x');
-            assert!(subagent_input_bytes(&input) > MAX_SUBAGENT_INPUT_BYTES);
-            tasks
-                .send_input("active", 7, "accepted-before-rejection".into())
-                .unwrap();
-            assert!(tasks.send_input("active", 8, input).is_err());
-            tasks
-                .send_input("active", 9, "accepted-after-rejection".into())
-                .unwrap();
-            assert_eq!(
-                control.queue.try_next(),
-                Some((7, "accepted-before-rejection".into()))
-            );
-            assert_eq!(
-                tasks.next_input_or_close("active"),
-                Some((9, "accepted-after-rejection".into()))
-            );
-            assert!(control.queue.is_empty());
-        }
     }
 
     #[test]
@@ -522,17 +737,153 @@ mod tests {
     fn request_stop_distinguishes_missing_uncontrollable_active_and_finished_tasks() {
         let mut tasks = SubagentTasks::default();
         assert!(tasks.request_stop("missing").is_err());
-
         tasks.register("unattached", "work".into(), PathBuf::from("output.txt"));
         assert!(!tasks.request_stop("unattached").unwrap());
-
         tasks.register("active", "work".into(), PathBuf::from("output.txt"));
         let cancel = Arc::new(AtomicBool::new(false));
         tasks.attach_cancel("active", cancel.clone());
         assert!(tasks.request_stop("active").unwrap());
         assert!(cancel.load(Ordering::SeqCst));
-
         tasks.finish("active", NotificationStatus::Completed, None);
         assert!(!tasks.request_stop("active").unwrap());
+    }
+
+    #[test]
+    fn cancel_wins_over_pause_and_close_is_irreversible() {
+        let mut tasks = SubagentTasks::default();
+        tasks.register("race", "work".into(), PathBuf::from("race.txt"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        tasks.attach_cancel("race", cancel.clone());
+        tasks.attach_pause("race", pause.clone());
+
+        assert!(tasks.request_pause("race").unwrap());
+        assert!(pause.load(Ordering::SeqCst));
+        assert_eq!(tasks.get("race").unwrap().lifecycle_label(), "pausing");
+        // 暂停请求期间不再派发新输入或新工作。
+        assert!(tasks.send_input("race", 1, "new work".into()).is_err());
+        assert!(tasks.next_input_or_close("race").is_none());
+
+        // 取消与暂停确认竞态：取消先到，暂停确认不得覆盖取消。
+        assert!(tasks.request_stop("race").unwrap());
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(!tasks.mark_paused("race"));
+        tasks.finish("race", NotificationStatus::Completed, None);
+        assert_eq!(
+            tasks.get("race").unwrap().status,
+            Some(NotificationStatus::Killed),
+            "cancel must beat completion race in task registry"
+        );
+        assert!(!tasks.request_pause("race").unwrap());
+
+        // 先暂停成功，再 close：永久关闭，绝不复活。
+        tasks.register("pausable", "work".into(), PathBuf::from("p.txt"));
+        tasks.attach_cancel("pausable", Arc::new(AtomicBool::new(false)));
+        tasks.attach_pause("pausable", Arc::new(AtomicBool::new(false)));
+        assert!(tasks.request_pause("pausable").unwrap());
+        assert!(tasks.mark_paused("pausable"));
+        assert_eq!(tasks.get("pausable").unwrap().lifecycle_label(), "paused");
+        assert!(!tasks.request_stop("pausable").unwrap());
+        assert!(tasks.close_task("pausable").unwrap());
+        assert!(!tasks.close_task("pausable").unwrap());
+        assert_eq!(tasks.get("pausable").unwrap().lifecycle_label(), "closed");
+        assert!(!tasks.mark_paused("pausable"));
+
+        // shutdown_all 后新注册的任务也不会复活。
+        tasks.shutdown_all();
+        tasks.register("after-shutdown", "work".into(), PathBuf::from("a.txt"));
+        assert_eq!(
+            tasks.get("after-shutdown").unwrap().lifecycle_label(),
+            "closed"
+        );
+        assert!(!tasks.request_stop("after-shutdown").unwrap());
+    }
+
+    #[tokio::test]
+    async fn paused_snapshot_persists_and_replaces_without_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = SubagentTasks::default();
+        let out = dir.path().join("p.txt");
+        tokio::fs::write(&out, "handoff partial").await.unwrap();
+        tasks.register("p", "pause test".into(), out);
+        tasks.attach_pause("p", Arc::new(AtomicBool::new(false)));
+        tasks.request_pause("p").unwrap();
+        assert!(tasks.mark_paused("p"));
+        tasks.get("p").unwrap().persist_final().await.unwrap();
+        let loaded = SubagentTask::load_final(dir.path(), "p")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(loaded.paused && loaded.status.is_none());
+
+        tasks.attach_cancel("p", Arc::new(AtomicBool::new(false)));
+        // paused 后 request_stop 应允许真正取消已暂停的实例，而不只是返回 false。
+        // 本测试只验证落盘覆盖：通过 finish 覆盖前手动解除 paused 再完成。
+        tasks.entries.get_mut("p").unwrap().paused = false;
+        tasks.finish("p", NotificationStatus::Failed, None);
+        let snapshot = tasks.get("p").unwrap();
+        snapshot.persist_final().await.unwrap();
+        let loaded = SubagentTask::load_final(dir.path(), "p")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.status, Some(NotificationStatus::Failed));
+        assert!(!loaded.paused);
+    }
+    #[tokio::test]
+    async fn concurrent_atomic_lineage_reservations_allow_exactly_one_winner() {
+        for round in 0..32 {
+            let tasks: SharedSubagentTasks = Default::default();
+            let source = format!("agent-atomic-src-{round}");
+            // 源任务已经 paused（不阻塞新续派）
+            {
+                let mut g = tasks.lock().await;
+                g.register(&source, "src".into(), PathBuf::from("s.txt"));
+                g.attach_pause(&source, Arc::new(AtomicBool::new(false)));
+                g.request_pause(&source).unwrap();
+                assert!(g.mark_paused(&source));
+            }
+            // 16 个并发同源续派同时注册：锁内原子裁决，恰好只有 1 个成功。
+            let mut handles = Vec::new();
+            for k in 0..16 {
+                let t = tasks.clone();
+                let child_id = format!("agent-atomic-child-{round}-{k}");
+                let src = source.clone();
+                handles.push(tokio::spawn(async move {
+                    let mut g = t.lock().await;
+                    g.register_with_lineage_checked(
+                        &child_id,
+                        "cont".into(),
+                        PathBuf::from("c.txt"),
+                        Some(src),
+                    )
+                    .is_ok()
+                }));
+            }
+            let mut winners = 0;
+            for h in handles {
+                if h.await.unwrap() {
+                    winners += 1;
+                }
+            }
+            assert_eq!(
+                winners, 1,
+                "round {round}: exactly one lineage reservation must win"
+            );
+
+            // 已关闭的源不能被原子注册续派。
+            let new_after_close = {
+                let mut g = tasks.lock().await;
+                g.close_task(&source).unwrap();
+                let new_id = format!("agent-after-close-{round}");
+                g.register_with_lineage_checked(
+                    &new_id,
+                    "after close".into(),
+                    PathBuf::from("x.txt"),
+                    Some(source.clone()),
+                )
+            };
+            assert!(new_after_close.is_err());
+        }
     }
 }

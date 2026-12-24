@@ -41,6 +41,7 @@ mod workflows;
 pub mod worktree;
 
 pub use agent_core::Agent;
+pub(crate) use agent_core::RunExitState;
 pub use subagent::runner::AsyncSubagentRunner;
 pub use subagent::runner::StarAgentRunner;
 

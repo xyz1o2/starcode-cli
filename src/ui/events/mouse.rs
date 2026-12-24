@@ -157,6 +157,11 @@ fn map_mouse_to_chat_position(
         return None;
     }
 
+    // 详情是单份虚拟文档（选区条目固定为 0），不能查询隐藏主会话的条目高度。
+    if state.viewing_agent_task_id.is_some() {
+        return Some((0, abs_line_idx, rel_x));
+    }
+
     // Find which entry contains this line
     let mut current_line = 0;
     for (entry_idx, &height) in state.last_item_heights.iter().enumerate() {
@@ -213,6 +218,16 @@ fn drag_to(state: &mut ChatState, col: u16, row: u16) {
 fn move_selection_end_to(state: &mut ChatState, col: u16, row: u16) {
     if let Some((entry_idx, r, c)) = map_mouse_to_chat_position(state, col, row) {
         state.text_selection.update_selection(entry_idx, r, c);
+    } else if state.viewing_agent_task_id.is_some() {
+        if state.total_rendered_lines > 0 {
+            let rel_x = state
+                .last_chat_area
+                .map(|a| col.saturating_sub(a.x) as usize)
+                .unwrap_or(0);
+            state
+                .text_selection
+                .update_selection(0, state.total_rendered_lines - 1, rel_x);
+        }
     } else if let Some((last_idx, &last_h)) = state
         .last_item_heights
         .iter()
@@ -235,6 +250,10 @@ fn move_selection_end_to(state: &mut ChatState, col: u16, row: u16) {
 /// - thinking 块：展开时点任意行折叠；折叠时点头部或预览行展开
 /// - 工具块：点头部行切换
 pub(crate) fn try_toggle_on_click(state: &mut ChatState, entry_idx: usize, row: usize) -> bool {
+    // 详情的行号不属于主历史；普通点击只选正文，不穿透卡片、thinking 或工具折叠控件。
+    if state.viewing_agent_task_id.is_some() {
+        return false;
+    }
     let Some(entry) = state.chat_history.get(entry_idx) else {
         return false;
     };
@@ -754,6 +773,7 @@ mod tests {
             finished_at: None,
             sub_entries: Vec::new(),
             entry_idx: 0,
+            handoff_summary: None,
         }
     }
 
@@ -966,6 +986,7 @@ mod tests {
                 finished_at: None,
                 sub_entries: Vec::new(),
                 entry_idx: 0,
+                handoff_summary: None,
             },
         );
 
@@ -1025,6 +1046,7 @@ mod tests {
                     finished_at: None,
                     sub_entries: Vec::new(),
                     entry_idx: 0,
+                    handoff_summary: None,
                 },
             );
         }
