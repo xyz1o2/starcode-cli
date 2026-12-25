@@ -3570,12 +3570,9 @@ async fn empty_reasoning_delta_does_not_create_thought_entry() {
     assert!(state.thinking_started_at.is_none());
 }
 
-/// 端到端：推理正文流进来 → 思考块**保持收起**（默认不展开）。
-///
-/// 推理正文一展开就把整屏铺满、回答被顶出视口，多数用户要的是"知道它在想"
-/// 这一行收据。想看正文用点击展开或 Ctrl+O transcript。
+/// 收到思考正文就展开，手动收起后后续分片保留用户选择。
 #[tokio::test]
-async fn streaming_reasoning_keeps_the_thinking_block_collapsed() {
+async fn streaming_reasoning_expands_and_respects_manual_collapse() {
     let mut state = ChatState::new();
     let (agent_tx, _agent_rx) = mpsc::channel(1);
     let message_id = 21;
@@ -3594,12 +3591,46 @@ async fn streaming_reasoning_keeps_the_thinking_block_collapsed() {
 
     let idx = state.chat_history.len() - 1;
     assert!(
-        !state.is_thinking_expanded(idx, true),
-        "推理正文流进来时思考块默认收起"
+        state.is_thinking_expanded(idx, true),
+        "推理正文流进来时思考块自动展开"
     );
+    let rendered: String = crate::ui::components::message_render::render_non_tool_entry_blocks(
+        &state,
+        &state.chat_history[idx],
+        idx,
+        80,
+        false,
+    )
+    .into_iter()
+    .flatten()
+    .map(|line| {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(rendered.contains("first reasoning step"), "{rendered}");
     assert!(
         state.chat_history[idx].reasoning_started_at.is_some(),
         "必须记录计时起点，否则进行中的块显示不出耗时"
+    );
+    assert!(state.toggle_thinking_expansion(idx));
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ReasoningDelta {
+            message_id,
+            content: " next step".into(),
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert!(!state.is_thinking_expanded(idx, true));
+    assert_eq!(
+        state.chat_history[idx].reasoning_content.as_deref(),
+        Some("first reasoning step next step")
     );
 }
 
@@ -3631,7 +3662,10 @@ async fn a_finished_thinking_block_is_scheduled_to_collapse() {
             .is_some(),
         "思考结束必须冻结耗时（否则标签停在进行态）"
     );
-    // 默认收起：收据本来就是收起态，不需要（也不应）发生布局变化。
+    // 完成后短暂保留末段，再自动收起。
+    assert!(state.is_thinking_expanded(idx, false));
+    state.thinking_collapse_at.as_mut().unwrap().1 -= std::time::Duration::from_secs(2);
+    assert!(state.tick_thinking_collapse());
     assert!(
         !state.is_thinking_expanded(idx, false),
         "思考结束后默认收成一行收据"

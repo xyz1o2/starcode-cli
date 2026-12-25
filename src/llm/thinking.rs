@@ -309,22 +309,12 @@ fn compatible_dialect(profile: &ProviderProfile<'_>, model: &str) -> ThinkingDia
 }
 
 fn openai_dialect(profile: &ProviderProfile<'_>, model: &str) -> ThinkingDialect {
-    let keys: Vec<&str> = [profile.provider_id, profile.provider_name]
-        .into_iter()
-        .flatten()
-        .collect();
-    let from_memory = keys
-        .iter()
-        .find_map(|key| {
-            crate::agent::model_catalog::get_cached_reasoning_capability(Some(key), profile.model)
-        })
-        .or_else(|| {
-            crate::agent::model_catalog::get_cached_reasoning_capability(None, profile.model)
-        });
-    let supported = from_memory
-        .map(|capability| capability.supported)
-        .or_else(|| disk_model_info(&keys, profile.model).0)
-        .unwrap_or_else(|| crate::core::config::models::is_thinking_model(model));
+    let supported = crate::agent::model_catalog::reasoning_capability_for(
+        profile.provider_id.or(profile.provider_name),
+        profile.model,
+    )
+    .map(|capability| capability.supported)
+    .unwrap_or_else(|| crate::core::config::models::is_thinking_model(model));
     if supported {
         ThinkingDialect::OpenAiEffort
     } else {
@@ -393,52 +383,13 @@ fn supports_xhigh(kind: ProviderKind, model: &str) -> bool {
 }
 
 /// 有白名单时优先选择不超过请求的最高档，只有更高档时取最低可用档。
-/// 首轮请求早于模型面板预热时，从磁盘缓存兜底查一次声明的思考能力与档位。
-/// 结果按 provider + model 缓存在进程内，避免每次请求都读盘并重复写日志。
-fn disk_model_info(keys: &[&str], model: &str) -> (Option<bool>, Option<Vec<String>>) {
-    type Entry = (Option<bool>, Option<Vec<String>>);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Entry>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let map_key = format!("{}::{}", keys.join("|"), model);
-    if let Ok(guard) = cache.lock() {
-        if let Some(found) = guard.get(&map_key) {
-            return found.clone();
-        }
-    }
-    let mut found: Entry = (None, None);
-    for key in keys {
-        if let Some(hit) = crate::agent::model_cache::load(key) {
-            if let Some(m) = hit.models.into_iter().find(|m| m.id == model) {
-                found = (
-                    m.supports_reasoning.or(m.supports_thinking),
-                    (!m.supported_efforts.is_empty()).then_some(m.supported_efforts),
-                );
-                break;
-            }
-        }
-    }
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(map_key, found.clone());
-    }
-    found
-}
-
-#[allow(clippy::type_complexity)]
 fn effective_word(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -> &'static str {
     let requested = effort_word(effort);
-    let declared = crate::agent::model_catalog::get_cached_reasoning_capability(
+    let declared = crate::agent::model_catalog::reasoning_capability_for(
         profile.provider_id.or(profile.provider_name),
         profile.model,
     )
-    .map(|cap| cap.efforts)
-    .or_else(|| {
-        let keys: Vec<&str> = [profile.provider_id, profile.provider_name]
-            .into_iter()
-            .flatten()
-            .collect();
-        disk_model_info(&keys, profile.model).1
-    });
+    .map(|capability| capability.efforts);
     if let Some(declared) = declared.filter(|efforts| !efforts.is_empty()) {
         let mut lowest = None;
         let mut selected = None;
@@ -629,6 +580,32 @@ mod tests {
             "undeclared xhigh must clamp per the ladder"
         );
         assert_eq!(effective_word(&p, &ThinkingEffort::Medium), "low");
+    }
+
+    #[test]
+    fn refreshed_capabilities_replace_an_initial_miss_and_stay_provider_scoped() {
+        let model = "opaque-catalog-refresh-model";
+        let profile = declared_profile(ProviderKind::Compatible, model);
+        assert!(thinking_params(&profile, &ThinkingEffort::Low).is_empty());
+
+        let info = crate::types::ModelInfo::new(model, profile.provider_id.unwrap())
+            .with_supports_reasoning(true)
+            .with_supported_efforts(vec!["high".into()]);
+        crate::agent::model_catalog::update_context_window_cache(profile.provider_id, &[info]);
+        assert_eq!(
+            thinking_params(&profile, &ThinkingEffort::Low).extra["reasoning_effort"],
+            "high"
+        );
+        let other = ProviderProfile {
+            provider_id: Some("other-refresh-provider"),
+            ..profile
+        };
+        assert!(thinking_params(&other, &ThinkingEffort::Low).is_empty());
+
+        let info = crate::types::ModelInfo::new(model, profile.provider_id.unwrap())
+            .with_supports_reasoning(false);
+        crate::agent::model_catalog::update_context_window_cache(profile.provider_id, &[info]);
+        assert!(thinking_params(&profile, &ThinkingEffort::High).is_empty());
     }
 
     #[test]

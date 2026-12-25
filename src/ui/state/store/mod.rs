@@ -1570,13 +1570,8 @@ impl ChatState {
     /// 2. 用户手动干预过：用户说什么就是什么，自动化不许改；
     /// 3. 其余：默认收起成一行收据。
     ///
-    /// 默认不再随流式自动展开：推理正文一展开就把整屏铺满，回答反而被顶
-    /// 出视口，用户要的是"知道它在想"而不是每轮都读完整推理。想看正文用
-    /// 点击／回车展开，或 Ctrl+O 进 transcript 模式一次看全部。
-    ///
-    /// 以前"是否展开"散在渲染层里就地算（`is_transcript_mode ||
-    /// expanded_thinking_indices.contains(&idx)`），自动行为无处安放 ——
-    /// 这就是"只能看到它在思考"的原因：折叠是唯一的常态，推理正文永远藏着。
+    /// 收到思考正文时自动展开，完成后延迟收起。
+    /// 渲染只读取这里的状态，手动操作和 transcript 均可覆盖自动行为。
     pub fn is_thinking_expanded(&self, entry_idx: usize, _is_streaming: bool) -> bool {
         if self.is_transcript_mode {
             return true;
@@ -1623,15 +1618,14 @@ impl ChatState {
 
     /// 流式开始：思考块自动展开。
     ///
-    /// 默认已停用（UI 不再调用）：推理正文铺满整屏会把回答顶出视口。
-    /// 保留方法与手动覆盖判定 —— 未来若加"默认展开"的配置位，自动展开与
-    /// 手动意图压过自动的规则仍从这里走。
+    /// 仅在收到非空思考正文时调用，手动收起后后续增量保持收起。
     pub fn auto_expand_thinking(&mut self, entry_idx: usize) {
         if self.thinking_manual_override.contains_key(&entry_idx) {
             return;
         }
-        self.expanded_thinking_indices.insert(entry_idx);
-        self.invalidate_render_cache();
+        if self.expanded_thinking_indices.insert(entry_idx) {
+            self.invalidate_render_cache();
+        }
     }
 
     /// 标记某个思考块"流式已结束"，等延迟到了再自动收起。

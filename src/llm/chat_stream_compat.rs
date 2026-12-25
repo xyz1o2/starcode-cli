@@ -1,7 +1,7 @@
 //! OpenAI 兼容网关的流式帧修正。
 //!
 //! 部分网关把增量或统计帧标为 `chat.completion`，rig 会误走完整响应解码。
-//! 仅在流请求中修正可判定的增量形状；完整回答和错误封套保持原样。
+//! 流请求中修正增量形状，并在完整快照到达时补发尚未流出的正文和思考。
 
 use futures::StreamExt;
 use rig_core::driver::{Exchange, Opening, Transport};
@@ -10,6 +10,18 @@ use serde_json::Value;
 
 #[derive(Clone)]
 pub(super) struct ChatStreamTransport<H>(pub H);
+
+#[derive(Default)]
+struct StreamProgress {
+    saw_choice: bool,
+    choices: std::collections::HashMap<u64, ChoiceProgress>,
+}
+
+#[derive(Default)]
+struct ChoiceProgress {
+    content: String,
+    reasoning: String,
+}
 
 impl<W, H> Transport<W> for ChatStreamTransport<H>
 where
@@ -25,33 +37,65 @@ where
                 return Ok(opened);
             }
             Ok(opened.map_frames(|frames| {
-                let mut saw_choice = false;
-                frames.map(move |frame| frame.map(|frame| normalize_frame(frame, &mut saw_choice)))
+                let mut progress = StreamProgress::default();
+                frames.map(move |frame| frame.map(|frame| normalize_frame(frame, &mut progress)))
             }))
         })
     }
 }
 
-fn normalize_frame(frame: WireFrame, saw_choice: &mut bool) -> WireFrame {
+fn normalize_frame(frame: WireFrame, progress: &mut StreamProgress) -> WireFrame {
     let Ok(mut value) = serde_json::from_str::<Value>(&frame.as_str()) else {
         return frame;
     };
-    // 统计帧只能补充已出现的回答，不能把一条没有回答的流变成成功。
-    if value
-        .get("choices")
-        .and_then(Value::as_array)
-        .is_some_and(|choices| {
-            choices.iter().any(|choice| {
-                choice.get("delta").is_some_and(Value::is_object)
-                    || choice.get("message").is_some_and(Value::is_object)
-            })
-        })
-    {
-        *saw_choice = true;
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return frame;
     }
-    if value.get("object").and_then(Value::as_str) != Some("chat.completion")
-        || value.get("error").is_some_and(|error| !error.is_null())
-    {
+    let complete = value.get("object").and_then(Value::as_str) == Some("chat.completion");
+    let mut changed = false;
+    if let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) {
+        for (position, choice) in choices.iter_mut().enumerate() {
+            let index = choice
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(position as u64);
+            let snapshot = complete && choice.get("message").is_some_and(Value::is_object);
+            let key = if snapshot { "message" } else { "delta" };
+            let Some(fields) = choice.get_mut(key).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            progress.saw_choice = true;
+            let observed = progress.choices.entry(index).or_default();
+            for (keys, emitted) in [
+                (&["content"][..], &mut observed.content),
+                (
+                    &["reasoning_content", "reasoning", "reasoning_text"][..],
+                    &mut observed.reasoning,
+                ),
+            ] {
+                let Some((key, text)) = keys.iter().find_map(|key| {
+                    fields
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .map(|text| (*key, text.to_owned()))
+                }) else {
+                    continue;
+                };
+                // 增量允许重复词句。仅完整快照按已输出的前缀裁掉重放内容。
+                let tail = if snapshot {
+                    text.strip_prefix(emitted.as_str()).unwrap_or(&text)
+                } else {
+                    &text
+                };
+                if tail.len() != text.len() {
+                    fields.insert(key.to_string(), Value::String(tail.to_owned()));
+                    changed = true;
+                }
+                emitted.push_str(tail);
+            }
+        }
+    }
+    if !complete {
         return frame;
     }
     let Some(choices) = value.get("choices").and_then(Value::as_array) else {
@@ -64,15 +108,20 @@ fn normalize_frame(frame: WireFrame, saw_choice: &mut bool) -> WireFrame {
         && choices.iter().all(|choice| {
             choice.get("message").is_none() && choice.get("delta").is_some_and(Value::is_object)
         });
-    let usage_only =
-        *saw_choice && choices.is_empty() && value.get("usage").is_some_and(Value::is_object);
+    let usage_only = progress.saw_choice
+        && choices.is_empty()
+        && value.get("usage").is_some_and(Value::is_object);
     if !deltas && !usage_only {
         if choices.is_empty() {
             crate::utils::logging::append_debug_log_line(
                 "[LLM] chat.completion stream frame has no usable choice; preserving invalid response",
             );
         }
-        return frame;
+        return if changed {
+            WireFrame::Bytes(serde_json::to_vec(&value).expect("JSON value serializes"))
+        } else {
+            frame
+        };
     }
     value["object"] = Value::String("chat.completion.chunk".into());
     crate::utils::logging::append_debug_log_line(
@@ -95,7 +144,8 @@ mod tests {
             r#"{"object":"chat.completion.chunk","choices":[],"usage":{}}"#,
         ] {
             assert_eq!(
-                normalize_frame(WireFrame::Bytes(raw.into()), &mut false).as_str(),
+                normalize_frame(WireFrame::Bytes(raw.into()), &mut StreamProgress::default())
+                    .as_str(),
                 raw
             );
         }
@@ -285,6 +335,37 @@ mod tests {
             assert_eq!(body, "answer answer ", "reasoning field: {key}");
             assert_eq!(reasoning, "trace trace ", "reasoning field: {key}");
             assert!(finished);
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_response_preserves_reasoning_and_text_without_replay() {
+        for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+            let mut message = serde_json::json!({"role":"assistant","content":"answer"});
+            message[key] = Value::String("trace".into());
+            for streamed in [false, true] {
+                let mut frames = Vec::new();
+                if streamed {
+                    let mut delta = serde_json::json!({"content":"ans"});
+                    delta[key] = Value::String("tra".into());
+                    frames.push(serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta}]}));
+                }
+                frames.push(serde_json::json!({"object":"chat.completion","choices":[{"index":0,"message":message,"finish_reason":"stop"}]}));
+                let mut body = String::new();
+                let mut trace = String::new();
+                let mut finished = false;
+                for event in mock_stream(frames).await {
+                    match event.unwrap() {
+                        LlmEvent::TextChunk(text) => body.push_str(&text),
+                        LlmEvent::ReasoningChunk(text) => trace.push_str(&text),
+                        LlmEvent::Finish(_) => finished = true,
+                        _ => {}
+                    }
+                }
+                assert_eq!(body, "answer", "{key}, streamed={streamed}");
+                assert_eq!(trace, "trace", "{key}, streamed={streamed}");
+                assert!(finished);
+            }
         }
     }
 

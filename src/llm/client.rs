@@ -533,7 +533,7 @@ impl StarClient {
             }
         }
         // `/models` 声明值（预热发生在模型切换 / 面板打开时）
-        if let Some(capability) = crate::agent::model_catalog::get_cached_reasoning_capability(
+        if let Some(capability) = crate::agent::model_catalog::reasoning_capability_for(
             self.provider_id.as_deref(),
             &self.model,
         ) {

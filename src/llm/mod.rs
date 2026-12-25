@@ -325,99 +325,61 @@ pub fn create_client(config: LlmConfig) -> Box<dyn LlmClient> {
         config.api_key.clone()
     };
 
-    let provider_id = config.provider_id.clone();
-    match &config.provider {
+    let adapter = match &config.provider {
         LlmProvider::OpenAi => match explicit_url {
-            Some(u) => Box::new(rig_adapter::RigAdapter::openai_with_base_url(
+            Some(url) => rig_adapter::RigAdapter::openai_with_base_url(
                 api_key.clone(),
                 config.model.clone(),
-                u,
-            )),
-            None => Box::new(rig_adapter::RigAdapter::openai(
-                api_key.clone(),
-                config.model.clone(),
-            )),
+                url,
+            ),
+            None => rig_adapter::RigAdapter::openai(api_key.clone(), config.model.clone()),
         },
-        LlmProvider::Anthropic => {
-            // Respect an explicit base_url: OpenCode Zen serves `claude-*` from its
-            // own `/messages` endpoint, so ignoring base_url would send the request
-            // to api.anthropic.com and fail auth. Falls back to rig's default.
-            match explicit_url {
-                Some(u) => Box::new(rig_adapter::RigAdapter::anthropic_with_base_url(
-                    api_key.clone(),
-                    config.model.clone(),
-                    u,
-                )),
-                None => Box::new(rig_adapter::RigAdapter::anthropic(
-                    api_key.clone(),
-                    config.model.clone(),
-                )),
-            }
-        }
+        LlmProvider::Anthropic => match explicit_url {
+            Some(url) => rig_adapter::RigAdapter::anthropic_with_base_url(
+                api_key.clone(),
+                config.model.clone(),
+                url,
+            ),
+            None => rig_adapter::RigAdapter::anthropic(api_key.clone(), config.model.clone()),
+        },
         LlmProvider::DeepSeek => match explicit_url {
-            Some(u) => Box::new(rig_adapter::RigAdapter::deepseek_with_base_url(
+            Some(url) => rig_adapter::RigAdapter::deepseek_with_base_url(
                 api_key.clone(),
                 config.model.clone(),
-                u,
-            )),
-            None => Box::new(rig_adapter::RigAdapter::deepseek(
-                api_key.clone(),
-                config.model.clone(),
-            )),
+                url,
+            ),
+            None => rig_adapter::RigAdapter::deepseek(api_key.clone(), config.model.clone()),
         },
-        LlmProvider::MiniMax => Box::new(rig_adapter::RigAdapter::with_provider_id(
-            rig_adapter::RigAdapter::openai_compatible(
+        LlmProvider::MiniMax => rig_adapter::RigAdapter::openai_compatible(
+            api_key.clone(),
+            config.model.clone(),
+            explicit_url.unwrap_or_else(|| MINIMAX_DEFAULT_BASE_URL.to_string()),
+            "minimax".to_string(),
+        ),
+        LlmProvider::Xiaomi => rig_adapter::RigAdapter::openai_compatible(
+            api_key.clone(),
+            config.model.clone(),
+            explicit_url.unwrap_or_else(|| XIAOMI_DEFAULT_BASE_URL.to_string()),
+            "xiaomi".to_string(),
+        ),
+        LlmProvider::Mock => return Box::new(MockClient::new(None)),
+        LlmProvider::Custom(name) if name == "anthropic-compatible" => match explicit_url {
+            Some(url) => rig_adapter::RigAdapter::anthropic_with_base_url(
                 api_key.clone(),
                 config.model.clone(),
-                explicit_url
-                    .clone()
-                    .unwrap_or_else(|| MINIMAX_DEFAULT_BASE_URL.to_string()),
-                "minimax".to_string(),
+                url,
             ),
-            provider_id,
-        )),
-        LlmProvider::Xiaomi => Box::new(rig_adapter::RigAdapter::with_provider_id(
-            rig_adapter::RigAdapter::openai_compatible(
-                api_key.clone(),
-                config.model.clone(),
-                explicit_url
-                    .clone()
-                    .unwrap_or_else(|| XIAOMI_DEFAULT_BASE_URL.to_string()),
-                "xiaomi".to_string(),
-            ),
-            provider_id,
-        )),
-        LlmProvider::Mock => Box::new(MockClient::new(None)),
-        LlmProvider::Custom(name) => {
-            if name == "anthropic-compatible" {
-                match explicit_url.clone() {
-                    Some(u) => Box::new(rig_adapter::RigAdapter::anthropic_with_base_url(
-                        api_key.clone(),
-                        config.model.clone(),
-                        u,
-                    )),
-                    None => Box::new(rig_adapter::RigAdapter::anthropic(
-                        api_key.clone(),
-                        config.model.clone(),
-                    )),
-                }
-            } else {
-                Box::new(rig_adapter::RigAdapter::with_provider_id(
-                    rig_adapter::RigAdapter::openai_compatible(
-                        api_key.clone(),
-                        config.model.clone(),
-                        // 注意这里**不能**换成 explicit_url：OpenAiCompatible 的
-                        // base_url 是 String 而非 Option，没有地址时 rig 会拿到空串，
-                        // 构建出一个指向 "" 的客户端。保持原有行为，缺失地址由
-                        // client.rs 的 PLACEHOLDER 告警负责报出来。
-                        base_url.unwrap_or_default(),
-                        name.clone(),
-                    ),
-                    provider_id,
-                ))
-            }
-        }
-    }
+            None => rig_adapter::RigAdapter::anthropic(api_key.clone(), config.model.clone()),
+        },
+        LlmProvider::Custom(name) => rig_adapter::RigAdapter::openai_compatible(
+            api_key.clone(),
+            config.model.clone(),
+            // Compatible clients keep the configured URL, including placeholder diagnostics.
+            base_url.unwrap_or_default(),
+            name.clone(),
+        ),
+    };
+    Box::new(adapter.with_provider_id(config.provider_id.clone()))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -40,6 +40,19 @@ pub struct ReasoningCapability {
     pub efforts: Vec<String>,
 }
 
+impl ReasoningCapability {
+    fn from_model(model: &ModelInfo) -> Option<Self> {
+        let supported = model
+            .supports_reasoning
+            .or_else(|| (!model.supported_efforts.is_empty()).then_some(true))
+            .or(model.supports_thinking)?;
+        Some(Self {
+            supported,
+            efforts: model.supported_efforts.clone(),
+        })
+    }
+}
+
 /// 从 provider + model 作用域的缓存中查询模型上下文窗口。
 pub fn get_cached_context_window(provider_id: Option<&str>, model_name: &str) -> Option<u32> {
     let key = ModelCapabilityKey::new(provider_id, model_name);
@@ -64,6 +77,28 @@ pub fn get_cached_reasoning_capability(
     let key = ModelCapabilityKey::new(provider_id, model_name);
     let guard = MODEL_REASONING_CACHE.read().ok()?;
     guard.as_ref()?.get(&key).cloned()
+}
+
+/// 请求参数和客户端能力判定共用此入口。首轮可读取磁盘声明，
+/// 未命中的条目不缓存，使之后的模型发现、刷新和切换能立即生效。
+pub fn reasoning_capability_for(
+    provider_id: Option<&str>,
+    model_name: &str,
+) -> Option<ReasoningCapability> {
+    if let Some(capability) = get_cached_reasoning_capability(provider_id, model_name) {
+        return Some(capability);
+    }
+    let provider = provider_id?;
+    let hit = crate::agent::model_cache::load(provider)?;
+    let model = hit.models.iter().find(|model| model.id == model_name)?;
+    let capability = ReasoningCapability::from_model(model)?;
+    if let Ok(mut guard) = MODEL_REASONING_CACHE.try_write() {
+        guard.get_or_insert_with(HashMap::new).insert(
+            ModelCapabilityKey::new(provider_id, model_name),
+            capability.clone(),
+        );
+    }
+    Some(capability)
 }
 
 /// 查询 provider 明确报告的会话安全容量上限。
@@ -133,19 +168,11 @@ pub fn update_context_window_cache(provider_id: Option<&str>, models: &[ModelInf
                     .insert(key.clone(), model.max_output_tokens);
             }
         }
-        let supported = model
-            .supports_reasoning
-            .or_else(|| (!model.supported_efforts.is_empty()).then_some(true))
-            .or(model.supports_thinking);
-        if let Some(supported) = supported {
+        if let Some(capability) = ReasoningCapability::from_model(model) {
             if let Ok(mut r_guard) = MODEL_REASONING_CACHE.try_write() {
-                r_guard.get_or_insert_with(HashMap::new).insert(
-                    key.clone(),
-                    ReasoningCapability {
-                        supported,
-                        efforts: model.supported_efforts.clone(),
-                    },
-                );
+                r_guard
+                    .get_or_insert_with(HashMap::new)
+                    .insert(key.clone(), capability);
             }
         }
     }

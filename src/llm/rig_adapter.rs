@@ -650,6 +650,7 @@ async fn drive_stream_events(
 
     let mut has_tool_calls = false;
     let mut prefix = ThinkingPrefix::default();
+    let mut part_text = std::collections::HashMap::new();
 
     while let Some(item) = streamed.next().await {
         match item {
@@ -657,20 +658,37 @@ async fn drive_stream_events(
             // rig 内部聚合，End 事件才携带定稿内容，这里无事可做。
             Ok(Item::Event(StreamEvent::Start { .. }))
             | Ok(Item::Event(StreamEvent::Arguments { .. })) => {}
-            Ok(Item::Event(StreamEvent::Text { text, .. })) => {
+            Ok(Item::Event(StreamEvent::Text { part, text })) => {
+                part_text
+                    .entry(part)
+                    .or_insert_with(String::new)
+                    .push_str(&text);
                 for event in prefix.push(text) {
                     if tx.send(Ok(event)).await.is_err() {
                         return;
                     }
                 }
             }
-            Ok(Item::Event(StreamEvent::Reasoning { text, .. })) => {
+            Ok(Item::Event(StreamEvent::Reasoning { part, text })) => {
+                part_text
+                    .entry(part)
+                    .or_insert_with(String::new)
+                    .push_str(&text);
                 if tx.send(Ok(LlmEvent::ReasoningChunk(text))).await.is_err() {
                     return;
                 }
             }
-            Ok(Item::Event(StreamEvent::End { content, .. })) => {
+            Ok(Item::Event(StreamEvent::End { part, content })) => {
+                let streamed_text = part_text.remove(&part).unwrap_or_default();
                 match content {
+                    AssistantContent::Text(text) => {
+                        let tail = text.text.strip_prefix(&streamed_text).unwrap_or_default();
+                        for event in prefix.push(tail.to_owned()) {
+                            if tx.send(Ok(event)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
                     AssistantContent::ToolCall(tc) => {
                         has_tool_calls = true;
                         // 0.46：arguments 是 Map（增量 JSON 已由 rig 聚合），
@@ -697,9 +715,19 @@ async fn drive_stream_events(
                             return;
                         }
                     }
-                    AssistantContent::Reasoning(r) if !r.text.is_empty() => {
-                        // 完整 reasoning 块已作为增量流出过；只对没发过增量的
-                        // 场景补发，避免重复。
+                    AssistantContent::Reasoning(reasoning) => {
+                        let tail = reasoning
+                            .text
+                            .strip_prefix(&streamed_text)
+                            .unwrap_or_default();
+                        if !tail.is_empty()
+                            && tx
+                                .send(Ok(LlmEvent::ReasoningChunk(tail.to_owned())))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
                     }
                     _ => {}
                 }
@@ -1600,6 +1628,44 @@ mod tests {
     ///
     /// 这条是调用级 effort 的端到端证据：不是"某个函数返回了不同的
     /// 结构"，而是两次真正的 HTTP 请求带着不同的档位。
+    #[tokio::test]
+    async fn native_clients_preserve_provider_capability_identity() {
+        use crate::types::ThinkingEffort;
+        let (base_url, mut bodies) = spawn_body_recorder().await;
+        for provider in [
+            crate::llm::LlmProvider::OpenAi,
+            crate::llm::LlmProvider::Custom("local-test".into()),
+        ] {
+            let provider_id = format!("capability-identity-{provider:?}");
+            let model = "unknown-reasoning-model";
+            crate::agent::model_catalog::for_testing_seed_reasoning_capability(
+                Some(&provider_id),
+                model,
+                true,
+                vec!["high".into()],
+            );
+            let client = crate::llm::create_client(crate::llm::LlmConfig {
+                provider,
+                api_key: "test-key".into(),
+                base_url: Some(base_url.clone()),
+                model: model.into(),
+                provider_id: Some(provider_id),
+            });
+            client
+                .chat_completion_with_options(
+                    vec![StarMessage::user("hi")],
+                    None,
+                    &crate::llm::LlmRequestOptions {
+                        thinking_effort: Some(ThinkingEffort::Low),
+                    },
+                )
+                .await
+                .unwrap();
+            let body = bodies.recv().await.unwrap();
+            assert_eq!(body["reasoning_effort"], "high");
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_requests_carry_their_own_effort() {
         use crate::llm::{LlmClient as _, LlmRequestOptions};
