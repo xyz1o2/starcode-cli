@@ -30,6 +30,8 @@ pub struct Config {
     pub(crate) subagent_hooks: Vec<crate::core::hooks::store::ManagedHook>,
     /// 子代理真实运行目录；仅 worktree 隔离时设置。
     pub(crate) agent_working_dir: Option<PathBuf>,
+    /// 会话级 Bash 环境快照、跨命令 cwd 与 hook 持久化环境变量状态。
+    pub(crate) shell_session: Arc<crate::core::tools::shell_env::ShellSessionState>,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) exclude_tools: Option<Vec<String>>,
     pub(crate) tool_discovery_command: Option<String>,
@@ -139,6 +141,16 @@ impl Config {
         // 两处各读各的，合流点在下面的 `policy_engine_approval_mode`。
         let settings_permissions =
             crate::core::policy::SettingsPermissions::from_project(storage.project_root_ref());
+        let shell_session = crate::core::tools::shell_env::ShellSessionState::new(
+            &params.target_dir,
+            if params.session_id.trim().is_empty() {
+                "default"
+            } else {
+                &params.session_id
+            },
+        );
+        let hook_once_ledger = crate::core::hooks::runner::OnceLedger::new();
+        hook_once_ledger.bind_shell_session(shell_session.clone());
 
         Self {
             trusted_folders_manager,
@@ -154,6 +166,7 @@ impl Config {
             subagent_lifecycle: None,
             subagent_hooks: Vec::new(),
             agent_working_dir: None,
+            shell_session,
             allowed_tools: params.allowed_tools,
             exclude_tools: params.exclude_tools,
             tool_discovery_command: params.tool_discovery_command,
@@ -293,7 +306,7 @@ impl Config {
                 mode
             },
             runtime_services: None,
-            hook_once_ledger: crate::core::hooks::runner::OnceLedger::new(),
+            hook_once_ledger,
         }
     }
 
@@ -305,7 +318,19 @@ impl Config {
             self.session_hook_root()
                 .unwrap_or_else(|_| self.target_dir.clone()),
         ));
-        self.hook_once_ledger = crate::core::hooks::runner::OnceLedger::new();
+        let shell_root = self
+            .agent_working_dir
+            .as_deref()
+            .unwrap_or(&self.target_dir)
+            .to_path_buf();
+        let shell_session = crate::core::tools::shell_env::ShellSessionState::new(
+            &shell_root,
+            &format!("{}-subagent", self.session_id),
+        );
+        let ledger = crate::core::hooks::runner::OnceLedger::new();
+        ledger.bind_shell_session(shell_session.clone());
+        self.hook_once_ledger = ledger;
+        self.shell_session = shell_session;
     }
 
     // Getters
@@ -360,6 +385,12 @@ impl Config {
         self.agent_working_dir = Some(root.clone());
         self.target_dir = root.clone();
         self.cwd = root.clone();
+        self.shell_session = crate::core::tools::shell_env::ShellSessionState::new(
+            &root,
+            &format!("{}-worktree", self.session_id),
+        );
+        self.hook_once_ledger
+            .bind_shell_session(self.shell_session.clone());
         self.storage = Storage::for_worktree(root.clone());
         self.session_hook_root = Arc::new(std::sync::RwLock::new(root));
         // runner 在 SubagentStart 前已换账本；重绑定不能丢失启动上下文。

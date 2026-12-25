@@ -26,7 +26,7 @@ IMPORTANT: Use dedicated tools instead of `find`, `grep`, `cat`, `head`, `tail`,
 # Instructions
 - If your command will create new directories or files, first use `LS` to verify the parent directory exists and is the correct location.
 - Always quote file paths that contain spaces with double quotes in your command (e.g., cd "path with spaces/file.txt")
-- Try to maintain your current working directory throughout the session by using absolute paths and avoiding usage of `cd`. You may use `cd` if the User explicitly requests it.
+- Working directory and shell environment: On Unix, Bash runs `bash` with a session snapshot of your shell aliases, functions and PATH (aliases and custom functions work). A foreground `cd` updates the session working directory for later Bash calls (reset to project root if it leaves the project). Plain `export VAR=...` does NOT persist to the next Bash call — chain dependent commands with `&&` or use SessionStart hooks writing `$STAR_ENV_FILE` for persistent environment variables. Prefer `dir_path` or absolute paths for one-off work in another directory.
 - Commands can be run in the background when the Bash schema exposes background execution; use `BashTaskOutput` with the returned task ID to inspect the result. A timeout may also move a running command to the background. Do not confuse Bash task IDs with agent task IDs.
 - When issuing multiple commands:
   - If the commands are independent and can run in parallel, make multiple Bash tool calls in a single message.

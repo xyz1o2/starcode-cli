@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 
 #[cfg(test)]
 mod sandbox_tests;
@@ -239,7 +239,7 @@ Usage notes:
 3. Restrictions:
    - AVOID using `find`, `grep`, `Select-String` for searching. Use `Grep` or `Glob`.
    - AVOID using `cat`, `type`, `gc` (Get-Content) to read files. Use `Read` or `ReadManyFiles`.
-   - Maintain current working directory; use absolute paths where possible.
+   - Session state: Unix Bash loads a snapshot of user aliases/functions/PATH; foreground `cd` persists the working directory for subsequent Bash calls (resets if moved outside the project root). Use `dir_path` for one-off directory runs. Plain `export` in one call does NOT carry over to the next — chain with `&&`.
 "#;
 
 const UNIX_DESCRIPTION: &str = r#"Execute a shell command on the local machine. Use POSIX sh/bash syntax.
@@ -288,6 +288,49 @@ pub struct ShellToolInvocation {
     params: ShellToolParams,
     client: Option<StarClient>,
     originating_tool_call_id: Option<String>,
+}
+
+impl ShellToolInvocation {
+    /// 会话当前有效基准目录：worktree 子代理固定在 `agent_working_dir`；普通主/子会话用 `shell_session` cwd。
+    fn session_base_dir(config: &crate::core::config::Config) -> PathBuf {
+        if let Some(worktree_root) = &config.agent_working_dir {
+            worktree_root.clone()
+        } else {
+            config.shell_session.cwd()
+        }
+    }
+
+    fn resolve_effective_cwd(
+        config: &crate::core::config::Config,
+        dir_path: Option<&str>,
+    ) -> PathBuf {
+        let base = Self::session_base_dir(config);
+        if let Some(dir) = dir_path {
+            resolve_tool_path(&base, dir)
+        } else {
+            base
+        }
+    }
+
+    /// 本次 Bash 是否允许回写主会话 cwd（仅主会话前台命令）。
+    /// 测试夹具使用 `bash` 包装时，允许注入预先生成的快照，避免每个单测启动一次登录 shell。
+    #[cfg(test)]
+    pub(crate) fn force_snapshot_for_test(&self, path: PathBuf) {
+        if let Ok(mut guard) = self
+            .config
+            .shell_session
+            .snapshot_override_for_test()
+            .write()
+        {
+            *guard = Some(path);
+        }
+    }
+
+    fn allows_session_cwd_update(&self) -> bool {
+        self.config.recursion_depth == 0
+            && self.config.agent_working_dir.is_none()
+            && !self.params.run_in_background.unwrap_or(false)
+    }
 }
 
 impl ShellToolInvocation {
@@ -738,7 +781,7 @@ impl BaseDeclarativeTool for ShellTool {
                 },
                 "dir_path": {
                     "type": "string",
-                    "description": "Optional directory to run the command in."
+                    "description": "Optional directory to run the command in (relative paths resolve against the session's current working directory)."
                 },
                 "run_in_background": {
                     "type": "boolean",
@@ -934,7 +977,7 @@ impl ToolInvocation for ShellToolInvocation {
         } else {
             description.push_str(&format!(
                 " [current working directory {:?}]",
-                std::env::current_dir()
+                Self::session_base_dir(&self.config)
             ));
         }
 
@@ -947,8 +990,10 @@ impl ToolInvocation for ShellToolInvocation {
 
     fn tool_locations(&self) -> Vec<ToolLocation> {
         if let Some(dir_path) = &self.params.dir_path {
+            let base = Self::session_base_dir(&self.config);
+            let resolved = resolve_tool_path(&base, dir_path);
             vec![ToolLocation {
-                path: normalize_cross_platform_path(dir_path),
+                path: normalize_cross_platform_path(&resolved.to_string_lossy()),
                 location_type: crate::core::tools::tools::LocationType::Execute,
             }]
         } else {
@@ -971,11 +1016,7 @@ impl ToolInvocation for ShellToolInvocation {
     > {
         let config = self.config.clone();
         let params = self.params.clone();
-        let path = if let Some(dir) = &params.dir_path {
-            resolve_tool_path(config.agent_working_dir(), dir)
-        } else {
-            config.agent_working_dir().to_path_buf()
-        };
+        let path = Self::resolve_effective_cwd(&config, params.dir_path.as_deref());
         let client = self.client.clone();
 
         Box::pin(async move {
@@ -1200,29 +1241,73 @@ impl ShellToolInvocation {
                 }
             }
 
+            if params.dangerously_disable_sandbox {
+                return Ok(ToolResult {
+                    error: Some(crate::core::tools::tools::ToolError {
+                        error_type: "sandbox_override_denied".into(),
+                        message: crate::core::i18n::t1("sandbox.override_denied"),
+                    }),
+                    ..Default::default()
+                });
+            }
+            if config.sandbox().is_some() {
+                return Err(crate::core::i18n::t1("sandbox.legacy_unsupported").into());
+            }
             let stripped_command = params.command.trim().to_string();
             // RTK integration: transparently prefix with `rtk` when available,
             // reducing token consumption by 60-90% on common dev commands.
-            let stripped_command = crate::core::tools::rtk::maybe_rtk_wrap(&stripped_command)
-                .unwrap_or(stripped_command);
+            // RTK 对第一条命令的无换行压缩会与后续 echo/printf 粘连；复合脚本原样执行。
+            let compound = stripped_command.contains(['&', '|', ';', '\n']);
+            let stripped_command = if compound {
+                stripped_command
+            } else {
+                crate::core::tools::rtk::maybe_rtk_wrap(&stripped_command)
+                    .unwrap_or(stripped_command)
+            };
             let execution_command = if cfg!(windows) {
                 Self::normalize_windows_shell_command(&stripped_command)
             } else {
                 stripped_command.clone()
             };
 
+            let (session_cwd, cwd_recovered) = config.shell_session.ensure_cwd_exists();
             let base_dir = config
                 .agent_working_dir
-                .as_deref()
-                .unwrap_or(config.target_dir());
+                .clone()
+                .unwrap_or_else(|| session_cwd.clone());
             let cwd = if let Some(dir_path) = &params.dir_path {
-                resolve_tool_path(base_dir, dir_path)
+                resolve_tool_path(&base_dir, dir_path)
+            } else if config.agent_working_dir.is_some() {
+                base_dir.clone()
             } else {
-                base_dir.to_path_buf()
+                session_cwd.clone()
             };
-            if config.agent_working_dir.is_some() && !cwd.starts_with(base_dir) {
+            if config.agent_working_dir.is_some() && !cwd.starts_with(&base_dir) {
                 return Err("Working directory escapes the isolated agent worktree".into());
             }
+
+            // 权限根保持项目/工作树不变；运行 cwd 可以位于其子目录。
+            let sandbox_root = config.agent_working_dir.as_deref()
+                .unwrap_or_else(|| config.shell_session.origin_dir());
+            let mut command_directory = None;
+            let mut cwd_writeback_file = None;
+            let mut unix_shell_path = None;
+            let mut unix_login_fallback = false;
+            let execution_command_unix = if cfg!(unix) {
+                let (snapshot_path, shell_path) = config.shell_session
+                    .ensure_snapshot(signal.as_ref()).await?;
+                unix_login_fallback = snapshot_path.is_none();
+                unix_shell_path = Some(shell_path);
+                let directory = config.shell_session.command_directory()?;
+                let cwd_file = directory.path().join("cwd");
+                let env_script = config.shell_session.session_env_script()?;
+                let wrapped = crate::core::tools::shell_env::build_wrapped_unix_command(
+                    &execution_command, snapshot_path.as_deref(), &env_script, &cwd_file,
+                );
+                cwd_writeback_file = Some(cwd_file);
+                command_directory = Some(directory);
+                wrapped
+            } else { execution_command.clone() };
 
             let mut cmd = if params.dangerously_disable_sandbox {
                 return Ok(ToolResult {
@@ -1236,7 +1321,19 @@ impl ShellToolInvocation {
             } else if config.sandbox().is_some() {
                 return Err(crate::core::i18n::t1("sandbox.legacy_unsupported").into());
             } else if config.session_sandbox.enabled() {
-                match crate::core::sandbox::SandboxManager::project_command(base_dir, &cwd, &execution_command) {
+                // 沙箱运行时内部用 `/bin/sh -c <command>` 执行；外层包一层 `bash -c '<wrapper>'`
+                // 既让沙箱隔离整条命令，又保留 bash 快照/别名/函数能力。
+                let sandbox_inner = if !cfg!(windows) {
+                    let shell_bin = unix_shell_path
+                        .as_ref()
+                        .map(|p| crate::core::tools::shell_env::shell_quote(&p.to_string_lossy()))
+                        .unwrap_or_else(|| "'bash'".to_string());
+                    let login_flag = if unix_login_fallback { " -l" } else { "" };
+                    format!("{shell_bin} -c{login_flag} {}", crate::core::tools::shell_env::shell_quote(&execution_command_unix))
+                } else {
+                    execution_command.clone()
+                };
+                match crate::core::sandbox::SandboxManager::project_command(sandbox_root, &cwd, &sandbox_inner) {
                     Err(error) => {
                         return Ok(ToolResult {
                             output: String::new(),
@@ -1260,6 +1357,13 @@ impl ShellToolInvocation {
                     execution_command
                 ));
                 c
+            } else if let Some(shell_path) = &unix_shell_path {
+                let mut c = tokio::process::Command::new(shell_path);
+                if unix_login_fallback {
+                    c.arg("-l");
+                }
+                c.arg("-c").arg(&execution_command_unix);
+                c
             } else {
                 let mut c = tokio::process::Command::new("sh");
                 c.arg("-c").arg(&execution_command);
@@ -1277,11 +1381,17 @@ impl ShellToolInvocation {
             cmd.process_group(0);
             Self::apply_non_interactive_env(&mut cmd);
             cmd.stdin(Stdio::null());
-            cmd.stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
+            // stdout/stderr 直接写同一个追加 fd，先落盘再按偏移读取；不以管道堆积全量输出。
+            let output_parent = config.storage().star_dir().join("bash_outputs");
+            tokio::fs::create_dir_all(&output_parent).await?;
+            let output_file = tokio::task::spawn_blocking(move || {
+                crate::core::tools::shell_output::ShellOutputFile::create(&output_parent)
+            }).await??;
+            output_file.configure(&mut cmd)?;
+            let output_path = output_file.output_path().to_path_buf();
 
             let started_at = Instant::now();
-            let mut child = match cmd.spawn() {
+            let child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(e) => {
                     return Ok(ToolResult {
@@ -1297,76 +1407,18 @@ impl ShellToolInvocation {
                 }
             };
 
-            let stdout = child.stdout.take().ok_or("Failed to open stdout")?;
-            let stderr = child.stderr.take().ok_or("Failed to open stderr")?;
-
-            // child 从一开始就住进共享槽：前台循环与超时后的后台治理
-            // （bash_tasks watcher）共用同一个 `Option<Child>`。
-            let child_slot: Arc<tokio::sync::Mutex<Option<tokio::process::Child>>> =
-                Arc::new(tokio::sync::Mutex::new(Some(child)));
-
+            let child_slot = Arc::new(tokio::sync::Mutex::new(Some(child)));
+            let mut output_session = output_file.start_reader().await?;
+            let rx = output_session.rx.clone();
+            let output_bytes = output_session.bytes.clone();
             let mut stdout_output = String::new();
-            let mut stderr_output = String::new();
-
-            let (tx, rx) = tokio::sync::mpsc::channel(100);
-            let tx_out = tx.clone();
-            let tx_err = tx.clone();
-            let output_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let stdout_bytes = output_bytes.clone();
-            let stderr_bytes = output_bytes.clone();
-
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout);
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = reader.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    stdout_bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                    // We force UTF-8 via $OutputEncoding on Windows PowerShell,
-                    // so always decode as UTF-8 with lossy fallback.
-                    let s = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let _ = tx_out.send((true, s)).await;
-                }
-            });
-
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = reader.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    stderr_bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                    let s = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let _ = tx_err.send((false, s)).await;
-                }
-            });
-
-            drop(tx);
-
-            // 接收端包上共享锁：run_in_background / 超时转后台时把同一接收端
-            // 移交给 bash_tasks watcher，主循环在那之前与它竞争读取。
-            let rx: crate::core::tools::bash_tasks::SharedRx =
-                Arc::new(tokio::sync::Mutex::new(rx));
+            let stderr_output = String::new();
 
             // run_in_background：立即返回任务 id，进程继续跑。
             if params.run_in_background.unwrap_or(false) {
-                let child = child_slot
-                    .lock()
-                    .await
-                    .take()
-                    .expect("foreground owns child in slot");
-                let handle = crate::core::tools::bash_tasks::attach_new_with_origin(
-                    &config,
-                    original_command.clone(),
-                    params.description.clone(),
-                    cwd.clone(),
-                    child,
-                    rx.clone(),
-                    String::new(),
-                    String::new(),
-                    started_at,
+                let handle = crate::core::tools::bash_tasks::attach_file_running(
+                    &config, original_command.clone(), params.description.clone(), cwd.clone(),
+                    child_slot, output_session, output_path, String::new(), started_at,
                     originating_tool_call_id.clone(),
                 );
                 let msg = format!(
@@ -1429,11 +1481,9 @@ impl ShellToolInvocation {
                         match chunk {
                             Some((is_stdout, s)) => {
                                 last_output_at = Instant::now();
-                                if is_stdout {
-                                    stdout_output.push_str(&s);
-                                } else {
-                                    stderr_output.push_str(&s);
-                                }
+                                let _ = is_stdout; // 合并文件不能伪造 stderr 的独立归属。
+                                let remaining = 30_000usize.saturating_sub(stdout_output.chars().count());
+                                stdout_output.extend(s.chars().take(remaining));
 
                                 if let Some(ref cb) = update_output {
                                     cb(s);
@@ -1450,8 +1500,12 @@ impl ShellToolInvocation {
                                 if let Some(c) = child_slot.lock().await.as_mut() {
                                     crate::core::tools::bash_tasks::terminate_process_tree(c).await;
                                 }
+                                if let Some(ref cf) = cwd_writeback_file {
+                                    let _ = tokio::fs::remove_file(cf).await;
+                                }
+                                output_session.reader.abort();
                                 return Ok(ToolResult {
-                                    llm_content: Some("Command was cancelled by user.".to_string()),
+                                    llm_content: Some(format!("Command was cancelled by user. Partial output: {}", output_path.display())),
                                     return_display: Some("Command cancelled by user.".to_string()),
                                     output: "Command cancelled by user.".to_string(),
                                     error: None,
@@ -1467,6 +1521,22 @@ impl ShellToolInvocation {
                                 .as_mut()
                                 .expect("foreground owns child in slot")
                                 .try_wait()?;
+                            if status.is_some() { output_session.reader.finish(); }
+                        }
+                        if output_session.reader.limit_exceeded()
+                            || matches!(output_session.reader.status(), crate::core::tools::shell_output::ReaderStatus::Failed(_)) {
+                            if let Some(child) = child_slot.lock().await.as_mut() {
+                                crate::core::tools::bash_tasks::terminate_process_tree(child).await;
+                            }
+                            output_session.reader.abort();
+                            return Ok(ToolResult {
+                                output: stdout_output.clone(),
+                                error: Some(crate::core::tools::tools::ToolError {
+                                    error_type: "output_error".into(),
+                                    message: format!("Bash output reader failed: {:?}; full output: {}", output_session.reader.status(), output_path.display()),
+                                }),
+                                ..Default::default()
+                            });
                         }
 
                         if shell_timeout_secs > 0
@@ -1475,17 +1545,10 @@ impl ShellToolInvocation {
                         {
                             // 总时长超时不杀进程，转后台让出主线程，
                             // 由 bash_tasks watcher 继续治理并回报完成通知。
-                            let handle = crate::core::tools::bash_tasks::attach_running_with_origin(
-                                &config,
-                                original_command.clone(),
-                                params.description.clone(),
-                                cwd.clone(),
-                                child_slot.clone(),
-                                rx.clone(),
-                                stdout_output.clone(),
-                                stderr_output.clone(),
-                                started_at,
-                                originating_tool_call_id.clone(),
+                            let handle = crate::core::tools::bash_tasks::attach_file_running(
+                                &config, original_command.clone(), params.description.clone(), cwd.clone(),
+                                child_slot.clone(), output_session, output_path, stdout_output.clone(),
+                                started_at, originating_tool_call_id.clone(),
                             );
                             let msg = format!(
                                 "Command timed out after {}s and was moved to the background instead of being killed.\nTask id: {}\nFull output file: {}\nIt keeps running and will report back when done; poll with BashTaskOutput (task_id: '{}'), stop it with KillShell.",
@@ -1513,6 +1576,10 @@ impl ShellToolInvocation {
                             if let Some(c) = child_slot.lock().await.as_mut() {
                                 crate::core::tools::bash_tasks::terminate_process_tree(c).await;
                             }
+                            if let Some(ref cf) = cwd_writeback_file {
+                                let _ = tokio::fs::remove_file(cf).await;
+                            }
+                            output_session.reader.abort();
                             return Ok(ToolResult {
                                 llm_content: Some(format!(
                                     "Command inactive for {}ms and was terminated: {}\nPartial stdout: {}\nPartial stderr: {}",
@@ -1559,13 +1626,52 @@ impl ShellToolInvocation {
                 c.wait().await?
             };
 
-            Ok(Self::format_command_result(
+            output_session.reader.wait().await.map_err(|error| error.to_string())?;
+            let mut extra_notes = Vec::new();
+            if cwd_recovered {
+                extra_notes.push(format!(
+                    "Previous working directory was removed; recovered to {}",
+                    config.shell_session.origin_dir().display()
+                ));
+            }
+            if let Some(ref cf) = cwd_writeback_file {
+                if self.allows_session_cwd_update() {
+                    let (note, _new_cwd) = config.shell_session.apply_cwd_file(cf);
+                    if let Some(n) = note {
+                        extra_notes.push(n);
+                    }
+                } else {
+                    let _ = tokio::fs::remove_file(cf).await;
+                }
+            }
+            let mut result = Self::format_command_result(
                 &original_command,
                 &cwd,
                 &stdout_output,
                 &stderr_output,
                 status,
-            ).await)
+            )
+            .await;
+            result.data = Some(serde_json::json!({
+                "output_file": output_path,
+                "output_bytes": output_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            }));
+            if output_bytes.load(std::sync::atomic::Ordering::Relaxed) > 30_000 {
+                let pointer = format!("Full command output saved to `{}`. Use Read to inspect it.", output_path.display());
+                if let Some(ref mut llm) = result.llm_content { llm.push_str(&format!("\n\n{pointer}")); }
+                if let Some(ref mut display) = result.return_display { display.push_str(&format!("\n\n{pointer}")); }
+            }
+            drop(command_directory);
+            if !extra_notes.is_empty() {
+                let joined = extra_notes.join("\n");
+                if let Some(ref mut llm) = result.llm_content {
+                    llm.push_str(&format!("\n\n{joined}"));
+                }
+                if let Some(ref mut disp) = result.return_display {
+                    disp.push_str(&format!("\n\n{joined}"));
+                }
+            }
+            Ok(result)
             }.await;
             result.map(|mut result| {
                 supervisor.annotate(&mut result);
@@ -1756,6 +1862,9 @@ mod runtime_shadow_tests {
                 )
                 .with_notification_queue(queue.clone()),
             );
+            let snap = directory.path().join(".star/shell-snapshots/test-empty.sh");
+            std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+            std::fs::write(&snap, "# test snapshot\n").unwrap();
             let invocation = ShellToolInvocation::new(
                 Arc::new(config),
                 ShellToolParams {
@@ -1769,6 +1878,7 @@ mod runtime_shadow_tests {
                 None,
                 None,
             );
+            invocation.force_snapshot_for_test(snap);
             Self {
                 _directory: directory,
                 invocation,
@@ -1867,7 +1977,11 @@ mod runtime_shadow_tests {
             .execute_with_supervisor(None, None, session)
             .await
             .unwrap();
-        assert_eq!(result.output, "stdout-marker");
+        assert_eq!(result.output, "stdout-markerstderr-marker");
+        let output_path = result.data.as_ref().unwrap()["output_file"]
+            .as_str()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(output_path).unwrap(), result.output);
         let content = result.llm_content.as_deref().unwrap();
         for expected in ["stdout-marker", "stderr-marker", "Exit Code: 7"] {
             assert!(content.contains(expected));
@@ -1920,7 +2034,13 @@ mod runtime_shadow_tests {
             .await
             .unwrap();
         assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
-        assert!(baseline.data.is_none());
+        assert!(baseline
+            .data
+            .as_ref()
+            .unwrap()
+            .get("runtime_supervisor")
+            .is_none());
+        assert!(baseline.data.as_ref().unwrap().get("output_file").is_some());
         let result = fixture
             .invocation
             .execute_with_supervisor(None, None, ShadowSession::new(SupervisorMode::Shadow, None))
@@ -2009,5 +2129,194 @@ mod runtime_shadow_tests {
         assert_eq!(notifications[0].status, NotificationStatus::Failed);
         assert!(notifications[0].result.contains("background-output"));
         assert!(notifications[0].result.contains("Exit code: 7"));
+    }
+
+    async fn execute_fixture_command(fixture: &Fixture, command: &str) -> ToolResult {
+        let invocation = ShellToolInvocation::new(
+            fixture.invocation.config.clone(),
+            ShellToolParams {
+                command: command.into(),
+                description: None,
+                dir_path: None,
+                dangerously_disable_sandbox: false,
+                run_in_background: Some(false),
+            },
+            None,
+            None,
+            None,
+        );
+        invocation
+            .execute_with_supervisor(None, None, ShadowSession::new(SupervisorMode::Off, None))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn real_invocation_preserves_cwd_on_exit_and_file_tools_keep_project_root() {
+        let fixture = Fixture::new("true", false);
+        let root = fixture._directory.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let first = execute_fixture_command(&fixture, "cd sub; exit 7").await;
+        assert_eq!(first.error.unwrap().message, "Exit code: 7");
+        assert!(first
+            .llm_content
+            .unwrap()
+            .contains("Working directory is now:"));
+        let next = execute_fixture_command(&fixture, "pwd").await;
+        assert_eq!(
+            next.output.trim(),
+            root.join("sub").canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(fixture.invocation.config.agent_working_dir(), root);
+        let reset = execute_fixture_command(&fixture, "cd /").await;
+        assert!(reset
+            .llm_content
+            .unwrap()
+            .contains("Shell cwd was reset to"));
+        assert_eq!(
+            fixture.invocation.config.shell_session.cwd(),
+            root.canonicalize().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_and_background_cannot_change_parent_bash_cwd() {
+        let fixture = Fixture::new("true", false);
+        std::fs::create_dir(fixture._directory.path().join("sub")).unwrap();
+        let mut child = (*fixture.invocation.config).clone();
+        child.recursion_depth = 1;
+        let invocation = ShellToolInvocation::new(
+            Arc::new(child),
+            ShellToolParams {
+                command: "cd sub".into(),
+                description: None,
+                dir_path: None,
+                dangerously_disable_sandbox: false,
+                run_in_background: Some(false),
+            },
+            None,
+            None,
+            None,
+        );
+        let result = invocation.execute(None, None).await.unwrap();
+        assert!(result.error.is_none());
+        assert_eq!(
+            fixture.invocation.config.shell_session.cwd(),
+            fixture._directory.path().canonicalize().unwrap()
+        );
+        let mut params = invocation.params.clone();
+        params.run_in_background = Some(true);
+        let background =
+            ShellToolInvocation::new(fixture.invocation.config.clone(), params, None, None, None);
+        let result = background.execute(None, None).await.unwrap();
+        let id = result.data.unwrap()["task_id"].as_str().unwrap().to_owned();
+        let handle = crate::core::tools::bash_tasks::lookup_bash_task(&id).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while handle.is_running() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(handle.exit_code(), Some(0));
+        assert_eq!(
+            fixture.invocation.config.shell_session.cwd(),
+            fixture._directory.path().canonicalize().unwrap()
+        );
+        assert!(handle.output_path.is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandbox_root_stays_project_root_after_cd_and_snapshot_is_visible() {
+        let fixture = Fixture::new("true", false);
+        let root = fixture._directory.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let snapshot = root.join(".star/shell-snapshots/test-empty.sh");
+        std::fs::write(
+            &snapshot,
+            "alias fixture_sandbox_alias='printf snapshot-visible'\n",
+        )
+        .unwrap();
+        execute_fixture_command(&fixture, "cd sub").await;
+        // 无 namespace 权限的宿主显式标记未验证，而不是让环境问题成为产品失败。
+        let probe =
+            crate::core::sandbox::SandboxManager::project_command(root, &root.join("sub"), "true");
+        let Ok(mut probe) = probe else {
+            eprintln!("SKIPPED native sandbox: bwrap unavailable");
+            return;
+        };
+        let status = probe.output().await.unwrap();
+        if !status.status.success() {
+            eprintln!(
+                "SKIPPED native sandbox: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+            return;
+        }
+        fixture.invocation.config.session_sandbox.require_enabled();
+        let result = execute_fixture_command(&fixture, "fixture_sandbox_alias; pwd").await;
+        assert!(result.error.is_none(), "{:?}", result);
+        assert!(result.output.contains("snapshot-visible"));
+        assert!(result.output.contains(root.join("sub").to_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn real_invocation_large_output_keeps_complete_file_and_bounded_preview() {
+        let fixture = Fixture::new("true", false);
+        let result = execute_fixture_command(
+            &fixture,
+            "head -c 100000 /dev/zero | tr '\\0' x; printf FINAL-MARKER",
+        )
+        .await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(result.output.len() <= 31_000);
+        let path = result.data.as_ref().unwrap()["output_file"]
+            .as_str()
+            .unwrap();
+        let full = std::fs::read_to_string(path).unwrap();
+        assert_eq!(full.len(), 100_012);
+        assert!(full.ends_with("FINAL-MARKER"));
+        assert!(result.llm_content.unwrap().contains(path));
+    }
+
+    #[tokio::test]
+    async fn real_invocation_hook_exports_use_same_owner_and_do_not_leak_to_another_session() {
+        use crate::core::hooks::runner::{run_defined_hooks_scoped, HookRunContext};
+        use crate::core::hooks::store::{ManagedHook, ManagedHookEvent};
+        let fixture = Fixture::new("true", false);
+        let root = fixture._directory.path();
+        let mut hook: ManagedHook = serde_json::from_value(serde_json::json!({
+            "name": "fixture-env", "event": "SessionStart", "command": "printf 'export FIXTURE_HOOK_ENV=owner-only\\n' >> \"$STAR_ENV_FILE\"",
+            "timeout_secs": 3, "blocking": false, "enabled": true, "created_at": 0, "updated_at": 0,
+        })).unwrap();
+        // 自定义 cwd 不得改变环境文件的会话归属。
+        let external = tempfile::tempdir().unwrap();
+        hook.working_dir = Some(external.path().to_path_buf());
+        let results = run_defined_hooks_scoped(
+            root,
+            ManagedHookEvent::SessionStart,
+            &HookRunContext {
+                user_message: String::new(),
+                status: "start".into(),
+                tool_name: None,
+                tool_arguments: None,
+                tool_success: None,
+                stop_reason: None,
+                stop_hook_active: false,
+                tool_call_id: None,
+            },
+            &[hook],
+            Some(&fixture.invocation.config.hook_once_ledger),
+        )
+        .await
+        .unwrap();
+        assert!(results[0].success, "{:?}", results);
+        let same = execute_fixture_command(&fixture, "printf '%s' \"$FIXTURE_HOOK_ENV\"").await;
+        assert_eq!(same.output, "owner-only");
+        let other = Fixture::new("true", false);
+        let separate =
+            execute_fixture_command(&other, "printf '%s' \"${FIXTURE_HOOK_ENV:-empty}\"").await;
+        assert_eq!(separate.output, "empty");
     }
 }

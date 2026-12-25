@@ -266,12 +266,26 @@ struct HookSession {
     rewake_background: std::sync::atomic::AtomicUsize,
     changed: tokio::sync::Notify,
     notes: std::sync::Mutex<Vec<String>>,
+    shell_session:
+        std::sync::RwLock<Option<std::sync::Arc<crate::core::tools::shell_env::ShellSessionState>>>,
     cancel: std::sync::Mutex<tokio_util::sync::CancellationToken>,
 }
 
 impl OnceLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 环境脚本归属当前会话，不从 hook 的 working_dir 推导共享目录。
+    pub(crate) fn bind_shell_session(
+        &self,
+        shell: std::sync::Arc<crate::core::tools::shell_env::ShellSessionState>,
+    ) {
+        *self
+            .0
+            .shell_session
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(shell);
     }
 
     fn record_background(&self, result: HookRunResult, rewake: bool, manual_compact: bool) {
@@ -579,6 +593,7 @@ pub(crate) async fn run_with_owner(
             &event,
             &current_context,
             once_ledger,
+            owner,
             manual_compact,
         )
         .await;
@@ -761,6 +776,8 @@ async fn run_configured_hook(
     event: &ManagedHookEvent,
     context: &HookRunContext,
     ledger: Option<&OnceLedger>,
+    // 环境文件与会话 shell 状态的所有者；不根据 hook working_dir 推断。
+    env_owner: Option<&OnceLedger>,
     manual_compact: bool,
 ) -> Option<HookRunResult> {
     // /hooks run 没有会话所有者：强制同步，避免结果成为无人消费的后台任务。
@@ -771,6 +788,14 @@ async fn run_configured_hook(
     let root = project_root.to_owned();
     let event = event.clone();
     let context = context.clone();
+    let shell_session = env_owner.and_then(|owner| {
+        owner
+            .0
+            .shell_session
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    });
     let cancel = ledger
         .map(|ledger| {
             ledger
@@ -793,6 +818,7 @@ async fn run_configured_hook(
             hook.source.as_deref(),
             &event,
             &context,
+            shell_session.clone(),
             weak.is_some().then_some(handoff_tx),
             configured_async,
         );
@@ -880,6 +906,7 @@ async fn run_one_hook(
         event,
         context,
         None,
+        None,
         false,
     )
     .await
@@ -895,6 +922,7 @@ async fn run_one_hook_inner(
     source: Option<&str>,
     event: &ManagedHookEvent,
     context: &HookRunContext,
+    shell_session: Option<std::sync::Arc<crate::core::tools::shell_env::ShellSessionState>>,
     mut handoff: Option<tokio::sync::oneshot::Sender<()>>,
     configured_async: bool,
 ) -> HookRunResult {
@@ -954,6 +982,41 @@ async fn run_one_hook_inner(
     if let Some(working_dir) = working_dir {
         cmd.current_dir(working_dir);
         cmd.env("STAR_HOOK_WORKING_DIR", working_dir);
+    }
+    // 环境文件由 Config 绑定到的 OnceLedger/ShellSessionState 归属，不能按 hook working_dir
+    // 重新推导。否则不同 session、外部 hook working_dir 和子代理 hook 会读写不同目录。
+    if let Some(shell_session) = shell_session {
+        if let Err(error) = shell_session.ensure_session_env_dir() {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[Hook] cannot create session environment directory: {error}"
+            ));
+        } else {
+            let env_file = shell_session.hook_env_file_path(event.as_str(), name);
+            #[cfg(unix)]
+            let opened = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(&env_file)
+            };
+            #[cfg(not(unix))]
+            let opened = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&env_file);
+            match opened {
+                Ok(_file) => {
+                    cmd.env("STAR_ENV_FILE", &env_file);
+                    cmd.env("CLAUDE_ENV_FILE", &env_file);
+                }
+                Err(error) => crate::utils::logging::append_debug_log_line(&format!(
+                    "[Hook] cannot prepare STAR_ENV_FILE {}: {error}",
+                    env_file.display()
+                )),
+            }
+        }
     }
     if let Some(source) = source {
         cmd.env("STAR_HOOK_SOURCE", source);
@@ -1685,6 +1748,7 @@ mod tests {
                 directory.path(),
                 &ManagedHookEvent::PreToolUse,
                 &context,
+                scoped.then_some(&ledger),
                 scoped.then_some(&ledger),
                 false,
             ));

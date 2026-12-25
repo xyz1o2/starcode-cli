@@ -81,6 +81,9 @@ pub const DOCUMENTED_STAR_ENVS: &[&str] = &[
     "STAR_FALLBACK_MODELS",
     // 调试
     "STAR_REMOTE_DRAIN_SECS",
+    // Bash 跨命令持久化环境脚本（core/tools/shell_env.rs + hooks/runner.rs）
+    "STAR_ENV_FILE",
+    "STAR_SHELL",
 ];
 
 #[cfg(test)]

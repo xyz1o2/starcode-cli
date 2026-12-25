@@ -2363,6 +2363,25 @@ impl ToolExecutor {
             "Grep" => Self::normalize_search_args(original_name, args),
             "Read" => Self::normalize_read_file_args(args),
             "Agent" => Self::normalize_agent_args(args, self.config.recursion_depth),
+            "Bash" => {
+                // 冻结本次 Bash cwd 到参数，权限/hooks 和执行看到同一目录；
+                // 不修改其它工具的项目根，也不使用进程 cwd。
+                let mut args = args;
+                let base = self
+                    .config
+                    .agent_working_dir
+                    .clone()
+                    .unwrap_or_else(|| self.config.shell_session.ensure_cwd_exists().0);
+                let cwd = args
+                    .get("dir_path")
+                    .and_then(Value::as_str)
+                    .map(|dir| crate::core::utils::paths::resolve_tool_path(&base, dir))
+                    .unwrap_or(base);
+                if let Some(object) = args.as_object_mut() {
+                    object.insert("dir_path".into(), serde_json::json!(cwd));
+                }
+                args
+            }
             _ => args,
         };
         match canonical_name {
@@ -4756,7 +4775,14 @@ mod tests {
         );
         let model = result.llm_content.as_deref().expect("Bash model output");
         assert!(model.contains("Output: fixture stdout"), "{model}");
-        assert!(model.contains("Error: fixture stderr"), "{model}");
+        // stdout/stderr 已由同一文件 fd 合并；两段正文必须都保留，不能再伪造流归属。
+        assert!(model.contains("fixture stdout\nfixture stderr"), "{model}");
+        let path = result.data.as_ref().unwrap()["output_file"]
+            .as_str()
+            .unwrap();
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains("fixture stderr"));
         assert!(model.contains("Exit Code: 1"), "{model}");
     }
 

@@ -32,6 +32,7 @@
 - [第 14 章 功能审查与修复验收](14-functional-remediation.md)
 
 - [第 15 章 Shortcut Conflict Resolution and Keymap Configuration](15-keybinding-conflicts.md)
+- [第 16 章 Bash Execution: Shell Snapshots, CWD Persistence, and Session Environment](16-bash-environment-and-cwd.md)
 
 # 第七部分 运行自省与受控进化
 

@@ -264,9 +264,71 @@ pub fn attach_running_with_origin(
     started_at: Instant,
     originating_tool_call_id: Option<String>,
 ) -> Arc<BashTaskHandle> {
+    attach_running_output(
+        config,
+        command,
+        description,
+        cwd,
+        child_slot,
+        rx,
+        initial_stdout,
+        initial_stderr,
+        started_at,
+        originating_tool_call_id,
+        None,
+    )
+}
+
+/// 文件型 Bash 移交同一 reader、偏移与输出路径，不复制或截断原始日志。
+pub(crate) fn attach_file_running(
+    config: &Arc<crate::core::config::Config>,
+    command: String,
+    description: Option<String>,
+    cwd: PathBuf,
+    child_slot: ChildSlot,
+    session: crate::core::tools::shell_output::ShellOutputSession,
+    output_path: PathBuf,
+    initial_output: String,
+    started_at: Instant,
+    originating_tool_call_id: Option<String>,
+) -> Arc<BashTaskHandle> {
+    attach_running_output(
+        config,
+        command,
+        description,
+        cwd,
+        child_slot,
+        session.rx,
+        initial_output,
+        String::new(),
+        started_at,
+        originating_tool_call_id,
+        Some((output_path, session.reader)),
+    )
+}
+
+fn attach_running_output(
+    config: &Arc<crate::core::config::Config>,
+    command: String,
+    description: Option<String>,
+    cwd: PathBuf,
+    child_slot: ChildSlot,
+    rx: SharedRx,
+    initial_stdout: String,
+    initial_stderr: String,
+    started_at: Instant,
+    originating_tool_call_id: Option<String>,
+    file_output: Option<(PathBuf, crate::core::tools::shell_output::ShellOutputReader)>,
+) -> Arc<BashTaskHandle> {
     let task_id = next_task_id();
-    let output_path = crate::core::utils::paths::star_path(&config.project_root(), "bash_outputs")
-        .join(format!("{}.txt", task_id));
+    let (output_path, reader) = match file_output {
+        Some((path, reader)) => (path, Some(reader)),
+        None => (
+            crate::core::utils::paths::star_path(&config.project_root(), "bash_outputs")
+                .join(format!("{}.txt", task_id)),
+            None,
+        ),
+    };
 
     // 所有后台任务（包括没有工具调用来源的前台转后台）都绑定当前配置的真实 owner；
     // 不能再用 local/local 让不同 session/agent 互相通过 owner 校验。
@@ -296,6 +358,7 @@ pub fn attach_running_with_origin(
         rx,
         initial_stdout,
         initial_stderr,
+        reader,
     );
     crate::utils::logging::append_debug_log_line(&format!(
         "[BASH_TASK] attached: {} ({})",
@@ -364,6 +427,7 @@ fn spawn_watcher(
     rx: SharedRx,
     initial_stdout: String,
     initial_stderr: String,
+    mut reader: Option<crate::core::tools::shell_output::ShellOutputReader>,
 ) {
     tokio::spawn(async move {
         // 落盘文件：先写移交进来的输出快照（截断旧文件），再持续追加。
@@ -371,20 +435,24 @@ fn spawn_watcher(
         if let Some(dir) = handle.output_path.parent().map(PathBuf::from) {
             let _ = tokio::fs::create_dir_all(&dir).await;
         }
-        let mut file = match tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&handle.output_path)
-            .await
-        {
-            Ok(f) => Some(f),
-            Err(e) => {
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[bash_tasks] open output file {:?} failed: {}",
-                    handle.output_path, e
-                ));
-                None
+        let mut file = if reader.is_some() {
+            None
+        } else {
+            match tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&handle.output_path)
+                .await
+            {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    crate::utils::logging::append_debug_log_line(&format!(
+                        "[bash_tasks] open output file {:?} failed: {}",
+                        handle.output_path, e
+                    ));
+                    None
+                }
             }
         };
         if let Some(f) = file.as_mut() {
@@ -396,29 +464,61 @@ fn spawn_watcher(
             }
         }
 
-        // 收残余输出：与 shell 主循环在同一把锁上竞争交接最后的输出。
-        // reader 枯竭（通道关闭）后 child 多半也已退出。
-        while let Some((_, s)) = rx.lock().await.recv().await {
-            if let Some(f) = file.as_mut() {
-                let _ = f.write_all(s.as_bytes()).await;
+        // 文件 reader 不依赖管道 EOF，必须并行观察子进程退出后通知它完成。
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        let mut status = None;
+        let mut channel_closed = false;
+        while !channel_closed || status.is_none() {
+            tokio::select! {
+                chunk = async { rx.lock().await.recv().await }, if !channel_closed => {
+                    match chunk {
+                        Some((_, s)) => {
+                            if let Some(f) = file.as_mut() {
+                                if let Err(error) = f.write_all(s.as_bytes()).await {
+                                    crate::utils::logging::append_debug_log_line(&format!("[bash_tasks] output write failed: {error}"));
+                                }
+                            }
+                            handle.append_output(&s);
+                        }
+                        None => channel_closed = true,
+                    }
+                }
+                _ = poll.tick() => {
+                    if let Some(r) = reader.as_ref() {
+                        if matches!(r.status(), crate::core::tools::shell_output::ReaderStatus::Failed(_)) && status.is_none() {
+                            if let Some(child) = handle.child.lock().await.as_mut() {
+                                terminate_process_tree(child).await;
+                            }
+                        }
+                    }
+                    if status.is_none() {
+                        let mut slot = handle.child.lock().await;
+                        match slot.as_mut() {
+                            Some(child) => match child.try_wait() {
+                                Ok(Some(s)) => status = Some(s.code().unwrap_or(-1)),
+                                Ok(None) => {},
+                                Err(error) => {
+                                    handle.append_output(&format!("\nCannot wait for Bash process: {error}"));
+                                    status = Some(-1);
+                                }
+                            },
+                            None => status = Some(-1),
+                        }
+                    }
+                    if status.is_some() {
+                        if let Some(r) = reader.as_ref() { r.finish(); }
+                    }
+                }
             }
-            handle.append_output(&s);
         }
-
-        let exit_code: Option<i32> = {
-            let mut slot = handle.child.lock().await;
-            let code = match slot.as_mut() {
-                Some(child) => child
-                    .wait()
-                    .await
-                    .ok()
-                    .and_then(|st| st.code())
-                    .or(Some(-1)),
-                None => None, // 已被 KillShell 路径处理
-            };
-            *slot = None;
-            code
-        };
+        if let Some(r) = reader.as_mut() {
+            if let Err(error) = r.wait().await {
+                handle.append_output(&format!("\nBash output reader failed: {error}"));
+                status = Some(-1);
+            }
+        }
+        *handle.child.lock().await = None;
+        let exit_code = status;
 
         // 先发布退出码，再发布 watcher 终态；观察到完成状态的读者必须拿到最终退出码。
         if let Some(code) = exit_code {

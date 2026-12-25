@@ -43,6 +43,8 @@ pub mod runtime_supervisor;
 pub mod schedule_wakeup;
 pub mod self_config;
 pub mod shell;
+pub mod shell_env;
+pub mod shell_output;
 pub mod skill;
 pub mod sleep;
 pub mod snip;
