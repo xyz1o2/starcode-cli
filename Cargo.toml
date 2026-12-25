@@ -201,3 +201,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 strip = true
 codegen-units = 16
 lto = false
+
+[profile.dev]
+# Keep panic line numbers without emitting huge DWARF symbol tables that OOM the linker.
+debug = 1

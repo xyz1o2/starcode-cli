@@ -112,18 +112,8 @@ pub fn for_testing_seed_reasoning_capability(
 /// 下次调用会再写一遍，而状态栏、压缩逻辑这些读者拿不到就退回到别的来源。
 /// 宁可少预热一次，也不能为了预热把用户界面挂住。
 pub fn update_context_window_cache(provider_id: Option<&str>, models: &[ModelInfo]) {
-    // 没有任何模型带 capability 时不必去抢那把锁。
-    if !models
-        .iter()
-        .any(|m| m.context_window.is_some() || m.max_output_tokens > 0)
-    {
-        return;
-    }
-    let Ok(mut guard) = MODEL_CONTEXT_WINDOW_CACHE.try_write() else {
-        // 有人在读（或已经卡在读上）。跳过这次预热。
-        return;
-    };
-    let cache = guard.get_or_insert_with(HashMap::new);
+    // 各项能力独立预热。只声明思考能力的模型也要入库。
+    let mut windows = MODEL_CONTEXT_WINDOW_CACHE.try_write().ok();
     for model in models {
         let resolved_provider = if model.provider.is_empty() {
             provider_id
@@ -131,8 +121,10 @@ pub fn update_context_window_cache(provider_id: Option<&str>, models: &[ModelInf
             Some(model.provider.as_str())
         };
         let key = ModelCapabilityKey::new(resolved_provider, &model.id);
-        if let Some(context_window) = model.context_window {
-            cache.insert(key.clone(), context_window);
+        if let (Some(cache), Some(window)) = (&mut windows, model.context_window) {
+            cache
+                .get_or_insert_with(HashMap::new)
+                .insert(key.clone(), window);
         }
         if model.max_output_tokens > 0 {
             if let Ok(mut out_guard) = MODEL_MAX_OUTPUT_TOKENS_CACHE.try_write() {
@@ -141,12 +133,16 @@ pub fn update_context_window_cache(provider_id: Option<&str>, models: &[ModelInf
                     .insert(key.clone(), model.max_output_tokens);
             }
         }
-        if model.supports_reasoning.is_some() || !model.supported_efforts.is_empty() {
+        let supported = model
+            .supports_reasoning
+            .or_else(|| (!model.supported_efforts.is_empty()).then_some(true))
+            .or(model.supports_thinking);
+        if let Some(supported) = supported {
             if let Ok(mut r_guard) = MODEL_REASONING_CACHE.try_write() {
                 r_guard.get_or_insert_with(HashMap::new).insert(
                     key.clone(),
                     ReasoningCapability {
-                        supported: model.supports_reasoning.unwrap_or(false),
+                        supported,
                         efforts: model.supported_efforts.clone(),
                     },
                 );

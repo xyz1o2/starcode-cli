@@ -845,7 +845,8 @@ mod tests {
         state.is_transcript_mode = true;
         let expanded = text(render_agent_group(&state, &entry, 80));
         assert!(expanded.contains("Grep"));
-        assert!(expanded.contains(r#""pattern":"TODO""#));
+        assert!(expanded.contains("pattern=TODO"));
+        assert!(expanded.contains("dir_path=src/ui"));
         assert!(expanded.contains("GROUP_RESULT_END"));
         assert!(expanded.contains("GROUP_ASSISTANT_END"));
         assert!(expanded.contains("2 tool uses"));

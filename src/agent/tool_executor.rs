@@ -2809,6 +2809,27 @@ impl ToolExecutor {
         update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
         abort_signal: Option<tokio_util::sync::CancellationToken>,
     ) -> Vec<ToolResult> {
+        self.execute_batch_with_events(tool_calls, update_output, abort_signal, |_| {}, |_, _| {})
+            .await
+    }
+
+    /// 在实际调度与完成时通知调用方，返回值始终与输入顺序一一对应。
+    pub(super) async fn execute_batch_with_events(
+        &self,
+        tool_calls: Vec<StarToolCall>,
+        update_output: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        abort_signal: Option<tokio_util::sync::CancellationToken>,
+        started: impl Fn(&StarToolCall) + Sync,
+        finished: impl Fn(&StarToolCall, &ToolResult) + Sync,
+    ) -> Vec<ToolResult> {
+        let execute = async |call: &StarToolCall| {
+            started(call);
+            let result = self
+                .execute(call, update_output.clone(), abort_signal.clone())
+                .await;
+            finished(call, &result);
+            result
+        };
         if Self::is_sequence_execution() {
             let abort_on_failure = Self::sequence_abort_on_failure();
             let mut results = Vec::with_capacity(tool_calls.len());
@@ -2824,9 +2845,7 @@ impl ToolExecutor {
                     });
                     continue;
                 }
-                let result = self
-                    .execute(&call, update_output.clone(), abort_signal.clone())
-                    .await;
+                let result = execute(&call).await;
                 if abort_on_failure && !result.success {
                     aborted = true;
                 }
@@ -2876,28 +2895,16 @@ impl ToolExecutor {
 
                 // Split into chunks of max_concurrency size
                 for chunk in group.chunks(max_concurrency) {
-                    let futures: Vec<_> = chunk
+                    let futures = chunk
                         .iter()
-                        .map(|(index, call)| {
-                            let uo = update_output.clone();
-                            let sig = abort_signal.clone();
-                            let call_clone = call.clone();
-                            let index_clone = *index;
-                            async move {
-                                let result = self.execute(&call_clone, uo, sig).await;
-                                (index_clone, result)
-                            }
-                        })
-                        .collect();
+                        .map(|(index, call)| async { (*index, execute(call).await) });
                     let results = join_all(futures).await;
                     final_results.extend(results);
                 }
             } else {
                 // Sequential execution for write tools
                 for (index, call) in group {
-                    let result = self
-                        .execute(&call, update_output.clone(), abort_signal.clone())
-                        .await;
+                    let result = execute(&call).await;
                     final_results.push((index, result));
                 }
             }

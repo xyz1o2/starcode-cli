@@ -429,6 +429,76 @@ struct CompletionResult {
     usage: Option<StarUsage>,
 }
 
+/// 部分兼容网关把思考放在正文开头。只在回答开始前识别标签，避免
+/// 把回答中的代码示例当作思考。跨分片仅暂存可能属于标签的尾部。
+#[derive(Default)]
+struct ThinkingPrefix {
+    pending: String,
+    closing: Option<&'static str>,
+    in_body: bool,
+}
+
+impl ThinkingPrefix {
+    fn push(&mut self, chunk: String) -> Vec<LlmEvent> {
+        if self.in_body {
+            return vec![LlmEvent::TextChunk(chunk)];
+        }
+        self.pending.push_str(&chunk);
+        let mut events = Vec::new();
+        let mut rest = self.pending.as_str();
+        while !rest.is_empty() {
+            if let Some(close) = self.closing {
+                if let Some((trace, tail)) = rest.split_once(close) {
+                    if !trace.is_empty() {
+                        events.push(LlmEvent::ReasoningChunk(trace.to_owned()));
+                    }
+                    self.closing = None;
+                    rest = tail;
+                    continue;
+                }
+                let keep = rest
+                    .rfind('<')
+                    .filter(|&i| close.starts_with(&rest[i..]))
+                    .unwrap_or(rest.len());
+                if keep > 0 {
+                    events.push(LlmEvent::ReasoningChunk(rest[..keep].to_owned()));
+                }
+                rest = &rest[keep..];
+                break;
+            }
+            let trimmed = rest.trim_start();
+            const TAGS: [(&str, &str); 2] =
+                [("<think>", "</think>"), ("<thinking>", "</thinking>")];
+            if let Some((open, close)) =
+                TAGS.into_iter().find(|(open, _)| trimmed.starts_with(open))
+            {
+                self.closing = Some(close);
+                rest = &trimmed[open.len()..];
+            } else if TAGS.iter().any(|(open, _)| open.starts_with(trimmed)) {
+                break;
+            } else {
+                self.in_body = true;
+                events.push(LlmEvent::TextChunk(rest.to_owned()));
+                rest = "";
+            }
+        }
+        self.pending.drain(..self.pending.len() - rest.len());
+        events
+    }
+
+    fn finish(&mut self) -> Option<LlmEvent> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let tail = std::mem::take(&mut self.pending);
+        Some(if self.closing.is_some() {
+            LlmEvent::ReasoningChunk(tail)
+        } else {
+            LlmEvent::TextChunk(tail)
+        })
+    }
+}
+
 /// Extract all content types from a rig completion response choice.
 fn extract_response(contents: &[AssistantContent]) -> CompletionResult {
     let mut text = String::new();
@@ -469,6 +539,18 @@ fn extract_response(contents: &[AssistantContent]) -> CompletionResult {
         }
     }
 
+    let mut prefix = ThinkingPrefix::default();
+    for event in prefix
+        .push(std::mem::take(&mut text))
+        .into_iter()
+        .chain(prefix.finish())
+    {
+        match event {
+            LlmEvent::TextChunk(body) => text = body,
+            LlmEvent::ReasoningChunk(trace) => reasoning.push_str(&trace),
+            _ => unreachable!(),
+        }
+    }
     CompletionResult {
         text,
         reasoning: if reasoning.is_empty() {
@@ -567,6 +649,7 @@ async fn drive_stream_events(
     use futures::StreamExt;
 
     let mut has_tool_calls = false;
+    let mut prefix = ThinkingPrefix::default();
 
     while let Some(item) = streamed.next().await {
         match item {
@@ -575,8 +658,10 @@ async fn drive_stream_events(
             Ok(Item::Event(StreamEvent::Start { .. }))
             | Ok(Item::Event(StreamEvent::Arguments { .. })) => {}
             Ok(Item::Event(StreamEvent::Text { text, .. })) => {
-                if tx.send(Ok(LlmEvent::TextChunk(text))).await.is_err() {
-                    return;
+                for event in prefix.push(text) {
+                    if tx.send(Ok(event)).await.is_err() {
+                        return;
+                    }
                 }
             }
             Ok(Item::Event(StreamEvent::Reasoning { text, .. })) => {
@@ -631,6 +716,11 @@ async fn drive_stream_events(
         }
     }
 
+    if let Some(tail) = prefix.finish() {
+        if tx.send(Ok(tail)).await.is_err() {
+            return;
+        }
+    }
     // 流内错误已在上面返回；折叠阶段仍可能失败，不能把它伪装成正常完成。
     let response = match streamed.finish().await {
         Ok(response) => response,

@@ -305,10 +305,27 @@ fn compatible_dialect(profile: &ProviderProfile<'_>, model: &str) -> ThinkingDia
     if has("deepseek") || has("moonshot") || has("kimi") {
         return ThinkingDialect::None;
     }
-    // 其余（Groq / xAI / vLLM / SGLang / LiteLLM / 自建）按 OpenAI 的
-    // `reasoning_effort` 走，但只在模型名看着会思考时发 —— 非思考模型
-    // 收到这个字段一样会 400。
-    if crate::core::config::models::is_thinking_model(model) {
+    openai_dialect(profile, model)
+}
+
+fn openai_dialect(profile: &ProviderProfile<'_>, model: &str) -> ThinkingDialect {
+    let keys: Vec<&str> = [profile.provider_id, profile.provider_name]
+        .into_iter()
+        .flatten()
+        .collect();
+    let from_memory = keys
+        .iter()
+        .find_map(|key| {
+            crate::agent::model_catalog::get_cached_reasoning_capability(Some(key), profile.model)
+        })
+        .or_else(|| {
+            crate::agent::model_catalog::get_cached_reasoning_capability(None, profile.model)
+        });
+    let supported = from_memory
+        .map(|capability| capability.supported)
+        .or_else(|| disk_model_info(&keys, profile.model).0)
+        .unwrap_or_else(|| crate::core::config::models::is_thinking_model(model));
+    if supported {
         ThinkingDialect::OpenAiEffort
     } else {
         ThinkingDialect::None
@@ -326,13 +343,7 @@ pub fn resolve_dialect(profile: &ProviderProfile<'_>) -> ThinkingDialect {
     let model = canonical_model(profile.model);
     match profile.kind {
         ProviderKind::Anthropic => anthropic_dialect(&model),
-        ProviderKind::OpenAi => {
-            if crate::core::config::models::is_thinking_model(&model) {
-                ThinkingDialect::OpenAiEffort
-            } else {
-                ThinkingDialect::None
-            }
-        }
+        ProviderKind::OpenAi => openai_dialect(profile, &model),
         // DeepSeek 官方用模型名区分（deepseek-chat / deepseek-reasoner），
         // 档位在这里天然无效 —— 要换思考深度得换模型。
         ProviderKind::DeepSeek => ThinkingDialect::None,
@@ -381,53 +392,78 @@ fn supports_xhigh(kind: ProviderKind, model: &str) -> bool {
     }
 }
 
-/// 发到请求体里的最终档位词。
-///
-/// 扩展档（`xhigh` / `max`）在 provider 不认时逐级 clamp —— 宁可降档也不要
-/// 整轮 400。判定顺序是声明优先：`/models` 给出过 `supported_reasoning_levels`
-/// 白名单就照它判（`ProviderProfile.provider_id` 是入库键），没给过才落到
-/// 模型名启发式。clamp 阶梯：max → xhigh → high。
-fn effective_word(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -> &'static str {
-    match effort {
-        ThinkingEffort::Max if !supports_effort_for(profile, effort) => "xhigh",
-        ThinkingEffort::Xhigh if !supports_effort_for(profile, effort) => "high",
-        other => effort_word(other),
-    }
-}
-
-/// 该档位对当前 provider + model 是否合法。
-///
-/// 声明列表优先：provider 在 `/models` 里报过档位白名单时，白名单就是答案
-/// —— 声明里没有的就是不认，不再按模型名猜。白名单缺席才走启发式
-/// （`supports_xhigh`）。
-fn supports_effort_for(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -> bool {
-    let capability = profile.provider_id.and_then(|pid| {
-        crate::agent::model_catalog::get_cached_reasoning_capability(Some(pid), profile.model)
-    });
-    if let Some(capability) = capability {
-        if !capability.efforts.is_empty() {
-            // 白名单里存的是 provider 的原词，比对大小写不敏感。
-            let word = effort_word(effort);
-            return capability
-                .efforts
-                .iter()
-                .any(|declared| declared.eq_ignore_ascii_case(word));
+/// 有白名单时优先选择不超过请求的最高档，只有更高档时取最低可用档。
+/// 首轮请求早于模型面板预热时，从磁盘缓存兜底查一次声明的思考能力与档位。
+/// 结果按 provider + model 缓存在进程内，避免每次请求都读盘并重复写日志。
+fn disk_model_info(keys: &[&str], model: &str) -> (Option<bool>, Option<Vec<String>>) {
+    type Entry = (Option<bool>, Option<Vec<String>>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Entry>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let map_key = format!("{}::{}", keys.join("|"), model);
+    if let Ok(guard) = cache.lock() {
+        if let Some(found) = guard.get(&map_key) {
+            return found.clone();
         }
-        // 声明了能力但没给档位表：二进制场景（只说"支持思考"），
-        // low/medium/high 一律认，扩展档仍走启发式。
-        return match effort {
-            ThinkingEffort::Max | ThinkingEffort::Xhigh => {
-                supports_xhigh(profile.kind, profile.model)
-            }
-            _ => true,
-        };
     }
-    supports_xhigh(profile.kind, profile.model)
+    let mut found: Entry = (None, None);
+    for key in keys {
+        if let Some(hit) = crate::agent::model_cache::load(key) {
+            if let Some(m) = hit.models.into_iter().find(|m| m.id == model) {
+                found = (
+                    m.supports_reasoning.or(m.supports_thinking),
+                    (!m.supported_efforts.is_empty()).then_some(m.supported_efforts),
+                );
+                break;
+            }
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(map_key, found.clone());
+    }
+    found
 }
 
-/// `(budget_tokens, max_tokens)`。`budget_tokens` 必须小于 `max_tokens`，
-/// 而 `max_tokens` 是"思考 + 回答"的总额度，所以要给回答留出余量。
-/// 上限压在 32000：老一代里 Opus 4 / 4.1 的输出上限就是 32000，再高会 400。
+#[allow(clippy::type_complexity)]
+fn effective_word(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -> &'static str {
+    let requested = effort_word(effort);
+    let declared = crate::agent::model_catalog::get_cached_reasoning_capability(
+        profile.provider_id.or(profile.provider_name),
+        profile.model,
+    )
+    .map(|cap| cap.efforts)
+    .or_else(|| {
+        let keys: Vec<&str> = [profile.provider_id, profile.provider_name]
+            .into_iter()
+            .flatten()
+            .collect();
+        disk_model_info(&keys, profile.model).1
+    });
+    if let Some(declared) = declared.filter(|efforts| !efforts.is_empty()) {
+        let mut lowest = None;
+        let mut selected = None;
+        let mut above_request = false;
+        for word in ["low", "medium", "high", "xhigh", "max"] {
+            if declared.iter().any(|s| s.eq_ignore_ascii_case(word)) {
+                lowest.get_or_insert(word);
+                if !above_request {
+                    selected = Some(word);
+                }
+            }
+            above_request |= word == requested;
+        }
+        if let Some(word) = selected.or(lowest) {
+            return word;
+        }
+    }
+    match effort {
+        ThinkingEffort::Max => "xhigh",
+        ThinkingEffort::Xhigh if !supports_xhigh(profile.kind, profile.model) => "high",
+        _ => requested,
+    }
+}
+
+/// budget_tokens 必须小于 max_tokens，给回答留出余量。
 fn budget_ladder(effort: &ThinkingEffort) -> (u64, u64) {
     match effort {
         ThinkingEffort::Off | ThinkingEffort::Low => (4_096, 16_384),
@@ -592,7 +628,28 @@ mod tests {
             "high",
             "undeclared xhigh must clamp per the ladder"
         );
-        assert_eq!(effective_word(&p, &ThinkingEffort::Medium), "medium");
+        assert_eq!(effective_word(&p, &ThinkingEffort::Medium), "low");
+    }
+
+    #[test]
+    fn gateway_effort_only_metadata_selects_the_declared_level() {
+        let model = "auto/hy4.1-flash";
+        let p = declared_profile(ProviderKind::Compatible, model);
+        let info = crate::types::ModelInfo::new(model, p.provider_id.unwrap())
+            .with_supports_thinking(true)
+            .with_supported_efforts(vec!["high".into()]);
+        crate::agent::model_catalog::update_context_window_cache(p.provider_id, &[info]);
+        for effort in [
+            ThinkingEffort::Auto,
+            ThinkingEffort::Low,
+            ThinkingEffort::Max,
+        ] {
+            assert_eq!(
+                thinking_params(&p, &effort).extra["reasoning_effort"],
+                "high"
+            );
+        }
+        assert!(thinking_params(&p, &ThinkingEffort::Off).is_empty());
     }
 
     #[test]

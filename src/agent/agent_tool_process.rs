@@ -420,8 +420,9 @@ impl Agent {
                         lens_grep_nudged = true;
                     }
                     if serial_hooks {
-                        self.emit_tool_starts(std::slice::from_ref(&prepared));
+                        self.publish_tool_start(&prepared);
                         let result = self.execute_audited_tool(&mut prepared).await;
+                        self.publish_tool_finish(&prepared, &result);
                         // 回写真实执行入参，不让下轮模型以为改写前的操作已发生。
                         if let Some(saved) = messages
                             .iter_mut()
@@ -508,10 +509,15 @@ impl Agent {
                             .iter()
                             .map(|&index| runnable_tool_calls[index].clone())
                             .collect::<Vec<_>>();
-                        self.emit_tool_starts(&calls);
                         let results = self
                             .tool_executor
-                            .execute_batch(calls, None, self.abort_token.clone())
+                            .execute_batch_with_events(
+                                calls,
+                                None,
+                                self.abort_token.clone(),
+                                |call| self.publish_tool_start(call),
+                                |call, result| self.publish_tool_finish(call, result),
+                            )
                             .await;
                         let observed_calls = indices
                             .iter()
@@ -538,8 +544,9 @@ impl Agent {
                     }
                     ToolExecutionSegment::Barrier(index) => {
                         let tool_call = &runnable_tool_calls[index];
-                        self.emit_tool_starts(std::slice::from_ref(tool_call));
+                        self.publish_tool_start(tool_call);
                         let result = self.execute_single_tool(tool_call).await;
+                        self.publish_tool_finish(tool_call, &result);
                         verification_required.observe_batch(
                             std::slice::from_ref(tool_call),
                             std::slice::from_ref(&result),
@@ -638,14 +645,19 @@ impl Agent {
         }
     }
 
-    /// 在执行段开始前按原始模型顺序发布工具开始事件。
-    fn emit_tool_starts(&self, tool_calls: &[StarToolCall]) {
-        for tool_call in tool_calls {
-            self.emit_tool_started(tool_call);
-            self.emit_event(crate::agent::messaging::AgentEvent::ToolStarted {
-                tool_call: tool_call.clone(),
-            });
-        }
+    fn publish_tool_start(&self, tool_call: &StarToolCall) {
+        self.emit_tool_started(tool_call);
+        self.emit_event(crate::agent::messaging::AgentEvent::ToolStarted {
+            tool_call: tool_call.clone(),
+        });
+    }
+
+    fn publish_tool_finish(&self, tool_call: &StarToolCall, result: &ToolResult) {
+        self.emit_tool_finished(tool_call, result);
+        self.emit_event(crate::agent::messaging::AgentEvent::ToolFinished {
+            tool_call: tool_call.clone(),
+            result: result.clone(),
+        });
     }
 
     /// 模型和可信用户入口共享全局及定义级安全 hook，不能因调用来源而绕过。
@@ -793,11 +805,6 @@ impl Agent {
             }
         }
         self.adopt_skill_effort(tool_call, &result);
-        self.emit_tool_finished(tool_call, &result);
-        self.emit_event(crate::agent::messaging::AgentEvent::ToolFinished {
-            tool_call: tool_call.clone(),
-            result: result.clone(),
-        });
 
         if is_edit_tool_name(&tool_call.function.name) && result.success {
             *successful_edit_happened = true;
@@ -1305,7 +1312,7 @@ mod tests {
             config.clone(),
         ));
         let calls = FakeCallLog::default();
-        for name in ["Edit", "Bash", "Grep"] {
+        for name in ["Edit", "Bash", "Grep", "Read"] {
             registry.register_tool(std::sync::Arc::new(VerificationFakeTool {
                 name,
                 status,
@@ -1344,6 +1351,171 @@ mod tests {
                 loop_state,
             )
             .await;
+    }
+
+    #[tokio::test]
+    async fn parallel_tool_events_finish_in_completion_order_and_results_stay_ordered() {
+        use crate::agent::messaging::AgentEvent;
+        use crate::core::policy::{
+            types::{ApprovalMode, PolicyEngineConfig},
+            PolicyEngine,
+        };
+        use crate::core::tools::tools::{BaseDeclarativeTool, Kind};
+        struct DelayRead;
+        struct DelayInvocation {
+            delay_ms: u64,
+            tag: String,
+        }
+        impl BaseDeclarativeTool for DelayRead {
+            fn name(&self) -> &str {
+                "DelayRead"
+            }
+            fn display_name(&self) -> &str {
+                "DelayRead"
+            }
+            fn description(&self) -> &str {
+                "test-only delayed read"
+            }
+            fn kind(&self) -> Kind {
+                Kind::Read
+            }
+            fn is_read_only(&self) -> bool {
+                true
+            }
+            fn parameter_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type":"object"})
+            }
+            fn create_invocation(
+                &self,
+                params: serde_json::Value,
+            ) -> Result<
+                Box<dyn crate::core::tools::tools::ToolInvocation>,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Ok(Box::new(DelayInvocation {
+                    delay_ms: params["delay_ms"].as_u64().unwrap_or(0),
+                    tag: params["tag"].as_str().unwrap_or("").to_string(),
+                }))
+            }
+        }
+        impl crate::core::tools::tools::ToolInvocation for DelayInvocation {
+            fn get_description(&self) -> String {
+                self.tag.clone()
+            }
+            fn tool_locations(&self) -> Vec<crate::core::tools::tools::ToolLocation> {
+                Vec::new()
+            }
+            fn execute(
+                &self,
+                _s: Option<&tokio_util::sync::CancellationToken>,
+                _u: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                                Output = Result<crate::core::tools::tools::ToolResult, Box<dyn std::error::Error>>,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+                    Ok(crate::core::tools::tools::ToolResult {
+                        output: self.tag.clone(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::core::config::Config::new(crate::core::config::ConfigParameters {
+            target_dir: dir.path().into(),
+            cwd: dir.path().into(),
+            core_tools: Some(Vec::new()),
+            mcp_enabled: Some(false),
+            enable_agents: Some(false),
+            ..Default::default()
+        });
+        config.initialize().await.unwrap();
+        let config = std::sync::Arc::new(config);
+        let bus = std::sync::Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            PolicyEngine::new(PolicyEngineConfig {
+                approval_mode: Some(ApprovalMode::BypassPermissions),
+                ..Default::default()
+            }),
+            false,
+        ));
+        let registry = std::sync::Arc::new(crate::core::tools::tool_registry::ToolRegistry::new(
+            config.clone(),
+        ));
+        registry.register_tool(std::sync::Arc::new(DelayRead));
+        let client = crate::llm::client::StarClient::new(
+            "k",
+            Some("gpt-5-local".into()),
+            Some("http://127.0.0.1:1/v1".into()),
+            Some(true),
+            Some("local".into()),
+        );
+        let mut agent = Agent::new(client.clone(), config.clone());
+        agent.tool_executor = std::sync::Arc::new(crate::agent::tool_executor::ToolExecutor::new(
+            client,
+            registry,
+            Some(bus),
+            config,
+        ));
+        let make_call = |id: &str, ms: u64| StarToolCall {
+            id: id.into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "DelayRead".into(),
+                arguments: serde_json::json!({"delay_ms": ms, "tag": id}).to_string(),
+            },
+        };
+        let calls = [make_call("slow", 250), make_call("fast", 20)];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.event_tx = Some(tx);
+        let mut messages = Vec::new();
+        let mut verification = tool_helpers::VerificationState::default();
+        let mut loop_state = LoopState::new(10);
+        agent
+            .execute_tool_calls_in_loop(
+                "go",
+                &mut messages,
+                &calls,
+                1,
+                false,
+                &mut verification,
+                &mut 0,
+                &mut Default::default(),
+                &mut loop_state,
+            )
+            .await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::ToolStarted { tool_call } => {
+                    events.push(format!("start:{}", tool_call.id))
+                }
+                AgentEvent::ToolFinished { tool_call, .. } => {
+                    events.push(format!("end:{}", tool_call.id))
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            events,
+            ["start:slow", "start:fast", "end:fast", "end:slow"],
+            "{events:?}"
+        );
+        let tool_msgs = messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.tool_call_id.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tool_msgs,
+            ["slow", "fast"],
+            "model tool results must keep model call order"
+        );
     }
 
     #[cfg(unix)]

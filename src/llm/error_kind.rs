@@ -125,6 +125,11 @@ impl LlmErrorKind {
             return kind;
         }
 
+        // 已确定的请求错误优先于参数名中的 timeout、network 等单词。
+        if [code, text_code].contains(&Some(ProtocolErrorCode::InvalidRequest)) {
+            return Self::BadRequest;
+        }
+
         // 本地 / 链路错误 —— 不属于协议码表。
         if lower.contains("thinking timeout") {
             return Self::ThinkingTimeout;
@@ -148,16 +153,6 @@ impl LlmErrorKind {
             || lower.contains("network")
         {
             return Self::Network;
-        }
-
-        // `InvalidRequest` 不单独定级：上下文超限与请求非法都用它，要靠
-        // 前面的文案标记区分。到这里还没分辨出来，就当普通非法请求。
-        if [code, text_code]
-            .into_iter()
-            .flatten()
-            .any(|c| c == ProtocolErrorCode::InvalidRequest)
-        {
-            return Self::BadRequest;
         }
 
         Self::Unknown
@@ -349,12 +344,18 @@ fn matching_brace(s: &str, start: usize) -> Option<usize> {
 /// 不再怼在用户脸上。
 pub fn diagnose(error: &str) -> String {
     let kind = LlmErrorKind::classify(error);
+    let server = server_message(error);
+    if kind == LlmErrorKind::BadRequest && !server.is_empty() {
+        if server.starts_with("Bad Request: ") {
+            return server;
+        }
+        return format!("Bad Request: {server}");
+    }
     let mut out = format!("{}: ", kind.label());
     match kind.hint() {
         Some(hint) => out.push_str(&hint),
         None => out.push_str("The model call failed."),
     }
-    let server = server_message(error);
     if !server.is_empty() && !out.contains(&server) {
         out.push_str("\n\n");
         out.push_str(&server);
@@ -444,6 +445,10 @@ mod tests {
 
     #[test]
     fn auth_and_bad_request_are_terminal() {
+        let raw = r#"status 400 Bad Request: {"error":{"message":"Unsupported field: timeout"}}"#;
+        assert_eq!(LlmErrorKind::classify(raw), LlmErrorKind::BadRequest);
+        assert_eq!(diagnose(raw), "Bad Request: Unsupported field: timeout");
+        assert_eq!(diagnose(&diagnose(raw)), diagnose(raw));
         assert_eq!(
             LlmErrorKind::classify("401 Unauthorized"),
             LlmErrorKind::Auth

@@ -1057,6 +1057,24 @@ impl Agent {
                 err_str
             )));
         }
+        // 记录原始错误，便于诊断流式失败的根本原因
+        let kind = LlmErrorKind::classify(&err_str);
+        let err_preview: String = err_str.chars().take(300).collect();
+        crate::utils::logging::append_debug_log_line(&format!(
+            "[LLM_ERROR] turn={} kind={:?} error={}",
+            current_turn, kind, err_preview,
+        ));
+
+        // ── 1. 终止类：重试改变不了结果，立刻把原因和下一步交给用户 ──
+        if kind.is_terminal() {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[LLM_ERROR] terminal ({}) — not retrying",
+                kind.label(),
+            ));
+            self.emit_retry_status(&format!("{} — stopping", kind.label()));
+            return LlmResult::Error(AgentEvent::Error(diagnose(&err_str)));
+        }
+
         if self.run_exit.pause_requested_or_stop()
             || self.run_exit.request_budget_remaining() == Some(0)
         {
@@ -1076,24 +1094,6 @@ impl Agent {
             last_tool_used: None,
             last_tool_error: None,
         };
-
-        // 记录原始错误，便于诊断流式失败的根本原因
-        let kind = LlmErrorKind::classify(&err_str);
-        let err_preview: String = err_str.chars().take(300).collect();
-        crate::utils::logging::append_debug_log_line(&format!(
-            "[LLM_ERROR] turn={} kind={:?} error={}",
-            current_turn, kind, err_preview,
-        ));
-
-        // ── 1. 终止类：重试改变不了结果，立刻把原因和下一步交给用户 ──
-        if kind.is_terminal() {
-            crate::utils::logging::append_debug_log_line(&format!(
-                "[LLM_ERROR] terminal ({}) — not retrying",
-                kind.label(),
-            ));
-            self.emit_retry_status(&format!("{} — stopping", kind.label()));
-            return LlmResult::Error(AgentEvent::Error(diagnose(&err_str)));
-        }
 
         // ── 2. 可重试类：真正的退避重试，退避期间有可见反馈 ──
         // 只覆盖"等一会儿就能好"的错误。限流交给下面的 RecoveryManager ——

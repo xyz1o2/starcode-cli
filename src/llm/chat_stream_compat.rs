@@ -289,6 +289,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn split_thinking_prefix_stays_out_of_body() {
+        let mut frames = [" <thi", "nk>推理</th", "ink><thinking>more</thinking>答", "案 <think>example</think>"]
+            .into_iter()
+            .map(|text| serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":text}}]}))
+            .collect::<Vec<_>>();
+        frames.push(serde_json::json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+        let mut body = String::new();
+        let mut reasoning = String::new();
+        for event in mock_stream(frames).await {
+            match event.unwrap() {
+                LlmEvent::TextChunk(text) => body.push_str(&text),
+                LlmEvent::ReasoningChunk(text) => reasoning.push_str(&text),
+                _ => {}
+            }
+        }
+        assert_eq!(body, "答案 <think>example</think>");
+        assert_eq!(reasoning, "推理more");
+    }
+
+    #[tokio::test]
     async fn actual_empty_completion_is_still_an_error() {
         for reply in [
             serde_json::json!({"object":"chat.completion","choices":[]}),

@@ -297,24 +297,29 @@ impl ToolInvocation for ReadFileToolInvocation {
 
                 // 合并结果
                 let mut combined_output = String::new();
+                let mut combined_model = String::new();
                 let mut has_errors = false;
                 for (path, result) in &results {
                     if let Some(error) = &result.error {
-                        combined_output.push_str(&format!(
-                            "Error reading {}: {}\n",
-                            path.display(),
-                            error
-                        ));
+                        let message = format!("Error reading {}: {error}\n", path.display());
+                        combined_output.push_str(&message);
+                        combined_model.push_str(&message);
                         has_errors = true;
                     } else {
-                        combined_output.push_str(&format!("--- {} ---\n", path.display()));
-                        combined_output.push_str(&result.llm_content);
-                        combined_output.push_str("\n\n");
+                        let header = format!("--- {} ---\n", path.display());
+                        for (buffer, content) in [
+                            (&mut combined_output, &result.return_display),
+                            (&mut combined_model, &result.llm_content),
+                        ] {
+                            buffer.push_str(&header);
+                            buffer.push_str(content);
+                            buffer.push_str("\n\n");
+                        }
                     }
                 }
 
                 Ok(ToolResult {
-                    llm_content: Some(combined_output.clone()),
+                    llm_content: Some(combined_model),
                     return_display: Some(combined_output.clone()),
                     output: combined_output,
                     error: if has_errors {
@@ -474,9 +479,9 @@ impl ToolInvocation for ReadFileToolInvocation {
                 }
 
                 Ok(ToolResult {
-                    llm_content: Some(llm_content.clone()),
-                    return_display: Some(llm_content.clone()),
-                    output: llm_content,
+                    llm_content: Some(llm_content),
+                    return_display: Some(result.return_display.clone()),
+                    output: result.return_display,
                     error: None,
                     data: None,
                 })
@@ -854,6 +859,19 @@ mod tests {
             .await
             .unwrap();
         assert!(result.error.is_none());
+        assert!(result
+            .llm_content
+            .as_deref()
+            .unwrap()
+            .contains("[PARTIAL VIEW]"));
+        assert_eq!(
+            result.output,
+            body.lines().take(10).collect::<Vec<_>>().join("\n")
+        );
+        assert_eq!(
+            result.return_display.as_deref(),
+            Some(result.output.as_str())
+        );
 
         let key = crate::core::utils::paths::read_state_key(&a);
         let read_state = global_state.read_file_state.read().await;

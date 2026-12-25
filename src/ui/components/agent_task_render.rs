@@ -693,8 +693,24 @@ pub(super) fn render_sub_entries_verbose(
         return Vec::new();
     }
     let mut all_blocks = Vec::new();
+    let call_ids: std::collections::HashSet<_> = sub_entries
+        .iter()
+        .filter(|entry| entry.entry_type == crate::types::ChatEntryType::ToolCall)
+        .filter_map(|entry| entry.tool_call.as_ref().map(|call| call.id.as_str()))
+        .filter(|id| !id.is_empty())
+        .collect();
 
     for sub in sub_entries {
+        // 恢复的会话可能只保存了结果，仍可从结果中还原调用标题。
+        if sub.entry_type == crate::types::ChatEntryType::ToolResult {
+            if let Some(call) = sub
+                .tool_call
+                .as_ref()
+                .filter(|call| !call_ids.contains(call.id.as_str()))
+            {
+                all_blocks.push(render_transcript_call(state, sub, call, area_width));
+            }
+        }
         let lines = render_sub_entry_verbose(state, sub, area_width);
         if !lines.is_empty() {
             all_blocks.push(lines);
@@ -729,7 +745,56 @@ fn render_transcript_tool_text(
         .collect()
 }
 
-/// 工具读取原始参数和展示结果；普通消息仍复用 Markdown 渲染器。
+fn render_transcript_call(
+    state: &ChatState,
+    entry: &ChatEntry,
+    call: &crate::types::StarToolCall,
+    area_width: u16,
+) -> Vec<Line<'static>> {
+    let theme = state.theme_manager.current();
+    let name = crate::ui::utils::format::tool_display_name(&call.function.name);
+    let (marker, color) = super::tool_render::get_tool_status_icon(entry, theme);
+    let args = match serde_json::from_str(&call.function.arguments) {
+        Ok(serde_json::Value::Object(fields)) => fields
+            .into_iter()
+            .map(|(key, value)| {
+                let value = match value {
+                    serde_json::Value::String(text) => text,
+                    other => other.to_string(),
+                };
+                format!("{key}={value}")
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => call.function.arguments.clone(),
+    };
+    let title = if args.is_empty() {
+        format!("{marker} {name}")
+    } else {
+        format!("{marker} {name}({args})")
+    };
+    let mut lines = render_transcript_tool_text(
+        &title,
+        Style::default().fg(theme.foreground),
+        area_width,
+        "",
+    );
+    if let Some(first) = lines.first_mut() {
+        let text = crate::ui::utils::text::line_plain_text(first);
+        if let Some(rest) = text.strip_prefix(marker) {
+            first.spans = vec![
+                Span::styled(
+                    marker,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(rest.to_owned(), Style::default().fg(theme.foreground)),
+            ];
+        }
+    }
+    lines
+}
+
+/// 工具读取展示结果；普通消息仍复用 Markdown 渲染器。
 fn render_sub_entry_verbose(
     state: &ChatState,
     entry: &ChatEntry,
@@ -743,23 +808,7 @@ fn render_sub_entry_verbose(
     let prefix = if area_width >= 8 { "    " } else { "" };
     if entry.entry_type == crate::types::ChatEntryType::ToolCall {
         if let Some(call) = &entry.tool_call {
-            let name = crate::ui::utils::format::tool_display_name(&call.function.name);
-            let (marker, color) = super::tool_render::get_tool_status_icon(entry, theme);
-            let mut lines = render_transcript_tool_text(
-                &format!("{marker} {name}"),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-                area_width,
-                "",
-            );
-            if !call.function.arguments.is_empty() {
-                lines.extend(render_transcript_tool_text(
-                    &call.function.arguments,
-                    theme.subtle_style(),
-                    area_width,
-                    prefix,
-                ));
-            }
-            return lines;
+            return render_transcript_call(state, entry, call, area_width);
         }
     } else if entry.entry_type == crate::types::ChatEntryType::ToolResult {
         let output = entry
@@ -773,7 +822,15 @@ fn render_sub_entry_verbose(
         if text.is_empty() {
             return Vec::new();
         }
-        let (_, color) = super::tool_render::get_tool_status_icon(entry, theme);
+        let color = if entry
+            .tool_result
+            .as_ref()
+            .is_some_and(|result| !result.success)
+        {
+            theme.tool_error
+        } else {
+            theme.foreground
+        };
         return render_transcript_tool_text(text, Style::default().fg(color), area_width, prefix);
     }
 
@@ -1259,13 +1316,10 @@ mod tests {
                 &[ChatEntry::tool_call("", call), result.clone()],
                 80,
             );
-            let arguments = blocks[0]
-                .iter()
-                .skip(1)
-                .map(|line| crate::ui::utils::text::line_plain_text(line)[4..].to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(arguments, args);
+            let arguments = rendered_text(&blocks[..1]);
+            assert!(arguments.contains("query=<thinking>literal</thinking>"));
+            assert!(arguments.contains("limit=12"));
+            assert!(!arguments.contains('{'));
             let output = blocks[1]
                 .iter()
                 .map(|line| crate::ui::utils::text::line_plain_text(line)[4..].to_string())

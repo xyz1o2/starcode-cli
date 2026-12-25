@@ -144,6 +144,10 @@ pub struct ShellSessionState {
     session_env_dir: PathBuf,
     external_env_file: Option<PathBuf>,
     #[cfg(test)]
+    snapshot_delay_ms: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    snapshot_timeout_ms: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
     snapshot_override: RwLock<Option<PathBuf>>,
 }
 
@@ -165,6 +169,10 @@ impl ShellSessionState {
             // 只接受 StarCode 显式配置，不自动导入外层 Claude Code 的会话脚本。
             external_env_file: std::env::var_os("STAR_ENV_FILE").map(PathBuf::from),
             #[cfg(test)]
+            snapshot_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            snapshot_timeout_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             snapshot_override: RwLock::new(None),
         })
     }
@@ -181,6 +189,14 @@ impl ShellSessionState {
     #[cfg(test)]
     pub(crate) fn snapshot_override_for_test(&self) -> &RwLock<Option<PathBuf>> {
         &self.snapshot_override
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_snapshot_timing_for_test(&self, delay_ms: u64, timeout_ms: u64) {
+        self.snapshot_delay_ms
+            .store(delay_ms, std::sync::atomic::Ordering::Relaxed);
+        self.snapshot_timeout_ms
+            .store(timeout_ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn origin_dir(&self) -> &Path {
@@ -315,16 +331,18 @@ impl ShellSessionState {
         {
             return Ok((Some(path), shell));
         }
+        let mut cache = tokio::select! {
+            biased;
+            _ = async { match signal { Some(s) => s.cancelled().await, None => std::future::pending().await } } => return Err("Shell snapshot cancelled".into()),
+            guard = self.snapshot.lock() => guard,
+        };
+        // 并发等待者也必须看到上一次初始化的失败，避免逐个等待超时。
         if self
             .snapshot_failed
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Ok((None, shell));
         }
-        let mut cache = tokio::select! {
-            guard = self.snapshot.lock() => guard,
-            _ = async { match signal { Some(s) => s.cancelled().await, None => std::future::pending().await } } => return Err("Shell snapshot cancelled".into()),
-        };
         if let Some(snapshot) = cache.as_ref().filter(|s| s.path.is_file()) {
             return Ok((Some(snapshot.path.clone()), snapshot.shell.clone()));
         }
@@ -344,6 +362,13 @@ impl ShellSessionState {
             home.join(".bashrc")
         };
         let script = build_snapshot_script(&path, &[rc]);
+        #[cfg(test)]
+        let script = format!(
+            "sleep {}\n{script}",
+            self.snapshot_delay_ms
+                .load(std::sync::atomic::Ordering::Relaxed) as f64
+                / 1000.0
+        );
         let mut command = tokio::process::Command::new(&shell);
         command
             .args(["-i", "-l", "-c"])
@@ -354,19 +379,49 @@ impl ShellSessionState {
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         #[cfg(unix)]
-        command.process_group(0);
+        // 交互 shell 在后台进程组中仍会访问控制终端并被 SIGTTIN 挂起。
+        // setsid 同时脱离终端、创建独立进程组，超时仍可按子进程 PID 清理整组。
+        // SAFETY: exec 前仅调用异步信号安全的 setsid 并读取 errno。
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut child = command
             .spawn()
             .map_err(|e| format!("Cannot start shell snapshot: {e}"))?;
-        let wait = tokio::select! {
-            result = tokio::time::timeout(SNAPSHOT_TIMEOUT, child.wait()) => result.map_err(|_| "Shell snapshot timed out".to_string()).and_then(|s| s.map_err(|e| e.to_string())),
-            _ = async { match signal { Some(s) => s.cancelled().await, None => std::future::pending().await } } => Err("Shell snapshot cancelled".into()),
+        #[cfg(test)]
+        let timeout = {
+            let ms = self
+                .snapshot_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                Duration::from_millis(ms)
+            } else {
+                SNAPSHOT_TIMEOUT
+            }
         };
-        let status = match wait {
-            Ok(status) => status,
-            Err(error) => {
+        #[cfg(not(test))]
+        let timeout = SNAPSHOT_TIMEOUT;
+        let status = tokio::select! {
+            biased;
+            _ = async { match signal { Some(s) => s.cancelled().await, None => std::future::pending().await } } => {
                 crate::core::tools::bash_tasks::terminate_process_tree(&mut child).await;
-                return Err(error);
+                return Err("Shell snapshot cancelled".into());
+            }
+            result = tokio::time::timeout(timeout, child.wait()) => match result {
+                Ok(status) => status.map_err(|e| e.to_string())?,
+                Err(_) => {
+                    crate::core::tools::bash_tasks::terminate_process_tree(&mut child).await;
+                    self.snapshot_failed.store(true, std::sync::atomic::Ordering::Release);
+                    crate::utils::logging::append_debug_log_line(
+                        "[ShellEnv] snapshot timed out; using login-shell fallback",
+                    );
+                    return Ok((None, shell));
+                }
             }
         };
         if !status.success() || !path.is_file() {
@@ -490,6 +545,21 @@ mod tests {
         let (note, cwd) = state.apply_cwd_file(&file);
         assert_eq!(cwd, sub.canonicalize().unwrap());
         assert!(note.unwrap().contains("Working directory is now:"));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_stuck_snapshot_times_out_once_and_falls_back_to_login_shell() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ShellSessionState::new(root.path(), "timeout");
+        state.set_snapshot_timing_for_test(2_000, 100);
+        let start = std::time::Instant::now();
+        let results = tokio::join!(state.ensure_snapshot(None), state.ensure_snapshot(None));
+        let (snapshot2, _) = state.ensure_snapshot(None).await.unwrap();
+        assert!(
+            results.0.unwrap().0.is_none() && results.1.unwrap().0.is_none() && snapshot2.is_none()
+        );
+        assert!(start.elapsed() < Duration::from_millis(1_500));
     }
 
     #[tokio::test]

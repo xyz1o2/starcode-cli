@@ -68,18 +68,27 @@ fn parse_model_max_output_tokens(model: &serde_json::Value) -> Option<u32> {
 /// 网关系）与 `supportsReasoning: true` 都算；显式 `false` 也收下 ——
 /// 声明值优先于模型名启发式。
 fn parse_model_supports_reasoning(model: &serde_json::Value) -> Option<bool> {
-    ["reasoning", "supportsReasoning", "supports_reasoning"]
-        .into_iter()
-        .find_map(|field| model.get(field).and_then(serde_json::Value::as_bool))
+    [
+        "reasoning",
+        "supportsReasoning",
+        "supports_reasoning",
+        "supports_thinking",
+    ]
+    .into_iter()
+    .find_map(|field| model.get(field).and_then(serde_json::Value::as_bool))
 }
 
 /// provider 声明支持的 reasoning 档位列表。
 /// `supported_reasoning_levels` 有两种形状：字符串数组
 /// `["low","high","max"]`，或对象数组 `[{"effort":"low"},…]`；两者都收。
 fn parse_model_supported_efforts(model: &serde_json::Value) -> Vec<String> {
-    let levels = ["supported_reasoning_levels", "reasoning_levels"]
-        .into_iter()
-        .find_map(|field| model.get(field).and_then(serde_json::Value::as_array));
+    let levels = [
+        "supported_reasoning_levels",
+        "reasoning_levels",
+        "supported_efforts",
+    ]
+    .into_iter()
+    .find_map(|field| model.get(field).and_then(serde_json::Value::as_array));
     let Some(levels) = levels else {
         return Vec::new();
     };
@@ -1450,8 +1459,10 @@ impl StarClient {
                 // provider 显式声明的能力优先，启发式只兜缺省
                 let supports_reasoning = parse_model_supports_reasoning(m);
                 let supported_efforts = parse_model_supported_efforts(m);
-                let supports_thinking = supports_reasoning
-                    .unwrap_or_else(|| crate::core::config::models::is_thinking_model(id));
+                let supports_thinking = supports_reasoning.unwrap_or_else(|| {
+                    !supported_efforts.is_empty()
+                        || crate::core::config::models::is_thinking_model(id)
+                });
 
                 let mut model_info = crate::types::ModelInfo::new(id, &provider);
                 if let Some(name) = display_name {

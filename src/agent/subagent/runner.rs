@@ -1097,10 +1097,7 @@ impl StarAgentRunner {
                 if empty_completed {
                     "Subagent ended without producing an acceptable final answer (empty output — not a verified conclusion)".to_string()
                 } else {
-                    format!(
-                        "SubAgent failed: {}",
-                        first_nonempty_line(&run_data.error_message)
-                    )
+                    format!("SubAgent failed: {}", run_data.error_message.trim())
                 }
             }
             HandoffStatus::Stopped => "SubAgent stopped before completion".to_string(),
@@ -1830,6 +1827,38 @@ async fn emit_team_snapshot(hub: &crate::agent::messaging::SharedAgentRouter) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_handoff_keeps_server_message_in_summary() {
+        let handoff = build_handoff(HandoffContext {
+            task_id: "t".into(),
+            attempt: 1,
+            resumed_from: None,
+            origin_task_id: None,
+            remaining_turn_budget: None,
+            status: HandoffStatus::Failed,
+            reason: "SubAgent failed: Bad Request: Invalid tool schema for field messages[2]\nDetails: tool_use without tool_result".into(),
+            messages: Vec::new(),
+            streamed_text: String::new(),
+            turns_used: 0,
+            max_rounds: 1,
+            requests_used: 1,
+            request_budget: Some(10),
+            tool_use_count: 0,
+            total_tokens: 0,
+            duration_ms: 0,
+            checkpoint_saved: false,
+            is_explorer: false,
+        });
+        let summary = handoff_summary_for_ui(&handoff);
+        assert!(
+            summary.contains("Invalid tool schema for field messages[2]"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("tool_use without tool_result"),
+            "{summary}"
+        );
+    }
     use super::*;
 
     #[test]
@@ -4057,6 +4086,13 @@ fn ui_status_for_handoff(handoff: &SubAgentHandoff) -> crate::types::AgentTaskSt
 }
 
 fn handoff_summary_for_ui(handoff: &SubAgentHandoff) -> String {
+    if handoff.status == HandoffStatus::Failed && !handoff.reason.trim().is_empty() {
+        return handoff
+            .reason
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     let partial = if handoff.partial_result.trim().is_empty() {
         "no conclusion".to_string()
     } else {
@@ -4480,11 +4516,13 @@ impl AsyncSubagentRunner {
                         .with_status(ui_status_for_handoff(&handoff))
                         .with_stats(handoff.tool_use_count, handoff.total_tokens)
                         .with_async(true)
-                        .with_last_tool_info(Some(if paused {
-                            handoff.reason.clone()
-                        } else {
-                            first_nonempty_line(&text)
-                        }))
+                        .with_last_tool_info(Some(
+                            if paused || handoff.status == HandoffStatus::Failed {
+                                handoff.reason.clone()
+                            } else {
+                                first_nonempty_line(&text)
+                            },
+                        ))
                         .with_task_description(Some(_description.to_string())),
                 ),
             );
