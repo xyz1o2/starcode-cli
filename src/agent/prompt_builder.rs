@@ -855,7 +855,7 @@ fn cached_extended_bundle_first_turn_enabled() -> bool {
     })
 }
 
-/// 从 scope-strategy.md 加载当前文件数的编辑策略段落（外部目录可覆盖）。
+/// 从 scope-strategy.md 加载当前文件数的任务策略段落（外部目录可覆盖）。
 fn scope_strategy_for(file_count: usize) -> String {
     if file_count == 0 {
         return String::new();
@@ -881,7 +881,7 @@ fn render_scope_strategy(file_count: usize) -> Option<String> {
         return None;
     }
     Some(format!(
-        "### Context Scope Strategy\n\nEditing involves {} active file(s). {}",
+        "### Context Scope Strategy\n\nScope involves {} active file(s). {}",
         file_count, strategy
     ))
 }

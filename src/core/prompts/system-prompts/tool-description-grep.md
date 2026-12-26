@@ -24,6 +24,7 @@ A powerful search tool built on ripgrep.
   - If a search is truncated or flooded, narrow it (`path`, `include_pattern`, a tighter pattern) instead of raising `max_results`.
 - ALWAYS use Grep for **exact** content search — you know the literal string, symbol or regex.
   NEVER invoke `grep` or `rg` as a Bash command; this tool handles permissions and access.
+- Obtain the pattern from the user's request or inspected code. For project analysis with no known symbol or literal, discover files and read the documentation, manifest, and entry points first. Use real paths and symbols in tool arguments.
 - When you only know the rough domain words (not the literal token) and want the top-ranked
   regions across many files rather than every match, that is `CodebaseSearch` — it is the
   better first pass in exactly that case. The difference is ranking, not correctness: either

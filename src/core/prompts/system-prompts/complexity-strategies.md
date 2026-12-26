@@ -4,12 +4,12 @@ Select verification commands from project instructions and build/test/lint confi
 
 ## COMPLEX
 
-4+ files or unclear scope. List every symbol you plan to change with its usages (`Grep`) before editing. Apply changes in dependency order; verify each phase with relevant project commands via `Bash`. Use `MultiEdit` for coordinated cross-file changes and `TodoWrite` for multi-milestone work. Enter plan mode only when the user asks or the change is high risk.
+Broad or unclear scope. Follow the user's requested deliverable. For analysis, exploration, explanation, or review, map the relevant modules, read their entry points, and report evidence and unresolved questions. For an implementation request, locate the affected symbols and usages, apply changes in dependency order, and verify each phase with relevant project commands via `Bash`. Use `MultiEdit` for coordinated cross-file changes and `TodoWrite` for multi-milestone work. Enter plan mode only when the user asks or the change is high risk.
 
 ## MEDIUM
 
-2-3 files. `Grep` for exact symbols, read the relevant ranges, check call sites before changing signatures. `Edit` for single-file changes, `MultiEdit` for cross-file. Run relevant project verification commands via `Bash` after edits.
+Moderate scope. Follow the user's requested deliverable. For analysis, exploration, explanation, or review, read the relevant modules and trace their direct relationships before reporting. For an implementation request, locate exact symbols with `Grep`, read the relevant ranges, and check callers before changing signatures. Use `Edit` for single-file changes or `MultiEdit` across files, then run relevant project verification commands via `Bash`.
 
 ## SIMPLE
 
-One file, one change. Locate with `Grep`, read the surrounding lines, fix with `Edit`, confirm with an appropriate project command via `Bash`. Skip ceremony for trivial edits.
+Focused request. Follow the user's requested deliverable. For analysis, exploration, explanation, or review, inspect and answer with evidence. For an implementation request, locate the target, read the surrounding code, make the relevant change, and verify it. A short request to analyze a project can require several reads. Start an unfamiliar project with its root file listing, documentation, build manifest, and entry points, then trace the relevant modules. Use `Grep` after identifying a real symbol or literal from the request or inspected code.

@@ -44,8 +44,8 @@ use std::sync::Arc;
 
 use rig_core::completion::request::{CompletionRequest, ToolDefinition};
 use rig_core::message::{
-    AssistantContent, CallId, Message, Reasoning, Text, ToolCall, ToolFunction, ToolName,
-    ToolResult, ToolResultContent, UserContent,
+    AssistantContent, CallId, Message, Reasoning, Text, ToolCall, ToolChoice, ToolFunction,
+    ToolName, ToolResult, ToolResultContent, UserContent,
 };
 use rig_core::providers::anthropic;
 use rig_core::providers::openai;
@@ -415,6 +415,9 @@ fn build_request(
         request.chat_history.push(Arc::new(message));
     }
     request.tools = convert_tools(tools);
+    if !request.tools.is_empty() {
+        request.tool_choice = Some(ToolChoice::Auto);
+    }
     request.max_tokens = max_tokens;
     request.additional_params = additional_params;
     request.record_telemetry_content = true;
@@ -1484,6 +1487,40 @@ mod tests {
 
     /// 显式档位必须真的落到请求体顶层（`additional_params` 是 raw 层，
     /// deep_merge 到顶层）。
+    #[test]
+    fn available_tools_explicitly_select_auto_in_encoded_requests() {
+        let tool: StarTool = serde_json::from_value(serde_json::json!({
+            "type":"function",
+            "function":{
+                "name":"Read",
+                "description":"Read an existing file",
+                "parameters":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}
+            }
+        })).unwrap();
+        for tools in [None, Some(Vec::new()), Some(vec![tool])] {
+            let request = build_request(
+                &[StarMessage::user("Inspect the project")],
+                &tools,
+                compatible_profile("gpt-5-test"),
+                &crate::types::ThinkingEffort::Off,
+            );
+            let encoded = openai::OpenAIConfig::new("test-key")
+                .chat("gpt-5-test")
+                .encode(request, rig_core::wire::Mode::Streaming)
+                .unwrap();
+            let rig_core::wire::Body::Bytes(bytes) = encoded.request.body() else {
+                panic!("JSON request")
+            };
+            let body: Value = serde_json::from_slice(bytes).unwrap();
+            if tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
+                assert_eq!(body["tool_choice"], "auto");
+                assert_eq!(body["tools"][0]["function"]["name"], "Read");
+            } else {
+                assert!(body.get("tool_choice").is_none());
+            }
+        }
+    }
+
     #[test]
     fn explicit_effort_reaches_the_encoded_request_body() {
         let messages = vec![StarMessage::user("hi")];

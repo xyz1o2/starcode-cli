@@ -170,7 +170,7 @@ pub fn render_matrix_markdown() -> String {
     out.trim_end().to_string()
 }
 
-/// Workflow 段：定位 → 读 → 改 → 验。
+/// Workflow 按任务目标指导分析或实现，工具选择由矩阵推导。
 ///
 /// 这段话以前也是手写的，并且和表格一起漂移过。现在它由矩阵推导：
 /// 定位步骤点名 lexical / structure / exact / file-name 各槽的
@@ -188,6 +188,7 @@ pub fn render_workflow_markdown() -> String {
 
     format!(
         "## Workflow\n\
+         Follow the user's requested deliverable. For analysis, exploration, explanation, or review, locate and read relevant code, trace relationships, and report findings with file references. Editing steps apply to an implementation request.\n\
          1. **Locate** — when you know the rough domain words but not the exact token and you want the\n   \
          most relevant regions across the codebase, call `{ranked}` in default lexical mode: it ranks and fuses matches\n   \
          so you get the important files, not every hit. For exact string/symbol/regex content\n   \
@@ -195,8 +196,8 @@ pub fn render_workflow_markdown() -> String {
          2. **Read** — `{read}` the relevant range; use `{read_batch}` for several known small text files with the same options.\n   \
          Wait for the `{read}` or `{read_batch}` results before preparing edits that depend on them.\n   \
          Batch only independent operations; never batch a read with an edit that depends on its unseen result.\n\
-         3. **Edit** — `{edit_one}` for one change; `{edit_many}` when changes are coupled across sites.\n\
-         4. **Verify** — read project instructions and build/test/lint configuration, choose commands relevant to the changed scope, and run them via `{command}`.\n   \
+         3. **Report or implement** — for analysis and review, report what the inspected code supports and identify unresolved questions. When the user requests changes, use `{edit_one}` for one change or `{edit_many}` when changes are coupled across sites.\n\
+         4. **Verify changes** — for implementation, read project instructions and build/test/lint configuration, choose commands relevant to the changed scope, and run them via `{command}`.\n   \
          Do not assume a language or impose a check-before-test order. Report commands, actual exit codes, scope, and checks not run; never invent a pass for unavailable, unfinished, or unexecuted checks.\n"
     )
 }
@@ -291,6 +292,8 @@ mod tests {
         }
         let workflow = render_workflow_markdown();
         for expected in [
+            "For analysis, exploration, explanation, or review",
+            "Editing steps apply to an implementation request",
             "build/test/lint configuration",
             "via `Bash`",
             "Do not assume a language",

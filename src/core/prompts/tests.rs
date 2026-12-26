@@ -10,6 +10,8 @@ fn test_agent_mode_render() {
 
     let output_thinking = agent_mode::render(true);
     assert!(output_thinking.contains("AGENT MODE"));
+    assert!(output.contains("For analysis and review, discover → read → trace → report"));
+    assert!(output.contains("For a broad project analysis"));
 }
 
 #[test]
@@ -405,6 +407,12 @@ fn test_scope_strategy_loaded_from_file() {
     let template = loader::load_prompt("scope-strategy.md");
     assert!(template.contains("Tight scope"));
     assert!(template.contains("Broad scope"));
+    let embedded = loader::embedded_prompt("scope-strategy.md").unwrap();
+    for line in embedded.lines().filter(|line| line.starts_with("- **")) {
+        assert!(line.contains("analysis or review"), "{line}");
+        assert!(line.contains("For an implementation request"), "{line}");
+    }
+    assert!(!embedded.contains("Editing involves"));
 }
 
 #[test]
@@ -413,6 +421,23 @@ fn test_complexity_strategies_loaded_from_file() {
     assert!(template.contains("## COMPLEX"));
     assert!(template.contains("## MEDIUM"));
     assert!(template.contains("## SIMPLE"));
+    // A short analysis request must retain its deliverable at every complexity level.
+    let embedded = loader::embedded_prompt("complexity-strategies.md").unwrap();
+    for level in ["COMPLEX", "MEDIUM", "SIMPLE"] {
+        let section = embedded
+            .split(&format!("## {level}"))
+            .nth(1)
+            .unwrap()
+            .split("## ")
+            .next()
+            .unwrap();
+        assert!(
+            section.contains("analysis, exploration, explanation, or review"),
+            "{level}"
+        );
+        assert!(section.contains("For an implementation request"), "{level}");
+    }
+    assert!(!embedded.contains("One file, one change."));
 }
 
 #[test]
