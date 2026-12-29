@@ -306,8 +306,8 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | 无 `dontAsk` 模式 | **已修（2026-11-10）**：`ApprovalMode::DontAsk` 独立成档 —— 只读照常放行，其余直接拒（不是 AskUser）；显式 `allow` 规则仍能放行。顺带修掉 `approval_mode_from_str` 把 `dontask` 误当 auto 别名的问题 | ✅ `core/policy/types.rs`、`policy_engine.rs` |
 | Auto 分类器 | 主循环经 `lazy_init` 装配独立分类模型，支持超时、熔断及按身份读取摘要。未配置可用副模型时保留本地规则，无法判定的操作由用户确认，headless 拒绝 | ✅ `src/agent/agent_core.rs:377`、`src/core/auto_mode/wiring.rs`、[Auto 权限说明](07-permissions-and-auto-mode.md) |
 | 命令隔离 | **受限接线（2026-12-22）**：Linux/macOS 的 Bash opt-in 原生包装；失败不自动降级，模型关闭参数被拒。Windows 原生 PowerShell、自定义安全策略及其他子进程不在范围内；不是默认隔离 | `src/core/tools/shell.rs`、`src/core/sandbox/mod.rs::project_command`、[隔离边界](07-permissions-and-auto-mode.md#72-bash-隔离与敏感文件防护) |
-| Managed 配置 | 权限文件候选包含显式文件、全局、项目和本地设置。未见强制优先的 Managed 层 | `src/core/policy/settings_rules.rs:485` |
-| 无 `disableAllHooks` / `allowManagedHooksOnly` | `hooks_maybe_enabled_for_event`（`agent/hooks.rs:36`）只是有无 hook 的短路优化，fail-open，不是策略门控 | ❌ |
+| Managed 配置 | 权限规则仍只有显式/全局/项目/本地层；Hooks 已有显式 managed 层（`STAR_HOOKS_MANAGED_SETTINGS_FILE`，见下） | `src/core/policy/settings_rules.rs:485`、`core/hooks/settings_hooks.rs` |
+| `disableAllHooks` / `allowManagedHooksOnly` | **已实现（2026-12-27）**：managed `disableAllHooks: true` 停用全部 hook；managed `allowManagedHooksOnly: true` 只放行 managed 来源；非 managed `disableAllHooks: true` 不能关闭 managed hook（收紧为 managed-only）。坏 JSON/不可读/非布尔门禁键在真实 PreToolUse 入口 fail-closed 并返回带文件与原因的诊断。`hooks_maybe_enabled_for_event` 仍是独立的 fail-open 短路优化 | ✅ `core/hooks/policy.rs`、`core/hooks/runner.rs::run_with_owner`、`agent/tool_executor.rs`；证据见[第 14 章 §14.7](14-functional-remediation.md) |
 | 无 settings 文件监听 | 纯 300s TTL 缓存；权限规则靠 `reload_permission_rules` 命令式触发 | ❌ `config/settings_manager.rs:337` |
 | 兜底路径丢审批模式 | **已修**：3 处 `unwrap_or_else` 现在都带上真实 `approval_mode`（新增 `StarAgent::policy_approval_mode()` 做枚举转换） | ✅ `ui/services/worker.rs`、`runtime/control_requests.rs`、`agent/skills/editor.rs` |
 | `.star/` 扩展目录 | 已读取 `workflows/` 和自定义代理的 `agent-memory/`。规则、输出风格、主题和按键配置的文件加载仍有缺口 | 见 §5 ④、§7.2 |
@@ -320,6 +320,8 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 | skills / commands / agents 目录 | skills 共用 Star + Claude 兼容 catalog；commands / agents 不因此获得 Claude 目录兼容 | `storage.rs::skill_roots`、`agent/skills/catalog.rs` |
 
 **模型收到的工具集合。** `src/core/tools/tool_registry.rs:156` 缓存全部注册声明。`src/agent/agent_loop.rs:968` 选择本轮工具，`src/agent/agent_llm.rs:221` 把所选集合传入模型请求。短名单包含 `ToolSearch`，默认容量为核心工具数。未选中的动态 MCP 工具可额外追加最多 8 个，已发现工具也有独立配额（`src/agent/tool_routing/helpers.rs:187-331`）。评估 token 成本时应检查实际请求，单看注册表会高估开销。
+
+**Hooks 安全门禁（2026-12-27 实现）。** 配置顺序（低 → 高）为 global（`STAR_CONFIG_DIR`/`~/.star/settings.json`）→ 项目 `.star/settings.json` → 项目 `.star/settings.local.json` → 显式 managed 文件（`STAR_HOOKS_MANAGED_SETTINGS_FILE`）。只有 managed 文件里的 hook 属于 managed 来源；`.star/hooks.json`（`/hooks` store）、plugin hook、子代理/技能定义级 hook 都是非 managed，来源标记是加载时派生且 `#[serde(skip)]`，不会从持久化文件读取。`disableAllHooks` 在所有层按 scalar 覆盖（`null` 视为未设置）：managed 层 `true` 停用全部 hook；非 managed 层 `true` 不能关闭 managed hook，只保留 managed 来源（无 managed hook 时等价全停用）。`allowManagedHooksOnly` 只认 managed 层，非 managed 层写 `false` 不能解除、写 `true` 不生效（避免项目配置屏蔽用户 hook）。两项均未设置且配置可读时保持既有执行行为。受支持设置文件不可读/坏 JSON/根非对象/门禁键类型非法时，真实 PreToolUse 路径 fail-closed：工具不执行、hook 不执行，诊断点明文件、键与原因；`hooks_maybe_enabled_for_event` 的 fail-open 短路语义不变，由真实执行路径拦截。详细验证见[第 14 章 §14.7](14-functional-remediation.md)。
 
 **旧模块引用。** `src/agent/system_prompt_merge.rs`、`src/core/workflow/mod.rs` 和 `src/core/langfuse/client.rs` 在复核的源码树中均不存在，模块入口也未声明它们。项目指令、工作流的维护入口分别为 `src/utils/project_context.rs` 和 `src/core/tools/workflow.rs`。`src/core/bridge/mod.rs` 仅导出 `BridgeConfig`，未启动 WebSocket 监听。
 

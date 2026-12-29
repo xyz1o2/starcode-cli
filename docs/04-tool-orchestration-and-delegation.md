@@ -548,7 +548,7 @@ UI 改进要点：
 
 **TTY 与剩余限制**：本轮没有可靠建立独立 Orca TTY + 隔离配置 + 本地 mock 端到端冒烟，明确记为**人工/PTY TTY 未验证**。TestBackend 验证真实绘制与事件逻辑，但不证明 ConPTY/crossterm 的实际鼠标编码、终端剪贴板或肉眼画面；本地 SSE mock 测试内部隔离 `STAR_CONFIG_DIR`，未调用付费模型，也未修改真实用户配置。详情重新进入按入口策略重置，不持久保存每个任务历史阅读位置；活动任务首次终态仍自动回主会话。退出后遇到终端尺寸改变或主历史实际增删，原 scroll 会由正常渲染范围夹取，不能承诺像素锚点跨重排不变。本轮未跑全量套件，不隐藏或接受 §7.9 的 Windows 五项基线失败，未修改任何 `.snap`、依赖或用户配置，未删除缓存。Bash 审批与 conger→bream 继续暂缓。
 
-#### 7.12 主会话失败交接的直接入口（2026-12-24，低内存定向回归已验收，TTY 与额外边界保留）
+#### 7.12 主会话失败交接的直接入口（2026-12-24 代码已合并；运行验收见 §7.13，TTY 与额外边界保留）
 
 **独立复核与选中缺口**：本轮从 `NotificationQueue::drain_for_next_turn` → `agent_loop` 注入 main 消息并发出 `AgentTaskUpdate` → `runtime/stream_chunks.rs` → `ui/services/stream` → 主聊天卡片/后台选择器追踪。没有预设交接包缺失：现有代码已经保留 Max turns/失败/暂停的原因、partial 有无、未完成范围和详情 Markdown，也已有详情输入续派。真正的入口缺口是 `background_agent_rows()` 排除了所有 Failed 任务，而同组仍有 Running/Background 成员时 `open_agent_view_from_entry()` 固定优先打开运行成员；失败成员既不在可按键选择的行里，也不能由组卡指定打开，用户不得不找 task_id 走命令。
 
@@ -574,3 +574,31 @@ UI 改进要点：
 - `cargo test --lib handoff_selector --locked --offline -- --test-threads=1` **exit 101**：在 lib test 编译/codegen 阶段 `memory allocation of 8388608 bytes failed`、`rustc-LLVM ERROR: out of memory`（进程状态 `0xc0000409`）；测试未开始，实际执行数为 **0**，不是一次“0 tests 通过”。按任务约束不盲目重试、不调整预算或删除缓存。其余 SSE/定向回归、i18n 四类单元测试及真实 TTY 本轮均**未执行**；历史 §7.9–7.11 的通过记录不能当作本轮通过证据。
 
 **待验证与明确边界**：这是一项代码完成但运行验收未完成的最小入口改进，不能宣称用户操作闭环已验证。下一步在可完成 lib test 编译的环境单线程执行上述非零定向测试、`ui::events::input`/stream/store/selector 回归与 i18n 四类测试，再做隔离配置+本地 mock 的真实 TTY 冒烟；无 partial/无快照与暂停剩余预算耗尽时应复核错误回执和草稿保留。Paused 的组头汇总仍有未专门计数的候选（可能显示 completed），`/subagent status <id>` 仍泛列动作、`/subagent converge` 仍要求 ID，本轮没有扩展修复；C 是永久关闭而非请求 main 自动总结。超过 8 行的失败入口仍可能被收起，历史卡片/命令保留；不承诺跨进程选择器恢复。本 child 分支仍为 `xyz1o2/explore-handoff`，保留全部前三轮未提交成果，未合入 `sc-dev-m`，未提交、推送、合并或改 `.snap`；Bash 审批与 conger→bream 继续暂缓。
+
+> 2026-12-27 校正：本段与 §7.11 中“未合入 `sc-dev-m` / child 分支”为当轮工作区实况。此后 `8f4104f`（原 `xyz1o2/explore-handoff` 成果）已是 `sc-dev-m` 历史的一部分：`7e1fedc`（Merge branch `xyz1o2/greet-user` into `sc-dev-m`）的第一父提交即 `8f4104f`；当前本地分支 `xyz1o2/amphipod` 仍指向 `8f4104f`（`xyz1o2/explore-handoff` 已不在本地/远端引用中），`sc-dev-m` 与本地 `main` 均包含该提交。当前 HEAD `e96fb7b` 已包含 §7.9–§7.12 的全部实现与测试代码，运行验收与残余边界见 §7.13。
+
+#### 7.13 `sc-dev-m` 核对与 Linux 隔离环境回归（2026-12-27）
+
+**核对结论（无需重复修改）**：`git merge-base --is-ancestor 8f4104f HEAD` 成功；`sc-dev-m` HEAD 为 `e96fb7b`，工作区干净，未新建 worktree/分支、未 reset/clean/checkout。对主会话子任务通知与后续操作的实际入口逐项核对均为已合入代码：`background_agent_rows()`（`src/ui/state/store/mod.rs`）保留未关闭、非 Bash、带非空 `handoff_summary` 的后台 Failed 行与 Paused 行，8 行上限优先收起失败行；选择器行 `Enter findings · R retry · C close`（`src/ui/components/bg_agent_selector.rs`、`i18n/*.json`）；选择器 `R`/详情 `Alt+R` 走 `ResumeSubagentFromDetail`（`src/ui/events/input/bg_agent.rs`、`src/ui/app/logic.rs::queue_subagent_resume`），有草稿时只提示且不发请求、等待回执时禁止重复 R、审批期间不发续派；空闲 `control_requests::handle_request` 直接 `resume_background_subagent`，主回合忙碌时 `runtime/session.rs::handle_streaming_request` 进入 `DeferredContextAction::ResumeSubagent`，在 `apply_deferred_context_actions` 执行，Shutdown 屏障显式拒绝；草稿只在成功回执且与提交内容一致时清空（失败保留）；同源并发防双跑由 `SubagentTasks::register_with_lineage_checked` 在同锁内原子拒绝；close 成功回执清焦点、移出选择器、退出详情。本轮**未修改任何源码或测试**，只校正本节与 §7.12 文档。
+
+**Linux 隔离回归（WSL Debian 13，cargo/rustc 1.99.1，`--locked --offline` 复用既有 cargo registry，未安装依赖）**：设置 `STAR_CONFIG_DIR=$(mktemp -d /tmp/starcode-config-XXXXXX)` 隔离用户配置；首次 lib test 编译在 Windows 侧 OOM，改用单 job 低 debug 方案一次成功（`CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --lib --no-run`，写入既有 `target/` 缓存，未删除缓存，7m42s，exit 0，产出 `target/debug/deps/starcode_cli-1a97228279471011`，`--list` 为 3635 个测试）。
+
+| 实际命令（均为单线程 `--test-threads=1`） | 实测结果 |
+| --- | --- |
+| `agent::subagent::handoff_tests`（全部，含 `background_explorer_max_turns_delivers_task_notification_to_main_and_main_converges`、`failed_explore_card_opens_in_ui_shows_handoff_and_detail_input_resumes_from_saved_context` 等本地 127.0.0.1 SSE mock） | **11 passed / 0 failed / 0 ignored**，exit 0（25.04s） |
+| `runtime::control_requests::tests::resume_subagent_from_detail_idle_and_deferred_both_launch_from_checkpoint`（本地 SSE mock） | **1 passed / 0 failed / 0 ignored / 3634 filtered out**，exit 0（3.01s） |
+| `ui::events::input::bg_agent::tests` | **8 passed / 0 failed**，exit 0 |
+| `ui::state::store::tests` | **37 passed / 0 failed**，exit 0 |
+| `ui::app::logic::detail_input_action_tests` | **1 passed / 0 failed**，exit 0 |
+| `ui::components::bg_agent_selector::tests` | **10 passed / 0 failed**，exit 0 |
+| `ui::components::agent_task_render::tests` | **17 passed / 0 failed**，exit 0 |
+| `agent::subagent::tasks::tests` | **8 passed / 0 failed**，exit 0 |
+| `agent::subagent::notification::tests` | **12 passed / 0 failed**，exit 0 |
+| `ui::events::mouse::tests` | **42 passed / 0 failed**，exit 0 |
+| `ui::services::stream::tests` | **104 passed / 0 failed**，exit 0 |
+| `core::i18n` 四类词典测试 | **4 passed / 0 failed**，exit 0 |
+| 全量 `--lib -- --test-threads=1`（`STAR_CONFIG_DIR` 临时空目录） | **3619 passed / 9 failed / 7 ignored / 0 filtered out**，exit 101，292.43s（非全绿） |
+
+**全量 9 项失败均与本任务范围无关**：4 项 `ui::components::chat_input::tests::snapshot_*` 为仓库 HEAD 仅追踪 `chat_input_bypass_multiline.snap`、其余 4 个基线缺失，测试按规则自动新建未追踪 `.snap` 后失败（本轮已删除这 4 个未追踪文件，未改任何已追踪 `.snap`）；其余 5 项（`agent::reference_guards::embedded_prompts_only_mention_registered_tools_or_whitelisted_words`，`tool-description-bash.md:29` 反引号 `bash`，既有提交 `192b93e`；3 项 Unix 生命周期 hook 测试 `lifecycle_hooks_isolate_projects_and_close_failed_attempts`、`lifecycle_hooks_freeze_the_current_session_root_for_each_attempt`、`stop_hook_closes_control_before_reporting_the_outcome`；`commands::memory::tests::memory_lives_under_the_project_star_directory` 的 Windows/Linux 路径分隔符差异）中，4 项在 2026-12-25 既有预编译二进制 (`target/debug/deps/starcode_cli-5568efbb1cfa268d`) 上单独复跑同样 exit 101（`lifecycle_hooks_isolate_projects_and_close_failed_attempts` 未单独复跑，与另两项 hook 属同一时序组）。`cargo fmt --all -- --check` 本轮在 WSL 返回 exit 1，仅报既有 `src/agent/agent_tool_process.rs:1412` 排版差异，未格式化或改动该文件。
+
+**未运行边界**：本轮未运行 `cargo check --workspace --all-targets --locked`、clippy、doc tests、Windows 目标构建/测试；未运行真实 TTY/PTY + 本地 mock 端到端冒烟（人工/PTY TTY 仍未验证）；TestBackend / SSE mock 只证明事件、状态、渲染与 runtime 接线，不证明真实终端鼠标编码与肉眼画面。`G:/orca_workspace/starcode/explore-handoff` 目录为空且非 git 仓库，`G:/orca_workspace/starcode/.cargo-target-explore-handoff` 为不完整旧 target，本轮均未使用或删除。Bash 审批与 conger→bream 仍按 owner 要求暂缓，未恢复。`cargo test` 全量运行后再查 `git status` 已确认工作区仅本节改动，无其它未追踪产物。

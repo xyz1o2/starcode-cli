@@ -896,6 +896,7 @@ fn parse_custom_hooks(
                 created_at: 0,
                 updated_at: 0,
                 source: Some("custom-agent-definition".into()),
+                source_kind: None,
                 working_dir: None,
                 matcher: fields.get("matcher").cloned(),
                 once: fields.get("once").is_some_and(|value| value == "true"),

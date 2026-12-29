@@ -82,6 +82,9 @@ impl QuickOpenState {
         let generation = self.search_generation;
         let result_tx = self.result_tx.clone();
         self.search_task = Some(tokio::spawn(async move {
+            // Each keystroke replaces this task. Wait briefly before starting a
+            // full project scan so rapid input only scans the settled query.
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
             let files = search_files(&query, &cwd, max_results).await;
             let _ = result_tx.send(SearchCompletion { generation, files });
         }));
@@ -126,7 +129,7 @@ impl QuickOpenState {
     }
 }
 
-/// Search files with fuzzy matching
+/// Search project files with the shared ignore-aware index.
 pub async fn search_files(
     query: &str,
     cwd: &std::path::Path,
@@ -136,36 +139,30 @@ pub async fn search_files(
         return Vec::new();
     }
 
-    let max_results_arg = max_results.to_string();
-    let output = tokio::process::Command::new("fd")
-        .args(["--type", "f", "--max-results", &max_results_arg, query])
-        .arg(cwd)
-        .kill_on_drop(true)
-        .output()
-        .await;
-
-    match output {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            stdout
-                .lines()
-                .take(max_results)
-                .map(|path| {
-                    let name = std::path::Path::new(path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.to_string());
-                    FileEntry {
-                        path: path.to_string(),
-                        name,
-                        size: String::new(),
-                        modified: String::new(),
-                    }
-                })
-                .collect()
-        }
-        Err(_) => Vec::new(),
-    }
+    let query = query.to_owned();
+    let cwd = cwd.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::ui::services::file_search::FileSearchIndex::scan(&cwd)
+            .search(&query, &cwd)
+            .into_iter()
+            .filter(|path| !path.ends_with('/'))
+            .take(max_results)
+            .map(|path| {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.clone());
+                FileEntry {
+                    path,
+                    name,
+                    size: String::new(),
+                    modified: String::new(),
+                }
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Render quick open dialog
@@ -276,6 +273,40 @@ mod tests {
             size: String::new(),
             modified: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn quick_open_search_works_without_external_fd_and_uses_project_ignores() {
+        let root = tempfile::tempdir().expect("create isolated project");
+        std::fs::create_dir_all(root.path().join("src")).expect("create source directory");
+        std::fs::write(root.path().join("src/alpha helper.rs"), "").expect("create matching file");
+        std::fs::write(root.path().join("src/beta.rs"), "").expect("create non-matching file");
+        std::fs::write(root.path().join(".gitignore"), "ignored/\n").expect("write ignore rule");
+        std::fs::create_dir_all(root.path().join("ignored")).expect("create ignored directory");
+        std::fs::write(root.path().join("ignored/alpha.rs"), "").expect("create ignored match");
+
+        let files = search_files("alpha", root.path(), 20).await;
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "src/alpha helper.rs");
+        assert_eq!(files[0].name, "alpha helper.rs");
+    }
+
+    #[tokio::test]
+    async fn replaced_quick_open_query_is_dropped_before_project_scan() {
+        let root = tempfile::tempdir().expect("create isolated project");
+        std::fs::write(root.path().join("old-query.rs"), "").expect("create old match");
+        std::fs::write(root.path().join("new-query.rs"), "").expect("create new match");
+        let mut state = QuickOpenState::new();
+
+        state.start_search("old".into(), root.path().into(), 20);
+        state.start_search("new".into(), root.path().into(), 20);
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        assert!(state.drain_search_results(true));
+        assert_eq!(state.files.len(), 1);
+        assert_eq!(state.files[0].path, "new-query.rs");
+        assert!(!state.drain_search_results(true));
     }
 
     #[test]

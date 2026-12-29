@@ -35,7 +35,7 @@ const DEFAULT_COMMAND_HOOK_TIMEOUT_SECS: u64 = 600;
 /// 与 `PermissionRuleSet::candidate_files_with_trust` 的列表保持一致 —— 全局
 /// `~/.star/settings.json` 管权限，hooks 不该走另一套，所以这里刻意复制而不是
 /// 复用：两边的取舍不同（那边要 trust 分级，这边只要顺序）。
-fn settings_files(cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn settings_files(cwd: &Path) -> Vec<PathBuf> {
     use crate::core::config::storage::Storage;
     let mut files = Vec::new();
     // 全局层：与 PermissionRuleSet 读同一个路径常量，两边不会各写一遍字符串。
@@ -43,7 +43,26 @@ fn settings_files(cwd: &Path) -> Vec<PathBuf> {
     let star_dir = Storage::new(cwd.to_path_buf()).star_dir();
     files.push(star_dir.join("settings.json"));
     files.push(star_dir.join("settings.local.json"));
+    if let Some(managed) = managed_settings_path() {
+        files.push(managed);
+    }
     files
+}
+
+/// 显式 managed 设置文件（最高优先级，仅此文件里的 hook 属于 managed 来源）。
+/// 未设置时返回 `None`，此时 `allowManagedHooksOnly` 会拒绝全部 hook。
+pub(crate) fn managed_settings_path() -> Option<PathBuf> {
+    std::env::var_os("STAR_HOOKS_MANAGED_SETTINGS_FILE")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty() && !path.to_string_lossy().trim().is_empty())
+}
+
+fn source_kind(path: &Path) -> super::store::SettingsSource {
+    if managed_settings_path().is_some_and(|managed| managed == path) {
+        super::store::SettingsSource::Managed
+    } else {
+        super::store::SettingsSource::Unmanaged
+    }
 }
 
 /// 解析单个 settings 文件里的 `hooks` 段。
@@ -72,6 +91,7 @@ fn parse_settings_file(path: &Path) -> Vec<ManagedHook> {
     };
 
     let mut out = Vec::new();
+    let kind = source_kind(path);
     for (event_name, groups) in events {
         let Some(groups) = groups.as_array() else {
             continue;
@@ -97,7 +117,7 @@ fn parse_settings_file(path: &Path) -> Vec<ManagedHook> {
             };
 
             for handler in handlers {
-                match convert_handler(handler, event.clone(), &matcher, path) {
+                match convert_handler(handler, event.clone(), &matcher, path, kind) {
                     Ok(Some(hook)) => out.push(hook),
                     Ok(None) => {}
                     Err(reason) => {
@@ -125,6 +145,7 @@ fn convert_handler(
     event: ManagedHookEvent,
     matcher: &Option<String>,
     path: &Path,
+    kind: super::store::SettingsSource,
 ) -> Result<Option<ManagedHook>, String> {
     let hook_type = handler
         .get("type")
@@ -194,6 +215,7 @@ fn convert_handler(
         created_at: 0,
         updated_at: 0,
         source: Some(path.display().to_string()),
+        source_kind: Some(kind),
         working_dir: None,
         matcher: matcher.clone(),
         once,
@@ -215,15 +237,22 @@ fn convert_handler(
 /// 按 (event, command) 去重：外部工具明确写了"同一个 handler 在多个 settings 文件里
 /// 定义只跑一次"。
 pub fn load_settings_hooks(cwd: &Path) -> Vec<ManagedHook> {
+    load_settings_hooks_with_source(cwd)
+}
+
+/// 与 `load_settings_hooks` 相同，但按设置文件记录 `source_kind` 供策略门控判定。
+pub(crate) fn load_settings_hooks_with_source(cwd: &Path) -> Vec<ManagedHook> {
     let mut out: Vec<ManagedHook> = Vec::new();
     for path in settings_files(cwd) {
         for hook in parse_settings_file(&path) {
-            let dup = out.iter().any(|existing| {
+            if let Some(existing) = out.iter_mut().find(|existing| {
                 existing.event == hook.event
                     && existing.command == hook.command
                     && existing.args == hook.args
-            });
-            if !dup {
+            }) {
+                // 官方语义：同名 handler 在多个 settings 层出现时，最具体层决定来源信任度。
+                existing.source_kind = hook.source_kind;
+            } else {
                 out.push(hook);
             }
         }

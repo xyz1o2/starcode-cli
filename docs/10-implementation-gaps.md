@@ -45,7 +45,7 @@
 | ID | 状态 | 缺口 | 当前证据 | 验收标准 |
 |---|---|---|---|---|
 | P2-1 | 待做 | settings 文件监听缺失，权限规则只能命令式重载 | `src/core/context/watcher.rs` 只监听索引文件；settings 为 300s TTL 缓存；`ConfigChange` 不在真实注册表 | settings 变更自动触发重载，并发出 `ConfigChange` |
-| P2-2 | 待做 | `disableAllHooks` / `allowManagedHooksOnly` 没有策略门控（两个键均无读取点） | `src/agent/hooks.rs:742` 的 `hooks_maybe_enabled_for_event` 为 fail-open 优化 | 两项配置能真正禁用或限制 hook 来源 |
+| P2-2 | 已修复（2026-12-27） | `disableAllHooks` / `allowManagedHooksOnly` 曾无读取点，限制被静默忽略 | `core/hooks/policy.rs` 解析门禁（global → project → local → `STAR_HOOKS_MANAGED_SETTINGS_FILE`），`list_hooks` 与 `runner.rs::run_with_owner` 过滤 hook 来源，真实 PreToolUse 对坏配置 fail-closed；`hooks_maybe_enabled_for_event` 仍是独立的 fail-open 短路优化；证据见第 14 章 §14.7 | 两项配置能真正禁用或限制 hook 来源，含坏配置诊断与显式 deny 优先 |
 | P2-3 | 待做 | keybindings.json 不支持上下文感知重绑定 | `/keybindings` 仅打印静态速查表（`src/commands/parity/core.rs`） | 文件加载、上下文匹配和冲突诊断可用 |
 | P2-4 | 待做 | statusline 自定义脚本、output style 文件未实现；`cleanupPeriodDays` 未读取（日志回收只看 `STAR_LOG_RETENTION_DAYS`，`src/utils/logging.rs:162-175`；`/output-style` 仅 default/concise/verbose） | `docs/09-compatibility-baseline.md` §7.2 | 对应 settings 生效并有失败边界 |
 | P2-5 | 待做 | idle compaction、Read `allow_large`、plugin `engines` 版本门控未实现（均无读取点） | `docs/09-compatibility-baseline.md` §3/§7 | 达到各自触发或边界语义并有测试 |

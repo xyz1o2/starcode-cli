@@ -545,6 +545,11 @@ pub(crate) async fn run_with_owner(
     once_ledger: Option<&OnceLedger>,
     owner: Option<&OnceLedger>,
 ) -> Result<Vec<HookRunResult>, String> {
+    // 安全门禁在真正执行前统一判定：显式传入的定义级 hook 也走这里，不能只
+    // 依赖 list_hooks 的过滤。配置不可读/不可解析时返回诊断，由受保护动作
+    // （PreToolUse）fail-closed。
+    let decision =
+        super::policy::resolve_hooks_gate(project_root).map_err(|error| error.diagnostic())?;
     // 压缩事件按触发方式匹配，不要把 manual/auto 伪装成工具名传给脚本。
     let compact_args = match event {
         ManagedHookEvent::PreCompact | ManagedHookEvent::PostCompact => context
@@ -562,6 +567,7 @@ pub(crate) async fn run_with_owner(
     let manual_compact = compact_args.is_some() && match_query == Some("manual");
     let selected: Vec<_> = hooks
         .iter()
+        .filter(|h| super::policy::hook_allowed(decision, h))
         .filter(|h| h.enabled && h.event == event)
         // matcher 是外部工具配置带来的过滤条件。`/hooks add` 建的 hook
         // matcher 为 None，即不过滤 —— 保持既有行为不变。
@@ -1219,6 +1225,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             source: None,
+            source_kind: None,
             working_dir: None,
             matcher: None,
             once: false,

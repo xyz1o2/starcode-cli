@@ -874,3 +874,10 @@ cargo test --lib ui:: -- --test-threads=1 \
 最近一次完整 lib 测试除此之外还失败于核心工具指南长度限制、提示词标识符白名单、两项 i18n 字典一致性、流式会话事件顺序，以及 Unicode 截断断言。以上不作为本次配色修复已通过的检查，也不扩展本任务去修改这些功能。
 
 未进行真实交互终端的逐主题人工截图/对比度验收；本轮未执行 release build、clippy、doc test 或全部 integration targets。
+
+
+#### Quick Open project file search (2026-12-27)
+
+Quick Open (`Ctrl+X` then `Shift+P`) reuses the ignore-aware project traversal and ranking from `FileSearchIndex`, without requiring an installed `fd` executable. Scanning runs through `spawn_blocking` outside the keyboard/render path, and the existing generation mechanism drops stale results. Each query now waits 75 ms after the latest keystroke before scanning, allowing rapid edits to cancel pending stale queries before they occupy a blocking worker. Search lists files only, preserves project ignore rules, and retains the existing 20-candidate limit.
+
+Regression coverage enters a query through the real `handle_key_event` path and waits for background results, checking that repository `Cargo.toml` appears. Isolated temporary-project tests check a filename with spaces, `.gitignore` exclusion, and that replacing a query during the 75 ms settling window only publishes the newer query's results. Execution record: `cargo test --lib quick_open --locked --offline -- --test-threads=1` reported **9 passed / 3537 filtered out, exit 0**; `rustfmt --edition 2021 --check src/ui/components/highlight/quick_open.rs src/ui/events/modal_input.rs` exited 0. The Cargo test was name-filtered, not a full-suite pass; the keyboard-path test used the repository cwd, while ignore and stale-query cases used isolated temporary projects. No real TTY/PTY or repository at the 50,000-entry cap was exercised.

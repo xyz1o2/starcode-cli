@@ -950,11 +950,23 @@ impl ToolExecutor {
         if hook_permission == Some(HookPermissionDecision::Deny) {
             return Gate::Closed("Tool execution denied by PreToolUse hook.".into());
         }
+        let policy_error = crate::core::hooks::policy::resolve_hooks_gate(
+            &self
+                .config
+                .session_hook_root()
+                .unwrap_or_else(|_| self.config.target_dir.clone()),
+        )
+        .err();
         // 只读硬编码名单命中 → 策略免问。`read_only: Some(true/false)` 告知
         // 策略引擎这个工具的性质（`is_tool_read_only` 对不认识的名字兜底 false。
         let read_only = Self::is_tool_read_only_static(tool_name);
 
         let Some(bus) = self.message_bus.clone() else {
+            // 没有策略引擎可确认显式 deny 时，坏门禁配置仍必须 fail-closed，
+            // 不能因为缺少总线就退回 Open。
+            if let Some(error) = policy_error {
+                return Gate::Closed(error.diagnostic());
+            }
             return if hook_permission == Some(HookPermissionDecision::Ask) {
                 Gate::Closed(
                     "PreToolUse hook requires confirmation, but no confirmation bus is available."
@@ -1013,8 +1025,16 @@ impl ToolExecutor {
                 .await;
                 return Gate::Closed(format!("Tool execution denied: {}", reason));
             }
-            PolicyDecision::Allow => approved = true,
+            PolicyDecision::Allow => {
+                if let Some(error) = policy_error {
+                    return Gate::Closed(error.diagnostic());
+                }
+                approved = true;
+            }
             PolicyDecision::AskUser => {
+                if let Some(error) = policy_error {
+                    return Gate::Closed(error.diagnostic());
+                }
                 requires_prompt = true;
                 policy_requires_confirmation = check.explicit_rule;
             }
@@ -1201,6 +1221,44 @@ impl ToolExecutor {
         .await
     }
 
+    /// fail-closed 诊断前先查询显式权限拒绝：显式 `deny` 始终高于放行和诊断，
+    /// 但损坏的策略仍必须挡住原本会被允许的动作。
+    async fn fail_closed_diagnostic_or_deny(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        diagnostic: String,
+    ) -> String {
+        if let Some(bus) = &self.message_bus {
+            let check = bus
+                .check_tool_policy_with_context_for(
+                    &FunctionCall {
+                        name: tool_name.to_string(),
+                        args: Some(args.clone()),
+                        read_only: None,
+                    },
+                    None,
+                    self.config.agent_identity.as_deref(),
+                    PermissionHit::None,
+                    self.config.agent_working_dir(),
+                    None,
+                )
+                .await;
+            match check.decision {
+                PolicyDecision::Deny => {
+                    Self::publish_policy_rejection(bus, tool_name, args).await;
+                    return "Tool execution denied by policy.".to_string();
+                }
+                PolicyDecision::DenyWithReason(reason) => {
+                    Self::publish_policy_rejection(bus, tool_name, args).await;
+                    return format!("Tool execution denied: {reason}");
+                }
+                _ => {}
+            }
+        }
+        diagnostic
+    }
+
     async fn pass_gate_with_hook_state(
         &self,
         input: GateInput<'_>,
@@ -1217,6 +1275,22 @@ impl ToolExecutor {
             abort_signal,
         } = input;
         let hook_permission = hook_state.decision;
+        let effective_args_pre = invocation.permission_arguments();
+        let args_pre = effective_args_pre.as_ref().unwrap_or(args);
+        let hook_root = self
+            .config
+            .session_hook_root()
+            .unwrap_or_else(|_| self.config.target_dir.clone());
+        let policy_error = crate::core::hooks::policy::resolve_hooks_gate(&hook_root).err();
+        if let Some(diagnostic) = policy_error.as_ref().map(|error| error.diagnostic()) {
+            if hook_permission == Some(HookPermissionDecision::Deny) {
+                return Gate::Closed("Tool execution denied by PreToolUse hook.".into());
+            }
+            return Gate::Closed(
+                self.fail_closed_diagnostic_or_deny(tool_name, args_pre, diagnostic)
+                    .await,
+            );
+        }
         if hook_permission == Some(HookPermissionDecision::Deny) {
             return Gate::Closed("Tool execution denied by PreToolUse hook.".into());
         }
@@ -1320,8 +1394,16 @@ impl ToolExecutor {
                     .await;
                     return Gate::Closed(format!("Tool execution denied: {}", reason));
                 }
-                PolicyDecision::Allow => approved = true,
+                PolicyDecision::Allow => {
+                    if let Some(diagnostic) = policy_error.as_ref().map(|e| e.diagnostic()) {
+                        return Gate::Closed(diagnostic);
+                    }
+                    approved = true;
+                }
                 PolicyDecision::AskUser => {
+                    if let Some(diagnostic) = policy_error.as_ref().map(|e| e.diagnostic()) {
+                        return Gate::Closed(diagnostic);
+                    }
                     requires_prompt = true;
                     auto_ask_reason = check.ask_reason;
                     if check.explicit_rule {
@@ -1329,6 +1411,8 @@ impl ToolExecutor {
                     }
                 }
             }
+        } else if let Some(diagnostic) = policy_error.as_ref().map(|e| e.diagnostic()) {
+            return Gate::Closed(diagnostic);
         }
 
         // 敏感文件门闸（.env / *.pem / SSH 私钥 / .git-credentials）：即使策略
@@ -3832,7 +3916,735 @@ async fn execute_mcp_dynamic_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::hooks::runner::HookRunContext;
+    use crate::core::hooks::store::ManagedHook;
+    use crate::core::policy::types::{PolicyEngineConfig, PolicyRule};
     use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    /// 隔离全局/项目设置与显式 managed 设置的临时环境。
+    /// 每个用例只写自己的临时目录，绝不读写真实用户配置。
+    struct HooksGateFixture {
+        _guard: crate::core::hooks::policy::HooksEnvGuard,
+        root: tempfile::TempDir,
+        global_dir: tempfile::TempDir,
+        managed_path: std::path::PathBuf,
+        log_path: std::path::PathBuf,
+    }
+
+    impl HooksGateFixture {
+        fn new() -> Self {
+            let guard = crate::core::hooks::policy::HooksEnvGuard::install();
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join(".star")).unwrap();
+            let global_dir = tempfile::tempdir().unwrap();
+            let managed_path = global_dir.path().join("managed-settings.json");
+            let log_path = root.path().join("pretooluse.log");
+            std::env::set_var("STAR_CONFIG_DIR", global_dir.path());
+            std::env::set_var("STAR_HOOKS_MANAGED_SETTINGS_FILE", &managed_path);
+            // 测试进程自身带了一份 HooksGateFixture 全局配置；它只对本进程生效，
+            // 不应被当前工作台的任何配置文件串进隔离用例。
+            std::fs::write(global_dir.path().join("settings.json"), "{}").unwrap();
+            std::fs::write(root.path().join(".star/settings.json"), "{}").unwrap();
+            Self {
+                _guard: guard,
+                root,
+                global_dir,
+                managed_path,
+                log_path,
+            }
+        }
+
+        fn write_global(&self, body: &str) {
+            std::fs::write(self.global_dir.path().join("settings.json"), body).unwrap();
+        }
+
+        fn write_project(&self, name: &str, body: &str) {
+            std::fs::write(self.root.path().join(".star").join(name), body).unwrap();
+        }
+
+        fn write_managed(&self, body: &str) {
+            std::fs::write(&self.managed_path, body).unwrap();
+        }
+
+        fn hook_command(&self, tag: &str) -> String {
+            let log = self.log_path.to_string_lossy().replace('\\', "/");
+            if cfg!(windows) {
+                // shell form 走 `cmd /C`，内层不能再嵌双引号：Rust 传参会转义成
+                // `\"`，cmd 不识别。无引号的 -Command 串配合单引号路径即可。
+                format!("powershell -NoProfile -NonInteractive -Command Add-Content -LiteralPath '{log}' -Value '{tag}'")
+            } else {
+                format!("echo {tag} >> \"{log}\"")
+            }
+        }
+
+        fn hook_args(&self, tag: &str) -> Option<Vec<String>> {
+            if !cfg!(windows) {
+                return None;
+            }
+            let log = self.log_path.to_string_lossy().replace('\\', "/");
+            Some(vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                format!("Add-Content -LiteralPath '{log}' -Value '{tag}'"),
+            ])
+        }
+
+        fn marker_handler(&self, tag: &str) -> Value {
+            let mut handler = serde_json::json!({
+                "type": "command",
+                "command": "powershell"
+            });
+            if let Some(args) = self.hook_args(tag) {
+                handler["args"] = serde_json::json!(args);
+            } else {
+                handler["command"] = serde_json::json!(self.hook_command(tag));
+            }
+            handler
+        }
+
+        fn decision_handler(&self, tag: &str, output: &str) -> Value {
+            let log = self.log_path.to_string_lossy().replace('\\', "/");
+            if cfg!(windows) {
+                serde_json::json!({
+                    "type": "command",
+                    "command": "powershell",
+                    "args": [
+                        "-NoProfile", "-NonInteractive", "-Command",
+                        format!(
+                            "Add-Content -LiteralPath '{log}' -Value '{tag}'; Write-Output '{output}'"
+                        )
+                    ]
+                })
+            } else {
+                serde_json::json!({
+                    "type": "command",
+                    "command": format!(
+                        "echo {tag} >> '{log}'; printf '%s' '{output}'"
+                    )
+                })
+            }
+        }
+
+        fn pretooluse_hooks(&self, tag: &str) -> Value {
+            serde_json::json!({
+                "PreToolUse": [{ "matcher": "CountingTool",
+                    "hooks": [self.marker_handler(tag)] }]
+            })
+        }
+
+        fn pretooluse_settings(&self, tag: &str) -> String {
+            serde_json::json!({ "hooks": self.pretooluse_hooks(tag) }).to_string()
+        }
+
+        fn marker_hook(&self, tag: &str) -> ManagedHook {
+            let handler = self.marker_handler(tag);
+            serde_json::from_value(serde_json::json!({
+                "name": format!("definition-{tag}"),
+                "event": "PreToolUse",
+                "command": handler["command"],
+                "args": handler.get("args"),
+                "timeout_secs": 10,
+                "blocking": false,
+                "enabled": true,
+                "created_at": 0,
+                "updated_at": 0,
+                "matcher": "CountingTool"
+            }))
+            .unwrap()
+        }
+
+        fn install_pretooluse_hook(&self) {
+            self.write_project("settings.json", &self.pretooluse_settings("project"));
+        }
+
+        fn install_plugin_hook(&self) {
+            let plugin_command = self.hook_command("plugin");
+            let extensions = self.root.path().join(".star/extensions");
+            let plugin_root = extensions.join("gate-plugin");
+            let manifest_dir = plugin_root.join(".star-plugin");
+            std::fs::create_dir_all(&manifest_dir).unwrap();
+            std::fs::write(
+                extensions.join("star-extension.json"),
+                serde_json::json!({
+                    "plugins": [{
+                        "name": "gate-plugin",
+                        "source": "test",
+                        "install_type": "test",
+                        "installed_at": 0,
+                        "enabled": true,
+                        "scope": "project"
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                manifest_dir.join("plugin.json"),
+                serde_json::json!({
+                    "name": "gate-plugin",
+                    "hooks": {
+                        "PreToolUse": [{ "command": plugin_command }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        fn log_lines(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn executor_with_policy(
+            &self,
+            mut policy: crate::core::policy::types::PolicyEngineConfig,
+        ) -> (
+            ToolExecutor,
+            Arc<MessageBus>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            let mut rules = policy.rules.take().unwrap_or_default();
+            let has_explicit_deny = rules.iter().any(|rule| {
+                matches!(
+                    rule.decision,
+                    PolicyDecision::Deny | PolicyDecision::DenyWithReason(_)
+                )
+            });
+            if policy.default_decision.is_none() {
+                policy.default_decision = Some(PolicyDecision::Allow);
+            }
+            if !has_explicit_deny {
+                rules.push(PolicyRule {
+                    tool_name: Some("CountingTool".into()),
+                    args_pattern: None,
+                    decision: PolicyDecision::Allow,
+                    priority: Some(100),
+                    modes: None,
+                    allow_redirection: None,
+                });
+            }
+            policy.rules = Some(rules);
+            let bus = Arc::new(MessageBus::new(
+                crate::core::policy::PolicyEngine::new(policy),
+                false,
+            ));
+            let (executor, runs) = self.executor_with_bus(bus.clone());
+            (executor, bus, runs)
+        }
+
+        fn executor_with_engine(
+            &self,
+            engine: crate::core::policy::PolicyEngine,
+        ) -> (ToolExecutor, Arc<std::sync::atomic::AtomicUsize>) {
+            self.executor_with_bus(Arc::new(MessageBus::new(engine, false)))
+        }
+
+        fn executor_with_bus(
+            &self,
+            bus: Arc<MessageBus>,
+        ) -> (ToolExecutor, Arc<std::sync::atomic::AtomicUsize>) {
+            let config = Arc::new(Config::new(crate::core::config::ConfigParameters {
+                target_dir: self.root.path().to_path_buf(),
+                cwd: self.root.path().to_path_buf(),
+                ..Default::default()
+            }));
+            let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let registry = Arc::new(ToolRegistry::new(config.clone()));
+            registry.register_tool(Arc::new(CountingTool { runs: runs.clone() }));
+            let executor = ToolExecutor::new(
+                StarClient::new("", None, None, None, None),
+                registry,
+                Some(bus),
+                config,
+            );
+            (executor, runs)
+        }
+
+        fn executor(
+            &self,
+        ) -> (
+            ToolExecutor,
+            Arc<MessageBus>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            self.executor_with_policy(Default::default())
+        }
+    }
+
+    /// 走真实 PreToolUse 链路：从磁盘加载 hooks（含安全门禁）→ runner 执行 →
+    /// 把 hook 决定写入会话账本 → ToolExecutor 门禁消费决定并执行工具。
+    async fn run_pre_tool_via_real_path(
+        executor: &ToolExecutor,
+        call: &StarToolCall,
+    ) -> ToolResult {
+        let config = executor.config.clone();
+        let mut outcome = match crate::agent::hooks::run_pre_tool_hooks_scoped(
+            &config,
+            "gate test",
+            call,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(reason) => return blocked_tool_result(reason),
+        };
+        match crate::agent::hooks::run_defined_pre_tool_hooks_scoped(
+            &config,
+            &config.subagent_hooks,
+            "gate test",
+            call,
+        )
+        .await
+        {
+            Ok(defined) => outcome.merge(defined),
+            Err(reason) => return blocked_tool_result(reason),
+        }
+        if let Some(decision) = outcome.permission_decision {
+            config.hook_once_ledger.set_permission(&call.id, decision);
+        }
+        executor.execute(call, None, None).await
+    }
+
+    fn blocked_tool_result(reason: String) -> ToolResult {
+        ToolResult {
+            success: false,
+            output: None,
+            error: Some(reason),
+            data: None,
+            llm_content: None,
+        }
+    }
+
+    fn counted_call(id: &str) -> StarToolCall {
+        let mut call = counting_call();
+        call.id = id.to_string();
+        call
+    }
+
+    #[tokio::test]
+    async fn pretooluse_gate_defaults_keep_all_hook_sources_running() {
+        let fixture = HooksGateFixture::new();
+        fixture.write_global(&fixture.pretooluse_settings("global"));
+        fixture.write_project("settings.json", &fixture.pretooluse_settings("project"));
+        fixture.write_managed(&fixture.pretooluse_settings("managed"));
+        fixture.install_plugin_hook();
+        let (executor, _bus, runs) = fixture.executor();
+        let result = run_pre_tool_via_real_path(&executor, &counted_call("defaults")).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let mut lines = fixture.log_lines();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec!["global", "managed", "plugin", "project"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn pretooluse_gate_global_project_precedence_and_non_managed_disable_all() {
+        let fixture = HooksGateFixture::new();
+        fixture.write_global(
+            &json!({
+                "disableAllHooks": true,
+                "hooks": fixture.pretooluse_hooks("global")
+            })
+            .to_string(),
+        );
+        fixture.write_project("settings.json", &fixture.pretooluse_settings("project"));
+        fixture.write_managed(&fixture.pretooluse_settings("managed"));
+
+        // 非 managed 层 disableAllHooks 只收紧到 managed-only：managed hook 仍运行。
+        let (executor, _bus, runs) = fixture.executor();
+        let result = run_pre_tool_via_real_path(&executor, &counted_call("non-managed-true")).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.log_lines(), vec!["managed".to_string()]);
+
+        // 更高优先级 local 层显式 false 覆盖 global true：所有 hook 恢复运行。
+        fixture.write_project("settings.local.json", r#"{"disableAllHooks": false}"#);
+        let (executor, _bus, runs) = fixture.executor();
+        let result = run_pre_tool_via_real_path(&executor, &counted_call("local-false")).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let mut lines = fixture.log_lines();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec!["global", "managed", "managed", "project"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+
+        // 反向：global false + 项目 settings.json true → 项目层 true 生效（仍只跑 managed）。
+        fixture.write_global(
+            &json!({
+                "disableAllHooks": false,
+                "hooks": fixture.pretooluse_hooks("global")
+            })
+            .to_string(),
+        );
+        fixture.write_project(
+            "settings.json",
+            &json!({
+                "disableAllHooks": true,
+                "hooks": fixture.pretooluse_hooks("project")
+            })
+            .to_string(),
+        );
+        std::fs::remove_file(fixture.root.path().join(".star/settings.local.json")).unwrap();
+        let (executor, _bus, runs) = fixture.executor();
+        let result = run_pre_tool_via_real_path(&executor, &counted_call("project-true")).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let mut lines = fixture.log_lines();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec!["global", "managed", "managed", "managed", "project"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn pretooluse_gate_managed_only_restricts_plugin_and_project_hooks() {
+        let fixture = HooksGateFixture::new();
+        fixture.install_plugin_hook();
+        fixture.write_global(&fixture.pretooluse_settings("global"));
+        fixture.write_project("settings.json", &fixture.pretooluse_settings("project"));
+        fixture.write_managed(
+            &json!({
+                "allowManagedHooksOnly": true,
+                "hooks": fixture.pretooluse_hooks("managed")
+            })
+            .to_string(),
+        );
+        let (executor, _bus, runs) = fixture.executor();
+        let result = run_pre_tool_via_real_path(&executor, &counted_call("managed-only")).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.log_lines(), vec!["managed".to_string()]);
+
+        // 非 managed 层的显式 false 不能解除 managed 层的 allowManagedHooksOnly。
+        fixture.write_project("settings.local.json", r#"{"allowManagedHooksOnly": false}"#);
+        let (executor, _bus, runs) = fixture.executor();
+        let result =
+            run_pre_tool_via_real_path(&executor, &counted_call("managed-only-again")).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.log_lines(), vec!["managed", "managed"]);
+
+        // 该键只认 managed 层：用户/项目层写 true 不会收紧（更不能屏蔽用户 hook）。
+        fixture.write_managed(&fixture.pretooluse_settings("managed"));
+        fixture.write_global(
+            &json!({
+                "allowManagedHooksOnly": true,
+                "hooks": fixture.pretooluse_hooks("global")
+            })
+            .to_string(),
+        );
+        let (executor, _bus, runs) = fixture.executor();
+        let result =
+            run_pre_tool_via_real_path(&executor, &counted_call("non-managed-key-ignored")).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let mut lines = fixture.log_lines();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec!["global", "managed", "managed", "managed", "plugin", "project"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn pretooluse_gate_managed_disable_all_overrides_everything() {
+        let fixture = HooksGateFixture::new();
+        fixture.install_plugin_hook();
+        fixture.write_global(&fixture.pretooluse_settings("global"));
+        fixture.write_project("settings.json", &fixture.pretooluse_settings("project"));
+        fixture.write_managed(
+            &json!({
+                "disableAllHooks": true,
+                "hooks": fixture.pretooluse_hooks("managed")
+            })
+            .to_string(),
+        );
+        let (executor, _bus, runs) = fixture.executor();
+        let result =
+            run_pre_tool_via_real_path(&executor, &counted_call("managed-disable-all")).await;
+        assert!(
+            result.success,
+            "disableAllHooks 只停用 hook，不阻止工具执行：{result:?}"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(
+            fixture.log_lines().is_empty(),
+            "managed disableAllHooks 必须停用全部 hook"
+        );
+
+        // 非 managed 层 false 不能恢复被 managed 禁用的 hook。
+        fixture.write_project("settings.local.json", r#"{"disableAllHooks": false}"#);
+        let (executor, _bus, runs) = fixture.executor();
+        let result =
+            run_pre_tool_via_real_path(&executor, &counted_call("managed-disable-all-again")).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(fixture.log_lines().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pretooluse_gate_malformed_and_unreadable_config_fail_closed() {
+        // 1) 类型错误 / 坏 JSON 都必须在真实 PreToolUse 入口被拦下（工具不执行、hook 不执行）。
+        for body in [
+            r#"{"disableAllHooks": "true"}"#,
+            r#"{"allowManagedHooksOnly": 1}"#,
+            "{broken",
+            "[]",
+        ] {
+            let fixture = HooksGateFixture::new();
+            fixture.install_pretooluse_hook();
+            fixture.write_global(body);
+            let (executor, _bus, runs) = fixture.executor();
+            let result = run_pre_tool_via_real_path(&executor, &counted_call("bad-global")).await;
+            assert!(
+                !result.success,
+                "坏配置 {body} 必须 fail-closed：{result:?}"
+            );
+            let error = result.error.clone().unwrap_or_default();
+            let global_settings = fixture.global_dir.path().join("settings.json");
+            assert!(
+                error.contains("fail-closed")
+                    && error.contains(&global_settings.display().to_string())
+                    && (error.contains("disableAllHooks")
+                        || error.contains("allowManagedHooksOnly")
+                        || error.contains("JSON")),
+                "诊断应说明 fail-closed、文件与原因：{error}"
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 0, "失败配置不得执行工具");
+            assert!(fixture.log_lines().is_empty(), "失败配置不得执行任何 hook");
+        }
+
+        // 2) 项目层坏值同样 fail-closed（不只是全局层）。
+        {
+            let fixture = HooksGateFixture::new();
+            fixture.install_pretooluse_hook();
+            fixture.write_project("settings.local.json", r#"{"disableAllHooks": "yes"}"#);
+            let (executor, _bus, runs) = fixture.executor();
+            let result = run_pre_tool_via_real_path(&executor, &counted_call("bad-local")).await;
+            assert!(!result.success, "{result:?}");
+            let error = result.error.unwrap_or_default();
+            assert!(
+                error.contains("fail-closed") && error.contains("disableAllHooks"),
+                "{error}"
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 0);
+            assert!(fixture.log_lines().is_empty());
+        }
+
+        // 3) 不可读的 managed 设置同样 fail-closed（以目录冒充文件，跨平台且不受 root 影响）。
+        {
+            let fixture = HooksGateFixture::new();
+            fixture.install_pretooluse_hook();
+            fixture.write_global(r#"{"disableAllHooks": false}"#);
+            std::fs::create_dir_all(&fixture.managed_path).unwrap();
+            let (executor, _bus, runs) = fixture.executor();
+            let result =
+                run_pre_tool_via_real_path(&executor, &counted_call("unreadable-managed")).await;
+            assert!(!result.success, "不可读配置必须 fail-closed：{result:?}");
+            let error = result.error.unwrap_or_default();
+            assert!(
+                error.contains("fail-closed")
+                    && error.contains("cannot read")
+                    && error.contains(&fixture.managed_path.display().to_string()),
+                "诊断应说明不可读文件：{error}"
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 0);
+            assert!(fixture.log_lines().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_runner_gates_definition_hooks_and_fails_closed_on_bad_config() {
+        let fixture = HooksGateFixture::new();
+        let definition = fixture.marker_hook("definition");
+        let (executor, _bus, runs) = fixture.executor();
+        let _ = runs;
+        let config = executor.config.clone();
+        let call = counted_call("definition");
+        let context = HookRunContext {
+            user_message: "gate test".into(),
+            status: "before_tool".into(),
+            tool_name: Some("CountingTool".into()),
+            tool_arguments: Some("{}".into()),
+            tool_success: None,
+            stop_reason: None,
+            stop_hook_active: false,
+            tool_call_id: Some(call.id.clone()),
+        };
+
+        // 无门禁：定义级 hook 正常执行（它绕过 list_hooks，必须由 runner 放行）。
+        let outcome = crate::agent::hooks::run_defined_pre_tool_hooks_scoped(
+            &config,
+            std::slice::from_ref(&definition),
+            "gate test",
+            &call,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.permission_decision.is_none());
+        assert_eq!(fixture.log_lines(), vec!["definition".to_string()]);
+
+        // managed allowManagedHooksOnly：定义级 hook 是非 managed 来源，跳过。
+        fixture.write_managed(r#"{"allowManagedHooksOnly": true}"#);
+        let _ = crate::agent::hooks::run_defined_pre_tool_hooks_scoped(
+            &config,
+            std::slice::from_ref(&definition),
+            "gate test",
+            &call,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fixture.log_lines(), vec!["definition".to_string()]);
+
+        // 非 managed disableAllHooks 与 managed disableAllHooks 同样跳过。
+        fixture.write_managed("{}");
+        fixture.write_project("settings.json", r#"{"disableAllHooks": true}"#);
+        let _ = crate::agent::hooks::run_defined_pre_tool_hooks_scoped(
+            &config,
+            std::slice::from_ref(&definition),
+            "gate test",
+            &call,
+        )
+        .await
+        .unwrap();
+        fixture.write_managed(r#"{"disableAllHooks": true}"#);
+        let _ = crate::agent::hooks::run_defined_pre_tool_hooks_scoped(
+            &config,
+            std::slice::from_ref(&definition),
+            "gate test",
+            &call,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fixture.log_lines(), vec!["definition".to_string()]);
+
+        // 真正 runner 入口在坏配置下返回带诊断的错误，且不执行 hook。
+        fixture.write_managed("{}");
+        fixture.write_project("settings.json", "{broken");
+        let error = crate::core::hooks::runner::run_defined_hooks_scoped(
+            fixture.root.path(),
+            crate::core::hooks::store::ManagedHookEvent::PreToolUse,
+            &context,
+            std::slice::from_ref(&definition),
+            None,
+        )
+        .await
+        .expect_err("坏门禁配置必须让 runner 返回诊断错误");
+        assert!(error.contains("fail-closed"), "{error}");
+        assert_eq!(fixture.log_lines(), vec!["definition".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn pretooluse_gate_explicit_deny_outranks_managed_hook_allow_and_bypass() {
+        let fixture = HooksGateFixture::new();
+        let allow_output =
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#;
+        fixture.write_managed(
+            &json!({
+                "allowManagedHooksOnly": true,
+                "hooks": {
+                    "PreToolUse": [{ "matcher": "CountingTool",
+                        "hooks": [fixture.decision_handler("managed-allow", allow_output)] }]
+                }
+            })
+            .to_string(),
+        );
+        // 默认模式下显式 deny 规则优先于 managed hook 的 allow。
+        let (executor, _bus, runs) = fixture.executor_with_policy(PolicyEngineConfig {
+            rules: Some(vec![PolicyRule {
+                tool_name: Some("CountingTool".into()),
+                args_pattern: None,
+                decision: PolicyDecision::Deny,
+                priority: Some(100),
+                modes: None,
+                allow_redirection: None,
+            }]),
+            ..Default::default()
+        });
+        let result = run_pre_tool_via_real_path(&executor, &counted_call("deny-wins")).await;
+        assert!(
+            !result.success,
+            "显式 deny 必须优先于 hook allow：{result:?}"
+        );
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("denied by policy")),
+            "{result:?}"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture.log_lines(),
+            vec!["managed-allow".to_string()],
+            "managed hook 的 allow 已执行，但被显式 deny 覆盖"
+        );
+
+        // 即使命中 bypassPermissions，settings 显式 deny 仍高于 hook allow 与 bypass。
+        let mut engine = crate::core::policy::PolicyEngine::new(PolicyEngineConfig {
+            approval_mode: Some(crate::core::policy::types::ApprovalMode::BypassPermissions),
+            ..Default::default()
+        });
+        engine.set_settings_permissions(crate::core::policy::SettingsPermissions {
+            deny: vec![crate::core::policy::PermissionRuleSpec::parse("CountingTool").unwrap()],
+            ..Default::default()
+        });
+        let (executor, runs) = fixture.executor_with_engine(engine);
+        let result = run_pre_tool_via_real_path(&executor, &counted_call("deny-bypass")).await;
+        assert!(
+            !result.success,
+            "settings 显式 deny 必须优先于 bypass：{result:?}"
+        );
+        let error = result.error.unwrap_or_default();
+        assert!(error.contains("denied"), "应返回显式 deny 的诊断：{error}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture.log_lines(),
+            vec!["managed-allow", "managed-allow"],
+            "hook 的 allow 不能覆盖 bypass 下的 settings deny"
+        );
+
+        // 坏配置 + 显式 deny 仍必须阻止工具（诊断可能先于策略检查）。
+        fixture.write_global("{broken");
+        let (executor, _bus, runs) = fixture.executor_with_policy(PolicyEngineConfig {
+            rules: Some(vec![PolicyRule {
+                tool_name: Some("CountingTool".into()),
+                args_pattern: None,
+                decision: PolicyDecision::Deny,
+                priority: Some(100),
+                modes: None,
+                allow_redirection: None,
+            }]),
+            ..Default::default()
+        });
+        let result = run_pre_tool_via_real_path(&executor, &counted_call("deny-broken")).await;
+        assert!(!result.success, "{result:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
 
     /// 搜索范围只相对代理工作目录解析，不能再按进程 cwd 推导一层 include。
     #[tokio::test]

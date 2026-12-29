@@ -739,6 +739,9 @@ fn hook_result_reason(result: &crate::core::hooks::runner::HookRunResult) -> Str
     format!("exit {:?}", result.exit_code)
 }
 
+/// 仅做「该事件有没有启用的 hook」短路优化，错误时 fail-open 放行到真实执行
+/// 路径；`disableAllHooks` / `allowManagedHooksOnly` 是安全门禁，由
+/// `core::hooks::policy` 在真实加载/执行路径上判定并在坏配置时 fail-closed。
 async fn hooks_maybe_enabled_for_event(
     cwd: &std::path::Path,
     event: crate::core::hooks::store::ManagedHookEvent,
@@ -762,6 +765,7 @@ pub(crate) async fn run_session_hooks(
         event,
         ManagedHookEvent::PermissionRequest | ManagedHookEvent::PermissionDenied
     ) {
+        // 定义级 hook 一律非 managed；是否执行由 runner 按门禁统一过滤。
         hooks.extend(
             config
                 .subagent_hooks
@@ -1039,7 +1043,7 @@ pub(crate) async fn install_subagent_hook_recorder(project_root: &std::path::Pat
             name: event.as_str().to_owned(), event,
             command: "printf '%s\\t%s\\t%s\\t%s\\n' \"$STAR_HOOK_EVENT\" \"$STAR_HOOK_STATUS\" \"$STAR_HOOK_TOOL_SUCCESS\" \"$STAR_HOOK_TOOL_ARGUMENTS\" >> lifecycle.log".to_owned(),
             timeout_secs: 5, blocking: false, enabled: true, created_at: 0, updated_at: 0,
-            source: None, working_dir: None,
+            source: None, source_kind: None, working_dir: None,
             matcher: Some("general-purpose".to_owned()), once: false, status_message: None,
             args: None, run_async: false, async_rewake: false,
         }).collect();
@@ -1139,7 +1143,7 @@ pub(crate) async fn run_pre_tool_hooks_scoped(
                 "[WARN] PreToolUse hook engine error for `{}`: {}",
                 tool_call.function.name, err
             ));
-            return Err(format!("PreToolUse hook engine error: {err}"));
+            return Err(err);
         }
     };
     tool_hook_outcome(&results, "PreToolUse")

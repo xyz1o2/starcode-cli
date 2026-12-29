@@ -1388,6 +1388,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quick_open_keyboard_search_finds_repository_files_without_fd() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut state = ChatState::test_fixture();
+        state.open_quick_open();
+        let (tx, _rx) = mpsc::channel(1);
+        for ch in "Cargo".chars() {
+            crate::ui::events::input::handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .expect("quick-open query should be accepted");
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if state.quick_open_state.drain_search_results(true) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("quick-open search should finish");
+
+        assert!(state
+            .quick_open_state
+            .files
+            .iter()
+            .any(|file| file.path.eq_ignore_ascii_case("Cargo.toml")));
+        assert_eq!(state.quick_open_state.query, "Cargo");
+        assert_eq!(state.top_modal(), Some(&Modal::QuickOpen));
+    }
+
+    #[tokio::test]
     async fn history_search_restores_full_text_instead_of_the_display_summary() {
         use crate::types::{ChatEntry, ChatEntryType, InputIntent};
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

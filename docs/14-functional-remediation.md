@@ -21,7 +21,7 @@
 | F9 | P2 | MCP 图片/音频/资源/structuredContent 在包装器丢失 | 待办 | 多类型结果保真、UI/模型输入、不静默空成功 |
 | F10 | P2 | 早期 CLI 未初始化 i18n，列表显示 key 丢服务器名 | 待办 | 独立进程英文/中文 list/status/错误消息 |
 | F11 | P2 | MCP 子命令失败仍退出 0 | 待办 | 真进程错误与成功退出码，不能只看 stderr |
-| F12 | P2 | hook disable/managed-only/if 限制未消费 | 待办 | 来源/条件门控、坏值反馈、保留 once/args |
+| F12 | P2 | hook disable/managed-only/if 限制未消费 | 部分：`disableAllHooks` / `allowManagedHooksOnly` 已实现并验证（§14.7）；handler `if` 仍待办 | 来源/条件门控、坏值反馈、保留 once/args |
 
 ## 14.3 能力边界
 
@@ -89,3 +89,43 @@
 - 不声称全仓、全平台全绿；中间命令失败与未验证平台保留。F7–F12 六项 P2 维持 14.2 待办，没有本轮实现。
 
 下一轮最高价值候选是 F8：MCP 大结果的有界接收、磁盘配额和过期清理，直接影响响应延迟、内存与长期使用稳定性；其次补 F11 子命令真实失败退出码，使自动化调用能准确判断成功。Responses/Gemini 原生链路、内建 Chrome、Windows 原生沙箱仍按 14.3 的能力边界记录。
+
+## 14.7 Hooks 安全门禁实现（`disableAllHooks` / `allowManagedHooksOnly`，2026-12-27）
+
+**范围与作用域**：本轮只实现 `disableAllHooks` 与 `allowManagedHooksOnly` 两项门禁，不新增事件、不改 handler `if`、文件监听、UI 或无关 P2/P3。配置读取顺序沿用现有 settings 加载（低 → 高）：global（`STAR_CONFIG_DIR`/`~/.star/settings.json`）→ 项目 `.star/settings.json` → 项目 `.star/settings.local.json` → 显式 managed 文件（`STAR_HOOKS_MANAGED_SETTINGS_FILE`）。只有 managed 文件解析出的 hook 标为 managed 来源；`.star/hooks.json`（`/hooks` store）、plugin hook、子代理/技能定义级 hook 均为非 managed。来源标记是加载时派生字段（`#[serde(skip)]`），持久化文件里手写 `source_kind` 不会生效。
+
+**生效语义（对齐 Claude Code）**：
+
+- managed 层 `disableAllHooks: true`：停用全部 hook（含 managed）；工具本身照常执行。
+- managed 层 `allowManagedHooksOnly: true`：只执行 managed 来源 hook；用户/项目/plugin/定义级 hook 全部跳过。该键只在 managed 层生效：非 managed 层写 `false` 不能解除，写 `true` 不会反向屏蔽用户 hook。
+- 非 managed 层 `disableAllHooks: true`：不能关闭 managed hook，收紧为只保留 managed 来源；未配置 managed hook 时等价于全停用。更高优先级层的显式布尔值覆盖低层（global < project settings.json < project settings.local.json，managed 显式值最高）；`null` 视为未设置。
+- 两项都未配置且配置可读：`Unrestricted`，保持既有 hook 执行行为不变。
+
+**fail-closed 与诊断**：任一受支持设置文件存在但不可读（权限/IO/目录）、JSON 无法解析或根不是对象、或 `disableAllHooks` / `allowManagedHooksOnly` 不是布尔值/`null` 时，`resolve_hooks_gate` 返回带文件、键与原因的 `HooksGateError::diagnostic()`。真实 PreToolUse 入口（`run_pre_tool_hooks_scoped` → `run_with_owner`）把该错误作为 hook engine 错误向上返回：受保护的工具调用不执行、任何 hook 不执行，诊断进入模型/工具错误文本（用户可见）。`ToolExecutor::pass_gate` / `pass_gate_registryless` 再解析一次门禁作纵深防御（无确认总线时同样 fail-closed）。`hooks_maybe_enabled_for_event`（`agent/hooks.rs`）保持原来的 fail-open 短路优化（`unwrap_or(true)`）；坏配置经它继续进入真实执行路径后由门禁拦截，没有通过翻转该 helper 的错误语义实现。
+
+**显式 deny 优先级**：策略引擎的显式 `deny` 在 `pass_gate*` 中先于 hook 的 `allow`/`ask` 与 bypass 返回；managed hook 的 `allow` 不能放行命中显式 deny 的工具。`permissions.deny`（settings 显式 deny）在 `BypassPermissions` 下仍先于 bypass 生效（由既有策略引擎保证，本轮未改动其顺序）；坏配置场景下工具同样被阻止。
+
+**源码落点**：`src/core/hooks/policy.rs`（门禁解析、优先级与诊断）、`src/core/hooks/settings_hooks.rs`（managed 文件与来源标记）、`src/core/hooks/store.rs`（`list_hooks` 门控、`source_kind` 不落盘）、`src/core/hooks/runner.rs::run_with_owner`（执行前统一过滤，覆盖显式传入的定义级 hook）、`src/agent/hooks.rs`（PreToolUse 诊断透传）、`src/agent/tool_executor.rs`（门禁纵深防御与显式 deny 优先）。
+
+**真实入口回归**：`HooksGateFixture` 用临时 global 目录（`STAR_CONFIG_DIR`）、临时项目 `.star/`、临时 managed 文件（`STAR_HOOKS_MANAGED_SETTINGS_FILE`）和项目 `.star/extensions` 下的 plugin 清单隔离环境；每个用例只写自己的临时目录，不读/改真实用户配置。真实路径为 `run_pre_tool_hooks_scoped` + `run_defined_pre_tool_hooks_scoped`（从磁盘加载 settings/plugin/managed hook 并执行真实 hook 进程）→ 把 hook 决定写入会话账本 → `ToolExecutor::execute` 消费决定并执行 `CountingTool`；hook 用无害 marker 文件与 JSON 输出验收。
+
+**验证（Windows 原生，所有命令带 `--locked --offline`，测试进程 `STAR_CONFIG_DIR` 指向临时空目录）**：
+
+| 实际命令 | 结果 / 退出码 |
+| --- | --- |
+| `cargo test --lib pretooluse_gate -- --test-threads=1` | **6 passed / 0 failed / 0 ignored / 3549 filtered out，exit 0**；覆盖默认无门禁（global/project/managed/plugin 全跑）、global/project 优先级与非 managed disable-all、managed-only vs plugin/project、managed disable-all、坏 JSON/非法类型/不可读 managed fail-closed 与诊断、显式 deny 高于 managed hook allow 与 bypass |
+| `cargo test --lib hook_runner_gates_definition_hooks -- --test-threads=1` | **1 passed / 0 failed / 0 ignored / 3554 filtered out，exit 0**；定义级 hook 无门禁时运行，managed-only / disable-all 下由 runner 过滤，坏配置下 runner 返回 fail-closed 诊断 |
+| `cargo test --lib hook_pretool -- --test-threads=1` | **4 passed / 0 failed，exit 0**（既有 PreToolUse 决定回归） |
+| `cargo test --lib hook_allow_cannot_bypass_policy_deny_or_plan -- --test-threads=1` | **1 passed / 0 failed，exit 0** |
+| `cargo test --lib "commands::hooks::" -- --test-threads=1` | **9 passed / 0 failed，exit 0** |
+| `cargo test --lib "core::hooks::policy::" -- --test-threads=1` | **2 passed / 0 failed，exit 0** |
+| `cargo test --lib "core::i18n::" -- --test-threads=1` | **4 passed / 0 failed，exit 0**（词典未被本次改动破坏） |
+| `cargo test --lib custom_agent_fields_and_hooks_are_parsed_without_shell_execution -- --test-threads=1` | **1 passed / 0 failed，exit 0** |
+| `cargo test --lib "core::hooks::" -- --test-threads=1` | **19 passed / 1 failed / 0 ignored，exit 101**：`core::hooks::runner::tests::invalid_rewrite_never_authorizes_original_arguments`。该既有测试依赖 i18n 已被其他测试初始化（断言的英文 `updatedInput` 来自词典）；单独过滤 `core::hooks::` 时 `t1` 返回 key `hook.invalid_updated_input`，与本轮改动无关（`parse_hook_output` 与词典均未改） |
+| `cargo check --lib --tests --locked --offline` | **exit 0** |
+| `cargo clippy --lib --tests --locked --offline -- -D clippy::await_holding_lock -D clippy::await_holding_refcell_ref` | **exit 0**（仅既有 advisory warnings，新代码无新增） |
+| `cargo fmt --all -- --check` | **exit 1**，仅既有 `src/agent/agent_tool_process.rs:1412` 排版差异；本次改动的 Hooks 文件 `rustfmt --edition 2021` 通过 |
+
+**未验证边界**：仅跑 Windows 原生定向测试；未跑 Linux/macOS、完整 lib 套件、全 workspace/all-targets 或 doctest，历史全量中的快照与 Unix-only 失败不在本轮范围。managed 文件仅支持显式 `STAR_HOOKS_MANAGED_SETTINGS_FILE`，未接系统级默认路径 / MDM / 热重载；`/hooks` UI 展示门禁状态、handler `if`、9 个未注册事件、settings 文件监听均未实现。测试验证 hook 进程、marker 与 JSON 决策以及工具门禁，不证明真实终端渲染。
+
+**HEAD / 分支 / 工作区**：`sc-dev-m`，HEAD `e96fb7b499586f5c3c299394d024b66aa1ac6a3e`；未切换分支、未新建 worktree、未提交/推送/合并。工作区保留任务开始前已有的未提交改动（`docs/04`、`docs/06`、`src/ui/components/highlight/quick_open.rs`、`src/ui/events/modal_input.rs`、`src/agent/skills/loader.rs` 中的 `source_kind` 字段等）；Hooks 门禁改动与其并列未提交。

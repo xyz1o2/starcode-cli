@@ -130,6 +130,13 @@ pub struct ManagedHook {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// 来源分类：来自显式 managed 设置文件的 hook 才是 `Managed`；
+    /// global/project/local settings、`.star/hooks.json` 与 plugin 均为 `Unmanaged`。
+    ///
+    /// 这是加载时派生的信任标记，不落盘也不接受用户配置文件伪造：
+    /// `#[serde(skip)]` 让 `.star/hooks.json` 里手写的 `source_kind` 永远被忽略。
+    #[serde(skip)]
+    pub source_kind: Option<SettingsSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<PathBuf>,
     /// 外部工具的 `matcher`：限定这条 hook 在哪些工具上触发。
@@ -156,6 +163,13 @@ pub struct ManagedHook {
     /// 后台退出码 2 会唤醒当前逻辑回合；不能追溯阻止已执行的工具。
     #[serde(default, rename = "asyncRewake", alias = "async_rewake")]
     pub async_rewake: bool,
+}
+
+/// Hook 配置的信任作用域，决定是否受 `allowManagedHooksOnly` 放行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSource {
+    Managed,
+    Unmanaged,
 }
 
 /// 按外部工具的 matcher 语义判断某条工具事件是否命中。
@@ -360,10 +374,16 @@ pub async fn save_store(project_root: &Path, store: &HookStore) -> Result<(), St
 pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String> {
     let store = load_store(project_root).await?;
     let mut hooks = store.hooks;
+    // 持久化 store 里的 hook 一律是非 managed 来源（屏蔽手写信任字段）。
+    for hook in &mut hooks {
+        hook.source_kind = Some(SettingsSource::Unmanaged);
+    }
 
     // 兼容风格的 hooks：写在 settings.json 的 `hooks` 段里。
     // 只读，不进 `store`，所以 `/hooks add|remove` 动不了它们，用户自己维护。
-    hooks.extend(super::settings_hooks::load_settings_hooks(project_root));
+    hooks.extend(super::settings_hooks::load_settings_hooks_with_source(
+        project_root,
+    ));
 
     for plugin_hook in crate::core::plugins::discover_plugin_hooks(project_root).await? {
         let Some(event) = ManagedHookEvent::parse(&plugin_hook.event) else {
@@ -380,6 +400,7 @@ pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String>
             created_at: 0,
             updated_at: 0,
             source: Some(plugin_hook.source),
+            source_kind: Some(SettingsSource::Unmanaged),
             working_dir: Some(plugin_hook.working_dir),
             matcher: None,
             once: false,
@@ -390,6 +411,9 @@ pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String>
         });
     }
 
+    let decision =
+        super::policy::resolve_hooks_gate(project_root).map_err(|error| error.diagnostic())?;
+    super::policy::apply_hooks_gate(&mut hooks, decision);
     Ok(hooks)
 }
 
@@ -434,6 +458,7 @@ pub async fn add_hook(
         created_at: now,
         updated_at: now,
         source: None,
+        source_kind: Some(SettingsSource::Unmanaged),
         working_dir: None,
         matcher: None,
         once: false,
