@@ -174,6 +174,7 @@ fn build_request(input: &AgentToolFullInput) -> SubAgentRequest {
         parent_messages: Vec::new(),
         parent_pending_context: Vec::new(),
         identity: None,
+        mailbox_name: input.name.clone(),
         parent_depth: input.parent_depth,
         disallowed_tools: Vec::new(),
         allowed_tools: Vec::new(),

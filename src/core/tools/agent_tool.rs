@@ -1,6 +1,6 @@
 use crate::agent::subagent::progress::{emit_to_ui, SubAgentProgressSink};
 use crate::agent::subagent::router::{route_agent_call, AgentRoute};
-use crate::agent::subagent::runner::{default_max_rounds, AsyncSubagentRunner};
+use crate::agent::subagent::runner::AsyncSubagentRunner;
 use crate::core::agents::{
     agent_type_label, AgentToolFullInput, SharedSubAgentRunner, SubAgentErrorKind, SubAgentRequest,
     SubagentType,
@@ -411,13 +411,8 @@ impl ToolInvocation for AgentToolInvocation {
                         })
                     };
 
-                    // 调用方给出的预算优先；未指定时同步/后台共用按类型默认值。
-                    let rounds = request
-                        .max_rounds
-                        .unwrap_or_else(|| default_max_rounds(&request.subagent_type));
-                    let request = request
-                        .with_max_rounds(rounds)
-                        .with_identity(agent_id.clone());
+                    // 预算默认值由 runner 解析；恢复暂停任务时必须保留原始剩余额度。
+                    let request = request.with_identity(agent_id.clone());
 
                     match runner
                         .run_with_progress_and_control(request, Some(sink), signal)

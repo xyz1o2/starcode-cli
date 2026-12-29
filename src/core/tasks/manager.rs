@@ -125,7 +125,11 @@ impl TaskManager {
     /// headless 同样从 Config 取得身份；子代理不能跟随 lead 的 UI 会话切换。
     pub fn task_file_for_config(config: &crate::core::config::Config) -> PathBuf {
         let session = if config.recursion_depth > 0 || config.agent_identity.is_some() {
-            config.session_id().to_string()
+            // 子代理共享运行会话 ID，清单还需包含执行身份，避免兄弟任务整表互相覆盖。
+            config.agent_identity.as_deref().map_or_else(
+                || config.session_id().to_owned(),
+                |identity| format!("{}-agent-{identity}", config.session_id()),
+            )
         } else {
             Self::current_session_id().unwrap_or_else(|| {
                 if config.is_resume_session() {

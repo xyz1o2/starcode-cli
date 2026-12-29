@@ -1412,7 +1412,10 @@ mod tests {
             ) -> std::pin::Pin<
                 Box<
                     dyn std::future::Future<
-                                Output = Result<crate::core::tools::tools::ToolResult, Box<dyn std::error::Error>>,
+                            Output = Result<
+                                crate::core::tools::tools::ToolResult,
+                                Box<dyn std::error::Error>,
+                            >,
                         > + Send
                         + '_,
                 >,

@@ -34,6 +34,8 @@ pub struct SubAgentRequest {
     /// 直接同步调用可显式提供身份；未提供时 runner 生成临时身份。
     /// 设计文档：`docs/03-agent-messaging.md` §6 Phase 3。
     pub identity: Option<String>,
+    /// 消息邮箱的可读别名；实际邮箱始终使用独立任务 ID。
+    pub(crate) mailbox_name: Option<String>,
     /// **发起方**的递归深度 —— 本子代理将落在 `depth + 1`。
     ///
     /// # 为什么必须由调用方显式带上
@@ -101,6 +103,7 @@ impl SubAgentRequest {
             parent_messages: Vec::new(),
             parent_pending_context: Vec::new(),
             identity: None,
+            mailbox_name: None,
             parent_depth: 0,
             disallowed_tools: Vec::new(),
             allowed_tools: Vec::new(),

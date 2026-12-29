@@ -439,6 +439,8 @@ mod tests {
         run("shared-writer", true);
         run("shared-reader", true);
         run("switch", false);
+        run("subagents", false);
+        run("shared-subagents", true);
     }
 
     #[tokio::test]
@@ -470,7 +472,53 @@ mod tests {
             assert_ne!(fallback, TaskManager::task_file_for_workspace(&directory));
             assert_eq!(fallback, TaskManager::current_task_file(&directory));
         }
-        if mode.ends_with("writer") {
+        if mode.ends_with("subagents") {
+            // 复用父会话的原始配置，只变换真实派生时会改变的深度与执行身份。
+            let child_config = |identity: &str| {
+                let mut child = (*config).clone();
+                child.recursion_depth = 1;
+                child.agent_identity = Some(identity.to_owned());
+                Arc::new(child)
+            };
+            let child_a = child_config("child-a");
+            let child_b = child_config("child-b");
+            let todo_a = TodoWriteTool::new(child_a.clone());
+            let todo_b = TodoWriteTool::new(child_b.clone());
+            assert_eq!(todo_a.task_file() == todo_b.task_file(), shared);
+            if !shared {
+                assert_ne!(todo_a.task_file(), path);
+                assert_ne!(todo_b.task_file(), path);
+            }
+            for (tool, content) in [
+                (&todo_a, "child-a first"),
+                (&todo_b, "child-b only"),
+                (&todo_a, "child-a updated"),
+            ] {
+                tool.create_invocation(json!({"todos":[{"content":content,"status":"in_progress","activeForm":"working"}]}))
+                    .unwrap().execute(None, None).await.unwrap();
+            }
+            let output = TaskListTool::new(child_b.clone())
+                .create_invocation(json!({}))
+                .unwrap()
+                .execute(None, None)
+                .await
+                .unwrap();
+            assert_eq!(output.output.contains("child-a updated"), shared);
+            assert_eq!(output.output.contains("child-b only"), !shared);
+            // 主会话切换和同一子代理的新回合都不能改变其既有存储归属。
+            let original_path = todo_a.task_file();
+            TaskManager::set_current_session_id(Some("another-parent-session"));
+            assert_eq!(
+                TodoWriteTool::new(child_config("child-a")).task_file(),
+                original_path
+            );
+            let mut other_session = (*child_b).clone();
+            other_session.session_id = "other-owner".to_owned();
+            assert_eq!(
+                TaskManager::task_file_for_config(&other_session) == todo_b.task_file(),
+                shared
+            );
+        } else if mode.ends_with("writer") {
             tool.create_invocation(payload)
                 .unwrap()
                 .execute(None, None)

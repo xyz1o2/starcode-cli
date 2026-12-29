@@ -27,6 +27,41 @@ use crate::core::agents::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// 看守任务随执行作用域结束，预检失败或 future 被丢弃时也不能遗留轮询任务。
+#[derive(Default)]
+struct RunWatchers(Vec<tokio::task::JoinHandle<()>>);
+
+impl RunWatchers {
+    fn track(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.0.push(handle);
+    }
+}
+
+impl Drop for RunWatchers {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// 外层 future 被丢弃时仍向实际循环传播取消，不能只回收看守器而留下执行任务。
+struct CancelAbandonedExecution {
+    run_exit: Arc<crate::agent::RunExitState>,
+    abort_flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelAbandonedExecution {
+    fn drop(&mut self) {
+        if self.armed {
+            self.run_exit.mark_cancelled();
+            self.abort_flag.store(true, Ordering::SeqCst);
+            self.run_exit.abort_stream.cancel();
+        }
+    }
+}
+
 /// 从子代理本轮生成的会话中读取最终助手正文（排除继承的父会话）。
 fn subagent_final_text(messages: &[crate::types::StarMessage]) -> Option<String> {
     messages.last().and_then(|message| {
@@ -475,7 +510,8 @@ impl StarAgentRunner {
                         checkpoint_saved: false,
                         is_explorer: request.subagent_type == crate::core::agents::SubagentType::Explorer,
                     });
-                    tasks.lock().await.set_handoff(&identity, handoff.clone());
+                    self.finalize_handoff(Some(tasks), &handoff, request.managed_by_async_runner)
+                        .await;
                     let mut err = SubAgentError::new(
                         SubAgentErrorKind::ExecutionFailed,
                         handoff.render_for_main(),
@@ -539,13 +575,13 @@ impl StarAgentRunner {
         let continuing_paused = source_is_paused || request.resume_is_pause_continuation;
 
         let max_rounds = if continuing_paused {
-            let orig_max = request
-                .max_rounds
-                .or(source_max_rounds)
-                .unwrap_or_else(|| default_max_rounds(&request.subagent_type));
+            let orig_max = source_max_rounds
+                .or(request.max_rounds)
+                .unwrap_or_else(|| default_max_rounds(&request.subagent_type))
+                .min(request.max_rounds.unwrap_or(u32::MAX));
             orig_max
                 .saturating_sub(inherited_turns_used)
-                .clamp(1, MAX_SUBAGENT_ROUNDS_CAP)
+                .min(MAX_SUBAGENT_ROUNDS_CAP)
         } else {
             request
                 .max_rounds
@@ -574,10 +610,11 @@ impl StarAgentRunner {
             .lock()
             .ok()
             .and_then(|g| g.clone());
-        let registry_bridge = registry_cancel_opt.map(|cancel_flag| {
+        let mut watchers = RunWatchers::default();
+        if let Some(cancel_flag) = registry_cancel_opt {
             let run_exit = run_exit.clone();
             let pause_flag = registry_pause_flag.clone();
-            tokio::spawn(async move {
+            watchers.track(tokio::spawn(async move {
                 loop {
                     if cancel_flag.load(Ordering::SeqCst) {
                         run_exit.mark_cancelled();
@@ -593,15 +630,15 @@ impl StarAgentRunner {
                     }
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
-            })
-        });
+            }));
+        }
         let _ = &request.pause_flag;
 
         // stop 标志桥接到 run_exit（取消置 cancelled，并取消在途流/退避）。
-        let stop_bridge = stop.as_ref().map(|flag| {
+        if let Some(flag) = stop.as_ref() {
             let flag = flag.clone();
             let run_exit = run_exit.clone();
-            tokio::spawn(async move {
+            watchers.track(tokio::spawn(async move {
                 loop {
                     if flag.load(Ordering::SeqCst) {
                         run_exit.mark_cancelled();
@@ -613,21 +650,21 @@ impl StarAgentRunner {
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-            })
-        });
+            }));
+        }
 
         // 墙钟截止看守：超时只取消流并标记 timed_out，不设置 cancel 标志（两者语义不同）。
         // 保存句柄并在收尾时立即 abort，避免每次运行泄漏一个长 sleep 任务。
-        let wall_clock_guard = {
+        {
             let run_exit = run_exit.clone();
-            tokio::spawn(async move {
+            watchers.track(tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(budget_secs)).await;
                 if !run_exit.is_paused() && !run_exit.was_cancelled() {
                     run_exit.timed_out.store(true, Ordering::SeqCst);
                     run_exit.abort_stream.cancel();
                 }
-            })
-        };
+            }));
+        }
 
         let default_req_budget =
             if request.subagent_type == crate::core::agents::SubagentType::Explorer {
@@ -635,32 +672,31 @@ impl StarAgentRunner {
             } else {
                 DEFAULT_SUBAGENT_REQUEST_BUDGET
             };
+        let total_request_budget = if continuing_paused {
+            resumed_snapshot
+                .as_ref()
+                .map(|s| s.request_budget_total)
+                .filter(|b| *b > 0)
+                .or(request.request_budget)
+                .unwrap_or(default_req_budget)
+                .min(request.request_budget.unwrap_or(u32::MAX))
+        } else {
+            request.request_budget.unwrap_or(default_req_budget)
+        };
         let base_request_budget = if continuing_paused {
-            let total_orig = request.request_budget.unwrap_or_else(|| {
-                resumed_snapshot
-                    .as_ref()
-                    .map(|s| s.request_budget_total)
-                    .filter(|b| *b > 0)
-                    .unwrap_or(default_req_budget)
-            });
             let used = resumed_snapshot
                 .as_ref()
                 .map(|s| s.requests_used)
                 .unwrap_or(0)
                 .max(request.requests_used);
-            total_orig.saturating_sub(used).max(1)
+            total_request_budget.saturating_sub(used)
         } else {
-            request.request_budget.unwrap_or(default_req_budget)
+            total_request_budget
         };
         if let Ok(mut slot) = run_exit.request_budget.lock() {
             *slot = Some(base_request_budget);
         }
-        let total_request_budget_for_snapshot = resumed_snapshot
-            .as_ref()
-            .map(|s| s.request_budget_total)
-            .filter(|b| *b > 0)
-            .unwrap_or(base_request_budget);
-        request.snapshot_request_budget_total = total_request_budget_for_snapshot;
+        request.snapshot_request_budget_total = total_request_budget;
         request.turns_offset_for_snapshot = if continuing_paused {
             inherited_turns_used
         } else {
@@ -740,6 +776,8 @@ impl StarAgentRunner {
             });
             handoff.partial_result = String::new();
             err.message = handoff.render_for_main();
+            self.finalize_handoff(tasks, &handoff, managed_by_async_runner)
+                .await;
             err.handoff = Some(Box::new(handoff));
             return Err(err);
         }
@@ -757,9 +795,8 @@ impl StarAgentRunner {
                 &run_data,
                 false,
             );
-            if let Some(tasks) = tasks {
-                tasks.lock().await.close_input(&identity);
-            }
+            self.finalize_handoff(tasks, &handoff, managed_by_async_runner)
+                .await;
             let mut err = SubAgentError::new(
                 if error.kind == SubAgentErrorKind::RecursionLimitExceeded {
                     SubAgentErrorKind::RecursionLimitExceeded
@@ -771,6 +808,50 @@ impl StarAgentRunner {
             .with_handoff(handoff);
             err.run_data = Box::new(run_data);
             return Err(err);
+        }
+
+        // 恢复只能使用剩余额度；耗尽时直接交接，不能把零预算抬高为一次新请求。
+        if max_rounds == 0 || base_request_budget == 0 {
+            let status = if max_rounds == 0 {
+                HandoffStatus::MaxTurns
+            } else {
+                HandoffStatus::BudgetExhausted
+            };
+            let handoff = make_failed_handoff(
+                status,
+                "Saved subagent budget is exhausted; no new provider request was made".into(),
+                &SubAgentRunData::default(),
+                false,
+            );
+            self.finalize_handoff(tasks, &handoff, managed_by_async_runner)
+                .await;
+            return Err(SubAgentError::new(
+                SubAgentErrorKind::ExecutionFailed,
+                handoff.render_for_main(),
+            )
+            .with_handoff(handoff));
+        }
+
+        // 普通同步入口也要注册邮箱；后台入口的预注册必须保留，不能清掉已投递邮件。
+        let agent_hub = self
+            .agent_hub
+            .clone()
+            .or_else(|| self.config.runtime_agent_hub());
+        if let Some(hub) = &agent_hub {
+            let mut router = hub.lock().await;
+            if router.resolve(&identity).is_none() {
+                router.register_entry(&identity, &identity, request.mailbox_name.clone());
+            }
+            if let Some(cancel) = run_exit
+                .registry_cancel_for_bridge
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+            {
+                router.bind_stop_flag(&identity, cancel);
+            }
+            drop(router);
+            emit_team_snapshot(hub).await;
         }
 
         // 时间预算从真正进入执行（hooks 后、模型前）开始计时，上面预检已秒级完成。
@@ -933,8 +1014,9 @@ impl StarAgentRunner {
             if let Some(tasks) = tasks {
                 tasks.lock().await.close_input(&identity);
             }
-            if let Some(hub) = &self.agent_hub {
+            if let Some(hub) = &agent_hub {
                 hub.lock().await.close_mailbox(&identity);
+                emit_team_snapshot(hub).await;
             }
             lifecycle.child.cancel_pending().await;
 
@@ -969,14 +1051,7 @@ impl StarAgentRunner {
         };
         let inner_outcome = body_result.await;
 
-        if let Some(handle) = stop_bridge {
-            handle.abort();
-        }
-        if let Some(handle) = registry_bridge {
-            handle.abort();
-        }
-
-        wall_clock_guard.abort();
+        drop(watchers);
         // ── 唯一终态 / 暂停裁决点 ──
         let mut run_data = match &inner_outcome {
             Ok(r) => r.run_data.clone(),
@@ -1109,7 +1184,7 @@ impl StarAgentRunner {
             resumed_from: resumed_from.clone(),
             origin_task_id: outer_origin_task_id,
             remaining_turn_budget: if final_status == HandoffStatus::Paused {
-                Some(max_rounds.saturating_sub(run_data.turns_used).max(1))
+                Some(max_rounds.saturating_sub(run_data.turns_used))
             } else {
                 None
             },
@@ -1132,29 +1207,8 @@ impl StarAgentRunner {
 
         // 保证 handoff 详情字段包含暂停不可用原因或快照失败说明，但绝不覆盖已有结论。
         let rendered = handoff.render_for_main();
-        if let Some(tasks) = tasks {
-            if !is_paused {
-                let mut guard = tasks.lock().await;
-                guard.finish(&identity, notification_status_for(&handoff), None);
-                guard.set_handoff(&identity, handoff.clone());
-            }
-            if !managed_by_async_runner {
-                // 同步调用也落盘 `.txt` / `.json`，保证 TaskOutput 与跨进程恢复可读、重启后 close 标记仍生效。
-                if let Some(mut snap) = tasks.lock().await.get(&identity) {
-                    snap.handoff = Some(handoff.clone());
-                    snap.paused = is_paused;
-                    snap.closed = is_paused || snap.closed;
-                    if let Some(parent) = snap.output_file.parent() {
-                        let _ = tokio::fs::create_dir_all(parent).await;
-                    }
-                    let write_res = tokio::fs::write(&snap.output_file, &rendered).await;
-                    if let Err(e) = write_res {
-                        snap.output_error = Some(e.to_string());
-                    }
-                    let _ = snap.persist_final().await;
-                }
-            }
-        }
+        self.finalize_handoff(tasks, &handoff, managed_by_async_runner)
+            .await;
 
         if is_paused {
             run_exit.pause_confirmed.store(true, Ordering::SeqCst);
@@ -1189,6 +1243,52 @@ impl StarAgentRunner {
         let mut err = SubAgentError::new(kind, rendered).with_handoff(handoff);
         err.run_data = Box::new(run_data);
         Err(err)
+    }
+
+    /// 先在短临界区关闭输入并发布状态，再用拥有所有权的快照落盘。
+    /// 暂停不等于永久关闭；早期失败与正常执行共用此收尾路径。
+    async fn finalize_handoff(
+        &self,
+        tasks: Option<&super::tasks::SharedSubagentTasks>,
+        handoff: &SubAgentHandoff,
+        managed_by_async_runner: bool,
+    ) {
+        let Some(tasks) = tasks else {
+            return;
+        };
+        let snapshot = {
+            let mut guard = tasks.lock().await;
+            if handoff.status != HandoffStatus::Paused {
+                guard.finish(&handoff.task_id, notification_status_for(handoff), None);
+            }
+            guard.set_handoff(&handoff.task_id, handoff.clone());
+            guard.get(&handoff.task_id)
+        };
+        // 后台监督器负责自己的输出路径与最终通知；同步入口在此发布可查询记录。
+        if managed_by_async_runner {
+            return;
+        }
+        if let Some(mut snapshot) = snapshot {
+            let rendered = handoff.render_for_main();
+            if let Some(parent) = snapshot.output_file.parent() {
+                if let Err(error) = tokio::fs::create_dir_all(parent).await {
+                    snapshot.output_error = Some(error.to_string());
+                }
+            }
+            if let Err(error) = tokio::fs::write(&snapshot.output_file, rendered).await {
+                snapshot.output_error = Some(error.to_string());
+            }
+            if let Err(error) = snapshot.persist_final().await {
+                snapshot.output_error = Some(match snapshot.output_error {
+                    Some(previous) => format!("{previous}; {error}"),
+                    None => error,
+                });
+            }
+            tasks
+                .lock()
+                .await
+                .set_output_error(&handoff.task_id, snapshot.output_error);
+        }
     }
 
     async fn precheck_request(&self, request: &SubAgentRequest) -> Result<(), SubAgentError> {
@@ -1298,6 +1398,10 @@ impl StarAgentRunner {
         let prior_requests_used = request
             .requests_used
             .max(resumed.as_ref().map(|s| s.requests_used).unwrap_or(0));
+        let origin_task_id = resumed
+            .as_ref()
+            .and_then(|session| session.origin_task_id.clone())
+            .or_else(|| request.resume.clone());
 
         let child_depth = child_depth(request.parent_depth, self.config.recursion_depth)?;
         let mut sub_config = (*self.config).clone();
@@ -1364,19 +1468,25 @@ impl StarAgentRunner {
             install_parent_context(&mut agent, &request);
         }
         agent.bind_abort_handle(Arc::new(AtomicBool::new(false)));
+        let mut cancel_abandoned = CancelAbandonedExecution {
+            run_exit: run_exit.clone(),
+            abort_flag: agent.abort_handle(),
+            armed: true,
+        };
         // 取消/超时/暂停流打断共享同一个 abort_stream token；将取消也同步到 agent 的 abort_flag 轮询器
         // （仅取消和超时触发，暂停只打断流以便在 TurnResult::Error 边界确认暂停，不把任务变 aborted）。
+        let mut stop_watchers = RunWatchers::default();
         {
             let flag = agent.abort_handle();
             let run_exit_for_stop = run_exit.clone();
-            tokio::spawn(async move {
+            stop_watchers.track(tokio::spawn(async move {
                 run_exit_for_stop.abort_stream.cancelled().await;
                 if run_exit_for_stop.was_cancelled()
                     || run_exit_for_stop.timed_out.load(Ordering::SeqCst)
                 {
                     flag.store(true, Ordering::SeqCst);
                 }
-            });
+            }));
         }
         if let Some(tasks) = tasks {
             if let Some(control) = tasks.lock().await.input_control(&session_id) {
@@ -1520,6 +1630,7 @@ impl StarAgentRunner {
         }
         .await;
 
+        cancel_abandoned.armed = false;
         let cancelled_now = run_exit.was_cancelled()
             || agent.abort_handle().load(Ordering::SeqCst)
                 && !run_exit.pause_requested.load(Ordering::SeqCst);
@@ -1543,20 +1654,8 @@ impl StarAgentRunner {
                 .unwrap_or_default();
             (partial, Vec::new())
         };
-        let turns_used = run_exit.turns_used.load(Ordering::SeqCst).max(
-            // 兜底：如果 preflight 阶段即结束（未进入 agent_loop），按本会话非通知 user 消息数估算已完成轮数。
-            session_messages
-                .iter()
-                .filter(|m| {
-                    m.role == "user"
-                        && m.tool_call_id.is_none()
-                        && m.content
-                            .as_deref()
-                            .is_some_and(|c| !c.trim_start().starts_with("<task-notification>"))
-                })
-                .count()
-                .saturating_sub(1) as u32,
-        );
+        // 已继承的用户消息不代表本次执行轮数；循环在安全边界维护实际累计值。
+        let turns_used = run_exit.turns_used.load(Ordering::SeqCst);
 
         // 终态时若请求了暂停但模型已经正常交出了答案，把该答案保留在 partial 中供检查点与续派使用。
         let mut snapshot_saved = false;
@@ -1573,7 +1672,10 @@ impl StarAgentRunner {
             if let Ok(ref mut snap) = snapshot {
                 snap.requests_used = prior_requests_used
                     .saturating_add(run_exit.requests_made.load(Ordering::SeqCst));
-                snap.origin_task_id = request.resume.clone();
+                snap.origin_task_id = origin_task_id;
+                snap.turns_used = request.turns_offset_for_snapshot.saturating_add(turns_used);
+                snap.max_rounds_budget = request.turns_offset_for_snapshot.saturating_add(rounds);
+                snap.request_budget_total = request.snapshot_request_budget_total;
             }
             match snapshot {
                 Ok(snap) => {
@@ -4380,8 +4482,11 @@ impl AsyncSubagentRunner {
     }
 
     /// 邮箱以任务 ID 隔离；可读名仅作别名，重名任务不能消费彼此的消息。
-    fn bind_identity(request: &mut SubAgentRequest, _name: Option<&str>, agent_id: &str) -> String {
+    fn bind_identity(request: &mut SubAgentRequest, name: Option<&str>, agent_id: &str) -> String {
         request.identity = Some(agent_id.to_owned());
+        if let Some(name) = name {
+            request.mailbox_name = Some(name.to_owned());
+        }
         agent_id.to_owned()
     }
 
@@ -4879,7 +4984,8 @@ impl AsyncSubagentRunner {
             }
 
             // 持久化任务终态/暂停记录供跨进程 TaskOutput 查询。
-            if let Some(mut snapshot) = tasks.lock().await.get(&aid) {
+            let snapshot = { tasks.lock().await.get(&aid) };
+            if let Some(mut snapshot) = snapshot {
                 snapshot.status = if is_paused {
                     None
                 } else {

@@ -1085,16 +1085,19 @@ async fn pause_saves_checkpoint_rejects_new_work_and_resume_keeps_budget_and_evi
         last_req.chars().take(500).collect::<String>()
     );
 
-    // 验证剩余轮数预算确实没有重置回 8：快照记录的累计 turns_used 与 max_rounds_budget 满足已用 > 单次新轮数。
+    // 保存原始总预算与累计用量，下一次暂停继续才能继续扣减，不能让零默认值通过。
     let resumed_session =
         super::session::AgentSession::load(config.storage(), "agent-pause-resume-2")
             .await
             .unwrap();
-    assert!(
-        resumed_session.max_rounds_budget < 8,
-        "budget must not reset to original 8 on pause continuation, got {}",
-        resumed_session.max_rounds_budget
+    assert_eq!(resumed_session.max_rounds_budget, 8);
+    assert_eq!(
+        resumed_session.turns_used,
+        pause_handoff.turns_used + h2.turns_used
     );
+    assert_eq!(resumed_session.request_budget_total, 10);
+    assert_eq!(resumed_session.requests_used, 3);
+    assert_eq!(h2.max_rounds, 8 - pause_handoff.turns_used);
     assert_eq!(resumed_session.subagent_type, SubagentType::Explorer);
 
     // 旧任务 ID 不会被并发二次续跑或复活；同一时刻尝试从仍 running 的任务续派应被拒绝。
@@ -2033,4 +2036,396 @@ async fn failed_explore_card_opens_in_ui_shows_handoff_and_detail_input_resumes_
         agent_req_rx.try_recv().is_err(),
         "closed task must never emit a resume request"
     );
+}
+
+#[tokio::test]
+async fn background_output_persistence_failure_notifies_and_releases_task_registry() {
+    let _guard = GlobalConfigGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let config = make_config(dir.path(), Some(vec![])).await;
+    let queue = config.runtime_notification_queue().unwrap();
+    let tasks = config.runtime_subagent_tasks().unwrap();
+    let provider = MockProvider::start(vec![MockStep::HangUntilDisconnect]).await;
+    let runner = AsyncSubagentRunner::new(
+        StarAgentRunner::shared(provider.client("child-model"), config),
+        queue.clone(),
+    );
+    let launch = runner
+        .spawn_background(
+            SubAgentRequest::new("Inspect"),
+            None,
+            "persistence failure".into(),
+            "Agent".into(),
+        )
+        .await;
+    assert!(provider.wait_for_streams(1, Duration::from_secs(10)).await);
+    // 用目录占据终态记录路径，确定性触发文件发布失败。
+    tokio::fs::create_dir_all(launch.output_file.with_extension("json"))
+        .await
+        .unwrap();
+    assert!(tasks.lock().await.request_stop(&launch.agent_id).unwrap());
+    let notifications = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notifications = queue.lock().await.drain_for_next_turn();
+            if !notifications.is_empty() {
+                break notifications;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("persistence failure must still deliver terminal notification");
+    let snapshot = tokio::time::timeout(Duration::from_secs(1), tasks.lock())
+        .await
+        .expect("registry must remain usable")
+        .get(&launch.agent_id)
+        .unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(snapshot.status, Some(NotificationStatus::Killed));
+    assert!(snapshot.output_error.is_some());
+    assert!(notifications[0].result.contains("persistence failed"));
+    assert!(!queue.lock().await.has_inflight());
+}
+
+#[tokio::test]
+async fn sync_precheck_failure_finishes_task_and_stops_watchers() {
+    let _guard = GlobalConfigGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let config = make_config(dir.path(), Some(vec![])).await;
+    let run_exit = Arc::new(crate::agent::RunExitState::default());
+    let runner = StarAgentRunner::new(
+        StarClient::new("local-key", None, None, None, None),
+        config.clone(),
+    );
+    let mut request = SubAgentRequest::new("Inspect")
+        .with_identity("sync-rejected")
+        .with_parent_depth(usize::MAX);
+    request.time_budget_secs = Some(1);
+    request.run_exit = Some(run_exit.clone());
+    let error = runner.run(request).await.unwrap_err();
+    assert!(error.message.contains("recursion"), "{}", error.message);
+    let tasks = config.runtime_subagent_tasks().unwrap();
+    let snapshot = tasks.lock().await.get("sync-rejected").unwrap();
+    assert_eq!(snapshot.status, Some(NotificationStatus::Failed));
+    assert_eq!(snapshot.handoff.unwrap().status, HandoffStatus::Failed);
+    assert!(tasks.lock().await.input_control("sync-rejected").is_none());
+    let stored = super::tasks::SubagentTask::load_final(
+        &config.storage().project_subagent_outputs_dir(),
+        "sync-rejected",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored.status, Some(NotificationStatus::Failed));
+    assert!(stored.handoff.is_some());
+    // 已返回的预检错误不能在原时间预算到期后被遗留看守器改成超时。
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!run_exit.timed_out.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn dropping_sync_execution_propagates_cancel_before_reclaiming_watchers() {
+    let _guard = GlobalConfigGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let config = make_config(dir.path(), Some(vec![])).await;
+    let tasks = config.runtime_subagent_tasks().unwrap();
+    let provider = MockProvider::start(vec![MockStep::HangUntilDisconnect]).await;
+    let run_exit = Arc::new(crate::agent::RunExitState::default());
+    let mut request = SubAgentRequest::new("Inspect").with_identity("dropped-execution");
+    request.run_exit = Some(run_exit.clone());
+    let runner = StarAgentRunner::shared(provider.client("child-model"), config);
+    let execution = tokio::spawn(async move { runner.run(request).await });
+    assert!(provider.wait_for_streams(1, Duration::from_secs(10)).await);
+    execution.abort();
+    assert!(execution.await.unwrap_err().is_cancelled());
+    assert!(run_exit.was_cancelled());
+    assert!(run_exit.abort_stream.is_cancelled());
+    tasks.lock().await.close_task("dropped-execution").unwrap();
+}
+
+async fn pause_sync_with_budget(
+    config: &Arc<Config>,
+    provider: &MockProvider,
+    id: &str,
+) -> crate::core::agents::SubAgentHandoff {
+    let runner = StarAgentRunner::shared(provider.client("child-model"), config.clone());
+    let mut request = SubAgentRequest::new("Read step1.rs and report the evidence")
+        .with_subagent_type(SubagentType::Explorer)
+        .with_identity(id)
+        .with_max_rounds(8);
+    request.request_budget = Some(10);
+    request.time_budget_secs = Some(20);
+    let execution = tokio::spawn(async move { runner.run(request).await });
+    assert!(provider.wait_for_streams(2, Duration::from_secs(10)).await);
+    assert!(config
+        .runtime_subagent_tasks()
+        .unwrap()
+        .lock()
+        .await
+        .request_pause(id)
+        .unwrap());
+    let error = tokio::time::timeout(Duration::from_secs(10), execution)
+        .await
+        .expect("sync pause must finish")
+        .unwrap()
+        .unwrap_err();
+    let handoff = *error.handoff.unwrap();
+    assert_eq!(handoff.status, HandoffStatus::Paused);
+    handoff
+}
+
+#[tokio::test]
+async fn sync_paused_task_resumes_with_saved_remaining_budgets() {
+    let _guard = GlobalConfigGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("step1.rs"),
+        "pub fn step1() {} // SAVED_EVIDENCE",
+    )
+    .unwrap();
+    let config = make_config(dir.path(), Some(vec!["Read".into()])).await;
+    let provider = MockProvider::start(vec![
+        MockStep::ToolCalls(vec![("Read", r#"{"file_path":"step1.rs"}"#)]),
+        MockStep::HangUntilDisconnect,
+        MockStep::Text("Completed continuation from saved evidence.".into()),
+    ])
+    .await;
+    let paused = pause_sync_with_budget(&config, &provider, "sync-paused").await;
+    let saved = super::session::AgentSession::load(config.storage(), "sync-paused")
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            saved.turns_used,
+            saved.max_rounds_budget,
+            saved.request_budget_total
+        ),
+        (2, 8, 10)
+    );
+    let stored = super::tasks::SubagentTask::load_final(
+        &config.storage().project_subagent_outputs_dir(),
+        "sync-paused",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(stored.paused && !stored.closed && stored.status.is_none());
+    // 走 Agent 工具的真实同步恢复入口，不能在路由层把未传的预算填成默认值。
+    let tool = crate::core::tools::agent_tool::AgentTool::new(StarAgentRunner::shared(
+        provider.client("child-model"),
+        config.clone(),
+    ));
+    let result = tool
+        .create_invocation(serde_json::json!({
+            "description":"continue evidence", "prompt":"Continue only the remaining scope",
+            "resume":"sync-paused", "background":false,
+        }))
+        .unwrap()
+        .execute(None, None)
+        .await
+        .unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    let data = result.data.unwrap();
+    assert_eq!(data["handoff"]["max_rounds"], 8 - paused.turns_used);
+    assert_eq!(data["handoff"]["request_budget"], 8);
+    let resumed_id = data["agent_id"].as_str().unwrap();
+    let resumed = super::session::AgentSession::load(config.storage(), resumed_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            resumed.turns_used,
+            resumed.max_rounds_budget,
+            resumed.request_budget_total
+        ),
+        (3, 8, 10)
+    );
+    assert_eq!(resumed.requests_used, 3);
+    assert!(provider
+        .bodies()
+        .await
+        .last()
+        .unwrap()
+        .to_string()
+        .contains("SAVED_EVIDENCE"));
+}
+
+#[tokio::test]
+async fn exhausted_pause_budget_never_grants_an_extra_provider_request() {
+    let _guard = GlobalConfigGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let config = make_config(dir.path(), Some(vec![])).await;
+    let provider =
+        MockProvider::start(vec![MockStep::Text("Unexpected extra request".into())]).await;
+    let tasks = config.runtime_subagent_tasks().unwrap();
+    for (id, turns_used, requests_used, expected) in [
+        ("turns-exhausted", 8, 2, HandoffStatus::MaxTurns),
+        ("requests-exhausted", 2, 10, HandoffStatus::BudgetExhausted),
+    ] {
+        let mut saved = super::session::AgentSession::new(
+            config.storage(),
+            id.into(),
+            SubagentType::Explorer,
+            vec![StarMessage::user("Original scope")],
+            Vec::new(),
+        )
+        .unwrap();
+        saved.turns_used = turns_used;
+        saved.max_rounds_budget = 8;
+        saved.request_budget_total = 10;
+        saved.requests_used = requests_used;
+        saved.save_checkpoint(config.storage()).await.unwrap();
+        {
+            let mut guard = tasks.lock().await;
+            guard.register(
+                id,
+                "paused source".into(),
+                dir.path().join(format!("{id}.txt")),
+            );
+            assert!(guard.mark_paused(id));
+        }
+        let mut request = SubAgentRequest::new("Continue saved scope")
+            .with_subagent_type(SubagentType::Explorer)
+            .with_identity(format!("{id}-continued"));
+        request.resume = Some(id.into());
+        let result = StarAgentRunner::new(provider.client("child-model"), config.clone())
+            .run(request)
+            .await
+            .unwrap_err();
+        assert_eq!(result.handoff.unwrap().status, expected);
+    }
+    assert_eq!(provider.stream_count().await, 0);
+    assert_eq!(provider.non_stream_count().await, 0);
+}
+
+#[tokio::test]
+async fn repeated_pauses_preserve_original_budget_and_count_only_new_turns() {
+    let _guard = GlobalConfigGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("step1.rs"), "pub fn step1() {}").unwrap();
+    let config = make_config(dir.path(), Some(vec!["Read".into()])).await;
+    let tasks = config.runtime_subagent_tasks().unwrap();
+    let provider = MockProvider::start(vec![
+        MockStep::ToolCalls(vec![("Read", r#"{"file_path":"step1.rs"}"#)]),
+        MockStep::HangUntilDisconnect,
+        MockStep::ToolCalls(vec![("Read", r#"{"file_path":"step1.rs"}"#)]),
+        MockStep::HangUntilDisconnect,
+        MockStep::Text("Completed after two pauses.".into()),
+    ])
+    .await;
+    let mut previous = None;
+    for (id, expected_total) in [("pause-first", 2), ("pause-second", 4)] {
+        let mut request = SubAgentRequest::new("Read step1.rs and report")
+            .with_subagent_type(SubagentType::Explorer)
+            .with_identity(id);
+        request.resume = previous;
+        request.time_budget_secs = Some(20);
+        if request.resume.is_none() {
+            request.max_rounds = Some(8);
+            request.request_budget = Some(10);
+        }
+        let runner = StarAgentRunner::shared(provider.client("child-model"), config.clone());
+        let execution = tokio::spawn(async move { runner.run(request).await });
+        assert!(
+            provider
+                .wait_for_streams(expected_total, Duration::from_secs(10))
+                .await
+        );
+        assert!(tasks.lock().await.request_pause(id).unwrap());
+        let error = tokio::time::timeout(Duration::from_secs(10), execution)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.handoff.unwrap().status, HandoffStatus::Paused);
+        let saved = super::session::AgentSession::load(config.storage(), id)
+            .await
+            .unwrap();
+        assert_eq!(saved.turns_used, expected_total as u32);
+        assert_eq!(saved.max_rounds_budget, 8);
+        assert_eq!(saved.request_budget_total, 10);
+        previous = Some(id.to_owned());
+    }
+    let mut request = SubAgentRequest::new("Conclude using prior evidence")
+        .with_subagent_type(SubagentType::Explorer)
+        .with_identity("pause-concluded");
+    request.resume = previous;
+    let result = StarAgentRunner::new(provider.client("child-model"), config.clone())
+        .run(request)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.handoff.unwrap().origin_task_id.as_deref(),
+        Some("pause-first")
+    );
+    let saved = super::session::AgentSession::load(config.storage(), "pause-concluded")
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            saved.turns_used,
+            saved.max_rounds_budget,
+            saved.request_budget_total
+        ),
+        (5, 8, 10)
+    );
+    assert_eq!(saved.requests_used, 5);
+    assert_eq!(saved.origin_task_id.as_deref(), Some("pause-first"));
+}
+
+#[tokio::test]
+async fn sync_agent_tool_registers_name_and_id_then_closes_mailbox() {
+    let _guard = GlobalConfigGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let config = make_config(dir.path(), Some(vec![])).await;
+    let hub = config.runtime_agent_hub().unwrap();
+    let tasks = config.runtime_subagent_tasks().unwrap();
+    let provider = MockProvider::start(vec![MockStep::HangUntilDisconnect]).await;
+    let tool = crate::core::tools::agent_tool::AgentTool::new(StarAgentRunner::shared(
+        provider.client("child-model"),
+        config,
+    ));
+    let invocation = tool
+        .create_invocation(serde_json::json!({
+            "description":"inspect evidence", "prompt":"Inspect", "name":"sync-researcher",
+            "background":false, "max_rounds":3,
+        }))
+        .unwrap();
+    let execution = tokio::spawn(async move {
+        invocation
+            .execute(None, None)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    assert!(provider.wait_for_streams(1, Duration::from_secs(10)).await);
+    let id = tasks
+        .lock()
+        .await
+        .list()
+        .into_iter()
+        .find(|task| task.is_executing())
+        .unwrap()
+        .task_id;
+    {
+        let mut router = hub.lock().await;
+        assert_eq!(router.resolve("sync-researcher"), Some(id.clone()));
+        assert_eq!(router.resolve(&id), Some(id.clone()));
+        assert!(matches!(
+            router.deliver(
+                crate::agent::messaging::AgentMessage::new("lead", "Follow-up evidence", "update"),
+                "sync-researcher",
+                "lead",
+            ),
+            crate::agent::messaging::Delivery::Delivered { .. }
+        ));
+    }
+    assert!(tasks.lock().await.request_stop(&id).unwrap());
+    tokio::time::timeout(Duration::from_secs(10), execution)
+        .await
+        .expect("sync stop must finish")
+        .unwrap()
+        .unwrap();
+    let router = hub.lock().await;
+    assert!(router.resolve(&id).is_none());
+    assert!(router.resolve("sync-researcher").is_none());
 }
