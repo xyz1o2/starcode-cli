@@ -144,6 +144,48 @@ pub fn load(provider_id: &str) -> Option<CachedModels> {
     hit
 }
 
+fn find_model_info_from(
+    path: &Path,
+    model: &str,
+    preferred_provider: Option<&str>,
+) -> Option<(String, ModelInfo)> {
+    let cache = read_all(path);
+    let mut matches: Vec<_> = cache
+        .providers
+        .iter()
+        .filter_map(|(bucket, entry)| {
+            entry
+                .models
+                .iter()
+                .find(|candidate| candidate.id == model)
+                .map(|candidate| (bucket.clone(), candidate.clone()))
+        })
+        .collect();
+    matches.sort_by(|left, right| left.0.cmp(&right.0));
+    if let Some(preferred) = preferred_provider {
+        if let Some(found) = matches.iter().find(|(bucket, _)| bucket == preferred) {
+            return Some(found.clone());
+        }
+        if let Some(found) = matches
+            .iter()
+            .find(|(_, model)| model.provider == preferred)
+        {
+            return Some(found.clone());
+        }
+    }
+    matches.into_iter().next()
+}
+
+/// In a process that has not refreshed `/models`, the provider id and the model
+/// cache bucket can use different names. Find the model's cached declaration
+/// across buckets, preferring the exact provider bucket when available.
+pub fn find_model_info(
+    model: &str,
+    preferred_provider: Option<&str>,
+) -> Option<(String, ModelInfo)> {
+    find_model_info_from(&cache_path(), model, preferred_provider)
+}
+
 /// 同 `load`，但缓存文件路径由调用方指定。
 ///
 /// 给"先用缓存填 UI"这类路径用：那里需要在发请求之前同步读一次，
@@ -375,6 +417,24 @@ mod tests {
         // 刚写完，年龄必然很小；只断言"不是垃圾值"，避免依赖时钟精度。
         assert!(hit.age_secs < 60, "age_secs was {}", hit.age_secs);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn model_lookup_can_fall_back_across_provider_buckets() {
+        let path = temp_path("cross-bucket-model");
+        let _ = std::fs::remove_file(&path);
+        let model = ModelInfo::new("shared-model", "provider-name").with_supports_reasoning(true);
+        save_to(&path, "provider-id", &[model]).unwrap();
+
+        let (bucket, found) =
+            find_model_info_from(&path, "shared-model", Some("provider-id")).expect("exact bucket");
+        assert_eq!(bucket, "provider-id");
+        assert_eq!(found.supports_reasoning, Some(true));
+
+        let (bucket, _) =
+            find_model_info_from(&path, "shared-model", Some("different-id")).expect("fallback");
+        assert_eq!(bucket, "provider-id");
         let _ = std::fs::remove_file(&path);
     }
 

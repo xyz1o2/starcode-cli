@@ -308,13 +308,26 @@ fn compatible_dialect(profile: &ProviderProfile<'_>, model: &str) -> ThinkingDia
     openai_dialect(profile, model)
 }
 
+fn provider_reasoning_capability(
+    profile: &ProviderProfile<'_>,
+    model: &str,
+) -> Option<crate::agent::model_catalog::ReasoningCapability> {
+    let mut keys = Vec::with_capacity(2);
+    if let Some(provider_id) = profile.provider_id {
+        keys.push(provider_id);
+    }
+    if let Some(provider_name) = profile.provider_name {
+        if !keys.contains(&provider_name) {
+            keys.push(provider_name);
+        }
+    }
+    crate::agent::model_catalog::reasoning_capability_for_keys(&keys, model)
+}
+
 fn openai_dialect(profile: &ProviderProfile<'_>, model: &str) -> ThinkingDialect {
-    let supported = crate::agent::model_catalog::reasoning_capability_for(
-        profile.provider_id.or(profile.provider_name),
-        profile.model,
-    )
-    .map(|capability| capability.supported)
-    .unwrap_or_else(|| crate::core::config::models::is_thinking_model(model));
+    let supported = provider_reasoning_capability(profile, profile.model)
+        .map(|capability| capability.supported)
+        .unwrap_or_else(|| crate::core::config::models::is_thinking_model(model));
     if supported {
         ThinkingDialect::OpenAiEffort
     } else {
@@ -385,11 +398,8 @@ fn supports_xhigh(kind: ProviderKind, model: &str) -> bool {
 /// 有白名单时优先选择不超过请求的最高档，只有更高档时取最低可用档。
 fn effective_word(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -> &'static str {
     let requested = effort_word(effort);
-    let declared = crate::agent::model_catalog::reasoning_capability_for(
-        profile.provider_id.or(profile.provider_name),
-        profile.model,
-    )
-    .map(|capability| capability.efforts);
+    let declared =
+        provider_reasoning_capability(profile, profile.model).map(|capability| capability.efforts);
     if let Some(declared) = declared.filter(|efforts| !efforts.is_empty()) {
         let mut lowest = None;
         let mut selected = None;

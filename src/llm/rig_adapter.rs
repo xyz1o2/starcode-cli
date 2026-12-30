@@ -415,7 +415,13 @@ fn build_request(
         request.chat_history.push(Arc::new(message));
     }
     request.tools = convert_tools(tools);
-    if !request.tools.is_empty() {
+    // `auto` is the default on official protocols, but several self-hosted
+    // OpenAI-compatible gateways reject an explicit `tool_choice` field. Keep
+    // the explicit value for native providers and let compatible endpoints use
+    // their server default.
+    if !request.tools.is_empty()
+        && !matches!(profile.kind, crate::llm::thinking::ProviderKind::Compatible)
+    {
         request.tool_choice = Some(ToolChoice::Auto);
     }
     request.max_tokens = max_tokens;
@@ -543,13 +549,14 @@ fn extract_response(contents: &[AssistantContent]) -> CompletionResult {
     }
 
     let mut prefix = ThinkingPrefix::default();
+    let original_text = std::mem::take(&mut text);
     for event in prefix
-        .push(std::mem::take(&mut text))
+        .push(original_text)
         .into_iter()
         .chain(prefix.finish())
     {
         match event {
-            LlmEvent::TextChunk(body) => text = body,
+            LlmEvent::TextChunk(body) => text.push_str(&body),
             LlmEvent::ReasoningChunk(trace) => reasoning.push_str(&trace),
             _ => unreachable!(),
         }
@@ -1468,6 +1475,16 @@ mod tests {
         }
     }
 
+    fn openai_profile<'a>(model: &'a str) -> crate::llm::thinking::ProviderProfile<'a> {
+        crate::llm::thinking::ProviderProfile {
+            kind: crate::llm::thinking::ProviderKind::OpenAi,
+            model,
+            base_url: Some("http://127.0.0.1:1/v1"),
+            provider_name: None,
+            provider_id: None,
+        }
+    }
+
     /// 把 `build_request` 的结果编成 rig 的请求体 JSON。
     fn encoded_body(
         messages: &[StarMessage],
@@ -1488,6 +1505,33 @@ mod tests {
     /// 显式档位必须真的落到请求体顶层（`additional_params` 是 raw 层，
     /// deep_merge 到顶层）。
     #[test]
+    fn thinking_prefix_preserves_leading_text_and_extracts_reasoning() {
+        let result = extract_response(&[
+            AssistantContent::Text(Text::new("  leading".to_string())),
+            AssistantContent::Text(Text::new(" answer".to_string())),
+        ]);
+        assert_eq!(result.text, "  leading answer");
+
+        let mut prefix = ThinkingPrefix::default();
+        let mut body = String::new();
+        let mut trace = String::new();
+        for event in prefix
+            .push(" <thi".to_string())
+            .into_iter()
+            .chain(prefix.push("nk>思考</think>正文".to_string()))
+            .chain(prefix.finish())
+        {
+            match event {
+                LlmEvent::TextChunk(text) => body.push_str(&text),
+                LlmEvent::ReasoningChunk(text) => trace.push_str(&text),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(trace, "思考");
+        assert_eq!(body, "正文");
+    }
+
+    #[test]
     fn available_tools_explicitly_select_auto_in_encoded_requests() {
         let tool: StarTool = serde_json::from_value(serde_json::json!({
             "type":"function",
@@ -1497,13 +1541,17 @@ mod tests {
                 "parameters":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}
             }
         })).unwrap();
-        for tools in [None, Some(Vec::new()), Some(vec![tool])] {
+        for (profile, explicit) in [
+            (openai_profile("gpt-5-test"), true),
+            (compatible_profile("gpt-5-test"), false),
+        ] {
             let request = build_request(
                 &[StarMessage::user("Inspect the project")],
-                &tools,
-                compatible_profile("gpt-5-test"),
+                &Some(vec![tool.clone()]),
+                profile,
                 &crate::types::ThinkingEffort::Off,
             );
+            assert_eq!(request.tool_choice.is_some(), explicit);
             let encoded = openai::OpenAIConfig::new("test-key")
                 .chat("gpt-5-test")
                 .encode(request, rig_core::wire::Mode::Streaming)
@@ -1512,13 +1560,44 @@ mod tests {
                 panic!("JSON request")
             };
             let body: Value = serde_json::from_slice(bytes).unwrap();
-            if tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
+            if explicit {
                 assert_eq!(body["tool_choice"], "auto");
                 assert_eq!(body["tools"][0]["function"]["name"], "Read");
             } else {
                 assert!(body.get("tool_choice").is_none());
             }
         }
+
+        let openai_request = build_request(
+            &[StarMessage::user("Inspect")],
+            &None,
+            openai_profile("gpt-5-test"),
+            &crate::types::ThinkingEffort::Off,
+        );
+        assert!(openai_request.tool_choice.is_none());
+
+        let anthropic_request = build_request(
+            &[StarMessage::user("Inspect")],
+            &Some(vec![tool]),
+            crate::llm::thinking::ProviderProfile {
+                kind: crate::llm::thinking::ProviderKind::Anthropic,
+                model: "claude-sonnet-4-20250514",
+                base_url: Some("http://127.0.0.1:1/v1"),
+                provider_name: None,
+                provider_id: None,
+            },
+            &crate::types::ThinkingEffort::Off,
+        );
+        assert_eq!(anthropic_request.tool_choice, Some(ToolChoice::Auto));
+        let encoded = anthropic::AnthropicConfig::new("test-key")
+            .completion("claude-sonnet-4-20250514")
+            .encode(anthropic_request, rig_core::wire::Mode::Unary)
+            .unwrap();
+        let rig_core::wire::Body::Bytes(bytes) = encoded.request.body() else {
+            panic!("JSON request")
+        };
+        let body: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(body["tool_choice"]["type"], "auto");
     }
 
     #[test]

@@ -533,10 +533,17 @@ impl StarClient {
             }
         }
         // `/models` 声明值（预热发生在模型切换 / 面板打开时）
-        if let Some(capability) = crate::agent::model_catalog::reasoning_capability_for(
-            self.provider_id.as_deref(),
-            &self.model,
-        ) {
+        let provider_name = self.detect_provider();
+        let mut keys = Vec::new();
+        if let Some(provider_id) = self.provider_id.as_deref() {
+            keys.push(provider_id);
+        }
+        if !keys.contains(&provider_name.as_str()) {
+            keys.push(provider_name.as_str());
+        }
+        if let Some(capability) =
+            crate::agent::model_catalog::reasoning_capability_for_keys(&keys, &self.model)
+        {
             return capability.supported;
         }
         // Fallback to model name detection
@@ -571,6 +578,16 @@ impl StarClient {
             if detected.is_none() {
                 *detected = Some(true);
             }
+        }
+        crate::agent::model_catalog::record_observed_reasoning_support(
+            self.provider_id.as_deref(),
+            &self.model,
+        );
+        if self.provider_id.is_none() {
+            crate::agent::model_catalog::record_observed_reasoning_support(
+                Some(&self.detect_provider()),
+                &self.model,
+            );
         }
     }
 
@@ -1103,6 +1120,9 @@ impl StarClient {
 
         let inner_client = self.inner.clone();
         let thinking_detection = self.detected_thinking_support.clone();
+        let thinking_provider_id = self.provider_id.clone();
+        let thinking_provider_name = self.detect_provider();
+        let thinking_model = self.model.clone();
         let verbose_debug_logging = crate::utils::logging::is_verbose_debug_logging_enabled();
 
         if verbose_debug_logging {
@@ -1255,6 +1275,16 @@ impl StarClient {
                                 // Runtime detection: mark as supporting reasoning
                                 if let Ok(mut detected) = thinking_detection.write() {
                                     *detected = Some(true);
+                                }
+                                crate::agent::model_catalog::record_observed_reasoning_support(
+                                    thinking_provider_id.as_deref(),
+                                    &thinking_model,
+                                );
+                                if thinking_provider_id.is_none() {
+                                    crate::agent::model_catalog::record_observed_reasoning_support(
+                                        Some(&thinking_provider_name),
+                                        &thinking_model,
+                                    );
                                 }
                                 let json = json!({
                                     "choices": [{
@@ -2372,7 +2402,7 @@ mod tests {
             Some("gpt-4o".to_string()),
             Some("https://example.invalid/v1".to_string()),
             Some(false),
-            None,
+            Some("client-thinking-detection-test".to_string()),
         );
 
         // 未探测过：回落到按模型名判断（gpt-4o 非 thinking）。
@@ -2400,12 +2430,70 @@ mod tests {
             Some("gpt-4o".to_string()),
             Some("https://example.invalid/v1".to_string()),
             Some(false),
-            None,
+            Some("client-thinking-reset-test".to_string()),
         );
         c.update_thinking_detection(true);
         assert!(c.supports_thinking());
 
         c.set_model("gpt-4o-mini");
         assert!(!c.supports_thinking(), "换模型后应回到按名字判断");
+    }
+
+    #[test]
+    fn observed_reasoning_overrides_a_stale_negative_catalog_declaration() {
+        let provider_id = "client-runtime-observation-provider";
+        let model = "client-runtime-observation-model";
+        crate::agent::model_catalog::for_testing_seed_reasoning_capability(
+            Some(provider_id),
+            model,
+            false,
+            Vec::new(),
+        );
+        let c = StarClient::new(
+            "k",
+            Some(model.to_string()),
+            Some("http://127.0.0.1:1/v1".to_string()),
+            Some(true),
+            Some(provider_id.to_string()),
+        );
+        let profile = crate::llm::thinking::ProviderProfile {
+            kind: crate::llm::thinking::ProviderKind::Compatible,
+            model,
+            base_url: Some("http://127.0.0.1:1/v1"),
+            provider_name: Some("openai-compatible"),
+            provider_id: Some(provider_id),
+        };
+        assert!(crate::llm::thinking::thinking_params(
+            &profile,
+            &crate::types::ThinkingEffort::Low
+        )
+        .is_empty());
+
+        c.update_thinking_detection(true);
+        assert!(!crate::llm::thinking::thinking_params(
+            &profile,
+            &crate::types::ThinkingEffort::Low
+        )
+        .is_empty());
+        assert!(
+            crate::agent::model_catalog::reasoning_capability_for_keys(
+                &["another-provider", "openai-compatible"],
+                model,
+            )
+            .is_none(),
+            "runtime observation must stay scoped to the observed provider"
+        );
+
+        // A later stale `/models` refresh must not erase the positive evidence.
+        crate::agent::model_catalog::update_context_window_cache(
+            Some(provider_id),
+            &[crate::types::ModelInfo::new(model, "openai-compatible")
+                .with_supports_reasoning(false)],
+        );
+        assert_eq!(
+            crate::llm::thinking::thinking_params(&profile, &crate::types::ThinkingEffort::Low)
+                .extra["reasoning_effort"],
+            "low"
+        );
     }
 }

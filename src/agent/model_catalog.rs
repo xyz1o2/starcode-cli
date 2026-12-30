@@ -38,6 +38,12 @@ static PROVIDER_SAFE_CONTEXT_CAP_CACHE: RwLock<Option<HashMap<ModelCapabilityKey
 pub struct ReasoningCapability {
     pub supported: bool,
     pub efforts: Vec<String>,
+    /// True once an actual response has carried reasoning for this model.
+    ///
+    /// Provider declarations are useful before the first response, but a
+    /// positive observation is stronger evidence and must not be overwritten
+    /// by a stale `/models` declaration.
+    observed: bool,
 }
 
 impl ReasoningCapability {
@@ -49,7 +55,26 @@ impl ReasoningCapability {
         Some(Self {
             supported,
             efforts: model.supported_efforts.clone(),
+            observed: false,
         })
+    }
+}
+
+fn cache_reasoning_capability(
+    provider_id: Option<&str>,
+    model_name: &str,
+    capability: ReasoningCapability,
+) {
+    if let Ok(mut guard) = MODEL_REASONING_CACHE.try_write() {
+        let cache = guard.get_or_insert_with(HashMap::new);
+        let key = ModelCapabilityKey::new(provider_id, model_name);
+        if let Some(existing) = cache.get_mut(&key) {
+            if existing.observed {
+                existing.efforts = capability.efforts;
+                return;
+            }
+        }
+        cache.insert(key, capability);
     }
 }
 
@@ -79,26 +104,87 @@ pub fn get_cached_reasoning_capability(
     guard.as_ref()?.get(&key).cloned()
 }
 
-/// 请求参数和客户端能力判定共用此入口。首轮可读取磁盘声明，
-/// 未命中的条目不缓存，使之后的模型发现、刷新和切换能立即生效。
+/// Query declared or runtime-observed reasoning capability across the
+/// provider identities known to one client.
+pub fn reasoning_capability_for_keys(
+    provider_keys: &[&str],
+    model_name: &str,
+) -> Option<ReasoningCapability> {
+    let mut fallback = None;
+    let mut cached = Vec::new();
+    for key in provider_keys {
+        if let Some(capability) = get_cached_reasoning_capability(Some(key), model_name) {
+            cached.push(capability);
+        }
+    }
+    if provider_keys.is_empty() {
+        if let Some(capability) = get_cached_reasoning_capability(None, model_name) {
+            cached.push(capability);
+        }
+    }
+    for capability in cached {
+        if capability.observed || capability.supported {
+            return Some(capability);
+        }
+        fallback.get_or_insert(capability);
+    }
+    let mut disk_fallback = None;
+    for key in provider_keys {
+        if let Some(hit) = crate::agent::model_cache::load(key) {
+            if let Some(model) = hit.models.iter().find(|model| model.id == model_name) {
+                if let Some(capability) = ReasoningCapability::from_model(model) {
+                    if capability.supported {
+                        cache_reasoning_capability(Some(key), model_name, capability.clone());
+                        return Some(capability);
+                    }
+                    disk_fallback.get_or_insert(capability);
+                }
+            }
+        }
+    }
+    if fallback.is_some() || disk_fallback.is_some() {
+        return fallback.or(disk_fallback);
+    }
+    let preferred = provider_keys.first().copied();
+    if let Some((bucket, model)) = crate::agent::model_cache::find_model_info(model_name, preferred)
+    {
+        if let Some(capability) = ReasoningCapability::from_model(&model) {
+            if !capability.supported {
+                return Some(capability);
+            }
+            let cache_key = preferred.unwrap_or(bucket.as_str());
+            cache_reasoning_capability(Some(cache_key), model_name, capability.clone());
+            return Some(capability);
+        }
+    }
+    fallback.or(disk_fallback)
+}
+
+/// Request construction and client capability checks share this entry point.
 pub fn reasoning_capability_for(
     provider_id: Option<&str>,
     model_name: &str,
 ) -> Option<ReasoningCapability> {
-    if let Some(capability) = get_cached_reasoning_capability(provider_id, model_name) {
-        return Some(capability);
-    }
-    let provider = provider_id?;
-    let hit = crate::agent::model_cache::load(provider)?;
-    let model = hit.models.iter().find(|model| model.id == model_name)?;
-    let capability = ReasoningCapability::from_model(model)?;
-    if let Ok(mut guard) = MODEL_REASONING_CACHE.try_write() {
-        guard.get_or_insert_with(HashMap::new).insert(
-            ModelCapabilityKey::new(provider_id, model_name),
-            capability.clone(),
-        );
-    }
-    Some(capability)
+    let keys: Vec<&str> = provider_id.into_iter().collect();
+    reasoning_capability_for_keys(&keys, model_name)
+}
+
+/// Record positive runtime evidence (reasoning arrived in a response). This
+/// overrides a stale negative `/models` declaration and survives later cache
+/// refreshes for the same provider + model.
+pub fn record_observed_reasoning_support(provider_id: Option<&str>, model_name: &str) {
+    let capability = get_cached_reasoning_capability(provider_id, model_name)
+        .map(|mut capability| {
+            capability.supported = true;
+            capability.observed = true;
+            capability
+        })
+        .unwrap_or_else(|| ReasoningCapability {
+            supported: true,
+            efforts: Vec::new(),
+            observed: true,
+        });
+    cache_reasoning_capability(provider_id, model_name, capability);
 }
 
 /// 查询 provider 明确报告的会话安全容量上限。
@@ -124,9 +210,14 @@ pub fn for_testing_seed_reasoning_capability(
 ) {
     let key = ModelCapabilityKey::new(provider_id, model_name);
     if let Ok(mut guard) = MODEL_REASONING_CACHE.write() {
-        guard
-            .get_or_insert_with(HashMap::new)
-            .insert(key, ReasoningCapability { supported, efforts });
+        guard.get_or_insert_with(HashMap::new).insert(
+            key,
+            ReasoningCapability {
+                supported,
+                efforts,
+                observed: false,
+            },
+        );
     }
 }
 
@@ -150,11 +241,8 @@ pub fn update_context_window_cache(provider_id: Option<&str>, models: &[ModelInf
     // 各项能力独立预热。只声明思考能力的模型也要入库。
     let mut windows = MODEL_CONTEXT_WINDOW_CACHE.try_write().ok();
     for model in models {
-        let resolved_provider = if model.provider.is_empty() {
-            provider_id
-        } else {
-            Some(model.provider.as_str())
-        };
+        let resolved_provider =
+            provider_id.or_else(|| (!model.provider.is_empty()).then_some(model.provider.as_str()));
         let key = ModelCapabilityKey::new(resolved_provider, &model.id);
         if let (Some(cache), Some(window)) = (&mut windows, model.context_window) {
             cache
@@ -169,11 +257,7 @@ pub fn update_context_window_cache(provider_id: Option<&str>, models: &[ModelInf
             }
         }
         if let Some(capability) = ReasoningCapability::from_model(model) {
-            if let Ok(mut r_guard) = MODEL_REASONING_CACHE.try_write() {
-                r_guard
-                    .get_or_insert_with(HashMap::new)
-                    .insert(key.clone(), capability);
-            }
+            cache_reasoning_capability(resolved_provider, &model.id, capability);
         }
     }
 }
@@ -341,6 +425,57 @@ mod non_blocking_tests {
         assert_eq!(
             get_cached_reasoning_capability(Some(provider), "other"),
             None
+        );
+    }
+
+    #[test]
+    fn provider_name_alias_and_observed_evidence_are_resolved_together() {
+        let provider_id = "model-catalog-alias-id";
+        let provider_name = "model-catalog-alias-name";
+        let model = "model-catalog-alias-model";
+        update_context_window_cache(
+            Some(provider_id),
+            &[ModelInfo::new(model, provider_name).with_supports_reasoning(false)],
+        );
+        assert!(
+            get_cached_reasoning_capability(Some(provider_id), model).is_some(),
+            "the provider id is the authoritative capability key"
+        );
+        let keys = [provider_id, provider_name];
+        assert!(
+            !reasoning_capability_for_keys(&keys, model)
+                .unwrap()
+                .supported
+        );
+
+        record_observed_reasoning_support(Some(provider_id), model);
+        assert!(
+            reasoning_capability_for_keys(&keys, model)
+                .unwrap()
+                .supported
+        );
+
+        // A later `/models` refresh with stale false data must not downgrade
+        // the capability already proven by an actual response.
+        update_context_window_cache(
+            Some(provider_id),
+            &[ModelInfo::new(model, provider_name).with_supports_reasoning(false)],
+        );
+        assert!(
+            reasoning_capability_for_keys(&keys, model)
+                .unwrap()
+                .supported
+        );
+    }
+
+    #[test]
+    fn runtime_observation_without_a_provider_key_is_visible_to_native_clients() {
+        let model = "model-catalog-observed-without-provider-key";
+        record_observed_reasoning_support(None, model);
+        assert!(
+            reasoning_capability_for_keys(&[], model)
+                .expect("runtime observation")
+                .supported
         );
     }
 }

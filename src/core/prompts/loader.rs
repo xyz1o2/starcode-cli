@@ -93,6 +93,11 @@ fn read_external_from_dirs(filename: &str, dirs: &[PathBuf]) -> Option<String> {
         }
 
         if let Ok(content) = std::fs::read_to_string(&path) {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[Prompt] Loaded {} from {} (external prompt overrides embedded defaults)",
+                filename,
+                path.display()
+            ));
             if let Ok(mut guard) = cache().lock() {
                 guard.insert(filename.to_string(), (mtime, content.clone()));
             }
@@ -122,6 +127,32 @@ pub fn load_prompt(filename: &str) -> String {
 /// 加载提示词，找不到返回 `None`
 pub fn try_load_prompt(filename: &str) -> Option<String> {
     read_external(filename).or_else(|| embedded_prompt(filename))
+}
+
+/// Return the external file currently shadowing an embedded prompt, if any.
+pub fn prompt_source(filename: &str) -> Option<PathBuf> {
+    external_prompt_dirs()
+        .into_iter()
+        .map(|dir| dir.join(filename))
+        .find(|path| path.is_file())
+}
+
+/// List every built-in prompt currently overridden by a user/project prompt.
+/// This is used by `/doctor` and `starcode doctor` to make stale prompt
+/// overrides visible after an upgrade.
+pub fn external_prompt_overrides() -> Vec<(String, PathBuf)> {
+    let dirs = external_prompt_dirs();
+    let mut overrides: Vec<(String, PathBuf)> = SystemPrompts::iter()
+        .filter_map(|name| {
+            let filename = name.into_owned();
+            dirs.iter()
+                .map(|dir| dir.join(&filename))
+                .find(|path| path.is_file())
+                .map(|path| (filename, path))
+        })
+        .collect();
+    overrides.sort_by(|left, right| left.0.cmp(&right.0));
+    overrides
 }
 
 /// 占位符替换：将模板中的 `{key}` 替换为对应的 value

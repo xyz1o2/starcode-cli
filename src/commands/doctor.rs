@@ -31,6 +31,17 @@ pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
     report.push_str("\n## Configuration\n");
     report.push_str(&render_config_section().await);
 
+    report.push_str("\n## Prompt Overrides\n");
+    let prompt_overrides = crate::core::prompts::loader::external_prompt_overrides();
+    if prompt_overrides.is_empty() {
+        report.push_str("  - (none; using embedded prompts)\n");
+    } else {
+        report.push_str("  External prompt files override embedded updates:\n");
+        for (name, path) in prompt_overrides {
+            report.push_str(&format!("  - `{}`: `{}`\n", name, path.display()));
+        }
+    }
+
     // 3. Check Essential Tools
     let tools = [
         ("git", "--version"),
@@ -577,6 +588,7 @@ mod tests {
         assert!(report.starts_with("# StarCode Doctor Report"), "{report}");
         for section in [
             "## Configuration",
+            "## Prompt Overrides",
             "## Toolchain Status",
             "## Logging",
             "## Keyboard Shortcut Conflicts",

@@ -1719,6 +1719,10 @@ mod tests {
             "git status; echo ---; git diff --name-only",
             r#"echo "status | log" && git status"#,
             "git log --oneline | head -5",
+            "find . -name '*.rs'",
+            "sort -n paths.txt",
+            "tree -L 2",
+            "rg --files",
         ] {
             let request = call("Bash", serde_json::json!({"command":command}));
             assert_eq!(
@@ -1766,6 +1770,21 @@ mod tests {
             "echo $env:HOME",
             "./echo --- && git status",
             "echo ---\ngit push",
+            "find . -delete",
+            r#"find . -dele\te"#,
+            "find . -exec true",
+            "find . -execdir true",
+            "find . -fls report.txt",
+            "fd --exec rm",
+            "fd --exec-batch rm",
+            "sort -o output.txt input.txt",
+            "sort --output=output.txt input.txt",
+            "sort --compress-program=sh input.txt",
+            "tree -o output.txt",
+            "rg --pre sh pattern",
+            "uniq input.txt output.txt",
+            "tail -f log.txt",
+            "./ls",
         ] {
             let request = call("Bash", serde_json::json!({"command":command}));
             assert_ne!(

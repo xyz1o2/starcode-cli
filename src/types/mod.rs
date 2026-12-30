@@ -1790,15 +1790,84 @@ fn is_readonly_segment(segment: &str) -> bool {
     if executable == "echo" {
         return !segment.contains(['\\', '*', '?', '[', ']', '@']);
     }
-    let program = executable
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(executable)
-        .trim_end_matches(".exe");
+    // A path-qualified program such as `./ls` can be an arbitrary script.
+    // Only bare executable names inherit this local read-only allowlist.
+    if executable.contains(['/', '\\']) {
+        return false;
+    }
+    let program = executable.strip_suffix(".exe").unwrap_or(executable);
     if program == "git" {
         return is_readonly_git_command(words);
     }
-    READONLY_FS_COMMANDS.contains(&program)
+    if !READONLY_FS_COMMANDS.contains(&program) {
+        return false;
+    }
+    let args: Vec<String> = words
+        .map(|arg| arg.replace(['\'', '"', '\\'], "").to_ascii_lowercase())
+        .collect();
+    is_safe_readonly_args(program, &args)
+}
+
+/// Read-only command names still have options that can modify files or spawn
+/// another program. Keep those commands on the normal approval path.
+fn is_safe_readonly_args(program: &str, args: &[String]) -> bool {
+    match program {
+        "find" => !args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fls"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+            )
+        }),
+        "fd" => !args.iter().any(|arg| {
+            arg == "-x"
+                || arg.starts_with("-x")
+                || arg == "-X"
+                || arg == "--exec"
+                || arg.starts_with("--exec=")
+                || arg == "--exec-batch"
+                || arg.starts_with("--exec-batch=")
+        }),
+        "sort" => !args.iter().any(|arg| {
+            arg == "-o"
+                || arg.starts_with("-o")
+                || arg == "--output"
+                || arg.starts_with("--output=")
+                || arg == "--compress-program"
+                || arg.starts_with("--compress-program=")
+                || arg == "--temporary-directory"
+                || arg.starts_with("--temporary-directory=")
+        }),
+        "tree" => !args.iter().any(|arg| {
+            arg == "-o"
+                || arg.starts_with("-o")
+                || arg == "--output"
+                || arg.starts_with("--output=")
+        }),
+        "rg" => !args.iter().any(|arg| {
+            arg == "--pre"
+                || arg.starts_with("--pre=")
+                || arg == "--pre-glob"
+                || arg.starts_with("--pre-glob=")
+        }),
+        "tail" => !args.iter().any(|arg| {
+            arg == "-f"
+                || arg == "-F"
+                || arg.starts_with("--follow")
+                || (arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg[1..].chars().any(|flag| flag == 'f' || flag == 'F'))
+        }),
+        "uniq" => args.iter().filter(|arg| !arg.starts_with('-')).count() <= 1,
+        _ => true,
+    }
 }
 
 /// `git` 的**只读**子命令。
