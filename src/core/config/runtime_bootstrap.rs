@@ -109,6 +109,17 @@ pub async fn build_runtime_services(
     let agent_hub = existing_runtime
         .and_then(|runtime| runtime.agent_hub())
         .unwrap_or_else(crate::agent::messaging::new_shared_router);
+    // 主代理（lead）在路由里必须有自己的条目，否则 `SendMessage(target_agent="lead")`
+    // 会因别名表里查不到而返回 `UnknownTarget`。lead 不经过 runner 的登记路径，
+    // 只能在这里补上；子代理有各自的 agent_identity，不走这条。
+    // 幂等：同身份重复注册只重置条目状态，不会覆盖已投递的邮件。
+    if config.recursion_depth == 0 && config.agent_identity.is_none() {
+        agent_hub.lock().await.register_entry(
+            crate::agent::messaging::LEAD_IDENTITY,
+            "lead-session",
+            Some(crate::agent::messaging::LEAD_IDENTITY.to_string()),
+        );
+    }
     let agent_hub_for_registry = agent_hub.clone();
     // AgentMail 局域网装配（入站 listener + 自动发现）在这里统一启动：
     // 交互与 headless 两条路径都会经过 build_runtime_services，headless
