@@ -133,8 +133,11 @@ pub(super) fn handle_tool_result_message(
 
                     // 原始调用壳随即移除；按准确任务 ID 保存范围，不混入统计或短标题。
                     if let Some(scope) = tool_call.delegated_scope() {
-                        if let Some(entry_idx) =
-                            state.active_agent_tasks.get(agent_id).map(|i| i.entry_idx)
+                        if let Some(entry_idx) = state
+                            .active_agent_tasks
+                            .get(agent_id)
+                            .map(|i| i.entry_idx)
+                            .filter(|idx| *idx != usize::MAX)
                         {
                             if let Some(entry) = state.chat_history.get_mut(entry_idx) {
                                 entry

@@ -77,6 +77,11 @@ fn invalidate_bash_task_queries(state: &mut ChatState, task_id: &str) {
 pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTaskUpdateArgs) {
     use crate::types::ChatEntryType;
 
+    // 会话重置（`/clear`、恢复检查点、会话恢复）后，旧任务仍可能在后台继续发进度。
+    // 这些任务已被记为关闭，不能在新会话里重新建卡或复活。
+    if state.closed_subagent_tasks.contains(&args.task_id) {
+        return;
+    }
     let prior = state.active_agent_tasks.get(&args.task_id);
     // 工具的 async_launched 结果可能晚于子代理终态到达 UI。终态是单向的：
     // 迟到的 Background / Running 快照不能把已经完成的任务重新挂回选择器。
@@ -276,7 +281,7 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
     state.active_agent_tasks.insert(
         args.task_id.clone(),
         crate::ui::state::store::AgentTaskInfo {
-            task_id: args.task_id,
+            task_id: args.task_id.clone(),
             agent_type: args.agent_type,
             description: args.description,
             status: args.status,
@@ -298,6 +303,9 @@ pub(super) fn handle_agent_task_update(state: &mut ChatState, mut args: AgentTas
                 .or_else(|| prior_handoff_summary.clone()),
         },
     );
+    // 失联兜底：记录最后更新时间；收到新进度就清除「可能已失联」标记。
+    state.subagent_last_update.insert(args.task_id.clone(), now);
+    state.stale_subagent_tasks.remove(&args.task_id);
 
     // 自动跟随到底部
     if state.viewing_agent_task_id.is_none() && state.auto_follow {
@@ -421,19 +429,44 @@ fn merge_sub_entries(
 
 /// 决定一个**新** Agent 落在哪个 chat_history 条目上，返回该条目索引。
 ///
-/// - 时间窗内已有 AgentGroup → 加入该组
+/// - 时间窗内已有同类型的 AgentGroup → 加入该组
 /// - 时间窗内是独立 AgentTask → 原地升级为 AgentGroup，两个 agent 一起渲染
 /// - 否则 → 新建独立 AgentTask 条目
+///
+/// 只在「最近一条聊天条目就是子代理卡片」时并组：中间隔了用户消息或主代理
+/// 回复时另起新卡，避免长时间运行的子代理结束 3 秒内启动的下一个被并入旧组。
 pub(super) fn attach_agent_task_entry(state: &mut ChatState, args: &AgentTaskUpdateArgs) -> usize {
     use crate::types::{ChatEntry, ChatEntryType};
 
     let now = chrono::Utc::now();
-    let recent = state.chat_history.iter().rposition(|e| {
-        matches!(
-            e.entry_type,
-            ChatEntryType::AgentTask | ChatEntryType::AgentGroup
-        ) && now.signed_duration_since(e.timestamp).num_milliseconds() < AGENT_GROUP_WINDOW_MS
-            && e.agent_type
+    let recent = state
+        .chat_history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, e)| {
+            // 原始工具调用壳（ToolCall / ToolResult）是临时条目，随后会被移除，
+            // 不算「隔着对话」——跳过它继续往前找卡片，否则启动期的壳会阻断并组。
+            if matches!(
+                e.entry_type,
+                ChatEntryType::ToolCall | ChatEntryType::ToolResult
+            ) {
+                return None;
+            }
+            if !matches!(
+                e.entry_type,
+                ChatEntryType::AgentTask | ChatEntryType::AgentGroup
+            ) {
+                // 遇到真正的对话条目（用户消息、主代理回复等）就停止：不能并组。
+                return Some(None);
+            }
+            let elapsed_ms = now.signed_duration_since(e.timestamp).num_milliseconds();
+            // 下界防时钟回拨：负数差值同样满足 `< WINDOW`，会把任意久之前的卡片并组。
+            if elapsed_ms < 0 || elapsed_ms >= AGENT_GROUP_WINDOW_MS {
+                return Some(None);
+            }
+            let same_kind = e
+                .agent_type
                 .as_deref()
                 .map(|kind| kind == "BashTask")
                 .or_else(|| {
@@ -443,8 +476,15 @@ pub(super) fn attach_agent_task_entry(state: &mut ChatState, args: &AgentTaskUpd
                         .and_then(|id| state.active_agent_tasks.get(id))
                         .map(|info| info.agent_type == "BashTask")
                 })
-                == Some(args.agent_type == "BashTask")
-    });
+                == Some(args.agent_type == "BashTask");
+            if same_kind {
+                Some(Some(idx))
+            } else {
+                // 不同种类的卡片不并组，但继续往前找同类型的卡片。
+                None
+            }
+        });
+    let recent = recent.flatten();
 
     let Some(idx) = recent else {
         let mut entry = ChatEntry::agent_task(&args.task_id, &args.agent_type);

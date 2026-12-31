@@ -320,6 +320,11 @@ impl Agent {
         let routing_input = user_input.clone();
         let input_intent = input.intent;
         let images = input.images;
+        // 系统唤醒（后台子代理终态通知）不是用户说的话：不写用户消息、
+        // 不跑 preflight/after-agent hooks，只让 agent 循环在 turn 起点
+        // drain `<task-notification>`。否则它会以用户消息身份进入对话历史、
+        // 进入后续每次模型请求，还会触发一次 preflight hooks。
+        let is_system_wakeup = input_intent == crate::types::InputIntent::SystemWakeup;
         Box::pin(async_stream::try_stream! {
             // 冻结 tool_search 粘滞集合：本条用户消息的所有轮次共享同一份快照，
             // 中途新发现的工具要到下一条消息才进入 tools 数组，避免击穿 prompt 缓存前缀。
@@ -776,27 +781,37 @@ impl Agent {
             // 用户的话先说完，附加上下文再跟上），这样 system 前缀保持稳定。
             // `!command` 攒下的输出排在最前面 —— 它是"用户在问之前做过的事"。
             let mut turn_message = String::new();
-            for local in self.pending_local_context.drain(..) {
-                turn_message.push_str(&local);
-                turn_message.push_str("\n\n");
+            if !is_system_wakeup {
+                for local in self.pending_local_context.drain(..) {
+                    turn_message.push_str(&local);
+                    turn_message.push_str("\n\n");
+                }
+                turn_message.push_str(&user_input);
+                if let Some(ctx) = &turn_context {
+                    turn_message.push_str("\n\n");
+                    turn_message.push_str(ctx);
+                }
+                for extra in turn_extras {
+                    turn_message.push_str("\n\n");
+                    turn_message.push_str("<system-reminder>\n");
+                    turn_message.push_str(&extra);
+                    turn_message.push_str("\n</system-reminder>");
+                }
             }
-            turn_message.push_str(&user_input);
-            if let Some(ctx) = &turn_context {
-                turn_message.push_str("\n\n");
-                turn_message.push_str(ctx);
+            // 系统唤醒：不把唤醒文本当作一条用户消息写进对话历史。通知内容由
+            // agent 循环在 turn 起点 drain `<task-notification>` 注入。这里不注入
+            // turn_context / 本地命令输出——它们属于「用户回合」的上下文，留给
+            // 下一条真实用户消息一起发出（`pending_local_context` 原样保留）。
+            if is_system_wakeup {
+                messages.append(&mut input_hook_messages);
+            } else {
+                // 紧跟在另一条 user 消息后面时合并成一条（见 `push_or_merge_user_message`）。
+                push_or_merge_user_message(&mut messages, turn_message);
+                if let Some(message) = messages.last_mut() {
+                    message.images.extend(images);
+                }
+                messages.append(&mut input_hook_messages);
             }
-            for extra in turn_extras {
-                turn_message.push_str("\n\n");
-                turn_message.push_str("<system-reminder>\n");
-                turn_message.push_str(&extra);
-                turn_message.push_str("\n</system-reminder>");
-            }
-            // 紧跟在另一条 user 消息后面时合并成一条（见 `push_or_merge_user_message`）。
-            push_or_merge_user_message(&mut messages, turn_message);
-            if let Some(message) = messages.last_mut() {
-                message.images.extend(images);
-            }
-            messages.append(&mut input_hook_messages);
 
             // 自动权限分类只看历史对话与用户原始请求；不能把 Skill 正文、检索上下文
             // 或系统提醒误当成用户意图，否则会改变 auto 档位对工具调用的授权判断。

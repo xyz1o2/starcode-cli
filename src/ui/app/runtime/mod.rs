@@ -56,6 +56,46 @@ use std::sync::Arc;
 /// screen 的乱码终端。所以"UI 循环尚未接管"时，任何线程的 panic 都拆。
 static UI_LOOP_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// 是否正处于绘制错误边界内。
+///
+/// 渲染线程在 `draw_frame_atomically` 内 panic 会被 `catch_unwind` 捕获并恢复；
+/// panic hook 必须据此不拆终端，否则捕获到也无法继续绘制。
+static RENDER_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 绘制边界捕获到的最近一次 panic 位置，用于判断是否「同一处连续失败」。
+static RENDER_PANIC_LOCATION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 同一处绘制 panic 连续出现多少次后放弃恢复并退出界面。
+const MAX_CONSECUTIVE_RENDER_FAILURES: u32 = 3;
+
+/// 连续绘制失败记录：上一次失败位置与连续次数。成功绘制时清零。
+static RENDER_FAILURE_STREAK: std::sync::Mutex<(Option<String>, u32)> =
+    std::sync::Mutex::new((None, 0));
+
+fn render_guard_active() -> bool {
+    RENDER_GUARD_ACTIVE.load(Ordering::SeqCst)
+}
+
+fn record_render_failure(location: &str) -> u32 {
+    let mut streak = RENDER_FAILURE_STREAK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let count = if streak.0.as_deref() == Some(location) {
+        streak.1.saturating_add(1)
+    } else {
+        1
+    };
+    *streak = (Some(location.to_string()), count);
+    count
+}
+
+fn reset_render_failure_streak() {
+    let mut streak = RENDER_FAILURE_STREAK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *streak = (None, 0);
+}
+
 fn terminal_owned_by_ui_loop() -> bool {
     UI_LOOP_STARTED.load(Ordering::Relaxed)
 }
@@ -147,7 +187,7 @@ fn is_animating(state: &ChatState) -> bool {
 fn draw_frame_atomically(
     terminal: &mut RatatuiTerminal<CrosstermBackend<std::io::Stdout>>,
     state: &mut ChatState,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     use std::io::Write;
 
     static SYNC_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -164,13 +204,51 @@ fn draw_frame_atomically(
         out.flush()?;
     }
 
-    let drawn = (|| {
-        if state.request_clear_screen {
-            clear_without_cursor_query(terminal)?;
-            state.request_clear_screen = false;
+    // 绘制错误边界：绘制代码 panic 时捕获并恢复，而不是让整个界面退出。
+    let drawn: std::io::Result<bool> = {
+        RENDER_GUARD_ACTIVE.store(true, Ordering::SeqCst);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if state.request_clear_screen {
+                clear_without_cursor_query(terminal)?;
+                state.request_clear_screen = false;
+            }
+            terminal.draw(|f| super::draw_ui(f, state)).map(|_| ())
+        }));
+        RENDER_GUARD_ACTIVE.store(false, Ordering::SeqCst);
+        match result {
+            Ok(Ok(())) => {
+                reset_render_failure_streak();
+                Ok(false)
+            }
+            Ok(Err(error)) => {
+                reset_render_failure_streak();
+                Err(error)
+            }
+            Err(_) => {
+                let location = RENDER_PANIC_LOCATION
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                let count = record_render_failure(&location);
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[UI] render panic recovered ({count}/{MAX_CONSECUTIVE_RENDER_FAILURES}) at {location}"
+                ));
+                // 恢复路径保持简单：丢弃渲染缓存、退出详情视图、给一行提示。
+                state.invalidate_render_cache();
+                state.exit_teammate_view();
+                state.current_status_line =
+                    Some(crate::core::i18n::t1("ui.status.render_recovered").to_string());
+                if count >= MAX_CONSECUTIVE_RENDER_FAILURES {
+                    Err(std::io::Error::other(format!(
+                        "render panicked repeatedly at {location}"
+                    )))
+                } else {
+                    Ok(true)
+                }
+            }
         }
-        terminal.draw(|f| super::draw_ui(f, state)).map(|_| ())
-    })();
+    };
 
     if enabled {
         let mut out = std::io::stdout();
@@ -199,6 +277,34 @@ fn should_draw_ui(
     frame: Duration,
 ) -> bool {
     dirty && (key_events > 0 || !animating || elapsed >= frame)
+}
+
+/// 处理一条流消息；单条消息失败不再结束整个界面。
+///
+/// `handle_stream_update` 只有在 `Done` / `Error` 收尾时可能失败（把排队输入
+/// 重新发给 worker 的通道已关闭）。失败时记录日志并在状态栏提示一行，然后继续
+/// 处理后续消息；只有终端写入失败这类无法继续的错误才由调用方向上返回。
+///
+/// 返回 `true` 表示需要重绘。
+async fn handle_stream_update_safely(
+    state: &mut ChatState,
+    message: StreamMessage,
+    agent_tx: &mpsc::Sender<AgentRequest>,
+) -> bool {
+    match crate::ui::services::stream::handle_stream_update(state, message, agent_tx).await {
+        Ok(()) => true,
+        Err(error) => {
+            let detail = error.to_string();
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[UI] stream message failed: {detail}"
+            ));
+            state.current_status_line = Some(
+                crate::core::i18n::t1("ui.status.stream_message_failed")
+                    .replace("{error}", &detail),
+            );
+            true
+        }
+    }
 }
 
 enum UiWakeup {
@@ -329,7 +435,7 @@ pub async fn run_ui_loop(
     let ui_cwd = crate::core::utils::paths::current_dir_cached().clone();
 
     // Initial draw
-    draw_frame_atomically(terminal, state)?;
+    let _recovered = draw_frame_atomically(terminal, state)?;
     last_draw = Instant::now();
     needs_redraw = false;
 
@@ -662,6 +768,11 @@ pub async fn run_ui_loop(
             // 而不是每帧一次（见 `ChatState::tick_task_panel` / `expire_toasts`）。
             state.tick_task_panel();
             state.expire_toasts();
+            // 后台子代理失联兜底：长时间没有进度更新时标记「可能已失联」，
+            // 避免选择器里那一行永久显示运行中。
+            if state.tick_subagent_liveness() {
+                needs_redraw = true;
+            }
             if keymap_reloader.reload_if_changed() {
                 crate::utils::logging::append_debug_log_line("[Keymap] Hot-reloaded keymap files");
             }
@@ -707,9 +818,9 @@ pub async fn run_ui_loop(
         while stream_batch_count < MAX_STREAM_BATCH && stream_start.elapsed() < stream_budget {
             match rx.try_recv() {
                 Ok(msg) => {
-                    crate::ui::services::stream::handle_stream_update(state, msg, &agent_tx)
-                        .await?;
-                    needs_redraw = true;
+                    if handle_stream_update_safely(state, msg, &agent_tx).await {
+                        needs_redraw = true;
+                    }
                     stream_msg_count += 1;
                     stream_batch_count += 1;
                 }
@@ -767,7 +878,7 @@ pub async fn run_ui_loop(
             last_draw.elapsed(),
             framerate,
         ) {
-            draw_frame_atomically(terminal, state)?;
+            let _recovered = draw_frame_atomically(terminal, state)?;
             last_draw = Instant::now();
             needs_redraw = false;
         }
@@ -808,10 +919,10 @@ pub async fn run_ui_loop(
                 UiWakeup::Key(Some(event)) => pending_key_events.push_back(event),
                 UiWakeup::Key(None) => key_channel_closed = true,
                 UiWakeup::Stream(Some(message)) => {
-                    crate::ui::services::stream::handle_stream_update(state, message, &agent_tx)
-                        .await?;
+                    if handle_stream_update_safely(state, message, &agent_tx).await {
+                        needs_redraw = true;
+                    }
                     stream_msg_count += 1;
-                    needs_redraw = true;
                 }
                 UiWakeup::Stream(None) => {
                     stream_channel_closed = true;
@@ -1082,6 +1193,10 @@ pub(crate) fn cleanup_terminal() {
 /// panic（见 core::tools::readability_safe，那里的 catch_unwind 能挡住展开，但
 /// 挡不住 hook 先跑一遍）。所以运行期只有渲染线程 panic 才拆。
 ///
+/// 渲染线程的 panic 在绘制错误边界（`draw_frame_atomically`）内会被 `catch_unwind`
+/// 捕获并恢复，此时 hook **不能**拆终端，否则界面无法继续绘制。只有错误边界之外
+/// 的渲染线程 panic 才拆终端。
+///
 /// 初始化阶段是例外：`init_terminal()` 已在阻塞池线程上 enter alternate screen +
 /// raw mode，而 UI 循环还没接管，任何线程 panic 都没有别的代码会清理终端。所以
 /// "UI 循环尚未接管"时（`UI_LOOP_STARTED` 为 false）一律拆。这就是 hook 必须在
@@ -1102,6 +1217,15 @@ fn install_panic_hook() {
             .map(|s| s.to_string())
             .or_else(|| panic_info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "<non-string panic payload>".to_string());
+        let location = panic_info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        if is_render_thread && render_guard_active() {
+            if let Ok(mut slot) = RENDER_PANIC_LOCATION.lock() {
+                *slot = Some(location.clone());
+            }
+        }
         crate::utils::logging::append_debug_log_line(&format!(
             "[UI] panic on thread '{}'{}{} at {}: {}",
             thread.name().unwrap_or("<unnamed>"),
@@ -1118,6 +1242,11 @@ fn install_panic_hook() {
             payload,
         ));
 
+        // 绘制错误边界内：panic 会被 catch_unwind 捕获并恢复，此时既不能拆终端，
+        // 也不能让默认 hook 把 panic 文本写进 alternate screen（会把画面打乱）。
+        if is_render_thread && render_guard_active() {
+            return;
+        }
         if is_render_thread || !terminal_owned_by_ui_loop() {
             cleanup_terminal();
             original_hook(panic_info);
@@ -1182,7 +1311,7 @@ pub async fn run_app(
     state.apply_poor_startup(poor_startup);
     state.virtual_list.mark_all_dirty();
     state.current_status_line = Some(crate::core::i18n::t1("ui.init.loading").to_string());
-    draw_frame_atomically(&mut terminal, &mut state)?;
+    let _recovered = draw_frame_atomically(&mut terminal, &mut state)?;
 
     // ── 启动早期输入捕获 ──
     super::early_input::start_capturing();
@@ -1225,7 +1354,7 @@ pub async fn run_app(
                     state.set_user_input(preview.clone());
                     last_preview = preview;
                 }
-                draw_frame_atomically(&mut terminal, &mut state)?;
+                let _recovered = draw_frame_atomically(&mut terminal, &mut state)?;
             }
         }
     };

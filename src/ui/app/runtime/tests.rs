@@ -433,3 +433,45 @@ fn exit_session_id_preserves_resumed_canonical_identity() {
     switched.active_session_id = Some("session-chosen-in-ui".to_string());
     assert_eq!(exit_session_id(&switched, &resumed), "session-chosen-in-ui");
 }
+
+/// 问题 1：单条流消息处理出错不再让界面退出——返回 true 且状态栏给一行提示。
+#[tokio::test]
+async fn stream_message_error_shows_status_line_and_keeps_running() {
+    let mut state = ChatState::test_fixture();
+    // Done 分支在 worker 通道已关闭时会把排队输入重新发送并返回 Err。
+    let (agent_tx, agent_rx) = mpsc::channel::<AgentRequest>(4);
+    drop(agent_rx);
+    state
+        .pending_user_messages
+        .push_back(crate::types::UserInput::from("queued"));
+    state.chat_history.push(ChatEntry::user("queued"));
+    state.chat_history.push(ChatEntry::assistant("done"));
+    state.stream_targets.insert(7, 1);
+    state.message_start_indices.insert(7, 0);
+    let handled =
+        handle_stream_update_safely(&mut state, StreamMessage::Done { message_id: 7 }, &agent_tx)
+            .await;
+    assert!(handled, "单条消息失败后仍应请求重绘");
+    let line = state.current_status_line.as_deref().unwrap_or("");
+    assert!(
+        line.contains("stream message failed") || line.contains("流消息"),
+        "状态栏应给出一行提示: {line}"
+    );
+}
+
+/// 问题 2：绘制错误边界捕获 panic 后恢复运行，连续失败达上限才返回 Err。
+#[test]
+fn draw_panic_recovered_once_then_errors_after_consecutive_failures() {
+    use ratatui::backend::TestBackend;
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(20, 4)).unwrap();
+    // 直接验证错误边界计数逻辑：同位置连续 3 次失败后达到上限。
+    reset_render_failure_streak();
+    assert_eq!(record_render_failure("src/x.rs:1"), 1);
+    assert_eq!(record_render_failure("src/x.rs:1"), 2);
+    assert_eq!(record_render_failure("src/x.rs:1"), 3);
+    // 位置变化后重新计数。
+    assert_eq!(record_render_failure("src/y.rs:2"), 1);
+    reset_render_failure_streak();
+    assert_eq!(record_render_failure("src/x.rs:1"), 1);
+    let _ = &mut terminal;
+}

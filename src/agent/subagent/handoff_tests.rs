@@ -5,7 +5,9 @@
 //! - 不读写真实用户配置（通过 `STAR_CONFIG_DIR` 临时重定向并在 Drop 恢复）；
 //! - 断言 main 的真实会话上下文 / 工具结果收到可验收交接包，而不是只看子面板日志。
 
-use super::notification::{NotificationQueue, NotificationStatus};
+use super::notification::{
+    NotificationQueue, NotificationStatus, NotificationUsage, TaskNotification,
+};
 use super::runner::{AsyncSubagentRunner, StarAgentRunner};
 use crate::core::agents::{HandoffStatus, SubAgentRequest, SubagentType};
 use crate::core::config::{Config, ConfigParameters};
@@ -2428,4 +2430,148 @@ async fn sync_agent_tool_registers_name_and_id_then_closes_mailbox() {
     let router = hub.lock().await;
     assert!(router.resolve(&id).is_none());
     assert!(router.resolve("sync-researcher").is_none());
+}
+
+/// 系统唤醒（后台子代理终态通知）不以用户消息身份进入对话：
+/// 会话里没有新增的 `<system-reminder>` 用户消息，而 `<task-notification>` 已被消费。
+#[tokio::test]
+async fn system_wakeup_does_not_forge_user_message_but_consumes_notification() {
+    let _guard = GlobalConfigGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let config = make_config(dir.path(), None).await;
+    let endpoint_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", endpoint_listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = endpoint_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let count = match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    request.extend_from_slice(&buf[..count]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let body = sse_text("wakeup reply");
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _server_guard = AbortOnDrop(server.abort_handle());
+
+    let mut agent = crate::agent::StarAgent::new_with_provider(
+        "local-key",
+        Some("main-model".to_string()),
+        Some(endpoint),
+        None,
+        Some(true),
+        Some(config.clone()),
+        Some("local-test".to_string()),
+    )
+    .await
+    .unwrap();
+
+    // 往共享通知队列里放一条待消费的终态通知（模拟后台子代理刚完成）。
+    let queue = config
+        .runtime_notification_queue()
+        .expect("notification queue");
+    let notification = TaskNotification {
+        task_id: "bg-wake".into(),
+        tool_use_id: None,
+        run_id: None,
+        status: NotificationStatus::Completed,
+        summary: "background scan".into(),
+        result: "FOUND_EVIDENCE".into(),
+        usage: NotificationUsage {
+            total_tokens: 10,
+            tool_uses: 2,
+            duration_ms: 1000,
+        },
+        entries: Vec::new(),
+        agent_type: Some("Explore".into()),
+        name: None,
+        handoff: None,
+    };
+    queue.lock().await.enqueue(notification);
+
+    // 以系统唤醒意图驱动一次「回合」，而不是用户消息。
+    let mut stream = agent
+        .process_user_input_stream(crate::types::UserInput {
+            text: "Background subagent completion/failure notifications are now available.".into(),
+            intent: crate::types::InputIntent::SystemWakeup,
+            images: Vec::new(),
+        })
+        .await
+        .expect("create star stream");
+    let fut = async {
+        while let Some(item) = stream.next().await {
+            assert!(item.is_ok(), "wakeup stream failed: {:?}", item.err());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), fut)
+        .await
+        .expect("wakeup turn timed out");
+    drop(stream);
+
+    let (messages, _) = agent.session_context_snapshot();
+    let forged = messages.iter().any(|m| {
+        m.role == "user"
+            && m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("Background subagent completion/failure notifications"))
+    });
+    assert!(!forged, "系统唤醒不能伪造用户消息: {messages:?}");
+    let system_reminder = messages.iter().any(|m| {
+        m.role == "user"
+            && m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("<system-reminder>"))
+    });
+    assert!(
+        !system_reminder,
+        "系统唤醒不应注入 <system-reminder> 用户消息: {messages:?}"
+    );
+    // `<task-notification>` 已被 agent 循环消费并进入对话。
+    let consumed = messages.iter().any(|m| {
+        m.role == "user"
+            && m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("<task-notification>"))
+    });
+    assert!(consumed, "<task-notification> 应被消费: {messages:?}");
+    // 队列已被 drain。
+    assert_eq!(queue.lock().await.pending_count(), 0);
 }

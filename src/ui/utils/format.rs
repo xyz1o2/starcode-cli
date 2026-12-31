@@ -78,6 +78,59 @@ pub(crate) fn agent_task_display_name(name: &str) -> String {
     }
 }
 
+/// 子代理终态「部分完成」的标记前缀（由运行时 runner / notification 写入摘要）。
+///
+/// 运行时把 `HandoffStatus::Partial` 映射到界面状态 `Failed`，只在文字前加
+/// `PARTIAL COMPLETION`；本工作树还没有这个枚举变体，所以界面按字符串识别，
+/// 不直接引用类型。前缀与运行时两处产出保持一致（`runner.rs` 的
+/// `ui_status_for_handoff` 与 `notification.rs` 的 `ui_payload`）。
+const PARTIAL_COMPLETION_MARKER: &str = "PARTIAL COMPLETION";
+
+/// 摘要文本是否标记为「部分完成」终态（预算/轮数用尽但有实质中间结果）。
+///
+/// 运行时总把标记写在摘要开头，按前缀判断即可，避免正文里偶然出现同名字样被误判。
+pub(crate) fn is_partial_completion_marker(text: &str) -> bool {
+    text.trim_start().starts_with(PARTIAL_COMPLETION_MARKER)
+}
+
+/// 交接报告详情文本里的 `**Status**: \`partial\`` 行是否表示部分完成。
+pub(crate) fn is_partial_completion_status(text: &str) -> bool {
+    text.contains("`partial`")
+}
+
+/// 任务是否处于「部分完成」终态。
+///
+/// 运行时把 `HandoffStatus::Partial` 映射到界面的 `Failed`，只在摘要里留下
+/// `PARTIAL COMPLETION` 前缀或交接报告的 `partial` 状态；界面据此单独显示，
+/// 不与真正的失败混用。非 `Failed` 状态一律返回 false。
+pub(crate) fn is_partial_completion(
+    status: &crate::types::AgentTaskStatus,
+    last_tool_info: Option<&str>,
+    handoff_summary: Option<&str>,
+) -> bool {
+    matches!(status, crate::types::AgentTaskStatus::Failed)
+        && (last_tool_info.is_some_and(is_partial_completion_marker)
+            || handoff_summary.is_some_and(is_partial_completion_status))
+}
+
+/// 去掉摘要开头的 `PARTIAL COMPLETION` 标记，避免卡片上「部分完成」与英文前缀重复。
+///
+/// 运行时有两种写法：`PARTIAL COMPLETION — {reason}. ...` 和
+/// `PARTIAL COMPLETION (incomplete — do not report as done): {reason} | ...`。
+/// 只剥标记本身，后面的原因与缺口说明原样保留。
+pub(crate) fn strip_partial_prefix(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let Some(rest) = trimmed.strip_prefix(PARTIAL_COMPLETION_MARKER) else {
+        return text;
+    };
+    rest.trim_start()
+        .strip_prefix("(incomplete — do not report as done):")
+        .or_else(|| rest.trim_start().strip_prefix('—'))
+        .or_else(|| rest.trim_start().strip_prefix(':'))
+        .unwrap_or(rest)
+        .trim_start()
+}
+
 fn tool_call_brief(tc: &StarToolCall) -> String {
     // 解析到注册名：大小写漂移在入口一次性纠正，下面的 arm 只写注册名。
     let name = crate::core::tools::constants::resolve_registered_tool_name(&tc.function.name);

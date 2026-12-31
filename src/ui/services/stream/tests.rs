@@ -587,9 +587,11 @@ fn bash_output_queries_share_the_task_card_without_hiding_errors_or_transcripts(
                         assert!(!state.last_rendered_stream_key.contains_key(&call_idx));
                     }
                     let task_idx = state.active_agent_tasks["bash-target"].entry_idx;
+                    // 并组只在最近一条聊天条目就是子代理卡片时发生：两次通知之间
+                    // 若已插入查询的调用/结果或主代理回复，则另起新卡而不是并入旧组。
                     assert_eq!(
                         state.chat_history[task_idx].entry_type,
-                        if grouped {
+                        if grouped && notification_first {
                             ChatEntryType::AgentGroup
                         } else {
                             ChatEntryType::AgentTask
@@ -6366,4 +6368,286 @@ async fn approval_then_done_keeps_the_tool_turn_intact() {
         1,
         "已批准的那张卡留在历史里，不该被收尾动到"
     );
+}
+
+/// 问题 3：`/clear` 清空子代理任务表后，旧任务进度不再复活到新会话。
+#[test]
+fn clear_subagent_state_drops_old_task_updates_and_clears_views() {
+    let mut state = ChatState::test_fixture();
+    let update = |task_id: &str, status| AgentTaskUpdateArgs {
+        duration_ms: None,
+        task_id: task_id.to_string(),
+        agent_type: "Explore".to_string(),
+        description: "inspect".to_string(),
+        status,
+        tool_use_count: 1,
+        tokens: 10,
+        is_async: true,
+        is_resolved: false,
+        is_error: false,
+        last_tool_info: None,
+        name: None,
+        task_description: None,
+        new_sub_entries: Vec::new(),
+        sub_entries_is_snapshot: false,
+        handoff_summary: None,
+    };
+    handle_agent_task_update(
+        &mut state,
+        update("old-task", crate::types::AgentTaskStatus::Running),
+    );
+    state.enter_teammate_view("old-task");
+    state.bg_agent_selection = Some(1);
+    state.clear_subagent_state();
+    assert!(state.active_agent_tasks.is_empty());
+    assert!(state.closed_subagent_tasks.contains("old-task"));
+    assert!(state.viewing_agent_task_id.is_none());
+    assert!(state.bg_agent_selection.is_none());
+    // 旧任务后续进度被丢弃：既不建卡，也不复活。
+    let history_len = state.chat_history.len();
+    handle_agent_task_update(
+        &mut state,
+        update("old-task", crate::types::AgentTaskStatus::Running),
+    );
+    assert!(state.active_agent_tasks.is_empty());
+    assert_eq!(
+        state.chat_history.len(),
+        history_len,
+        "旧任务更新不能再建卡"
+    );
+}
+
+/// 问题 4：删除聊天条目时，下标等于被删位置的任务标记为「卡片已不存在」，
+/// 大于的减 1；读取处忽略哨兵。
+#[test]
+fn remove_chat_entry_marks_deleted_card_and_shifts_later_indices() {
+    let mut state = ChatState::test_fixture();
+    state.chat_history = vec![
+        ChatEntry::assistant("a"),
+        ChatEntry::assistant("b"),
+        ChatEntry::assistant("c"),
+    ];
+    for (id, idx) in [("before", 0usize), ("at", 1), ("after", 2)] {
+        let mut info = crate::ui::state::store::AgentTaskInfo {
+            task_id: id.to_string(),
+            agent_type: "Explore".to_string(),
+            description: id.to_string(),
+            status: crate::types::AgentTaskStatus::Running,
+            tool_use_count: 0,
+            tokens: 0,
+            is_async: true,
+            is_resolved: false,
+            is_error: false,
+            last_tool_info: None,
+            name: None,
+            task_description: None,
+            started_at: std::time::Instant::now(),
+            finished_at: None,
+            sub_entries: Vec::new(),
+            entry_idx: idx,
+            handoff_summary: None,
+        };
+        info.entry_idx = idx;
+        state.active_agent_tasks.insert(id.to_string(), info);
+    }
+    super::index_shift::remove_chat_entry_and_shift_indices(&mut state, 1);
+    assert_eq!(state.active_agent_tasks["before"].entry_idx, 0);
+    assert_eq!(state.active_agent_tasks["at"].entry_idx, usize::MAX);
+    assert_eq!(state.active_agent_tasks["after"].entry_idx, 1);
+}
+
+/// 问题 5：并组只在最近一条聊天条目是子代理卡片时发生；
+/// 中间隔着对话不并组，时钟回拨（条目时间戳晚于当前时间）也不并组。
+#[test]
+fn grouping_requires_recent_card_and_rejects_clock_rollback() {
+    let mut state = ChatState::test_fixture();
+    state.chat_history.clear();
+    let update = |task_id: &str| AgentTaskUpdateArgs {
+        duration_ms: None,
+        task_id: task_id.to_string(),
+        agent_type: "Explore".to_string(),
+        description: "inspect".to_string(),
+        status: crate::types::AgentTaskStatus::Running,
+        tool_use_count: 0,
+        tokens: 0,
+        is_async: true,
+        is_resolved: false,
+        is_error: false,
+        last_tool_info: None,
+        name: None,
+        task_description: None,
+        new_sub_entries: Vec::new(),
+        sub_entries_is_snapshot: false,
+        handoff_summary: None,
+    };
+    handle_agent_task_update(&mut state, update("a"));
+    // 中间插入一条用户消息：下一个子代理不能并进前一个的组。
+    state.chat_history.push(ChatEntry::user("interruption"));
+    handle_agent_task_update(&mut state, update("b"));
+    let a_idx = state.active_agent_tasks["a"].entry_idx;
+    let b_idx = state.active_agent_tasks["b"].entry_idx;
+    assert_ne!(a_idx, b_idx, "中间隔着对话时不能并组");
+    // 时钟回拨：卡片时间戳晚于当前时间，差值 `elapsed_ms < 0` 也不能并组。
+    let mut state = ChatState::test_fixture();
+    state.chat_history.clear();
+    handle_agent_task_update(&mut state, update("c"));
+    if let Some(entry) = state.chat_history.get_mut(0) {
+        entry.timestamp = chrono::Utc::now() + chrono::Duration::seconds(30);
+    }
+    handle_agent_task_update(&mut state, update("d"));
+    assert_ne!(
+        state.active_agent_tasks["c"].entry_idx, state.active_agent_tasks["d"].entry_idx,
+        "时钟回拨时不能并组"
+    );
+}
+
+/// 问题 5：单张卡片优先从任务表取数，查不到时回退到条目自身字段。
+#[test]
+fn single_card_reads_task_table_first_and_falls_back_to_entry() {
+    let mut state = ChatState::test_fixture();
+    let mut entry = ChatEntry::agent_task("task-x", "Explore").with_agent_description("from entry");
+    entry.agent_status = Some(crate::types::AgentTaskStatus::Running);
+    entry.agent_is_resolved = Some(false);
+    // 任务表里同 ID 的记录状态已变为 Completed，单张卡片应显示任务表状态。
+    let mut info = crate::ui::state::store::AgentTaskInfo {
+        task_id: "task-x".to_string(),
+        agent_type: "Explore".to_string(),
+        description: "from task table".to_string(),
+        status: crate::types::AgentTaskStatus::Completed,
+        tool_use_count: 3,
+        tokens: 99,
+        is_async: true,
+        is_resolved: true,
+        is_error: false,
+        last_tool_info: None,
+        name: None,
+        task_description: None,
+        started_at: std::time::Instant::now(),
+        finished_at: Some(std::time::Instant::now()),
+        sub_entries: Vec::new(),
+        entry_idx: 0,
+        handoff_summary: None,
+    };
+    info.entry_idx = 0;
+    state.active_agent_tasks.insert("task-x".to_string(), info);
+    let text: String =
+        crate::ui::components::agent_task_render::render_agent_task_entry(&state, &entry, 80, 0)
+            .iter()
+            .flatten()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+    assert!(text.contains("from task table"), "{text}");
+    assert!(!text.contains("from entry"), "{text}");
+
+    // 任务表查不到时回退到条目自身字段（会话恢复后仍能显示）。
+    state.active_agent_tasks.clear();
+    let text: String =
+        crate::ui::components::agent_task_render::render_agent_task_entry(&state, &entry, 80, 0)
+            .iter()
+            .flatten()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+    assert!(text.contains("from entry"), "{text}");
+}
+
+/// 问题 7：后台子代理长时间无进度更新时标记为「可能已失联」，新进度清除标记。
+#[test]
+fn stale_subagent_is_marked_and_cleared_by_new_progress() {
+    let mut state = ChatState::test_fixture();
+    let mut info = crate::ui::state::store::AgentTaskInfo {
+        task_id: "stale-1".to_string(),
+        agent_type: "Explore".to_string(),
+        description: "inspect".to_string(),
+        status: crate::types::AgentTaskStatus::Running,
+        tool_use_count: 0,
+        tokens: 0,
+        is_async: true,
+        is_resolved: false,
+        is_error: false,
+        last_tool_info: None,
+        name: None,
+        task_description: None,
+        started_at: std::time::Instant::now() - std::time::Duration::from_secs(700),
+        finished_at: None,
+        sub_entries: Vec::new(),
+        entry_idx: 0,
+        handoff_summary: None,
+    };
+    info.started_at = std::time::Instant::now() - std::time::Duration::from_secs(700);
+    state.active_agent_tasks.insert("stale-1".to_string(), info);
+    // 没有最后更新时间时回退到 started_at，超过默认 600s 阈值应判为失联。
+    assert!(state.tick_subagent_liveness());
+    assert!(state.stale_subagent_tasks.contains("stale-1"));
+    // 收到新进度后清除标记。
+    handle_agent_task_update(
+        &mut state,
+        AgentTaskUpdateArgs {
+            duration_ms: None,
+            task_id: "stale-1".to_string(),
+            agent_type: "Explore".to_string(),
+            description: "inspect".to_string(),
+            status: crate::types::AgentTaskStatus::Running,
+            tool_use_count: 1,
+            tokens: 1,
+            is_async: true,
+            is_resolved: false,
+            is_error: false,
+            last_tool_info: Some("working".to_string()),
+            name: None,
+            task_description: None,
+            new_sub_entries: Vec::new(),
+            sub_entries_is_snapshot: false,
+            handoff_summary: None,
+        },
+    );
+    assert!(!state.stale_subagent_tasks.contains("stale-1"));
+}
+
+/// 问题 8：Done 处理里 start_idx 越过末尾时按无工具处理，不 panic。
+#[tokio::test]
+async fn done_message_with_truncated_history_does_not_panic() {
+    let mut state = ChatState::test_fixture();
+    let (agent_tx, _agent_rx) = mpsc::channel::<AgentRequest>(4);
+    state.chat_history = vec![ChatEntry::user("hi"), ChatEntry::assistant("ok")];
+    state.stream_targets.insert(11, 1);
+    // 回合进行中历史被截断：start_idx 超过 len。
+    state.message_start_indices.insert(11, 99);
+    handle_stream_update(
+        &mut state,
+        StreamMessage::Done { message_id: 11 },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert!(state.is_processing == false);
+}
+
+/// 「部分完成」终态：卡片显示独立标签，与失败区分。
+#[test]
+fn partial_completion_card_shows_its_own_label() {
+    let state = ChatState::test_fixture();
+    let mut entry =
+        ChatEntry::agent_task("partial-1", "Explore").with_agent_description("scan repo");
+    entry.agent_status = Some(crate::types::AgentTaskStatus::Failed);
+    entry.agent_is_resolved = Some(true);
+    entry.agent_last_tool_info = Some(
+        "PARTIAL COMPLETION (incomplete — do not report as done): budget exhausted | partial: found X"
+            .to_string(),
+    );
+    let text: String =
+        crate::ui::components::agent_task_render::render_agent_task_entry(&state, &entry, 100, 0)
+            .iter()
+            .flatten()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+    let partial_label = crate::core::i18n::t1("agent.partial");
+    let failed_label = crate::core::i18n::t1("agent.failed");
+    assert!(text.contains(&partial_label), "应显示部分完成标签: {text}");
+    assert!(!text.contains(&failed_label), "不应显示失败标签: {text}");
+    // 英文前缀已被剥掉，原因保留。
+    assert!(!text.contains("PARTIAL COMPLETION"), "{text}");
+    assert!(text.contains("budget exhausted"), "{text}");
 }

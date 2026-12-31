@@ -693,16 +693,26 @@ fn render_teammate_header(state: &ChatState, area_width: u16) -> Option<Vec<Line
             .unwrap_or(info.description.as_str())
     };
 
-    let status_color = match info.status {
-        crate::types::AgentTaskStatus::Running => theme.warning,
-        crate::types::AgentTaskStatus::Completed => theme.success,
-        crate::types::AgentTaskStatus::Failed | crate::types::AgentTaskStatus::Rejected => {
-            theme.error
+    // 「部分完成」是运行时的单独终态（界面状态仍映射为 Failed，只靠摘要标记识别），
+    // 用警告色和独立标签与真正的失败区分，卡片与选择器保持同一套语义。
+    let partial = info.is_partial_completion();
+    let status_color = if partial {
+        theme.warning
+    } else {
+        match info.status {
+            crate::types::AgentTaskStatus::Running => theme.warning,
+            crate::types::AgentTaskStatus::Completed => theme.success,
+            crate::types::AgentTaskStatus::Failed | crate::types::AgentTaskStatus::Rejected => {
+                theme.error
+            }
+            crate::types::AgentTaskStatus::Background => theme.info,
+            crate::types::AgentTaskStatus::Killed => theme.inactive,
+            crate::types::AgentTaskStatus::Paused => theme.warning,
         }
-        crate::types::AgentTaskStatus::Background => theme.info,
-        crate::types::AgentTaskStatus::Killed => theme.inactive,
-        crate::types::AgentTaskStatus::Paused => theme.warning,
     };
+    let status_badge = partial
+        .then(|| crate::core::i18n::t1("agent.partial"))
+        .unwrap_or_default();
 
     let hint = "Esc to return";
     // 已完成统计与在途调用分开呈现，不能把正在运行的第一条工具显示成零次活动。
@@ -738,6 +748,14 @@ fn render_teammate_header(state: &ChatState, area_width: u16) -> Option<Vec<Line
                 .add_modifier(Modifier::BOLD),
         ),
     ];
+    if !status_badge.is_empty() {
+        header.push(Span::styled(
+            format!(" [{status_badge}]"),
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if !desc_shown.is_empty() {
         header.push(Span::styled(
             format!(" — {}", desc_shown),
@@ -764,7 +782,11 @@ fn render_teammate_header(state: &ChatState, area_width: u16) -> Option<Vec<Line
     let header_width: usize = header.iter().map(|span| display_width(&span.content)).sum();
     let mut lines = if header_width > area_width as usize {
         // 窄终端优先保留有语义的状态，不能把新增的在途计数裁到屏幕外。
-        let title = format!("⏵ {label} — {desc}");
+        let title = if status_badge.is_empty() {
+            format!("⏵ {label} — {desc}")
+        } else {
+            format!("⏵ {label} [{status_badge}] — {desc}")
+        };
         let mut compact = vec![Line::from(Span::styled(
             crate::ui::utils::render::truncate_to_display_width(&title, area_width as usize),
             Style::default()
@@ -886,8 +908,11 @@ pub(crate) fn render_teammate_handoff_summary(
         )),
         Line::from(""),
     ];
+    // 交接报告的 reason / partial_result / evidence 来自子代理输出，渲染前
+    // 必须过滤控制字符，不能直接把原始文本交给 Markdown 渲染器。
+    let clean = crate::ui::utils::text::sanitize_agent_transcript_text(summary);
     lines.extend(crate::utils::markdown_parser::render_markdown_to_lines(
-        summary, wrap,
+        &clean, wrap,
     ));
     lines.push(Line::from(""));
     lines
@@ -2569,5 +2594,55 @@ mod teammate_view_tests {
         let fallback = render_teammate_view(&state, 160).unwrap()[0].to_string();
         assert!(fallback.contains("inspect a file"));
         assert!(!fallback.contains("From main"));
+    }
+
+    /// 问题 6：交接报告正文里的控制字符（含 ESC/控制码）在渲染前被过滤。
+    #[test]
+    fn teammate_handoff_summary_filters_control_characters() {
+        let mut info = cached_teammate_fixture("ctrl");
+        info.handoff_summary = Some(
+            "**Status**: `partial`\n\n**Reason**: bad\u{1b}[31mred\u{1b}[0m \u{7}\n\nline2"
+                .to_string(),
+        );
+        let lines = render_teammate_handoff_summary(&info, 80);
+        let text: String = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains('\u{1b}'), "ESC 应被过滤: {text:?}");
+        assert!(!text.contains('\u{7}'), "BEL 应被过滤: {text:?}");
+        assert!(text.contains("red"), "{text}");
+        assert!(text.contains("line2"), "{text}");
+    }
+
+    /// 「部分完成」终态：详情页头部显示独立标签，且不显示为失败。
+    #[test]
+    fn partial_completion_teammate_header_shows_partial_badge() {
+        let mut state = ChatState::test_fixture();
+        let mut info = cached_teammate_fixture("partial-view");
+        info.status = crate::types::AgentTaskStatus::Failed;
+        info.last_tool_info = Some(
+            "PARTIAL COMPLETION (incomplete — do not report as done): budget exhausted | partial: x"
+                .to_string(),
+        );
+        state.active_agent_tasks.insert("partial-view".into(), info);
+        state.viewing_agent_task_id = Some("partial-view".into());
+        let lines = render_teammate_header(&state, 100).unwrap();
+        let text: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            text.contains(&crate::core::i18n::t1("agent.partial")),
+            "{text}"
+        );
+        assert!(text.contains('['), "部分完成应有独立徽标: {text}");
     }
 }

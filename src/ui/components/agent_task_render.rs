@@ -29,6 +29,9 @@ pub fn render_agent_task_entry(
     if area_width == 0 {
         return Vec::new();
     }
+    // 单张卡片优先从任务表取数，与分组卡片（`agent_group_render` 读任务表）
+    // 保持一致；任务表查不到时回退到条目自身字段（会话恢复后仍可显示）。
+    let entry = &effective_agent_entry(state, entry);
     let mut blocks = Vec::new();
     let is_transcript = state.is_transcript_mode;
     let theme = state.theme_manager.current();
@@ -137,6 +140,36 @@ pub(super) fn has_expandable_entries(entries: &[ChatEntry]) -> bool {
     })
 }
 
+/// 取渲染单张子代理卡片所用的条目：任务表里有同 ID 的记录时，以任务表为准
+/// 覆盖条目字段；否则原样返回条目（会话恢复后任务表为空）。
+///
+/// 分组卡片一直读 `active_agent_tasks`，单张卡片若只读条目自身字段，升级为
+/// 分组前后会显示不一致（展开内容、状态、耗时都不同）。
+fn effective_agent_entry<'a>(
+    state: &'a ChatState,
+    entry: &'a ChatEntry,
+) -> std::borrow::Cow<'a, ChatEntry> {
+    let Some(task_id) = entry.agent_task_id.as_deref() else {
+        return std::borrow::Cow::Borrowed(entry);
+    };
+    let Some(info) = state.active_agent_tasks.get(task_id) else {
+        return std::borrow::Cow::Borrowed(entry);
+    };
+    let mut merged = entry.clone();
+    merged.agent_description = Some(info.description.clone());
+    merged.agent_status = Some(info.status.clone());
+    merged.agent_tool_use_count = Some(info.tool_use_count);
+    merged.agent_tokens = Some(info.tokens);
+    merged.agent_is_resolved = Some(info.is_resolved);
+    merged.agent_is_error = Some(info.is_error);
+    merged.agent_is_async = Some(info.is_async);
+    merged.agent_last_tool_info = info.last_tool_info.clone();
+    merged.agent_name = info.name.clone();
+    merged.agent_task_description = info.task_description.clone();
+    merged.agent_sub_entries = Some(info.sub_entries.clone());
+    std::borrow::Cow::Owned(merged)
+}
+
 /// 只解析后台通知的固定头部；输出里的同名字段不能覆盖真实退出码。
 pub(super) fn bash_failure_summary(entries: &[ChatEntry]) -> Option<String> {
     entries.iter().rev().find_map(|entry| {
@@ -184,7 +217,7 @@ pub(super) fn render_bash_results(
     entries: &[ChatEntry],
     area_width: u16,
 ) -> Vec<Vec<Line<'static>>> {
-    use crate::ui::utils::render::{strip_ansi_codes, wrap_char_ranges};
+    use crate::ui::utils::render::wrap_char_ranges;
 
     if area_width == 0 {
         return Vec::new();
@@ -194,14 +227,7 @@ pub(super) fn render_bash_results(
     let style = state.theme_manager.current().subtle_style();
     let mut blocks = Vec::new();
     for entry in entries {
-        let clean = strip_ansi_codes(&entry.content)
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', "    ");
-        let clean: String = clean
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n')
-            .collect();
+        let clean = crate::ui::utils::text::sanitize_agent_transcript_text(&entry.content);
         if clean.trim().is_empty() {
             continue;
         }
@@ -442,22 +468,39 @@ fn render_done_line(
         .as_ref()
         .unwrap_or(&AgentTaskStatus::Completed);
 
-    let (icon, color, label) = match status {
-        // 用户拒绝授权（对标 renderToolUseRejectedMessage）
-        AgentTaskStatus::Rejected => ("●", theme.error, crate::core::i18n::t1("agent.rejected")),
-        AgentTaskStatus::Failed => ("●", theme.error, crate::core::i18n::t1("agent.failed")),
-        AgentTaskStatus::Killed => ("●", theme.inactive, crate::core::i18n::t1("agent.killed")),
-        AgentTaskStatus::Paused => ("◐", theme.warning, crate::core::i18n::t1("agent.paused")),
-        // 后台 agent 已交回控制权，不算"完成"
-        AgentTaskStatus::Background => (
-            "●",
-            theme.inactive,
-            crate::core::i18n::t1("agent.background"),
-        ),
-        _ if entry.agent_is_error.unwrap_or(false) => {
-            ("●", theme.error, crate::core::i18n::t1("agent.failed"))
+    // 运行时把「部分完成」映射到 Failed，只在摘要里留 PARTIAL COMPLETION 标记；
+    // 这里单独显示「部分完成」，与真正的失败区分（失败原因仍留在下方摘要行）。
+    let partial = crate::ui::utils::format::is_partial_completion(
+        status,
+        entry.agent_last_tool_info.as_deref(),
+        entry
+            .agent_task_id
+            .as_deref()
+            .and_then(|id| state.active_agent_tasks.get(id))
+            .and_then(|info| info.handoff_summary.as_deref()),
+    );
+    let (icon, color, label) = if partial {
+        ("◐", theme.warning, crate::core::i18n::t1("agent.partial"))
+    } else {
+        match status {
+            // 用户拒绝授权（对标 renderToolUseRejectedMessage）
+            AgentTaskStatus::Rejected => {
+                ("●", theme.error, crate::core::i18n::t1("agent.rejected"))
+            }
+            AgentTaskStatus::Failed => ("●", theme.error, crate::core::i18n::t1("agent.failed")),
+            AgentTaskStatus::Killed => ("●", theme.inactive, crate::core::i18n::t1("agent.killed")),
+            AgentTaskStatus::Paused => ("◐", theme.warning, crate::core::i18n::t1("agent.paused")),
+            // 后台 agent 已交回控制权，不算"完成"
+            AgentTaskStatus::Background => (
+                "●",
+                theme.inactive,
+                crate::core::i18n::t1("agent.background"),
+            ),
+            _ if entry.agent_is_error.unwrap_or(false) => {
+                ("●", theme.error, crate::core::i18n::t1("agent.failed"))
+            }
+            _ => ("●", theme.success, crate::core::i18n::t1("agent.done")),
         }
-        _ => ("●", theme.success, crate::core::i18n::t1("agent.done")),
     };
 
     let mut spans = vec![
@@ -526,6 +569,12 @@ fn render_done_line(
         {
             let prefix = if area_width >= 10 { "      " } else { "" };
             let width = usize::from(area_width).saturating_sub(prefix.len()).max(1);
+            // 「部分完成」已单独显示标签，摘要里的英文标记前缀去掉，原因与缺口说明保留。
+            let reason = if partial {
+                crate::ui::utils::format::strip_partial_prefix(reason)
+            } else {
+                reason
+            };
             let summary = if state.is_transcript_mode {
                 reason.to_string()
             } else {
@@ -730,14 +779,7 @@ fn render_transcript_tool_text(
     if area_width == 0 {
         return Vec::new();
     }
-    let clean = crate::ui::utils::render::strip_ansi_codes(text)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\t', "    ");
-    let clean: String = clean
-        .chars()
-        .filter(|ch| !ch.is_control() || *ch == '\n')
-        .collect();
+    let clean = crate::ui::utils::text::sanitize_agent_transcript_text(text);
     let width = usize::from(area_width).saturating_sub(prefix.len()).max(1);
     crate::ui::utils::text::wrap_detail(&clean, width)
         .into_iter()

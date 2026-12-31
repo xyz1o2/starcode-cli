@@ -58,6 +58,12 @@ pub async fn process_message(
     input: &crate::types::UserInput,
 ) -> AgentRuntimeOutcome {
     let message = input.text.as_str();
+    // 系统唤醒（后台子代理终态通知）不是用户回合：不发 `UserTurn` 的 Start，
+    // 不跑 preflight/after-agent hooks，避免伪造用户消息、误触发一次用户回合的
+    // 统计重置和 hooks 副作用。真正内容由 agent 循环在 turn 起点 drain
+    // `<task-notification>` 注入。仍发 `Operation` Start 与 Done，界面才能正确
+    // 管理处理中状态。
+    let is_system_wakeup = input.intent == crate::types::InputIntent::SystemWakeup;
     append_debug_log_line(&format!(
         "[AgentRuntime] Processing message id={}, len={}",
         message_id,
@@ -66,42 +72,52 @@ pub async fn process_message(
 
     let current_model_snapshot = agent.model();
     let hook_once_ledger = agent.hook_once_ledger();
+    let start_kind = if is_system_wakeup {
+        StreamStartKind::Operation
+    } else {
+        StreamStartKind::UserTurn {
+            model: current_model_snapshot.clone(),
+        }
+    };
     let _ = context
         .tx
         .send(StreamMessage::Start {
             message_id,
-            kind: StreamStartKind::UserTurn {
-                model: current_model_snapshot.clone(),
-            },
+            kind: start_kind,
         })
         .await;
-    let has_preflight_hooks =
-        crate::runtime::hooks::has_preflight_hooks(context.project_root).await;
-    if has_preflight_hooks {
-        let _ = context
-            .tx
-            .send(StreamMessage::AssistantNote {
-                message_id,
-                content: "Status: running preflight checks".to_string(),
-            })
-            .await;
-    }
+    let preflight_summary = if is_system_wakeup {
+        crate::runtime::hooks::HookExecutionSummary::default()
+    } else {
+        let has_preflight_hooks =
+            crate::runtime::hooks::has_preflight_hooks(context.project_root).await;
+        if has_preflight_hooks {
+            let _ = context
+                .tx
+                .send(StreamMessage::AssistantNote {
+                    message_id,
+                    content: "Status: running preflight checks".to_string(),
+                })
+                .await;
+        }
 
-    let preflight_summary = crate::runtime::hooks::run_preflight_hooks(
-        context.project_root,
-        message,
-        &hook_once_ledger,
-    )
-    .await;
-    for note in preflight_summary.assistant_notes {
-        let _ = context
-            .tx
-            .send(StreamMessage::AssistantNote {
-                message_id,
-                content: note,
-            })
-            .await;
-    }
+        let summary = crate::runtime::hooks::run_preflight_hooks(
+            context.project_root,
+            message,
+            &hook_once_ledger,
+        )
+        .await;
+        for note in &summary.assistant_notes {
+            let _ = context
+                .tx
+                .send(StreamMessage::AssistantNote {
+                    message_id,
+                    content: note.clone(),
+                })
+                .await;
+        }
+        summary
+    };
 
     if !preflight_summary.blocking_failures.is_empty() {
         let error_msg = format!(
@@ -214,20 +230,22 @@ pub async fn process_message(
     }
     agent.reset_abort();
 
-    for note in crate::runtime::hooks::run_after_agent_hooks(
-        context.project_root,
-        message,
-        &hook_once_ledger,
-    )
-    .await
-    {
-        let _ = context
-            .tx
-            .send(StreamMessage::AssistantNote {
-                message_id,
-                content: note,
-            })
-            .await;
+    if !is_system_wakeup {
+        for note in crate::runtime::hooks::run_after_agent_hooks(
+            context.project_root,
+            message,
+            &hook_once_ledger,
+        )
+        .await
+        {
+            let _ = context
+                .tx
+                .send(StreamMessage::AssistantNote {
+                    message_id,
+                    content: note,
+                })
+                .await;
+        }
     }
 
     crate::runtime::session::apply_deferred_runtime_actions(agent, &mut deferred, context.tx).await;

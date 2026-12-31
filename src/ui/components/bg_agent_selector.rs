@@ -149,6 +149,13 @@ pub fn render_selector_with_limit(
         ) {
             // 受限结果直接露出查看/续派/关闭入口，不要求手抄 ID；运行项保持原统计。
             crate::core::i18n::t1("ui.agent.handoff_actions")
+        } else if state.stale_subagent_tasks.contains(&info.task_id) {
+            // 终态通知可能丢失；长时间无进度时明确提示，而不是永久显示运行中。
+            format!(
+                "{} · {}",
+                super::agent_group_render::format_duration(info.elapsed()),
+                crate::core::i18n::t1("ui.agent.maybe_disconnected"),
+            )
         } else {
             format!(
                 "{} · ↓ {}",
@@ -165,13 +172,20 @@ pub fn render_selector_with_limit(
         // 状态标记必须反映任务状态，而不是当前查看对象：之前用
         // `viewing_agent_task_id` 决定 ●/○，导致所有未打开详情的运行中
         // Explore 都显示成空心圆，看起来像没启动。查看状态改用行高亮表达。
-        let (status_mark, status_color) = match info.status {
-            AgentTaskStatus::Running => ("●", theme.success),
-            AgentTaskStatus::Completed => ("", theme.success),
-            AgentTaskStatus::Failed | AgentTaskStatus::Rejected => ("×", theme.error),
-            AgentTaskStatus::Background => ("·", theme.info),
-            AgentTaskStatus::Killed => ("⊘", theme.inactive),
-            AgentTaskStatus::Paused => ("◐", theme.warning),
+        // 「部分完成」是运行时单独的终态（界面状态仍映射为 Failed），
+        // 用 ◐ 与警告色与真正的失败区分，与卡片、详情页保持一致。
+        let partial = info.is_partial_completion();
+        let (status_mark, status_color) = if partial {
+            ("◐", theme.warning)
+        } else {
+            match info.status {
+                AgentTaskStatus::Running => ("●", theme.success),
+                AgentTaskStatus::Completed => ("", theme.success),
+                AgentTaskStatus::Failed | AgentTaskStatus::Rejected => ("×", theme.error),
+                AgentTaskStatus::Background => ("·", theme.info),
+                AgentTaskStatus::Killed => ("⊘", theme.inactive),
+                AgentTaskStatus::Paused => ("◐", theme.warning),
+            }
         };
 
         // 与聊天区任务卡共用命名：任务标题在前，类型和自定义名字是次级信息。
@@ -187,6 +201,13 @@ pub fn render_selector_with_limit(
             for span in &mut spans {
                 span.style = span.style.remove_modifier(Modifier::BOLD);
             }
+        }
+        // 「部分完成」在标题后给独立标签，与卡片、详情页用同一个词。
+        if partial {
+            spans.push(Span::styled(
+                format!(" · {}", crate::core::i18n::t1("agent.partial")),
+                Style::default().fg(theme.warning),
+            ));
         }
         if viewing {
             spans.push(Span::styled(
@@ -517,6 +538,31 @@ mod tests {
         assert!(
             !rendered.contains("○"),
             "viewing must not control running marker"
+        );
+    }
+
+    /// 「部分完成」终态：选择器显示独立标签和 ◐ 标记，与失败区分。
+    #[test]
+    fn partial_completion_row_shows_partial_label_and_mark() {
+        let mut state = state_with(1, "扫描仓库");
+        let info = state.active_agent_tasks.get_mut("t0").unwrap();
+        info.status = AgentTaskStatus::Failed;
+        info.last_tool_info = Some(
+            "PARTIAL COMPLETION (incomplete — do not report as done): budget exhausted | partial: x"
+                .to_string(),
+        );
+        // 选择器只收「Failed 且有交接报告」的终态（见 background_agent_rows）。
+        info.handoff_summary = Some("**Status**: `partial`".to_string());
+        let lines = render_selector(&state, 120);
+        let text = crate::ui::utils::text::line_plain_text(&lines[1]);
+        assert!(
+            text.contains(&crate::core::i18n::t1("agent.partial")),
+            "{text}"
+        );
+        assert!(text.contains('◐'), "{text}");
+        assert!(
+            !text.contains(&crate::core::i18n::t1("agent.failed")),
+            "{text}"
         );
     }
 }

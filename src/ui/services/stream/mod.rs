@@ -33,8 +33,8 @@ mod tests;
 /// - The `rendered_cache` and `virtual_list` are invalidated on content changes
 ///
 /// # Error Handling
-/// - Errors are propagated to the UI loop which logs them
-/// - The UI continues running even if a single message fails
+/// - 单条流消息处理失败不会结束界面：由事件循环记录日志、在状态栏提示后继续处理后续消息
+/// - 只有终端写入失败这类无法继续的错误才向上返回，由调用方决定退出
 ///
 use super::status_helpers::{
     format_running_tool_label, format_tool_name_for_status,
@@ -513,6 +513,7 @@ pub async fn handle_stream_update(
             chat_history: restored_history,
         } => {
             state.chat_history = restored_history;
+            state.clear_subagent_state();
             state.stream_targets.clear();
             state.message_start_indices.clear();
             state.tool_started_at.clear();
@@ -1785,13 +1786,15 @@ async fn handle_done_message(
             let end = ai.min(state.chat_history.len());
             (start_idx, end)
         })
-        .map(|(s, e)| {
-            state.chat_history[s..e].iter().any(|ce| {
-                ce.entry_type == ChatEntryType::ToolCall
-                    || ce.entry_type == ChatEntryType::ToolResult
-            })
-        })
-        .unwrap_or(false);
+        .is_some_and(|(s, e)| {
+            // 回合进行中历史被截断时 start_idx 可能越过末尾；按无工具处理，
+            // 不能让 `chat_history[s..e]` 的切片越界把界面带崩。
+            s < e
+                && state.chat_history[s..e].iter().any(|ce| {
+                    ce.entry_type == ChatEntryType::ToolCall
+                        || ce.entry_type == ChatEntryType::ToolResult
+                })
+        });
     let assistant_empty = assistant_idx
         .and_then(|idx| state.chat_history.get(idx))
         .map(|ce| ce.content.trim().is_empty())

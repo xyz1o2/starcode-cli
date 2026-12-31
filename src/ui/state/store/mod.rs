@@ -600,6 +600,13 @@ pub struct ChatState {
     // ============ Agent 任务追踪 ============
     /// 活跃的 Agent 任务信息
     pub active_agent_tasks: HashMap<String, AgentTaskInfo>,
+    /// 每个后台子代理最后一次进度更新的时间（用于失联兜底）。
+    ///
+    /// 终态通知可能因通道关闭而丢失，任务会永久停在 Running；1Hz 节拍据此
+    /// 判断是否「可能已失联」，在界面上提示并提供关闭入口。
+    pub(crate) subagent_last_update: HashMap<String, Instant>,
+    /// 已判定「可能已失联」的后台子代理 ID；收到新进度时移除。
+    pub(crate) stale_subagent_tasks: HashSet<String>,
     /// 当前活跃的 Agent 组 ID
     pub agent_group_id: Option<String>,
     /// 正在聚焦查看的 Agent ID
@@ -1344,6 +1351,8 @@ impl ChatState {
             pending_paste: None,
             // ============ Agent 任务追踪 ============
             active_agent_tasks: HashMap::new(),
+            subagent_last_update: HashMap::new(),
+            stale_subagent_tasks: HashSet::new(),
             agent_group_id: None,
             viewing_agent_task_id: None,
             bg_agent_selection: None,
@@ -1503,6 +1512,25 @@ impl ChatState {
         self.typewriter.reset();
     }
 
+    /// 会话整体重置（`/clear`、恢复检查点、会话恢复）时清空子代理相关状态。
+    ///
+    /// 子代理任务表按 task_id 累积，若不清理，旧任务的卡片下标会指向新历史中
+    /// 不存在的条目，选择器也会继续列出上一个会话的代理。旧任务仍在后台运行时
+    /// 还会继续发进度；把它们记入 `closed_subagent_tasks`，让后续更新在入口处
+    /// 被丢弃，避免旧任务的新会话里重新建卡。
+    pub fn clear_subagent_state(&mut self) {
+        for task_id in self.active_agent_tasks.keys() {
+            self.closed_subagent_tasks.insert(task_id.clone());
+        }
+        self.exit_teammate_view();
+        self.bg_agent_selection = None;
+        self.active_agent_tasks.clear();
+        self.subagent_last_update.clear();
+        self.stale_subagent_tasks.clear();
+        self.teammate_view_cache.clear();
+        self.invalidate_render_cache();
+    }
+
     /// 会话切换时立即同步任务隔离键，不等待下一次 1Hz tick。
     /// None 表示开始全新会话，必须分配新键，不能复用上一份清单。
     pub fn set_active_session_id(&mut self, session_id: Option<String>) {
@@ -1527,6 +1555,57 @@ impl ChatState {
         // is_processing 在 agent 收到 Done 时回落 false（stream.rs）——残留
         // in_progress 的清单在 agent 停下后才能开始 5 秒收起计时
         self.task_panel.check_auto_hide(self.is_processing);
+    }
+
+    /// 后台子代理失联兜底：长时间没有进度更新的运行中任务标记为「可能已失联」。
+    ///
+    /// 终态通知可能因通道关闭而丢失（见 `progress.rs` 的 UI_SINK 说明），
+    /// 任务会永久停在 Running。这里按最后更新时间判定，只改界面提示，
+    /// 不伪造终态；关闭仍走已有的 `c` 键（`CloseBackgroundAgent`）。
+    ///
+    /// 返回 `true` 表示标记集合有变化，调用方应重绘。
+    pub fn tick_subagent_liveness(&mut self) -> bool {
+        let limit = Self::subagent_stall_limit();
+        let now = Instant::now();
+        let mut changed = false;
+        // 已不在任务表里的 ID 清掉，避免集合无限增长。
+        self.subagent_last_update
+            .retain(|id, _| self.active_agent_tasks.contains_key(id));
+        self.stale_subagent_tasks
+            .retain(|id| self.active_agent_tasks.contains_key(id));
+        for info in self.active_agent_tasks.values() {
+            let running = info.is_async
+                && matches!(
+                    info.status,
+                    crate::types::AgentTaskStatus::Running
+                        | crate::types::AgentTaskStatus::Background
+                );
+            let last = self
+                .subagent_last_update
+                .get(&info.task_id)
+                .copied()
+                .unwrap_or(info.started_at);
+            let stale = running && now.duration_since(last).as_secs() > limit;
+            let was_stale = self.stale_subagent_tasks.contains(&info.task_id);
+            if stale && !was_stale {
+                self.stale_subagent_tasks.insert(info.task_id.clone());
+                changed = true;
+            } else if !stale && was_stale {
+                self.stale_subagent_tasks.remove(&info.task_id);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 后台子代理多久没有进度更新就判为「可能已失联」（秒）。
+    ///
+    /// 复用 `STAR_UI_STALL_SECS`，与主回合的停滞判定保持同一口径；默认 10 分钟。
+    fn subagent_stall_limit() -> u64 {
+        std::env::var("STAR_UI_STALL_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600)
     }
 
     /// 处理独立入队回执并清掉过期 toast。
