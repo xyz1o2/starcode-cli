@@ -202,6 +202,18 @@ fn convert_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    // 外部工具的 `if`：matcher 之上再收一层的条件（复用权限规则语法）。
+    // 形状不对属于配置问题，直接报错让用户看到，不静默降级成「不设条件」——
+    // 那会让本该被条件挡住的 hook 跑起来。
+    let if_condition = match handler.get("if") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => return Err("`if` 必须是字符串".to_string()),
+    };
+
     let matcher_label = matcher.as_deref().unwrap_or("*");
     Ok(Some(ManagedHook {
         name: format!("settings:{}:{}", event.as_str(), matcher_label),
@@ -218,6 +230,7 @@ fn convert_handler(
         source_kind: Some(kind),
         working_dir: None,
         matcher: matcher.clone(),
+        if_condition,
         once,
         status_message,
         args,
@@ -381,6 +394,38 @@ mod tests {
             .find(|h| h.command == "legacy.sh --flag")
             .expect("shell hook");
         assert!(legacy.args.is_none() && !legacy.once && legacy.status_message.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `if` 从 handler 解析出来；形状不对属于配置问题，要报错，
+    /// 不能静默丢掉条件 —— 那会让本该被挡住的 hook 跑起来。
+    #[test]
+    fn if_condition_is_parsed_and_malformed_shapes_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("starcode-hooks-if-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_settings(
+            &dir,
+            r#"{"hooks":{"PreToolUse":[{"hooks":[
+                 {"type":"command","command":"guard.sh","if":"Bash(git *)"},
+                 {"type":"command","command":"plain.sh","if":"   "},
+                 {"type":"command","command":"bad.sh","if":{"tool":"Bash"}}]}]}}"#,
+        );
+        let hooks = load_settings_hooks(&dir);
+        let guarded = hooks
+            .iter()
+            .find(|h| h.command == "guard.sh")
+            .expect("带条件的 hook 应被解析出来");
+        assert_eq!(guarded.if_condition.as_deref(), Some("Bash(git *)"));
+        let plain = hooks
+            .iter()
+            .find(|h| h.command == "plain.sh")
+            .expect("空白条件的 hook 应被解析出来");
+        assert!(plain.if_condition.is_none());
+        assert!(
+            hooks.iter().all(|h| h.command != "bad.sh"),
+            "`if` 不是字符串时必须整条拒绝，不能降级成「不设条件」：{hooks:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -958,6 +958,19 @@ impl Agent {
             "[CWD] Session moved to {}",
             actual.display()
         ));
+        // 工作目录真的换过去了才发 CwdChanged；hook 出错不影响切换结果。
+        crate::runtime::hooks::emit_lifecycle_hook(
+            Some(actual.as_path()),
+            crate::core::hooks::store::ManagedHookEvent::CwdChanged,
+            "",
+            "cwd_changed",
+            None,
+            Some(
+                &serde_json::json!({ "path": actual.display().to_string() }).to_string(),
+            ),
+            &self.config.hook_once_ledger,
+        )
+        .await;
         Ok(())
     }
 
@@ -1050,7 +1063,11 @@ impl Agent {
                 .set_agent_parent_context(&self.session_messages);
             self.tool_executor.set_agent_parent_client(&self.client);
         }
-        if tool_calls.len() > 1 {
+        let names: Vec<String> = tool_calls
+            .iter()
+            .map(|call| call.function.name.clone())
+            .collect();
+        let results = if tool_calls.len() > 1 {
             self.streaming_executor
                 .execute_partitioned(tool_calls, self.abort_token.clone())
                 .await
@@ -1058,7 +1075,22 @@ impl Agent {
             self.tool_executor
                 .execute_batch(tool_calls, None, self.abort_token.clone())
                 .await
+        };
+        // 一批工具跑完后补发 PostToolBatch：让 hook 能对"这一轮工具"整体做事
+        // （审计、汇总），而不必逐个工具挂 PostToolUse。
+        if let Some(root) = self.config.session_hook_root().ok() {
+            crate::runtime::hooks::emit_lifecycle_hook(
+                Some(root.as_path()),
+                crate::core::hooks::store::ManagedHookEvent::PostToolBatch,
+                "",
+                "after_tool_batch",
+                None,
+                Some(&serde_json::json!(names).to_string()),
+                &self.config.hook_once_ledger,
+            )
+            .await;
         }
+        results
     }
 
     pub fn is_bypass_mode_disabled(&self) -> bool {

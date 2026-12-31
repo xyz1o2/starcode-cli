@@ -899,6 +899,7 @@ fn parse_custom_hooks(
                 source_kind: None,
                 working_dir: None,
                 matcher: fields.get("matcher").cloned(),
+                if_condition: fields.get("if").cloned(),
                 once: fields.get("once").is_some_and(|value| value == "true"),
                 status_message: fields
                     .get("statusMessage")

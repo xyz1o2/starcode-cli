@@ -154,6 +154,16 @@ impl Agent {
             return;
         };
 
+        // 切换前后各发一个事件：PreModelSwitch 给 hook 一个收尾/记账的机会，
+        // PostModelSwitch 用来记录"最后生效的模型是什么"。hook 失败不影响切换。
+        Self::emit_model_switch_hook(
+            &self.config,
+            "PreModelSwitch",
+            &pending.model,
+            pending.provider_id.as_deref(),
+        )
+        .await;
+
         match crate::agent::model_switch::resolve(
             &pending.model,
             pending.provider_id.as_deref(),
@@ -167,6 +177,13 @@ impl Agent {
                     resolved.model, resolved.provider_id
                 ));
                 crate::agent::model_switch::apply_to_client(&mut self.client, &resolved);
+                Self::emit_model_switch_hook(
+                    &self.config,
+                    "PostModelSwitch",
+                    &resolved.model,
+                    resolved.provider_id.as_deref(),
+                )
+                .await;
             }
             Err(reason) => {
                 crate::utils::logging::append_debug_log_line(&format!(
@@ -175,6 +192,33 @@ impl Agent {
                 ));
             }
         }
+    }
+
+    /// 模型切换前后的生命周期事件发射。hook 出错只记日志，不影响切换本身。
+    async fn emit_model_switch_hook(
+        config: &crate::core::config::Config,
+        name: &str,
+        model: &str,
+        provider_id: Option<&str>,
+    ) {
+        let Ok(root) = config.session_hook_root() else {
+            return;
+        };
+        let event = match crate::core::hooks::store::ManagedHookEvent::parse(name) {
+            Some(event) => event,
+            None => return,
+        };
+        let args = serde_json::json!({ "model": model, "provider_id": provider_id });
+        crate::runtime::hooks::emit_lifecycle_hook(
+            Some(root.as_path()),
+            event,
+            "",
+            "model_switch",
+            Some("ModelSwitch"),
+            Some(&args.to_string()),
+            &config.hook_once_ledger,
+        )
+        .await;
     }
 
     /// 执行主 agentic 循环。

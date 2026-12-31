@@ -1,4 +1,4 @@
-use super::store::{list_hooks, matcher_matches, ManagedHookEvent};
+use super::store::{condition_matches, list_hooks, matcher_matches, ManagedHookEvent};
 use std::process::Stdio;
 
 #[derive(Debug, Clone)]
@@ -586,6 +586,16 @@ pub(crate) async fn run_with_owner(
     let mut out = Vec::new();
     let mut current_context = context.clone();
     for hook in selected {
+        // `if` 是 matcher 之上的第二层条件，按**当前**上下文判定：链式 handler
+        // 改写过 tool_arguments 之后，后面的 handler 看到的就是改写后的参数。
+        // 不命中就跳过，而且不消耗 `once` —— 条件没满足不算「执行过一次」。
+        if !condition_matches(
+            hook.if_condition.as_deref(),
+            match_query,
+            current_context.tool_arguments.as_deref(),
+        ) {
+            continue;
+        }
         if hook.once {
             if let Some(ledger) = owner {
                 if !ledger.claim_at(project_root, &event, hook) {
@@ -1228,6 +1238,7 @@ mod tests {
             source_kind: None,
             working_dir: None,
             matcher: None,
+            if_condition: None,
             once: false,
             status_message: None,
             args: None,
@@ -1487,6 +1498,67 @@ mod tests {
         wait_background(&ledger).await;
         assert_eq!(ledger.take_notes(), ["finished"]);
         assert!(ledger.drain_results_since(0).is_empty());
+    }
+
+    /// `if` 不命中就跳过，而且不消耗 `once` —— 条件没满足不算「执行过一次」。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn if_condition_skips_the_hook_without_consuming_once() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = OnceLedger::new();
+        let mut hook = command_hook("printf hit >> marker.log");
+        hook.name = "if-guarded".into();
+        hook.if_condition = Some("Bash(git *)".into());
+        hook.once = true;
+        let mut context = command_context();
+        context.tool_name = Some("Bash".into());
+
+        // 命令不是 git：跳过，不写标记文件，也不认领 once。
+        context.tool_arguments = Some(r#"{"command":"cargo test"}"#.into());
+        let out = run_with_owner(
+            root.path(),
+            hook.event.clone(),
+            &context,
+            std::slice::from_ref(&hook),
+            Some(&ledger),
+            Some(&ledger),
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty(), "条件不命中不该执行：{out:?}");
+        assert!(
+            !root.path().join("marker.log").exists(),
+            "条件不命中时 hook 脚本不该跑起来"
+        );
+
+        // 命令是 git：条件命中，执行一次。
+        context.tool_arguments = Some(r#"{"command":"git status"}"#.into());
+        let out = run_with_owner(
+            root.path(),
+            hook.event.clone(),
+            &context,
+            std::slice::from_ref(&hook),
+            Some(&ledger),
+            Some(&ledger),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].success, "{out:?}");
+        assert!(root.path().join("marker.log").exists());
+
+        // 同一会话再触发：once 已被上一次执行认领，跳过。
+        let out = run_with_owner(
+            root.path(),
+            hook.event.clone(),
+            &context,
+            std::slice::from_ref(&hook),
+            Some(&ledger),
+            Some(&ledger),
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty(), "once 应挡住第二次执行：{out:?}");
     }
 
     #[cfg(unix)]

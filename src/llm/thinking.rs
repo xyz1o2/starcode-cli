@@ -419,9 +419,11 @@ fn effective_word(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -> &'s
     }
     match effort {
         // `max` is an opt-in provider extension. When metadata does not
-        // declare it, send a universally supported level instead of guessing
-        // `xhigh` (some routers accept `max` but reject `xhigh`).
-        ThinkingEffort::Max => "high",
+        // declare it, clamp down to the highest level this model can actually
+        // take — `xhigh` on flagship models, `high` everywhere else — so the
+        // top effort never lands below `Xhigh` (no ladder inversion).
+        ThinkingEffort::Max if !supports_xhigh(profile.kind, profile.model) => "high",
+        ThinkingEffort::Max => "xhigh",
         ThinkingEffort::Xhigh if !supports_xhigh(profile.kind, profile.model) => "high",
         _ => requested,
     }
@@ -764,6 +766,39 @@ mod tests {
                 "http://localhost:8000/v1",
                 ThinkingEffort::Xhigh
             )["reasoning_effort"],
+            "high"
+        );
+    }
+
+    /// `Max` 未声明时 clamp 降档，但绝不能比次高档 `Xhigh` 还低（档位倒挂）。
+    #[test]
+    fn max_never_clamps_below_xhigh() {
+        // 旗舰模型（supports_xhigh 命中）：Xhigh 发 xhigh，Max 也至少 xhigh。
+        assert_eq!(
+            params(
+                ProviderKind::OpenAi,
+                "gpt-5.1-codex-max",
+                "",
+                ThinkingEffort::Xhigh
+            )["reasoning_effort"],
+            "xhigh"
+        );
+        assert_eq!(
+            params(
+                ProviderKind::OpenAi,
+                "gpt-5.1-codex-max",
+                "",
+                ThinkingEffort::Max
+            )["reasoning_effort"],
+            "xhigh"
+        );
+        // 非旗舰模型：两者都 clamp 到 high，无倒挂。
+        assert_eq!(
+            params(ProviderKind::OpenAi, "o3-mini", "", ThinkingEffort::Max)["reasoning_effort"],
+            "high"
+        );
+        assert_eq!(
+            params(ProviderKind::OpenAi, "o3-mini", "", ThinkingEffort::Xhigh)["reasoning_effort"],
             "high"
         );
     }

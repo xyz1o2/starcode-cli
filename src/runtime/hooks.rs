@@ -439,6 +439,41 @@ pub async fn emit_notification_hook(
     .await;
 }
 
+/// 发射一个生命周期事件：一批工具跑完、配置/指令/工作目录变化、文件被改动、
+/// 向用户提问、创建工作树、模型切换前后。
+///
+/// 这些事件只带语义上下文，**不参与权限决策** —— 阻断仍由 PreToolUse /
+/// PermissionRequest 负责；这里返回的错误只记日志，不影响原操作。
+pub async fn emit_lifecycle_hook(
+    project_root: Option<&Path>,
+    event: ManagedHookEvent,
+    message: &str,
+    status: &str,
+    tool_name: Option<&str>,
+    tool_arguments: Option<&str>,
+    once_ledger: &OnceLedger,
+) {
+    let Some(project_root) = project_root else {
+        return;
+    };
+    let _ = run_hooks(
+        project_root,
+        event,
+        &HookRunContext {
+            user_message: message.to_string(),
+            status: status.to_string(),
+            tool_name: tool_name.map(str::to_string),
+            tool_arguments: tool_arguments.map(str::to_string),
+            tool_success: None,
+            stop_reason: None,
+            stop_hook_active: false,
+            tool_call_id: None,
+        },
+        once_ledger,
+    )
+    .await;
+}
+
 fn hook_failure_reason(result: &HookRunResult) -> String {
     if let Some(err) = &result.error {
         if !err.trim().is_empty() {

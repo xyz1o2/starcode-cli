@@ -50,6 +50,28 @@ pub enum ManagedHookEvent {
     SubagentStart,
     #[serde(rename = "PostCompact")]
     PostCompact,
+    // ── 生命周期事件（2026-12-31 接入）──
+    //
+    // 语义比工具事件更细：一批工具跑完、配置/指令/工作目录变化、文件被改动、
+    // 向用户提问、创建工作树、模型切换前后。触发点见各自调用处。
+    #[serde(rename = "PostToolBatch")]
+    PostToolBatch,
+    #[serde(rename = "ConfigChange")]
+    ConfigChange,
+    #[serde(rename = "InstructionsLoaded")]
+    InstructionsLoaded,
+    #[serde(rename = "CwdChanged")]
+    CwdChanged,
+    #[serde(rename = "FileChanged")]
+    FileChanged,
+    #[serde(rename = "Elicitation")]
+    Elicitation,
+    #[serde(rename = "WorktreeCreate")]
+    WorktreeCreate,
+    #[serde(rename = "PreModelSwitch")]
+    PreModelSwitch,
+    #[serde(rename = "PostModelSwitch")]
+    PostModelSwitch,
 }
 
 impl ManagedHookEvent {
@@ -75,6 +97,15 @@ impl ManagedHookEvent {
             Self::StopFailure => "StopFailure",
             Self::SubagentStart => "SubagentStart",
             Self::PostCompact => "PostCompact",
+            Self::PostToolBatch => "PostToolBatch",
+            Self::ConfigChange => "ConfigChange",
+            Self::InstructionsLoaded => "InstructionsLoaded",
+            Self::CwdChanged => "CwdChanged",
+            Self::FileChanged => "FileChanged",
+            Self::Elicitation => "Elicitation",
+            Self::WorktreeCreate => "WorktreeCreate",
+            Self::PreModelSwitch => "PreModelSwitch",
+            Self::PostModelSwitch => "PostModelSwitch",
         }
     }
 
@@ -112,6 +143,21 @@ impl ManagedHookEvent {
             "stopfailure" | "stop_failure" => Some(Self::StopFailure),
             "subagentstart" | "subagent_start" | "agent_start" => Some(Self::SubagentStart),
             "postcompact" | "post_compact" | "compress_after" => Some(Self::PostCompact),
+            "posttoolbatch" | "post_tool_batch" | "tool_batch" => Some(Self::PostToolBatch),
+            "configchange" | "config_change" | "settings_change" => Some(Self::ConfigChange),
+            "instructionsloaded" | "instructions_loaded" | "instructions" => {
+                Some(Self::InstructionsLoaded)
+            }
+            "cwdchanged" | "cwd_changed" | "cd" => Some(Self::CwdChanged),
+            "filechanged" | "file_changed" | "file_change" => Some(Self::FileChanged),
+            "elicitation" | "ask_user" | "askuser" => Some(Self::Elicitation),
+            "worktreecreate" | "worktree_create" | "worktree" => Some(Self::WorktreeCreate),
+            "premodelswitch" | "pre_model_switch" | "model_switch_before" => {
+                Some(Self::PreModelSwitch)
+            }
+            "postmodelswitch" | "post_model_switch" | "model_switch_after" => {
+                Some(Self::PostModelSwitch)
+            }
             _ => None,
         }
     }
@@ -144,6 +190,14 @@ pub struct ManagedHook {
     /// 从 settings.json 导入时带上；`/hooks add` 建的一律 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
+    /// 外部工具的 `if`：在 matcher 之上再收一层的条件，复用权限规则语法
+    /// （`Bash(git *)`、`Edit(*.ts)`），命中才执行这条 hook。
+    ///
+    /// 这是 best-effort 的**执行门**，不是安全边界 —— 硬阻止必须写 permissions。
+    /// 配置形状不对或表达式解析失败时整条 hook 跳过（见 [`condition_matches`]），
+    /// 宁可漏跑也不误跑。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_condition: Option<String>,
     /// 外部工具的 `once`：本会话里只在第一次命中时执行，之后整段会话
     /// 跳过（无论成功失败，语义是 "deactivating it after its first
     /// execution"）。settings.json 导入时带上；`/hooks add` 建的一律 false。
@@ -214,6 +268,35 @@ pub fn matcher_matches(matcher: Option<&str>, tool_name: Option<&str>) -> bool {
             }
         }
     }
+}
+
+/// 按外部工具的 `if` 语义判断这条 hook 是否该跑：matcher 之上再收一层。
+///
+/// - 未配置 / 空白串 → 放行（"不配置 = 不过滤" 与 `matcher` 同口径）
+/// - 表达式不是合法权限规则 → **不**放行，并记诊断；宁可漏跑也不误跑
+/// - 合法则按 allow 口径（`strict = true`）匹配：命令替换、子命令边界都算不命中
+///
+/// `tool_arguments` 是 JSON 文本；解析不出来按无参数处理（`Bash(git *)` 这类
+/// 依赖参数的条件自然不命中）。
+pub fn condition_matches(
+    condition: Option<&str>,
+    tool_name: Option<&str>,
+    tool_arguments: Option<&str>,
+) -> bool {
+    let Some(raw) = condition.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return true;
+    };
+    let Some(spec) = crate::core::policy::PermissionRuleSpec::parse(raw) else {
+        crate::utils::logging::append_debug_log_line(&format!(
+            "[Hooks] `if` 条件 `{}` 不是合法权限规则，已跳过该 hook",
+            raw
+        ));
+        return false;
+    };
+    let args = tool_arguments
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .unwrap_or(serde_json::Value::Null);
+    spec.matches(tool_name.unwrap_or_default(), &args, true)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -403,6 +486,7 @@ pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String>
             source_kind: Some(SettingsSource::Unmanaged),
             working_dir: Some(plugin_hook.working_dir),
             matcher: None,
+            if_condition: None,
             once: false,
             status_message: None,
             args: None,
@@ -461,6 +545,7 @@ pub async fn add_hook(
         source_kind: Some(SettingsSource::Unmanaged),
         working_dir: None,
         matcher: None,
+        if_condition: None,
         once: false,
         status_message: None,
         args: None,
@@ -489,7 +574,7 @@ pub async fn remove_hook(project_root: &Path, name: &str) -> Result<bool, String
 
 #[cfg(test)]
 mod tests {
-    use super::ManagedHookEvent;
+    use super::{condition_matches, ManagedHookEvent};
 
     /// 事件名是对外契约 —— 外部 harness 的 settings.json 按这些名字挂 hook。
     /// 改名会让已配置的 hook 静默失效。
@@ -548,5 +633,48 @@ mod tests {
     #[test]
     fn unknown_event_names_are_rejected() {
         assert!(ManagedHookEvent::parse("NoSuchEvent").is_none());
+    }
+
+    /// `if` 是 matcher 之上的第二层条件：命中才跑，不命中就跳过。
+    #[test]
+    fn if_condition_gates_on_tool_and_arguments() {
+        let git_args = r#"{"command":"git status"}"#;
+        let build_args = r#"{"command":"cargo test"}"#;
+        // 没配条件 = 不过滤，与 matcher 同口径
+        assert!(condition_matches(None, Some("Bash"), Some(git_args)));
+        assert!(condition_matches(Some("   "), None, None));
+        // 同时限定工具名与命令
+        assert!(condition_matches(
+            Some("Bash(git *)"),
+            Some("Bash"),
+            Some(git_args)
+        ));
+        assert!(!condition_matches(
+            Some("Bash(git *)"),
+            Some("Bash"),
+            Some(build_args)
+        ));
+        assert!(!condition_matches(
+            Some("Bash(git *)"),
+            Some("Edit"),
+            Some(git_args)
+        ));
+        // 只限定工具名
+        assert!(condition_matches(Some("Write"), Some("Write"), None));
+        assert!(!condition_matches(Some("Write"), Some("Read"), None));
+    }
+
+    /// 解析不出来的条件一律不放行：宁可漏跑一条 hook，也不能让它绕过用户的门槛。
+    #[test]
+    fn malformed_if_condition_fails_closed() {
+        assert!(!condition_matches(Some("[unclosed"), Some("Bash"), None));
+        // 事件没有工具名时，依赖工具名的条件不命中
+        assert!(!condition_matches(Some("Bash(git *)"), None, None));
+        // 参数不是 JSON 时按无参数处理，依赖命令的条件不命中
+        assert!(!condition_matches(
+            Some("Bash(git *)"),
+            Some("Bash"),
+            Some("not json")
+        ));
     }
 }

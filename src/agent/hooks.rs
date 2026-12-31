@@ -1044,7 +1044,8 @@ pub(crate) async fn install_subagent_hook_recorder(project_root: &std::path::Pat
             command: "printf '%s\\t%s\\t%s\\t%s\\n' \"$STAR_HOOK_EVENT\" \"$STAR_HOOK_STATUS\" \"$STAR_HOOK_TOOL_SUCCESS\" \"$STAR_HOOK_TOOL_ARGUMENTS\" >> lifecycle.log".to_owned(),
             timeout_secs: 5, blocking: false, enabled: true, created_at: 0, updated_at: 0,
             source: None, source_kind: None, working_dir: None,
-            matcher: Some("general-purpose".to_owned()), once: false, status_message: None,
+            matcher: Some("general-purpose".to_owned()), if_condition: None,
+            once: false, status_message: None,
             args: None, run_async: false, async_rewake: false,
         }).collect();
     save_store(project_root, &HookStore { hooks })
@@ -1202,6 +1203,40 @@ pub(crate) async fn run_post_tool_hooks_scoped(
                 tool_call.function.name, err
             ));
         }
+    }
+
+    // 工具成功之后再补发一个语义更细的生命周期事件（文件被改动、向用户提问、
+    // 创建工作树）。失败不发 —— "FileChanged" 要求文件真的改成了。
+    if result.success {
+        if let Some(lifecycle) = tool_lifecycle_event(&tool_call.function.name) {
+            if hooks_maybe_enabled_for_event(&root, lifecycle.clone()).await {
+                crate::runtime::hooks::emit_lifecycle_hook(
+                    Some(root.as_path()),
+                    lifecycle,
+                    user_input,
+                    "after_tool",
+                    Some(&tool_call.function.name),
+                    Some(&tool_call.function.arguments),
+                    &config.hook_once_ledger,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// 一次工具调用最多补发一个生命周期事件：把工具名翻译成语义事件。
+///
+/// 只覆盖「确实有对应语义」的工具；其余工具不发，避免事件泛滥。
+fn tool_lifecycle_event(tool_name: &str) -> Option<crate::core::hooks::store::ManagedHookEvent> {
+    use crate::core::hooks::store::ManagedHookEvent;
+    match tool_name {
+        "Write" | "Edit" | "MultiEdit" | "SmartEdit" | "NotebookEdit" => {
+            Some(ManagedHookEvent::FileChanged)
+        }
+        "AskUserQuestion" => Some(ManagedHookEvent::Elicitation),
+        "EnterWorktree" => Some(ManagedHookEvent::WorktreeCreate),
+        _ => None,
     }
 }
 
