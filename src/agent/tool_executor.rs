@@ -1188,6 +1188,25 @@ impl ToolExecutor {
         Gate::Open
     }
 
+    /// 声明为只读、但每次调用都必须真正执行的工具：不得进入只读结果缓存。
+    ///
+    /// 只读缓存假定「相同参数必然得到相同结果」。下面这些工具为权限与并行
+    /// 分组的需要声明了只读，但调用本身有副作用，缓存会把第一次的回执当成
+    /// 之后每次调用的结果：
+    /// - `Agent`：启动子代理。缓存会让相同的再次调用不再派发，直接返回旧的
+    ///   agent_id，主代理随后永远等不到新子代理的通知。
+    /// - `CronCreate` / `CronDelete`：创建、删除定时任务。
+    /// - `Wait`：真正等待一段时间；缓存会让第二次调用立刻返回。
+    /// - `GitPrSubscribe`：写订阅文件并调用 `gh`。
+    ///
+    /// 这里只影响缓存，不改变权限判断和并行分组（那两处仍按 `is_read_only` 走）。
+    fn is_side_effecting_read_only_tool(name: &str) -> bool {
+        matches!(
+            Self::canonical_tool_name(name).as_str(),
+            "Agent" | "CronCreate" | "CronDelete" | "Wait" | "GitPrSubscribe"
+        )
+    }
+
     /// registry 之外的只读判定（不持有 ToolExecutor 引用的静态版本）。
     fn is_tool_read_only_static(name: &str) -> bool {
         let canonical = Self::canonical_tool_name(name);
@@ -1937,9 +1956,11 @@ impl ToolExecutor {
             let is_readonly = self.is_tool_read_only(name);
             let global_state = self.tool_registry.get_config().runtime_global_state();
             // 管理查询必须读取远端现状；其它工具缓存随 registry 代数失效。
+            // 有副作用的只读工具不缓存：它们的「成功回执」不代表可以复用。
             let cache_key = if is_readonly
                 && self.read_only_tool_cache_enabled
                 && !is_mcp_management_tool(name)
+                && !Self::is_side_effecting_read_only_tool(name)
             {
                 let root = self.config.agent_working_dir();
                 let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -3916,6 +3937,7 @@ async fn execute_mcp_dynamic_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::ConfigParameters;
     use crate::core::hooks::runner::HookRunContext;
     use crate::core::hooks::store::ManagedHook;
     use crate::core::policy::types::{PolicyEngineConfig, PolicyRule};
@@ -5398,6 +5420,149 @@ mod tests {
             "cached content must not bypass a new denial"
         );
         assert!(!denied.display_output().contains("child content"));
+    }
+
+    /// 有副作用的只读工具不进结果缓存：`Agent` 用相同参数再次调用必须真正重新派发。
+    ///
+    /// 回归：`Agent` 为权限与并行分组声明了只读，后台派发的「已启动」回执
+    /// 因此被缓存；5 分钟内相同参数再次调用直接返回旧的 agent_id，
+    /// 不再派出新的子代理。
+    #[tokio::test]
+    async fn agent_launch_is_never_served_from_the_read_only_cache() {
+        use crate::agent::subagent::notification::NotificationQueue;
+        use crate::agent::subagent::runner::{AsyncSubagentRunner, StarAgentRunner};
+        use crate::core::config::RuntimeServices;
+        use crate::core::state::GlobalState;
+        use crate::core::tools::agent_tool::AgentTool;
+
+        let temp = tempfile::tempdir().expect("temporary project");
+        let bus = Arc::new(MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let state = Arc::new(GlobalState::new());
+        let queue = Arc::new(tokio::sync::Mutex::new(NotificationQueue::new()));
+        let mut config = Config::new(ConfigParameters {
+            target_dir: temp.path().to_owned(),
+            cwd: temp.path().to_owned(),
+            // 父级深度取极大值：子代理在初始化阶段就因递归深度超限被拒绝，
+            // 不发起任何真实模型请求，同时派发仍会返回 agent_id。
+            recursion_depth: Some(usize::MAX),
+            ..Default::default()
+        });
+        config.install_runtime_services(
+            RuntimeServices::new(None, bus.clone(), None, state.clone())
+                .with_notification_queue(queue.clone()),
+        );
+        let config = Arc::new(config);
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        let sync =
+            StarAgentRunner::shared(StarClient::new("", None, None, None, None), config.clone());
+        let async_runner = Arc::new(AsyncSubagentRunner::new(sync, queue.clone()));
+        registry.register_tool(Arc::new(
+            AgentTool::new(StarAgentRunner::shared(
+                StarClient::new("", None, None, None, None),
+                config.clone(),
+            ))
+            .with_async_runner(async_runner),
+        ));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            Some(bus),
+            config,
+        );
+
+        // 深度溢出让子代理在发出任何模型请求之前确定性地结束，不产生真实调用。
+        let call = StarToolCall {
+            id: "repeat-agent-launch".into(),
+            call_type: "function".into(),
+            function: crate::types::StarToolCallFunction {
+                name: "Agent".into(),
+                arguments: json!({
+                    "description": "repeat dispatch",
+                    "prompt": "inspect",
+                    "subagent_type": "general_purpose",
+                    "background": true
+                })
+                .to_string(),
+            },
+        };
+        // 第一次调用：必须真正派发，并等它的终态通知落定。
+        let first = executor.execute(&call, None, None).await;
+        assert!(first.success, "{:?}", first.error);
+        let first_id = first
+            .data
+            .as_ref()
+            .and_then(|d| d["agent_id"].as_str())
+            .expect("first launch reports its agent_id")
+            .to_owned();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !queue.lock().await.drain_for_next_turn().is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first launch settles with one notification");
+
+        // 第二次用完全相同的参数：必须重新派发，而不是回放第一次的回执。
+        let second = executor.execute(&call, None, None).await;
+        assert!(second.success, "{:?}", second.error);
+        let second_id = second
+            .data
+            .as_ref()
+            .and_then(|d| d["agent_id"].as_str())
+            .expect("second launch reports its agent_id")
+            .to_owned();
+        assert_ne!(
+            first_id, second_id,
+            "the second identical call must dispatch a new agent, not replay the first"
+        );
+        assert!(
+            state.tool_cache.read().await.values().all(|entry| {
+                !entry
+                    .result
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d.get("agent_id").is_some())
+            }),
+            "no Agent launch receipt may be stored in the read-only cache"
+        );
+    }
+
+    /// 判定只排除「声明只读但有副作用」的工具；纯查询工具仍可缓存。
+    #[test]
+    fn only_side_effecting_read_only_tools_are_excluded_from_the_cache() {
+        for name in [
+            "Agent",
+            "CronCreate",
+            "CronDelete",
+            "Wait",
+            "GitPrSubscribe",
+        ] {
+            assert!(
+                ToolExecutor::is_side_effecting_read_only_tool(name),
+                "{name} must not be cached"
+            );
+        }
+        for name in [
+            "Read",
+            "Grep",
+            "Glob",
+            "LS",
+            "TaskGet",
+            "TaskList",
+            "BashTaskOutput",
+            "ToolSearch",
+        ] {
+            assert!(
+                !ToolExecutor::is_side_effecting_read_only_tool(name),
+                "{name} is a pure query and stays cacheable"
+            );
+        }
     }
 
     fn auto_bash_gate(

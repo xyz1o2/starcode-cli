@@ -282,6 +282,18 @@ fn background_wait_signal(queue: &mut NotificationQueue) -> Option<BackgroundWai
     None
 }
 
+/// 主循环等待后台子代理的默认时限（秒）。
+const DEFAULT_BG_WAIT_TIMEOUT_SECS: u64 = 600;
+
+/// 读取等待时限：环境变量 `STAR_BG_WAIT_TIMEOUT_SECS` 优先，未设置或无法解析时用默认值。
+/// 返回实际生效的秒数，便于日志与调用方拿到同一个数。
+fn background_wait_timeout_secs() -> u64 {
+    std::env::var("STAR_BG_WAIT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_BG_WAIT_TIMEOUT_SECS)
+}
+
 impl Agent {
     pub fn new(client: StarClient, config: Arc<Config>) -> Self {
         crate::utils::logging::append_agent_log_line("[INIT] Agent::new starting...");
@@ -672,11 +684,16 @@ impl Agent {
     /// `continue` 进下一轮，模型看到没变化的对话又 Done，in-flight 还在，
     /// 于是又等、又超时、又 continue……
     pub(crate) async fn wait_for_background_subagents(&self) -> BackgroundWaitOutcome {
-        const DEFAULT_BG_WAIT_TIMEOUT_SECS: u64 = 600;
-        let timeout_secs = std::env::var("STAR_BG_WAIT_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_BG_WAIT_TIMEOUT_SECS);
+        self.wait_for_background_subagents_with_timeout(background_wait_timeout_secs())
+            .await
+    }
+
+    /// [`Self::wait_for_background_subagents`] 的可测形态：时限由调用方显式给出，
+    /// 生产路径经环境变量解析，测试注入短时限，不必真的等待。
+    async fn wait_for_background_subagents_with_timeout(
+        &self,
+        timeout_secs: u64,
+    ) -> BackgroundWaitOutcome {
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
         // 500ms 轮询：实现简单且足够快（终态本就以秒计）。子代理跑完的信号
         // 是队列终态入队（in-flight 移除），这里只等状态翻转，不碰队列内容。
@@ -735,25 +752,31 @@ impl Agent {
                         "[AGENT] background subagent wait timed out after {}s; proceeding without their results",
                         timeout_secs,
                     ));
-                    // 放弃这些 in-flight 条目：等待超时后若它们还活着，下一轮
-                    // 又会认为「还有人在跑」→ 又等 → 又超时 → 死循环。
-                    // 等待超时阈值与 in-flight 过期阈值是**两个独立的数**
-                    // （STAR_BG_WAIT_TIMEOUT_SECS vs 固定 600s），谁小谁先到，
-                    // 所以这里必须显式放弃，不能指望过期清理兜底。
-                    if let Some(ref q) = self.async_notification_queue {
-                        q.lock().await.abandon_inflight();
-                    }
+                    // 这里只返回 TimedOut，**不**在此处清空 in-flight：放弃等待、
+                    // 请求取消与生成 Timeout 交接包必须看到同一份在途编号，
+                    // 由紧随其后调用的 `deliver_abandoned_subagent_timeouts`
+                    // 在同一把队列锁内原子完成。若在这里先清空，交接函数只会
+                    // 拿到空列表——既不取消子代理，也不留下任何交接记录。
+                    //
+                    // 死循环保护不受影响：交接函数在返回前一定把在途集合清空，
+                    // 所以下一轮不会再次认为「还有人在跑」而重新等待。
                     return BackgroundWaitOutcome::TimedOut;
                 }
             }
         }
     }
 
-    /// 等待预算耗尽或提前收尾时，为仍未交回终态的后台子代理生成确定性 Timeout 交接包并写进主会话上下文。
+    /// 等待预算耗尽时，为仍未交回终态的后台子代理生成确定性 Timeout 交接包并写进主会话上下文。
+    ///
+    /// 取出在途编号与标记放弃在同一把队列锁内原子完成：之后到达的真实终态
+    /// 不再触发新一轮主代理回合，结果仍可在任务记录与 `TaskOutput` 中查到。
+    /// 返回实际写入主会话的交接包数量；为 0 表示超时时刻没有仍在途的任务
+    /// （例如子代理恰好在等待结束的同一时刻完成，其真实通知已进入队列），
+    /// 调用方据此如实提示，不得声称已注入交接包。
     pub(crate) async fn deliver_abandoned_subagent_timeouts(
         &self,
         messages: &mut Vec<StarMessage>,
-    ) {
+    ) -> usize {
         use crate::agent::subagent::handoff::{build_handoff, HandoffContext};
         use crate::agent::subagent::notification::{
             NotificationStatus, NotificationUsage, TaskNotification,
@@ -761,7 +784,7 @@ impl Agent {
         use crate::core::agents::HandoffStatus;
 
         let Some(ref queue) = self.async_notification_queue else {
-            return;
+            return 0;
         };
         let inflight: Vec<String> = {
             let mut guard = queue.lock().await;
@@ -770,8 +793,9 @@ impl Agent {
             ids
         };
         if inflight.is_empty() {
-            return;
+            return 0;
         }
+        let mut delivered = 0usize;
         for id in inflight {
             let snap = match self.config.runtime_subagent_tasks() {
                 Some(tasks) => tasks.lock().await.get(&id),
@@ -846,7 +870,9 @@ impl Agent {
             self.emit_direct_chunk(crate::types::StreamingChunk::agent_task_update(
                 notification.ui_payload(),
             ));
+            delivered += 1;
         }
+        delivered
     }
 
     /// 会话/headless 关闭：取消所有仍在运行的子任务并等待短暂收尾，确保关闭后不会复活或留下孤儿流。
@@ -1496,5 +1522,183 @@ mod tests {
             background_wait_signal(&mut q),
             Some(BackgroundWaitOutcome::TimedOut)
         );
+    }
+
+    /// 带共享任务注册表的等待用 agent：交接函数要靠它读取任务描述并请求取消。
+    fn waiting_agent_with_tasks(
+        root: &std::path::Path,
+    ) -> (
+        Agent,
+        Arc<Mutex<crate::agent::subagent::tasks::SubagentTasks>>,
+    ) {
+        let tasks = Arc::new(Mutex::new(
+            crate::agent::subagent::tasks::SubagentTasks::default(),
+        ));
+        let mut config = Config::new(crate::core::config::ConfigParameters {
+            target_dir: root.to_path_buf(),
+            ..Default::default()
+        });
+        let registry = Arc::new(crate::core::tools::ToolRegistry::new(Arc::new(
+            config.clone(),
+        )));
+        let bus = Arc::new(crate::core::confirmation_bus::MessageBus::new(
+            crate::core::policy::policy_engine::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        config.install_runtime_services(
+            crate::core::config::RuntimeServices::new(
+                Some(registry),
+                bus,
+                None,
+                Arc::new(crate::core::state::GlobalState::new()),
+            )
+            .with_subagent_tasks(tasks.clone()),
+        );
+        let mut agent = Agent::new(
+            StarClient::new("", None, None, None, None),
+            Arc::new(config),
+        );
+        agent.set_steering_queue(Arc::new(crate::agent::messaging::AsyncMessageQueue::new()));
+        agent.steering_signal = Some(Arc::new(tokio::sync::Notify::new()));
+        (agent, tasks)
+    }
+
+    /// 超时后：仍在途的子代理必须被请求取消，并留下 Timeout 交接包；
+    /// 交接之后在途集合必须为空，否则下一轮又会重新等待。
+    ///
+    /// 回归：等待层曾在超时分支里先清空在途集合，交接函数只能拿到空列表，
+    /// 结果既不取消子代理，也不生成交接包，而界面仍提示「已注入」。
+    #[tokio::test]
+    async fn wait_timeout_cancels_stuck_subagent_and_delivers_timeout_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut agent, tasks) = waiting_agent_with_tasks(root.path());
+        let queue = Arc::new(Mutex::new(NotificationQueue::new()));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stuck = "agent-stuck";
+        {
+            let mut guard = tasks.lock().await;
+            guard.register(
+                stuck,
+                "trace the retry path".to_string(),
+                root.path().join("stuck.txt"),
+            );
+            guard.attach_cancel(stuck, cancel.clone());
+        }
+        queue.lock().await.mark_spawned(stuck);
+        agent.set_notification_queue(queue.clone());
+
+        assert_eq!(
+            agent.wait_for_background_subagents_with_timeout(0).await,
+            BackgroundWaitOutcome::TimedOut
+        );
+
+        let mut messages = Vec::new();
+        let delivered = agent
+            .deliver_abandoned_subagent_timeouts(&mut messages)
+            .await;
+
+        assert_eq!(delivered, 1, "one stuck subagent must produce one handoff");
+        assert_eq!(messages.len(), 1);
+        let body = messages[0].content.as_deref().unwrap_or_default();
+        assert!(body.contains("<task-notification>"), "{body}");
+        assert!(body.contains("<status>timeout</status>"), "{body}");
+        assert!(
+            body.contains("did not report back within the main-agent wait budget"),
+            "{body}"
+        );
+        assert!(
+            cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "the stuck subagent must be asked to stop"
+        );
+        assert!(
+            !queue.lock().await.has_inflight(),
+            "abandoned tasks must not be waited for again on the next turn"
+        );
+    }
+
+    /// 超时那一刻已没有在途任务：不得声称注入过交接包。
+    #[tokio::test]
+    async fn wait_timeout_without_inflight_tasks_delivers_no_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut agent, _tasks) = waiting_agent_with_tasks(root.path());
+        agent.set_notification_queue(Arc::new(Mutex::new(NotificationQueue::new())));
+
+        assert_eq!(
+            agent.wait_for_background_subagents_with_timeout(0).await,
+            BackgroundWaitOutcome::TimedOut
+        );
+        let mut messages = Vec::new();
+        assert_eq!(
+            agent
+                .deliver_abandoned_subagent_timeouts(&mut messages)
+                .await,
+            0
+        );
+        assert!(messages.is_empty());
+    }
+
+    /// 主代理（lead）必须在路由里有条目：子代理发给 `lead` 的消息能被投递，
+    /// 并由主代理从自己的邮箱读出。
+    ///
+    /// 回归：lead 只设置过 `hub_identity`，从未调用 `register_entry`，
+    /// 于是 `SendMessage(target_agent="lead")` 返回 `UnknownTarget`。
+    #[tokio::test]
+    async fn lead_is_registered_in_the_message_router_and_receives_worker_reports() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::new(crate::core::config::ConfigParameters {
+            target_dir: root.path().to_path_buf(),
+            ..Default::default()
+        });
+        // 走生产装配路径：hub 由这里创建，lead 条目也在这一步登记。
+        let bootstrap =
+            crate::core::config::runtime_bootstrap::build_runtime_services(&config, None)
+                .await
+                .expect("runtime services bootstrap");
+        let hub = bootstrap
+            .services
+            .agent_hub()
+            .expect("bootstrap creates a message hub");
+        config.install_runtime_services(bootstrap.services);
+
+        // 主代理经真实构造路径接入 hub，身份应为 lead。
+        let mut agent = Agent::new(
+            StarClient::new("", None, None, None, None),
+            Arc::new(config),
+        );
+        assert_eq!(
+            agent.hub_identity.as_deref(),
+            Some(crate::agent::messaging::LEAD_IDENTITY)
+        );
+        agent.set_steering_queue(Arc::new(crate::agent::messaging::AsyncMessageQueue::new()));
+
+        // 一个子代理身份向 lead 回报。
+        hub.lock()
+            .await
+            .register_entry("worker-1", "agent-w1", None);
+        let delivery = hub.lock().await.deliver(
+            crate::agent::messaging::AgentMessage::new(
+                "worker-1",
+                "found the caller",
+                "caller found",
+            ),
+            crate::agent::messaging::LEAD_IDENTITY,
+            "worker-1",
+        );
+        assert!(
+            matches!(
+                delivery,
+                crate::agent::messaging::Delivery::Delivered { .. }
+            ),
+            "a message addressed to lead must be delivered, got {delivery:?}"
+        );
+
+        // 主代理在 turn 边界从自己的邮箱读出这条消息。
+        let drained = hub
+            .lock()
+            .await
+            .drain(crate::agent::messaging::LEAD_IDENTITY);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].from, "worker-1");
+        assert_eq!(drained[0].content, "found the caller");
     }
 }

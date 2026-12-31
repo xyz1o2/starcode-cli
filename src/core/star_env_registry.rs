@@ -56,6 +56,8 @@ pub const DOCUMENTED_STAR_ENVS: &[&str] = &[
     "STAR_RUNTIME_SUPERVISOR_PHASE",
     "STAR_RUNTIME_SUPERVISOR_STRATEGY",
     "STAR_TOOL_TIMEOUT_SECS",
+    // 主循环等待后台子代理的时限（agent/agent_core.rs）
+    "STAR_BG_WAIT_TIMEOUT_SECS",
     // AgentMail 局域网互通（docs/03-agent-messaging.md §7）
     "STAR_AGENT_MAIL_ENABLED",
     "STAR_AGENT_MAIL_HOST",

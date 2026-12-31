@@ -602,10 +602,21 @@ impl Agent {
                             crate::agent::agent_core::BackgroundWaitOutcome::TimedOut => {
                                 // 等超时仍不能把子代理结果当“不存在”悄悄收工：
                                 // 为仍在跑的子代理本地生成 Timeout 状态包（含已知部分证据），直接写进 main 上下文。
-                                self.deliver_abandoned_subagent_timeouts(messages).await;
-                                self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(
-                                    "Some background subagent(s) exceeded the wait budget; timeout handoff packages with partial evidence have been injected into this session.".to_string(),
-                                ));
+                                let delivered =
+                                    self.deliver_abandoned_subagent_timeouts(messages).await;
+                                // 提示必须与事实一致：只有确实写入了交接包才说已注入。
+                                // 数量为 0 说明超时那一刻已没有在途任务（它们恰好刚完成，
+                                // 真实通知已在队列里），不能谎称注入过任何东西。
+                                let note = if delivered > 0 {
+                                    format!(
+                                        "{delivered} background subagent(s) exceeded the wait budget; timeout handoff packages with partial evidence have been injected into this session."
+                                    )
+                                } else {
+                                    "The wait for background subagent(s) ended without any task still running; no timeout handoff was needed.".to_string()
+                                };
+                                self.emit_direct_chunk(
+                                    crate::types::StreamingChunk::assistant_note(note),
+                                );
                                 if self.has_ready_subagent_notifications().await {
                                     continue;
                                 }
