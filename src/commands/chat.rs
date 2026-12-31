@@ -258,6 +258,7 @@ pub(crate) fn restore_session_history(
 
     state.chat_history = restored_history;
     state.clear_cache();
+    state.clear_subagent_state();
     state.last_item_heights.clear();
     state.total_rendered_lines = 0;
     state.scroll = 0;

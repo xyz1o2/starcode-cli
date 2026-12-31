@@ -476,6 +476,19 @@ impl AgentTaskInfo {
     pub fn is_backgrounded(&self) -> bool {
         self.is_async && self.is_resolved
     }
+
+    /// 是否为「部分完成」终态（预算/轮数用尽但有实质中间结果）。
+    ///
+    /// 运行时把 `HandoffStatus::Partial` 映射到 `Failed`，只在摘要里留下
+    /// `PARTIAL COMPLETION` 前缀或交接报告的 `partial` 状态；界面据此单独显示，
+    /// 不与真正的失败混用。
+    pub fn is_partial_completion(&self) -> bool {
+        crate::ui::utils::format::is_partial_completion(
+            &self.status,
+            self.last_tool_info.as_deref(),
+            self.handoff_summary.as_deref(),
+        )
+    }
 }
 
 /// 模型列表"还在拉"的最长时间。见 [`ChatState::models_loading`]。

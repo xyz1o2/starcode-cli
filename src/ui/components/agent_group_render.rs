@@ -123,12 +123,16 @@ fn render_compact_bash_progress(
     area_width: u16,
 ) -> Vec<Vec<Line<'static>>> {
     let theme = state.theme_manager.current();
-    let (label, color) = match stat.status {
-        AgentTaskStatus::Completed => (crate::core::i18n::t1("agent.done"), theme.success),
-        AgentTaskStatus::Failed => (crate::core::i18n::t1("agent.failed"), theme.error),
-        AgentTaskStatus::Rejected => (crate::core::i18n::t1("agent.rejected"), theme.error),
-        AgentTaskStatus::Killed => (crate::core::i18n::t1("agent.killed"), theme.inactive),
-        _ => (crate::core::i18n::t1("agent.background"), theme.warning),
+    let (label, color) = if stat.partial {
+        (crate::core::i18n::t1("agent.partial"), theme.warning)
+    } else {
+        match stat.status {
+            AgentTaskStatus::Completed => (crate::core::i18n::t1("agent.done"), theme.success),
+            AgentTaskStatus::Failed => (crate::core::i18n::t1("agent.failed"), theme.error),
+            AgentTaskStatus::Rejected => (crate::core::i18n::t1("agent.rejected"), theme.error),
+            AgentTaskStatus::Killed => (crate::core::i18n::t1("agent.killed"), theme.inactive),
+            _ => (crate::core::i18n::t1("agent.background"), theme.warning),
+        }
     };
     let prefix = format!("  {label} · Bash(");
     let width = usize::from(area_width);
@@ -227,9 +231,12 @@ fn render_group_header(stats: &[AgentStat], theme: &Theme, area_width: u16) -> V
             matches!(
                 s.status,
                 AgentTaskStatus::Failed | AgentTaskStatus::Rejected
-            )
+            ) && !s.partial
         })
         .count();
+    // 「部分完成」单独计数：它是运行时单独终态（界面状态仍映射为 Failed），
+    // 不能混进「失败」里让用户以为整个组都失败了。
+    let partial = stats.iter().filter(|s| s.partial).count();
 
     let stopped = stats
         .iter()
@@ -257,6 +264,12 @@ fn render_group_header(stats: &[AgentStat], theme: &Theme, area_width: u16) -> V
         (
             "●",
             theme.error,
+            finished_label.replace("{total}", &total.to_string()),
+        )
+    } else if partial > 0 {
+        (
+            "●",
+            theme.warning,
             finished_label.replace("{total}", &total.to_string()),
         )
     } else if stopped == total {
@@ -309,6 +322,11 @@ fn render_group_header(stats: &[AgentStat], theme: &Theme, area_width: u16) -> V
                 theme.error,
             ),
             (
+                partial,
+                crate::core::i18n::t1("agent.group.partial"),
+                theme.warning,
+            ),
+            (
                 stopped,
                 crate::core::i18n::t1("agent.group.stopped"),
                 theme.inactive,
@@ -323,7 +341,7 @@ fn render_group_header(stats: &[AgentStat], theme: &Theme, area_width: u16) -> V
                 ));
             }
         }
-    } else if failed > 0 || (stopped > 0 && stopped < total) {
+    } else if failed > 0 || partial > 0 || (stopped > 0 && stopped < total) {
         spans.push(Span::styled(" (", theme.subtle_style()));
         if failed > 0 {
             spans.push(Span::styled(
@@ -331,8 +349,18 @@ fn render_group_header(stats: &[AgentStat], theme: &Theme, area_width: u16) -> V
                 Style::default().fg(theme.error),
             ));
         }
-        if stopped > 0 {
+        if partial > 0 {
             if failed > 0 {
+                spans.push(Span::styled(", ", theme.subtle_style()));
+            }
+            spans.push(Span::styled(
+                crate::core::i18n::t1("agent.group.partial")
+                    .replace("{count}", &partial.to_string()),
+                Style::default().fg(theme.warning),
+            ));
+        }
+        if stopped > 0 {
+            if failed > 0 || partial > 0 {
                 spans.push(Span::styled(", ", theme.subtle_style()));
             }
             spans.push(Span::styled(
@@ -426,6 +454,24 @@ fn render_agent_progress_lines(
             ),
             theme.success,
         ),
+        AgentTaskStatus::Failed if stat.partial => {
+            // 运行时把「部分完成」映射为 Failed，只在摘要里留 PARTIAL COMPLETION 标记；
+            // 这里显示独立标签并去掉英文前缀，与真正的失败区分。
+            let status = with_elapsed(
+                &crate::core::i18n::t1("agent.partial"),
+                stat,
+                state.is_transcript_mode,
+            );
+            let reason = crate::ui::utils::format::strip_partial_prefix(
+                stat.last_tool_info.as_deref().unwrap_or(""),
+            );
+            let text = if reason.is_empty() {
+                status
+            } else {
+                format!("{} — {}", status, reason)
+            };
+            (text, theme.warning)
+        }
         AgentTaskStatus::Failed => {
             let status = with_elapsed(
                 &crate::core::i18n::t1("agent.failed"),
@@ -479,6 +525,20 @@ fn render_agent_progress_lines(
                 .unwrap_or_else(|| crate::core::i18n::t1("agent.background"));
             (text, theme.warning)
         }
+    };
+    // 失联兜底：终态通知丢失时明确提示「可能已失联」，而不是永久显示运行中。
+    let status_text = if matches!(
+        stat.status,
+        AgentTaskStatus::Running | AgentTaskStatus::Background
+    ) && state.stale_subagent_tasks.contains(&stat.task_id)
+    {
+        format!(
+            "{} · {}",
+            status_text,
+            crate::core::i18n::t1("ui.agent.maybe_disconnected"),
+        )
+    } else {
+        status_text
     };
     // 完整转录保留诊断原文；默认视图最多两行摘要，不重复铺满错误堆栈。
     let width = usize::from(area_width);
@@ -556,6 +616,8 @@ struct AgentStat {
     tokens: Option<u32>,
     last_tool_info: Option<String>,
     elapsed: std::time::Duration,
+    /// 是否「部分完成」终态（预算/轮数用尽但有实质中间结果）。
+    partial: bool,
 }
 
 impl AgentStat {
@@ -571,6 +633,7 @@ impl AgentStat {
             tokens: Some(info.tokens),
             last_tool_info: info.last_tool_info.clone(),
             elapsed: info.elapsed(),
+            partial: info.is_partial_completion(),
         }
     }
 }
@@ -1002,6 +1065,51 @@ mod tests {
             24,
             3,
             &blocks[0]
+        );
+    }
+
+    /// 「部分完成」终态：分组卡片的状态行显示「部分完成」，不计入失败。
+    #[test]
+    fn group_card_shows_partial_completion_distinct_from_failure() {
+        let state = ChatState::test_fixture();
+        let mut info = task("partial-group", AgentTaskStatus::Failed);
+        info.last_tool_info = Some(
+            "PARTIAL COMPLETION (incomplete — do not report as done): budget exhausted | partial: x"
+                .to_string(),
+        );
+        let stat = AgentStat::from_info(&info, 80);
+        assert!(stat.partial, "应识别为部分完成");
+        let blocks = render_agent_progress_lines(&state, &stat, true, 120);
+        let text: String = blocks
+            .iter()
+            .flatten()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(&crate::core::i18n::t1("agent.partial")),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&crate::core::i18n::t1("agent.failed")),
+            "{text}"
+        );
+        assert!(!text.contains("PARTIAL COMPLETION"), "{text}");
+        // 组头部汇总：部分完成不计入 failed 计数。
+        let header = render_group_header(&[stat], state.theme_manager.current(), 120);
+        let header_text: String = header
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(
+            header_text
+                .contains(&crate::core::i18n::t1("agent.group.partial").replace("{count}", "1")),
+            "{header_text}"
+        );
+        assert!(
+            !header_text
+                .contains(&crate::core::i18n::t1("agent.group.failed").replace("{count}", "1")),
+            "{header_text}"
         );
     }
 }

@@ -78,6 +78,9 @@ pub(super) fn shift_index_caches_after_insert(state: &mut ChatState, pos: usize)
         }
     }
     for info in state.active_agent_tasks.values_mut() {
+        if info.entry_idx == usize::MAX {
+            continue;
+        }
         if info.entry_idx >= pos {
             info.entry_idx += 1;
         }
@@ -219,8 +222,15 @@ pub(super) fn remove_chat_entry_and_shift_indices(state: &mut ChatState, pos: us
         state.chat_list_state.select(remapped);
     }
     for info in state.active_agent_tasks.values_mut() {
+        if info.entry_idx == usize::MAX {
+            continue;
+        }
         if info.entry_idx > pos {
             info.entry_idx -= 1;
+        } else if info.entry_idx == pos {
+            // 卡片所在的条目被删除了：标记为「已不存在」，不能留着旧下标
+            // 指向下一条（那可能是别的任务的卡片）。
+            info.entry_idx = usize::MAX;
         }
     }
 

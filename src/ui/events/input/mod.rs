@@ -476,8 +476,9 @@ async fn handle_inline_confirm(
                 state.session_schedules.change_session();
                 state.current_session_title = None;
                 state.chat_history.clear();
-                // 会话已重置，上下文读数必须一起归零：否则新会话首轮会顶着一个
-                // 与空历史矛盾的旧基线，直到下一次 provider usage 到来。
+                // 子代理任务表同样属于被替换的会话；不清会让旧任务的卡片下标
+                // 指向新历史中不存在的条目，选择器继续列出上一个会话的代理。
+                state.clear_subagent_state();
                 state.token_usage = None;
                 state.token_count = 0;
                 state.turn_tokens = 0;
@@ -6127,6 +6128,31 @@ mod tests {
             total_tokens: 17,
             ..Default::default()
         });
+        // 问题 3：/clear 前有一个后台子代理任务与正在查看的详情。
+        state.active_agent_tasks.insert(
+            "old-clear-task".to_string(),
+            crate::ui::state::store::AgentTaskInfo {
+                task_id: "old-clear-task".to_string(),
+                agent_type: "Explore".to_string(),
+                description: "old".to_string(),
+                status: crate::types::AgentTaskStatus::Running,
+                tool_use_count: 0,
+                tokens: 0,
+                is_async: true,
+                is_resolved: false,
+                is_error: false,
+                last_tool_info: None,
+                name: None,
+                task_description: None,
+                started_at: std::time::Instant::now(),
+                finished_at: None,
+                sub_entries: Vec::new(),
+                entry_idx: 0,
+                handoff_summary: None,
+            },
+        );
+        state.viewing_agent_task_id = Some("old-clear-task".to_string());
+        state.bg_agent_selection = Some(1);
 
         let (agent_tx, mut agent_rx) = mpsc::channel(4);
         let worker = tokio::spawn(async move {
@@ -6164,6 +6190,11 @@ mod tests {
         assert_eq!(state.current_session_title, None);
         assert_eq!(state.pending_clear_name, None);
         assert!(state.token_usage.is_none());
+        // 问题 3：子代理相关状态一并清空，旧任务被记为关闭。
+        assert!(state.active_agent_tasks.is_empty());
+        assert!(state.closed_subagent_tasks.contains("old-clear-task"));
+        assert!(state.viewing_agent_task_id.is_none());
+        assert!(state.bg_agent_selection.is_none());
         assert!(state
             .current_status_line
             .as_deref()

@@ -182,6 +182,21 @@ pub(crate) fn sanitize_tool_output(input: &str) -> String {
     sanitize_tui_text(input, true)
 }
 
+/// 子代理转录 / 交接报告正文的统一清理：去掉 ANSI 序列，换行归一，过滤控制字符。
+///
+/// 交接报告的 reason / partial_result / evidence 都来自子代理输出，渲染前必须
+/// 走同一份清理，不能直接把原始文本交给 Markdown 渲染器。
+pub(crate) fn sanitize_agent_transcript_text(text: &str) -> String {
+    let clean = crate::ui::utils::render::strip_ansi_codes(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    clean
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n')
+        .collect()
+}
+
 fn sanitize_tui_text(input: &str, preserve_sgr: bool) -> String {
     if input.is_empty() {
         return String::new();

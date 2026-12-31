@@ -182,13 +182,16 @@ pub async fn agent_worker(
                 if !has_ready {
                     continue;
                 }
-                // 唤醒主代理消费 <task-notification>（消息本身只作轻提示，真正内容由 agent_loop 在 turn 起点 drain 注入）。
+                // 系统唤醒：只触发主循环去 drain `<task-notification>`，不以用户消息
+                // 身份进入对话。`SystemWakeup` 让运行时跳过 preflight/after-agent hooks
+                // 与 UserTurn 开始类型，文本本身不进历史（真正内容由 agent_loop 在 turn
+                // 起点注入）。
                 let wake_id = next_idle_message_id(&agent);
                 Some((
                     wake_id,
                     crate::types::UserInput {
-                        text: "<system-reminder>Background subagent completion/failure notifications are now available. Read the <task-notification> messages with their handoff packages (status, partial evidence, unfinished scope, next steps), integrate verified findings into your answer, and state incomplete/paused/cancelled outcomes honestly. Do not treat unfinished subagent work as successful.</system-reminder>".to_string(),
-                        intent: crate::types::InputIntent::Literal,
+                        text: "Background subagent completion/failure notifications are now available. Read the <task-notification> messages with their handoff packages (status, partial evidence, unfinished scope, next steps), integrate verified findings into your answer, and state incomplete/paused/cancelled outcomes honestly. Do not treat unfinished subagent work as successful.".to_string(),
+                        intent: crate::types::InputIntent::SystemWakeup,
                         images: Vec::new(),
                     },
                 ))

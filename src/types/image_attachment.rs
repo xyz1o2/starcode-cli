@@ -70,6 +70,12 @@ pub enum InputIntent {
     #[default]
     Literal,
     CommandEligible,
+    /// 系统唤醒（后台子代理终态通知到达时由 worker 触发）。
+    ///
+    /// 它不是用户说的话：不得进入对话历史、不跑 preflight/after-agent hooks、
+    /// 不触发一次用户回合的计价/统计重置。真正内容由 agent 循环在 turn 起点
+    /// drain `<task-notification>` 注入。
+    SystemWakeup,
 }
 
 impl InputIntent {
