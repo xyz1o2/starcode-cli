@@ -340,6 +340,86 @@ pub fn agent_type_label(subagent_type: Option<&SubagentType>) -> &str {
     }
 }
 
+/// 搜索广度档位（Agent 工具的 `search_breadth` 参数）。
+///
+/// 三档只影响 Explore 的预算（轮数、请求数、时间、工具调用次数），
+/// 不改变模型、provider 或工具集合；`scope` 文字里写了广度但未传该参数时，
+/// 由 [`SearchBreadth::from_scope_text`] 作为兜底解析，解析不到按 `Medium`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchBreadth {
+    Quick,
+    #[default]
+    Medium,
+    VeryThorough,
+}
+
+impl SearchBreadth {
+    /// 规范名：quick / medium / very_thorough（序列化与提示词共用）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Medium => "medium",
+            Self::VeryThorough => "very_thorough",
+        }
+    }
+
+    /// 解析模型/配置给出的任意写法；未识别返回 None，由调用方回退 `Medium`。
+    ///
+    /// 规则：小写、丢弃 `_`/`-`/空格后做前缀命中（至少 4 个字符），
+    /// 避免 "q"/"v" 这类截断猜错方向；"very thorough" 与 "very_thorough" 都归到同一档。
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let canon = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        let target = canon(raw);
+        if target.len() < 4 {
+            return None;
+        }
+        for (variant, aliases) in [
+            (Self::Quick, &["quick", "fast"][..]),
+            (Self::Medium, &["medium", "normal", "default"][..]),
+            (
+                Self::VeryThorough,
+                &["verythorough", "thorough", "deep", "exhaustive"][..],
+            ),
+        ] {
+            for alias in aliases {
+                let canonical = canon(alias);
+                if canonical == target
+                    || canonical.starts_with(&target)
+                    || target.starts_with(&canonical)
+                {
+                    return Some(variant);
+                }
+            }
+        }
+        None
+    }
+
+    /// 从 `scope`/`prompt` 文字里找广度提示；找不到返回 None（调用方按 `Medium`）。
+    ///
+    /// 只做词级匹配：避免把 "quick fix" 这类无关短语误判成 quick。
+    pub fn from_scope_text(text: &str) -> Option<Self> {
+        let lowered = text.to_ascii_lowercase();
+        let has = |needle: &str| lowered.contains(needle);
+        if has("very thorough") || has("very_thorough") || has("very-thorough") {
+            return Some(Self::VeryThorough);
+        }
+        // "quick" 只在搜索语境下才算广度，例如 "quick search"/"quick lookup"。
+        if has("quick search") || has("quick lookup") || has("quick scan") {
+            return Some(Self::Quick);
+        }
+        if has("medium search") || has("medium lookup") || has("search breadth: medium") {
+            return Some(Self::Medium);
+        }
+        None
+    }
+}
+
 /// Agent 隔离模式（isolation 参数）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentIsolation {
@@ -376,6 +456,9 @@ pub struct AgentToolFullInput {
     /// 子代理本次调用的思考力度；None 表示由调用方补全继承档位。
     #[serde(default)]
     pub effort: Option<crate::types::ThinkingEffort>,
+    /// 搜索广度档位；None 表示未指定，由调用方按 scope 文字兜底或回退 `Medium`。
+    #[serde(default)]
+    pub search_breadth: Option<SearchBreadth>,
     /// 显式请求后台异步执行
     pub background: Option<bool>,
     /// 最大轮次数

@@ -54,6 +54,10 @@ pub struct AgentToolParams {
     /// 子代理本次调用的思考力度；省略时继承调用 Agent 的冻结档位。
     #[serde(default, deserialize_with = "deserialize_effort")]
     pub effort: Option<crate::types::ThinkingEffort>,
+    /// 搜索广度档位（quick / medium / very_thorough）；省略时由 `scope` 文字兜底，
+    /// 解析不到按 `Medium` 处理。
+    #[serde(default)]
+    pub search_breadth: Option<crate::core::agents::SearchBreadth>,
     /// **调用方**所处的递归深度 —— 本子代理落在 `depth + 1`。
     ///
     /// 由执行器（`ToolExecutor::normalize_agent_args`）覆盖写入，不在参数
@@ -81,6 +85,7 @@ impl From<AgentToolParams> for AgentToolFullInput {
             model: p.model,
             resume: p.resume,
             effort: p.effort,
+            search_breadth: p.search_breadth,
             background: p.background,
             max_rounds: p.max_rounds,
             parent_depth: p.parent_depth,
@@ -183,13 +188,18 @@ impl BaseDeclarativeTool for AgentTool {
                     "enum": ["auto", "off", "low", "medium", "high", "xhigh", "max"],
                     "description": "Thinking effort for this agent call. Omit to inherit the caller's current turn setting."
                 },
+                "search_breadth": {
+                    "type": "string",
+                    "enum": ["quick", "medium", "very_thorough"],
+                    "description": "Search breadth for an explorer agent. quick=10 turns/24 requests/180s with 6 tool calls per turn, 5 per tool, 48 total; medium=16/40/300s with 8/6/96; very_thorough=24/64/600s with 12/10/192. Defaults to medium. Also drives the explorer's budget; other agent types ignore it. If omitted, the scope text is checked for a breadth hint, otherwise medium is used."
+                },
                 "max_rounds": {
                     "type": "integer",
-                    "description": "Maximum conversation turns for this agent. Default: 12 for explorer (hard cap 100); 50 for other types. Do not increase automatically after failure."
+                    "description": "Maximum conversation turns for this agent. Explorer defaults follow search_breadth (quick 10 / medium 16 / very_thorough 24); other types default to 50. Hard cap 100. Do not increase automatically after failure."
                 },
                 "time_budget_secs": {
                     "type": "integer",
-                    "description": "Wall-clock time budget in seconds for this attempt. Default: 180 for explorer, 600 for other agents (max 1500). On exhaustion the agent returns an incomplete handoff with partial evidence."
+                    "description": "Wall-clock time budget in seconds for this attempt. Explorer defaults follow search_breadth (quick 180 / medium 300 / very_thorough 600); other types default to 600 (max 1500). On exhaustion the agent returns an incomplete handoff with partial evidence."
                 }
             },
             "required": ["description", "prompt"]

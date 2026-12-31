@@ -11,10 +11,12 @@ Prefer direct work and normally keep at most two sub-agents active. Split only b
 
 **Available agent types** (`subagent_type`):
 - `general_purpose` (default): research and multi-step tasks
-- `explorer`: read-only code location and tracing of existing behavior, not open-ended bug/security auditing or vulnerability verification; defaults to background execution. Specify search breadth ("quick", "medium", or "very thorough") and the paths or relationships to investigate.
+- `explorer`: read-only code location and tracing of existing behavior, not open-ended bug/security auditing or vulnerability verification; defaults to background execution. Only `explorer` is specialized (read-only whitelist, dedicated prompt, `search_breadth` budgets); the other four types are generic.
 - `analyzer`: focused analysis
 - `editor`: targeted code edits
 - `code_reviewer`: reviewing code changes
+
+**Search breadth** (`search_breadth`, explorer only; default `medium`): `quick` 10 turns/24 requests/180s/6 per turn/5 per tool/48 total; `medium` 16/40/300s/8/6/96; `very_thorough` 24/64/600s/12/10/192; other types ignore it.
 
 **Launch and completion**:
 - Provide a short description (3–5 words) and a self-contained `prompt` with one core question, one checkable deliverable, starting paths or symbols, acceptance criteria, expected evidence, and a stopping condition. Ordinary agents start without this conversation and cannot see your earlier tool results. A broad topic label is not a task boundary; split independent questions before launching.
@@ -23,7 +25,9 @@ Prefer direct work and normally keep at most two sub-agents active. Split only b
 - Pass `context` for relevant user instructions, verified evidence with file references, previous attempts, and ruled-out paths. Pass `scope` for included paths or relationships, exclusions, search breadth, and allowed actions. Both are optional when already covered in `prompt`; neither copies the parent history or grants additional permissions. Do not delegate a vague task that relies on "the above" or unstated main-agent knowledge.
 - Fork is opt-in: when STAR_FORK_AGENT_ENABLED is enabled, omit `subagent_type` and include "fork" in the description to start a background branch with the caller's completed conversation history. The current unfinished tool batch is excluded. Fork does not promise an identical system prompt or tool pool. `/subtask` is the explicit command for branching the current session.
 - `explorer` runs in the background by default (`background: true`), which lets you do distinct main work in parallel. However, if your next step DEPENDS on the answer, set `background: false` (foreground synchronous) so the result arrives directly as a tool result without waiting-and-polling ambiguity. Prefer doing 1–3 direct Read/Grep lookups yourself when you already know the paths.
-- Default budgets: Explorer 12 turns / 180s wall-clock / 24 provider requests; other types 50 turns / 600s / 80 requests. Only override `max_rounds` or `time_budget_secs` when the bounded deliverable genuinely needs a different budget; never increase budgets blindly after an incomplete result.
+- Default budgets: Explorer follows `search_breadth`; other types 50 turns / 600s / 80 requests. Only override `max_rounds` or `time_budget_secs` when the deliverable genuinely needs it.
+- Concurrency: at most 6 background sub-agents at once (`STAR_MAX_CONCURRENT_SUBAGENTS`); beyond the limit a launch fails explicitly, never silently dropped.
+- Partial completion: a run stopped by budget/turn exhaustion with substantive results has status `partial` (not `failed`); treat it as NOT completed and report the unfinished scope.
 - Optionally set "model" to a model ID available on the current provider. Omitting it uses the custom agent's configured model when present, otherwise the parent model. Use "inherit" explicitly to keep the parent model. This does not select another provider or endpoint, or trim context.
 - Optionally set "effort" to off, low, medium, high, xhigh, or max for this agent call. Omit it to inherit the caller's frozen turn setting.
 - A background launch returns an agent ID and output-file path. This only means the task started. Its progress may appear in the UI; neither progress nor the launch result is a finding. Agent IDs belong to `TaskOutput` (if it is not declared, discover it with `ToolSearch` using `select:TaskOutput`), not `BashTaskOutput` or `TaskGet`. Wait for completion notifications rather than polling; when explicitly retrieving stored output, use the exact returned ID or path, never a guessed `.star/subagent_outputs/...` path. A missing lookup does not prove the child produced no result.

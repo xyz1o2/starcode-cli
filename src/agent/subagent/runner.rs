@@ -138,16 +138,35 @@ fn subagent_initial_input(
 }
 
 const DEFAULT_SUBAGENT_MAX_ROUNDS: u32 = 50;
-const DEFAULT_EXPLORER_MAX_ROUNDS: u32 = 12;
+/// Explorer 的默认轮数由 `search_breadth` 档位决定，见 `core::agents::explorer_budget_for`。
+/// 这里保留一个常量别名，供未指定广度的调用方按 medium 取值。
+#[cfg(test)]
+const DEFAULT_EXPLORER_MAX_ROUNDS: u32 = crate::core::agents::EXPLORER_BUDGET_MEDIUM.max_rounds;
 /// 子代理最大轮数硬上限：防止模型传超大 max_rounds 绕过轮数预算。
 pub(crate) const MAX_SUBAGENT_ROUNDS_CAP: u32 = 100;
-/// 子代理默认 provider 请求预算上限（含工具轮与交接轮），避免隐式重试无限叠加。
-const DEFAULT_EXPLORER_REQUEST_BUDGET: u32 = 24;
+/// 非 Explorer 子代理的默认 provider 请求预算上限（含工具轮与交接轮）。
 const DEFAULT_SUBAGENT_REQUEST_BUDGET: u32 = 80;
 
+/// 子代理默认轮数：Explorer 按请求的搜索广度取档，其他类型固定 50。
+///
+/// 仅按 `subagent_type` 取默认值，不解析 `scope` 文字（保留旧行为）；
+/// 需要按广度取值的调用方用 [`default_max_rounds_for`]。
+#[cfg(test)]
 pub(crate) fn default_max_rounds(kind: &crate::core::agents::SubagentType) -> u32 {
     if *kind == crate::core::agents::SubagentType::Explorer {
         DEFAULT_EXPLORER_MAX_ROUNDS
+    } else {
+        DEFAULT_SUBAGENT_MAX_ROUNDS
+    }
+}
+
+/// 子代理默认轮数：Explorer 按 `search_breadth`（含 scope 文字兜底）取档。
+pub(crate) fn default_max_rounds_for(request: &SubAgentRequest) -> u32 {
+    if request.subagent_type == crate::core::agents::SubagentType::Explorer {
+        crate::core::agents::explorer_budget_for(crate::core::agents::resolve_search_breadth(
+            request,
+        ))
+        .max_rounds
     } else {
         DEFAULT_SUBAGENT_MAX_ROUNDS
     }
@@ -577,7 +596,7 @@ impl StarAgentRunner {
         let max_rounds = if continuing_paused {
             let orig_max = source_max_rounds
                 .or(request.max_rounds)
-                .unwrap_or_else(|| default_max_rounds(&request.subagent_type))
+                .unwrap_or_else(|| default_max_rounds_for(&request))
                 .min(request.max_rounds.unwrap_or(u32::MAX));
             orig_max
                 .saturating_sub(inherited_turns_used)
@@ -585,7 +604,7 @@ impl StarAgentRunner {
         } else {
             request
                 .max_rounds
-                .unwrap_or_else(|| default_max_rounds(&request.subagent_type))
+                .unwrap_or_else(|| default_max_rounds_for(&request))
                 .clamp(1, MAX_SUBAGENT_ROUNDS_CAP)
         };
         request.max_rounds = Some(max_rounds);
@@ -668,7 +687,10 @@ impl StarAgentRunner {
 
         let default_req_budget =
             if request.subagent_type == crate::core::agents::SubagentType::Explorer {
-                DEFAULT_EXPLORER_REQUEST_BUDGET
+                crate::core::agents::explorer_budget_for(
+                    crate::core::agents::resolve_search_breadth(&request),
+                )
+                .request_budget
             } else {
                 DEFAULT_SUBAGENT_REQUEST_BUDGET
             };
@@ -1122,11 +1144,7 @@ impl StarAgentRunner {
             && (run_data.empty_output
                 || super::handoff::final_answer_in(&run_data.session_messages).is_none());
 
-        let final_status = if empty_completed {
-            HandoffStatus::Failed
-        } else {
-            status
-        };
+        let final_status = classify_terminal_status(status, &run_data, empty_completed);
 
         let checkpoint_saved = run_data.snapshot_saved;
         let reason = match final_status {
@@ -1176,6 +1194,36 @@ impl StarAgentRunner {
                 }
             }
             HandoffStatus::Stopped => "SubAgent stopped before completion".to_string(),
+            HandoffStatus::Partial => {
+                // 部分完成：预算/轮数用尽但已产生实质中间结果；明确告知 main 未完成。
+                // 保留底层原因（error_message 含 "final summary could not complete..." 等细节），
+                // 便于 main 判断缺口；没有 error_message 时退回通用触发描述。
+                // 超时场景用与旧 Timeout 分支一致的规范前缀，避免破坏既有断言与用户可读性。
+                let base = if run_exit.timed_out.load(Ordering::SeqCst) {
+                    let detail = run_data.error_message.trim();
+                    if detail.is_empty() {
+                        "Time budget exceeded; partial results retained".to_string()
+                    } else {
+                        format!("Time budget exceeded ({detail})")
+                    }
+                } else if !run_data.error_message.trim().is_empty() {
+                    run_data.error_message.trim().to_string()
+                } else if run_data.partial_summary_retained {
+                    "Max turns reached; partial final summary retained".to_string()
+                } else if run_exit.label().as_deref() == Some("request_budget")
+                    || run_exit.request_budget_exhausted.load(Ordering::SeqCst)
+                {
+                    "Provider request budget exhausted".to_string()
+                } else if run_exit.label().as_deref() == Some("tool_budget") {
+                    "Tool-call budget exhausted".to_string()
+                } else {
+                    "Max turns reached".to_string()
+                };
+                format!(
+                    "PARTIAL COMPLETION — {base}. The task did NOT finish; the findings below are \
+                     collected but unverified. Report the unfinished scope explicitly."
+                )
+            }
         };
 
         let handoff = build_handoff(HandoffContext {
@@ -1407,9 +1455,11 @@ impl StarAgentRunner {
         let mut sub_config = (*self.config).clone();
         sub_config.recursion_depth = child_depth;
         sub_config.subagent_type = Some(request.subagent_type.clone());
+        sub_config.subagent_search_breadth =
+            Some(crate::core::agents::resolve_search_breadth(&request));
         let rounds = request
             .max_rounds
-            .unwrap_or_else(|| default_max_rounds(&request.subagent_type))
+            .unwrap_or_else(|| default_max_rounds_for(&request))
             .clamp(1, MAX_SUBAGENT_ROUNDS_CAP);
         sub_config.set_max_session_turns(rounds as i32);
 
@@ -1854,6 +1904,49 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     } else {
         "unknown panic payload".to_string()
     }
+}
+
+/// 是否有实质中间结果可交给主代理（用于把预算耗尽的「失败」改判「部分完成」）。
+///
+/// 判据：真实工具调用过（读过文件/有证据链），或已有非空的助手结论/中间说明。
+/// 没有任何工具调用且没有任何正文的空输出仍是失败，不能包装成部分完成。
+fn has_substantive_result(run_data: &SubAgentRunData) -> bool {
+    if run_data.tool_use_count > 0 {
+        return true;
+    }
+    // 即便 tool_use_count 统计缺失，session 里有 tool 消息也算有证据。
+    if run_data.session_messages.iter().any(|m| m.role == "tool") {
+        return true;
+    }
+    if run_data.session_messages.iter().any(|m| {
+        m.role == "assistant" && m.content.as_deref().is_some_and(|c| !c.trim().is_empty())
+    }) {
+        return true;
+    }
+    !run_data.streamed_text.trim().is_empty()
+}
+
+/// 把原始终态收敛为最终交接状态（纯函数，便于单测）。
+///
+/// - `Completed` 但空正文（`empty_completed`）→ `Failed`（空结果不可冒充成功）；
+/// - `MaxTurns` / `BudgetExhausted` / `Timeout` 且已有实质中间结果 → `Partial`；
+/// - 其余原样返回。
+fn classify_terminal_status(
+    status: HandoffStatus,
+    run_data: &SubAgentRunData,
+    empty_completed: bool,
+) -> HandoffStatus {
+    if empty_completed {
+        return HandoffStatus::Failed;
+    }
+    if matches!(
+        status,
+        HandoffStatus::MaxTurns | HandoffStatus::BudgetExhausted | HandoffStatus::Timeout
+    ) && has_substantive_result(run_data)
+    {
+        return HandoffStatus::Partial;
+    }
+    status
 }
 
 fn classify_failure_status(
@@ -4137,15 +4230,37 @@ mod tests {
     }
 
     /// 同步与后台子代理共用按类型选择的有限轮数；显式预算仍由调用方覆盖。
+    ///
+    /// Explorer 的默认轮数现在按 `search_breadth` 档位取（缺省 medium），
+    /// 这里锁定「非 Explorer 固定 50、Explorer 按档位且仍比 50 紧」的契约。
     #[test]
     fn subagent_turn_budget_is_bounded_and_explorer_is_tighter() {
-        use crate::core::agents::SubagentType;
+        use crate::core::agents::{SearchBreadth, SubagentType};
 
         assert_eq!(DEFAULT_SUBAGENT_MAX_ROUNDS, 50);
-        assert_eq!(DEFAULT_EXPLORER_MAX_ROUNDS, 12);
+        assert_eq!(
+            DEFAULT_EXPLORER_MAX_ROUNDS,
+            crate::core::agents::EXPLORER_BUDGET_MEDIUM.max_rounds
+        );
         assert_eq!(default_max_rounds(&SubagentType::GeneralPurpose), 50);
-        assert_eq!(default_max_rounds(&SubagentType::Explorer), 12);
+        assert_eq!(default_max_rounds(&SubagentType::Explorer), 16);
         assert_eq!(default_max_rounds(&SubagentType::Editor), 50);
+
+        // Explorer 按广度取档：quick < medium < very_thorough，且都不超过 50。
+        let explorer = |breadth| {
+            SubAgentRequest::new("x")
+                .with_subagent_type(SubagentType::Explorer)
+                .with_search_breadth(breadth)
+        };
+        let quick = default_max_rounds_for(&explorer(SearchBreadth::Quick));
+        let medium = default_max_rounds_for(&explorer(SearchBreadth::Medium));
+        let thorough = default_max_rounds_for(&explorer(SearchBreadth::VeryThorough));
+        assert_eq!((quick, medium, thorough), (10, 16, 24));
+        assert!(quick < medium && medium < thorough && thorough < 50);
+
+        // 未指定广度时按 medium。
+        let defaulted = SubAgentRequest::new("x").with_subagent_type(SubagentType::Explorer);
+        assert_eq!(default_max_rounds_for(&defaulted), medium);
 
         // 显式指定的轮次仍优先于类型默认值。
         let explicit = SubAgentRequest::new("x").with_max_rounds(7);
@@ -4156,6 +4271,196 @@ mod tests {
                 .unwrap_or_else(|| default_max_rounds(&SubagentType::Explorer)),
             7
         );
+    }
+
+    /// 搜索广度参数确实改变 Explore 的预算（轮数/请求数/时间/工具调用），
+    /// 且三档数值单调递增；非 Explorer 类型不受影响。
+    #[test]
+    fn search_breadth_changes_explorer_budget() {
+        use crate::core::agents::{
+            explorer_budget_for, resolve_search_breadth, SearchBreadth, SubagentType,
+        };
+
+        let budget = |breadth: SearchBreadth| explorer_budget_for(breadth);
+        let quick = budget(SearchBreadth::Quick);
+        let medium = budget(SearchBreadth::Medium);
+        let thorough = budget(SearchBreadth::VeryThorough);
+
+        // 三档的完整数值表（与 schema/提示词文档一致）。
+        assert_eq!(
+            (
+                quick.max_rounds,
+                quick.request_budget,
+                quick.time_budget_secs
+            ),
+            (10, 24, 180)
+        );
+        assert_eq!(
+            (
+                quick.max_calls_per_turn,
+                quick.max_calls_per_tool,
+                quick.max_calls_total
+            ),
+            (6, 5, 48)
+        );
+        assert_eq!(
+            (
+                medium.max_rounds,
+                medium.request_budget,
+                medium.time_budget_secs
+            ),
+            (16, 40, 300)
+        );
+        assert_eq!(
+            (
+                medium.max_calls_per_turn,
+                medium.max_calls_per_tool,
+                medium.max_calls_total
+            ),
+            (8, 6, 96)
+        );
+        assert_eq!(
+            (
+                thorough.max_rounds,
+                thorough.request_budget,
+                thorough.time_budget_secs
+            ),
+            (24, 64, 600)
+        );
+        assert_eq!(
+            (
+                thorough.max_calls_per_turn,
+                thorough.max_calls_per_tool,
+                thorough.max_calls_total
+            ),
+            (12, 10, 192)
+        );
+
+        // 三档单调递增：越广的档位预算越大。
+        assert!(quick.max_rounds < medium.max_rounds && medium.max_rounds < thorough.max_rounds);
+        assert!(
+            quick.request_budget < medium.request_budget
+                && medium.request_budget < thorough.request_budget
+        );
+        assert!(
+            quick.time_budget_secs < medium.time_budget_secs
+                && medium.time_budget_secs < thorough.time_budget_secs
+        );
+        assert!(
+            quick.max_calls_total < medium.max_calls_total
+                && medium.max_calls_total < thorough.max_calls_total
+        );
+
+        // 显式参数优先；未传时从 scope/prompt 文字兜底；解析不到按 medium。
+        let explorer = |prompt: &str, breadth: Option<SearchBreadth>| {
+            let mut request =
+                SubAgentRequest::new(prompt).with_subagent_type(SubagentType::Explorer);
+            request.search_breadth = breadth;
+            resolve_search_breadth(&request)
+        };
+        assert_eq!(
+            explorer("x", Some(SearchBreadth::Quick)),
+            SearchBreadth::Quick
+        );
+        assert_eq!(
+            explorer("x", Some(SearchBreadth::VeryThorough)),
+            SearchBreadth::VeryThorough
+        );
+        assert_eq!(
+            explorer("Do a very thorough search of src/auth", None),
+            SearchBreadth::VeryThorough
+        );
+        assert_eq!(explorer("x", None), SearchBreadth::Medium);
+
+        // 非 Explorer 类型的默认轮数不受广度影响（仍是 50）。
+        let general = SubAgentRequest::new("x")
+            .with_subagent_type(SubagentType::GeneralPurpose)
+            .with_search_breadth(SearchBreadth::VeryThorough);
+        assert_eq!(default_max_rounds_for(&general), 50);
+    }
+
+    /// 有实质中间结果（读过文件/有证据）时，预算或轮数用尽判「部分完成」而非失败。
+    #[test]
+    fn terminal_status_is_partial_when_evidence_exists() {
+        let with_tool = SubAgentRunData {
+            tool_use_count: 2,
+            ..Default::default()
+        };
+        for status in [
+            HandoffStatus::MaxTurns,
+            HandoffStatus::BudgetExhausted,
+            HandoffStatus::Timeout,
+        ] {
+            assert_eq!(
+                classify_terminal_status(status, &with_tool, false),
+                HandoffStatus::Partial,
+                "{status:?} with evidence must become Partial"
+            );
+        }
+        // 有 tool 消息但统计缺失，同样算有证据。
+        let with_tool_message = SubAgentRunData {
+            session_messages: vec![crate::types::StarMessage::tool("id", "file content")],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_terminal_status(HandoffStatus::MaxTurns, &with_tool_message, false),
+            HandoffStatus::Partial
+        );
+        // 有非空助手中间说明也算有实质结果。
+        let with_interim = SubAgentRunData {
+            session_messages: vec![crate::types::StarMessage::assistant("found a.rs:1")],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_terminal_status(HandoffStatus::BudgetExhausted, &with_interim, false),
+            HandoffStatus::Partial
+        );
+    }
+
+    /// 没有任何实质结果的空输出仍判失败，不能被包装成部分完成。
+    #[test]
+    fn terminal_status_stays_failed_without_substantive_result() {
+        let empty = SubAgentRunData::default();
+        for status in [
+            HandoffStatus::MaxTurns,
+            HandoffStatus::BudgetExhausted,
+            HandoffStatus::Timeout,
+        ] {
+            assert_eq!(
+                classify_terminal_status(status, &empty, false),
+                status,
+                "{status:?} without evidence must stay {status:?}"
+            );
+        }
+        // 空正文的 Completed 必须判 Failed。
+        assert_eq!(
+            classify_terminal_status(HandoffStatus::Completed, &empty, true),
+            HandoffStatus::Failed
+        );
+        // 无实质结果且原状态 Failed 时保持 Failed。
+        assert_eq!(
+            classify_terminal_status(HandoffStatus::Failed, &empty, false),
+            HandoffStatus::Failed
+        );
+        // 取消/暂停/停止等非预算终态不受影响。
+        for status in [
+            HandoffStatus::Cancelled,
+            HandoffStatus::Paused,
+            HandoffStatus::Stopped,
+        ] {
+            assert_eq!(
+                classify_terminal_status(
+                    status,
+                    &SubAgentRunData {
+                        tool_use_count: 3,
+                        ..Default::default()
+                    },
+                    false
+                ),
+                status,
+                "{status:?} must not be reclassified"
+            );
+        }
     }
 }
 
@@ -4183,12 +4488,24 @@ fn ui_status_for_handoff(handoff: &SubAgentHandoff) -> crate::types::AgentTaskSt
         HandoffStatus::Completed => crate::types::AgentTaskStatus::Completed,
         HandoffStatus::Paused => crate::types::AgentTaskStatus::Paused,
         HandoffStatus::Cancelled | HandoffStatus::Stopped => crate::types::AgentTaskStatus::Killed,
-        _ => crate::types::AgentTaskStatus::Failed,
+        // 部分完成在界面层暂映射到 Failed：src/ui 的 handle_agent_task_update 把 Paused
+        // 视为可续跑态并对同状态更新早退，会丢失 handoff_summary；且新增 AgentTaskStatus
+        // 变体会破坏 src/ui 的穷举 match。界面语义与「部分完成」的专用状态由界面代理补。
+        HandoffStatus::Partial
+        | HandoffStatus::MaxTurns
+        | HandoffStatus::BudgetExhausted
+        | HandoffStatus::Timeout
+        | HandoffStatus::Failed => crate::types::AgentTaskStatus::Failed,
     }
 }
 
 fn handoff_summary_for_ui(handoff: &SubAgentHandoff) -> String {
-    if handoff.status == HandoffStatus::Failed && !handoff.reason.trim().is_empty() {
+    // 失败与部分完成都直接把原因作为摘要（含 PARTIAL COMPLETION / Max turns reached 等细节）。
+    if matches!(
+        handoff.status,
+        HandoffStatus::Failed | HandoffStatus::Partial
+    ) && !handoff.reason.trim().is_empty()
+    {
         return handoff
             .reason
             .split_whitespace()
@@ -4694,18 +5011,14 @@ impl AsyncSubagentRunner {
         // 若运行时已标记关闭，立即以 Cancelled 终态返回，绝不真的派生模型请求。
         let register_rejection: Option<String> = {
             let mut guard = self.tasks.lock().await;
-            let rejected = if guard.is_shutting_down() {
-                Some("Session is shutting down; cannot start new subagents".to_string())
-            } else {
-                guard
-                    .register_with_lineage_checked(
-                        &agent_id,
-                        description.clone(),
-                        output_file.clone(),
-                        request.resume.clone(),
-                    )
-                    .err()
-            };
+            let rejected = guard
+                .register_background_checked(
+                    &agent_id,
+                    description.clone(),
+                    output_file.clone(),
+                    request.resume.clone(),
+                )
+                .err();
             if rejected.is_some() {
                 guard.record_rejected_attempt(
                     &agent_id,

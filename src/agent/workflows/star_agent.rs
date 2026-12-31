@@ -197,6 +197,7 @@ impl StarAgent {
             name: None,
             model: None,
             effort: None,
+            search_breadth: None,
             isolation: None,
             max_rounds: None,
             time_budget_secs: None,

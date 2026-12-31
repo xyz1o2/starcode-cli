@@ -196,6 +196,15 @@ const WHITELISTED: &[&str] = &[
     "wget",
     "whole_word",
     "workflow",
+    "search_breadth",                // Agent 工具的可选入参：搜索广度档位
+    "quick",                         // SearchBreadth 档位值
+    "medium",                        // SearchBreadth 缺省档位值
+    "very_thorough",                 // SearchBreadth 档位值
+    "partial",                       // HandoffStatus 状态值：部分完成（未完成但有实质结果）
+    "failed",                        // HandoffStatus 状态值
+    "evidence",                      // 交接状态包字段名
+    "background",                    // Agent 工具的可选入参
+    "STAR_MAX_CONCURRENT_SUBAGENTS", // 后台子代理并发上限环境变量
 ];
 
 fn is_identifier(token: &str) -> bool {

@@ -20,6 +20,8 @@ pub struct SubAgentRequest {
     pub isolation: Option<AgentIsolation>,
     /// 子代理类型：共享流式循环，Explorer 选择专用搜索提示与工具白名单。
     pub subagent_type: SubagentType,
+    /// 搜索广度档位；None 表示未指定，runner 会按 scope 文字兜底或回退 `Medium`。
+    pub search_breadth: Option<crate::core::agents::SearchBreadth>,
     /// fork 与 `/subtask` 子代理在开始前继承的父会话消息。
     ///
     /// 普通 AgentTool 调用为空；只有明确要求复制当前对话的路径才填充。
@@ -100,6 +102,7 @@ impl SubAgentRequest {
             resume: None,
             isolation: None,
             subagent_type: SubagentType::GeneralPurpose,
+            search_breadth: None,
             parent_messages: Vec::new(),
             parent_pending_context: Vec::new(),
             identity: None,
@@ -124,7 +127,9 @@ impl SubAgentRequest {
 
     pub fn effective_time_budget_secs(&self) -> u64 {
         self.time_budget_secs.unwrap_or(match self.subagent_type {
-            SubagentType::Explorer => DEFAULT_EXPLORER_TIME_BUDGET_SECS,
+            SubagentType::Explorer => {
+                explorer_budget_for(self.search_breadth.unwrap_or_default()).time_budget_secs
+            }
             _ => DEFAULT_SUBAGENT_TIME_BUDGET_SECS,
         })
     }
@@ -152,6 +157,15 @@ impl SubAgentRequest {
 
     pub fn with_subagent_type(mut self, subagent_type: SubagentType) -> Self {
         self.subagent_type = subagent_type;
+        self
+    }
+
+    /// 设置搜索广度档位（Explore 预算按档位取，缺省 medium）。
+    pub fn with_search_breadth(
+        mut self,
+        search_breadth: crate::core::agents::SearchBreadth,
+    ) -> Self {
+        self.search_breadth = Some(search_breadth);
         self
     }
 
@@ -188,6 +202,75 @@ pub const DEFAULT_EXPLORER_TIME_BUDGET_SECS: u64 = 180;
 pub const DEFAULT_SUBAGENT_TIME_BUDGET_SECS: u64 = 600;
 /// 外部一次 `Agent` 工具调用允许的时间上限，防止 watchdog 超时直接丢弃执行。
 pub const MAX_SUBAGENT_TIME_BUDGET_SECS: u64 = 1500;
+
+/// 搜索广度档位对应的 Explore 预算。
+///
+/// 三档只约束 Explore；其他子代理类型继续使用 `DEFAULT_SUBAGENT_*`。
+/// 数值原则：
+/// - 轮数、请求数、工具调用数三者互相留余量，不会出现「工具调用没跑完、请求数先撞顶」
+///   或「轮数还剩、每轮 4 次工具调用就用光了」的提前卡死；
+/// - `quick` 比旧的 12/24/4/3 明显宽松；
+/// - `very_thorough` 足以支撑多位置、多命名变体的调查。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchBreadthBudget {
+    /// 最大轮数（`max_rounds` 上限）。
+    pub max_rounds: u32,
+    /// 最大 provider 请求数（含工具轮与交接轮）。
+    pub request_budget: u32,
+    /// 墙钟时间预算（秒）。
+    pub time_budget_secs: u64,
+    /// 每轮最多工具调用次数。
+    pub max_calls_per_turn: usize,
+    /// 每种工具在一轮内最多调用次数。
+    pub max_calls_per_tool: usize,
+    /// 整个子代理运行期间的工具调用总次数。
+    pub max_calls_total: usize,
+}
+
+/// 三档 Explore 预算表（单一真相源，提示词、schema 与运行时都从这里取值）。
+pub const EXPLORER_BUDGET_QUICK: SearchBreadthBudget = SearchBreadthBudget {
+    max_rounds: 10,
+    request_budget: 24,
+    time_budget_secs: 180,
+    max_calls_per_turn: 6,
+    max_calls_per_tool: 5,
+    max_calls_total: 48,
+};
+
+pub const EXPLORER_BUDGET_MEDIUM: SearchBreadthBudget = SearchBreadthBudget {
+    max_rounds: 16,
+    request_budget: 40,
+    time_budget_secs: 300,
+    max_calls_per_turn: 8,
+    max_calls_per_tool: 6,
+    max_calls_total: 96,
+};
+
+pub const EXPLORER_BUDGET_VERY_THOROUGH: SearchBreadthBudget = SearchBreadthBudget {
+    max_rounds: 24,
+    request_budget: 64,
+    time_budget_secs: 600,
+    max_calls_per_turn: 12,
+    max_calls_per_tool: 10,
+    max_calls_total: 192,
+};
+
+/// 取某档 Explore 预算；`None` 按 `Medium`（缺省档）。
+pub fn explorer_budget_for(breadth: crate::core::agents::SearchBreadth) -> SearchBreadthBudget {
+    match breadth {
+        crate::core::agents::SearchBreadth::Quick => EXPLORER_BUDGET_QUICK,
+        crate::core::agents::SearchBreadth::Medium => EXPLORER_BUDGET_MEDIUM,
+        crate::core::agents::SearchBreadth::VeryThorough => EXPLORER_BUDGET_VERY_THOROUGH,
+    }
+}
+
+/// 由请求解析 Explore 实际使用的广度：显式参数 > `scope`/`prompt` 文字兜底 > `Medium`。
+pub fn resolve_search_breadth(request: &SubAgentRequest) -> crate::core::agents::SearchBreadth {
+    request
+        .search_breadth
+        .or_else(|| crate::core::agents::SearchBreadth::from_scope_text(&request.prompt))
+        .unwrap_or_default()
+}
 
 /// 子代理交给 main 的一次性真实状态包：不依赖子代理再调用一次模型也能构造。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -226,6 +309,8 @@ pub struct SubAgentHandoff {
 #[serde(rename_all = "snake_case")]
 pub enum HandoffStatus {
     Completed,
+    /// 预算/轮数用尽但已产生实质中间结果：未完成，结果可用但未验收。
+    Partial,
     MaxTurns,
     BudgetExhausted,
     Timeout,
@@ -239,6 +324,7 @@ impl HandoffStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Completed => "completed",
+            Self::Partial => "partial",
             Self::MaxTurns => "max_turns",
             Self::BudgetExhausted => "budget_exhausted",
             Self::Timeout => "timeout",
@@ -251,6 +337,11 @@ impl HandoffStatus {
 
     pub fn is_completed(self) -> bool {
         matches!(self, Self::Completed)
+    }
+
+    /// 是否为「未完成但已有可用结果」的中间态（部分完成）。
+    pub fn is_partial(self) -> bool {
+        matches!(self, Self::Partial)
     }
 }
 
@@ -274,6 +365,7 @@ impl SubAgentHandoff {
              - attempt: {}{}\n\
              - origin_task_id: `{}`\n\
              - status: `{}` (is this completed? {})\n\
+             - partial completion? {}\n\
              - reason: {}\n\
              - budget: turns {}/{}, provider requests {}/{}, tool calls {}, tokens {}, elapsed {}ms{}\n\
              - checkpoint_saved: {} (resumable via Agent(resume=\"{}\"){})\n\
@@ -294,6 +386,7 @@ impl SubAgentHandoff {
             self.origin_task_id.as_deref().unwrap_or(&self.task_id),
             self.status.as_str(),
             self.status.is_completed(),
+            self.status.is_partial(),
             self.reason,
             self.turns_used,
             self.max_rounds,
