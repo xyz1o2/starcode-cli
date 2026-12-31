@@ -418,7 +418,10 @@ fn effective_word(profile: &ProviderProfile<'_>, effort: &ThinkingEffort) -> &'s
         }
     }
     match effort {
-        ThinkingEffort::Max => "xhigh",
+        // `max` is an opt-in provider extension. When metadata does not
+        // declare it, send a universally supported level instead of guessing
+        // `xhigh` (some routers accept `max` but reject `xhigh`).
+        ThinkingEffort::Max => "high",
         ThinkingEffort::Xhigh if !supports_xhigh(profile.kind, profile.model) => "high",
         _ => requested,
     }
@@ -640,11 +643,11 @@ mod tests {
     }
 
     #[test]
-    fn an_undeclared_max_clamps_to_xhigh_then_high() {
+    fn an_undeclared_max_clamps_to_high() {
         let _guard = SERIAL.lock().unwrap();
-        // 无声明列表（启发式）：非旗舰模型两个扩展档都 clamp
+        // 无声明列表（启发式）：扩展档不能凭模型名猜。
         let p = profile(ProviderKind::Compatible, "some-普通的-model", "");
-        assert_eq!(effective_word(&p, &ThinkingEffort::Max), "xhigh");
+        assert_eq!(effective_word(&p, &ThinkingEffort::Max), "high");
         assert_eq!(effective_word(&p, &ThinkingEffort::Xhigh), "high");
     }
 
@@ -653,10 +656,21 @@ mod tests {
         let _guard = SERIAL.lock().unwrap();
         let _pid = seed_declared("decl-bool-model", &[]);
         let p = declared_profile(ProviderKind::Compatible, "decl-bool-model");
-        // 声明了 reasoning 但没给档位表：低档全认，扩展档走启发式
+        // 声明了 reasoning 但没给档位表：低中高档可用，扩展档保守回退。
         assert_eq!(effective_word(&p, &ThinkingEffort::Low), "low");
         assert_eq!(effective_word(&p, &ThinkingEffort::High), "high");
-        assert_eq!(effective_word(&p, &ThinkingEffort::Max), "xhigh");
+        assert_eq!(effective_word(&p, &ThinkingEffort::Max), "high");
+    }
+
+    #[test]
+    fn max_without_a_declared_level_never_emits_xhigh() {
+        let model = "duanyan/Sage-S2.1-Flash-no-levels";
+        let _remote = seed_declared(model, &[]);
+        let p = declared_profile(ProviderKind::Compatible, model);
+        assert_eq!(
+            thinking_params(&p, &ThinkingEffort::Max).extra["reasoning_effort"],
+            "high"
+        );
     }
 
     #[test]

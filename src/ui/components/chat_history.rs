@@ -2398,7 +2398,15 @@ mod teammate_view_tests {
             .iter()
             .position(|line| line.to_string().contains("cached response"))
             .unwrap();
-        let first_marker = first.last().unwrap().to_string();
+        let thinking_label = crate::core::i18n::t1("ui.thinking.in_progress");
+        let thinking_row = |lines: &[ratatui::text::Line<'static>]| {
+            lines
+                .iter()
+                .position(|line| line.to_string().contains(&thinking_label))
+                .unwrap()
+        };
+        let first_thinking_row = thinking_row(&first);
+        let first_marker = first[first_thinking_row].to_string();
         let static_text_ptr = first[static_row].spans[0].content.as_ptr();
         let document_ptr = std::rc::Rc::as_ptr(&first);
         drop(first);
@@ -2409,7 +2417,11 @@ mod teammate_view_tests {
             animated[static_row].spans[0].content.as_ptr(),
             static_text_ptr
         );
-        assert_ne!(animated.last().unwrap().to_string(), first_marker);
+        assert_ne!(
+            animated[thinking_row(&animated)].to_string(),
+            first_marker,
+            "流式思考预览出现后，动画标记仍必须在标题行推进"
+        );
         assert_eq!(*animated, render_teammate_view(&state, 80).unwrap());
         drop(animated);
         // 秒级表头更新也不能重排静态正文。

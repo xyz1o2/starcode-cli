@@ -300,7 +300,10 @@ impl Agent {
                     // 记录最近交付的 task_id，便于去重诊断。
                     self.run_exit.partial_messages.lock().ok().map(|_| ());
 
-                    // UI 可见反馈：状态行 + 非成功时在聊天正文给出显式未完成说明（不只藏在子面板里）。
+                    // UI 可见反馈：状态行给一条紧凑终态；完整 evidence、未完成范围
+                    // 与恢复信息由下面的 AgentTaskUpdate 结构化卡片承载。不要把这些
+                    // 交接文本伪装成 assistant 正文，更不要把内部 Agent(resume=...)
+                    // 调用参数直接拼给用户。
                     let short_status = match status_label.as_str() {
                         "completed" => "Done",
                         "paused" => "Paused (resumable)",
@@ -317,25 +320,6 @@ impl Agent {
                     self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(
                         note.clone(),
                     ));
-                    if status_label != "completed" {
-                        // 在聊天区可见（区别于纯状态栏提示）：main 的模型上下文已收到完整 handoff，
-                        // 用户也应立即看到子任务未成功、哪里能继续。
-                        let visible = format!(
-                            "⎿  SubAgent `{}` ({}) finished with **{}** — main session received the handoff package (partial evidence + unfinished scope).{}",
-                            notification.summary,
-                            notification.task_id,
-                            status_label,
-                            notification
-                                .handoff
-                                .as_ref()
-                                .filter(|h| h.checkpoint_saved)
-                                .map(|h| format!(r#" Resumable via `Agent(resume="{}", prompt="<narrower gap>")` or `/subagent resume {}`. "#, h.task_id, h.task_id))
-                                .unwrap_or_default(),
-                        );
-                        self.emit_direct_chunk(crate::types::StreamingChunk::assistant_note(
-                            format!("Warning: {visible}"),
-                        ));
-                    }
 
                     let payload = notification
                         .ui_payload()

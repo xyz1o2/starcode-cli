@@ -3570,9 +3570,9 @@ async fn empty_reasoning_delta_does_not_create_thought_entry() {
     assert!(state.thinking_started_at.is_none());
 }
 
-/// 收到思考正文就展开，手动收起后后续分片保留用户选择。
+/// 思考流式期间保持折叠，只显示最新一行进展；完整正文需要用户展开。
 #[tokio::test]
-async fn streaming_reasoning_expands_and_respects_manual_collapse() {
+async fn streaming_reasoning_uses_compact_preview_and_keeps_full_text_collapsed() {
     let mut state = ChatState::new();
     let (agent_tx, _agent_rx) = mpsc::channel(1);
     let message_id = 21;
@@ -3582,7 +3582,7 @@ async fn streaming_reasoning_expands_and_respects_manual_collapse() {
         &mut state,
         StreamMessage::ReasoningDelta {
             message_id,
-            content: "first reasoning step".to_string(),
+            content: "first reasoning step\nlatest progress".to_string(),
         },
         &agent_tx,
     )
@@ -3591,52 +3591,69 @@ async fn streaming_reasoning_expands_and_respects_manual_collapse() {
 
     let idx = state.chat_history.len() - 1;
     assert!(
-        state.is_thinking_expanded(idx, true),
-        "推理正文流进来时思考块自动展开"
+        !state.is_thinking_expanded(idx, true),
+        "推理正文流进来时不能自动铺开整个思考块"
     );
-    let rendered: String = crate::ui::components::message_render::render_non_tool_entry_blocks(
-        &state,
-        &state.chat_history[idx],
-        idx,
-        80,
-        false,
-    )
-    .into_iter()
-    .flatten()
-    .map(|line| {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>()
-    })
-    .collect::<Vec<_>>()
-    .join("\n");
-    assert!(rendered.contains("first reasoning step"), "{rendered}");
+    assert!(state.shows_thinking_preview(idx, true));
+    fn render_entry(state: &ChatState, idx: usize) -> String {
+        crate::ui::components::message_render::render_non_tool_entry_blocks(
+            state,
+            &state.chat_history[idx],
+            idx,
+            80,
+            false,
+        )
+        .into_iter()
+        .flatten()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+    let rendered = render_entry(&state, idx);
+    assert!(rendered.contains("latest progress"), "{rendered}");
+    assert!(
+        !rendered.contains("first reasoning step"),
+        "折叠态只允许一行预览，不能把未经展开的完整思考铺进正文：{rendered}"
+    );
     assert!(
         state.chat_history[idx].reasoning_started_at.is_some(),
         "必须记录计时起点，否则进行中的块显示不出耗时"
     );
+
+    // 用户点开后才显示完整正文。
+    assert!(!state.toggle_thinking_expansion(idx));
+    assert!(state.is_thinking_expanded(idx, true));
+    let expanded = render_entry(&state, idx);
+    assert!(expanded.contains("first reasoning step"), "{expanded}");
+
+    // 用户明确收起后，后续增量也不能再用预览或展开状态绕过选择。
     assert!(state.toggle_thinking_expansion(idx));
     handle_stream_update(
         &mut state,
         StreamMessage::ReasoningDelta {
             message_id,
-            content: " next step".into(),
+            content: "\nnext step".into(),
         },
         &agent_tx,
     )
     .await
     .unwrap();
     assert!(!state.is_thinking_expanded(idx, true));
+    assert!(!state.shows_thinking_preview(idx, true));
     assert_eq!(
         state.chat_history[idx].reasoning_content.as_deref(),
-        Some("first reasoning step next step")
+        Some("first reasoning step\nlatest progress\nnext step")
     );
 }
 
-/// 端到端：思考结束 → 排定延迟收起 → 到期后收成一行收据。
+/// 思考结束只冻结耗时；没有用户展开意图时，它从一开始就保持一行收据。
 #[tokio::test]
-async fn a_finished_thinking_block_is_scheduled_to_collapse() {
+async fn a_finished_thinking_block_freezes_timing_without_expanding() {
     let mut state = ChatState::new();
     let (agent_tx, _agent_rx) = mpsc::channel(1);
     let message_id = 22;
@@ -3662,13 +3679,106 @@ async fn a_finished_thinking_block_is_scheduled_to_collapse() {
             .is_some(),
         "思考结束必须冻结耗时（否则标签停在进行态）"
     );
-    // 完成后短暂保留末段，再自动收起。
-    assert!(state.is_thinking_expanded(idx, false));
-    state.thinking_collapse_at.as_mut().unwrap().1 -= std::time::Duration::from_secs(2);
-    assert!(state.tick_thinking_collapse());
     assert!(
         !state.is_thinking_expanded(idx, false),
-        "思考结束后默认收成一行收据"
+        "思考结束仍保持默认的一行收据"
+    );
+    assert!(!state.shows_thinking_preview(idx, false));
+}
+
+/// 工具调用把一轮 assistant 收尾；下一段思考必须落到新的条目，不能继续
+/// 追加到上一轮的展开块里。
+#[tokio::test]
+async fn reasoning_after_tool_call_gets_its_own_collapsed_block() {
+    let mut state = ChatState::new();
+    state.chat_history.clear();
+    let (agent_tx, _agent_rx) = mpsc::channel(1);
+    let message_id = 23;
+    state.stream_targets.insert(message_id, 0);
+
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ReasoningDelta {
+            message_id,
+            content: "plan before tool".into(),
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    let first_idx = state.chat_history.len() - 1;
+
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ToolCalls {
+            message_id,
+            tool_calls: vec![agent_tool_call()],
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+
+    handle_stream_update(
+        &mut state,
+        StreamMessage::ReasoningDelta {
+            message_id,
+            content: "plan after tool".into(),
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    let second_idx = state.chat_history.len() - 1;
+
+    assert!(second_idx > first_idx);
+    assert_eq!(
+        state.chat_history[first_idx].reasoning_content.as_deref(),
+        Some("plan before tool")
+    );
+    assert_eq!(
+        state.chat_history[second_idx].reasoning_content.as_deref(),
+        Some("plan after tool")
+    );
+    assert_eq!(state.chat_history[first_idx].is_streaming, Some(false));
+    assert_eq!(state.chat_history[second_idx].is_streaming, Some(true));
+    assert!(!state.is_thinking_expanded(second_idx, true));
+    assert!(state.shows_thinking_preview(second_idx, true));
+}
+
+#[tokio::test]
+async fn warning_notes_are_transient_but_errors_remain_in_chat() {
+    let mut state = ChatState::new();
+    state.chat_history.clear();
+    let (agent_tx, _agent_rx) = mpsc::channel(1);
+    let warning = "Warning: SubAgent `Trace` finished with max_turns";
+    handle_stream_update(
+        &mut state,
+        StreamMessage::AssistantNote {
+            message_id: 24,
+            content: warning.into(),
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert!(state.chat_history.is_empty());
+    assert_eq!(state.current_status_line.as_deref(), Some(warning));
+
+    handle_stream_update(
+        &mut state,
+        StreamMessage::AssistantNote {
+            message_id: 24,
+            content: "Error: upstream rejected the request".into(),
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.chat_history.len(), 1);
+    assert_eq!(
+        state.chat_history[0].content,
+        "Error: upstream rejected the request"
     );
 }
 

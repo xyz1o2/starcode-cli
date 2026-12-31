@@ -109,9 +109,8 @@ impl TaskNotification {
                 HandoffStatus::Paused => (
                     AgentTaskStatus::Paused,
                     Some(format!(
-                        "Paused: {} | resume with Agent(resume=\"{}\") or `/subagent resume {}`",
+                        "Paused: {} | resume with `/subagent resume {}`",
                         first_line(&handoff.reason, 160),
-                        handoff.task_id,
                         handoff.task_id
                     )),
                 ),
@@ -136,7 +135,7 @@ impl TaskNotification {
                     (
                         AgentTaskStatus::Failed,
                         Some(format!(
-                            "{label}: {} | partial: {} | unfinished: {} | next: Agent(resume=\"{}\", narrower prompt) or TaskOutput",
+                            "{label}: {} | partial: {} | unfinished: {} | next: `/subagent resume {}` or TaskOutput",
                             first_line(&handoff.reason, 160),
                             partial_hint,
                             first_line(&handoff.unfinished, 120),
@@ -423,7 +422,8 @@ mod tests {
         let info = payload.last_tool_info.unwrap();
         assert!(info.contains("Max turns reached"), "{info}");
         assert!(info.contains("Located main registration"), "{info}");
-        assert!(info.contains("Agent(resume=\"agent-partial\""), "{info}");
+        assert!(info.contains("`/subagent resume agent-partial`"), "{info}");
+        assert!(!info.contains("Agent(resume="), "{info}");
 
         let mut h = notification.handoff.clone().unwrap();
         h.status = HandoffStatus::Paused;

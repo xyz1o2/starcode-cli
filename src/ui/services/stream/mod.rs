@@ -90,7 +90,6 @@ pub(crate) fn finalize_entry_streaming(state: &mut ChatState, idx: usize) {
         .unwrap_or_else(|| {
             crate::ui::components::common::spinner::get_thinking_marker_frame(state.animation_tick)
         });
-    let mut had_reasoning = false;
     if let Some(entry) = state.chat_history.get_mut(idx) {
         entry.is_streaming = Some(false);
         // 冻结 thinking 计时器：只对有 reasoning 且未冻结的 entry 设置。
@@ -122,7 +121,6 @@ pub(crate) fn finalize_entry_streaming(state: &mut ChatState, idx: usize) {
                 entry.reasoning_finished_elapsed_ms = Some(elapsed);
             }
         }
-        had_reasoning = has_reasoning;
     }
     state.rendered_cache.remove(&idx);
     state.virtual_list.mark_dirty(idx);
@@ -132,11 +130,6 @@ pub(crate) fn finalize_entry_streaming(state: &mut ChatState, idx: usize) {
     // 屏幕上最后一段是"啪"一下出现的。正确做法是让打字机继续按同样的速率把
     // 剩下的字"落针"完（见 `TypewriterState::advance` 的 settle 分支），
     // 铺满之后进度自然被丢掉，预览回到全文。
-    //
-    // 思考结束 → 延迟收起成一行收据（用户手动干预过的块不动）。
-    if had_reasoning {
-        state.schedule_thinking_collapse(idx);
-    }
 }
 
 /// 从仍在执行的工具中选出最后启动的一项，保持状态行的显示标签与 ID 生命周期同步。
@@ -640,7 +633,6 @@ pub async fn handle_stream_update(
                     if entry.reasoning_started_at.is_none() {
                         entry.reasoning_started_at = Some(std::time::Instant::now());
                     }
-                    state.auto_expand_thinking(idx);
                     state.rendered_cache.remove(&idx);
                     state.virtual_list.mark_dirty(idx);
                 }
@@ -680,7 +672,6 @@ pub async fn handle_stream_update(
                     if entry.reasoning_started_at.is_none() {
                         entry.reasoning_started_at = Some(std::time::Instant::now());
                     }
-                    state.auto_expand_thinking(idx);
                     state.rendered_cache.remove(&idx);
                     state.virtual_list.mark_dirty(idx);
                 }
@@ -695,7 +686,10 @@ pub async fn handle_stream_update(
                 return Ok(());
             }
             emit_status_text(state, message_id, note);
-            if note.starts_with("Warning:") || note.starts_with("Error:") {
+            // Warning 是运行期诊断，留在状态行和 transcript 即可；把它追加成
+            // assistant 消息会把子代理交接、恢复提示等内部文案混进主回答。
+            // Error 仍需持久展示，避免用户错过最终失败原因。
+            if note.starts_with("Error:") {
                 state
                     .chat_history
                     .push(ChatEntry::assistant(note).with_streaming(false));

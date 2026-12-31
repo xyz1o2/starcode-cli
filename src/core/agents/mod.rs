@@ -352,10 +352,17 @@ impl SubAgentHandoff {
                 out.push('\n');
             }
         }
-        out.push_str(&format!(
-            "\n**Unfinished**: {}\n\n**Next step**: {}\n",
-            self.unfinished, self.next_step
-        ));
+        out.push_str(&format!("\n**Unfinished**: {}\n", self.unfinished));
+        if !self.status.is_completed() {
+            if self.checkpoint_saved {
+                out.push_str(&format!(
+                    "**Resume**: `/subagent resume {}`\n",
+                    self.task_id
+                ));
+            } else {
+                out.push_str("**Resume**: unavailable (session checkpoint was not saved)\n");
+            }
+        }
         out
     }
 }
@@ -478,5 +485,37 @@ mod tests {
         assert_eq!(request.parent_messages[0].role, "user");
         assert_eq!(request.parent_messages[1].role, "assistant");
         assert_eq!(request.parent_pending_context, vec!["cargo test output"]);
+    }
+
+    #[test]
+    fn user_facing_handoff_detail_uses_ui_command_not_model_tool_syntax() {
+        let handoff = SubAgentHandoff {
+            origin_task_id: Some("trace-1".into()),
+            task_id: "trace-1".into(),
+            attempt: 1,
+            resumed_from: None,
+            remaining_turn_budget: None,
+            status: HandoffStatus::MaxTurns,
+            reason: "Max turns reached".into(),
+            partial_result: "Found one gap".into(),
+            evidence: Vec::new(),
+            unfinished: "One subsystem remains".into(),
+            next_step:
+                r#"Continue with `Agent(resume="trace-1", prompt="<only the named missing gap>")`"#
+                    .into(),
+            turns_used: 8,
+            max_rounds: 8,
+            requests_used: 8,
+            request_budget: Some(8),
+            tool_use_count: 7,
+            total_tokens: 1200,
+            duration_ms: 1000,
+            checkpoint_saved: true,
+        };
+
+        let detail = handoff.render_for_detail();
+        assert!(detail.contains("`/subagent resume trace-1`"), "{detail}");
+        assert!(!detail.contains("Agent(resume="), "{detail}");
+        assert!(handoff.render_for_main().contains("Agent(resume="));
     }
 }

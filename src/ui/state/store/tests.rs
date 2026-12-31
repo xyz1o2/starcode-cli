@@ -457,9 +457,17 @@ fn a_thinking_block_stays_collapsed_by_default_even_while_streaming() {
         !state.is_thinking_expanded(0, true),
         "流式中的思考块默认也是收起的"
     );
+    assert!(
+        state.shows_thinking_preview(0, true),
+        "默认折叠态仍保留一行当前进展"
+    );
+    assert!(
+        !state.shows_thinking_preview(0, false),
+        "完成后只保留一行收据，不再显示预览"
+    );
 }
 
-/// 流式结束后自动收起成一行收据。
+/// 已完成的思考块保持折叠成一行收据。
 #[test]
 fn a_finished_thinking_block_collapses_back() {
     let mut state = ChatState::new();
@@ -474,15 +482,9 @@ fn a_finished_thinking_block_collapses_back() {
     );
 }
 
-/// 手动干预压过自动化：用户收起过的块，后续不许被撑开。
-///
-/// 这是"手动意图永远压过自动化"的硬约束 —— 否则用户刚按下去，
-/// 下一个 delta 就把它弹开，等于这个开关不存在。
-///
-/// 默认收起后，流式中的点按不再是"收起"而是"展开"：锁两个方向 ——
-/// 手动展开后 receiver 端的自动行为不能反悔，手动收起后也不能被弹开。
+/// 流式增量只更新内容，不覆盖用户对展开状态的明确选择。
 #[test]
-fn a_manual_thinking_state_survives_later_automation() {
+fn a_manual_thinking_choice_controls_later_stream_activity() {
     let mut state = ChatState::new();
     state.chat_history.clear();
     let mut entry = ChatEntry::assistant("");
@@ -493,71 +495,12 @@ fn a_manual_thinking_state_survives_later_automation() {
     // 默认收起 → 流式中点一下 = 展开。
     assert!(!state.toggle_thinking_expansion(0));
     assert!(state.is_thinking_expanded(0, true), "手动展开要立即生效");
+    assert!(!state.shows_thinking_preview(0, true));
 
-    // 即使流式结束后的自动收起也不能把手动展开收掉。
-    state.schedule_thinking_collapse(0);
-    assert!(state.is_thinking_expanded(0, false), "手动展开压过自动收起");
-
-    // 再点一下 = 手动收起，自动行为同样不能再撑开它。
+    // 再点一下 = 手动收起；折叠态也不再用流式预览绕过这个选择。
     assert!(state.toggle_thinking_expansion(0));
     assert!(!state.is_thinking_expanded(0, true));
-    state.auto_expand_thinking(0);
-    assert!(
-        !state.is_thinking_expanded(0, true),
-        "自动展开不能压过用户的手动收起"
-    );
-}
-
-/// 手动展开同样压过自动化：流式结束后的自动收起不能把它收掉。
-#[test]
-fn a_manual_expand_survives_the_auto_collapse() {
-    let mut state = ChatState::new();
-    state.chat_history.clear();
-    let mut entry = ChatEntry::assistant("");
-    entry.reasoning_content = Some("thinking...".to_string());
-    state.chat_history.push(entry);
-
-    // 手动展开（此时不在流式中，折叠态 → 展开态）。
-    assert!(!state.toggle_thinking_expansion(0));
-    assert!(state.is_thinking_expanded(0, false));
-
-    // 流式结束 → 排定自动收起 → 到期后不能收。
-    state.schedule_thinking_collapse(0);
-    state
-        .thinking_collapse_at
-        .as_mut()
-        .map(|(_, due)| *due -= std::time::Duration::from_secs(5));
-    state.tick_thinking_collapse();
-
-    assert!(
-        state.is_thinking_expanded(0, false),
-        "手动展开的块不许被自动收起"
-    );
-}
-
-/// 自动收起有延迟：用户能看见推理的最后一段（结论常常在最后几句）。
-#[test]
-fn the_auto_collapse_waits_before_folding() {
-    let mut state = ChatState::new();
-    state.chat_history.clear();
-    let mut entry = ChatEntry::assistant("");
-    entry.reasoning_content = Some("thinking...".to_string());
-    state.chat_history.push(entry);
-
-    state.auto_expand_thinking(0);
-    state.schedule_thinking_collapse(0);
-
-    // 延迟未到：仍然展开。
-    state.tick_thinking_collapse();
-    assert!(state.is_thinking_expanded(0, false), "延迟未到不能收起");
-
-    // 把到期时间往前拨 → 收起。
-    state
-        .thinking_collapse_at
-        .as_mut()
-        .map(|(_, due)| *due -= std::time::Duration::from_secs(5));
-    assert!(state.tick_thinking_collapse(), "到期后应真的收起一块");
-    assert!(!state.is_thinking_expanded(0, false));
+    assert!(!state.shows_thinking_preview(0, true));
 }
 
 /// transcript 模式是"看全部原始输出"，优先级高于单块偏好：

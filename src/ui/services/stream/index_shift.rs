@@ -94,9 +94,6 @@ pub(super) fn shift_index_caches_after_insert(state: &mut ChatState, pos: usize)
         .iter()
         .map(|(idx, expanded)| (if *idx >= pos { idx + 1 } else { *idx }, *expanded))
         .collect();
-    if let Some((idx, due)) = state.thinking_collapse_at {
-        state.thinking_collapse_at = Some((if idx >= pos { idx + 1 } else { idx }, due));
-    }
 }
 
 pub(super) fn shift_indexed_cache_after_removal<T>(
@@ -163,15 +160,6 @@ pub(super) fn remove_chat_entry_and_shift_indices(state: &mut ChatState, pos: us
             std::cmp::Ordering::Greater => Some((idx - 1, expanded)),
         })
         .collect();
-
-    // 待收起的思考块索引同理。
-    if let Some((idx, due)) = state.thinking_collapse_at {
-        state.thinking_collapse_at = match idx.cmp(&pos) {
-            std::cmp::Ordering::Less => Some((idx, due)),
-            std::cmp::Ordering::Equal => None,
-            std::cmp::Ordering::Greater => Some((idx - 1, due)),
-        };
-    }
 
     // 打字机进度同样按索引存 —— 跟着位移，否则进度会落到隔壁条目上。
     state.typewriter.shift_indices_after_removal(pos);

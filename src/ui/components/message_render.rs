@@ -95,6 +95,24 @@ pub(crate) fn render_non_tool_entry_blocks(
     blocks
 }
 
+/// 折叠态只展示思考正文的最后一小段，不把完整推理铺进主对话。
+fn compact_thinking_preview(reasoning: &str, max_width: usize) -> Option<String> {
+    if max_width == 0 {
+        return None;
+    }
+    let latest = reasoning
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?;
+    let compact = latest.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    Some(crate::ui::utils::render::truncate_to_display_width(
+        &compact, max_width,
+    ))
+}
+
 /// 思考内容的行内 markdown 轻量解析：`**粗体**`、`*斜体*`、`` `代码` ``
 /// 与行首 `#` 标题转成对应样式的 Span。思考块不走完整 markdown 排版
 /// （需要逐行紧凑渲染），但模型输出的行内标记也不该把 `**` 原样亮出来。
@@ -377,36 +395,10 @@ fn render_assistant_entry(
                     theme,
                 );
                 blocks.push(thinking_lines);
-            } else if !is_streaming_now && !cancelling {
-                // 折叠态 + 已完成：这一块唯一的形态 —— 一条记录。
-                // `∴ Thought for 14s  (ctrl+o to expand)`
-                //
-                // 之前"折叠 + 进行中"时什么都不渲染，理由是避免与输入框上方的
-                // spinner 行重复。但这导致用户手动收缩进行中的思考块时，
-                // 整块消失，用户会困惑"我的思考块去哪了"。
-                //
-                // 新策略：折叠 + 进行中时显示简短占位符（不带展开提示），
-                // 折叠 + 已完成时显示完整标题（带展开提示）。
-                let header_spans = vec![
-                    Span::styled(format!("{} ", thinking_marker), label_style),
-                    Span::styled(header_text.clone(), label_style),
-                    Span::styled(
-                        format!(" {}", crate::core::i18n::t1("ui.thinking.expand_hint")),
-                        theme.subtle_style(),
-                    ),
-                ];
-                blocks.push(vec![Line::from(header_spans)]);
-            } else if is_streaming_now && !cancelling {
-                // 折叠态 + 进行中：**和完成态用同一套结构**（标记 + 标签 +
-                // 展开提示），只有文案与配色不同。
-                //
-                // 以前进行中是不带提示的短占位符（"∴ Thinking"），完成瞬间
-                // 才补上 "  (ctrl+o to expand)" —— 行宽从 11 列暴涨到 ~39 列，
-                // 窄终端里当场折行 → 文档高度 +1 → 视口整体下移一格。
-                // 用户看到的就是"思考块一结束屏幕就跳一下"（闪屏）。
-                //
-                // 结构恒定 → 只有标签文案变化（"Thinking…" → "Thought for
-                // 14s"，+6 列），绝大多数终端不会因此折行。
+            } else if !cancelling {
+                // 折叠态始终保留同一条收据：`∴ Thinking 3s…  (ctrl+o to expand)`。
+                // 进行中只在下面追加一行最新进展，完成或进入工具调用后立即
+                // 恢复成单行，不依赖后台延迟收起定时器。
                 let header_spans = vec![
                     Span::styled(format!("{} ", thinking_marker), label_style),
                     Span::styled(header_text, label_style),
@@ -416,6 +408,21 @@ fn render_assistant_entry(
                     ),
                 ];
                 blocks.push(vec![Line::from(header_spans)]);
+                if state.shows_thinking_preview(entry_idx, is_streaming_now) {
+                    if let Some(preview) =
+                        compact_thinking_preview(&reasoning_display, wrap_width.saturating_sub(4))
+                    {
+                        blocks.push(vec![Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(
+                                preview,
+                                Style::default()
+                                    .fg(theme.inactive)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ])]);
+                    }
+                }
             }
             // 顶部 margin 规则：正文块的"顶部空行"是 thinking 与正文之间
             // 唯一的间隔来源；只在正文确实会渲染时才加，避免条目尾部悬空行

@@ -490,7 +490,10 @@ impl ToolInvocation for AgentToolInvocation {
                                 .as_ref()
                                 .map(|h| match h.status {
                                     crate::core::agents::HandoffStatus::Paused => {
-                                        format!("Paused: {} | resume with Agent(resume=\"{}\") or /subagent resume {}", h.reason, agent_id, agent_id)
+                                        format!(
+                                            "Paused: {} | resume with `/subagent resume {}`",
+                                            h.reason, agent_id
+                                        )
                                     }
                                     _ => {
                                         let head = h.reason.lines().next().unwrap_or("unfinished");
