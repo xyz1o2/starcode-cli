@@ -402,18 +402,48 @@ impl SearchBreadth {
 
     /// 从 `scope`/`prompt` 文字里找广度提示；找不到返回 None（调用方按 `Medium`）。
     ///
-    /// 只做词级匹配：避免把 "quick fix" 这类无关短语误判成 quick。
+    /// 只做**独立的词或短语**匹配：命中的短语前后紧邻的字符不能是 ASCII 字母、数字或
+    /// 下划线（`is_ascii_alphanumeric() || '_'`）。这样 "quick fix" 这类无关短语不会被
+    /// 误判，`EXPLORER_BUDGET_VERY_THOROUGH` / `explorer_budget_very_thorough` /
+    /// `very_thoroughly` / `quick_search_count` 这类标识符内部子串也不会命中。
+    ///
+    /// 优先级保持不变：very thorough > quick > medium；大小写不敏感。
     pub fn from_scope_text(text: &str) -> Option<Self> {
         let lowered = text.to_ascii_lowercase();
-        let has = |needle: &str| lowered.contains(needle);
-        if has("very thorough") || has("very_thorough") || has("very-thorough") {
+        // 按边界切出「词」：字母/数字/下划线构成词，其余（空格、连字符、标点）是分隔符。
+        // 注意连字符在 "very-thorough" 里是分隔符，所以该短语的两个词都能命中。
+        let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let words: Vec<&str> = lowered
+            .split(|c: char| !is_word_char(c))
+            .filter(|w| !w.is_empty())
+            .collect();
+
+        // 短语匹配：needle 的每个词都必须按顺序、连续地作为独立词出现。
+        let has_phrase = |needle: &str| -> bool {
+            let needle_words: Vec<&str> = needle
+                .split(|c: char| !is_word_char(c))
+                .filter(|w| !w.is_empty())
+                .collect();
+            if needle_words.is_empty() {
+                return false;
+            }
+            words
+                .windows(needle_words.len())
+                .any(|window| window == needle_words.as_slice())
+        };
+
+        if has_phrase("very thorough") || has_phrase("very_thorough") || has_phrase("very-thorough")
+        {
             return Some(Self::VeryThorough);
         }
         // "quick" 只在搜索语境下才算广度，例如 "quick search"/"quick lookup"。
-        if has("quick search") || has("quick lookup") || has("quick scan") {
+        if has_phrase("quick search") || has_phrase("quick lookup") || has_phrase("quick scan") {
             return Some(Self::Quick);
         }
-        if has("medium search") || has("medium lookup") || has("search breadth: medium") {
+        if has_phrase("medium search")
+            || has_phrase("medium lookup")
+            || has_phrase("search breadth: medium")
+        {
             return Some(Self::Medium);
         }
         None
@@ -513,6 +543,76 @@ mod tests {
         assert_eq!(SubagentType::from_name("my_custom_agent"), None);
         assert_eq!(SubagentType::from_name("ana"), None);
         assert_eq!(SubagentType::from_name(""), None);
+    }
+
+    /// 广度文字兜底解析只认独立的词/短语，不命中标识符内部子串。
+    ///
+    /// 反例：`EXPLORER_BUDGET_VERY_THOROUGH` 里的 `very_thorough` 曾被误判成
+    /// VeryThorough 档位（真实模型验证场景 5，导致 Explore 预算被错误提高到 64 请求）。
+    #[test]
+    fn from_scope_text_rejects_identifier_substrings() {
+        for text in [
+            "EXPLORER_BUDGET_VERY_THOROUGH",
+            "explorer_budget_very_thorough",
+            "very_thoroughly",
+            "quick_search_count",
+            "QUICK_SEARCH",
+            "medium_search_count",
+        ] {
+            assert_eq!(
+                SearchBreadth::from_scope_text(text),
+                None,
+                "{text:?} 是标识符/单词内部子串，不得命中"
+            );
+        }
+    }
+
+    /// 独立的短语/词仍应命中三档，且大小写不敏感。
+    #[test]
+    fn from_scope_text_matches_standalone_phrases() {
+        for (text, expected) in [
+            ("very thorough", SearchBreadth::VeryThorough),
+            ("very_thorough", SearchBreadth::VeryThorough),
+            ("very-thorough", SearchBreadth::VeryThorough),
+            ("do a very thorough search", SearchBreadth::VeryThorough),
+            ("VERY THOROUGH", SearchBreadth::VeryThorough),
+            ("quick search", SearchBreadth::Quick),
+            ("quick lookup", SearchBreadth::Quick),
+            ("quick scan", SearchBreadth::Quick),
+            ("Quick Search", SearchBreadth::Quick),
+            ("medium search", SearchBreadth::Medium),
+            ("medium lookup", SearchBreadth::Medium),
+            ("search breadth: medium", SearchBreadth::Medium),
+        ] {
+            assert_eq!(
+                SearchBreadth::from_scope_text(text),
+                Some(expected),
+                "{text:?} 应解析为 {expected:?}"
+            );
+        }
+    }
+
+    /// 原有优先级保持不变：very thorough > quick > medium；无关短语与空串不命中。
+    #[test]
+    fn from_scope_text_keeps_priority_and_ignores_unrelated_phrases() {
+        // 同时出现 very thorough 与 quick search 时，very thorough 优先。
+        assert_eq!(
+            SearchBreadth::from_scope_text("do a very thorough search, not just quick search"),
+            Some(SearchBreadth::VeryThorough)
+        );
+        // quick 与 medium 同时出现时，quick 优先。
+        assert_eq!(
+            SearchBreadth::from_scope_text("quick search; search breadth: medium"),
+            Some(SearchBreadth::Quick)
+        );
+        // 非搜索语境的词不命中。
+        for text in ["quick fix", "a thorough review", "", "no breadth hint here"] {
+            assert_eq!(
+                SearchBreadth::from_scope_text(text),
+                None,
+                "{text:?} 不应命中"
+            );
+        }
     }
 }
 
