@@ -629,6 +629,35 @@ mod tests {
         }
     }
 
+    /// 生命周期事件名是对外契约：外部 harness 的 settings.json 按这些名字挂 hook。
+    #[test]
+    fn lifecycle_event_names_are_stable_parse_and_round_trip() {
+        for (event, name) in [
+            (ManagedHookEvent::PostToolBatch, "PostToolBatch"),
+            (ManagedHookEvent::ConfigChange, "ConfigChange"),
+            (ManagedHookEvent::InstructionsLoaded, "InstructionsLoaded"),
+            (ManagedHookEvent::CwdChanged, "CwdChanged"),
+            (ManagedHookEvent::FileChanged, "FileChanged"),
+            (ManagedHookEvent::Elicitation, "Elicitation"),
+            (ManagedHookEvent::WorktreeCreate, "WorktreeCreate"),
+            (ManagedHookEvent::PreModelSwitch, "PreModelSwitch"),
+            (ManagedHookEvent::PostModelSwitch, "PostModelSwitch"),
+        ] {
+            assert_eq!(event.as_str(), name);
+            // settings.json 里的事件名要能被解析出来，否则用户配了等于没配
+            assert_eq!(
+                ManagedHookEvent::parse(name),
+                Some(event.clone()),
+                "事件名 {name} 解析不出来"
+            );
+            // 序列化往返：`.star/hooks.json` 存的是同一套名字
+            let text = serde_json::to_string(&event).expect("serialize");
+            assert_eq!(text, format!("\"{name}\""));
+            let back: ManagedHookEvent = serde_json::from_str(&text).expect("deserialize");
+            assert_eq!(back, event);
+        }
+    }
+
     /// 未知事件名仍然要被拒 —— 不能变成"什么都接受"。
     #[test]
     fn unknown_event_names_are_rejected() {

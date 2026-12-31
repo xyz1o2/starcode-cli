@@ -991,9 +991,7 @@ impl Agent {
             "",
             "cwd_changed",
             None,
-            Some(
-                &serde_json::json!({ "path": actual.display().to_string() }).to_string(),
-            ),
+            Some(&serde_json::json!({ "path": actual.display().to_string() }).to_string()),
             &self.config.hook_once_ledger,
         )
         .await;
