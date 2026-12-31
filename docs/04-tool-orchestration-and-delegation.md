@@ -30,8 +30,8 @@
 
 | 能力 | 实际落点 | 结论 |
 |---|---|---|
-| 子代理轮数兜底 | `src/agent/subagent/runner.rs` 的 `DEFAULT_SUBAGENT_MAX_ROUNDS` 与 `run_with_progress` | 默认 50 轮并已写入子配置；不是无上限，也不是任务范围的充分保证 |
-| Explorer 工具隔离 | 同文件 `EXPLORER_READONLY_TOOLS` 与 `apply_request_tool_limits` | 复用现有只读白名单，不为模仿参考实现而开放 Bash |
+| 子代理轮数兜底 | `src/agent/subagent/runner.rs` 的 `DEFAULT_SUBAGENT_MAX_ROUNDS` 与 `default_max_rounds_for` | 非 Explorer 默认 50 轮；Explorer 按 `search_breadth` 档位取 10/16/24 轮并已写入子配置；不是无上限，也不是任务范围的充分保证 |
+| Explorer 工具隔离 | 同文件 `run_inner` 内的 `EXPLORER_READONLY_TOOLS` 白名单（`runner.rs` 约 1417-1428 行），不是 `apply_request_tool_limits` | 复用现有只读白名单，不为模仿参考实现而开放 Bash |
 | 动态代码编排 | `src/core/tools/workflow_runtime.cjs` | 已支持 await、parallel、pipeline 和普通 `tool()`；普通工具仍受独立权限与调度边界约束 |
 | 动态工具执行入口 | `src/core/tools/workflow_dynamic.rs` | 普通 `tool()` 与 `agent()` 均通过固定本次运行的 ToolRegistry 和 ToolExecutor；普通工具按注册实现的只读声明调度 |
 | 动态结果隔离 | 同文件最终 ToolResult 构造 | 模型收到 result、状态、journal 路径，不自动注入全部中间结果 |
@@ -242,11 +242,18 @@ Explore 开始搜索前先确认具体问题、起点线索和停止条件；缺
 
 ### 4. 预算与失败语义
 
-- 默认回合上限维持 Explore 12、其他类型 50，不因一次失败自动上调。
+- 默认回合上限：Explore 按 `search_breadth` 档位取（quick 10 / medium 16 / very_thorough 24 轮），其他类型 50，不因一次失败自动上调。
+- Explore 的完整预算（`search_breadth` 三档，`core::agents::EXPLORER_BUDGET_*`）：
+  - quick：10 轮 / 24 请求 / 180s，每轮 6 次工具调用、每工具 5 次、总计 48 次；
+  - medium（缺省）：16 轮 / 40 请求 / 300s，每轮 8 次、每工具 6 次、总计 96 次；
+  - very_thorough：24 轮 / 64 请求 / 600s，每轮 12 次、每工具 10 次、总计 192 次。
+  未传 `search_breadth` 时从 `scope`/`prompt` 文字兜底解析，解析不到按 medium；其他子代理类型忽略该参数。
 - 对总预算至少为 4 轮的子代理，在第 `max_turns - 2` 轮发送一次收敛提醒：包括当前轮在内还有两个可用工具轮次，再下一轮为无工具交接轮。提醒不移除工具、不扩大预算，也不强制提前失败；主代理不接收该提醒。
 - 提醒只加入当次 provider request 的副本，不修改已有会话消息或缓存前缀；下轮不重复注入。
 - 首条运行说明保持精简，不把简单派单仅因模板膨胀而升级为复杂任务。当前路由器将超过 800 字符的输入判为 Complex，可能额外触发规划请求；普通、fork 与 resume 的短任务均有回归保护。真正较长的任务仍按原路由规则处理。
-- 末轮交接及工具总预算耗尽后的交接沿用现有机制：只能总结已收集证据，不执行意外工具调用，部分正文保留，任务仍为失败。
+- 末轮交接及工具总预算耗尽后的交接沿用现有机制：只能总结已收集证据，不执行意外工具调用，部分正文保留。
+- 部分完成（`HandoffStatus::Partial`）：预算/轮数用尽但已有实质中间结果（工具证据或非空中间结论）时，状态为 `partial` 而非 `failed`；空结果仍判 `failed`。主代理必须把它当作未完成，如实转述未完成范围。
+- 后台并发上限：同时运行的后台子代理最多 6 个（`STAR_MAX_CONCURRENT_SUBAGENTS` 可调）；超出时返回明确失败交接，不静默丢弃。
 - `Max turns reached` 是回合预算耗尽，不等于墙钟超时，也不是项目有缺陷的证据。任务运行时长本身不能证明失败原因。
 - 失败结果中的候选不自动升级为已确认漏洞；工具拒绝/错误、空输出、经过核实的无匹配是不同情况。
 
@@ -343,7 +350,11 @@ owner 看到的 `Trace LLM retry paths · Explore`（Max turns reached，partial
   - 下一步依赖该答案 → 显式 `background: false`（前台同步，结果直接作为 `tool_result` 进入 main 上下文并返回给下一轮 provider 请求）。
   - 有独立主线工作可并行推进 → `background: true`（后台，Explorer 仍默认后台）。后台启动后 main 若说 Done 且还有未终结子任务，会等待其通知（默认等待上限 `STAR_BG_WAIT_TIMEOUT_SECS` 600s），空闲 worker 期间到达的通知也会唤醒 main 消费。
 - **默认预算**：
-  - Explorer：`max_rounds=12`、`time_budget_secs=180`、`request_budget=24`（工具调用预算沿用 Explorer 的每轮 4 / 单工具 3 / 总 24，末轮保留无工具交接）。
+  - Explorer：按 `search_breadth` 三档（`core::agents::EXPLORER_BUDGET_*`）：
+    - quick：`max_rounds=10`、`time_budget_secs=180`、`request_budget=24`，每轮 6 / 每工具 5 / 总 48；
+    - medium（缺省）：`max_rounds=16`、`time_budget_secs=300`、`request_budget=40`，每轮 8 / 每工具 6 / 总 96；
+    - very_thorough：`max_rounds=24`、`time_budget_secs=600`、`request_budget=64`，每轮 12 / 每工具 10 / 总 192。
+    末轮保留无工具交接。
   - 其他类型：`max_rounds=50`、`time_budget_secs=600`、`request_budget=80`。
   - 硬上限：`max_rounds <= 100`、`time_budget_secs` 限制在 `1..=1500` 秒（低于 1800s 工具 watchdog，避免 watchdog 强杀丢快照）。
 - **各自结束/暂停结果**：

@@ -117,6 +117,24 @@ impl TaskNotification {
                 HandoffStatus::Cancelled | HandoffStatus::Stopped => {
                     (AgentTaskStatus::Killed, None)
                 }
+                // 部分完成：预算/轮数用尽但有实质结果。界面层与 runner 的 ui_status_for_handoff
+                // 保持一致映射到 Failed（src/ui 的 handle_agent_task_update 对 Paused 同状态更新
+                // 会早退并丢弃 handoff_summary；新增 AgentTaskStatus 变体会破坏 src/ui 的穷举
+                // match）。文案里明确写 PARTIAL COMPLETION，与真正的失败区分。
+                HandoffStatus::Partial => (
+                    AgentTaskStatus::Failed,
+                    Some(format!(
+                        "PARTIAL COMPLETION (incomplete — do not report as done): {} | partial: {} | unfinished: {} | next: `/subagent resume {}` or TaskOutput",
+                        first_line(&handoff.reason, 160),
+                        if handoff.partial_result.trim().is_empty() {
+                            "no conclusion".to_string()
+                        } else {
+                            first_line(&handoff.partial_result, 120)
+                        },
+                        first_line(&handoff.unfinished, 120),
+                        handoff.task_id,
+                    )),
+                ),
                 HandoffStatus::MaxTurns
                 | HandoffStatus::BudgetExhausted
                 | HandoffStatus::Timeout

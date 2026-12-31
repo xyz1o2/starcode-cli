@@ -49,7 +49,7 @@
 | P2-3 | 待做 | keybindings.json 不支持上下文感知重绑定 | `/keybindings` 仅打印静态速查表（`src/commands/parity/core.rs`） | 文件加载、上下文匹配和冲突诊断可用 |
 | P2-4 | 待做 | statusline 自定义脚本、output style 文件未实现；`cleanupPeriodDays` 未读取（日志回收只看 `STAR_LOG_RETENTION_DAYS`，`src/utils/logging.rs:162-175`；`/output-style` 仅 default/concise/verbose） | `docs/09-compatibility-baseline.md` §7.2 | 对应 settings 生效并有失败边界 |
 | P2-5 | 待做 | idle compaction、Read `allow_large`、plugin `engines` 版本门控未实现（均无读取点） | `docs/09-compatibility-baseline.md` §3/§7 | 达到各自触发或边界语义并有测试 |
-| P2-6 | 待做 | 子代理 frontmatter 到执行参数的映射与动态工作流重放/并发/取消仍需完整验证 | `docs/09-compatibility-baseline.md` §3、`docs/04-tool-orchestration-and-delegation.md` §6 | 参数映射、重放、并发上限和取消行为均有契约测试 |
+| P2-6 | 已修复（2026-12-31，部分） | 子代理 frontmatter 到执行参数的映射已接入（`agent_tool.rs` 的 `apply_definition_defaults`），`search_breadth` 参数与后台并发上限已实现并有契约测试；动态工作流重放/取消仍需完整验证 | `docs/09-compatibility-baseline.md` §3、`docs/04-tool-orchestration-and-delegation.md` §6 | 参数映射、并发上限与取消行为均有契约测试；重放仍需补 |
 
 ### P3：低频能力与对标项
 

@@ -268,7 +268,7 @@ impl Agent {
         self.lazy_init().await;
         let mut loop_state = LoopState::new(max_turns as usize);
         if self.config.subagent_type == Some(crate::core::agents::SubagentType::Explorer) {
-            loop_state.configure_explorer_budget();
+            loop_state.configure_explorer_budget(self.config.subagent_search_breadth);
         }
 
         // Main loop

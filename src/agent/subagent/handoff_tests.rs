@@ -404,7 +404,8 @@ async fn max_turns_with_partial_summary_reaches_main_tool_result_and_next_provid
             let tool_msg = find_tool_message_containing(session_messages, "## SubAgent Handoff")
                 .expect("main session context must contain subagent handoff tool result");
             let content = tool_msg.content.as_deref().unwrap_or("");
-            assert!(content.contains("max_turns"), "{content}");
+            // 预算/轮数用尽但已有实质结果（读过文件）→ 部分完成（partial），不再判 max_turns 失败。
+            assert!(content.contains("partial"), "{content}");
             assert!(content.contains("is this completed? false"), "{content}");
             assert!(content.contains("Located alpha in a.rs"), "{content}");
             assert!(content.contains("EVIDENCE_ALPHA"), "tool evidence preserved: {content}");
@@ -459,9 +460,9 @@ async fn max_turns_without_partial_and_final_summary_retry_explicitly_report_no_
         .with_identity("agent-no-partial-maxturns");
     let err = runner.run_with_progress(request, None).await.unwrap_err();
     let h = err.handoff.as_ref().unwrap();
-    assert_eq!(h.status, HandoffStatus::MaxTurns, "reason: {}", h.reason);
+    // 轮数用尽但已有工具证据（Read x.rs）→ 部分完成（partial），不再判 MaxTurns 失败。
+    assert_eq!(h.status, HandoffStatus::Partial, "reason: {}", h.reason);
     let rendered = h.render_for_main();
-    // 无论是 partial summary retained 还是 final summary could not complete，都必须 status=max_turns。
     assert!(rendered.contains("Max turns reached"), "{rendered}");
     assert!(rendered.contains("is this completed? false"), "{rendered}");
 
@@ -488,7 +489,8 @@ async fn max_turns_without_partial_and_final_summary_retry_explicitly_report_no_
             .with_identity("agent-retry-exhausted");
         let err2 = runner2.run(r).await.unwrap_err();
         let h2 = err2.handoff.unwrap();
-        assert_eq!(h2.status, HandoffStatus::MaxTurns);
+        // 有工具证据（Read x.rs）但无最终正文 → 部分完成，不是 MaxTurns 失败。
+        assert_eq!(h2.status, HandoffStatus::Partial);
         assert!(
             h2.reason
                 .contains("final summary could not complete within the turn budget"),
@@ -724,7 +726,8 @@ async fn background_explorer_max_turns_delivers_task_notification_to_main_and_ma
                 .collect();
             assert_eq!(notifications.len(), 1, "exactly one task-notification must be in main context: {session_messages:?}");
             let xml = notifications[0].content.as_deref().unwrap();
-            assert!(xml.contains("<status>max_turns</status>"), "{xml}");
+            // 轮数用尽但已有工具证据（Grep/Read）→ 部分完成（partial）。
+            assert!(xml.contains("<status>partial</status>"), "{xml}");
             assert!(xml.contains("Max turns reached"), "{xml}");
             assert!(xml.contains("Found RETRY_MARK at mod_a.rs:1"), "{xml}");
 
@@ -732,7 +735,7 @@ async fn background_explorer_max_turns_delivers_task_notification_to_main_and_ma
             let saw_in_provider = bodies.iter().any(|body| {
                 body["messages"]
                     .as_array()
-                    .map(|arr| arr.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("<task-notification>") && c.contains("<status>max_turns</status>"))))
+                    .map(|arr| arr.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("<task-notification>") && c.contains("<status>partial</status>"))))
                     .unwrap_or(false)
             });
             assert!(saw_in_provider, "provider request messages must carry <task-notification>");
@@ -880,7 +883,8 @@ async fn wall_clock_timeout_preserves_partial_tool_evidence_and_delivers_timeout
         .expect_err("timeout must be an Err status, never Completed");
     assert!(start.elapsed() < Duration::from_secs(15));
     let h = err.handoff.expect("timeout carries handoff");
-    assert_eq!(h.status, HandoffStatus::Timeout, "reason: {}", h.reason);
+    // 超时但已有工具证据（Read cfg.rs）→ 部分完成（partial），不再判 Timeout 失败。
+    assert_eq!(h.status, HandoffStatus::Partial, "reason: {}", h.reason);
     assert!(h.reason.contains("Time budget exceeded"), "{}", h.reason);
     assert!(
         h.evidence
@@ -1851,7 +1855,7 @@ async fn failed_explore_card_opens_in_ui_shows_handoff_and_detail_input_resumes_
     .await
     .expect("background failed Explore must deliver notification");
 
-    assert_eq!(notif.status_str(), "max_turns");
+    assert_eq!(notif.status_str(), "partial");
     let chunk = crate::types::StreamingChunk::agent_task_update(notif.ui_payload());
     crate::runtime::stream_chunks::handle_stream_chunk(&ui_stream_tx, 1, chunk).await;
     // 排空 UI channel 中的 AgentTaskUpdate 与 AssistantNote，走真实 `handle_stream_update` 更新 ChatState。

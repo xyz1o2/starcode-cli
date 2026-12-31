@@ -486,6 +486,72 @@ impl SubagentTasks {
         self.shutting_down
     }
 
+    /// 同时运行的后台子代理上限（可由 `STAR_MAX_CONCURRENT_SUBAGENTS` 覆盖）。
+    ///
+    /// 只统计「正在执行」的后台条目（`status.is_none() && !paused && !closed`）；
+    /// 前台同步任务不经过 spawn_background 登记，因此不计入本上限。
+    pub fn max_concurrent_background() -> usize {
+        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *LIMIT.get_or_init(|| {
+            std::env::var("STAR_MAX_CONCURRENT_SUBAGENTS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(6)
+                .clamp(1, 64)
+        })
+    }
+
+    /// 当前正在执行的后台子代理数量。
+    pub fn running_background_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|task| task.is_executing())
+            .count()
+    }
+
+    /// 原子地「检查并发上限 + 登记」：在同一把锁内完成，避免先查后登记的竞态。
+    ///
+    /// 超过上限时返回 `Err` 说明，调用方据此给出明确失败结果，不静默丢弃。
+    pub fn register_background_checked(
+        &mut self,
+        task_id: &str,
+        description: String,
+        output_file: PathBuf,
+        resumed_from_task: Option<String>,
+    ) -> Result<(), String> {
+        let limit = Self::max_concurrent_background();
+        self.register_background_checked_with_limit(
+            task_id,
+            description,
+            output_file,
+            resumed_from_task,
+            limit,
+        )
+    }
+
+    /// 显式上限版本：供测试在不依赖进程环境变量的情况下验证并发上限。
+    pub(crate) fn register_background_checked_with_limit(
+        &mut self,
+        task_id: &str,
+        description: String,
+        output_file: PathBuf,
+        resumed_from_task: Option<String>,
+        limit: usize,
+    ) -> Result<(), String> {
+        if self.is_shutting_down() {
+            return Err("Session is shutting down; cannot start new subagents".to_string());
+        }
+        let running = self.running_background_count();
+        if running >= limit {
+            return Err(format!(
+                "Too many subagents are running concurrently (limit {limit}, running {running}). \
+                 Wait for an existing task to finish or retry later."
+            ));
+        }
+        self.register_with_lineage_checked(task_id, description, output_file, resumed_from_task)
+    }
+
     /// 检查目标源任务本身或其任一尚未完结的续派后代是否仍在执行，防止并发双跑。
     pub fn is_lineage_executing_except(
         &self,
@@ -797,6 +863,74 @@ mod tests {
             "closed"
         );
         assert!(!tasks.request_stop("after-shutdown").unwrap());
+    }
+
+    /// 并发上限：达到上限后拒绝新任务并给出明确原因；完成/关闭后释放额度。
+    #[test]
+    fn register_background_rejects_over_limit_and_releases_after_finish() {
+        let mut tasks = SubagentTasks::default();
+        // 上限 2：前两个登记成功，第三个被拒绝且说明原因。
+        for id in ["bg-1", "bg-2"] {
+            tasks
+                .register_background_checked_with_limit(
+                    id,
+                    "work".into(),
+                    PathBuf::from(format!("{id}.txt")),
+                    None,
+                    2,
+                )
+                .unwrap();
+        }
+        assert_eq!(tasks.running_background_count(), 2);
+        let rejected = tasks
+            .register_background_checked_with_limit(
+                "bg-3",
+                "work".into(),
+                PathBuf::from("bg-3.txt"),
+                None,
+                2,
+            )
+            .unwrap_err();
+        assert!(
+            rejected.contains("Too many subagents are running concurrently")
+                && rejected.contains("limit 2")
+                && rejected.contains("running 2"),
+            "{rejected}"
+        );
+        // 被拒绝的任务没有进入注册表，也不占用额度。
+        assert!(tasks.get("bg-3").is_none());
+        assert_eq!(tasks.running_background_count(), 2);
+
+        // 一个任务完成后释放额度，新任务可以登记。
+        tasks.finish("bg-1", NotificationStatus::Completed, None);
+        assert_eq!(tasks.running_background_count(), 1);
+        tasks
+            .register_background_checked_with_limit(
+                "bg-4",
+                "work".into(),
+                PathBuf::from("bg-4.txt"),
+                None,
+                2,
+            )
+            .unwrap();
+        assert_eq!(tasks.running_background_count(), 2);
+    }
+
+    /// 关闭中（shutting_down）优先于并发上限，返回关闭原因而非并发原因。
+    #[test]
+    fn register_background_reports_shutdown_before_concurrency_limit() {
+        let mut tasks = SubagentTasks::default();
+        tasks.shutdown_all();
+        let rejected = tasks
+            .register_background_checked_with_limit(
+                "bg-x",
+                "work".into(),
+                PathBuf::from("bg-x.txt"),
+                None,
+                1,
+            )
+            .unwrap_err();
+        assert!(rejected.contains("shutting down"), "{rejected}");
     }
 
     #[tokio::test]

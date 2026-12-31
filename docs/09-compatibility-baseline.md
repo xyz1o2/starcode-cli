@@ -204,7 +204,7 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 - `omitClaudeMd: true` 关闭 CLAUDE.md 加载；内置 Explore / Plan **默认就跳过** CLAUDE.md 和 git status 快照
 - `isolation: worktree` + 强制校验 git 不得逃出 worktree
 - 模型解析顺序：per-invocation `model` 参数 > frontmatter `model`（`inherit` = 主会话）> `CLAUDE_CODE_SUBAGENT_MODEL` > 主会话模型
-- 后台 subagent 工具裁剪到白名单（21 内建 + MCP），前后台**同一份定义解析出不同工具集**
+- 后台 subagent 工具裁剪到白名单（21 内建 + MCP），前后台**同一份定义解析出不同工具集**（StarCode 当前 Explore 白名单只有 9 个只读工具：`EXPLORER_READONLY_TOOLS`，见 `src/agent/subagent/runner.rs`；非 Explore 子代理剔除 `Agent`/`Skill`/`WorkflowTool`/`AskUserQuestion` 后使用通用工具集）
 - 目录热监控，但只监控会话启动时已存在的目录
 - 跳过规则：无 `name` / `---` 不在首行 / `name` 含 `:` 或超 256 字符 / YAML 解析失败 → 当文档忽略
 

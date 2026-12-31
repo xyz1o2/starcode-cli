@@ -171,6 +171,7 @@ fn build_request(input: &AgentToolFullInput) -> SubAgentRequest {
             .subagent_type
             .clone()
             .unwrap_or(SubagentType::GeneralPurpose),
+        search_breadth: input.search_breadth,
         parent_messages: Vec::new(),
         parent_pending_context: Vec::new(),
         identity: None,
@@ -206,6 +207,7 @@ mod tests {
             isolation: None,
             model: None,
             effort: None,
+            search_breadth: None,
             resume: None,
             background: None,
             max_rounds: None,

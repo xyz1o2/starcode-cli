@@ -113,6 +113,8 @@ pub struct Config {
     pub recursion_depth: usize,
     /// 子代理运行类型；用于选择专用提示，不随共享注册表串到其他代理。
     pub(crate) subagent_type: Option<crate::core::agents::SubagentType>,
+    /// 子代理搜索广度；Explorer 的工具预算按档位配置，其他类型忽略。
+    pub(crate) subagent_search_breadth: Option<crate::core::agents::SearchBreadth>,
     /// 本 agent 在消息 hub 里的身份（mailbox 键）。
     ///
     /// `None` = lead（主 agent，hub 侧固定身份 `"lead"`）。runner 派生
@@ -281,6 +283,7 @@ impl Config {
             }),
             recursion_depth: params.recursion_depth.unwrap_or(0),
             subagent_type: None,
+            subagent_search_breadth: None,
             agent_identity: None,
             child_skill_allowed_tools: Vec::new(),
             headless: params.headless.unwrap_or(false),

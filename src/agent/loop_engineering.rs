@@ -455,11 +455,16 @@ impl LoopState {
         }
     }
 
-    /// Apply finite search-specific limits without changing other agent types.
-    pub(crate) fn configure_explorer_budget(&mut self) {
-        self.budget.max_calls_per_turn = 4;
-        self.budget.max_calls_per_tool = 3;
-        self.budget.max_calls_total = 24;
+    /// Apply finite search-specific limits for the requested breadth without changing
+    /// other agent types. `None` means the caller did not specify a breadth (medium).
+    pub(crate) fn configure_explorer_budget(
+        &mut self,
+        breadth: Option<crate::core::agents::SearchBreadth>,
+    ) {
+        let budget = crate::core::agents::explorer_budget_for(breadth.unwrap_or_default());
+        self.budget.max_calls_per_turn = budget.max_calls_per_turn;
+        self.budget.max_calls_per_tool = budget.max_calls_per_tool;
+        self.budget.max_calls_total = budget.max_calls_total;
     }
 
     /// Advance to next turn
@@ -1230,12 +1235,37 @@ mod tests {
     #[test]
     fn explorer_budget_caps_turn_tool_and_total_calls() {
         let mut state = LoopState::new(12);
-        state.configure_explorer_budget();
+        state.configure_explorer_budget(None);
         assert_eq!(state.max_turns, 12);
-        assert_eq!(state.budget.max_calls_per_turn, 4);
-        assert_eq!(state.budget.max_calls_per_tool, 3);
-        assert_eq!(state.budget.max_calls_total, 24);
+        // 缺省（None）按 medium 档：每轮 8 / 每工具 6 / 总 96。
+        assert_eq!(state.budget.max_calls_per_turn, 8);
+        assert_eq!(state.budget.max_calls_per_tool, 6);
+        assert_eq!(state.budget.max_calls_total, 96);
         assert!(!state.force_final_summary);
+    }
+
+    /// 广度档位确实改变工具预算，且 quick < medium < very_thorough。
+    #[test]
+    fn explorer_budget_changes_with_search_breadth() {
+        use crate::core::agents::SearchBreadth;
+
+        let budget_for = |breadth: SearchBreadth| {
+            let mut state = LoopState::new(12);
+            state.configure_explorer_budget(Some(breadth));
+            (
+                state.budget.max_calls_per_turn,
+                state.budget.max_calls_per_tool,
+                state.budget.max_calls_total,
+            )
+        };
+        let quick = budget_for(SearchBreadth::Quick);
+        let medium = budget_for(SearchBreadth::Medium);
+        let thorough = budget_for(SearchBreadth::VeryThorough);
+        assert_eq!(quick, (6, 5, 48));
+        assert_eq!(medium, (8, 6, 96));
+        assert_eq!(thorough, (12, 10, 192));
+        assert!(quick.0 < medium.0 && medium.0 < thorough.0);
+        assert!(quick.2 < medium.2 && medium.2 < thorough.2);
     }
 
     #[test]
