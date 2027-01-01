@@ -1463,6 +1463,11 @@ pub struct ConfirmationPresentation {
     /// 工具自身的安全提示，独立于命令展示，不能被自动审批诊断覆盖。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_warning: Option<String>,
+    /// 这次批准只对当前调用有效：运行时不会保存会话级或持久级授权
+    /// （敏感文件门闸）。界面据此只提供「允许一次 / 拒绝」并说明原因；
+    /// 旧会话没有该字段时按 `false`（普通确认）处理。
+    #[serde(default)]
+    pub one_shot_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2055,6 +2060,50 @@ mod confirmation_outcome_state_tests {
             restored.resolved_outcome_state(),
             ConfirmationOutcomeState::AllowedSession
         );
+    }
+
+    /// `presentation.one_shot_only` 的序列化与旧 JSON 兼容：缺该字段时按
+    /// 「非一次性」解析，老会话与旧总线载荷不能因此反序列化失败。
+    #[test]
+    fn one_shot_only_survives_serialization_and_defaults_for_old_json() {
+        let mut confirmation = conf(None);
+        confirmation.presentation.one_shot_only = true;
+        let json = serde_json::to_string(&confirmation).unwrap();
+        let restored: ToolConfirmation = serde_json::from_str(&json).unwrap();
+        assert!(restored.presentation.one_shot_only);
+
+        // 旧 JSON：没有 one_shot_only 字段，甚至没有 presentation。
+        let mut wire = serde_json::to_value(&confirmation).unwrap();
+        wire.as_object_mut().unwrap().remove("presentation");
+        let decoded: ToolConfirmation = serde_json::from_value(wire).unwrap();
+        assert!(!decoded.presentation.one_shot_only);
+        assert!(!decoded.presentation.auto_fallback);
+
+        let mut wire = serde_json::to_value(&confirmation).unwrap();
+        let presentation = wire
+            .as_object_mut()
+            .unwrap()
+            .get_mut("presentation")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        presentation.remove("one_shot_only");
+        let decoded: ToolConfirmation = serde_json::from_value(wire).unwrap();
+        assert!(!decoded.presentation.one_shot_only);
+
+        // 旧 JSON 同时缺 auto_fallback 与 tool_warning 时也按非一次性解析。
+        let minimal = serde_json::json!({
+            "tool_name": "Bash",
+            "operation_type": "ShellCommand",
+            "details": {"ShellCommand": {
+                "command": "ls", "working_dir": ".", "estimated_risk": "Low"
+            }},
+            "is_dangerous": false,
+            "presentation": {}
+        });
+        let decoded: ToolConfirmation = serde_json::from_value(minimal).unwrap();
+        assert!(!decoded.presentation.one_shot_only);
+        assert!(!decoded.presentation.auto_fallback);
     }
 }
 
