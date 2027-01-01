@@ -242,7 +242,7 @@ pub async fn agent_mail(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
     // status（默认）
     let cfg = MailServerConfig::from_env();
     let client = PeerMailClient::from_env();
-    let mut out = String::from("## AgentMail（agent 间消息互通）\n\n");
+    let mut out = crate::core::i18n::t1("cmd.agent_mail.status.header");
     out.push_str(&format!(
         "- inbound listener: **{}** (`{}:{}`, key **{}**)\n",
         if cfg.enabled { "enabled" } else { "disabled" },
