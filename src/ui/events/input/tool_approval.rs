@@ -4,28 +4,74 @@ use super::*;
 use crate::core::i18n;
 use crate::types::ConfirmationOutcomeState as OutState;
 
-/// 当前等待回答的确认卡是否是一次性确认（敏感文件门闸命中）。
-///
-/// 一次性确认只提供「允许一次 / 拒绝」两个选项，由运行时在确认卡上
-/// 填入的 `presentation.one_shot_only` 决定，不靠匹配提示文字。
-fn pending_confirmation_is_one_shot(state: &ChatState) -> bool {
+/// 当前等待回答的确认卡。选项表与可用性全部来自 `ToolConfirmation` 的
+/// `permission_options` / `permission_option_enabled`，输入处理与渲染读同一份事实。
+fn pending_confirmation(state: &ChatState) -> Option<&crate::types::ToolConfirmation> {
     state
         .pending_confirmation_entry_idx
         .and_then(|idx| state.chat_history.get(idx))
         .and_then(|entry| entry.confirmation.as_ref())
-        .is_some_and(|conf| conf.presentation.one_shot_only)
 }
 
-/// 把选中项归一到当前卡实际提供的选项：一次性卡只有 1（允许一次）和 2（拒绝），
-/// 其余取值一律落到 2，绝不产生「本会话允许」「总是允许」。
-fn effective_permission_choice(choice: usize, one_shot: bool) -> usize {
-    if !one_shot {
+/// 当前卡上可被选中的选项编号（1-based，按渲染顺序）。
+/// 一次性确认只有 1（允许一次）、2（拒绝）；其余确认固定 1-4，但禁用的授权项
+/// 不参与导航——选中与发送因此永远一致，不会出现「选了没效果」。
+fn selectable_choices(confirmation: &crate::types::ToolConfirmation) -> Vec<usize> {
+    confirmation
+        .permission_options()
+        .into_iter()
+        .filter(|option| confirmation.permission_option_enabled(*option))
+        .map(|option| confirmation.permission_option_display_number(option))
+        .collect()
+}
+
+/// 把任意取值归一到当前卡上最近的可选编号（用于初始选择/恢复）。
+fn normalize_choice(choice: usize, selectable: &[usize]) -> usize {
+    if selectable.is_empty() {
+        return 1;
+    }
+    if selectable.contains(&choice) {
         return choice;
     }
-    match choice {
-        1 => 1,
-        _ => 2,
+    selectable
+        .iter()
+        .copied()
+        .min_by_key(|candidate| candidate.abs_diff(choice))
+        .unwrap_or(1)
+}
+
+/// 某个语义选项在当前卡上的编号（不可用时返回 None）。
+fn option_number(
+    confirmation: Option<&crate::types::ToolConfirmation>,
+    option: crate::types::PermissionOption,
+) -> Option<usize> {
+    confirmation.and_then(|confirmation| {
+        confirmation
+            .permission_options()
+            .into_iter()
+            .find(|candidate| {
+                *candidate == option && confirmation.permission_option_enabled(*candidate)
+            })
+            .map(|candidate| confirmation.permission_option_display_number(candidate))
+    })
+}
+
+/// 上下键在可选编号间移动；越过边界循环。
+fn step_choice(choice: usize, selectable: &[usize], forward: bool) -> usize {
+    if selectable.is_empty() {
+        return 1;
     }
+    let current = selectable
+        .iter()
+        .position(|candidate| *candidate == choice)
+        .unwrap_or(0);
+    let len = selectable.len();
+    let next = if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    };
+    selectable[next]
 }
 
 /// 只有请求成功送进运行时后才收起卡片，发送失败保留选择与反馈以便重试。
@@ -34,30 +80,33 @@ async fn submit_permission_choice(
     agent_tx: &mpsc::Sender<AgentRequest>,
     id: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let one_shot = pending_confirmation_is_one_shot(state);
-    let choice = effective_permission_choice(state.pending_confirmation_choice, one_shot);
-    let (outcome, label, outcome_state) = match choice {
-        1 => (
+    let option = match pending_confirmation(state) {
+        Some(confirmation) => {
+            let selectable = selectable_choices(confirmation);
+            let choice = normalize_choice(state.pending_confirmation_choice, &selectable);
+            confirmation
+                .permission_option_by_number(choice)
+                .unwrap_or(crate::types::PermissionOption::Deny)
+        }
+        None => crate::types::PermissionOption::Once,
+    };
+    let (outcome, label, outcome_state) = match option {
+        crate::types::PermissionOption::Once => (
             crate::types::ToolConfirmationOutcome::ProceedOnce,
             i18n::t1("ui.confirm.outcome.once"),
             OutState::AllowedOnce,
         ),
-        2 if one_shot => (
-            crate::types::ToolConfirmationOutcome::Cancel,
-            i18n::t1("ui.confirm.option.deny"),
-            OutState::Rejected,
-        ),
-        2 => (
+        crate::types::PermissionOption::Session => (
             crate::types::ToolConfirmationOutcome::AllowSession,
             i18n::t1("ui.confirm.outcome.session"),
             OutState::AllowedSession,
         ),
-        3 => (
+        crate::types::PermissionOption::Always => (
             crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave,
             i18n::t1("ui.confirm.outcome.persisting"),
             OutState::Persisting,
         ),
-        _ => (
+        crate::types::PermissionOption::Deny => (
             crate::types::ToolConfirmationOutcome::Cancel,
             i18n::t1("ui.confirm.option.deny"),
             OutState::Rejected,
@@ -162,9 +211,13 @@ pub(super) async fn handle_tool_approval(
                     _ => {}
                 }
             } else {
-                // 一次性确认只有两个选项：数字键 3/4 不生效，上下键在 1/2 间循环。
-                let one_shot = pending_confirmation_is_one_shot(state);
-                let max_choice = if one_shot { 2 } else { 4 };
+                // 选项表来自确认卡：一次性确认只有 1/2，其余固定 1-4；
+                // 禁用的授权项不可选，上下键只在实际可选编号间移动。
+                let confirmation = pending_confirmation(state);
+                let selectable = confirmation
+                    .map(selectable_choices)
+                    .unwrap_or_else(|| vec![1, 2, 3, 4]);
+                let max_choice = *selectable.last().unwrap_or(&4);
                 match key.code {
                     // Tab: 切换到反馈输入模式（"Tab to provide feedback"）
                     KeyCode::Tab => {
@@ -195,71 +248,103 @@ pub(super) async fn handle_tool_approval(
                             state.rendered_cache.remove(&idx);
                         }
                     }
+                    // 数字键：只选中当前卡上存在且启用的编号；禁用的授权项
+                    // 与越界编号一律忽略（不改变选择）。
                     KeyCode::Char('1' | 'y' | 'Y') => {
-                        state.pending_confirmation_choice = 1;
-                        if let Some(idx) = state.pending_confirmation_entry_idx {
-                            state.rendered_cache.remove(&idx);
-                        }
-                    }
-                    // 一次性确认的选项 2 是「拒绝」（键 's' 不再对应任何选项）。
-                    KeyCode::Char('2') => {
-                        state.pending_confirmation_choice = 2;
-                        if let Some(idx) = state.pending_confirmation_entry_idx {
-                            state.rendered_cache.remove(&idx);
-                        }
-                    }
-                    KeyCode::Char('s' | 'S') if !one_shot => {
-                        state.pending_confirmation_choice = 2;
-                        if let Some(idx) = state.pending_confirmation_entry_idx {
-                            state.rendered_cache.remove(&idx);
-                        }
-                    }
-                    KeyCode::Char('3' | 'a' | 'A') if !one_shot => {
-                        state.pending_confirmation_choice = 3;
-                        if let Some(idx) = state.pending_confirmation_entry_idx {
-                            state.rendered_cache.remove(&idx);
-                        }
-                    }
-                    KeyCode::Char('4' | 'd' | 'D' | 'n' | 'N') if !one_shot => {
-                        state.pending_confirmation_choice = 4;
-                        if let Some(idx) = state.pending_confirmation_entry_idx {
-                            state.rendered_cache.remove(&idx);
-                        }
-                    }
-                    KeyCode::Esc => {
-                        // Esc 一律表示拒绝；一次性确认的拒绝项是 2。
-                        state.pending_confirmation_choice = max_choice;
-                        submit_permission_choice(state, agent_tx, id).await?;
-                    }
-                    KeyCode::Up => {
-                        if state.pending_confirmation_choice > 1 {
-                            state.pending_confirmation_choice -= 1;
-                            if let Some(idx) = state.pending_confirmation_entry_idx {
-                                state.rendered_cache.remove(&idx);
-                            }
-                        } else if one_shot {
-                            // 一次性确认只有两项：向上越过第 1 项回到第 2 项（拒绝）。
-                            state.pending_confirmation_choice = max_choice;
-                            if let Some(idx) = state.pending_confirmation_entry_idx {
-                                state.rendered_cache.remove(&idx);
-                            }
-                        }
-                    }
-                    KeyCode::Down => {
-                        if state.pending_confirmation_choice < max_choice {
-                            state.pending_confirmation_choice += 1;
-                            if let Some(idx) = state.pending_confirmation_entry_idx {
-                                state.rendered_cache.remove(&idx);
-                            }
-                        } else if one_shot {
-                            // 一次性确认：向下越过第 2 项回到第 1 项（允许一次）。
+                        if selectable.contains(&1) {
                             state.pending_confirmation_choice = 1;
                             if let Some(idx) = state.pending_confirmation_entry_idx {
                                 state.rendered_cache.remove(&idx);
                             }
                         }
                     }
+                    // 一次性确认里 2 号是「拒绝」，不是「本会话允许」。
+                    KeyCode::Char('2') => {
+                        if selectable.contains(&2) {
+                            state.pending_confirmation_choice = 2;
+                            if let Some(idx) = state.pending_confirmation_entry_idx {
+                                state.rendered_cache.remove(&idx);
+                            }
+                        }
+                    }
+                    // 字母快捷键按语义选项映射到当前卡的编号：'s' 只对应
+                    // 「本会话允许」（一次性确认没有这个选项），'a' 只对应
+                    // 「总是允许」，'d'/'n' 只对应「拒绝」。
+                    KeyCode::Char('s' | 'S') => {
+                        if let Some(number) =
+                            option_number(confirmation, crate::types::PermissionOption::Session)
+                        {
+                            state.pending_confirmation_choice = number;
+                            if let Some(idx) = state.pending_confirmation_entry_idx {
+                                state.rendered_cache.remove(&idx);
+                            }
+                        }
+                    }
+                    // 数字 3 只对应「总是允许」；一次性确认没有该选项，按键忽略。
+                    KeyCode::Char('3') => {
+                        if let Some(number) =
+                            option_number(confirmation, crate::types::PermissionOption::Always)
+                        {
+                            state.pending_confirmation_choice = number;
+                            if let Some(idx) = state.pending_confirmation_entry_idx {
+                                state.rendered_cache.remove(&idx);
+                            }
+                        }
+                    }
+                    KeyCode::Char('a' | 'A') => {
+                        if let Some(number) =
+                            option_number(confirmation, crate::types::PermissionOption::Always)
+                        {
+                            state.pending_confirmation_choice = number;
+                            if let Some(idx) = state.pending_confirmation_entry_idx {
+                                state.rendered_cache.remove(&idx);
+                            }
+                        }
+                    }
+                    // 数字 4 只对应「拒绝」；一次性确认的拒绝显示为 2 号，
+                    // 数字 4 越界忽略，字母 d/n 仍按语义选中拒绝。
+                    KeyCode::Char('4') => {
+                        if selectable.contains(&4) {
+                            state.pending_confirmation_choice = 4;
+                            if let Some(idx) = state.pending_confirmation_entry_idx {
+                                state.rendered_cache.remove(&idx);
+                            }
+                        }
+                    }
+                    KeyCode::Char('d' | 'D' | 'n' | 'N') => {
+                        if let Some(number) =
+                            option_number(confirmation, crate::types::PermissionOption::Deny)
+                        {
+                            state.pending_confirmation_choice = number;
+                            if let Some(idx) = state.pending_confirmation_entry_idx {
+                                state.rendered_cache.remove(&idx);
+                            }
+                        }
+                    }
+                    KeyCode::Esc => {
+                        // Esc 一律表示拒绝；拒绝项永远可用，且编号随选项表变化
+                        // （一次性确认里是 2，普通确认里是 4）。
+                        state.pending_confirmation_choice = max_choice;
+                        submit_permission_choice(state, agent_tx, id).await?;
+                    }
+                    KeyCode::Up => {
+                        state.pending_confirmation_choice =
+                            step_choice(state.pending_confirmation_choice, &selectable, false);
+                        if let Some(idx) = state.pending_confirmation_entry_idx {
+                            state.rendered_cache.remove(&idx);
+                        }
+                    }
+                    KeyCode::Down => {
+                        state.pending_confirmation_choice =
+                            step_choice(state.pending_confirmation_choice, &selectable, true);
+                        if let Some(idx) = state.pending_confirmation_entry_idx {
+                            state.rendered_cache.remove(&idx);
+                        }
+                    }
                     KeyCode::Enter => {
+                        // 当前选择若落在禁用项（例如授权刚被禁用），先归一到可选编号。
+                        state.pending_confirmation_choice =
+                            normalize_choice(state.pending_confirmation_choice, &selectable);
                         submit_permission_choice(state, agent_tx, id).await?;
                     }
                     _ => {}
@@ -542,6 +627,89 @@ mod approval_regressions {
             panic!("expected approval");
         };
         assert_eq!(outcome, crate::types::ToolConfirmationOutcome::Cancel);
+    }
+
+    /// 禁用的授权项不可选中、不可提交：方向键跳过、数字键忽略；
+    /// Enter 提交的是当前可选项，不会把禁用项当作有效授权发出。
+    #[tokio::test]
+    async fn disabled_grant_options_are_skipped_and_never_submitted() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut message = request("a");
+        if let StreamMessage::ToolConfirmationRequest { confirmation, .. } = &mut message {
+            confirmation.presentation.session_unavailable =
+                Some("cannot be saved for this command".into());
+            confirmation.presentation.always_unavailable =
+                Some("cannot be saved for this command".into());
+        }
+        handle_stream_update(&mut state, message, &tx)
+            .await
+            .unwrap();
+        assert_eq!(state.pending_confirmation_choice, 1);
+
+        // 数字键 2/3 指向禁用项：忽略，选择保持 1。
+        for digit in ['2', '3'] {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.pending_confirmation_choice, 1, "digit {digit}");
+        }
+        // 向下只到「拒绝」(4)，跳过禁用的 2/3；再向下循环回 1。
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.pending_confirmation_choice, 4);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.pending_confirmation_choice, 1);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.pending_confirmation_choice, 4);
+
+        // 选 1 提交 → ProceedOnce；永远不会发出 AllowSession/ProceedAlwaysAndSave。
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        let AgentRequest::ConfirmTool { outcome, .. } = rx.try_recv().expect("decision sent")
+        else {
+            panic!("expected approval");
+        };
+        assert_eq!(outcome, crate::types::ToolConfirmationOutcome::ProceedOnce);
     }
 
     /// 非一次性确认的数字键 2 仍发送 AllowSession（原有行为不变）。

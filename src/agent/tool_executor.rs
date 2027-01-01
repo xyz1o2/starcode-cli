@@ -275,9 +275,10 @@ fn build_prompt_reason(
     sensitive_hit: Option<&str>,
 ) -> Option<String> {
     if let Some(hit) = sensitive_hit {
-        return Some(format!(
-            "Sensitive file ({hit}) — this check asks every time, even after an approval"
-        ));
+        if crate::agent::sensitive_paths::hit_is_dynamic(hit) {
+            return Some(crate::core::i18n::t1("ui.confirm.reason.dynamic"));
+        }
+        return Some(crate::core::i18n::t1("ui.confirm.reason.sensitive").replace("{hit}", hit));
     }
     match card_source {
         "ask_rule" => {
@@ -401,16 +402,27 @@ fn sensitive_confirmation_details(
     args: &serde_json::Value,
     hit: &str,
 ) -> crate::core::tools::tools::ToolCallConfirmationDetails {
+    let (title, prompt) = if crate::agent::sensitive_paths::hit_is_dynamic(hit) {
+        (
+            crate::core::i18n::t1("ui.confirm.title.dynamic").replace("{tool}", tool_name),
+            crate::core::i18n::t1("ui.confirm.prompt.dynamic")
+                .replace("{tool}", tool_name)
+                .replace("{hit}", hit)
+                + &confirmation_summary(tool_name, args),
+        )
+    } else {
+        (
+            crate::core::i18n::t1("ui.confirm.title.sensitive").replace("{tool}", tool_name),
+            crate::core::i18n::t1("ui.confirm.prompt.sensitive")
+                .replace("{tool}", tool_name)
+                .replace("{hit}", hit)
+                + &confirmation_summary(tool_name, args),
+        )
+    };
     crate::core::tools::tools::ToolCallConfirmationDetails {
         confirmation_type: crate::core::tools::tools::ConfirmationType::Warning,
-        title: format!("Sensitive file access: {}", tool_name),
-        prompt: format!(
-            "`{}` accesses a sensitive file ({}). This check asks every time: \
-             session/persistent approvals do not cover credentials and keys.{}",
-            tool_name,
-            hit,
-            confirmation_summary(tool_name, args)
-        ),
+        title,
+        prompt,
         on_confirm: std::sync::Arc::new(|_, _feedback| {}),
     }
 }
@@ -1115,12 +1127,15 @@ impl ToolExecutor {
             server_name: None,
             title: Some(details.title),
             prompt: Some(details.prompt),
-            presentation: crate::types::ConfirmationPresentation {
-                auto_fallback: auto_ask_reason.is_some(),
-                tool_warning: None,
-                // 无注册表路径不存在敏感文件门闸，授权按 outcome 原样落库。
-                one_shot_only: false,
-            },
+            presentation: self.confirmation_presentation(
+                tool_name,
+                args,
+                card_source,
+                auto_ask_reason.is_some(),
+                None,
+                policy_requires_confirmation,
+                None,
+            ),
             reason: auto_ask_reason
                 .map(|reason| {
                     crate::core::i18n::t1("ui.confirm.auto_reason").replace("{reason}", &reason)
@@ -1447,10 +1462,49 @@ impl ToolExecutor {
         // 正是这个顺序。
         // 口径与匹配规则见 `agent::sensitive_paths` 模块头；
         // `STAR_SENSITIVE_FILE_ASK=0` 可整体关闭。
-        let sensitive_hit = crate::agent::sensitive_paths::guard_hit(tool_name, args);
+        let sensitive_hit_kind = crate::agent::sensitive_paths::guard_hit_kind(tool_name, args);
+        let sensitive_hit = sensitive_hit_kind.map(|(kind, _)| kind);
+        let sensitive_kind = sensitive_hit_kind.map(|(_, kind)| kind);
         if sensitive_hit.is_some() || tool.requires_user_interaction() {
             requires_prompt = true;
             approved = false;
+        }
+        // 动态展开命中的窄授权：只认「完全相同参数」的会话/持久签名，
+        // 工具级授权与其它签名都不能降级敏感门闸。
+        // 直接读写敏感文件（Sensitive）仍然每次必问，任何授权都不读回。
+        let narrow_granted = if sensitive_kind
+            == Some(crate::agent::sensitive_paths::HitKind::Dynamic)
+            && !policy_requires_confirmation
+            && !tool.requires_user_interaction()
+        {
+            let narrow_scope = sensitive_hit_kind.and_then(|(hit, _)| {
+                match crate::agent::sensitive_paths::narrow_grant_scope(tool_name, args, hit) {
+                    Ok(Some((key, _))) => Some(key),
+                    _ => None,
+                }
+            });
+            match narrow_scope {
+                Some(key) => {
+                    // 只认「完全相同参数」的会话/持久签名：工具级授权与其它
+                    // 签名都不能降级敏感门闸。
+                    let _ = key;
+                    let hit = self.permission_manager.check_allowed_with_identity(
+                        tool_name,
+                        args,
+                        permission_identity,
+                    );
+                    matches!(
+                        hit,
+                        PermissionHit::SignatureSession | PermissionHit::SignaturePersisted
+                    )
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        if narrow_granted {
+            approved = true;
         }
 
         // 会话/持久授权：用户按下「本会话允许 / 总是允许」时给**这个工具**的授权，
@@ -1493,7 +1547,7 @@ impl ToolExecutor {
         match hook_permission {
             Some(HookPermissionDecision::Allow)
                 if !policy_requires_confirmation
-                    && sensitive_hit.is_none()
+                    && (sensitive_hit.is_none() || narrow_granted)
                     && !tool.requires_user_interaction() =>
             {
                 approved = true;
@@ -1655,6 +1709,15 @@ impl ToolExecutor {
             Err(reason) => return Gate::Closed(reason),
         }
 
+        let presentation = self.confirmation_presentation(
+            tool_name,
+            args,
+            card_source,
+            auto_ask_reason.is_some(),
+            sensitive_hit_kind,
+            policy_requires_confirmation,
+            (card_source == "tool").then(|| details.prompt.clone()),
+        );
         let request = ToolConfirmationRequest {
             message_type: MessageBusType::ToolConfirmationRequest,
             tool_call: FunctionCall {
@@ -1667,14 +1730,7 @@ impl ToolExecutor {
             correlation_id: String::new(),
             server_name: None,
             title: Some(details.title),
-            presentation: crate::types::ConfirmationPresentation {
-                auto_fallback: auto_ask_reason.is_some()
-                    && build_prompt_reason(card_source, requires_prompt, sensitive_hit).is_none(),
-                tool_warning: (card_source == "tool").then(|| details.prompt.clone()),
-                // 敏感文件门闸命中：本次批准只能是一次性的，会话/持久授权不会保存。
-                // 界面据此只提供「允许一次 / 拒绝」，避免出现选了也不生效的选项。
-                one_shot_only: sensitive_hit.is_some(),
-            },
+            presentation,
             prompt: Some(details.prompt),
             // 「这次为什么要问」——来源在下面填。工具自带的卡（source=tool）
             // 自己的 prompt 已经解释过了，不再重复一行。
@@ -1735,6 +1791,63 @@ impl ToolExecutor {
         Gate::Open
     }
 
+    /// 按「这次确认的选项是否真的能生效」生成展示元数据。
+    ///
+    /// 规则（与 UI 选项表一致）：
+    /// - 直接访问敏感文件名（`.env` 等）：`one_shot_only`，只给「允许一次 / 拒绝」；
+    /// - 动态展开命中（`cat $FILE` 这类变量展开无法安全限定）：四项全显示，
+    ///   「本会话允许 / 总是允许」禁用并说明原因；
+    /// - 动态展开命中但命令可确定性复现（`cat $(echo x)`）：四项全显示且可用，
+    ///   授权按完全相同的命令保存；
+    /// - 工具自身逐次确认（`requires_user_interaction`，如 AskUserQuestion）：
+    ///   「本会话允许 / 总是允许」禁用并说明原因；
+    /// - 其余确认：四项全部可用。
+    fn confirmation_presentation(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        _card_source: &str,
+        auto_fallback: bool,
+        sensitive_hit: Option<(&'static str, crate::agent::sensitive_paths::HitKind)>,
+        policy_requires_confirmation: bool,
+        tool_warning: Option<String>,
+    ) -> crate::types::ConfirmationPresentation {
+        use crate::agent::sensitive_paths::HitKind;
+        let mut presentation = crate::types::ConfirmationPresentation {
+            auto_fallback,
+            tool_warning,
+            ..Default::default()
+        };
+        match sensitive_hit {
+            Some((_, HitKind::Sensitive)) => {
+                presentation.one_shot_only = true;
+                presentation.one_shot_reason =
+                    Some(crate::core::i18n::t1("ui.confirm.one_shot.notice"));
+            }
+            Some((hit, HitKind::Dynamic)) => {
+                match crate::agent::sensitive_paths::narrow_grant_scope(tool_name, args, hit) {
+                    Ok(Some((_key, rule))) => {
+                        presentation.always_rule = Some(rule);
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        presentation.session_unavailable = Some(reason.clone());
+                        presentation.always_unavailable = Some(reason);
+                    }
+                }
+            }
+            None => {}
+        }
+        if policy_requires_confirmation && sensitive_hit.is_none() {
+            // 显式 ask 规则：用户写 ask 的语义就是每次都问；授权保存不会生效，
+            // 如实禁用两项授权并说明原因（仍显示四项）。
+            let reason = crate::core::i18n::t1("ui.confirm.reason.explicit_ask_unavailable");
+            presentation.session_unavailable = Some(reason.clone());
+            presentation.always_unavailable = Some(reason);
+        }
+        presentation
+    }
+
     /// 记下"用户批准了这一次"，并把「本会话允许 / 总是允许」落到权限缓存上。
     fn record_approval(
         &self,
@@ -1760,11 +1873,35 @@ impl ToolExecutor {
         }
         on_confirm(outcome.clone(), response.feedback.clone());
 
-        // 敏感文件命中的批准只对「这一次」有效：会话/持久授权不允许被落库，
-        // 否则用户点过一次「总是允许」，下一个碰同一文件的调用就永远安静了。
-        // 注意 on_confirm 已在上面照常调用 —— 这次调用本身是放行的，
-        // 钉住的只是「授权缓存」。
-        let sensitive_gated = crate::agent::sensitive_paths::guard_hit(tool_name, args).is_some();
+        // 敏感文件门闸的授权落库规则：
+        // - 直接访问敏感文件名（`.env` 等）：批准只对「这一次」有效，会话/持久授权
+        //   不允许被落库，否则用户点过一次「总是允许」，下一个碰同一文件的调用就
+        //   永远安静了。注意 on_confirm 已在上面照常调用 —— 这次调用本身是放行的，
+        //   钉住的只是「授权缓存」。
+        // - 动态展开命中（`cat $FILE` / `cat $(echo x)`）：能推导出窄范围的，
+        //   「本会话允许」保存**完全相同的参数签名**、「总是允许」保存同签名的持久
+        //   授权；推导不出（变量可能指向任意文件）则拒绝保存并说明原因。
+        let sensitive = crate::agent::sensitive_paths::guard_hit_kind(tool_name, args);
+        let direct_sensitive = sensitive
+            .is_some_and(|(_, kind)| kind == crate::agent::sensitive_paths::HitKind::Sensitive);
+        let dynamic_sensitive = sensitive
+            .is_some_and(|(_, kind)| kind == crate::agent::sensitive_paths::HitKind::Dynamic);
+        let narrow_scope = if dynamic_sensitive {
+            sensitive.and_then(|(hit, _)| {
+                match crate::agent::sensitive_paths::narrow_grant_scope(tool_name, args, hit) {
+                    Ok(scope) => scope.map(|(key, _rule)| key),
+                    Err(reason) => {
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "Permission NOT stored: {} dynamic hit cannot be narrowed: {reason}",
+                            tool_name
+                        ));
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
         let requested_persist = matches!(
             requested_outcome,
             crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave
@@ -1774,7 +1911,7 @@ impl ToolExecutor {
             crate::types::ToolConfirmationOutcome::AllowSession
             | crate::types::ToolConfirmationOutcome::ProceedAlways
             | crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave
-                if sensitive_gated =>
+                if direct_sensitive =>
             {
                 crate::utils::logging::append_debug_log_line(&format!(
                     "Permission NOT stored: {} touched a sensitive file — approval is one-shot, it will ask again next time",
@@ -1786,6 +1923,52 @@ impl ToolExecutor {
                         "persistent permission is disabled for sensitive files",
                     ))
                 })
+            }
+            crate::types::ToolConfirmationOutcome::AllowSession
+            | crate::types::ToolConfirmationOutcome::ProceedAlways
+            | crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave
+                if dynamic_sensitive =>
+            {
+                // 动态展开命中：只保存「完全相同的参数签名」。
+                let Some(key) = narrow_scope else {
+                    return requested_persist.then(|| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "dynamic shell expansion cannot be saved for this command",
+                        ))
+                    });
+                };
+                let _ = key;
+                match outcome {
+                    crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave => {
+                        let result = self
+                            .permission_manager
+                            .allow_action_persisted_with_identity(
+                                tool_name,
+                                args,
+                                permission_identity,
+                            );
+                        if result.is_ok() {
+                            crate::utils::logging::append_debug_log_line(&format!(
+                                "Permission Granted: Persisted exact-command allow for {}",
+                                tool_name
+                            ));
+                        }
+                        Some(result)
+                    }
+                    _ => {
+                        self.permission_manager.allow_action_with_identity(
+                            tool_name,
+                            args,
+                            permission_identity,
+                        );
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "Permission Granted: Allowing {} exact command for session",
+                            tool_name
+                        ));
+                        None
+                    }
+                }
             }
             crate::types::ToolConfirmationOutcome::AllowSession => {
                 self.permission_manager
@@ -6691,6 +6874,321 @@ mod tests {
             }
             assert!(saw_request, "sensitive={sensitive}: 应当发出确认请求");
         }
+    }
+
+    /// 直接读敏感文件（`cat .env`）：仍每次必问、不能保存，界面只给两项。
+    /// 动态展开命中（`cat $FILE`，变量可能指向任意文件）：四项全显示但两项授权禁用。
+    /// 动态展开命中且命令确定可复现（`cat $(echo x)`）：四项全显示且可用。
+    #[tokio::test]
+    async fn confirmation_options_follow_sensitive_classification() {
+        use crate::core::config::ConfigParameters;
+        use crate::core::tools::shell::ShellTool;
+
+        let temp = tempfile::tempdir().expect("fixture");
+        std::fs::create_dir_all(temp.path().join(".star")).unwrap();
+        let config = Arc::new(Config::new(ConfigParameters {
+            target_dir: temp.path().to_path_buf(),
+            cwd: temp.path().to_path_buf(),
+            ..Default::default()
+        }));
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(ShellTool::new(config.clone(), None)));
+        let bus = Arc::new(MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            Some(bus.clone()),
+            config,
+        );
+
+        for (command, one_shot, grants_available) in [
+            ("cat .env", true, false),
+            ("cat $FILE", false, false),
+            ("cat $(echo x)", false, true),
+        ] {
+            let args = json!({"command": command});
+            let tool = executor
+                .tool_registry
+                .get_tool("Bash")
+                .expect("Bash registered");
+            let invocation = tool.create_invocation(args.clone()).unwrap();
+            let mut events = bus.subscribe();
+            let responder = tokio::spawn(watch_for_confirmation(
+                bus.clone(),
+                crate::types::ToolConfirmationOutcome::Cancel,
+            ));
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                executor.pass_gate(GateInput {
+                    tool_name: "Bash",
+                    args: &args,
+                    tool: tool.as_ref(),
+                    invocation: invocation.as_ref(),
+                    permission_identity: None,
+                    requires_invocation_confirmation: tool.requires_invocation_confirmation(),
+                    originating_tool_call_id: "options-probe",
+                    abort_signal: None,
+                }),
+            )
+            .await
+            .unwrap();
+            responder.await.unwrap();
+            let mut checked = false;
+            while let Ok(event) = events.try_recv() {
+                if let Message::ToolConfirmationRequest(request) = event {
+                    checked = true;
+                    let confirmation = crate::types::ToolConfirmation {
+                        tool_name: "Bash".into(),
+                        operation_type: crate::types::ConfirmationType::ShellCommand,
+                        details: crate::types::ConfirmationDetails::ShellCommand {
+                            command: command.into(),
+                            working_dir: ".".into(),
+                            estimated_risk: crate::types::RiskLevel::High,
+                            diff_preview: None,
+                        },
+                        is_dangerous: true,
+                        outcome: None,
+                        outcome_state: Default::default(),
+                        reason: None,
+                        presentation: request.presentation.clone(),
+                    };
+                    assert_eq!(
+                        request.presentation.one_shot_only, one_shot,
+                        "{command}: {:?}",
+                        request.presentation
+                    );
+                    assert_eq!(
+                        confirmation.permission_options().len(),
+                        if one_shot { 2 } else { 4 },
+                        "{command}"
+                    );
+                    assert_eq!(
+                        confirmation
+                            .permission_option_enabled(crate::types::PermissionOption::Session)
+                            || one_shot,
+                        grants_available || one_shot,
+                        "{command}: session option"
+                    );
+                    assert_eq!(
+                        confirmation
+                            .permission_option_enabled(crate::types::PermissionOption::Always)
+                            || one_shot,
+                        grants_available || one_shot,
+                        "{command}: always option"
+                    );
+                    if !grants_available && !one_shot {
+                        assert!(
+                            request
+                                .presentation
+                                .session_unavailable
+                                .as_deref()
+                                .is_some_and(|reason| reason.contains("Allow once")),
+                            "{command}: disabled reason must be shown: {:?}",
+                            request.presentation
+                        );
+                    }
+                }
+            }
+            assert!(checked, "{command}: 应当发出确认请求");
+        }
+    }
+
+    /// 动态展开命中且命令确定可复现（`cat $(echo x)`）：
+    /// 选「本会话允许」后同一条命令不再弹窗，换一条命令仍要问。
+    #[tokio::test]
+    async fn dynamic_hit_session_grant_covers_only_the_same_command() {
+        use crate::core::config::ConfigParameters;
+        use crate::core::tools::shell::ShellTool;
+
+        let temp = tempfile::tempdir().expect("fixture");
+        std::fs::create_dir_all(temp.path().join(".star")).unwrap();
+        let config = Arc::new(Config::new(ConfigParameters {
+            target_dir: temp.path().to_path_buf(),
+            cwd: temp.path().to_path_buf(),
+            ..Default::default()
+        }));
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(ShellTool::new(config.clone(), None)));
+        let bus = Arc::new(MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            Some(bus.clone()),
+            config,
+        );
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let responder = tokio::spawn(respond_to_each_confirmation(
+            bus.clone(),
+            vec![
+                crate::types::ToolConfirmationOutcome::AllowSession,
+                crate::types::ToolConfirmationOutcome::Cancel,
+            ],
+        ));
+        let counting = tokio::spawn(count_each_confirmation(bus.clone(), prompts.clone()));
+        let call = |id: &str, command: &str| StarToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: crate::types::StarToolCallFunction {
+                name: "Bash".to_string(),
+                arguments: json!({"command": command}).to_string(),
+            },
+        };
+
+        for id in ["dyn-1", "dyn-2"] {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                executor.execute(&call(id, "cat $(echo x)"), None, None),
+            )
+            .await
+            .expect("first dynamic call resolves");
+            // 门禁放行即算通过（Windows 上 shell 执行结果可能非 0，与授权无关）。
+            assert!(
+                !result
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("declined"),
+                "{id}: {:?}",
+                result.error
+            );
+        }
+        // 换一条命令：窄授权不覆盖它，仍要弹窗（第二次应答为 Cancel）。
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor.execute(&call("dyn-3", "cat $(echo y)"), None, None),
+        )
+        .await
+        .expect("other command resolves");
+        assert!(
+            other
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("declined"),
+            "other command must still ask: {:?}",
+            other.error
+        );
+        settle().await;
+        responder.abort();
+        counting.abort();
+        assert_eq!(
+            prompts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "same command asks once; a different command still asks"
+        );
+    }
+
+    /// 动态展开命中且命令确定可复现：选「总是允许」保存的是窄规则，
+    /// 只覆盖完全相同的命令，不会覆盖 `cat .env` 等敏感调用。
+    #[tokio::test]
+    async fn dynamic_hit_always_grant_saves_a_narrow_rule() {
+        use crate::core::config::ConfigParameters;
+        use crate::core::tools::shell::ShellTool;
+
+        let temp = tempfile::tempdir().expect("fixture");
+        std::fs::create_dir_all(temp.path().join(".star")).unwrap();
+        let config = Arc::new(Config::new(ConfigParameters {
+            target_dir: temp.path().to_path_buf(),
+            cwd: temp.path().to_path_buf(),
+            ..Default::default()
+        }));
+        let registry = Arc::new(ToolRegistry::new(config.clone()));
+        registry.register_tool(Arc::new(ShellTool::new(config.clone(), None)));
+        let bus = Arc::new(MessageBus::new(
+            crate::core::policy::PolicyEngine::new(Default::default()),
+            false,
+        ));
+        let executor = ToolExecutor::new(
+            StarClient::new("", None, None, None, None),
+            registry,
+            Some(bus.clone()),
+            config,
+        );
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let responder = tokio::spawn(respond_to_each_confirmation(
+            bus.clone(),
+            vec![
+                crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave,
+                crate::types::ToolConfirmationOutcome::Cancel,
+            ],
+        ));
+        let counting = tokio::spawn(count_each_confirmation(bus.clone(), prompts.clone()));
+        let call = |id: &str, command: &str| StarToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: crate::types::StarToolCallFunction {
+                name: "Bash".to_string(),
+                arguments: json!({"command": command}).to_string(),
+            },
+        };
+
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor.execute(&call("always-1", "cat $(echo x)"), None, None),
+        )
+        .await
+        .expect("first dynamic call resolves");
+        assert!(
+            !first
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("declined"),
+            "{:?}",
+            first.error
+        );
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor.execute(&call("always-2", "cat $(echo x)"), None, None),
+        )
+        .await
+        .expect("second dynamic call resolves");
+        assert!(
+            !second
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("declined"),
+            "{:?}",
+            second.error
+        );
+        // 直接读 `.env` 仍然必须弹窗，且永远不能被「总是允许」保存。
+        let direct = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor.execute(&call("always-3", "cat .env"), None, None),
+        )
+        .await
+        .expect("direct sensitive call resolves");
+        assert!(
+            direct
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("declined"),
+            "cat .env must still ask and be cancelled: {:?}",
+            direct.error
+        );
+        settle().await;
+        responder.abort();
+        counting.abort();
+        assert_eq!(
+            prompts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "exact-command always grant covers the same command but never cat .env"
+        );
+        // 持久授权里只存了「完全相同参数」的签名，没有工具级 `__tool__:Bash`。
+        let grants_path = executor.config.storage().project_permission_grants_path();
+        let grants = std::fs::read_to_string(&grants_path).unwrap_or_default();
+        assert!(
+            grants.contains("Bash:{") && !grants.contains("__tool__:Bash"),
+            "narrow grant must be an exact-argument signature, got: {grants}"
+        );
     }
 
     #[tokio::test]
