@@ -65,6 +65,7 @@ async fn bash_warning_keeps_command_and_actual_auto_diagnostic_visible_once() {
     req.presentation = ConfirmationPresentation {
         auto_fallback: true,
         tool_warning: req.prompt.clone(),
+        one_shot_only: false,
     };
     let confirmation = relay(req).await;
     assert!(matches!(

@@ -1118,6 +1118,8 @@ impl ToolExecutor {
             presentation: crate::types::ConfirmationPresentation {
                 auto_fallback: auto_ask_reason.is_some(),
                 tool_warning: None,
+                // 无注册表路径不存在敏感文件门闸，授权按 outcome 原样落库。
+                one_shot_only: false,
             },
             reason: auto_ask_reason
                 .map(|reason| {
@@ -1669,6 +1671,9 @@ impl ToolExecutor {
                 auto_fallback: auto_ask_reason.is_some()
                     && build_prompt_reason(card_source, requires_prompt, sensitive_hit).is_none(),
                 tool_warning: (card_source == "tool").then(|| details.prompt.clone()),
+                // 敏感文件门闸命中：本次批准只能是一次性的，会话/持久授权不会保存。
+                // 界面据此只提供「允许一次 / 拒绝」，避免出现选了也不生效的选项。
+                one_shot_only: sensitive_hit.is_some(),
             },
             prompt: Some(details.prompt),
             // 「这次为什么要问」——来源在下面填。工具自带的卡（source=tool）
@@ -6623,6 +6628,69 @@ mod tests {
             asked, 2,
             "两次 .env 读取必须各弹一次卡，普通文件不许弹（实际 {asked} 次）"
         );
+    }
+
+    /// 敏感文件门闸命中的确认请求必须标记 `presentation.one_shot_only`，
+    /// 普通确认则保持 false；界面据此只提供「允许一次 / 拒绝」。
+    #[tokio::test]
+    async fn sensitive_confirmation_is_marked_one_shot_only() {
+        use crate::core::policy::{PolicyDecision, PolicyEngineConfig, PolicyRule};
+        for sensitive in [true, false] {
+            let (executor, bus, _runs, temp) = hook_gate(PolicyEngineConfig {
+                rules: Some(vec![PolicyRule {
+                    tool_name: Some("CountingTool".into()),
+                    args_pattern: None,
+                    decision: PolicyDecision::AskUser,
+                    priority: None,
+                    modes: None,
+                    allow_redirection: None,
+                }]),
+                ..Default::default()
+            });
+            let tool: Arc<dyn crate::core::tools::tools::BaseDeclarativeTool> =
+                Arc::new(CountingTool {
+                    runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                });
+            let args = if sensitive {
+                json!({"file_path": temp.path().join(".env")})
+            } else {
+                json!({"file_path": temp.path().join("notes.txt")})
+            };
+            let invocation = tool.create_invocation(args.clone()).unwrap();
+            let mut events = bus.subscribe();
+            let responder = tokio::spawn(watch_for_confirmation(
+                bus.clone(),
+                crate::types::ToolConfirmationOutcome::Cancel,
+            ));
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                executor.pass_gate(GateInput {
+                    tool_name: "CountingTool",
+                    args: &args,
+                    tool: tool.as_ref(),
+                    invocation: invocation.as_ref(),
+                    permission_identity: None,
+                    requires_invocation_confirmation: tool.requires_invocation_confirmation(),
+                    originating_tool_call_id: "one-shot-probe",
+                    abort_signal: None,
+                }),
+            )
+            .await
+            .unwrap();
+            responder.await.unwrap();
+            let mut saw_request = false;
+            while let Ok(event) = events.try_recv() {
+                if let Message::ToolConfirmationRequest(request) = event {
+                    saw_request = true;
+                    assert_eq!(
+                        request.presentation.one_shot_only, sensitive,
+                        "sensitive={sensitive}: {:?}",
+                        request.presentation
+                    );
+                }
+            }
+            assert!(saw_request, "sensitive={sensitive}: 应当发出确认请求");
+        }
     }
 
     #[tokio::test]

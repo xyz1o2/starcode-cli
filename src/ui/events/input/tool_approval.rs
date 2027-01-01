@@ -4,17 +4,48 @@ use super::*;
 use crate::core::i18n;
 use crate::types::ConfirmationOutcomeState as OutState;
 
+/// 当前等待回答的确认卡是否是一次性确认（敏感文件门闸命中）。
+///
+/// 一次性确认只提供「允许一次 / 拒绝」两个选项，由运行时在确认卡上
+/// 填入的 `presentation.one_shot_only` 决定，不靠匹配提示文字。
+fn pending_confirmation_is_one_shot(state: &ChatState) -> bool {
+    state
+        .pending_confirmation_entry_idx
+        .and_then(|idx| state.chat_history.get(idx))
+        .and_then(|entry| entry.confirmation.as_ref())
+        .is_some_and(|conf| conf.presentation.one_shot_only)
+}
+
+/// 把选中项归一到当前卡实际提供的选项：一次性卡只有 1（允许一次）和 2（拒绝），
+/// 其余取值一律落到 2，绝不产生「本会话允许」「总是允许」。
+fn effective_permission_choice(choice: usize, one_shot: bool) -> usize {
+    if !one_shot {
+        return choice;
+    }
+    match choice {
+        1 => 1,
+        _ => 2,
+    }
+}
+
 /// 只有请求成功送进运行时后才收起卡片，发送失败保留选择与反馈以便重试。
 async fn submit_permission_choice(
     state: &mut ChatState,
     agent_tx: &mpsc::Sender<AgentRequest>,
     id: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (outcome, label, outcome_state) = match state.pending_confirmation_choice {
+    let one_shot = pending_confirmation_is_one_shot(state);
+    let choice = effective_permission_choice(state.pending_confirmation_choice, one_shot);
+    let (outcome, label, outcome_state) = match choice {
         1 => (
             crate::types::ToolConfirmationOutcome::ProceedOnce,
             i18n::t1("ui.confirm.outcome.once"),
             OutState::AllowedOnce,
+        ),
+        2 if one_shot => (
+            crate::types::ToolConfirmationOutcome::Cancel,
+            i18n::t1("ui.confirm.option.deny"),
+            OutState::Rejected,
         ),
         2 => (
             crate::types::ToolConfirmationOutcome::AllowSession,
@@ -131,6 +162,9 @@ pub(super) async fn handle_tool_approval(
                     _ => {}
                 }
             } else {
+                // 一次性确认只有两个选项：数字键 3/4 不生效，上下键在 1/2 间循环。
+                let one_shot = pending_confirmation_is_one_shot(state);
+                let max_choice = if one_shot { 2 } else { 4 };
                 match key.code {
                     // Tab: 切换到反馈输入模式（"Tab to provide feedback"）
                     KeyCode::Tab => {
@@ -167,26 +201,34 @@ pub(super) async fn handle_tool_approval(
                             state.rendered_cache.remove(&idx);
                         }
                     }
-                    KeyCode::Char('2' | 's' | 'S') => {
+                    // 一次性确认的选项 2 是「拒绝」（键 's' 不再对应任何选项）。
+                    KeyCode::Char('2') => {
                         state.pending_confirmation_choice = 2;
                         if let Some(idx) = state.pending_confirmation_entry_idx {
                             state.rendered_cache.remove(&idx);
                         }
                     }
-                    KeyCode::Char('3' | 'a' | 'A') => {
+                    KeyCode::Char('s' | 'S') if !one_shot => {
+                        state.pending_confirmation_choice = 2;
+                        if let Some(idx) = state.pending_confirmation_entry_idx {
+                            state.rendered_cache.remove(&idx);
+                        }
+                    }
+                    KeyCode::Char('3' | 'a' | 'A') if !one_shot => {
                         state.pending_confirmation_choice = 3;
                         if let Some(idx) = state.pending_confirmation_entry_idx {
                             state.rendered_cache.remove(&idx);
                         }
                     }
-                    KeyCode::Char('4' | 'd' | 'D' | 'n' | 'N') => {
+                    KeyCode::Char('4' | 'd' | 'D' | 'n' | 'N') if !one_shot => {
                         state.pending_confirmation_choice = 4;
                         if let Some(idx) = state.pending_confirmation_entry_idx {
                             state.rendered_cache.remove(&idx);
                         }
                     }
                     KeyCode::Esc => {
-                        state.pending_confirmation_choice = 4;
+                        // Esc 一律表示拒绝；一次性确认的拒绝项是 2。
+                        state.pending_confirmation_choice = max_choice;
                         submit_permission_choice(state, agent_tx, id).await?;
                     }
                     KeyCode::Up => {
@@ -195,11 +237,23 @@ pub(super) async fn handle_tool_approval(
                             if let Some(idx) = state.pending_confirmation_entry_idx {
                                 state.rendered_cache.remove(&idx);
                             }
+                        } else if one_shot {
+                            // 一次性确认只有两项：向上越过第 1 项回到第 2 项（拒绝）。
+                            state.pending_confirmation_choice = max_choice;
+                            if let Some(idx) = state.pending_confirmation_entry_idx {
+                                state.rendered_cache.remove(&idx);
+                            }
                         }
                     }
                     KeyCode::Down => {
-                        if state.pending_confirmation_choice < 4 {
+                        if state.pending_confirmation_choice < max_choice {
                             state.pending_confirmation_choice += 1;
+                            if let Some(idx) = state.pending_confirmation_entry_idx {
+                                state.rendered_cache.remove(&idx);
+                            }
+                        } else if one_shot {
+                            // 一次性确认：向下越过第 2 项回到第 1 项（允许一次）。
+                            state.pending_confirmation_choice = 1;
                             if let Some(idx) = state.pending_confirmation_entry_idx {
                                 state.rendered_cache.remove(&idx);
                             }
@@ -345,6 +399,181 @@ mod approval_regressions {
                 presentation: Default::default(),
             },
         }
+    }
+
+    /// 一次性确认（敏感文件门闸命中）的请求：`presentation.one_shot_only` 为真。
+    fn one_shot_request(id: &str) -> StreamMessage {
+        let mut message = request(id);
+        if let StreamMessage::ToolConfirmationRequest { confirmation, .. } = &mut message {
+            confirmation.presentation.one_shot_only = true;
+        }
+        message
+    }
+
+    /// 一次性弹窗按数字键 2 提交的是「拒绝」（Cancel），不是「本会话允许」。
+    #[tokio::test]
+    async fn one_shot_digit_two_sends_cancel_not_allow_session() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_stream_update(&mut state, one_shot_request("a"), &tx)
+            .await
+            .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.pending_confirmation_choice, 2);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        match rx.try_recv().expect("decision sent") {
+            AgentRequest::ConfirmTool {
+                tool_call_id,
+                outcome,
+                ..
+            } => {
+                assert_eq!(tool_call_id, "corr-a");
+                assert_eq!(outcome, crate::types::ToolConfirmationOutcome::Cancel);
+                assert_ne!(outcome, crate::types::ToolConfirmationOutcome::AllowSession);
+                assert_ne!(
+                    outcome,
+                    crate::types::ToolConfirmationOutcome::ProceedAlwaysAndSave
+                );
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    /// 一次性弹窗里按数字键 3、4 不改变选择；上下键在 1/2 间循环；按 1 提交 ProceedOnce。
+    #[tokio::test]
+    async fn one_shot_digits_three_four_are_ignored_and_arrows_cycle() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_stream_update(&mut state, one_shot_request("a"), &tx)
+            .await
+            .unwrap();
+        assert_eq!(state.pending_confirmation_choice, 1);
+
+        for digit in ['3', '4'] {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.pending_confirmation_choice, 1, "digit {digit}");
+        }
+        // 向下越过第 2 项回到第 1 项（循环）。
+        for _ in 0..2 {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.pending_confirmation_choice, 1);
+        // 向上越过第 1 项回到第 2 项（循环）。
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.pending_confirmation_choice, 2);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.pending_confirmation_choice, 1);
+        assert!(rx.try_recv().is_err());
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        let AgentRequest::ConfirmTool { outcome, .. } = rx.try_recv().expect("decision sent")
+        else {
+            panic!("expected approval");
+        };
+        assert_eq!(outcome, crate::types::ToolConfirmationOutcome::ProceedOnce);
+    }
+
+    /// 一次性弹窗按 Esc 提交的是「拒绝」，不会变成第 4 项。
+    #[tokio::test]
+    async fn one_shot_escape_denies() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_stream_update(&mut state, one_shot_request("a"), &tx)
+            .await
+            .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        let AgentRequest::ConfirmTool { outcome, .. } = rx.try_recv().expect("decision sent")
+        else {
+            panic!("expected approval");
+        };
+        assert_eq!(outcome, crate::types::ToolConfirmationOutcome::Cancel);
+    }
+
+    /// 非一次性确认的数字键 2 仍发送 AllowSession（原有行为不变）。
+    #[tokio::test]
+    async fn normal_confirmation_digit_two_still_sends_allow_session() {
+        let mut state = ChatState::test_fixture();
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_stream_update(&mut state, request("a"), &tx)
+            .await
+            .unwrap();
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.pending_confirmation_choice, 2);
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        let AgentRequest::ConfirmTool { outcome, .. } = rx.try_recv().expect("decision sent")
+        else {
+            panic!("expected approval");
+        };
+        assert_eq!(outcome, crate::types::ToolConfirmationOutcome::AllowSession);
     }
 
     #[tokio::test]

@@ -338,6 +338,7 @@
   "ui.confirm.label.risk": "  风险: ",
   "ui.confirm.question.proceed": "  是否允许本次操作？",
   "ui.confirm.hint.key_guide": "  ↑/↓ 选择 · Enter 确认 · Esc 拒绝 · Ctrl+E 详情",
+  "ui.confirm.one_shot.notice": "此次操作触及敏感文件检查，只能本次允许，不会保存授权",
   "ui.confirm.msg.empty_plan": "（空计划）",
   "ui.confirm.msg.no_diff": "（无差异或替换未匹配）\n",
   "ui.confirm.msg.failed_read": "（无法读取文件，无法生成差异: {0}）\n- {1}\n+ {2}",
