@@ -1317,7 +1317,9 @@ impl StarAgentRunner {
             return;
         }
         if let Some(mut snapshot) = snapshot {
-            let rendered = handoff.render_for_main();
+            // 终态记录（.txt 交接包）写完整结论；主模型上下文与通知摘要仍走
+            // `render_for_main` 的有界版本，避免 8K 截断丢掉尾部结论。
+            let rendered = handoff.render_terminal_package();
             if let Some(parent) = snapshot.output_file.parent() {
                 if let Err(error) = tokio::fs::create_dir_all(parent).await {
                     snapshot.output_error = Some(error.to_string());
@@ -4243,7 +4245,9 @@ mod tests {
             crate::core::agents::EXPLORER_BUDGET_MEDIUM.max_rounds
         );
         assert_eq!(default_max_rounds(&SubagentType::GeneralPurpose), 50);
-        assert_eq!(default_max_rounds(&SubagentType::Explorer), 16);
+        // medium 档已从 16 抬到 24：最后一轮固定保留给无工具总结，
+        // 16 轮时宽范围 Explore 在 16/40 请求、42–70 次工具调用处先撞轮数上限。
+        assert_eq!(default_max_rounds(&SubagentType::Explorer), 24);
         assert_eq!(default_max_rounds(&SubagentType::Editor), 50);
 
         // Explorer 按广度取档：quick < medium < very_thorough，且都不超过 50。
@@ -4255,7 +4259,7 @@ mod tests {
         let quick = default_max_rounds_for(&explorer(SearchBreadth::Quick));
         let medium = default_max_rounds_for(&explorer(SearchBreadth::Medium));
         let thorough = default_max_rounds_for(&explorer(SearchBreadth::VeryThorough));
-        assert_eq!((quick, medium, thorough), (10, 16, 24));
+        assert_eq!((quick, medium, thorough), (10, 24, 32));
         assert!(quick < medium && medium < thorough && thorough < 50);
 
         // 未指定广度时按 medium。
@@ -4309,7 +4313,7 @@ mod tests {
                 medium.request_budget,
                 medium.time_budget_secs
             ),
-            (16, 40, 300)
+            (24, 40, 300)
         );
         assert_eq!(
             (
@@ -4317,7 +4321,7 @@ mod tests {
                 medium.max_calls_per_tool,
                 medium.max_calls_total
             ),
-            (8, 6, 96)
+            (8, 6, 128)
         );
         assert_eq!(
             (
@@ -4325,7 +4329,7 @@ mod tests {
                 thorough.request_budget,
                 thorough.time_budget_secs
             ),
-            (24, 64, 600)
+            (32, 64, 600)
         );
         assert_eq!(
             (
@@ -4880,7 +4884,7 @@ impl AsyncSubagentRunner {
         if let Some(handoff) = handoff {
             let text = match &out {
                 Ok(r) => r.output.clone(),
-                Err(e) => e.message.clone(),
+                Err(_) => handoff.render_terminal_package(),
             };
             let paused = handoff.status == HandoffStatus::Paused;
             let status = notification_status_for(&handoff);
@@ -5061,11 +5065,12 @@ impl AsyncSubagentRunner {
                 .lock()
                 .await
                 .set_handoff(&agent_id, handoff.clone());
+            // 通知结果（进主上下文）用有界版本；落盘的 `.txt` 交接包写完整结论。
             let output = handoff.render_for_main();
             if let Some(parent) = output_file.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let _ = tokio::fs::write(&output_file, &output).await;
+            let _ = tokio::fs::write(&output_file, handoff.render_terminal_package()).await;
             if let Some(snap) = self.tasks.lock().await.get(&agent_id) {
                 let _ = snap.persist_final().await;
             }
@@ -5272,8 +5277,10 @@ impl AsyncSubagentRunner {
             if let Some(parent) = out_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
+            // 落盘的 `.txt` 交接包写完整结论；进入主模型上下文的通知仍是 output_body（有界摘要）。
+            let terminal_body = handoff.render_terminal_package();
             let mut output_error =
-                tokio::fs::write(&out_path, &output_body)
+                tokio::fs::write(&out_path, &terminal_body)
                     .await
                     .err()
                     .map(|error| {

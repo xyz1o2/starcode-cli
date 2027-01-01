@@ -1237,10 +1237,10 @@ mod tests {
         let mut state = LoopState::new(12);
         state.configure_explorer_budget(None);
         assert_eq!(state.max_turns, 12);
-        // 缺省（None）按 medium 档：每轮 8 / 每工具 6 / 总 96。
+        // 缺省（None）按 medium 档：每轮 8 / 每工具 6 / 总 128。
         assert_eq!(state.budget.max_calls_per_turn, 8);
         assert_eq!(state.budget.max_calls_per_tool, 6);
-        assert_eq!(state.budget.max_calls_total, 96);
+        assert_eq!(state.budget.max_calls_total, 128);
         assert!(!state.force_final_summary);
     }
 
@@ -1262,7 +1262,7 @@ mod tests {
         let medium = budget_for(SearchBreadth::Medium);
         let thorough = budget_for(SearchBreadth::VeryThorough);
         assert_eq!(quick, (6, 5, 48));
-        assert_eq!(medium, (8, 6, 96));
+        assert_eq!(medium, (8, 6, 128));
         assert_eq!(thorough, (12, 10, 192));
         assert!(quick.0 < medium.0 && medium.0 < thorough.0);
         assert!(quick.2 < medium.2 && medium.2 < thorough.2);

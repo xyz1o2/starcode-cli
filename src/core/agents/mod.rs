@@ -209,8 +209,12 @@ pub const MAX_SUBAGENT_TIME_BUDGET_SECS: u64 = 1500;
 /// 数值原则：
 /// - 轮数、请求数、工具调用数三者互相留余量，不会出现「工具调用没跑完、请求数先撞顶」
 ///   或「轮数还剩、每轮 4 次工具调用就用光了」的提前卡死；
-/// - `quick` 比旧的 12/24/4/3 明显宽松；
-/// - `very_thorough` 足以支撑多位置、多命名变体的调查。
+/// - 轮数必须明显高于「请求数 / 每轮调用」之外的总结余量：最后一轮固定保留给无工具
+///   总结，实际可调工具的轮数是 `max_rounds - 1`；
+/// - `medium` 曾为 16 轮，宽范围调查在 16/40 请求、42–70 次工具调用处先撞轮数上限，
+///   因此抬到 24 轮（约 2 倍工具轮），并保持 `quick < medium < very_thorough` 严格递增；
+/// - `very_thorough` 用于跨子系统 / 全流程追踪，32 轮 / 64 请求 / 192 工具调用，
+///   不会大到失控（`MAX_SUBAGENT_ROUNDS_CAP` 仍为 100）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchBreadthBudget {
     /// 最大轮数（`max_rounds` 上限）。
@@ -238,16 +242,16 @@ pub const EXPLORER_BUDGET_QUICK: SearchBreadthBudget = SearchBreadthBudget {
 };
 
 pub const EXPLORER_BUDGET_MEDIUM: SearchBreadthBudget = SearchBreadthBudget {
-    max_rounds: 16,
+    max_rounds: 24,
     request_budget: 40,
     time_budget_secs: 300,
     max_calls_per_turn: 8,
     max_calls_per_tool: 6,
-    max_calls_total: 96,
+    max_calls_total: 128,
 };
 
 pub const EXPLORER_BUDGET_VERY_THOROUGH: SearchBreadthBudget = SearchBreadthBudget {
-    max_rounds: 24,
+    max_rounds: 32,
     request_budget: 64,
     time_budget_secs: 600,
     max_calls_per_turn: 12,
@@ -290,7 +294,16 @@ pub struct SubAgentHandoff {
     pub status: HandoffStatus,
     pub reason: String,
     /// 子代理给出的最终或部分结论文本；没有可验收结论时为空字符串。
+    ///
+    /// 进入主模型上下文与通知摘要的**有界**版本（超过上限时以 `… (truncated)` 结尾）；
+    /// 被截断时完整原文在 [`Self::partial_result_full`]。
     pub partial_result: String,
+    /// 当 `partial_result` 因长度上限被截断时的完整原文；未截断时为 `None`。
+    ///
+    /// 只写终态记录（`.json` 的 handoff 字段），不进入主模型上下文，
+    /// 保证第 16 轮总结尾部的结论不会因 8K 截断丢失。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_result_full: Option<String>,
     /// 已执行工具摘要（来自子会话 tool 消息，不凭记忆编造）。
     pub evidence: Vec<String>,
     pub unfinished: String,
@@ -347,12 +360,42 @@ impl HandoffStatus {
 
 impl SubAgentHandoff {
     /// 渲染给 main 模型看的自包含状态包文本；绝不把未完成包装成成功。
+    ///
+    /// 结论部分使用**有界** `partial_result`（超过 8K 时带 `… (truncated)` 标记），
+    /// 避免大段文本挤爆主模型上下文；完整原文在 `partial_result_full`，
+    /// 通过 [`Self::render_terminal_package`] 写入终态记录（`.txt`）。
     pub fn render_for_main(&self) -> String {
+        self.render_package(false)
+    }
+
+    /// 写入终态记录（`.txt` 交接包）的版本：结论部分使用**完整**原文。
+    ///
+    /// 与 [`Self::render_for_main`] 的字段结构完全一致，区别只在结论是否截断：
+    /// 用户/`TaskOutput` 读取的落盘文件保留完整结论，主模型上下文与通知摘要
+    /// 仍走 `render_for_main` 的有界版本。
+    pub fn render_terminal_package(&self) -> String {
+        self.render_package(true)
+    }
+
+    fn render_package(&self, use_full_conclusion: bool) -> String {
         let conclusion = if self.partial_result.trim().is_empty() {
             "(none — task did not produce an acceptable conclusion; do NOT treat it as success)"
                 .to_string()
         } else {
-            self.partial_result.clone()
+            let mut text = match (&self.partial_result_full, use_full_conclusion) {
+                (Some(full), true) => full.clone(),
+                _ => self.partial_result.clone(),
+            };
+            if let Some(full) = &self.partial_result_full {
+                if !use_full_conclusion {
+                    text.push_str(&format!(
+                        "\n\n[Summary truncated to {} chars; full conclusion ({} chars) is stored in the terminal record field `partial_result_full`.]",
+                        self.partial_result.chars().count(),
+                        full.chars().count()
+                    ));
+                }
+            }
+            text
         };
         let evidence = if self.evidence.is_empty() {
             "(no completed tool evidence recorded)".to_string()
@@ -434,6 +477,10 @@ impl SubAgentHandoff {
             out.push_str(
                 "*No final conclusion was produced — do not treat this run as successful.*\n",
             );
+        } else if let Some(full) = &self.partial_result_full {
+            // 详情页给用户看完整结论；主模型上下文仍只看 `partial_result` 的有界版本。
+            out.push_str(full);
+            out.push('\n');
         } else {
             out.push_str(&self.partial_result);
             out.push('\n');
@@ -591,6 +638,7 @@ mod tests {
             status: HandoffStatus::MaxTurns,
             reason: "Max turns reached".into(),
             partial_result: "Found one gap".into(),
+            partial_result_full: None,
             evidence: Vec::new(),
             unfinished: "One subsystem remains".into(),
             next_step:

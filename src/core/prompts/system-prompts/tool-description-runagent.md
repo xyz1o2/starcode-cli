@@ -14,7 +14,7 @@ Launch a specialized agent for a distinct, multi-step task. Each agent type has 
 - `editor`: targeted code edits
 - `code_reviewer`: reviewing code changes
 
-**Search breadth** (`search_breadth`, explorer only; default `medium`): `quick` 10 turns/24 requests/180s/6 per turn/5 per tool/48 total; `medium` 16/40/300s/8/6/96; `very_thorough` 24/64/600s/12/10/192; other types ignore it.
+**Search breadth** (`search_breadth`, explorer only; default `medium`): `quick` 10 turns/24 requests/180s/6 per turn/5 per tool/48 total (a single file, symbol, or one lookup); `medium` 24/40/300s/8/6/128 (a bounded question across a few files); `very_thorough` 32/64/600s/12/10/192 (a wide cross-subsystem, end-to-end flow, or whole-pipeline investigation); other types ignore it. Pass `very_thorough` explicitly for a broad survey that spans several subsystems instead of relying on the default.
 
 **Params**: `prompt` (required, self-contained brief), `context` and `scope` (optional; delivered with the task), a short task description (3–5 words), `subagent_type`, `background`, `search_breadth` (explorer only), model, effort, `name`, `resume`, `max_rounds`, `time_budget_secs`.
 
