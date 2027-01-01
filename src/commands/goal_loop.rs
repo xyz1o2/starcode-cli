@@ -168,26 +168,13 @@ async fn start_goal_loop(
 
     let next_time = crate::commands::loop_cmd::format_ts(task.next_run_at);
     let sid = crate::commands::parity::short_id(&goal_id);
-    Ok(format!(
-        "已创建 goal-loop\n\n\
-         - 名称: `{}`\n\
-         - 目标: **{}** (`{}`)\n\
-         - 节奏: 每 {} 分钟 · 最多 {} 轮\n\
-         - 下次触发: {}\n\n\
-         收口方式（任一即停）：\n\
-         - 目标完成 → `/goal done {}`，下一轮自动结束（`goal_completed`）\n\
-         - 手动移除 → `/goal-loop stop {}`\n\
-         - 跑满 {} 轮自动停（`max_iterations`）",
-        task.name,
-        goal_title,
-        sid,
-        task.interval_minutes,
-        task.max_iterations,
-        next_time,
-        sid,
-        task.name,
-        task.max_iterations
-    ))
+    Ok(crate::core::i18n::t1("cmd.goal_loop.created")
+        .replace("{name}", &task.name)
+        .replace("{goal}", &goal_title)
+        .replace("{id}", &sid)
+        .replace("{interval}", &task.interval_minutes.to_string())
+        .replace("{max_iterations}", &task.max_iterations.to_string())
+        .replace("{next_time}", &next_time))
 }
 
 async fn render_goal_loops(cwd: &std::path::Path) -> LoopOutput {
@@ -196,13 +183,11 @@ async fn render_goal_loops(cwd: &std::path::Path) -> LoopOutput {
         .map_err(|e| format!("Failed to list goal loops: {}", e))?;
 
     if tasks.is_empty() {
-        return Ok(
-            "当前没有 goal-loop。使用 `/goal-loop start <goal | title>`（或先用 `/goal <title>` 建目标）。".to_string(),
-        );
+        return Ok(crate::core::i18n::t1("cmd.goal_loop.empty"));
     }
 
     let now = chrono::Utc::now().timestamp();
-    let mut lines = vec!["# /goal-loop 任务列表\n".to_string()];
+    let mut lines = vec![crate::core::i18n::t1("cmd.goal_loop.list_title")];
     for t in &tasks {
         let (state, extra) = if t.finished {
             (
@@ -213,11 +198,12 @@ async fn render_goal_loops(cwd: &std::path::Path) -> LoopOutput {
             let in_minutes = ((t.next_run_at - now).max(0) as f64 / 60.0).ceil() as i64;
             (
                 "running".to_string(),
-                format!(
-                    "\n  - next: {} (约 {} 分钟后)",
-                    crate::commands::loop_cmd::format_ts(t.next_run_at),
-                    in_minutes
-                ),
+                crate::core::i18n::t1("cmd.goal_loop.next_run")
+                    .replace(
+                        "{time}",
+                        &crate::commands::loop_cmd::format_ts(t.next_run_at),
+                    )
+                    .replace("{minutes}", &in_minutes.to_string()),
             )
         };
         lines.push(format!(
@@ -234,7 +220,7 @@ async fn render_goal_loops(cwd: &std::path::Path) -> LoopOutput {
         ));
     }
     lines.push(String::new());
-    lines.push("`/goal-loop stop <name>` 移除；`/goal done <id>` 完成目标并自动收口。".to_string());
+    lines.push(crate::core::i18n::t1("cmd.goal_loop.list_footer"));
     Ok(lines.join("\n"))
 }
 
@@ -244,12 +230,9 @@ async fn stop_goal_loop(cwd: &std::path::Path, name: &str) -> LoopOutput {
         .map_err(|e| format!("Failed to remove goal loop: {}", e))?;
 
     if removed {
-        Ok(format!("已删除 goal-loop `{}`", name))
+        Ok(crate::core::i18n::t1("cmd.goal_loop.removed").replace("{name}", name))
     } else {
-        Ok(format!(
-            "未找到 goal-loop `{}`（`/goal-loop list` 查看）",
-            name
-        ))
+        Ok(crate::core::i18n::t1("cmd.goal_loop.not_found").replace("{name}", name))
     }
 }
 
@@ -448,14 +431,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_list_explains_how_to_start() {
+        crate::core::i18n::reset_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let out = run_in(dir.path(), GoalLoopCommand::List).await.unwrap();
-        assert!(out.contains("当前没有 goal-loop"), "{out}");
+        assert!(out.contains("No goal-loops yet"), "{out}");
         assert!(out.contains("/goal-loop start"), "{out}");
     }
 
     #[tokio::test]
     async fn starting_with_an_id_prefix_binds_that_goal() {
+        crate::core::i18n::reset_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let id = "11111111-2222-3333-4444-555555555555";
         seed_goals(
@@ -466,7 +451,7 @@ mod tests {
         let out = run_in(dir.path(), start("1111", 5, 10)).await.unwrap();
         assert!(out.contains("Ship the parser"), "{out}");
         assert!(out.contains("`11111111`"), "{out}");
-        assert!(out.contains("每 5 分钟"), "{out}");
+        assert!(out.contains("every 5 min"), "{out}");
         assert!(out.contains("`/goal done 11111111`"), "{out}");
 
         let tasks = crate::core::loops::list_goal_loops(dir.path())
@@ -479,10 +464,11 @@ mod tests {
 
     #[tokio::test]
     async fn starting_without_a_match_creates_a_new_goal() {
+        crate::core::i18n::reset_for_tests();
         let dir = tempfile::tempdir().unwrap();
 
         let out = run_in(dir.path(), start("Write", 3, 4)).await.unwrap();
-        assert!(out.contains("已创建 goal-loop"), "{out}");
+        assert!(out.contains("Created goal-loop"), "{out}");
 
         // 新 goal 已经写进 goals.json，能被下一次 start 重复绑定。
         let goals_file = dir.path().join(".star").join("goals.json");
@@ -523,6 +509,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_second_loop_on_the_same_title_gets_a_suffix() {
+        crate::core::i18n::reset_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let first = run_in(dir.path(), start("Ship the parser", 5, 10))
             .await
@@ -530,19 +517,20 @@ mod tests {
         let second = run_in(dir.path(), start("Ship the parser", 5, 10))
             .await
             .unwrap();
-        assert!(first.contains("名称: `Ship-the-parser`"), "{first}");
+        assert!(first.contains("- name: `Ship-the-parser`"), "{first}");
         assert!(second.contains("-2`"), "{second}");
     }
 
     #[tokio::test]
     async fn a_stored_loop_shows_up_in_the_list() {
+        crate::core::i18n::reset_for_tests();
         let dir = tempfile::tempdir().unwrap();
         run_in(dir.path(), start("Ship the parser", 7, 6))
             .await
             .unwrap();
 
         let listed = run_in(dir.path(), GoalLoopCommand::List).await.unwrap();
-        assert!(listed.starts_with("# /goal-loop 任务列表"), "{listed}");
+        assert!(listed.starts_with("# /goal-loop tasks"), "{listed}");
         assert!(listed.contains("`Ship-the-parser` [running]"), "{listed}");
         assert!(listed.contains("iteration 0/6"), "{listed}");
         assert!(listed.contains("every: 7 min"), "{listed}");
@@ -550,6 +538,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_reports_whether_the_loop_existed() {
+        crate::core::i18n::reset_for_tests();
         let dir = tempfile::tempdir().unwrap();
         run_in(dir.path(), start("Ship the parser", 5, 10))
             .await
@@ -564,7 +553,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            removed.contains("已删除 goal-loop `Ship-the-parser`"),
+            removed.contains("Removed goal-loop `Ship-the-parser`"),
             "{removed}"
         );
 
@@ -576,7 +565,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(again.contains("未找到 goal-loop"), "{again}");
+        assert!(
+            again.contains("goal-loop `ship-the-parser` not found"),
+            "{again}"
+        );
     }
 
     // ── 调度语义 ─────────────────────────────────────────────────────────

@@ -43,11 +43,9 @@ pub(crate) async fn execute_remote_command_in(
                 .await
                 .map_err(|e| format!("failed to read remote inbox: {}", e))?;
 
-            let msg = format!(
-                "Remote Control 状态\n\n- inbox: {}\n- queued: {}",
-                path.display(),
-                queued
-            );
+            let msg = crate::core::i18n::t1("cmd.remote.status")
+                .replace("{inbox}", &path.display().to_string())
+                .replace("{queued}", &queued.to_string());
             ctx.state
                 .chat_history
                 .push(crate::types::ChatEntry::assistant(msg).with_streaming(false));
@@ -63,12 +61,10 @@ pub(crate) async fn execute_remote_command_in(
                 .await
                 .map_err(|e| format!("failed to read remote inbox: {}", e))?;
 
-            let out = format!(
-                "已写入 remote inbox\n\n- message: {}\n- source: {}\n- queued: {}",
-                msg,
-                source.unwrap_or_else(|| "-".to_string()),
-                queued
-            );
+            let out = crate::core::i18n::t1("cmd.remote.queued")
+                .replace("{message}", &msg)
+                .replace("{source}", &source.unwrap_or_else(|| "-".to_string()))
+                .replace("{queued}", &queued.to_string());
             ctx.state
                 .chat_history
                 .push(crate::types::ChatEntry::assistant(out).with_streaming(false));
@@ -91,11 +87,9 @@ pub(crate) async fn execute_remote_command_in(
                 .await
                 .map_err(|e| format!("failed to drain remote inbox: {}", e))?;
 
-            let mut lines = vec![format!(
-                "已消费 remote inbox: accepted={}, rejected={}",
-                drained.accepted.len(),
-                drained.rejected.len()
-            )];
+            let mut lines = vec![crate::core::i18n::t1("cmd.remote.drained")
+                .replace("{accepted}", &drained.accepted.len().to_string())
+                .replace("{rejected}", &drained.rejected.len().to_string())];
             for req in drained.accepted.iter().take(10) {
                 lines.push(format!(
                     "- [{}] {}",
@@ -108,16 +102,19 @@ pub(crate) async fn execute_remote_command_in(
                 ));
             }
             if drained.accepted.len() > 10 {
-                lines.push(format!("- ... 其余 {} 条省略", drained.accepted.len() - 10));
+                lines.push(
+                    crate::core::i18n::t1("cmd.remote.more_omitted")
+                        .replace("{count}", &(drained.accepted.len() - 10).to_string()),
+                );
             }
             for err in drained.rejected.iter().take(5) {
                 lines.push(format!("- rejected: {}", err));
             }
             if drained.rejected.len() > 5 {
-                lines.push(format!(
-                    "- ... 其余 {} 条错误省略",
-                    drained.rejected.len() - 5
-                ));
+                lines.push(
+                    crate::core::i18n::t1("cmd.remote.more_errors_omitted")
+                        .replace("{count}", &(drained.rejected.len() - 5).to_string()),
+                );
             }
 
             ctx.state
@@ -162,10 +159,11 @@ mod tests {
 
     #[tokio::test]
     async fn status_reports_an_empty_inbox_without_creating_it() {
+        crate::core::i18n::reset_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let out = run_in(dir.path(), RemoteCommand::Status).await.unwrap();
 
-        assert!(out.contains("Remote Control 状态"), "{out}");
+        assert!(out.contains("Remote Control status"), "{out}");
         assert!(out.contains("- queued: 0"), "{out}");
         assert!(out.contains("inbox.jsonl"), "{out}");
         // 只读命令不该顺手建目录
@@ -280,9 +278,10 @@ mod tests {
         }
         std::fs::write(&path, content).unwrap();
 
+        crate::core::i18n::reset_for_tests();
         let out = run_in(dir.path(), RemoteCommand::Drain).await.unwrap();
         assert!(out.contains("accepted=12, rejected=0"), "{out}");
-        assert!(out.contains("其余 2 条省略"), "{out}");
+        assert!(out.contains("- ... 2 more omitted"), "{out}");
         assert!(!out.contains("m11"), "{out}");
     }
 }

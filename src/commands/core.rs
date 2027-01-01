@@ -481,9 +481,30 @@ mod tests {
 
     /// `/status` 是用户被告知"这次启动到底读了哪些配置"的唯一地方，
     /// 段标题与四个 settings 源一个都不能少。
+    /// 测试期间切到中文界面，drop 时复位为英文。
+    struct ZhCnLanguageGuard;
+    impl ZhCnLanguageGuard {
+        fn enter() -> Self {
+            let root = tempfile::tempdir().expect("tempdir");
+            crate::core::i18n::reload_for_language(
+                crate::core::i18n::UiLanguage::ZhCN,
+                root.path(),
+            )
+            .expect("load zh-CN dictionary");
+            Self
+        }
+    }
+    impl Drop for ZhCnLanguageGuard {
+        fn drop(&mut self) {
+            crate::core::i18n::reset_for_tests();
+        }
+    }
+
     #[tokio::test]
     async fn status_reports_state_and_every_setting_source() {
         let mut state = crate::ui::state::ChatState::test_fixture();
+        // test_fixture() 会把 i18n 复位成英文；语言要在它之后切换。
+        let _language = ZhCnLanguageGuard::enter();
         state.current_model = "claude-sonnet-5-5".to_string();
         state.approval_mode = crate::types::ApprovalMode::Plan;
         state.git_branch = Some("dev-m".to_string());
@@ -525,6 +546,8 @@ mod tests {
     #[tokio::test]
     async fn status_degrades_gracefully_without_usage_or_git() {
         let mut state = crate::ui::state::ChatState::test_fixture();
+        // test_fixture() 会把 i18n 复位成英文；语言要在它之后切换。
+        let _language = ZhCnLanguageGuard::enter();
         state.current_model.clear();
         state.token_usage = None;
         state.git_branch = None;
@@ -617,15 +640,15 @@ pub async fn exit(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult 
 
 pub async fn status(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     let mut lines: Vec<String> = Vec::new();
-    lines.push("# 应用状态\n".to_string());
+    lines.push(crate::core::i18n::t1("cmd.status.title"));
 
     // 模型
     let model = if ctx.state.current_model.is_empty() {
-        "未设置"
+        crate::core::i18n::t1("cmd.status.model.unset")
     } else {
-        &ctx.state.current_model
+        ctx.state.current_model.clone()
     };
-    lines.push(format!("**模型:** {}", model));
+    lines.push(crate::core::i18n::t1("cmd.status.model").replace("{model}", &model));
 
     // Token 用量
     if let Some(usage) = &ctx.state.token_usage {
@@ -646,53 +669,71 @@ pub async fn status(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResul
         } else {
             0.0
         };
-        lines.push(format!(
-            "**Token:** prompt={}, completion={}, total={} (上下文 {:.1}%)",
-            usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, pct
-        ));
+        lines.push(
+            crate::core::i18n::t1("cmd.status.token")
+                .replace("{prompt}", &usage.prompt_tokens.to_string())
+                .replace("{completion}", &usage.completion_tokens.to_string())
+                .replace("{total}", &usage.total_tokens.to_string())
+                .replace("{pct}", &format!("{pct:.1}")),
+        );
     } else {
-        lines.push("**Token:** 暂无数据".to_string());
+        lines.push(crate::core::i18n::t1("cmd.status.token.empty"));
     }
 
     // 对话轮次
     let msg_count = ctx.state.chat_history.len();
-    lines.push(format!("**对话消息:** {} 条", msg_count));
+    lines.push(
+        crate::core::i18n::t1("cmd.status.messages").replace("{count}", &msg_count.to_string()),
+    );
 
     // 处理状态
     if ctx.state.is_processing {
-        lines.push("**状态:** 处理中".to_string());
+        lines.push(crate::core::i18n::t1("cmd.status.state.processing"));
     } else if ctx.state.is_streaming {
-        lines.push("**状态:** 流式输出中".to_string());
+        lines.push(crate::core::i18n::t1("cmd.status.state.streaming"));
     } else {
-        lines.push("**状态:** 空闲".to_string());
+        lines.push(crate::core::i18n::t1("cmd.status.state.idle"));
     }
 
     // Git
     if let Some(branch) = &ctx.state.git_branch {
-        let status_str = ctx.state.git_status.as_deref().unwrap_or("未知");
-        lines.push(format!("**Git:** {} ({})", branch, status_str));
+        let status_str = ctx
+            .state
+            .git_status
+            .clone()
+            .unwrap_or_else(|| crate::core::i18n::t1("cmd.status.git.unknown"));
+        lines.push(
+            crate::core::i18n::t1("cmd.status.git")
+                .replace("{branch}", branch)
+                .replace("{status}", &status_str),
+        );
     } else {
-        lines.push("**Git:** 无仓库".to_string());
+        lines.push(crate::core::i18n::t1("cmd.status.git.none"));
     }
 
-    // 审批模式
-    let mode = ctx.state.approval_mode.label_zh();
-    lines.push(format!("**审批模式:** {}", mode));
+    // 审批模式（按界面语言选择标签；英文界面不再出现中文）
+    let mode = match ctx.state.approval_mode {
+        crate::types::ApprovalMode::Default => crate::core::i18n::t1("ui.mode.default"),
+        crate::types::ApprovalMode::AcceptEdits => crate::core::i18n::t1("ui.mode.accept_edits"),
+        crate::types::ApprovalMode::Plan => crate::core::i18n::t1("ui.mode.plan"),
+        crate::types::ApprovalMode::BypassPermissions => crate::core::i18n::t1("ui.mode.bypass"),
+        crate::types::ApprovalMode::DontAsk => crate::core::i18n::t1("ui.mode.dont_ask"),
+        crate::types::ApprovalMode::Auto => crate::core::i18n::t1("ui.mode.auto"),
+    };
+    lines.push(crate::core::i18n::t1("cmd.status.approval_mode").replace("{mode}", &mode));
 
     // 沙箱
-    lines.push(format!(
-        "**沙箱:** {}",
-        if ctx.state.sandbox_enabled {
-            "启用"
-        } else {
-            "禁用"
-        }
-    ));
+    let sandbox = if ctx.state.sandbox_enabled {
+        crate::core::i18n::t1("cmd.status.sandbox.enabled")
+    } else {
+        crate::core::i18n::t1("cmd.status.sandbox.disabled")
+    };
+    lines.push(crate::core::i18n::t1("cmd.status.sandbox").replace("{state}", &sandbox));
 
     // 语言
-    lines.push(format!(
-        "**界面语言:** {}",
-        crate::core::i18n::current_language().as_code()
+    lines.push(crate::core::i18n::t1("cmd.status.language").replace(
+        "{language}",
+        crate::core::i18n::current_language().as_code(),
     ));
 
     // 提供商会话数
@@ -700,7 +741,10 @@ pub async fn status(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResul
         .load()
         .await
     {
-        lines.push(format!("**已配置供应商:** {} 个", store.providers.len()));
+        lines.push(
+            crate::core::i18n::t1("cmd.status.providers")
+                .replace("{count}", &store.providers.len().to_string()),
+        );
     }
 
     lines.extend(setting_sources_section(ctx.state));
@@ -748,7 +792,10 @@ fn setting_sources_section(state: &crate::ui::state::ChatState) -> Vec<String> {
         ),
     ];
 
-    let mut out = vec![String::new(), "**Setting sources**".to_string()];
+    let mut out = vec![
+        String::new(),
+        crate::core::i18n::t1("cmd.status.setting_sources.title"),
+    ];
     let mut any = false;
     for (scope, path, owns) in sources {
         let exists = path.exists();
@@ -757,31 +804,35 @@ fn setting_sources_section(state: &crate::ui::state::ChatState) -> Vec<String> {
             "- [{}] `{}`{} — {}",
             scope,
             path.display(),
-            if exists { "" } else { " (missing)" },
+            if exists {
+                String::new()
+            } else {
+                crate::core::i18n::t1("cmd.status.setting_sources.missing")
+            },
             owns
         ));
     }
 
     // 权限规则的来源与数量：与上面的文件清单同一套 `SettingsPermissions`
     let perms = crate::core::policy::SettingsPermissions::from_project(&cwd);
-    out.push(format!(
-        "- 生效的权限规则: allow={} ask={} deny={}",
-        perms.allow.len(),
-        perms.ask.len(),
-        perms.deny.len()
-    ));
+    out.push(
+        crate::core::i18n::t1("cmd.status.setting_sources.permissions")
+            .replace("{allow}", &perms.allow.len().to_string())
+            .replace("{ask}", &perms.ask.len().to_string())
+            .replace("{deny}", &perms.deny.len().to_string()),
+    );
     if perms.default_mode.is_some() {
-        out.push(format!(
-            "- settings `defaultMode`: `{}`（本次启动：{}）",
-            perms.default_mode.as_deref().unwrap_or(""),
-            state
-                .current_status_line
-                .as_deref()
-                .unwrap_or("以状态栏为准"),
-        ));
+        let launch = state.current_status_line.clone().unwrap_or_else(|| {
+            crate::core::i18n::t1("cmd.status.setting_sources.default_mode.fallback")
+        });
+        out.push(
+            crate::core::i18n::t1("cmd.status.setting_sources.default_mode")
+                .replace("{mode}", perms.default_mode.as_deref().unwrap_or(""))
+                .replace("{launch}", &launch),
+        );
     }
     if !any {
-        out.push("- 提示：没有任何配置文件存在，所有行为走内置默认值。".to_string());
+        out.push(crate::core::i18n::t1("cmd.status.setting_sources.none"));
     }
 
     out

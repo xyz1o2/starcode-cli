@@ -183,10 +183,10 @@ async fn plugin_list(ctx: CommandContext<'_>, cwd: &std::path::Path) -> CommandR
                 lines.push(format!("  - warning: {}", trim_line(warning)));
             }
             if p.runtime_warnings.len() > 6 {
-                lines.push(format!(
-                    "  - warning: ... 还有 {} 条",
-                    p.runtime_warnings.len() - 6
-                ));
+                lines.push(
+                    crate::core::i18n::t1("cmd.plugin.warning_more_indented")
+                        .replace("{count}", &(p.runtime_warnings.len() - 6).to_string()),
+                );
             }
         }
     }
@@ -208,7 +208,7 @@ async fn plugin_inspect(
 
     let msg = match plugin {
         Some(plugin) => render_plugin_detail(&plugin),
-        None => format!("未找到插件 `{}`", name),
+        None => crate::core::i18n::t1("cmd.plugin.not_found").replace("{name}", &name),
     };
 
     ctx.state
@@ -231,8 +231,10 @@ async fn plugin_validate(
                 Some(plugin) => vec![plugin],
                 None => {
                     ctx.state.chat_history.push(
-                        crate::types::ChatEntry::assistant(format!("未找到插件 `{}`", name))
-                            .with_streaming(false),
+                        crate::types::ChatEntry::assistant(
+                            crate::core::i18n::t1("cmd.plugin.not_found").replace("{name}", &name),
+                        )
+                        .with_streaming(false),
                     );
                     return Ok(());
                 }
@@ -290,7 +292,7 @@ async fn plugin_install(
 
     let entry = if is_local_source {
         if git_ref.is_some() {
-            return Err("`--ref` 仅适用于 git 源安装".to_string());
+            return Err(crate::core::i18n::t1("cmd.plugin.ref_requires_git_source"));
         }
         crate::core::plugins::install_plugin_local(
             cwd,
@@ -317,32 +319,39 @@ async fn plugin_install(
         .await
         .map_err(|e| format!("failed to inspect plugin runtime: {}", e))?;
 
-    let msg = format!(
-        "插件安装完成\n\n- name: `{}`\n- type: {}\n- source: {}\n- ref: {}\n- runtime: {}{}{}",
-        entry.name,
-        entry.install_type,
-        entry.source,
-        git_ref.unwrap_or_else(|| "-".to_string()),
-        match inspection.as_ref() {
-            Some(plugin) => describe_runtime_status(plugin),
-            None => "unknown".to_string(),
-        },
-        summarize_lifecycle_result(
-            crate::core::plugins::run_plugin_lifecycle_for_plugin(
-                cwd,
-                &entry.name,
-                crate::core::plugins::PluginLifecycleStage::Init,
-            )
-            .await
-            .ok()
-            .as_deref(),
-            "init",
-        ),
-        inspection
-            .as_ref()
-            .map(summarize_runtime_warnings)
-            .unwrap_or_default()
-    );
+    let msg = crate::core::i18n::t1("cmd.plugin.install_complete")
+        .replace("{name}", &entry.name)
+        .replace("{type}", &entry.install_type)
+        .replace("{source}", &entry.source)
+        .replace("{ref}", &git_ref.unwrap_or_else(|| "-".to_string()))
+        .replace(
+            "{runtime}",
+            &match inspection.as_ref() {
+                Some(plugin) => describe_runtime_status(plugin),
+                None => "unknown".to_string(),
+            },
+        )
+        .replace(
+            "{lifecycle}",
+            &summarize_lifecycle_result(
+                crate::core::plugins::run_plugin_lifecycle_for_plugin(
+                    cwd,
+                    &entry.name,
+                    crate::core::plugins::PluginLifecycleStage::Init,
+                )
+                .await
+                .ok()
+                .as_deref(),
+                "init",
+            ),
+        )
+        .replace(
+            "{warnings}",
+            &inspection
+                .as_ref()
+                .map(summarize_runtime_warnings)
+                .unwrap_or_default(),
+        );
     let _ = ctx
         .agent_tx
         .send(crate::runtime::messages::AgentRequest::PluginToolsRefresh)
@@ -370,13 +379,14 @@ async fn plugin_remove(
         .map_err(|e| format!("failed to remove plugin: {}", e))?;
 
     let msg = if removed {
-        format!(
-            "已删除插件 `{}`{}",
-            name,
-            summarize_lifecycle_result(shutdown_results.as_deref(), "shutdown")
-        )
+        crate::core::i18n::t1("cmd.plugin.removed")
+            .replace("{name}", &name)
+            .replace(
+                "{lifecycle}",
+                &summarize_lifecycle_result(shutdown_results.as_deref(), "shutdown"),
+            )
     } else {
-        format!("未找到插件 `{}`", name)
+        crate::core::i18n::t1("cmd.plugin.not_found").replace("{name}", &name)
     };
 
     if removed {
@@ -403,8 +413,10 @@ async fn plugin_enable(
 
     let Some(updated) = updated else {
         ctx.state.chat_history.push(
-            crate::types::ChatEntry::assistant(format!("未找到插件 `{}`", name))
-                .with_streaming(false),
+            crate::types::ChatEntry::assistant(
+                crate::core::i18n::t1("cmd.plugin.not_found").replace("{name}", &name),
+            )
+            .with_streaming(false),
         );
         return Ok(());
     };
@@ -425,32 +437,43 @@ async fn plugin_enable(
     };
 
     let msg = if updated.changed {
-        format!(
-            "已启用插件 `{}`\n\n- runtime: {}{}{}",
-            name,
-            inspection
-                .as_ref()
-                .map(describe_runtime_status)
-                .unwrap_or_else(|| "unknown".to_string()),
-            summarize_lifecycle_result(init_results.as_deref(), "init"),
-            inspection
-                .as_ref()
-                .map(summarize_runtime_warnings)
-                .unwrap_or_default()
-        )
+        crate::core::i18n::t1("cmd.plugin.enabled")
+            .replace("{name}", &name)
+            .replace(
+                "{runtime}",
+                &inspection
+                    .as_ref()
+                    .map(describe_runtime_status)
+                    .unwrap_or_else(|| "unknown".to_string()),
+            )
+            .replace(
+                "{lifecycle}",
+                &summarize_lifecycle_result(init_results.as_deref(), "init"),
+            )
+            .replace(
+                "{warnings}",
+                &inspection
+                    .as_ref()
+                    .map(summarize_runtime_warnings)
+                    .unwrap_or_default(),
+            )
     } else {
-        format!(
-            "ℹ插件 `{}` 已经是启用状态\n\n- runtime: {}{}",
-            name,
-            inspection
-                .as_ref()
-                .map(describe_runtime_status)
-                .unwrap_or_else(|| "unknown".to_string()),
-            inspection
-                .as_ref()
-                .map(summarize_runtime_warnings)
-                .unwrap_or_default()
-        )
+        crate::core::i18n::t1("cmd.plugin.already_enabled")
+            .replace("{name}", &name)
+            .replace(
+                "{runtime}",
+                &inspection
+                    .as_ref()
+                    .map(describe_runtime_status)
+                    .unwrap_or_else(|| "unknown".to_string()),
+            )
+            .replace(
+                "{warnings}",
+                &inspection
+                    .as_ref()
+                    .map(summarize_runtime_warnings)
+                    .unwrap_or_default(),
+            )
     };
 
     let _ = ctx
@@ -531,20 +554,19 @@ async fn plugin_run(
     let result = crate::core::plugins::execute_plugin_command(cwd, &command, &args).await?;
 
     let msg = match result {
-        None => format!("未找到插件命令 `{}`", command),
+        None => crate::core::i18n::t1("cmd.plugin.command_not_found").replace("{name}", &command),
         Some(result) => {
-            let mut lines = vec![format!(
-                " 插件命令 `/{}`（来自 `{}`）{}",
-                result.command_name,
-                result.plugin_name,
-                if result.timed_out {
-                    " — 已超时".to_string()
-                } else if let Some(code) = result.exit_code {
-                    format!(" — exit {}", code)
-                } else {
-                    String::new()
-                }
-            )];
+            let status = if result.timed_out {
+                crate::core::i18n::t1("cmd.plugin.command_timed_out")
+            } else if let Some(code) = result.exit_code {
+                format!(" — exit {}", code)
+            } else {
+                String::new()
+            };
+            let mut lines = vec![crate::core::i18n::t1("cmd.plugin.command_header")
+                .replace("{command}", &result.command_name)
+                .replace("{plugin}", &result.plugin_name)
+                .replace("{status}", &status)];
             if !result.stdout.is_empty() {
                 lines.push(String::new());
                 lines.push("```".to_string());
@@ -708,20 +730,23 @@ async fn plugin_disable(
 
     let Some(updated) = updated else {
         ctx.state.chat_history.push(
-            crate::types::ChatEntry::assistant(format!("未找到插件 `{}`", name))
-                .with_streaming(false),
+            crate::types::ChatEntry::assistant(
+                crate::core::i18n::t1("cmd.plugin.not_found").replace("{name}", &name),
+            )
+            .with_streaming(false),
         );
         return Ok(());
     };
 
     let msg = if updated.changed {
-        format!(
-            "已禁用插件 `{}`{}",
-            name,
-            summarize_lifecycle_result(shutdown_results.as_deref(), "shutdown")
-        )
+        crate::core::i18n::t1("cmd.plugin.disabled")
+            .replace("{name}", &name)
+            .replace(
+                "{lifecycle}",
+                &summarize_lifecycle_result(shutdown_results.as_deref(), "shutdown"),
+            )
     } else {
-        format!("ℹ插件 `{}` 已经是禁用状态", name)
+        crate::core::i18n::t1("cmd.plugin.already_disabled").replace("{name}", &name)
     };
 
     let _ = ctx
@@ -1040,12 +1065,12 @@ fn render_plugin_validation_report(
     lines.push(String::new());
     lines.push("## Result".to_string());
     if problem_plugins.is_empty() {
-        lines.push("- 未发现 runtime 问题。".to_string());
+        lines.push(crate::core::i18n::t1("cmd.plugin.validation.clean"));
         return lines.join("\n");
     }
 
-    lines.push("- 发现 runtime 问题，建议优先处理 `error`，再处理 `warning`。".to_string());
-    lines.push("- 可继续运行 `/plugin inspect <name>` 查看单插件详细结构。".to_string());
+    lines.push(crate::core::i18n::t1("cmd.plugin.validation.problems"));
+    lines.push(crate::core::i18n::t1("cmd.plugin.validation.inspect_hint"));
 
     lines.push(String::new());
     lines.push("## Problems".to_string());
@@ -1128,10 +1153,10 @@ fn summarize_runtime_warnings(plugin: &crate::core::plugins::ResolvedPlugin) -> 
         lines.push(format!("- warning: {}", trim_line(warning)));
     }
     if plugin.runtime_warnings.len() > 4 {
-        lines.push(format!(
-            "- warning: ... 还有 {} 条",
-            plugin.runtime_warnings.len() - 4
-        ));
+        lines.push(
+            crate::core::i18n::t1("cmd.plugin.warning_more")
+                .replace("{count}", &(plugin.runtime_warnings.len() - 4).to_string()),
+        );
     }
     lines.join("\n")
 }
@@ -1270,11 +1295,29 @@ mod tests {
     /// 全部健康时不该出现空的 Problems 小节 —— 空标题会让用户以为输出被截断了。
     #[test]
     fn a_clean_validation_report_says_so_and_is_scoped_by_name() {
+        crate::core::i18n::reset_for_tests();
         let report = render_plugin_validation_report(&[plugin("demo")], Some("demo"));
         assert!(report.starts_with("# Plugin Validation `demo`"), "{report}");
         assert!(report.contains("- plugins_with_errors: 0"), "{report}");
-        assert!(report.contains("未发现 runtime 问题"), "{report}");
+        assert!(report.contains("- No runtime issues found."), "{report}");
         assert!(!report.contains("## Problems"), "{report}");
+    }
+
+    /// 中文界面下同一份报告走 zh-CN 词典。
+    #[test]
+    fn a_clean_validation_report_is_localized_in_chinese() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::core::i18n::reset_for_tests();
+            }
+        }
+        let _reset = Reset;
+        let root = tempfile::tempdir().unwrap();
+        crate::core::i18n::reload_for_language(crate::core::i18n::UiLanguage::ZhCN, root.path())
+            .unwrap();
+        let report = render_plugin_validation_report(&[plugin("demo")], Some("demo"));
+        assert!(report.contains("- 未发现 runtime 问题。"), "{report}");
     }
 
     #[test]
@@ -1297,6 +1340,7 @@ mod tests {
 
     #[test]
     fn warning_summaries_are_capped_with_a_remainder() {
+        crate::core::i18n::reset_for_tests();
         let mut demo = plugin("demo");
         assert_eq!(summarize_runtime_warnings(&demo), "");
 
@@ -1306,7 +1350,7 @@ mod tests {
         assert!(summary.contains("- warning: w0"), "{summary}");
         assert!(summary.contains("- warning: w3"), "{summary}");
         assert!(!summary.contains("- warning: w4"), "{summary}");
-        assert!(summary.contains("还有 2 条"), "{summary}");
+        assert!(summary.contains("- warning: ... 2 more"), "{summary}");
     }
 
     #[test]
