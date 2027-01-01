@@ -41,6 +41,7 @@
 # 附录 历史归档
 
 - [历史归档说明](archive/README.md)
+- [2027-01-01 硬编码与架构耦合审计（分批）](archive/2027-01-01-hardcoded-audit.zh-CN.md)
 - [2026-12-23 sc-dev-m 功能审查原始记录](archive/2026-12-23-functional-audit.zh-CN.md)
 - [2026-11-16 `.code` 多 Agent、Explore 与 `/poor` 源码考察](archive/2026-11-16-reference-agent-explore-poor.md)
 - [2026-11-17 CCB 问题清单核查](archive/2026-11-17-ccb-issue-verification.md)

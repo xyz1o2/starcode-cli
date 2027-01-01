@@ -10,6 +10,7 @@
 
 ## 归档索引
 
+- [2027-01-01 硬编码与架构耦合审计（分批）](2027-01-01-hardcoded-audit.zh-CN.md)
 - [2026-11-16 `.code` 多 Agent、Explore 与 `/poor` 源码考察](2026-11-16-reference-agent-explore-poor.md)
 - [2026-11-17 CCB 问题清单核查](2026-11-17-ccb-issue-verification.md)
 - [2026-11-21 MCP 与命令补全离线验收](2026-11-21-mcp-completion-offline-validation.md)
