@@ -338,6 +338,7 @@
   "ui.confirm.label.risk": "  Risk: ",
   "ui.confirm.question.proceed": "  Allow this action?",
   "ui.confirm.hint.key_guide": "  ↑/↓ select · Enter confirm · Esc deny · Ctrl+E details",
+  "ui.confirm.one_shot.notice": "This action touched the sensitive-file check, so approval is one-time only and is not saved",
   "ui.confirm.msg.empty_plan": "(empty plan)",
   "ui.confirm.msg.no_diff": "(no differences or replacement not matched)\n",
   "ui.confirm.msg.failed_read": "(failed to read file, cannot generate diff: {0})\n- {1}\n+ {2}",

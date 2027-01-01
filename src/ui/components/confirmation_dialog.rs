@@ -630,10 +630,29 @@ pub fn build_confirmation_card_block(
 
     // 文案里不要再写 "1. " —— option() 自己会加序号和当前项的 `>` 标记，
     // 写了就渲染成 "1. 1. Allow once"（见 confirmation_dialog 的历史截图）。
-    lines.push(option(1, &i18n::t1("ui.confirm.option.once")));
-    lines.push(option(2, &i18n::t1("ui.confirm.option.session")));
-    lines.push(option(3, &i18n::t1("ui.confirm.option.always")));
-    lines.push(option(4, &i18n::t1("ui.confirm.option.deny")));
+    //
+    // 一次性确认（敏感文件门闸命中）不提供「本会话允许」「总是允许」：
+    // 运行时不会保存这两种授权，列出来只会让用户以为「选了没效果」。
+    // 只给「允许一次 / 拒绝」，并在选项上方说明原因。
+    if confirmation.presentation.one_shot_only {
+        for wrapped in crate::ui::utils::text::wrap_detail(
+            i18n::t1("ui.confirm.one_shot.notice").trim(),
+            wrap_width.saturating_sub(2).max(1),
+        ) {
+            lines.push(Line::from(Span::styled(
+                format!("  {wrapped}"),
+                Style::default().fg(theme.warning),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(option(1, &i18n::t1("ui.confirm.option.once")));
+        lines.push(option(2, &i18n::t1("ui.confirm.option.deny")));
+    } else {
+        lines.push(option(1, &i18n::t1("ui.confirm.option.once")));
+        lines.push(option(2, &i18n::t1("ui.confirm.option.session")));
+        lines.push(option(3, &i18n::t1("ui.confirm.option.always")));
+        lines.push(option(4, &i18n::t1("ui.confirm.option.deny")));
+    }
 
     // ── Feedback input (Tab) ──
     //
@@ -1747,6 +1766,106 @@ mod tests {
             .join("\n");
         assert!(review_text.contains("Review answers"), "{review_text}");
         assert!(review_text.contains("Install"), "{review_text}");
+    }
+
+    /// 一次性确认（敏感文件门闸命中）：只有「允许一次 / 拒绝」两个选项，
+    /// 不显示「本会话允许」「总是允许」，并说明原因。
+    #[test]
+    fn one_shot_confirmation_renders_only_once_and_deny_options() {
+        let mut confirmation = conf(
+            ConfirmationType::ShellCommand,
+            ConfirmationDetails::ShellCommand {
+                command: "cat .env".to_string(),
+                working_dir: ".".to_string(),
+                estimated_risk: RiskLevel::Medium,
+                diff_preview: None,
+            },
+        );
+        confirmation.presentation.one_shot_only = true;
+        let theme = test_theme();
+        let lines =
+            build_confirmation_card_block(&confirmation, 80, 1, false, false, false, "", &theme);
+        let rendered = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rendered.contains(&format!("1. {}", i18n::t1("ui.confirm.option.once"))),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("2. {}", i18n::t1("ui.confirm.option.deny"))),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("3. "),
+            "一次性确认不应有第 3 项：{rendered}"
+        );
+        assert!(
+            !rendered.contains("4. "),
+            "一次性确认不应有第 4 项：{rendered}"
+        );
+        assert!(
+            !rendered.contains(&i18n::t1("ui.confirm.option.session")),
+            "一次性确认不应出现「本会话允许」：{rendered}"
+        );
+        assert!(
+            !rendered.contains(&i18n::t1("ui.confirm.option.always")),
+            "一次性确认不应出现「总是允许」：{rendered}"
+        );
+        let notice = i18n::t1("ui.confirm.one_shot.notice");
+        let compact: String = rendered.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let notice_compact: String = notice.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            compact.contains(&notice_compact),
+            "必须说明只能本次允许的原因：{rendered}"
+        );
+        // 2 号选项是「拒绝」，不能是「本会话允许」。
+        let deny_line = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .find(|line| line.contains("2. "))
+            .expect("second option line");
+        assert!(deny_line.contains(&i18n::t1("ui.confirm.option.deny")));
+        assert!(!deny_line.contains(&i18n::t1("ui.confirm.option.session")));
+    }
+
+    /// 非一次性确认仍保持四个选项和原有行为。
+    #[test]
+    fn normal_confirmation_keeps_four_options() {
+        let confirmation = conf(
+            ConfirmationType::ShellCommand,
+            ConfirmationDetails::ShellCommand {
+                command: "cargo build".to_string(),
+                working_dir: ".".to_string(),
+                estimated_risk: RiskLevel::Low,
+                diff_preview: None,
+            },
+        );
+        let lines = build_confirmation_card_block(
+            &confirmation,
+            80,
+            1,
+            false,
+            false,
+            false,
+            "",
+            &test_theme(),
+        );
+        let rendered = lines
+            .iter()
+            .map(crate::ui::utils::text::line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for choice in ["1. ", "2. ", "3. ", "4. "] {
+            assert!(rendered.contains(choice), "{choice} missing: {rendered}");
+        }
+        assert!(rendered.contains(&i18n::t1("ui.confirm.option.session")));
+        assert!(rendered.contains(&i18n::t1("ui.confirm.option.always")));
+        let notice = i18n::t1("ui.confirm.one_shot.notice");
+        assert!(!rendered.contains(notice.trim()));
     }
 
     /// 测试用主题 —— `ThemeManager::new()` 是纯构造（13 套硬编码预设），无需固定。
