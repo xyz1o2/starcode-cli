@@ -28,7 +28,8 @@ struct PluginDeclarativeTool {
 impl PluginDeclarativeTool {
     fn new(spec: ResolvedPluginTool) -> Self {
         let description = if spec.description.trim().is_empty() {
-            format!("插件 `{}` 提供的工具。", spec.plugin_name)
+            crate::core::i18n::t1("tool.plugin.description.default")
+                .replace("{plugin}", &spec.plugin_name)
         } else {
             format!("{} (plugin: {})", spec.description.trim(), spec.plugin_name)
         };
@@ -100,10 +101,9 @@ struct PluginToolInvocation {
 
 impl ToolInvocation for PluginToolInvocation {
     fn get_description(&self) -> String {
-        format!(
-            "执行插件工具 `{}` (plugin: {})",
-            self.spec.name, self.spec.plugin_name
-        )
+        crate::core::i18n::t1("tool.plugin.invocation.description")
+            .replace("{tool}", &self.spec.name)
+            .replace("{plugin}", &self.spec.plugin_name)
     }
 
     fn tool_locations(&self) -> Vec<ToolLocation> {
@@ -336,11 +336,9 @@ impl ToolInvocation for PluginToolInvocation {
                 return Ok(plugin_tool_error_result(
                     &spec,
                     "plugin_tool_timed_out",
-                    format!(
-                        "插件工具 `{}` 超时（{}s）",
-                        spec.name,
-                        plugin_tool_timeout_secs()
-                    ),
+                    crate::core::i18n::t1("tool.plugin.result.timed_out")
+                        .replace("{tool}", &spec.name)
+                        .replace("{seconds}", &plugin_tool_timeout_secs().to_string()),
                     Some(stdout_text),
                     Some(stderr_text),
                 ));
@@ -350,7 +348,8 @@ impl ToolInvocation for PluginToolInvocation {
                 return Ok(plugin_tool_error_result(
                     &spec,
                     "plugin_tool_cancelled",
-                    format!("插件工具 `{}` 已取消", spec.name),
+                    crate::core::i18n::t1("tool.plugin.result.cancelled")
+                        .replace("{tool}", &spec.name),
                     Some(stdout_text),
                     Some(stderr_text),
                 ));
@@ -382,7 +381,7 @@ impl ToolInvocation for PluginToolInvocation {
             } else if !stderr_text.is_empty() {
                 stderr_text.clone()
             } else {
-                format!("插件工具 `{}` 执行完成。", spec.name)
+                crate::core::i18n::t1("tool.plugin.result.completed").replace("{tool}", &spec.name)
             };
 
             Ok(ToolResult {
@@ -438,7 +437,9 @@ fn plugin_tool_confirmation_prompt(spec: &ResolvedPluginTool, params: &Value) ->
                             .join(", "),
                         160,
                     );
-                    format!("{} 项：{}", items.len(), preview)
+                    crate::core::i18n::t1("tool.plugin.confirmation.array_preview")
+                        .replace("{count}", &items.len().to_string())
+                        .replace("{preview}", &preview)
                 }
             }
             Value::Object(fields) => {
@@ -609,5 +610,124 @@ fn plugin_tool_error_result(
             "stdout": stdout,
             "stderr": stderr,
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::i18n::{self, UiLanguage};
+
+    /// 测试会改进程级 i18n 状态：用例串行化并复位，避免污染其它模块的快照。
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LangGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for LangGuard {
+        fn drop(&mut self) {
+            i18n::reset_for_tests();
+        }
+    }
+
+    fn with_language(lang: UiLanguage) -> LangGuard {
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("temp dir");
+        i18n::reload_for_language(lang, dir.path()).expect("reload i18n");
+        LangGuard {
+            _lock: lock,
+            _dir: dir,
+        }
+    }
+
+    fn has_cjk(text: &str) -> bool {
+        text.chars().any(|c| {
+            ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3000}'..='\u{303f}').contains(&c)
+        })
+    }
+
+    fn sample_spec() -> ResolvedPluginTool {
+        ResolvedPluginTool {
+            name: "lookup".to_string(),
+            description: String::new(),
+            input_schema: json!({"type": "object"}),
+            command: "echo".to_string(),
+            args: vec!["ok".to_string()],
+            required_permission: PluginToolPermission::ReadOnly,
+            source: "local".to_string(),
+            plugin_name: "demo".to_string(),
+            working_dir: std::path::PathBuf::from("."),
+            project_root: std::path::PathBuf::from("."),
+        }
+    }
+
+    /// 工具描述、invocation 描述、结果与确认预览在英文界面下不得出现中文。
+    #[test]
+    fn plugin_tool_texts_are_english_in_english_ui() {
+        let _guard = with_language(UiLanguage::En);
+        let tools = build_plugin_declarative_tools(vec![sample_spec()]);
+        let tool = &tools[0];
+        assert_eq!(tool.description(), "Tool provided by plugin `demo`.");
+        let invocation = tool.create_invocation(json!({})).expect("invocation");
+        assert_eq!(
+            invocation.get_description(),
+            "Run plugin tool `lookup` (plugin: demo)"
+        );
+        for text in [
+            i18n::t1("tool.plugin.result.timed_out"),
+            i18n::t1("tool.plugin.result.cancelled"),
+            i18n::t1("tool.plugin.result.completed"),
+        ] {
+            assert!(!has_cjk(&text), "{text}");
+        }
+        let prompt = plugin_tool_confirmation_prompt(&sample_spec(), &json!({"items": [1, 2]}));
+        assert!(prompt.contains("2 item(s): 1, 2"), "{prompt}");
+        assert!(!has_cjk(&prompt), "{prompt}");
+        assert!(!has_cjk(tool.description()), "{}", tool.description());
+        assert!(!has_cjk(&invocation.get_description()));
+    }
+
+    /// 中文界面下保持原有中文文案（插件描述 / 执行完成 / 数组预览）。
+    #[test]
+    fn plugin_tool_texts_stay_chinese_in_chinese_ui() {
+        let _guard = with_language(UiLanguage::ZhCN);
+        let tools = build_plugin_declarative_tools(vec![sample_spec()]);
+        assert_eq!(tools[0].description(), "插件 `demo` 提供的工具。");
+        let invocation = tools[0].create_invocation(json!({})).expect("invocation");
+        assert_eq!(
+            invocation.get_description(),
+            "执行插件工具 `lookup` (plugin: demo)"
+        );
+        assert_eq!(
+            i18n::t1("tool.plugin.result.completed").replace("{tool}", "lookup"),
+            "插件工具 `lookup` 执行完成。"
+        );
+        let prompt = plugin_tool_confirmation_prompt(&sample_spec(), &json!({"items": [1, 2]}));
+        assert!(prompt.contains("2 项：1, 2"), "{prompt}");
+    }
+
+    /// 两种语言下插件工具文案的 key 集合必须一致（直接读仓库里的两份词典）。
+    #[test]
+    fn plugin_tool_dictionaries_have_identical_keys() {
+        fn keys_of(lang: &str, prefix: &str) -> std::collections::BTreeSet<String> {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("i18n")
+                .join(format!("{lang}.json"));
+            let text = std::fs::read_to_string(&path).expect("read dictionary");
+            let json: serde_json::Value = serde_json::from_str(&text).expect("parse dictionary");
+            json.as_object()
+                .expect("dictionary object")
+                .keys()
+                .filter(|key| key.starts_with(prefix))
+                .cloned()
+                .collect()
+        }
+
+        let en = keys_of("en-US", "tool.plugin.");
+        let zh = keys_of("zh-CN", "tool.plugin.");
+        assert_eq!(en, zh);
+        assert!(en.len() >= 6, "{en:?}");
     }
 }

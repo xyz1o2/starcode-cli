@@ -35,26 +35,44 @@ pub async fn lens(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
     let storage = Storage::new(cwd);
     let profile = lens_service::scope_profile();
     let out = match sub {
-        "status" | "" => match lens_service::check_drift(&storage, profile) {
-            Some(d) if d.is_aligned() => "# StarLens status\n\n对齐，无漂移。".to_string(),
-            Some(d) => format!(
-                "# StarLens status\n\n漂移 {} 项\n- stale: {:?}\n- missing: {:?}\n- orphan: {:?}\n- unbaselined: {:?}\n\n运行 `/lens update` 增量重算。",
-                d.total(), d.stale, d.missing, d.orphan, d.unbaselined
-            ),
-            None => "# StarLens status\n\n尚无索引，先运行 `/lens build`。".to_string(),
-        },
-        "update" => match lens_service::update(&storage, profile) {
-            Some(d) if d.is_aligned() => "# StarLens update\n\n本已对齐，无需重算。".to_string(),
-            Some(d) => format!(
-                "# StarLens update\n\n已增量重算 {} 项（stale {} / unbaselined {} 刷新，missing {} / orphan {} 清理）。",
-                d.total(), d.stale.len(), d.unbaselined.len(), d.missing.len(), d.orphan.len()
-            ),
-            None => "# StarLens update\n\n尚无索引，先运行 `/lens build`。".to_string(),
-        },
-        _ => "用法：`/lens [build|build --enrich|status|update]`".to_string(),
+        "status" | "" => render_lens_status(lens_service::check_drift(&storage, profile).as_ref()),
+        "update" => render_lens_update(lens_service::update(&storage, profile).as_ref()),
+        _ => crate::core::i18n::t1("cmd.lens.usage"),
     };
     push_msg(&mut ctx, out);
     Ok(())
+}
+
+/// `/lens status` 的回显文本（`None` = 尚无索引）。文案全部走 `cmd.lens.*` 词典。
+pub(crate) fn render_lens_status(
+    drift: Option<&crate::core::context::lens_drift::DriftReport>,
+) -> String {
+    match drift {
+        Some(d) if d.is_aligned() => crate::core::i18n::t1("cmd.lens.status.aligned"),
+        Some(d) => crate::core::i18n::t1("cmd.lens.status.drifted")
+            .replace("{total}", &d.total().to_string())
+            .replace("{stale}", &format!("{:?}", d.stale))
+            .replace("{missing}", &format!("{:?}", d.missing))
+            .replace("{orphan}", &format!("{:?}", d.orphan))
+            .replace("{unbaselined}", &format!("{:?}", d.unbaselined)),
+        None => crate::core::i18n::t1("cmd.lens.status.no_index"),
+    }
+}
+
+/// `/lens update` 的回显文本（`drift` 为更新前检测到的漂移；`None` = 尚无索引）。
+pub(crate) fn render_lens_update(
+    drift: Option<&crate::core::context::lens_drift::DriftReport>,
+) -> String {
+    match drift {
+        Some(d) if d.is_aligned() => crate::core::i18n::t1("cmd.lens.update.aligned"),
+        Some(d) => crate::core::i18n::t1("cmd.lens.update.applied")
+            .replace("{total}", &d.total().to_string())
+            .replace("{stale}", &d.stale.len().to_string())
+            .replace("{unbaselined}", &d.unbaselined.len().to_string())
+            .replace("{missing}", &d.missing.len().to_string())
+            .replace("{orphan}", &d.orphan.len().to_string()),
+        None => crate::core::i18n::t1("cmd.lens.update.no_index"),
+    }
 }
 
 /// 把提示交给主对话回路（与 /git-status 等命令一致）
@@ -1624,5 +1642,138 @@ mod poor_tests {
         assert!(guide.contains("-workbench.action.quickOpen"), "{guide}");
         assert!(guide.contains("tmux list-keys"), "{guide}");
         assert!(guide.contains("Ctrl+X P"), "{guide}");
+    }
+}
+
+#[cfg(test)]
+mod lens_i18n_tests {
+    use super::{render_lens_status, render_lens_update};
+    use crate::core::context::lens_drift::DriftReport;
+    use crate::core::i18n::{self, UiLanguage};
+
+    /// i18n 是进程级状态：本模块用例串行化并复位，避免影响其它模块的快照基线。
+    static LENS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LangGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for LangGuard {
+        fn drop(&mut self) {
+            i18n::reset_for_tests();
+        }
+    }
+
+    fn with_language(lang: UiLanguage) -> LangGuard {
+        let lock = LENS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("temp dir");
+        i18n::reload_for_language(lang, dir.path()).expect("reload i18n");
+        LangGuard {
+            _lock: lock,
+            _dir: dir,
+        }
+    }
+
+    fn has_cjk(text: &str) -> bool {
+        text.chars().any(|c| {
+            ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3000}'..='\u{303f}').contains(&c)
+        })
+    }
+
+    fn drift() -> DriftReport {
+        DriftReport {
+            stale: vec!["src/a.rs".to_string()],
+            missing: vec!["src/b.rs".to_string()],
+            orphan: vec!["src/c.rs".to_string()],
+            unbaselined: vec!["src/d.rs".to_string()],
+        }
+    }
+
+    fn all_lens_texts(d: Option<&DriftReport>) -> Vec<String> {
+        vec![
+            render_lens_status(d),
+            render_lens_update(d),
+            render_lens_status(None),
+            render_lens_update(None),
+            i18n::t1("cmd.lens.usage"),
+        ]
+    }
+
+    /// 英文界面下 `/lens` 的全部输出不得出现中文（含漂移项与无索引提示）。
+    #[test]
+    fn lens_output_is_english_in_english_ui() {
+        let _guard = with_language(UiLanguage::En);
+        let aligned = DriftReport {
+            stale: Vec::new(),
+            missing: Vec::new(),
+            orphan: Vec::new(),
+            unbaselined: Vec::new(),
+        };
+        let mut texts = all_lens_texts(Some(&drift()));
+        texts.push(render_lens_status(Some(&aligned)));
+        texts.push(render_lens_update(Some(&aligned)));
+        for text in &texts {
+            assert!(!has_cjk(text), "英文界面出现中文: {text}");
+            assert!(
+                text.contains("StarLens") || text.contains("/lens"),
+                "{text}"
+            );
+        }
+        assert!(texts[0].contains("4 drift item(s)"), "{}", texts[0]);
+        assert!(texts[0].contains("Run `/lens update`"), "{}", texts[0]);
+        assert!(texts[1].contains("Recomputed 4 item(s)"), "{}", texts[1]);
+    }
+
+    /// 中文界面下保持原有中文文案。
+    #[test]
+    fn lens_output_stays_chinese_in_chinese_ui() {
+        let _guard = with_language(UiLanguage::ZhCN);
+        let d = drift();
+        assert_eq!(
+            render_lens_status(None),
+            "# StarLens status\n\n尚无索引，先运行 `/lens build`。"
+        );
+        assert_eq!(
+            render_lens_update(None),
+            "# StarLens update\n\n尚无索引，先运行 `/lens build`。"
+        );
+        assert_eq!(
+            i18n::t1("cmd.lens.usage"),
+            "用法：`/lens [build|build --enrich|status|update]`"
+        );
+        let status = render_lens_status(Some(&d));
+        assert!(status.contains("漂移 4 项"), "{status}");
+        assert!(
+            status.contains("运行 `/lens update` 增量重算。"),
+            "{status}"
+        );
+        let update = render_lens_update(Some(&d));
+        assert!(update.contains("已增量重算 4 项"), "{update}");
+        assert!(update.contains("stale 1 / unbaselined 1 刷新"), "{update}");
+        assert!(update.contains("missing 1 / orphan 1 清理"), "{update}");
+    }
+
+    /// 两种语言下 `cmd.lens.*` 的 key 集合一致。
+    #[test]
+    fn lens_dictionaries_have_identical_keys() {
+        fn keys_of(lang: &str, prefix: &str) -> std::collections::BTreeSet<String> {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("i18n")
+                .join(format!("{lang}.json"));
+            let text = std::fs::read_to_string(&path).expect("read dictionary");
+            let json: serde_json::Value = serde_json::from_str(&text).expect("parse dictionary");
+            json.as_object()
+                .expect("dictionary object")
+                .keys()
+                .filter(|key| key.starts_with(prefix))
+                .cloned()
+                .collect()
+        }
+
+        let en = keys_of("en-US", "cmd.lens.");
+        let zh = keys_of("zh-CN", "cmd.lens.");
+        assert_eq!(en, zh);
+        assert!(en.len() >= 8, "{en:?}");
     }
 }
