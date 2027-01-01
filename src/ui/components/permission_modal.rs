@@ -137,7 +137,11 @@ pub fn render_permission_modal(f: &mut Frame<'_>, area: Rect, state: &ChatState)
             .wrap(Wrap { trim: false }),
         body,
     );
-    f.render_widget(footer_line(theme, is_ask, review), footer);
+    // 一次性确认（敏感文件门闸命中）只有「允许一次 / 拒绝」两项，输入处理也只接受 1、2；
+    // 底部提示必须跟着收窄，否则用户会去按 3、4 却毫无反应。来源是确认卡上的
+    // `presentation.one_shot_only`，与输入侧 `pending_confirmation_is_one_shot` 同一事实。
+    let one_shot = !is_ask && confirmation.presentation.one_shot_only;
+    f.render_widget(footer_line(theme, is_ask, review, one_shot), footer);
 }
 
 fn line_text(line: &Line<'_>) -> String {
@@ -160,7 +164,9 @@ fn modal_accent(confirmation: &ToolConfirmation, theme: &Theme) -> Color {
     }
 }
 
-fn footer_line(theme: &Theme, is_ask: bool, review: bool) -> Line<'static> {
+/// 底部键位条。`one_shot` 为真（且不是提问类）时第一项写 `↑↓/1-2 select`，
+/// 因为一次性确认只渲染两个选项，其余键位（Enter / Tab / Ctrl+E / Esc）行为不变。
+fn footer_line(theme: &Theme, is_ask: bool, review: bool, one_shot: bool) -> Line<'static> {
     let hints: &[(&str, &str)] = if review {
         &[
             ("Enter", "send"),
@@ -176,8 +182,9 @@ fn footer_line(theme: &Theme, is_ask: bool, review: bool) -> Line<'static> {
             ("Esc", "cancel"),
         ]
     } else {
+        let select_key = if one_shot { "↑↓/1-2" } else { "↑↓/1-4" };
         &[
-            ("↑↓/1-4", "select"),
+            (select_key, "select"),
             ("Enter", "decide"),
             ("Tab", "feedback"),
             ("Ctrl+E", "details"),
@@ -243,6 +250,23 @@ mod tests {
         state
     }
 
+    /// 渲染弹窗并把整屏缓冲拼成文本，便于断言底部键位条。
+    fn render_modal_text(state: &ChatState) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal
+            .draw(|f| render_permission_modal(f, f.area(), state))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..20)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn renders_command_options_and_key_hints_in_centered_modal() {
         let mut state = state_with_confirmation(shell_confirmation());
@@ -252,24 +276,43 @@ mod tests {
             .iter()
             .any(|m| matches!(m, crate::ui::state::modal::Modal::PermissionConfirm)));
 
-        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-        terminal
-            .draw(|f| render_permission_modal(f, f.area(), &state))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let text: String = (0..20)
-            .map(|y| {
-                (0..100)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = render_modal_text(&state);
 
         assert!(text.contains("Run command"), "{text}");
         assert!(text.contains("go test ./server"), "{text}");
         assert!(text.contains("Allow once"), "{text}");
         assert!(text.contains("Ctrl+E"), "{text}");
+    }
+
+    /// 一次性确认只有两个选项，底部键位条必须写 `↑↓/1-2 select`，
+    /// 不能再提示 `1-4`；其余键位提示保持不变。
+    #[test]
+    fn one_shot_permission_modal_footer_offers_only_1_2() {
+        let mut confirmation = shell_confirmation();
+        confirmation.presentation.one_shot_only = true;
+        let mut state = state_with_confirmation(confirmation);
+        state.ensure_permission_modal();
+
+        let text = render_modal_text(&state);
+
+        assert!(text.contains("↑↓/1-2 select"), "{text}");
+        assert!(!text.contains("1-4"), "一次性确认不应提示 1-4：{text}");
+        assert!(text.contains("Enter decide"), "{text}");
+        assert!(text.contains("Tab feedback"), "{text}");
+        assert!(text.contains("Ctrl+E details"), "{text}");
+        assert!(text.contains("Esc deny"), "{text}");
+    }
+
+    /// 普通确认仍显示四项的 `↑↓/1-4 select`，不应被一次性逻辑收窄。
+    #[test]
+    fn normal_permission_modal_footer_keeps_1_4() {
+        let mut state = state_with_confirmation(shell_confirmation());
+        state.ensure_permission_modal();
+
+        let text = render_modal_text(&state);
+
+        assert!(text.contains("↑↓/1-4 select"), "{text}");
+        assert!(!text.contains("1-2"), "普通确认不应提示 1-2：{text}");
     }
 
     #[test]
