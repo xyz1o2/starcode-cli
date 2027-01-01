@@ -862,9 +862,9 @@ impl Agent {
         messages: &mut Vec<StarMessage>,
         current_turn: i32,
         before_tokens: usize,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if !crate::agent::workflows::context_compression::can_force_compress(messages) {
-            return Ok(());
+            return Ok(false);
         }
         crate::agent::hooks::run_pre_auto_compact(&self.config, "", current_turn, messages.len())
             .await?;
@@ -881,8 +881,9 @@ impl Agent {
                 result.new_token_count,
             )
             .await;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     // 处理 LLM 错误
@@ -972,8 +973,8 @@ impl Agent {
             ));
 
             let mut candidate = self.compact_manager.compact(request_messages);
-            let outcome = if candidate.was_compacted {
-                crate::agent::hooks::apply_compact_candidate(
+            let compacted = if candidate.was_compacted {
+                match crate::agent::hooks::apply_compact_candidate(
                     &self.config,
                     "",
                     current_turn,
@@ -981,15 +982,32 @@ impl Agent {
                     &mut candidate,
                 )
                 .await
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "[WARN] Pre-send compression skipped: {error}"
+                        ));
+                        false
+                    }
+                }
             } else {
-                self.force_compact_before_send(request_messages, current_turn, estimated_tokens)
+                match self
+                    .force_compact_before_send(request_messages, current_turn, estimated_tokens)
                     .await
+                {
+                    Ok(compacted) => compacted,
+                    Err(error) => {
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "[WARN] Pre-send compression skipped: {error}"
+                        ));
+                        false
+                    }
+                }
             };
-            if let Err(error) = outcome {
-                // 保留原始快照；continue:false 由调用方在发送前消费。
-                crate::utils::logging::append_debug_log_line(&format!(
-                    "[WARN] Pre-send compression skipped: {error}"
-                ));
+            if compacted {
+                // 80% 紧急预压缩同样会改写历史前缀：下一轮 `[TOKEN-API]` 标注 after_compact。
+                self.note_compaction();
             }
         }
 
@@ -1156,6 +1174,8 @@ impl Agent {
                         let reason = self.consume_hook_results(messages).err().unwrap_or(error);
                         return LlmResult::Error(AgentEvent::Error(reason));
                     }
+                    // prompt-too-long 的 reactive 压缩同样会改写历史前缀。
+                    self.note_compaction();
                     // 任何压缩（包括 prompt-too-long 的 reactive
                     // 恢复）都要让用户看见。此前这条路径只在日志里留痕，UI 上
                     // 上下文悄悄从 90 万掉到 20 万，用户毫无感知。

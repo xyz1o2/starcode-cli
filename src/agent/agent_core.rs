@@ -230,6 +230,12 @@ pub struct Agent {
     pub(crate) journal_run: Option<crate::core::run_identity::RunId>,
     /// 当前 agentic loop 轮次，只用于 journal 事件标注。
     pub(crate) journal_turn: Option<u32>,
+    /// 当前 agentic loop 的轮次是否仍是「用户回合首轮」（方案 D 的 first 标注）。
+    pub(crate) loop_first_turn: bool,
+    /// 上一轮响应之后是否发生过压缩（方案 D 的 after_compact 标注）。
+    pub(crate) compacted_since_last_response: bool,
+    /// 会话内的缓存命中率样本（剔除首轮口径）。
+    pub(crate) cache_stats: crate::agent::cache_stats::CacheHitStats,
 }
 
 /// 这一层 agent 是否消费后台 SubAgent 的完成通知。
@@ -389,6 +395,9 @@ impl Agent {
             runtime_journal,
             journal_run: None,
             journal_turn: None,
+            loop_first_turn: true,
+            compacted_since_last_response: false,
+            cache_stats: crate::agent::cache_stats::CacheHitStats::new(),
         };
         // 原生会话由启动解析器或 UI→worker RestoreSession 显式安装。
         // 不在构造期间读取旧 sidecar，避免它覆盖用户明确选择的 canonical JSON 会话。
@@ -602,6 +611,51 @@ impl Agent {
         if let (Some(journal), Some(run)) = (&self.runtime_journal, &self.journal_run) {
             crate::core::observability::record_agent_event(journal, run, event, self.journal_turn);
         }
+    }
+
+    /// 标记「本 turn 开始前刚发生过压缩」，供下一轮 `[TOKEN-API]` 的 `after_compact` 标注。
+    pub(crate) fn note_compaction(&mut self) {
+        self.compacted_since_last_response = true;
+    }
+
+    /// 记录一轮 provider 响应并生成 `[TOKEN-API]` 日志。
+    ///
+    /// 返回 `(first, after_compact)` 供测试断言。`first` = 本 loop 的轮次是否
+    /// 仍是用户回合首轮（`loop_first_turn`）；`after_compact` = 本 turn 开始前
+    /// 是否刚发生过压缩（`compacted_since_last_response`，读后清零）。
+    pub(crate) fn record_token_api_usage(
+        &mut self,
+        usage: &crate::types::StarUsage,
+        current_turn: i32,
+    ) -> (bool, bool) {
+        let first = self.loop_first_turn;
+        let after_compact = self.compacted_since_last_response;
+        self.compacted_since_last_response = false;
+
+        // 命中率用跨 provider 的分母（见 `types::cache_hit_rate`）—— 直接拿
+        // cache_read / prompt_tokens 在 Anthropic 侧会算出 >100% 的荒谬值。
+        crate::utils::logging::append_debug_log_line(
+            &crate::agent::cache_stats::format_token_api_line(
+                current_turn,
+                usage,
+                first,
+                after_compact,
+            ),
+        );
+
+        self.cache_stats
+            .record(crate::agent::cache_stats::CacheTurnSample::from_usage(
+                usage, first,
+            ));
+        if let Some(rate) = self.cache_stats.weighted_hit_rate_excluding_first_turn() {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[CACHE-STATS] weighted hit rate excluding first turns: {:.1}% ({} turns counted, {} first turns excluded)",
+                rate,
+                self.cache_stats.counted_turns(),
+                self.cache_stats.excluded_first_turns(),
+            ));
+        }
+        (first, after_compact)
     }
 
     /// Emit an event through the event channel if configured.

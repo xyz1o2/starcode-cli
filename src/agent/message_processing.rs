@@ -54,6 +54,23 @@ pub(crate) fn recent_tool_boundary(messages: &[StarMessage]) -> usize {
         .map_or(0, |(index, _)| tool_group_start(messages, index))
 }
 
+/// 当前消息列表是否处于**用户回合首轮**。
+///
+/// 判断依据是「最后一条消息是否为 user」：`run_agentic_loop` 在每个 turn 开头
+/// 都会先注入新用户消息（`agent_run` 的 `push_or_merge_user_message`），
+/// 回合中间的 turn 末尾一定是 assistant 或 tool。所以末尾是 user 等价于
+/// 「这次是用户回合的第一轮」，此时改写历史前缀的代价最小（后续请求会以
+/// 新的 user 消息为界重新开始前缀匹配）。
+///
+/// 注意：`[Hook ...]` 注入、空响应恢复提示等也是 user 角色但属于回合内，
+/// 会把「回合内」误判为首轮——这只会多跑一次压缩（恢复原有行为），
+/// 不会破坏正确性；真正的判定还会与 `current_turn == 1` 取并。
+pub(crate) fn is_user_turn_boundary(messages: &[StarMessage]) -> bool {
+    messages
+        .last()
+        .is_some_and(|message| message.role == "user")
+}
+
 /// Retain recent tool output only when the whole assistant/tool batch is present.
 /// A provider must receive each result with the assistant call that requested it.
 pub(crate) fn recent_complete_tool_messages(
