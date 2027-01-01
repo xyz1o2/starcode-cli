@@ -980,6 +980,59 @@ pub fn render_content_blocks(
     lines
 }
 
+struct StableMarkdownCacheEntry {
+    text: String,
+    wrap_width: Option<usize>,
+    theme: std::sync::Arc<crate::ui::themes::Theme>,
+    lines: std::rc::Rc<Vec<Line<'static>>>,
+}
+
+std::thread_local! {
+    static STABLE_MARKDOWN_CACHE: std::cell::RefCell<
+        std::collections::VecDeque<StableMarkdownCacheEntry>,
+    > = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// 稳定前缀（最后一个段落边界之前）的 markdown 渲染结果缓存。
+///
+/// 流式期间每个 token 都重渲染，但稳定前缀只在跨过新的段落边界时才变化。
+/// 命中时只克隆行、不再重新解析整段 markdown；键含文本全文、折行宽度与主题，
+/// 保证结果与直接调用 `render_markdown` 完全一致。
+fn render_stable_markdown_cached(
+    text: &str,
+    wrap_width: Option<usize>,
+    theme: &std::sync::Arc<crate::ui::themes::Theme>,
+) -> std::rc::Rc<Vec<Line<'static>>> {
+    const MAX_ENTRIES: usize = 4;
+    const MAX_TOTAL_BYTES: usize = 512 * 1024;
+
+    STABLE_MARKDOWN_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(position) = cache.iter().position(|entry| {
+            entry.wrap_width == wrap_width && entry.text == text && *entry.theme == **theme
+        }) {
+            let entry = cache.remove(position).expect("position just found");
+            let lines = entry.lines.clone();
+            cache.push_front(entry);
+            return lines;
+        }
+        let lines = std::rc::Rc::new(render_markdown(text, wrap_width));
+        cache.push_front(StableMarkdownCacheEntry {
+            text: text.to_string(),
+            wrap_width,
+            theme: theme.clone(),
+            lines: lines.clone(),
+        });
+        let mut total: usize = cache.iter().map(|entry| entry.text.len()).sum();
+        while cache.len() > MAX_ENTRIES || (total > MAX_TOTAL_BYTES && cache.len() > 1) {
+            if let Some(evicted) = cache.pop_back() {
+                total = total.saturating_sub(evicted.text.len());
+            }
+        }
+        lines
+    })
+}
+
 /// Render markdown content incrementally by splitting into stable and unstable parts.
 ///
 /// During streaming, content grows token by token. Instead of re-parsing the
@@ -1023,14 +1076,15 @@ pub fn render_markdown_incremental(
     let stable_text = &content[..boundary];
     let unstable_text = &content[boundary..];
 
-    let stable_lines = render_markdown(stable_text, wrap_width);
+    let theme = ThemeManager::current_theme();
+    let stable_lines = render_stable_markdown_cached(stable_text, wrap_width, &theme);
     let unstable_lines = if unstable_text.is_empty() {
         Vec::new()
     } else {
         render_markdown(unstable_text, wrap_width)
     };
 
-    (stable_lines, unstable_lines)
+    ((*stable_lines).clone(), unstable_lines)
 }
 
 #[cfg(test)]

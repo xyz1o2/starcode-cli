@@ -284,42 +284,75 @@ fn highlight_diff_line(line: &str, theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
+enum LineHighlighterMode {
+    Diff,
+    Syntax(HighlightLines<'static>),
+}
+
+/// 跨多行复用的高亮器：只构造一次 `HighlightLines`，顺序喂行。
+///
+/// 之前逐行调用 [`highlight_line`] 会为每一行重新构造 `HighlightLines`
+/// （语法查找 + 解析状态初始化），2000 行工具输出就是 2000 次初始化，
+/// 而且多行注释/字符串的跨行状态也丢了。
+pub struct LineHighlighter {
+    theme: Theme,
+    mode: LineHighlighterMode,
+}
+
+impl LineHighlighter {
+    pub fn new(language: &str) -> Self {
+        let theme = (*ThemeManager::current_theme()).clone();
+        let mode = if language == "diff" || language == "patch" {
+            LineHighlighterMode::Diff
+        } else {
+            LineHighlighterMode::Syntax(HighlightLines::new(find_syntax(language), &SEMANTIC_THEME))
+        };
+        Self { theme, mode }
+    }
+
+    /// 高亮一行。diff/patch 用自定义 diff 配色；带 ANSI 的行保留原色。
+    pub fn highlight_line(&mut self, line: &str) -> Line<'static> {
+        let theme = &self.theme;
+        if matches!(self.mode, LineHighlighterMode::Diff) {
+            return highlight_diff_line(line, theme);
+        }
+        // 外部 ANSI 保留其原色，转成样式而不是作为源码文字显示。
+        if line.contains('\x1b') {
+            return Line::from(crate::ui::utils::render::parse_ansi_text(line));
+        }
+
+        let ranges = match &mut self.mode {
+            LineHighlighterMode::Syntax(highlighter) => highlighter
+                .highlight_line(line, &SYNTAX_SET)
+                .unwrap_or_default(),
+            LineHighlighterMode::Diff => unreachable!(),
+        };
+        let spans: Vec<Span<'static>> = ranges
+            .into_iter()
+            .map(|(style, text)| Span::styled(text.to_string(), to_ratatui_style(style, theme)))
+            .collect();
+
+        if spans.is_empty() {
+            Line::from(Span::styled(
+                line.to_string(),
+                Style::default().fg(theme.code_fg).bg(theme.code_bg),
+            ))
+        } else {
+            Line::from(spans)
+        }
+    }
+}
+
 /// Highlight a single line of code using syntect's TextMate grammar engine.
 ///
 /// For diff/patch languages, uses custom diff coloring instead.
 /// For unknown languages, falls back to plain text.
 ///
 /// Note: This creates a new `HighlightLines` per call. For batch highlighting
-/// of multi-line code blocks, use `highlight_code_block` instead.
+/// of multi-line code blocks, use [`LineHighlighter`] (or `highlight_block`)
+/// instead so one parser state is reused across lines.
 pub fn highlight_line(line: &str, language: &str) -> Line<'static> {
-    let theme = ThemeManager::current_theme();
-    if language == "diff" || language == "patch" {
-        return highlight_diff_line(line, &theme);
-    }
-    // 外部 ANSI 保留其原色，转成样式而不是作为源码文字显示。
-    if line.contains('\x1b') {
-        return Line::from(crate::ui::utils::render::parse_ansi_text(line));
-    }
-
-    let syntax = find_syntax(language);
-    let mut highlighter = HighlightLines::new(syntax, &SEMANTIC_THEME);
-
-    let ranges = highlighter
-        .highlight_line(line, &SYNTAX_SET)
-        .unwrap_or_default();
-    let spans: Vec<Span<'static>> = ranges
-        .into_iter()
-        .map(|(style, text)| Span::styled(text.to_string(), to_ratatui_style(style, &theme)))
-        .collect();
-
-    if spans.is_empty() {
-        Line::from(Span::styled(
-            line.to_string(),
-            Style::default().fg(theme.code_fg).bg(theme.code_bg),
-        ))
-    } else {
-        Line::from(spans)
-    }
+    LineHighlighter::new(language).highlight_line(line)
 }
 
 /// Highlight a full code block (multiple lines) using a single `HighlightLines` instance.

@@ -148,7 +148,9 @@ fn render_assistant_entry(
     };
     let display_content = crate::ui::utils::text::sanitize_for_tui(&visible_source);
     if let Some(reasoning) = &entry.reasoning_content {
-        let reasoning_display = crate::ui::utils::text::sanitize_for_tui(reasoning);
+        // 展开思考块在流式/动画重渲染时会反复处理同一段 reasoning：
+        // 按内容复用清理结果，避免每次重跑全局 ANSI 正则与标签清理。
+        let reasoning_display = crate::ui::utils::text::sanitize_for_tui_cached(reasoning);
         // 过滤掉空的或无意义的 thinking 内容
         let reasoning_trimmed = reasoning_display.trim();
         // 「至少 5 个字符才算有意义」这条阈值会让思考块**半途才冒出来**：

@@ -50,21 +50,92 @@ fn apply_selection_highlight(
 ///
 /// 现在这份文档按 [`DocumentKey`] 缓存：只要内容没变（纯滚动、纯选中、空闲重绘），
 /// 直接复用同一份 `Rc<Vec<Line>>`，滚动一帧的成本只剩“写视口那几十行”。
+///
+/// 动画字段（工具呼吸色、思考标记/耗时）不进 [`DocumentKey`]：它们每帧都变，
+/// 放进去会让整份文档每帧失效。这里按条目保存动画快照，只有快照变化的那一条
+/// 才会重渲染并把行原地拼回 `lines`，其余条目的行与分配都保留。
 #[derive(Debug, Clone)]
 pub struct DocumentCache {
     pub width: u16,
     pub key: DocumentKey,
     pub lines: std::rc::Rc<Vec<Line<'static>>>,
+    pub(crate) animations: Vec<EntryAnimation>,
 }
 
 impl DocumentCache {
     pub(crate) fn thinking_marker(&self, entry_idx: usize) -> Option<&'static str> {
-        self.key
-            .thinking_markers
-            .iter()
-            .find(|(idx, _)| *idx == entry_idx)
-            .map(|(_, marker)| *marker)
+        self.animations
+            .get(entry_idx)
+            .and_then(|animation| animation.thinking_marker)
     }
+}
+
+/// 单个条目里会随时间变化、但不改变文档结构的渲染输入。
+///
+/// 工具运行灯（80ms 呼吸）、思考 spinner 字形与耗时秒数只影响这一条 entry
+/// 自己的行；把它们和文档级 [`DocumentKey`] 分开，动画帧就只需要重渲染这一条，
+/// 其余条目和整份文档的结构都原样保留。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct EntryAnimation {
+    /// 工具行首 ● 的当前颜色（终态也记录，状态变化时一并刷新）。
+    tool_color: Option<Color>,
+    /// 流式思考块的 spinner 字形。
+    thinking_marker: Option<&'static str>,
+    /// 流式思考头的耗时秒数（`Thinking Ns…`）。
+    thinking_elapsed_secs: Option<u64>,
+    /// 取消态会改变思考头/运行灯的样式与文案。
+    cancelling: bool,
+}
+
+fn entry_animation(
+    state: &ChatState,
+    entry: &crate::types::ChatEntry,
+    hidden: bool,
+) -> EntryAnimation {
+    if hidden {
+        return EntryAnimation::default();
+    }
+    let theme = state.theme_manager.current();
+    let streaming = entry.is_streaming == Some(true);
+    let mut animation = EntryAnimation::default();
+    match entry.entry_type {
+        ChatEntryType::ToolCall => {
+            animation.tool_color = Some(super::tool_render::tool_status_color(state, entry, theme));
+            animation.cancelling = streaming && state.cancelling_since.is_some();
+        }
+        ChatEntryType::Assistant => {
+            let has_reasoning = entry
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty() && text.trim() != "empty");
+            if has_reasoning {
+                animation.cancelling = state.cancelling_since.is_some();
+                if streaming {
+                    animation.thinking_marker = Some(
+                        super::common::spinner::get_thinking_marker_frame(state.animation_tick),
+                    );
+                    if entry.reasoning_finished_elapsed_ms.is_none() {
+                        animation.thinking_elapsed_secs = Some(
+                            entry
+                                .reasoning_started_at
+                                .map(|started| started.elapsed().as_secs())
+                                .unwrap_or(0),
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    animation
+}
+
+fn collect_animations(state: &ChatState) -> Vec<EntryAnimation> {
+    state
+        .chat_history
+        .iter()
+        .map(|entry| entry_animation(state, entry, entry_is_hidden(state, entry)))
+        .collect()
 }
 
 /// 子代理详情按任务保存独立缓存，切换时不丢弃其他任务或主历史的渲染结果。
@@ -269,8 +340,12 @@ pub struct DocumentKey {
     generation: u64,
     history_len: usize,
     content_fingerprint: u64,
-    expanded_tool_calls: usize,
-    expanded_thinking: usize,
+    /// 展开中的工具调用 id（排序后整体比较）。
+    ///
+    /// 只存数量的话，「展开 A 同时收起 B」长度不变会误命中旧文档。
+    expanded_tool_calls: Vec<String>,
+    /// 展开中的思考块下标（排序后整体比较），理由同上。
+    expanded_thinking: Vec<usize>,
     /// 思考块的手动展开覆盖（index → 展开与否）。
     ///
     /// 必须进 key：自动展开/收起的判定不只看 `expanded_thinking_indices`，
@@ -288,8 +363,6 @@ pub struct DocumentKey {
     theme: crate::ui::themes::Theme,
     selection: Option<crate::ui::selection::SelectionRange>,
     typewriter: Vec<(usize, usize)>,
-    tool_status_colors: Vec<(usize, Color)>,
-    thinking_markers: Vec<(usize, &'static str)>,
 }
 
 fn fnv_mix(mut hash: u64, value: u64) -> u64 {
@@ -330,8 +403,18 @@ impl DocumentKey {
             generation: state.virtual_list.generation(),
             history_len: state.chat_history.len(),
             content_fingerprint: fingerprint,
-            expanded_tool_calls: state.expanded_tool_call_ids.len(),
-            expanded_thinking: state.expanded_thinking_indices.len(),
+            expanded_tool_calls: {
+                let mut ids: Vec<String> = state.expanded_tool_call_ids.iter().cloned().collect();
+                // HashSet 迭代顺序不定 → 排序后再进 key，否则同一状态会算出不同的 key。
+                ids.sort_unstable();
+                ids
+            },
+            expanded_thinking: {
+                let mut indices: Vec<usize> =
+                    state.expanded_thinking_indices.iter().copied().collect();
+                indices.sort_unstable();
+                indices
+            },
             thinking_manual_override: {
                 let mut overrides: Vec<(usize, bool)> = state
                     .thinking_manual_override
@@ -359,42 +442,6 @@ impl DocumentKey {
             theme: state.theme_manager.current().clone(),
             selection: crate::ui::selection::SelectionRange::resolve(&state.text_selection),
             typewriter,
-            tool_status_colors: state
-                .chat_history
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.entry_type == ChatEntryType::ToolCall)
-                .map(|(idx, entry)| {
-                    (
-                        idx,
-                        super::tool_render::tool_status_color(
-                            state,
-                            entry,
-                            state.theme_manager.current(),
-                        ),
-                    )
-                })
-                .collect(),
-            thinking_markers: state
-                .chat_history
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| {
-                    entry.entry_type == ChatEntryType::Assistant
-                        && entry.is_streaming == Some(true)
-                        && !entry_is_hidden(state, entry)
-                        && entry
-                            .reasoning_content
-                            .as_deref()
-                            .is_some_and(|text| !text.trim().is_empty() && text.trim() != "empty")
-                })
-                .map(|(idx, _)| {
-                    (
-                        idx,
-                        super::common::spinner::get_thinking_marker_frame(state.animation_tick),
-                    )
-                })
-                .collect(),
         }
     }
 }
@@ -451,14 +498,15 @@ pub fn render_chat_lines(
             }
         }
     }
+    let animations = collect_animations(state);
     let key = DocumentKey::of(state, area_width);
     if let Some(cache) = &state.document_cache {
-        if cache.width == area_width && cache.key == key {
+        if cache.width == area_width && cache.key == key && cache.animations == animations {
             return cache.lines.clone();
         }
     }
 
-    let lines = std::rc::Rc::new(build_document(state, area_width));
+    let lines = build_document(state, area_width, &animations);
 
     // 重建时已经把最新高度写回 `virtual_list` / `last_item_heights`，
     // 这里再取一次 key：`build_document` 会调用 `resize`（长度变化才会推进代数）。
@@ -467,14 +515,20 @@ pub fn render_chat_lines(
         width: area_width,
         key,
         lines: lines.clone(),
+        animations,
     });
     lines
 }
 
-fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> {
+fn build_document(
+    state: &mut ChatState,
+    area_width: u16,
+    animations: &[EntryAnimation],
+) -> std::rc::Rc<Vec<Line<'static>>> {
     let history_len = state.chat_history.len();
+    let mut previous = state.document_cache.take();
     if history_len == 0 {
-        return Vec::new();
+        return std::rc::Rc::new(Vec::new());
     }
 
     state.virtual_list.auto_follow = state.auto_follow;
@@ -490,20 +544,41 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
     if state.last_terminal_width != area_width {
         state.invalidate_render_cache();
         state.last_terminal_width = area_width;
+        previous = None;
     }
 
+    // 旧文档里每个条目的行高（在本次循环改写 `last_item_heights` 之前快照）。
+    let old_heights = state.last_item_heights.clone();
     // Ensure last_item_heights has correct capacity
     if state.last_item_heights.len() != history_len {
         state.last_item_heights.resize(history_len, 0);
     }
 
-    // Single pass: render once, use for both height tracking and output.
+    let selection = crate::ui::selection::SelectionRange::resolve(&state.text_selection);
+    // 只有旧文档的结构还对得上时才在原 `Rc<Vec<Line>>` 上原地修补：未变化的条目
+    // 行留在原地（不整行克隆），只替换被重渲染条目的区间。选区变化/条目增删/
+    // 转录模式切换时退回整份拼接，行为与旧实现一致。
+    let can_patch = previous.as_ref().is_some_and(|cache| {
+        old_heights.len() == history_len
+            && cache.lines.len()
+                == old_heights
+                    .iter()
+                    .map(|height| *height as usize)
+                    .sum::<usize>()
+            && cache.key.selection == selection
+            && cache.key.transcript_mode == state.is_transcript_mode
+    });
+
+    // 单次遍历：判定每条是否 stale，重渲染的条目记进 `changes`（或整份拼接）。
+    let mut changes: Vec<(usize, usize, usize, Vec<Line<'static>>)> = Vec::new();
     let mut all_lines: Vec<Line<'static>> = Vec::new();
     // 条目 [0, idx) 的累计高度。原先每处理一个脏条目就调一次
     // `virtual_list.prefix_height(idx)`，那是一次 O(n) 遍历 —— 主题/宽度变化触发
     // `mark_all_dirty` 时整份重建退化成 O(n²)，长会话里就是一次肉眼可见的卡顿。
     // 高度按 idx 顺序定稿，所以这里顺序累加即可，O(1) 拿到同一个值。
     let mut running_prefix = 0usize;
+    // 旧文档里条目 idx 的起始行号（`old_heights` 的前缀和），原地修补用。
+    let mut old_offset = 0usize;
     for idx in 0..history_len {
         let entry = &state.chat_history[idx];
         let represented = entry_is_hidden(state, entry);
@@ -521,38 +596,13 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
         // Done 只结束上游流，打字机可能还在落针；前缀不能提前变成静态缓存。
         // 揭示进度回收时也要重画一次，才能安全退回完成态缓存。
         let has_live_text = is_streaming || (!represented && reveal_progress.is_some());
-        // 文档缓存失效还不够：无输出时正文长度不变，条目缓存也必须比较运行灯。
-        let tool_status_changed = !represented
-            && entry.entry_type == ChatEntryType::ToolCall
-            && state.rendered_cache.get(&idx).is_some_and(|(_, lines)| {
-                let cached_color = lines
-                    .iter()
-                    .flat_map(|line| &line.spans)
-                    .find(|span| span.content.starts_with("● "))
-                    .and_then(|span| span.style.fg);
-                cached_color
-                    != Some(super::tool_render::tool_status_color(
-                        state,
-                        entry,
-                        state.theme_manager.current(),
-                    ))
-            });
-        // 只在标记换帧时刷新这条思考块；无新 token 也要穿过两层缓存。
-        let thinking_marker_changed = is_streaming
-            && entry.entry_type == ChatEntryType::Assistant
-            && entry
-                .reasoning_content
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty() && text.trim() != "empty")
-            && state
-                .document_cache
-                .as_ref()
-                .and_then(|cache| cache.thinking_marker(idx))
-                != Some(super::common::spinner::get_thinking_marker_frame(
-                    state.animation_tick,
-                ));
-        let stale = tool_status_changed
-            || thinking_marker_changed
+        // 动画字段只比较条目级快照：无新输出时运行灯/思考标记/耗时变了，
+        // 也只重渲染这一条，不再打穿整份文档。
+        let animation_changed = previous
+            .as_ref()
+            .and_then(|cache| cache.animations.get(idx))
+            .is_none_or(|cached| cached != &animations[idx]);
+        let stale = animation_changed
             || state.virtual_list.is_dirty(idx)
             || !state.rendered_cache.contains_key(&idx)
             || if has_live_text {
@@ -609,28 +659,37 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
             // 流式、落针和完成态共享同一份可选取文本及高度；无变化时仍复用缓存。
             state.rendered_cache.insert(idx, (h, lines.clone()));
             state.virtual_list.clear_dirty(idx);
-            all_lines.extend(lines);
-        } else {
-            // Not stale: reuse cached lines for both branches.
-            //
-            // 流式条目此前在这条分支里无条件重渲染（“反正每帧都会变”），但内容
-            // 不再增长、打字机也追平时它其实没变 —— 白白多做一次 markdown 解析。
-            // 缓存里存的就是上一帧的同一批行，直接用。
+            if can_patch {
+                changes.push((idx, old_offset, old_heights[idx] as usize, lines));
+            } else {
+                all_lines.extend(lines);
+            }
+        } else if !can_patch {
+            // 未变化条目：整份拼接时才需要克隆进新文档。
             if let Some((_, lines)) = state.rendered_cache.get(&idx) {
                 all_lines.extend(lines.clone());
-            } else if is_streaming {
-                let mut lines = render_entry_lines(state, idx, area_width);
-                // 与 stale 分支相同的高度下限，保证同帧高度一致
-                let floor = state.streaming_height_floor.get(&idx).copied().unwrap_or(0);
-                if (lines.len() as u16) < floor {
-                    lines.resize(floor as usize, Line::from(""));
-                }
-                all_lines.extend(lines);
             }
         }
         // 本条目高度已定稿（stale 分支刚写入，非 stale 分支沿用缓存值），
         // 累加进前缀和供下一个条目使用。
         running_prefix += state.virtual_list.get_height(idx) as usize;
+        old_offset += old_heights.get(idx).copied().unwrap_or(0) as usize;
+    }
+
+    if can_patch {
+        let mut cache = previous.unwrap();
+        {
+            let document = std::rc::Rc::make_mut(&mut cache.lines);
+            // 从后往前替换：后面的偏移不受前面增删行数影响。未变化条目的行原地
+            // 保留，只有被重渲染的条目需要搬进文档。
+            for (idx, offset, old_len, mut new_lines) in changes.into_iter().rev() {
+                if selection.is_some() {
+                    apply_selection_highlight(&mut new_lines, idx, 0, state);
+                }
+                document.splice(offset..offset + old_len, new_lines);
+            }
+        }
+        return cache.lines;
     }
 
     // Apply text selection highlighting to visible entries
@@ -645,10 +704,10 @@ fn build_document(state: &mut ChatState, area_width: u16) -> Vec<Line<'static>> 
         }
     }
 
-    // Note: last_item_heights is already set correctly in the loop above (line 267)
+    // Note: last_item_heights is already set correctly in the loop above
     // Do NOT sync from virtual_list here as it may have stale values
 
-    all_lines
+    std::rc::Rc::new(all_lines)
 }
 
 /// 曾经的死函数 `render_chat_history` 已于 2026-10-13 删除。**不要在这里找聊天区的渲染逻辑。**
@@ -1694,6 +1753,226 @@ mod typewriter_cache_tests {
             let unchanged = render_chat_lines(&mut state, 44);
             assert!(std::rc::Rc::ptr_eq(&first, &unchanged));
         }
+    }
+
+    /// 展开/折叠一个思考块只失效它自己：其他条目的渲染缓存保留，
+    /// 文档在原 `Rc<Vec<Line>>` 上原地修补，未变条目的行不重新分配。
+    #[test]
+    fn toggling_one_thinking_block_only_rerenders_that_entry() {
+        use crate::types::ChatEntry;
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        state.chat_history = vec![
+            ChatEntry::assistant("plain reply one"),
+            ChatEntry::assistant("").with_reasoning("first reasoning line\nsecond reasoning line"),
+            ChatEntry::assistant("plain reply two"),
+        ];
+        let row_of = |lines: &[Line<'_>], needle: &str| {
+            lines
+                .iter()
+                .position(|line| line.to_string().contains(needle))
+                .unwrap_or_else(|| panic!("找不到包含 {needle:?} 的行"))
+        };
+        let before = render_chat_lines(&mut state, 60);
+        let document_ptr = std::rc::Rc::as_ptr(&before) as usize;
+        let first_row = row_of(&before, "plain reply one");
+        let first_ptr = before[first_row].spans[0].content.as_ptr() as usize;
+        let third_row = row_of(&before, "plain reply two");
+        let third_ptr = before[third_row].spans[0].content.as_ptr() as usize;
+        assert!(state.rendered_cache.contains_key(&0));
+        assert!(state.rendered_cache.contains_key(&1));
+        assert!(state.rendered_cache.contains_key(&2));
+        drop(before);
+
+        assert!(!state.toggle_thinking_expansion(1));
+        assert!(
+            !state.rendered_cache.contains_key(&1),
+            "被切换的条目必须失效"
+        );
+        assert!(
+            state.rendered_cache.contains_key(&0) && state.rendered_cache.contains_key(&2),
+            "其他条目的渲染缓存必须保留"
+        );
+        assert!(state.virtual_list.is_dirty(1));
+        assert!(
+            !state.virtual_list.is_dirty(0) && !state.virtual_list.is_dirty(2),
+            "只有被切换的条目被标脏"
+        );
+
+        let expanded = render_chat_lines(&mut state, 60);
+        assert_eq!(
+            std::rc::Rc::as_ptr(&expanded) as usize,
+            document_ptr,
+            "结构未变时文档应原地修补，而不是重新分配整份 Vec"
+        );
+        let first_row = row_of(&expanded, "plain reply one");
+        assert_eq!(
+            expanded[first_row].spans[0].content.as_ptr() as usize,
+            first_ptr,
+            "前一条目未被重渲染/克隆"
+        );
+        let third_row = row_of(&expanded, "plain reply two");
+        assert_eq!(
+            expanded[third_row].spans[0].content.as_ptr() as usize,
+            third_ptr,
+            "后一条目未被重渲染/克隆"
+        );
+        let text: String = expanded
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("first reasoning line"), "{text}");
+        assert!(text.contains("second reasoning line"), "{text}");
+        assert!(text.contains("plain reply two"), "{text}");
+        assert!(state.last_item_heights[1] > 2, "展开后的高度必须写回");
+
+        // 再折叠回去：同样只动这一条，高度缩回。
+        let expanded_height = state.last_item_heights[1];
+        drop(expanded);
+        assert!(state.toggle_thinking_expansion(1));
+        let collapsed = render_chat_lines(&mut state, 60);
+        assert!(state.last_item_heights[1] < expanded_height);
+        let text: String = collapsed
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("first reasoning line"), "{text}");
+    }
+
+    /// 「展开 A 同时收起 B」时展开集合长度不变（1 → 1），文档 key 必须能区分
+    /// 具体条目，不能误命中旧文档。
+    #[test]
+    fn toggling_two_tool_blocks_with_same_expansion_count_does_not_reuse_stale_document() {
+        use crate::types::{ChatEntry, StarToolCall, StarToolCallFunction, ToolResult};
+        let make_call = |id: &str| StarToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: StarToolCallFunction {
+                name: "Bash".to_string(),
+                arguments: r#"{"command":"echo hi"}"#.to_string(),
+            },
+        };
+        let make_result = |id: &str, marker: &str| {
+            ChatEntry::tool_result(
+                "",
+                make_call(id),
+                ToolResult {
+                    success: true,
+                    output: Some(format!("line one\n{marker}\nline three")),
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            )
+        };
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        state.chat_history = vec![
+            ChatEntry::tool_call("", make_call("a")),
+            make_result("a", "OUTPUT_ALPHA"),
+            ChatEntry::tool_call("", make_call("b")),
+            make_result("b", "OUTPUT_BETA"),
+        ];
+        let text = |lines: &[Line<'_>]| {
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let collapsed = render_chat_lines(&mut state, 80);
+        assert!(!text(&collapsed).contains("OUTPUT_ALPHA"));
+        assert!(!text(&collapsed).contains("OUTPUT_BETA"));
+
+        assert!(state.toggle_tool_expansion(0));
+        let only_a = render_chat_lines(&mut state, 80);
+        assert!(text(&only_a).contains("OUTPUT_ALPHA"));
+        assert!(!text(&only_a).contains("OUTPUT_BETA"));
+
+        // 同一帧内收起 A、展开 B：expanded_tool_call_ids 长度保持 1。
+        assert!(state.toggle_tool_expansion(0));
+        assert!(state.toggle_tool_expansion(2));
+        assert_eq!(state.expanded_tool_call_ids.len(), 1);
+        let only_b = render_chat_lines(&mut state, 80);
+        assert!(
+            !text(&only_b).contains("OUTPUT_ALPHA"),
+            "A 已收起，旧文档不能复用: {}",
+            text(&only_b)
+        );
+        assert!(
+            text(&only_b).contains("OUTPUT_BETA"),
+            "B 已展开，新内容必须出现: {}",
+            text(&only_b)
+        );
+    }
+
+    /// 工具运行灯换色只重渲染那一条：文档与静态条目的行分配都保持不变。
+    #[test]
+    fn tool_animation_patches_only_the_animating_entry() {
+        use crate::types::{ChatEntry, StarToolCall, StarToolCallFunction};
+        use std::time::{Duration, Instant};
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        let call = StarToolCall {
+            id: "pulse".to_string(),
+            call_type: "function".to_string(),
+            function: StarToolCallFunction {
+                name: "Bash".to_string(),
+                arguments: r#"{"command":"sleep 1"}"#.to_string(),
+            },
+        };
+        state.chat_history = vec![
+            ChatEntry::assistant("static answer that must not be re-rendered"),
+            ChatEntry::tool_call("", call).with_streaming(true),
+        ];
+        state.tool_started_at.insert(
+            "pulse".to_string(),
+            Instant::now() - Duration::from_secs(300),
+        );
+        let tool_color = |lines: &[Line<'_>]| {
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.starts_with("● "))
+                .and_then(|span| span.style.fg)
+        };
+
+        let first = render_chat_lines(&mut state, 80);
+        let document_ptr = std::rc::Rc::as_ptr(&first) as usize;
+        let static_ptr = first[0].spans[0].content.as_ptr() as usize;
+        let first_color = tool_color(&first);
+        let height = state.last_item_heights.clone();
+        drop(first);
+
+        // 无新输出，只推进 80ms 呼吸相位。
+        state.tool_started_at.insert(
+            "pulse".to_string(),
+            Instant::now() - Duration::from_millis(300_800),
+        );
+        let animated = render_chat_lines(&mut state, 80);
+        assert_eq!(
+            std::rc::Rc::as_ptr(&animated) as usize,
+            document_ptr,
+            "动画帧不应重新分配整份文档"
+        );
+        assert_eq!(
+            animated[0].spans[0].content.as_ptr() as usize,
+            static_ptr,
+            "静态条目不应被重渲染/克隆"
+        );
+        assert_ne!(tool_color(&animated), first_color);
+        assert_eq!(state.last_item_heights, height);
+        assert!(state.rendered_cache.contains_key(&0));
+        assert_eq!(
+            *animated,
+            render_entry_lines(&state, 0, 80)
+                .into_iter()
+                .chain(render_entry_lines(&state, 1, 80))
+                .collect::<Vec<_>>()
+        );
     }
 }
 

@@ -1676,7 +1676,14 @@ impl ChatState {
             self.expanded_thinking_indices.insert(entry_idx);
             self.thinking_manual_override.insert(entry_idx, true);
         }
-        self.invalidate_render_cache();
+        // 只失效被切换的这一条：其余条目的渲染缓存与文档里已排好的行都保留，
+        // 下一帧只重渲染它自己再拼回文档。以前这里清空全部缓存，长会话里点一下
+        // 就要在 UI 线程同步重算整份会话（实测卡 5–15 秒）。
+        self.rendered_cache.remove(&entry_idx);
+        self.virtual_list.mark_dirty(entry_idx);
+        // 用户折叠是明确的布局意图：流式高度下限随之作废，不许把折叠后的
+        // 结尾垫回展开时刻的高度。
+        self.streaming_height_floor.remove(&entry_idx);
         currently_expanded
     }
 
