@@ -674,7 +674,7 @@ fn workflows_in(ctx: &mut CommandContext<'_>, cwd: &std::path::Path) {
 // ── /context — show context stats ──────────────────────────────
 
 pub async fn context(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
-    let history_len = ctx.state.chat_history.len();
+    let history_len = crate::ui::components::command_feedback::conversation_entry_count(ctx.state);
     let token_info = if let Some(usage) = &ctx.state.token_usage {
         format!(
             "Prompt tokens: {}\nCompletion tokens: {}\nTotal tokens: {}",

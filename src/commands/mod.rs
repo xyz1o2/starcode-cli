@@ -76,6 +76,48 @@ pub async fn handle_command(
     args: Vec<String>,
     ctx: CommandContext<'_>,
 ) -> CommandResult {
+    let mut card = crate::ui::components::command_feedback::begin_command(ctx.state, name, &args);
+    let output_start = ctx.state.chat_history.len();
+    let status_before = ctx.state.current_status_line.clone();
+    let message_id_before = ctx.state.next_message_id;
+    tokio::task::yield_now().await;
+
+    let dispatch_args = args.clone();
+    let result = dispatch_command(
+        name,
+        dispatch_args,
+        CommandContext {
+            state: &mut *ctx.state,
+            agent_tx: ctx.agent_tx,
+        },
+    )
+    .await;
+    let message_id = (ctx.state.next_message_id > message_id_before).then(|| {
+        ctx.state
+            .active_message_id
+            .filter(|id| *id >= message_id_before && *id < ctx.state.next_message_id)
+            .unwrap_or(message_id_before)
+    });
+
+    match result {
+        Ok(()) => {
+            crate::ui::components::command_feedback::finish_command(
+                ctx.state,
+                &mut card,
+                output_start,
+                status_before,
+                message_id,
+            );
+            Ok(())
+        }
+        Err(error) => {
+            crate::ui::components::command_feedback::fail_command(ctx.state, &card, &error);
+            Err(error)
+        }
+    }
+}
+
+async fn dispatch_command(name: &str, args: Vec<String>, ctx: CommandContext<'_>) -> CommandResult {
     match name {
         "help" | "?" => core::help(ctx, args).await,
         "clear" | "new" | "reset" => core::clear(ctx, args).await,
@@ -1535,7 +1577,7 @@ mod dispatch_tests {
     fn dispatch_bodies() -> Vec<&'static str> {
         const SOURCE: &str = include_str!("mod.rs");
         [
-            "pub async fn handle_command(",
+            "async fn dispatch_command(",
             "async fn dispatch_extended_commands(",
             "async fn dispatch_parity_commands(",
         ]
@@ -1604,5 +1646,329 @@ mod dispatch_tests {
 
         assert!(err.contains("Unknown command: /perm"), "{err}");
         assert!(err.contains("did you mean /permissions?"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn consecutive_commands_keep_prior_output_and_structured_result_cards() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = crate::ui::state::ChatState::new();
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+
+        for command in ["config", "model"] {
+            handle_command(
+                "help",
+                vec![command.to_string()],
+                CommandContext {
+                    state: &mut state,
+                    agent_tx: &agent_tx,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let cards = state
+            .chat_history
+            .iter()
+            .filter(|entry| crate::ui::components::command_feedback::is_command_card(entry))
+            .collect::<Vec<_>>();
+        assert_eq!(cards.len(), 2);
+        for card in cards {
+            assert_eq!(card.status, Some(crate::types::EntryStatus::Success));
+            assert!(card.content.contains("### /help"));
+            assert!(card
+                .content
+                .contains(&crate::core::i18n::t1("ui.command.card.status.completed")));
+            assert!(card
+                .content
+                .contains(&crate::core::i18n::t1("ui.command.next.help")));
+        }
+        let rendered = state
+            .chat_history
+            .iter()
+            .map(|entry| entry.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("# /config"));
+        assert!(rendered.contains("# /model"));
+    }
+
+    #[tokio::test]
+    async fn compact_command_shows_progress_and_updates_the_same_card_with_details() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = crate::ui::state::ChatState::new();
+        let (agent_tx, mut agent_rx) = mpsc::channel(2);
+
+        handle_command(
+            "compact",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+
+        let message_id = match agent_rx.try_recv().expect("compress request") {
+            AgentRequest::Compress { message_id, .. } => message_id,
+            other => panic!("expected Compress, got {other:?}"),
+        };
+        let progress = state
+            .chat_history
+            .iter()
+            .find(|entry| entry.content.contains("### /compact"))
+            .expect("compact progress card");
+        assert_eq!(progress.status, Some(crate::types::EntryStatus::InProgress));
+        assert!(progress
+            .content
+            .contains(&crate::core::i18n::t1("ui.compaction.working")));
+        assert!(progress
+            .content
+            .contains(&crate::core::i18n::t1("ui.command.compact.working_detail")));
+
+        crate::ui::services::stream::handle_stream_update(
+            &mut state,
+            crate::runtime::messages::StreamMessage::Trace {
+                message_id,
+                event: "auto_compact".into(),
+                payload: serde_json::json!({
+                    "on": true,
+                    "tokens_before": 114839,
+                    "tokens_after": 5765,
+                    "strategy": "force_au2_summary"
+                }),
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        let after_trace = state
+            .chat_history
+            .iter()
+            .find(|entry| entry.content.contains("### /compact"))
+            .expect("compact card after trace");
+        assert!(after_trace.content.contains("114,839"));
+        assert!(after_trace.content.contains("5,765"));
+        assert!(after_trace.content.contains("force_au2_summary"));
+        assert_eq!(
+            state.token_usage.as_ref().map(|usage| usage.prompt_tokens),
+            Some(5765)
+        );
+
+        crate::ui::services::stream::handle_stream_update(
+            &mut state,
+            crate::runtime::messages::StreamMessage::Content {
+                message_id,
+                content: "Context compressed: tokens 114839 -> 5765, message count 10.".into(),
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        let result = state
+            .chat_history
+            .iter()
+            .find(|entry| entry.content.contains("### /compact"))
+            .expect("compact result card");
+        assert_eq!(result.status, Some(crate::types::EntryStatus::Success));
+        assert!(result.content.contains("10"));
+        assert!(result.content.contains("Messages kept") || result.content.contains("保留消息"));
+        assert!(
+            result
+                .content
+                .contains("Stored in the active session context")
+                || result.content.contains("摘要已写入")
+        );
+        assert!(result.content.contains("Ctrl+O"));
+        assert!(result.content.contains("/summary"));
+        assert!(state.chat_history.iter().all(|entry| {
+            !entry.content.starts_with("Context compressed: tokens")
+                && !entry.content.starts_with("Context compacted:")
+        }));
+
+        crate::ui::services::stream::handle_stream_update(
+            &mut state,
+            crate::runtime::messages::StreamMessage::Done { message_id },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        let settled = state
+            .chat_history
+            .iter()
+            .find(|entry| entry.content.contains("### /compact"))
+            .expect("settled compact card");
+        assert_eq!(settled.status, Some(crate::types::EntryStatus::Success));
+        assert_ne!(state.current_status_line.as_deref(), Some("Done"));
+    }
+
+    #[tokio::test]
+    async fn compact_done_without_content_keeps_trace_numbers() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = crate::ui::state::ChatState::new();
+        let (agent_tx, mut agent_rx) = mpsc::channel(2);
+
+        handle_command(
+            "compact",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+        let message_id = match agent_rx.try_recv().expect("compress request") {
+            AgentRequest::Compress { message_id, .. } => message_id,
+            other => panic!("expected Compress, got {other:?}"),
+        };
+
+        crate::ui::services::stream::handle_stream_update(
+            &mut state,
+            crate::runtime::messages::StreamMessage::Trace {
+                message_id,
+                event: "auto_compact".into(),
+                payload: serde_json::json!({
+                    "on": true,
+                    "tokens_before": 9000,
+                    "tokens_after": 1200,
+                    "strategy": "summary"
+                }),
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+        crate::ui::services::stream::handle_stream_update(
+            &mut state,
+            crate::runtime::messages::StreamMessage::Done { message_id },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+
+        let card = state
+            .chat_history
+            .iter()
+            .find(|entry| entry.content.contains("### /compact"))
+            .expect("compact card");
+        assert_eq!(card.status, Some(crate::types::EntryStatus::Success));
+        assert!(card.content.contains("9,000"));
+        assert!(card.content.contains("1,200"));
+        assert!(card.content.contains("summary"));
+    }
+
+    #[tokio::test]
+    async fn failed_command_card_contains_reason_and_next_step_once() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = crate::ui::state::ChatState::new();
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+        let error = handle_command(
+            "perm",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        let card = state
+            .chat_history
+            .iter()
+            .rev()
+            .find(|entry| crate::ui::components::command_feedback::is_command_card(entry))
+            .expect("failure card");
+        assert_eq!(card.status, Some(crate::types::EntryStatus::Error));
+        assert!(card.content.contains("### /perm"));
+        assert!(card.content.contains("Unknown command: /perm"));
+        assert!(
+            card.content.contains("Check the command name") || card.content.contains("检查命令名")
+        );
+
+        state.chat_history.push(
+            crate::types::ChatEntry::assistant(format!("Command Error: {error}"))
+                .with_streaming(false),
+        );
+        let duplicate_idx = state.chat_history.len() - 1;
+        let duplicate = &state.chat_history[duplicate_idx];
+        let blocks = crate::ui::components::message_render::render_non_tool_entry_blocks(
+            &state,
+            duplicate,
+            duplicate_idx,
+            80,
+            false,
+        );
+        assert!(blocks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_on_empty_session_does_not_treat_its_own_card_as_history() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = crate::ui::state::ChatState::new();
+        state.chat_history.clear();
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+
+        handle_command(
+            "clear",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!state.show_clear_confirmation);
+        let card = state.chat_history.last().expect("clear result card");
+        assert_eq!(card.status, Some(crate::types::EntryStatus::Success));
+        assert!(card
+            .content
+            .contains(&crate::core::i18n::t1("ui.clear.result.nothing")));
+    }
+
+    #[tokio::test]
+    async fn usage_error_in_async_command_settles_the_card_instead_of_queueing() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = crate::ui::state::ChatState::new();
+        let (agent_tx, mut agent_rx) = mpsc::channel(2);
+        let before_id = state.next_message_id;
+
+        handle_command(
+            "git-branch",
+            vec!["create".to_string()],
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            agent_rx.try_recv().is_err(),
+            "a usage error must not send an agent request"
+        );
+        assert_eq!(state.next_message_id, before_id);
+        let card = state
+            .chat_history
+            .iter()
+            .rev()
+            .find(|entry| crate::ui::components::command_feedback::is_command_card(entry))
+            .expect("command card");
+        assert_eq!(card.status, Some(crate::types::EntryStatus::Success));
+        assert!(card
+            .content
+            .contains(&crate::core::i18n::t1("ui.command.card.status.completed")));
+        assert!(
+            state
+                .chat_history
+                .iter()
+                .any(|entry| entry.content.contains("Usage: /git branch create")),
+            "the usage output stays visible below the card"
+        );
     }
 }

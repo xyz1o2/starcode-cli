@@ -69,8 +69,6 @@ pub async fn git_diff(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
 
 pub async fn git_branch(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
-    let message_id = ctx.state.next_message_id;
-    ctx.state.next_message_id += 1;
     let cmd = match sub {
         "list" | "-a" => "git branch -a".to_string(),
         "create" | "new" => {
@@ -99,6 +97,8 @@ pub async fn git_branch(mut ctx: CommandContext<'_>, args: Vec<String>) -> Comma
         }
         other => format!("git branch {}", other),
     };
+    let message_id = ctx.state.next_message_id;
+    ctx.state.next_message_id += 1;
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
@@ -197,8 +197,6 @@ pub async fn git_stash(ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
 
 pub async fn git_tag(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
-    let message_id = ctx.state.next_message_id;
-    ctx.state.next_message_id += 1;
     let cmd = match sub {
         "list" => "git tag".to_string(),
         "create" | "add" => {
@@ -224,6 +222,8 @@ pub async fn git_tag(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandR
         }
         other => format!("git tag {}", other),
     };
+    let message_id = ctx.state.next_message_id;
+    ctx.state.next_message_id += 1;
     ctx.agent_tx
         .send(AgentRequest::SendMessage {
             message_id,
@@ -440,7 +440,10 @@ pub async fn debug_tools(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Com
 
 pub async fn debug_state(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResult {
     let mut lines = vec!["Internal State:".to_string()];
-    lines.push(format!("  Messages: {}", ctx.state.chat_history.len()));
+    lines.push(format!(
+        "  Messages: {}",
+        crate::ui::components::command_feedback::conversation_entry_count(ctx.state)
+    ));
     lines.push(format!("  Model: {}", ctx.state.current_model));
     lines.push(format!("  Processing: {}", ctx.state.is_processing));
     lines.push(format!("  Streaming: {}", ctx.state.is_streaming));

@@ -794,6 +794,35 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
     // 列表区的可用列数 —— 决定一行里还塞不塞得下描述。
     // 选中标记（`highlight_symbol`）占掉的开头几列也要扣掉。
     let list_width = (list_area.width as usize).saturating_sub(HIGHLIGHT_SYMBOL_WIDTH);
+    let show_command_columns =
+        matches!(state.palette_mode, PaletteMode::Command | PaletteMode::Help);
+    let command_meta = display_items
+        .iter()
+        .map(|item| {
+            show_command_columns.then(|| {
+                crate::commands::system::command_display_for_label(&item.label, &item.description)
+            })
+        })
+        .collect::<Vec<_>>();
+    let command_name_width = command_meta
+        .iter()
+        .filter_map(|meta| meta.as_ref())
+        .map(|meta| display_width(&meta.name))
+        .max()
+        .unwrap_or(12)
+        .clamp(10, 26)
+        .min(list_width.saturating_sub(4).max(1));
+    let command_args_width = if show_command_columns && list_width >= 58 {
+        command_meta
+            .iter()
+            .filter_map(|meta| meta.as_ref())
+            .map(|meta| display_width(&meta.arguments))
+            .max()
+            .unwrap_or(0)
+            .min(18)
+    } else {
+        0
+    };
     // `display_items[i]` 对应 `list_items` 里的哪一行（标题行不占位）。
     let mut row_of_item: Vec<usize> = Vec::with_capacity(display_items.len());
     // 反向映射：列表第几行对应第几个条目。鼠标点选用 —— 分组标题行不占位，
@@ -871,7 +900,9 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
             if indented {
                 spans.push(Span::raw(" ".repeat(INDENT_GROUPED)));
             }
-            let label = if is_subagent_page {
+            let label = if show_command_columns {
+                crate::ui::utils::text::truncate_display(&item.label, command_name_width)
+            } else if is_subagent_page {
                 subagent_models::fit_label(
                     &item.label,
                     list_width.saturating_sub(INDENT_GROUPED * usize::from(indented)),
@@ -879,23 +910,73 @@ pub fn render_palette(f: &mut Frame, area: Rect, state: &mut ChatState) {
             } else {
                 item.label.clone()
             };
+            let label_width = display_width(&label);
             spans.push(Span::styled(label, label_style));
+            if show_command_columns {
+                let padding = command_name_width.saturating_sub(label_width);
+                if padding > 0 {
+                    spans.push(Span::raw(" ".repeat(padding)));
+                }
+                if command_args_width > 0 {
+                    let arguments = command_meta
+                        .get(item_index)
+                        .and_then(|meta| meta.as_ref())
+                        .map(|meta| {
+                            crate::ui::utils::text::truncate_display(
+                                &meta.arguments,
+                                command_args_width,
+                            )
+                        })
+                        .unwrap_or_default();
+                    spans.push(Span::raw(" ".repeat(DESCRIPTION_GAP)));
+                    spans.push(Span::styled(
+                        format!(
+                            "{}{}",
+                            arguments,
+                            " ".repeat(
+                                command_args_width.saturating_sub(display_width(&arguments))
+                            )
+                        ),
+                        Style::default().fg(theme.info),
+                    ));
+                }
+            }
 
             // 描述要么**完整**显示，要么**整条不显示** —— 不能显示一半。
             //
             // 极窄终端或达到面板宽度上限时，描述可能仍然放不下。
             // 不让 ratatui 把描述切成半个词：次要信息在窄屏上让位给标签。
-            let used = INDENT_GROUPED * usize::from(indented)
-                + display_width(item.label.as_str())
-                + DESCRIPTION_GAP;
+            let used = if show_command_columns {
+                INDENT_GROUPED * usize::from(indented)
+                    + command_name_width
+                    + if command_args_width > 0 {
+                        DESCRIPTION_GAP + command_args_width
+                    } else {
+                        0
+                    }
+                    + DESCRIPTION_GAP
+            } else {
+                INDENT_GROUPED * usize::from(indented)
+                    + display_width(item.label.as_str())
+                    + DESCRIPTION_GAP
+            };
             // 子代理设置页的解释统一放在底部，不与模型 ID 抢占同一行。
             let description_fits = !is_subagent_page
                 && !item.description.is_empty()
-                && used + display_width(item.description.as_str()) <= list_width;
+                && (show_command_columns
+                    || used + display_width(item.description.as_str()) <= list_width);
             if description_fits {
                 spans.push(Span::raw(" ".repeat(DESCRIPTION_GAP)));
+                let description = if show_command_columns {
+                    crate::ui::utils::text::truncate_display(
+                        &item.description,
+                        list_width.saturating_sub(used),
+                    )
+                } else {
+                    item.description.clone()
+                };
                 spans.push(Span::styled(
-                    item.description.clone(),
+                    description,
                     Style::default().fg(inactive_color),
                 ));
             }
@@ -2262,5 +2343,25 @@ mod tests {
             let area = f.area();
             render_palette(f, area, &mut state);
         });
+    }
+
+    #[test]
+    fn command_palette_shows_arguments_and_truncates_long_descriptions() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = ChatState::new();
+        state.open_palette(PaletteMode::Command);
+        state.palette_filter = "loop".into();
+        let loop_rows = crate::ui::test_support::capture(96, 24, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+        assert!(loop_rows.contains("/loop"));
+        assert!(loop_rows.contains("[<interval>]"));
+
+        state.palette_filter = "compact".into();
+        let compact_rows = crate::ui::test_support::capture(64, 24, |f| {
+            render_palette(f, f.area(), &mut state);
+        });
+        assert!(compact_rows.contains("/compact"));
+        assert!(compact_rows.contains("..."));
     }
 }

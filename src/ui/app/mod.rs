@@ -340,6 +340,10 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
                 crate::core::i18n::t1("ui.clear.confirm"),
                 ratatui::style::Style::default().fg(theme.foreground),
             ),
+            ratatui::text::Span::styled(
+                format!("  {}", crate::core::i18n::t1("ui.clear.confirm.detail")),
+                crate::ui::themes::theme::muted_style(),
+            ),
         ]);
         f.render_widget(
             ratatui::widgets::Paragraph::new(confirm_text),

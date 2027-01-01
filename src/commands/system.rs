@@ -10,6 +10,14 @@ pub struct SlashCommand {
     pub sub_commands: &'static [SlashCommand],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandDisplay {
+    pub name: String,
+    pub arguments: String,
+    pub description: String,
+    pub category: &'static str,
+}
+
 /// `format_help` 打印的分类白名单，**顺序即 /help 的展示顺序**。
 ///
 /// 这个列表是承重的：`ALL_COMMANDS` 里 category 不在其中的命令会被 `/help` 静默跳过 ——
@@ -2714,6 +2722,81 @@ pub(crate) fn find_command_path(
     found.map(|cmd| (cmd, path))
 }
 
+pub(crate) fn canonical_command_name(name: &str) -> String {
+    let name = name.trim().trim_start_matches('/');
+    ALL_COMMANDS
+        .iter()
+        .find(|command| {
+            command.name.eq_ignore_ascii_case(name)
+                || command
+                    .alt_names
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(name))
+        })
+        .map(|command| command.name.to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+pub(crate) fn command_display_for_label(label: &str, fallback_description: &str) -> CommandDisplay {
+    let name = label.trim();
+    let parts = name
+        .trim_start_matches('/')
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if let Some((command, path)) = find_command_path(&parts) {
+        let path = path.join(" ");
+        let arguments = declared_arguments(&path, command).unwrap_or_default();
+        return CommandDisplay {
+            name: name.to_string(),
+            arguments,
+            description: command_description(command),
+            category: command.category,
+        };
+    }
+    CommandDisplay {
+        name: name.to_string(),
+        arguments: String::new(),
+        description: fallback_description
+            .replace(['\r', '\n'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        category: "Automation",
+    }
+}
+
+pub(crate) fn category_label(category: &str) -> String {
+    let key = match category {
+        "General" => "ui.command.category.general",
+        "Configuration" => "ui.command.category.configuration",
+        "Config" => "ui.command.category.config",
+        "Tools" => "ui.command.category.tools",
+        "Session" => "ui.command.category.session",
+        "MCP" => "ui.command.category.mcp",
+        "Git" => "ui.command.category.git",
+        "Security" => "ui.command.category.security",
+        "Automation" => "ui.command.category.automation",
+        "Utility" => "ui.command.category.utility",
+        "Memory" => "ui.command.category.memory",
+        "Debug" => "ui.command.category.debug",
+        _ => return category.to_string(),
+    };
+    crate::core::i18n::t1(key)
+}
+
+pub(crate) fn help_command_groups() -> Vec<(&'static str, Vec<&'static SlashCommand>)> {
+    let categorized = get_categorized_commands();
+    HELP_CATEGORIES
+        .iter()
+        .filter_map(|category| {
+            categorized
+                .get(category)
+                .map(|commands| (*category, commands.clone()))
+        })
+        .collect()
+}
+
 /// Detailed help for one command. Previously `/help <command>` ignored the
 /// argument and just reopened the palette, so there was no way to ask what a
 /// command does or which subcommands it has.
@@ -2827,7 +2910,16 @@ fn command_candidates(input: &str) -> (String, Vec<&'static SlashCommand>) {
         .iter()
         .filter_map(|cmd| fuzzy_score(cmd, &partial_lower).map(|s| (s, cmd)))
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    if partial.is_empty() {
+        scored.sort_by_key(|(_, cmd)| {
+            HELP_CATEGORIES
+                .iter()
+                .position(|category| *category == cmd.category)
+                .unwrap_or(usize::MAX)
+        });
+    } else {
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+    }
 
     (prefix, scored.into_iter().map(|(_, cmd)| cmd).collect())
 }
@@ -3244,41 +3336,44 @@ pub fn command_description(cmd: &SlashCommand) -> String {
 
 /// 格式化帮助信息
 pub fn format_help() -> String {
-    let mut help_text = " Starcode CLI - 可用命令\n\n".to_string();
+    let mut help_text = format!("{}\n\n", crate::core::i18n::t1("ui.command.help.title"));
 
-    let categorized = get_categorized_commands();
-    for category in HELP_CATEGORIES {
-        if let Some(cmds) = categorized.get(category) {
-            help_text.push_str(&format!("{}:\n", category));
-            for cmd in cmds {
-                let aliases = if !cmd.alt_names.is_empty() {
-                    format!(" (别名: {})", cmd.alt_names.join(", "))
+    for (category, commands) in help_command_groups() {
+        help_text.push_str(&format!("{}:\n", category_label(category)));
+        let rows = commands
+            .into_iter()
+            .map(|command| {
+                let display = command_display_for_label(&format!("/{}", command.name), "");
+                let invocation = if display.arguments.is_empty() {
+                    format!("/{}", command.name)
                 } else {
-                    String::new()
+                    format!("/{} {}", command.name, display.arguments)
                 };
-                help_text.push_str(&format!(
-                    "  /{}{} - {}\n",
-                    cmd.name,
-                    aliases,
-                    command_description(cmd)
-                ));
-
-                // 显示子命令
-                if !cmd.sub_commands.is_empty() {
-                    for sub in cmd.sub_commands {
-                        help_text.push_str(&format!(
-                            "    /{} {} - {}\n",
-                            cmd.name, sub.name, sub.description
-                        ));
-                    }
-                }
-            }
-            help_text.push('\n');
+                (invocation, display.description)
+            })
+            .collect::<Vec<_>>();
+        let column_width = rows
+            .iter()
+            .map(|(invocation, _)| crate::ui::utils::render::display_width(invocation))
+            .max()
+            .unwrap_or(18)
+            .clamp(18, 48);
+        for (invocation, description) in rows {
+            let padding =
+                column_width.saturating_sub(crate::ui::utils::render::display_width(&invocation));
+            let description = crate::ui::utils::text::truncate_display(&description, 96);
+            help_text.push_str(&format!(
+                "  {}{}  {}\n",
+                invocation,
+                " ".repeat(padding),
+                description
+            ));
         }
+        help_text.push('\n');
     }
 
-    help_text.push_str("提示: 输入命令后使用 --help 获取更多信息\n");
-    help_text.push_str("使用 Ctrl+C 退出应用\n");
+    help_text.push_str(&crate::core::i18n::t1("ui.command.help.tip"));
+    help_text.push('\n');
 
     help_text
 }
@@ -3396,7 +3491,7 @@ mod tests {
     fn dynamic_plugin_completion_reserves_every_literal_dispatch_arm() {
         let source = include_str!("mod.rs");
         let body = source
-            .split("pub async fn handle_command(")
+            .split("async fn dispatch_command(")
             .nth(1)
             .unwrap()
             .split("\n}\n")
@@ -3938,5 +4033,39 @@ mod tests {
         );
         let sub_names: Vec<&str> = cmd.sub_commands.iter().map(|s| s.name).collect();
         assert_eq!(sub_names, vec!["status", "probe", "agents", "discover"]);
+    }
+
+    #[test]
+    fn command_display_rows_expose_arguments_and_localized_categories() {
+        let loop_row = command_display_for_label("/loop", "fallback");
+        assert_eq!(loop_row.name, "/loop");
+        assert!(!loop_row.arguments.is_empty());
+        assert_eq!(loop_row.category, "Automation");
+        assert_eq!(
+            category_label("Session"),
+            crate::core::i18n::t1("ui.command.category.session")
+        );
+
+        let plugin = command_display_for_label("/fixture-check", "Inspect local fixture metadata");
+        assert_eq!(plugin.category, "Automation");
+        assert!(plugin.arguments.is_empty());
+        assert!(plugin
+            .description
+            .contains("Inspect local fixture metadata"));
+    }
+
+    #[test]
+    fn formatted_help_lists_every_declared_command_by_category() {
+        let help = format_help();
+        for command in ALL_COMMANDS {
+            assert!(
+                help.contains(&format!("/{}", command.name)),
+                "{} missing from /help",
+                command.name
+            );
+        }
+        for category in HELP_CATEGORIES {
+            assert!(help.contains(&format!("{}:", category_label(category))));
+        }
     }
 }

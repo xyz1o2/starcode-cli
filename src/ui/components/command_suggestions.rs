@@ -331,124 +331,184 @@ fn render_command_hints_overlay(
 
     let max_items: usize = 8;
     let total = state.command_hints.len();
-    let visible = total
-        .min(max_items)
-        .min(input_area.y.saturating_sub(f.area().y) as usize);
-    if visible == 0 || input_area.width < 4 {
+    let max_rows = max_items.min(input_area.y.saturating_sub(f.area().y) as usize);
+    if total == 0 || max_rows == 0 || input_area.width < 4 {
         return;
     }
-    let hints_height = visible as u16;
     // 补全属于输入区，占满可用宽度，避免右侧露出聊天文字。
     let popup_width = input_area.width;
-    let popup_area = Rect {
-        x: input_area.x,
-        y: input_area.y.saturating_sub(hints_height),
-        width: popup_width,
-        height: hints_height,
-    };
 
-    let mut start = 0;
-    if state.selected_hint >= visible {
-        start = state.selected_hint - visible + 1;
-    }
-    if start + visible > total {
-        start = total.saturating_sub(visible);
-    }
+    let rows = command_hint_rows(&state.command_hints);
+    let selected_row = rows
+        .iter()
+        .position(|row| matches!(row, CommandHintRow::Item { index, .. } if *index == state.selected_hint))
+        .unwrap_or_default();
+    let visual_start = selected_row
+        .saturating_add(1)
+        .saturating_sub(max_rows)
+        .min(rows.len().saturating_sub(max_rows));
+    let visual_end = visual_start.saturating_add(max_rows).min(rows.len());
+    let visible_rows = &rows[visual_start..visual_end];
 
-    // 动态命令列宽（可见项最长命令 + 2，设上下限），
-    // 替代原固定 18 padding——短命令描述贴近、长命令不粘连。
-    // 宽度按**显示宽度**算（CJK / emoji 占 2 列）：下文补齐也是
-    // `" ".repeat(name_w - display_width(cmd))`，两边同一口径才不会把描述顶出边框。
-    // 只统计当前可见的那几项，被滚出视野的长命令不该撑宽整列。
-    let name_w = {
-        let max_cmd = state
-            .command_hints
-            .iter()
-            .skip(start)
-            .take(visible)
-            .map(|h| {
-                let cmd = h.split_once(" - ").map(|(c, _)| c).unwrap_or(h);
-                crate::ui::utils::render::display_width(cmd)
+    let command_name_width = rows
+        .iter()
+        .filter_map(|row| match row {
+            CommandHintRow::Item { display, .. } => {
+                Some(crate::ui::utils::render::display_width(&display.name))
+            }
+            CommandHintRow::Category(_) => None,
+        })
+        .max()
+        .unwrap_or(10)
+        .clamp(10, 26)
+        .min(popup_width.saturating_sub(4) as usize);
+    let arguments_width = if popup_width >= 64 {
+        rows.iter()
+            .filter_map(|row| match row {
+                CommandHintRow::Item { display, .. } => {
+                    Some(crate::ui::utils::render::display_width(&display.arguments))
+                }
+                CommandHintRow::Category(_) => None,
             })
             .max()
-            .unwrap_or(10);
-        (max_cmd + 2)
-            .clamp(10, 24)
-            .min(popup_width.saturating_sub(3) as usize)
+            .unwrap_or(0)
+            .min(18)
+    } else {
+        0
     };
-    // 描述使用图标和命令列之外的剩余宽度，窄窗口允许为零。
-    let desc_w = popup_width.saturating_sub(name_w as u16 + 3) as usize;
+    let used = 3
+        + command_name_width
+        + if arguments_width > 0 {
+            2 + arguments_width
+        } else {
+            0
+        }
+        + 2;
+    let description_width = popup_width.saturating_sub(used as u16) as usize;
 
-    let hint_items: Vec<ListItem> = state
-        .command_hints
+    let hint_items: Vec<ListItem> = visible_rows
         .iter()
-        .skip(start)
-        .take(visible)
-        .enumerate()
-        .map(|(idx, hint)| {
-            let actual_idx = start + idx;
-            let is_selected = actual_idx == state.selected_hint;
+        .map(|row| match row {
+            CommandHintRow::Category(category) => ListItem::new(Line::from(Span::styled(
+                format!("  {}", crate::commands::system::category_label(category)),
+                Style::default()
+                    .fg(theme.secondary)
+                    .bg(theme.background)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            CommandHintRow::Item { index, display } => {
+                let is_selected = *index == state.selected_hint;
+                let (bg, label_fg, desc_fg, icon) = if is_selected {
+                    (theme.selection_bg, theme.foreground, theme.secondary, ">")
+                } else {
+                    (theme.background, theme.primary, theme.inactive, " ")
+                };
 
-            let (cmd_part, desc_part) = if let Some((c, d)) = hint.split_once(" - ") {
-                (c, d)
-            } else {
-                (hint.as_str(), "")
-            };
-
-            let (bg, label_fg, desc_fg, icon) = if is_selected {
-                (theme.selection_bg, theme.foreground, theme.secondary, ">")
-            } else {
-                (theme.background, theme.primary, theme.inactive, " ")
-            };
-
-            let mut spans = vec![
-                Span::styled(
-                    format!(" {} ", icon),
-                    Style::default()
-                        .fg(if is_selected {
-                            theme.primary
-                        } else {
-                            theme.inactive
-                        })
-                        .bg(bg),
-                ),
-                Span::styled(
-                    format!(
-                        "{}{}",
-                        crate::ui::utils::text::truncate_display(cmd_part, name_w),
-                        " ".repeat(
-                            name_w
-                                .saturating_sub(crate::ui::utils::render::display_width(cmd_part))
-                        )
+                let name =
+                    crate::ui::utils::text::truncate_display(&display.name, command_name_width);
+                let mut spans = vec![
+                    Span::styled(
+                        format!(" {} ", icon),
+                        Style::default()
+                            .fg(if is_selected {
+                                theme.primary
+                            } else {
+                                theme.inactive
+                            })
+                            .bg(bg),
                     ),
-                    Style::default()
-                        .fg(label_fg)
-                        .bg(bg)
-                        .add_modifier(if is_selected {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                ),
-            ];
-
-            if !desc_part.is_empty() {
-                spans.push(Span::styled(
-                    crate::ui::utils::text::truncate_display(
-                        desc_part.replace("  ", " ").trim(),
-                        desc_w,
+                    Span::styled(
+                        format!(
+                            "{}{}",
+                            name,
+                            " ".repeat(
+                                command_name_width
+                                    .saturating_sub(crate::ui::utils::render::display_width(&name))
+                            )
+                        ),
+                        Style::default()
+                            .fg(label_fg)
+                            .bg(bg)
+                            .add_modifier(if is_selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
                     ),
-                    Style::default().fg(desc_fg).bg(bg),
-                ));
+                ];
+
+                let mut description = display.description.clone();
+                if arguments_width > 0 {
+                    let arguments = crate::ui::utils::text::truncate_display(
+                        &display.arguments,
+                        arguments_width,
+                    );
+                    spans.push(Span::styled(
+                        format!(
+                            "  {}{}",
+                            arguments,
+                            " ".repeat(arguments_width.saturating_sub(
+                                crate::ui::utils::render::display_width(&arguments)
+                            ))
+                        ),
+                        Style::default().fg(theme.info).bg(bg),
+                    ));
+                } else if !display.arguments.is_empty() {
+                    description = format!("{}  {}", display.arguments, description);
+                }
+
+                if description_width > 0 && !description.is_empty() {
+                    spans.push(Span::styled(
+                        format!(
+                            "  {}",
+                            crate::ui::utils::text::truncate_display(
+                                description.replace("  ", " ").trim(),
+                                description_width
+                            )
+                        ),
+                        Style::default().fg(desc_fg).bg(bg),
+                    ));
+                }
+
+                ListItem::new(Line::from(spans)).style(Style::default().bg(bg))
             }
-
-            ListItem::new(Line::from(spans)).style(Style::default().bg(bg))
         })
         .collect();
 
+    let popup_height = visible_rows.len() as u16;
+    let popup_area = Rect {
+        x: input_area.x,
+        y: input_area.y.saturating_sub(popup_height),
+        width: popup_width,
+        height: popup_height,
+    };
     let hints_list = List::new(hint_items).style(Style::default().bg(theme.background));
     f.render_widget(Clear, popup_area);
     f.render_widget(hints_list, popup_area);
+}
+
+#[derive(Debug, Clone)]
+enum CommandHintRow {
+    Category(&'static str),
+    Item {
+        index: usize,
+        display: crate::commands::system::CommandDisplay,
+    },
+}
+
+fn command_hint_rows(hints: &[String]) -> Vec<CommandHintRow> {
+    let mut rows = Vec::new();
+    let mut last_category = None;
+    for (index, hint) in hints.iter().enumerate() {
+        let (label, description) = hint.split_once(" - ").unwrap_or((hint.as_str(), ""));
+        let display = crate::commands::system::command_display_for_label(label, description);
+        if last_category != Some(display.category) {
+            rows.push(CommandHintRow::Category(display.category));
+            last_category = Some(display.category);
+        }
+        rows.push(CommandHintRow::Item { index, display });
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -656,5 +716,41 @@ mod screenshot_regressions {
                 state.theme_manager.current(),
             );
         });
+    }
+
+    #[test]
+    fn command_completion_groups_categories_and_truncates_long_descriptions() {
+        crate::core::i18n::reset_for_tests();
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut state = ChatState::new();
+        state.show_command_hints = true;
+        state.command_hints = vec![
+            "/loop - Schedule recurring prompts in this workspace".into(),
+            "/compact - Clear conversation history but keep a summary in context".into(),
+            "/clear - Clear chat history".into(),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(72, 8)).unwrap();
+        terminal
+            .draw(|f| {
+                render_command_hints_overlay(
+                    f,
+                    &state,
+                    Rect::new(0, 7, 72, 1),
+                    state.theme_manager.current(),
+                );
+            })
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("Automation"));
+        assert!(rendered.contains("Utility"));
+        assert!(rendered.contains("General"));
+        assert!(rendered.contains("[<interval>]"));
+        assert!(rendered.contains("..."));
     }
 }

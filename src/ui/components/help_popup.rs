@@ -24,7 +24,7 @@ fn wrapped_help_lines(terminal_width: u16) -> Vec<Line<'static>> {
         .min(terminal_width.saturating_sub(8))
         .saturating_sub(2)
         .max(1);
-    help_lines()
+    help_lines(width as usize)
         .into_iter()
         .flat_map(|line| {
             if line.spans.iter().all(|span| span.content.is_empty()) {
@@ -39,92 +39,9 @@ fn wrapped_help_lines(terminal_width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn help_lines() -> Vec<Line<'static>> {
+fn help_lines(width: usize) -> Vec<Line<'static>> {
     let theme = crate::ui::themes::ThemeManager::current_theme();
-    let sections: Vec<(String, Vec<(String, String)>)> = vec![
-        (
-            i18n::t1("ui.help.section.nav"),
-            vec![
-                ("PgUp/PgDn".to_string(), i18n::t1("ui.help.nav.page")),
-                ("Home/End".to_string(), i18n::t1("ui.help.nav.home_end")),
-                ("↑/↓".to_string(), i18n::t1("ui.help.nav.arrows")),
-            ],
-        ),
-        (
-            i18n::t1("ui.help.section.input"),
-            vec![
-                (
-                    "Tab".to_string(),
-                    // 这里此前写的是「补全/接受建议」，实际主输入区的 Tab 是折叠/展开
-                    // 当前视口中心的工具输出块（`input.rs` 的 `KeyCode::Tab` 分支）。
-                    // 补全走的是提示浮层的 ↑/↓ + Enter，写错等于教用户按一个不存在的键。
-                    i18n::t1("ui.help.input.tab"),
-                ),
-                ("Enter".to_string(), i18n::t1("ui.help.input.enter")),
-                ("Alt+P".to_string(), i18n::t1("ui.help.input.fold")),
-                ("Backspace".to_string(), i18n::t1("ui.help.input.backspace")),
-                ("Ctrl+Z".to_string(), i18n::t1("ui.help.input.undo")),
-                ("Ctrl+Y".to_string(), i18n::t1("ui.help.input.yank_redo")),
-            ],
-        ),
-        (
-            i18n::t1("ui.help.section.control"),
-            // 由按键注册表生成，不要在这里手抄 —— 此前两份清单已经漂移出
-            // 「有键没文档」和「文档写了键却没有」的多处不一致。
-            // 新增全局绑定只需改 `events/keymap.rs` 的 GLOBAL_BINDINGS。
-            {
-                let runtime = crate::ui::events::keymap::current_runtime();
-                crate::ui::events::keymap::GLOBAL_BINDINGS
-                    .iter()
-                    .map(|d| (runtime.display_label(d.binding), i18n::t1(d.key)))
-                    .collect()
-            },
-        ),
-        (
-            i18n::t1("ui.help.section.confirm"),
-            vec![
-                (
-                    "1–4 / y/s/a/d/n".to_string(),
-                    i18n::t1("ui.help.approve.choose"),
-                ),
-                (
-                    "Ctrl+Shift+D".to_string(),
-                    i18n::t1("ui.help.control.perm_debug"),
-                ),
-            ],
-        ),
-        (
-            i18n::t1("ui.help.section.command"),
-            vec![
-                ("/help".to_string(), i18n::t1("ui.help.cmd.help")),
-                ("/clear".to_string(), i18n::t1("ui.help.cmd.clear")),
-                ("/model".to_string(), i18n::t1("ui.help.cmd.model")),
-                ("/effort".to_string(), i18n::t1("ui.help.cmd.effort")),
-                ("/settings".to_string(), i18n::t1("ui.help.cmd.settings")),
-                (
-                    "/permissions".to_string(),
-                    i18n::t1("ui.help.cmd.permissions"),
-                ),
-                ("/loop".to_string(), i18n::t1("ui.help.cmd.loop")),
-                ("/agents".to_string(), i18n::t1("ui.help.cmd.agents")),
-                ("/plugin".to_string(), i18n::t1("ui.help.cmd.plugin")),
-                ("/remote".to_string(), i18n::t1("ui.help.cmd.remote")),
-                ("/hooks".to_string(), i18n::t1("ui.help.cmd.hooks")),
-                ("/mcp".to_string(), i18n::t1("ui.help.cmd.mcp")),
-                ("/restore".to_string(), i18n::t1("ui.help.cmd.restore")),
-            ],
-        ),
-        (
-            i18n::t1("ui.help.section.other"),
-            vec![
-                ("?".to_string(), i18n::t1("ui.help.other.toggle")),
-                ("@filename".to_string(), i18n::t1("ui.help.other.at")),
-                ("!cmd".to_string(), i18n::t1("ui.help.other.bang")),
-                ("!!cmd".to_string(), i18n::t1("ui.help.other.bangbang")),
-            ],
-        ),
-    ];
-
+    let width = width.max(1);
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
@@ -141,29 +58,167 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from(""),
     ];
 
-    for (section_name, keys) in sections {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{}:", section_name),
-                Style::default()
-                    .fg(theme.secondary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-        ]));
-
-        for (key, desc) in keys {
-            lines.push(Line::from(vec![
-                Span::styled("  ", Style::default()),
-                Span::styled(format!("{:<12}", key), Style::default().fg(theme.primary)),
-                Span::styled(
-                    format!(" - {}", desc),
-                    Style::default().fg(theme.foreground),
+    let sections = vec![
+        (
+            i18n::t1("ui.help.section.nav"),
+            vec![
+                ("PgUp/PgDn".to_string(), i18n::t1("ui.help.nav.page")),
+                ("Home/End".to_string(), i18n::t1("ui.help.nav.home_end")),
+                ("↑/↓".to_string(), i18n::t1("ui.help.nav.arrows")),
+            ],
+        ),
+        (
+            i18n::t1("ui.help.section.input"),
+            vec![
+                ("Tab".to_string(), i18n::t1("ui.help.input.tab")),
+                ("Enter".to_string(), i18n::t1("ui.help.input.enter")),
+                ("Alt+P".to_string(), i18n::t1("ui.help.input.fold")),
+                ("Backspace".to_string(), i18n::t1("ui.help.input.backspace")),
+                ("Ctrl+Z".to_string(), i18n::t1("ui.help.input.undo")),
+                ("Ctrl+Y".to_string(), i18n::t1("ui.help.input.yank_redo")),
+            ],
+        ),
+        (
+            i18n::t1("ui.help.section.control"),
+            crate::ui::events::keymap::GLOBAL_BINDINGS
+                .iter()
+                .map(|binding| {
+                    let runtime = crate::ui::events::keymap::current_runtime();
+                    (
+                        runtime.display_label(binding.binding),
+                        i18n::t1(binding.key),
+                    )
+                })
+                .collect(),
+        ),
+        (
+            i18n::t1("ui.help.section.confirm"),
+            vec![
+                (
+                    "1–4 / y/s/a/d/n".to_string(),
+                    i18n::t1("ui.help.approve.choose"),
                 ),
-            ]));
+                (
+                    "Ctrl+Shift+D".to_string(),
+                    i18n::t1("ui.help.control.perm_debug"),
+                ),
+            ],
+        ),
+    ];
+
+    for (section_name, keys) in sections {
+        append_key_section(&mut lines, &theme, &section_name, &keys, width);
+    }
+
+    let groups = crate::commands::system::help_command_groups();
+    let command_rows = groups
+        .iter()
+        .map(|(_, commands)| {
+            commands
+                .iter()
+                .map(|command| {
+                    let display = crate::commands::system::command_display_for_label(
+                        &format!("/{}", command.name),
+                        "",
+                    );
+                    (
+                        format!("/{}", command.name),
+                        display.arguments,
+                        display.description,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let command_width = command_rows
+        .iter()
+        .flatten()
+        .map(|(name, _, _)| crate::ui::utils::render::display_width(name))
+        .max()
+        .unwrap_or(12)
+        .min(width.saturating_sub(8).max(8));
+    let args_width = if width >= 64 {
+        command_rows
+            .iter()
+            .flatten()
+            .map(|(_, args, _)| crate::ui::utils::render::display_width(args))
+            .max()
+            .unwrap_or(0)
+            .min(18)
+    } else {
+        0
+    };
+    let description_width = width
+        .saturating_sub(2 + command_width + 2 + if args_width > 0 { args_width + 2 } else { 0 });
+
+    lines.push(Line::from(vec![Span::styled(
+        format!("{}:", i18n::t1("ui.help.section.command")),
+        Style::default()
+            .fg(theme.secondary)
+            .add_modifier(Modifier::BOLD),
+    )]));
+    for ((category, _), rows) in groups.iter().zip(command_rows.iter()) {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", crate::commands::system::category_label(category)),
+            Style::default()
+                .fg(theme.secondary)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for (name, args, description) in rows {
+            let name = crate::ui::utils::text::truncate_display(name, command_width);
+            let mut spans = vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!(
+                        "{}{}",
+                        name,
+                        " ".repeat(
+                            command_width
+                                .saturating_sub(crate::ui::utils::render::display_width(&name))
+                        )
+                    ),
+                    Style::default().fg(theme.primary),
+                ),
+                Span::raw("  "),
+            ];
+            if args_width > 0 {
+                let args = crate::ui::utils::text::truncate_display(args, args_width);
+                spans.push(Span::styled(
+                    format!(
+                        "{}{}",
+                        args,
+                        " ".repeat(
+                            args_width
+                                .saturating_sub(crate::ui::utils::render::display_width(&args))
+                        )
+                    ),
+                    Style::default().fg(theme.info),
+                ));
+                spans.push(Span::raw("  "));
+            }
+            if description_width > 0 {
+                spans.push(Span::styled(
+                    crate::ui::utils::text::truncate_display(description, description_width),
+                    Style::default().fg(theme.foreground),
+                ));
+            }
+            lines.push(Line::from(spans));
         }
         lines.push(Line::from(""));
     }
+
+    append_key_section(
+        &mut lines,
+        &theme,
+        &i18n::t1("ui.help.section.other"),
+        &[
+            ("?".to_string(), i18n::t1("ui.help.other.toggle")),
+            ("@filename".to_string(), i18n::t1("ui.help.other.at")),
+            ("!cmd".to_string(), i18n::t1("ui.help.other.bang")),
+            ("!!cmd".to_string(), i18n::t1("ui.help.other.bangbang")),
+        ],
+        width,
+    );
 
     lines.push(Line::from(vec![
         Span::styled(i18n::t1("ui.help.tip"), Style::default().fg(theme.info)),
@@ -176,9 +231,66 @@ fn help_lines() -> Vec<Line<'static>> {
     lines
 }
 
+fn append_key_section(
+    lines: &mut Vec<Line<'static>>,
+    theme: &crate::ui::themes::Theme,
+    section_name: &str,
+    keys: &[(String, String)],
+    width: usize,
+) {
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{}:", section_name),
+            Style::default()
+                .fg(theme.secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ]));
+    let key_width = keys
+        .iter()
+        .map(|(key, _)| crate::ui::utils::render::display_width(key))
+        .max()
+        .unwrap_or(8)
+        .min(width.saturating_sub(8).max(8));
+    let description_width = width.saturating_sub(2 + key_width + 3);
+    for (key, description) in keys {
+        let key = crate::ui::utils::text::truncate_display(key, key_width);
+        let mut spans = vec![
+            Span::raw("  "),
+            Span::styled(
+                format!(
+                    "{}{}",
+                    key,
+                    " ".repeat(
+                        key_width.saturating_sub(crate::ui::utils::render::display_width(&key))
+                    )
+                ),
+                Style::default().fg(theme.primary),
+            ),
+            Span::styled(" - ", Style::default().fg(theme.inactive)),
+        ];
+        if description_width > 0 {
+            spans.push(Span::styled(
+                crate::ui::utils::text::truncate_display(description, description_width),
+                Style::default().fg(theme.foreground),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
 
     #[test]
     fn scrolling_help_reaches_the_last_line() {
@@ -204,6 +316,28 @@ mod tests {
             .filter(|ch| !ch.is_whitespace())
             .collect::<String>();
         assert!(normalized.contains(&expected));
+    }
+
+    #[test]
+    fn help_lists_every_command_with_bounded_aligned_rows() {
+        crate::core::i18n::reset_for_tests();
+        let width = 78;
+        let lines = help_lines(width);
+        let rendered = lines.iter().map(plain).collect::<Vec<_>>();
+        let joined = rendered.join("\n");
+
+        for command in crate::commands::system::ALL_COMMANDS {
+            let label = format!("/{}", command.name);
+            assert!(joined.contains(&label), "missing {label}");
+        }
+        assert!(joined.contains(&crate::commands::system::category_label("Session")));
+        assert!(
+            joined.contains("..."),
+            "long descriptions must be truncated"
+        );
+        assert!(rendered
+            .iter()
+            .all(|line| crate::ui::utils::render::display_width(line) <= width));
     }
 }
 
