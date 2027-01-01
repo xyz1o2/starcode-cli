@@ -16,6 +16,29 @@ use crate::types::{ChatEntry, StarUsage};
 #[cfg(test)]
 mod p1_persistence_tests {
     use super::*;
+    /// 未知模型的 headless 结果不能编造 `cost_usd`：字段存在但为 null。
+    #[test]
+    fn headless_report_emits_null_cost_for_unknown_model() {
+        let mut report = HeadlessReport {
+            model: "vendor/unknown-model-x".to_string(),
+            ..HeadlessReport::default()
+        };
+        report.observe(&crate::agent::messaging::AgentEvent::StatsUpdate {
+            token_usage: Some(StarUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                ..Default::default()
+            }),
+        });
+        let mut lines = Vec::new();
+        report.finish(&HeadlessOutputFormat::StreamJson, &Ok(()), |line| {
+            lines.push(line)
+        });
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0]["cost_usd"].is_null(), "{:?}", lines[0]["cost_usd"]);
+    }
+
     #[test]
     fn p1_headless_identity_and_save_failure_are_observable_for_each_format() {
         assert_eq!(headless_persistent_id(None, "unique-a", None), None);
@@ -855,7 +878,7 @@ impl HeadlessReport {
         let cost = self
             .usage
             .as_ref()
-            .map(|usage| crate::ui::utils::cost::compute_response_cost(usage, &self.model));
+            .and_then(|usage| crate::ui::utils::cost::compute_response_cost(usage, &self.model));
         let mut result = serde_json::json!({
             "type": "result", "is_error": outcome.is_err(),
             "duration_ms": self.started.elapsed().as_millis() as u64,
@@ -1674,7 +1697,10 @@ mod headless_hook_tests {
                 install_lifecycle_hooks(directory.path(), false).await;
                 let ledger = OnceLedger::new();
                 let mut notes = Vec::new();
-                let mut report = HeadlessReport::default();
+                let mut report = HeadlessReport {
+                    model: "gpt-4o".to_string(),
+                    ..HeadlessReport::default()
+                };
                 let result = run_headless_with_hooks(
                     directory.path(),
                     "prompt",
