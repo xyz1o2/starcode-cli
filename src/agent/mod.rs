@@ -6,6 +6,7 @@ mod agent_run;
 mod agent_session;
 mod agent_tool_process;
 mod approval;
+pub(crate) mod cache_stats;
 pub(crate) mod cache_warning;
 pub mod compact;
 pub(crate) mod context;

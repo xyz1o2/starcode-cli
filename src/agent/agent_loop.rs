@@ -272,10 +272,17 @@ impl Agent {
         }
 
         // Main loop
+        // 本 loop 的第一个 turn 即「用户回合首轮」（agent_run 为每条用户消息新建
+        // fresh Agent）。之后各 turn 的 `first` 标注为 0。
+        self.loop_first_turn = true;
+        self.compacted_since_last_response = false;
         while current_turn < max_turns && loop_state.should_continue() {
             current_turn += 1;
             loop_state.next_turn();
             self.journal_turn = u32::try_from(current_turn).ok();
+            if current_turn > 1 {
+                self.loop_first_turn = false;
+            }
 
             // 归零本结构的输出 token 计数与续写计数。
             //
@@ -415,6 +422,11 @@ impl Agent {
             }
 
             // Compression Check
+            //
+            // 例行压缩（tool_output_compact / micro_compact / 旧工具结果释放与预算裁剪）
+            // 会原地改写历史中段，只在用户回合边界执行；回合内保留紧急兜底
+            // （agent_llm::prepare_llm_call 的 80% 预压缩、force_compact_before_send、
+            // 90% 预算提示）。边界判定见 `message_processing::is_user_turn_boundary`。
             if let Err(reason) = self
                 .run_compression_check(user_input, messages, current_turn)
                 .await
@@ -930,31 +942,74 @@ impl Agent {
     }
 
     // 运行压缩检查
+    //
+    // 「用户回合边界」= 本次 loop 的第一个 turn，或最后一条消息是新的 user 消息。
+    // 例行压缩只在边界执行；回合内保留紧急兜底。
     pub(crate) async fn run_compression_check(
         &mut self,
         user_input: &str,
         messages: &mut Vec<StarMessage>,
         current_turn: i32,
     ) -> Result<(), String> {
+        let at_boundary =
+            current_turn == 1 || crate::agent::message_processing::is_user_turn_boundary(messages);
+        self.run_compression_check_at_boundary(user_input, messages, current_turn, at_boundary)
+            .await
+    }
+
+    /// 带显式「是否用户回合边界」的压缩检查。
+    ///
+    /// 回合内（`at_user_turn_boundary == false`）跳过的例行策略会打日志说明，
+    /// 紧急路径（预测性压缩 / auto_compact / snip_compact / 80% 预压缩 /
+    /// 90% 预算提示）照旧执行。
+    pub(crate) async fn run_compression_check_at_boundary(
+        &mut self,
+        user_input: &str,
+        messages: &mut Vec<StarMessage>,
+        current_turn: i32,
+        at_user_turn_boundary: bool,
+    ) -> Result<(), String> {
         // `autoCompactEnabled`（/autocompact off）关掉的是
         // **整个**自动压缩——预测性、常规、后备全部跳过，只留手动 /compact 和
         // prompt-too-long 的 reactive 恢复。此前这个开关只管 legacy 摘要路径，
         // 用户关了自动压缩上下文照样被压，属于行为正确性 bug。
-        // 工具结果预算与过期释放是内存管理而非上下文压缩，仍然照跑。
+        // 工具结果预算与过期释放是内存管理而非上下文压缩，仍然照跑（但回合内延后）。
         if !crate::agent::context::auto_compact_enabled() {
-            self.apply_tool_result_budget(messages);
+            if at_user_turn_boundary {
+                self.apply_tool_result_budget(messages);
+            } else {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[COMPACT] Turn {}: skipped tool result budget (mid-turn; deferred to user turn boundary)",
+                    current_turn,
+                ));
+            }
             return Ok(());
         }
 
-        // 0. 释放前一轮次的工具结果原始数据（防止内存无限增长）
-        self.release_stale_tool_results(messages);
+        // 0/1. 旧工具结果释放与预算裁剪会原地改写历史中段：回合内延后到用户回合边界。
+        if at_user_turn_boundary {
+            // 0. 释放前一轮次的工具结果原始数据（防止内存无限增长）
+            self.release_stale_tool_results(messages);
 
-        // 1. 先执行工具结果预算限制
-        self.apply_tool_result_budget(messages);
+            // 1. 先执行工具结果预算限制
+            self.apply_tool_result_budget(messages);
+        } else {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[COMPACT] Turn {}: skipped release_stale_tool_results / tool result budget (mid-turn; deferred to user turn boundary)",
+                current_turn,
+            ));
+        }
 
         // 2. 执行预测性压缩（估算当前轮次增长是否会超过阈值）
-        if let Some(mut predictive_result) = self.compact_manager.predictive_compact(messages) {
+        // 回合内跳过原地改写类策略，只保留 auto_compact / snip_compact 这类紧急压缩。
+        let predictive_result = if at_user_turn_boundary {
+            self.compact_manager.predictive_compact(messages)
+        } else {
+            self.compact_manager.predictive_compact_mid_turn(messages)
+        };
+        if let Some(mut predictive_result) = predictive_result {
             if predictive_result.was_compacted {
+                self.note_compaction();
                 hooks::apply_compact_candidate(
                     &self.config,
                     user_input,
@@ -997,7 +1052,19 @@ impl Agent {
         }
 
         // 3. 使用新的 CompactManager 进行常规压缩
-        let compact_result = self.compact_manager.compact(messages);
+        // 回合内跳过原地改写类策略（tool_output_compact / micro_compact），
+        // 避免改写历史中段导致服务端前缀缓存失效。
+        let compact_result = if at_user_turn_boundary {
+            self.compact_manager.compact(messages)
+        } else {
+            self.compact_manager.compact_mid_turn(messages)
+        };
+        if !at_user_turn_boundary && !compact_result.was_compacted {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[COMPACT] Turn {}: skipped tool_output_compact / micro_compact (mid-turn; deferred to user turn boundary)",
+                current_turn,
+            ));
+        }
 
         // 如果 CompactManager 没有执行压缩，使用原有的 ContextCompressor 作为后备
         // decision 需要 'static 生命周期：静态策略名直接借用，动态策略名用
@@ -1056,6 +1123,7 @@ impl Agent {
         };
 
         if compression_result.was_compacted {
+            self.note_compaction();
             *messages = compression_result.messages;
             if matches!(
                 compression_result.decision,
@@ -1719,6 +1787,150 @@ mod tests {
 
         assert!(tool_content(&messages, 1).contains("lines omitted"));
         assert_eq!(tool_content(&messages, messages.len() - 1), recent_output);
+    }
+
+    /// 方案 A：同一用户回合的第二、第三个 turn 不跑原地改写类压缩；
+    /// 新的用户回合首轮（最后一条是 user 消息）会触发。
+    #[tokio::test]
+    async fn tool_output_compact_runs_at_user_turn_boundary_only() {
+        let (mut agent, _directory) = budget_summary_test_agent().await;
+
+        // 一条旧 Bash 结果（未豁免、>50 行），外加足够多的近期工具结果把它挤出
+        // recent_tool_boundary 保护窗口。
+        let long_output = (0..200)
+            .map(|index| format!("old-line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut messages = vec![
+            StarMessage::user("do the task"),
+            assistant_call("old", "Bash"),
+            StarMessage::tool("old", long_output.clone()),
+        ];
+        for index in 0..KEEP_RECENT_TOOL_RESULTS {
+            let id = format!("recent-{index}");
+            messages.push(assistant_call(&id, "Bash"));
+            messages.push(StarMessage::tool(&id, "small"));
+        }
+        // 回合中间的 turn：末尾是 tool 消息。
+        let mut mid_turn = messages.clone();
+        agent
+            .run_compression_check_at_boundary("do the task", &mut mid_turn, 2, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            mid_turn[2].content.as_deref(),
+            Some(long_output.as_str()),
+            "mid-turn must not rewrite old tool output"
+        );
+
+        // 用户回合首轮：末尾是新的 user 消息。
+        let mut new_turn = messages.clone();
+        new_turn.push(StarMessage::user("next request"));
+        agent
+            .run_compression_check_at_boundary("next request", &mut new_turn, 1, true)
+            .await
+            .unwrap();
+        let rewritten = new_turn[2].content.as_deref().unwrap();
+        assert!(
+            rewritten.contains("more lines"),
+            "user-turn boundary should apply tool_output_compact, got: {rewritten}"
+        );
+    }
+
+    /// 方案 A：回合内跳过的是原地改写类策略；紧急的 auto_compact 仍然会执行。
+    #[tokio::test]
+    async fn emergency_auto_compact_still_runs_mid_turn() {
+        use crate::agent::compact::{CompactConfig, CompactManager};
+
+        let (mut agent, _directory) = budget_summary_test_agent().await;
+        agent.compact_manager = CompactManager::new(CompactConfig {
+            max_tokens: 200,
+            target_tokens: 100,
+            ..Default::default()
+        });
+
+        // 足够多的历史，使 auto_compact（token > max_tokens）在回合内也能触发。
+        let mut messages = vec![StarMessage::user("long task ".repeat(200))];
+        for index in 0..12 {
+            messages.push(StarMessage::assistant(format!(
+                "assistant reply {index} {}",
+                "detail ".repeat(200)
+            )));
+            messages.push(StarMessage::user(format!("follow up {index}")));
+        }
+        let before_len = messages.len();
+        agent
+            .run_compression_check_at_boundary("long task", &mut messages, 2, false)
+            .await
+            .unwrap();
+        assert!(
+            messages.len() < before_len,
+            "mid-turn emergency auto_compact must still run: {} -> {}",
+            before_len,
+            messages.len()
+        );
+    }
+
+    /// 方案 D：`[TOKEN-API]` 的 first / after_compact 标注随 turn 状态变化。
+    #[tokio::test]
+    async fn token_api_annotations_track_first_turn_and_compaction() {
+        use crate::types::StarUsage;
+
+        let (mut agent, _directory) = budget_summary_test_agent().await;
+        let usage = StarUsage {
+            prompt_tokens: 1000,
+            completion_tokens: 100,
+            total_tokens: 1100,
+            cache_read_tokens: 800,
+            cache_creation_tokens: 0,
+            cache_telemetry_reported: true,
+        };
+
+        // loop 首个 turn：first=1, after_compact=0
+        let (first, after) = agent.record_token_api_usage(&usage, 1);
+        assert!(first && !after, "first={first} after={after}");
+
+        // 中间 turn 前发生压缩：first=0, after_compact=1
+        agent.loop_first_turn = false;
+        agent.note_compaction();
+        let (first, after) = agent.record_token_api_usage(&usage, 2);
+        assert!(!first && after, "first={first} after={after}");
+
+        // 紧接的下一轮：压缩标注读后清零
+        let (first, after) = agent.record_token_api_usage(&usage, 3);
+        assert!(!first && !after, "first={first} after={after}");
+        assert_eq!(agent.cache_stats.excluded_first_turns(), 1);
+        assert_eq!(agent.cache_stats.counted_turns(), 2);
+    }
+
+    /// 方案 D：剔除首轮后的加权命中率。
+    #[test]
+    fn weighted_hit_rate_excluding_first_turns_matches_samples() {
+        use crate::agent::cache_stats::{weighted_hit_rate_excluding_first_turn, CacheTurnSample};
+        use crate::types::StarUsage;
+
+        let sample = |prompt: u32, cache: u32, first: bool| {
+            CacheTurnSample::from_usage(
+                &StarUsage {
+                    prompt_tokens: prompt,
+                    completion_tokens: 100,
+                    total_tokens: prompt + 100,
+                    cache_read_tokens: cache,
+                    cache_creation_tokens: 0,
+                    cache_telemetry_reported: true,
+                },
+                first,
+            )
+        };
+        // 两个用户回合：首轮 0%，后续轮 80% / 100%。
+        let samples = vec![
+            sample(1000, 0, true),
+            sample(2000, 1600, false),
+            sample(1000, 0, true),
+            sample(4000, 4000, false),
+        ];
+        let rate = weighted_hit_rate_excluding_first_turn(&samples).unwrap();
+        assert!((rate - 93.333_333).abs() < 0.01, "rate was {rate}");
     }
 
     /// 运行中插入的需求必须进对话 —— 这是「会话运行中我输入需求，它不追加进去」

@@ -15,6 +15,13 @@ pub mod time_based_config;
 pub mod token_counter;
 pub mod tool_output_compact;
 
+/// 会**原地改写**旧 `role="tool"` 消息 `content` 的例行策略。
+///
+/// 它们不删消息、只在原位置把旧工具结果正文替换成「头 + 省略标记 + 尾」，
+/// 服务端前缀缓存会从被改写的那条消息处断开。回合内（`compact_mid_turn` /
+/// `predictive_compact_mid_turn`）跳过，延后到用户回合边界执行。
+pub(crate) const IN_PLACE_REWRITE_STRATEGIES: &[&str] = &["tool_output_compact", "micro_compact"];
+
 /// 压缩策略配置
 #[derive(Debug, Clone)]
 pub struct CompactConfig {
@@ -480,6 +487,19 @@ impl CompactManager {
     ///
     /// 估算当前轮次增长是否会超过上下文窗口，如果是则提前压缩
     pub fn predictive_compact(&self, messages: &[StarMessage]) -> Option<CompactResult> {
+        self.predictive_compact_with(messages, false)
+    }
+
+    /// 回合内的预测性压缩：跳过会原地改写旧工具结果的例行策略。
+    pub fn predictive_compact_mid_turn(&self, messages: &[StarMessage]) -> Option<CompactResult> {
+        self.predictive_compact_with(messages, true)
+    }
+
+    fn predictive_compact_with(
+        &self,
+        messages: &[StarMessage],
+        defer_in_place_rewrites: bool,
+    ) -> Option<CompactResult> {
         if !self.predictive_config.enabled {
             return None;
         }
@@ -497,7 +517,11 @@ impl CompactManager {
                 )
             );
 
-            let compact_result = self.compact_internal(messages, Some(estimated_growth));
+            let compact_result = self.compact_internal_with(
+                messages,
+                Some(estimated_growth),
+                defer_in_place_rewrites,
+            );
 
             if compact_result.was_compacted {
                 return Some(compact_result);
@@ -532,13 +556,27 @@ impl CompactManager {
     /// Preserves the system message prefix to maintain cache hit rates.
     /// Only compresses non-system messages (user/assistant/tool).
     pub fn compact(&self, messages: &[StarMessage]) -> CompactResult {
-        self.compact_internal(messages, None)
+        self.compact_internal_with(messages, None, false)
     }
 
-    fn compact_internal(
+    /// 回合内的常规压缩：跳过会原地改写旧工具结果的例行策略。
+    ///
+    /// 例行策略（[`IN_PLACE_REWRITE_STRATEGIES`]）会原地改写旧 `role="tool"` 消息的
+    /// `content`，让服务端前缀缓存从被改写的那条消息处断开。压缩延后到
+    /// 用户回合边界（`message_processing::is_user_turn_boundary`）执行：
+    /// 回合内不再改写中段历史，回合间仍能清理旧工具结果。
+    ///
+    /// 紧急兜底不受影响：`agent_llm::prepare_llm_call` 的 80% 预压缩、
+    /// `force_compact_before_send`、90% 预算提示都仍然照跑。
+    pub fn compact_mid_turn(&self, messages: &[StarMessage]) -> CompactResult {
+        self.compact_internal_with(messages, None, true)
+    }
+
+    fn compact_internal_with(
         &self,
         messages: &[StarMessage],
         predicted_growth: Option<usize>,
+        defer_in_place_rewrites: bool,
     ) -> CompactResult {
         let original_token_count = token_counter::count_tokens(messages);
 
@@ -573,6 +611,10 @@ impl CompactManager {
         // 按优先级顺序尝试策略（只压缩非系统消息）
         let mut best_predictive_result: Option<CompactResult> = None;
         for strategy in &self.strategies {
+            // 回合内跳过会原地改写中段历史的例行策略（见 compact_mid_turn）。
+            if defer_in_place_rewrites && IN_PLACE_REWRITE_STRATEGIES.contains(&strategy.name()) {
+                continue;
+            }
             let forced_for_prediction = predicted_growth.is_some()
                 && matches!(strategy.name(), "auto_compact" | "snip_compact");
             if strategy.can_apply(non_system_msgs, original_token_count) || forced_for_prediction {
