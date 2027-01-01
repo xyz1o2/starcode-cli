@@ -890,6 +890,7 @@
   "ui.help.section.input": "输入",
   "ui.help.section.nav": "导航",
   "ui.help.section.other": "其他",
+  "ui.help.section.plugin_commands": "插件命令",
   "ui.help.tip": "提示: ",
   "ui.help.tip.confirm": "用 1–4、y/s/a/d/n 或方向键选择，按 Enter 提交",
   "ui.help.title": "快捷键帮助",
