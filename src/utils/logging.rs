@@ -1,9 +1,23 @@
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::core::utils::paths::current_project_star_dir;
+
+/// 调试日志文件的路径标识（写入方按它选择槽位与轮转上限）。
+const DEBUG_CHANNEL: u8 = 0;
+/// 代理日志文件的路径标识。
+const AGENT_CHANNEL: u8 = 1;
+/// 日志队列容量：调用方只做一次非阻塞入队，写盘与轮转都在后台线程完成。
+///
+/// 稳态下一个 turn 只产生几十行日志，256 足够吸收整轮突发；队列满时宁可丢弃
+/// 也不阻塞调用方 —— 日志是诊断信息，不能反过来拖慢 UI / agent 主循环。
+const LOG_QUEUE_CAPACITY: usize = 256;
+/// 等待队列排空的最长时间；写盘线程卡在慢盘上时不能无限拖住退出流程。
+const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub fn is_log_enabled() -> bool {
     static LOG_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -224,57 +238,276 @@ impl LogSlot {
     }
 }
 
-struct LogWriters {
-    debug: Mutex<LogSlot>,
-    agent: Mutex<LogSlot>,
+/// 单个日志文件的落盘规格。
+#[derive(Clone)]
+pub(crate) struct LogFileSpec {
+    path: PathBuf,
+    max_bytes: u64,
 }
 
-fn log_writers() -> &'static LogWriters {
-    static WRITERS: OnceLock<LogWriters> = OnceLock::new();
-    WRITERS.get_or_init(|| {
+/// 后台写线程需要的两个日志文件规格。
+#[derive(Clone)]
+pub(crate) struct LogTargets {
+    debug: LogFileSpec,
+    agent: LogFileSpec,
+}
+
+impl LogTargets {
+    fn spec(&self, channel: u8) -> &LogFileSpec {
+        if channel == DEBUG_CHANNEL {
+            &self.debug
+        } else {
+            &self.agent
+        }
+    }
+}
+
+/// 两个日志槽位由同一把锁保护，轮转/清理/写入都在锁内按顺序完成。
+struct LogWriters {
+    debug: LogSlot,
+    agent: LogSlot,
+}
+
+impl LogWriters {
+    fn fresh() -> Self {
+        Self {
+            debug: LogSlot::fresh(),
+            agent: LogSlot::fresh(),
+        }
+    }
+
+    fn slot(&mut self, channel: u8) -> &mut LogSlot {
+        if channel == DEBUG_CHANNEL {
+            &mut self.debug
+        } else {
+            &mut self.agent
+        }
+    }
+}
+
+/// 真正落盘：懒打开文件 + 追加一行 + 到阈值轮转。
+///
+/// 以前它直接在调用方的全局 `Mutex` 里执行，日志目录在慢盘/网络盘时一次
+/// `writeln!` 就能把 UI 或 agent 主循环卡上几十到几百毫秒；现在只由后台写线程
+/// 或同步兜底路径调用。
+fn append_log_line(path: &Path, slot: &mut LogSlot, line: &str, max_bytes: u64) {
+    if slot.file.is_none() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let disk_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path);
+        let Ok(file) = opened else {
+            return;
+        };
+        slot.file = Some(file);
+        slot.bytes_written = disk_size;
+    }
+
+    if let Some(file) = slot.file.as_mut() {
+        let ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(file, "[{}] {}", ts, line);
+    }
+    slot.bytes_written += line.len() as u64 + LINE_OVERHEAD_BYTES;
+
+    if slot.bytes_written >= max_bytes {
+        // 到点轮转。先放手再改名:Windows/FAT/网络盘上,持句柄重命名
+        // 并不总被允许。轮转失败时旧文件原位不动,下一次写入的
+        // 「继承磁盘大小」逻辑会再在阈值上踩一脚,自动重试。
+        slot.file = None;
+        rotate_chain(path, ROTATE_KEEP);
+        // 不在这里重开:懒打开的下一次调用自然接管。成功轮转后
+        // 新文件为空,继承到 size 0。
+    }
+}
+
+/// 队列里的一条消息：日志行或 flush 屏障。
+enum LogMessage {
+    Line {
+        channel: u8,
+        line: String,
+    },
+    /// 写线程按顺序处理到这里时，之前入队的行都已落盘；回一个确认。
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// 有界队列 + 后台写线程。
+///
+/// 调用方只做一次非阻塞 `try_send`；队列满或写线程已退出时丢弃并计数，
+/// 绝不阻塞调用方。进程退出前用 [`flush`] 把已入队的行落盘。
+pub(crate) struct AsyncLogWriter {
+    /// 为 `None` 表示已经 `shutdown`，后续入队全部计入丢弃。
+    sender: Option<SyncSender<LogMessage>>,
+    dropped: Arc<AtomicU64>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncLogWriter {
+    /// 启动后台写线程。`capacity` 是队列长度；`targets` 决定落盘文件与轮转阈值。
+    pub(crate) fn spawn(targets: LogTargets, capacity: usize) -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel::<LogMessage>(capacity.max(1));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let worker = std::thread::Builder::new()
+            .name("starcode-log-writer".to_string())
+            .spawn(move || log_writer_worker(receiver, targets))?;
+        Ok(Self {
+            sender: Some(sender),
+            dropped,
+            worker: Some(worker),
+        })
+    }
+
+    fn enqueue(&self, channel: u8, line: &str) {
+        let Some(sender) = &self.sender else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let message = LogMessage::Line {
+            channel,
+            line: line.to_string(),
+        };
+        match sender.try_send(message) {
+            Ok(()) => {}
+            // 队列满：宁可丢日志也不拖慢调用方。
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// 已丢弃的日志行数（队列满或写线程已退出）。
+    pub(crate) fn dropped_lines(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// 等待此前入队的行全部落盘。写线程卡在慢盘上时最多等 `FLUSH_TIMEOUT`，
+    /// 超时返回 `false`，不会无限阻塞退出流程。
+    pub(crate) fn flush(&self) -> bool {
+        let Some(sender) = &self.sender else {
+            return false;
+        };
+        // 没有写线程的实例（测试里手工构造）没有可等待的落盘目标。
+        if self.worker.is_none() {
+            return false;
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        let mut message = LogMessage::Flush(ack_tx);
+        let deadline = std::time::Instant::now() + FLUSH_TIMEOUT;
+        loop {
+            match sender.try_send(message) {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    message = returned;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        ack_rx.recv_timeout(remaining).is_ok()
+    }
+}
+
+impl Drop for AsyncLogWriter {
+    /// 断开队列并等待写线程收尾（先尽量 flush）。全局 static 永不 drop，
+    /// 这里主要保证测试里的局部实例不会留下悬挂线程。
+    fn drop(&mut self) {
+        let _ = self.flush();
+        self.sender = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn log_writer_worker(receiver: Receiver<LogMessage>, targets: LogTargets) {
+    let mut writers = LogWriters::fresh();
+    while let Ok(message) = receiver.recv() {
+        match message {
+            LogMessage::Line { channel, line } => {
+                let spec = targets.spec(channel);
+                append_log_line(&spec.path, writers.slot(channel), &line, spec.max_bytes);
+            }
+            LogMessage::Flush(ack) => {
+                for slot in [&mut writers.debug, &mut writers.agent] {
+                    if let Some(file) = slot.file.as_mut() {
+                        let _ = file.flush();
+                    }
+                }
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+/// 全局写入后端：正常是异步队列；极端情况下（线程创建失败）退回同步写。
+enum LogBackend {
+    Async(AsyncLogWriter),
+    Sync(Mutex<LogWriters>),
+}
+
+impl LogBackend {
+    fn enqueue(&self, channel: u8, line: &str) {
+        match self {
+            LogBackend::Async(writer) => writer.enqueue(channel, line),
+            LogBackend::Sync(writers) => {
+                if let Ok(mut guard) = writers.lock() {
+                    let (path, max_bytes) = if channel == DEBUG_CHANNEL {
+                        (debug_log_path(), DEBUG_LOG_MAX_BYTES)
+                    } else {
+                        (agent_log_path(), AGENT_LOG_MAX_BYTES)
+                    };
+                    append_log_line(&path, guard.slot(channel), line, max_bytes);
+                }
+            }
+        }
+    }
+
+    fn flush(&self) -> bool {
+        match self {
+            LogBackend::Async(writer) => writer.flush(),
+            LogBackend::Sync(_) => true,
+        }
+    }
+}
+
+static LOG_BACKEND: OnceLock<LogBackend> = OnceLock::new();
+
+fn log_backend() -> &'static LogBackend {
+    LOG_BACKEND.get_or_init(|| {
         // 在任何文件被本进程打开之前做保留清理:既不和自己持有的句柄
         // 打架,也把「清理时刚好有个活进程在写」的窗口压到零。
         cleanup_expired_logs_once();
-        LogWriters {
-            debug: Mutex::new(LogSlot::fresh()),
-            agent: Mutex::new(LogSlot::fresh()),
+        let targets = LogTargets {
+            debug: LogFileSpec {
+                path: debug_log_path(),
+                max_bytes: DEBUG_LOG_MAX_BYTES,
+            },
+            agent: LogFileSpec {
+                path: agent_log_path(),
+                max_bytes: AGENT_LOG_MAX_BYTES,
+            },
+        };
+        match AsyncLogWriter::spawn(targets, LOG_QUEUE_CAPACITY) {
+            Ok(writer) => LogBackend::Async(writer),
+            Err(_) => LogBackend::Sync(Mutex::new(LogWriters::fresh())),
         }
     })
 }
 
-fn append_log_line(path: PathBuf, slot: &Mutex<LogSlot>, line: &str, max_bytes: u64) {
-    if let Ok(mut slot_guard) = slot.lock() {
-        if slot_guard.file.is_none() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let disk_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let opened = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path);
-            let Ok(file) = opened else {
-                return;
-            };
-            slot_guard.file = Some(file);
-            slot_guard.bytes_written = disk_size;
-        }
-
-        if let Some(file) = slot_guard.file.as_mut() {
-            let ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f");
-            let _ = writeln!(file, "[{}] {}", ts, line);
-        }
-        slot_guard.bytes_written += line.len() as u64 + LINE_OVERHEAD_BYTES;
-
-        if slot_guard.bytes_written >= max_bytes {
-            // 到点轮转。先放手再改名:Windows/FAT/网络盘上,持句柄重命名
-            // 并不总被允许。轮转失败时旧文件原位不动,下一次写入的
-            // 「继承磁盘大小」逻辑会再在阈值上踩一脚,自动重试。
-            slot_guard.file = None;
-            rotate_chain(&path, ROTATE_KEEP);
-            // 不在这里重开:懒打开的下一次调用自然接管。成功轮转后
-            // 新文件为空,继承到 size 0。
-        }
+/// 入队入口：`enabled=false` 等价于 `STAR_LOG_ENABLED=0`，直接丢弃。
+///
+/// 拆成显式参数是为了让测试能用可控开关验证「关掉时一行都不写」，
+/// 而不必去改进程环境变量。
+fn submit_line(backend: &LogBackend, enabled: bool, channel: u8, line: &str) {
+    if enabled {
+        backend.enqueue(channel, line);
     }
 }
 
@@ -282,24 +515,30 @@ pub fn append_debug_log_line(line: &str) {
     if !is_log_enabled() || should_skip_debug_log_line(line) {
         return;
     }
-    append_log_line(
-        debug_log_path(),
-        &log_writers().debug,
-        line,
-        DEBUG_LOG_MAX_BYTES,
-    );
+    submit_line(log_backend(), true, DEBUG_CHANNEL, line);
 }
 
 pub fn append_agent_log_line(line: &str) {
     if !is_log_enabled() {
         return;
     }
-    append_log_line(
-        agent_log_path(),
-        &log_writers().agent,
-        line,
-        AGENT_LOG_MAX_BYTES,
-    );
+    submit_line(log_backend(), true, AGENT_CHANNEL, line);
+}
+
+/// 把已经入队的日志行落盘。进程退出（含 `process::exit` 路径）前调用；
+/// 从未启用过日志时是 no-op，不会顺手初始化写线程。
+pub fn flush() {
+    if let Some(backend) = LOG_BACKEND.get() {
+        let _ = backend.flush();
+    }
+}
+
+/// 因队列满或写线程已退出而丢弃的日志行数；日志从未启用时为 0。
+pub fn dropped_log_lines() -> u64 {
+    match LOG_BACKEND.get() {
+        Some(LogBackend::Async(writer)) => writer.dropped_lines(),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +595,110 @@ mod tests {
             std::fs::read_to_string(temp.path().join("t.log.1")).unwrap(),
             "only"
         );
+    }
+
+    fn test_targets(dir: &Path, max_bytes: u64) -> LogTargets {
+        LogTargets {
+            debug: LogFileSpec {
+                path: dir.join("starcode_debug.log"),
+                max_bytes,
+            },
+            agent: LogFileSpec {
+                path: dir.join("agent.log"),
+                max_bytes,
+            },
+        }
+    }
+
+    #[test]
+    fn async_writer_flushes_queued_lines_with_legacy_format() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let writer =
+            AsyncLogWriter::spawn(test_targets(temp.path(), 1024 * 1024), 64).expect("spawn");
+        for idx in 0..10 {
+            writer.enqueue(DEBUG_CHANNEL, &format!("debug line {idx}"));
+        }
+        writer.enqueue(AGENT_CHANNEL, "agent line 0");
+        assert!(writer.flush(), "flush 应在队列排空后返回 true");
+
+        let debug = std::fs::read_to_string(temp.path().join("starcode_debug.log")).unwrap();
+        let debug_lines: Vec<&str> = debug.lines().collect();
+        assert_eq!(debug_lines.len(), 10);
+        for (idx, line) in debug_lines.iter().enumerate() {
+            // 行格式 `[YYYY-MM-DD HH:MM:SS.mmm] line` 保持不变。
+            assert!(
+                line.starts_with('[') && line.contains("] debug line "),
+                "{line}"
+            );
+            assert!(line.ends_with(&format!("debug line {idx}")), "{line}");
+        }
+        let agent = std::fs::read_to_string(temp.path().join("agent.log")).unwrap();
+        assert!(agent.contains("] agent line 0"), "{agent}");
+    }
+
+    #[test]
+    fn async_writer_drops_when_queue_is_full_without_blocking_callers() {
+        // 用一个永远不消费的 receiver 模拟写线程卡在慢盘上：
+        // 调用方只做一次非阻塞 try_send，队列满后直接计数丢弃。
+        let (tx, _rx) = mpsc::sync_channel::<LogMessage>(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let writer = AsyncLogWriter {
+            sender: Some(tx),
+            dropped: dropped.clone(),
+            worker: None,
+        };
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            writer.enqueue(DEBUG_CHANNEL, "x");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "队列满时入队必须是非阻塞的"
+        );
+        assert_eq!(writer.dropped_lines(), 4);
+        assert_eq!(dropped.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn disabled_switch_skips_enqueue_without_touching_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let writer =
+            AsyncLogWriter::spawn(test_targets(temp.path(), 1024 * 1024), 8).expect("spawn");
+        let backend = LogBackend::Async(writer);
+        // enabled=false 等价于 STAR_LOG_ENABLED=0：调用方一行都不应入队。
+        submit_line(&backend, false, DEBUG_CHANNEL, "must not be written");
+        assert!(backend.flush());
+        assert!(!temp.path().join("starcode_debug.log").exists());
+        assert!(!temp.path().join("agent.log").exists());
+    }
+
+    #[test]
+    fn rotation_still_applies_inside_writer_thread() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        // 阈值设得很小，让第 2 行写完后触发轮转。
+        let writer = AsyncLogWriter::spawn(test_targets(temp.path(), 40), 16).expect("spawn");
+        for idx in 0..6 {
+            writer.enqueue(DEBUG_CHANNEL, &format!("rotation line {idx}"));
+        }
+        assert!(writer.flush());
+        assert!(
+            temp.path().join("starcode_debug.log.1").exists(),
+            "超过阈值后应由写线程完成轮转"
+        );
+    }
+
+    #[test]
+    fn sync_backend_still_writes_when_thread_spawn_falls_back() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut writers = LogWriters::fresh();
+        append_log_line(
+            &temp.path().join("starcode_debug.log"),
+            &mut writers.debug,
+            "sync fallback",
+            DEBUG_LOG_MAX_BYTES,
+        );
+        let content = std::fs::read_to_string(temp.path().join("starcode_debug.log")).unwrap();
+        assert!(content.contains("] sync fallback"), "{content}");
     }
 }
 

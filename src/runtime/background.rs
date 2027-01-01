@@ -10,6 +10,105 @@ use std::path::Path;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
+/// 状态刚发生变化后的下一次轮询间隔（秒）。
+///
+/// 保持较快节奏，让分支切换、脏文件增减能及时反映到状态栏；稳定不变后按
+/// [`GitStatusPacing`] 逐步拉长，避免每次固定 5 秒都派生 `git` 进程。
+const CHANGED_INTERVAL_SECS: u64 = 5;
+/// 状态连续无变化时的起步间隔（秒）。
+const STEADY_INTERVAL_MIN_SECS: u64 = 15;
+/// 状态连续无变化时的上限间隔（秒）。
+const STEADY_INTERVAL_MAX_SECS: u64 = 30;
+/// 错误退避的起步间隔（秒）。
+const ERROR_BACKOFF_BASE_SECS: u64 = 5;
+/// 错误退避上限（秒）。
+const MAX_BACKOFF_SECS: u64 = 60;
+
+/// 一次轮询结果对应的调度决策：是否推送 UI，以及下一轮睡多久。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitPollDecision {
+    /// 是否向 UI 发送 `UpdateGitStatus`。
+    pub send: bool,
+    /// 下一次轮询前的等待时间。
+    pub sleep: std::time::Duration,
+}
+
+/// 后台 git status 轮询的间隔与去重策略（纯状态机，不触碰 git 进程）。
+///
+/// 规则：
+/// - 目录或状态字符串变化：推送，下一轮 5 秒后再看；
+/// - 目录与状态都没变：不再重复推送（避免无意义重绘），间隔从 15 秒逐步
+///   拉长到 30 秒；
+/// - 有错误：保持原有指数退避（5 → 10 → 20 → 40 → 60 秒封顶），同一错误
+///   状态同样不重复推送。
+pub(crate) struct GitStatusPacing {
+    last_cwd: PathBuf,
+    last_status: Option<String>,
+    steady_secs: u64,
+}
+
+impl GitStatusPacing {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_cwd: PathBuf::new(),
+            last_status: None,
+            steady_secs: STEADY_INTERVAL_MIN_SECS,
+        }
+    }
+
+    /// 根据本轮结果给出调度决策。
+    ///
+    /// `consecutive_errors` 是含本轮在内的连续错误计数（0 表示本轮成功）。
+    pub(crate) fn decide(
+        &mut self,
+        cwd: &Path,
+        status: &str,
+        consecutive_errors: u32,
+    ) -> GitPollDecision {
+        let cwd_changed = self.last_cwd != cwd;
+        if cwd_changed {
+            self.last_cwd = cwd.to_path_buf();
+            // 换了目录：旧目录的“上次状态”不能参与去重。
+            self.last_status = None;
+            self.steady_secs = STEADY_INTERVAL_MIN_SECS;
+        }
+        let changed = self.last_status.as_deref() != Some(status);
+
+        if consecutive_errors > 0 {
+            // 错误退避沿用旧节奏；同一错误状态不重复推送，避免每次退避都重绘。
+            if changed {
+                self.last_status = Some(status.to_string());
+            }
+            let backoff =
+                (ERROR_BACKOFF_BASE_SECS << (consecutive_errors - 1).min(4)).min(MAX_BACKOFF_SECS);
+            return GitPollDecision {
+                send: changed,
+                sleep: std::time::Duration::from_secs(backoff),
+            };
+        }
+
+        if changed {
+            self.last_status = Some(status.to_string());
+            self.steady_secs = STEADY_INTERVAL_MIN_SECS;
+            return GitPollDecision {
+                send: true,
+                sleep: std::time::Duration::from_secs(CHANGED_INTERVAL_SECS),
+            };
+        }
+
+        // 状态无变化：不再推送，间隔逐轮拉长。
+        let sleep = self.steady_secs;
+        self.steady_secs = self
+            .steady_secs
+            .saturating_mul(2)
+            .min(STEADY_INTERVAL_MAX_SECS);
+        GitPollDecision {
+            send: false,
+            sleep: std::time::Duration::from_secs(sleep),
+        }
+    }
+}
+
 /// 后台刷新当前目录及其独立子仓库，结果只经消息通道更新 UI。
 /// 非仓库是可恢复的空状态：保留轮询以支持 `/cd`、新建仓库和仓库删除。
 pub fn spawn_git_status_loop(agent_tx: mpsc::Sender<AgentRequest>, _initial_cwd: PathBuf) {
@@ -20,7 +119,7 @@ pub fn spawn_git_status_loop(agent_tx: mpsc::Sender<AgentRequest>, _initial_cwd:
 
         let mut consecutive_errors = 0u32;
         let mut last_cwd = PathBuf::new();
-        const MAX_BACKOFF_SECS: u64 = 60;
+        let mut pacing = GitStatusPacing::new();
 
         loop {
             if agent_tx.is_closed() {
@@ -55,23 +154,21 @@ pub fn spawn_git_status_loop(agent_tx: mpsc::Sender<AgentRequest>, _initial_cwd:
                     }
                 }
             }
+            let decision = pacing.decide(&cwd, &status, consecutive_errors);
+            // 状态与目录都没变时不重复 send，避免无意义的重绘；
             // 空串用于清除旧目录的分支和状态，不保留过期的成功结果。
-            if agent_tx
-                .send(AgentRequest::UpdateGitStatus {
-                    cwd: cwd.clone(),
-                    status,
-                })
-                .await
-                .is_err()
+            if decision.send
+                && agent_tx
+                    .send(AgentRequest::UpdateGitStatus {
+                        cwd: cwd.clone(),
+                        status,
+                    })
+                    .await
+                    .is_err()
             {
                 return;
             }
-            let sleep_secs = if consecutive_errors == 0 {
-                5
-            } else {
-                (5u64 * (1 << (consecutive_errors - 1).min(4))).min(MAX_BACKOFF_SECS)
-            };
-            tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+            tokio::time::sleep(decision.sleep).await;
         }
     });
 }
@@ -697,6 +794,103 @@ mod tests {
 
     fn queue(state: &mut ChatState, tasks: Vec<LoopTask>) {
         apply_loop_tasks(state, tasks, scope(), Instant::now());
+    }
+
+    #[test]
+    fn git_status_pacing_pushes_on_change_then_backs_off_while_steady() {
+        let mut pacing = GitStatusPacing::new();
+        let cwd = Path::new("/virtual/project");
+
+        // 首次观测：推送，下一轮 5 秒后再看。
+        let first = pacing.decide(cwd, "main", 0);
+        assert!(first.send);
+        assert_eq!(first.sleep, Duration::from_secs(CHANGED_INTERVAL_SECS));
+
+        // 状态不变：不再推送，间隔 15 → 30 → 30 秒。
+        let steady = pacing.decide(cwd, "main", 0);
+        assert!(!steady.send, "状态没变时不能重复 send");
+        assert_eq!(steady.sleep, Duration::from_secs(15));
+        let steady = pacing.decide(cwd, "main", 0);
+        assert!(!steady.send);
+        assert_eq!(steady.sleep, Duration::from_secs(30));
+        let steady = pacing.decide(cwd, "main", 0);
+        assert!(!steady.send);
+        assert_eq!(steady.sleep, Duration::from_secs(30));
+
+        // 状态变化：立刻推送并恢复到较快节奏。
+        let changed = pacing.decide(cwd, "main [*]", 0);
+        assert!(changed.send);
+        assert_eq!(changed.sleep, Duration::from_secs(5));
+        // 变化后再次稳定，又从 15 秒起步。
+        let steady = pacing.decide(cwd, "main [*]", 0);
+        assert!(!steady.send);
+        assert_eq!(steady.sleep, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn git_status_pacing_keeps_error_backoff_and_dedups_repeated_errors() {
+        let mut pacing = GitStatusPacing::new();
+        let cwd = Path::new("/virtual/project");
+
+        // 连续错误：退避 5 → 10 → 20 → 40 → 60 封顶，只有首次推送。
+        let first = pacing.decide(cwd, "Git errors 1 (x)", 1);
+        assert!(first.send);
+        assert_eq!(first.sleep, Duration::from_secs(5));
+        let second = pacing.decide(cwd, "Git errors 1 (x)", 2);
+        assert!(!second.send, "同一错误状态不重复推送");
+        assert_eq!(second.sleep, Duration::from_secs(10));
+        let third = pacing.decide(cwd, "Git errors 1 (x)", 3);
+        assert!(!third.send);
+        assert_eq!(third.sleep, Duration::from_secs(20));
+        let fourth = pacing.decide(cwd, "Git errors 1 (x)", 4);
+        assert!(!fourth.send);
+        assert_eq!(fourth.sleep, Duration::from_secs(40));
+        let fifth = pacing.decide(cwd, "Git errors 1 (x)", 5);
+        assert!(!fifth.send);
+        assert_eq!(fifth.sleep, Duration::from_secs(60));
+        let sixth = pacing.decide(cwd, "Git errors 1 (x)", 6);
+        assert!(!sixth.send);
+        assert_eq!(sixth.sleep, Duration::from_secs(60));
+
+        // 错误内容变化（另一个仓库也报错）时应重新推送。
+        let changed = pacing.decide(cwd, "Git errors 2 (x,y)", 7);
+        assert!(changed.send);
+        assert_eq!(changed.sleep, Duration::from_secs(60));
+
+        // 恢复成功：状态变化，立刻推送并回到 5 秒节奏。
+        let recovered = pacing.decide(cwd, "main", 0);
+        assert!(recovered.send);
+        assert_eq!(recovered.sleep, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn git_status_pacing_sends_again_when_directory_changes() {
+        let mut pacing = GitStatusPacing::new();
+        let a = Path::new("/virtual/project-a");
+        let b = Path::new("/virtual/project-b");
+
+        assert!(pacing.decide(a, "main", 0).send);
+        assert!(!pacing.decide(a, "main", 0).send);
+
+        // 换目录：即便状态字符串碰巧相同，也必须重新推送。
+        let switched = pacing.decide(b, "main", 0);
+        assert!(switched.send, "目录变化后必须重新发送");
+        assert_eq!(switched.sleep, Duration::from_secs(5));
+        // 再切回原目录，同样要推送。
+        assert!(pacing.decide(a, "main", 0).send);
+    }
+
+    #[test]
+    fn git_status_pacing_pushes_when_status_becomes_empty() {
+        let mut pacing = GitStatusPacing::new();
+        let cwd = Path::new("/virtual/project");
+        assert!(pacing.decide(cwd, "main", 0).send);
+        // 空串表示非仓库：用于清除旧分支，不能因为“状态没变”被吞掉。
+        let cleared = pacing.decide(cwd, "", 0);
+        assert!(cleared.send);
+        assert_eq!(cleared.sleep, Duration::from_secs(5));
+        // 再保持空串则不再重复推送。
+        assert!(!pacing.decide(cwd, "", 0).send);
     }
 
     #[tokio::test]

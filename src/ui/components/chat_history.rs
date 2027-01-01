@@ -1058,14 +1058,30 @@ pub fn leading_blank_rows(state: &ChatState, entry_idx: usize) -> usize {
 }
 
 fn entry_is_hidden(state: &ChatState, entry: &crate::types::ChatEntry) -> bool {
-    (!state.is_transcript_mode && super::tool_render::is_hidden_task_query(entry))
-        || agent_tool_is_represented(state, entry)
+    entry_is_hidden_for(state, entry, state.is_transcript_mode)
+}
+
+/// 与 [`entry_is_hidden`] 同义，但 transcript 模式由调用方显式给出。
+///
+/// transcript 切换时需要用「旧模式下的隐藏判定」找出真正受影响的条目，
+/// 而不去动整个 `ChatState`。
+fn entry_is_hidden_for(
+    state: &ChatState,
+    entry: &crate::types::ChatEntry,
+    transcript_mode: bool,
+) -> bool {
+    (!transcript_mode && super::tool_render::is_hidden_task_query(entry))
+        || agent_tool_is_represented_for(state, entry, transcript_mode)
 }
 
 /// 只有具有真实任务身份和实际进度条目的 Agent 调用才被摘要替代。
 /// 完整转录仍保留原始结果；授权拒绝、启动失败等未生成任务的调用始终可见。
-fn agent_tool_is_represented(state: &ChatState, entry: &crate::types::ChatEntry) -> bool {
-    if state.is_transcript_mode
+fn agent_tool_is_represented_for(
+    state: &ChatState,
+    entry: &crate::types::ChatEntry,
+    transcript_mode: bool,
+) -> bool {
+    if transcript_mode
         || !matches!(
             entry.entry_type,
             ChatEntryType::ToolCall | ChatEntryType::ToolResult
@@ -1120,6 +1136,105 @@ fn agent_tool_is_represented(state: &ChatState, entry: &crate::types::ChatEntry)
                         .is_some_and(|ids| ids.contains(task_id)))
         })
     })
+}
+
+/// transcript 模式切换后真正需要重渲染的条目下标。
+///
+/// transcript 模式只影响以下渲染输入：
+/// - [`entry_is_hidden`]：TaskList/TaskGet 查询壳与已被任务卡片替代的 Agent 工具调用；
+/// - 前导空行：隐藏条目的出现/消失会改变其后第一条可见条目的间距；
+/// - `AgentTask` / `AgentGroup` 卡片（统计、子条目摊开与摘要截断）；
+/// - 常驻 Todo 面板下 `TodoWrite` 成功结果的“已更新 N 项”回执；
+/// - 思考块展开态（transcript 下强制展开，切换后恢复折叠）。
+///
+/// 其余条目（普通消息、Bash/Grep/Edit 等工具、欢迎抬头等）的渲染与
+/// transcript 无关，切换时保留其 `rendered_cache`，只让受影响条目重渲染。
+pub(crate) fn transcript_mode_affected_entries(
+    state: &ChatState,
+    was_transcript: bool,
+    expanded_changed: &[usize],
+) -> Vec<usize> {
+    let now_transcript = state.is_transcript_mode;
+    let entries = &state.chat_history;
+    let mut affected = Vec::new();
+    let mut previous_old: Option<usize> = None;
+    let mut previous_new: Option<usize> = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        let hidden_old = entry_is_hidden_for(state, entry, was_transcript);
+        let hidden_new = entry_is_hidden_for(state, entry, now_transcript);
+        let blank_old = if hidden_old {
+            0
+        } else {
+            previous_old
+                .map(|prev| entry_pair_blank_rows(entry, &entries[prev]))
+                .unwrap_or(0)
+        };
+        let blank_new = if hidden_new {
+            0
+        } else {
+            previous_new
+                .map(|prev| entry_pair_blank_rows(entry, &entries[prev]))
+                .unwrap_or(0)
+        };
+        let entry_affected = hidden_old != hidden_new
+            || blank_old != blank_new
+            || entry_renders_with_transcript(state, entry, was_transcript, now_transcript)
+            || expanded_changed.contains(&idx);
+        if entry_affected {
+            affected.push(idx);
+        }
+        if !hidden_old {
+            previous_old = Some(idx);
+        }
+        if !hidden_new {
+            previous_new = Some(idx);
+        }
+    }
+    affected
+}
+
+/// 该条目的渲染结果是否直接读取 `is_transcript_mode`。
+fn entry_renders_with_transcript(
+    state: &ChatState,
+    entry: &crate::types::ChatEntry,
+    was_transcript: bool,
+    now_transcript: bool,
+) -> bool {
+    if was_transcript == now_transcript {
+        return false;
+    }
+    match entry.entry_type {
+        ChatEntryType::AgentTask | ChatEntryType::AgentGroup => true,
+        ChatEntryType::ToolResult => {
+            // 常驻 Todo 面板可见时，TodoWrite 的成功结果在普通模式渲染为回执，
+            // transcript 下摊开完整清单。
+            entry.tool_call.as_ref().is_some_and(|call| {
+                crate::core::tools::constants::resolve_registered_tool_name(&call.function.name)
+                    == "TodoWrite"
+            }) && entry
+                .tool_result
+                .as_ref()
+                .is_some_and(|result| result.success)
+        }
+        ChatEntryType::GroupedToolUse => {
+            entry
+                .collapsed_entries
+                .as_deref()
+                .is_some_and(|sub_entries| {
+                    sub_entries.iter().any(|sub| {
+                        entry_is_hidden_for(state, sub, was_transcript)
+                            != entry_is_hidden_for(state, sub, now_transcript)
+                            || entry_renders_with_transcript(
+                                state,
+                                sub,
+                                was_transcript,
+                                now_transcript,
+                            )
+                    })
+                })
+        }
+        _ => false,
+    }
 }
 
 /// 主聊天、分组工具与队友转录共用同一套间距，不依赖各工具的输出长度或折叠提示。
@@ -1839,6 +1954,183 @@ mod typewriter_cache_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!text.contains("first reasoning line"), "{text}");
+    }
+
+    /// transcript 模式切换只失效真正受影响的条目：隐藏/显示查询壳、
+    /// Agent 卡片与思考块展开态会刷新，普通消息与无关工具块的缓存保留。
+    #[test]
+    fn toggle_transcript_mode_refreshes_affected_entries_and_keeps_unaffected_cache() {
+        use crate::types::{ChatEntry, StarToolCall, StarToolCallFunction, ToolResult};
+        let make_call = |id: &str, name: &str, args: &str| StarToolCall {
+            id: id.into(),
+            call_type: "function".into(),
+            function: StarToolCallFunction {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        };
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        state.chat_history = vec![
+            ChatEntry::assistant("plain reply one"),
+            ChatEntry::assistant("").with_reasoning("first reasoning line\nsecond reasoning line"),
+            ChatEntry::tool_call("", make_call("query", "TaskList", "{}")),
+            ChatEntry::tool_result(
+                "3 tasks",
+                make_call("query", "TaskList", "{}"),
+                ToolResult {
+                    success: true,
+                    output: Some("3 tasks".into()),
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            ),
+            ChatEntry::tool_call("", make_call("bash", "Bash", r#"{"command":"echo hi"}"#)),
+            ChatEntry::tool_result(
+                "hi",
+                make_call("bash", "Bash", r#"{"command":"echo hi"}"#),
+                ToolResult {
+                    success: true,
+                    output: Some("hi".into()),
+                    error: None,
+                    data: None,
+                    llm_content: None,
+                },
+            ),
+            ChatEntry::assistant("plain reply two"),
+        ];
+        let text = |lines: &[Line<'_>]| {
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let collapsed = render_chat_lines(&mut state, 60);
+        let collapsed_text = text(&collapsed);
+        assert!(!collapsed_text.contains("TaskList"), "{collapsed_text}");
+        assert!(!collapsed_text.contains("first reasoning line"));
+        // 初始渲染后，所有条目都应进入 rendered_cache。
+        for idx in 0..state.chat_history.len() {
+            assert!(state.rendered_cache.contains_key(&idx), "entry {idx}");
+        }
+        drop(collapsed);
+
+        assert!(state.toggle_transcript_mode());
+        // 受影响：思考块（展开态变化）与 TaskList 查询壳（隐藏 → 可见）。
+        assert!(!state.rendered_cache.contains_key(&1), "思考块需重渲染");
+        assert!(
+            !state.rendered_cache.contains_key(&2),
+            "TaskList 调用需重渲染"
+        );
+        assert!(
+            !state.rendered_cache.contains_key(&3),
+            "TaskList 结果需重渲染"
+        );
+        assert!(state.virtual_list.is_dirty(2) && state.virtual_list.is_dirty(3));
+        // 未受影响：普通消息与 Bash 工具对保留缓存。
+        assert!(state.rendered_cache.contains_key(&0), "普通消息缓存应保留");
+        assert!(state.rendered_cache.contains_key(&4), "Bash 调用缓存应保留");
+        assert!(state.rendered_cache.contains_key(&5), "Bash 结果缓存应保留");
+        assert!(state.rendered_cache.contains_key(&6), "普通消息缓存应保留");
+        assert!(!state.virtual_list.is_dirty(0) && !state.virtual_list.is_dirty(4));
+        assert!(!state.virtual_list.is_dirty(5) && !state.virtual_list.is_dirty(6));
+
+        let expanded = render_chat_lines(&mut state, 60);
+        let expanded_text = text(&expanded);
+        assert!(
+            expanded_text.contains("TaskList") && expanded_text.contains("first reasoning line"),
+            "{expanded_text}"
+        );
+        assert!(
+            expanded_text.contains("plain reply one") && expanded_text.contains("plain reply two")
+        );
+        // 重渲染后文档与逐条渲染结果一致，且未受影响条目仍复用缓存。
+        let rebuilt: Vec<String> = (0..state.chat_history.len())
+            .flat_map(|idx| render_entry_lines(&state, idx, 60))
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(text(&expanded), rebuilt.join("\n"));
+
+        // 再切回普通模式：查询壳重新隐藏，普通消息缓存继续保留。
+        assert!(!state.toggle_transcript_mode());
+        assert!(!state.rendered_cache.contains_key(&2));
+        assert!(!state.rendered_cache.contains_key(&3));
+        assert!(state.rendered_cache.contains_key(&0));
+        assert!(state.rendered_cache.contains_key(&4));
+        let back = render_chat_lines(&mut state, 60);
+        let back_text = text(&back);
+        assert!(!back_text.contains("TaskList"), "{back_text}");
+        assert!(!back_text.contains("first reasoning line"));
+    }
+
+    /// Agent 卡片与 Todo 回执同样受 transcript 模式影响，切换后必须刷新。
+    #[test]
+    fn toggle_transcript_mode_refreshes_agent_card_and_todo_receipt() {
+        use crate::types::{
+            ChatEntry, EntryStatus, StarToolCall, StarToolCallFunction, ToolResult,
+        };
+        let mut state = ChatState::test_fixture();
+        state.typewriter.enabled = false;
+        let mut card = ChatEntry::agent_task("task-transcript", "Explore")
+            .with_agent_description("Locate input handlers");
+        card.agent_tool_use_count = Some(12);
+        card.agent_tokens = Some(2300);
+        card.agent_status = Some(crate::types::AgentTaskStatus::Completed);
+        card.agent_is_resolved = Some(true);
+        let todo_call = StarToolCall {
+            id: "todo".into(),
+            call_type: "function".into(),
+            function: StarToolCallFunction {
+                name: "TodoWrite".into(),
+                arguments: r#"{"todos":[{"content":"a","status":"pending"}]}"#.into(),
+            },
+        };
+        let mut todo_result = ChatEntry::tool_result(
+            "",
+            todo_call,
+            ToolResult {
+                success: true,
+                output: Some("ok".into()),
+                error: None,
+                data: None,
+                llm_content: None,
+            },
+        );
+        todo_result.status = Some(EntryStatus::Success);
+        state.chat_history = vec![card, todo_result];
+        state.task_panel.is_visible = true;
+        let text = |lines: &[Line<'_>]| {
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let compact = render_chat_lines(&mut state, 80);
+        let compact_text = text(&compact);
+        assert!(!compact_text.contains("12 tool uses"), "{compact_text}");
+        let receipt = crate::core::i18n::t1("ui.tasks.updated").replace("{count}", "1");
+        assert!(compact_text.contains(&receipt), "{compact_text}");
+        assert!(state.rendered_cache.contains_key(&0));
+        assert!(state.rendered_cache.contains_key(&1));
+        drop(compact);
+
+        assert!(state.toggle_transcript_mode());
+        assert!(!state.rendered_cache.contains_key(&0), "Agent 卡片需重渲染");
+        assert!(!state.rendered_cache.contains_key(&1), "Todo 回执需重渲染");
+
+        let transcript = render_chat_lines(&mut state, 80);
+        let transcript_text = text(&transcript);
+        assert!(
+            transcript_text.contains("12 tool uses"),
+            "{transcript_text}"
+        );
+        assert!(transcript_text.contains("2.3k tokens"), "{transcript_text}");
+        assert!(!transcript_text.contains(&receipt), "{transcript_text}");
     }
 
     /// 「展开 A 同时收起 B」时展开集合长度不变（1 → 1），文档 key 必须能区分

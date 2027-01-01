@@ -1692,7 +1692,14 @@ impl ChatState {
     /// `app:toggleTranscript`：transcript 视图是「把这一轮的全部原始
     /// 输出摊开」，所以 thinking 块随之展开／收起，而不是再占用一个独立快捷键。
     /// Ctrl+O 与 `/tui transcript` 共用这里，保证两条入口行为一致。
+    ///
+    /// 切换后只让真正受 transcript 影响的条目失效（见
+    /// `chat_history::transcript_mode_affected_entries`）：普通消息、无关工具块
+    /// 的 `rendered_cache` 原样保留，文档层仍按既有逻辑整份重拼，但未受影响
+    /// 的条目直接复用缓存行，不再在 UI 线程把整个会话重渲染一遍。
     pub fn toggle_transcript_mode(&mut self) -> bool {
+        let was_transcript = self.is_transcript_mode;
+        let expanded_before = self.expanded_thinking_indices.clone();
         self.is_transcript_mode = !self.is_transcript_mode;
         if self.is_transcript_mode {
             for (idx, entry) in self.chat_history.iter().enumerate() {
@@ -1711,7 +1718,26 @@ impl ChatState {
             self.expanded_thinking_indices
                 .retain(|idx| self.thinking_manual_override.get(idx) == Some(&true));
         }
-        self.invalidate_render_cache();
+        // 思考块展开态发生变化的条目（含流式预览开关）。
+        let mut expanded_changed: Vec<usize> = self
+            .expanded_thinking_indices
+            .symmetric_difference(&expanded_before)
+            .copied()
+            .collect();
+        expanded_changed.sort_unstable();
+        let affected = crate::ui::components::chat_history::transcript_mode_affected_entries(
+            self,
+            was_transcript,
+            &expanded_changed,
+        );
+        for idx in affected {
+            self.rendered_cache.remove(&idx);
+            self.virtual_list.mark_dirty(idx);
+            // 展开态变化后，流式高度下限随之作废，避免折叠后的高度被垫回展开时刻。
+            self.streaming_height_floor.remove(&idx);
+        }
+        // 文档缓存的 key 已含 transcript_mode，下一帧必然重拼；保留缓存对象，
+        // 让未受影响条目继续复用 rendered_cache，而不是整份重新渲染。
         self.is_transcript_mode
     }
 

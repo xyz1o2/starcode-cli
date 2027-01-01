@@ -1162,6 +1162,9 @@ fn restore_startup_input(
 /// Handles partial initialization states (e.g. raw mode enabled but alt screen not entered).
 pub(crate) fn cleanup_terminal() {
     use std::io::Write;
+    // 日志改为异步写之后，所有退出路径（含 panic hook、early_input 的 exit(130)）
+    // 都会经过这里；先把已入队的日志落盘，再拆终端。
+    crate::utils::logging::flush();
     // Best-effort: ignore individual errors since we're cleaning up
     // 从标题栈弹出，恢复 init_terminal() 进入前保存的原始标题。
     // 本函数可能被多次调用（见上方文档注释）；多弹一次标题栈在主流终端上是
@@ -1294,6 +1297,7 @@ pub async fn run_app(
             eprintln!("Terminal initialization failed: {}", e);
             eprintln!("   This usually means the terminal does not support DSR queries.");
             eprintln!("   Try using a modern terminal (iTerm2, Windows Terminal, Alacritty).");
+            crate::utils::logging::flush();
             std::process::exit(1);
         }
     };
