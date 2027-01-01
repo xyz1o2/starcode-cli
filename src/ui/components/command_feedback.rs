@@ -317,6 +317,20 @@ pub(crate) fn is_command_card(entry: &ChatEntry) -> bool {
         .is_some_and(|group| group.starts_with(CARD_GROUP_PREFIX))
 }
 
+/// 会话历史条目：欢迎抬头与斜杠命令卡片都是界面反馈，不随会话保存、导出或恢复。
+pub(crate) fn is_session_history_entry(entry: &ChatEntry) -> bool {
+    !entry.is_welcome && !is_command_card(entry)
+}
+
+/// 过滤出可保存/导出的会话历史，保持原顺序。
+pub(crate) fn session_history(entries: &[ChatEntry]) -> Vec<ChatEntry> {
+    entries
+        .iter()
+        .filter(|entry| is_session_history_entry(entry))
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn conversation_entry_count(state: &ChatState) -> usize {
     state
         .chat_history
@@ -895,6 +909,30 @@ fn set_status_if_unchanged(state: &mut ChatState, before: Option<&str>, status: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_history_skips_welcome_and_command_cards() {
+        let welcome = ChatEntry::assistant("welcome").with_welcome();
+        let card = ChatEntry::assistant("### /help")
+            .with_streaming(false)
+            .with_group_id("command-card:1:result:help");
+        let user = ChatEntry::user("question");
+        let reply = ChatEntry::assistant("answer").with_streaming(false);
+
+        assert!(!is_session_history_entry(&welcome));
+        assert!(!is_session_history_entry(&card));
+        assert!(is_session_history_entry(&user));
+        assert!(is_session_history_entry(&reply));
+
+        let history = session_history(&[welcome, user, card, reply]);
+        assert_eq!(
+            history
+                .iter()
+                .map(|entry| entry.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["question", "answer"]
+        );
+    }
 
     #[test]
     fn compact_stats_and_metadata_are_parsed_without_losing_counts() {

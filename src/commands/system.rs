@@ -3705,7 +3705,11 @@ pub fn format_help() -> String {
                 } else {
                     String::new()
                 };
-                (format!("{invocation}{aliases}"), display.description, command)
+                (
+                    format!("{invocation}{aliases}"),
+                    display.description,
+                    command,
+                )
             })
             .collect::<Vec<_>>();
         let column_width = rows
@@ -3753,7 +3757,8 @@ pub fn format_help() -> String {
     help_text.push_str(&crate::core::i18n::t1("cmd.help.footer.exit"));
 
     help_text
-}#[cfg(test)]
+}
+#[cfg(test)]
 mod tests {
     use super::*;
 

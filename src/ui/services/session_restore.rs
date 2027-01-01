@@ -196,6 +196,8 @@ pub(crate) fn finish(state: &mut ChatState, result: Result<(), String>) {
         usage,
         continuing,
     } = snapshot;
+    // 与保存路径同口径：命令卡片与欢迎条目不进入恢复后的历史，也不计入消息数。
+    let history = crate::ui::components::command_feedback::session_history(&history);
     let message_key = if continuing {
         i18n::t1("ui.session.restore.continued")
     } else {

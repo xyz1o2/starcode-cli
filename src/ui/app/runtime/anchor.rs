@@ -31,13 +31,8 @@ pub(super) async fn persist_session_on_exit(
         return None;
     }
 
-    // Exclude the transient welcome header entry from saved history.
-    let history: Vec<_> = state
-        .chat_history
-        .iter()
-        .filter(|entry| !entry.is_welcome)
-        .cloned()
-        .collect();
+    // Exclude the transient welcome header and slash command cards from saved history.
+    let history = crate::ui::components::command_feedback::session_history(&state.chat_history);
 
     if history.is_empty() {
         if let Err(error) = crate::commands::chat::request_worker_shutdown(agent_tx).await {
@@ -123,7 +118,7 @@ pub(super) fn restore_initial_session_state(
     state.chat_history.extend(
         initial_history
             .into_iter()
-            .filter(|entry| !entry.is_welcome),
+            .filter(crate::ui::components::command_feedback::is_session_history_entry),
     );
     // 普通启动的 None 不重置 entry 已绑定的启动身份。
     if initial_session_id.is_some() {
