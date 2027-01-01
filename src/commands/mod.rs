@@ -71,11 +71,34 @@ macro_rules! simple_command_wrapper {
     };
 }
 
+/// `handle_command_detailed` 的失败结果。
+///
+/// 除了原始错误文案，还记录失败是否已经由聊天区里的错误卡片呈现：卡片已经
+/// 显示了原因与下一步时，调用方不能再追加一条 "Command Error:" 条目，否则同一
+/// 个错误会在 `chat_history` 里出现两次。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandFailure {
+    pub message: String,
+    /// `true`：`fail_command` 已把错误卡片写入/更新到 `chat_history`。
+    pub card_rendered: bool,
+}
+
 pub async fn handle_command(
     name: &str,
     args: Vec<String>,
     ctx: CommandContext<'_>,
 ) -> CommandResult {
+    handle_command_detailed(name, args, ctx)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+/// 执行斜杠命令，并在失败时告知错误是否已经落到错误卡片上。
+pub async fn handle_command_detailed(
+    name: &str,
+    args: Vec<String>,
+    ctx: CommandContext<'_>,
+) -> Result<(), CommandFailure> {
     let mut card = crate::ui::components::command_feedback::begin_command(ctx.state, name, &args);
     let output_start = ctx.state.chat_history.len();
     let status_before = ctx.state.current_status_line.clone();
@@ -111,8 +134,12 @@ pub async fn handle_command(
             Ok(())
         }
         Err(error) => {
-            crate::ui::components::command_feedback::fail_command(ctx.state, &card, &error);
-            Err(error)
+            let card_rendered =
+                crate::ui::components::command_feedback::fail_command(ctx.state, &card, &error);
+            Err(CommandFailure {
+                message: error,
+                card_rendered,
+            })
         }
     }
 }
@@ -1864,7 +1891,7 @@ mod dispatch_tests {
         crate::core::i18n::reset_for_tests();
         let mut state = crate::ui::state::ChatState::new();
         let (agent_tx, _agent_rx) = mpsc::channel(1);
-        let error = handle_command(
+        let failure = handle_command_detailed(
             "perm",
             Vec::new(),
             CommandContext {
@@ -1874,34 +1901,32 @@ mod dispatch_tests {
         )
         .await
         .unwrap_err();
+        assert!(
+            failure.card_rendered,
+            "失败必须由错误卡片呈现：{}",
+            failure.message
+        );
 
-        let card = state
+        let cards = state
             .chat_history
             .iter()
-            .rev()
-            .find(|entry| crate::ui::components::command_feedback::is_command_card(entry))
-            .expect("failure card");
+            .filter(|entry| crate::ui::components::command_feedback::is_command_card(entry))
+            .collect::<Vec<_>>();
+        assert_eq!(cards.len(), 1, "失败后只有一张错误卡片");
+        let card = cards[0];
         assert_eq!(card.status, Some(crate::types::EntryStatus::Error));
         assert!(card.content.contains("### /perm"));
         assert!(card.content.contains("Unknown command: /perm"));
         assert!(
             card.content.contains("Check the command name") || card.content.contains("检查命令名")
         );
-
-        state.chat_history.push(
-            crate::types::ChatEntry::assistant(format!("Command Error: {error}"))
-                .with_streaming(false),
+        assert!(
+            state
+                .chat_history
+                .iter()
+                .all(|entry| !entry.content.starts_with("Command Error:")),
+            "chat_history 中不能再出现重复的 Command Error 条目"
         );
-        let duplicate_idx = state.chat_history.len() - 1;
-        let duplicate = &state.chat_history[duplicate_idx];
-        let blocks = crate::ui::components::message_render::render_non_tool_entry_blocks(
-            &state,
-            duplicate,
-            duplicate_idx,
-            80,
-            false,
-        );
-        assert!(blocks.is_empty());
     }
 
     #[tokio::test]
@@ -1928,6 +1953,71 @@ mod dispatch_tests {
         assert!(card
             .content
             .contains(&crate::core::i18n::t1("ui.clear.result.nothing")));
+    }
+
+    /// 失败只落一张错误卡片：`conversation_entry_count` 不把卡片算进对话条目，
+    /// 也不会出现一条重复的 "Command Error:" 条目。
+    #[tokio::test]
+    async fn failed_command_renders_only_one_error_card_and_is_not_counted_as_conversation() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history.clear();
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+
+        let failure = handle_command_detailed(
+            "perm",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .expect_err("unknown command must fail");
+        assert!(failure.card_rendered, "{}", failure.message);
+        assert!(failure.message.contains("Unknown command: /perm"));
+
+        assert_eq!(state.chat_history.len(), 1, "{:?}", state.chat_history);
+        assert_eq!(
+            state.chat_history[0].status,
+            Some(crate::types::EntryStatus::Error)
+        );
+        assert_eq!(
+            crate::ui::components::command_feedback::conversation_entry_count(&state),
+            0
+        );
+    }
+
+    /// 成功命令不受影响：只更新自己的卡片，不出现 Command Error 条目。
+    #[tokio::test]
+    async fn successful_command_leaves_single_success_card_without_error_entry() {
+        crate::core::i18n::reset_for_tests();
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history.clear();
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+
+        handle_command(
+            "about",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+
+        let cards = state
+            .chat_history
+            .iter()
+            .filter(|entry| crate::ui::components::command_feedback::is_command_card(entry))
+            .collect::<Vec<_>>();
+        assert_eq!(cards.len(), 1, "{:?}", state.chat_history);
+        assert_eq!(cards[0].status, Some(crate::types::EntryStatus::Success));
+        assert!(state
+            .chat_history
+            .iter()
+            .all(|entry| !entry.content.starts_with("Command Error:")));
     }
 
     #[tokio::test]

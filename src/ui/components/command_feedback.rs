@@ -99,7 +99,9 @@ pub(crate) fn finish_command(
     );
 }
 
-pub(crate) fn fail_command(state: &mut ChatState, card: &CommandCardHandle, error: &str) {
+/// 把卡片结算为失败态；返回 `true` 表示失败已经由聊天区里的错误卡片呈现，
+/// 调用方不应再追加一条重复的 "Command Error:" 条目。
+pub(crate) fn fail_command(state: &mut ChatState, card: &CommandCardHandle, error: &str) -> bool {
     let next = i18n::t1("ui.command.next.error");
     let content = render_failure(&card.invocation, error, &next);
     if let Some(idx) = find_card(state, &card.group_id) {
@@ -122,6 +124,7 @@ pub(crate) fn fail_command(state: &mut ChatState, card: &CommandCardHandle, erro
     }
     state.current_status_line =
         Some(i18n::t1("ui.command.failed.status").replace("{command}", &card.canonical_name));
+    find_card(state, &card.group_id).is_some()
 }
 
 pub(crate) fn apply_compact_trace(
