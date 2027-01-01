@@ -224,6 +224,8 @@ async fn run_early_subcommand(
                 Ok(_) => Ok(true),
                 Err(e) => {
                     eprintln!("Error: {}", e);
+                    // 日志已改为异步写：process::exit 不走析构，退出前先落盘。
+                    crate::utils::logging::flush();
                     std::process::exit(1);
                 }
             }
@@ -242,6 +244,7 @@ async fn run_early_subcommand(
                 Err(e) => {
                     eprintln!("{e}");
                     if !context_exists {
+                        crate::utils::logging::flush();
                         std::process::exit(1);
                     }
                 }
@@ -347,6 +350,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if headless {
         report.finish(&output_format, &outcome, |event| println!("{event}"));
     }
+    // 进程正常结束前把异步日志队列落盘，避免最后几条诊断信息丢失。
+    crate::utils::logging::flush();
     outcome
 }
 
