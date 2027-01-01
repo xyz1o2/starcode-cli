@@ -1410,6 +1410,7 @@ pub async fn handle_key_event(
                     let max = crate::ui::components::help_popup::max_help_scroll(
                         height,
                         state.last_terminal_width,
+                        state.plugin_commands.candidates(),
                     );
                     state.help_scroll = match key.code {
                         KeyCode::End => max,
@@ -3484,7 +3485,7 @@ mod tests {
         state.last_help_terminal_height = 24;
         state.last_terminal_width = 100;
         let (tx, _rx) = mpsc::channel(16);
-        let max = crate::ui::components::help_popup::max_help_scroll(24, 100);
+        let max = crate::ui::components::help_popup::max_help_scroll(24, 100, &[]);
         assert!(max > 0);
         for (key, expected) in [(KeyCode::End, max), (KeyCode::Home, 0)] {
             handle_key_event(
@@ -3498,6 +3499,41 @@ mod tests {
             assert_eq!(state.help_scroll, expected);
             assert!(state.show_help);
             assert_eq!(state.input, "draft");
+        }
+    }
+
+    #[tokio::test]
+    async fn help_navigation_scroll_bound_includes_plugin_rows() {
+        let plugins = vec![
+            crate::commands::system::PluginCommandCandidate {
+                name: "fixture-alpha".into(),
+                description: "Fixture plugin command".into(),
+            },
+            crate::commands::system::PluginCommandCandidate {
+                name: "fixture-zeta".into(),
+                description: "Another fixture plugin command".into(),
+            },
+        ];
+        let static_max = crate::ui::components::help_popup::max_help_scroll(24, 100, &[]);
+        let plugin_max = crate::ui::components::help_popup::max_help_scroll(24, 100, &plugins);
+        assert!(plugin_max > static_max);
+
+        let mut state = ChatState::test_fixture();
+        state.plugin_commands.seed_for_tests(plugins);
+        state.show_help = true;
+        state.last_help_terminal_height = 24;
+        state.last_terminal_width = 100;
+        let (tx, _rx) = mpsc::channel(16);
+        for (key, expected) in [(KeyCode::End, plugin_max), (KeyCode::Home, 0)] {
+            handle_key_event(
+                &mut state,
+                KeyEvent::new(key, KeyModifiers::NONE),
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.help_scroll, expected);
         }
     }
 

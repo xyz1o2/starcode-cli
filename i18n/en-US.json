@@ -890,6 +890,7 @@
   "ui.help.section.input": "Input",
   "ui.help.section.nav": "Navigation",
   "ui.help.section.other": "Other",
+  "ui.help.section.plugin_commands": "Plugin commands",
   "ui.help.tip": "Tip: ",
   "ui.help.tip.confirm": "Select with 1–4, y/s/a/d/n or arrows; press Enter to submit",
   "ui.help.title": "Keyboard Shortcuts",
