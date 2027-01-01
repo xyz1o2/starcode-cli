@@ -177,6 +177,50 @@ pub fn sanitize_for_tui(input: &str) -> String {
     sanitize_tui_text(input, false)
 }
 
+/// `sanitize_for_tui` 的结果缓存（容量很小的线程本地 LRU）。
+///
+/// 展开的思考块在流式期间会因 spinner 换帧而每帧重渲染；reasoning 正文在两次
+/// token 之间并没有变化，却每次都要重跑 ANSI 全局正则与标签清理。这里按内容
+/// 精确匹配复用上次的清理结果，命中时只剩一次引用计数拷贝。
+pub(crate) fn sanitize_for_tui_cached(input: &str) -> std::rc::Rc<str> {
+    const MAX_ENTRIES: usize = 8;
+    const MAX_TOTAL_BYTES: usize = 1 << 20;
+
+    std::thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::VecDeque<(u64, usize, std::rc::Rc<str>)>,
+        > = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+
+    if input.is_empty() {
+        return std::rc::Rc::from("");
+    }
+    let hash = input.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x1000_0000_01b3)
+    });
+    let len = input.len();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(position) = cache.iter().position(|(cached_hash, cached_len, cached)| {
+            *cached_hash == hash && *cached_len == len && &**cached == input
+        }) {
+            let entry = cache.remove(position).expect("position just found");
+            let sanitized = entry.2.clone();
+            cache.push_front(entry);
+            return sanitized;
+        }
+        let sanitized: std::rc::Rc<str> = sanitize_for_tui(input).into();
+        cache.push_front((hash, len, sanitized.clone()));
+        let mut total: usize = cache.iter().map(|(_, _, cached)| cached.len()).sum();
+        while cache.len() > MAX_ENTRIES || (total > MAX_TOTAL_BYTES && cache.len() > 1) {
+            if let Some(evicted) = cache.pop_back() {
+                total = total.saturating_sub(evicted.2.len());
+            }
+        }
+        sanitized
+    })
+}
+
 /// 工具输出保留可解析的 SGR 颜色和字体样式，但不保留终端控制指令。
 pub(crate) fn sanitize_tool_output(input: &str) -> String {
     sanitize_tui_text(input, true)

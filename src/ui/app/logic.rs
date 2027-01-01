@@ -166,6 +166,36 @@ pub fn recover_missing_tool_results(state: &mut ChatState, message_id: u64, reas
     }
 }
 
+struct SavedToolOutputJob {
+    path: std::path::PathBuf,
+    output: String,
+}
+
+/// 工具输出落盘由独立写线程完成：大输出写到慢盘时不再阻塞 UI 事件循环。
+fn tool_output_writer() -> &'static std::sync::mpsc::Sender<SavedToolOutputJob> {
+    static SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<SavedToolOutputJob>> =
+        std::sync::OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SavedToolOutputJob>();
+        let _ = std::thread::Builder::new()
+            .name("star-tool-output-writer".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if let Some(parent) = job.path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&job.path, job.output).is_err() {
+                        crate::utils::logging::append_debug_log_line(&format!(
+                            "[TOOL-OUTPUT] failed to save {}",
+                            job.path.display()
+                        ));
+                    }
+                }
+            });
+        tx
+    })
+}
+
 pub fn save_tool_output(tool_call: &crate::types::StarToolCall, output: &str) -> Option<String> {
     let tool_name = sanitize_filename(&tool_call.function.name);
     let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
@@ -173,13 +203,26 @@ pub fn save_tool_output(tool_call: &crate::types::StarToolCall, output: &str) ->
 
     let mut path = std::env::temp_dir();
     path.push("starcode");
-    let _ = std::fs::create_dir_all(&path);
     path.push(&filename);
+    let display_path = path.to_string_lossy().to_string();
 
-    if std::fs::write(&path, output).is_ok() {
-        Some(path.to_string_lossy().to_string())
-    } else {
-        None
+    // 路径同步算好给聊天内容引用，写盘交给后台写线程。
+    let job = SavedToolOutputJob {
+        path,
+        output: output.to_string(),
+    };
+    match tool_output_writer().send(job) {
+        Ok(()) => Some(display_path),
+        Err(err) => {
+            // 写线程不可用时退回同步写，保持行为可用。
+            let job = err.0;
+            if let Some(parent) = job.path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&job.path, job.output)
+                .is_ok()
+                .then_some(display_path)
+        }
     }
 }
 

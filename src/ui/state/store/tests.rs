@@ -791,6 +791,39 @@ fn toggling_invalidates_the_render_cache() {
     );
 }
 
+/// 切换思考块只失效它自己：其他条目的渲染缓存、高度下限都保留，
+/// 不再 `invalidate_render_cache()` 清空整份会话。
+#[test]
+fn toggling_a_thinking_block_only_invalidates_that_entry() {
+    let mut state = ChatState::new();
+    state.chat_history.clear();
+    let mut first = ChatEntry::assistant("");
+    first.reasoning_content = Some("thought a".to_string());
+    state.chat_history.push(first);
+    state.chat_history.push(ChatEntry::assistant("answer b"));
+    state.virtual_list.resize(state.chat_history.len());
+    for idx in [0, 1] {
+        state
+            .rendered_cache
+            .insert(idx, (1, vec![ratatui::text::Line::from("x")]));
+        state.streaming_height_floor.insert(idx, 5);
+    }
+
+    assert!(!state.toggle_thinking_expansion(0));
+    assert!(
+        !state.rendered_cache.contains_key(&0),
+        "被切换的思考块必须失效渲染缓存"
+    );
+    assert!(
+        state.rendered_cache.contains_key(&1),
+        "其他条目的渲染缓存必须保留"
+    );
+    assert!(state.virtual_list.is_dirty(0));
+    assert!(!state.virtual_list.is_dirty(1));
+    assert!(!state.streaming_height_floor.contains_key(&0));
+    assert_eq!(state.streaming_height_floor.get(&1), Some(&5));
+}
+
 /// 没有工具调用的条目不是可折叠对象。
 #[test]
 fn an_entry_without_a_tool_call_cannot_be_toggled() {

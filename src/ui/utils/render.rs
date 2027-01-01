@@ -872,6 +872,9 @@ pub fn build_tool_body_block(
     // Detect language for syntax highlighting
     let language = detect_language_from_content(&formatted_content);
     let use_syntax_highlight = language != "unknown";
+    // 整块只建一次高亮状态，逐行顺序喂入；不再每行重新初始化 HighlightLines。
+    let mut highlighter = use_syntax_highlight
+        .then(|| crate::utils::syntax_highlight::LineHighlighter::new(language));
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     const MAX_TOOL_LINES: usize = 2000;
@@ -923,8 +926,8 @@ pub fn build_tool_body_block(
         }
 
         // Use syntax highlighting if language is detected
-        if use_syntax_highlight {
-            let highlighted = crate::utils::syntax_highlight::highlight_line(&clean_line, language);
+        if let Some(highlighter) = highlighter.as_mut() {
+            let highlighted = highlighter.highlight_line(&clean_line);
             // Manual wrapping logic (CJK-aware width check)
             if line_spans_display_width(&highlighted.spans) > wrap_width {
                 for wrapped in wrap_text_to_width(&clean_line, wrap_width) {
