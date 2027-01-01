@@ -191,11 +191,11 @@ impl BaseDeclarativeTool for AgentTool {
                 "search_breadth": {
                     "type": "string",
                     "enum": ["quick", "medium", "very_thorough"],
-                    "description": "Search breadth for an explorer agent. quick=10 turns/24 requests/180s with 6 tool calls per turn, 5 per tool, 48 total; medium=16/40/300s with 8/6/96; very_thorough=24/64/600s with 12/10/192. Defaults to medium. Also drives the explorer's budget; other agent types ignore it. If omitted, the scope text is checked for a breadth hint, otherwise medium is used."
+                    "description": "Search breadth for an explorer agent. quick=10 turns/24 requests/180s with 6 tool calls per turn, 5 per tool, 48 total (a single file, symbol, or one lookup); medium=24/40/300s with 8/6/128 (a bounded question across a few files); very_thorough=32/64/600s with 12/10/192 (broad cross-subsystem, end-to-end flow, or whole-pipeline tracing). Defaults to medium. Also drives the explorer's budget; other agent types ignore it. If omitted, the scope text is checked for a breadth hint or broad-scope wording (trace/flow/pipeline/entire/whole/investigate/audit), otherwise medium is used. Pass very_thorough explicitly for wide surveys that span multiple subsystems."
                 },
                 "max_rounds": {
                     "type": "integer",
-                    "description": "Maximum conversation turns for this agent. Explorer defaults follow search_breadth (quick 10 / medium 16 / very_thorough 24); other types default to 50. Hard cap 100. Do not increase automatically after failure."
+                    "description": "Maximum conversation turns for this agent. Explorer defaults follow search_breadth (quick 10 / medium 24 / very_thorough 32); other types default to 50. Hard cap 100. Do not increase automatically after failure."
                 },
                 "time_budget_secs": {
                     "type": "integer",

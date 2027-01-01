@@ -1235,6 +1235,9 @@ async fn emit_closed_task_handoff(
                 if !prev.partial_result.is_empty() {
                     h.partial_result = prev.partial_result.clone();
                 }
+                if prev.partial_result_full.is_some() {
+                    h.partial_result_full = prev.partial_result_full.clone();
+                }
                 if !prev.evidence.is_empty() {
                     h.evidence = prev.evidence.clone();
                 }
@@ -1257,13 +1260,15 @@ async fn emit_closed_task_handoff(
         }
     }
     if let (Some(handoff), Some(snap)) = (final_h, snap_for_persist) {
+        // 通知结果（进主上下文）用有界版本；落盘的 `.txt` 交接包写完整结论。
         let output = handoff.render_for_main();
+        let terminal_package = handoff.render_terminal_package();
         let mut snap = snap;
         let mut output_err = None;
         if let Some(parent) = snap.output_file.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        if let Err(e) = tokio::fs::write(&snap.output_file, &output).await {
+        if let Err(e) = tokio::fs::write(&snap.output_file, &terminal_package).await {
             output_err = Some(e.to_string());
         }
         snap.output_error = output_err;

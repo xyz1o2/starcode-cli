@@ -137,6 +137,26 @@ fn drain_steering_messages(
     injected
 }
 
+/// 子代理终态通知在状态行/日志里的紧凑文案。
+///
+/// `status_label` 来自 `TaskNotification::status_str()`：有 handoff 时是
+/// `HandoffStatus::as_str()`（completed / partial / max_turns / budget_exhausted /
+/// timeout / cancelled / paused / failed ...）。`partial` 必须显示成「部分完成」，
+/// 不能落到普通 `Failed (incomplete)`；通知卡片（`notification::ui_payload`）的
+/// `PARTIAL COMPLETION` 前缀与之语义一致。
+fn short_status_for_label(status_label: &str) -> &'static str {
+    match status_label {
+        "completed" => "Done",
+        "paused" => "Paused (resumable)",
+        "partial" => "Partial (incomplete)",
+        "max_turns" => "Max turns reached (incomplete)",
+        "timeout" => "Timeout (incomplete)",
+        "cancelled" => "Cancelled",
+        "budget_exhausted" => "Budget exhausted (incomplete)",
+        _ => "Failed (incomplete)",
+    }
+}
+
 impl Agent {
     /// 取走运行中切进来的模型选择，套到本回合的 client 上。
     ///
@@ -355,15 +375,7 @@ impl Agent {
                     // 与恢复信息由下面的 AgentTaskUpdate 结构化卡片承载。不要把这些
                     // 交接文本伪装成 assistant 正文，更不要把内部 Agent(resume=...)
                     // 调用参数直接拼给用户。
-                    let short_status = match status_label.as_str() {
-                        "completed" => "Done",
-                        "paused" => "Paused (resumable)",
-                        "max_turns" => "Max turns reached (incomplete)",
-                        "timeout" => "Timeout (incomplete)",
-                        "cancelled" => "Cancelled",
-                        "budget_exhausted" => "Budget exhausted (incomplete)",
-                        _ => "Failed (incomplete)",
-                    };
+                    let short_status = short_status_for_label(&status_label);
                     let note = format!(
                         "[SubAgent {}] {} — {}",
                         notification.task_id, short_status, notification.summary
@@ -1549,6 +1561,29 @@ mod tests {
         config.initialize().await.unwrap();
         let client = crate::llm::client::StarClient::new("", None, None, None, None);
         (Agent::new(client, Arc::new(config)), directory)
+    }
+
+    /// 子代理终态通知文案：`partial` 不能再落到 `Failed (incomplete)`，
+    /// 必须能看出是「部分完成」；其余状态映射保持不变。
+    #[test]
+    fn short_status_for_label_distinguishes_partial_from_failed() {
+        assert_eq!(short_status_for_label("partial"), "Partial (incomplete)");
+        assert_eq!(short_status_for_label("completed"), "Done");
+        assert_eq!(short_status_for_label("paused"), "Paused (resumable)");
+        assert_eq!(
+            short_status_for_label("max_turns"),
+            "Max turns reached (incomplete)"
+        );
+        assert_eq!(short_status_for_label("timeout"), "Timeout (incomplete)");
+        assert_eq!(short_status_for_label("cancelled"), "Cancelled");
+        assert_eq!(
+            short_status_for_label("budget_exhausted"),
+            "Budget exhausted (incomplete)"
+        );
+        assert_eq!(short_status_for_label("failed"), "Failed (incomplete)");
+        assert_eq!(short_status_for_label("unknown"), "Failed (incomplete)");
+        // partial 的通知文案不得包含 Failed。
+        assert!(!short_status_for_label("partial").contains("Failed"));
     }
 
     #[tokio::test]

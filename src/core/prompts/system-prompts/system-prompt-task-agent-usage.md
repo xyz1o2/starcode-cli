@@ -15,7 +15,7 @@
 
 Only `explorer` is specialized (read-only whitelist, dedicated prompt, `search_breadth` budgets); the other four types are generic (same prompt, tool pool and default budget). Do not assume every agent is read-only. Set `search_breadth` for an explorer (quick / medium / very_thorough) to match the investigation breadth.
 
-**Search breadth** (`search_breadth`, explorer only; default `medium`): `quick` 10 turns/24 requests/180s/6 per turn/5 per tool/48 total; `medium` 16/40/300s/8/6/96; `very_thorough` 24/64/600s/12/10/192; other types ignore it.
+**Search breadth** (`search_breadth`, explorer only; default `medium`): `quick` 10 turns/24 requests/180s/6 per turn/5 per tool/48 total (a single file, symbol, or one lookup); `medium` 24/40/300s/8/6/128 (a bounded question across a few files); `very_thorough` 32/64/600s/12/10/192 (a wide cross-subsystem, end-to-end flow, or whole-pipeline investigation); other types ignore it. Pass `very_thorough` explicitly for a broad survey spanning several subsystems instead of relying on the default.
 
 **Instruction**:
 - Ordinary agents do not inherit the main conversation. Send a self-contained `prompt` with the question and acceptance criteria. Use `context` for relevant user constraints, known evidence, previous attempts, and ruled-out paths; use `scope` for included paths or relationships, exclusions, search breadth, and whether edits are allowed. These optional fields are delivered with the task, not inferred from hidden parent history. If the prompt already contains all of this, do not duplicate it.

@@ -407,7 +407,9 @@ impl SearchBreadth {
     /// 误判，`EXPLORER_BUDGET_VERY_THOROUGH` / `explorer_budget_very_thorough` /
     /// `very_thoroughly` / `quick_search_count` 这类标识符内部子串也不会命中。
     ///
-    /// 优先级保持不变：very thorough > quick > medium；大小写不敏感。
+    /// 优先级：very thorough > quick > medium > 宽范围措辞兜底（→ very_thorough）。
+    /// 显式广度短语优先于宽范围措辞：同时写了 "quick search" 与 "trace the whole flow"
+    /// 仍按 quick。宽范围兜底只认独立词，不认标识符子串。
     pub fn from_scope_text(text: &str) -> Option<Self> {
         let lowered = text.to_ascii_lowercase();
         // 按边界切出「词」：字母/数字/下划线构成词，其余（空格、连字符、标点）是分隔符。
@@ -446,8 +448,110 @@ impl SearchBreadth {
         {
             return Some(Self::Medium);
         }
+        // 未显式写档位：宽范围/全流程调查措辞按 very_thorough 处理，避免「16 轮就 partial」。
+        // 宽范围匹配只在「非路径的 prose token」上进行：`src/pipeline.rs` 这类路径里的
+        // `pipeline`、`whole_word` 这类标识符都不能当成调查措辞。
+        let (prose_tokens, path_like) = broad_scope_prose_tokens(&lowered);
+        if Self::is_broad_scope_text(&prose_tokens, path_like) {
+            return Some(Self::VeryThorough);
+        }
         None
     }
+
+    /// 宽范围调查措辞（未显式写档位时的兜底）。
+    ///
+    /// `prose_tokens` 是去掉路径 chunk 后、按空白切分的 token（保留 `_`/`-` 内部结构，
+    /// 所以 `whole_word` 不会被拆成 `whole`）；`path_like` 是文本中带 `/` 的路径 chunk 数。
+    /// 判定信号：
+    /// - 明确广度限定词：`entire` / `whole` / `comprehensive` / `exhaustive` / `complete`；
+    /// - 流程追踪：`trace` / `flow` / `pipeline` / `walkthrough` / `end-to-end` / `walk-through`，
+    ///   或短语 `end to end` / `walk through` / `map out`；
+    /// - 调查/审计：`investigate` / `audit` 且伴随多子系统信号（≥2 个路径 chunk）。
+    fn is_broad_scope_text(prose_tokens: &[String], path_like: usize) -> bool {
+        let has = |needle: &str| prose_tokens.iter().any(|t| t == needle);
+        if ["entire", "whole", "comprehensive", "exhaustive", "complete"]
+            .iter()
+            .any(|n| has(n))
+        {
+            return true;
+        }
+        if [
+            "trace",
+            "flow",
+            "pipeline",
+            "walkthrough",
+            "end-to-end",
+            "walk-through",
+        ]
+        .iter()
+        .any(|n| has(n))
+        {
+            return true;
+        }
+        // 多词短语：token 已按空白切分，用带空格的连接串匹配。
+        let joined = format!(" {} ", prose_tokens.join(" "));
+        if joined.contains(" end to end ")
+            || joined.contains(" walk through ")
+            || joined.contains(" map out ")
+        {
+            return true;
+        }
+        if ["investigate", "audit"].iter().any(|n| has(n)) && path_like >= 2 {
+            return true;
+        }
+        false
+    }
+}
+
+/// 从已小写的文本里提取「非路径 prose token」与路径 chunk 数。
+///
+/// 规则：
+/// - 先按空白切成 chunk，去掉常见句读标点（`,` `;` `:` 括号引号 等）；
+/// - 含 `/` 的 chunk 视为路径（如 `src/llm/`、`src/pipeline.rs`），不计入 prose；
+///   末尾的 `.` 若是句号则去掉，避免 `flow.` 漏判；
+/// - 返回的 token 保留 `_` 与 `-`（`whole_word` 不会变成 `whole`，`end-to-end` 保持整体）。
+fn broad_scope_prose_tokens(lowered: &str) -> (Vec<String>, usize) {
+    let mut tokens = Vec::new();
+    let mut path_like = 0usize;
+    for chunk in lowered.split_whitespace() {
+        let cleaned = chunk.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | ';'
+                    | ':'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '"'
+                    | '\''
+                    | '!'
+                    | '?'
+                    | '`'
+                    | '。'
+                    | '，'
+                    | '；'
+                    | '：'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+            )
+        });
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.contains('/') {
+            path_like += 1;
+            continue;
+        }
+        let cleaned = cleaned.trim_end_matches('.');
+        if cleaned.is_empty() {
+            continue;
+        }
+        tokens.push(cleaned.to_string());
+    }
+    (tokens, path_like)
 }
 
 /// Agent 隔离模式（isolation 参数）
@@ -613,6 +717,72 @@ mod tests {
                 "{text:?} 不应命中"
             );
         }
+    }
+
+    /// 宽范围措辞（trace / 全流程 / entire / whole / pipeline / audit 等）在未显式写档位时
+    /// 解析到 very_thorough，避免宽范围 Explore 在 16 轮就撞轮数上限而判 partial。
+    #[test]
+    fn from_scope_text_maps_broad_scope_wording_to_very_thorough() {
+        for text in [
+            "Investigate the runtime entry and UI/agent communication flow of this Rust project",
+            "Trace entry and UI-agent flow from src/main.rs to src/agent/agent_loop.rs",
+            "Trace LLM tools and permissions across src/llm/ and src/core/tools/",
+            "Analyze the entire request pipeline end to end",
+            "Audit the whole permission chain in src/core/policy/ and src/runtime/",
+            "Walk through the full flow of steering messages",
+            "Comprehensive survey of the agent loop",
+            "Exhaustive review of retries",
+            "Map out the tool routing pipeline",
+            "Investigate three connected subsystems: src/llm/, src/core/tools/, src/core/policy/",
+        ] {
+            assert_eq!(
+                SearchBreadth::from_scope_text(text),
+                Some(SearchBreadth::VeryThorough),
+                "{text:?} 是宽范围措辞，应解析为 VeryThorough"
+            );
+        }
+    }
+
+    /// 宽范围兜底不得命中标识符子串（常量名 / 函数名 / 字段名）与窄范围任务。
+    #[test]
+    fn from_scope_text_broad_scope_does_not_hit_identifiers_or_narrow_tasks() {
+        for text in [
+            // 标识符内部子串
+            "EXPLORER_BUDGET_VERY_THOROUGH",
+            "explorer_budget_very_thorough",
+            "traced_flow_count",
+            "pipeline_config",
+            "whole_word",
+            "complete_name",
+            "src/pipeline.rs",
+            // 窄范围/单点任务不应被判成宽范围
+            "Read src/auth.rs and report the login function",
+            "Locate alpha in a.rs",
+            "Find the callers of register_tool",
+            "x",
+            "",
+        ] {
+            assert_eq!(
+                SearchBreadth::from_scope_text(text),
+                None,
+                "{text:?} 不应被判成宽范围"
+            );
+        }
+    }
+
+    /// 显式广度短语优先于宽范围措辞：同时写 quick search 与 trace the whole flow 仍按 quick。
+    #[test]
+    fn explicit_breadth_phrase_wins_over_broad_scope_wording() {
+        assert_eq!(
+            SearchBreadth::from_scope_text("quick search; trace the whole flow"),
+            Some(SearchBreadth::Quick)
+        );
+        assert_eq!(
+            SearchBreadth::from_scope_text(
+                "search breadth: medium; investigate the entire pipeline"
+            ),
+            Some(SearchBreadth::Medium)
+        );
     }
 }
 

@@ -423,6 +423,7 @@ mod tests {
             reason: "Max turns reached; final summary could not complete within the turn budget"
                 .into(),
             partial_result: "Located main registration at src/a.rs:10".into(),
+            partial_result_full: None,
             evidence: vec!["Read src/a.rs".into()],
             unfinished: "Verify retry path".into(),
             next_step: "Resume narrowly".into(),
