@@ -73,7 +73,7 @@ impl MailServerConfig {
     /// 安全闸门：非回环绑定必须带共享密钥，否则不能启动。
     /// （§7.2 第 5 条：暴露到局域网需要显式 host + 共享密钥两个条件。）
     pub fn is_safe_to_start(&self) -> Result<(), String> {
-        if self.host != "127.0.0.1" && self.host != "localhost" && self.shared_key.is_none() {
+        if !is_loopback_host(&self.host) && self.shared_key.is_none() {
             return Err(format!(
                 "STAR_AGENT_MAIL_HOST={} exposes the mail listener beyond loopback; \
                  set STAR_AGENT_MAIL_KEY to require a shared secret, or keep the default 127.0.0.1",
@@ -82,6 +82,30 @@ impl MailServerConfig {
         }
         Ok(())
     }
+}
+
+/// 判断 host 是否指向回环地址。
+///
+/// 覆盖 `localhost`（大小写不敏感）、IPv4 任意 loopback（`127.0.0.0/8`）、
+/// IPv6 `::1`（带方括号写法 `[::1]` 也接受）。其它 host 名（如 `0.0.0.0`、
+/// 局域网 IP、主机名）都视为非回环。
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // 去掉 IPv6 字面量的方括号（`[::1]` → `::1`）。
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .map(|addr| addr.is_loopback())
+        .unwrap_or(false)
 }
 
 // ── 出站：PeerMailClient ─────────────────────────────────────────────────
@@ -444,7 +468,7 @@ pub async fn start_mail_surface(hub: SharedAgentRouter) -> MailSurface {
     if dcfg.enabled {
         // 只在 listener 真的对外可达时才声明 base_url：绑回环的 listener
         // 对远端不可达，声明了只会让对端投递失败。
-        let exposes_lan = cfg.host != "127.0.0.1" && cfg.host != "localhost";
+        let exposes_lan = !is_loopback_host(&cfg.host);
         let inbox_port = if exposes_lan {
             bound.map(|addr| addr.port())
         } else {
@@ -836,6 +860,34 @@ mod tests {
             .is_ok());
         // 未启用 → 不启动
         assert!(!cfg("127.0.0.1", 7901, None, false).enabled);
+    }
+
+    /// 回环判断不能只认 `127.0.0.1` / 小写 `localhost`：`::1`、`[::1]`、
+    /// 大写 `LOCALHOST` 和其它 loopback IPv4 都是本机绑定。
+    #[test]
+    fn loopback_hosts_are_recognized_for_safety_gate() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "localhost",
+            "LOCALHOST",
+            "LocalHost",
+            "::1",
+            "[::1]",
+        ] {
+            assert!(
+                cfg(host, 7901, None, true).is_safe_to_start().is_ok(),
+                "{host} is loopback and must start without a shared key"
+            );
+            assert!(is_loopback_host(host), "{host} should be loopback");
+        }
+        for host in ["0.0.0.0", "192.168.1.10", "example.com", "::", ""] {
+            assert!(
+                cfg(host, 7901, None, true).is_safe_to_start().is_err(),
+                "{host} exposes the listener and must require a key"
+            );
+            assert!(!is_loopback_host(host), "{host} should not be loopback");
+        }
     }
 
     #[tokio::test]
