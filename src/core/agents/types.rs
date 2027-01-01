@@ -450,9 +450,10 @@ impl SearchBreadth {
         }
         // 未显式写档位：宽范围/全流程调查措辞按 very_thorough 处理，避免「16 轮就 partial」。
         // 宽范围匹配只在「非路径的 prose token」上进行：`src/pipeline.rs` 这类路径里的
-        // `pipeline`、`whole_word` 这类标识符都不能当成调查措辞。
+        // `pipeline`、`whole_word` 这类标识符都不能当成调查措辞。中文（及日文共用汉字）
+        // 措辞没有空格分词，另行按独立短语匹配，见 `is_broad_scope_text_zh`。
         let (prose_tokens, path_like) = broad_scope_prose_tokens(&lowered);
-        if Self::is_broad_scope_text(&prose_tokens, path_like) {
+        if Self::is_broad_scope_text(&lowered, &prose_tokens, path_like) {
             return Some(Self::VeryThorough);
         }
         None
@@ -460,14 +461,23 @@ impl SearchBreadth {
 
     /// 宽范围调查措辞（未显式写档位时的兜底）。
     ///
-    /// `prose_tokens` 是去掉路径 chunk 后、按空白切分的 token（保留 `_`/`-` 内部结构，
-    /// 所以 `whole_word` 不会被拆成 `whole`）；`path_like` 是文本中带 `/` 的路径 chunk 数。
-    /// 判定信号：
+    /// `lowered` 是已小写的原文（中文短语匹配用）；`prose_tokens` 是去掉路径 chunk 后、
+    /// 按空白切分的 token（保留 `_`/`-` 内部结构，所以 `whole_word` 不会被拆成 `whole`）；
+    /// `path_like` 是文本中带 `/` 的路径 chunk 数。
+    /// 英文判定信号：
     /// - 明确广度限定词：`entire` / `whole` / `comprehensive` / `exhaustive` / `complete`；
     /// - 流程追踪：`trace` / `flow` / `pipeline` / `walkthrough` / `end-to-end` / `walk-through`，
     ///   或短语 `end to end` / `walk through` / `map out`；
     /// - 调查/审计：`investigate` / `audit` 且伴随多子系统信号（≥2 个路径 chunk）。
-    fn is_broad_scope_text(prose_tokens: &[String], path_like: usize) -> bool {
+    /// 中文信号见 [`Self::is_broad_scope_text_zh`]。
+    fn is_broad_scope_text(lowered: &str, prose_tokens: &[String], path_like: usize) -> bool {
+        if Self::is_broad_scope_text_en(prose_tokens, path_like) {
+            return true;
+        }
+        Self::is_broad_scope_text_zh(lowered, path_like)
+    }
+
+    fn is_broad_scope_text_en(prose_tokens: &[String], path_like: usize) -> bool {
         let has = |needle: &str| prose_tokens.iter().any(|t| t == needle);
         if ["entire", "whole", "comprehensive", "exhaustive", "complete"]
             .iter()
@@ -497,6 +507,115 @@ impl SearchBreadth {
             return true;
         }
         if ["investigate", "audit"].iter().any(|n| has(n)) && path_like >= 2 {
+            return true;
+        }
+        false
+    }
+
+    /// 中文（以及日文共用汉字）宽范围措辞判定。
+    ///
+    /// 中文没有空格分词，`broad_scope_prose_tokens` 会把整段中文当成一个 token，
+    /// 上面的英文词表对它无效。这里直接对原文做**独立短语**子串匹配：ASCII 标识符与
+    /// 路径 chunk 里不含汉字，所以 `src/pipeline.rs`、`EXPLORER_BUDGET_VERY_THOROUGH`
+    /// 这类内容不可能命中中文短语，也不需要再按 token 边界过滤。
+    ///
+    /// 三类信号（与英文规则同构，宁可少误判也不让窄任务升档）：
+    /// 1. 流程追踪强信号（单独出现即命中，对应英文 trace/flow/pipeline/walkthrough/end-to-end）：
+    ///    `全流程` / `全链路` / `全貌` / `端到端` / `调用链` / `调用关系` / `数据流` /
+    ///    `梳理` / `追踪` / `走查` / `通读` / `链路`；
+    /// 2. 广度限定词（对应英文 entire/whole/comprehensive/complete）：
+    ///    `整个` / `整体` / `全部` / `完整` / `全面` / `所有` / `全量` / `全体` / `網羅的` /
+    ///    `包括的` 必须同时出现「调查语境词」（流程/模块/子系统/调用/数据流/链路/梳理/追踪/
+    ///    走查/通读/审计/调研/调查/排查/分析/入口/项目/仓库/代码库/组件/体系/架构）或
+    ///    ≥2 个路径 chunk 才命中 —— 「列出全部函数名」「读整个文件」「整体测试」这类窄任务
+    ///    只有限定词、没有调查语境，不命中；
+    /// 3. 枚举类限定词 `逐行` / `逐个` / `逐一` / `每一处` / `每一个`：必须伴随流程/结构语境
+    ///    （流程/模块/子系统/调用/数据流/链路/梳理/追踪/走查/通读/入口）或 ≥2 个路径 chunk，
+    ///    单独的「逐行分析这个函数」「逐一检查警告」不命中；
+    /// 4. 调查/审计类 `审计` / `審計` / `调研` / `调查` / `調查` / `排查` / `分析` / `監査` /
+    ///    `調査`：与英文 investigate/audit 一致，必须伴随 ≥2 个路径 chunk。
+    fn is_broad_scope_text_zh(text: &str, path_like: usize) -> bool {
+        const FLOW_STRONG: &[&str] = &[
+            "全流程",
+            "全链路",
+            "全貌",
+            "端到端",
+            "调用链",
+            "调用关系",
+            "数据流",
+            "梳理",
+            "追踪",
+            "走查",
+            "通读",
+            "链路",
+        ];
+        const BREADTH: &[&str] = &[
+            "整个",
+            "整体",
+            "全部",
+            "完整",
+            "全面",
+            "所有",
+            "全量",
+            "全体",
+            "網羅的",
+            "包括的",
+        ];
+        const ENUM_BREADTH: &[&str] = &["逐行", "逐个", "逐一", "每一处", "每一个"];
+        // 广度限定词可搭配的调查语境词。
+        const CONTEXT: &[&str] = &[
+            "流程",
+            "模块",
+            "子系统",
+            "调用",
+            "数据流",
+            "链路",
+            "梳理",
+            "追踪",
+            "走查",
+            "通读",
+            "审计",
+            "调研",
+            "调查",
+            "排查",
+            "分析",
+            "入口",
+            "项目",
+            "仓库",
+            "代码库",
+            "组件",
+            "体系",
+            "架构",
+        ];
+        // 枚举类限定词只认流程/结构语境，避免「逐行分析这个函数」这类窄任务升档。
+        const ENUM_CONTEXT: &[&str] = &[
+            "流程",
+            "模块",
+            "子系统",
+            "调用",
+            "数据流",
+            "链路",
+            "梳理",
+            "追踪",
+            "走查",
+            "通读",
+            "入口",
+        ];
+        const INVESTIGATE: &[&str] = &[
+            "审计", "審計", "调研", "调查", "調查", "排查", "分析", "監査", "調査",
+        ];
+        let has_any = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
+
+        if has_any(FLOW_STRONG) {
+            return true;
+        }
+        if has_any(BREADTH) && (has_any(CONTEXT) || path_like >= 2) {
+            return true;
+        }
+        if has_any(ENUM_BREADTH) && (has_any(ENUM_CONTEXT) || path_like >= 2) {
+            return true;
+        }
+        if has_any(INVESTIGATE) && path_like >= 2 {
             return true;
         }
         false
@@ -782,6 +901,109 @@ mod tests {
                 "search breadth: medium; investigate the entire pipeline"
             ),
             Some(SearchBreadth::Medium)
+        );
+    }
+
+    /// 中文宽范围措辞：流程追踪强信号单独命中；广度/枚举限定词需调查语境；
+    /// 调查/审计类需 ≥2 个路径 chunk。命中后同样解析到 very_thorough。
+    #[test]
+    fn from_scope_text_maps_chinese_broad_scope_wording_to_very_thorough() {
+        for text in [
+            // 流程追踪强信号
+            "梳理这个项目从入口到工具执行的全流程",
+            "追踪一次请求从入口到渲染的全链路",
+            "追踪调用链：入口函数到最后执行",
+            "画出工具注册与调用的调用关系图",
+            "端到端梳理会话消息的数据流",
+            "通读整个 agent 循环，给出架构总结",
+            "走查权限确认流程",
+            "梳理工具路由与权限检查的链路",
+            "了解仓库全貌",
+            // 广度限定词 + 调查语境
+            "完整梳理这次改造涉及的所有模块",
+            "全面分析入口和渲染流程",
+            "分析整个项目的入口和工具",
+            "调研所有子系统如何协作",
+            "找出全部调用该函数的模块",
+            "查看整个权限链路的调用关系",
+            // 枚举类限定词 + 流程语境
+            "逐行通读入口文件的调用流程",
+            "逐行走查入口流程",
+            "检查每一处调用链",
+            // 调查/审计类 + ≥2 路径 chunk
+            "审计 src/core/policy/ 和 src/runtime/ 两个子系统",
+            "调查 src/llm/ 与 src/core/tools/ 如何协作",
+            "分析 src/llm/ 和 src/core/tools/ 的交互",
+            "调研 src/agent/ 与 src/runtime/ 的关系",
+            // 日文共用汉字
+            "コードベース全体を網羅的に調査してください src/llm/ src/core/tools/",
+        ] {
+            assert_eq!(
+                SearchBreadth::from_scope_text(text),
+                Some(SearchBreadth::VeryThorough),
+                "{text:?} 是中文宽范围措辞，应解析为 VeryThorough"
+            );
+        }
+    }
+
+    /// 中文窄任务、只有限定词没有调查语境、标识符/路径里的 ASCII 内容都不应命中。
+    #[test]
+    fn from_scope_text_chinese_narrow_tasks_and_identifiers_return_none() {
+        for text in [
+            // 窄任务
+            "找出 parse_config 定义在哪个文件哪一行",
+            "修复 quick fix：登录按钮没有反应",
+            "列出全部函数名",
+            "列出所有公开函数",
+            "读整个文件并总结",
+            "完整贴出这个函数的代码",
+            "逐行分析这个函数",
+            "逐一检查这些编译警告",
+            "审计这个函数",
+            "分析 src/auth.rs 的 login 函数",
+            "调查为什么登录失败",
+            // 只有 ASCII 标识符/路径，无中文宽范围措辞
+            "EXPLORER_BUDGET_VERY_THOROUGH",
+            "src/pipeline.rs",
+            "查看 src/pipeline.rs 的实现",
+            "检查 EXPLORER_BUDGET_VERY_THOROUGH 常量",
+            // 中英混排窄任务
+            "find the login function in src/auth.rs 并说明作用",
+            "",
+        ] {
+            assert_eq!(
+                SearchBreadth::from_scope_text(text),
+                None,
+                "{text:?} 是窄任务/标识符，不应被判成宽范围"
+            );
+        }
+    }
+
+    /// 中英混排：中文宽范围措辞命中，含路径/标识符的英文部分不干扰；
+    /// 显式英文广度短语仍优先于中文宽范围措辞。
+    #[test]
+    fn chinese_broad_scope_with_identifiers_and_explicit_phrase_priority() {
+        assert_eq!(
+            SearchBreadth::from_scope_text(
+                "梳理 src/pipeline.rs 和 EXPLORER_BUDGET_VERY_THOROUGH 的全流程"
+            ),
+            Some(SearchBreadth::VeryThorough)
+        );
+        assert_eq!(
+            SearchBreadth::from_scope_text("Trace the 全流程 of messages"),
+            Some(SearchBreadth::VeryThorough)
+        );
+        assert_eq!(
+            SearchBreadth::from_scope_text("quick search 全流程"),
+            Some(SearchBreadth::Quick)
+        );
+        assert_eq!(
+            SearchBreadth::from_scope_text("search breadth: medium; 全面梳理调用链"),
+            Some(SearchBreadth::Medium)
+        );
+        assert_eq!(
+            SearchBreadth::from_scope_text("very thorough: 找出定义"),
+            Some(SearchBreadth::VeryThorough)
         );
     }
 }
