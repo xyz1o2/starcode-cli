@@ -6,6 +6,7 @@ pub mod chat_history;
 pub mod chat_input;
 pub mod chat_search;
 pub mod collapsed_group;
+pub mod command_feedback;
 pub mod command_suggestions;
 pub mod common;
 pub mod confirmation_dialog;

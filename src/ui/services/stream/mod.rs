@@ -555,6 +555,13 @@ pub async fn handle_stream_update(
             message_id,
             content,
         } => {
+            if crate::ui::components::command_feedback::apply_compact_content(
+                state, message_id, &content,
+            ) {
+                state.last_token_time = Some(std::time::Instant::now());
+                clear_stale_retry_status(state);
+                return Ok(());
+            }
             if !content.trim().is_empty() {
                 clear_stale_retry_status(state);
             }
@@ -851,6 +858,10 @@ pub async fn handle_stream_update(
                                 &i18n::t1("ui.compaction.completed"),
                                 ToastKind::Success,
                             );
+                            let command_card =
+                                crate::ui::components::command_feedback::apply_compact_trace(
+                                    state, message_id, &payload,
+                                );
                             let tokens_before = payload
                                 .get("tokens_before")
                                 .and_then(|v| v.as_u64())
@@ -881,7 +892,7 @@ pub async fn handle_stream_update(
                                     e.entry_type == ChatEntryType::Assistant && e.content == line
                                 })
                                 .unwrap_or(false);
-                            if !dupe {
+                            if !dupe && !command_card {
                                 state
                                     .chat_history
                                     .push(ChatEntry::assistant(&line).with_streaming(false));
@@ -1859,7 +1870,9 @@ async fn handle_done_message(
     settle_response_cost(state, message_id, assistant_idx);
     cancel_terminal_confirmations(state, agent_tx, message_id).await;
     finish_terminal_stream(state, message_id, cancelling_graceful);
-    if !cancelling_graceful {
+    let command_card_finished =
+        crate::ui::components::command_feedback::finish_async_command(state, message_id);
+    if !cancelling_graceful && !command_card_finished {
         state.current_status_line = Some("Done".to_string());
     }
 
@@ -2027,11 +2040,17 @@ async fn handle_error_message(
         }
     };
     emit_status_text(state, message_id, &format_error(&first_line));
-    state
-        .chat_history
-        .push(ChatEntry::assistant(format_error(error.trim())).with_streaming(false));
-    let error_idx = state.chat_history.len() - 1;
-    settle_response_cost(state, message_id, Some(error_idx));
+    let command_card_failed =
+        crate::ui::components::command_feedback::fail_async_command(state, message_id, &error);
+    let error_idx = if command_card_failed {
+        assistant_idx
+    } else {
+        state
+            .chat_history
+            .push(ChatEntry::assistant(format_error(error.trim())).with_streaming(false));
+        Some(state.chat_history.len() - 1)
+    };
+    settle_response_cost(state, message_id, error_idx);
     cancel_terminal_confirmations(state, agent_tx, message_id).await;
     finish_terminal_stream(state, message_id, cancelling_graceful);
     // Esc 重发的判据。见 `ChatState::last_turn_failed`。

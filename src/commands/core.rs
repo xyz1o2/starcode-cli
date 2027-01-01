@@ -615,7 +615,12 @@ mod tests {
 
 pub async fn clear(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
     // 清空前先确认。
-    if ctx.state.chat_history.iter().any(|e| !e.is_welcome) {
+    if ctx
+        .state
+        .chat_history
+        .iter()
+        .any(|e| !e.is_welcome && !crate::ui::components::command_feedback::is_command_card(e))
+    {
         ctx.state.pending_clear_name = if args.is_empty() {
             None
         } else {
@@ -681,7 +686,8 @@ pub async fn status(ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResul
     }
 
     // 对话轮次
-    let msg_count = ctx.state.chat_history.len();
+    // 斜杠 UI 分支：命令卡片不计入对话消息数；审计分支：文案走 i18n 词典。
+    let msg_count = crate::ui::components::command_feedback::conversation_entry_count(ctx.state);
     lines.push(
         crate::core::i18n::t1("cmd.status.messages").replace("{count}", &msg_count.to_string()),
     );

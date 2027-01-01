@@ -464,6 +464,10 @@ async fn handle_inline_confirm(
                     {
                         Ok(saved) => saved,
                         Err(error) => {
+                            let _ =
+                                crate::ui::components::command_feedback::clear_confirmation_failed(
+                                    state, &error,
+                                );
                             state.current_status_line = Some(format!(
                                 "Conversation kept: it could not be saved before clearing ({})",
                                 error
@@ -487,6 +491,10 @@ async fn handle_inline_confirm(
                 let _ = agent_tx
                     .send(crate::runtime::messages::AgentRequest::ResetSession)
                     .await;
+                crate::ui::components::command_feedback::append_clear_result(
+                    state,
+                    saved.as_deref(),
+                );
                 state.current_status_line = Some(match saved {
                     Some(id) => format!("Conversation cleared. Previous saved as `{}`.", id),
                     None => crate::core::i18n::t1("ui.status.cleared").to_string(),
@@ -495,6 +503,8 @@ async fn handle_inline_confirm(
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 state.show_clear_confirmation = false;
                 state.pending_clear_name = None;
+                let _ =
+                    crate::ui::components::command_feedback::clear_confirmation_cancelled(state);
             }
             _ => {}
         }
@@ -6185,7 +6195,15 @@ mod tests {
         .unwrap();
 
         assert!(!state.show_clear_confirmation);
-        assert!(state.chat_history.is_empty());
+        let clear_card = state.chat_history.last().expect("clear result card");
+        assert_eq!(clear_card.status, Some(crate::types::EntryStatus::Success));
+        assert!(clear_card.content.contains("/clear"));
+        assert!(clear_card
+            .content
+            .contains(&crate::core::i18n::t1("ui.clear.result.cleared")));
+        assert!(clear_card
+            .content
+            .contains(&crate::core::i18n::t1("ui.command.next.clear")));
         assert_eq!(state.active_session_id, None);
         assert_eq!(state.current_session_title, None);
         assert_eq!(state.pending_clear_name, None);
@@ -6222,6 +6240,67 @@ mod tests {
         assert!(!state.show_clear_confirmation);
         assert_eq!(state.chat_history.len(), 1);
         assert_eq!(state.pending_clear_name, None);
+    }
+
+    #[tokio::test]
+    async fn clear_confirmation_card_transitions_to_cancelled_without_losing_history() {
+        let mut state = ChatState::new();
+        state.chat_history = vec![crate::types::ChatEntry::user("keep this conversation")];
+        let (agent_tx, _agent_rx) = mpsc::channel(1);
+
+        crate::commands::handle_command(
+            "clear",
+            Vec::new(),
+            crate::commands::execution::CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(state.show_clear_confirmation);
+        let pending = state
+            .chat_history
+            .iter()
+            .rev()
+            .find(|entry| crate::ui::components::command_feedback::is_command_card(entry))
+            .expect("pending clear card");
+        let group_id = pending.group_id.clone().expect("card group");
+        assert_eq!(pending.status, Some(crate::types::EntryStatus::Pending));
+        assert!(pending
+            .content
+            .contains(&crate::core::i18n::t1("ui.clear.confirm.consequence")));
+        assert!(pending
+            .content
+            .contains(&crate::core::i18n::t1("ui.command.next.confirm")));
+        assert_eq!(
+            state.current_status_line.as_deref(),
+            Some(&crate::core::i18n::t1("ui.clear.awaiting_status")[..])
+        );
+
+        handle_inline_confirm(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+
+        assert!(!state.show_clear_confirmation);
+        assert_eq!(state.chat_history.len(), 2);
+        let cancelled = state
+            .chat_history
+            .iter()
+            .find(|entry| entry.group_id.as_deref() == Some(group_id.as_str()))
+            .expect("cancelled card");
+        assert_eq!(cancelled.status, Some(crate::types::EntryStatus::Cancelled));
+        assert!(cancelled
+            .content
+            .contains(&crate::core::i18n::t1("ui.clear.result.cancelled")));
+        assert_eq!(
+            state.current_status_line.as_deref(),
+            Some(&crate::core::i18n::t1("ui.clear.cancelled_status")[..])
+        );
     }
 
     /// 编辑 provider 时，Model 字段必须回显**用户选中的那个模型**，

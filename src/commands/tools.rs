@@ -28,7 +28,7 @@ pub async fn stats(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
 
     let content = format!(
         "Session Stats:\n- Messages: {}\n- Tokens: {} ({})\n  - Prompt: {}\n  - Completion: {}\n- Model: {}\n- Processing Time: {}s",
-        ctx.state.chat_history.len(),
+        crate::ui::components::command_feedback::conversation_entry_count(ctx.state),
         total,
         source,
         prompt,

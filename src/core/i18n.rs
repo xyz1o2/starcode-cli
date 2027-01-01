@@ -496,6 +496,9 @@ mod tests {
         // `command_description` 走 `t1(cmd.description_key)`：key 真身
         // 写在 `ALL_COMMANDS` 的 `description_key` 字段上。
         "commands/system.rs",
+        // 斜杠命令卡片：`status_line(status_key)` / `field(label_key, ..)` /
+        // `next_step` 把词典 key 作为参数传入 `t1`。
+        "ui/components/command_feedback.rs",
     ];
 
     /// `t1(...)` 调用点的单遍词法扫描器。
